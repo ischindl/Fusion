@@ -153,6 +153,20 @@ pnpm release
 Confirm interactively when prompted. `scripts/release.mjs` is the source of truth. Do not substitute with manual `changeset version`, `pnpm publish`, or git tags. There is no `--yes` skip.
 
 
+### Local Production Deploy Handoff (CEO <-> deployer agent)
+
+Local production serves from `~/git/kb-worktrees/prod-deploy` (board on `:4040`, engine on
+`fusion-engine.service`), so a commit on `main` is not deployed by landing. The coordinating agent and
+the standalone deployer agent talk through `.fusion/deploy-handoff/HANDOFF.md` (append-only, gitignored)
+under the protocol in [`docs/deploy-handoff.md`](docs/deploy-handoff.md).
+
+- An agent session runs as a child of the board process, so it **cannot** run a deploy — the steps after
+  the restart would never execute. Write a REQUEST entry; the deployer runs
+  `~/bin/fusion-prod-redeploy-on-landing.sh`.
+- A request names a landed commit and its proof (`merge_details.commitSha` that is an ancestor of
+  `main`), never a lane state; a reply without a `measured:` block is not a reply.
+- This channel never publishes a release and never pushes to a remote.
+
 ### Package Structure
 
 - `@fusion/core` — domain model/task store (private)
