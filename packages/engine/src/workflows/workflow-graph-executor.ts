@@ -12,7 +12,7 @@ import type {
   WorkflowStepNotRunReason,
   PostMergeEvidenceKind,
 } from "@fusion/core";
-import { BUILTIN_CODING_WORKFLOW_IR, FAST_LANE_SKIP_VALUE, FAST_MODE_BYPASS_ACTOR, GRAPH_NATIVE_POST_MERGE_FLAG, PLAN_REVIEW_GROUP_ID, WORKFLOW_STEP_NOT_RUN_REASONS, WorkflowIrError, acceptedTerminalPlanReviewClose, authoredPostMergeEvidenceKindOf, classifyReviewLease, computeWorkflowIrPin, getWorkflowExtensionRegistry, instanceNodeId, isCompletionSummaryNode, isExperimentalFeatureEnabled, isPlanReviewSatisfied, isWorkflowOptionalGroupEnabled, parseNoOpCompletionMarker, requiresContentReviewProof, resolveFastLaneRoute, resolveMaxReworkCycles, resolveRequiredPreMergeStepIds } from "@fusion/core";
+import { BUILTIN_CODING_WORKFLOW_IR, FAST_LANE_SKIP_VALUE, FAST_MODE_BYPASS_ACTOR, GRAPH_NATIVE_POST_MERGE_FLAG, PLAN_REVIEW_GROUP_ID, WORKFLOW_STEP_NOT_RUN_REASONS, WorkflowIrError, acceptedTerminalPlanReviewClose, authoredPostMergeEvidenceKindOf, classifyReviewLease, computeWorkflowIrPin, getWorkflowExtensionRegistry, instanceNodeId, isCompletionSummaryNode, isExperimentalFeatureEnabled, isNotRunPostMergeEvidence, isPlanReviewSatisfied, isWorkflowOptionalGroupEnabled, parseNoOpCompletionMarker, requiresContentReviewProof, resolveFastLaneRoute, resolveMaxReworkCycles, resolveRequiredPreMergeStepIds } from "@fusion/core";
 import {
   DEPENDENCY_BOOTSTRAP_CONFIGURATION_REQUIRED_VALUE,
   isDependencyBootstrapConfigurationBlock,
@@ -1079,6 +1079,24 @@ export class WorkflowGraphExecutor {
       completedNodeIds,
     });
 
+    /*
+    FNXC:PostMergeNotRunDisposition 2026-11-23-06:29 (RUFU-945):
+    Which optional-group node counts as a REQUIRED post-merge gate is ONE predicate, not two copies. The
+    node-entry defer (holds a gate-mode post-merge group's column crossing until a durable approval exists)
+    and the terminal disposition (decides whether its result blocks the run) previously each inlined the same
+    four-clause conjunction, so any drift between the copies would defer a crossing the disposition never
+    gated, or gate a crossing the defer never waited for. The clause set mirrors core's
+    `resolveRequiredPostMergeGateIds` (post-merge phase + group enabled + a gate-mode template member); it
+    stays local rather than calling that reader because the reader additionally refuses a non-v2 IR while this
+    executor has always evaluated the conjunction version-agnostically, and Step 1 of the fix required both
+    sites to keep byte-identical behavior.
+    */
+    const isGateModePostMergeGroup = (groupNode: WorkflowIrNode): boolean => groupNode.kind === "optional-group"
+      && groupNode.config?.phase === "post-merge"
+      && isWorkflowOptionalGroupEnabled(task.enabledWorkflowSteps, groupNode.id, groupNode.config.defaultOn === true)
+      && (groupNode.config.template as { nodes?: Array<{ config?: { gateMode?: unknown } }> } | undefined)
+        ?.nodes?.some((inner) => inner.config?.gateMode === "gate") === true;
+
     // Execute one node and traverse its outgoing edges. May return a ReworkSignal
     // (a rework back-edge fired); the caller frame propagates or consumes it.
     const runNodeAndTraverse = async (
@@ -1095,11 +1113,7 @@ export class WorkflowGraphExecutor {
           return { outcome: "success" };
         }
 
-        const deferPostMergeGateColumnEntry = node.kind === "optional-group"
-          && node.config?.phase === "post-merge"
-          && isWorkflowOptionalGroupEnabled(task.enabledWorkflowSteps, node.id, node.config.defaultOn === true)
-          && (node.config.template as { nodes?: Array<{ config?: { gateMode?: unknown } }> } | undefined)
-            ?.nodes?.some((inner) => inner.config?.gateMode === "gate") === true;
+        const deferPostMergeGateColumnEntry = isGateModePostMergeGroup(node);
 
         // U1: cross the lifecycle column boundary on node entry (KTD-1/2/3). A
         // columnless node, a same-column node, or a hold→wip boundary produces no
@@ -1693,11 +1707,7 @@ export class WorkflowGraphExecutor {
           obligation remains for the replacement run. Explicitly disabled and advisory groups
           retain their non-blocking behavior.
           */
-          const requiredPostMergeGate = node.kind === "optional-group"
-            && node.config?.phase === "post-merge"
-            && isWorkflowOptionalGroupEnabled(task.enabledWorkflowSteps, node.id, node.config.defaultOn === true)
-            && (node.config.template as { nodes?: Array<{ config?: { gateMode?: unknown } }> } | undefined)
-              ?.nodes?.some((inner) => inner.config?.gateMode === "gate") === true;
+          const requiredPostMergeGate = isGateModePostMergeGroup(node);
           const requiredGate = verdictRequired
             || requiredPostMergeGate
             || resolveRequiredPreMergeStepIds(ir, task.enabledWorkflowSteps, task).has(node.id);
@@ -1720,10 +1730,39 @@ export class WorkflowGraphExecutor {
            * the optimistic handler result to advance the graph.
            */
           const hasAuthoritativeApproval = effectiveVerdict === "APPROVE" || effectiveVerdict === "APPROVE_WITH_NOTES";
+          /*
+          FNXC:PostMergeNotRunDisposition 2026-11-23-06:29 (RUFU-945):
+          A required post-merge gate whose DURABLE ROW says it refused to run is not a gate that reported, and it
+          is judged by core's own predicate (`isNotRunPostMergeEvidence`, RUFU-375's Code Review finding P0) — the
+          same authority the merge door consults — rather than by a stricter private answer here. Before this the
+          arithmetic above demanded an APPROVE from a session that never started: `status !== "passed"` fired on a
+          `skipped` row before the approval clause was even consulted, the arm below wrote
+          `[post-merge] Workflow step failed: Post-merge verification` and `gate-result-not-approved`, and the
+          branch 30 lines down that already reports this exact shape (`Workflow step not executed`) was
+          unreachable for a required post-merge gate. Measured on the board: RUFU-348's row `status:"skipped"`,
+          `notRunReason:"ci-repository-unresolved"`, no verdict, no waiver, still badged FAILED on a Done card
+          (2026-11-10), and RUFU-705 reproduced it verbatim on 2026-11-23 (`did not run: CI repository not
+          configured` at 03:11:57Z, `Workflow step failed` at 03:12:05Z).
+
+          The gate stays unsatisfied by construction, so this is a truth repair and not a laundering: the
+          deferred Done crossing below still fires only on `success` + `effectiveStepStatus === "passed"` +
+          `hasAuthoritativeApproval`, so no column crossing is performed on an absent verdict, and core's
+          required-evidence door keeps refusing finalization because it already ranks this row with a row that
+          was never written. `persistenceUnavailable` keeps its arm untouched, and the predicate's own exclusions
+          — an authored `verdict`, an audited `bypassedBy` waiver, an FN-295 `remediationArchivedAt` carrier — are
+          what keep a row that DID report, or that a human already decided, exactly as blocking as before. This
+          mirrors the standalone node recorder (`Workflow step not executed`), which already never failed a run
+          over a not-run carrier; the two paths now agree.
+          */
+          const notRunPostMergeReason = requiredPostMergeGate && authoritativeResult !== undefined
+            && isNotRunPostMergeEvidence(authoritativeResult)
+            ? authoritativeResult.notRunReason
+            : undefined;
           const authoritativeFailure = authoritativeResult !== undefined
             // A durable REVISE is genuine reviewer evidence and must retain its authored remediation route.
             && effectiveVerdict !== "REVISE"
-            && (authoritativeResult.status !== "passed" || (requiresAuthoritativeApproval && !hasAuthoritativeApproval));
+            && (authoritativeResult.status !== "passed" || (requiresAuthoritativeApproval && !hasAuthoritativeApproval))
+            && notRunPostMergeReason === undefined;
           if (requiredGate && (persistenceUnavailable || authoritativeFailure)) {
             const value = persistenceUnavailable ? "gate-persistence-unavailable" : "gate-result-not-approved";
             this.deps.logTaskEntry?.(`${logPrefix} Workflow step failed: ${groupName}`, authoritativeResult?.output ?? authoritativeResult?.notes ?? stepOutput);
@@ -1732,8 +1771,8 @@ export class WorkflowGraphExecutor {
             return { outcome: "failure", value };
           }
           // `[pre-merge]`/`[post-merge]` terminal logs follow the durable row when one exists.
-          if (notRunReason && effectiveStepStatus === "skipped") {
-            this.deps.logTaskEntry?.(`${logPrefix} Workflow step not executed: ${groupName}`, `${notRunReason}${stepOutput ? `\n${stepOutput}` : ""}`);
+          if ((notRunReason ?? notRunPostMergeReason) && effectiveStepStatus === "skipped") {
+            this.deps.logTaskEntry?.(`${logPrefix} Workflow step not executed: ${groupName}`, `${notRunReason ?? notRunPostMergeReason}${stepOutput ? `\n${stepOutput}` : ""}`);
           } else if (effectiveStepStatus === "passed") {
             /*
             FNXC:ReviewVerdictNotes 2026-08-28-21:23:

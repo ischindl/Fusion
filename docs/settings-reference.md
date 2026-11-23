@@ -1034,6 +1034,14 @@ why there is no `origin` fallback.
 - **Unset refuses honestly instead of guessing.** The gate records **Not executed — the CI evidence repository is not configured** (`notRunReason: "ci-repository-unresolved"`) and starts no session, so it costs no tokens. It deliberately does not say a run does not exist: that phrasing is what previously sent operators hunting for a pipeline on a board whose only problem was one empty field. The remedy it names is this setting.
   <!-- FNXC:PostMergeCiRepository 2026-10-11-04:12 (RUFU-375, Code Review finding P0): a named remedy has to move the card. -->
   That remedy works: the refusal is judged as evidence that never arrived, not as a review the card lost, so setting this key and using **Retry** (or the bounded automatic re-seed, three attempts) re-runs the gate against the repository you just named. A refusal a human already waived with the audited bypass is honored and never re-run over.
+  <!--
+  FNXC:PostMergeCiRepository 2026-11-23-07:18 (RUFU-945):
+  The card's own History now agrees with this promise. Until RUFU-945 the merge door judged the refusal as an
+  absence while the graph run that wrote the row still reported `[post-merge] Workflow step failed: Post-merge
+  verification`, so an operator reading the card saw a red gate accusing the card of failing verification when the
+  real subject was one empty field on this page. The card now reads `[post-merge] Workflow step not executed:
+  Post-merge verification` with `ci-repository-unresolved`, and the gate stays owed until you set this key.
+  -->
 - **Boards with no GitHub CI need nothing.** The `{{ciRepo}}` placeholder exists only in the GitHub-shaped Full Suite text, so a project whose evidence contract resolves to OneDev, GitLab, `integration-only`, or `none` never consults this setting and its gate behavior is unchanged.
 - **No Settings row yet**, and that is deliberate rather than unfinished: this task shipped no UI surface, so the setting is authored as raw project settings. (`postMergeEvidence` no longer takes that route — it has its own row in Settings → Merge since RUFU-456; see [Post-merge CI evidence declaration](#post-merge-ci-evidence-declaration).)
 - **A custom prompt that names the placeholder gets it filled too.** The substitution runs on whatever text is about to be dispatched, so an operator-authored prompt carrying `{{ciRepo}}` is resolved from this setting; if the setting is unset, that gate refuses the same way rather than handing a model a literal `{{ciRepo}}`.
