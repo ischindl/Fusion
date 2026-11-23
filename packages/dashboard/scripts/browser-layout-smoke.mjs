@@ -983,6 +983,7 @@ export function createAlphaDrawerProductionFixtureSource() {
     confirm: componentPath("hooks/useConfirm.ts"),
     navigation: componentPath("hooks/useNavigationHistory.ts"),
     fileBrowser: componentPath("context/FileBrowserContext.tsx"),
+    toast: componentPath("hooks/useToast.ts"),
   };
   return `
     import React, { Suspense, useEffect, useState } from "react";
@@ -1005,6 +1006,7 @@ export function createAlphaDrawerProductionFixtureSource() {
     import { ConfirmDialogProvider } from ${JSON.stringify(imports.confirm)};
     import { NavigationHistoryProvider } from ${JSON.stringify(imports.navigation)};
     import { FileBrowserProvider } from ${JSON.stringify(imports.fileBrowser)};
+    import { ToastProvider } from ${JSON.stringify(imports.toast)};
 
     /*
     FNXC:MobileDrawer 2026-09-10-23:59:
@@ -1037,9 +1039,35 @@ export function createAlphaDrawerProductionFixtureSource() {
       if (pathname.includes("/workflows")) return json({ workflows: [] });
       if (pathname.includes("/models")) return json({ models: [], favoriteProviders: [], favoriteModels: [] });
       if (pathname.includes("/agents")) return json([]);
-      if (pathname.includes("/tasks/")) return json({});
+      if (pathname.includes("/tasks/")) {
+        /*
+        FNXC:DashboardBrowserSmokeTransport 2026-11-23-15:20:
+        RUFU-1084: the drawer's Task Detail reads five sub-resources under its own task id, and this stub
+        answered every one of them with an empty object. Task logs are a LIST, so the client called .some() on an object and
+        threw during render, which unmounted the whole fixture tree - the provider then failed its mount proof.
+        Nothing noticed while the drawer probe was portal-blind, because the lane never reached provider five. A
+        catch-all that answers a list endpoint with an object is a transport lie: name the shape each route returns.
+        */
+        if (pathname.endsWith("/tasks/" + task.id)) return json(task);
+        if (pathname.endsWith("/logs")) return json([]);
+        return json({});
+      }
       if (pathname.includes("/tasks")) return json([]);
       if (pathname.includes("/settings")) return json({ experimentalFeatures: {} });
+      /*
+      FNXC:DashboardBrowserSmokeTransport 2026-11-23-15:08:
+      RUFU-1084: array-shaped endpoints must answer with an array. The blanket empty-object fallback below made
+      PluginSlot throw "slots.filter is not a function" while mounting the plugin drawer provider, which unmounted the
+      whole fixture tree (task-search-e2e-fixture.tsx documents the identical trap for the same endpoint). Shapes come
+      from the typed client, not from guessing: fetchPluginUiSlots returns PluginUiSlotEntry[], fetchNodes returns
+      NodeInfo[], fetchAiSessions returns AiSessionSummary[], fetchDiscoveredSkills reads { skills } (answering an empty
+      object left ChatView's skill list undefined and it threw skills.slice on it), and the cli-sessions query reads
+      { sessions }.
+      */
+      if (pathname.endsWith("/plugins/ui-slots") || pathname.endsWith("/plugins/ui-contributions")) return json([]);
+      if (pathname.endsWith("/nodes") || pathname.endsWith("/ai-sessions")) return json([]);
+      if (pathname.endsWith("/cli-sessions")) return json({ sessions: [] });
+      if (pathname.endsWith("/skills/discovered")) return json({ skills: [] });
       return json({});
     };
     globalThis.EventSource = class { addEventListener() {} removeEventListener() {} close() {} };
@@ -1070,14 +1098,24 @@ export function createAlphaDrawerProductionFixtureSource() {
       onSendAsReport: noop,
     };
 
+    /*
+    FNXC:DrawerRenaming 2026-11-23-14:52:
+    RUFU-1084, same drift one layer down: the drawer family lost its Alpha prefix in the shipped components, and this
+    fixture kept the OLD PROP NAMES too - it passed alphaMobileDrawer to TaskDetailModal and to MainViewKeepAlive, while
+    both components declare mobileDrawer (TaskDetailModal.tsx mobileDrawer?: boolean; MainViewKeepAlive.tsx
+    mobileDrawer?: { activeId, title, onClose }). An unknown prop is silently ignored, so those two providers mounted the
+    DESKTOP shapes inside a drawer fixture and the task-detail provider unmounted the whole fixture tree. Invisible for
+    as long as the drawer probe died on the portal-blind lookup: the lane never reached provider five. Rename to the
+    shipped prop; a fixture must call the product by its current names.
+    */
     function ProductionProvider({ id }) {
       if (id === "short") return React.createElement(MobileDrawer, { ...drawerProps("Short"), testId: "native-drawer-short" }, React.createElement("button", { type: "button", "data-smoke": "native-drawer-short-final" }, "Short final control"));
       if (id === "projects") return React.createElement(ProjectsDrawer, drawerProps("Projects"), React.createElement(ProjectOverview, { projects: [project], onSelectProject: noop, onAddProject: noop, onPauseProject: noop, onResumeProject: noop, onRemoveProject: noop }));
       if (id === "planning") return React.createElement(PlanningDrawer, drawerProps("Planning"), React.createElement(PlanningKeepAlive, { active: true, projectId: project.id, tasks: [], bgPlanningSessions: [], modalManager, handleChangeTaskView: noop, handlePlanningTaskCreated: noop, handlePlanningTasksCreated: noop, openBoardTaskDetail: noop }));
       if (id === "usage") return React.createElement(MobileUsageDrawer, { ...drawerProps("Usage"), projectId: project.id });
-      if (id === "task-detail" || id === "long") return React.createElement(TaskDetailModal, { task, projectId: project.id, alphaMobileDrawer: true, onClose: noop, onOpenDetail: noop, onDeleteTask: asyncTask, onMergeTask: async () => ({ success: true }), addToast: noop });
+      if (id === "task-detail" || id === "long") return React.createElement(TaskDetailModal, { task, projectId: project.id, mobileDrawer: true, onClose: noop, onOpenDetail: noop, onDeleteTask: asyncTask, onMergeTask: async () => ({ success: true }), addToast: noop });
       if (id === "plugin") return React.createElement(MainContentDrawer, { ...drawerProps("Todo"), taskView: "plugin:fusion-plugin-todos:todos" }, React.createElement(Suspense, { fallback: null }, React.createElement(PluginDashboardViewHost, { taskView: "plugin:fusion-plugin-todos:todos", context: { projectId: project.id, tasks: [], workflowSteps: [], openTaskDetail: noop } })));
-      return React.createElement(MainViewKeepAlive, { activeId: "chat", mountedIds: ["chat"], projectKey: project.id, mainContentProps: chatMainContentProps, alphaMobileDrawer: { activeId: "chat", title: "Chat", onClose: noop } });
+      return React.createElement(MainViewKeepAlive, { activeId: "chat", mountedIds: ["chat"], projectKey: project.id, mainContentProps: chatMainContentProps, mobileDrawer: { activeId: "chat", title: "Chat", onClose: noop } });
     }
 
     function Fixture() {
@@ -1207,11 +1245,191 @@ export function createAlphaDrawerProductionFixtureSource() {
       return React.createElement(MainContent, boardProps);
     }
 
-    const providers = (child) => React.createElement(I18nextProvider, { i18n }, React.createElement(NavigationHistoryProvider, { value: navigation }, React.createElement(ConfirmDialogProvider, { skipConfirmations: true }, React.createElement(FileBrowserProvider, { openFile: noop }, child))));
+    /*
+    FNXC:DashboardBrowserSmokeProviders 2026-11-23-14:38:
+    RUFU-1084: the fixture must mount the same app-level contexts the shipped shell mounts above these views.
+    The provider chain stopped at I18next/NavigationHistory/ConfirmDialog/FileBrowser, so the first hosted view that
+    reads the toast context (PlanningModeModal via PlanningKeepAlive) tripped its own PageErrorBoundary and the drawer
+    measured an error panel instead of the planning UI. That crash was invisible for as long as the drawer probe was
+    blind to the portal: the lane died before it ever opened planning. ToastProvider sits outside ConfirmDialogProvider
+    in App.tsx, so it is mounted outside it here too. A hosted view's error boundary is never evidence about drawer
+    geometry; the fixture has to give the view what the product gives it.
+    */
+    const providers = (child) => React.createElement(I18nextProvider, { i18n }, React.createElement(ToastProvider, null, React.createElement(NavigationHistoryProvider, { value: navigation }, React.createElement(ConfirmDialogProvider, { skipConfirmations: true }, React.createElement(FileBrowserProvider, { openFile: noop }, child)))));
     flushSync(() => createRoot(document.querySelector('[data-smoke="native-drawer-production-root"]')).render(providers(React.createElement(Fixture))));
     flushSync(() => createRoot(document.querySelector('[data-smoke="alpha-board-production-root"]')).render(providers(React.createElement(ProductionBoardFixture))));
     flushSync(() => createRoot(document.querySelector('[data-smoke="alpha-pill-production-root"]')).render(providers(React.createElement(ProductionMobileNavFixture))));
   `;
+}
+/*
+FNXC:DashboardBrowserSmokeProbeSeam 2026-11-23-14:04:
+RUFU-1084: the drawer probe must be inspectable from the fast jsdom lane exactly like
+createAlphaDrawerProductionFixtureSource() already is, because the shipped MobileDrawer paints its panel
+through createPortal(..., document.body) and a probe that resolves drawer nodes through the
+[data-smoke-provider="<id>"] wrapper subtree is therefore blind to them: it polled 120 times for a
+.mobile-drawer__panel that is not a wrapper descendant, threw, and its throw cancelled every gate
+scheduled after it (assertSmokeResult throws; main() maps a throw to a nonzero exit). Exposing the
+page-script text as a pure exported string builder is what lets a jsdom test hold that probe text to
+the portal-aware contract instead of needing a browser to discover the blindness.
+
+FNXC:DashboardBrowserSmokeProbeSeam 2026-11-23-14:29:
+RUFU-1084: the probe resolves the drawer subtree from the document root, never from the wrapper. The
+wrapper `[data-smoke-provider="<id>"]` is kept ONLY as the mount proof with its own `<id> host` label,
+because it is the one node the fixture itself renders in place. Drawer nodes come from the single open
+overlay (`.mobile-drawer--open:not([inert])`): the panel, the final control, the chat session control,
+and all six production markers. More than one open overlay is refused by name rather than guessed -
+PlanningDrawer is keepMounted, so a hidden overlay can legitimately coexist and the `:not([inert])`
+discriminator is what separates them. The overlay timeout carries its own `<id> drawer` label so "the
+overlay never appeared" stays distinguishable from "the panel never appeared". The probe adapts to the
+product; MobileDrawer's portal is never moved to satisfy a probe.
+*/
+export function createAlphaDrawerProbeSource() {
+  return `(async () => {
+    const root = document.documentElement;
+    root.dataset.alphaMobileDrawers = 'true';
+    root.dataset.viewportMode = 'mobile';
+    root.dataset.alphaDrawerFixturesVisible = 'true';
+    const fixture = document.querySelector('[data-smoke="native-drawer-fixtures"]');
+    fixture.hidden = false;
+    const nextFrame = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const waitFor = async (read, label) => {
+      for (let attempt = 0; attempt < 120; attempt += 1) {
+        const value = read();
+        if (value) return value;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      throw new Error('Timed out waiting for production Alpha drawer ' + label);
+    };
+    await waitFor(() => globalThis.__alphaDrawerProductionFixture, 'controller');
+    const rect = (node) => {
+      const box = node.getBoundingClientRect();
+      return { top: box.top, bottom: box.bottom, left: box.left, right: box.right, width: box.width, height: box.height };
+    };
+    const isVisible = (node) => {
+      const style = getComputedStyle(node);
+      return style.visibility !== 'hidden' && style.display !== 'none' && node.getBoundingClientRect().height > 0;
+    };
+    const scrollControlIntoView = (control, panel) => {
+      let owner = control.parentElement;
+      while (owner && owner !== panel) {
+        if (owner.scrollHeight > owner.clientHeight) owner.scrollTop = owner.scrollHeight;
+        owner = owner.parentElement;
+      }
+    };
+    const providerConfig = [
+      { id: 'short', final: '[data-smoke="native-drawer-short-final"]' },
+      { id: 'projects', final: '.project-overview button, .project-overview [role="button"]' },
+      { id: 'planning', final: '.planning-view textarea, .planning-view button' },
+      { id: 'usage', final: '[data-testid="usage-modal"] button' },
+      { id: 'task-detail', final: '.task-detail-content button' },
+      { id: 'plugin', final: '[data-testid="todo-view-root"] button, [data-testid="todo-view-root"] input' },
+      { id: 'long', final: '.task-detail-content button' },
+      { id: 'chat', final: '[data-testid="chat-input"]' },
+    ];
+    const providerResults = [];
+    const openDrawerOverlays = () => document.querySelectorAll('.mobile-drawer--open:not([inert])');
+    /*
+    FNXC:DashboardBrowserSmokeProbeSeam 2026-11-23-14:45:
+    RUFU-1084: the usage provider selects the shipped usage surface, [data-testid="usage-modal"]
+    (UsageIndicator.tsx, embedded presentation). The probe used to select .usage-popover, a class the product
+    no longer renders - FN-491 removed the popover pane - so that marker could only ever read false and the
+    final-control wait could only ever time out. Nothing noticed because the drawer probe died before it
+    reached this provider. Retargeting a selector to the hook the product actually emits keeps the claim ("the
+    production usage view is mounted in the drawer") and drops only the stale name; lowering the count it feeds
+    (productionProviderCount === 7) would have hidden the drift instead of repairing it.
+    */
+    for (const config of providerConfig) {
+      globalThis.__alphaDrawerProductionFixture.open(config.id);
+      await nextFrame();
+      // The wrapper is the mount proof only: every drawer node lives in the portalled overlay below.
+      await waitFor(() => document.querySelector('[data-smoke-provider="' + config.id + '"]'), config.id + ' host');
+      const drawer = await waitFor(() => {
+        const overlays = openDrawerOverlays();
+        if (overlays.length > 1) throw new Error('Found ' + overlays.length + ' open production Alpha drawer overlays; refusing to guess which one to measure');
+        return overlays.item(0);
+      }, config.id + ' drawer');
+      if (config.id === 'chat') {
+        const sessionButton = await waitFor(() => drawer.querySelector('[data-testid="chat-session-smoke-chat-session"]'), 'Chat session');
+        sessionButton.click();
+      }
+      const panel = await waitFor(() => drawer.querySelector('.mobile-drawer__panel'), config.id + ' panel');
+      const finalControl = await waitFor(() => {
+        const controls = drawer.querySelectorAll(config.final);
+        return controls.length > 0 ? controls.item(controls.length - 1) : null;
+      }, config.id + ' final control');
+      scrollControlIntoView(finalControl, panel);
+      await nextFrame();
+      const panelRect = rect(panel);
+      const controlRect = rect(finalControl);
+      const visibleHeaderRows = [...panel.querySelectorAll(':scope > .mobile-drawer__header, .view-header, .modal-header')].filter(isVisible);
+      const visibleChatTitles = config.id === 'chat' ? [...panel.querySelectorAll('h1,h2,h3')].filter((heading) => heading.textContent.trim() === 'Chat' && !heading.classList.contains('visually-hidden') && isVisible(heading)).length : undefined;
+      providerResults.push({
+        id: config.id,
+        panel: panelRect,
+        headerCount: visibleHeaderRows.length,
+        closeCount: panel.querySelectorAll(':scope > .mobile-drawer__close').length,
+        handleCount: panel.querySelectorAll(':scope > .mobile-drawer__handle-target').length,
+        finalReachable: controlRect.top >= panelRect.top - 1 && controlRect.bottom <= panelRect.bottom + 1,
+        inputFocusable: config.id === 'chat' ? !finalControl.disabled && finalControl.tabIndex >= 0 : undefined,
+        visibleChatTitles,
+        productionMarkers: {
+          projects: Boolean(drawer.querySelector('.project-overview')),
+          planning: Boolean(drawer.querySelector('[data-testid="planning-view"]')),
+          usage: Boolean(drawer.querySelector('[data-testid="usage-modal"]')),
+          taskDetail: Boolean(drawer.querySelector('.task-detail-content')),
+          plugin: Boolean(drawer.querySelector('[data-testid="todo-view-root"]')),
+          chat: Boolean(drawer.querySelector('.chat-view')),
+        },
+      });
+    }
+    const floatingPanel = document.querySelector('[data-smoke="native-drawer-floating"] .floating-window');
+    const terminalPanel = document.querySelector('[data-smoke="native-drawer-terminal"] .terminal-modal');
+    const panels = [...providerResults.map((result) => result.panel), rect(floatingPanel), rect(terminalPanel)];
+    const chat = providerResults.find((result) => result.id === 'chat');
+    return {
+      panels,
+      providerResults,
+      productionReady: root.dataset.alphaDrawerProductionReady === 'true',
+      productionProviderCount: providerResults.filter((result) => Object.values(result.productionMarkers).some(Boolean)).length,
+      inputVisible: chat.finalReachable,
+      inputFocusable: chat.inputFocusable,
+      visibleChatTitles: chat.visibleChatTitles,
+      horizontalOverflow: Math.max(...panels.map((panel) => panel.right - window.innerWidth), 0),
+    };
+  })()`;
+}
+
+/*
+FNXC:DashboardBrowserSmokeGateReach 2026-11-23-15:18:
+RUFU-1084: the footer-menu collector is exported as text for the same reason the drawer probe is. Its body only
+ever travels to CDP as a string, so lint, typecheck and build stay green while the string itself cannot parse -
+and no run ever reported that SyntaxError because the drawer probe aborted upstream for 1009 days. The selector
+for the oversight heading also lost its closing quote in ca02340a19 (RUFU-515), which is the second reason this
+gate has never evaluated. One exported seam per lane page script is what lets a jsdom test compile the text.
+*/
+export function createTaskDetailActionsMenuProbeSource() {
+  return `(() => {
+    return [...document.querySelectorAll('section[data-smoke^="task-detail-actions-menu-"]:not([data-smoke="task-detail-actions-menu-fixtures"])')].map((fixture) => {
+      const menu = fixture.querySelector('.detail-actions-menu');
+      const menuRect = menu.getBoundingClientRect();
+      const items = [...menu.querySelectorAll('.detail-actions-menu-item')];
+      const style = getComputedStyle(menu);
+      return {
+        fixture: fixture.dataset.smoke,
+        horizontalOverflow: menu.scrollWidth - menu.clientWidth,
+        verticalOverflow: menu.scrollHeight - menu.clientHeight,
+        overflowX: style.overflowX,
+        overflowY: style.overflowY,
+        itemCount: items.length,
+        noteCount: menu.querySelectorAll('.detail-actions-menu-note').length,
+        itemsContained: items.every((item) => {
+          const rect = item.getBoundingClientRect();
+          return rect.left >= menuRect.left - 1 && rect.right <= menuRect.right + 1;
+        }),
+        hasOversightHeading: Boolean(menu.querySelector('[data-testid="detail-actions-oversight-heading"]')),
+      };
+    });
+  })()`;
 }
 /*
 FNXC:CoreSubpathAliasDerivation 2026-11-18-07:42:
@@ -1901,102 +2119,7 @@ async function runSmokeChecks(page, pageUrl, browserWsUrl) {
     && layout.badgeReason === "plan-review-replan-cap"
     && layout.bannerReason === "plan-review-replan-cap";
 
-  const collectAlphaDrawerLayout = () => evaluate(page, `(async () => {
-    const root = document.documentElement;
-    root.dataset.alphaMobileDrawers = 'true';
-    root.dataset.viewportMode = 'mobile';
-    root.dataset.alphaDrawerFixturesVisible = 'true';
-    const fixture = document.querySelector('[data-smoke="native-drawer-fixtures"]');
-    fixture.hidden = false;
-    const nextFrame = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    const waitFor = async (read, label) => {
-      for (let attempt = 0; attempt < 120; attempt += 1) {
-        const value = read();
-        if (value) return value;
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-      throw new Error('Timed out waiting for production Alpha drawer ' + label);
-    };
-    await waitFor(() => globalThis.__alphaDrawerProductionFixture, 'controller');
-    const rect = (node) => {
-      const box = node.getBoundingClientRect();
-      return { top: box.top, bottom: box.bottom, left: box.left, right: box.right, width: box.width, height: box.height };
-    };
-    const isVisible = (node) => {
-      const style = getComputedStyle(node);
-      return style.visibility !== 'hidden' && style.display !== 'none' && node.getBoundingClientRect().height > 0;
-    };
-    const scrollControlIntoView = (control, panel) => {
-      let owner = control.parentElement;
-      while (owner && owner !== panel) {
-        if (owner.scrollHeight > owner.clientHeight) owner.scrollTop = owner.scrollHeight;
-        owner = owner.parentElement;
-      }
-    };
-    const providerConfig = [
-      { id: 'short', final: '[data-smoke="native-drawer-short-final"]' },
-      { id: 'projects', final: '.project-overview button, .project-overview [role="button"]' },
-      { id: 'planning', final: '.planning-view textarea, .planning-view button' },
-      { id: 'usage', final: '.usage-popover button' },
-      { id: 'task-detail', final: '.task-detail-content button' },
-      { id: 'plugin', final: '[data-testid="todo-view-root"] button, [data-testid="todo-view-root"] input' },
-      { id: 'long', final: '.task-detail-content button' },
-      { id: 'chat', final: '[data-testid="chat-input"]' },
-    ];
-    const providerResults = [];
-    for (const config of providerConfig) {
-      globalThis.__alphaDrawerProductionFixture.open(config.id);
-      await nextFrame();
-      const host = await waitFor(() => document.querySelector('[data-smoke-provider="' + config.id + '"]'), config.id + ' host');
-      if (config.id === 'chat') {
-        const sessionButton = await waitFor(() => host.querySelector('[data-testid="chat-session-smoke-chat-session"]'), 'Chat session');
-        sessionButton.click();
-      }
-      const panel = await waitFor(() => host.querySelector('.mobile-drawer__panel'), config.id + ' panel');
-      const finalControl = await waitFor(() => {
-        const controls = host.querySelectorAll(config.final);
-        return controls.length > 0 ? controls.item(controls.length - 1) : null;
-      }, config.id + ' final control');
-      scrollControlIntoView(finalControl, panel);
-      await nextFrame();
-      const panelRect = rect(panel);
-      const controlRect = rect(finalControl);
-      const visibleHeaderRows = [...panel.querySelectorAll(':scope > .mobile-drawer__header, .view-header, .modal-header')].filter(isVisible);
-      const visibleChatTitles = config.id === 'chat' ? [...panel.querySelectorAll('h1,h2,h3')].filter((heading) => heading.textContent.trim() === 'Chat' && !heading.classList.contains('visually-hidden') && isVisible(heading)).length : undefined;
-      providerResults.push({
-        id: config.id,
-        panel: panelRect,
-        headerCount: visibleHeaderRows.length,
-        closeCount: panel.querySelectorAll(':scope > .mobile-drawer__close').length,
-        handleCount: panel.querySelectorAll(':scope > .mobile-drawer__handle-target').length,
-        finalReachable: controlRect.top >= panelRect.top - 1 && controlRect.bottom <= panelRect.bottom + 1,
-        inputFocusable: config.id === 'chat' ? !finalControl.disabled && finalControl.tabIndex >= 0 : undefined,
-        visibleChatTitles,
-        productionMarkers: {
-          projects: Boolean(host.querySelector('.project-overview')),
-          planning: Boolean(host.querySelector('[data-testid="planning-view"]')),
-          usage: Boolean(host.querySelector('.usage-popover')),
-          taskDetail: Boolean(host.querySelector('.task-detail-content')),
-          plugin: Boolean(host.querySelector('[data-testid="todo-view-root"]')),
-          chat: Boolean(host.querySelector('.chat-view')),
-        },
-      });
-    }
-    const floatingPanel = document.querySelector('[data-smoke="native-drawer-floating"] .floating-window');
-    const terminalPanel = document.querySelector('[data-smoke="native-drawer-terminal"] .terminal-modal');
-    const panels = [...providerResults.map((result) => result.panel), rect(floatingPanel), rect(terminalPanel)];
-    const chat = providerResults.find((result) => result.id === 'chat');
-    return {
-      panels,
-      providerResults,
-      productionReady: root.dataset.alphaDrawerProductionReady === 'true',
-      productionProviderCount: providerResults.filter((result) => Object.values(result.productionMarkers).some(Boolean)).length,
-      inputVisible: chat.finalReachable,
-      inputFocusable: chat.inputFocusable,
-      visibleChatTitles: chat.visibleChatTitles,
-      horizontalOverflow: Math.max(...panels.map((panel) => panel.right - window.innerWidth), 0),
-    };
-  })()`);
+  const collectAlphaDrawerLayout = () => evaluate(page, createAlphaDrawerProbeSource());
   /*
   FNXC:AlphaBoardPillGeometry 2026-09-11-16:53:
   Blink measures the production MainContent → Board tree for loading, no-workflow, populated, duplicate, and pagination-error states. The fixture changes only transport/props and shell reservations; it never replaces Board output with synthetic columns or cards.
@@ -2146,6 +2269,48 @@ async function runSmokeChecks(page, pageUrl, browserWsUrl) {
       JSON.stringify(agentsOverviewLayout),
     );
   }
+  /*
+  FNXC:TaskDetailFooterActions 2026-11-23-15:14:
+  RUFU-1084: these gates are collected and asserted BEFORE the Alpha drawer loop. The collector is a const arrow,
+  so its definition and the gate loop move as one unit - it is not hoisted. Order is the only independence the
+  lane needs: assertSmokeResult throws and runSmokeChecks has no catch, so an abort inside the drawer loop
+  cancelled every gate written after it, and that is how the footer-menu gates never ran for 1009 days while the
+  lane still printed four ok lines. A gate that cannot run must not be able to hide the gates behind it.
+  */
+  const collectTaskDetailActionsMenuLayout = () => evaluate(page, createTaskDetailActionsMenuProbeSource());
+
+  /*
+  FNXC:TaskDetailFooterActions 2026-09-06-00:31:
+  Blink verifies the relocated menu's horizontal containment and scrolling at the compact mobile height as well as the supported tablet and desktop widths. The full variant must overflow vertically on the short viewport so this smoke exercises the actual scroll surface instead of merely parsing its CSS.
+  */
+  for (const [name, width, height, deviceScaleFactor, mobile, expectFullMenuScroll] of [
+    ["short mobile", 390, 480, 2, true, true],
+    ["tablet", 900, 900, 1, false, false],
+    ["desktop", 1440, 900, 1, false, false],
+  ]) {
+    await page.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor, mobile });
+    await evaluate(page, "document.fonts ? document.fonts.ready.then(() => true) : true");
+    const taskDetailActionsMenus = await collectTaskDetailActionsMenuLayout();
+    const fullMenu = taskDetailActionsMenus.find((fixture) => fixture.fixture === "task-detail-actions-menu-full");
+    assertSmokeResult(
+      `Task Detail footer Actions menus stay contained and scrollable at ${name}`,
+      taskDetailActionsMenus.length === TASK_DETAIL_ACTIONS_MENU_EXPECTATIONS.length
+        && taskDetailActionsMenus.every((fixture) => {
+          const expected = TASK_DETAIL_ACTIONS_MENU_EXPECTATIONS.find((row) => fixture.fixture === `task-detail-actions-menu-${row.variant}`);
+          return expected !== undefined
+            && fixture.horizontalOverflow <= 1
+            && fixture.overflowX === "hidden"
+            && fixture.overflowY === "auto"
+            && fixture.itemCount === expected.itemCount
+            && fixture.noteCount === expected.noteCount
+            && fixture.itemsContained;
+        })
+        && fullMenu?.hasOversightHeading === true
+        && (!expectFullMenuScroll || (fullMenu?.verticalOverflow ?? 0) > 1),
+      JSON.stringify(taskDetailActionsMenus),
+    );
+  }
+
   for (const { name, width, height } of [
     { name: "portrait", width: 390, height: 844 },
     { name: "short landscape", width: 844, height: 390 },
@@ -2693,62 +2858,6 @@ async function runSmokeChecks(page, pageUrl, browserWsUrl) {
     portalRoot.remove();
     return shadows;
   })()`);
-
-  const collectTaskDetailActionsMenuLayout = () => evaluate(page, `(() => {
-    return [...document.querySelectorAll('section[data-smoke^="task-detail-actions-menu-"]:not([data-smoke="task-detail-actions-menu-fixtures"])')].map((fixture) => {
-      const menu = fixture.querySelector('.detail-actions-menu');
-      const menuRect = menu.getBoundingClientRect();
-      const items = [...menu.querySelectorAll('.detail-actions-menu-item')];
-      const style = getComputedStyle(menu);
-      return {
-        fixture: fixture.dataset.smoke,
-        horizontalOverflow: menu.scrollWidth - menu.clientWidth,
-        verticalOverflow: menu.scrollHeight - menu.clientHeight,
-        overflowX: style.overflowX,
-        overflowY: style.overflowY,
-        itemCount: items.length,
-        noteCount: menu.querySelectorAll('.detail-actions-menu-note').length,
-        itemsContained: items.every((item) => {
-          const rect = item.getBoundingClientRect();
-          return rect.left >= menuRect.left - 1 && rect.right <= menuRect.right + 1;
-        }),
-        hasOversightHeading: Boolean(menu.querySelector('[data-testid="detail-actions-oversight-heading"])),
-      };
-    });
-  })()`);
-
-  /*
-  FNXC:TaskDetailFooterActions 2026-09-06-00:31:
-  Blink verifies the relocated menu's horizontal containment and scrolling at the compact mobile height as well as the supported tablet and desktop widths. The full variant must overflow vertically on the short viewport so this smoke exercises the actual scroll surface instead of merely parsing its CSS.
-  */
-  for (const [name, width, height, deviceScaleFactor, mobile, expectFullMenuScroll] of [
-    ["short mobile", 390, 480, 2, true, true],
-    ["tablet", 900, 900, 1, false, false],
-    ["desktop", 1440, 900, 1, false, false],
-  ]) {
-    await page.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor, mobile });
-    await evaluate(page, "document.fonts ? document.fonts.ready.then(() => true) : true");
-    const taskDetailActionsMenus = await collectTaskDetailActionsMenuLayout();
-    const fullMenu = taskDetailActionsMenus.find((fixture) => fixture.fixture === "task-detail-actions-menu-full");
-    assertSmokeResult(
-      `Task Detail footer Actions menus stay contained and scrollable at ${name}`,
-      taskDetailActionsMenus.length === TASK_DETAIL_ACTIONS_MENU_EXPECTATIONS.length
-        && taskDetailActionsMenus.every((fixture) => {
-          const expected = TASK_DETAIL_ACTIONS_MENU_EXPECTATIONS.find((row) => fixture.fixture === `task-detail-actions-menu-${row.variant}`);
-          return expected !== undefined
-            && fixture.horizontalOverflow <= 1
-            && fixture.overflowX === "hidden"
-            && fixture.overflowY === "auto"
-            && fixture.itemCount === expected.itemCount
-            && fixture.noteCount === expected.noteCount
-            && fixture.itemsContained;
-        })
-        && fullMenu?.hasOversightHeading === true
-        && (!expectFullMenuScroll || (fullMenu?.verticalOverflow ?? 0) > 1),
-      JSON.stringify(taskDetailActionsMenus),
-    );
-  }
-
   await page.send("Emulation.setDeviceMetricsOverride", {
     width: 320,
     height: 844,

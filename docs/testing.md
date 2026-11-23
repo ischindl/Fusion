@@ -663,6 +663,26 @@ pnpm --filter @fusion/dashboard test:build          # built client output contra
 
 Run `test:deep` when changing broad dashboard architecture, shared modal/view infrastructure, or route registration. Run `test:browser-smoke` for layout/responsive/navigation/modal/CSS changes. Run `test:build` for Vite output, lazy-loading, chunking, or client-dist changes.
 
+<!--
+FNXC:DashboardBrowserSmokeGateReach 2026-11-23-15:26:
+RUFU-1084 records three durable facts about the browser smoke lane that no code comment can carry:
+1. CI DECISION: the lane stays LOCAL-ONLY. `grep -rn "browser-smoke" .github/workflows/` returns zero hits, re-measured
+   on 2026-11-23 while RUFU-515's footer-menu gates sat unexecuted for 1009 days. It needs a Chromium binary, and the
+   blocking PR gate already carries lint, typecheck, build, boot smoke and `pnpm test:gate`. The jsdom shards that DO
+   run in CI now hold the static half of this coverage (see 2), so a layout contract can be guarded without a browser.
+2. A lane page script is a STRING handed to CDP, so lint, typecheck, build and the gate all stay green while the text
+   itself cannot parse. Every page script the lane evaluates is therefore exported as a `create*ProbeSource()` seam
+   (`createAlphaDrawerProbeSource`, `createTaskDetailActionsMenuProbeSource`) and
+   `app/__tests__/browser-layout-smoke-drawer-portal.test.tsx` compiles each emitted string with `node:vm`. That shard
+   is in `qualityAppFoundationUiTests`, so this class fails in CI on every PR.
+3. GATE INDEPENDENCE: `assertSmokeResult` throws and `runSmokeChecks` has no catch, so an abort cancels every gate
+   written after it. Order is the only independence the lane has, which is why the Task Detail footer Actions gates
+   collect and assert BEFORE the Alpha drawer loop (the collector is a const arrow, so definition and loop move
+   together). A gate that cannot run must not be able to hide the gates behind it: measure a lane by its printed
+   `ok:` lines, never by its exit code alone.
+-->
+The browser lane is local-only by decision, not by omission, and it prints an `ok:` line per gate it actually evaluates. When a run exits non-zero, read which lines printed: four `ok:` lines plus one abort is not the same fact as four gates passing, and for 1009 days the lane's exit code was read as though it were.
+
 <!-- FNXC:DashboardStyling 2026-06-19-00:00: FN-6693 promotes the dashboard-wide raw-CSS token-validity guard because jsdom does not resolve custom properties; run `app/__tests__/dashboard-css-token-validity.css.test.ts` with the CSS contract tests when adding component CSS variables or remapping design tokens. -->
 The dashboard CSS contract lane includes `app/__tests__/dashboard-css-token-validity.css.test.ts`, which scans raw component/app CSS and fails any `var(--token)` reference that is not defined by CSS, assigned by React inline style, or explicitly allowlisted as runtime-local. Run it with `component-css-no-raw-rgba`, `dashboard-component-color-tokenization`, and `text-token-canonicalization` when touching design-token usage.
 

@@ -393,6 +393,9 @@ pnpm --filter @fusion/dashboard test:build          # built client output contra
 
 Use the default lane for normal local iteration before PRs. Run `test:deep` when changing broad dashboard architecture, shared modal/view infrastructure, or route registration behavior where the exhaustive permutations are still useful. The built-client contract remains a separate lane because it performs its own production build. `pnpm build` remains an explicit PR gate, and PR test shards avoid a redundant pre-test workspace build to save GitHub Actions minutes.
 
+<!-- FNXC:DashboardBrowserSmokeGateReach 2026-11-23-15:26: RUFU-1084 keeps this decision beside the command list a contributor actually reads. -->
+`test:browser-smoke` is a **local-only lane and deliberately has no CI job** - it needs a Chromium binary, and the blocking PR gate already runs lint, typecheck, build, boot smoke and `pnpm test:gate`. Run it yourself before changing layout, responsive, navigation, modal or CSS behavior, and read its printed `ok:` lines rather than its exit code: each line is one gate that really executed, and the lane stops at the first gate that fails, so a red run still tells you which gates passed ahead of it. The static half of what this lane checks is mirrored in CI by the jsdom shard `app/__tests__/browser-layout-smoke-drawer-portal.test.tsx`, which compiles every page script the lane sends to the browser.
+
 ## Release Process
 
 Fusion uses Changesets + version PR workflow.

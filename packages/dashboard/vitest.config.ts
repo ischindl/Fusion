@@ -47,6 +47,13 @@ const qualityAppFoundationUiTests = [
   "app/__tests__/auth.test.ts",
   "app/__tests__/board-mobile-corner-rendering.test.ts",
   "app/__tests__/board-tablet-overflow.test.ts",
+  /*
+  FNXC:DashboardBrowserSmokeProbeSeam 2026-11-23-14:29:
+  RUFU-1084: this shard carries the browser-free half of the drawer-probe invariant. The browser lane
+  that measures real drawer geometry self-skips to exit 0 when no Chromium exists, so without this
+  registration the portal-blindness contract would have no CI-visible proof at all.
+  */
+  "app/__tests__/browser-layout-smoke-drawer-portal.test.tsx",
   "app/__tests__/browser-layout-smoke-fixture.test.ts",
   "app/__tests__/column-fixed-width.test.ts",
   "app/__tests__/dashboard-component-color-tokenization.test.ts",
