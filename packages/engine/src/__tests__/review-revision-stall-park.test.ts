@@ -16,7 +16,7 @@ import {
   IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON,
   IN_REVIEW_STALL_LOG_PREFIX,
 } from "@fusion/core";
-import { IN_REVIEW_STALL_DEADLOCK_ERROR_PREFIX } from "../merge/pre-merge-gate-reseed.js";
+import { IN_REVIEW_STALL_DEADLOCK_ERROR_PREFIX, IN_REVIEW_STALL_DEADLOCK_OBSERVATION_CLAUSE } from "../merge/pre-merge-gate-reseed.js";
 import { describeTaskWedgeFromStallReason } from "../notification/task-wedge-notification.js";
 import { RUN_AUDIT_EMIT_TIMEOUT_MS } from "../util/emit-bounded-run-audit.js";
 import { SelfHealingManager } from "../self-healing.js";
@@ -24,8 +24,16 @@ import { SelfHealingManager } from "../self-healing.js";
 /** The one explanatory sentence this sweep writes; pinned by literal so a reword breaks the test. */
 const PARK_CLEAR_LOG_PREFIX = "[pre-merge] Cleared the engine's in-review stall park:";
 
-/** Stem that separates the deadlock park's own clause from the blocker sentence it embedded. */
-const DEADLOCK_REASON_STEM = "without progress. ";
+/*
+FNXC:StallSentenceContract 2026-11-23-02:55 (RUFU-851):
+This stem used to be a local literal, `"without progress. "`, and that copy is what went stale: RUFU-343
+(`e006c4a1b3`) reworded the deadlock park's count clause to name what it counts (stall observations, not
+merge attempts), and the sentence this case splits no longer contained the stem. The reword was deliberate
+and is recorded at its composition site in `self-healing.ts` — every consumer matches the prefix constant
+and `pausedReason`, never the repetition wording — so the product sentence is the truth and the fixture now
+splits on the producer's own exported clause instead of a second copy of its text.
+*/
+const DEADLOCK_REASON_STEM = IN_REVIEW_STALL_DEADLOCK_OBSERVATION_CLAUSE;
 
 const REVISION_OBSERVATION = `${IN_REVIEW_STALL_LOG_PREFIX}awaiting-review-revision]: ${AWAITING_REVIEW_REVISION_STALL_REASON}`;
 
@@ -240,7 +248,16 @@ describe("in-review stall ladder defers the park for an authored review revision
     The paired negative is RUFU-280's R6 decision: the deferred wait itself stays silent.
     */
     const recordedPark = task.error ?? "";
-    expect(recordedPark).toContain("merge-blocker repeated");
+    /*
+    FNXC:StallSentenceContract 2026-11-23-02:55 (RUFU-851):
+    The removed assertion was `toContain("merge-blocker repeated")` — wording RUFU-343 replaced. What the
+    case actually needs is that the parked sentence names the ORDINARY blocker code at the position the
+    recovery lanes read it from, so assert the code directly after the prefix constant (the position is the
+    contract; the count wording beside it is free text) and that the observation clause is present, which
+    is what makes the split below a real split rather than a slice of the whole sentence.
+    */
+    expect(recordedPark.startsWith(`${IN_REVIEW_STALL_DEADLOCK_ERROR_PREFIX}merge-blocker `)).toBe(true);
+    expect(recordedPark).toContain(IN_REVIEW_STALL_DEADLOCK_OBSERVATION_CLAUSE);
     const reasonStart = recordedPark.indexOf(DEADLOCK_REASON_STEM);
     expect(reasonStart).toBeGreaterThan(-1);
     const blockerSentence = recordedPark.slice(reasonStart + DEADLOCK_REASON_STEM.length);

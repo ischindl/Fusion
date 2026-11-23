@@ -38,6 +38,20 @@ function createStore(task: Task, settings: Record<string, unknown> = {}): TaskSt
   (emitter as any).moveTask = vi.fn().mockResolvedValue(undefined);
   (emitter as any).enqueueMergeQueue = vi.fn().mockResolvedValue(undefined);
   /*
+  FNXC:MergeQueueOwnershipSeam 2026-11-23-03:26 (RUFU-851):
+  `SelfHealingManager.isMergeLaneOwned()` reads `store.peekMergeQueue()` inside its own `try`, and this
+  fake never implemented it, so every case here logged `Unable to inspect merge queue ownership for <id>`
+  (measured: 38 `Unable to inspect merge queue ownership` lines across this file's 16 cases, two per case)
+  and got the fail-open `false` instead of an answer. No verdict changes — an empty
+  queue is what these fixtures describe — but the fake now answers the seam the real store answers
+  (`peekMergeQueue(): Promise<MergeQueueEntry[]>`, `store.ts`), so the swallowed catch stays the anomaly
+  it is meant to be rather than the normal path, and a real ownership read can no longer hide behind a
+  missing method. The symptom is easy to miss: `--silent=passed-only`, the usual scoped-verification flag,
+  suppresses console output, so those 38 lines appear only when the flag is dropped. Same
+  silent-fixture-drift class as the epoch seam above.
+  */
+  (emitter as any).peekMergeQueue = vi.fn().mockResolvedValue([]);
+  /*
   FNXC:ReviewStallDisposition 2026-11-04-05:30 (RUFU-398):
   `SelfHealingManager.batchWorkflowIrCache()` builds `new EpochedWorkflowIrCache(() => store
   .workflowDefinitionEpoch())` unconditionally, so a hand-rolled fake that omits it throws the moment a

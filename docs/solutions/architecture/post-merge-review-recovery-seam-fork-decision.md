@@ -74,14 +74,18 @@ remediation cards. They are settled and **must not be re-opened from the operato
 | 4 | RUFU-319 | landed-card fast path is blocker-aware |
 | 7 | RUFU-346 (with `merger-ai` publish-before-finalize) | machinery live, `recoverConfirmedMergePush` has a caller |
 | 9 | the honest-disposition prompt rewrite | prompt and its consumer test agree, both green |
+| 5's floor | RUFU-851 (FN-9442 guards restored) | same-content refusal live inside `isFailedNoVerdictPreMergeReviewResult`, **in front of** the marker budget, which stays the authority |
+| 6 | RUFU-851 | `isUnavailablePlanLockResult` exported and wired into the predicate; both text fields read |
+| 10 | RUFU-851 | `already-landed` refusal in **both** pre-merge seed lanes, both reason enums, and the withheld-refusal census |
 
-Genuinely open after this document: **6, 8, 10, 11** (all ADOPT-THEIRS-PENDING), plus two questions the
+Genuinely open after RUFU-851: **8, 11** (both ADOPT-THEIRS-PENDING), plus two questions the
 measurement closed — item 3's dashboard surface (ruled KEEP-OURS, the asymmetry is intended) and item 5's
 content-keyed half (ruled HYBRID: our budget stays the authority, the one case it does not cover is named
-and accepted). Item 12's red set is measured, not inherited: **two files, eight failures**, and every
-failure names an item on this card. Four of the eight are the acceptance tests of **items 6 and 10**,
-already written, already in `pre-merge-gate-reseed.test.ts`, and red ever since the sync that carried
-them in.
+and accepted, and that floor has now landed). Item 12's red set is measured, not inherited: **two files,
+eight failures**, and every failure names an item on this card. Four of the eight are the acceptance tests
+of **items 6 and 10**, already written, already in `pre-merge-gate-reseed.test.ts`, and red ever since the
+sync that carried them in — a drop this document attributed to a decision, and which RUFU-851 measured as
+merge `4d7efff3bb` resolving the product file to the wrong parent.
 
 ## Anchor drift warning
 
@@ -239,7 +243,12 @@ re-admitted only when its evidence is actually satisfied.
 
 **Ruling: HYBRID. KEEP-OURS stays the authority for the loop bound; the content-keyed predicate is not
 adopted as the authority; upstream's same-content floor is owed as an ADDITIVE refusal.** Disposition:
-open, folded into the items-6/10 adoption card (its acceptance test is already red here, named below).
+**floor ADOPTED by RUFU-851**, in exactly the shape this row demanded — an additive refusal in front of the
+marker budget, never a replacement for it. `hasExhaustedNoVerdictRecovery` is exported and is one clause of
+`isFailedNoVerdictPreMergeReviewResult`, so candidacy dies before either the marker ledger or the IR read
+runs, while `countVerdictlessGateRerunAttempts` and the operator-only reset marker are untouched: the 35
+previously-green budget assertions and `allows recovery for new review input despite old failure history`
+still pass unchanged.
 
 Probe: `hasExhaustedNoVerdictRecovery` 6 upstream / **0** ours; `countReseedAttempts` 0 / 4.
 
@@ -300,9 +309,15 @@ all green measured 2026-11-13) is what proves the authority must not be replaced
 
 ## 6. `isUnavailablePlanLockResult`: a deterministic spec-lock rejection must not spend another reviewer call
 
-**Ruling: ADOPT-THEIRS-PENDING.** Disposition: open; recorded as a recommendation at completion
-(RUFU-557's session cannot file tasks; see "Dispositions" below). This is the row most likely to be
-silently re-dropped, because the exclusion is one clause.
+**Ruling: ADOPTED by RUFU-851.** The exclusion is the one clause this row predicted, inside the predicate so
+every consumer inherits it: `isUnavailablePlanLockResult` is exported and
+`isFailedNoVerdictPreMergeReviewResult` refuses a row whose `output` or `notes` starts with
+`PLAN_LOCK_UNAVAILABLE_DIAGNOSTIC`. Its two acceptance instances (`does not redispatch deterministic
+plan-lock failures carried in output` / `... in notes`) went green with no test edit, which was this row's
+stated criterion. This row also names the mechanism that lost the guard, and it was not a decision: merge
+`4d7efff3bb` ("merge: origin/main 59524b0457 (WIP, gates red - do not deploy)") resolved this PRODUCT file
+to its first parent while taking the TEST file from the second, so the door and its tests diverged on `main`
+for six weeks.
 
 Probe: `isUnavailablePlanLockResult` 7 upstream / **0** ours.
 
@@ -415,7 +430,13 @@ never exempted. Do not "simplify" the four contract blocks while touching this p
 
 ## 10. `already-landed` refusal in the pre-merge seed lane
 
-**Ruling: ADOPT-THEIRS-PENDING.** Disposition: open; recorded as a recommendation at completion.
+**Ruling: ADOPTED by RUFU-851.** `already-landed` is in both reason enums and the refusal is checked in
+**both** seed lanes: `seedPreMergeReviewIfIdle` (the shared helper FN-9442 wrote the guard into) and
+`rerouteUnrunPreMergeGateToReview`, which RUFU-217 later gave its own inlined guard chain — adopting this
+row into only the shared helper leaves the unrun lane seeding landed cards, which is why the acceptance
+instance is written `it.each` over both lanes. The census in
+`packages/engine/src/notification/unrun-gate-park-notice.ts` lists the new member in the same commit, so the
+refusal cannot enter the withheld-notice vocabulary uncounted.
 
 Probe: inside `packages/engine/src/merge/pre-merge-gate-reseed.ts`, `already-landed` = **4** upstream /
 **0** ours. Upstream carries it in both reason enums (upstream L27, L37) and short-circuits at its seed
@@ -494,7 +515,7 @@ failure names extracted per-test with `--reporter=junit` (the harness's grep-lev
 | file | result | disposition |
 |---|---|---|
 | `packages/engine/src/__tests__/merge-content-descriptor-doors.test.ts` | **RED, 3 failed / 3 passed** | no owning card on the board; its three failures are **item 8**'s door (`checkout.probe` never called with `/worktree` or `/api`, plus the resulting descriptor-shape mismatch). Ownership belongs to item 8's adoption card, whose acceptance test this is |
-| `packages/engine/src/__tests__/pre-merge-gate-reseed.test.ts` | **RED, 5 failed / 35 passed** | no owning card on the board. All five failures name an item here: `does not redispatch deterministic plan-lock failures carried in output` and `... in notes` (2, **item 6**), `never seeds pre-merge work after landing` on both seed lanes (2, **item 10**), and `bounds consecutive failed no-verdict attempts without discarding evidence` (**item 5**'s same-content floor). The 35 green include the whole durable-marker budget suite and `allows recovery for new review input despite old failure history`, which is why item 5 is ruled HYBRID: the authority is proven by green tests, only its floor is missing |
+| `packages/engine/src/__tests__/pre-merge-gate-reseed.test.ts` | **GREEN, 40 passed (RUFU-851, 2026-11-23)** | was **RED, 5 failed / 35 passed** with no owning card. RUFU-851 is the ownership this row asked for: it landed items **5's floor, 6 and 10** as one change, and all five instances (`does not redispatch deterministic plan-lock failures carried in output` / `... in notes`, `never seeds pre-merge work after landing` on both seed lanes, `bounds consecutive failed no-verdict attempts without discarding evidence`) went green by restoring the product, with no assertion edited |
 | `packages/engine/src/__tests__/confirmed-merge-must-finalize.test.ts` | green | no longer a candidate; RUFU-611's caller is live and rev 1's defect markers are gone |
 | `packages/core/src/__tests__/builtin-workflows.test.ts` | green | no longer a candidate; it now asserts the shipped honest wording (item 9) |
 | `packages/engine/src/__tests__/non-executor-run-audit-sink-health.test.ts` | green | owned by **RUFU-540**, which is Done and landed; its repair holds |
@@ -584,24 +605,30 @@ Barrel delta to preserve: ours exports `isFailedNoVerdictPreMergeReviewResult`,
 
 ## Dispositions
 
-Four rulings are ADOPT-THEIRS-PENDING, in the order their evidence ranks them:
+Items **5's floor, 6 and 10 landed as ONE card — RUFU-851, 2026-11-23** — exactly as this section
+prescribed: same file, same predicate family, one red block of five instances, each half alone leaving the
+file red. Measuring the drop corrected this document's own attribution: the guards were not withheld by a
+ruling, they were lost by merge `4d7efff3bb`, which took the test file from the sync's second parent and the
+product file from the first.
 
-- **6** (spec-lock exclusion in `isFailedNoVerdictPreMergeReviewResult`) — two red instances in
-  `pre-merge-gate-reseed.test.ts` are its acceptance test; the fix is one clause, and the producer half
-  already writes the shape the predicate reads.
-- **10** (`already-landed` refusal in both pre-merge seed lanes) — two red instances in the same file are
-  its acceptance test; the adoption also adds the reason member (see the enum-merge table).
+- **6** (spec-lock exclusion in `isFailedNoVerdictPreMergeReviewResult`) — landed; its two red instances
+  went green unchanged.
+- **10** (`already-landed` refusal in both pre-merge seed lanes) — landed; the reason member went into both
+  enums and into the withheld-refusal census.
+- **5's floor** (refuse to seed when the row remembers three failed attempts on the same input+SHA) —
+  landed as the additive clause in front of the marker budget.
+
+Still open, in the order their evidence ranks them:
+
 - **8** (review-cleanliness door on `merge-content-capture.ts`) — three red instances in
   `merge-content-descriptor-doors.test.ts` are its acceptance test.
-- **5's floor** (refuse to seed when the row remembers three failed attempts on the same input+SHA) —
-  one red instance in `pre-merge-gate-reseed.test.ts` is its acceptance test, and it lands with items
-  6/10 because all three changes sit in front of the same seed call.
-- **11** (`expectedTaskUpdatedAt` on the pre-merge seed, low severity) — no red test; one argument plus
-  one reason member, and the store seam already implements the refusal.
+- **11** (`expectedTaskUpdatedAt` on the pre-merge seed, low severity) — no red test; one argument plus one
+  reason member, and the store seam already implements the refusal. RUFU-851 deliberately left it undone:
+  no surviving test pins it, so restoring it would have been an unfalsifiable product change bundled into a
+  red-test repair.
 
-Items **5's floor, 6 and 10 should land as ONE card**: same file, same predicate family, one red test
-block of five instances, and each half alone leaves the file red. Item 8 is a separate card (different
-file, different mechanism). Each cites this document's section and the two blob SHAs.
+Item 8 remains a separate card (different file, different mechanism). Each cites this document's section and
+the two blob SHAs.
 
 They are **not** filed as board tasks by RUFU-557: the task-execution session that produced this
 document structurally withholds task-creation tools, so each disposition was submitted through the

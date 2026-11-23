@@ -61,6 +61,10 @@ export const UNRUN_GATE_PARK_REFUSAL_REASONS = [
   "no-review-route",
   "not-singular",
   "operator-held",
+  // RUFU-851: the restored FN-9442 landed-card refusal. Listed here in the same commit that widened the
+  // seed lane's refusal union — an unlisted guard would enter the `-no-action` row uncounted, which is
+  // exactly what this census exists to make impossible.
+  "already-landed",
   "workflow-selection-changed",
   "park-signature-drift",
 ] as const satisfies readonly UnrunGateParkRefusalReason[];

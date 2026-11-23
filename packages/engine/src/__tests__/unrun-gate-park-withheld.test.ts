@@ -207,6 +207,9 @@ describe("withheld never-ran gate repair — paired -no-action signal", () => {
       "no-review-route",
       "not-singular",
       "operator-held",
+      // RUFU-851: the restored FN-9442 landed-card refusal is part of this closed vocabulary. Listed or
+      // the census fails — the same rule RUFU-490's refusal had to satisfy.
+      "already-landed",
       "workflow-selection-changed",
       "park-signature-drift",
     ]));

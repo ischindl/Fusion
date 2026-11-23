@@ -47,6 +47,7 @@ import {
   clampReviewGateEntry,
   computeWorkflowIrPin,
   PRE_MERGE_STEPS_NOT_RUN_BLOCKER,
+  PLAN_LOCK_UNAVAILABLE_DIAGNOSTIC,
   evaluatePreMergeApprovals,
   findUnrunRequiredPreMergeStepIds,
   IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON,
@@ -68,6 +69,20 @@ import { AUTO_MERGE_RETRY_REJECTED_PREFIX } from "./stale-content-park.js";
  * `error` was overwritten by a later, unrelated failure is not this class and stays operator-owned.
  */
 export const IN_REVIEW_STALL_DEADLOCK_ERROR_PREFIX = "In-review stall deadlock: ";
+
+/**
+ * The count clause the stall-deadlock disposition embeds between the stall CODE and the blocker sentence
+ * it recorded, carried here with its trailing separator because that separator is what a reader splits on.
+ *
+ * FNXC:StallSentenceContract 2026-11-23-02:55 (RUFU-851):
+ * RUFU-343 (`e006c4a1b3`) reworded the repetition stem to name what it actually counts (observations, not
+ * merge attempts), and its own note at the composition site records that every consumer matches the prefix
+ * constant and `pausedReason`, never the stem — so the wording is free to change. Free does not mean
+ * unowned: a test that recovers the embedded blocker sentence has to split on this text, and a second copy
+ * of the literal is how that split silently returns the whole sentence. One constant, composed by
+ * `SelfHealingManager` and split by its tests.
+ */
+export const IN_REVIEW_STALL_DEADLOCK_OBSERVATION_CLAUSE = "identical in-review stall observations in one unchanged episode (stall observations, not merge attempts). ";
 
 /**
  * True only for the park the engine authored for itself: the stall disposition's pause marker, its own
@@ -105,6 +120,18 @@ export type UnrunPreMergeGateRerouteReason =
   | "no-review-route"
   | "not-singular"
   | "operator-held"
+  /*
+  FNXC:AlreadyLandedSeedRefusal 2026-11-23-02:55 (RUFU-851):
+  FN-9442 (`7f111ff3fe`) landed this reason together with the tests that pin it; the merge `4d7efff3bb`
+  ("merge: origin/main 59524b0457 (WIP, gates red - do not deploy)") resolved this PRODUCT file to its
+  first parent while taking the TEST file from the second, so the guards vanished and their tests have
+  been red on `main` since 2026-10-04. Restored, not invented: a card whose delivery is already
+  confirmed has nothing left for a pre-merge review to decide, and its close-out belongs to
+  `reconcileLandedReviewTask` / `merge-rearm.ts`'s own `already-landed` refusal, not to a fresh gate run.
+  Consumers enumerate by comparison, never by an exhaustive switch, so this value is additive; the
+  withheld-refusal census in `notification/unrun-gate-park-notice.ts` names it in the same commit.
+  */
+  | "already-landed"
   | "workflow-selection-changed";
 
 /*
@@ -646,6 +673,14 @@ export async function rerouteUnrunPreMergeGateToReview(
   if (task.userPaused || task.deletedAt || task.autoMerge === false || (task.paused && !deadlockParkAdmissible)) {
     return { rerouted: false, reason: "operator-held" };
   }
+  /*
+  FNXC:AlreadyLandedSeedRefusal 2026-11-23-02:55 (RUFU-851): FN-9442 guard, lost in merge `4d7efff3bb`.
+  FN-9442 wrote this once, in the `seedPreMergeReviewIfIdle` helper both lanes shared. RUFU-217 later gave
+  this lane its own inlined guard chain, so the restored check has to sit in both chains or the unrun lane
+  keeps seeding cards whose merge is already confirmed. Same reasoning as the verdict-less lane: a landed
+  card has nothing left for a pre-merge gate to decide.
+  */
+  if (task.mergeDetails?.mergeConfirmed) return { rerouted: false, reason: "already-landed" };
   if (requiredPreMergeStepIds.size === 0) return { rerouted: false, reason: "no-unrun-gate" };
 
   /*
@@ -778,6 +813,8 @@ export type FailedNoVerdictPreMergeGateRerouteReason =
   | "no-review-route"
   | "not-singular"
   | "operator-held"
+  // RUFU-851: same restored guard, same reason value — see `UnrunPreMergeGateRerouteReason`.
+  | "already-landed"
   | "workflow-selection-changed";
 
 /** Only the engine-owned unrun-gate park may be automatically released. */
@@ -802,7 +839,7 @@ async function seedPreMergeReviewIfIdle<Reason extends "no-unrun-gate" | "no-fai
   candidateStepIds: ReadonlySet<string>,
   noCandidateReason: Reason,
   runKind: "unrun-pre-merge-gate" | "failed-no-verdict-pre-merge-gate",
-): Promise<ReseedResult<"seeded" | "active-continuation" | "continuation-hold-budget-exhausted" | "rerun-budget-exhausted" | Reason | "no-review-route" | "not-singular" | "operator-held" | "workflow-selection-changed">> {
+): Promise<ReseedResult<"seeded" | "active-continuation" | "continuation-hold-budget-exhausted" | "rerun-budget-exhausted" | Reason | "no-review-route" | "not-singular" | "operator-held" | "already-landed" | "workflow-selection-changed">> {
   const { requiredPreMergeStepIds, expectedWorkflowSelection } = options;
   /*
   FNXC:NoVerdictWorkspaceSeed 2026-09-28-09:15 (RUFU-391):
@@ -830,6 +867,14 @@ async function seedPreMergeReviewIfIdle<Reason extends "no-unrun-gate" | "no-fai
   if ((task.paused && !engineStallPark) || task.userPaused || task.deletedAt || task.autoMerge === false) {
     return { rerouted: false, reason: "operator-held" };
   }
+  /*
+  FNXC:AlreadyLandedSeedRefusal 2026-11-23-02:55 (RUFU-851): FN-9442 guard, lost in merge `4d7efff3bb`.
+  A confirmed landing is a terminal fact about the card, not a review state: seeding a gate behind it
+  spends a real reviewer run on work that is already delivered, and the review would then judge content
+  the default branch has already moved past. Checked before the candidate scan so a landed card spends
+  no IR read and no durable budget read either.
+  */
+  if (task.mergeDetails?.mergeConfirmed) return { rerouted: false, reason: "already-landed" };
   if (requiredPreMergeStepIds.size === 0 || candidateStepIds.size === 0) return { rerouted: false, reason: noCandidateReason };
 
   const ir = await resolveWorkflowIrForTask(store, task.id);
@@ -929,7 +974,35 @@ export function isFailedNoVerdictPreMergeReviewResult(
   return (result.phase ?? "pre-merge") === "pre-merge"
     && result.status === "failed"
     && result.verdict === undefined
+    && !isUnavailablePlanLockResult(result)
+    && !hasExhaustedNoVerdictRecovery(result)
     && requiredPreMergeStepIds.has(result.workflowStepId);
+}
+
+/*
+FNXC:ReviewRecovery 2026-11-23-02:55 (RUFU-851, restoring FN-9442 `7f111ff3fe`):
+Two exclusions FN-9442 put on the verdict-less candidate set, dropped by merge `4d7efff3bb` while the
+tests pinning them survived on `main`. Both are refusals to spend another reviewer run on evidence that
+cannot change:
+- `isUnavailablePlanLockResult` — a deterministic spec-lock rejection is not a lost dispatch. Re-running
+  it re-produces the same parser refusal, so the diagnostic itself is the proof that a retry is futile.
+- `hasExhaustedNoVerdictRecovery` — three prior deaths of the SAME recorded review input and commit are a
+  crash, not bad luck. Counted from the durable result's own history so an engine restart cannot reset it.
+These are the row-shaped bound; `MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS` is the marker-shaped one. They are
+complementary, not duplicates: the marker budget counts per (card, gate) within an episode and is re-armed
+by an operator restart, while this one is per recorded review INPUT and survives any restart.
+*/
+export function isUnavailablePlanLockResult(result: Pick<WorkflowStepResult, "output" | "notes">): boolean {
+  return [result.output, result.notes].some((text) => text?.startsWith(PLAN_LOCK_UNAVAILABLE_DIAGNOSTIC));
+}
+
+export function hasExhaustedNoVerdictRecovery(result: WorkflowStepResult): boolean {
+  if (result.status !== "failed" || result.verdict !== undefined) return false;
+  const previous = (result.priorAttempts ?? []).filter((entry) => !entry.supersededAt && !entry.remediationArchivedAt
+    && entry.reviewInputFingerprint === result.reviewInputFingerprint
+    && entry.reviewedCommitSha === result.reviewedCommitSha
+    && entry.status === "failed" && entry.verdict === undefined);
+  return previous.length >= 3;
 }
 
 /**

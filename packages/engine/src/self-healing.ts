@@ -302,6 +302,7 @@ import {
   isRecoverableUnrunGatePark,
   isEngineAuthoredInReviewStallPark,
   IN_REVIEW_STALL_DEADLOCK_ERROR_PREFIX,
+  IN_REVIEW_STALL_DEADLOCK_OBSERVATION_CLAUSE,
   rerouteFailedNoVerdictPreMergeGateToReview,
   rerouteUnrunPreMergeGateToReview,
   type UnrunGateParkShape,
@@ -19955,7 +19956,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
               silently revert one fix, so the merged sentence keeps the card's attribution wording AND the
               empty-land ternary, and keeps both explanatory blocks above.
               */
-              error: `${IN_REVIEW_STALL_DEADLOCK_ERROR_PREFIX}${signal.code} — ${repetitionCount} identical in-review stall observations in one unchanged episode (stall observations, not merge attempts). ${contradictedPremise ? EMPTY_LAND_CONTRADICTION_REASON : signal.reason}`,
+              error: `${IN_REVIEW_STALL_DEADLOCK_ERROR_PREFIX}${signal.code} — ${repetitionCount} ${IN_REVIEW_STALL_DEADLOCK_OBSERVATION_CLAUSE}${contradictedPremise ? EMPTY_LAND_CONTRADICTION_REASON : signal.reason}`,
             };
           }
           disposition = "observation";

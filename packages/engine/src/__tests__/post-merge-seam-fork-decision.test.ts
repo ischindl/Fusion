@@ -128,7 +128,7 @@ describe("post-merge review-recovery fork decision (RUFU-557)", () => {
     expect(engine).toContain("Landing is complete; cleared stale merge activity");
   });
 
-  it("item 5: the no-verdict loop bound is the durable strike budget (HYBRID authority, floor pending)", () => {
+  it("item 5: the no-verdict loop bound is the durable strike budget (HYBRID authority, floor landed)", () => {
     const pre = preMergeSeam();
     expect(pre).toContain("MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS = 3");
     // The strike ledger reads the DURABLE row through one memoised reader; a rejected read is not
@@ -139,25 +139,46 @@ describe("post-merge review-recovery fork decision (RUFU-557)", () => {
     // commit, which is the behavior RUFU-449/RUFU-452 rejected.
     expect(pre).toContain("VERDICTLESS_GATE_EPISODE_RESET_MARKER_PREFIX");
     expect(pre).toContain("export async function openVerdictlessGateRerunEpisode");
-    for (const file of [`${SEAM}/pre-merge-gate-reseed.ts`, "packages/engine/src/self-healing.ts"]) {
-      expect(codeOf(file)).not.toContain("hasExhaustedNoVerdictRecovery");
-    }
+    // RUFU-851 landed item 5's floor, so the content bound now exists — in ONE place. It must not grow a
+    // second home in self-healing: this row's ruling is that the durable marker ledger is the authority and
+    // the content check is a single additive floor in the seed lane, so a copy in the recovery sweep would
+    // be two authorities deciding the same refusal, which is the fork shape this row rules against.
+    expect(pre).toContain("hasExhaustedNoVerdictRecovery");
+    expect(codeOf("packages/engine/src/self-healing.ts")).not.toContain("hasExhaustedNoVerdictRecovery");
   });
 
-  it("item 5's floor (pending adoption): the same-content refusal is still absent from the seed lane", () => {
-    // `bounds consecutive failed no-verdict attempts without discarding evidence` is red over exactly
-    // this: the lane counts only its own durable markers, so a row that remembers three same-input
-    // deaths dispatched elsewhere is still seeded. Adoption is a floor IN FRONT OF the marker budget,
-    // never a replacement for it - the 35 green assertions in that file are the budget's own suite.
+  it("item 5's floor (adopted by RUFU-851): the same-content refusal sits in front of the marker budget, not in place of it", () => {
+    /*
+    FNXC:PostMergeSeamForkAdoption 2026-11-23-02:55 (RUFU-851):
+    Pending row, adopted. The floor is one clause of the candidate predicate, so a row that remembers three
+    unsuperseded, non-remediation-archived deaths of the SAME review input and commit is not a candidate at
+    all — and it is evaluated before the marker ledger, so an exhausted content floor never charges the
+    durable budget. The budget half is untouched: this file's 35 green assertions and
+    `allows recovery for new review input despite old failure history` still pass.
+    */
+    const pre = preMergeSeam();
+    expect(pre).toMatch(/!hasExhaustedNoVerdictRecovery\(result\)/);
+    /*
+    "In front of" is a call-site fact, and it composes across two bodies, so it is measured as three facts
+    rather than one file-position comparison the next reorder could satisfy by accident: the floor is in the
+    predicate the lane's candidate filter calls; the lane then delegates to the shared seed helper; and the
+    durable ledger read lives inside that helper, downstream of the filter that can already refuse.
+    */
+    const lane = pre.slice(pre.indexOf("export async function rerouteFailedNoVerdictPreMergeGateToReview"));
+    const candidateFilter = lane.indexOf("isFailedNoVerdictPreMergeReviewResult(");
+    const delegation = lane.indexOf("seedPreMergeReviewIfIdle(");
+    expect(candidateFilter).toBeGreaterThan(-1);
+    expect(delegation).toBeGreaterThan(candidateFilter);
+    const helper = pre.slice(pre.indexOf("async function seedPreMergeReviewIfIdle"));
+    expect(helper).toContain("await countVerdictlessGateRerunAttempts(");
     const spec = codeOf("packages/engine/src/__tests__/pre-merge-gate-reseed.test.ts");
     expect(spec).toContain("bounds consecutive failed no-verdict attempts without discarding evidence");
     expect(spec).toContain("allows recovery for new review input despite old failure history");
   });
 
-  it("item 6 (pending adoption): the spec-lock exclusion is still absent, while our producer writes the diagnostic", () => {
-    // Our classifier must not spend a dispatch on a deterministic spec-lock rejection. Recorded state:
-    // not yet adopted, and the exclusion belongs inside the predicate so every consumer inherits it.
-    expect(preMergeSeam()).not.toContain("isUnavailablePlanLockResult");
+  it("item 6 (adopted by RUFU-851): the spec-lock exclusion is in the predicate our producer's diagnostic feeds", () => {
+    // RUFU-851 landed the clause this row predicted, inside the predicate so every consumer inherits it.
+    expect(preMergeSeam()).toContain("isUnavailablePlanLockResult");
     // The producer half already exists, which is why adoption is a predicate clause, not new machinery.
     const graph = codeOf("packages/engine/src/executor/execute-workflow-graph.ts");
     expect(graph).toContain("isUnavailablePlanLockError");
@@ -166,10 +187,10 @@ describe("post-merge review-recovery fork decision (RUFU-557)", () => {
     // classifier, not new machinery.
     expect(graph).toContain("output: unavailablePlanLockDiagnostic");
     expect(graph).toContain("notes: unavailablePlanLockDiagnostic");
-    // The predicate that must inherit the exclusion is exported and cause-blind today.
+    // The predicate that inherits the exclusion is exported and otherwise cause-blind.
     expect(preMergeSeam()).toContain("export function isFailedNoVerdictPreMergeReviewResult");
-    // The acceptance test is already in-tree and red: the door did not travel with its test, so the
-    // adoption card's criterion is "these instances go green", never "write a test".
+    // The acceptance tests were already in-tree and red; RUFU-851's criterion was "these go green", and
+    // they went green with no assertion touched.
     const spec = codeOf("packages/engine/src/__tests__/pre-merge-gate-reseed.test.ts");
     expect(spec).toContain("does not redispatch deterministic plan-lock failures carried in");
     expect(spec).toContain("Plan approved but spec lock unavailable:");
@@ -205,10 +226,17 @@ describe("post-merge review-recovery fork decision (RUFU-557)", () => {
     expect(codeOf("packages/core/src/__tests__/builtin-workflows.test.ts")).toContain("completed conclusion");
   });
 
-  it("item 10 (pending adoption): the pre-merge seed still lacks a landedness refusal", () => {
+  it("item 10 (adopted by RUFU-851): both pre-merge seed lanes refuse a landed card", () => {
     const pre = preMergeSeam();
-    expect(pre).not.toContain("already-landed");
-    expect(pre).not.toContain("mergeConfirmed");
+    /*
+    FNXC:PostMergeSeamForkAdoption 2026-11-23-02:55 (RUFU-851):
+    Pending row, adopted. The refusal had to land in TWO guard chains, not one: FN-9442 wrote it in the
+    shared `seedPreMergeReviewIfIdle` helper, but RUFU-217 later gave `rerouteUnrunPreMergeGateToReview` its
+    own inlined guards, so a single-site adoption would leave the unrun lane seeding landed cards — which is
+    why the acceptance instance is `it.each` over both lanes.
+    */
+    expect(pre).toContain("already-landed");
+    expect(pre).toContain("mergeDetails?.mergeConfirmed");
     // Adopting it means adding the member, never renaming the two unrelated tokens that carry the same
     // spelling: the merge-value in workflow-merge-nodes.ts and the log prose in the post-merge file.
     expect(codeOf("packages/engine/src/workflows/workflow-merge-nodes.ts")).toContain("already-landed");
