@@ -506,6 +506,30 @@ import {
   CAPACITY_REFUSAL_DEFER_MS,
   WORKFLOW_CONTINUATION_POLL_MS,
 } from "../workflows/continuation-drain-constants.js";
+/*
+FNXC:WorkItemNoProgressBackoff 2026-11-19-01:32 (RUFU-642):
+The release bound's own sizing and its task-keyed episode. Both live in leaves because the writer is
+in the executor lane and this file is the reader; owning either here would be a cycle (the executor
+barrel reaches this file). Re-exported with the drain's other constants so a surface reasoning about
+the due window can read the ladder without importing the runtime.
+*/
+import {
+  announceNoProgressReleaseBound,
+  clearNoProgressWorkflowWait,
+  noProgressTaskProgressToken,
+  takeNoProgressReleaseDeferral,
+} from "../workflows/no-progress-release-episode.js";
+export {
+  NO_PROGRESS_RELEASE_DEFER_BASE_MS,
+  NO_PROGRESS_RELEASE_DEFER_CEILING_MS,
+  noProgressReleaseDeferralMs,
+} from "../workflows/continuation-drain-constants.js";
+export {
+  NO_PROGRESS_RELEASE_ANNOUNCE_WINDOW_MS,
+  noProgressWorkflowWaitDepth,
+  noteNoProgressWorkflowWait,
+  resetNoProgressWorkflowWaitState,
+} from "../workflows/no-progress-release-episode.js";
 /** A drain is only force-opened after this long without an owning-pass progress mark. */
 export const CONTINUATION_DRAIN_STALL_MS = 300_000;
 
@@ -899,6 +923,36 @@ function fileScopeContinuationWaitReason(blockerId: string): string {
 }
 
 /*
+FNXC:WorkItemNoProgressBackoff 2026-11-19-01:32 (RUFU-642):
+The release arm's unconditional `retryAfter: null` was the metronome. A graph run that suspends returns here,
+this CAS puts the row back to `runnable` due NOW, the 2 s poll claims it again, and the card repeats forever.
+Measured on the skeny board: the pair totals 16 239 claims and 16 159 releases, every one of them at
+`attempt` 0, and its single biggest producer (SKEN-007, a `kind: "task"` continuation at node `parse`) carried
+16 154 of those claims over ~40 h with a 1 066-row peak hour. Nothing was wrong with the card and nothing
+was wrong with the wait - only the CADENCE was unbounded, and no notice bound could reach it because
+the release happens whether or not the notice fired (that card wrote 449 notices against ~32 300
+transition rows).
+
+So the release now asks one question of the task-keyed episode, on the SAME CAS it already performs:
+for the first occurrence of a wait identity, `deferMs` is 0 and every field below is byte-identical
+to what this function has always written, including the immediate `kick()`. For a REPEATED identical
+no-progress cycle the same CAS carries a bounded, growing `retryAfter` instead of null, which keeps
+the row `runnable`, board-visible, unleased, and self-resuming through the due gate it already
+consults. The union grows a `runnable-deferred` arm so the dispatcher's existing `=== "runnable"`
+gate suppresses the immediate re-drain with no change to the dispatcher and no await added before
+`execute()`.
+
+What this deliberately does NOT touch: `attempt` (a capacity wait is not the card's failure and a
+bumped attempt would read as one), `deferredSince` (RUFU-299's episode anchor, whose only column
+writers are the stranded-continuation reclaim stamp/clear arms in `self-healing.ts` - stamping it here
+would mint a second owner and make that classifier's `deferred-repeating` window reachable),
+`waitReason`/`blockedReason` (no new vocabulary - the tag the suspend already wrote survives,
+which is how `runnable` + `capacity` + a future `retryAfter` is exactly the row RUFU-642 forensics
+found, now costing 20 rows/hour instead of the measured 1 066-row peak hour), and the state itself (never
+`held`, so no card is parked out of the drain's view).
+*/
+
+/*
 FNXC:PlanningContinuationDispatch 2026-09-09-22:33:
 Outer file-scope admission can return before the graph consumes the drain's running claim. Settlement
 must relinquish only that exact owner: retain a durable held wait while the blocker is current, or make
@@ -911,10 +965,18 @@ export async function settlePlanningContinuationDispatch(input: {
   itemId: string;
   leaseOwner: string;
   kick?: () => void;
-}): Promise<"waiting" | "runnable" | "unchanged"> {
-  if (typeof input.store.transitionWorkflowWorkItem !== "function") return "unchanged";
+  /** Injectable clock so the ladder's arithmetic is testable without waiting on it. */
+  now?: () => number;
+}): Promise<"waiting" | "runnable" | "runnable-deferred" | "unchanged"> {
+  if (typeof input.store.transitionWorkflowWorkItem !== "function") {
+    clearNoProgressWorkflowWait(input.taskId);
+    return "unchanged";
+  }
   const task = await input.store.getTask(input.taskId).catch(() => null);
-  if (!task || task.deletedAt) return "unchanged";
+  if (!task || task.deletedAt) {
+    clearNoProgressWorkflowWait(input.taskId);
+    return "unchanged";
+  }
   const blockerId = task.overlapBlockedBy?.trim();
   const dependencyId = task.blockedBy?.trim();
   const waitingReason = task.status === "queued"
@@ -925,13 +987,34 @@ export async function settlePlanningContinuationDispatch(input: {
         : null
     : null;
   const waiting = waitingReason !== null;
+  /*
+  FNXC:WorkItemNoProgressBackoff 2026-11-19-01:32 (RUFU-642):
+  Read AFTER the admission decision, so a card that is legitimately `waiting` never consumes a rung:
+  a file-scope or dependency wait is a `held` park with its own resolving owner
+  (`releaseFileScopeWaitingContinuations` for the file-scope arm), and it gets its row back the moment
+  the blocker clears. It is therefore a resolving arm and the ladder is dropped rather than advanced.
+
+  FNXC:WorkItemNoProgressBackoff 2026-11-23-00:20 (RUFU-642):
+  An earlier cut of this note credited a "dependency-recovery sweep" with the dependency arm. No such seam
+  exists: `releaseFileScopeWaitingContinuations` is the only continuation-wait release seam in the repo, so a
+  `dependency:<taskId>` park is re-driven only through the card-level `dependency` phase in
+  `execution/hold-release.ts`. That asymmetry predates this card and is deliberately not widened here; it is
+  recorded in `docs/architecture.md` next to the release-owner map so the two stay together.
+  */
+  if (waiting) clearNoProgressWorkflowWait(input.taskId);
+  const deferral = waiting
+    ? null
+    : takeNoProgressReleaseDeferral(input.taskId, noProgressTaskProgressToken(task), input.now?.() ?? Date.now());
   const targetState: WorkflowWorkItemState = waiting ? "held" : "runnable";
+  const retryAfter = deferral && deferral.deferMs > 0
+    ? new Date((input.now?.() ?? Date.now()) + deferral.deferMs).toISOString()
+    : null;
   const transitioned = await input.store.transitionWorkflowWorkItem(input.itemId, targetState, {
     expectedState: "running",
     expectedLeaseOwner: input.leaseOwner,
     leaseOwner: null,
     leaseExpiresAt: null,
-    retryAfter: null,
+    retryAfter,
     lastError: null,
     blockedReason: waitingReason,
   }).catch(() => null);
@@ -939,8 +1022,12 @@ export async function settlePlanningContinuationDispatch(input: {
     || transitioned.state !== targetState
     || transitioned.leaseOwner !== null
     || (waiting && transitioned.blockedReason !== waitingReason)) {
+    // Superseded by a successor claim or a terminal graph transition: the next dispatch owns the wait.
+    clearNoProgressWorkflowWait(input.taskId);
     return "unchanged";
   }
+  if (deferral?.firstDeferral) announceNoProgressReleaseBound(input.store, input.taskId, deferral);
+  if (retryAfter !== null) return "runnable-deferred";
   if (!waiting) input.kick?.();
   return waiting ? "waiting" : "runnable";
 }

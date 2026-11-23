@@ -74,6 +74,12 @@ export function buildWorkflowGateActivityMetadata(
   };
 }
 import { executorLog } from "../logger.js";
+/*
+FNXC:WorkItemNoProgressBackoff 2026-11-19-01:32 (RUFU-642):
+The release-side bound reads this episode; this lane only writes the observation. See the leaf for
+why the carrier lives in `workflows/` rather than in either consumer.
+*/
+import { noteNoProgressWorkflowWait } from "../workflows/no-progress-release-episode.js";
 import {
   noteWorkflowRunSuspended,
   runSuspendedNoticeSignature,
@@ -1548,6 +1554,23 @@ export async function executeWorkflowGraph(
           fromColumn: suspension?.fromColumn ?? null,
           toColumn: suspension?.toColumn ?? null,
         });
+        /*
+        FNXC:WorkItemNoProgressBackoff 2026-11-19-01:32 (RUFU-642):
+        Recorded HERE, before every bound that can swallow this observation, because the release side
+        has to see repeats the notice deliberately drops. RUFU-442 bounds the restatement of a wait and
+        RUFU-393 bounds the durable park of a `park`-carrying one; both are correct, and both leave the
+        claim/release pair itself unbounded. Measured on the skeny board: card SKEN-007 wrote 449 notices
+        against ~32 300 `workflowWorkItem` transition rows on one continuation (about 72 : 1), so feeding
+        the release bound from `isNewWait` or from `parkDecision` would let it advance once per 5 minutes
+        while the loop kept its ~4,8 s cadence. It also must sit before the `parkFacts.eligible` branch:
+        the measured `capacity` suspension carries NO `park` at all, so the memo path is the one that
+        runs, and a feed placed inside either branch would miss the population this exists for.
+
+        Reuses RUFU-442's signature rather than inventing an identity: the same lesson (SANE-556) that
+        shaped it applies to this consumer — an identity containing continuation id/state/node churns by
+        construction on every re-dispatch, so every cycle of a loop looks like a first-time wait.
+        */
+        noteNoProgressWorkflowWait(task.id, signature);
         const isNewWait = parkDecision
           ? parkDecision.auditRowWarranted
           : noteWorkflowRunSuspended(

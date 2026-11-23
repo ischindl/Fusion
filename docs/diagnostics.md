@@ -783,7 +783,13 @@ select w.id, w.task_id, w.state, w.retry_after, w.lease_owner, t.column, t.queue
 ```
 
 - `retry_after` set on the head → the window is bounded and this is a *wait*, with a duration. Read the
-  card's History line naming which admission refused it and how long it is deferred.
+  card's History line naming which admission refused it and how long it is deferred. Two seams can put
+  that stamp there and they name different owners: an **admission** refusal (`planningAdmissionDeferralMs`,
+  whose line names the gate that refused the row), and the **release-side** no-progress bound (RUFU-642),
+  which is stamped by the release itself, never exceeds 6 minutes, and whose line names the current bound
+  rather than a gate. A row carrying the second is not starved and the remedy is not a wider window - the
+  graph run keeps suspending on the same wait, so read `task:workflow-run-suspended` for that card and ask
+  what the run is waiting for.
 - `retry_after` NULL and `lease_owner` NULL on a head that has been there for minutes → the RUFU-812 /
   RUFU-862 / RUFU-1069 starvation signature. That combination is what this card made impossible for a
   *refusal*; if it reappears, a new admission arm was added without a deferral rule.

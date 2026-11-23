@@ -292,6 +292,7 @@
     "packages/engine/src/workflows/error-throw-site.ts",
     "packages/engine/src/workflows/human-merge-approval-boundary.ts",
     "packages/engine/src/workflows/human-merge-feedback-planner.ts",
+    "packages/engine/src/workflows/no-progress-release-episode.ts",
     "packages/engine/src/workflows/resume-placement.ts",
     "packages/engine/src/workflows/stranded-continuation-reclaim.ts",
     "packages/engine/src/workflows/unclaimed-graph-work-for-task.ts",
@@ -11355,6 +11356,46 @@
       "executionProof": "none:out-of-frontier",
       "followUpTaskId": "none:out-of-frontier",
       "axis1Evidence": "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo to runSurfacingSweep; this imported module belongs to the legacy/independent subsystem closure."
+    },
+    {
+      "callSiteId": "packages/engine/src/workflows/no-progress-release-episode.ts::announceNoProgressReleaseBound::store.logEntry::#1",
+      "callSiteFingerprint": "seam.logEntry(taskId,action)",
+      "file": "packages/engine/src/workflows/no-progress-release-episode.ts",
+      "enclosingSymbolPath": "announceNoProgressReleaseBound",
+      "writer": "store.logEntry",
+      "ordinal": 1,
+      "lineHint": 210,
+      "owningEntryPoint": "none:out-of-frontier",
+      "reachableDataStates": [
+        "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo"
+      ],
+      "axis1": "out-of-frontier",
+      "axis1Evidence": "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo to announceNoProgressReleaseBound; the module is imported only by the executor graph entry and the runtime's planning-continuation dispatcher, whose sole production caller is that dispatcher's own settle, and the merge lane imports neither module.",
+      "axis2Provisional": "out-of-frontier",
+      "axis2Final": "out-of-frontier",
+      "observedInSuite": "out-of-frontier",
+      "executionProof": "none:out-of-frontier",
+      "followUpTaskId": "none:out-of-frontier"
+    },
+    {
+      "callSiteId": "packages/engine/src/workflows/no-progress-release-episode.ts::announceNoProgressReleaseBound::store.logEntryOnce::#1",
+      "callSiteFingerprint": "seam.logEntryOnce(taskId,{?,dedupeKey,windowMs})",
+      "file": "packages/engine/src/workflows/no-progress-release-episode.ts",
+      "enclosingSymbolPath": "announceNoProgressReleaseBound",
+      "writer": "store.logEntryOnce",
+      "ordinal": 1,
+      "lineHint": 203,
+      "owningEntryPoint": "none:out-of-frontier",
+      "reachableDataStates": [
+        "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo"
+      ],
+      "axis1": "out-of-frontier",
+      "axis1Evidence": "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo to announceNoProgressReleaseBound; the module is imported only by the executor graph entry and the runtime's planning-continuation dispatcher, whose sole production caller is that dispatcher's own settle, and the merge lane imports neither module.",
+      "axis2Provisional": "out-of-frontier",
+      "axis2Final": "out-of-frontier",
+      "observedInSuite": "out-of-frontier",
+      "executionProof": "none:out-of-frontier",
+      "followUpTaskId": "none:out-of-frontier"
     },
     {
       "callSiteId": "packages/engine/src/workflows/workflow-column-boundary.ts::createStoreIrPinPersistence::store.updateTask::#1",

@@ -619,6 +619,37 @@ This event stays deliberately outside the curated delivery-pipeline catalogue an
 Still not carried, and the reason this section is not called a solution: **who holds the slots**. Holder
 identity is not in the refusal, so the row answers "which gate, how full" but not "which cards occupy it".
 
+### Why the cadence needed a second bound (RUFU-642)
+
+This row counts suspensions, and on 2026-11-16 production work item `2f14204e-f832-4cdc-896e-af5ca60aebad` it
+counted honestly. The skeny project held 466 of them, 451 tagged `capacity` and 15 `scheduler-owned-seam`, while
+the same board's `workflowWorkItem` transitions showed 16 239 `runnable -> running` and 16 159
+`running -> runnable` rows all at `attempt` `0` - a peak of 1 066 rows in a single hour on one `kind: "task"`
+continuation at node `parse`. That is the number this event was built to make visible, and it is also the number
+that proved a notice bound cannot fix it. RUFU-442 bounded how often a wait may be *restated* on the card - per-wait
+episode, 15-minute floor, five records per wait and eight per card per hour - and on the worst card it worked: 449
+notices against ~32 300 transition rows. The 72:1 ratio between those two figures is the count of cycles the notice
+bound was never meant to stop, because it bounds records, not runs.
+
+So the fix writes no row of its own. The release bound (`settlePlanningContinuationDispatch` stamping a growing
+`retryAfter` on a repeated identical wait — 45 s, 90 s, 180 s, then a 6-minute ceiling) changes the *volume this
+section reports* rather than adding to it: a stalled item's durable transitions fall from 1500 an hour to the
+ladder's saturated 20, and this event's rate falls with them, since one suspension per claim is exactly what
+produces one row. Two consequences for anyone querying these rows. A card that is repeating now spends most of an
+hour outside the due set, so **a falling `task:workflow-run-suspended` rate on a card that is still stuck is the
+fix working, not the stall ending** — read the card's History line (one per 15-minute window, naming the bound) to
+tell the two apart. And because the bound never fires on a first occurrence, a single isolated suspension still
+looks exactly as it did before: this event has no notion of a rung, and the ladder's state lives only in process
+memory as a task-keyed episode, so a restart re-learns the repetition from scratch. The invariant is written up
+in `docs/architecture.md` as the no-progress release bound.
+
+Nothing is added to this store: no new mutation type, no new metadata key on `task:workflow-run-suspended`, and no
+new audit surface for the bound itself - the only new prose is one card-History line per 15-minute window, which
+lives on the card and never in `run_audit_events`. The bound does reuse `runSuspendedNoticeSignature`'s
+`[nodeId, reason, "from->to"]` field set as its own wait identity, and that is key-reuse and nothing more: the
+notice's own window, caps, and per-card budget are untouched, so `capacity_suspends` stays as readable as the row
+above describes it.
+
 ## The release sweep that ran out of budget before reaching the card (RUFU-807)
 
 RUFU-807: `task:hold-release-starved` records one armed card that a truncating hold/release pass never
