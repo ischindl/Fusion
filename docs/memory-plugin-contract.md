@@ -151,6 +151,48 @@ Runtime backend resolution uses an internal `MemorySettings` shape with `memoryB
    while its index is newest-kept, a separate undecided contract with its own follow-up. RUFU-824 changed no
    constant either: 50,000 characters is roughly 14K tokens, which is what a 64K-context chat model can afford inline
    (`FNXC:ChatContextBudget 2026-08-20-11:56`).
+10. **The long-term budget is enforced at the drain only, so a size limit has to be decided at the write seam
+    (RUFU-939).** Two automation writers touch a long-term `MEMORY.md` and **neither is bounded by anything**.
+    `fn_memory_append`'s long-term branch measures *after* the bytes are on disk (`memoryAppendConfirmation` ->
+    `measureLongTermMemory` -> `formatLongTermMemoryAppendReport`, `packages/engine/src/agents/agent-tools.ts:5888`,
+    `:5899`, `:5904`) and renders a report instead of refusing - invariant 7 makes that the contract - and
+    `maybeRunDreams` appends its own `## Dream Updates <dateKey>` block at `memory-dreams.ts:156` (project) and
+    `:219` (agent) with no budget read, after an LLM output whose length nothing bounds. The seam that does exist,
+    `reconcile-long-term-memory-budget`, is a **mover of whole, unedited sections**, and that single property
+    decides everything downstream: `planMemoryCuration` always retains the newest section, and
+    `planLongTermMemoryRollup` returns `noop(false)` for `parts.sections.length <= 1`
+    (`packages/engine/src/memory/long-term-consolidation.ts:265`). **A file with 0 or 1 sections is therefore
+    permanently undrainable**, and the bound that follows is on the *unit a writer may create*, not on how often
+    it may write - measured on `agent-5683bf15`: 166,817 B in 1 section of 146,384 B plus a 20,431 B
+    heading-less preamble, **0 bytes movable**, with the opt-in census showing 8 of 10 live targets over budget
+    and every one of them reporting `exactDuplicateSections: 0`. Invariant 8's "collapses only exact duplicates"
+    is true but under-describes this: since RUFU-665 the same pass also retires oldest sections to the cold tier
+    and can still stop non-converged, and `stillOverBudget: true` is a legitimate steady state, not a bug
+    indicator. Measured refill, which is the number a budget is actually up against: **+2,302 B/day net** against
+    RUFU-512's byte-exact 32,330 B baseline of 2026-11-10T16:10Z, and **146,228 B/day gross** from the cold tier's
+    own output (281,794 B retired in 1.927 d); report one of these two explicitly, never a bare "kB/day".
+    Decided limits, one seam and one owner each, in R-numbered form in
+    `docs/solutions/reliability/memory-budget-refills-faster-than-curation-drains-it.md`: **R1** 4,096 B per
+    long-term append and 8,192 B per new section, refused *before* the write inside `createMemoryAppendTool` -
+    today only a convention plus a measurement, because the seam reports; **R2** keep >= 2 sections and none over
+    the hot target, product code in `long-term-consolidation.ts`, because only a drain can split or move the
+    newest unit; **R3** demotion writes solely into a free past `YYYY-MM-DD.md` key, already enforced
+    (`assertSafeDemotionDateKeys`, `DAILY_MEMORY_RE` in `memory-backend.ts:55`, and the two shipped classes proving
+    a past-dated target survives a real dreams run byte-identical while `memory-dreams.ts:158` replaces only the
+    run-day file); **R4** a dreams append capped at the hot-target headroom the last drain left, ordered after it
+    - today the only knob is `memoryDreamsEnabled: false` (`settings-schema.ts:1102`), which is why that writer
+    measures 0 B here; **R5** the budget bounds the hot tier and never total storage, so the cold tier grows
+    without bound by design. Ownership, stated so no one reaches for a knob that does not exist: **operator today**
+    = the dreams flag, `memoryBackupRetention`/`memoryBackupScope`, and the maintenance cadence, none of which is
+    a size limit, and none of the four size constants (`MEMORY_LONG_TERM_BYTE_BUDGET`,
+    `MEMORY_LONG_TERM_HOT_TARGET_BYTES`, `MAX_INDEX_BYTES`, `MAX_MEMORY_LENGTH`) is a settings surface; **harness
+    only** = running a curation, censusing the population, measuring refill against a durable baseline, and
+    proving the retrieval surface - it cannot bound a write, covers two agent trees per run where the sweep covers
+    every `agent-*` directory, and its conservation ledger still cannot see the cold tier
+    (`long-term-memory-curation.test.ts:1174-1175` versus `memory-backend.ts:820`); **needs product code** = R1,
+    R2 and R4's caps and R4's ordering, owned by `long-term-consolidation.ts` and its callers. That file's author
+    card, RUFU-665, **landed** on 2026-11-20 (`bb3b54af96`), so those are amendments to a delivered mechanism and
+    not work waiting on an unbuilt one.
 
 **Stash result hygiene and the score's honesty label (RUFU-1088).** A Stash page is cleaned on its way to
 the caller — one event per slot, one row per session (`STASH_MAX_ROWS_PER_SESSION`), and no row whose text
