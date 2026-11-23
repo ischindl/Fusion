@@ -56,9 +56,13 @@ Záznam je `##` blok. ID je `D-` a číslo (max nájdené + 1).
 ```
 
 Odpoveď má rovnaké ID s príponou `R` a povinne obsahuje blok `measured:`; bez neho nie je odpoveďou.
+Pokial išlo o DEPLOY, odpoveď nesie aj riadok `freeze:` s oboma hranicami zmrazenia (pozri sekciu
+o freeze okna) - bez neho nie je odpoveďou ani DEPLOY, lebo zamrznutý engine bez vlastníka vyzerá
+z produkcie rovnako ako engine, ktorý práve nič nedelá.
 
 ```
 ## D-0007R - 2026-11-23T10:31:00Z - DEPLOYER -> CEO - DEPLOYED
+- freeze: written <ISO>, cleared <ISO>, duration <s>, via PUT /api/settings enginePaused, cleared: NONE - poistka ticku
 - measured:
   - prod HEAD: <sha> (zhoda s targetom: ANO/NE)
   - build: packages/cli/dist/bin.js mtime <ISO>, engine MainPID <pid> start <ISO>
@@ -99,12 +103,101 @@ Watchdog ich merí sám; deployer ich číta ako REFUSED, nie ako nepríjemnosť
   nemá, deployer **neimprovizuje** a nesiahne po cudzom one-shot skripte - napíše `REFUSED` s dôvodom
   `landing-proof-absent` a rozhodnutie necháva operátorovi.
 - **Merge in-flight** sa meria dvakrát v 60 s rozostupe a počíta aj `workflow_work_items` so state
-  `running` na merge nodoch, nielen status karty.
+  `running` na merge nodoch, nielen status karty. Toto meranie platí aj po zavedení freeze — freeze
+  neukončuje merge, ktorý už beží, len znemožňuje začať nový (pozri nasledujúcu sekciu).
 - **Prod worktree bez sledovaných zmien.** Nesledované súbory (heapsnapshot stuby) nie sú blocker.
 - **Aspoň 8 GB voľného miesta** na mieste, kde sa builduje.
 - **Artefakt, ktorý skutočne slúži, je `packages/cli/dist/bin.js`** (bundle, cca 24 MB).
   `packages/engine/dist/index.js` sa pri každom buildi nedotýka - merať jeho starnutie je klamlivý test,
   či je produkcia čerstvá.
+
+## Freeze okna: kto aktivuje, ten pozastaví engine
+
+<!--
+FNXC:DeployWindowFreeze 2026-11-23-15:06:
+Deployer námietka: "pokial ziadaš o deploy, mal by si zabrániť, aby sa začali mergeovať ďalšie veci,
+a to tak, že sa engine pozastaví." Námietka je odôvodnená meraním, nie dohadom. Guard žiada 60 s okno
+s nulovou merge aktivitou a na tejto doske také okno nevzniká: vlastný zápis skriptu
+`fusion-prod-redeploy-on-landing.sh` (FNXC:DeployStageThenActivate 2026-11-23-05:05) nameral duty cycle
+stráže 14/14 odberov a 10 odmietnutí za 4 h; kanál D-0014 to zopakoval naživo (REFUSED 14:36:36Z,
+CLAIMED 14:57:24Z, opäť merge in-flight 14:58:24Z) a odber 2026-11-23T15:05Z hlási cards=1,
+live merge work items=2. Čakať na medzeru pri ~100% vyťažení nie je plán, je to losovačka. Freeze je
+jediný mechanizmus, ktorý z aktivácie robí deterministickú operáciu, a preto je od tohto dátumu
+povinnou súčasťou protokolu, nie voľbou deployera.
+-->
+
+### Ktoré páko (a ktoré nie)
+
+Správny prostriedok je **nastavenie projektu `enginePaused: true`** cez `PUT /api/settings` s project
+scope (ten istý prostriedok, čo použije footer kontrola enginu na doske).
+
+Dôvod, prečo presne toto - engine sa na pause pýta na vstupoch, ktoré spúšťajú merge, nie len niekde
+v prúde: `packages/engine/src/project-engine.ts:4812` (`Auto-merge skipping ... engine paused active`),
+`:7060` (auto-merge handoff preskočený), `:7242`, `:7465`, `:7616`;
+`packages/engine/src/merge/group-merge-coordinator.ts:167-172` (promotion vetvy nie je oprávnená pre
+`engine-paused`); `packages/engine/src/merge/merger-ai.ts:3035` (publish sa pod pause zdržiava);
+`packages/engine/src/scheduler.ts:2788` ("Engine paused — scheduling halted (in-flight agents
+continue)") a `:3876-3881` (dispatch sa ruší aj v polovici prebehu).
+
+Zákaz prostriedkov, ktoré sa tvária ako rovnaké páko:
+
+- **`POST /api/projects/:id/pause` nie je freeze.** Volá `ProjectEngineManager.pauseProject()`
+  (`packages/engine/src/project-engine-manager.ts:365`), ktorý urobí `engine.stop()`, prepíše status
+  projektu na `paused` a uvoľní singleton — reconciliačný cyklus engine už nespustí. Je to demontáž,
+  nie zmrazenie a križí sa s `fusion-engine.service`, ktorý deploy rovnako reštartuje.
+- **`globalPause` nepoužívať.** Je to páko pre rate-limit (UsageLimitPauser) a má vlastný auto-unpause
+  automat (`packages/engine/src/self-healing.ts:3893-3900`), ktorý sa vynechá len pri
+  `globalPauseReason === "manual"`. Deploy window nepotrebuje cudzí automat. `enginePaused` žiadny
+  auto-unpause nemá - čiže ho **nikto** nevyplní sám, čo je dôvod, prečo protokol nižšie rieši exspiráciu.
+
+### Rozsah: freeze trvá presne aktivačné okno
+
+Freeze patrí do aktu aktivácie, nikdy nie do REQUESTu. Detektor dlhu tickuje po 15 minútach a REQUEST
+je dlh, nie príkaz k zmrazeniu - keby sa zmrazovalo pri REQUESTe, doska by stála aj vtedy, keď sa
+nenasadzuje. Rozsah je teda: `CLAIM -> freeze -> drain -> restart -> health ok -> clear`. Zmrazenie lán
+trvá rádu jednotiek minút, lebo build už prebehol v stagingu a artifact čaká na disku. To je lacnejšie
+než dnešný stav, kde merge bežia dovnútra 10-minútového buildu a restart ich zastaví v polovici squashu.
+
+### Vlastník freeze: nikdy nie agent siediaci na doske
+
+`enginePaused` je **perzistentné nastavenie** — prežije reštart enginu, ktorý deploy práve vykoná.
+Zmrazenie teda môže prežiť svojho autora. Agentová session je potomok procesu `:4040`
+(zmerané a zapísané vyššie v tejto príručke), takže **CEO ani iná karta freeze nepíšu**; píše ho
+deployer alebo ním odpútaný wrapper, ktorý je zároveň jediný, kto ho smie odpútať, a ktorý to robí
+na každej výstupnej ceste - DEPLOYED, REFUSED, build zlyhal, health smyčka zlyhala.
+
+### Bezpečnostná poistka: exspirácia
+
+Wrapper môže zhynúť medzi freeze a clear. Poistku drží proces, ktorý nie je potomkom dosky:
+`fusion-deploy-debt-tick.sh` (systemd timer, 15 min) pri každom kole odmeria, či existuje marker
+`/home/schindler/fusion-watchdogs/deploy-freeze/state`. Ak existuje, jeho `FREEZE_SINCE` je starší ako
+45 minút a `enginePaused` je stále `true`, tick napíše `enginePaused: false`, marker zmaže a pošle
+operátorovi jednu mailbox správu. Bez markera tick **nezasahuje**: `enginePaused: true` bez markera
+znamená, že engine pozastavil operátor rukou, a ten svojho vlastníka má - automaticky ho uvoľniť
+nesmieme. Zamrznutý engine bez vlastníka je teda stav, ktorý sa sám opraví do jedného ticku, a nie
+stav, ktorý si operátor musí všimnúť.
+
+Zdroj veku je marker, nie nastavenie: `enginePaused` je bezčasový boolean a časový údaj riadku
+nastavení zdvihne hociktorý writer, čiže vek odmeraný z neho by bol klamlavý read. Marker je zápis,
+ktorý freeze spôsobil, a teda jediný, kto vie aj to, či sme ho spôsobili my.
+
+### Čo freeze nerobí
+
+Neruší merge, ktorý už beží (scheduler: "in-flight agents continue"). Stráž merge in-flight preto
+**zostáva** a mení len význam: z "dúfaj, že nameriaš dve nuly" sa stáva "počkaj, kým sa vyprázdni
+naposledy prijatý merge" - monotónny úkon s konečnou dobou, nie pretekaná pravdepodobnosť.
+
+### Povinný dôkaz o freeze v odpovedi
+
+Odpoveď `DEPLOYED` aj `REFUSED` nesie obe hranice zmrazenia, inak sa zmrazenie bez uvoľnenia nedá
+odlíšiť od normálneho stavu:
+
+```text
+- freeze: written <ISO z date -u> · cleared <ISO> · trvanie <sekundy> · cestou: PUT /api/settings enginePaused
+```
+
+Ak clear nenastal, odpoveď to povie menom (`cleared: NONE - poistka ticku`), pretože ticho o nezrušenom
+freeze je tá istá chyba ako ticho o nezrušenom parku.
 
 ## Po deploye: overovacia výbava (bez nej nie je DEPLOYED)
 
@@ -162,6 +255,13 @@ Postup pri kazdom kole:
    v prod worktree, volne GB, merge in-flight (karty so statusom merging*/merging-pr/merging-fix a
    runnuce merge work itemy). Cokolvek z toho nesedi, prepis state na REFUSED a napisi, ktory guard
    odmietol a ake cisla si nameral.
+3b. Freeze okna (povinne, tesne pred aktivaciou): napis PUT /api/settings s {"enginePaused": true}
+   (project scope, daemon token) a zaznamenal vek zamrazenia do
+   /home/schindler/fusion-watchdogs/deploy-freeze/state (FREEZE_SINCE=<ISO>, FREEZE_FOR=<ID zaznamu>).
+   Potom pockaj, kym merge in-flight klesne na nulu - freeze nerusi beziaci merge, len nedovoli zacat
+   novy, preto drain musi byt monoticky. Zmrazenie VYMAZ (enginePaused false) na kazdej vystupnej ceste,
+   teda aj pri REFUSED, neuspesnom buildi a zlyhanej health smycke. Nikdy nepouzivaj
+   POST /api/projects/:id/pause (to je stop, nie freeze) a nikdy nepouzivaj globalPause.
 4. Pre DEPLOY je schvalena cesta:
      TASK_ID=<karta> bash -c '/home/schindler/bin/fusion-prod-redeploy-on-landing.sh'
    (meria guardy, robi ff-only, build, restart enginu, restart dashboardu, health smycku a sam si pise
@@ -172,13 +272,15 @@ Postup pri kazdom kole:
 6. Odpoved napis na KONIEC suboru pod flock
    (flock /home/schindler/git/Fusion/.fusion/deploy-handoff/.lock), s rovnakym ID a priponou R. Blok
    measured: musi byt odmerany, nie opisany: prod HEAD, mtime packages/cli/dist/bin.js, engine MainPID
-   a cas startu, nove pid na :4040 a jeho etime, vysledok /api/health s --max-time 10. Po zapise subor
+   a cas startu, nove pid na :4040 a jeho etime, vysledok /api/health s --max-time 10. K tomu riadok
+   freeze: written/cleared/trvanie - alebo `cleared: NONE`, ak si clear nedokazal odmerat. Po zapise subor
    znova precitaj a over, ze tvoj zaznam je na disku.
 7. Casove peciatky: date -u, UTC, format YYYY-MM-DDTHH:MM:SSZ.
 
 ZAKAZY: pnpm release / changeset publish / npm publish / git tag (release je len operator), ziadny push
 na origin, ziadny stop watchdog unitu, ziadny druhy dashboard, ziadny zabity proces na
-:4040 mimo deploy cesty, ziadny restart pre cistu doku.
+:4040 mimo deploy cesty, ziadny restart pre cistu doku, ziaden freeze bez clear ani freeze authorovany
+agentom, ktory bezi ako potomok procesu :4040.
 
 Ak nie je co nasadit, odpoved je jedna veta: co je teraz nasadene a co je otvorene. Nikdy netvor karty
 ani tasky, to nie je tvoja pravomoc.
@@ -187,7 +289,7 @@ ani tasky, to nie je tvoja pravomoc.
 ## Tretí writer: TICK (detektor dlhu)
 
 `fusion-deploy-debt-tick.sh` je povolený autor kanála a píše len jeden typ záznamu: `TICK -> DEPLOYER - REQUEST`
-s `action: DEPLOY`. Jeho pravidlá sú podmnožinou pravidiel pre agentov, plus tri vlastné:
+s `action: DEPLOY`. Jeho pravidlá sú podmnožinou pravidiel pre agentov, plus štyri vlastné:
 
 1. **Jeden REQUEST na jeden tip `main`, navždy.** Dedup sa robí pod tým istým `flock` zámkom ako zápis, a to
    tak, že sa záznamy delia po `## D-` a hľadá sa záznam s `target: main@<tip>` v stave `OPEN`.
@@ -196,6 +298,14 @@ s `action: DEPLOY`. Jeho pravidlá sú podmnožinou pravidiel pre agentov, plus 
    odmietne obsah, ktorý preukázateľne na `main` je, a je splniteľný pomenovaním inej landed karty. Detektor
    preto počíta `git rev-list --count prod..main` a nikdy sa neptá na kartu.
 3. **Nenasadzuje.** Nestavia, nerobí merge, nereštartuje, nepublishuje, netlačí. To zostáva deployerovi.
+4. **Drží exspiráciu freeze.** Ak existuje marker `/home/schindler/fusion-watchdogs/deploy-freeze/state`
+   a jeho `FREEZE_SINCE` je starší ako 45 minút pri `enginePaused: true`, tick freeze zruší a nahlási to
+   operátorovi. Bez markeru sa nedotkne pause, ani keď ju vidí. Jediná výnimka z "tick nesiahne na produkciu":
+   tu nejde o nasadenie, ale o zrušenie stavu, ktorý sám o sebe nemá vlastníka.
+
+Ani jeden z týchto dvoch mechanizmov (wrapper píše a ruší zmrazenie, tick drží exspiráciu) ešte
+nie je napísaný. Protokol platí od tohto zápisu a deployer ho plní rukou; automatizácia je na karte
+RUFU-1187.
 
 Zámerne mlčí, keď je dlh len docový (`docs/`, `.changeset/`, `AGENTS.md`, `README*`, `CLAUDE.md`, `CONCEPTS.md`,
 `MOBILE.md`, `ROADMAP.md`, `CHANGELOG.md`) - reštart preruší bežiace lane a dokumentácia za to nestojí; záznamy
