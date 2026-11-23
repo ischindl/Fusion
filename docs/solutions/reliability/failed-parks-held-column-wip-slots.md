@@ -92,10 +92,12 @@ export function isFailedWipPark(task: FailedWipParkShape): boolean {
 }
 ```
 
-Consumers: both store counters (after the marker-skip arm, so `status:"failed"` plus a
-`transition_pending` marker still counts as a live holder), the hold/release sweep's mirror, the
-dashboard workflow-switcher phase counts, and `isRunningAgentTask` itself — whose inlined literal was
-deleted so a fourth call site cannot reappear with a different answer.
+Consumers: both store counters — where the failed-park `continue` sits before both count arms, the
+column-occupant arm and the `countPending`/`transitionPending` marker arm alike, so a `status:"failed"`
+row carrying a `transition_pending` marker counts as nothing: neither as an occupant of the column nor as
+a reservation aimed at it — the hold/release sweep's mirror, the dashboard workflow-switcher phase
+counts, and `isRunningAgentTask` itself — whose inlined literal was deleted so a fourth call site cannot
+reappear with a different answer.
 
 Two scopes were held deliberately narrow. The shared atom is the *failed check only*: adopting
 `isRunningAgentTask` wholesale would also drop paused, stale-`planning` and externally-blocked rows from
@@ -112,8 +114,13 @@ flash keys on the task's own merge status, and the cards remain rendered.
 - **The predicate ships in both core barrels.** `index.ts` and `index.gate.ts` export it, because the
   `engine-core` merge-gate lane resolves `@fusion/core` through the generated gate bundle; a
   full-barrel-only export breaks only the gate lane.
-- **The marker-skip arm must stay first.** A live mover has a null `status` *and* a
-  `transition_pending` marker; the marker arm counts it, and the failed arm must never see it.
+- <!-- FNXC:ColumnCapacity 2026-11-23-13:41 (RUFU-1074): this bullet formerly claimed the opposite ordering, marker arm first, which is the reverse of what all four shipped counters do. The order is load-bearing: a `transitionPending` marker reached before the failed check would let a dead park keep a reservation on an already-full lane. -->
+  **`isFailedWipPark` must stay ahead of BOTH count arms.** The failed-park `continue` runs before the
+  column-occupant arm *and* before the `countPending`/`transitionPending` marker arm, so a dead row is
+  never offered to either one. A live mover has a null `status` *and* a `transition_pending` marker; it
+  falls past the failed check untouched and the marker arm then counts it, which is why this ordering
+  costs it nothing. Moving the failed check behind the marker arm would let a dead park keep a
+  `transitionPending` reservation on an already-full lane: this article's own freeze, one arm later.
 
 ## How the regression test was made non-vacuous
 
