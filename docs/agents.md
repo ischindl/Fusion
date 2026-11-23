@@ -742,6 +742,25 @@ A session inherits its working directory for real: the model's shell tool starts
 
 Exemptions live in the ratchet test, not in new code: `packages/engine/src/__tests__/agent-cwd-ratchet.test.ts` scans `packages/engine/src`, `packages/dashboard/src`, and the whole `packages/pi-claude-cli` package (test files excluded), and every allow-listed `process.cwd()` site carries the evidence and reason it is exempt — read-only watchdog discovery, the heartbeat research root, and operator-owned pi configuration. Adding a new launch path that inherits its directory fails that test; adding a genuinely legitimate read means adding an entry with a reason.
 
+### Worktree Boundary Refusals Name Their Target And Their Alternative
+
+<!--
+FNXC:BoundaryRefusalTeaching 2026-11-23-05:28 (RUFU-914):
+Measured on one card: 29 of its 81 tool-error rows were the worktree boundary refusing the same target in
+three different lanes, every row carrying a bare prohibition that named neither the rejected path nor an
+alternative, so each lane paid a full tool round to guess again and the safe shape stayed in one agent's
+private memory. The contract below is what makes a refusal pay for itself.
+-->
+
+`wrapToolsWithBoundary()` in `packages/engine/src/pi.ts` fences `read`, `write`, `edit`, `glob`, `grep`, `find`, `ls`, `bash`, and `fn_run_verification` for every engine lane. A refusal from that fence is a **teaching refusal**, built by the pure exported `buildWorktreeBoundaryRefusal({ shape, toolName, target })`, and it holds to four rules:
+
+- **It names the rejected target.** The path-argument, working-directory, and command-text shapes each echo the exact token the agent sent (`Command targets a path outside the worktree boundary: "/repo"`), so the answer to "which leg of my command was illegal" is in the row rather than in a bisect.
+- **It names one supported alternative, ahead of the prohibition.** A shell refusal points at reading committed content by ref from inside the lane (`git show <ref>:<path>`, `git log <ref> -- <path>`) and at `fn_task_document_read` / `fn_task_logs_read` for another task's artifacts; a read-only tool's path refusal points at the by-ref read, and a `write`/`edit` refusal carries the exception list alone, because a read alternative is not actionable for a writer.
+- **It is bounded.** The echoed target is sanitized (control characters become spaces, whitespace collapses, 160-character cap), so the whole sentence stays inside the 600-character per-row read preview of `fn_task_logs_read` (`AGENT_LOG_READ_DETAIL_PREVIEW_MAX`) and the alternative is never the part a reader loses. Ordering is the substance of this rule: an alternative appended after a long path is truncated away.
+- **It remains a hard refusal.** The predicate, the allowlist, and the read-only extra roots are unchanged; nothing became permitted. A refusal still returns `isError: true`, `ok: false`, no `details` key, and never reaches the wrapped tool.
+
+The two refusals that already carried remedies — the read-only workspace boundary of a planning session and its `.fusion` write allowlist — keep their text as the style reference for the pattern. Coverage lives in `packages/engine/src/__tests__/worktree-boundary-refusal-teaching.test.ts`, which asserts the ordering, the 160-character echo bound, and that every by-ref command the message recommends is itself runnable inside the lane.
+
 ## Declared Tool Surface in the CLI Bridges
 
 The `claude-cli` and `droid-cli` lanes run a real vendor CLI against a pi-owned tool registry, so two

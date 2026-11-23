@@ -2107,6 +2107,17 @@ function isSameOrInsidePath(parentPath: string, childPath: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
+/*
+FNXC:BoundaryRefusalTeaching 2026-11-23-05:09:
+One read-only-tool set is the single vocabulary for "may this tool read outside the lane at all". It was
+module-local to `isWorktreeAllowedPath` until `buildWorktreeBoundaryRefusal` needed the same membership to
+decide whether a by-ref read alternative is actionable for the refusing tool, so the fence and the refusal
+sentence cannot drift into disagreeing about which tools are readers. Declaration text is character-identical
+to the original; only its scope moved. Writers (`write`, `edit`) and `bash` are deliberately absent, which is
+why a write refusal carries the exception list and never a read alternative.
+*/
+const readOnlyTools = new Set(["read", "glob", "grep", "find", "ls"]);
+
 async function isCompleteGitWorktree(worktreePath: string): Promise<boolean> {
   try {
     const { stdout } = await execAsync("git rev-parse --show-toplevel", {
@@ -2265,7 +2276,8 @@ function isWorktreeAllowedPath(
   // PROMPT.md / task.json of dependency tasks without needing them copied
   // into the worktree. `glob`/`grep` are narrow enough to allow as well so
   // the agent can discover them; writes and bash remain restricted.
-  const readOnlyTools = new Set(["read", "glob", "grep", "find", "ls"]);
+  // The set itself is module-scope (`readOnlyTools`) because the boundary refusal builder
+  // reads the same membership to decide whether a by-ref read alternative is actionable.
   if (toolName && readOnlyTools.has(toolName)) {
     if (/^\.fusion\/tasks\/[^/]+\/(PROMPT\.md|task\.json)$/.test(relToCanonicalProjectRoot)) {
       return true;
@@ -2320,21 +2332,116 @@ in depth. Shell parsing is not sound; the kernel sandbox is the hard control.
 This catches the known `cd ../../repo && touch` bypass and makes it visible with
 exactly the same boundary rejection as file tools.
 */
+/*
+FNXC:BoundaryRefusalTeaching 2026-11-23-05:09:
+The predicate answers which token it rejected, not merely whether one existed. RUFU-914 measured 29 refusals
+on one card (executor 14, merger 11, reviewer 4) that all carried the same bare prohibition, so a lane could
+not tell whether `cd`, a redirect, or a `git -C` argument tripped the fence and spent its next round guessing
+in a different shape; the workaround (read committed content by ref from inside the lane) survived only in
+one agent's private memory. The regex, the literal "bash" tool name handed to the fence, and first-match-wins
+semantics are unchanged, so the accepted and refused input sets are identical to before; the resolved
+absolute path stays internal to the decision and the token is reported exactly as the command wrote it.
+*/
 function bashCommandTargetsOutsideBoundary(
   command: string,
   cwd: string,
   worktreePath: string,
   projectRoot: string,
   readOnlyExtraRoots: readonly string[],
-): boolean {
+): { target: string } | null {
   const targets = command.matchAll(/(?:\b(?:cd|pushd)\s+|(?<!\S))(\/[^\s;&|]+|\.\.\/[^\s;&|]+)/g);
   for (const match of targets) {
     const target = match[1]?.replace(/["']/g, "");
     if (!target) continue;
     const resolvedTarget = isAbsolute(target) ? target : resolve(cwd, target);
-    if (!isWorktreeAllowedPath(worktreePath, projectRoot, resolvedTarget, "bash", readOnlyExtraRoots)) return true;
+    if (!isWorktreeAllowedPath(worktreePath, projectRoot, resolvedTarget, "bash", readOnlyExtraRoots)) {
+      return { target };
+    }
   }
-  return false;
+  return null;
+}
+
+/**
+ * Upper bound for the rejected target echoed inside a boundary refusal.
+ *
+ * The bound exists so a pathological path cannot push the supported alternative past
+ * `AGENT_LOG_READ_DETAIL_PREVIEW_MAX`, which is the per-row read preview a tool-error row
+ * gets back through `fn_task_logs_read`; the alternative must survive in the preview, so
+ * the echoed target is what has to give.
+ */
+const WORKTREE_BOUNDARY_TARGET_ECHO_MAX = 160;
+
+/** Supported alternative for a command whose text targets a path outside the lane. */
+const WORKTREE_BOUNDARY_COMMAND_ALTERNATIVE =
+  "Read committed content by ref from inside the worktree instead (git show <ref>:<path>, "
+  + "git log <ref> -- <path>); for another task's artifacts use fn_task_document_read or fn_task_logs_read. ";
+
+/** Supported alternative for a working directory outside the lane. */
+const WORKTREE_BOUNDARY_CWD_ALTERNATIVE =
+  "Run from inside the worktree - omit cwd or pass a path inside it; "
+  + "read committed content by ref with git show <ref>:<path>. ";
+
+/** Supported alternative for a read-only tool's path argument; never offered to a writer. */
+const WORKTREE_BOUNDARY_PATH_ALTERNATIVE =
+  "To read committed content from another revision or branch, "
+  + "run git show <ref>:<path> from inside the worktree. ";
+
+/** Prohibition half of the three boundary refusals, each naming its rejected target. */
+const WORKTREE_BOUNDARY_COMMAND_PROHIBITION =
+  "Command targets a path outside the worktree boundary";
+const WORKTREE_BOUNDARY_CWD_PROHIBITION =
+  "Working directory is outside the worktree boundary";
+const WORKTREE_BOUNDARY_PATH_PROHIBITION =
+  "Path";
+
+/**
+ * Make an agent-supplied path safe to echo into a one-line refusal.
+ *
+ * Control characters become spaces and whitespace runs collapse, so a `cwd` or token carrying
+ * CR/LF can neither forge extra agent-log lines nor split the sentence the model parses. The
+ * result is bounded to {@link WORKTREE_BOUNDARY_TARGET_ECHO_MAX} characters.
+ */
+function sanitizeBoundaryTargetEcho(target: string): string {
+  const collapsed = String(target ?? "")
+    .replace(/[\u0000-\u001F\u007F]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (collapsed.length <= WORKTREE_BOUNDARY_TARGET_ECHO_MAX) return collapsed;
+  return `${collapsed.slice(0, WORKTREE_BOUNDARY_TARGET_ECHO_MAX - 3)}...`;
+}
+
+/**
+ * Build the refusal sentence for one worktree-boundary rejection.
+ *
+ * Mirrors `buildBashContainmentDenialMessage`: a pure exported verdict-in/message-out builder with
+ * no I/O, so the message contract is testable without a session. The required shape is the supported
+ * alternative FIRST and then the prohibition that names the rejected target, because a tool-error row
+ * comes back through a 600-character read preview and a remedy at the end of a long path is the first
+ * thing lost. The refusal stays a hard refusal: this function changes only what the sentence says.
+ *
+ * @param input.shape - which of the three refusal sites is answering
+ * @param input.toolName - refusing tool, used only to decide the read-only path alternative
+ * @param input.target - rejected path/token as the caller wrote it; sanitized and bounded here
+ */
+export function buildWorktreeBoundaryRefusal(input: {
+  shape: "path" | "cwd" | "command";
+  toolName: string;
+  target: string;
+}): string {
+  const target = sanitizeBoundaryTargetEcho(input.target);
+  if (input.shape === "command") {
+    return `${WORKTREE_BOUNDARY_COMMAND_ALTERNATIVE}${WORKTREE_BOUNDARY_COMMAND_PROHIBITION}: "${target}". Commands must run inside the worktree.`;
+  }
+  if (input.shape === "cwd") {
+    return `${WORKTREE_BOUNDARY_CWD_ALTERNATIVE}${WORKTREE_BOUNDARY_CWD_PROHIBITION}: "${target}". Commands must run inside the worktree.`;
+  }
+  const alternative = readOnlyTools.has(input.toolName) ? WORKTREE_BOUNDARY_PATH_ALTERNATIVE : "";
+  return (
+    `${alternative}${WORKTREE_BOUNDARY_PATH_PROHIBITION} "${target}" is outside the worktree boundary. `
+    + "Coding agents can only access files inside the current worktree. "
+    + "Existing exceptions include .fusion/memory/ and task attachments; "
+    + "read-only tools may also access sibling task specs, ~/.agents/skills, and host-advertised skill roots."
+  );
 }
 
 function boundaryRejection(message: string, details?: Record<string, unknown>) {
@@ -2458,24 +2565,60 @@ export function wrapToolsWithBoundary(
 
 
         if (pathArg && !isWorktreeAllowedPath(worktreePath, projectRoot, pathArg, tool.name, normalizedReadOnlyExtraRoots)) {
-          const relToProject = relative(projectRoot, pathArg);
-          return boundaryRejection(
-            `Path "${relToProject}" is outside the worktree boundary. ` +
-              `Coding agents can only access files inside the current worktree. ` +
-              `Existing exceptions include .fusion/memory/ and task attachments; ` +
-              `read-only tools may also access sibling task specs, ~/.agents/skills, and host-advertised skill roots.`,
-          );
+          /*
+          FNXC:BoundaryRefusalTeaching 2026-11-23-05:11:
+          A refusal has to be answerable without another guess. This site keeps its established sentence and
+          exception list verbatim because that list IS the remedy, and prefixes the by-ref read alternative only
+          for a read-only tool: recommending `git show <ref>:<path>` to `write`/`edit` would name an action
+          that tool cannot take, so a writer is pointed at the exceptions alone. The alternative still leads
+          because the read-side agent-log preview cuts a tool-error row at 600 characters.
+          */
+          return boundaryRejection(buildWorktreeBoundaryRefusal({
+            shape: "path",
+            toolName: tool.name,
+            target: relative(projectRoot, pathArg),
+          }));
         }
 
         // Bash and bounded verification commands must share the same cwd fence.
         const cwdArg = params.cwd as string | undefined;
         if ((tool.name === "bash" || tool.name === "fn_run_verification") && cwdArg
           && !isWorktreeAllowedPath(worktreePath, projectRoot, cwdArg, tool.name, normalizedReadOnlyExtraRoots)) {
-          return boundaryRejection("Working directory is outside the worktree boundary. Commands must run inside the worktree.");
+          /*
+          FNXC:BoundaryRefusalTeaching 2026-11-23-05:11:
+          The cwd half of the fence is shared by `bash` and `fn_run_verification` and used to name neither the
+          rejected directory nor the fix. It now says to omit `cwd` or pass a path inside the lane, which is
+          the whole remedy for this shape, and echoes the offending directory the agent actually sent.
+          */
+          return boundaryRejection(buildWorktreeBoundaryRefusal({
+            shape: "cwd",
+            toolName: tool.name,
+            target: cwdArg,
+          }));
         }
-        if (tool.name === "bash" && typeof params.command === "string"
-          && bashCommandTargetsOutsideBoundary(params.command, cwdArg ?? worktreePath, worktreePath, projectRoot, normalizedReadOnlyExtraRoots)) {
-          return boundaryRejection("Command targets a path outside the worktree boundary. Commands must run inside the worktree.");
+        if (tool.name === "bash" && typeof params.command === "string") {
+          const outsideCommandTarget = bashCommandTargetsOutsideBoundary(
+            params.command,
+            cwdArg ?? worktreePath,
+            worktreePath,
+            projectRoot,
+            normalizedReadOnlyExtraRoots,
+          );
+          if (outsideCommandTarget) {
+            /*
+            FNXC:BoundaryRefusalTeaching 2026-11-23-05:11:
+            The measured hot shape: 29 of 81 tool_error rows on one card carried the bare prohibition, in three
+            lanes that each had to rediscover on their own that refs are readable from inside the lane and that
+            only `git -C <primary checkout>` plus relative escapes are refused. Naming the token answers "which
+            leg of my command was illegal" and the by-ref alternative answers "then what do I write", which is
+            what stops the retry. The fence itself is untouched: same predicate, same refusal.
+            */
+            return boundaryRejection(buildWorktreeBoundaryRefusal({
+              shape: "command",
+              toolName: tool.name,
+              target: outsideCommandTarget.target,
+            }));
+          }
         }
 
         // Call the original tool implementation with all arguments passed through
