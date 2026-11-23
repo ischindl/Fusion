@@ -444,6 +444,46 @@ describe("POST /api/tasks/:id/retry — orphaned merge-active status (FN-8004)",
     expect(moveTask).not.toHaveBeenCalled();
   });
 
+  /*
+  FNXC:NoVerdictReviewRecovery 2026-11-23-01:57 (RUFU-769, deliberately pinned, deliberately NOT widened):
+  The board owns the ProjectEngine fence, so this surface was left alone: RUFU-769 widened the two surfaces
+  that hold only a TaskStore and therefore had no safe answer for this card. The pinned facts are that the
+  board does not answer with the CLI's refusal, and that its re-seed fence is not consulted for a card the
+  stall park left `failed` - the fence call sits behind the status-none arm. Recorded here so the remaining
+  gap is a documented decision rather than a surprise, and so the test moves only when someone chooses to
+  route this shape into the fence.
+  */
+  it("does not refuse a stall-parked no-verdict card with the CLI sentence, and does not reach the fence", async () => {
+    const parked = mkMergeTask({
+      id: "RUFU-769",
+      status: "failed",
+      error: "In-review stall deadlock: code-review has been failing without a verdict for 3 consecutive runs",
+      paused: true,
+      pausedReason: "in-review-stall-deadlock",
+      mergeRetries: 3,
+      enabledWorkflowSteps: ["code-review"],
+      workflowStepResults: [{
+        workflowStepId: "code-review",
+        workflowStepName: "Code Review",
+        phase: "pre-merge",
+        status: "failed",
+        findings: [{ id: "rufu-769-verdictless-gate", severity: "critical" }],
+      }],
+    } as Partial<Task>);
+    const engine = {
+      isMergePending: vi.fn().mockResolvedValue(false),
+      enqueueMerge: vi.fn().mockReturnValue(false),
+      rerouteFailedNoVerdictPreMergeReview: vi.fn().mockResolvedValue("rerouted"),
+    };
+    const { app } = buildApp({ task: parked, engine });
+
+    const res = await performRequest(app, "POST", "/api/tasks/RUFU-769/retry", "{}", { "content-type": "application/json" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(JSON.stringify(res.body)).not.toContain("running dashboard or wait for engine recovery");
+    expect(engine.rerouteFailedNoVerdictPreMergeReview).not.toHaveBeenCalled();
+  });
+
   it("promptly queues a failed zero-land workspace retry after a clear pending-owner probe", async () => {
     const task = mkFailedWorkspaceTask();
     const workspaceWorktrees = task.workspaceWorktrees;

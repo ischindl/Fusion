@@ -19,6 +19,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pgDescribe } from "../../../core/src/__test-utils__/pg-test-harness.js";
+import { IN_REVIEW_STALL_DEADLOCK_ERROR_PREFIX } from "../../../engine/src/merge/pre-merge-gate-reseed.js";
 import { createPgExtensionHarness } from "./pg-extension-harness.js";
 
 // `runTaskRetry` resolves its store via resolveProject() (commands/task.ts →
@@ -153,6 +154,68 @@ pgTest("runTaskRetry", () => {
     expect(updated.paused).toBeFalsy();
     expect(updated.pausedReason).toBeFalsy();
     expect(updated.mergeRetries).toBe(0);
+  });
+
+  /*
+  FNXC:NoVerdictReviewRecovery 2026-11-23-01:57 (RUFU-769, the second surface, the second wrong answer):
+  The card above and this one differ by exactly one thing - a required pre-merge gate row that died with no
+  verdict - and that row is why this command must not touch the card. Before the widening, `isDeadlockAutoPauseRecovery`
+  called this shape EXECUTION recovery and rebound it to the hold lane (the case above proves that branch is
+  live), while `fn_task_retry` called the same row a merge retry and reset it in place: one card, two
+  destructive answers, and the failed gate row - the actual merge blocker - survived both. The command now
+  throws before its first write, so neither story gets told.
+  */
+  it("refuses a deadlock-parked review card whose only gate evidence is a verdict-less failure, writing nothing", async () => {
+    const store = h.store();
+    const task = await store.createTask({
+      title: "parked no-verdict review card",
+      description: "test",
+      column: "todo",
+    });
+    await store.updateTask(task.id, {
+      steps: [{ name: "implemented", status: "done" }],
+      enabledWorkflowSteps: ["code-review"],
+      workflowStepResults: [{
+        workflowStepId: "code-review",
+        workflowStepName: "Code Review",
+        phase: "pre-merge",
+        status: "failed",
+        findings: [{ id: "rufu-769-verdictless-gate", severity: "critical" }],
+      }],
+    });
+    await store.moveTask(task.id, "in-progress");
+    await store.moveTask(task.id, "in-review");
+    const parkedError = `${IN_REVIEW_STALL_DEADLOCK_ERROR_PREFIX}code-review has been failing without a verdict for 3 consecutive runs`;
+    await store.updateTask(task.id, {
+      status: "failed",
+      error: parkedError,
+      paused: true,
+      pausedReason: "in-review-stall-deadlock",
+      mergeRetries: 4,
+    });
+    store.taskCache.delete(task.id);
+
+    /* Prove the fixture first: this is the shape the execution branch used to rebind, so a seed that
+       failed to reach the review lane would make the refusal below pass for the wrong reason. */
+    const seeded = await store.getTask(task.id);
+    expect(seeded.column).toBe("in-review");
+    expect(seeded.status).toBe("failed");
+    expect(seeded.pausedReason).toBe("in-review-stall-deadlock");
+    expect(seeded.workflowStepResults?.[0]?.verdict).toBeUndefined();
+
+    await expect(runTaskRetry(task.id)).rejects.toThrow(/has a failed review with no verdict/);
+
+    const after = await store.getTask(task.id);
+    // NOT the hold lane: the pre-fix execution branch moved exactly this card to `todo`.
+    expect(after.column).toBe("in-review");
+    expect(after.status).toBe("failed");
+    expect(after.error).toBe(parkedError);
+    expect(after.paused).toBeTruthy();
+    expect(after.pausedReason).toBe("in-review-stall-deadlock");
+    expect(after.mergeRetries).toBe(4);
+    expect(after.workflowStepResults).toEqual(seeded.workflowStepResults);
+    const log = (after.log ?? []) as Array<{ action?: string }>;
+    expect(log.some((entry) => entry.action?.includes("Retry requested"))).toBe(false);
   });
 
   /*

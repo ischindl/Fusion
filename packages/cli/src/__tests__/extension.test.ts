@@ -27,6 +27,7 @@ import type { WorkflowIr } from "@fusion/core";
 import { isGhAvailable, isGhAuthenticated, runGhJsonAsync } from "@fusion/core/gh-cli";
 import { runTaskPlan } from "../commands/task.js";
 import { pgDescribe } from "../../../core/src/__test-utils__/pg-test-harness.js";
+import { IN_REVIEW_STALL_DEADLOCK_ERROR_PREFIX } from "../../../engine/src/merge/pre-merge-gate-reseed.js";
 import {
   createPgExtensionHarness,
   createMockApi,
@@ -4344,6 +4345,70 @@ pgTest("fn pi extension (runnable structured-output regression slice)", () => {
         workflowStepId: "code-review", status: "failed",
       })]));
       expect(updated?.mergeRetries).toBe(2);
+    });
+
+    /*
+    FNXC:NoVerdictReviewRecovery 2026-11-23-01:57 (RUFU-769, the symptom the status-bound guard missed):
+    RUFU-369 at 2026-10-22T07:43:12Z. This is the SAME card as the test above except for one thing: the
+    engine parked it with its in-review stall-deadlock park, which writes `status: "failed"` on purpose.
+    The guard keyed on `isInReviewStatusNone`, so it could not fire, `isInReviewRetry` admitted the card
+    (it accepts `failed`), and the tool took the merge-retry branch: `status: null`, deadlock pause
+    cleared, `mergeRetries` reset, while the failed no-verdict `code-review` row - the merge blocker -
+    survived, so the stall re-armed from zero (again at 09:33:16Z and 12:46:32Z). The refusal must now
+    land on this shape and write NOTHING: every field the pre-fix retry destroyed is asserted here.
+    */
+    it("refuses extension retry of a review card the stall-deadlock park left failed with a verdict-less gate, writing nothing", async () => {
+      const store = createStore();
+      const task = await store.createTask({ title: "parked no-verdict review retry", description: "test", column: "todo" });
+      await store.updateTask(task.id, {
+        steps: [{ name: "Step 0", status: "done" }],
+        enabledWorkflowSteps: ["code-review"],
+        workflowStepResults: [{
+          workflowStepId: "code-review",
+          workflowStepName: "Code Review",
+          phase: "pre-merge",
+          status: "failed",
+          findings: [{ id: "rufu-769-verdictless-gate", severity: "critical" }],
+        }],
+      });
+      await store.moveTask(task.id, "in-progress");
+      await store.moveTask(task.id, "in-review");
+      const parkedError = `${IN_REVIEW_STALL_DEADLOCK_ERROR_PREFIX}code-review has been failing without a verdict for 3 consecutive runs`;
+      await store.updateTask(task.id, {
+        status: "failed",
+        error: parkedError,
+        paused: true,
+        pausedReason: "in-review-stall-deadlock",
+        mergeRetries: 3,
+      });
+      store.taskCache.delete(task.id);
+
+      /* Prove the fixture before judging the answer: if the seed had not actually landed the parked
+         shape, a green run would only prove the guard refused a card it was already refusing. */
+      const seeded = await store.getTask(task.id);
+      expect(seeded?.column).toBe("in-review");
+      expect(seeded?.status).toBe("failed");
+      expect(seeded?.pausedReason).toBe("in-review-stall-deadlock");
+      expect(seeded?.workflowStepResults?.[0]).toMatchObject({ workflowStepId: "code-review", status: "failed" });
+      expect(seeded?.workflowStepResults?.[0]?.verdict).toBeUndefined();
+
+      const retryTool = api.tools.get("fn_task_retry")!;
+      const result = await retryTool.execute("retry-parked-no-verdict-gate", { id: task.id }, undefined, undefined, makeCtx(tmpDir));
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("running dashboard or wait for engine recovery");
+
+      const after = await store.getTask(task.id);
+      // The park survives bit-for-bit: nothing this tool owns was written.
+      expect(after?.status).toBe("failed");
+      expect(after?.error).toBe(parkedError);
+      expect(after?.paused).toBeTruthy();
+      expect(after?.pausedReason).toBe("in-review-stall-deadlock");
+      expect(after?.mergeRetries).toBe(3);
+      expect(after?.column).toBe("in-review");
+      expect(after?.workflowStepResults).toEqual(seeded?.workflowStepResults);
+      const log = (after?.log ?? []) as Array<{ action?: string }>;
+      expect(log.some((entry) => entry.action?.includes("Retry requested"))).toBe(false);
     });
 
     it("retries status-none in-review task with completed steps and no merge attempts in place", async () => {

@@ -17,6 +17,7 @@ classification of hydrated state rather than in a pure helper.
 
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { pgDescribe } from "../../../core/src/__test-utils__/pg-test-harness.js";
+import { IN_REVIEW_STALL_DEADLOCK_ERROR_PREFIX } from "../../../engine/src/merge/pre-merge-gate-reseed.js";
 import { BUILTIN_CODING_WORKFLOW_IR } from "@fusion/core";
 import { createPgExtensionHarness } from "./pg-extension-harness.js";
 
@@ -185,6 +186,51 @@ pgDescribe("runTaskRetry under a renamed review column", () => {
     expect(updated.paused).toBeFalsy();
     expect(updated.pausedReason).toBeFalsy();
     expect(updated.mergeRetries).toBe(0);
+  });
+
+  /*
+  FNXC:NoVerdictReviewRecovery 2026-11-23-01:57 (RUFU-769): the refusal must be LANE-RESOLVED.
+  The guard this card widened used to read a status, so the question of which vocabulary the lane is
+  named in never came up. Bound to `retryReviewColumns` it must fire in `checking` exactly as it does in
+  `in-review`, and this fixture is the only proof of that: the same parked shape one test above, on the
+  renamed board, refused rather than rebound to `drafting`. The case above stays green because it carries
+  no verdict-less gate row, which is the boundary - over-refusing it would mean the guard is too broad.
+  */
+  it("renamed vocabulary: refuses a deadlock-parked review card with a verdict-less gate, in its own lane", async () => {
+    const wf = await seedRenamedWorkflow();
+    const parkedError = `${IN_REVIEW_STALL_DEADLOCK_ERROR_PREFIX}code-review has been failing without a verdict for 3 consecutive runs`;
+    const id = await seedFailedInReviewLane(["drafting", "building", "checking"], wf, {
+      error: parkedError,
+      paused: true,
+      pausedReason: "in-review-stall-deadlock",
+      steps: [{ name: "implemented", status: "done" }],
+      mergeRetries: 4,
+      enabledWorkflowSteps: ["code-review"],
+      workflowStepResults: [{
+        workflowStepId: "code-review",
+        workflowStepName: "Code Review",
+        phase: "pre-merge",
+        status: "failed",
+        findings: [{ id: "rufu-769-verdictless-gate", severity: "critical" }],
+      }],
+    });
+
+    h.store().taskCache.delete(id);
+    const seeded = await h.store().getTask(id);
+    expect(seeded.column).toBe("checking");
+    expect(seeded.workflowStepResults?.[0]?.verdict).toBeUndefined();
+
+    await expect(runTaskRetry(id)).rejects.toThrow(/has a failed review with no verdict/);
+
+    h.store().taskCache.delete(id);
+    const after = await h.store().getTask(id);
+    // Refused in place: not rebound to the board's hold lane, park and gate evidence untouched.
+    expect(after.column).toBe("checking");
+    expect(after.status).toBe("failed");
+    expect(after.error).toBe(parkedError);
+    expect(after.pausedReason).toBe("in-review-stall-deadlock");
+    expect(after.mergeRetries).toBe(4);
+    expect(after.workflowStepResults).toEqual(seeded.workflowStepResults);
   });
 
   /*

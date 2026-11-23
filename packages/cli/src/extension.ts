@@ -3084,7 +3084,23 @@ export default function kbExtension(pi: ExtensionAPI) {
           task.status === "stuck-killed" ||
           isInReviewExecutionStall ||
           isInReviewMergeRetryStall);
-      const noVerdictGate = !effectiveAutoMergeDisabled && isInReviewStatusNone && retryIr !== undefined
+      /*
+      FNXC:NoVerdictReviewRecovery 2026-11-23-01:57 (RUFU-769, the lane binding):
+      This predicate used to key on `isInReviewStatusNone`, and its own admission below is blind to that
+      key: `isInReviewRetry` accepts `task.status === "failed"`, and the engine's in-review stall-deadlock
+      park writes exactly that status on purpose (`self-healing.ts`, error prefixed with
+      `IN_REVIEW_STALL_DEADLOCK_ERROR_PREFIX`, plus `paused: true` / `pausedReason:
+      "in-review-stall-deadlock"`). A status-bound guard is therefore STRUCTURALLY INAPPLICABLE to the
+      cards admission admits. Measured on RUFU-369 at 2026-10-22T07:43:12Z: an operator Retry on a parked
+      card with a failed, verdict-less `code-review` row took the merge-retry branch, wrote
+      `status: null`, cleared the deadlock pause and reset `mergeRetries`, left the blocking gate row
+      untouched, and re-armed the same stall twice more (09:33:16Z, 12:46:32Z) with the deadlock counter
+      back at zero. So the guard binds to the RESOLVED REVIEW LANE — the same `retryReviewColumns` the
+      classifier above already resolves, never a new predicate — which covers both the status-none queue
+      window the 2026-09-23 note below describes and the parked shape, while every review-lane retry that
+      carries no failed no-verdict required-gate row keeps its current answer unchanged.
+      */
+      const noVerdictGate = !effectiveAutoMergeDisabled && retryReviewColumns.has(task.column) && retryIr !== undefined
         ? await fusionCore.resolvePreMergeGateForTask(store, task.id, task.enabledWorkflowSteps, task).catch(() => undefined)
         : undefined;
       /*
@@ -3278,6 +3294,16 @@ export default function kbExtension(pi: ExtensionAPI) {
           };
         }
 
+        /*
+        FNXC:NoVerdictReviewRecovery 2026-11-23-01:57 (RUFU-769, what this branch is NOT):
+        A deadlock-parked review card (`status: "failed"` + `pausedReason: "in-review-stall-deadlock"`)
+        still lands here whenever its gate evidence is NOT a failed no-verdict required-gate row, e.g. a
+        card the stall park reached with no `workflowStepResults` at all. The failed-no-verdict subset is
+        refused upstream by `noVerdictReviewRetry` and reaches neither this branch nor the execution branch
+        above. `commands/task.ts` declares this same shape to be EXECUTION recovery via
+        `isDeadlockAutoPauseRecovery`; that note now says the same thing, so the two surfaces stop
+        describing one card differently. Behaviour here is unchanged.
+        */
         await applyRetryReset({
           status: null,
           error: null,

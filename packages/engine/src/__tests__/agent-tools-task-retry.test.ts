@@ -123,6 +123,59 @@ describe("createTaskRetryTool", () => {
     expect(logEntry).not.toHaveBeenCalled();
   });
 
+  /*
+  FNXC:NoVerdictReviewRecovery 2026-11-23-01:57 (RUFU-769, deliberately pinned, deliberately NOT widened):
+  The same parked card the two CLI surfaces now refuse. This surface keeps its behaviour by decision: it
+  reaches ProjectEngine's re-seed fence (`rerouteFailedNoVerdictPreMergeReview`) only inside the
+  status-none arm, so a card the stall park left `failed` never touches the fence and falls through to
+  the generic reset plus rebound move. RUFU-769's scope was the two TaskStore-only surfaces, which own no
+  fence at all and therefore had no safe answer left; this surface does, and re-routing it is a separate
+  change. This test exists so that change is visible as a change, and so nobody discovers the gap by
+  watching a card get moved.
+  */
+  it("leaves a stall-parked no-verdict card on its existing ladder: the re-seed fence is not reached from chat", async () => {
+    const parkedTask = task({
+      status: "failed",
+      error: "In-review stall deadlock: code-review has been failing without a verdict for 3 consecutive runs",
+      paused: true,
+      pausedReason: "in-review-stall-deadlock",
+      mergeRetries: 3,
+      enabledWorkflowSteps: ["code-review"],
+      workflowStepResults: [{
+        workflowStepId: "code-review",
+        workflowStepName: "Code Review",
+        phase: "pre-merge",
+        status: "failed",
+        findings: [{ id: "rufu-769-verdictless-gate", severity: "critical" }],
+      }],
+    });
+    const updateTask = vi.fn().mockResolvedValue(parkedTask);
+    const moveTask = vi.fn().mockResolvedValue(parkedTask);
+    const logEntry = vi.fn().mockResolvedValue(undefined);
+    const rerouteFailedNoVerdictPreMergeReview = vi.fn().mockResolvedValue("rerouted");
+    const store = {
+      getTask: vi.fn().mockResolvedValue(parkedTask),
+      getTaskWorkflowSelection: vi.fn().mockReturnValue(undefined),
+      getSettings: vi.fn().mockResolvedValue({ autoMerge: true }),
+      updateTask,
+      updateTaskAtomic: vi.fn(),
+      logEntry,
+      moveTask,
+    } as unknown as TaskStore;
+
+    const result = await createTaskRetryTool(store, {
+      resetInReviewMergeRetry: vi.fn(),
+      rerouteFailedNoVerdictPreMergeReview,
+    }).execute("run", { id: parkedTask.id }, undefined as never, undefined as never, undefined as never);
+
+    // The refusal the CLI surfaces now give is NOT this surface's answer, and the fence stays untouched.
+    expect((result.content[0] as { text: string }).text).not.toContain("running dashboard or wait for engine recovery");
+    expect(rerouteFailedNoVerdictPreMergeReview).not.toHaveBeenCalled();
+    // What it does today: the generic reset, then a rebound move. Recorded so a future change is a decision.
+    expect(updateTask).toHaveBeenCalledWith(parkedTask.id, expect.objectContaining({ status: null, error: null }));
+    expect(moveTask).toHaveBeenCalled();
+  });
+
   it("refuses a status-none retry while ProjectEngine still owns the queued merge", async () => {
     const queuedMergeTask = task();
     const updateTask = vi.fn();

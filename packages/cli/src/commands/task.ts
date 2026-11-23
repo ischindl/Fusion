@@ -2352,6 +2352,14 @@ export async function runTaskRetry(id: string, projectName?: string) {
     A failed review card carrying the exact automatic deadlock pause is an execution recovery,
     even after every step completes. Reuse the shared pause-clear contract so explicit user pauses
     and other pause reasons remain in the in-review merge-retry path.
+
+    FNXC:NoVerdictReviewRecovery 2026-11-23-01:57 (RUFU-769, narrowing this claim):
+    "An execution recovery" is true only for the deadlock-parked review cards whose gate evidence is NOT a
+    failed no-verdict required-gate row. That subset is refused above by `noVerdictReviewRetry` before
+    anything is written, and `fn_task_retry` refuses it too - it never had a deadlock-recovery leg and took
+    the merge-retry branch on the measured card. Read this leg as "a deadlock-parked review card this
+    command may still re-queue", never as "any deadlock-parked review card", or two surfaces keep declaring
+    different things about one row. No behaviour changed here.
     */
     const isDeadlockAutoPauseRecovery =
       task.status === "failed" && retryReviewColumns.has(task.column) && clearedDeadlockAutoPause;
@@ -2388,7 +2396,20 @@ export async function runTaskRetry(id: string, projectName?: string) {
     */
     const planningStrandedRetry = classifyPlanningStrandedRetry({ task, ir: retryIr });
     const planningStrandedAdmitted = planningStrandedRetry.kind === "planning-stranded";
-    const noVerdictGate = !effectiveAutoMergeDisabled && isInReviewStatusNone && retryIr !== undefined
+    /*
+    FNXC:NoVerdictReviewRecovery 2026-11-23-01:57 (RUFU-769, the lane binding):
+    Byte-for-byte the same widening as `fn_task_retry`, because these two surfaces are the only retries an
+    agent or a terminal reaches and both own just a TaskStore. The old `isInReviewStatusNone` key was blind
+    to this command's own admission (`isInReviewRetry` accepts `task.status === "failed"`), and the engine's
+    in-review stall-deadlock park writes exactly that status on purpose, so the refusal could not fire on
+    the cards the gate lets in. On the measured card (RUFU-369, 2026-10-22T07:43:12Z) the extension tool
+    took the merge-retry branch for that shape while THIS command's `isDeadlockAutoPauseRecovery` leg would
+    have rebound the same row to the hold lane: one card, two destructive answers, and the stall re-armed
+    from zero. Binding to the already-resolved `retryReviewColumns` gives both surfaces the same refusal
+    before any write, adds no fifth predicate, and leaves every review-lane retry without a failed
+    no-verdict required-gate row exactly where it was.
+    */
+    const noVerdictGate = !effectiveAutoMergeDisabled && retryReviewColumns.has(task.column) && retryIr !== undefined
       ? await resolvePreMergeGateForTask(context.store, task.id, task.enabledWorkflowSteps, task).catch(() => undefined)
       : undefined;
     /*

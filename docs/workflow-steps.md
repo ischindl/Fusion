@@ -1098,7 +1098,7 @@ Approving prose such as `looks good`, `LGTM`, `ship it`, or `Verdict: APPROVE` i
 
 When a verdict-required response has no authoritative JSON verdict and is not a fail-safe prose revision, Fusion asks the already-live reviewer once for the verdict envelope only. This bounded follow-up forbids re-reviewing and tool use, accepts only the exact declared verdict tokens, and emits `task:review-verdict-repaired` with identifiers and fixed outcomes only. If the follow-up is empty, invalid, fails, or times out, Fusion records the response as `malformed` with one of three reasons: `no-verdict`, `unreadable-structured-verdict`, or `prose-approval-without-json`. The original reviewer output remains visible, and deterministic engine narration explains that the review did not complete because no usable JSON verdict object was emitted.
 
-A verdict-required optional-group result with no verdict is persisted as terminal `failed` and can never become `advisory_failure` or a `passed` approval. The failed record blocks merge and remains selectable by the audited privileged review bypass.
+A verdict-required optional-group result with no verdict is persisted as terminal `failed` and can never become `advisory_failure` or a `passed` approval. The failed record blocks merge and remains selectable by the audited privileged review bypass. While the card sits in its review lane, this row also decides what **Retry** may do: the two retry surfaces that hold only a `TaskStore` (`fn_task_retry`, CLI `fn task retry`) refuse the retry and write nothing, since resetting recovery state leaves the row itself in place; re-seeding the gate is ProjectEngine's fenced action, reached from the dashboard Retry route or the engine's chat retry (RUFU-769).
 
 ### Behavior
 
