@@ -79,19 +79,57 @@ rm .fusion/cache/plugin-build-cache.json   # regenerable, ignored build cache
 node scripts/build-workspace.mjs --force   # or rebuild once, ignoring the cache
 ```
 
-## Deploy hygiene that this incident justified
+## What the delivery added (RUFU-565)
 
-`BUILD_EXIT=0` is not evidence that an artifact is current. Assert a content marker that exists
-only in the code being deployed:
+`BUILD_EXIT=0` is not evidence that an artifact is current. The manual form of that check - grep for a
+marker that exists only in the code being deployed - is what turned "deploy succeeded" into "deploy would
+have shipped a three-day-old build" on 2026-10-15, both before and after the `--force` rebuild:
 
 ```bash
-grep -c "capability-declined" packages/dashboard/dist/… packages/cli/dist/bin.js
+grep -c "capability-declined" packages/dashboard/dist/… packages/cli/dist/bin.js   # a stale artifact answers 0
 ```
 
-A stale artifact answers `0`. On 2026-10-15 this check is what turned "deploy succeeded" into
-"deploy would have shipped a three-day-old build", both before and after the `--force` rebuild.
+That check is now shipped, because a rule that lives in prose is a rule that gets forgotten on the day it
+matters:
+
+```bash
+pnpm verify:build-output --package @runfusion/fusion --marker NEW_ROUTE_ONLY_IN_THIS_RELEASE
+pnpm build --verify-marker NEW_ROUTE_ONLY_IN_THIS_RELEASE
+```
+
+Three layers, each with a different failure it exists to catch:
+
+1. **`.fusion/cache/last-build.json` records what the build saw** - outputs, source hash, whether that
+   hash was the degenerate zero-file digest, and `zeroEmit` / `writeProven` (`this-build`, `prior-build`,
+   `unknown`) for whether this build actually wrote bytes. Nothing may derive a skip from it; that is the
+   self-approving loop from the incident. Its `version` is deliberately independent of the skip cache's
+   `BUILD_CACHE_VERSION` - they answer different questions and the file must survive the cache being
+   deleted to regenerate.
+2. **`pnpm verify:build-output` checks the artifact**, in three independently-green classes: `artifact-truth`
+   (outputs exist, are files, the tree is not empty, the hash is not the zero-file digest), `marker`, and
+   `freshness`. Exit `1` on a violation, `2` on a usage error or a selection that matched no package - a
+   deploy that verified nothing must not exit 0.
+3. **Boot refuses what it cannot load.** `pnpm dev`, `pnpm start`, `pnpm local` and `pnpm smoke:boot` check
+   the recorded outputs after their prebuild and before spawning (`FUSION_SKIP_BUILD_ARTIFACT_CHECK=1`
+   downgrades it to a warning, `FUSION_BUILD_VERIFY_REBUILD=1` repairs once instead).
+
+Two lessons that only running the guard against the real tree taught, both fixed before this landed, both
+the same shape as the defect they were guarding - a green answer that was not evidence:
+
+- **Freshness has to distinguish "this build wrote the bytes" from "this build ran".** `tsc --incremental`
+  rewrites zero files for a package whose own sources did not move; stamping that run's start over outputs
+  it never wrote made the next healthy build report `older-than-recorded-build` - eight packages on one
+  green run. A no-emit build now carries the earlier claim forward, and freshness refuses only where two
+  independent records (`last-build.json` plus the build cache) contradict the file, or an explicit
+  `--since` says so. With one record the answer is `unverified`, because a healthy incremental tree and a
+  swapped-in old `dist` are indistinguishable by mtime.
+- **A heuristic that never stops firing is worse than the hole it covers.** The mtime skip signal replanned
+  `@fusion/core` on three consecutive builds after a `touch`, because incremental emit left the output mtime
+  permanently behind a source mtime nothing was going to change. An input older than a *recorded* build can
+  no longer prove that build left a stale output. One extra rebuild per touch is that signal's price; an
+  unbounded rebuild loop is a cache people delete, and a deleted cache is the incident again.
 
 ## Related
 
-- `docs/testing.md` → "An unreadable scan is unknown, never empty (RUFU-565)"
+- `docs/testing.md` → "An unreadable scan is unknown, never empty (RUFU-565)" and "A built artifact is proven, not assumed (RUFU-565)"
 - Cards: RUFU-565 (root cause), RUFU-683 (duplicate intake from the 2026-10-15 deploy)

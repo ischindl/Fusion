@@ -994,7 +994,9 @@ function computeSharedInputsHash(gitFn = gitOutput, memo, snapshot) {
  * @param {object} [options.snapshot]  Repo-wide content snapshot (from
  *        createRepoContentSnapshot — 2 git spawns total) shared across all hash
  *        computations in a run; without it each own-hash pays its own spawns.
- * @returns {string} 64-char hex SHA-256
+ * @returns {string|null} 64-char hex SHA-256, or null when a hashed component
+ *          is unmeasurable. Callers must treat null as "run these tests" and
+ *          must not persist it (see the FNXC block in the body).
  */
 export function computePackageHash(packageDir, gitFn = gitOutput, options = {}) {
   const { packageName, forwardDependencyMap, packageDirByName, memo = new Map(), snapshot } = options;
@@ -1003,14 +1005,33 @@ export function computePackageHash(packageDir, gitFn = gitOutput, options = {}) 
   hash.update(HASH_VERSION_PREFIX);
   hash.update("\0");
 
-  // Shared inputs (lockfile, base tsconfig, shared __test-utils__ tree).
+  /*
+  FNXC:ScriptTestSelection 2026-11-19-19:36 (RUFU-565):
+  Every hashed component is null-checked before it reaches `hash.update`, and the function
+  returns null when any of them is unmeasurable. Previously only the `status --porcelain` leg
+  could return null and the caller's `hash.update(null)` raised ERR_INVALID_ARG_TYPE — "The
+  \"data\" argument must be of type string" — on a host whose repo-wide scan failed. A crash in
+  the selection helper loses the entire run instead of degrading to "run these tests", which is
+  the direction RUFU-540 already chose for an unusable scan.
+
+  Returning null is also the ONLY fix that protects the cache: an entry written as null is
+  coerced by JSON.stringify into the STRING "null", and a string equals itself, so that package
+  reported "previously passed" on every later run — the skip could not self-heal. One production
+  call site does exactly that today (it stores `computePackageHash(...) ?? null` under a
+  git-failure branch). Refusing to persist a null hash is therefore part of this contract, not a
+  separate cleanup, and it is enforced at each write site rather than inside this function.
+  */
+  const sharedHash = computeSharedInputsHash(gitFn, memo, snapshot);
+  if (sharedHash === null) return null;
   hash.update("shared=");
-  hash.update(computeSharedInputsHash(gitFn, memo, snapshot));
+  hash.update(sharedHash);
   hash.update("\0");
 
   // This package's own dirty-aware content.
+  const ownHash = computeOwnHash(packageDir, gitFn, memo, snapshot);
+  if (ownHash === null) return null;
   hash.update("own=");
-  hash.update(computeOwnHash(packageDir, gitFn, memo, snapshot));
+  hash.update(ownHash);
   hash.update("\0");
 
   // Transitive workspace dependencies' own hashes (sorted by name for stability).
@@ -1019,10 +1040,12 @@ export function computePackageHash(packageDir, gitFn = gitOutput, options = {}) 
     for (const depName of transitiveDeps) {
       const depDir = packageDirByName.get(depName);
       if (!depDir) continue; // Unknown dir (defensive); skip rather than crash.
+      const depHash = computeOwnHash(depDir, gitFn, memo, snapshot);
+      if (depHash === null) return null;
       hash.update("dep:");
       hash.update(depName);
       hash.update("=");
-      hash.update(computeOwnHash(depDir, gitFn, memo, snapshot));
+      hash.update(depHash);
       hash.update("\0");
     }
   }
@@ -1111,6 +1134,19 @@ export function applyCacheToPlan(plan, options = {}) {
     });
     const entry = cache.entries[pkg];
 
+    /*
+    FNXC:ScriptTestSelection 2026-11-19-19:36 (RUFU-565):
+    An unmeasurable hash is an unconditional miss. Beyond the obvious "unknown means run it"
+    reading, a null here must never be compared at all: a cache file written by the pre-fix
+    record path can hold `hash: null` (JSON stores it as the string "null"), and one string
+    equals itself forever, so that package would hit the cache on every future run.
+    */
+    if (computedHash === null) {
+      console.log(`[test-changed] cache MISS for ${pkg} (hash inputs unmeasurable; running its tests)`);
+      activePackages.push(pkg);
+      continue;
+    }
+
     const isHit =
       entry &&
       entry.hash === computedHash &&
@@ -1164,6 +1200,19 @@ export function recordCachePass(packages, packageDirByName, options = {}) {
       memo,
       snapshot,
     });
+    /*
+    FNXC:ScriptTestSelection 2026-11-19-19:36 (RUFU-565):
+    A null hash is never written as an entry. `cache.entries[pkg] = { hash: null }` survives
+    JSON.stringify as the STRING "null", and a string equals itself, so the package reported
+    "previously passed" on every subsequent run and the skip could not self-heal — the durable
+    half of the same trust-the-impossible-hash defect RUFU-565 removes on the build side. The
+    pass it is recording really did happen; the evidence for *when it was valid* is what is
+    missing, so the honest record is no record and the next run executes those tests again.
+    */
+    if (hash === null) {
+      console.log(`[test-changed] not caching ${pkg}: hash inputs unmeasurable, so no pass stamp is durable evidence`);
+      continue;
+    }
     cache.entries[pkg] = { hash, passedAt: now, command: "test" };
   }
 

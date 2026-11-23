@@ -206,10 +206,13 @@ pnpm test:velocity # weekly report-only test velocity baseline; use -- --measure
 pnpm test:full     # full workspace suite — explicit opt-in only
 pnpm lint
 pnpm build
+pnpm verify:build-output # prove a built artifact is current (see docs/testing.md § A built artifact is proven)
 pnpm verify:workspace  # deep opt-in verification (lint -> test:full -> build); NOT the merge gate
 ```
 
 `pnpm verify:fast` is the recommended **test-free verification** path: bootstrap missing/stale workspace dist artifacts, typecheck + build scoped to the changed packages (it reuses `pnpm test`'s changed-package resolution), an always-on `@runfusion/fusion` CLI build required by the source-checkout boot smoke, plus the boot smoke once, with **no test run**. It is deterministic and flake-free, suitable as a project `testCommand`/verification command when you want non-test verification; the full suite stays available and runs non-blocking. It is additive and does not change `pnpm test`, the gate, or CI. See `docs/testing.md`.
+
+**`BUILD_EXIT=0` is not evidence about the artifact (RUFU-565).** A green build is the build's opinion about its own evidence, and that evidence is a git-backed content hash one failed `spawnSync` away from describing nothing. `pnpm verify:build-output --package <pkg> --marker <token-that-only-the-new-code-carries>` checks the artifact itself and exits 1 when it is absent, empty, older than the build that claims to have written it, or missing that token; an empty selection is exit 2, never a green run over nothing. `pnpm build --verify-marker <token>` applies the same check inside a build, and `pnpm dev` / `pnpm start` / `pnpm local` / `pnpm smoke:boot` refuse to boot a recorded artifact that is not on disk (`FUSION_SKIP_BUILD_ARTIFACT_CHECK=1` downgrades that refusal to a warning; `FUSION_BUILD_VERIFY_REBUILD=1` repairs once instead). Do not add a new skip, cache, or "assume current" path that trusts a hash alone. See `docs/testing.md` → **A built artifact is proven, not assumed**.
 
 The Claude and Grok runtime skill loaders are intentionally duplicated clones and must remain a clean Claude↔Grok rename-diff. `scripts/check-runtime-skill-loader-drift.mjs` enforces that ratchet in `pretest`, `pretest:full`, and the merge gate: a one-sided edit fails the gate. Do not relocate either loader because its skill-source discovery is layout-sensitive.
 

@@ -2326,3 +2326,65 @@ test("GATE_COVERED_MEMORY_ENVELOPE_PACKAGES: engine covered, dashboard not", () 
   assert.equal(GATE_COVERED_MEMORY_ENVELOPE_PACKAGES.has(ENGINE_SCOPED_AFFECTED_PACKAGE), true);
   assert.equal(GATE_COVERED_MEMORY_ENVELOPE_PACKAGES.has(DASHBOARD_SCOPED_AFFECTED_PACKAGE), false);
 });
+
+/*
+FNXC:ScriptTestSelection 2026-11-19-19:36 (RUFU-565):
+A repo-wide scan that fails made `hash.update(computeSharedInputsHash(...))` receive null and
+raise ERR_INVALID_ARG_TYPE ("The \"data\" argument must be of type string\"), and the sibling
+bug was worse than the crash: a null hash stored in the cache becomes the STRING "null" through
+JSON.stringify, and a string equals itself forever, so that package reported "previously passed"
+on every later run. The cases below pin the three halves of the fix: the producer returns null
+instead of throwing, the record path refuses to persist it, and the read path treats it as a miss
+rather than a hit even against an already-corrupted cache file.
+*/
+function failingStatusGit() {
+  const working = fakeGit();
+  return (args) => (args[0] === "status" ? null : working(args));
+}
+
+test("computePackageHash returns null instead of throwing when a scan is unusable", () => {
+  // Pre-fix this raised ERR_INVALID_ARG_TYPE from hash.update(null) inside the selection helper,
+  // losing the whole run instead of degrading to "run these tests".
+  let thrown = null;
+  let result;
+  try {
+    result = computePackageHash("packages/engine", failingStatusGit());
+  } catch (err) {
+    thrown = err;
+  }
+  assert.equal(thrown, null, "an unusable scan must not crash the selection helper");
+  assert.equal(result, null, "unknown is reported as null so callers run the tests");
+
+  // The working path still produces a digest, so null really distinguishes unknown from clean.
+  assert.match(computePackageHash("packages/engine", fakeGit()), /^[0-9a-f]{64}$/);
+});
+
+test("recordCachePass never persists a null hash as pass evidence", () => {
+  const written = [];
+  recordCachePass(["engine"], new Map([["engine", "packages/engine"]]), {
+    gitFn: failingStatusGit(),
+    forwardDependencyMap: new Map([["engine", []]]),
+    writeCacheFn: (cache) => written.push(cache),
+  });
+
+  assert.equal(written.length, 1, "the pass record still runs; it just records nothing");
+  assert.equal(written[0].entries.engine, undefined, "a null hash must not become a durable pass stamp");
+});
+
+test("applyCacheToPlan treats a null hash as a miss, even against a corrupted entry", () => {
+  const { activePackages } = applyCacheToPlan(
+    { mode: "changed", packages: ["engine"] },
+    {
+      gitFn: failingStatusGit(),
+      packageDirByName: new Map([["engine", "packages/engine"]]),
+      forwardDependencyMap: new Map([["engine", []]]),
+      // The exact corruption the old write produced: JSON turned null into the string "null".
+      readCacheFn: () => ({
+        version: 1,
+        entries: { engine: { hash: "null", passedAt: new Date().toISOString(), command: "test" } },
+      }),
+    },
+  );
+
+  assert.deepEqual(activePackages, ["engine"], "an unmeasurable hash always runs its tests");
+});

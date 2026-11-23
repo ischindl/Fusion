@@ -55,6 +55,7 @@
     "build": "node scripts/build-workspace.mjs",
     "build:full": "node scripts/build-workspace.mjs --full",
     "build:force": "node scripts/build-workspace.mjs --force",
+    "verify:build-output": "node scripts/verify-build-output.mjs",
     "build:all": "pnpm -r build",
     "verify:workspace": "pnpm lint && pnpm test:full && pnpm build:full",
     "build:exe": "pnpm build:full && pnpm --filter @runfusion/fusion build:exe",

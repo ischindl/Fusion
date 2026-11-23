@@ -245,6 +245,22 @@ describe("Merge gate (.github/workflows/pr-checks.yml)", () => {
     // job keeps full CI packaging coverage.
     expect(gateSteps[buildIndex].env?.FUSION_CLI_FULL_PACKAGE).toBe("0");
 
+    /*
+    FNXC:BuildArtifactGuard 2026-11-19-20:05 (RUFU-565):
+    The gate restores `dist` AND `.fusion/cache/plugin-build-cache.json` from actions/cache onto a
+    fresh runner, so file mtimes there describe the archive transport rather than the source. The
+    root build now rejects a skip whose own inputs are newer than its outputs regardless of the
+    content hash, so this job has to say "mtimes here are not evidence" explicitly — otherwise the
+    near-match cache stops buying anything and every gate run pays a full rebuild.
+
+    The assertion is deliberately narrow: this opt-out disables the MTIME comparison only. The
+    content hash, `missing-output`, and `unproven-content` verdicts stay active on the restored
+    tree, which is what keeps `restore-keys` from becoming the FN-4232/FN-4605 stale-dist failure
+    mode. A future edit that widens the opt-out (an env var that also disables the hash) or drops
+    it (reintroducing a full rebuild per run) has to break this pin.
+    */
+    expect(gateSteps[buildIndex].env?.FUSION_BUILD_SKIP_MTIME_CHECK).toBe("1");
+
     // The mtime-defeating seed must stay exact-hit-only: on a near-hit restore
     // the dist is stale for changed packages until the build reconciles it.
     const seedStep = gateSteps.find(
@@ -381,6 +397,14 @@ describe("Merge gate (.github/workflows/pr-checks.yml)", () => {
     expect(restoreStep.with?.key).toContain("gate-dist-");
     expect(restoreStep.with?.["restore-keys"]).toContain("gate-dist-");
 
+    /*
+    FNXC:BuildArtifactGuard 2026-11-19-20:05 (RUFU-565):
+    The warmer restores with `restore-keys` too, so it is the same mtime-not-evidence shape as the
+    gate it feeds, and its build opts out of the mtime comparison for the same reason. Pinned here
+    as well because the two jobs are otherwise free to drift apart, and the drift that matters is
+    one of them rebuilding everything on every main push.
+    */
+
     const gateCache = (workflow.jobs?.gate?.steps ?? []).find(
       (step: any) => typeof step.uses === "string" && step.uses.startsWith("actions/cache"),
     );
@@ -391,6 +415,15 @@ describe("Merge gate (.github/workflows/pr-checks.yml)", () => {
     );
     expect(buildStep).toBeDefined();
     expect(buildStep.env?.FUSION_CLI_FULL_PACKAGE).toBeUndefined();
+    /*
+    FNXC:BuildArtifactGuard 2026-11-19-20:05 (RUFU-565):
+    This job restores a partial `gate-dist-*` cache and then always builds, which is the shape whose
+    mtimes come from the archive. It opts out of the mtime comparison only — the content hash,
+    `missing-output`, and `unproven-content` all still reconcile the restored tree, which is why
+    `restore-keys` is safe here and forbidden on the shard jobs that consume dist without building.
+    */
+    expect(buildStep.env?.FUSION_BUILD_SKIP_MTIME_CHECK).toBe("1");
+    expect(buildStep.env?.FUSION_SKIP_BUILD_ARTIFACT_CHECK).toBeUndefined();
     expect(buildSteps.indexOf(buildStep)).toBeGreaterThan(buildSteps.indexOf(restoreStep));
   });
 
@@ -658,6 +691,73 @@ describe("Full suite workflow (.github/workflows/full-suite.yml)", () => {
     );
     expect(warmBuild).toBeDefined();
     expect(warmBuild.env?.FUSION_CLI_FULL_PACKAGE).toBe("0");
+    // FNXC:BuildArtifactGuard 2026-11-19-20:05 (RUFU-565): the warmer restores a near-match tree
+    // from actions/cache, so its mtimes are the archive's; see the gate's pin for the reasoning.
+    expect(warmBuild.env?.FUSION_BUILD_SKIP_MTIME_CHECK).toBe("1");
+  });
+
+  /*
+  FNXC:BuildArtifactGuard 2026-11-19-19:50 (RUFU-565):
+  A job that restores `dist` from actions/cache and then runs the root build is a host on which an
+  mtime describes the archive transport, not the source. The root build's new mtime cross-check is
+  deliberately hash-independent — a seeded content hash no longer suppresses it, which is the whole
+  point of the check — so each such job has to declare "mtimes here are not evidence" by name,
+  or the near-match cache stops buying anything and the job rebuilds its artifact set per hit.
+
+  Measured census at HEAD, which is why the floor is 2 and not 3: of full-suite.yml's three
+  `run: pnpm build` steps, the deterministic shards and the gate warmer restore `dist` from
+  actions/cache, while `test-pipeline-smoke` has no cache step at all (cold tree, every package
+  already planned by `missing-output`). The floor is a floor, not a claim about the shape — a job
+  added later that restores `dist` inherits this assertion the moment it appears, and the drift it
+  catches reads as "a slow CI lane" rather than as a missing declaration, which is why it is pinned
+  here instead of left to a code comment.
+  */
+  it("every full-suite job that restores dist from cache opts out of the mtime check it cannot measure", () => {
+    const fullSuite = loadWorkflow("full-suite.yml").parsed;
+    const jobs = fullSuite.jobs ?? {};
+    const restoreAndBuild = Object.entries(jobs).filter(([, job]: any) => {
+      const steps = job?.steps ?? [];
+      const restoresDist = steps.some(
+        (step: any) =>
+          typeof step?.uses === "string" &&
+          step.uses.startsWith("actions/cache") &&
+          typeof step?.with?.path === "string" &&
+          step.with.path.includes("dist"),
+      );
+      const builds = steps.some((step: any) => typeof step?.run === "string" && step.run.includes("pnpm build"));
+      return restoresDist && builds;
+    });
+
+    expect(restoreAndBuild.length).toBeGreaterThanOrEqual(2);
+    for (const [jobName] of restoreAndBuild) {
+      const steps = jobs[jobName].steps ?? [];
+      const buildStep = steps.find((step: any) => typeof step?.run === "string" && step.run.includes("pnpm build"));
+      expect(buildStep?.env?.FUSION_BUILD_SKIP_MTIME_CHECK, `${jobName} restores dist from a cache and must not judge it by mtime`).toBe("1");
+      // And nothing else about the build's trust model is switched off with it.
+      expect(buildStep?.env?.FUSION_BUILD_ALLOW_POISONED_CACHE).toBeUndefined();
+      expect(buildStep?.env?.FUSION_SKIP_BUILD_ARTIFACT_CHECK).toBeUndefined();
+    }
+  });
+
+  /*
+  FNXC:BuildArtifactGuard 2026-11-19-19:50 (RUFU-565):
+  The opt-out is uniform across the five root builds in the two `dist`-restoring workflows, and the
+  uniformity is deliberate: the pipeline-smoke job is a cold build where the flag is inert, and an
+  opt-out that only exists where today's measured shape needs it silently becomes load-bearing the
+  moment someone adds a cache restore beside it. What must NOT spread is the reverse — every other
+  workflow in the repository builds a cold checkout and is left untouched, so this pins the count
+  rather than sweeping the flag across the whole `.github/workflows` tree.
+  */
+  it("the two dist-restoring workflows opt all five of their root builds out of the mtime check", () => {
+    for (const file of ["pr-checks.yml", "full-suite.yml"]) {
+      const workflow = loadWorkflow(file).parsed;
+      const steps = Object.values(workflow.jobs ?? {}).flatMap((job: any) => job?.steps ?? []);
+      const buildSteps = steps.filter((step: any) => typeof step?.run === "string" && step.run.includes("pnpm build"));
+      expect(buildSteps.length, `${file} build-step census`).toBe(file === "pr-checks.yml" ? 2 : 3);
+      for (const step of buildSteps) {
+        expect(step.env?.FUSION_BUILD_SKIP_MTIME_CHECK, `${file}: every root build answers the mtime question the same way`).toBe("1");
+      }
+    }
   });
 
   /*

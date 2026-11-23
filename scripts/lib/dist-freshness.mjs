@@ -33,8 +33,17 @@ freshness guard now also scans plugin package dirs one level under these roots
 so the operator is warned even if the prebuild is skipped (`--prebuild none`).
 */
 const DEFAULT_PLUGIN_ROOTS = ["plugins", "plugins/examples"];
-// Slack absorbs build/checkout mtime jitter so we only flag a real source-ahead.
-const DEFAULT_SLACK_MS = 2_000;
+/*
+Slack absorbs build/checkout mtime jitter so only a real source-ahead is flagged.
+
+FNXC:WorkspaceBuildCache 2026-11-19-19:29 (RUFU-565):
+Exported, value unchanged. The root build's stale-output cross-check decides a SKIP from the
+same slack this module uses to decide a WARNING, and one number shared by both is the point:
+a second copy would let the two mtime comparisons drift apart, which is how a build can call a
+package fresh while the startup banner calls the same dist stale. Prefix-only change; the
+warning path keeps reading the same constant.
+*/
+export const DEFAULT_SLACK_MS = 2_000;
 const SRC_EXTENSIONS = [".ts", ".tsx"];
 const DIST_EXTENSIONS = [".js"];
 // Never descend into these — they are not the package's own emitted output.

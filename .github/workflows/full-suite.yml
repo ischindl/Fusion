@@ -131,10 +131,21 @@ jobs:
       # PR Gate's mandatory build was green. Keep the hash/cache sequence above: the
       # source hash is computed after checkout, only exact hits seed the mtime bypass,
       # and this build repairs any missing or stale output before test execution.
+      #
+      # FNXC:BuildArtifactGuard 2026-11-19-20:05 (RUFU-565):
+      # The step above seeds the content-hash cache so an archive-restored `dist` is not judged by
+      # mtimes — "src newer than dist" here is an artifact of checkout plus actions/cache, not a
+      # stale build. The root build now carries its own hash-independent mtime cross-check, and a
+      # seeded hash no longer short-circuits it (that is the point of the check: a hash it cannot
+      # prove must not decide a skip). So the jobs that restore `dist` from actions/cache must say
+      # so by name, or every shard rebuilds ~71s of artifacts on a full cache hit and the L1 cache
+      # above stops buying anything. Opt out of the MTIME CHECK ONLY; the content hash,
+      # `missing-output`, and `unproven-content` all stay active on this restored tree.
       - name: Build reconciled workspace artifacts
         run: pnpm build
         env:
           FUSION_CLI_FULL_PACKAGE: "0"
+          FUSION_BUILD_SKIP_MTIME_CHECK: "1"
 
       - name: Test (deterministic shard)
         run: pnpm test:ci:shard --shard ${{ matrix.shard }} --total 4
@@ -338,10 +349,19 @@ jobs:
       # pre-consumer reconciliation as shards rather than relying on a separate
       # bootstrap path. Fast CLI packaging matches the PR Gate; the PR Build job
       # remains the full-package coverage surface.
+      #
+      # FNXC:BuildArtifactGuard 2026-11-19-19:50 (RUFU-565):
+      # This job has no `actions/cache` step, so its tree is cold and every package is already
+      # planned by `missing-output` — the mtime opt-out below is inert HERE, unlike the shard and
+      # warmer jobs whose mtimes come from an archive. It is set anyway so all three root builds in
+      # this workflow answer the mtime question the same way: a later edit that adds a dist restore
+      # to this job (the shape that makes mtimes unmeasurable) cannot silently inherit a check that
+      # would then measure actions/cache instead of the tree.
       - name: Build reconciled workspace artifacts
         run: pnpm build
         env:
           FUSION_CLI_FULL_PACKAGE: "0"
+          FUSION_BUILD_SKIP_MTIME_CHECK: "1"
 
       - name: Run deterministic pipeline smoke
         run: pnpm smoke:pipeline
@@ -459,10 +479,17 @@ jobs:
           restore-keys: |
             gate-dist-${{ runner.os }}-
 
+      # FNXC:BuildArtifactGuard 2026-11-19-20:05 (RUFU-565): this warmer restores BOTH `dist` and
+      # `.fusion/cache/plugin-build-cache.json` with `restore-keys`, i.e. a near-match tree whose
+      # mtimes come from the archive. It is the exact shape the mtime cross-check exists to catch on
+      # a developer machine and the exact shape it must not judge on a runner, so it opts out of that
+      # one check by name. The near-match restore remains safe for the reason stated in pr-checks.yml:
+      # the content hash and `missing-output` still re-verify the restored tree package by package.
       - name: Build (incremental against restored cache)
         run: pnpm build
         env:
           FUSION_CLI_FULL_PACKAGE: "0"
+          FUSION_BUILD_SKIP_MTIME_CHECK: "1"
 
       # FNXC:CIGateSpeed 2026-07-23-00:05:
       # Also warm the Typecheck job's tsc incremental buildinfo cache from main

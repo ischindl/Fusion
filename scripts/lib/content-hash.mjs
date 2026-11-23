@@ -169,12 +169,82 @@ function matchesInputPaths(filePath, inputPaths) {
 }
 
 /**
+ * The EXACT file set a content hash digests for the given repo-relative input
+ * paths, plus the per-path evidence the digest is built from.
+ *
+ * Exported because two different decisions must agree on "these are this
+ * package's inputs": the content hash (what changed) and the build's mtime
+ * cross-check (when the answer may be trusted). Duplicating the prefix filter
+ * would let those two disagree about a package's own file set, which is a
+ * second, independent definition of the same thing — the drift RUFU-565 is
+ * about. Selection order here IS the digest's iteration order; do not reorder.
+ *
+ * `scanFailed: true` means the git evidence is UNUSABLE, not that the selection
+ * is empty. Callers must not read an empty `files` list under `scanFailed`
+ * as "this package has no inputs".
+ *
+ * @param {object} options
+ * @param {string} options.rootDir          Repo root (cwd for git).
+ * @param {string[]} [options.inputPaths]   Repo-relative files/dirs to select.
+ * @param {(args: string[], cwd: string) => string|null} [options.gitFn]  Injectable git.
+ * @param {ReturnType<typeof createRepoContentSnapshot>} [options.snapshot]
+ *        Optional repo-wide snapshot; when given, no git is spawned.
+ * @returns {{ scanFailed: boolean, files: string[], trackedByPath: Map<string,string>, dirtyPaths: Set<string>, untrackedPaths: Set<string> }}
+ */
+export function selectInputFiles({ rootDir, inputPaths = [], gitFn = defaultGitRunner, snapshot } = {}) {
+  const unusable = () => ({
+    scanFailed: true,
+    files: [],
+    trackedByPath: new Map(),
+    dirtyPaths: new Set(),
+    untrackedPaths: new Set(),
+  });
+
+  // Unknown, not empty: an unusable scan must not select nothing, or every
+  // package shares one digest of nothing and a stale dist looks current forever.
+  if (snapshot?.scanFailed) return unusable();
+
+  let trackedByPath;
+  let dirtyPaths;
+  let untrackedPaths;
+  if (snapshot) {
+    // Select from the repo-wide snapshot by prefix — zero git spawns.
+    trackedByPath = new Map();
+    for (const [filePath, blobSha] of snapshot.trackedByPath) {
+      if (matchesInputPaths(filePath, inputPaths)) trackedByPath.set(filePath, blobSha);
+    }
+    dirtyPaths = new Set([...snapshot.dirtyPaths].filter((p) => matchesInputPaths(p, inputPaths)));
+    untrackedPaths = new Set(
+      [...snapshot.untrackedPaths].filter((p) => matchesInputPaths(p, inputPaths)),
+    );
+  } else {
+    // Tracked files (index blob SHAs) for every input path.
+    const trackedOut = gitFn(["ls-files", "-s", "--", ...inputPaths], rootDir);
+    // Working-tree status: which tracked files are modified, which are untracked.
+    const statusOut = gitFn(["status", "--porcelain", "-uall", "--", ...inputPaths], rootDir);
+    if (trackedOut === null || statusOut === null) return unusable();
+    const tracked = parseLsFiles(trackedOut);
+    trackedByPath = new Map(tracked.map((entry) => [entry.filePath, entry.blobSha]));
+    ({ dirtyPaths, untrackedPaths } = parseStatus(statusOut));
+  }
+
+  // Build the full path list: every tracked file plus every untracked file.
+  const allPaths = new Set([...trackedByPath.keys(), ...untrackedPaths]);
+  const files = [...allPaths].sort((a, b) => a.localeCompare(b));
+  return { scanFailed: false, files, trackedByPath, dirtyPaths, untrackedPaths };
+}
+
+/**
  * Compute a content hash over the given repo-relative input paths.
  *
  * Each path may be a file or a directory; git expands directories to their
  * tracked files. Dirty (modified-tracked) and untracked-not-ignored files have
  * their working-tree bytes hashed so the hash reflects real on-disk content,
  * never a stale index blob SHA.
+ *
+ * The selected file set comes from `selectInputFiles`, the same selection the
+ * build's mtime cross-check reads, so the two can never disagree about a
+ * package's inputs.
  *
  * @param {object} options
  * @param {string} options.rootDir          Repo root (cwd for git).
@@ -198,42 +268,17 @@ export function computeContentHash({
   readFn = (absPath) => readFileSync(absPath),
   snapshot,
 }) {
+  const { scanFailed, files: sorted, trackedByPath, dirtyPaths, untrackedPaths } = selectInputFiles({
+    rootDir,
+    inputPaths,
+    gitFn,
+    snapshot,
+  });
+  if (scanFailed) return null;
+
   const hash = createHash("sha256");
   hash.update(versionPrefix);
   hash.update("\0");
-
-  let trackedByPath;
-  let dirtyPaths;
-  let untrackedPaths;
-  if (snapshot?.scanFailed) {
-    // Unknown, not empty: an unusable repo-wide scan must not hash to the empty set,
-    // or every package shares one constant and a stale dist looks current forever.
-    return null;
-  }
-  if (snapshot) {
-    // Select from the repo-wide snapshot by prefix — zero git spawns.
-    trackedByPath = new Map();
-    for (const [filePath, blobSha] of snapshot.trackedByPath) {
-      if (matchesInputPaths(filePath, inputPaths)) trackedByPath.set(filePath, blobSha);
-    }
-    dirtyPaths = new Set([...snapshot.dirtyPaths].filter((p) => matchesInputPaths(p, inputPaths)));
-    untrackedPaths = new Set(
-      [...snapshot.untrackedPaths].filter((p) => matchesInputPaths(p, inputPaths)),
-    );
-  } else {
-    // Tracked files (index blob SHAs) for every input path.
-    const trackedOut = gitFn(["ls-files", "-s", "--", ...inputPaths], rootDir);
-    // Working-tree status: which tracked files are modified, which are untracked.
-    const statusOut = gitFn(["status", "--porcelain", "-uall", "--", ...inputPaths], rootDir);
-    if (trackedOut === null || statusOut === null) return null;
-    const tracked = parseLsFiles(trackedOut);
-    trackedByPath = new Map(tracked.map((entry) => [entry.filePath, entry.blobSha]));
-    ({ dirtyPaths, untrackedPaths } = parseStatus(statusOut));
-  }
-
-  // Build the full path list: every tracked file plus every untracked file.
-  const allPaths = new Set([...trackedByPath.keys(), ...untrackedPaths]);
-  const sorted = [...allPaths].sort((a, b) => a.localeCompare(b));
 
   for (const filePath of sorted) {
     hash.update(filePath);

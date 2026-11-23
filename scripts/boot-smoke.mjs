@@ -36,6 +36,8 @@ import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { evaluateBootArtifacts } from "./lib/dev-boot-gate.mjs";
+
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cliBin = path.join(repoRoot, "packages/cli/bin.mjs");
 
@@ -239,6 +241,28 @@ async function pollHealth(port, deadline) {
 }
 
 async function main() {
+  /*
+  FNXC:BuildArtifactTrust 2026-11-21-20:05 (RUFU-565):
+  The gate's own boot proof refuses a recorded artifact that is not there. `fn serve` resolves
+  @fusion/core, @fusion/engine and @fusion/dashboard through `dist/`, so a boot smoke that ran anyway
+  would be reporting "the app starts and serves" about a process that loaded something else - the same
+  green-exit-over-stale-code shape as the 2026-10-05 deploy, just inside the merge gate. No manifest
+  means nothing was recorded as built (the `pnpm --filter <pkg> build` bootstrap path), which boots.
+  */
+  const gate = evaluateBootArtifacts({
+    rootDir: repoRoot,
+    warn: (line) => console.log(line),
+    error: (line) => console.log(line),
+  });
+  if (gate.disposition === "refuse" || gate.disposition === "repair-failed") {
+    /*
+     * Short by construction. `fail()` prints its message into CI logs, and the per-file evidence is
+     * already on the lines above (capped, with a tally) — repeating all 277 paths inside the verdict
+     * line would recreate the wall this check's output deliberately avoids.
+     */
+    fail(`refused to boot a recorded artifact that is not present (${gate.failures.length} output(s) across ${[...new Set(gate.failures.map((failure) => failure.package))].join(", ")}) — see the fusion:artifacts lines above; remedy: pnpm build --force`);
+  }
+
   // Real server boot on an ephemeral port with isolated HOME/project state.
   // The ephemeral-port probe is inherently TOCTOU (probe closes before the
   // server binds), so an EADDRINUSE loss on a busy machine retries with a

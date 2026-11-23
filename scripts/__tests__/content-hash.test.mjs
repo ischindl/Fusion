@@ -11,7 +11,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { computeContentHash, createRepoContentSnapshot, defaultGitRunner, GIT_OUTPUT_MAX_BUFFER } from "../lib/content-hash.mjs";
+import { computeContentHash, createRepoContentSnapshot, defaultGitRunner, GIT_OUTPUT_MAX_BUFFER, selectInputFiles } from "../lib/content-hash.mjs";
 
 // The cap-ratchet test measures the real checkout this script lives in.
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -295,4 +295,69 @@ test("git output cap exceeds what this repository actually emits", (t) => {
   const snapshot = createRepoContentSnapshot({ rootDir: repoRoot });
   assert.equal(snapshot.scanFailed, false);
   assert.ok(snapshot.trackedByPath.size > 0, "the repo-wide snapshot must see tracked files");
+});
+
+/*
+FNXC:WorkspaceBuildCache 2026-11-19-19:29 (RUFU-565):
+`selectInputFiles` is the single definition of "the files behind this hash", shared by the
+content hash and by the build's mtime cross-check. Its contract is that the two cannot drift:
+whatever set the digest is built from is exactly the set the mtime check is allowed to stat.
+If a future change makes the digest read a wider set than the selection reports, the mtime check
+silently stops seeing inputs it should, which is the same class of blind spot RUFU-565 removed.
+*/
+function fakeTree() {
+  return {
+    trackedByPath: new Map([
+      ["packages/alpha/src/index.ts", "aaa"],
+      ["packages/alpha/README.md", "bbb"],
+      ["packages/beta/src/index.ts", "ccc"],
+      ["pnpm-lock.yaml", "ddd"],
+    ]),
+    dirtyPaths: new Set(["packages/alpha/README.md"]),
+    untrackedPaths: new Set(["packages/beta/src/new.ts"]),
+    scanFailed: false,
+  };
+}
+
+test("selectInputFiles returns exactly the set the content hash digests", () => {
+  const snapshot = fakeTree();
+  const alpha = selectInputFiles({ rootDir: "/repo", inputPaths: ["packages/alpha"], snapshot });
+
+  assert.equal(alpha.scanFailed, false);
+  assert.deepEqual(alpha.files, ["packages/alpha/README.md", "packages/alpha/src/index.ts"]);
+
+  // Same tree, same paths: the digest and the selection agree on the file list by construction.
+  const hashA = computeContentHash({ rootDir: "/repo", inputPaths: ["packages/alpha"], snapshot });
+  const rebuilt = selectInputFiles({ rootDir: "/repo", inputPaths: ["packages/alpha"], snapshot });
+  assert.deepEqual(rebuilt.files, alpha.files, "selection is deterministic across calls");
+  assert.equal(typeof hashA, "string");
+  assert.notEqual(
+    computeContentHash({ rootDir: "/repo", inputPaths: ["packages/beta"], snapshot }),
+    hashA,
+    "distinct selections digest distinctly",
+  );
+});
+
+test("selectInputFiles reports an unusable scan as unknown, not as an empty selection", () => {
+  const broken = { trackedByPath: new Map(), dirtyPaths: new Set(), untrackedPaths: new Set(), scanFailed: true };
+  const result = selectInputFiles({ rootDir: "/repo", inputPaths: ["packages/alpha"], snapshot: broken });
+
+  assert.equal(result.scanFailed, true, "callers must be able to tell 'unknown' from 'no inputs'");
+  assert.deepEqual(result.files, []);
+  assert.equal(
+    selectInputFiles({ rootDir: "/repo", inputPaths: ["packages/alpha"], gitFn: () => null }).scanFailed,
+    true,
+    "a failing scoped git scan is unknown too, on the spawn path",
+  );
+});
+
+test("selectInputFiles selects nothing for a path the tree does not contain", () => {
+  const result = selectInputFiles({
+    rootDir: "/repo",
+    inputPaths: ["packages/renamed-away"],
+    snapshot: fakeTree(),
+  });
+
+  assert.equal(result.scanFailed, false, "a zero-match selection is a real answer, not a failure");
+  assert.deepEqual(result.files, [], "this is the shape a package-level guard must catch");
 });

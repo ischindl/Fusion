@@ -202,6 +202,12 @@ jobs:
 
       - name: Build
         run: pnpm build
+        # FNXC:BuildArtifactGuard 2026-11-19-20:05 (RUFU-565): this job restores `dist` AND the
+        # build cache file from actions/cache onto a fresh checkout, where file mtimes describe the
+        # archive transport rather than the source. Opt out of the mtime cross-check only; the
+        # content hash, `missing-output`, and `unproven-content` all remain fully active.
+        env:
+          FUSION_BUILD_SKIP_MTIME_CHECK: "1"
 
   # The only merge-blocking TEST signal (R3). Runs the boot smoke (the app
   # starts and serves) plus the curated engine-core suite and the CI-shape
@@ -251,15 +257,31 @@ jobs:
 
       # FNXC:CIGateSpeed 2026-07-22-23:30:
       # Gate-scoped INCREMENTAL dist cache (`gate-dist-*` namespace, distinct from
-      # the shard jobs' exact-match `dist-*` contract). Unlike the shard jobs —
-      # where restore-keys is forbidden because tests consume restored dist
-      # WITHOUT a build (stale dist was the FN-4232/FN-4605 failure mode) — the
-      # gate always runs `pnpm build` after restore. build-workspace.mjs verifies
-      # every package's git content hash against .fusion/cache/plugin-build-cache.json
-      # (cached below alongside dist) and rebuilds anything changed, missing, or
-      # unhashed, so a near-match restore can only speed the build up, never let
-      # stale dist through. Measured before this change: every PR missed the
-      # exact key and paid a full ~6-8 min build for ~45s of actual gate tests.
+      # the shard jobs' exact-match `dist-*` contract).
+      #
+      # FNXC:BuildArtifactGuard 2026-11-19-20:05 (RUFU-565):
+      # The sentence this replaces — "a near-match restore can only speed the build up, never let
+      # stale dist through" — was a property of an ARITHMETIC FACT, not of any mechanism. What
+      # actually enforced it was that a restored `dist` is compared against a content hash computed
+      # from a working git scan. RUFU-565 broke exactly that on 2026-10-05: a `git ls-files -s`
+      # listing over the 1 MB spawnSync default was truncated, the truncated read was digested as
+      # "no files", and every package reported `unchanged` over a restored-from-archive `dist`.
+      # The claim is now enforced by two named mechanisms instead of by arithmetic:
+      #   1. the per-package content hash, which cannot resolve to a value it cannot prove (an
+      #      empty selection or a zero-file digest yields `unproven-content`, never `unchanged`);
+      #   2. `missing-output`, which asks the restored tree whether each required artifact is
+      #      actually present, independent of any hash.
+      # `restore-keys` stays allowed here (not just exact `key`) because both mechanisms read the
+      # restored tree itself rather than the cache key that produced it.
+      #
+      # What neither mechanism can survive is the mtime cross-check, so this job opts OUT of that
+      # one check by name (see the Build step). On a fresh runner, restoring `dist` from
+      # actions/cache stamps file times from the archive's transport, not from the source, so an
+      # mtime comparison measures the cache service. `FUSION_BUILD_SKIP_MTIME_CHECK=1` opts out of
+      # the mtime comparison ONLY; the content hash, `missing-output`, and `unproven-content` all
+      # stay active, which is precisely why this is not the FN-4232/FN-4605 stale-dist failure mode
+      # that keeps `restore-keys` off the shard jobs (where tests consume restored dist WITHOUT a
+      # build, so no mechanism above ever runs).
       # NEVER add node_modules here (breaks Windows pnpm junctions elsewhere).
       # FNXC:CIGateSpeed 2026-09-11-00:07: widened with upstream FN-9295's runtime plugins so
       # this list again equals the warm job's; drift voids the main-seeded cache (see ci-workflow.test.ts).
@@ -315,6 +337,11 @@ jobs:
         run: pnpm build
         env:
           FUSION_CLI_FULL_PACKAGE: "0"
+          # FNXC:BuildArtifactGuard 2026-11-19-20:05 (RUFU-565): same reason as the warm build —
+          # `dist` and `.fusion/cache/plugin-build-cache.json` come from actions/cache, so mtimes
+          # here measure the cache service, not the tree. Mtime check off only; hash, missing-output,
+          # and unproven-content stay active.
+          FUSION_BUILD_SKIP_MTIME_CHECK: "1"
 
       - name: Boot smoke (app starts and serves)
         run: node scripts/boot-smoke.mjs

@@ -24,6 +24,7 @@ import { spawnSync } from "node:child_process";
 import { join as pathJoin, resolve as pathResolve } from "node:path";
 import { createDevSourceWatcher } from "./lib/dev-source-watch.mjs";
 import { resolveDevTunnelAuth, startDevTunnel } from "./lib/dev-tunnel.mjs";
+import { evaluateBootArtifacts } from "./lib/dev-boot-gate.mjs";
 
 // Set increased heap size (8GB) to prevent OOM during initial build/start
 const MEMORY_MB = process.env.FUSION_DEV_MEMORY_MB || "8192";
@@ -215,7 +216,26 @@ async function openDevTunnel() {
   }
 }
 
+/*
+FNXC:BuildArtifactTrust 2026-11-21-19:55 (RUFU-565):
+The boot-time half of the artifact guard, called INSIDE `runApp` so it covers every entry — the first
+boot and each watch-mode restart — and runs AFTER the prebuild, judging the artifact the child is about
+to load. (`pnpm local` funnels through this same script, and `pnpm start`/`pnpm dev` do too, so one
+call site covers every source-tree boot; the packaged binary is covered by `scripts/boot-smoke.mjs`.)
+
+The decision, the escape hatches (FUSION_SKIP_BUILD_ARTIFACT_CHECK=1 / FUSION_BUILD_VERIFY_REBUILD=1)
+and the wording all live in `scripts/lib/dev-boot-gate.mjs`, where they are testable without booting a
+dashboard. On 2026-10-05 a deploy restarted from an artifact twelve hours old with every signal green;
+the verification that would have caught it was a runbook line nobody ran.
+*/
 function runApp(extraArgs) {
+  const gate = evaluateBootArtifacts({
+    rootDir: process.cwd(),
+    warn: (line) => console.warn(line),
+    error: (line) => console.error(line),
+    rebuild: () => spawnSync(process.execPath, [pathJoin(process.cwd(), "scripts", "build-workspace.mjs")], { stdio: "inherit" }).status,
+  });
+  if (gate.disposition === "refuse" || gate.disposition === "repair-failed") process.exit(1);
   const tsx = spawn(process.execPath, buildDevNodeArgs({
     inspectFlags,
     preload: PRELOAD,
