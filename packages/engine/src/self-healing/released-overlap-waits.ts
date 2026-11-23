@@ -12,6 +12,7 @@ import {
   type WorkflowSelectionCache,
 } from "@fusion/core";
 import { createLogger } from "../logger.js";
+import { emitBoundedRunAudit } from "../util/emit-bounded-run-audit.js";
 
 const log = createLogger("self-healing");
 
@@ -122,7 +123,34 @@ export async function reconcileReleasedOverlapWaits(
           && !current.checkedOutBy && !current.paused && !current.userPaused
           && resolveEffectiveAutoMerge(current, settings) !== false && allowsAutoMergeProcessing(current, settings),
       });
-      if (result.cancelledCount || result.resumed || result.clearedBlockerIds.length) count++;
+      if (result.cancelledCount || result.resumed || result.clearedBlockerIds.length || result.retiredCount) count++;
+      /*
+      FNXC:OverlapWaitRelease 2026-11-23-21:45 (RUFU-1132):
+      A retired obligation is a release, so it reports on the event the consuming path already uses. Reusing
+      `task:overlap-wait-released` rather than inventing a name is what keeps "how many waits ended, and by which
+      lane" one query; the lane is told by the `source` facet, not by a new event.
+
+      The metadata is deliberately a SUBSET of the consuming lane's row plus that facet. The consuming gate emits
+      `commonFileCount`, `decision` and `freshness` because it just ran the overlap analysis and the Git freshness
+      probe; this healing pass ran neither, so naming those keys here would record a measurement that never
+      happened - the same false-green shape as a verification gate reporting `pass` for a suite it never ran.
+      Ids, counts and the fixed source facet are everything this pass actually observed. Paths, prompt text, error
+      prose and delivery content never enter the row.
+      */
+      if (result.retiredCount) void emitBoundedRunAudit(store, {
+        taskId: task.id,
+        agentId: "self-healing",
+        runId: `overlap-wait-retirement:${task.id}:${result.retiredBlockerIds.join(",")}`,
+        domain: "database",
+        mutationType: "task:overlap-wait-released",
+        target: task.id,
+        metadata: {
+          taskId: task.id,
+          blockerTaskIds: result.retiredBlockerIds,
+          episodeCount: result.retiredCount,
+          source: "obligation-retirement",
+        },
+      });
       if (result.clearedBlockerIds.length) await onReleased?.(result.clearedBlockerIds.map((blockerId) => ({ taskId: task.id, blockerId })));
     } catch (error) {
       log.warn(`Overlap recovery deferred for ${task.id}: ${error instanceof Error ? error.message : String(error)}`);

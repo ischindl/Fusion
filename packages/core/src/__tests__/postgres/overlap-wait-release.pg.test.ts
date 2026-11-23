@@ -30,10 +30,28 @@ nothing about either.
 const h = createSharedPgTaskStoreTestHarness({ prefix: "fusion_overlap_release", projectId: "overlap-release-project" });
 const queue = (id: string) => ({ signature: `file-scope:${id}`, blockedBy: null, overlapBlockedBy: id, action: `queued behind ${id}` });
 
+/*
+FNXC:OverlapWaitRelease 2026-11-23-21:35 (RUFU-1132):
+The predecessor used to be a bare `createTask` row resting in a planning lane with no checkout, and every
+assertion in this file was written when the only release faces were reset / deleted / complete / missing.
+RUFU-1043 added a fifth face, `vacant` — a holder resting in a lane that cannot deliver, holding no
+checkout and owning no live work item, releases the wait — so that bare row now speaks, and these cases
+measured the vacant face instead of the Reset vocabulary they name. The file could not show that sooner
+because importing engine self-healing from a core pg test failed module resolution until RUFU-1132 added
+the `@fusion/core/log-severity-markers` alias to `packages/core/vitest.config.ts`.
+So the holder's holding verdict is STATED here, not inherited: the predecessor is seeded as a genuine
+lease holder in the WIP lane, which is the shape every case below presupposes and the shape RUFU-1043's
+own first conjunct protects ("a mid-acquisition holder keeps its claim"). Cases that need some other
+verdict override it explicitly. The `vacant` face itself is owned by
+`overlap-vacant-holder-release.pg.test.ts`, which is where a planning-lane holder is asserted.
+*/
 async function fixture() {
   const blocker = await h.store().createTask({ description: "Predecessor" });
   const waiting = await h.store().createTask({ description: "Waiting implementation" });
   await h.store().transitionQueuedEpisode(waiting.id, queue(blocker.id));
+  // Seed the predecessor as a real lease holder: a WIP lane plus a retained checkout it has not merged.
+  await h.layer().db.execute(sql`UPDATE project.tasks SET "column"='in-progress',
+    worktree='/checkout/predecessor', branch='fusion/predecessor' WHERE id=${blocker.id}`);
   // Seed a genuine failed WIP shape without invoking execution or lifecycle orchestration.
   await h.layer().db.execute(sql`UPDATE project.tasks SET "column"='in-progress', status='failed', error=${OVERLAP_DELIVERY_UNAVAILABLE_ERROR},
     steps=${JSON.stringify([{ name: "Delivered step", status: "done" }, { name: "Next step", status: "pending" }])}::jsonb,
@@ -101,7 +119,15 @@ pgDescribe("released predecessor overlap recovery", () => {
   it("does not equate a planning predecessor or an incomplete Reset cleanup with abandonment", async () => {
     const { blocker, waiting } = await fixture();
     await h.store().logEntry(blocker.id, "Reset deleted task branches: fusion/old");
-    expect(await h.store().reconcileTaskOverlapWaits(waiting.id, { resumeIf: () => true })).toEqual({ cancelledCount: 0, clearedBlockerIds: [], resumed: false });
+    /*
+    FNXC:OverlapWaitRelease 2026-11-23-21:36 (RUFU-1132): this is an exact-shape assertion over the whole
+    recovery result, so the two keys RUFU-1132 added must be stated rather than silently tolerated —
+    `retiredCount` / `retiredBlockerIds` count the obligations reconciled into the terminal `ready` phase.
+    Both are zero here because no release face spoke, and a phase that is not `ready` is never counted.
+    */
+    expect(await h.store().reconcileTaskOverlapWaits(waiting.id, { resumeIf: () => true })).toEqual({
+      cancelledCount: 0, clearedBlockerIds: [], resumed: false, retiredCount: 0, retiredBlockerIds: [],
+    });
     expect((await h.store().listTaskOverlapWaits(waiting.id))[0]?.phase).toBe("observed");
   });
 
@@ -182,7 +208,19 @@ pgDescribe("released predecessor overlap recovery", () => {
     const pending = await h.store().listTaskOverlapWaits(waiting.id, { pendingOnly: true });
     expect(pending).toHaveLength(1);
     expect(pending[0]?.observation?.blockerResetAt).toBeUndefined();
-    expect(await h.store().reconcileTaskOverlapWaits(waiting.id)).toMatchObject({ cancelledCount: 0, clearedBlockerIds: [] });
+    /*
+    FNXC:OverlapWaitRelease 2026-11-23-21:37 (RUFU-1132): the holder's new verdict is stated, not inherited.
+    RUFU-1043 gave the reconciliation a `vacant` face — a holder resting in a lane that cannot deliver while
+    holding no checkout and no live work item releases the wait — and a Reset discards exactly those holdings,
+    so this case silently measured that face instead of its own subject (a stale Reset stamp must not consume
+    a NEW wait). This file could not report that earlier because importing engine self-healing from a core pg
+    test failed module resolution until RUFU-1132's `@fusion/core/log-severity-markers` alias. Re-arming the
+    holder's lease is the state this case was always about; the `vacant` release itself is owned by
+    `overlap-vacant-holder-release.pg.test.ts`.
+    */
+    await h.layer().db.execute(sql`UPDATE project.tasks SET "column"='in-progress',
+      worktree='/checkout/predecessor', branch='fusion/predecessor' WHERE id=${blocker.id}`);
+    expect(await h.store().reconcileTaskOverlapWaits(waiting.id)).toMatchObject({ cancelledCount: 0, clearedBlockerIds: [], retiredCount: 0 });
     expect((await h.store().getTask(waiting.id)).overlapBlockedBy).toBe(blocker.id);
   });
 
@@ -193,7 +231,10 @@ pgDescribe("released predecessor overlap recovery", () => {
     expect((await h.store().listTaskOverlapWaits(waiting.id))[0]?.observation?.blockerResetAt).toBeTruthy();
     await h.store().transitionQueuedEpisode(waiting.id, queue(blocker.id));
     expect((await h.store().listTaskOverlapWaits(waiting.id))[0]?.observation?.blockerResetAt).toBeUndefined();
-    expect(await h.store().reconcileTaskOverlapWaits(waiting.id)).toMatchObject({ cancelledCount: 0, clearedBlockerIds: [] });
+    // The case's own subject: the predecessor RE-ARMED an actual lease, so it holds and cannot be vacated.
+    await h.layer().db.execute(sql`UPDATE project.tasks SET "column"='in-progress',
+      worktree='/checkout/predecessor', branch='fusion/predecessor' WHERE id=${blocker.id}`);
+    expect(await h.store().reconcileTaskOverlapWaits(waiting.id)).toMatchObject({ cancelledCount: 0, clearedBlockerIds: [], retiredCount: 0 });
     expect((await h.store().getTask(waiting.id)).overlapBlockedBy).toBe(blocker.id);
   });
 
@@ -208,6 +249,14 @@ pgDescribe("released predecessor overlap recovery", () => {
   it("one retired predecessor does not authorize resuming behind another live, unlanded predecessor", async () => {
     const { blocker, waiting } = await fixture();
     const live = await h.store().createTask({ description: "Still working" });
+    /*
+    FNXC:OverlapWaitRelease 2026-11-23-21:38 (RUFU-1132): the second predecessor's holding verdict is stated
+    explicitly because the case names it a LIVE, unlanded holder. A bare row resting in a planning lane is
+    released by RUFU-1043's `vacant` face — the release this file no longer owns — so without the re-armed
+    lease the case proved nothing about a holder that is genuinely still working.
+    */
+    await h.layer().db.execute(sql`UPDATE project.tasks SET "column"='in-progress',
+      worktree='/checkout/still-working', branch='fusion/still-working' WHERE id=${live.id}`);
     await h.store().transitionQueuedEpisode(waiting.id, queue(live.id));
     await h.store().updateTask(waiting.id, { status: "failed", error: OVERLAP_DELIVERY_UNAVAILABLE_ERROR });
     await h.store().resetTaskPublication(blocker.id, "todo");

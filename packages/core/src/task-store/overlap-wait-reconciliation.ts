@@ -1,13 +1,13 @@
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { withTaskLogProjections } from "./task-log-projections.js";
 import type { TaskStore } from "../store.js";
-import type { Task, TaskOverlapWait } from "../types.js";
+import type { Task, TaskLogEntry, TaskOverlapWait } from "../types.js";
 import type { WorkflowIr } from "../workflows/workflow-ir-types.js";
 import * as schema from "../postgres/schema/index.js";
 import { resolveTaskCompleteColumns, resolveTaskWipColumns, resolveTaskLifecycleColumns } from "../workflows/workflow-lifecycle-traits.js";
 import { acquireTaskAdvisoryXactLock } from "./task-advisory-lock.js";
 import { readTaskRowInTransaction } from "./async/async-persistence.js";
-import { getTaskActivityLogEntryLimit } from "./comments.js";
+import { getTaskActivityLogEntryLimit, truncateTaskLogOutcome } from "./comments.js";
 import { hasConcreteOverlapDelivery, observedOverlapDeliveries, overlapDeliverySnapshots, overlapPredecessorRelease, isRecoverableOverlapWaitFailure } from "../tasks/overlap-wait-release.js";
 
 export interface OverlapWaitReconciliationOptions {
@@ -17,6 +17,13 @@ export interface OverlapWaitReconciliationOptions {
 export interface OverlapWaitReconciliationResult {
   cancelledCount: number;
   clearedBlockerIds: string[];
+  /**
+   * Obligations this pass retired (phase `ready`) because their wait was spent on a concrete delivery.
+   * Kept separate from `clearedBlockerIds`: a marker clear and an obligation retirement are two authorities, and
+   * the re-write race can retire a row whose marker a sibling lane already cleared. RUFU-1132.
+   */
+  retiredCount: number;
+  retiredBlockerIds: string[];
   resumed: boolean;
 }
 
@@ -98,7 +105,7 @@ export async function reconcileTaskOverlapWaitsImpl(
   const outcome = await layer.transactionImmediate(async (tx) => {
     await acquireTaskAdvisoryXactLock(tx, projectId, taskId);
     const raw = await readTaskRowInTransaction(tx, taskId, { includeDeleted: true }, projectId);
-    const result: OverlapWaitReconciliationResult = { cancelledCount: 0, clearedBlockerIds: [], resumed: false };
+    const result: OverlapWaitReconciliationResult = { cancelledCount: 0, clearedBlockerIds: [], retiredCount: 0, retiredBlockerIds: [], resumed: false };
     if (!raw || raw.deletedAt) return { result };
     const current = store.rowToTask(store.pgRowToTaskRow(raw));
     const rows = await tx.select().from(schema.project.taskOverlapWaits).where(and(
@@ -129,6 +136,7 @@ export async function reconcileTaskOverlapWaitsImpl(
       for (const row of live) liveWorkItemBlockerIds.add(row.taskId);
     }
     const released = new Map<string, string>();
+    const retired: { episodeId: string; blockerTaskId: string; face: string; deliveryCount: number }[] = [];
     let unresolved = false;
     const now = new Date().toISOString();
     for (const row of rows) {
@@ -157,14 +165,67 @@ export async function reconcileTaskOverlapWaitsImpl(
         if (updated.length) result.cancelledCount++;
         else unresolved = true;
       } else {
-        if (!concrete || deliveries.some((delivery) => !hasConcreteOverlapDelivery(delivery)
-          || (delivery.evidence === "unavailable" && !delivery.landedSha))) unresolved = true;
-        if (!captured.length && concrete) {
+        // A delivery this pass cannot name concretely keeps the wait unresolved; it is never retired either.
+        const deliveryUnproven = !concrete || deliveries.some((delivery) => !hasConcreteOverlapDelivery(delivery)
+          || (delivery.evidence === "unavailable" && !delivery.landedSha));
+        if (deliveryUnproven) unresolved = true;
+        const needsCapture = !captured.length && concrete;
+        /*
+        FNXC:OverlapWaitRelease 2026-11-23-21:35 (RUFU-1132 — a released wait retires its durable obligation):
+        Every path ABOVE this branch either cancelled a terminal predecessor's obligation or captured its
+        delivery, and this branch is where a CONCRETE delivery lives. Until now the concrete case wrote nothing at
+        all when the snapshot had already been captured, so the episode stayed pending forever. The pending set is
+        read by the acquisition gate (`synchronizeOverlapWaitBeforeExecution`), not by the marker, so a card whose
+        visible marker this very pass had just healed was refused on its next acquisition and `holdRefusedAcquisition`
+        re-wrote the marker it had just been healed out of: the card never resumed and never stopped being a
+        candidate, and its `agent-log.jsonl` froze while `listPendingOverlapWaitTaskIds` kept naming it. Measured
+        exemplar: a card queued behind a Done, checkout-free holder whose delivery landed as an attributed commit,
+        33 cards stacked behind it, zero progress for hours with `graphResumeRetryCount` already at its ceiling.
+
+        Retirement is the discharge of a spent wait, and it is legal on exactly this branch's own evidence — the
+        release face has SPOKEN (`reason` is what the clear below is already acting on) and every observed delivery
+        is concrete. It is deliberately not a fifth release face and it reuses no new predicate:
+          * `reason` must be present, so retirement can never precede or substitute for a release decision, and a
+            `reset` face never retires — a re-executed predecessor is a new wait, which is why the snapshot read
+            above already refuses to substitute its deliveries;
+          * `deliveryUnproven` must be false, so a holder that is Done but whose landed-file attribution failed,
+            and a multi-repository card that named only some of its repositories, stay pending — retirement is
+            never authority to release, and the fail-closed direction RUFU-469 established (a WIP-lane holder, or
+            any holder still holding an unmerged checkout, keeps every waiter blocked) is untouched because that
+            refusal happens UPSTREAM, where `reason` never becomes truth;
+          * an outstanding reviewer revalidation demand never retires: the reviewer asked for a re-check, and a
+            historical delivery is not the answer to that question.
+
+        The write mirrors the cancel branch's shape (`owner`/`checkoutEpoch` cleared, `releaseReason` stamped, same
+        revision CAS) rather than inventing a second vocabulary. Clearing the owner is required, not cosmetic:
+        `completeTaskOverlapWait` deliberately retains its owner, so a row an execution once claimed would otherwise
+        never become eligible for retirement at all — which is the reported shape, whose gate claimed the episode
+        before it refused. The exposure that decision accepts is bounded and pre-existing: a run still holding that
+        claim loses its publication CAS (`expectedRevision` + `owner`) and its lane already treats "changed before
+        publication" as a recoverable supersession, and the cancel branch and the capture write could already bump
+        the revision under a live claim before this change.
+
+        Consequence a reader must not misread: a retired row is STILL pending. The `ready` phase is inside the
+        shared pending-obligation vocabulary (everything except the terminal `delivered` and `cancelled` phases), so
+        the pending-obligation read keeps naming the card and the executor-entry producer still reaches it to consume
+        or re-arm a wiped branch. Retirement is not consumption - it stops the refusal, and only a real execution
+        consumes.
+        */
+        const retire = reason && reason !== "reset" && concrete && !deliveryUnproven
+          && episode.receipt?.decision !== "revalidate" ? reason : undefined;
+        if (needsCapture || retire) {
           const updated = await tx.update(schema.project.taskOverlapWaits).set({
-            observation: { ...episode.observation, deliveries }, revision: row.revision + 1, updatedAt: now,
+            observation: {
+              ...episode.observation,
+              ...(needsCapture ? { deliveries } : {}),
+              ...(retire ? { releaseReason: reason, retiredAt: now } : {}),
+            },
+            ...(retire ? { phase: "ready" as const, owner: null, checkoutEpoch: null } : {}),
+            revision: row.revision + 1, updatedAt: now,
           }).where(and(eq(schema.project.taskOverlapWaits.projectId, projectId), eq(schema.project.taskOverlapWaits.taskId, taskId),
             eq(schema.project.taskOverlapWaits.episodeId, row.episodeId), eq(schema.project.taskOverlapWaits.revision, row.revision))).returning();
           if (!updated.length) unresolved = true;
+          else if (retire) retired.push({ episodeId: row.episodeId, blockerTaskId: row.blockerTaskId, face: retire, deliveryCount: deliveries.length });
         }
       }
     }
@@ -200,10 +261,35 @@ export async function reconcileTaskOverlapWaitsImpl(
         result.resumed = true;
       }
     }
-    if (!Object.keys(values).length) return { result };
-    const log = [...(current.log ?? []), { timestamp: now, action: result.resumed
+    result.retiredCount = retired.length;
+    result.retiredBlockerIds = [...new Set(retired.map((entry) => entry.blockerTaskId))];
+    /*
+    FNXC:OverlapWaitRelease 2026-11-23-21:40 (RUFU-1132):
+    One bounded History line per retired episode, so an operator can read WHY the wait ended from the card rather
+    than from a query. It reuses the existing `Overlap wait released behind <predecessor>` sentence family — the one
+    `completeTaskOverlapWait` already writes on the consuming path — with the release face and the retained delivery
+    count as its outcome, and it is deduped per episode by `dedupeKey` exactly as that seam dedupes its own release
+    line. Paths, prompt text and error prose stay out of it: the face name and a count are the whole fact.
+
+    It is written from the same transaction as the retirement, and the retirement is the only trigger, so a second
+    pass that retires nothing appends nothing. A retirement can happen with no marker to clear (a sibling lane got
+    there first), which is why the early return below asks about the log lines too — a discharge nobody can read is
+    the silent-evidence half of the defect this card exists to close.
+    */
+    const priorLog = current.log ?? [];
+    const logEntries: TaskLogEntry[] = retired
+      .filter((entry) => !priorLog.some((existing) => existing.dedupeKey === `overlap-wait-retired:${entry.episodeId}`))
+      .map((entry) => ({
+        timestamp: now,
+        dedupeKey: `overlap-wait-retired:${entry.episodeId}`,
+        action: `Overlap wait released behind ${entry.blockerTaskId}`,
+        outcome: truncateTaskLogOutcome(`${entry.face}; ${entry.deliveryCount} delivered snapshot(s) retained; obligation retired`),
+      }));
+    if (result.clearedBlockerIds.length || result.resumed) logEntries.push({ timestamp: now, action: result.resumed
       ? "Overlap predecessor reconciled — resuming execution in place"
-      : "Cleared obsolete overlap/dependency indicators", outcome: [...new Set(result.clearedBlockerIds)].join(", ") }].slice(-getTaskActivityLogEntryLimit());
+      : "Cleared obsolete overlap/dependency indicators", outcome: [...new Set(result.clearedBlockerIds)].join(", ") });
+    if (!Object.keys(values).length && !logEntries.length) return { result };
+    const log = [...priorLog, ...logEntries].slice(-getTaskActivityLogEntryLimit());
     // FNXC:OverlapWaitRelease 2026-09-17-06:38: Also fence legacy writers which do not yet take the task advisory lock. A concurrent pause, Reset, retry or replacement blocker must win over this snapshot.
     /* FNXC:TaskLogProjections 2026-10-10-20:01 (RUFU-615): pairing the derived columns with this `log`
        write is what keeps a later log-free board read from answering off the previous envelope. */

@@ -476,3 +476,85 @@ describe("released-overlap-waits resume gate", () => {
     expect(await reconcileReleasedOverlapWaits(store, () => true)).toBe(0);
   });
 });
+
+/*
+FNXC:OverlapWaitRelease 2026-11-23-22:40 (RUFU-1132 — the healing lane's retirement is a release producer too):
+`reconcileReleasedOverlapWaits` previously reported only the rows it CANCELLED or the marker it cleared. A card whose
+marker was healed while its obligation was retired to `ready` produced no row at all, so "how many waits ended, and by
+which lane?" could not be answered for the dominant real-world shape. The event name is REUSED
+(`task:overlap-wait-released`) rather than added, and the producing lane is named by the `source` facet.
+
+The metadata is the honest subset, deliberately: this pass runs no merge analysis, so the keys that name analysis
+measurements (`commonFileCount`, `decision`, `freshness`, fingerprints) must be ABSENT. The release-face reason is
+already persisted on the episode observation, which is where a reader looks for it.
+*/
+describe("released-overlap-waits retirement audit", () => {
+  function retiredStore(retiredCount: number, audit?: (event: unknown) => Promise<void>) {
+    const emits: Array<Record<string, unknown>> = [];
+    const waiter = makeTask("RUFU-516", {
+      column: "todo",
+      status: "failed",
+      error: "Worktree acquisition failed: Waiting on predecessor task's branch with overlapping file scope",
+      overlapBlockedBy: "RUFU-1008",
+      worktree: null,
+      checkedOutBy: null,
+      paused: false,
+      userPaused: false,
+      autoMerge: true,
+    });
+    const store = {
+      getSettings: async () => ({}),
+      listTasks: async () => [waiter],
+      getTask: async () => waiter,
+      getTaskWorkflowSelection: () => null,
+      getWorkflowDefinition: async () => null,
+      reconcileTaskOverlapWaits: vi.fn(async () => ({
+        cancelledCount: 0,
+        resumed: true,
+        clearedBlockerIds: ["RUFU-1008"],
+        retiredCount,
+        retiredBlockerIds: retiredCount ? ["RUFU-1008"] : [],
+      })),
+      logEntry: vi.fn(async () => undefined),
+      recordRunAuditEvent: vi.fn(audit ?? (async (event: unknown) => { emits.push(event as Record<string, unknown>); })),
+    } as unknown as TaskStore;
+    return { store, emits };
+  }
+
+  it("reports a retired obligation through the reused release event, with no fabricated analysis keys", async () => {
+    const { store, emits } = retiredStore(1);
+    expect(await reconcileReleasedOverlapWaits(store, () => false)).toBe(1);
+
+    await vi.waitFor(() => expect(emits).toHaveLength(1));
+    const event = emits[0]!;
+    expect(event.mutationType).toBe("task:overlap-wait-released");
+    expect(event.metadata).toEqual({
+      taskId: "RUFU-516",
+      blockerTaskIds: ["RUFU-1008"],
+      episodeCount: 1,
+      source: "obligation-retirement",
+    });
+    for (const fabricated of ["commonFileCount", "decision", "freshness", "fileScopeFingerprint", "deliveries"]) {
+      expect(event.metadata).not.toHaveProperty(fabricated);
+    }
+    expect(JSON.stringify(event)).not.toMatch(/\b\w+\.tsx?\b/);
+  });
+
+  it("emits nothing when the pass retired no obligation", async () => {
+    const { store, emits } = retiredStore(0);
+    expect(await reconcileReleasedOverlapWaits(store, () => false)).toBe(1);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(emits).toHaveLength(0);
+  });
+
+  it("cannot have its sweep outcome changed by a hostile audit sink", async () => {
+    for (const sink of [
+      async () => { throw new Error("sink down"); },
+      () => Promise.reject(new Error("sink rejected")),
+      () => new Promise<void>(() => undefined),
+    ]) {
+      const { store } = retiredStore(1, sink as (event: unknown) => Promise<void>);
+      await expect(reconcileReleasedOverlapWaits(store, () => false)).resolves.toBe(1);
+    }
+  });
+});

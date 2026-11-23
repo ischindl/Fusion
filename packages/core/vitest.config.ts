@@ -25,6 +25,18 @@ export default defineConfig({
       subpath entries must precede the bare alias.
       */
       "@fusion/core/mcp-builtin-servers": resolve(__dirname, "./src/config/mcp-builtin-servers.ts"),
+      /*
+      FNXC:CoreVitestSubpathAlias 2026-11-23-21:15 (RUFU-1132):
+      The same prefix-rewrite rule that forced the entry above also hides `@fusion/core/log-severity-markers`,
+      which `packages/engine/src/logger.ts` imports statically. Core's own node_modules carries no
+      `@fusion/core` self-link (only `packages/engine/node_modules/@fusion/core` exists), so Node's own
+      exports resolution cannot recover the subpath either and the import dies at COLLECTION, taking every
+      core pg suite that reaches engine source with it — `overlap-wait-release-delivered-faces.pg.test.ts`
+      failed with "Cannot find package '@fusion/core/log-severity-markers'" before a single test ran. The
+      engine, cli, and dashboard configs already alias this exact subpath; this file was the outlier.
+      Mirrors `packages/engine/vitest.config.ts`; the subpath entry must stay ABOVE the bare alias.
+      */
+      "@fusion/core/log-severity-markers": resolve(__dirname, "./src/process/log-severity-markers.ts"),
       "@fusion/core": resolve(__dirname, "./src/index.ts"),
       "@fusion/test-utils": resolve(__dirname, "./src/__test-utils__/workspace.ts"),
       "@fusion/plugin-sdk": resolve(__dirname, "../plugin-sdk/src/index.ts"),
