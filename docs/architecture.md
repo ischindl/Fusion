@@ -3485,6 +3485,18 @@ line and never to metadata, and the announcement is bounded per path while the p
 returned on every pass. Nothing in this rule moves, pauses, or closes a card; it only withholds the
 verdict a lane is not able to give.
 
+<!-- FNXC:PlanningRecencyAdmission 2026-11-23-00:13 (RUFU-1168): recorded as an invariant because the failure mode is silent-by-default and the wrong implementation (inverting the shared comparator) looks like the cheap one. -->
+## Bounded planning-recency partition invariant (RUFU-1168)
+
+A project may opt into a **bounded newest-first partition** at the planning-admission seam, so a repair written today is not tried behind every card created before it. The invariant has four clauses, and each is a defect class that has already been paid for elsewhere:
+
+1. **The partition is applied at the seam that picks the winner, not at discovery.** `discoverReadyPlanningTasks` sorts candidates oldest-first, and `ProjectAdmissionCoordinator.admitNext` re-sorts them with `compareAdmissionCandidates`; a partition applied to the discovery list is inert while every sorted-array assertion still passes. `applyPlanningRecencyPartition` therefore runs after that sort, inside `admitNext`, and only for a caller that passes `recencyPartition`.
+2. **`compareTasksByQueueOrder` is never inverted and never gains a direction parameter.** FN-509 made queue order ONE contract shared by core, the PostgreSQL readers, every admission producer/consumer, and the Dashboard, and SQL and TypeScript must produce the same order; the comparator is also read by the file-scope lease dispatch gate and the gridlock detector. A TS-only inversion would silently drift the store mirror and the board and would silently change who wins a contested file-scope lease.
+3. **An operator Boost is immovable to the policy.** The partition is applied only to the suffix following the LAST boosted candidate, so a promoted card can never cross a boosted one. This is the same invariant RUFU-807 holds for the release sweep's starvation-deficit partition, and it is why this window is not a re-introduction of the priority levels FN-509 deleted. Measured before the clause shipped: a boosted card aged 900h lost admission to a 2h-old card.
+4. **Both bounds are real.** The window is clamped to 1-168 hours and the promoted block to 20 candidates per pass, and the aged remainder is returned to exactly its existing order the moment no in-window card remains. An unbounded newest-first rule on a board of hundreds of open cards is the classic starvation generator, and the anti-starvation clause is asserted (`AC2` in `planning-recency-partition.test.ts`) rather than argued.
+
+Default is OFF (`planningRecencyAdmissionEnabled: false`), the policy resolves to `null` for every project that does not opt in, and the identity return (same array reference) makes the off-case provably inert rather than merely equal.
+
 ## Planning admission outcome invariant (RUFU-1069)
 
 The planning-continuation drain reads a bounded window of due rows (`DUE_PLANNING_CONTINUATION_BATCH_LIMIT`, ordered by the owning task's queue rank) every `WORKFLOW_CONTINUATION_POLL_MS`. A row inside that window is re-read on essentially every pass, so what a pass owes a row it examined is the whole difference between a queue that drains and a queue that wedges: an examined row that leaves the pass still `runnable`, with a NULL `retryAfter` and a NULL lease, is re-listed first next time and the rows behind it are never reached.
