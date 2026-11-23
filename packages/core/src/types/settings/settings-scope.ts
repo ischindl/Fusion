@@ -1343,6 +1343,25 @@ export interface ProjectSettings {
    * Max concurrent verification subprocesses (fn_run_verification / merge testCommand builds) across all tasks in this process. Caps stacked monorepo typecheck/build pegging CPU when many tasks are in-progress. Default 1. Raise only on high-core hosts.
    */
   maxConcurrentVerifications?: number;
+  /**
+   * FNXC:PlanningRecencyAdmission 2026-11-23-00:13 (RUFU-1168):
+   * Opt-in: admit cards created inside the recency window BEFORE the aged remainder when planning admission
+   * chooses its winner. Default false, and the whole board keeps today's exact FIFO admission while it is
+   * off. This is ONE bounded partition at the planning-admission seam, not a queue-order inversion:
+   * `compareTasksByQueueOrder` (FN-509, the single contract shared by core, the PostgreSQL readers, every
+   * admission producer/consumer and the Dashboard) is untouched, so the store mirror and the board cannot
+   * drift, and the file-scope lease gate / gridlock detector keep their existing order.
+   * Read only by `ProjectAdmissionCoordinator.admitNext` for the planning lane.
+   */
+  planningRecencyAdmissionEnabled?: boolean;
+  /**
+   * FNXC:PlanningRecencyAdmission 2026-11-23-00:13 (RUFU-1168):
+   * How young a card must be to be promoted by `planningRecencyAdmissionEnabled`, in hours. Clamped to
+   * 1..MAX_RECENCY_WINDOW_HOURS (7 days) at read time, and an absent/unusable value falls back to the code
+   * default rather than to the widest possible window. Together with the bounded partition size this is what
+   * stops the recency rule from becoming the starvation generator it replaces.
+   */
+  planningRecencyWindowHours?: number;
   /** Maximum number of live tasks that hold, or are entering, an execution
    *  checkout. This host CPU/RAM/disk limit does not include checkout-free planning. */
   maxWorktrees: number;

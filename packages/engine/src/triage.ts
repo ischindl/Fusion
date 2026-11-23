@@ -268,6 +268,13 @@ import {
   type AgentSemaphore,
   type CapacityEmptinessProof,
 } from "./concurrency/concurrency.js";
+/*
+FNXC:PlanningRecencyAdmission 2026-11-23-00:13 (RUFU-1168):
+The planning lane is the only caller that opts a project into the bounded newest-first partition, so the
+resolver is imported here and nowhere else. See `concurrency/planning-recency-partition.ts` for why the
+policy is applied at the coordinator seam and never inside FN-509's `compareTasksByQueueOrder`.
+*/
+import { resolvePlanningRecencyPolicy } from "./concurrency/planning-recency-partition.js";
 import { openCapacityAdmissionPass } from "./concurrency/capacity-admission-snapshot.js";
 /* FNXC:TaskFollowUp 2026-09-17-16:10: FN-513 — the bounded source-task context a follow-up's planning session receives. */
 import {
@@ -3530,6 +3537,15 @@ export class TriageProcessor {
           // rootDir is the stable per-project identity held by this processor.
           projectId: this.rootDir,
           maxConcurrent: activeTaskLimit,
+          /*
+          FNXC:PlanningRecencyAdmission 2026-11-23-00:13 (RUFU-1168):
+          A card created in the last N hours is TRIED before the aged remainder when, and only when, the
+          project opted in. `settings` is the same object this poll already resolved for `maxConcurrent`, so
+          the policy and the capacity arithmetic can never disagree about which project they describe. With
+          the setting off this evaluates to `null` and the coordinator's candidate order is byte-identical to
+          yesterday's.
+          */
+          recencyPartition: resolvePlanningRecencyPolicy(settings),
           claimed: async () => (await getFreshClaimSnapshot()).count,
           claimedTaskIds: async () => (await getFreshClaimSnapshot()).ids,
           semaphore: this.options.semaphore,

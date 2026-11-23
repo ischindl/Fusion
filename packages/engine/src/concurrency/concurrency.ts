@@ -15,6 +15,7 @@ import {
   type WorkflowSelectionCache,
 } from "@fusion/core";
 import { isPlanningLive } from "../agents/planning-liveness.js";
+import { applyPlanningRecencyPartition, type PlanningRecencyPolicy } from "./planning-recency-partition.js";
 import { createLogger } from "../logger.js";
 /* RUFU-200: the worktree-capacity count answers the same checkout-emptiness question the lease
    classifier answers, through the SAME registry-shared prover, so admission and the capacity
@@ -335,6 +336,18 @@ export class ProjectAdmissionCoordinator {
     /** One-shot source for callers that do not hold a durable lane registration. */
     refresh?: () => Promise<AdmissionCandidate[]>;
     semaphore?: Pick<AgentSemaphore, "tryAcquire" | "release">;
+    /*
+    FNXC:PlanningRecencyAdmission 2026-11-23-00:13 (RUFU-1168):
+    An OPT-IN bounded newest-first partition applied to the already-sorted candidate list, for the caller that
+    passes it. Omission is the whole compatibility story: no provider passes it, so every existing admission
+    pass (execute, review, merge, and planning for a project that never opted in) is byte-identical.
+    It is applied HERE, after `compareAdmissionCandidates`, and never inside that comparator, because the
+    comparator is FN-509's single chronological contract and is also read by the file-scope lease gate and the
+    gridlock detector. Passing a policy also cannot widen capacity: still at most ONE admission per call.
+    */
+    recencyPartition?: PlanningRecencyPolicy | null;
+    /** Clock injected so the window test is deterministic under fake timers. */
+    recencyNowMs?: number;
   }): Promise<string | undefined> {
     const existing = this.draining.get(params.projectId);
     if (existing) await existing;
@@ -342,10 +355,15 @@ export class ProjectAdmissionCoordinator {
     const drain = (async () => {
       const providers = [...(this.providers.get(params.projectId)?.values() ?? [])];
       if (params.refresh) providers.push({ projectId: params.projectId, refresh: params.refresh });
-      const candidates = (await Promise.all(providers.map((provider) => provider.refresh())))
+      const sortedCandidates = (await Promise.all(providers.map((provider) => provider.refresh())))
         .flat()
         .filter((candidate) => candidate.projectId === params.projectId)
         .sort(compareAdmissionCandidates);
+      const candidates = applyPlanningRecencyPartition(
+        sortedCandidates,
+        params.recencyPartition,
+        params.recencyNowMs ?? Date.now(),
+      );
       // FNXC:ConcurrencyAdmission 2026-08-03-06:41: FN-8453/#2359 requires
       // in-memory handoffs to count until they either become live or are dropped.
       // Persisted task rows lag a fire-and-forget lane start, so omitting these

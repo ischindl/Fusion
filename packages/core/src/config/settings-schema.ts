@@ -615,6 +615,16 @@ export const DEFAULT_PROJECT_SETTINGS = {
   */
   maxConcurrentVerifications: 1,
   /*
+  FNXC:PlanningRecencyAdmission 2026-11-23-00:13 (RUFU-1168):
+  Planning admission is strictly first-in-first-out, so on a board holding hundreds of unplanned cards a
+  repair written today queues behind every older card. These two keys let ONE project opt into a bounded
+  newest-first partition at the planning-admission seam. Default OFF: the key pair is declared (and therefore
+  writable through PROJECT_SETTINGS_KEYS) but inert until an operator turns it on, and turning it back off
+  migrates nothing.
+  */
+  planningRecencyAdmissionEnabled: false,
+  planningRecencyWindowHours: 24,
+  /*
   FNXC:VerificationResourceBound 2026-09-10-03:38:
   Resource bounds complement the count cap; undefined means "inherit the machine-wide global value,
   else the resolver's built-in default". 0 is reserved for "operator disabled this bound", so the
