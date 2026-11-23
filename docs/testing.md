@@ -274,9 +274,25 @@ Mocks that simulate `updateTask` or `moveTask` server responses must return a ta
 
 <!-- FNXC:MergeFixtureStoreSurface 2026-11-08-21:54: RUFU-540 closed a six-case red report whose cause was a fixture store literal that had fallen behind production's store surface. The same drift was still live, unrepaired, in a second fixture, so the class and its repair order are written down here. -->
 
-A merge or self-healing test that hands `runAiMerge`, `aiMergeTask`, or `SelfHealingManager` a hand-rolled store object inherits a silent obligation: every store method production later adds becomes a fixture requirement. Three reads matter today — `getStaleReviewCallbackWaiverReceipts(taskId)` and `getProjectId()` at the merge door, and `workflowDefinitionEpoch()` (`SelfHealingManager`'s per-pass IR cache, RUFU-584).
+<!-- FNXC:MergeFixtureStoreSurface 2026-11-23-02:20 (RUFU-813):
+Two corrections to this section, both from a measured reproduction on the merge-queue pump
+(`merge-queue-drain-delivery-hold.test.ts`), which died on this same door pair without being in the
+sweep that fixed the first two fixtures. First, the obligation is wider than the three callees
+originally named: the door runs BEFORE the merge body, so a fixture that mocks `runAiMerge` outright
+still owes the door's reads, because its own engine resolves admission. Second, the original claim
+that a missing door read comes "naming itself" is true only where the throw escapes to the caller.
+Queue admission wraps the identical resolution in a bare `catch` returning
+`merge gate could not resolve the task workflow` (`project-engine.ts`, the `resolveMergeGateBlocker`
+admission arm), so on that path the defect is silent and the assertion says only "called 0 times".
+The pump fixture's repair itself landed separately in `ac2e79ca30` (RUFU-1148). -->
 
-The failure modes are not equally loud, which is why the drift survives CI. A missing door read throws `store.getStaleReviewCallbackWaiverReceipts is not a function` deep inside the merge, naming itself. A missing `workflowDefinitionEpoch` aborts a self-healing pass inside that pass's own `catch`, so the audited row it should have written never appears and the test fails as a bare `expected false to be true` over an event list — a boolean mismatch with no cause in the assertion.
+A merge or self-healing test inherits a silent obligation the moment any code it drives reaches a production merge door with a hand-rolled store object: every store method production later adds becomes a fixture requirement. The callees that reach a door are `runAiMerge`, `aiMergeTask`, and `SelfHealingManager`, and also any test that builds a real `ProjectEngine` and drives `drainMergeQueue` — the last one even when it mocks the merge body outright, because queue admission resolves before that body is ever called. Three reads matter today — `getStaleReviewCallbackWaiverReceipts(taskId)` and `getProjectId()` at the merge door, and `workflowDefinitionEpoch()` (`SelfHealingManager`'s per-pass IR cache, RUFU-584).
+
+The failure modes are not equally loud, which is why the drift survives CI, and loudness depends on which door asks. A missing door read whose throw escapes names itself, e.g. `store.getStaleReviewCallbackWaiverReceipts is not a function`. A missing door read consumed by queue admission names nothing at all: the admission arm swallows the `TypeError` into the fixed sentence `merge gate could not resolve the task workflow`, the door refuses, and the merge body is never dispatched — so the only thing the test can observe is a call assertion reading `expected "vi.fn()" to be called 1 times, but got 0 times`. A missing `workflowDefinitionEpoch` aborts a self-healing pass inside that pass's own `catch`, so the audited row it should have written never appears and the test fails as a bare `expected false to be true` over an event list — a boolean mismatch with no cause in the assertion.
+
+Detection recipe for the silent form: a `0 times` call assertion in a pump or door test is not evidence about the merge body, it is evidence that admission refused. Read the door's swallowed error before touching the assertion — temporarily widen that `catch` to log the caught value, or assert `typeof store.<seam>` at the top of the resolution — then diff the fake against the door's store reads. Expect more than one gap: the reads are sequential, so `getProjectId` throws first and the waiver-ledger read behind it stays invisible until the first is answered.
+
+The vacuity consequence is the more expensive half of the silent form. A refusal makes every `expect(mergeBody).not.toHaveBeenCalled()` case pass while the pump admits nothing at all, so those cases silently stop testing the refusal arm they name and start testing the fixture's own gap. That makes the file's positive control case the load-bearing witness: if it is red, no `not.toHaveBeenCalled()` in the same file is evidence of anything, and a green one proves the refusal cases actually reached the arm under test.
 
 Repair order, per the standing "fix at the shared fixture factory" rule:
 

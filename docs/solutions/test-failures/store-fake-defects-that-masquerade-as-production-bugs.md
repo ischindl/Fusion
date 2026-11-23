@@ -44,6 +44,7 @@ the things that matter.
 | 4 | `logEntry: vi.fn()` returns `undefined` | Sweep appeared to match only one column | Production does `await store.logEntry(...).catch(...)`; `.catch` on `undefined` throws and aborts the loop after its first item |
 | 5 | Harness lets `poll()` reach the real `specifyTask` | **Suite exit code 1 with every test green** | Real agent path threw *asynchronously*, after the assertions had passed |
 | 6 | `updateTask: vi.fn()` returns `undefined` | Branch under test "did not run" | Same as #4 — `.catch` on a non-promise |
+| 7 | Fake store omits a seam the merge door reads unconditionally | `expected "vi.fn()" to be called 1 times, but got 0 times`, plus three sibling cases that stayed green and proved nothing | The door swallowed the `TypeError` into a fixed blocker sentence and refused; see RUFU-813 below |
 
 Defects 4 and 6 are the same shape, found a week apart, because nothing prevented
 the second.
@@ -181,6 +182,47 @@ throwing before its renamed-lane assertion. The merge-queue-peek addition was
 
 See `dead-vi-mock-specifiers-fail-silently.md` for the related case where a mock
 factory is unwired rather than a store fake being incomplete.
+
+## RUFU-813: a door seam the door's own `catch` hides
+
+Defect 7 is this class's first *silent* member, and the reason it is worse than the other six.
+
+`merge-queue-drain-delivery-hold.test.ts` builds a real `ProjectEngine` over its own `TaskStore`-typed
+fake and mocks `runAiMerge` outright. When `FN-9429` (`6e4ab56f44`) made pre-merge admission read the
+stale-review waiver ledger unconditionally, and while `getProjectId()` sat unguarded beside it, the
+fixture began to fail — two cases red with `expected "vi.fn()" to be called 1 times, but got 0 times`.
+
+Nothing in that output mentions a missing method, because the throw never escapes. Queue admission
+resolves the gate inside a bare `catch` that returns the fixed sentence
+`merge gate could not resolve the task workflow`; the door refuses, the merge body is never dispatched,
+and the only observable fact is a call count of zero. The fixture's own header claimed the refusal came
+from the delivery-hold arm. For three of its four cases that claim was false at the time they were green:
+the pump admitted nothing, so each `expect(runAiMerge).not.toHaveBeenCalled()` was satisfied by the
+fixture gap rather than by the arm it named.
+
+Why this is the expensive variant of defects 1 and 2: a fake that makes a test *red* gets debugged, and
+the debugging finds the fake. A fake that makes a test *green for the wrong reason* is never revisited,
+and the safety net it appears to provide — "the merge pump refuses a card whose delivery is unproven" —
+protects nothing while reporting success on the path to an irreversible merge. The positive control case
+is the only thing that distinguishes the two states, which is why a control that goes red must be read
+as "admission refused", never as "the merge body broke".
+
+The reproduction that makes the hidden cause visible, in order of cost:
+
+1. Grep the fake for each store read the door performs, rather than for the symbol the assertion names.
+2. Temporarily widen the door's `catch` to log the caught value; the `TypeError` names the seam and its
+   call-site line. Revert the probe, do not commit it.
+3. Expect a second gap behind the first. The reads are sequential, so `getProjectId` throws first and the
+   ledger read behind it stays invisible until the first is answered — settle each method separately and
+   re-run between them.
+
+Provenance note: the fixture repair itself landed independently in `ac2e79ca30` (RUFU-1148), whose scope
+was a different subject and which carried no documentation. RUFU-813 measured the repair already present,
+refused to invent a rival diff, and delivered the missing record plus an experimental proof that the
+swallowed cause is what the two named lines actually prevent.
+
+See `docs/testing.md` → "Merge fixtures must answer production's current store surface" for the door list,
+the repair order, and the detection recipe.
 
 ## Related
 
