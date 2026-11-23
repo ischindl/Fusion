@@ -373,6 +373,113 @@ describe("extractFileScope", () => {
     const prompt = "# Task\n\n## Steps\n### Step 1\n";
     expect(extractFileScope(prompt)).toEqual([]);
   });
+
+  /*
+  FNXC:FileScopeSharedReader 2026-11-23-11:48 (RUFU-960):
+  Symptom parity battery. The three shapes below are the operator's own measurement of the defect
+  (2026-11-11T16:52Z, branch fusion/rufu-600, tip 5fe30b779b, one node call over the merger's old
+  bullet regex): the dash-annotated row yielded ZERO patterns while the store seam yielded its path.
+  Each case calls BOTH surfaces on the identical input string and compares, so the parity is a
+  measured fact and not a restatement of the delegation. The literal `expected` beside each parity
+  assertion is what stops the parity test from passing on two empty answers.
+  */
+  const operatorLineShapes: ReadonlyArray<{ shape: string; bullet: string; expected: string[] }> = [
+    { shape: "a clean bullet", bullet: "- `packages/core/src/x.ts`", expected: ["packages/core/src/x.ts"] },
+    { shape: "a parenthesized annotation", bullet: "- `packages/a.ts` (new artifact)", expected: ["packages/a.ts"] },
+    { shape: "a dash annotation", bullet: "- `packages/a.ts` -- see `packages/b.ts`", expected: ["packages/a.ts"] },
+  ];
+
+  for (const { shape, bullet, expected } of operatorLineShapes) {
+    it(`agrees with the shared store seam on ${shape}`, () => {
+      const prompt = ["# Task: RUFU-960", "", "## File Scope", "", bullet, "", "## Steps", ""].join("\n");
+      expect(extractFileScope(prompt)).toEqual(core.extractEffectiveWriteScopeFromPrompt(prompt));
+      expect(extractFileScope(prompt)).toEqual(expected);
+    });
+  }
+
+  /*
+  FNXC:FileScopeSharedReader 2026-11-23-11:48 (RUFU-960):
+  Section-branch parity. The merger's reader used to open the section on a heading PREFIX match and
+  break only on a two-hash heading, so `## File Scope Notes` opened a section and `# Done` did not
+  close one; it was also fence-blind and kept harvesting after every later section. Every case below
+  asserts the merger reader AND the store seam return the same set, plus the literal answer, so a
+  regression cannot satisfy parity by returning nothing on both sides.
+  */
+  const sectionShapes: ReadonlyArray<{ shape: string; prompt: string; expected: string[] }> = [
+    {
+      shape: "a fenced block carrying a fake File Scope heading",
+      prompt: [
+        "# Task: RUFU-960", "", "```md", "## File Scope", "", "- `packages/bogus/inside-fence.ts`", "```", "",
+        "## File Scope", "", "- `packages/engine/src/real.ts`", "", "## Steps",
+      ].join("\n"),
+      expected: ["packages/engine/src/real.ts"],
+    },
+    {
+      shape: "a second File Scope section later in the document",
+      prompt: [
+        "## File Scope", "", "- `packages/engine/src/first.ts`", "", "## File Scope", "", "- `packages/bogus/second.ts`",
+      ].join("\n"),
+      expected: ["packages/engine/src/first.ts"],
+    },
+    {
+      shape: "a suffixed heading that is not the section",
+      prompt: [
+        "## File Scope Notes", "", "- `packages/bogus/suffixed-heading.ts`", "", "## File Scope", "",
+        "- `packages/engine/src/real.ts`", "", "## Steps",
+      ].join("\n"),
+      expected: ["packages/engine/src/real.ts"],
+    },
+    {
+      shape: "a single-hash heading that ends the section",
+      prompt: [
+        "## File Scope", "", "- `packages/engine/src/real.ts`", "", "# Done", "", "- `packages/bogus/after-heading.ts`",
+      ].join("\n"),
+      expected: ["packages/engine/src/real.ts"],
+    },
+    {
+      shape: "a three-hash sub-heading that stays inside the section",
+      prompt: [
+        "## File Scope", "", "- `packages/engine/src/first.ts`", "", "### Sub-list", "",
+        "- `packages/engine/src/second.ts`", "", "## Steps",
+      ].join("\n"),
+      expected: ["packages/engine/src/first.ts", "packages/engine/src/second.ts"],
+    },
+    {
+      shape: "a duplicate declaration across two lines",
+      prompt: ["## File Scope", "", "- `packages/engine/src/real.ts`", "", "- `packages/engine/src/real.ts`", "", "## Steps"].join("\n"),
+      expected: ["packages/engine/src/real.ts"],
+    },
+    {
+      shape: "a bare, unbackticked bullet, which declares nothing",
+      prompt: ["## File Scope", "", "- packages/bogus/bare-bullet.ts", "", "- `packages/engine/src/real.ts`", "", "## Steps"].join("\n"),
+      expected: ["packages/engine/src/real.ts"],
+    },
+    {
+      shape: "prose-only bullets, which declare nothing",
+      prompt: ["## File Scope", "", "- Read the notifier before touching the retry guard.", "", "## Steps"].join("\n"),
+      expected: [],
+    },
+    {
+      shape: "an exclude-context line that removes the entry under it",
+      prompt: [
+        "## File Scope", "", "- `packages/engine/src/real.ts`", "", "**Non-goals**", "",
+        "- `packages/bogus/non-goal.ts`", "", "## Steps",
+      ].join("\n"),
+      expected: ["packages/engine/src/real.ts"],
+    },
+    {
+      shape: "a fusion-metadata path, which the classifier excludes",
+      prompt: ["## File Scope", "", "- `.fusion/**`", "", "- `packages/engine/src/real.ts`", "", "## Steps"].join("\n"),
+      expected: ["packages/engine/src/real.ts"],
+    },
+  ];
+
+  for (const { shape, prompt, expected } of sectionShapes) {
+    it(`agrees with the shared store seam around ${shape}`, () => {
+      expect(extractFileScope(prompt)).toEqual(core.extractEffectiveWriteScopeFromPrompt(prompt));
+      expect(extractFileScope(prompt)).toEqual(expected);
+    });
+  }
 });
 
 
@@ -451,6 +558,97 @@ describe("validateDiffScope", () => {
     const result = await validateDiffScope(store, "FN-100", diffStat);
     expect(result.outOfScopeFiles).toHaveLength(0);
     expect(result.warnings).toHaveLength(0);
+  });
+
+  /*
+  FNXC:FileScopeSharedReader 2026-11-23-11:48 (RUFU-960):
+  Merge-level symptom case. Pre-fix the annotated bullet below matched none of the merger's private
+  bullet regex, so `extractFileScope` returned an empty list, `validateDiffScope` hit its zero-pattern
+  early return, and this diff was never evaluated at all - no out-of-scope file was reported for a
+  card whose declaration covered only the first file. Post-fix the annotated declaration is honored:
+  the declared file is in scope and the genuinely undeclared one is reported.
+  */
+  const annotatedDeclarationPrompt = [
+    "# Task: RUFU-960",
+    "",
+    "## File Scope",
+    "",
+    "- `packages/engine/src/usage.ts` -- the component this card rewrites",
+    "",
+    "## Steps",
+  ].join("\n");
+
+  const annotatedDeclarationDiff = [
+    " packages/engine/src/usage.ts          | 20 ++--",
+    " packages/dashboard/app/Undeclared.tsx | 527 ---",
+    " 2 files changed, 10 insertions(+), 537 deletions(-)",
+  ].join("\n");
+
+  it("honors an annotated declaration and reports the genuinely undeclared file", async () => {
+    const store = {
+      getTask: vi.fn().mockResolvedValue({ prompt: annotatedDeclarationPrompt }),
+    } as unknown as TaskStore;
+
+    const result = await validateDiffScope(store, "RUFU-960", annotatedDeclarationDiff);
+
+    expect(result.outOfScopeFiles).not.toContain("packages/engine/src/usage.ts");
+    expect(result.outOfScopeFiles).toEqual(["packages/dashboard/app/Undeclared.tsx"]);
+    expect(result.largeOutOfScopeDeletions).toEqual([{ file: "packages/dashboard/app/Undeclared.tsx", deletions: 527 }]);
+  });
+
+  it("blocks the merge in strict mode off the annotated declaration it now honors", async () => {
+    const store = {
+      getTask: vi.fn().mockResolvedValue({ prompt: annotatedDeclarationPrompt }),
+    } as unknown as TaskStore;
+
+    await expect(validateDiffScope(store, "RUFU-960", annotatedDeclarationDiff, true))
+      .rejects.toThrow(/Scope enforcement failed/);
+  });
+
+  /*
+  FNXC:FileScopeSharedReader 2026-11-23-11:48 (RUFU-960):
+  Accepted delta 2, pinned rather than wished away. A bare (unbackticked) bullet declares nothing on
+  the shared harvest, so in a section that mixes backticked and bare bullets the bare-only file now
+  counts out of scope: a warning the old merger rule never emitted, and under `strictScopeEnforcement`
+  (default false) a refusal. That verdict is now identical to what the squash scope gate already
+  decides for the same declaration.
+  */
+  it("treats a bare-only-declared file as out of scope in a mixed section (accepted delta)", async () => {
+    const store = {
+      getTask: vi.fn().mockResolvedValue({
+        prompt: [
+          "## File Scope",
+          "",
+          "- `packages/engine/src/usage.ts`",
+          "- packages/dashboard/app/Undeclared.tsx",
+          "",
+          "## Steps",
+        ].join("\n"),
+      }),
+    } as unknown as TaskStore;
+
+    const result = await validateDiffScope(store, "RUFU-960", annotatedDeclarationDiff);
+    expect(result.outOfScopeFiles).toEqual(["packages/dashboard/app/Undeclared.tsx"]);
+    expect(result.warnings.join("\n")).toContain("SCOPE WARNING");
+  });
+
+  /*
+  FNXC:FileScopeSharedReader 2026-11-23-11:48 (RUFU-960):
+  The sibling control for the remediation lane's narrowing (accepted delta 3, asserted in
+  __tests__/review-gated-remediation-steps.test.ts). The SAME all-bare declaration that makes the
+  remediation derivation refuse its candidate is a silent skip HERE, because an empty declared list
+  is this surface's "nothing was promised" signal. Recording both dispositions in the same change is
+  the point: one declared list, two deliberate dispositions.
+  */
+  it("stays silent when the only declaration is bare bullets (empty list is a skip here)", async () => {
+    const store = {
+      getTask: vi.fn().mockResolvedValue({
+        prompt: ["## File Scope", "", "- packages/dashboard/app/Undeclared.tsx", "", "## Steps"].join("\n"),
+      }),
+    } as unknown as TaskStore;
+
+    const result = await validateDiffScope(store, "RUFU-960", annotatedDeclarationDiff);
+    expect(result).toEqual({ warnings: [], outOfScopeFiles: [], largeOutOfScopeDeletions: [] });
   });
 });
 

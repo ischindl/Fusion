@@ -1159,6 +1159,18 @@ KNOWN FOLLOW-UP: the FN-4343 per-step end-of-step scope-leak invariant (and its 
 
 > **Known follow-up (not yet on the graph path):** The original FN-4343 per-step invariant ran after each successful prompt-mode pre-merge workflow step under the legacy `runWorkflowSteps` loop. That loop was deleted in the graph-native cutover, and this per-step invariant has **not yet been replicated** on the optional-group graph path. The `workflowStepScopeEnforcement` setting (`"block"` / `"warn"` / `"off"`, default `"block"`) is still declared and round-trips, but the graph executor does not currently enforce it per step. Merge-time File Scope enforcement (`FileScopeViolationError` and squash/file-scope overlap) runs at unified AI-merge `landOneRepo` before landing, so off-scope writes are still caught at merge.
 
+<!--
+FNXC:FileScopeSharedReader 2026-11-23-13:00 (RUFU-960):
+Merge-time File Scope enforcement and the review/verification remediation derivation used to disagree
+about what a card declared, because the merger kept its own private `## File Scope` line rule. Measured
+before the fix: a bullet annotated after the closing backtick (`- \`packages/a.ts\` -- see \`packages/b.ts\``)
+yielded zero patterns to the merger while the store parser yielded its path. One shared reader now
+serves every consumer; the paragraph below is the contract, and the accepted deltas are listed so a
+future author reads them as decided rather than as drift.
+-->
+
+**One declared-scope reader, three dispositions (RUFU-960).** The merger now reads a card's declared scope through the same shared harvest the store parser uses (`extractEffectiveWriteScopeFromPrompt` in `@fusion/core`), so the merge-time diff-scope check, the squash/file-scope invariant, and the review/verification named-remediation derivation cannot disagree about what a card declared. A `## File Scope` bullet that is not a leading backticked path declares nothing on any of them: the diff-scope check and the squash invariant read an empty declared list as "no declared scope" and skip, while `partitionConflictsByFileScope` reads it as everything-in-scope and the named-remediation derivation reads it as an empty scope and declines the candidate as upstream work (Verification releases non-blocking with no fix steps, Code Review gets its generic fileless fallback). Sharing the reader is what makes the declared list identical; it deliberately does not make those dispositions identical. The four shapes whose declared list changed when the merger adopted the shared reader are pinned by tests in `packages/engine/src/__tests__/merger-diff-scope.test.ts` and `review-gated-remediation-steps.test.ts`: a bare unbackticked bullet declares nothing; a section mixing backticked and bare bullets now counts the bare-only file out of scope (a new warning, and under `strictScopeEnforcement` a new refusal); such a shrunken declaration narrows named remediation as just described; and paths the shared classifier excludes, `.fusion/**` metadata evidence plus any bullet under an exclude or read-only context line, are no longer scope entries.
+
 The original (legacy) invariant evaluated files newly touched by a prompt-mode pre-merge step (committed delta plus uncommitted working-tree edits):
 
 - If declared `## File Scope` was empty, the invariant was skipped.

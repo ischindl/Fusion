@@ -113,6 +113,21 @@ export function deriveRemediationSteps(input: DeriveRemediationStepsInput): Deri
     const filePath = candidate.filePath ? normalized(candidate.filePath) : undefined;
     const insideConfirmedRepository = Boolean(filePath) && confirmedRepositories.some((repository) =>
       filePath === repository || filePath?.startsWith(`${repository}/`));
+    /*
+    FNXC:FileScopeSharedReader 2026-11-23-11:48 (RUFU-960):
+    Companion note to the delegation in merge/merger-file-scope.ts, where `extractFileScope` now reads
+    the declared list through the shared core harvest. No expression below changed; this records what
+    an empty `declaredScope` means ON THIS LANE, because it is not a skip. An empty list makes
+    `matchesScope` false for every path, so the clause contributes nothing and a candidate file that is
+    neither in `changedFiles` nor inside a confirmed repository falls into `outOfScope`, which the
+    appender disposes of per gate: the Verification gate gets no named fix steps and releases as
+    non-blocking, and the Code Review gate publishes its generic fileless fallback instead of the named
+    step. Three other consumers of the same declared list skip when it is empty; this one refuses, and
+    that difference is deliberately left alone. It also means a non-canonical bullet shape (a bare
+    unbackticked path, or a path the shared classifier excludes) now reaches this branch, where the
+    merger's old private regex used to harvest it. See the four accepted deltas in the FNXC note above
+    `extractFileScope`.
+    */
     const allowed = !filePath || matchesScope(filePath, declaredScope) || changedFiles.has(filePath) || insideConfirmedRepository;
     if (!allowed) {
       outOfScope.push({ filePath, detail: candidate.detail });

@@ -1,0 +1,7 @@
+---
+"@runfusion/fusion": patch
+---
+
+summary: Merge and review scope checks now agree on what a card's File Scope declares.
+category: fix
+dev: The merger's private `## File Scope` line parser is replaced by a delegation to the shared core harvest (`extractEffectiveWriteScopeFromPrompt`), the same function the store's `parseFileScopeFromPrompt` already returns, so the diff-scope warning, the squash/file-scope invariant, and the review/verification named-remediation derivation read one declared list. Four accepted deltas follow from adopting that reader. (1) A bare unbackticked bullet declares nothing, so a declared list can shrink toward empty; on the three scope-check surfaces that only ever widens a skip. (2) In a section that mixes backticked and bare bullets, a file declared only as a bare bullet now counts out of scope: a new scope warning and, under `strictScopeEnforcement` (default false), a new merge refusal, which is the verdict the squash invariant already reached. (3) Named remediation is narrowed for any declaration that shrinks: a review or verification candidate whose file is neither in `task.modifiedFiles` nor inside a confirmed repository is refused as upstream work, so Verification releases with no fix steps and Code Review gets its generic fileless fallback instead of the named step. (4) Paths the shared classifier excludes are no longer scope entries for the merger: `.fusion/**` metadata evidence and any bullet under an exclude or read-only context line. No public export was removed; `extractFileScope` keeps its name and signature.

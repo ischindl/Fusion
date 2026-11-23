@@ -98,6 +98,97 @@ describe("deriveRemediationSteps", () => {
     expect(fallback.steps).toHaveLength(1);
     expect(fallback.steps[0].name).toBe("Fix: Fix failing buildCommand");
   });
+
+  /*
+  FNXC:FileScopeSharedReader 2026-11-23-11:48 (RUFU-960):
+  This lane is the second production consumer of the declared File Scope list, and it is the ONLY one
+  for which an empty declared list is not a skip: emptiness drops the `matchesScope` clause from the
+  `allowed` disjunction, so a candidate that is neither in `changedFiles` nor inside a confirmed
+  repository is refused as upstream work. Because RUFU-960 routes the declared list through the shared
+  core harvest, the shapes below are now decided the same way the board decides them. Each case names
+  its pre-fix verdict, since on this lane the change moves a real disposition rather than silence.
+  */
+  it("honors a dash-annotated declaration and gives the finding its named fix step (symptom)", () => {
+    const prompt = "## File Scope\n- `src/guard.ts` -- the retry guard\n";
+    const result = deriveRemediationSteps({
+      ...base, gate: "Code Review", prompt,
+      findings: [{ id: "annotated", title: "wrong guard", body: "Reverse the guard", filePath: "src/guard.ts", severity: "critical" }],
+    });
+
+    expect(result.outOfScope).toEqual([]);
+    expect(result).not.toHaveProperty("reason");
+    expect(result.steps).toHaveLength(1);
+    expect(result.steps[0]).toMatchObject({ name: "Fix: wrong guard", remediation: { filePath: "src/guard.ts" } });
+  });
+
+  it("harvests only the annotated path, not the annotation, when it refuses the annotation's file", () => {
+    // No-widening control for the delegation: the annotation names a real second path, and the shared
+    // harvest declares only the leading one, so that path stays outside scope exactly as it was while
+    // the private rule harvested nothing at all.
+    const prompt = "## File Scope\n- `packages/engine/src/guard.ts` -- see `packages/dashboard/app/Legacy.tsx`\n";
+    const result = deriveRemediationSteps({
+      ...base, gate: "Code Review", prompt,
+      findings: [{ id: "annotation", title: "legacy guard", body: "Outside the declaration", filePath: "packages/dashboard/app/Legacy.tsx", severity: "critical" }],
+    });
+
+    expect(result).toMatchObject({ steps: [], reason: "upstream-out-of-scope" });
+    expect(result.outOfScope).toEqual([{ filePath: "packages/dashboard/app/Legacy.tsx", detail: "Outside the declaration" }]);
+  });
+
+  it("refuses a candidate whose only declaration is a bare bullet (accepted narrowing)", () => {
+    // Pre-fix the merger's private regex harvested `src/guard.ts` here and the step was created. The
+    // shared harvest treats a bare bullet as prose, so the declared list is empty and this lane
+    // refuses; the SAME input stays silent on the diff-scope surface, asserted in
+    // __tests__/merger-diff-scope.test.ts. The appender widens PROMPT.md only for accepted steps, so
+    // this file is never written back.
+    const result = deriveRemediationSteps({
+      ...base, gate: "Code Review", prompt: "## File Scope\n- src/guard.ts\n",
+      findings: [{ id: "bare", title: "bare guard", body: "Declared without backticks", filePath: "src/guard.ts", severity: "critical" }],
+    });
+
+    expect(result).toMatchObject({ steps: [], reason: "upstream-out-of-scope" });
+    expect(result.outOfScope).toEqual([{ filePath: "src/guard.ts", detail: "Declared without backticks" }]);
+  });
+
+  it("treats classifier-excluded declarations as no scope entry on this lane (accepted exclusion delta)", () => {
+    // Pre-fix both private-rule harvests kept `.fusion/**` and the exclude-context bullet, so both
+    // findings below got a named fix step. The classifier refuses each: `.fusion/` paths are metadata
+    // evidence, and a bullet under an exclude line is context, not a write target.
+    const fusion = deriveRemediationSteps({
+      ...base, gate: "Code Review", prompt: "## File Scope\n- `packages/engine/src/**`\n- `.fusion/**`\n",
+      findings: [{ id: "fusion", title: "metadata write", body: "Fusion metadata is evidence", filePath: ".fusion/tasks/RUFU-960/notes.md", severity: "critical" }],
+    });
+    expect(fusion).toMatchObject({ steps: [], reason: "upstream-out-of-scope" });
+    expect(fusion.outOfScope).toEqual([{ filePath: ".fusion/tasks/RUFU-960/notes.md", detail: "Fusion metadata is evidence" }]);
+
+    const excludedContext = deriveRemediationSteps({
+      ...base, gate: "Code Review",
+      prompt: ["## File Scope", "- `packages/engine/src/guard.ts`", "", "Do not edit generated files:", "- `packages/dashboard/app/generated.ts`", ""].join("\n"),
+      findings: [{ id: "gen", title: "hand edit", body: "Generated output", filePath: "packages/dashboard/app/generated.ts", severity: "critical" }],
+    });
+    expect(excludedContext).toMatchObject({ steps: [], reason: "upstream-out-of-scope" });
+    expect(excludedContext.outOfScope).toEqual([{ filePath: "packages/dashboard/app/generated.ts", detail: "Generated output" }]);
+
+    // The exclude line is the whole difference: the identical bullet without it declares the file.
+    const withoutExcludeLine = deriveRemediationSteps({
+      ...base, gate: "Code Review",
+      prompt: ["## File Scope", "- `packages/engine/src/guard.ts`", "- `packages/dashboard/app/generated.ts`", ""].join("\n"),
+      findings: [{ id: "gen", title: "hand edit", body: "Generated output", filePath: "packages/dashboard/app/generated.ts", severity: "critical" }],
+    });
+    expect(withoutExcludeLine.outOfScope).toEqual([]);
+    expect(withoutExcludeLine.steps).toHaveLength(1);
+  });
+
+  it("keeps the changedFiles clause of the disjunction working beside the shared declared list", () => {
+    const result = deriveRemediationSteps({
+      ...base, gate: "Code Review", prompt: "## File Scope\n- `src/declared.ts`\n", changedFiles: ["src/touched.ts"],
+      findings: [{ id: "touched", title: "touched file", body: "Already modified by this card", filePath: "src/touched.ts", severity: "critical" }],
+    });
+
+    expect(result.outOfScope).toEqual([]);
+    expect(result.steps).toHaveLength(1);
+    expect(result.steps[0]).toMatchObject({ name: "Fix: touched file", remediation: { filePath: "src/touched.ts" } });
+  });
 });
 
 describe("review remediation release and fallback policy", () => {

@@ -4267,6 +4267,14 @@ export async function applyLayer3ConflictScopePartition(params: {
  *
  * When `strict` is true, throws an error on scope violations instead of
  * just returning warnings (hard guardrail that blocks merge).
+ *
+ * FNXC:FileScopeSharedReader 2026-11-23-11:48 (RUFU-960): the declared list comes from
+ * `extractFileScope`, which delegates to the one shared core harvest, the same function
+ * `store.parseFileScopeFromPrompt` returns (`extractEffectiveWriteScopeFromPrompt`). So this surface,
+ * the squash scope gate, and the review/verification remediation derivation in
+ * `executor/derive-remediation-steps.ts` (the second consumer of that same function) cannot disagree
+ * about what a card declared. Do not add a second File Scope rule here or in
+ * `merge/merger-file-scope.ts`.
  */
 
 

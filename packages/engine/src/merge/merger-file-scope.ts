@@ -4,6 +4,7 @@
  * Re-exported from merger.ts for stable public/test import paths.
  */
 import type { Task, TaskStore } from "@fusion/core";
+import { extractEffectiveWriteScopeFromPrompt } from "@fusion/core";
 import { promisify } from "node:util";
 import { exec } from "node:child_process";
 import { matchGlob } from "./merger-glob.js";
@@ -55,27 +56,57 @@ export function parseDiffStat(diffStat: string): DiffFileEntry[] {
   return entries;
 }
 
-/**
- * Extract the `## File Scope` section from a PROMPT.md string.
- * Returns an array of file/glob patterns (lines starting with `- \``).
- */
+/*
+FNXC:FileScopeSharedReader 2026-11-23-11:48 (RUFU-960):
+This function used to own a private `## File Scope` line rule, and that rule disagreed with the one
+the store parser uses. Measured by the operator on 2026-11-11T16:52Z on branch `fusion/rufu-600` at
+tip `5fe30b779b`, one node call over the old regex: a dash-annotated bullet
+`- \`packages/a.ts\` -- see \`packages/b.ts\`` harvested ZERO patterns, a parenthesized annotation
+`- \`packages/a.ts\` (new artifact)` harvested `packages/a.ts`, and a clean bullet harvested its
+path. The store seam read the same three lines and returned the path for all three. Two readers, one
+declaration, exactly the drift class RUFU-494 removed at five other sites (validation,
+classification, sanitize, and the two dedupe seams); this reader survived because RUFU-494's own file
+scope listed this module only as a consumer to keep green, never as a file it edited.
+
+There are exactly two production consumers, on two different lanes, both reached through this name:
+`validateDiffScope` (merger.ts, the merge-time diff-scope warning plus its strict-mode refusal) and
+`deriveRemediationSteps` (executor/derive-remediation-steps.ts, the Code Review / Verification named
+fix work). `enforceSquashFileScopeInvariant` never used this function: it reads the store seam
+`store.parseFileScopeFromPrompt`, so the two merger surfaces disagreed with each other as well.
+
+Why `extractEffectiveWriteScopeFromPrompt` and not the lower-level `extractFileScopeTokens`: that
+function is literally what the store seam returns (`parseFileScopeFromPromptImpl` in
+core/task-store/task-artifacts-ops.ts ends `return extractEffectiveWriteScopeFromPrompt(content);`)
+and `triage.ts` already delegates to it, so delegating here makes every consumer share ONE declared
+list by construction instead of by luck. Choosing the token seam would re-create the drift one level
+down, skipping the classifier's exclusions.
+
+Delegation equalizes the DECLARED LIST. It deliberately does not equalize each consumer's disposition
+of an empty declared list, and none of those four dispositions was edited here: `validateDiffScope`
+skips (merger.ts, the zero-pattern early return), `assertSquashOverlapsFileScope` skips unless a
+workspace `forceViolation` was authored, `partitionConflictsByFileScope` treats every conflict as
+in-scope, and `deriveRemediationSteps` does NOT skip, because emptiness removes the `matchesScope`
+clause from its `allowed` disjunction and the candidate is refused as upstream work.
+
+Four accepted deltas, each pinned by a test (the direction of the fix is the fifth, tested case: an
+annotated bullet now declares its path on BOTH lanes):
+1. A bare, unbackticked bullet declares nothing. On the three skip surfaces that is strictly less
+   enforcement, never a new refusal; on the remediation lane it is delta 3.
+2. In a section mixing backticked and bare bullets, a bare-only-declared file now counts out of scope:
+   a new warning, and under `strictScopeEnforcement` (default false) a new refusal. That verdict now
+   matches what the squash gate already decides for the same declaration.
+3. Remediation-lane narrowing. For a declaration that shrinks, a review or verification candidate whose
+   file is not in `task.modifiedFiles` and not inside a confirmed repository is refused as upstream
+   work: the Verification gate gets no named fix steps and releases as non-blocking, the Code Review
+   gate publishes its generic fileless fallback instead of the named step, and because the appender
+   widens PROMPT.md only for accepted steps, the refused file is never written back.
+4. The shared classifier's exclusions now apply to the merger too: entries on a line the
+   include/exclude/conditional state machine classifies `read-only-context`, `forbidden-or-non-goal`
+   or `wrong-worktree-safeguard`, plus `.fusion/**`, `*.resolved`, route/action tokens and duplicates.
+   The old regex harvested all of those.
+*/
 export function extractFileScope(promptContent: string): string[] {
-  const lines = promptContent.split("\n");
-  const patterns: string[] = [];
-  let inScope = false;
-  for (const line of lines) {
-    if (/^##\s+File Scope/.test(line)) {
-      inScope = true;
-      continue;
-    }
-    if (inScope && /^##\s/.test(line)) break; // next section
-    if (inScope) {
-      // Match "- `path/to/file`" or "- path/to/file"
-      const m = line.match(/^-\s+`?([^`\s]+)`?\s*(?:\(.*\))?\s*$/);
-      if (m) patterns.push(m[1]);
-    }
-  }
-  return patterns;
+  return extractEffectiveWriteScopeFromPrompt(promptContent);
 }
 
 /**
