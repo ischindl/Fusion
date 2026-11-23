@@ -187,9 +187,22 @@ route's 2 MiB parser can return JSON 413/400 errors; other routes retain raw-bod
 ## Large text JSON parsing
 
 `server.ts` preserves raw bodies and selects a finite parser before metrics, authentication, and
-all API registrars. The default remains 100 KiB. Only `POST /api/chat/sessions/:id/messages` and
-`POST /api/chat/rooms/:id/messages` (including optional trailing slashes) receive a 2 MiB JSON
-limit. Multipart requests on those paths are not parsed by `express.json()` and continue to Multer.
+all API registrars. Every tier is a named numeric byte constant, and the same constant that
+enforces a tier is the number its size refusal reports (body-parser's string forms are binary
+multipliers: "100kb" is 102400 and "5mb" is 5242880). The default remains 100 KiB (102,400
+bytes). Enlarged tiers, all selected on the undecoded query-free `req.path`:
+
+- `POST /api/chat/sessions/:id/messages`, `POST /api/chat/rooms/:id/messages` (replacement
+  compaction payloads) and the task message/steer routes (including optional trailing slashes)
+  receive a 2 MiB (2,097,152 byte) JSON limit. Multipart requests on those paths are not parsed
+  by `express.json()` and continue to Multer.
+- `POST /api/planning/start-streaming` (GitHub image capture) receives 5 MiB (5,242,880 bytes).
+- Workflow writes - `POST /api/workflows`, `POST /api/workflows/import`,
+  `POST /api/workflows/validate`, and single-segment `PATCH /api/workflows/:id` - receive 2 MiB
+  (RUFU-849: a byte-faithful clone of the built-in coding lane serializes to roughly 125 KiB, so
+  the product's own export-to-import round trip has to survive; `POST /api/workflows/design`, the
+  `setting-values`/`prompt-overrides` subroutes, GET/export, DELETE, and every other workflow
+  neighbor keep the 100 KiB default).
 
 Only non-empty `POST /api/tasks/:id/files/{*filepath}` and generic
 `POST /api/files/{*filepath}` saves receive `6 * MAX_FILE_SIZE + 1024` bytes (6,292,480 bytes).
@@ -199,8 +212,16 @@ the extra 1 KiB covers object framing. `/api/files/mkdir` and literal terminal `
 selector uses query-free, undecoded `req.path`, so an encoded filepath such as `src%2Fcopy` remains
 a generic save rather than an operation.
 
+A size refusal is self-describing: `{ "error": "payload-too-large", "limitBytes": ..., "route":
+"<METHOD> <query-free req.path>", "message": ... }`. Parsing precedes routing, so the response
+names both the enforced tier limit and the offending route - a bare `payload-too-large` left
+authors unable to attribute the refusal to a tier (RUFU-849). The route-scoped voice handler
+keeps its own two-key `{ error, limitBytes }` shape.
+
 The roughly 6 MiB file envelope is a deliberate exact-route trade-off: Express warns that larger
 bodies consume memory and can add latency. It is not derived from model context windows, because
 HTTP parsing precedes model selection, bytes are not tokens, and model context also includes
 history, system/tool input, reasoning, and output. GitHub raw webhook parsing stays first;
-Voice keeps its route-owned 2 MiB parser and Planning keeps its route-owned 5 MiB parser.
+Voice keeps its route-owned 2 MiB parser and Planning keeps its route-owned 5 MiB parser. Every
+tier is explicit and finite (never `limit: false`) because this middleware runs before
+daemon-token auth.

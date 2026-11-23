@@ -53,7 +53,12 @@ describe("voice body parser middleware boundary", () => {
   it("keeps the global 100 KiB JSON budget outside the one voice exclusion", async () => {
     const overGlobalLimit = await request(app(), "POST", "/api/no-such-json-route", JSON.stringify({ payload: "x".repeat(110 * 1024) }), { "content-type": "application/json" });
     expect(overGlobalLimit.status).toBe(413);
-    expect(overGlobalLimit.body).toEqual({ error: "payload-too-large" });
+    /*
+    FNXC:WorkflowWritePayloads 2026-11-23-02:54:
+    RUFU-849 made the central 413 self-describing (limitBytes + method/path route). The route-scoped
+    voice 413 below keeps its own two-key shape untouched; only this global-handler body changed.
+    */
+    expect(overGlobalLimit.body).toEqual({ error: "payload-too-large", limitBytes: 100 * 1024, route: "POST /api/no-such-json-route", message: expect.any(String) });
   });
 
   it("maps voice parser size and JSON syntax errors to the public JSON contract", async () => {

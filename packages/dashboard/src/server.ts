@@ -1558,16 +1558,36 @@ export function createServer(store: TaskStore, options?: ServerOptions): ReturnT
   image-bearing issue/comment bodies before the route applies its server-side SSRF policy and
   drops the bodies. Give only its start-streaming endpoint a 5 MiB JSON parser, which covers the
   worst-case UTF-8 transport plus JSON framing without weakening the global 100 KiB budget.
+
+  FNXC:WorkflowWritePayloads 2026-11-23-02:54:
+  RUFU-849: a byte-faithful clone of the built-in coding lane serializes to ~125 KiB compact JSON,
+  so the workflow write endpoints (POST workflows, workflows/import, workflows/validate, and PATCH
+  workflows/:id - the editor save carries the whole IR) get their own exact-path-selected 2 MiB
+  JSON tier; without it the product's own export->import round trip is unreachable for any
+  built-in-sized graph, and the shipped workaround (replacing a 34 KiB prompt with a 415-byte
+  pointer) destroyed data. Every tier constant below is the enforced byte number so the central
+  413 can report the same value it gates with (bytes@3.1.2 reads "100kb" as 102400 and "5mb" as
+  5242880; a "5mb" string could not be reported honestly next to a numeric constant). The default
+  stays exactly 100 KiB for every other route so the dashboard's intake surface does not widen;
+  the bound is explicit and finite, never `limit: false`, because this middleware runs before
+  daemon-token auth - the same trade the existing chat 2 MiB and file-save ~6 MiB tiers already
+  make.
   */
+  const DEFAULT_JSON_LIMIT_BYTES = 100 * 1024; // == body-parser's previous default "100kb"
+  const PLANNING_IMAGE_JSON_LIMIT_BYTES = 5 * 1024 * 1024; // == body-parser's previous "5mb"
+  const CHAT_MESSAGE_JSON_LIMIT_BYTES = 2 * 1024 * 1024;
+  const FILE_SAVE_JSON_LIMIT_BYTES = 6 * MAX_FILE_SIZE + 1024;
+  const WORKFLOW_WRITE_JSON_LIMIT_BYTES = 2 * 1024 * 1024;
   const preserveRawBody = (req: express.Request, _res: express.Response, buf: Buffer) => {
     if (buf.length > 0) {
       (req as express.Request & { rawBody?: Buffer }).rawBody = Buffer.from(buf);
     }
   };
-  const jsonParser = express.json({ verify: preserveRawBody });
-  const planningImageCaptureParser = express.json({ limit: "5mb", verify: preserveRawBody });
-  const chatMessageParser = express.json({ limit: 2 * 1024 * 1024, verify: preserveRawBody });
-  const fileSaveParser = express.json({ limit: 6 * MAX_FILE_SIZE + 1024, verify: preserveRawBody });
+  const jsonParser = express.json({ limit: DEFAULT_JSON_LIMIT_BYTES, verify: preserveRawBody });
+  const planningImageCaptureParser = express.json({ limit: PLANNING_IMAGE_JSON_LIMIT_BYTES, verify: preserveRawBody });
+  const chatMessageParser = express.json({ limit: CHAT_MESSAGE_JSON_LIMIT_BYTES, verify: preserveRawBody });
+  const fileSaveParser = express.json({ limit: FILE_SAVE_JSON_LIMIT_BYTES, verify: preserveRawBody });
+  const workflowWriteParser = express.json({ limit: WORKFLOW_WRITE_JSON_LIMIT_BYTES, verify: preserveRawBody });
 
   /*
   FNXC:LargeTextPayloads 2026-08-21-04:35:
@@ -1604,21 +1624,49 @@ export function createServer(store: TaskStore, options?: ServerOptions): ReturnT
     if (!/^\/api\/files\/.+/.test(path) || /^\/api\/files\/mkdir\/?$/.test(path)) return false;
     return !/^\/api\/files\/.+\/(?:copy|move|delete|rename)\/?$/.test(path);
   };
+  /*
+  FNXC:WorkflowWritePayloads 2026-11-23-02:54:
+  RUFU-849's four workflow write routes, matched by method plus the undecoded, query-free req.path
+  exactly like the FNXC:LargeTextPayloads precedent: the POST alternation names import/validate
+  literally, so POST workflows/design (prompt capped at 4000 chars) cannot inherit the tier, and
+  the PATCH shape is single-segment ([^/]+), so the two-segment setting-values / prompt-overrides
+  subroutes keep the default 100 KiB. No /api/workflows prefix mount: a prefix would silently
+  widen the intake surface of every neighbor.
+  */
+  const isWorkflowWritePath = (method: string, path: string): boolean =>
+    (method === "POST" && /^\/api\/workflows(?:\/(?:import|validate))?\/?$/.test(path))
+    || (method === "PATCH" && /^\/api\/workflows\/[^/]+\/?$/.test(path));
   app.use((req, res, next) => {
     // Express treats trailing slashes as equivalent, so parser boundaries must do the same;
     // no broader prefix is exempted from the global rawBody-preserving parser.
     if (req.path === "/api/voice/transcribe" || req.path === "/api/voice/transcribe/") return next();
-    const parser = req.path === "/api/planning/start-streaming" || req.path === "/api/planning/start-streaming/"
-      ? planningImageCaptureParser
+    // Each parser travels with the ONE constant it enforces, so the 413 below can report the
+    // enforced number instead of a second literal that could drift from it (RUFU-849).
+    const tier = req.path === "/api/planning/start-streaming" || req.path === "/api/planning/start-streaming/"
+      ? { parser: planningImageCaptureParser, limitBytes: PLANNING_IMAGE_JSON_LIMIT_BYTES }
       : ((req.method === "POST" && isChatMessagePath(req.path)) || isTaskMessagePath(req.method, req.path))
-        ? chatMessageParser
+        ? { parser: chatMessageParser, limitBytes: CHAT_MESSAGE_JSON_LIMIT_BYTES }
         : req.method === "POST" && (isTaskFileSavePath(req.path) || isWorkspaceFileSavePath(req.path))
-          ? fileSaveParser
-          : jsonParser;
-    return parser(req, res, (error) => {
+          ? { parser: fileSaveParser, limitBytes: FILE_SAVE_JSON_LIMIT_BYTES }
+          : isWorkflowWritePath(req.method, req.path)
+            ? { parser: workflowWriteParser, limitBytes: WORKFLOW_WRITE_JSON_LIMIT_BYTES }
+            : { parser: jsonParser, limitBytes: DEFAULT_JSON_LIMIT_BYTES };
+    return tier.parser(req, res, (error) => {
       // Keep the established global and route-specific size rejections observable as 413 instead
       // of allowing Express's parser error to fall through to the generic 500 handler.
-      if ((error as { type?: string } | undefined)?.type === "entity.too.large") return res.status(413).json({ error: "payload-too-large" });
+      // The refusal names the enforced limit and the offending route because parsing precedes
+      // routing: a bare payload-too-large could not be told apart from an unrelated ceiling
+      // (RUFU-849). Route identity uses method + query-free req.path, the same convention the
+      // parser selector itself matches on. Never surface err.limit/err.exposed from body-parser.
+      if ((error as { type?: string } | undefined)?.type === "entity.too.large") {
+        const route = `${req.method} ${req.path}`;
+        return res.status(413).json({
+          error: "payload-too-large",
+          limitBytes: tier.limitBytes,
+          route,
+          message: `Request body exceeds the ${tier.limitBytes}-byte JSON limit for ${route}.`,
+        });
+      }
       return next(error);
     });
   });

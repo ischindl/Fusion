@@ -180,7 +180,13 @@ describe("large-text body parser integration", () => {
     expect(Buffer.byteLength(overEnvelope)).toBeGreaterThan(2 * 1024 * 1024);
     const tooLarge = await request(server.app, "POST", "/api/tasks/task-1/follow-up", overEnvelope, { "content-type": "application/json" });
     expect(tooLarge.status).toBe(413);
-    expect(tooLarge.body).toEqual({ error: "payload-too-large" });
+    /*
+    FNXC:WorkflowWritePayloads 2026-11-23-02:54:
+    RUFU-849 made the central 413 self-describing: it names the enforced tier limit and the
+    offending method + query-free path. These assertions updated in the same change that altered
+    the body (AGENTS.md: a behavior change owns the tests asserting the old behavior).
+    */
+    expect(tooLarge.body).toEqual({ error: "payload-too-large", limitBytes: 2 * 1024 * 1024, route: "POST /api/tasks/task-1/follow-up", message: expect.any(String) });
 
     // A neighbouring /tasks route did NOT inherit the enlarged envelope.
     const neighbour = await request(server.app, "POST", "/api/tasks/task-1/duplicate", overApplicationLimit, { "content-type": "application/json" });
@@ -196,7 +202,7 @@ describe("large-text body parser integration", () => {
 
     const response = await request(server.app, "POST", "/api/tasks/task-1/steer", body, { "content-type": "application/json" });
     expect(response.status).toBe(413);
-    expect(response.body).toEqual({ error: "payload-too-large" });
+    expect(response.body).toEqual({ error: "payload-too-large", limitBytes: 2 * 1024 * 1024, route: "POST /api/tasks/task-1/steer", message: expect.any(String) });
     expect(server.store.addSteeringComment).not.toHaveBeenCalled();
   });
 
@@ -244,7 +250,7 @@ describe("large-text body parser integration", () => {
     expect(Buffer.byteLength(transportBody)).toBeGreaterThan(transportLimit);
     const transportResponse = await request(server.app, "POST", "/api/files/transport-too-large.txt?workspace=project", transportBody, { "content-type": "application/json" });
     expect(transportResponse.status).toBe(413);
-    expect(transportResponse.body).toEqual({ error: "payload-too-large" });
+    expect(transportResponse.body).toEqual({ error: "payload-too-large", limitBytes: transportLimit, route: "POST /api/files/transport-too-large.txt", message: expect.any(String) });
   });
 
   it.each([
@@ -263,7 +269,7 @@ describe("large-text body parser integration", () => {
     const server = await app();
     const response = await request(server.app, "POST", path, largeJson(), { "content-type": "application/json" });
     expect(response.status).toBe(413);
-    expect(response.body).toEqual({ error: "payload-too-large" });
+    expect(response.body).toEqual({ error: "payload-too-large", limitBytes: 100 * 1024, route: `POST ${path}`, message: expect.any(String) });
   });
 
   it("keeps non-POST chat and file lookalikes on the default parser", async () => {
@@ -271,7 +277,7 @@ describe("large-text body parser integration", () => {
     for (const path of ["/api/chat/sessions/session-1/messages", "/api/files/large.txt"]) {
       const response = await request(server.app, "PUT", path, largeJson(), { "content-type": "application/json" });
       expect(response.status).toBe(413);
-      expect(response.body).toEqual({ error: "payload-too-large" });
+      expect(response.body).toEqual({ error: "payload-too-large", limitBytes: 100 * 1024, route: `PUT ${path}`, message: expect.any(String) });
     }
   });
 
@@ -281,7 +287,7 @@ describe("large-text body parser integration", () => {
     expect(Buffer.byteLength(body)).toBeGreaterThan(2 * 1024 * 1024);
     const response = await request(server.app, "POST", "/api/chat/sessions/session-1/messages", body, { "content-type": "application/json" });
     expect(response.status).toBe(413);
-    expect(response.body).toEqual({ error: "payload-too-large" });
+    expect(response.body).toEqual({ error: "payload-too-large", limitBytes: 2 * 1024 * 1024, route: "POST /api/chat/sessions/session-1/messages", message: expect.any(String) });
     expect(server.chatManager.prepareReplacement).not.toHaveBeenCalled();
     expect(server.chatManager.beginGeneration).not.toHaveBeenCalled();
     expect(server.chatManager.sendMessage).not.toHaveBeenCalled();
