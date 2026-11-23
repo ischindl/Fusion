@@ -355,6 +355,16 @@ legacyDescribe("fn pi extension (legacy exhaustive suite)", () => {
         "fn_task_logs_read",
         "fn_task_attach",
         "fn_task_pause",
+        /*
+        FNXC:OperatorClosurePark 2026-11-23-13:25 (RUFU-648):
+        The registration census has to name the tool the extension actually registers. `fn_task_pause` is
+        operator-only and `fn_task_unpause` refuses a closure park, so a durable-agent lane had no honest way to
+        stop being re-dispatched; `fn_task_park_for_operator` is that missing surface and it is agent-writable,
+        NOT operator-gated. This lane is gated behind FUSION_TEST_LEGACY_EXTENSION_INTEGRATION and so stays green
+        by default, which is exactly how a census rots: an out-of-date list here would advertise a tool set the
+        extension no longer matches while nothing fails.
+        */
+        "fn_task_park_for_operator",
         "fn_task_unpause",
         "fn_task_retry",
         "fn_task_bypass_review",

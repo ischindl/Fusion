@@ -8,7 +8,7 @@ face-visibility predicate assigns to the detail, and it stays silent wherever a 
 already owns the code (failed -> failure alert, external-block -> notice, a flowing card -> nothing).
 */
 import { describe, it, expect, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 
 // Match the rendering suite: keep the shared markdown pipeline's MermaidDiagram resolvable.
 vi.mock("mermaid", () => ({
@@ -31,12 +31,13 @@ import type { Task } from "@fusion/core";
 
 setupTaskDetailModalHooks();
 
-function renderDetail(task: Task) {
+function renderDetail(task: Task, options: { initialTab?: "definition" } = {}) {
   return render(
     <TaskDetailContent
       embedded
       active
       task={task}
+      initialTab={options.initialTab}
       onDeleteTask={noopDelete}
       onMergeTask={noopMerge}
       onOpenDetail={noopOpenDetail}
@@ -70,8 +71,10 @@ describe("TaskDetailModal generic stall banner", () => {
   });
 
   it("defers to the failure alert for a failed card instead of stacking a generic banner", () => {
+    // See the notice test below: the dedicated affordances live on the Plan tab since FN-442.
     renderDetail(
       makeTask({ id: "FN-FAIL", column: "in-progress", status: "failed", error: "compile failed" }),
+      { initialTab: "definition" },
     );
     expect(screen.getByRole("alert")).toBeInTheDocument();
     expect(screen.queryByTestId("task-detail-stall-reason-FN-FAIL")).toBeNull();
@@ -93,7 +96,16 @@ describe("TaskDetailModal generic stall banner", () => {
         resume: { column: "in-progress", currentStep: 0 },
       },
     }) as Task;
-    renderDetail(task);
+    /*
+    FNXC:OperatorClosurePark 2026-11-20-23:20 (RUFU-648):
+    Stated premise, not a weakened assertion. FN-442 replaced the boolean chat-first opt-in with the
+    three-value `taskDetailDefaultTab` project setting, and the default landing tab stopped being
+    `definition` — while `ExternalBlockNotice` and the failure alert stayed gated on that tab. So a
+    render with no explicit tab can no longer observe the affordance these two tests exist to prove the
+    deferral of. Asking for the tab that hosts them makes the premise true again; both assertions are
+    exactly as they were and still fail if the notice or the alert stops rendering.
+    */
+    renderDetail(task, { initialTab: "definition" });
     // The shared notice owns this code; the generic banner must not coexist with it.
     expect(screen.getByTestId("external-block-detail-FN-BLK")).toBeInTheDocument();
     expect(screen.queryByTestId("task-detail-stall-reason-FN-BLK")).toBeNull();
@@ -452,5 +464,90 @@ describe("TaskDetailModal release-sweep starvation stallReason", () => {
       }),
     );
     expect(screen.queryByTestId("task-detail-stall-reason-FN-STARVDONE")).toBeNull();
+  });
+});
+
+/*
+FNXC:OperatorClosurePark 2026-11-20-23:20 (RUFU-648):
+The eight measured cards spent 63 to 2,038 agent-log rows each carrying their disposition as TITLE
+PROSE — and every surface the operator opened answered nothing, because no engine state existed to
+render. The observable half of the fix is that the detail face says, on one screen, what the card is
+waiting for and which action ends it.
+
+The RUFU-292 shape is the one that used to be invisible in here: `in-review` with `status: "failed"`,
+where the generic banner stays quiet by contract and the notice was gated on a `status === "blocked"`
+conjunction the status mirror had already left behind.
+*/
+function closureParkedTask(overrides: Partial<Task> = {}): Task {
+  return makeTask({
+    id: "RUFU-292",
+    title: "Uzavriet ako dodanu - OPERATOR-ONLY, NERESTARTOVAT",
+    column: "in-review" as Task["column"],
+    status: "failed",
+    error: "BLOCKED: OPERATOR_CLOSE_REQUIRED: already delivered - operator close required",
+    paused: true,
+    pausedReason: "external-block",
+    externalBlock: {
+      origin: "operator-closure",
+      code: "OPERATOR_CLOSE_REQUIRED",
+      message: "Already delivered/withdrawn - operator action required: Retry on the Blocked panel re-admits this card; otherwise close it.",
+      source: "agent-declaration",
+      blockedAt: "2026-10-12T00:00:00.000Z",
+      resume: { column: "in-review", nodeId: "code-review", currentStep: 1 },
+    },
+    ...overrides,
+  }) as Task;
+}
+
+describe("TaskDetailModal operator-closure park", () => {
+  it("names the disposition and its clearing action on a terminal-mirror card (the RUFU-292 shape)", () => {
+    renderDetail(closureParkedTask(), { initialTab: "definition" });
+
+    const notice = screen.getByTestId("external-block-detail-RUFU-292");
+    // The grep-able token the History line and the audit row share, so the three surfaces reconcile.
+    expect(notice).toHaveTextContent("OPERATOR_CLOSE_REQUIRED");
+    expect(notice).toHaveTextContent("Retry on the Blocked panel re-admits this card");
+    // Pause vocabulary would be a lie: this is not a pause, and Retry is not Unpause.
+    expect(notice.textContent).not.toMatch(/paused/i);
+    // The dedicated notice owns the code, so the generic banner must not coexist with it.
+    expect(screen.queryByTestId("task-detail-stall-reason-RUFU-292")).toBeNull();
+  });
+
+  it("offers the operator door from the detail face, not only from the board card", () => {
+    const onRetryTask = vi.fn().mockResolvedValue(undefined);
+    render(
+      <TaskDetailContent
+        embedded
+        active
+        task={closureParkedTask()}
+        initialTab="definition"
+        onRetryTask={onRetryTask}
+        onDeleteTask={noopDelete}
+        onMergeTask={noopMerge}
+        onOpenDetail={noopOpenDetail}
+        addToast={noop}
+      />,
+    );
+
+    /*
+    Scoped to the notice on purpose. The detail header carries its own Retry for a failed row, so an
+    unscoped query would pass on the header's button and never prove the notice offers the door — the
+    thing AC4 asks for is that the notice itself is actionable, not that some Retry exists somewhere.
+    */
+    const notice = screen.getByTestId("external-block-detail-RUFU-292");
+    fireEvent.click(within(notice).getByRole("button", { name: "Retry" }));
+    expect(onRetryTask).toHaveBeenCalledWith("RUFU-292");
+  });
+
+  it("advertises no resumable stall on a landed card whose park was never cleared", () => {
+    /*
+    The complete-lane rule the whole stall family shares (RUFU-177): landing proof outranks a stale
+    park, so a `done` card must not be told to resume. The shared notice's own complete-lane behavior is
+    FN-209's and this task deliberately leaves it as it found it — what is asserted here is that adding
+    the closure origin to the presence predicate did not widen a stall advertisement onto landed cards.
+    */
+    renderDetail(closureParkedTask({ column: "done" as Task["column"], status: "done" }), { initialTab: "definition" });
+
+    expect(screen.queryByTestId("task-detail-stall-reason-RUFU-292")).toBeNull();
   });
 });

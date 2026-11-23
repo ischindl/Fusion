@@ -1,4 +1,5 @@
 import { BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, EXECUTION_REARM_EPISODE_METADATA_KEY, HOLD_RELEASE_STARVATION_METADATA_KEY, MERGE_REARM_EPISODE_METADATA_KEY, PLAN_ADMISSION_STALL_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, UNCLAIMED_GRAPH_WORK_EPISODE_METADATA_KEY, type Task } from "../types.js";
+import { isOperatorClosureDisposition } from "./task-external-block.js";
 import type { TaskStore } from "../store.js";
 
 export const IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON = "in-review-stall-deadlock";
@@ -61,8 +62,18 @@ export const MANUAL_RETRY_RESET_COUNTER_KEYS = [
 ] as const satisfies ReadonlyArray<keyof Task>;
 
 export function buildAutoPauseClearPatch(
-  task: Pick<Task, "paused" | "userPaused" | "pausedReason">,
+  task: Pick<Task, "paused" | "userPaused" | "pausedReason" | "externalBlock">,
 ): Partial<Task> {
+  /*
+  FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+  A terminal-until-human park is refused here as an explicit condition, not merely by omission from the
+  allowlist below. Its mirror `pausedReason` is `"external-block"`, which no current entry names, but
+  "no entry matches today" is not an invariant — the reason string is shared with the FN-209 network /
+  credential / billing freezes, and the day an entry is widened to cover that family would silently
+  hand every Retry surface the ability to lift a human-only disposition. `externalBlock` is therefore
+  read at the type level, so a caller cannot pass a narrowed object and lose the guard.
+  */
+  if (isOperatorClosureDisposition(task)) return {};
   /*
   FNXC:BranchConflictRecovery 2026-11-02-22:12 (RUFU-432):
   `branch-conflict-recovery-exhausted` joins this allowlist. It was missing, and the missing entry made

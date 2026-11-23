@@ -1,4 +1,4 @@
-import { assertAgentLogTaskId, createIngestedCheckResolver, createLogger, DuplicateWorkflowSelectionError, isCurrentSpecDriftReport, MAX_TASK_MESSAGE_LENGTH, resolveRequiredCheckNames, isFollowUpIneligibleError } from "@fusion/core";
+import { assertAgentLogTaskId, createIngestedCheckResolver, createLogger, DuplicateWorkflowSelectionError, isCurrentSpecDriftReport, MAX_TASK_MESSAGE_LENGTH, resolveRequiredCheckNames, isFollowUpIneligibleError, isOperatorClosureDisposition, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION } from "@fusion/core";
 import type { Request, Response } from "express";
 
 const severityAuditLog = createLogger("dashboard-register-task-workflow-routes");
@@ -4209,6 +4209,17 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
         res.json(externalBlockResume.task);
         return;
       }
+      /*
+      FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+      The resume branch above is the operator door for a terminal-until-human park. If the fence is
+      still standing after that attempt, falling through would take the GENERIC retry path, which
+      resets counters, wipes `status`/`error` and (on a planning lane) deletes PROMPT.md while leaving
+      the fence in place — a card that looks restarted and is still frozen. Refuse and say what is
+      missing instead of half-restarting it.
+      */
+      if (isOperatorClosureDisposition(task)) {
+        throw conflict(`${task.id} still carries the terminal-until-human closure park (${OPERATOR_CLOSE_REQUIRED}) and was not generically retried. ${OPERATOR_CLOSURE_CLEAR_ACTION}`);
+      }
       const retrySpecificationStatus =
         task.status === "failed" ||
         task.status === "planning" ||
@@ -6239,6 +6250,16 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
     try {
       const { store: scopedStore } = await getProjectContext(req);
       const snapshot = await scopedStore.getTask(req.params.id);
+      /*
+      FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+      A terminal-until-human park is not a pause the unpause button can lift, and the store refuses
+      that write so no transport can orphan the fence. Returning the unchanged row as 200 would read as
+      success in the UI while the card stayed frozen, so the route answers 409 with the one sentence
+      that names the operator action which DOES clear it — the Blocked-panel Retry.
+      */
+      if (isOperatorClosureDisposition(snapshot)) {
+        throw conflict(`${snapshot.id} is parked as Blocked for operator closure (${OPERATOR_CLOSE_REQUIRED}) and stays parked. ${OPERATOR_CLOSURE_CLEAR_ACTION}`);
+      }
       const updated = await scopedStore.pauseTask(req.params.id, false, undefined, {
         expectedUpdatedAt: snapshot.updatedAt,
       });

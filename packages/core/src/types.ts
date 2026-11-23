@@ -607,6 +607,21 @@ export {
   buildTaskExternalBlockClearPatch,
   buildTaskExternalBlockReport,
   formatTaskExternalBlockReason,
+  /*
+  FNXC:OperatorClosurePark 2026-11-21-00:40 (RUFU-648 step 8):
+  The dashboard's browser bundle aliases `@fusion/core` to THIS leaf (vite.config.ts) so Node-only deps stay
+  out of the client, which makes this list the only surface the app may import from core: when `stallReason.ts`
+  and `TaskCard.tsx` began reading a closure park from the fence, the values they imported existed in the root
+  barrel and typechecked, while `vite build` failed the whole dashboard bundle on
+  `"OPERATOR_CLOSURE_MESSAGE" is not exported by ../core/src/types.ts`. A name the app imports must be
+  re-exported here, not just declared in the module - the typecheck lane cannot catch the omission because it
+  resolves the root barrel.
+  */
+  OPERATOR_CLOSE_REQUIRED,
+  OPERATOR_CLOSURE_MESSAGE,
+  OPERATOR_CLOSURE_CLEAR_ACTION,
+  isOperatorClosureDisposition,
+  isTaskParkedAgainstRediscovery,
 } from "./tasks/task-external-block.js";
 export type { TaskExternalBlock, TaskExternalBlockOrigin, TaskExternalBlockReport } from "./tasks/task-external-block.js";
 

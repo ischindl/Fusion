@@ -2970,7 +2970,7 @@ export default function kbExtension(pi: ExtensionAPI) {
     name: "fn_task_unpause",
     label: "fn: Unpause Task",
     description:
-      "Unpause a task — resumes automated agent and scheduler interaction.",
+      "Unpause a task — resumes automated agent and scheduler interaction. A task parked as Blocked for operator closure (OPERATOR_CLOSE_REQUIRED) is refused here; only operator Retry on the Blocked panel clears that park.",
     promptSnippet: "Unpause a Fusion task (resumes automation)",
     parameters: Type.Object({
       id: Type.String({ description: "Task ID (e.g. FN-001)" }),
@@ -2983,12 +2983,79 @@ export default function kbExtension(pi: ExtensionAPI) {
       const store = await getStore(ctx.cwd);
       const snapshot = await store.getTask(params.id);
       if (!snapshot) throw new Error(`Task ${params.id} not found`);
+      /*
+       * FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+       * A closure park is refused by the store, so the transport names the real door instead of
+       * reporting a lift that did not happen. Only the operator's Blocked-panel Retry clears it.
+       */
+      if (fusionCore.isOperatorClosureDisposition(snapshot)) {
+        return {
+          content: [{ type: "text", text: `Task ${snapshot.id} is parked as Blocked for operator closure (${fusionCore.OPERATOR_CLOSE_REQUIRED}) and stays parked. ${fusionCore.OPERATOR_CLOSURE_CLEAR_ACTION}` }],
+          details: { taskId: snapshot.id, refused: "operator-closure" },
+        };
+      }
       const task = await store.pauseTask(params.id, false, undefined, {
         expectedUpdatedAt: snapshot.updatedAt,
       });
 
       return {
         content: [{ type: "text", text: task.paused ? `Unpause for ${task.id} was superseded by a newer lifecycle update` : `Unpaused ${task.id}` }],
+        details: { taskId: task.id },
+      };
+    },
+  });
+
+  // ── fn_task_park_for_operator ───────────────────────────────────
+
+  /*
+   * FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+   * The honest terminal exit for "this card already landed and only a human may close it". Measured
+   * 2026-10-12: eight cards in that state carried no durable disposition, so every planning poll and
+   * executor rediscovery re-admitted them (63-2,038 agent-log rows each) while ~326 todo cards waited
+   * behind the same running-agent cap. Agent-writable by design - fn_task_pause is operator-only, so
+   * pause was never an option an agent could honestly press. This writes the FN-209 external-block
+   * fence (never userPaused), and only the operator's Blocked-panel Retry clears it.
+   */
+  pi.registerTool({
+    name: "fn_task_park_for_operator",
+    label: "fn: Park For Operator Closure",
+    description:
+      "Declare that a task's work is already delivered or withdrawn and that only a human may close it. " +
+      "The task freezes as Blocked (OPERATOR_CLOSE_REQUIRED): it stops being planned, dispatched or re-dispatched, " +
+      "releases its shared capacity slot, and shows the operator a badge plus a History line naming the action that clears it. " +
+      "Not a completion claim and not a pause - operator Retry on the Blocked panel re-admits the task. " +
+      "Do not use for missing tooling, failing tests, or work you could still do.",
+    promptSnippet: "Park a Fusion task as Blocked-for-operator when its work is already delivered and only a human may close it",
+    parameters: Type.Object({
+      id: Type.String({ description: "Task ID (e.g. FN-001)" }),
+      reason: Type.String({ description: "Why only a human may close this task - what already landed or was withdrawn, naming the commit/PR/task evidence when known." }),
+    }),
+
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      // FNXC:ToolPermissionGates 2026-11-20-16:38 (RUFU-648): governed like pause/unpause for agent principals.
+      const gated = await applyAgentPolicyGateForExtensionTool("fn_task_park_for_operator", params as Record<string, unknown>, ctx as ExtensionCallerContext);
+      if (gated) return gated;
+      const store = await getStore(ctx.cwd);
+      const existing = await store.getTask(params.id);
+      if (!existing) throw new Error(`Task ${params.id} not found`);
+      const task = await store.updateTask(params.id, fusionCore.buildOperatorClosurePatch({
+        source: "agent-declaration",
+        resume: {
+          column: existing.column,
+          nodeId: existing.effectiveNodeId,
+          currentStep: existing.currentStep,
+          worktree: existing.worktree,
+          branch: existing.branch,
+        },
+        message: params.reason,
+      }));
+      await store.logEntry(
+        params.id,
+        `Terminal-until-human closure frozen (operator-closure/${fusionCore.OPERATOR_CLOSE_REQUIRED}); column, completed steps, worktree and branch retained. ${fusionCore.OPERATOR_CLOSURE_CLEAR_ACTION}`,
+      );
+
+      return {
+        content: [{ type: "text", text: `Parked ${task.id} as Blocked for operator closure (${fusionCore.OPERATOR_CLOSE_REQUIRED}). ${fusionCore.OPERATOR_CLOSURE_CLEAR_ACTION}` }],
         details: { taskId: task.id },
       };
     },
@@ -3031,7 +3098,20 @@ export default function kbExtension(pi: ExtensionAPI) {
           details: { error: "Task not found" },
         };
       }
-      
+
+      /*
+      FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+      Same entry refusal as the agent tool and the CLI command - three surfaces, one rule, because a
+      single agent-reachable door would leave the disposition as meaningless as it was before this card.
+      */
+      if (fusionCore.isOperatorClosureDisposition(task)) {
+        return {
+          content: [{ type: "text", text: `Task ${params.id} is parked as Blocked for operator closure (${fusionCore.OPERATOR_CLOSE_REQUIRED}) and was not retried. ${fusionCore.OPERATOR_CLOSURE_CLEAR_ACTION}` }],
+          isError: true,
+          details: { refused: "operator-closure", taskId: params.id },
+        };
+      }
+
       /*
       FNXC:WorkflowLifecycleColumns 2026-08-02-12:40 (PR #2728 review — the retry gate exists THREE times):
       This is `fn_task_retry`, the MCP tool AGENTS call — the third copy of the same classifier, after the

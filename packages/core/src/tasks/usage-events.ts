@@ -179,6 +179,8 @@ export function categorizeToolName(toolName: string | null | undefined): string 
     name === "fn_task_attach" ||
     name === "fn_task_pause" ||
     name === "fn_task_unpause" ||
+    // FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648): writes the durable fence — an edit, not a read.
+    name === "fn_task_park_for_operator" ||
     name === "fn_task_retry" ||
     name === "fn_task_duplicate" ||
     name === "fn_task_refine" ||

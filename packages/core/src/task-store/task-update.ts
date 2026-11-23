@@ -16,6 +16,7 @@ import {
 } from "../workflows/workflow-lifecycle-traits.js";
 import {resolveWorkflowIrForTask} from "../workflows/workflow-ir-resolver.js";
 import {applyPauseAccounting, LEGACY_WIP_COLUMN_FALLBACK} from "../tasks/task-pause-accounting.js";
+import {isOperatorClosureDisposition} from "../tasks/task-external-block.js";
 import {InvalidFileScopeError, SelfSpawnedDependencyError, detectSelfSpawnedDependency} from "./errors.js";
 import {mkdir, readFile, stat, unlink} from "node:fs/promises";
 import {join} from "node:path";
@@ -593,7 +594,15 @@ export async function updateTaskUnlockedImpl(store: TaskStore, id: string, updat
         assignmentChanged &&
         task.paused &&
         task.pausedByAgentId &&
-        task.pausedByAgentId === previousAssignedAgentId
+        task.pausedByAgentId === previousAssignedAgentId &&
+        /*
+        FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+        The lift exists because a pause tied to an agent's lifecycle loses its reason when that agent
+        goes. A terminal-until-human park is tied to no agent - it survives reassignment, deletion of
+        the lane, and every heartbeat - so lifting it here would orphan the fence on a mere ownership
+        change. Skip the lift entirely while the disposition stands.
+        */
+        !isOperatorClosureDisposition(task)
       ) {
         task.paused = undefined;
         task.pausedByAgentId = undefined;

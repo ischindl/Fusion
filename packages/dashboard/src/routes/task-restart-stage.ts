@@ -2,8 +2,11 @@ import { rm } from "node:fs/promises";
 import {
   computeWorkflowIrPin,
   disposeTaskBeforeReset,
+  isOperatorClosureDisposition,
   isVerdictLessFailedGateRow,
   OPERATOR_PLANNING_LIFECYCLE_LOCK_TIMEOUT_MS,
+  OPERATOR_CLOSE_REQUIRED,
+  OPERATOR_CLOSURE_CLEAR_ACTION,
   planTaskColumnRestart,
   recordApprovalDestroyingRetryRefusal,
   RESTART_STAGE_FENCE_REASON,
@@ -148,6 +151,17 @@ export async function restartTaskStage(deps: RestartTaskStageDeps): Promise<Rest
     try {
       const task = await store.getTask(taskId);
       if (!task) throw notFound(`Task ${taskId} not found`);
+      /*
+      FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+      A stage restart would publish a fresh continuation over a terminal-until-human park and then try
+      to lower its own fence through `pauseTask(id, false)` - which the store now refuses, so the card
+      would end up restarted-but-still-frozen with the fence orphaned from its mirrors. Refuse at entry
+      instead: the operator door for this disposition is the Blocked-panel Retry, which clears the fence
+      wholly and resumes at the retained node.
+      */
+      if (isOperatorClosureDisposition(task)) {
+        throw conflict(`${taskId} is parked as Blocked for operator closure (${OPERATOR_CLOSE_REQUIRED}) and was not restarted. ${OPERATOR_CLOSURE_CLEAR_ACTION}`);
+      }
       const ir = await resolveWorkflowIrForTask(store, task.id);
       const entryNode = resolveColumnResumeNode(ir, task.column);
       const plan = planTaskColumnRestart({ task, ir, entryNode, preserveWork: deps.preserveWork === true });

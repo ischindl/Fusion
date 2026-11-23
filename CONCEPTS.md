@@ -145,6 +145,11 @@ The ordered line of In-review Tasks awaiting Auto-merge, with a single merge act
 ### Manual-required
 The merge-request state for a Task whose merge needs an explicit human go-ahead — typically a Task with auto-merge explicitly disabled under a globally-enabled project. Reaching this state requires the Task to flow through the Merge queue trigger gates; upstream filtering that excludes such Tasks strands them In-review instead of parking them here.
 
+### Operator closure park
+The durable state of a Task whose work is already delivered or withdrawn and that only a human may close. It is an External block with origin `operator-closure` (code `OPERATOR_CLOSE_REQUIRED`): the Task freezes in its current column with its finished steps, worktree and branch intact, and is excluded from planning admission, dispatch, re-dispatch — including a heartbeat wake that re-trusts its stored binding — review re-seeding, and self-healing recovery. It is neither a completion nor a pause — no lane records a `done` verdict, and no engine path writes `userPaused`, the flag that keeps an operator's own hold distinguishable from a park every surface must leave alone.
+
+The `externalBlock` fence is the source of truth and `paused`/`status`/`userPaused` are mirrors of it, because a parked Task that later fails a step reads In-review + failed — so every guard asks whether the fence is present rather than testing the `status === "blocked"` conjunction. Unpause-style levers refuse a standing park instead of clearing its mirrors; only operator Retry on the Blocked panel or a human lane move clears it, and both clear it wholly. Unlike a self-clearing External block, a closure park releases its Top-level agent slot: the disposition exists to stop spending that capacity on a Task nobody may dispatch.
+
 ### Self-healing sweep
 A recurring background scan that detects and repairs stuck Task states — stalled In-review Tasks, confirmed merges never finalized, ghost or limbo states, exhausted retries. Sweeps respect the same Auto-merge eligibility as the Merge queue: they may inspect any Task but mutate only those eligible for auto-merge processing.
 

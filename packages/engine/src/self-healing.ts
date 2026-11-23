@@ -91,7 +91,7 @@ import { PRE_MERGE_STEPS_NOT_RUN_BLOCKER, loadWorkspaceConfig, type TaskMoveLane
    * row and a refusal can never disagree about what the reason was. */
   describeDefaultBranchLandingRefusal,
   DASHBOARD_USER_ID,
-  isTaskExternallyBlocked,
+  isTaskParkedAgainstRediscovery,
   isTaskLogWriteRefusal,
   hasNonTerminalSteps,
   isBuiltinWorkflowRoleAgent,
@@ -6880,7 +6880,22 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       const integrationBranch = await resolveIntegrationBranch(this.options.rootDir, settings);
       for (const task of candidates) {
         if (!task.branch || !task.worktree) continue;
-        if (task.userPaused || isTaskExternallyBlocked(task)) continue;
+        /*
+        FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+        Every recovery guard in this file now asks `isTaskParkedAgainstRediscovery` rather than
+        `isTaskExternallyBlocked`, and the difference is not cosmetic. The old predicate is the
+        conjunction `status === "blocked" && externalBlock !== undefined`, so it goes blind the moment
+        the status mirror changes - and the measured RUFU-292 shape is `in-review` + `failed`: a card
+        with a standing terminal-until-human fence that had since failed a review step. All nine guards
+        here answered "not blocked, go ahead and re-seed it", which is how a card whose work already
+        landed gets a new session, a new worktree claim and another 900 log rows.
+
+        A disposition that survives only while one status string survives is not a disposition. The
+        fence field is the source of truth; see that predicate's own doc comment for the boundary - the
+        merger, the push lane and the resume route still ask about the FN-209 family BY NAME, because
+        widening those would change behavior that has nothing to do with this card.
+        */
+        if (task.userPaused || isTaskParkedAgainstRediscovery(task)) continue;
         const liveExecutionSignal = this.getFalsePositiveRequeueSignal(task, {
           executingIds,
           activeHeartbeatTaskIds: activeTaskIds,
@@ -9558,7 +9573,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         unreadable. Retry owns the eventual resume; metadata reconciliation must not clear or rebind
         any lane while the outside obstacle remains active.
         */
-        if (isTaskExternallyBlocked(task)) continue;
+        if (isTaskParkedAgainstRediscovery(task)) continue;
         /*
         FNXC:PlanningLaneWorktreeIdentity 2026-11-18-18:30 (RUFU-893):
         THE ADMISSION GAP THAT STRANDED THE MAJORITY OF THESE CARDS. The gate used to be
@@ -9924,7 +9939,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     if (isWorkspaceTask(task)) return noAction("gate-workspace-task");
     // An operator park is authoritative; the sweep never reaches through it.
     if (task.userPaused === true || task.paused === true) return noAction("gate-paused");
-    if (isTaskExternallyBlocked(task)) return noAction("gate-externally-blocked");
+    if (isTaskParkedAgainstRediscovery(task)) return noAction("gate-externally-blocked");
     if (context.executingIds.has(task.id)) return noAction("gate-executing");
     if (task.worktree && activeSessionRegistry.isPathActive(task.worktree)) return noAction("gate-path-active");
     // FN-7802 owns a merge-active card whose worktree vanished mid-merge; RUFU-356 owns a card whose own
@@ -9987,7 +10002,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       if ((live.worktree ?? null) !== expectedWorktree) return null;
       if ((live.branch ?? null) !== expectedBranch) return null;
       if (live.userPaused === true || live.paused === true) return null;
-      if (isTaskExternallyBlocked(live)) return null;
+      if (isTaskParkedAgainstRediscovery(live)) return null;
       if (isWorkspaceTask(live)) return null;
       if (typeof live.status === "string" && RECONCILE_SCOPE_OVERRIDE_MERGE_ACTIVE_STATUS_SET.has(live.status)) return null;
       if (isMissingWorktreeSessionStartFailure(live.error ?? undefined)) return null;
@@ -14181,6 +14196,16 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       const evaluate = async (taskId: string) => {
         const task = await this.store.getTask(taskId);
         if (!task) return null;
+        /*
+        FNXC:OperatorClosurePark 2026-11-20-23:05 (RUFU-648):
+        A terminal-until-human park is not a stranded hold: its continuation is not lost, it is unwanted.
+        Re-seeding it at Plan Review here would re-author the dispatch the declaration exists to stop,
+        and the classifier's own `paused` guard cannot carry that — `paused` is a mirror the pauseTool
+        half-clear precedent proves an agent can strip while the fence stands. Here and in the sibling
+        planning sweeps (`reconcilePrincipalHeldPlanningContinuations`, `reconcilePlanningFenceParks`,
+        `reconcilePlanningAdmissionStalls`) the question is asked of the fence itself.
+        */
+        if (isTaskParkedAgainstRediscovery(task)) return null;
         const freshSettings = await this.store.getSettings();
         const freshEnginePaused = freshSettings.globalPause === true || freshSettings.enginePaused === true;
         const ir = await resolveWorkflowIrForTask(this.store, task.id, strandedHoldIrCache, strandedHoldSelectionCache);
@@ -14824,6 +14849,15 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
             const task = snapshot;
             if (!isPrincipalHeldPlanningStatusOwned(task.status)) continue;
             if (task.userPaused === true || task.paused === true) continue;
+            /*
+            FNXC:OperatorClosurePark 2026-11-20-23:05 (RUFU-648):
+            The two mirror questions above already happen to refuse a terminal-until-human park, because
+            the fence sets `paused`. This line asks the durable question so the refusal survives the
+            mirror: `pauseTaskImpl(false)` clears `paused` and nothing else, so on a card whose pause was
+            lifted by any lever, this sweep would otherwise re-queue planning for a disposition that said
+            only a human may move it. Same reason as the sibling guard in `reconcileStrandedHoldContinuations`.
+            */
+            if (isTaskParkedAgainstRediscovery(task)) continue;
             const items = await this.store.listWorkflowWorkItemsForTask(task.id);
             const active = items.filter((item) => ACTIVE_WORKFLOW_WORK_ITEM_STATES.includes(item.state));
             const heldPlanning = active.find((item) => item.state === "held"
@@ -15561,6 +15595,16 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
             const task = await this.store.getTask(snapshot.id);
             const park = task ? getPlanningFencePark(task) : null;
             if (!task || !park) continue;
+            /*
+            FNXC:OperatorClosurePark 2026-11-20-23:05 (RUFU-648):
+            This sweep's premise is read from `status` + `error`, so today a terminal-until-human park is
+            never a candidate — its error sentence names a different class. The guard is stated anyway
+            because the premise is a STRING and the disposition is a FENCE: if either prefix ever changed,
+            a card an operator declared terminal would be silently re-queued for planning by a sweep that
+            never asked whether it was allowed to. A refusal that depends on a string not matching is not a
+            refusal.
+            */
+            if (isTaskParkedAgainstRediscovery(task)) continue;
             /*
             The fixed no-action vocabulary, so a reason is always greppable and never becomes prose:
             `live-session` (planning or execution owns the card), `operator-held` (pause outranks an
@@ -17026,7 +17070,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       if (!candidate.error?.includes("merge-boundary-unproven")) continue;
       const fresh = await this.store.getTask(candidate.id);
       if (!fresh || fresh.deletedAt || fresh.userPaused || fresh.paused || fresh.workspaceWorktrees !== undefined
-        || isTaskExternallyBlocked(fresh) || isSessionLive(fresh.id)
+        || isTaskParkedAgainstRediscovery(fresh) || isSessionLive(fresh.id)
         || !allowsAutoMergeProcessing(fresh, settings)) continue;
       const ir = await resolveWorkflowIrForTask(this.store, fresh.id, unprovenResumeIrCache, unprovenResumeSelectionCache).catch(() => undefined);
       const column = (ir as WorkflowIrV2 | undefined)?.columns.find((entry) => entry.id === fresh.column);
@@ -20275,6 +20319,15 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       */
       const silentAged = tasks.filter((task) => {
         if (task.paused === true || task.userPaused === true) return false;
+        /*
+        FNXC:OperatorClosurePark 2026-11-20-23:05 (RUFU-648):
+        A terminal-until-human park is not an unexplained planning silence — the declaration is the
+        explanation, and it is durable. Asked of the fence rather than of `paused` above for the same
+        reason the recovery sweeps ask it: the mirror can be cleared by a lever that leaves the fence
+        standing, and then this sweep would name a card "stalled at planning admission" while the
+        operator's own statement says it must not be dispatched at all.
+        */
+        if (isTaskParkedAgainstRediscovery(task)) return false;
         // A non-empty status is already a named state the board renders (awaiting-approval, failed, …).
         if (typeof task.status === "string" && task.status !== "") return false;
         // A live dependency edge is named LIVE by the derivation, so it is never an admission stall.
@@ -26003,11 +26056,11 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       set; the marker prefilter itself stays synchronous and untouched above.
       */
       const pauseAbortSelection = await this.newSelectionCache(
-        tasks.filter((task) => !isTaskExternallyBlocked(task) && this.isPauseAbortParkCandidate(task)).map((task) => task.id),
+        tasks.filter((task) => !isTaskParkedAgainstRediscovery(task) && this.isPauseAbortParkCandidate(task)).map((task) => task.id),
       );
       const parked: Task[] = [];
       for (const t of tasks) {
-        if (isTaskExternallyBlocked(t)) continue;
+        if (isTaskParkedAgainstRediscovery(t)) continue;
         if (!this.isPauseAbortParkCandidate(t)) continue;
         const columns = await this.resolvePauseAbortColumnsFor(t.id, columnCache, pauseAbortSelection);
         if ((await this.classifyPausedAbortWorkflowRecovery(t, settings, executingIds.has(t.id), columns)).kind !== "no-action") {
@@ -26030,7 +26083,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
           // applied (coderabbit Major + greptile, PR #1687).
           const fresh = await this.store.getTask(task.id);
           const latestExecutingIds = this.options.getExecutingTaskIds?.() ?? new Set<string>();
-          if (!fresh || isTaskExternallyBlocked(fresh)) continue;
+          if (!fresh || isTaskParkedAgainstRediscovery(fresh)) continue;
           /*
           FNXC:NodeWorktreeIsolation 2026-07-29-06:05 (FN-6756 — gate before mutating, PR #2531 review):
           `latestExecutingIds` is TaskExecutor-owned and blind to a triage PLANNING
@@ -26317,7 +26370,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
         leaked-slot reaper is the one recovery surface whose candidate filter historically ignored
         pause state, so it needs this explicit durable-state fence before column/grace checks.
         */
-        if (task && isTaskExternallyBlocked(task)) continue;
+        if (task && isTaskParkedAgainstRediscovery(task)) continue;
         /*
         FNXC:WorkflowColumns 2026-07-29-09:30 (Phase B): intake-or-hold ROLE, same
         behaviour as the literals it replaces.

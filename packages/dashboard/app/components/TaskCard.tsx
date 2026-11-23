@@ -6,7 +6,7 @@ import { memo, useCallback, useState, useRef, useEffect, useLayoutEffect, useMem
 import { createPortal } from "react-dom";
 import { Link, Clock, Layers, Pencil, ChevronDown, Folder, Target, Bot, Trash2, RotateCw, Zap, UserCheck, Lock, GitBranch, GitPullRequest, AlertTriangle, Eye, MoreHorizontal, Sparkles, X } from "lucide-react";
 /* FNXC:TaskFollowUp 2026-09-17-18:10: FN-513's shared sub-type test, reachable through the browser-safe core leaf. */
-import { isFollowUpTask, isTaskExternallyBlocked } from "@fusion/core";
+import { isFollowUpTask, isTaskParkedAgainstRediscovery } from "@fusion/core";
 import type { Task, TaskDetail, Column, ColumnId, PrInfo, IssueInfo, GithubIssueAction, MergeResult, PlannerOversightLevel } from "@fusion/core";
 import { resolveQueuePresence, resolveTaskColumnEntryAt } from "@fusion/core";
 import {
@@ -679,7 +679,16 @@ export function ExternalBlockNotice({ task, variant, onOpenChatWithPrefill, onRe
   const { t } = useTranslation("app");
   const [isResuming, setIsResuming] = useState(false);
   const block = task.externalBlock;
-  if (!isTaskExternallyBlocked(task) || !block) return null;
+  /*
+  FNXC:OperatorClosurePark 2026-11-20-21:40 (RUFU-648):
+  Gated on the FENCE, not on the `status === "blocked"` mirror. The terminal-until-human park's whole
+  purpose is to be visible without SQL, and the conjunction hid it on exactly the shape that was
+  measured (RUFU-292: `in-review` + `failed` — a step failed after the park, so the mirror moved and
+  the notice vanished while the card stayed frozen and every recovery guard still refused it). A
+  disposition nobody can see is indistinguishable from a bug. `resumeExternallyBlockedTask` answers to
+  the same fence, so the Retry this notice offers works on every row the notice renders for.
+  */
+  if (!isTaskParkedAgainstRediscovery(task) || !block) return null;
   const code = block.code.trim() || t("tasks.externalBlock.unknownCode", "UNCLASSIFIED");
   const message = block.message.trim() || t("tasks.externalBlock.genericMessage", "External obstacle requires operator action");
   const error = `${code}: ${message}`;
@@ -843,7 +852,7 @@ export function PlanApprovalNotice({
   const { t } = useTranslation("app");
   const [isApproving, setIsApproving] = useState(false);
   const awaitingApproval = isTaskAwaitingPlanApproval(task, isPlanningLane);
-  if (isTaskExternallyBlocked(task) || !awaitingApproval) return null;
+  if (isTaskParkedAgainstRediscovery(task) || !awaitingApproval) return null;
 
   const replanCap = isReviewBudgetExhaustedApproval(task);
   const requiresMessagedDecision = isHumanPlanApprovalArmedClient(task);
@@ -1982,7 +1991,7 @@ function TaskCardComponent({
   const isDoneColumn = isCompleteColumn;
   const visualStatus = isDoneColumn ? "done" : task.status;
   const hasPendingRecovery = hasPendingAutomaticRecovery(task, lastFetchTimeMs);
-  const isExternalBlocked = !isDoneColumn && isTaskExternallyBlocked(task);
+  const isExternalBlocked = !isDoneColumn && isTaskParkedAgainstRediscovery(task);
   const isFailed = !isDoneColumn && task.status === "failed" && !hasPendingRecovery;
   const isPaused = !isDoneColumn && !isExternalBlocked && (task.paused === true || task.userPaused === true);
   const isTriageDuplicateDecision = isPaused

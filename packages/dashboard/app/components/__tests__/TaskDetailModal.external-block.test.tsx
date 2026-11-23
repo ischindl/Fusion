@@ -12,10 +12,17 @@ vi.mock("../../hooks/useBatchBadgeFetch", () => ({ getFreshBatchData: vi.fn(() =
 vi.mock("../../hooks/useConfirm", () => ({ useConfirm: () => ({ confirmWithCheckbox: async (options?: { checkbox?: { defaultChecked?: boolean } }) => ({ choice: "cancel" as const, checkboxValue: options?.checkbox?.defaultChecked ?? false }), confirm: vi.fn(), confirmWithChoice: vi.fn() }) }));
 vi.mock("../../api", () => ({ fetchWorkflowSettingValues: vi.fn().mockResolvedValue({ stored: {}, effective: {}, orphaned: [] }) }));
 
+/*
+FNXC:OperatorClosurePark 2026-11-23-14:20 (RUFU-648):
+Same fixture hygiene as `ListView.external-block.test.tsx`: the required `TaskExternalBlock` members are stated
+and the union-valued literals are pinned with `as const`, so the cast compiles under the dashboard's blocking
+test-file typecheck instead of the fixture being described loosely.
+*/
 const blocked = {
   id: "FN-209", title: "Blocked", description: "", column: "in-progress", dependencies: [], steps: [], currentStep: 0,
-  status: "blocked", paused: true, pausedReason: "external-block",
-  externalBlock: { origin: "credentials", code: "AUTH_REQUIRED", message: "credentials expired", source: "session-failure", blockedAt: "2026-08-28T00:00:00.000Z", resume: { column: "in-progress", currentStep: 0 } },
+  status: "blocked" as const, paused: true, pausedReason: "external-block",
+  externalBlock: { origin: "credentials" as const, code: "AUTH_REQUIRED", message: "credentials expired", source: "session-failure" as const, blockedAt: "2026-08-28T00:00:00.000Z", resume: { column: "in-progress" as const, currentStep: 0 } },
+  log: [], createdAt: "2026-08-28T00:00:00.000Z", updatedAt: "2026-08-28T00:00:00.000Z",
 } as Task;
 
 describe("Task Detail external Blocked affordance", () => {

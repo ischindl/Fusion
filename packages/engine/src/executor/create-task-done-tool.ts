@@ -18,6 +18,9 @@ import type { Settings, Task, TaskDetail, TaskRecommendation, TaskStore } from "
 import {
   buildTaskExternalBlockPatch,
   buildTaskExternalBlockReport,
+  buildOperatorClosurePatch,
+  OPERATOR_CLOSE_REQUIRED,
+  OPERATOR_CLOSURE_CLEAR_ACTION,
   isTaskNotFoundError,
   parseNoOpCompletionMarker,
   resolveWipTargetForTask,
@@ -117,7 +120,7 @@ export function createTaskDoneTool(
         "the project cap of genuine, task-ready out-of-scope recommendations with stable unique ids, or explicitly send " +
         "recommendations: [] when none qualify; when required by project policy, an explicit array is mandatory, but a shorter list or [] is valid when relevance does not support more; at cap 0, omit recommendations. " +
         "Do not use recommendations for required fixes, blockers, secrets, commands, or reasoning. " +
-        "With outcome=\"blocked\": obstacle=\"outside-worktree\" freezes only when the cause is classified as a host-resource, network, model-provider, or credential failure. Missing tooling, missing optional services, and unrunnable commands are AI-repairable and are refused back to the session to resolve, substitute, or complete-and-recommend. Use obstacle=\"inside-worktree\" for code, test, plan, lint, type, merge, or review failures; Fusion also refuses that exit so the agent continues repairing in place. Blocked is NOT a completion claim — it does not " +
+        "With outcome=\"blocked\": obstacle=\"outside-worktree\" freezes only when the cause is classified as a host-resource, network, model-provider, or credential failure. Missing tooling, missing optional services, and unrunnable commands are AI-repairable and are refused back to the session to resolve, substitute, or complete-and-recommend. Use obstacle=\"inside-worktree\" for code, test, plan, lint, type, merge, or review failures; Fusion also refuses that exit so the agent continues repairing in place. When this card's work is ALREADY DELIVERED or withdrawn and only a human may close the card, declare obstacle=\"outside-worktree\" together with operatorClose=true — that is the honest terminal exit: the card freezes as Blocked (OPERATOR_CLOSE_REQUIRED), stops being re-dispatched forever, and waits for an operator. Blocked is NOT a completion claim — it does not " +
         "trip the review/completion gates, auto-complete steps, or move implementation back into planning. Task-dependency blocks preserve worktree/" +
         "branch/step progress and park behind real dependency edges.",
       parameters: Type.Object({
@@ -153,6 +156,19 @@ export function createTaskDoneTool(
           [Type.Literal("outside-worktree"), Type.Literal("inside-worktree")],
           { description: "Required when outcome=\"blocked\": outside-worktree freezes only classified host-resource, network, model-provider, or credential failures. Missing tooling, optional services, and unrunnable commands are repairable and refused back to the session; use inside-worktree for code/tests/plan/review." },
         )),
+        /*
+        FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+        The honest exit for "the work already landed (or was withdrawn) and only a human may retire this
+        card". Measured 2026-10-12: eight such cards with no durable disposition were re-dispatched on
+        every poll (63-2,038 agent-log rows each), each dispatch spending a session plus a slot of the
+        global running-agent cap that throttles planning for ~326 waiting cards. The classifier cannot
+        authorize this — no host/network/provider/credential signal is present in "already delivered" —
+        and prose must never become admission evidence, so the DECISION is what authorizes the freeze:
+        the parameter is the explicit declaration and no sentence is ever sniffed for it.
+        */
+        operatorClose: Type.Optional(Type.Boolean({
+          description: "When outcome=\"blocked\" with obstacle=\"outside-worktree\": declares that this card's work is already delivered or withdrawn and ONLY an operator may close it. Freezes the card as Blocked with code OPERATOR_CLOSE_REQUIRED, stops all re-dispatch, and releases the shared capacity slot. Not for missing tooling, failing tests, or repairable work - those stay in the session.",
+        })),
 
         reason: Type.Optional(Type.String({
           description: "Required when outcome=\"blocked\": concrete explanation of what is blocking the work and what is needed to unblock it.",
@@ -164,7 +180,7 @@ export function createTaskDoneTool(
           unblockCondition: Type.Optional(Type.String()),
         }, { description: "Optional safe operator report for an accepted outside-worktree block. State what was verified, why work stopped, what remains undone, and the precise unblock condition. Never include prompts, logs, stack traces, or credentials." })),
       }),
-      execute: async (_id: string, params: { summary?: string; recommendations?: TaskRecommendation[]; outcome?: "completed" | "blocked"; blockedBy?: string[]; obstacle?: "outside-worktree" | "inside-worktree"; reason?: string; blockedReport?: { verifiedCondition?: string; stopReason?: string; unimplementedWork?: string; unblockCondition?: string } }) => {
+      execute: async (_id: string, params: { summary?: string; recommendations?: TaskRecommendation[]; outcome?: "completed" | "blocked"; blockedBy?: string[]; obstacle?: "outside-worktree" | "inside-worktree"; operatorClose?: boolean; reason?: string; blockedReport?: { verifiedCondition?: string; stopReason?: string; unimplementedWork?: string; unblockCondition?: string } }) => {
         /*
         FNXC:CrossCardWriteAuth 2026-09-23-22:56:
         RUFU-281: `fn_task_done` is the terminal transition — bulk step completion, the completion blocker,
@@ -277,6 +293,59 @@ export function createTaskDoneTool(
           const classifiedObstacle = params.obstacle === "outside-worktree"
             ? classifyExternalObstacle(reason)
             : undefined;
+          /*
+          FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+          The closure declaration is checked FIRST and short-circuits the classifier, because the
+          classifier is the authority for a *repairable machine condition* and this is not one. The
+          dependency guards still apply: a card that names a live Fusion dependency belongs to the
+          dependency park, and a declaration whose blockers were all discarded proves the declaration
+          itself is unreliable (FNXC:ExternalBlock 2026-08-28-22:39).
+          */
+          const operatorClosure = params.operatorClose === true
+            && params.obstacle === "outside-worktree"
+            && blockedByIds.length === 0
+            && !hasDiscardedTaskBlocker;
+          if (operatorClosure) {
+            await store.updateTask(taskId, buildOperatorClosurePatch({
+              source: "agent-declaration",
+              resume: {
+                column: blockedTask.column,
+                nodeId: blockedTask.effectiveNodeId,
+                currentStep: blockedTask.currentStep,
+                worktree: blockedTask.worktree,
+                branch: blockedTask.branch,
+              },
+              message: reason,
+              report: params.blockedReport,
+            }), deps.getRunContextFor(taskId));
+            await store.logEntry(
+              taskId,
+              `Terminal-until-human closure frozen (operator-closure/${OPERATOR_CLOSE_REQUIRED}); column, completed steps, worktree and branch retained. ${OPERATOR_CLOSURE_CLEAR_ACTION}`,
+              undefined,
+              deps.getRunContextFor(taskId),
+            );
+            await emitBoundedRunAudit(deps.store, {
+              taskId,
+              agentId: "executor",
+              runId: generateSyntheticRunId("external-block", taskId),
+              domain: "database",
+              mutationType: "task:external-block-parked",
+              target: taskId,
+              metadata: {
+                taskId,
+                origin: "operator-closure",
+                code: OPERATOR_CLOSE_REQUIRED,
+                source: "agent-declaration",
+                column: blockedTask.column,
+                resumeNodeId: blockedTask.effectiveNodeId,
+              },
+            });
+            await deps.persistTokenUsage(taskId);
+            return {
+              content: [{ type: "text" as const, text: `Task frozen as Blocked for operator closure (${OPERATOR_CLOSE_REQUIRED}). It is excluded from planning, execution, dispatch and re-dispatch until an operator clears it: ${OPERATOR_CLOSURE_CLEAR_ACTION}` }],
+              details: {},
+            };
+          }
           if (blockedByIds.length === 0 && !hasDiscardedTaskBlocker && classifiedObstacle) {
             const externalBlock = {
               ...classifiedObstacle,

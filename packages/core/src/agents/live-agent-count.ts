@@ -3,7 +3,7 @@ import type { TraitFlags } from "../workflows/trait-types.js";
 import type { Task } from "../types.js";
 import type { WorkflowIr } from "../workflows/workflow-ir-types.js";
 import { columnHasFlag } from "../workflows/workflow-lifecycle-traits.js";
-import { isTaskExternallyBlocked } from "../tasks/task-external-block.js";
+import { isOperatorClosureDisposition, isTaskExternallyBlocked } from "../tasks/task-external-block.js";
 
 export type RunningAgentCountSource = (projectIds: readonly string[]) => Promise<Record<string, number>> | Record<string, number>;
 
@@ -256,6 +256,25 @@ guess, and a wrong guess under-reports the queued total. Fix at the CALLER by pa
 */
 export function isRunningAgentTask(task: RunningAgentTaskShape): boolean {
   if (terminalKind(task) !== "none") return false;
+  /*
+  FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+  A terminal-until-human park releases its slot, and it must be answered BEFORE the FN-209 arm below,
+  because a closure park also satisfies `isTaskExternallyBlocked` - whichever arm answers first decides
+  whether capacity is released, so ordering is the entire difference between the two outcomes.
+
+  The arm below deliberately KEEPS a frozen card holding its slot, and the justification for that is a
+  resource which still exists: Retry resumes into the checkout, not into a step lease. A closure park
+  owns no such resource - its work has already landed or been withdrawn, and the operator action that
+  ends it is a decision rather than a resume onto a working copy - so holding a slot protects nothing
+  while other cards wait behind it.
+
+  Measured 2026-10-12 across five projects, eight cards: claimed=1, processing=0, waiting=0 printed 496,
+  35 and 506 times on three of them - every slot held by a card with no session, in a project with
+  nothing else to run, while 40, 52, 67 and 90 cards waited behind a cap of one. One of the eight sat in
+  done still holding one of two slots with its working copy long gone; on a shared branch group that is a
+  leak the group has no other way to close.
+  */
+  if (isOperatorClosureDisposition(task)) return false;
   /*
   FNXC:ExternalBlock 2026-08-28-04:01:
   A non-terminal external block deliberately remains a capacity holder even though its durable

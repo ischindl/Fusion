@@ -94,3 +94,81 @@ describe("TaskCard external Blocked overlay", () => {
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
   });
 });
+
+/*
+FNXC:OperatorClosurePark 2026-11-20-21:40 (RUFU-648):
+AC4 of the terminal-until-human park is "observable without SQL". The card face is that surface, and two
+properties are asserted here because each one failed a different way before this card:
+
+- The fence, not the status mirror, decides rendering. The RUFU-292 fixture is `in-review` + `failed`: a
+  step failed after the park, so `status` moved off `blocked` while the fence stood. Under the old
+  conjunction the notice disappeared and the operator read an ordinary failure on a card no recovery
+  guard would touch — the invisible-frozen state this card exists to remove.
+- The message must name the clearing action. An operator who sees "Blocked" with no remedy presses the
+  card's ordinary Retry, is refused, and concludes the badge is broken; the sentence therefore carries
+  the door (Blocked-panel Retry) rather than a cause.
+*/
+function closureTask(overrides: Partial<Task> = {}): Task {
+  return task({
+    title: "HOTOVÉ na main - OPERATOR-ONLY: uzavriet ako dodanu, NERESTARTOVAT",
+    error: "BLOCKED: OPERATOR_CLOSE_REQUIRED: already delivered - operator close required",
+    externalBlock: {
+      origin: "operator-closure",
+      code: "OPERATOR_CLOSE_REQUIRED",
+      message: "Already delivered/withdrawn - operator action required: Retry on the Blocked panel re-admits this card; otherwise close it.",
+      source: "agent-declaration",
+      blockedAt: "2026-10-12T00:00:00.000Z",
+      resume: { column: "todo", nodeId: "implement", currentStep: 0 },
+    },
+    ...overrides,
+  } as Task);
+}
+
+describe("TaskCard operator-closure park", () => {
+  it("names the disposition and its clearing action and offers Retry on desktop", () => {
+    const onRetryTask = vi.fn().mockResolvedValue(closureTask({ externalBlock: undefined, status: undefined }));
+    render(<TaskCard task={closureTask()} onOpenDetail={vi.fn()} addToast={vi.fn()} onOpenChatWithPrefill={vi.fn()} onRetryTask={onRetryTask} />);
+
+    const notice = screen.getByTestId("external-block-card-FN-209");
+    expect(notice).toHaveTextContent("Blocked");
+    // The grep-able token an operator quotes, and the sentence that names the door.
+    expect(notice).toHaveTextContent("OPERATOR_CLOSE_REQUIRED");
+    expect(notice).toHaveTextContent("Retry on the Blocked panel re-admits this card");
+    // No pause vocabulary leaks in: the park is not a pause and must not read as one.
+    expect(screen.queryByText(/paused/i)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onRetryTask).toHaveBeenCalledWith("FN-209");
+  });
+
+  it("keeps the closure notice usable at the 768px breakpoint", () => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 768 });
+    render(<TaskCard task={closureTask()} onOpenDetail={vi.fn()} addToast={vi.fn()} onOpenChatWithPrefill={vi.fn()} onRetryTask={vi.fn()} />);
+
+    expect(screen.getByTestId("external-block-card-FN-209")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Explain this error" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+  });
+
+  it("still shows the notice when a step failed after the park (the RUFU-292 shape)", () => {
+    /*
+    The status mirror moved to `failed`; the fence did not. Rendering here is the presence predicate
+    doing work that the `status === "blocked"` conjunction structurally could not do.
+    */
+    render(<TaskCard
+      task={closureTask({ column: "in-review", status: "failed", error: "BLOCKED: OPERATOR_CLOSE_REQUIRED: already delivered - operator close required" })}
+      onOpenDetail={vi.fn()}
+      addToast={vi.fn()}
+      onOpenChatWithPrefill={vi.fn()}
+      onRetryTask={vi.fn()}
+    />);
+
+    expect(screen.getByTestId("external-block-card-FN-209")).toHaveTextContent("OPERATOR_CLOSE_REQUIRED");
+  });
+
+  it("renders no closure affordance for an ordinary card", () => {
+    render(<TaskCard task={task({ externalBlock: undefined, status: undefined, paused: undefined, pausedReason: undefined, error: undefined })} onOpenDetail={vi.fn()} addToast={vi.fn()} onOpenChatWithPrefill={vi.fn()} onRetryTask={vi.fn()} />);
+
+    expect(screen.queryByTestId("external-block-card-FN-209")).toBeNull();
+  });
+});

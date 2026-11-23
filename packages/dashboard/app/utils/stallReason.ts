@@ -7,7 +7,9 @@ the relocated table (see the note at its re-export below).
 import {
   formatTaskExternalBlockReason,
   formatWipAdmissionStallWait,
-  isTaskExternallyBlocked,
+  isTaskParkedAgainstRediscovery,
+  OPERATOR_CLOSURE_CLEAR_ACTION,
+  OPERATOR_CLOSURE_MESSAGE,
   PAUSE_REASON_LABELS,
   readWipAdmissionStallEpisode,
 } from "@fusion/core";
@@ -402,14 +404,31 @@ function pausedReason(
 function externalBlockReason(block: TaskExternalBlock, context: StallContext): StallReason {
   const { t, dataAsOfMs } = context;
   const ageMs = elapsedSinceMs(toEpochMs(block.blockedAt) ?? (dataAsOfMs ?? 0), dataAsOfMs);
+  /*
+  FNXC:OperatorClosurePark 2026-11-20-17:17 (RUFU-648):
+  The closure origin's remedy is not a repair. Every other origin in this family names a machine
+  condition the operator fixes, so "Repair the external obstacle, then resume this card." is the right
+  sentence for them; for a card whose work has already landed there is nothing to repair, and RUFU-599's
+  rule in this very file is that the remedy a surface prints has to agree with the door that enforces it
+  (two surfaces naming two remedies for one card is the drift that card removed). So both sentences come
+  from the code-owned constants in `task-external-block.ts` that every refusal and every History line
+  already quotes, exactly as `wedgeReason` below takes its action from durable prose rather than from a
+  catalog string. They are ASCII diagnostic text in the same category as the reason line this function
+  already passes through verbatim, so no new translation key is authored here.
+  */
+  const operatorClosure = block.origin === "operator-closure";
   return {
     code: "external-block",
     badgeLabel: t("stall.external-block.badgeLabel", "Blocked"),
-    headline: t("stall.external-block.headline", "Blocked outside the worktree"),
+    headline: operatorClosure
+      ? OPERATOR_CLOSURE_MESSAGE
+      : t("stall.external-block.headline", "Blocked outside the worktree"),
     // The formatted reason is raw operator-facing diagnostic data (origin/code/message), not prose
     // the translator owns — it is passed through verbatim, exactly as the detail notice renders it.
     description: formatTaskExternalBlockReason(block),
-    suggestedAction: t("stall.external-block.suggestedAction", "Repair the external obstacle, then resume this card."),
+    suggestedAction: operatorClosure
+      ? OPERATOR_CLOSURE_CLEAR_ACTION
+      : t("stall.external-block.suggestedAction", "Repair the external obstacle, then resume this card."),
     resumeTo: block.resume?.column,
     ageMs,
   };
@@ -954,7 +973,16 @@ export function resolveStallReason(subject: StallSubject, context: StallContext)
 
   // 1. external-block — an operator-recoverable freeze outside the worktree; outranks the pause it
   //    itself wrote onto the task.
-  if (subject.status === "blocked" && subject.externalBlock) {
+  /*
+  FNXC:OperatorClosurePark 2026-11-20-21:40 (RUFU-648):
+  Read the FENCE, not the `status === "blocked"` mirror. `pauseTaskImpl` clears `paused` and wipes
+  `status` on its unpause path without ever consulting `externalBlock`, and a step that fails after a
+  park writes `failed` (the measured RUFU-292 shape is exactly `in-review` + `failed`), so the status
+  conjunction here classified a still-frozen card as `failed` — "Retry the card" — while every recovery
+  guard still refused to touch it. RUFU-599's rule in this file is that the copy has to agree with the
+  door that enforces it, and the door (`resumeExternallyBlockedTask`) answers to the fence.
+  */
+  if (subject.externalBlock && isTaskParkedAgainstRediscovery(subject)) {
     return externalBlockReason(subject.externalBlock, context);
   }
 
@@ -1174,8 +1202,14 @@ export function stallReasonVisibleOnFace(
   options?: StallFaceVisibilityOptions,
 ): boolean {
   if (!stall) return false;
-  // The ExternalBlockNotice owns this cause on every surface, whatever code the classifier settled on.
-  if (isTaskExternallyBlocked(subject)) return false;
+  /*
+  FNXC:OperatorClosurePark 2026-11-20-21:40 (RUFU-648):
+  The ExternalBlockNotice owns this cause on every surface, whatever code the classifier settled on —
+  and it is gated on the same presence predicate now, so the two cannot disagree. Pairing this line
+  with the widened classifier is what keeps a frozen card from carrying a chip that names a different
+  cause than the notice sitting on it.
+  */
+  if (isTaskParkedAgainstRediscovery(subject)) return false;
   /*
   FNXC:PlanningAdmissionStall 2026-09-25-19:31 (RUFU-273):
   Every planning-lane code earns the card face. The whole point of RUFU-273 is that an aged planning card

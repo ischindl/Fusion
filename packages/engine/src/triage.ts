@@ -100,6 +100,11 @@ import {
   // FNXC:AgentTextCharset 2026-11-04-12:08 (RUFU-307): the planner's own create refuses typed charset
   // findings; `storeErrorResult` would frame the planner's own text as a store outage.
   AgentTextCharsetError,
+  /*
+   * FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648): the admission screen reads the FENCE FIELD,
+   * never `paused` - see `couldBeCandidate` for why the mirror is the thing that lied.
+   */
+  isOperatorClosureDisposition,
   type NearDuplicateCandidate,
 } from "@fusion/core";
 
@@ -2708,6 +2713,21 @@ export class TriageProcessor {
     */
     const couldBeCandidate = (t: Task): boolean => {
       if (this.processing.has(t.id) || this.hasLivePlanningWork(t.id) || t.paused) return false;
+      /*
+      FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+      A terminal-until-human park is screened HERE, in the store-free half of both admission rules, so
+      both eligible-column filters below inherit the gate from one line - the same precedent the two
+      cooldown probes immediately beneath it follow.
+
+      `t.paused` above already refuses this card, and that is exactly why it is not sufficient. The
+      premise this card removes is a row whose pause mirror was cleared while its fence survived; on such
+      a row `paused` answers false and planning re-admits a card whose work has already landed. Measured
+      on the eight cards that motivated this: 1,744-2,038 agent-log rows each, and one of them was
+      re-planned 63 times IN ADDITION to the 368 rows its branch already carried, because the replan
+      agent ran after the spec had already landed. The fence field is the source of truth; the pause flag
+      is a mirror of it, and a mirror is what the loop was reading.
+      */
+      if (isOperatorClosureDisposition(t)) return false;
       if (t.status === "awaiting-approval" || t.status === "failed" || t.status === "stuck-killed") return false;
       if (t.nextRecoveryAt && new Date(t.nextRecoveryAt).getTime() > now) return false;
       /*

@@ -941,6 +941,17 @@ History line on the card (`Retry refused (<surface>): …`), deduplicated per ca
 where a replay is the real remedy: a plain failed card, a merge-active card, a card whose gate has since
 reported an approval, or an engine park whose own remedy sentence names Retry.
 
+**A card parked for operator closure is refused by `retry` and by `unpause`, and both name the door that
+actually clears it.** A card an agent declared already-delivered or withdrawn (`operator-closure`, code
+`OPERATOR_CLOSE_REQUIRED`) is terminal until a human acts, so `fn task retry` and `fn task unpause` print a
+refusal naming the code and stay exactly where they are: no pause lift, no re-admission, no column change,
+no lost worktree. The clearing levers are the dashboard's **Retry on the Blocked panel** — which clears the
+park and publishes the card's resume continuation in one action — or a human lane move. The store enforces
+this beneath every surface, so the extension's `fn_task_unpause`, the chat tool, the approval auto-unpause
+and the bulk agent unpauses are refused the same way rather than each carrying its own copy of the rule.
+Nothing in the CLI is required to park a card: an agent declares it with the `fn_task_park_for_operator`
+tool, or from `fn_task_done` with `operatorClose: true`. See `docs/run-audit.md` → Operator closure park.
+
 `fn task move` is a transport for a board action, not a separate authority — it calls the same move seam as
 the dashboard. Two consequences are visible from the terminal:
 

@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Settings, Task, TaskStore } from "@fusion/core";
+import { isOperatorClosureDisposition, type Settings, type Task, type TaskStore } from "@fusion/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { clearPhantomExecutorBinding } from "../executor/clear-phantom-executor-binding.js";
 import { SelfHealingManager } from "../self-healing.js";
@@ -41,6 +41,65 @@ function blockedTask(rootDir: string, id: string, column: string): Task {
       origin: "host-environment",
       code: "ENOSPC",
       message: "no space left on device, write",
+      source: "agent-declaration",
+      blockedAt,
+      resume: {
+        column,
+        nodeId: "steps#1:step-execute",
+        currentStep: 1,
+        worktree,
+        branch: `fusion/${id.toLowerCase()}`,
+      },
+    },
+  } as Task;
+}
+
+/*
+FNXC:OperatorClosurePark 2026-11-20-22:55 (RUFU-648):
+The terminal-until-human park rides the SAME FN-209 vehicle, so every recovery guard that leaves an
+external freeze alone must leave this one alone too. Two shapes are reproduced, because the eight
+measured cards were not uniform and neither shape can be inferred from the other:
+
+- the `blocked` shape a park writes today (RUFU-481 sat in `todo`, re-dispatched 2,038 times), and
+- the `failed` shape the same disposition took when an agent's honest-blocked exit parked it (RUFU-292
+  sat in `in-review` for 51 days with `paused:true` and zero new agent-log rows, its working copy gone).
+
+The `failed` half is the one that used to be swept: a terminal row in a review lane is exactly what
+several requeues and reclamations key on, and `status` is a mirror, not the fence. The fence is
+`externalBlock.origin === "operator-closure"`, so both rows must be inert here.
+*/
+function closureTask(rootDir: string, id: string, column: string, status: "blocked" | "failed"): Task {
+  const worktree = join(rootDir, ".fusion", "worktrees", id.toLowerCase());
+  mkdirSync(worktree, { recursive: true });
+  const blockedAt = "2026-10-12T00:00:00.000Z";
+  return {
+    id,
+    title: "Already delivered on main - OPERATOR-ONLY, do not restart",
+    description: "Terminal-until-human closure park fixture",
+    column,
+    status,
+    error: status === "failed"
+      ? "BLOCKED: already delivered by ed7da82585 on main"
+      : "BLOCKED: operator-closure/OPERATOR_CLOSE_REQUIRED: already delivered by ed7da82585 on main",
+    paused: true,
+    pausedReason: "external-block",
+    worktree,
+    branch: `fusion/${id.toLowerCase()}`,
+    baseCommitSha: "base-sha",
+    steps: status === "failed"
+      ? [{ name: "Completed", status: "done" }]
+      : [{ name: "Completed", status: "done" }, { name: "Testing & Verification", status: "pending" }],
+    currentStep: 1,
+    dependencies: [],
+    workflowStepResults: [],
+    log: [],
+    createdAt: blockedAt,
+    updatedAt: blockedAt,
+    columnMovedAt: blockedAt,
+    externalBlock: {
+      origin: "operator-closure",
+      code: "OPERATOR_CLOSE_REQUIRED",
+      message: "already delivered by ed7da82585 on main",
       source: "agent-declaration",
       blockedAt,
       resume: {
@@ -207,6 +266,70 @@ describe("external-block self-healing immunity", () => {
       expect.stringMatching(/^FN-209-/),
       expect.stringMatching(/Auto-recovered|Auto-revived|Auto-retry|kicked back to todo/i),
     );
+  });
+
+  /*
+  FNXC:OperatorClosurePark 2026-11-20-22:55 (RUFU-648):
+  The same orchestration proof the FN-209 freeze gets, for the disposition the fleet actually needed:
+  eight cards, 63-2,038 dispatches each, every one of them a sweep or a rediscovery walking past a
+  terminal statement that was written in prose. A park that survives one pass but not the next is how
+  RUFU-292 reached 51 days.
+  */
+  it("preserves terminal-until-human closure parks across startup and repeated maintenance", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-20T22:00:00.000Z"));
+    const rootDir = mkdtempSync(join(tmpdir(), "fusion-rufu-648-closure-"));
+    roots.push(rootDir);
+    execFileSync("git", ["init", "-q", rootDir]);
+    const tasks = [
+      // RUFU-481's lane and shape: an undispatched card that every planning poll re-entered.
+      closureTask(rootDir, "RUFU-481", "todo", "blocked"),
+      // A WIP park: the lane the phantom-binding and leaked-slot reclaims key on.
+      closureTask(rootDir, "RUFU-617", "in-progress", "blocked"),
+      // RUFU-292's lane and shape: a terminal row in review, whose mirror a sweep could rebound.
+      closureTask(rootDir, "RUFU-292", "in-review", "failed"),
+    ];
+    const expected = new Map(tasks.map((task) => [task.id, structuredClone(freezeProjection(task))]));
+    const store = createStatefulStore(tasks, rootDir);
+    const holders = new Map(tasks.map((task) => [task.worktree!, task.id]));
+    const recoverCompletedTask = vi.fn(async () => true);
+    const manager = new SelfHealingManager(store, {
+      rootDir,
+      getExecutingTaskIds: () => new Set<string>(),
+      listWorktreeHolders: () => [...holders].map(([worktreePath, taskId]) => ({ taskId, worktreePath })),
+      clearPhantomExecutorBinding: vi.fn(() => true),
+      recoverCompletedTask,
+    });
+
+    try {
+      await manager.runStartupRecovery();
+      for (let cycle = 0; cycle < 3; cycle += 1) {
+        await (manager as unknown as { runMaintenance(): Promise<void> }).runMaintenance();
+      }
+    } finally {
+      manager.stop();
+    }
+
+    for (const task of tasks) {
+      const live = await store.getTask(task.id);
+      // The fence, its mirrors, and its lane are byte-identical: no re-dispatch, no rebound, no revive.
+      expect(freezeProjection(live)).toEqual(expected.get(task.id));
+      expect(isOperatorClosureDisposition(live)).toBe(true);
+    }
+    expect(holders).toEqual(new Map(tasks.map((task) => [task.worktree!, task.id])));
+    expect(recoverCompletedTask).not.toHaveBeenCalled();
+    expect(store.moveTask).not.toHaveBeenCalled();
+    expect(store.updateTask).not.toHaveBeenCalled();
+    expect(store.updateTaskAtomic).not.toHaveBeenCalled();
+    expect(store.logEntry).not.toHaveBeenCalledWith(
+      expect.stringMatching(/^RUFU-/),
+      expect.stringMatching(/Auto-recovered|Auto-revived|Auto-retry|kicked back to todo|re-queued|replanned/i),
+    );
+    // AC3: no sweep manufactured a completion for a card whose work this engine never delivered.
+    for (const task of await store.listTasks()) {
+      expect(task.column).not.toBe("done");
+      expect(task.status).not.toBe("done");
+    }
   });
 
   it("refuses to clear executor ownership for a durable external freeze", () => {

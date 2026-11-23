@@ -77,6 +77,17 @@ import {
   resolveWorkflowIrForTask,
   columnsWithFlag,
   resolveTaskLifecycleColumns,
+  /*
+   * FNXC:OperatorClosurePark 2026-11-23-00:17 (RUFU-648): the wake path needs both halves of the
+   * disposition: the predicate to refuse the wake, and the one canonical sentence naming the operator
+   * action that clears it, so the heartbeat log cannot invent a third remedy the five transports already
+   * contradict. `isTaskParkedAgainstRediscovery` stays for the ceremony-suppression term, which must keep
+   * answering for the FN-209 family too - the `status === "blocked"` conjunction cannot answer for a card
+   * whose status mirror was cleared, the exact RUFU-292 shape.
+   */
+  isTaskParkedAgainstRediscovery,
+  isOperatorClosureDisposition,
+  OPERATOR_CLOSURE_CLEAR_ACTION,
   buildOperatorLanguageDirective,
   resolveColumnFlags,
   isReviewColumnRole,
@@ -4275,10 +4286,56 @@ export class HeartbeatMonitor {
           // Fail-open: an unreadable (or absent, in reduced fakes) bound row keeps the pre-existing
           // wake behavior; the deeper task_not_found handling stays the authority for missing cards.
           const boundTask = await Promise.resolve().then(() => taskStore.getTask(wakeTaskId)).catch(() => null);
+
+          /*
+          FNXC:OperatorClosurePark 2026-11-23-00:17 (RUFU-648 step 8 - this arm replaces an inverted one):
+          A terminal-until-human park is refused THE WAKE here, by dropping `taskId` before any ceremony
+          runs, and the card then falls through to the inbox/auto-claim path below exactly as an unbound
+          wake does. Three properties decide this shape, and each is the negation of an alternative:
+
+          - It is NOT expressed as an entry in `declineable` beneath it. That list is a list of
+            SUPPRESSIONS, so adding a predicate there means "do not evaluate a capability decline", which
+            falls back to the pre-existing wake and still runs the card. An earlier revision of this line
+            did precisely that, and `operator-closure-wake-decline.test.ts` measured the result: the
+            parked card was handed a session anyway. Naming the arm after what it must do (not wake) is
+            what keeps the next reader from re-inventing the same inversion.
+          - It runs NO decline ceremony. `recordLaneCapabilityDecline` writes an operator line, an audit
+            row and a ledger witness all claiming the LANE is unable, and its implementation branch then
+            tries to release the card into Workflow Executor admission. Both claims are false for a park -
+            the lane is fine, the card is finished - and the release is a second door into admission
+            around a disposition whose entire purpose is that only an operator opens it.
+          - It writes NOTHING per wake: no History line, no audit row, no move, no unbind. A no-op that
+            costs a board write on every heartbeat would reintroduce churn through the observability arm,
+            and the binding must stay put - `reconcile-lane-capability-misbind` is the only mutation owner.
+          - It keys on `isOperatorClosureDisposition`, not `isTaskParkedAgainstRediscovery`. FN-209's six
+            environment origins are a self-clearing hold whose recovery is `resumeExternallyBlockedTask`,
+            and changing when they wake is not this card's contract; the pre-existing half-clear that can
+            leave one of them frozen-but-admissible is recorded separately.
+
+          A fresh operator comment on a parked card therefore also gets no session, which is the point:
+          the disposition says no agent may act until a human does, and the operator's two doors (Retry on
+          the Blocked panel, or closing the card) both clear or retire the fence first.
+          */
+          if (boundTask && isOperatorClosureDisposition(boundTask)) {
+            heartbeatLog.log(
+              `Wake on ${wakeTaskId} refused: terminal-until-human closure park stands - ${OPERATOR_CLOSURE_CLEAR_ACTION}`,
+            );
+            taskId = undefined;
+          }
           const declineable = boundTask
             && !boundTask.paused && !boundTask.userPaused
+            /*
+            FNXC:OperatorClosurePark 2026-11-23-00:17 (RUFU-648): what this term does, stated exactly.
+            It SUPPRESSES the capability-decline ceremony for a frozen card; it does not stop the wake,
+            and it must never be read as doing so. A frozen card is not capability-ineligible, and letting
+            the ceremony run against one would mint a lane-capability witness and an admission release for
+            a card whose own disposition says nobody may run it. The closure half of the predicate is
+            handled strictly above, which is where the wake is actually refused.
+            */
+            && !isTaskParkedAgainstRediscovery(boundTask)
             && !isTaskPlanningOrExecutionLive(wakeTaskId);
-          if (declineable) {
+          // A card this block has already refused to wake is never declined either - see the arm above.
+          if (declineable && taskId) {
             // Liveness of the carrying run: an active heartbeat run OTHER than this tick whose
             // snapshot names this card. This tick's own run may hold a stale snapshot from the
             // previous wake, so its id is explicitly excluded — otherwise the first decline would

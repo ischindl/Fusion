@@ -123,6 +123,7 @@ import {
   createTaskRetryTool,
   createTaskPauseTool,
   createTaskUnpauseTool,
+  createTaskParkForOperatorTool,
   createTaskDuplicateTool,
   createTaskMergeTool,
   createTraitListTool,
@@ -913,6 +914,7 @@ export async function createChatFusionToolset(options: ChatFusionToolsetOptions)
         createTaskRetryTool(taskStore, { isMergePending, resetInReviewMergeRetry, rerouteFailedNoVerdictPreMergeReview }),
         createTaskPauseTool(taskStore),
         createTaskUnpauseTool(taskStore),
+        createTaskParkForOperatorTool(taskStore),
         createTaskDuplicateTool(taskStore),
         createTaskMergeTool(taskStore, ""),
       );

@@ -2,6 +2,7 @@ import {
   buildTaskExternalBlockClearPatch,
   computeWorkflowIrPin,
   emitBoundedRunAudit,
+  isOperatorClosureDisposition,
   isTaskExternallyBlocked,
   resolveWorkflowIrForTask,
   type Task,
@@ -45,7 +46,16 @@ export async function resumeExternallyBlockedTask(params: {
     if (!task) throw notFound(`Task ${taskId} not found`);
 
     const existingItems = await store.listWorkflowWorkItemsForTask(taskId);
-    if (!isTaskExternallyBlocked(task)) {
+    /*
+    FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+    This route is THE operator door for a terminal-until-human park, so it must answer to the FENCE
+    FIELD and not to the `status === "blocked"` conjunction. Every pause-lift lever now refuses to
+    clear the fence, but a row written by an older build can already carry `externalBlock` with its
+    mirrors wiped - and on such a row the conjunction answers "not blocked", which would send the
+    operator's Retry into the generic retry path and half-clear the card. One door, keyed on what is
+    actually true about the row.
+    */
+    if (!isTaskExternallyBlocked(task) && !isOperatorClosureDisposition(task)) {
       if (existingItems.some(isPendingExternalBlockResume)) {
         throw conflict("External-block Retry has already resumed this task");
       }

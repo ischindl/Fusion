@@ -87,6 +87,16 @@ const ACTION_GATE_SHARED_TASK_AGENT_TOOLS = SHARED_TASK_AGENT_TOOLS.filter(
 const PERMANENT_TASK_AGENT_ONLY_TOOLS = [
   "fn_task_pause",
   "fn_task_unpause",
+  /*
+  FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+  The closure park is a board mutation an AGENT must be able to reach - that is the entire point. An
+  agent that correctly identifies an already-delivered card has no honest lever today, so the card
+  loops. Classifying it beside pause/unpause (task_agent_mutation on both gate paths) keeps it
+  positively governed without putting an operator-approval door in front of the only lane that can
+  observe the condition. An unclassified new tool would fall through to the exempt default, which is
+  the failure the positive-classification rule exists to prevent.
+  */
+  "fn_task_park_for_operator",
   "fn_task_retry",
   "fn_task_duplicate",
   "fn_task_delete",

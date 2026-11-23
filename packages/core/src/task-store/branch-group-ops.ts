@@ -19,6 +19,7 @@ import {runReconciliationAbort} from "../workflows/workflow-reconciliation.js";
 import "../builtin-traits.js";
 import {evaluateImplementationTaskBind} from "../agents/agent-role-policy.js";
 import {isNearDuplicateCanonicalInactive} from "../duplicates/near-duplicate-canonical.js";
+import {isOperatorClosureDisposition, unpauseRefusedByOperatorClosure, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION} from "../tasks/task-external-block.js";
 import {resolveColumnFlags} from "../workflows/trait-registry.js";
 import {__setTaskActivityLogLimitsForTesting} from "../task-store/comments.js";
 import {listArtifacts as listArtifactsAsync} from "./async/async-comments-attachments.js";
@@ -214,8 +215,26 @@ export async function selectNextTaskForAgentImpl(store: TaskStore, agentId: stri
     const isWipTask = (task: Task) => task.column === (lifecycleByTaskId.get(task.id)?.wip ?? "in-progress");
     const isHoldTask = (task: Task) => task.column === (lifecycleByTaskId.get(task.id)?.hold ?? "todo");
 
+    /*
+    FNXC:OperatorClosurePark 2026-11-23-00:17 (RUFU-648):
+    The WIP branch of the same selector, which the hold-lane fix below left open. This branch asks only
+    "is it my WIP card and is the bind right" - it never consulted a pause or a disposition, because
+    resuming an agent's own in-progress work is the one thing this function exists to do.
+
+    That is still right for a pause and wrong for a closure park, and the difference is the whole point of
+    the disposition. The primary way a park is ever authored is the executor's own honest exit: the card is
+    sitting in the WIP lane while its executor discovers the work has already landed, so
+    `fn_task_done(operatorClose)` / `fn_task_park_for_operator` write the fence onto a WIP-lane row. On the
+    next heartbeat this branch handed that exact card straight back, so the disposition would have been
+    authored by a lane and then ignored by the lane most likely to run it - a loop with a badge on it.
+
+    Only the closure predicate is consulted here. A `paused` WIP card keeps its pre-existing behavior
+    untouched: a pause is a hold another owner can lift, while a closure park is a disposition whose only
+    doors are the operator's Retry on the Blocked panel and a human lane move, both of which clear the
+    fence wholly rather than masking it.
+    */
     const inProgress = assignedTasks
-      .filter((task) => isWipTask(task) && isBindCompatible(task))
+      .filter((task) => isWipTask(task) && isBindCompatible(task) && !isOperatorClosureDisposition(task))
       .sort(sortByQueueOrder);
     if (inProgress.length > 0) {
       return {
@@ -265,8 +284,16 @@ export async function selectNextTaskForAgentImpl(store: TaskStore, agentId: stri
     const isDoneLike = (task: Task | undefined) => task !== undefined && satisfiedColumns.has(task.column);
 
     /** FNXC:TaskDispatch 2026-07-19-14:40: remembered ownership must not reselect an operator-parked task when `userPaused` remains true but legacy `paused` is false. */
+    /*
+    FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+    The pre-existing test above asks two mirror questions and stops there. A terminal-until-human park
+    sets both mirrors, so today it is refused - but by reading the mirrors, which is precisely the shape
+    of the bug this card removes: once a lever clears `paused` and leaves the fence, this filter admits a
+    card whose work has already landed. The fence is consulted by name so the answer cannot drift from
+    the disposition.
+    */
     const todoCandidates = roleCompatibleAssignedTasks.filter(
-      (task) => isHoldTask(task) && task.paused !== true && task.userPaused !== true,
+      (task) => isHoldTask(task) && task.paused !== true && task.userPaused !== true && !isOperatorClosureDisposition(task),
     );
 
     const readyTodo = todoCandidates
@@ -326,6 +353,39 @@ export async function pauseTaskImpl(store: TaskStore, id: string, paused: boolea
         return task;
       }
 
+      /*
+      FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+      The half-clear seam this card exists to close. Unpause writes `paused`/`pausedReason`/`userPaused`
+      and, in the WIP and review lanes, `status = undefined` — and it never touched `externalBlock`. Since
+      the only admission guard was the conjunction `status === "blocked" && externalBlock !== undefined`,
+      one unpause against a frozen card erased BOTH the operator badge and every one of the thirty-six
+      `isTaskExternallyBlocked` guards while the fence JSON survived: the row read as an ordinary
+      dispatchable card wearing a disposition nobody can see. `fn_task_unpause`, the CLI, the dashboard
+      route, the approval auto-unpause, the bulk agent unpauses and the Retry publication-fence all reach
+      this one function, so the fence is guarded HERE rather than at twelve transports.
+
+      The refusal is a returned live row, not a throw: `task-restart-stage.ts` calls this from an
+      error-compensation path where an exception would replace a recovery with a crash, and the
+      `expectedUpdatedAt` fence directly above already establishes the return-the-row shape.
+
+      A human who truly means to re-admit the card has the right door, and it is a better one: Retry on
+      the Blocked panel clears the fence wholly and publishes the continuation in the same breath, and a
+      lane move clears it wholly too. Both are recorded as operator acts; this lever is not the remedy
+      and says so.
+      */
+      if (unpauseRefusedByOperatorClosure(task, paused)) {
+        task.log = task.log ?? [];
+        task.log.push({
+          timestamp: new Date().toISOString(),
+          action: `Unpause refused: terminal-until-human closure park (operator-closure/${OPERATOR_CLOSE_REQUIRED}) stands. ${OPERATOR_CLOSURE_CLEAR_ACTION}`,
+          ...(runContext ? { runContext } : {}),
+        });
+        await store.atomicWriteTaskJson(dir, task);
+        if (store.isWatching) store.taskCache.set(id, { ...task });
+        store.emit("task:updated", task);
+        return task;
+      }
+
       // Initialize log array if missing (for legacy tasks)
       if (!task.log) {
         task.log = [];
@@ -352,7 +412,22 @@ export async function pauseTaskImpl(store: TaskStore, id: string, paused: boolea
        * their own dedicated resume code paths and are unaffected.
        */
       if (paused && agentOptions?.pausedReason) {
-        task.pausedReason = agentOptions.pausedReason;
+        /*
+        FNXC:OperatorClosurePark 2026-11-20-23:58 (RUFU-648 step 7):
+        The pair invariant the fence exists to hold has a second half. `pausedReason: "external-block"`
+        is what the Blocked badge renders from (`TaskBadge.tsx`: `userPaused || pausedReason ===
+        "external-block"`), and a PAUSE request against an already-parked card would overwrite it with
+        the caller's own reason — an approval-gate or restart-stage fence reason landing on a card nobody
+        dispatches because it is parked. The fence would stand, every admission guard would hold, and the
+        card face would go quiet: exactly the invisible-disposition defect this card removes, arriving
+        from the opposite direction. While a closure park stands its reason wins; the pause itself still
+        writes, because a parked card that is also paused is not a contradiction.
+        */
+        if (isOperatorClosureDisposition(task) && agentOptions.pausedReason !== "external-block") {
+          // Keep the badge's reason; do not stamp the caller's over a terminal-until-human park.
+        } else {
+          task.pausedReason = agentOptions.pausedReason;
+        }
       }
       if (!paused) {
         task.pausedByAgentId = undefined;

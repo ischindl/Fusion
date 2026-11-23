@@ -824,3 +824,96 @@ describe("FN-8141 follow-up 1 — blocked park survives graph teardown", () => {
     expect(current.error).toBeNull();
   });
 });
+
+/*
+FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+The measured defect: a card whose work already landed had no honest terminal exit. `classifyExternalObstacle`
+recognizes no host/network/provider/credential signal in "already delivered - operator must close", so the
+exit was refused with "not authorized to freeze the card" and the card was re-dispatched on every poll —
+eight such cards measured at 63 to 2,038 agent-log rows. `operatorClose` is the explicit declaration that
+authorizes the freeze; the classifier itself stays untouched, because letting prose match a closure sentence
+would make diagnostic text admission evidence.
+*/
+describe("RUFU-648 fn_task_done operatorClose terminal-until-human park", () => {
+  beforeEach(() => {
+    resetExecutorMocks();
+    vi.spyOn(worktreePool, "isUsableTaskWorktree").mockResolvedValue(true);
+    mockedExecSync.mockImplementation((cmd: string) => {
+      if (cmd.includes("rev-parse --show-toplevel")) return Buffer.from("/repo/.worktrees/swift-falcon\n");
+      if (cmd.includes("rev-parse --abbrev-ref HEAD")) return Buffer.from("fusion/fn-8141\n");
+      if (cmd.includes("rev-list --count")) return Buffer.from("0\n");
+      if (cmd.includes("rev-parse HEAD")) return Buffer.from("def456\n");
+      return Buffer.from("");
+    });
+  });
+
+  it("freezes on an explicit closure declaration an unclassified reason could never freeze", async () => {
+    const reason = "Already delivered by cae9a8c398 - operator must close this card";
+    const { store, tool, getTask } = await setup({ column: "todo", status: "queued", currentStep: 0, effectiveNodeId: "parse" });
+
+    const result = await tool.execute("id", {
+      outcome: "blocked",
+      obstacle: "outside-worktree",
+      operatorClose: true,
+      reason,
+    });
+
+    const persisted = getTask();
+    expect(persisted).toMatchObject({
+      status: "blocked",
+      paused: true,
+      pausedReason: "external-block",
+      externalBlock: {
+        origin: "operator-closure",
+        code: "OPERATOR_CLOSE_REQUIRED",
+        source: "agent-declaration",
+        message: reason,
+        resume: { column: "todo", nodeId: "parse", currentStep: 0 },
+      },
+    });
+    // AC3: the disposition never borrows the operator-only pause flag and never fabricates completion.
+    expect(persisted.userPaused).not.toBe(true);
+    expect(persisted.column).toBe("todo");
+    expect(store.moveTask).not.toHaveBeenCalled();
+    expect(String(result.content[0].text)).toContain("OPERATOR_CLOSE_REQUIRED");
+    expect(store.recordRunAuditEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mutationType: "task:external-block-parked",
+        metadata: expect.objectContaining({ origin: "operator-closure", code: "OPERATOR_CLOSE_REQUIRED" }),
+      }),
+    );
+  });
+
+  it("still refuses an unclassified outside-worktree reason when the closure is not declared", async () => {
+    const { store, tool, getTask } = await setup();
+    const before = getTask();
+
+    for (const params of [
+      { outcome: "blocked" as const, obstacle: "outside-worktree" as const, reason: "Already delivered - operator must close" },
+      { outcome: "blocked" as const, obstacle: "outside-worktree" as const, reason: "Already delivered - operator must close", operatorClose: false },
+    ]) {
+      const result = await tool.execute("id", params);
+      expect(getTask()).toEqual(before);
+      expect(store.updateTask).not.toHaveBeenCalled();
+      expect(result.content[0].text).toContain("not authorized to freeze");
+    }
+  });
+
+  it("keeps a named Fusion dependency blocker ahead of a closure declaration", async () => {
+    const { store, tool, getTask } = await setup({ column: "in-progress" });
+
+    await tool.execute("id", {
+      outcome: "blocked",
+      obstacle: "outside-worktree",
+      operatorClose: true,
+      reason: "Already delivered - operator must close",
+      blockedBy: ["FN-777"],
+    });
+
+    const persisted = getTask();
+    expect(persisted.externalBlock).toBeUndefined();
+    expect(persisted.status).toBe("failed");
+    expect(persisted.dependencies).toContain("FN-777");
+    expect(store.updateTask).toHaveBeenCalled();
+  });
+});

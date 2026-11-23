@@ -13,10 +13,19 @@ vi.mock("../../hooks/useBatchBadgeFetch", () => ({ getFreshBatchData: vi.fn(() =
 vi.mock("../../hooks/useConfirm", () => ({ useConfirm: () => ({ confirmWithCheckbox: async (options?: { checkbox?: { defaultChecked?: boolean } }) => ({ choice: "cancel" as const, checkboxValue: options?.checkbox?.defaultChecked ?? false }), confirm: vi.fn(), confirmWithChoice: vi.fn() }) }));
 vi.mock("../../api", () => ({ fetchWorkflowSettingValues: vi.fn().mockResolvedValue({ stored: {}, effective: {}, orphaned: [] }) }));
 
+/*
+FNXC:OperatorClosurePark 2026-11-23-14:20 (RUFU-648):
+`blockedAt` and `resume` are required members of `TaskExternalBlock`, and this row is exactly the shape the
+notice renders, so the fixture states them rather than hiding a partial object behind a cast. `status` widens
+to `string` in a plain object literal, and a widened `string` is what makes a bare `as Task` a TS2352 under
+`tsconfig.test-check.json` — the blocking dashboard test-file typecheck — so the literals naming a union are
+pinned with `as const` instead of the fixture being loosened to satisfy the cast.
+*/
 const blocked = {
   id: "FN-209", title: "Blocked", description: "", column: "in-progress", dependencies: [], steps: [], currentStep: 0,
-  status: "blocked", paused: true, pausedReason: "external-block",
-  externalBlock: { origin: "network", code: "ETIMEDOUT", message: "connection timed out", source: "session-failure", blockedAt: "2026-08-28T00:00:00.000Z", resume: { column: "in-progress", currentStep: 0 } },
+  status: "blocked" as const, paused: true, pausedReason: "external-block",
+  externalBlock: { origin: "network" as const, code: "ETIMEDOUT", message: "connection timed out", source: "session-failure" as const, blockedAt: "2026-08-28T00:00:00.000Z", resume: { column: "in-progress" as const, currentStep: 0 } },
+  log: [], createdAt: "2026-08-28T00:00:00.000Z", updatedAt: "2026-08-28T00:00:00.000Z",
 } as Task;
 
 describe("ListView external-block surfaces", () => {
@@ -32,8 +41,11 @@ describe("ListView external-block surfaces", () => {
     const source = readAppFile("components/ListView.tsx");
     const notices = source.match(/<ExternalBlockNotice task=\{task\} variant="list"[^>]*\/>/g) ?? [];
     expect(notices).toHaveLength(2);
-    const firstNotice = source.indexOf(notices[0]);
-    const secondNotice = source.indexOf(notices[1], firstNotice + notices[0].length);
+    // Destructured with defaults rather than read by index: test files compile under `noUncheckedIndexedAccess`,
+    // and the length assertion above is what makes an empty-string default unreachable rather than vacuous.
+    const [firstNoticeText = "", secondNoticeText = ""] = notices;
+    const firstNotice = source.indexOf(firstNoticeText);
+    const secondNotice = source.indexOf(secondNoticeText, firstNotice + firstNoticeText.length);
     const table = source.indexOf("<table className=\"list-table\"");
     expect(firstNotice).toBeLessThan(table);
     expect(secondNotice).toBeGreaterThan(table);

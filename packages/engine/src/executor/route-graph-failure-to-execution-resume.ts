@@ -18,7 +18,7 @@
  * This generic resume router must not own review-to-WIP recovery. `sendTaskBackForFix` through `scheduleWorkflowRerun` owns that contained move only after named pending remediation exists; preserving this refusal prevents an unowned backward transition from bypassing lifecycle containment.
  */
 import type { Settings, TaskDetail, TaskStore, WorkflowIrNode, WorkflowWorkItem } from "@fusion/core";
-import { COMPLETION_SUMMARY_NODE_ID, allowsAutoMergeProcessing, isTaskExternallyBlocked, resolveWorkflowIrForTask } from "@fusion/core";
+import { COMPLETION_SUMMARY_NODE_ID, allowsAutoMergeProcessing, isTaskParkedAgainstRediscovery, resolveWorkflowIrForTask } from "@fusion/core";
 import { isDurableBlockedTask } from "../execution-block-classifier.js";
 import { containmentLiveSignature, shouldLogContainmentRefusal } from "../execution/lifecycle-move.js";
 import { executorLog } from "../logger.js";
@@ -390,7 +390,18 @@ export async function routeGraphFailureToExecutionResume(
      * are left failed in-place by the caller; they must never be handed to review.
      */
     if (live.deletedAt) return false;
-    if (isTaskExternallyBlocked(live)) {
+    /*
+     * FNXC:OperatorClosurePark 2026-11-23-13:50 (RUFU-648):
+     * The presence predicate, not the FN-209 status conjunction. `isTaskExternallyBlocked` is
+     * `status === "blocked" && externalBlock !== undefined`, and this router's own job is to act on rows whose
+     * status is `failed` — the RUFU-292 shape, an in-review card with a closure park — so the conjunction answers
+     * false for exactly the row this guard exists to protect. The line below (`live.paused || live.userPaused`)
+     * and the fact that no lever can leave a fence with its mirrors half-cleared are what keep that card
+     * stationary today; those are two mirrors and a lever-behaviour argument, where the fence is one field and
+     * the disposition itself. A mirror change anywhere else in the codebase would silently re-admit it through
+     * this surface.
+     */
+    if (isTaskParkedAgainstRediscovery(live)) {
       executorLog.log(`${live.id}: graph failure resume skipped — external Blocked freeze honored`);
       return false;
     }

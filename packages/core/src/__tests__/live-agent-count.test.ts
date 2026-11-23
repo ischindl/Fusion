@@ -360,3 +360,89 @@ describe("isFailedWipPark is exposed from BOTH core barrels (index + index.gate 
     expect(isRunningAgentTaskGate).toBe(isRunningAgentTask);
   });
 });
+
+/*
+FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+A terminal-until-human park releases its running-agent slot, and this file is where that is pinned
+because the count is ONE shared predicate (isRunningAgentTask -> countRunningAgentTasks) that the
+scheduler, triage's admission notice, the dashboard footer and the semaphore leak valve all consume.
+Excluding the card here is therefore one change with four effects; excluding it in a caller instead
+would leave three of them still counting a card with no session.
+
+The contrast that makes the arm correct rather than merely convenient is FN-209: an externally blocked
+card deliberately KEEPS its slot, because Retry resumes into a checkout that still exists on disk. A
+closure park owns no such resource - the work has landed or been withdrawn - so holding a slot protects
+nothing while cards wait behind it. Measured 2026-10-12 across five projects: claimed=1, processing=0,
+waiting=0 printed 496 / 35 / 506 times on three cards, with 40, 52, 67 and 90 cards queued behind a cap
+of one, and one of the eight sat in done holding one of two slots with its working copy already gone.
+*/
+describe("a terminal-until-human closure park releases capacity (RUFU-648)", () => {
+  const closurePark = (column: "todo" | "in-progress" | "in-review", over: Partial<RunningAgentTaskShape> = {}) => ({
+    columnTerminalKind: "none" as const,
+    column,
+    columnCountsTowardWip: column !== "todo",
+    columnIsIntakeOrHold: column === "todo",
+    columnIsReviewOrMerge: column === "in-review",
+    status: "blocked",
+    paused: true,
+    externalBlock: {
+      origin: "operator-closure" as const,
+      code: "OPERATOR_CLOSE_REQUIRED",
+      message: "already delivered - operator close required",
+      source: "agent-declaration" as const,
+      blockedAt: "2026-11-20T16:38:00.000Z",
+      resume: { column },
+    },
+    ...over,
+  });
+
+  it("releases the slot in the hold lane, the WIP lane and the review lane alike", () => {
+    /*
+    All three lanes, not just the reported one: the eight cards sat in three different lanes, and a
+    lane-conditional exclusion would keep two of the three holding slots. The premise - nothing left to
+    run - is lane-independent.
+    */
+    for (const column of ["todo", "in-progress", "in-review"] as const) {
+      expect(isRunningAgentTask(closurePark(column))).toBe(false);
+    }
+  });
+
+  it("releases even with no checkout proof, unlike an FN-209 freeze", () => {
+    /*
+    The FN-209 arm needs checkoutProvenEmpty to release, because its default (hold the slot) protects a
+    real working copy. A closure park has nothing to protect, so it must not wait on a proof it may never
+    be able to produce: one of the eight was a done card whose working copy had already been removed, so
+    it could hold a slot forever while owning nothing.
+    */
+    expect(isRunningAgentTask(closurePark("in-progress"))).toBe(false);
+    expect(isRunningAgentTask(closurePark("in-progress", { checkedOutBy: "agent-a" }))).toBe(false);
+  });
+
+  it("never re-enters the count as waiting work either", () => {
+    // A card neither Running nor Waiting is simply out of the capacity arithmetic, which is the goal.
+    expect(isWaitingAgentTask(closurePark("todo"))).toBe(false);
+  });
+
+  it("drops the shared count so a capped project admits again", () => {
+    const parked = closurePark("in-progress");
+    const holder = task({ column: "in-progress", columnCountsTowardWip: true });
+
+    expect(countRunningAgentTasks([parked])).toBe(0);
+    // The control that proves the fixture is otherwise a holder-shaped row.
+    expect(countRunningAgentTasks([holder])).toBe(1);
+    expect(countRunningAgentTasks([parked, holder])).toBe(1);
+  });
+
+  it("keeps the FN-209 freeze holding its slot (control - the exclusion is origin-scoped)", () => {
+    const freeze = closurePark("in-progress");
+    const fn209 = { ...freeze, externalBlock: { ...freeze.externalBlock, origin: "credentials" as const } };
+
+    /*
+    One word of origin is the whole difference, which is why the arm is keyed on origin and not on "is
+    there a fence": a blanket release would strand every self-clearing freeze by taking away the
+    checkout its Retry resumes onto.
+    */
+    expect(isRunningAgentTask(fn209)).toBe(true);
+    expect(isRunningAgentTask(freeze)).toBe(false);
+  });
+});

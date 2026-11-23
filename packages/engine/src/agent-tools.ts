@@ -46,6 +46,12 @@ import { createLogger } from "./logger.js";
 import { mirrorPlanToProjectDb } from "./plan-artifact-writeback.js";
 import { fetchWebContent, WebFetchError } from "./util/web-fetch.js";
 import type { RunAuditor } from "./util/run-audit.js";
+/*
+FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+The closure park reports through the same synthetic-run id family as the executor's external-block
+freeze, so one query over `task:external-block-parked` finds a frozen card whichever lane froze it.
+*/
+import { generateSyntheticRunId } from "./util/run-audit.js";
 import { guardBoundWriteTarget, resolveWriteTarget, writeTargetErrorResult } from "./task-write-target.js";
 import { computeApprovalDedupeKey } from "./agents/agent-action-gate.js";
 import { MessageDeliveryAutoRecoveryHandler } from "./auto-recovery-handlers/message-delivery.js";
@@ -392,6 +398,17 @@ export const taskPauseParams = Type.Object({
 
 export const taskUnpauseParams = Type.Object({
   id: Type.String({ description: "Task ID (e.g. FN-001)" }),
+});
+
+/*
+FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+`reason` is required here and not on pause/unpause because the durable park is a claim about the
+card's delivery state, and a claim with no stated evidence is how an honest-looking lever becomes a
+parking lot. It lands on the card as the fence message the operator reads.
+*/
+export const taskParkForOperatorParams = Type.Object({
+  id: Type.String({ description: "Task ID to park for operator closure (e.g. FN-001)" }),
+  reason: Type.String({ description: "Why only a human may close this card - what already landed or was withdrawn, and where. Names the delivery evidence (commit/PR/task id) when known." }),
 });
 
 export const taskDuplicateParams = Type.Object({
@@ -4592,6 +4609,22 @@ export function createTaskRetryTool(store: TaskStore, options: TaskRetryToolOpti
     execute: async (_id: string, params: Static<typeof taskRetryParams>) => {
       try {
         const task = await store.getTask(params.id);
+        /*
+        FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+        Refused at entry, before any counter reset or work: if an agent-reachable Retry could clear a
+        terminal-until-human park, the disposition would mean nothing — the loop this card removes is
+        precisely "an agent keeps pushing a card that only a human may retire". The same refusal must
+        hold on the CLI and dashboard surfaces; the operator door is Retry on the Blocked panel, which
+        clears the fence wholly through `resumeExternallyBlockedTask`.
+        */
+        if (fusionCore.isOperatorClosureDisposition(task)) {
+          const message = `Task ${params.id} is parked as Blocked for operator closure (${fusionCore.OPERATOR_CLOSE_REQUIRED}) and cannot be retried from an agent tool. ${fusionCore.OPERATOR_CLOSURE_CLEAR_ACTION}`;
+          return {
+            content: [{ type: "text" as const, text: message }],
+            details: { taskId: params.id, refused: "operator-closure", currentStatus: task.status },
+            isError: true,
+          };
+        }
         const retryIr = await fusionCore.resolveWorkflowIrForTask(store, params.id).catch(() => undefined);
         const resolvedReviewColumns = retryIr === undefined ? [] : fusionCore.resolveReviewColumns(retryIr);
         const retryReviewColumns = new Set(resolvedReviewColumns.length > 0 ? resolvedReviewColumns : ["in-review"]);
@@ -4818,14 +4851,137 @@ export function createTaskUnpauseTool(store: TaskStore): ToolDefinition {
   return {
     name: "fn_task_unpause",
     label: "Unpause Task",
-    description: "Resume a previously paused task so the executor can pick it up again.",
+    description: "Resume a previously paused task so the executor can pick it up again. A card parked as Blocked for operator closure (OPERATOR_CLOSE_REQUIRED) is refused here - only the operator's Retry on the Blocked panel clears that park.",
     parameters: taskUnpauseParams,
     execute: async (_id: string, params: Static<typeof taskUnpauseParams>) => {
       try {
+        /*
+        FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+        The store refuses the lift itself (see `pauseTaskImpl`), so this check exists to report the
+        truth instead of a false `Unpaused X`: an agent that hears "unpaused" about a card that is
+        still frozen will conclude the disposition is broken and escalate, while the operator who must
+        act is never told. The remedy is named before the store is called.
+        */
+        const current = await store.getTask(params.id);
+        /*
+        FNXC:OperatorClosurePark 2026-11-23-12:55 (RUFU-648):
+        A missing row is answered here rather than left to `isOperatorClosureDisposition`'s property read, which
+        would throw a TypeError that the catch below composes as "did not reach the task store / The board
+        recorded nothing. Retry the call". That sentence is a false claim about a card that simply does not
+        exist: it sends the agent to retry a read that will never succeed and hides the real condition. The
+        tool-write-failure drive (`tool-write-failure-boundary-drive.test.ts`, no-such-row stance) is what
+        measured this, and it is the stance a real missing id takes.
+        */
+        if (!current) {
+          return { content: [{ type: "text" as const, text: `Task ${params.id} not found.` }], details: { error: "not-found" }, isError: true };
+        }
+        if (fusionCore.isOperatorClosureDisposition(current)) {
+          const message = `Task ${params.id} is parked as Blocked for operator closure (${fusionCore.OPERATOR_CLOSE_REQUIRED}) and stays parked. ${fusionCore.OPERATOR_CLOSURE_CLEAR_ACTION}`;
+          return { content: [{ type: "text" as const, text: message }], details: { taskId: params.id, refused: "operator-closure" } };
+        }
         const task = await store.pauseTask(params.id, false);
         return { content: [{ type: "text" as const, text: `Unpaused ${task.id}` }], details: { taskId: task.id, column: task.column } };
       } catch (err: unknown) {
         return storeErrorResult("task unpause", err);
+      }
+    },
+  };
+}
+
+/*
+FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+The durable-agent honest exit for "this card's work already landed (or was withdrawn) and only a
+human may retire it". Measured 2026-10-12: eight cards in exactly that state had no lever, so the
+fleet re-dispatched them forever — 63 to 2,038 agent-log rows each, RUFU-481's log attributed to
+three different lanes (engineer 321 / executor 304 / triage 92) — while ~326 todo cards waited behind
+the same running-agent cap those loops were holding.
+
+Why not `fn_task_pause`: pause is reserved for explicit operator manual control, so an agent writing
+it would violate the Move-Task contract, and `pauseTask(id, false)` is one call away from erasing it.
+Why not a title prefix: prose is never admission evidence. This tool therefore writes the FN-209
+external-block fence through the ONE core factory, never `store.pauseTask`, and never `userPaused`.
+
+TARGET-FORCED like pause/unpause (see the carve-out above): the schema declares a required `id` and
+carries no session card, so the card named in `id` IS the card written.
+*/
+export function createTaskParkForOperatorTool(store: TaskStore): ToolDefinition {
+  return {
+    name: "fn_task_park_for_operator",
+    label: "Park For Operator Closure",
+    description:
+      "Declare that THIS card's work is already delivered or withdrawn and that only a human may close it. " +
+      "The card freezes as Blocked with code OPERATOR_CLOSE_REQUIRED: it stops being planned, dispatched, re-dispatched, " +
+      "or swept, it releases its shared capacity slot, and the operator sees a Blocked badge plus a History line naming the action that clears it. " +
+      "This is NOT a completion claim and NOT a pause - Retry on the Blocked panel re-admits the card. " +
+      "Do not use it for missing tooling, failing tests, or work you could still do; those stay in your session.",
+    parameters: taskParkForOperatorParams,
+    execute: async (_id: string, params: Static<typeof taskParkForOperatorParams>) => {
+      try {
+        const reason = params.reason?.trim();
+        if (!reason) {
+          const message = "fn_task_park_for_operator requires a non-empty `reason` naming what already landed or was withdrawn.";
+          return { content: [{ type: "text" as const, text: message }], details: { error: message }, isError: true };
+        }
+        const task = await store.getTask(params.id);
+        /*
+        FNXC:OperatorClosurePark 2026-11-23-12:55 (RUFU-648):
+        Same missing-row honesty as `fn_task_unpause` above: without this guard the fence check throws on
+        `null.externalBlock` and the catch reports a store outage for what is really an unknown id.
+        */
+        if (!task) {
+          const message = `Task ${params.id} not found - nothing was parked.`;
+          return { content: [{ type: "text" as const, text: message }], details: { error: "not-found" }, isError: true };
+        }
+        if (task.deletedAt) {
+          const message = `Task ${params.id} is soft-deleted and cannot be parked.`;
+          return { content: [{ type: "text" as const, text: message }], details: { error: message }, isError: true };
+        }
+        const isTerminal = await resolveTerminalColumnsForTasks(store, [task]);
+        if (isTerminal(task)) {
+          const message = `Task ${params.id} is already in a complete column (${task.column}) - a delivered card is closed, not parked.`;
+          return { content: [{ type: "text" as const, text: message }], details: { error: message, column: task.column }, isError: true };
+        }
+        const rePark = fusionCore.isOperatorClosureDisposition(task);
+        await store.updateTask(params.id, fusionCore.buildOperatorClosurePatch({
+          source: "agent-declaration",
+          resume: {
+            column: task.column,
+            nodeId: task.effectiveNodeId,
+            currentStep: task.currentStep,
+            worktree: task.worktree,
+            branch: task.branch,
+          },
+          message: reason,
+        }));
+        await store.logEntry(
+          params.id,
+          `${rePark ? "Terminal-until-human closure re-parked" : "Terminal-until-human closure frozen"} (operator-closure/${fusionCore.OPERATOR_CLOSE_REQUIRED}); column, completed steps, worktree and branch retained. ${fusionCore.OPERATOR_CLOSURE_CLEAR_ACTION}`,
+        );
+        void emitBoundedRunAudit(store, {
+          taskId: params.id,
+          agentId: "agent-tools",
+          runId: generateSyntheticRunId("external-block", params.id),
+          domain: "database",
+          mutationType: "task:external-block-parked",
+          target: params.id,
+          metadata: {
+            taskId: params.id,
+            origin: "operator-closure",
+            code: fusionCore.OPERATOR_CLOSE_REQUIRED,
+            source: "agent-declaration",
+            column: task.column,
+            resumeNodeId: task.effectiveNodeId,
+          },
+        });
+        return {
+          content: [{
+            type: "text" as const,
+            text: `Parked ${params.id} as Blocked for operator closure (${fusionCore.OPERATOR_CLOSE_REQUIRED}). It is excluded from planning, dispatch, re-dispatch and recovery sweeps until an operator clears it: ${fusionCore.OPERATOR_CLOSURE_CLEAR_ACTION}`,
+          }],
+          details: { taskId: params.id, column: task.column, rePark },
+        };
+      } catch (err: unknown) {
+        return storeErrorResult("task park-for-operator", err);
       }
     },
   };

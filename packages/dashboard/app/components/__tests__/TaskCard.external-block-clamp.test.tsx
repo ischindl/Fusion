@@ -28,6 +28,12 @@ const LONG_REASON = Array.from(
   (_, i) => `line ${i}: REPAIR ladder evidence, publish.yml protection_rules [] and trunk divergence.`,
 ).join("\n");
 
+/*
+FNXC:OperatorClosurePark 2026-11-23-14:20 (RUFU-648):
+This fixture exists to be long enough to exercise the clamp, which is no excuse for an incomplete row: the
+required `TaskExternalBlock` members are stated here too, and the union literals are pinned, so the clamp is
+measured on a card the product could actually have parked.
+*/
 const blocked = {
   id: "STAS-285",
   title: "Blocked",
@@ -36,15 +42,18 @@ const blocked = {
   dependencies: [],
   steps: [],
   currentStep: 0,
-  status: "blocked",
+  status: "blocked" as const,
   paused: true,
   pausedReason: "external-block",
   externalBlock: {
-    origin: "network",
+    origin: "network" as const,
     code: "ETIMEDOUT",
     message: LONG_REASON,
-    source: "session-failure",
+    source: "session-failure" as const,
+    blockedAt: "2026-08-28T00:00:00.000Z",
+    resume: { column: "in-progress" as const, currentStep: 0 },
   },
+  log: [], createdAt: "2026-08-28T00:00:00.000Z", updatedAt: "2026-08-28T00:00:00.000Z",
 } as Task;
 
 function css() {

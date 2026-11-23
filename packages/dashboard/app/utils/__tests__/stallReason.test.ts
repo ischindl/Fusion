@@ -8,6 +8,8 @@ import type {
 } from "@fusion/core";
 import {
   PAUSE_REASON_LABELS as CORE_PAUSE_REASON_LABELS,
+  OPERATOR_CLOSURE_CLEAR_ACTION,
+  OPERATOR_CLOSURE_MESSAGE,
   WIP_ADMISSION_STALL_METADATA_KEY,
 } from "@fusion/core";
 
@@ -84,6 +86,26 @@ function fullExternalBlock(): TaskExternalBlock {
   };
 }
 
+/*
+FNXC:OperatorClosurePark 2026-11-20-21:40 (RUFU-648):
+The terminal-until-human park is the one block in this family whose remedy is not a repair, so it gets
+its own copy rule and its own status-mirror tolerance. Both are asserted here because both were the
+failure: the shared sentence told an operator to "repair the external obstacle" on a card whose work
+already landed, and the `status === "blocked"` conjunction classified the measured RUFU-292 shape
+(`in-review` + `failed`) as an ordinary failure whose copy said "Retry the card" — while the door that
+actually enforces the fence answers to the fence, not to the mirror.
+*/
+function closureExternalBlock(): TaskExternalBlock {
+  return {
+    origin: "operator-closure",
+    code: "OPERATOR_CLOSE_REQUIRED",
+    message: OPERATOR_CLOSURE_MESSAGE,
+    source: "agent-declaration",
+    blockedAt: ISO_T,
+    resume: { column: "todo", currentStep: 0 },
+  };
+}
+
 const stalledReview: StalledReviewSignal = {
   reason: "review re-enqueued 6 times without progress",
   heuristic: "reenqueue-churn",
@@ -155,6 +177,54 @@ describe("resolveStallReason — flow and precedence", () => {
     expect(result?.code).toBe("external-block");
     expect(result?.resumeTo).toBe("in-progress");
     expect(call("stall.external-block.badgeLabel")).toMatchObject({ fallback: "Blocked" });
+  });
+
+  /*
+  FNXC:OperatorClosurePark 2026-11-20-21:40 (RUFU-648):
+  The copy an operator reads has to name the door that actually opens this card. The shared external-block
+  sentence sends them to repair an obstacle that does not exist on a card whose work already landed, and
+  RUFU-599's rule at the top of this file is that the remedy printed here must agree with the lever the
+  server enforces — so both sentences come from the code-owned constants every refusal and History line
+  already quotes, and no translation key is invented for ASCII diagnostic text.
+  */
+  it("names the operator-closure disposition and the one action that clears it", () => {
+    const { t, call } = makeT();
+    const result = resolveStallReason(subject({ status: "blocked", externalBlock: closureExternalBlock() }), { t });
+
+    expect(result?.code).toBe("external-block");
+    expect(result?.headline).toBe(OPERATOR_CLOSURE_MESSAGE);
+    expect(result?.suggestedAction).toBe(OPERATOR_CLOSURE_CLEAR_ACTION);
+    // Passed through verbatim like the reason line: the closure copy never asks for a translation key,
+    // so a locale cannot overwrite the sentence that names the operator's door.
+    expect(call("stall.external-block.headline")).toBeUndefined();
+    expect(call("stall.external-block.suggestedAction")).toBeUndefined();
+  });
+
+  /*
+  The status field is a MIRROR of the fence: a step that fails after the park writes `failed`, which is
+  exactly the measured RUFU-292 row. Classifying it as an ordinary failure would print "Retry the card"
+  on a card the recovery guards all refuse to touch.
+  */
+  it("keeps classifying a closure park whose status mirror moved to failed (the RUFU-292 shape)", () => {
+    const { t } = makeT();
+    const result = resolveStallReason(
+      subject({ column: "in-review", status: "failed", error: "step failed", externalBlock: closureExternalBlock(), paused: true }),
+      { t },
+    );
+
+    expect(result?.code).toBe("external-block");
+    expect(result?.suggestedAction).toBe(OPERATOR_CLOSURE_CLEAR_ACTION);
+  });
+
+  it("keeps the ordinary failure copy for a non-closure block whose mirror moved (unchanged family)", () => {
+    const { t } = makeT();
+    const result = resolveStallReason(
+      subject({ status: "failed", error: "step failed", externalBlock: fullExternalBlock() }),
+      { t },
+    );
+
+    expect(result?.code).toBe("failed");
+    expect(result?.suggestedAction).toBeDefined();
   });
 
   it("orders the paused family agent-paused > user-paused > engine-paused", () => {
@@ -1285,6 +1355,21 @@ describe("stallReasonVisibleOnFace — exhaustive per-code matrix", () => {
     for (const code of Object.keys(faceExpectations) as StallReasonCode[]) {
       expect(stallReasonVisibleOnFace(blocked, makeStall(code)), code).toBe(false);
       expect(stallReasonVisibleOnFace(blocked, makeStall(code), { allowDetailOnlyCodes: true }), code).toBe(false);
+    }
+  });
+
+  /*
+  FNXC:OperatorClosurePark 2026-11-20-21:40 (RUFU-648):
+  The suppression rule is keyed on the same fence the notice is keyed on, so a frozen card can never carry
+  a chip naming a different cause than the notice sitting on it. The `failed` mirror is the case where the
+  two predicates used to disagree: the notice hid (no `blocked` status) while this predicate also hid, so
+  the card explained itself with an ordinary failure line.
+  */
+  it("suppresses every chip for a closure park whose status mirror moved, on both surfaces", () => {
+    const parked = subject({ column: "in-review", status: "failed", externalBlock: closureExternalBlock() });
+    for (const code of Object.keys(faceExpectations) as StallReasonCode[]) {
+      expect(stallReasonVisibleOnFace(parked, makeStall(code)), code).toBe(false);
+      expect(stallReasonVisibleOnFace(parked, makeStall(code), { allowDetailOnlyCodes: true }), code).toBe(false);
     }
   });
 });

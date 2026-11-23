@@ -162,6 +162,7 @@ vi.mock("@fusion/engine", () => ({
   createTaskRetryTool: vi.fn(() => ({})),
   createTaskPauseTool: vi.fn(() => ({})),
   createTaskUnpauseTool: vi.fn(() => ({})),
+  createTaskParkForOperatorTool: vi.fn(() => ({})),
   createTaskDuplicateTool: vi.fn(() => ({})),
   createTaskMergeTool: vi.fn(() => ({})),
   createTraitListTool: vi.fn(() => ({})),

@@ -81,11 +81,20 @@ Pause a task for explicit user-requested manual control — stops all automated 
 
 ### fn_task_unpause
 
-Unpause a task — resumes automated agent and scheduler interaction.
+Unpause a task — resumes automated agent and scheduler interaction. A task parked as Blocked for operator closure (OPERATOR_CLOSE_REQUIRED) is refused here; only operator Retry on the Blocked panel clears that park.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `id` | string | ✓ | Task ID (e.g. FN-001) |
+
+### fn_task_park_for_operator
+
+Declare that a task's work is already delivered or withdrawn and that only a human may close it. The task freezes as Blocked (OPERATOR_CLOSE_REQUIRED): it stops being planned, dispatched or re-dispatched, releases its shared capacity slot, and shows the operator a badge plus a History line naming the action that clears it. Not a completion claim and not a pause - operator Retry on the Blocked panel re-admits the task. Do not use for missing tooling, failing tests, or work you could still do.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `id` | string | ✓ | Task ID (e.g. FN-001) |
+| `reason` | string | ✓ | Why only a human may close this task - what already landed or was withdrawn, naming the commit/PR/task evidence when known. |
 
 ### fn_task_retry
 

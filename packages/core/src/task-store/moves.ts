@@ -76,6 +76,7 @@ import {acquireTaskAdvisoryXactLock} from "./task-advisory-lock.js";
 import "../builtin-traits.js";
 import {recordRunAuditEventWithinTransaction} from "../postgres/data-layer.js";
 import {getTaskMergeBlocker, isTaskBlockedOnApproval, AWAITING_APPROVAL_PAUSE_REASON} from "../merge/task-merge.js";
+import {isOperatorClosureDisposition} from "../tasks/task-external-block.js";
 import {applyPauseAccounting} from "../tasks/task-pause-accounting.js";
 import {emitBoundedRunAudit} from "../run-audit/emit-bounded-run-audit.js";
 import {resolveRequiredPreMergeStepIds} from "../merge/required-pre-merge-steps.js";
@@ -1380,6 +1381,28 @@ export async function moveTaskInternalImpl(store: TaskStore, id: string, toColum
           // The marker records which shapes were cleared (pair invariant vs superseded pause).
           clearedApprovalHold = { awaitingApprovalReason: holdReason, clearedStatus: clearsStatus, clearedPause: clearsPause };
         }
+      }
+
+      /*
+      FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+      A human lane move IS an operator act, and it is the one lever besides the Blocked-panel Retry that
+      may end a terminal-until-human park. It must end it WHOLLY: clearing `paused` here while leaving
+      `externalBlock` behind is precisely the orphan shape this card removes — the fence would survive
+      with no badge and, before Step 1, with no guard either. So the fence, its status mirror and its
+      error sentence clear in this same write, and the move says so on the card.
+      */
+      if (moveSource === "user" && isOperatorClosureDisposition(task)) {
+        task.externalBlock = undefined;
+        task.status = undefined;
+        task.error = undefined;
+        task.paused = undefined;
+        task.pausedReason = undefined;
+        task.pausedByAgentId = undefined;
+        applyPauseAccounting(task, false, movedAt, false);
+        (task.log ??= []).push({
+          timestamp: movedAt,
+          action: `Terminal-until-human closure park cleared by operator move to ${toColumn}; the card is admission-eligible again.`,
+        });
       }
 
     if (toColumn === (moveLifecycle?.wip ?? "in-progress") && !task.worktree && options?.allocateWorktree) {

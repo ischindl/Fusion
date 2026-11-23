@@ -214,6 +214,28 @@ During work only, the Retry confirmation offers a **Keep the work already produc
 
 Retry refuses workflow terminal columns, active merges across the whole merge pipeline (including its review phase), and columns without a workflow entry node of their own. An orphaned stale merge stamp remains retryable after Fusion confirms that no live merger owns it. A retry interrupted during publication leaves the card paused with `restart-stage-publishing`; this durable safety fence is retained for compatibility, and selecting **Retry** again safely resumes publication.
 
+### A card parked as Blocked for you to close
+
+<!--
+FNXC:OperatorClosurePark 2026-11-20-22:34 (RUFU-648):
+An agent that finished a card whose work had already landed used to leave it in the ordinary queue with a
+title saying "do not dispatch". Titles are not engine state, so the planner and the executor kept being
+handed the card back, and each hand-back cost a model session and a shared planning slot that waiting cards
+needed. The park below is the state that title was trying to be.
+-->
+
+When an agent reports that a card's work is **already delivered or withdrawn and only a human may close it**, the card stops being worked on and waits for you. It keeps its column, its finished steps, its worktree and its branch — the park is not a completion, so nothing pretends the card is done, and it is not a pause either.
+
+What you see, on the board and in the card, without touching a database:
+
+- A **Blocked** badge on the card, on the desktop board and on the mobile (narrow-screen) board alike.
+- A notice on the card face and in the card's detail view naming the code `OPERATOR_CLOSE_REQUIRED`, saying the work is already delivered or withdrawn, and saying what clears it.
+- A History line on the card recording the operator action that clears the park, so the card explains itself where you already read it.
+
+To clear it, press **Retry** on that Blocked panel: it re-admits the card and resumes it from where the park said it should continue. Moving the card by hand clears it too, and the same action taken from the terminal (`fn task retry`, `fn task unpause`) tells you it is refused and points at this panel instead — the park is deliberately not clearable by an agent or by a generic retry, because the thing being waited on is a human decision. A parked card also gives back the shared planning slot it was holding, so cards that can be worked on move sooner.
+
+If the park is wrong, the remedy is still yours: **Retry** on the Blocked panel re-admits the card and it re-enters the normal pipeline with its work intact.
+
 ### Merging a card in a project that is still starting
 
 <!--

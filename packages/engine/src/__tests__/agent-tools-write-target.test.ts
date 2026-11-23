@@ -371,6 +371,14 @@ const COORDINATOR_WRITE_TOOL_DISPOSITIONS: Record<string, WriteToolInventoryEntr
   createInstallWorktreeDependenciesTool: { disposition: "refuses", reason: "planner lane re-anchors its note from its own jobId" },
   createTaskPauseTool: { disposition: "target-forced", reason: "required `id`, no ambient session default to silently ignore" },
   createTaskUnpauseTool: { disposition: "target-forced", reason: "required `id`, no ambient session default to silently ignore" },
+  /*
+  FNXC:OperatorClosurePark 2026-11-20-22:40 (RUFU-648):
+  Same shape as pause/unpause: the closure declaration names its card in a required `id` and carries no
+  ambient session card to fall back to, so there is nothing for a write-target default to silently
+  override. Classified `target-forced` and not `refuses` deliberately — `refuses` is for the bound-card-
+  only surfaces (step ledger, prompt body, declared scope), and a fence write is not one of those.
+  */
+  createTaskParkForOperatorTool: { disposition: "target-forced", reason: "required `id`, no ambient session default to silently ignore" },
   createTaskDeleteTool: { disposition: "target-forced", reason: "required `id` per the operator's cross-card authorization contract" },
   createTaskDuplicateTool: { disposition: "target-forced", reason: "required `id`; the copy is a new card, never the bound one" },
   createChatTaskDocumentTools: { disposition: "target-forced", reason: "chat lane declares task_id as required" },

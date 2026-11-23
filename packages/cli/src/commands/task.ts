@@ -8,7 +8,7 @@ Import union for this line: ours adds `isFollowUpTask`, `resolveWorkflowIrForTas
 but the merged body has no call site, so keeping them would be dead references. Engine side keeps ours
 (`admitTaskToWip`/`isFirstPlanningToWipAdmission`/`planTaskWorktreePath`) and `SelfHealingManager`, which both lines need.
 */
-import { TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation } from "@fusion/core";
+import { TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, isOperatorClosureDisposition, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation } from "@fusion/core";
 import { isFailedNoVerdictPreMergeReviewResult, admitTaskToWip, isFirstPlanningToWipAdmission, isInReviewMissingWorktreeSessionStartFailure, planTaskWorktreePath, runAiMerge, landWorkspaceTask, withWorkspaceMergeDispatchLease, clearOwnedMergeStamp, reconcileUnownedStaleMergeStamp, SelfHealingManager, type PreMergeGateApprovalDetail } from "@fusion/engine";
 /*
 FNXC:SpecLockGuard 2026-11-19-10:15 (RUFU-535): `fn task lock-census` reads through the SAME three core
@@ -2100,6 +2100,19 @@ export async function runTaskUnpause(id: string, projectName?: string) {
   // FNXC:CliBoardMutation 2026-07-09-00:00 (FN-7734): single board write.
   await withBoardWrite(projectName, { id, action: "unpause task" }, async (context) => {
     const snapshot = await context.store.getTask?.(id);
+    /*
+    FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+    The store refuses to lift a closure park, so printing `✓ Unpaused` over an unchanged row would be
+    the worst possible output: the operator would believe the card is live, and the fence would stay
+    standing with no evidence that the attempt happened. Name the door that actually clears it.
+    */
+    if (snapshot && isOperatorClosureDisposition(snapshot)) {
+      console.log();
+      console.log(`  ⛔ ${id} is parked as Blocked for operator closure (${OPERATOR_CLOSE_REQUIRED}) and stays parked.`);
+      console.log(`     ${OPERATOR_CLOSURE_CLEAR_ACTION}`);
+      console.log();
+      return;
+    }
     const task = snapshot
       ? await context.store.pauseTask(id, false, undefined, { expectedUpdatedAt: snapshot.updatedAt })
       : await context.store.pauseTask(id, false);
@@ -2281,6 +2294,21 @@ export async function runTaskRetry(id: string, projectName?: string) {
       task = await retryBoardCall(context, id, "read task", () => context.store.getTask(id));
     } catch {
       throw new Error(`Task ${id} not found`);
+    }
+
+    /*
+    FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
+    Refused at entry, before any counter reset: a Retry that could clear a terminal-until-human park
+    from the CLI would make the disposition meaningless, and the measured eight cards were exactly
+    "nobody can stop re-dispatching this". The operator door is Retry on the Blocked panel, which
+    clears the fence wholly; this surface names it rather than performing a half-reset.
+    */
+    if (isOperatorClosureDisposition(task)) {
+      console.log();
+      console.log(`  ⛔ ${id} is parked as Blocked for operator closure (${OPERATOR_CLOSE_REQUIRED}) and was not retried.`);
+      console.log(`     ${OPERATOR_CLOSURE_CLEAR_ACTION}`);
+      console.log();
+      return;
     }
 
     /*

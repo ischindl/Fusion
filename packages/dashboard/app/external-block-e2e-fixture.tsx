@@ -2,6 +2,7 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import i18n from "i18next";
 import { I18nextProvider, initReactI18next } from "react-i18next";
+import { OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_MESSAGE } from "@fusion/core";
 import type { Column as ColumnType, Task } from "@fusion/core";
 import { Board } from "./components/Board";
 import { ExternalBlockNotice } from "./components/TaskCard";
@@ -35,6 +36,7 @@ Surfaces exposed through `?surface=`:
 - `variants` : three `ExternalBlockNotice` nodes (card / list / detail) of identical width carrying the
                SAME long reason, so the unclamped `--list` / `--detail` paint is compared against the
                clamped card-face paint in one page, through the real variant selectors.
+- `closure`  : the two measured shapes of the terminal-until-human park (RUFU-648), see below.
 */
 const params = new URLSearchParams(window.location.search);
 const surface = params.get("surface") ?? "board";
@@ -170,9 +172,86 @@ const BLOCKED_TASK = {
 
 const NEIGHBOUR_TASK = baseTask("STAS-286", "in-progress", "Neighbour task painted after the blocked one");
 
-const TASKS: Task[] = [BLOCKED_TASK, NEIGHBOUR_TASK];
+/*
+FNXC:OperatorClosurePark 2026-11-23-09:12 (RUFU-648):
+`?surface=closure` renders the operator-closure park through the REAL Board so the shipped card face —
+badge, notice copy, and the Retry that is the only agent-invisible door — is visible and capturable at
+desktop and mobile widths without a daemon, a database, or an AI call.
+
+Both cards carry the code and message imported from `@fusion/core`, never retyped here: the copy is a
+code-owned constant precisely because a paraphrase that renames the clearing lever sends the operator to
+the wrong button, and a fixture that retyped the sentence would keep passing if the product sentence
+changed. The two shapes are the two measured evidence cards — the planning-lane park whose status mirror
+is still `blocked`, and the review-lane park whose mirror moved to `failed` after a step died. The second
+is the case the old `status === "blocked"` conjunction lost, so its notice must paint even though the
+status badge reads FAILED.
+*/
+const CLOSURE_BLOCKED_AT = "2026-10-12T16:38:00.000Z";
+
+function closureTask(id: string, column: string, title: string, status: Task["status"], resumeColumn: string): Task {
+  return {
+    ...baseTask(id, column, title),
+    status,
+    paused: true,
+    pausedReason: "external-block",
+    error: `BLOCKED: operator-closure/${OPERATOR_CLOSE_REQUIRED}: ${OPERATOR_CLOSURE_MESSAGE}`,
+    externalBlock: {
+      origin: "operator-closure",
+      code: OPERATOR_CLOSE_REQUIRED,
+      message: OPERATOR_CLOSURE_MESSAGE,
+      source: "agent-declaration",
+      blockedAt: CLOSURE_BLOCKED_AT,
+      resume: { column: resumeColumn, currentStep: 0 },
+    },
+  } as Task;
+}
+
+const CLOSURE_TASKS: Task[] = [
+  closureTask("RUFU-481", "todo", "Already delivered on main (ed7da82585) - operator action required: close this card", "blocked", "todo"),
+  closureTask("RUFU-292", "in-review", "Already merged and released - only a human may close this review card", "failed", "in-review"),
+];
+
+const TASKS: Task[] = surface === "closure" ? CLOSURE_TASKS : [BLOCKED_TASK, NEIGHBOUR_TASK];
 
 function Fixture() {
+  if (surface === "closure") {
+    /*
+    One extra ordinary card sits in the same planning column. A notice that painted the disposition on
+    every card would photograph identically to a correct one without it, so the negative half of the
+    rendering rule (no closure affordance on an ordinary card) is visible in the same frame.
+    */
+    return (
+      <I18nextProvider i18n={i18n}>
+        <ToastProvider>
+          <ConfirmDialogProvider>
+            <NavigationHistoryProvider value={{ pushNav: noop, replaceCurrent: noop, removeNav: noop, promoteNav: noop }}>
+              <ViewLayoutProvider projectId="project-1">
+                <div className="project-content project-content--with-mobile-nav">
+                  <Board
+                    tasks={[...CLOSURE_TASKS, baseTask("RUFU-999", "todo", "An ordinary card that must show no closure affordance")]}
+                    projectId="project-1"
+                    maxConcurrent={2}
+                    maxWorktrees={4}
+                    showWorktreeGrouping={false}
+                    onMoveTask={asyncNoop as never}
+                    onOpenDetail={noop}
+                    addToast={noop}
+                    onNewTask={noop}
+                    autoMerge
+                    planAutoApproveEnabled={false}
+                    onTogglePlanAutoApprove={asyncNoop as never}
+                    onOpenChatWithPrefill={noop}
+                    onRetryTask={asyncNoop as never}
+                  />
+                </div>
+              </ViewLayoutProvider>
+            </NavigationHistoryProvider>
+          </ConfirmDialogProvider>
+        </ToastProvider>
+      </I18nextProvider>
+    );
+  }
+
   if (surface === "variants") {
     // Equal widths keep the line-wrap identical across the three variants, so the height comparison
     // isolates the clamp itself. The card node here has no `.card.external-blocked` ancestor by

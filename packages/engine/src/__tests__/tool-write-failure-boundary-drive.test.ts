@@ -102,7 +102,6 @@ type Driven = {
 describe("every registered handler that reports a store write failure answers in the shared shape (STAS-258)", () => {
   it("drives the whole registered tool set and finds no silent store failure", async () => {
     const driven = await driveRegisteredHandlers();
-
     const silent = driven
       .filter((entry) => entry.reachedRefusedWrite && entry.isError !== true)
       .map((entry) => `${entry.tool}: ${entry.text.slice(0, 160)}`);
@@ -127,9 +126,9 @@ describe("every registered handler that reports a store write failure answers in
     expect(sharedShapeTools(driven)).toEqual([
       "fn_artifact_list", "fn_artifact_retract", "fn_post_room_message", "fn_read_messages", "fn_send_message", "fn_spawn_agent", "fn_task_add_dep",
       "fn_task_assign", "fn_task_delete", "fn_task_document_write", "fn_task_duplicate", "fn_task_file_scope_add",
-      "fn_task_logs_read", "fn_task_merge", "fn_task_pause", "fn_task_prompt_write", "fn_task_retry",
-      "fn_task_unpause", "fn_task_update", "fn_workflow_create", "fn_workflow_delete", "fn_workflow_select",
-      "fn_workflow_update",
+      "fn_task_logs_read", "fn_task_merge", "fn_task_park_for_operator", "fn_task_pause", "fn_task_prompt_write",
+      "fn_task_retry", "fn_task_unpause", "fn_task_update", "fn_workflow_create", "fn_workflow_delete",
+      "fn_workflow_select", "fn_workflow_update",
     ]);
 
     /*
@@ -159,8 +158,31 @@ describe("every registered handler that reports a store write failure answers in
     inside `withPlanningLifecycleLock`, which the proxy used to grant-and-skip. The exercised count is unchanged —
     this drives a tool the drive already called, it only reaches the store now.
     */
-    expect(reachedTools(driven).length).toBe(29);
-    expect(exercisedTools(driven).length).toBe(90);
+    /*
+    FNXC:OperatorClosurePark 2026-11-23-13:20 (RUFU-648):
+    The reached pin moves 29 → 30 and the shared-shape list gains `fn_task_park_for_operator`; the exercised pin
+    moves 90 → 92, i.e. by TWO, and only one of those two is this card.
+
+    (a) THIS CARD. The drive enumerates the tool the moment it is exported from `agent-tools.ts`. Unlike
+    `fn_ack_messages` above, it reaches the store in the answers-with-row stance, so it joins all three lists.
+    Getting there needed one fixture widening and one honesty fix, both of which this drive itself measured:
+    `boardRow` now declares `deletedAt: null` (the RUFU-433 tombstone rule — an undeclared `deletedAt` came back
+    as a truthy endpoint, so the tool's pre-write soft-delete screen stopped the drive before its write), and the
+    tool now answers a missing row as "not found" instead of letting the fence check throw a TypeError that the
+    catch composes as "did not reach the task store / The board recorded nothing" — a false claim about a card
+    that simply does not exist. `NOT_A_BOARD_WRITE` is deliberately NOT the answer: the tool is a real board
+    write, and exempting it would delete its failure path from the drive instead of pinning it.
+
+    (b) NOT THIS CARD, measured on this card's parent commit (this card's `agent-tools.ts` and this file replaced
+    by the parent's, same command, 2026-11-23): the parent already exercises 91 tools and fails right here with
+    `expected 91 to be 90`, while its shared-shape list and its reached pin both pass. The extra name is
+    `fn_record_review_verdict`, registered by RUFU-531 (`4ceb1be2ea`, 2026-11-12) a day after RUFU-433 last
+    re-measured this pin. The pin was therefore already stale on `main` before this card touched the file — the
+    same shape RUFU-433 recorded above. It is re-pinned to the measurement (92) rather than to 90+1: pinning 91
+    would leave this file failing for a reason that belongs to RUFU-531.
+    */
+    expect(reachedTools(driven).length).toBe(30);
+    expect(exercisedTools(driven).length).toBe(92);
 
     /*
     FNXC:WriteFailureSurfacing 2026-09-24:
@@ -398,6 +420,15 @@ function boardRow(readAnswersWithRow: boolean, refusals: Refusal[], requestedId:
     retractedAt: null,
     retractedBy: null,
     retractReason: null,
+    /*
+    FNXC:OperatorClosurePark 2026-11-23-12:55 (RUFU-648):
+    The same tombstone rule extended to the soft-delete tombstone. `fn_task_park_for_operator` screens
+    `task.deletedAt` BEFORE its write — a delivered card is closed, not parked, and a soft-deleted one is not
+    parkable at all — so an undeclared `deletedAt` came back as a truthy endpoint and the tool stopped at
+    "is soft-deleted" in the answers-with-row stance, which is precisely the RUFU-433 failure: the drive would
+    have had to re-pin a reach count over a write it never actually drove.
+    */
+    deletedAt: null,
   };
   return new Proxy(row, {
     get(existing, property) {
