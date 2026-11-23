@@ -32,7 +32,9 @@ run the deploy, so the loop only closes when the writer is a separate process.
 | --- | --- |
 | Komunikačný súbor (append-only log) | `/home/schindler/git/Fusion/.fusion/deploy-handoff/HANDOFF.md` |
 | Zamykací súbor pre zápis | `/home/schindler/git/Fusion/.fusion/deploy-handoff/.lock` |
+| Detektor dlhu (píše REQUEST, nikdy nenasadzuje) | `/home/schindler/bin/fusion-deploy-debt-tick.sh` + timer `fusion-deploy-debt.timer` (15 min) |
 | Stav watchdogu (číta sa, nezapísa sa z tohto kanála) | `/home/schindler/fusion-watchdogs/<karta>-prod-redeploy/state` |
+| Stav detektora (dedup poznámky, log) | `/home/schindler/fusion-watchdogs/deploy-debt/` |
 
 Log je zámerne mimo gitu (`.fusion/` je gitignored). Sledovaný log by (a) spôsobil konflikt dvoch
 checkoutov nad jedným súborom, (b) porušil guard "prod worktree nemá sledované zmeny", ktorý deploy
@@ -70,9 +72,10 @@ Odpoveď má rovnaké ID s príponou `R` a povinne obsahuje blok `measured:`; be
 
 1. **Len pridávať na koniec.** Existujúci záznam sa nemaže ani neprepisuje. Oprava je nový záznam,
    ktorý menuje ID, ktoré opravuje. Retrakcia nie je tichý edit.
-2. **Pred zápisom prečítať celý súbor** a až potom priradiť ID. Písať pod `flock` na `.lock`, alebo po
-   edite súbor znova prečítať a overiť, že záznam je na disku. Záznam, ktorý nebol po zápise prečítaný,
-   nebol napísaný.
+2. **ID sa priradí a zápis sa urobí v jednom `flock` úkone.** Pod zámkom sa musí súbor aj prečítať (kvôli
+   maximálnemu ID a kvôli dedupu), inak si dvaja writerovia vygenerujú to isté ID. Po zápise musí writer
+   súbor znova prečítať a overí, že záznam je na disku. Záznam, ktorý nebol po zápise prečítaný, nebol
+   napísaný.
 3. **Časové pečiatky z `date -u`**, vždy UTC, vždy formát `YYYY-MM-DDTHH:MM:SSZ`.
 4. **Každé tvrdenie o produkcii nesie nameraný podklad** (cesta, príkaz, výstup). SHA z pamäti nie je
    podklad. `rev-parse HEAD` v nesprávnom worktree je klamlivý read, nie dôkaz vlastníctva.
@@ -175,6 +178,33 @@ na origin, ziadny stop watchdog unitu, ziadny druhy dashboard, ziadny zabity pro
 Ak nie je co nasadit, odpoved je jedna veta: co je teraz nasadene a co je otvorene. Nikdy netvor karty
 ani tasky, to nie je tvoja pravomoc.
 ```
+
+## Tretí writer: TICK (detektor dlhu)
+
+`fusion-deploy-debt-tick.sh` je povolený autor kanála a píše len jeden typ záznamu: `TICK -> DEPLOYER - REQUEST`
+s `action: DEPLOY`. Jeho pravidlá sú podmnožinou pravidiel pre agentov, plus tri vlastné:
+
+1. **Jeden REQUEST na jeden tip `main`, navždy.** Dedup sa robí pod tým istým `flock` zámkom ako zápis, a to
+   tak, že sa záznamy delia po `## D-` a hľadá sa záznam s `target: main@<tip>` v stave `OPEN`.
+2. **Jednotkou dlhu je commit, nie karta.** Guard `fusion-prod-redeploy-on-landing.sh` viaže oprávnenie
+   nasadiť na `merge_details.commitSha` karty, čo deployer odhalil ako obojsmerne nesprávne (D-0001R notes 2):
+   odmietne obsah, ktorý preukázateľne na `main` je, a je splniteľný pomenovaním inej landed karty. Detektor
+   preto počíta `git rev-list --count prod..main` a nikdy sa neptá na kartu.
+3. **Nenasadzuje.** Nestavia, nerobí merge, nereštartuje, nepublishuje, netlačí. To zostáva deployerovi.
+
+Zámerne mlčí, keď je dlh len docový (`docs/`, `.changeset/`, `AGENTS.md`, `README*`, `CLAUDE.md`, `CONCEPTS.md`,
+`MOBILE.md`, `ROADMAP.md`, `CHANGELOG.md`) - reštart preruší bežiace lane a dokumentácia za to nestojí; záznamy
+o takom dlhu sa batchnú s najbližšou zmenou správania.
+
+### Prečo detektor nebudit CEOho cez `fn chat` (merané 2026-11-23T00:04Z)
+
+`fn chat agent-ce645ede --once --non-interactive` nie je prebudenie: dodáva správu do agentovej schránky
+(`"Delivery: agent inbox (fn_read_messages)"`), počká 60 s, vypíše `"No reply within 60s"` a **napriek tomu
+skončí s exit 0**. Spustený mimo adresára projektu vypíše `"Agent agent-ce645ede not found"` a tiež skončí 0.
+Navýše sa táto schránka číta až na najbližší heartbeat (`heartbeatIntervalMs = 3600000`), teda s rovnakým
+oneskorením, aké heartbeat má sám. Skutočný budík je preto heartbeat samotný a jeho postup
+(`.fusion/agents/ceo-agent-ce645ede/HEARTBEAT.md`) číta tento kanál. Cesta `WAKE_AGENT` v skripte zostáva, ale
+je vypnutá a jej výsledok sa overuje z výstupu, nie z exit kódu.
 
 ## Stav kanála pri založení (2026-11-22T23:38Z, odmerané)
 
