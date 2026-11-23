@@ -61,6 +61,23 @@ vi.mock("../worktree/review-inline-fix-recapture.js", async (importOriginal) => 
   };
 });
 
+/*
+FNXC:ReviewCheckoutProof 2026-11-23-06:47 (RUFU-934):
+`probeReviewCheckout` shells `git status --porcelain` at the step's worktree and `executeWorkflowStep`
+refuses every non-`clean` verdict as `review-checkout-not-committed` (`execute-workflow-step.ts:710`).
+This harness builds a plain temp dir, never a repository, so the probe answers `unavailable` and each
+singular code and browser review is refused before its retry verdict can be read: 5 of the 13 cases,
+which is what remained red once the parts seam in `executeDeps` below stopped the whole file from
+hanging. This suite's subject is the timeout-and-retry lifecycle, not checkout cleanliness, and no case
+here asserts the refusal path, so pin the probe to `clean` and keep the outcome environment-independent.
+Same idiom and rationale as `review-input-proof-fail-closed.test.ts:43`, and the same fixture-drift
+meta-class as the deps bag: production gained an awaited module this hand-rolled harness never stubbed.
+*/
+vi.mock("../worktree/review-checkout-clean.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../worktree/review-checkout-clean.js")>(),
+  probeReviewCheckout: vi.fn(async () => ({ state: "clean" as const })),
+}));
+
 vi.mock("../worktree/workspace-review-evidence.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../worktree/workspace-review-evidence.js")>();
   return {
@@ -492,6 +509,19 @@ async function startGraphScenario(
     getAssignedAgentRuntimeConfig: vi.fn(async () => undefined),
     getAuthoritativeAssignedAgent: vi.fn(async () => undefined),
     readTaskArtifact: vi.fn(async () => "# Approved Task\n\nReview the delivered implementation."),
+    /*
+    FNXC:PromptByteStability 2026-11-23-06:40 (RUFU-934):
+    RUFU-267 added the parts-form sibling `resolveInstructionPartsForRole` and made this step's `runOnce`
+    await it unguarded as its first statement (`execute-workflow-step.ts:1105`). This hand-rolled bag
+    carried only the pre-RUFU-267 collapsed seam, so the throw landed before any session existed and every
+    case blocked on the harness gate `await control.promptStarted[0]`, surfacing as a 30 s vitest timeout
+    instead of the TypeError the RUFU-522 and RUFU-521 siblings showed: 13 of 13 cases here.
+    The three empty parts are the neutral value production returns for a role with no configured agent
+    (`resolve-instructions-for-role.ts:34`), which is what this fixture's `getAgent: () => null` models, and
+    the collapsed form is defined as the join of the parts, so the `""` this bag already returned stays
+    byte-identical. The collapsed key stays because `create-spawn-agent-tool.ts:259` still reads it.
+    */
+    resolveInstructionPartsForRole: vi.fn(async () => ({ configTime: "", memorySection: "", performanceFeedback: "" })),
     resolveInstructionsForRole: vi.fn(async () => ""),
     resolveMcpServers: vi.fn(async () => []),
     setActiveWorkflowStepSession: vi.fn((id: string, session: AgentSession) => {
