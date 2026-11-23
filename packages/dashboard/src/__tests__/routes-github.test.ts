@@ -2795,18 +2795,42 @@ describe("POST /tasks/:id/approve-plan", () => {
         items[0].state = "running";
         return runner.run(task as TaskDetail, {}, PLAN_REVIEW_GROUP_ID);
       });
+      /*
+      FNXC:TestDebt 2026-11-23-11:41 (RUFU-957):
+      RUFU-372 split one deferral word into two with opposite remedies: `capacity` is a real capacity-pool
+      refusal that clears when a slot frees, while a structural hold->WIP crossing that only the hold/release
+      sweep may move parks as `scheduler-owned-seam` (`CAPACITY_REFUSAL` / `SCHEDULER_OWNED_SEAM`,
+      packages/engine/src/workflows/workflow-column-boundary.ts). This fixture's edge leaves
+      PLAN_REVIEW_GROUP_ID on the `hold`-trait `todo` column for `execute` on the `wip` `in-progress`
+      column, so it takes the seam branch — a branch that performs no moveTask at all, which is why the
+      `capacityError()` fake on this store's moveTask is never reached by the graph. The sibling
+      `waitReason: "capacity"` assertion below intentionally KEEPS its value: RUFU-372 deliberately left the
+      narrow WorkflowWorkItem["waitReason"] storage enum shared by both classes and hold-release.ts releases
+      on it, so relabeling that line would demand a storage change this card must not make.
+
+      FNXC:TestDebt 2026-11-23-11:41 (RUFU-957):
+      The expectation used to sit INSIDE `dispatch`, which stopped being assertible when RUFU-1069 wrapped
+      every drain row in a per-item `try/catch` (in-process-runtime.ts, FNXC:PlanningContinuationDispatch
+      2026-11-16-16:05): a rejecting dispatch is now bounded as `errored` and reported through `deps.warn`
+      — which this fixture stubs to a no-op — so the pass continued and the file stayed green on ANY value
+      (measured: a deliberately wrong reason still passed). The run result is therefore captured inside the
+      callback and asserted in the test body, where a mismatch fails the run.
+      */
+      const planReviewRunResults: Awaited<ReturnType<WorkflowGraphTaskRunner["run"]>>[] = [];
       await drainDuePlanningContinuations({
         listDue: async () => items.filter((item) => item.state === "runnable" && item.waitReason === "planning"),
         getTask: async () => task, cancelOrphan: async () => undefined, defer: async () => undefined,
         dispatch: async () => {
-          await expect(reviewRuns()).resolves.toMatchObject({
-            disposition: "suspended",
-            suspension: { reason: "capacity" },
-          });
+          planReviewRunResults.push(await reviewRuns());
         },
         nowMs: () => Date.parse("2026-08-05T02:13:00.000Z"), warn: () => undefined,
       });
       expect(reviewRuns).toHaveBeenCalledOnce();
+      expect(planReviewRunResults).toHaveLength(1);
+      expect(planReviewRunResults[0]).toMatchObject({
+        disposition: "suspended",
+        suspension: { reason: "scheduler-owned-seam" },
+      });
       expect(items).toContainEqual(expect.objectContaining({ state: "held", waitReason: "capacity", sourceColumn: "todo" }));
       await expect(isUnplannedForExecution(integrationStore, task, ir)).resolves.toBe(false);
 
