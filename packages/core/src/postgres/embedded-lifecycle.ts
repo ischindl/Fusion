@@ -67,6 +67,32 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { createLogger } from "../process/logger.js";
 import { redactConnectionString } from "./credential-redact.js";
 import type { ResolvedBackend } from "./backend-resolver.js";
+/*
+FNXC:SchemaDriftRepair 2026-11-23-03:45 (RUFU-821):
+The embedded defaults and the postmaster.pid readers now live in `embedded-coordinates.ts`, the
+credential-default/pid-file half of this feature with no `embedded-postgres` dependency, so a read-only
+reader outside the boot path can ask them without importing this module (which cannot be barrel-exported
+because it bundles `embedded-postgres`). They are re-exported here unchanged, so every existing import
+site — startup-factory, the lifecycle tests — keeps resolving through this module.
+*/
+import {
+  buildEmbeddedUrl,
+  DEFAULT_EMBEDDED_DATABASE,
+  DEFAULT_EMBEDDED_PASSWORD,
+  DEFAULT_EMBEDDED_USER,
+  readPidFromPostmasterPid,
+  readPortFromPostmasterPid,
+} from "./embedded-coordinates.js";
+export {
+  buildEmbeddedUrl,
+  DEFAULT_EMBEDDED_DATABASE,
+  DEFAULT_EMBEDDED_PASSWORD,
+  DEFAULT_EMBEDDED_USER,
+  defaultEmbeddedDataDir,
+  readPidFromPostmasterPid,
+  readPortFromPostmasterPid,
+} from "./embedded-coordinates.js";
+export type { EmbeddedClusterTarget } from "./embedded-coordinates.js";
 import {
   isWindowsElevatedAdmin,
   startServerElevatedRestricted,
@@ -841,11 +867,10 @@ function getEmbeddedPostgresCtor(): EmbeddedPostgresCtor {
 
 const log = createLogger("postgres-embedded");
 
-/** Default credentials for the embedded cluster. Chosen to match embedded-postgres defaults. */
-export const DEFAULT_EMBEDDED_USER = "postgres";
-export const DEFAULT_EMBEDDED_PASSWORD = "password";
-/** Default application database name created/ensured on the embedded cluster. */
-export const DEFAULT_EMBEDDED_DATABASE = "fusion";
+/*
+FNXC:SchemaDriftRepair 2026-11-23-03:45 (RUFU-821): DEFAULT_EMBEDDED_USER/PASSWORD/DATABASE moved to
+`embedded-coordinates.ts` and are re-exported from there at the top of this file.
+*/
 
 /*
  * FNXC:PostgresEmbedded 2026-07-16-12:45:
@@ -926,16 +951,10 @@ export const DEFAULT_EMBEDDED_INITDB_FLAGS: readonly string[] = [
 ];
 
 /**
- * FNXC:PostgresEmbedded 2026-06-24-09:05:
- * Default data directory location for the embedded cluster. Mirrors the
- * Paperclip layout (`~/.paperclip/instances/default/db/`) but under Fusion's
- * own storage area. The full package uses this default; tests override it with
- * a temp directory.
+ * FNXC:PostgresEmbedded 2026-06-24-09:05 / SchemaDriftRepair 2026-11-23-03:45 (RUFU-821):
+ * `defaultEmbeddedDataDir()` moved to `embedded-coordinates.ts` (re-exported at the top of this file)
+ * so a read-only reader can resolve the data dir without importing this module.
  */
-export function defaultEmbeddedDataDir(): string {
-  const home = process.env.HOME || process.env.USERPROFILE || process.cwd();
-  return join(home, ".fusion", "embedded-postgres", "default");
-}
 
 /** Options for constructing an {@link EmbeddedPostgresLifecycle}. */
 export interface EmbeddedLifecycleOptions {
@@ -1264,51 +1283,14 @@ function normalizeBundledEmbeddedPostgresCompatibilityLinks(nativeRoot: string):
  */
 const runningInstances = new Map<string, { port: number; database: string }>();
 
-/**
- * Read the port from a postmaster.pid file. The standard PostgreSQL format is:
- *   Line 1 (index 0): PID
- *   Line 2 (index 1): Data directory path
- *   Line 3 (index 2): Postmaster start timestamp
- *   Line 4 (index 3): Port number
- *   Line 5 (index 4): Unix socket directory
- *   Line 6 (index 5): Listen address (e.g. localhost or *)
- *   Line 7 (index 6): Shared memory key and id
- *   Line 8 (index 7): Status
- *
- * FNXC:PostgresCutover 2026-06-27-14:30 (fix code-review P1):
- * The earlier correction still encoded the wrong field order and read line 5
- * (the socket directory). Read PostgreSQL's actual line 4 port field so a
- * second Fusion process joins the running postmaster instead of attempting a
- * colliding start that can wedge extension TaskStore boot.
- *
- * Returns null if the file cannot be read or parsed.
- */
-export function readPortFromPostmasterPid(dataDir: string): number | null {
-  try {
-    const content = readFileSync(join(dataDir, "postmaster.pid"), "utf-8");
-    const lines = content.split("\n");
-    // Line 4 (index 3) is the TCP port in standard PostgreSQL postmaster.pid.
-    const portStr = lines[3]?.trim();
-    if (portStr) {
-      const port = parseInt(portStr, 10);
-      if (!isNaN(port) && port > 0) return port;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
+/*
+FNXC:SchemaDriftRepair 2026-11-23-03:45 (RUFU-821):
+`readPortFromPostmasterPid` and `readPidFromPostmasterPid` (including the postmaster.pid field-order
+note and the 2026-06-27 line-4 correction) moved to `embedded-coordinates.ts` and are re-exported at the
+top of this file. The lifecycle's optimistic join and `fn db schema`'s read-only probe now read the same
+field order rather than each keeping a copy.
+*/
 
-/** Read the postmaster OS pid from line 1 (index 0) of postmaster.pid, or null. */
-export function readPidFromPostmasterPid(dataDir: string): number | null {
-  try {
-    const lines = readFileSync(join(dataDir, "postmaster.pid"), "utf-8").split("\n");
-    const pid = parseInt((lines[0] ?? "").trim(), 10);
-    return Number.isFinite(pid) && pid > 0 ? pid : null;
-  } catch {
-    return null;
-  }
-}
 
 /*
 FNXC:PostgresEmbedded 2026-07-23-11:50:
@@ -1641,13 +1623,14 @@ export class EmbeddedPostgresLifecycle {
   }
 
   private buildUrl(port: number, database: string): string {
-    // FNXC:WindowsDesktopPackaging 2026-07-15-05:00:
-    // Prefer 127.0.0.1 on Windows. `localhost` can resolve to ::1 first; the
-    // non-admin postmaster path and some Windows loopback policies made IPv6
-    // connects hang while IPv4 was fine, which blocked ensureDatabase after the
-    // cluster was already ready.
-    const host = process.platform === "win32" ? "127.0.0.1" : "localhost";
-    return `postgresql://${encodeURIComponent(this.options.user)}:${encodeURIComponent(this.options.password)}@${host}:${port}/${encodeURIComponent(database)}`;
+    // FNXC:SchemaDriftRepair 2026-11-23-03:45 (RUFU-821): the URL shape (Windows 127.0.0.1 preference,
+    // percent-encoding, credential defaults) now lives in `buildEmbeddedUrl`, so the lifecycle and the
+    // read-only probe agree by construction instead of by coincidence.
+    return buildEmbeddedUrl(port, {
+      database,
+      user: this.options.user,
+      password: this.options.password,
+    });
   }
 
   /**

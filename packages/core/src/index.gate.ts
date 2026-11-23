@@ -90,6 +90,33 @@ export {
   EXTERNALLY_MANAGED_UPDATE_MESSAGE,
   resolveUpdatesExternallyManaged,
 } from "./config/update-management.js";
+/* FNXC:SchemaDriftRepair 2026-11-23-02:35 (RUFU-821): mirrored from index.ts - see that block for why. */
+export {
+  classifySchemaDrift,
+  describeSchemaDriftState,
+  formatSchemaMarker,
+  HOMEBREW_INSTALL_PREFIXES,
+  HOMEBREW_PATH_MARKER,
+  isHomebrewManagedPath,
+  planSchemaRepair,
+  resolveSchemaRepairInstallMethod,
+  SCHEMA_REPAIR_BREW_UPGRADE,
+  SCHEMA_REPAIR_INSTALL_METHODS,
+  SCHEMA_REPAIR_PROHIBITIONS,
+} from "./config/schema-repair.js";
+export type {
+  SchemaDriftInput,
+  SchemaDriftState,
+  SchemaDriftVerdict,
+  SchemaRepairInstallMethod,
+  SchemaRepairMethodInput,
+  SchemaRepairPlan,
+  SchemaRepairPlanInput,
+  SchemaRepairStep,
+} from "./config/schema-repair.js";
+/* FNXC:SchemaDriftRepair 2026-11-23-03:45 (RUFU-821): mirrored from index.ts - see that block for why. */
+export { readEmbeddedClusterTarget } from "./postgres/embedded-coordinates.js";
+export type { EmbeddedClusterTarget } from "./postgres/embedded-coordinates.js";
 export { redactSecrets } from "./secrets/redact-secrets.js";
 export {
   evaluatePromptCondition,

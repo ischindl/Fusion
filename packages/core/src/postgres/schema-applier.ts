@@ -1,4 +1,5 @@
 import { createLogger } from "../process/logger.js";
+import { classifySchemaDrift } from "../config/schema-repair.js";
 
 const schemaApplierLog = createLogger("schema-applier");
 
@@ -522,18 +523,16 @@ skipping non-numeric versions, or the marker would present as a "newer database"
 brick every open.
 */
 export function assertBinaryNotOlderThanDatabase(applied: readonly string[]): void {
-  const binaryVersion = Number(SCHEMA_BASELINE_VERSION);
-  if (!Number.isFinite(binaryVersion)) return;
-  let highest = -Infinity;
-  let highestRaw = "";
-  for (const version of applied) {
-    const parsed = Number(version);
-    if (!Number.isFinite(parsed)) continue;
-    if (parsed > highest) {
-      highest = parsed;
-      highestRaw = version;
-    }
-  }
+  /*
+  FNXC:SchemaDriftRepair 2026-11-23-03:40 (RUFU-821):
+  The rule is now the shared classifier (`classifySchemaDrift`), so the guard and `fn db schema` can
+  never disagree about which direction is broken - they read one verdict. The classifier's contract is
+  this guard's pre-existing contract: numeric comparison only, unparseable ceiling returns no verdict,
+  non-numeric markers such as LEGACY_ADOPTION_DRAINED_MARKER are skipped, and "warn-worthy" is exactly
+  the `database-ahead` state. `databaseMarker` is the verbatim stored string for the same reason the
+  line below printed `highestRaw`: a marker stored as `9` must be quoted as `9`, never re-padded.
+  */
+  const drift = classifySchemaDrift({ binaryVersion: SCHEMA_BASELINE_VERSION, appliedMarkers: applied });
   /*
   FNXC:ForkedProductLine 2026-10-05-11:29 (merge origin/main, adopted from upstream):
   A database newer than this binary is WARN-ONLY, never fatal. This line is a permanently
@@ -552,12 +551,24 @@ export function assertBinaryNotOlderThanDatabase(applied: readonly string[]): vo
   at the operator (run a build whose ceiling is at least the database's version - never an agent
   action), and an attribution clause so no lane mis-reads a healthy boot as a failed card. Severity
   stays `warn`: raising it would invent the failure mode the 2026-10-05 decision removed.
+
+  FNXC:SchemaDriftRepair 2026-11-23-03:40 (RUFU-821):
+  RUFU-480 stated the remedy but named no discoverable way to obtain it, so the operator had to know
+  their install method before searching; a card parked behind this warning stayed unpromotable until a
+  human said the sentence out loud (measured 2026-11-22: 646 lines over 26 cards, 10 of them stuck in
+  review for 3-7 days on a 22-slot gap, zero cards recovered). The `Operator action:` clause now points
+  at `fn db schema`, which prints the repair command for the install method it detects. Everything else
+  about this line - its five other fragments, its single physical line, and the 400-character bound the
+  guard test pins - is deliberately unchanged; only this clause was edited, and the docs quoted this
+  sample line are refreshed in the same commit.
   */
-  if (highest > binaryVersion) {
+  if (drift.state === "database-ahead") {
+    // The verbatim stored marker, not a re-padded one - see the classifier note above.
+    const highestRaw = drift.databaseMarker ?? "";
     schemaApplierLog.warn(
       `[${STALE_BINARY_SCHEMA_CLASS}] Database has schema migration ${highestRaw} applied; this binary's `
       + `ceiling is ${SCHEMA_BASELINE_VERSION}. Continuing: unknown tables/columns are ignored rather `
-      + `than written to. Operator action: run a build whose schema ceiling is at least ${highestRaw}. `
+      + `than written to. Operator action: run \`fn db schema\` for this install's repair command. `
       + `This is not a card failure, and retry cannot change it.`,
     );
   }

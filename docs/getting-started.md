@@ -72,11 +72,22 @@ rm -f $(command -v fn) $(command -v fusion)
 npm install -g @runfusion/fusion@latest
 ```
 
-If you installed via Homebrew and links are still broken, reinstall the formula:
+If you installed via Homebrew, update the formula instead of the npm lines above:
+
+```bash
+brew upgrade fusion
+```
+
+That is the one Homebrew command Fusion recommends; every in-app refusal, `fn update`, and `fn db schema`
+name the same line. Only if the bin links are still broken afterwards, reinstall the formula (the
+fully-qualified form auto-taps):
 
 ```bash
 brew uninstall fusion && brew install runfusion/fusion/fusion
 ```
+
+To see which install method Fusion detected and the repair command it recommends for your machine, run
+`fn db schema`.
 
 ## Initialize a Project
 

@@ -1,10 +1,12 @@
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearUpdateCheckCache,
+  detectUnsupportedInstallMethod,
+  isHomebrewInstall,
   performUpdateCheck,
   performUpdateInstall,
   readCachedUpdateCheck,
@@ -12,6 +14,7 @@ import {
   __resetStartupRefreshFlag,
   type UpdateCheckResult,
 } from "../update-check.js";
+import { HOMEBREW_INSTALL_PREFIXES, HOMEBREW_PATH_MARKER, SCHEMA_REPAIR_BREW_UPGRADE } from "@fusion/core";
 
 describe("update-check", () => {
   let fusionDir: string;
@@ -693,5 +696,71 @@ describe("update-check", () => {
     const missing = await performUpdateInstall("1.0.0", "2.0.0", { exec: vi.fn().mockRejectedValue(Object.assign(new Error("spawn npm ENOENT"), { code: "ENOENT" })), fusionDir });
     expect(missing.outcome).toBe("unsupported-install-method");
     expect(missing.message).toContain("npm");
+  });
+});
+
+/*
+FNXC:SchemaDriftRepair 2026-11-23-03:30 (RUFU-821):
+Three surfaces used to answer "is this a Homebrew install?" and "which brew command fixes it?" from
+their own private lists and sentences, and they had already diverged: the CLI updater's narrower list
+missed an Intel `Cellar` install and named `brew install runfusion/tap/fusion`, a tap no other surface
+names. Both now delegate to `@fusion/core`'s single probe and quote its one sanctioned line, so the
+fixture below is derived from the very constants the probe reads - the same derived list drives
+`packages/cli/src/commands/__tests__/update.test.ts`. If the two files ever stop agreeing, this case
+and that one fail together and name the constant.
+*/
+const HOMEBREW_FIXTURE_PATHS = [
+  ...HOMEBREW_INSTALL_PREFIXES.map((prefix) => `${prefix}bin/fn`),
+  `/srv${HOMEBREW_PATH_MARKER}bin/fn`,
+];
+
+describe("install-method agreement with the core authority", () => {
+  it.each(HOMEBREW_FIXTURE_PATHS)("detects and refuses %s as a Homebrew install", (binaryPath) => {
+    expect(isHomebrewInstall(binaryPath)).toBe(true);
+    const refusal = detectUnsupportedInstallMethod({ binaryPath, hasNpm: true });
+    expect(refusal?.reason).toBe("homebrew");
+    expect(refusal?.message).toContain(SCHEMA_REPAIR_BREW_UPGRADE);
+    // One Homebrew remedy per refusal, and never the legacy uninstall/reinstall pair. The count is
+    // over brew *commands*, so the word "Homebrew" in the explanatory clause is not a hit.
+    expect(refusal?.message.match(/\bbrew (upgrade|install|uninstall)\b/g)).toEqual(["brew upgrade"]);
+    expect(refusal?.message).not.toMatch(/brew uninstall|runfusion\/tap/);
+  });
+
+  it("resolves a real bin symlink before matching, so an unmanaged symlink stays unmanaged", async () => {
+    // The symlink probe must be able to miss: a real link whose target is not under a brew root is
+    // the shape an Intel macOS bin symlink has when it belongs to npm, and matching it would refuse
+    // an npm update the operator is entitled to run in-app.
+    const root = await mkdtemp(join(tmpdir(), "fn-install-method-"));
+    try {
+      const binDir = join(root, "bin");
+      await mkdir(binDir, { recursive: true });
+      await writeFile(join(binDir, "real-fn"), "#!/bin/sh\n", "utf-8");
+      await symlink(join(binDir, "real-fn"), join(binDir, "fn"), "file");
+      expect(isHomebrewInstall(join(binDir, "fn"))).toBe(false);
+      expect(isHomebrewInstall(join(binDir, "does-not-exist"))).toBe(false);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves an npm-global install on the npm path", () => {
+    expect(isHomebrewInstall("/home/dev/.nvm/versions/node/v22.1.0/lib/node_modules/@runfusion/fusion/bin/fn")).toBe(false);
+    expect(detectUnsupportedInstallMethod({
+      binaryPath: "/home/dev/.nvm/versions/node/v22.1.0/lib/node_modules/@runfusion/fusion/bin/fn",
+      hasNpm: true,
+    })).toBeNull();
+  });
+
+  it("keeps the deployment declaration and the source checkout ahead of path evidence", () => {
+    const brewPath = HOMEBREW_FIXTURE_PATHS[0]!;
+    expect(detectUnsupportedInstallMethod({ binaryPath: brewPath, externallyManaged: true, hasNpm: true })?.reason)
+      .toBe("externally-managed");
+    expect(detectUnsupportedInstallMethod({ binaryPath: brewPath, sourceWorkspaceRoot: "/repo/fusion", hasNpm: true })?.reason)
+      .toBe("source-checkout");
+  });
+
+  it("keeps reporting npm-missing for a host with no npm", () => {
+    expect(detectUnsupportedInstallMethod({ binaryPath: "/srv/fusion-runtime/bin/fn", hasNpm: false })?.reason)
+      .toBe("npm-missing");
   });
 });

@@ -135,7 +135,7 @@ async function loadCommandHandlers() {
   const { runGitStatus, runGitFetch, runGitPull, runGitPush } = await import("./commands/git.js");
   const { runBranchGroupList, runBranchGroupShow, runBranchGroupPromote, runBranchGroupAbandon } = await import("./commands/branch-group.js");
   const { runBackupCreate, runBackupList, runBackupRestore, runBackupCleanup } = await import("./commands/backup.js");
-  const { runDbVacuum, runDbMigrate } = await import("./commands/db.js");
+  const { runDbVacuum, runDbMigrate, runDbSchema } = await import("./commands/db.js");
   const { runMemoryBackupCreate, runMemoryBackupList, runMemoryBackupRestore } = await import("./commands/memory-backup.js");
   const { runKnowledgeGraphBuild } = await import("./commands/knowledge-graph.js");
   const { runMissionCreate, runMissionList, runMissionShow, runMissionDelete, runMissionActivateSlice, runMissionLinkGoal, runMissionUnlinkGoal, runMissionGoals } = await import("./commands/mission.js");
@@ -240,6 +240,7 @@ async function loadCommandHandlers() {
     runBackupCleanup,
     runDbVacuum,
     runDbMigrate,
+    runDbSchema,
     runMemoryBackupCreate,
     runMemoryBackupList,
     runMemoryBackupRestore,
@@ -910,6 +911,7 @@ export async function main() {
     runBackupCleanup,
     runDbVacuum,
     runDbMigrate,
+    runDbSchema,
     runMemoryBackupCreate,
     runMemoryBackupList,
     runMemoryBackupRestore,
@@ -2113,6 +2115,12 @@ export async function main() {
       between PostgreSQL (VACUUM/ANALYZE via DATABASE_URL) and legacy SQLite.
       The `parity` subcommand was removed with the dual-read harness — it was
       a transitional operator tool that should not ship to end users.
+
+      FNXC:SchemaDriftRepair 2026-11-23-03:45 (RUFU-821):
+      `schema` is the read-only drift report and repair plan. It is dispatched here rather than being
+      folded into `vacuum`/`migrate` because its exit code is a verdict an orchestrator branches on
+      (0 aligned or behind, 2 database ahead, 1 unreadable), and because it must stay distinguishable
+      from `migrate` — the command an operator must NOT reach for when the database is ahead.
       */
       case "db": {
         const subcommand = args[1];
@@ -2120,11 +2128,17 @@ export async function main() {
           await runDbVacuum(projectName);
         } else if (subcommand === "migrate") {
           await runDbMigrate(projectName, { dryRun: args.includes("--dry-run") });
+        } else if (subcommand === "schema") {
+          await runDbSchema({ json: args.includes("--json") });
         } else {
-          console.error("Usage: fn db vacuum | migrate");
+          console.error("Usage: fn db vacuum | migrate | schema");
           console.error("  vacuum   — run VACUUM/ANALYZE (PostgreSQL) or VACUUM (legacy SQLite)");
           console.error("  migrate  — migrate legacy SQLite data into PostgreSQL (with pre-migration backup)");
           console.error("             options: --dry-run (report plan only, no writes)");
+          console.error("  schema   — report schema drift between this build and the database, read-only,");
+          console.error("             and print the repair command for this install method");
+          console.error("             options: --json (machine-readable report)");
+          console.error("             exits: 0 aligned/database behind, 2 database ahead, 1 cannot read");
           process.exit(1);
         }
         break;

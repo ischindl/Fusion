@@ -1645,6 +1645,90 @@ pre-restore dump after failure until recovery is reviewed.
 
 ---
 
+## `fn db`
+
+Database maintenance, including the read-only schema-drift report.
+
+```bash
+fn db vacuum
+fn db migrate --dry-run
+fn db migrate
+fn db schema
+fn db schema --json
+```
+
+`vacuum` runs `VACUUM`/`ANALYZE` against PostgreSQL (and `VACUUM` against a
+retained legacy SQLite file). `migrate` carries legacy SQLite data into
+PostgreSQL behind a pre-migration backup; `--dry-run` reports the plan without
+writing anything.
+
+### `fn db schema` — what version am I, and what version is my data
+
+`fn db schema` answers the one question that has no other surface: the
+installed build's schema ceiling versus the marker its database actually
+carries. It is **read-only** — it boots no board, applies no migration, starts
+no embedded cluster, and executes nothing it prints — so it keeps working in
+exactly the situation where starting Fusion is what fails.
+
+```bash
+$ fn db schema
+backend:        embedded (cluster discovered from postmaster.pid)
+this build:     0098
+ database:      0099
+drift:          the database is newer than this build by 1 migration slot
+                   markers this build has never seen: 0099
+install method: homebrew
+
+Repair — replace the installed program with a build whose schema ceiling is at
+the database's marker. This command never runs it for you:
+  brew upgrade fusion
+
+Never a repair: editing, inserting, or deleting rows in
+fusion_schema_migrations; hand-written patch SQL; any down-migration.
+
+Restart Fusion after the repair so the running process is the upgraded artifact.
+```
+
+The direction matters, and only one of the two is a problem:
+
+| State | Meaning | What happens |
+| --- | --- | --- |
+| aligned | Build ceiling equals the database marker | Nothing to do. |
+| `database-behind` | The build is newer than the data | **Self-heals.** The next store boot applies the pending migrations. Forward-only, automatic. |
+| `database-ahead` | The data carries a marker this build never saw | **Never self-heals.** No build can invent a migration it does not contain. Fusion keeps running warn-only, feature-reduced (unknown tables/columns are ignored rather than written to), and the repair is to upgrade the program. |
+
+The repair command is chosen from the install method Fusion detects — npm
+global, Homebrew, a source checkout, or a deployment that owns its own releases
+(`FUSION_UPDATES_EXTERNALLY_MANAGED`) — because the right command is not the
+same for each. A deployment-managed install gets no package command at all and
+escalates to whoever owns that process instead.
+
+Every state carries the same prohibitions, because the tempting shortcut is the
+ destructive action: never edit, insert, or delete rows in
+`fusion_schema_migrations`, and never hand-write patch SQL or a down-migration.
+Migration history is forward-only, and a rewritten marker makes a later,
+legitimate upgrade skip the schema it was waiting for.
+
+**Exit codes** are a verdict, so an agent can relay them:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Aligned, or the database is behind (self-heals on next boot) |
+| `2` | The database is ahead of this build — an upgrade is required |
+| `1` | Cannot read: no reachable database, no credentials, or a failed read |
+
+`--json` emits the same report as a machine-readable object (including
+`binaryVersion`, `databaseVersion`, `drift`, `installMethod`, `repairCommand`,
+`repairSteps`, and `prohibitions`) and bypasses `--quiet`, so it can be piped.
+Connection failures are reported with credentials redacted; a password never
+reaches the output or a log.
+
+See [Schema drift repair runbook](./solutions/database-issues/schema-drift-repair-runbook.md)
+for the operator procedure per install method — that document, not this
+command, is the channel that reaches a build too old to contain `fn db schema`.
+
+---
+
 ## `fn plugin`
 
 Plugin lifecycle management.

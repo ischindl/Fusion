@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const commandMocks = vi.hoisted(() => ({
   runDashboard: vi.fn(),
@@ -18,6 +19,7 @@ const commandMocks = vi.hoisted(() => ({
   runTaskRename: vi.fn(),
   runTaskMerge: vi.fn(),
   runTaskReconcile: vi.fn(),
+  runTaskLockCensus: vi.fn(),
   runTaskUpdate: vi.fn(),
   runTaskDeps: vi.fn(),
   runTaskLog: vi.fn(),
@@ -70,6 +72,9 @@ const commandMocks = vi.hoisted(() => ({
   runBackupList: vi.fn(),
   runBackupRestore: vi.fn(),
   runBackupCleanup: vi.fn(),
+  runDbVacuum: vi.fn(),
+  runDbMigrate: vi.fn(),
+  runDbSchema: vi.fn(),
 
   runMissionCreate: vi.fn(),
   runMissionList: vi.fn(),
@@ -109,6 +114,8 @@ const commandMocks = vi.hoisted(() => ({
 
   runAgentStop: vi.fn(),
   runAgentStart: vi.fn(),
+  runAgentShow: vi.fn(),
+  runAgentList: vi.fn(),
   runAgentImport: vi.fn(),
 
   runMessageInbox: vi.fn(),
@@ -218,6 +225,21 @@ vi.mock("../commands/task.js", () => ({
   runTaskRename: commandMocks.runTaskRename,
   runTaskMerge: commandMocks.runTaskMerge,
   runTaskReconcile: commandMocks.runTaskReconcile,
+  /*
+  FNXC:CliTests 2026-11-23-03:55 (RUFU-821):
+  `bin.ts` reached `runTaskLockCensus` and `parseTaskReconcileArgs` (and, on the agent lane, `runAgentShow`
+  and `runAgentList`) without this mock ever naming them, so every routing test in the file died at
+  `loadCommandHandlers` with "No export is defined on the mock" — the suite that exists to cover `fn`
+  dispatch had been describing nothing at all. A mock substitute must list every name `bin.ts` destructures;
+  `bin.test.ts` now carries a case that fails if that invariant slips again.
+  */
+  runTaskLockCensus: commandMocks.runTaskLockCensus,
+  // Pure arg parser, mirrored rather than importActual'd: loading the real task.js pulls the CLI+core
+  // barrel this suite deliberately keeps out (see the FNXC:CliTests note above).
+  parseTaskReconcileArgs: (args: string[]) => ({
+    id: args[0]?.trim() || null,
+    reopen: args.slice(1).includes("--reopen"),
+  }),
   runTaskUpdate: commandMocks.runTaskUpdate,
   runTaskDeps: commandMocks.runTaskDeps,
   runTaskLog: commandMocks.runTaskLog,
@@ -280,6 +302,18 @@ vi.mock("../commands/backup.js", () => ({
   runBackupCleanup: commandMocks.runBackupCleanup,
 }));
 
+/*
+FNXC:SchemaDriftRepair 2026-11-23-03:55 (RUFU-821):
+`fn db schema` is routed from bin.ts, so the db module is mocked here the way backup.js is. Before this
+the file never mocked db.js at all, which meant the real `fn db vacuum`/`migrate` code would have run
+against a real store had any routing case ever reached it.
+*/
+vi.mock("../commands/db.js", () => ({
+  runDbVacuum: commandMocks.runDbVacuum,
+  runDbMigrate: commandMocks.runDbMigrate,
+  runDbSchema: commandMocks.runDbSchema,
+}));
+
 vi.mock("../commands/mission.js", () => ({
   runMissionCreate: commandMocks.runMissionCreate,
   runMissionList: commandMocks.runMissionList,
@@ -331,6 +365,8 @@ vi.mock("../commands/cloud.js", () => ({
 vi.mock("../commands/agent.js", () => ({
   runAgentStop: commandMocks.runAgentStop,
   runAgentStart: commandMocks.runAgentStart,
+  runAgentShow: commandMocks.runAgentShow,
+  runAgentList: commandMocks.runAgentList,
 }));
 
 vi.mock("../commands/agent-import.js", () => ({
@@ -1215,5 +1251,68 @@ describe("bin command routing and fallbacks", () => {
   ])("routes desktop --no-auth variants %#", async ({ args, expected }) => {
     await runBin(args);
     expect(commandMocks.runDesktop).toHaveBeenCalledWith(expected);
+  });
+
+  /*
+  FNXC:SchemaDriftRepair 2026-11-23-03:55 (RUFU-821):
+  `fn db schema` is the discoverable repair path for a database newer than the installed build, and its
+  routing is the half an operator actually reaches: the subcommand name and the `--json` switch. The usage
+  refusal is asserted too because a missing subcommand is the most likely typo for a command nobody has
+  typed before, and its exit code is what a script would read.
+  */
+  it("routes db schema to the read-only drift report", async () => {
+    await runBin(["db", "schema"]);
+    expect(commandMocks.runDbSchema).toHaveBeenCalledWith({ json: false });
+  });
+
+  it("routes db schema --json to machine output", async () => {
+    await runBin(["db", "schema", "--json"]);
+    expect(commandMocks.runDbSchema).toHaveBeenCalledWith({ json: true });
+  });
+
+  it("prints db usage naming schema, and exits 1 for an unknown db subcommand", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await expect(runBin(["db", "nope"])).rejects.toThrow("process.exit:1");
+      const printed = errorSpy.mock.calls.map((call) => String(call[0])).join("\n");
+      expect(printed).toContain("fn db vacuum | migrate | schema");
+      expect(printed).toContain("2 database ahead");
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  /*
+  FNXC:CliTests 2026-11-23-03:55 (RUFU-821):
+  This suite had been 100% red for reasons unrelated to any change under test: `bin.ts` destructured
+  `runTaskLockCensus`, `parseTaskReconcileArgs`, `runAgentShow` and `runAgentList` from modules this file
+  mocks, and a missing name on a `vi.mock` substitute throws the moment `loadCommandHandlers` runs — so
+  every routing case died before reaching a single assertion, and nothing noticed because a suite nobody
+  runs cannot report its own silence. The invariant is structural and cheap to hold: every name `bin.ts`
+  destructures from a mocked command module must be named by that mock.
+  */
+  it("names every command symbol bin.ts destructures, so routing coverage cannot go silently dark", async () => {
+    const binSource = readFileSync(fileURLToPath(new URL("../bin.ts", import.meta.url)), "utf8");
+    const specSource = readFileSync(fileURLToPath(new URL("./bin.test.ts", import.meta.url)), "utf8");
+    const destructures = [
+      ...binSource.matchAll(/const \{([^}]+)\} = await import\("\.\/commands\/([^"]+)\.js"\)/g),
+    ];
+    expect(destructures.length).toBeGreaterThan(10);
+    const violations: string[] = [];
+    for (const match of destructures) {
+      const module = match[2];
+      const names = match[1]
+        .split(",")
+        .map((raw) => raw.trim().split(":")[0].split(" as ")[0].trim())
+        .filter(Boolean);
+      const mockStart = specSource.indexOf(`vi.mock("../commands/${module}.js"`);
+      // A module this file never mocks loads for real, so every name resolves by construction.
+      if (mockStart === -1) continue;
+      const mockBody = specSource.slice(mockStart, specSource.indexOf("}));", mockStart));
+      for (const name of names) {
+        if (!mockBody.includes(name)) violations.push(`${module}.js -> ${name}`);
+      }
+    }
+    expect(violations).toEqual([]);
   });
 });

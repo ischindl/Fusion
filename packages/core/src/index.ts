@@ -104,6 +104,42 @@ export {
   EXTERNALLY_MANAGED_UPDATE_MESSAGE,
   resolveUpdatesExternallyManaged,
 } from "./config/update-management.js";
+/*
+FNXC:SchemaDriftRepair 2026-11-23-02:35 (RUFU-821): the drift verdict and the repair plan are one
+authority consumed by the CLI, the dashboard update surfaces, and the store-boot guard, so they ship
+from the same barrel the update-management declaration already ships from. `STALE_BINARY_SCHEMA_CLASS`
+intentionally stays out of every barrel - see its own note in postgres/schema-applier.ts.
+*/
+export {
+  classifySchemaDrift,
+  describeSchemaDriftState,
+  formatSchemaMarker,
+  HOMEBREW_INSTALL_PREFIXES,
+  HOMEBREW_PATH_MARKER,
+  isHomebrewManagedPath,
+  planSchemaRepair,
+  resolveSchemaRepairInstallMethod,
+  SCHEMA_REPAIR_BREW_UPGRADE,
+  SCHEMA_REPAIR_INSTALL_METHODS,
+  SCHEMA_REPAIR_PROHIBITIONS,
+} from "./config/schema-repair.js";
+export type {
+  SchemaDriftInput,
+  SchemaDriftState,
+  SchemaDriftVerdict,
+  SchemaRepairInstallMethod,
+  SchemaRepairMethodInput,
+  SchemaRepairPlan,
+  SchemaRepairPlanInput,
+  SchemaRepairStep,
+} from "./config/schema-repair.js";
+/*
+FNXC:SchemaDriftRepair 2026-11-23-03:45 (RUFU-821): the embedded cluster's on-disk coordinates are the
+read-only half of the embedded feature - no `embedded-postgres` import, so unlike the lifecycle this IS
+barrel-safe. `fn db schema` needs them to report drift on an embedded install without starting one.
+*/
+export { readEmbeddedClusterTarget } from "./postgres/embedded-coordinates.js";
+export type { EmbeddedClusterTarget } from "./postgres/embedded-coordinates.js";
 export { resolveRequiredCheckNames } from "./config/required-checks.js";
 export { buildOperatorLanguageDirective } from "./config/operator-language.js";
 export { mergeIngestedCheckStates } from "./config/ingested-checks.js";

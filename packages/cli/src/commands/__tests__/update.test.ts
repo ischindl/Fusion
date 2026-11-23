@@ -5,10 +5,11 @@ FNXC:CliQuietMode 2026-07-25-09:05:
 `fn update --json` writes through `result()` (raw stdout) so quiet mode cannot
 drop machine-readable payloads. Capture that seam instead of console.log.
 */
-const { execAsyncMock, existsSyncMock, readFileSyncMock, getCachedUpdateStatusMock, getConfiguredUpdateChannelMock, persistUpdateChannelMock, resultSpy } = vi.hoisted(() => ({
+const { execAsyncMock, existsSyncMock, readFileSyncMock, realpathSyncMock, getCachedUpdateStatusMock, getConfiguredUpdateChannelMock, persistUpdateChannelMock, resultSpy } = vi.hoisted(() => ({
   execAsyncMock: vi.fn<(...args: unknown[]) => Promise<{ stdout: string; stderr: string }>>(),
   existsSyncMock: vi.fn<(path: string) => boolean>(),
   readFileSyncMock: vi.fn<(path: string, encoding: BufferEncoding) => string>(),
+  realpathSyncMock: vi.fn<(path: string) => string>(),
   getCachedUpdateStatusMock: vi.fn<(currentVersion?: string) => {
     updateAvailable: boolean;
     latestVersion: string;
@@ -40,6 +41,7 @@ vi.mock("node:child_process", async () => {
 vi.mock("node:fs", () => ({
   existsSync: existsSyncMock,
   readFileSync: readFileSyncMock,
+  realpathSync: realpathSyncMock,
 }));
 
 vi.mock("../../update-cache.js", () => ({
@@ -56,12 +58,30 @@ vi.mock("../../update-cache.js", () => ({
 // added `resolveUpdatesExternallyManaged`/`EXTERNALLY_MANAGED_UPDATE_MESSAGE`
 // imports to update.ts; the barrel substitute must carry them too or every
 // non-check-only case throws "no export defined on the mock".
+// FNXC:SchemaDriftRepair 2026-11-23-03:30 (RUFU-821): the install-method probe and the sanctioned
+// Homebrew line moved into core's schema-repair module, so the substitute carries it too - and the
+// parity cases below import the SAME constant this mock serves, which is what makes "the CLI and the
+// dashboard recommend one repair" a measured agreement rather than two files quoting one string.
 vi.mock("@fusion/core", async () => ({
   ...(await vi.importActual<Record<string, unknown>>("../../../../core/src/i18n/app-version.js")),
   ...(await vi.importActual<Record<string, unknown>>("../../../../core/src/config/update-management.js")),
+  ...(await vi.importActual<Record<string, unknown>>("../../../../core/src/config/schema-repair.js")),
 }));
 
 import { runUpdate } from "../update.js";
+import { HOMEBREW_INSTALL_PREFIXES, HOMEBREW_PATH_MARKER, SCHEMA_REPAIR_BREW_UPGRADE } from "@fusion/core";
+
+/*
+FNXC:SchemaDriftRepair 2026-11-23-03:30 (RUFU-821):
+Shared fixture, derived from the one path list core owns, so this surface and the dashboard's
+`isHomebrewInstall` (whose test file derives the same list from the same constants) cannot each drift
+onto their own Homebrew recommendation. Every fixture is an absolute path that does not exist on the
+verification host, which is also the realistic shape: the bin symlink is resolved by the caller.
+*/
+const HOMEBREW_FIXTURE_PATHS = [
+  ...HOMEBREW_INSTALL_PREFIXES.map((prefix) => `${prefix}bin/fn`),
+  `/srv${HOMEBREW_PATH_MARKER}bin/fn`,
+];
 
 describe("runUpdate", () => {
   let logSpy: ReturnType<typeof vi.spyOn>;
@@ -74,6 +94,11 @@ describe("runUpdate", () => {
     process.exitCode = 0;
 
     existsSyncMock.mockImplementation((path: string) => path.endsWith("package.json"));
+    // A fixture path is not on this host: the symlink probe misses, exactly as it does for a raw
+    // Homebrew bin path, and the raw path is what the probe must then match on.
+    realpathSyncMock.mockImplementation((path: string) => {
+      throw Object.assign(new Error(`ENOENT: no such file or directory ${path}`), { code: "ENOENT" });
+    });
     readFileSyncMock.mockReturnValue(JSON.stringify({ name: "@runfusion/fusion", version: "1.2.3" }));
     getCachedUpdateStatusMock.mockReturnValue(null);
     getConfiguredUpdateChannelMock.mockResolvedValue("stable");
@@ -210,7 +235,62 @@ describe("runUpdate", () => {
     expect(errorSpy).toHaveBeenCalledWith("  npm uninstall -g runfusion.ai");
     expect(errorSpy).toHaveBeenCalledWith("  rm -f $(command -v fn) $(command -v fusion)");
     expect(errorSpy).toHaveBeenCalledWith("  npm install -g @runfusion/fusion@latest");
-    expect(errorSpy).toHaveBeenCalledWith("  brew uninstall fusion && brew install runfusion/tap/fusion");
+    // FNXC:SchemaDriftRepair 2026-11-23-03:30 (RUFU-821): this line pinned `brew uninstall fusion &&
+    // brew install runfusion/tap/fusion`, a tap no other surface in the product names and no released
+    // formula lives in. It now quotes core's one sanctioned Homebrew line, imported rather than
+    // retyped, so the CLI updater and the dashboard refusal cannot diverge again.
+    expect(errorSpy).toHaveBeenCalledWith(`  ${SCHEMA_REPAIR_BREW_UPGRADE}`);
+  });
+
+  /*
+  FNXC:SchemaDriftRepair 2026-11-23-03:30 (RUFU-821): shared-fixture parity. Every path core's own
+  path list calls Homebrew must produce the sanctioned brew line from this surface too — the previous
+  local list matched only three prefixes, so an Intel macOS `Cellar` install got npm/sudo guidance for
+  a Homebrew-managed binary. `packages/dashboard/src/__tests__/update-check.test.ts` drives the same
+  derived fixture through the dashboard's detector.
+  */
+  it.each(HOMEBREW_FIXTURE_PATHS)("recommends the one sanctioned Homebrew line for %s", async (binaryPath) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ json: vi.fn().mockResolvedValue({ "dist-tags": { latest: "1.2.4" } }) }));
+    const collision = () => new Error(`npm ERR! code EEXIST\nnpm ERR! path ${binaryPath}\nnpm ERR! File exists`);
+    execAsyncMock.mockRejectedValue(collision()).mockRejectedValue(collision());
+    const argvSpy = vi.spyOn(process, "argv", "get").mockReturnValue(["node", binaryPath]);
+
+    await expect(runUpdate()).rejects.toThrow("process.exit:1");
+    argvSpy.mockRestore();
+
+    const printed = errorSpy.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(printed).toContain(SCHEMA_REPAIR_BREW_UPGRADE);
+    // One Homebrew remedy, never the legacy uninstall/reinstall pair.
+    expect(printed).not.toMatch(/brew uninstall|runfusion\/tap/);
+  });
+
+  it("recommends brew for an Intel macOS install whose bin symlink resolves into the Cellar", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ json: vi.fn().mockResolvedValue({ "dist-tags": { latest: "1.2.4" } }) }));
+    const collision = () => new Error("npm ERR! code EEXIST\nnpm ERR! path /usr/local/bin/fn\nnpm ERR! File exists");
+    execAsyncMock.mockRejectedValue(collision()).mockRejectedValue(collision());
+    realpathSyncMock.mockImplementation(() => "/usr/local/Cellar/fusion/0.57.0/bin/fn");
+    const argvSpy = vi.spyOn(process, "argv", "get").mockReturnValue(["node", "/usr/local/bin/fn"]);
+
+    await expect(runUpdate()).rejects.toThrow("process.exit:1");
+    argvSpy.mockRestore();
+
+    const printed = errorSpy.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(printed).toContain(SCHEMA_REPAIR_BREW_UPGRADE);
+  });
+
+  it("keeps npm-only remediation for an npm-global install that hit the same collision", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ json: vi.fn().mockResolvedValue({ "dist-tags": { latest: "1.2.4" } }) }));
+    const npmPath = "/home/dev/.nvm/versions/node/v22.1.0/bin/fn";
+    const collision = () => new Error(`npm ERR! code EEXIST\nnpm ERR! path ${npmPath}\nnpm ERR! File exists`);
+    execAsyncMock.mockRejectedValue(collision()).mockRejectedValue(collision());
+    const argvSpy = vi.spyOn(process, "argv", "get").mockReturnValue(["node", npmPath]);
+
+    await expect(runUpdate()).rejects.toThrow("process.exit:1");
+    argvSpy.mockRestore();
+
+    const printed = errorSpy.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(printed).not.toContain("brew");
+    expect(printed).toContain("npm install -g @runfusion/fusion@latest");
   });
 
   it("returns helpful error when npm install fails without collision", async () => {

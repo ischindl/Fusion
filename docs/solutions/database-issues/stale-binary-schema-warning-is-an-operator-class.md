@@ -56,8 +56,16 @@ that a retry is the remedy.
 One line, carrying the whole story, at the one place that can see the condition:
 
 ```text
-[stale-binary-schema] Database has schema migration 0096 applied; this binary's ceiling is 0095. Continuing: unknown tables/columns are ignored rather than written to. Operator action: run a build whose schema ceiling is at least 0096. This is not a card failure, and retry cannot change it.
+[stale-binary-schema] Database has schema migration 0096 applied; this binary's ceiling is 0095. Continuing: unknown tables/columns are ignored rather than written to. Operator action: run `fn db schema` for this install's repair command. This is not a card failure, and retry cannot change it.
 ```
+
+<!--
+FNXC:SchemaDriftRepair 2026-11-23-03:40 (RUFU-821):
+Sample line refreshed: RUFU-480's shipped sentence ended "Operator action: run a build whose schema
+ceiling is at least 0096.", which stated the remedy but named no way to obtain it. The clause now points
+at `fn db schema`; the other five fragments, the single physical line, and the 400-character bound are
+unchanged, and `schema-applier-stale-binary-warn.test.ts` pins the new clause as its own fragment.
+-->
 
 - **`stale-binary-schema` is the count key.** It is interpolated from `STALE_BINARY_SCHEMA_CLASS` in
   `schema-applier.ts` and must never be reworded: grepping it is the only way to count the cards this
@@ -66,7 +74,9 @@ One line, carrying the whole story, at the one place that can see the condition:
 - **Both numbers are always present.** The database's highest applied version and this binary's ceiling, so
   the direction of the mismatch is readable without opening a migrations directory.
 - **The addressee is the operator, and only the operator.** Running a build whose ceiling is at least the
-  database's version is the whole remedy. An agent must never attempt it: a Fusion task session dies with the
+  database's version is the whole remedy, and `fn db schema` now prints the one command that does it for the
+  install method it detects (RUFU-821) — the sentence alone left a card parked behind a warning nobody in the
+  loop could act on. An agent must never attempt it: a Fusion task session dies with the
   process it would upgrade, so it cannot run an upgrade or relaunch and keep going, and repository policy
   forbids performing a release from inside a task. See the card's own boundary — this class is named and
   surfaced, never fixed by the lane that saw it.

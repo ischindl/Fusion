@@ -13,10 +13,31 @@ import {
   DatabaseSync,
   type MigrationReport,
 } from "@fusion/core";
+/*
+FNXC:SchemaDriftRepair 2026-11-23-03:45 (RUFU-821): `fn db schema` reads its verdict, its install-method
+detection, its repair plan, and the embedded cluster's on-disk coordinates from core, so this command
+holds no rule of its own - the drift answer it prints is the same one the store-boot guard reached.
+*/
+import {
+  classifySchemaDrift,
+  describeSchemaDriftState,
+  getAppliedMigrations,
+  planSchemaRepair,
+  readEmbeddedClusterTarget,
+  redactCredentialsFromMessage,
+  resolveSchemaRepairInstallMethod,
+  resolveUpdatesExternallyManaged,
+  SCHEMA_BASELINE_VERSION,
+  type ResolvedBackend,
+  type SchemaDriftState,
+  type SchemaRepairInstallMethod,
+} from "@fusion/core";
 import { resolveProject } from "../project-context.js";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { copyFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
+import { readOwnCliVersion } from "../cli-version.js";
+import { result } from "../output.js";
 
 function formatBytes(bytes: number): string {
   if (bytes <= 0) return "0 B";
@@ -107,6 +128,200 @@ async function runPostgresVacuumAnalyze(
   } finally {
     await layer.close().catch(() => {});
   }
+}
+
+/** Options for {@link runDbSchema}. */
+export interface DbSchemaOptions {
+  /** Emit the machine-readable report on stdout through `result()` and nothing else. */
+  json?: boolean;
+}
+
+/**
+ * Machine-readable shape of `fn db schema --json`. The key set is the contract
+ * `packages/cli/src/__tests__/db-schema.test.ts` pins, so a renamed key is a breaking change to the
+ * operator's scripts, not a refactor.
+ */
+export interface DbSchemaReport {
+  /** Which backend the report read. Never a connection string. */
+  backend: "external" | "embedded";
+  /** Safe backend descriptor for the human face (mode plus pid/port evidence). */
+  backendDetail: string;
+  /** This build's schema ceiling, padded (`"0098"`). */
+  binaryVersion: string;
+  /** Highest marker the database recorded, verbatim (`"9"` stays `"9"`), or null when it recorded none. */
+  databaseVersion: string | null;
+  /** The drift verdict, or `unreadable` when the database could not be read. */
+  drift: SchemaDriftState | "unreadable";
+  /** Numeric markers above this build's ceiling, newest first. */
+  markersUnknownToBinary: string[];
+  /** How Fusion believes this copy was installed. */
+  installMethod: SchemaRepairInstallMethod;
+  /** The one command to run, or null when a human must perform the upgrade another way. */
+  repairCommand: string | null;
+  /** The full plan: one entry per sanctioned step in order. */
+  repairSteps: Array<{ command: string | null; why: string }>;
+  /** Fixed statements of what is never a repair, independent of the drift direction. */
+  prohibitions: readonly string[];
+  /** Postmaster pid when the embedded cluster was found, else null. */
+  embeddedPid: number | null;
+  /** Postmaster port read from postmaster.pid, or null. */
+  embeddedPort: number | null;
+  /** Why the database could not be read, credential-redacted. Null on a successful read. */
+  readError: string | null;
+  /** Process exit code the human face uses for this verdict. */
+  exitCode: number;
+}
+
+/**
+ * FNXC:SchemaDriftRepair 2026-11-23-03:45 (RUFU-821):
+ * `fn db schema` — the discoverable repair path for the "installed binary is behind its own database
+ * schema" state. RUFU-480 made that state a named, warn-only operator class but named no way to obtain
+ * the remedy, so a card sat behind a warning the operator could read and nobody could act on: measured
+ * 2026-11-22, 646 warn lines over 26 cards, 10 of them stuck in review 3-7 days on a 22-slot gap with
+ * no recorded recovery. Before this command existed, a human had to say the sentence out loud.
+ *
+ * This command is READ-ONLY, and that is a hard property rather than a description:
+ * - it never boots a TaskStore, so no store-open side effects (adoption sweeps, schema apply);
+ * - it never applies a migration — the only statement it can issue is the bookkeeping table's
+ *   `CREATE TABLE IF NOT EXISTS` inside the same `getAppliedMigrations` reader the store itself uses;
+ * - it never starts or joins an embedded postmaster: it reads `postmaster.pid` and, when no cluster is
+ *   running, reports that as evidence instead of creating one;
+ * - it executes nothing: the repair is PRINTED for a human to run, never run here, because a Fusion
+ *   session dies with the artifact it would upgrade and repository policy forbids an agent-performed
+ *   install.
+ *
+ * Exit codes are part of the contract: 0 = aligned or the database is behind (self-healing at the next
+ * open), 2 = the database is ahead of this build (the RUFU-480 class; an orchestrator can branch on it),
+ * 1 = usage or the database could not be read.
+ */
+export async function runDbSchema(options: DbSchemaOptions = {}): Promise<void> {
+  const json = options.json === true;
+  const emit = json
+    ? (line: string) => { void line; }
+    : (line: string) => console.log(line);
+
+  // The install method is resolved here, once, so the printed plan and the printed method agree.
+  const binaryPath = typeof process.argv[1] === "string" && process.argv[1].length > 0 ? process.argv[1] : null;
+  const installMethod = resolveSchemaRepairInstallMethod({
+    externallyManaged: resolveUpdatesExternallyManaged(process.env),
+    binaryPath,
+    resolveRealPath: (path) => realpathSync(path),
+  });
+  const plan = planSchemaRepair({ installMethod });
+
+  const backend = resolveBackend(process.env);
+  const embedded = backend.mode === "embedded" ? readEmbeddedClusterTarget() : null;
+  const runtimeUrl = backend.mode === "external" ? backend.runtimeUrl : embedded?.runtimeUrl ?? null;
+  const backendDetail = backend.mode === "external"
+    ? "external (DATABASE_URL)"
+    : embedded?.port
+      ? `embedded PostgreSQL (postmaster pid ${embedded.pid ?? "unknown"}, port ${embedded.port})`
+      : "embedded PostgreSQL (no running cluster found)";
+
+  let applied: string[] | null = null;
+  let readError: string | null = null;
+  if (runtimeUrl) {
+    // A throwaway one-connection pool: this command must not consume the shared pool budget, and it is
+    // closed on every path including a failed read. Credentials stay inside this local.
+    const target: ResolvedBackend = backend.mode === "external"
+      ? backend
+      : { ...backend, runtimeUrl, migrationUrl: runtimeUrl };
+    let connections: Awaited<ReturnType<typeof createConnectionSetFromUrl>> | null = null;
+    try {
+      connections = await createConnectionSetFromUrl(target, { poolMax: 1, connectTimeoutSeconds: 10 });
+      applied = await getAppliedMigrations(connections.health);
+    } catch (error) {
+      // A connection error can carry the URL; the report never may. Redact before it becomes a field.
+      // Driver failures arrive as PROSE that may embed the whole connection string, so the message-safe
+      // redactor is the seam here: `redactConnectionString` rebuilds its output from the URL match alone
+      // and would delete the diagnosis around it.
+      readError = redactCredentialsFromMessage(String((error as Error)?.message ?? error));
+    } finally {
+      await connections?.close().catch(() => undefined);
+    }
+  } else {
+    readError = embedded
+      ? `no embedded PostgreSQL cluster is running (nothing readable in ${embedded.dataDir})`
+      : "no connection URL resolved";
+  }
+
+  const verdict = applied === null
+    ? null
+    : classifySchemaDrift({ binaryVersion: SCHEMA_BASELINE_VERSION, appliedMarkers: applied });
+  const drift: SchemaDriftState | "unreadable" = verdict?.state ?? "unreadable";
+  const exitCode = drift === "database-ahead" ? 2 : applied === null ? 1 : 0;
+
+  const cliVersion = readOwnCliVersion();
+  const report: DbSchemaReport = {
+    backend: backend.mode,
+    backendDetail,
+    binaryVersion: SCHEMA_BASELINE_VERSION,
+    databaseVersion: verdict?.databaseMarker ?? null,
+    drift,
+    markersUnknownToBinary: verdict?.unknownToBinary ?? [],
+    installMethod,
+    repairCommand: plan.primaryCommand,
+    repairSteps: plan.steps,
+    prohibitions: plan.prohibitions,
+    embeddedPid: embedded?.pid ?? null,
+    embeddedPort: embedded?.port ?? null,
+    readError,
+    exitCode,
+  };
+
+  if (json) {
+    // `result()` bypasses the quiet gate: a machine consumer must always receive the payload.
+    result(JSON.stringify(report, null, 2) + "\n");
+    process.exitCode = exitCode;
+    return;
+  }
+
+  emit("fn db schema (read-only: nothing here is applied, written, or executed)");
+  emit("");
+  emit(`  backend:      ${report.backendDetail}`);
+  emit(
+    `  binary:       ${cliVersion ? `v${cliVersion}, ` : ""}schema ceiling ${report.binaryVersion}`,
+  );
+  if (applied === null) {
+    emit(`  database at:  unknown — ${readError}`);
+  } else {
+    emit(`  database at:  ${report.databaseVersion ?? "no migration markers recorded"}`);
+  }
+
+  if (applied === null) {
+    // The plan still prints. "Cannot measure" is a reason to report the repair path, never a reason to
+    // withhold it — the operator's next action is the same either way.
+    emit("  drift:        unknown (the database could not be read; the verdict is withheld, not assumed)");
+  } else {
+    const gap = verdict && verdict.databaseVersion !== null && verdict.binaryVersion !== null
+      ? verdict.databaseVersion - verdict.binaryVersion
+      : null;
+    const direction = describeSchemaDriftState(verdict!.state);
+    emit(`  drift:        ${gap !== null && gap > 0 ? `${gap} migration slot${gap === 1 ? "" : "s"} ahead — ` : ""}${direction}`);
+    if (report.markersUnknownToBinary.length > 0) {
+      emit(`  markers this build has never seen: ${report.markersUnknownToBinary.join(", ")}`);
+    }
+  }
+
+  emit("");
+  emit(`  install method: ${report.installMethod}`);
+  if (report.repairCommand) {
+    emit(`  repair:         ${report.repairCommand}`);
+    for (const step of report.repairSteps) {
+      if (step.command && step.command !== report.repairCommand) emit(`                    ${step.command}`);
+      if (step.why) emit(`                    ${step.why}`);
+    }
+  } else {
+    for (const step of report.repairSteps) emit(`  repair:         ${step.why}`);
+  }
+
+  emit("");
+  emit("  Never a repair:");
+  for (const prohibition of report.prohibitions) emit(`    - ${prohibition}`);
+  emit("");
+  emit("  Restart Fusion after the repair so the running process is the upgraded artifact.");
+
+  process.exitCode = exitCode;
 }
 
 /**

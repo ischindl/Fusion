@@ -75,6 +75,15 @@ describe("stale-binary schema warning — operator-addressed and countable (RUFU
     expect(line).toContain(futureVersion);
     expect(line).toContain(SCHEMA_BASELINE_VERSION);
     expect(line).toContain("Operator action");
+    /*
+    FNXC:SchemaDriftRepair 2026-11-23-03:40 (RUFU-821):
+    The `Operator action:` clause now names the command that yields the repair, so a remedy is not
+    something the operator has to already know. This is the sixth fragment of the line and it is
+    asserted like the others: a version that drops the pointer is a line that leaves a card parked
+    behind a warning nobody can act on (measured 2026-11-22: 646 lines over 26 cards, 10 of them
+    stuck 3-7 days in review with no recorded recovery).
+    */
+    expect(line).toContain("`fn db schema`");
     expect(line).toContain("not a card failure");
     expect(line).toContain("retry cannot change it");
     // One physical line, no stack-trace shape: an orchestrator reads this as a status, not a crash.

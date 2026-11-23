@@ -5,7 +5,10 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import {
   EXTERNALLY_MANAGED_UPDATE_MESSAGE,
+  isHomebrewManagedPath,
   resolveGlobalDir,
+  resolveSchemaRepairInstallMethod,
+  SCHEMA_REPAIR_BREW_UPGRADE,
   resolveUpdatesExternallyManaged,
   isVersionNewer,
   resolveUpdateTargetVersion,
@@ -170,47 +173,51 @@ export function detectRunningBinaryPath(): string | null {
 }
 
 /*
-FNXC:UpdateInstallPermissions 2026-07-10-16:00:
-Detect a Homebrew-managed install so the remediation says `brew upgrade` rather than
-the npm/sudo guidance. Formulae live under a Cellar and are symlinked into bin — on
-Apple Silicon everything is under `/opt/homebrew/`, but on Intel macOS the bin symlink
-is `/usr/local/bin/fn` -> `/usr/local/Cellar/...` (and `/usr/local/Homebrew/` is only
-brew's own git repo, not where formulae install). So resolve the symlink and match the
-real Cellar/opt install roots — checking only `/usr/local/Homebrew/` missed Intel Macs.
-`/usr/local/bin` is deliberately NOT matched: it is shared with npm-global bins.
+FNXC:SchemaDriftRepair 2026-11-23-03:30 (RUFU-821):
+Delegated to `isHomebrewManagedPath` in @fusion/core. Three surfaces used to answer "is this a
+Homebrew install?" from three private prefix lists - this one, the CLI updater's
+`shouldSuggestHomebrewFix` (a strictly narrower list that missed Intel `Cellar`), and the repair the
+operator was told to run - which is how the product ended up recommending two different Homebrew
+fixes. The path list itself moved to core unchanged (see that function's note for why `/usr/local/bin`
+is deliberately not matched), and the symlink is still resolved before matching so an Intel macOS bin
+symlink is recognised.
 */
 export function isHomebrewInstall(binaryPath: string | null): boolean {
-  if (!binaryPath) return false;
-  let resolved = binaryPath;
-  try {
-    resolved = realpathSync(binaryPath);
-  } catch {
-    // Unresolvable symlink/path — fall back to the raw path.
-  }
-  return [binaryPath, resolved].some((p) =>
-    p.startsWith("/opt/homebrew/") ||     // Apple Silicon (bin, opt, Cellar)
-    p.startsWith("/usr/local/Cellar/") || // Intel formula install root
-    p.startsWith("/usr/local/opt/") ||    // Intel formula opt symlinks
-    p.includes("/Homebrew/") ||           // brew's own repo checkout
-    p.startsWith("/home/linuxbrew/"),     // Linuxbrew
-  );
+  return isHomebrewManagedPath(binaryPath, (path) => realpathSync(path));
 }
 
+/*
+FNXC:SchemaDriftRepair 2026-11-23-03:30 (RUFU-821):
+The install-method DECISION now comes from `resolveSchemaRepairInstallMethod`, the same authority
+`fn db schema` and the schema-repair planner consult, so the dashboard can never recommend a repair
+the drift report contradicts. The reason codes and message strings are this module's own contract -
+`register-update-check-routes.ts` and the banner surface them verbatim - so they stay byte-identical
+here; only their derivation moved. A method the resolver reports that is not one of the four refusal
+codes falls through to the existing npm-missing / supported behaviour, which is what keeps a
+zero-install (`npx`) or one-line-installer host classified exactly as it was before this delegation.
+*/
 export function detectUnsupportedInstallMethod(input: {
   externallyManaged?: boolean;
   sourceWorkspaceRoot?: string;
   binaryPath?: string | null;
   hasNpm?: boolean;
 }): { reason: "externally-managed" | "source-checkout" | "homebrew" | "npm-missing"; message: string } | null {
-  if (input.externallyManaged) {
+  const binaryPath = input.binaryPath ?? detectRunningBinaryPath();
+  const method = resolveSchemaRepairInstallMethod({
+    externallyManaged: input.externallyManaged,
+    sourceWorkspaceRoot: input.sourceWorkspaceRoot,
+    binaryPath,
+    hasNpm: input.hasNpm,
+    resolveRealPath: (path) => realpathSync(path),
+  });
+  if (method === "externally-managed") {
     return { reason: "externally-managed", message: EXTERNALLY_MANAGED_UPDATE_MESSAGE };
   }
-  if (input.sourceWorkspaceRoot) {
+  if (method === "source-checkout" && input.sourceWorkspaceRoot) {
     return { reason: "source-checkout", message: `This Fusion is running from a source checkout at ${input.sourceWorkspaceRoot}; a global npm install will not change it — pull and rebuild the checkout instead.` };
   }
-  const binaryPath = input.binaryPath ?? detectRunningBinaryPath();
-  if (isHomebrewInstall(binaryPath)) {
-    return { reason: "homebrew", message: "This Fusion install is managed by Homebrew and cannot be updated with npm. Update it from a terminal with: brew upgrade fusion" };
+  if (method === "homebrew") {
+    return { reason: "homebrew", message: `This Fusion install is managed by Homebrew and cannot be updated with npm. Update it from a terminal with: ${SCHEMA_REPAIR_BREW_UPGRADE}` };
   }
   if (input.hasNpm === false) {
     return {
@@ -245,9 +252,11 @@ function isNpmMissingError(error: unknown): boolean {
 
 function getPermissionRemediationMessage(binaryPath: string | null): string {
   if (isHomebrewInstall(binaryPath)) {
+    // The Homebrew line is core's sanctioned constant, so this refusal and `fn db schema`'s repair
+    // plan cannot name two different brew commands. FNXC:SchemaDriftRepair 2026-11-23-03:30 (RUFU-821).
     return (
       "Update failed: this Fusion install is managed by Homebrew and cannot be updated with npm. " +
-      "Update it from a terminal with: brew upgrade fusion"
+      `Update it from a terminal with: ${SCHEMA_REPAIR_BREW_UPGRADE}`
     );
   }
   return (

@@ -1,12 +1,15 @@
 import { exec } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { readOwnCliVersion } from "../cli-version.js";
 import { result } from "../output.js";
 import { promisify } from "node:util";
 import {
   EXTERNALLY_MANAGED_UPDATE_MESSAGE,
   isVersionNewer,
+  resolveSchemaRepairInstallMethod,
   resolveUpdateTargetVersion,
   resolveUpdatesExternallyManaged,
+  SCHEMA_REPAIR_BREW_UPGRADE,
 } from "@fusion/core";
 import type { UpdateChannel } from "@fusion/core";
 import { getCachedUpdateStatus, getConfiguredUpdateChannel, persistUpdateChannel } from "../update-cache.js";
@@ -214,13 +217,23 @@ function detectRunningBinaryPath(): string | null {
   return typeof process.execPath === "string" ? process.execPath : null;
 }
 
+/*
+FNXC:SchemaDriftRepair 2026-11-23-03:30 (RUFU-821):
+The detection decision now comes from the one install-method authority in @fusion/core, so this
+updater and the dashboard's refusal can no longer disagree about the same install. This site used to
+keep its own three-prefix list, which matched neither an Intel macOS `Cellar` install (its bin is a
+symlink into the Cellar) nor Linuxbrew's `/home/linuxbrew/.linuxbrew` layout when reached through a
+symlink; resolving the symlink first is what the dashboard already did and what the shared probe does
+now. The npm collision remediation text below is unchanged - only the Homebrew line it appends is
+converged, because that line named a tap (`runfusion/tap/fusion`) no other surface in the product
+names and no released formula lives in.
+*/
 function shouldSuggestHomebrewFix(binaryPath: string | null): boolean {
   if (!binaryPath) return false;
-  return (
-    binaryPath.startsWith("/opt/homebrew/") ||
-    binaryPath.startsWith("/usr/local/Homebrew/") ||
-    binaryPath.startsWith("/home/linuxbrew/")
-  );
+  return resolveSchemaRepairInstallMethod({
+    binaryPath,
+    resolveRealPath: (path) => realpathSync(path),
+  }) === "homebrew";
 }
 
 function printCollisionRemediation(binaryPath: string | null): void {
@@ -229,8 +242,8 @@ function printCollisionRemediation(binaryPath: string | null): void {
   console.error("  rm -f $(command -v fn) $(command -v fusion)");
   console.error("  npm install -g @runfusion/fusion@latest");
   if (shouldSuggestHomebrewFix(binaryPath)) {
-    console.error("If installed via Homebrew, reinstall with:");
-    console.error("  brew uninstall fusion && brew install runfusion/tap/fusion");
+    console.error("If installed via Homebrew, upgrade it with:");
+    console.error(`  ${SCHEMA_REPAIR_BREW_UPGRADE}`);
   }
 }
 
