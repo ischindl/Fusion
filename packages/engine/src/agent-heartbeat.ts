@@ -907,6 +907,7 @@ Critical rules live in the system prompt (not only procedure text) so checkout n
  */
 export {
   HEARTBEAT_CRITICAL_RULES,
+  HEARTBEAT_BOARD_STATE_RULE,
   HEARTBEAT_SYSTEM_PROMPT,
   HEARTBEAT_NO_TASK_SYSTEM_PROMPT,
   HEARTBEAT_SYSTEM_PROMPT_NO_TASK,

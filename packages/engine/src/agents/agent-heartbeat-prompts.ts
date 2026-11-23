@@ -32,6 +32,33 @@ export const PENDING_MESSAGES_ACK_HINT =
   + "an unread row is re-advertised on every tick until it is consumed.";
 
 /*
+FNXC:HeartbeatInstructionBudget 2026-11-23-01:27 (RUFU-705):
+A heartbeat pulse that carried no new inbox message was spending several tool calls on mandatory reads of
+the project state folder before its first decision, and the prompt floor grew from ~14.6k to 66,056 tokens
+across repeated pulses until the run died on model-fallback exhaustion. The reads could never have returned
+anything: that folder is gitignored, so an isolated task or heartbeat worktree has no such directory at all,
+the board is PostgreSQL and `TaskStore` is the authority, and the on-disk mirror omits keys for
+default-valued fields, so a "field is null" predicate over mirrors measures KEY ABSENCE rather than task
+state (RUFU-318). Requirement: a no-new-message pulse must never be told to read, ls, find or grep the
+state folder for its own bound card or for board state; the pointer is `fn_task_list` once per pulse plus
+`fn_task_show` for the live row. Forensic and reconciliation guidance aimed at a DIFFERENT task ID is not
+in scope and stays, because that work is chasing another card's artifacts and has its own justification.
+The mandate itself was never code-owned: measurement found it in agent instruction text and durable agent
+long-term memory, which is append-only and drifts, so this constant is the half the platform owns. It is
+carried by `HEARTBEAT_CRITICAL_RULES`, which is always included even when an agent's own procedure markdown
+file fully replaces the built-in default procedure (`docs/agents.md`, Heartbeat Procedure File Access),
+which is the only way the rule survives that propagation path. `POST /api/agents/:id/upgrade-heartbeat-procedure`
+remains the only route that re-seeds an already-written per-agent procedure file, and it overwrites operator
+edits, so the steps below reword the built-in defaults without touching any operator's file. Name the
+folder in prose only: a literal path here would trip the ratchet in
+`packages/engine/src/__tests__/heartbeat-task-dir-instruction.test.ts` on the very sentence that forbids it.
+*/
+export const HEARTBEAT_BOARD_STATE_RULE =
+  "Board and card state come from fn_task_list (once per pulse) and fn_task_show; never read, ls, find, "
+  + "or grep under the gitignored task directory for the card you are bound to or for board state - this "
+  + "prompt already carries its description, PROMPT.md, comments and pending messages.";
+
+/*
 FNXC:AgentTimestampFormat 2026-11-10-13:35 (RUFU-345):
 The clock-of-record rule below is the paired declaration for the "execution time (authoritative, UTC)" line
 that both heartbeat builders put in their Wake Delta block. RUFU-345 measured a wake prompt whose runtime chrome
@@ -56,6 +83,7 @@ export const HEARTBEAT_CRITICAL_RULES = `## Critical Rules
 - Escalate via reports-to / chain of command when stuck after a concrete chase attempt.
 - Progress notes: short status line + done / remaining / next owner + task ids (FN-####).
 - Your assigned tasks list (when present) is coordination inventory, not an implement-from-heartbeat queue.
+- Board state: ${HEARTBEAT_BOARD_STATE_RULE}
 - Reviewed a bound task and reached a decision? Record it with fn_record_review_verdict before you finish — a review nobody can read is not a review. The tool is offered only on a wake whose bound card still owes that verdict, so if it is NOT in your toolset either this wake is not a review wake or the card's code-review gate cannot take one (already proven, archived by a remediation, a workspace card, or no live gate). In that case do not describe a verdict at all: say in your final message that you reviewed the card and no verdict surface was available.`;
 
 export const HEARTBEAT_SYSTEM_PROMPT = `${FUSION_RUNTIME_SELF_AWARENESS}
@@ -370,6 +398,7 @@ export const HEARTBEAT_PROCEDURE_STRICT = `## Heartbeat Procedure (run every tic
      re-read PROMPT.md to advance it, and pivot this heartbeat to broader board
      signals (in-progress risk scan, stale in-review queue, idle direct reports,
      and strategic themes in memory). Inbox is already handled in step 2.
+     ${HEARTBEAT_BOARD_STATE_RULE}
      **Blocked dedup:** if you already logged the same blocker and Wake Delta
      shows no new context, do not re-chase — no-op.
    - If the bound task is **coordination-class**, engage directly with the
@@ -414,10 +443,12 @@ export const HEARTBEAT_PROCEDURE_LITE = `## Heartbeat Procedure (run every tick,
    highest-priority change for this heartbeat. If you were woken by a comment
    or a message, acknowledge it before doing anything else.
    Scoped-wake: message/comment/task_assigned with one clear action → act and exit.
-4. **Assignment review** — if you have an assigned task, re-read its current
-   description, latest comments, and any task documents. Decide whether the
-   prior plan is still valid given the wake delta. Do not assume yesterday's
-   plan is still correct. Blocked dedup: same blocker + no new context → no-op.
+4. **Assignment review** — if you have an assigned task, its description,
+   triggering comments and PROMPT.md are already in this prompt; call
+   fn_task_show for the live row and fn_task_document_read for its documents.
+   Decide whether the prior plan is still valid given the wake delta. Do not
+   assume yesterday's plan is still correct. Blocked dedup: same blocker + no
+   new context → no-op. ${HEARTBEAT_BOARD_STATE_RULE}
 5. **Classify scope before acting** — label the next action as either:
    - **In-scope execution:** directly advances the assigned task's current
      acceptance criteria.
@@ -443,7 +474,7 @@ export const HEARTBEAT_PROCEDURE_OFF = `## Heartbeat Procedure (run every tick, 
 2. **Inbox** — when fn_read_messages is available, call it immediately and process unread/pending messages.
    ${MESSAGE_CONSUMPTION_RULE}
 3. **Wake delta** — read the Wake Delta block above and handle the highest-priority change first.
-4. **Pick one concrete action** — do exactly one useful thing this tick. Never retry checkout/claim conflicts. Same-blocker no news → no-op with reason.
+4. **Pick one concrete action** — do exactly one useful thing this tick. Never retry checkout/claim conflicts. Same-blocker no news → no-op with reason. ${HEARTBEAT_BOARD_STATE_RULE}
 5. **Persist progress** — record the action via available task/memory tools.
 6. **Disposition + exit** — acted / delegated / blocked / no-op with reason, then fn_heartbeat_done with a one-line summary.
 
@@ -482,6 +513,7 @@ export const HEARTBEAT_NO_TASK_PROCEDURE_STRICT = `## Heartbeat Procedure (run e
 4. **Ambient review** — since you have no assigned task, review board/project
    signals and recent memory context before acting. No-task heartbeat runs are
    inherently coordination-class because no bound task exists to classify.
+   ${HEARTBEAT_BOARD_STATE_RULE}
    If Wake Delta lists assigned open tasks while bind failed, treat them as
    coordination inventory (unblock/reassign/delegate), not code work.
 5. **Classify scope before acting** — label the next action as either:
@@ -521,6 +553,7 @@ export const HEARTBEAT_NO_TASK_PROCEDURE_LITE = `## Heartbeat Procedure (run eve
    Scoped-wake: one clear message action → act and exit.
 4. **Ambient review** — since you have no assigned task, review board/project
    signals and recent memory context before acting.
+   ${HEARTBEAT_BOARD_STATE_RULE}
 5. **Classify scope before acting** — label the next action as either:
    - **Board-scope execution:** work that can be completed now with ambient
      tools (coordination, delegation, messaging, memory updates).
@@ -544,7 +577,7 @@ export const HEARTBEAT_NO_TASK_PROCEDURE_OFF = `## Heartbeat Procedure (run ever
 2. **Inbox** — when fn_read_messages is available, call it immediately and process unread/pending messages.
    ${MESSAGE_CONSUMPTION_RULE}
 3. **Wake delta** — read the Wake Delta block above and handle the highest-priority change first.
-4. **Pick one concrete action** — do exactly one useful thing this tick. Never retry checkout/claim conflicts.
+4. **Pick one concrete action** — do exactly one useful thing this tick. Never retry checkout/claim conflicts. ${HEARTBEAT_BOARD_STATE_RULE}
 5. **Persist progress** — use available ambient tools only.
 6. **Disposition + exit** — acted / no-op with reason, then fn_heartbeat_done with a one-line summary.
 

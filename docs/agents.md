@@ -1338,7 +1338,7 @@ Heartbeat runs are composed from multiple prompt layers so each wake has full id
    - `Wake Delta` carries an authoritative clock line as its second entry: `- execution time (authoritative, UTC): YYYY-MM-DD HH:mm:ss UTC — this line, not any other stamp in this prompt or your runtime chrome, is the current time`. It is emitted by **both** builders (the no-task builder and the task-assigned builder), so an agent that receives a Wake Delta block always receives exactly one authoritative time. The stamp is rendered from UTC components, so it is the identical string on a `UTC` host and a `Europe/Bratislava` host.
    - Optional multi-assign inventory under Wake Delta (`your assigned tasks (coordination inventory…)`) ranked from `assignedAgentId` rows (cap 8); not an implement-from-heartbeat queue
    - Heartbeat procedure block (task-scoped or no-task variant, plus optional per-agent procedure override file)
-   - System prompts always include **Critical Rules** (one action, no implement-from-heartbeat, checkout no-retry, blocked dedup) so custom `HEARTBEAT.md` cannot erase them
+   - System prompts always include **Critical Rules** (one action, no implement-from-heartbeat, checkout no-retry, blocked dedup, board/card-state pointer) so custom `HEARTBEAT.md` cannot erase them
 
 This structure ensures every run re-anchors on identity, wake reason, and current context before taking action.
 
@@ -1365,6 +1365,45 @@ What is deliberately NOT changed: the runtime header written by the model runtim
 **Heartbeat skill policy:** heartbeat sessions automatically receive every project-enabled and enabled-plugin skill. The waking agent’s `metadata.skills` are additive forced-reading requests: only skills that resolve and remain enabled are instructed before work starts; disabled or missing requests are reported. There is **no** role fallback to the published `fusion` operator skill on the heartbeat lane.
 
 **Default HEARTBEAT.md seed:** `ensureDefaultHeartbeatProcedureFile` is create-if-missing only. Operator edits to an existing per-agent procedure file are preserved; upgrade without force does not overwrite content.
+
+#### Board and Card State Come From the Tool Seam, Not From Disk
+
+<!--
+FNXC:HeartbeatInstructionBudget 2026-11-23-02:07 (RUFU-705):
+Requirement in source: a heartbeat pulse that carried no new inbox message must never be told to read, ls, find,
+or grep the project's gitignored task-state folder for its own bound card or for board state. Such a read is
+empty by construction: the folder is gitignored, so an isolated task or heartbeat worktree has no such directory
+at all. The board is PostgreSQL and `TaskStore` is the authority, and the on-disk mirror omits keys for
+default-valued fields, so a "field is null" predicate over mirrors measures KEY ABSENCE rather than task state
+(RUFU-318). Measured incident: the prompt floor grew from about 14.6k to 66,056 tokens across repeated pulses
+and the run died on model-fallback exhaustion after several zero-information tool calls ahead of its first
+decision. The mandate was never code-owned; it sat in agent instruction text and append-only durable agent
+memory, which is why the durable fix here is a code-owned constant plus a ratchet test.
+-->
+
+`HEARTBEAT_BOARD_STATE_RULE` (`packages/engine/src/agents/agent-heartbeat-prompts.ts`, re-exported from
+`packages/engine/src/agent-heartbeat.ts`) is the one sentence every heartbeat lane receives. `HEARTBEAT_CRITICAL_RULES`
+carries it, and all six built-in procedure constants interpolate it, so task-scoped, no-task, strict, lite, off,
+and the patrol-off rendered variants all say the same thing:
+
+> Board and card state come from `fn_task_list` (once per pulse) and `fn_task_show`; never read, ls, find, or grep
+> under the gitignored task directory for the card you are bound to or for board state — this prompt already carries
+> its description, `PROMPT.md`, comments and pending messages.
+
+The sentence deliberately names the folder in prose and never spells the path: a rule that quotes the thing it
+forbids re-teaches it on every pulse, and the ratchet below would fail on its own prohibition.
+
+Why the disk route was never a shortcut:
+
+- **The folder does not exist where the pulse runs.** `.fusion` is gitignored, so an isolated task or heartbeat worktree has no task directory to walk. The calls cost a round trip and return nothing.
+- **The mirror is a half-true source.** `.fusion/tasks/<id>/task.json` lives only in the primary checkout, is a mirror rather than an authority, and omits keys for default-valued fields.
+- **The bound card is already in the prompt.** A task-scoped heartbeat inlines its description, `PROMPT.md`, triggering comments, and pending messages, so reading the bound card from disk is informationally empty before the first call is made.
+
+**Legitimate exception, a different task ID.** Forensic and reconciliation guidance aimed at *another* card, and the executor's attachment and sibling-task-spec exceptions, read that folder on purpose and are unchanged. `packages/engine/src/__tests__/heartbeat-task-dir-instruction.test.ts` carries them as an architectural keep-list (the same class as `legacy-tombstones.test.ts`) so the ratchet cannot later eat them.
+
+**Known projection gap, recorded not fixed.** `fn_task_show`'s text projection renders `column` and `status` but not `userPaused`, `pausedReason`, `error`, or `assignedAgentId`, although all four are declared on the `Task` model. The pi-extension result carries the whole row in `details.task`, but an agent turn is fed `content`. Deleting a disk-read workaround that relied on those fields would have removed a real if imprecise capability, so the gap is tracked as its own follow-up rather than absorbed silently here.
+
+**Propagation limit.** Riding Critical Rules is what makes the pointer survive an agent's own `HEARTBEAT.md`, which otherwise fully replaces the built-in procedure. The converse is the limit: instruction text and durable agent long-term memory that still command those reads live outside this constant, `POST /api/agents/:id/upgrade-heartbeat-procedure` is the only route that re-seeds an already-written per-agent procedure file and it overwrites operator edits, and the memory seam is append-only, so a superseding rule is published beside the stale one instead of replacing it.
 
 #### Wake reason values (message wakes)
 
@@ -1444,6 +1483,8 @@ The manager-facing reports health block in that prompt is populated from `AgentS
 Direct-report staleness in this reports-health block uses each report's effective heartbeat interval (after `heartbeatMultiplier` is applied once), with threshold `max(effectiveHeartbeatIntervalMs × 1.5, 10 minutes)`. This matches the CEO manual health-check rule and avoids false positives for long-cadence reports. A `running` report is separately marked **stuck** after `2 × heartbeatTimeoutMs` only when something proves work is still open: the run registry holds an `active` run for that agent whose `fn_heartbeat_done` the engine never acknowledged, or this process holds a heartbeat session for it (RUFU-783). Age alone is what excuses a lane from judgement, never what condemns one: an aged `running` row with no such proof renders `no live run behind the running badge`, or `done accepted, engine reclaim pending` when the acknowledgement is on the row. That bucket is non-actionable — no bold, neither the word `stuck` nor `stale`, and no line in "Actions for Unresponsive Reports" — because the badge is a bookkeeping desync the lifecycle reclaims, not a lane a manager should investigate. No staleness threshold moved; the reap thresholds are untouched too.
 
 When Reports Health says **stuck**, preserve useful work first: check task-log and step freshness, the active heartbeat run, and worktree/session liveness. Do not stop or reassign an agent with live progress; ask for status if needed. Reassign only after confirming both no live session and no forward progress. The monitor, scheduler, and self-healing reattach/reconciliation paths continue to repair genuine orphaned runs.
+
+The **Assignment review** step of the lite procedure reads the live row, not the disk: it names `fn_task_show` for the card's current state and `fn_task_document_read` for its documents, on the basis that the card's description, triggering comments, and `PROMPT.md` are already in this prompt. The step heading itself is load-bearing and asserted in both directions by `packages/engine/src/__tests__/heartbeat-executor.test.ts` — present on a lite task-scoped run, absent on a strict run — so reword the body and keep the heading byte-stable (RUFU-705).
 
 This behavior is inherited by new non-ephemeral agents because agent creation seeds a per-agent `HEARTBEAT.md` file from the built-in default. If an agent sets `heartbeatProcedurePath`, that markdown file fully replaces the built-in default at runtime for task-scoped heartbeats. No-task heartbeats always fall back to the ambient built-in procedure so the prompt never references task-only tools.
 

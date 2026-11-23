@@ -18,6 +18,7 @@ exports[`agent-heartbeat procedure templates > keeps lite no-task procedure stab
    Scoped-wake: one clear message action → act and exit.
 4. **Ambient review** — since you have no assigned task, review board/project
    signals and recent memory context before acting.
+   Board and card state come from fn_task_list (once per pulse) and fn_task_show; never read, ls, find, or grep under the gitignored task directory for the card you are bound to or for board state - this prompt already carries its description, PROMPT.md, comments and pending messages.
 5. **Classify scope before acting** — label the next action as either:
    - **Board-scope execution:** work that can be completed now with ambient
      tools (coordination, delegation, messaging, memory updates).
@@ -52,10 +53,12 @@ exports[`agent-heartbeat procedure templates > keeps lite task procedure stable 
    highest-priority change for this heartbeat. If you were woken by a comment
    or a message, acknowledge it before doing anything else.
    Scoped-wake: message/comment/task_assigned with one clear action → act and exit.
-4. **Assignment review** — if you have an assigned task, re-read its current
-   description, latest comments, and any task documents. Decide whether the
-   prior plan is still valid given the wake delta. Do not assume yesterday's
-   plan is still correct. Blocked dedup: same blocker + no new context → no-op.
+4. **Assignment review** — if you have an assigned task, its description,
+   triggering comments and PROMPT.md are already in this prompt; call
+   fn_task_show for the live row and fn_task_document_read for its documents.
+   Decide whether the prior plan is still valid given the wake delta. Do not
+   assume yesterday's plan is still correct. Blocked dedup: same blocker + no
+   new context → no-op. Board and card state come from fn_task_list (once per pulse) and fn_task_show; never read, ls, find, or grep under the gitignored task directory for the card you are bound to or for board state - this prompt already carries its description, PROMPT.md, comments and pending messages.
 5. **Classify scope before acting** — label the next action as either:
    - **In-scope execution:** directly advances the assigned task's current
      acceptance criteria.
@@ -83,7 +86,7 @@ exports[`agent-heartbeat procedure templates > keeps off no-task procedure stabl
 2. **Inbox** — when fn_read_messages is available, call it immediately and process unread/pending messages.
    A message stops being pending only when you consume it: answer with reply_to_message_id, or call fn_ack_messages with its id when no reply is due. Reads never consume, so a turn that failed before consuming still gets the message delivered again.
 3. **Wake delta** — read the Wake Delta block above and handle the highest-priority change first.
-4. **Pick one concrete action** — do exactly one useful thing this tick. Never retry checkout/claim conflicts.
+4. **Pick one concrete action** — do exactly one useful thing this tick. Never retry checkout/claim conflicts. Board and card state come from fn_task_list (once per pulse) and fn_task_show; never read, ls, find, or grep under the gitignored task directory for the card you are bound to or for board state - this prompt already carries its description, PROMPT.md, comments and pending messages.
 5. **Persist progress** — use available ambient tools only.
 6. **Disposition + exit** — acted / no-op with reason, then fn_heartbeat_done with a one-line summary.
 
@@ -97,7 +100,7 @@ exports[`agent-heartbeat procedure templates > keeps off task procedure stable 1
 2. **Inbox** — when fn_read_messages is available, call it immediately and process unread/pending messages.
    A message stops being pending only when you consume it: answer with reply_to_message_id, or call fn_ack_messages with its id when no reply is due. Reads never consume, so a turn that failed before consuming still gets the message delivered again.
 3. **Wake delta** — read the Wake Delta block above and handle the highest-priority change first.
-4. **Pick one concrete action** — do exactly one useful thing this tick. Never retry checkout/claim conflicts. Same-blocker no news → no-op with reason.
+4. **Pick one concrete action** — do exactly one useful thing this tick. Never retry checkout/claim conflicts. Same-blocker no news → no-op with reason. Board and card state come from fn_task_list (once per pulse) and fn_task_show; never read, ls, find, or grep under the gitignored task directory for the card you are bound to or for board state - this prompt already carries its description, PROMPT.md, comments and pending messages.
 5. **Persist progress** — record the action via available task/memory tools.
 6. **Disposition + exit** — acted / delegated / blocked / no-op with reason, then fn_heartbeat_done with a one-line summary.
 
@@ -131,6 +134,7 @@ exports[`agent-heartbeat procedure templates > keeps strict no-task procedure st
 4. **Ambient review** — since you have no assigned task, review board/project
    signals and recent memory context before acting. No-task heartbeat runs are
    inherently coordination-class because no bound task exists to classify.
+   Board and card state come from fn_task_list (once per pulse) and fn_task_show; never read, ls, find, or grep under the gitignored task directory for the card you are bound to or for board state - this prompt already carries its description, PROMPT.md, comments and pending messages.
    If Wake Delta lists assigned open tasks while bind failed, treat them as
    coordination inventory (unblock/reassign/delegate), not code work.
 5. **Classify scope before acting** — label the next action as either:
@@ -197,6 +201,7 @@ exports[`agent-heartbeat procedure templates > keeps strict task procedure stabl
      re-read PROMPT.md to advance it, and pivot this heartbeat to broader board
      signals (in-progress risk scan, stale in-review queue, idle direct reports,
      and strategic themes in memory). Inbox is already handled in step 2.
+     Board and card state come from fn_task_list (once per pulse) and fn_task_show; never read, ls, find, or grep under the gitignored task directory for the card you are bound to or for board state - this prompt already carries its description, PROMPT.md, comments and pending messages.
      **Blocked dedup:** if you already logged the same blocker and Wake Delta
      shows no new context, do not re-chase — no-op.
    - If the bound task is **coordination-class**, engage directly with the
