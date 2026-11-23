@@ -84,6 +84,11 @@ Odpoveď má rovnaké ID s príponou `R` a povinne obsahuje blok `measured:`; be
    Protokol sa nemaže nikdy.
 6. **Jeden záznam = jedno rozhodnutie.** Žiadne zlučovanie požiadaviek do jednej položky, aby sa dalo
    povedať "toto je nasadené a toto ešte nie".
+7. **Zápis sa robí citovaným heredoc-om (`<<'EOF'`) alebo nástrojom, ktorý nespúšťa príkazy.** Záznamy
+   tohto kanála bežne obsahujú text v backtickoch a necitovaný heredoc z nich urobí vykonaný príkaz: stalo
+   sa to `2026-11-23T00:03:07Z` a dva záznamy tým boli zničené (D-0004). Vedľajší produkt tej chyby je
+   dôkaz sama o sebe - do záznamu sa vylepil celý príkaz autora, pretože `pgrep -fa 'worktrees/.ai-merge'`
+   si nájde vlastný príkaz. Životná vzorka procesov je `ps -eo cmd | grep -c '[w]orktrees/[.][a]i-merge'`.
 
 ## Pred deployom: guardy, ktoré sa nesmú obísť
 
