@@ -1,0 +1,7 @@
+---
+"@runfusion/fusion": patch
+---
+
+summary: Hold-lane cards are reached in order again; the release sweep can no longer starve a deep queue.
+category: fix
+dev: The hold/release sweep's fairness memory is a FIFO drained by the pass's own `evaluatedTaskIds`, not a re-sliced 500-id window, so a card the pass evaluated leaves before the tail is appended and never displaces a card that never had a turn. New pass-summary fields `fairness-queue`, `fairness-advanced` (printed at 0), `fairness-dropped`, `never-evaluated-announced`, `never-evaluated-resolved`; a card the sweep never reached gets its own bounded History line, retracted when it is finally examined, and the per-card starvation episode keeps only its own facts while the pass-scope counts stay on the audit row. That line's per-pass cap is charged to writes the store ACCEPTED and a card accepted into the current window is not re-asked, so the cap walks a deep queue instead of re-announcing its own head, and store refusals report as `suppressed=` on the degraded line rather than as announcements. The same line's qualification is "absent from this pass's evaluation record AND absent from its held verdicts", so a card the pass refused with `sweep-budget-exhausted` is never the one carrying "no gate refused it", and the queue admits only cards a pass could have evaluated — a card in a non-hold column, or one the pass skips before its IR read, awaits no release and takes neither a slot nor a sentence. No budget, capacity limit, or `maxConcurrent` changed.

@@ -94,11 +94,21 @@ export async function recordHoldReleaseStarvation(
     }
     const episode = holdReleaseStarvationWrite(
       card.existing,
-      {
-        code: RELEASE_SWEEP_BUDGET_STARVED,
-        unevaluatedCount: pass.unevaluatedCount,
-        ...(pass.oldestDeferredAgeMs !== undefined ? { oldestDeferredAgeMs: pass.oldestDeferredAgeMs } : {}),
-      },
+      /*
+      FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 4, AC4):
+      The episode keeps only what is true OF THE CARD IT STANDS ON. `code`, `firstAt`, `lastAt` and
+      `stallCount` describe this card's own wait; `unevaluatedCount` and `oldestDeferredAgeMs` never did -
+      they are measurements OF THE SWEEP PASS, stamped onto whichever armed cards a truncating pass happened
+      to name. The observable consequence was that cards created on the same day in the same lane carried
+      different counts, and an operator reading two badges could not tell whether 700 described the board or
+      the card, which is precisely the inference RUFU-1062's "absent episode means never examined" read was
+      built on. The two numbers stay on the `task:hold-release-starved` audit row below, where a pass-level
+      fact belongs and where RUFU-1062's backfill can join them to the pass timestamp instead of to the
+      card. Nothing reads either field off the episode (the chip renders code/firstAt/stallCount alone and
+      every core read is a conditional spread), so stopping the write erases them from every later refresh
+      rather than leaving them as fossils of the pass that first named the card.
+      */
+      { code: RELEASE_SWEEP_BUDGET_STARVED },
       observedAt,
     );
     // Inside the refresh floor of a sustained same-code episode: the badge already says this.

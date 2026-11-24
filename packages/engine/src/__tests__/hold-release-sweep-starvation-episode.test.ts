@@ -81,7 +81,13 @@ function blockers(candidates: readonly string[]): Task[] {
   return candidates.map((id) => task(`D-${id}`, { column: "waiting" }));
 }
 
-/** An episode as an earlier pass persisted it, aged past the refresh floor so a pass may rewrite it. */
+/**
+ * An episode as an earlier pass persisted it, aged past the refresh floor so a pass may rewrite it.
+ *
+ * FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 4): the `unevaluatedCount: 2` here is the
+ * LEGACY shape on purpose. Rows written before RUFU-1064 carry it, and a fixture that omitted it could not
+ * show a refresh ERASING the pass-scope field rather than carrying it forward.
+ */
 function agedEpisode(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   const stale = new Date(Date.now() - 2 * 3_600_000).toISOString();
   return {
@@ -251,10 +257,21 @@ describe("hold-release sweep starvation episode (RUFU-807 Step 3)", () => {
         [HOLD_RELEASE_STARVATION_METADATA_KEY]: expect.objectContaining({
           code: "release-sweep-budget-starved",
           stallCount: 1,
-          unevaluatedCount: 6,
         }),
       },
     });
+    /*
+    FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 4, AC4):
+    THE ERASURE, ENCODED. `unevaluatedCount` and `oldestDeferredAgeMs` are measurements OF THE SWEEP PASS
+    and used to be stamped into the per-card episode, so a card's badge carried a number describing a pass
+    it was not part of - which is what made "cards created the same day carry different counts" look like a
+    contradiction and made an absent episode look like proof a card was never examined. The episode now
+    names only what is true of the card standing on it; `toEqual` over the key set is the assertion, not
+    `objectContaining`, because a field that silently comes back is exactly the regression this records.
+    The two pass-scope numbers stay on the audit row below, where the pass timestamp is the subject.
+    */
+    const namedEpisode = (starvationWrites(writes)[0]!.patch.sourceMetadataPatch as Record<string, Record<string, unknown>>)[HOLD_RELEASE_STARVATION_METADATA_KEY]!;
+    expect(Object.keys(namedEpisode).sort()).toEqual(["code", "firstAt", "lastAt", "stallCount"]);
     // Key-level channel only: the wholesale field is never touched, so `duplicateOfTaskIds`,
     // `handoffFrom`, `planAdmissionStall` and `wipAdmissionStall` on the same carrier survive.
     expect(writes.every((write) => !("sourceMetadata" in write.patch))).toBe(true);

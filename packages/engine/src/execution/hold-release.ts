@@ -107,6 +107,19 @@ durable episode is what turns "the engine knew why and said nothing" into an ope
 refresh floor inside `wipAdmissionStallWrite` is what makes calling it from a poll safe.
 */
 import { publishWipAdmissionHold, wipAdmissionReleaseAttemptIsCooling } from "./wip-admission-park.js";
+import {
+  MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS,
+  NEVER_EVALUATED_ANNOUNCE_AFTER_PASSES,
+  NEVER_EVALUATED_ATTEMPT_MULTIPLIER,
+  releaseQueueFor,
+  resetReleaseQueues,
+  type ReleaseQueueEntry,
+} from "./release-queue.js";
+import {
+  announceBucket,
+  announceNeverEvaluatedCards,
+  announceNeverEvaluatedResolved,
+} from "./hold-release-starved-announce.js";
 /*
 FNXC:HoldReleaseArmedPriority 2026-11-21-06:30 (RUFU-807 Step 3):
 The naming half of the same fix, imported beside the capacity publisher it sits next to in the pass: one
@@ -430,6 +443,35 @@ export interface HoldReleaseResult {
   starvedArmedCount?: number;
   /** Age in ms of the OLDEST card this pass never evaluated, from its `createdAt`. */
   oldestDeferredAgeMs?: number;
+  /*
+  FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 2):
+  The fairness measurements, each printed as its own field (`fairness-queue`, `fairness-advanced`,
+  `fairness-dropped`, `never-evaluated-announced`, `never-evaluated-resolved`) and none of them folded into
+  `rotated-deferred`, whose
+  reconciliation against the previous pass's `unevaluatedCount` is an asserted contract this card must not
+  disturb. The names are chosen so that no anchored field regex in hold-release-sweep-budget-fit.test.ts
+  (`budget-truncated unevaluated=`, `rotated-deferred=`, `slot-calls=`, `released=`, `held=`) can match one
+  of them, and so none collides with a `name=(...)` group that test's line parser captures.
+  */
+  /** Cards standing in this project's fairness queue waiting for an evaluation turn after this pass. */
+  fairnessQueueCount?: number;
+  /**
+   * Queued cards this pass EXAMINED - the advancement the replaced rotation count could not express. A
+   * pass whose whole budget went to the armed front partition drains nothing, and the field prints 0 on a
+   * truncated pass rather than going absent: a field that disappears on zero cannot report standing still.
+   */
+  fairnessAdvancedCount?: number;
+  /** Ids the queue's memory ceiling refused to admit. Non-zero means the pass bound's precondition broke. */
+  fairnessDroppedCount?: number;
+  /*
+  History lines the store ACCEPTED this pass for cards that have stood unevaluated since this process
+  started. A store answering "already written in this window" wrote no line and is not counted here;
+  it reports on the degraded line as `suppressed=`. Counting the refusal was the P0: it let a pass that
+  had written nothing for hours keep printing a non-zero announcement count.
+  */
+  neverEvaluatedAnnouncedCount?: number;
+  /** Retraction lines the store ACCEPTED this pass for cards that finally got their turn. */
+  neverEvaluatedResolvedCount?: number;
 }
 
 export type WipAdmissionRejection =
@@ -1458,6 +1500,19 @@ priority inversion: a card the sweep never examined goes before cards it never c
 bounded twice — to `MAX_ROTATED_DEFERRED_IDS`, keeping the front of the tail because that is the part
 the next pass would reach anyway — and it ends by construction at the first pass that finishes inside
 its budget, which deletes the entry.
+
+FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 1):
+The bound above is the one that starved the board it was written for. Recording the tail was a
+`Map.set` of `tail.slice(0, 500)`, so each truncated pass REPLACED the whole pending set with the front
+500 ids behind its own break, and the ids it had just evaluated fell behind that break too — refilling
+the window ahead of the ids deeper than index 500, which entered neither the window nor queue order in
+any number of passes. The field line RUFU-698's own comment cites is the witness read back:
+`budget-truncated unevaluated=700, rotated-deferred=500` on every pass while `released=0`, and the
+bucket table in RUFU-1064 shows 9 of 164 cards in the 800-999 id range and 3 of 58 above 1000 ever
+carrying a release episode. So the number 500 stays and its MEANING changes: it is now the size of the
+WINDOW one pass places at the front of its order, while the pending population itself lives in
+`release-queue.ts`'s bounded fairness queue under its own, larger ceiling. Ids past the window are not
+ids past the queue — they rise into a later window instead of waiting behind already-served cards.
 */
 const MAX_ROTATED_DEFERRED_IDS = 500;
 /*
@@ -1472,7 +1527,16 @@ RUFU-698's rotation applies INSIDE this partition too, under the same one-pass-b
 an armed population larger than one pass's budget rotates instead of re-refusing the same tail.
 */
 const MAX_ARMED_PRIORITY_IDS = 200;
-const deferredTailsByProject = new Map<string, string[]>();
+/*
+FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 1):
+The non-armed deferred state moved out of this file. `deferredTailsByProject` was a
+`Map<string, string[]>` replaced whole by `tail.slice(0, MAX_ROTATED_DEFERRED_IDS)` on every truncated
+pass, and that replacement is the starvation RUFU-1064 was filed for (see the block above). It is now
+`releaseQueueFor(projectKey)`: a FIFO whose members leave when the pass evaluates them, whose deferrals
+append to the TAIL without re-stamping a member, and whose overflow is counted instead of sliced away.
+The ARMED partition keeps its own window below, untouched — RUFU-807 authored it and RUFU-1167 pinned
+its deficit ordering by test, so this card moves only the non-armed population.
+*/
 
 /*
 FNXC:HoldReleaseArmedPriority 2026-11-22-22:25 (RUFU-1167):
@@ -1579,7 +1643,7 @@ interface HoldReleaseEvaluationOrder {
   readonly tasks: Task[];
   /** Armed cards placed in the always-in-budget front partition (0 whenever the armed read was skipped). */
   readonly armedCount: number;
-  /** Non-armed cards pulled forward from the previous pass's deferred tail (RUFU-698's field). */
+  /** Non-armed cards pulled forward from the fairness queue's head window (RUFU-698's field, RUFU-1064's queue). */
   readonly rotatedDeferredCount: number;
 }
 
@@ -1723,9 +1787,16 @@ function sweepSkipsCardBeforeIrResolution(task: Task, nowMs: number): boolean {
 export function resetHoldReleaseInstrumentation(): void {
   heldSince.clear();
   inFlightSweepProjects.clear();
-  // RUFU-698: rotation state is per-process test-isolated state, and 11 suites call this between files.
-  deferredTailsByProject.clear();
+  /*
+  FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 1):
+  Both deferred states are per-process test-isolated state and both are forgotten here. RUFU-698's armed
+  window because 11 suites call this between files; the fairness queue for the same reason plus a sharper
+  one - a queue that outlived the reset would hand one suite's deferred ids to another suite's board and
+  make a rotation assertion true for a card that pass never looked at. Process-local by design: nothing
+  here survives a restart, and no History line this queue feeds may claim a wait the process observed.
+  */
   armedDeferredTailsByProject.clear();
+  resetReleaseQueues();
 }
 
 export async function runHoldReleaseSweep(
@@ -1850,12 +1921,24 @@ export async function runHoldReleaseSweep(
     const logPreambleTruncation = (unevaluatedCount: number): HoldReleaseResult => {
       prefetchMs = deps.now() - prefetchStartedMs;
       const sweepMs = deps.now() - sweepStartedMs;
-      const summary = `Hold-release sweep: project=${projectKey}: ${sweepMs}ms (prefetch ${prefetchMs}ms, ir-resolve ${irResolveMs}ms, evaluate 0ms over ${unevaluatedCount} tasks${phasesSummary(0)})${slotFields()}, released=0, held=0`
+      /*
+      FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 1/2, Hole B):
+      A preamble-truncated pass never built an ordered list, so it rotates nothing and never claimed to -
+      but until now it also said nothing about the cards it left standing in the queue, which is how a
+      sweep that died in `listTasks` looked identical on the line to one that had no queue at all. The
+      queue is NOT cleared here (this site returns before any ordering, so the pending window survives
+      untouched by construction); what was missing was only the number, and `fairness-advanced=0` is
+      printed with it because this pass examined nobody out of it. Zero is the news.
+      */
+      const queuedCount = releaseQueueFor(projectKey).size;
+      if (queuedCount > 0) result.fairnessQueueCount = queuedCount;
+      const fairnessFields = queuedCount > 0 ? `, fairness-queue=${queuedCount}, fairness-advanced=0` : "";
+      const summary = `Hold-release sweep: project=${projectKey}: ${sweepMs}ms (prefetch ${prefetchMs}ms, ir-resolve ${irResolveMs}ms, evaluate 0ms over ${unevaluatedCount} tasks${phasesSummary(0)})${slotFields()}${fairnessFields}, released=0, held=0`
         + `, budget-truncated unevaluated=${unevaluatedCount}`
         + (sweepMs > budgetMs ? `, budgetOverrunMs=${sweepMs - budgetMs}` : "")
         + `, reads(settings=${counters.settings}, tasks=${counters.tasks}, batchSelections=${counters.batchSelections}, selections=${counters.selections}, definitions=${counters.definitions}, handoffMarkers=${counters.handoffMarkers}, prompts=${counters.prompts}, workItems=${counters.workItems}, evalSettings=${counters.evalSettings}), scanned=0, heldCandidates=0`;
       schedulerLog.warn(summary);
-      return { ...result, budgetTruncated: true, unevaluatedCount };
+      return { ...result, budgetTruncated: true, unevaluatedCount, ...(queuedCount > 0 ? { fairnessAdvancedCount: 0 } : {}) };
     };
 
     counters.settings += 1;
@@ -2039,11 +2122,24 @@ export async function runHoldReleaseSweep(
     cannot spend the sweep's budget: it performs no query and no awaits.
     */
     const starvationDeficits = collectStarvationDeficits(allTasks);
+    /*
+    FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 1):
+    The non-armed window a pass competes at the front of is the HEAD of this project's fairness queue, not
+    a copy of last pass's truncated tail. `prune` runs against the candidate set this pass already
+    computed - the same authority `readArmedContinuationTaskIds` uses two lines above - because a card that
+    left the board cannot be evaluated and must not hold a head slot; `window` then reads the head run
+    without consuming it, so the queue only advances on `evaluatedTaskIds` after the loop. The window size
+    stays `MAX_ROTATED_DEFERRED_IDS`; the population behind it is bounded by the queue's own, larger
+    ceiling, which is the difference between "carried in order to a later pass" and "never reaches the
+    front".
+    */
+    const queue = releaseQueueFor(projectKey);
+    queue.prune(sweepCandidateIds);
     const evaluationOrder = orderTasksForReleaseEvaluation(
       sortTasksByQueueOrder(allTasks),
       armedIds,
       armedDeferredTailsByProject.get(projectKey),
-      deferredTailsByProject.get(projectKey),
+      queue.window(MAX_ROTATED_DEFERRED_IDS),
       starvationDeficits,
     );
     if (evaluationOrder.armedCount > 0) result.armedPriorityCount = evaluationOrder.armedCount;
@@ -2052,6 +2148,13 @@ export async function runHoldReleaseSweep(
 
     let breakIndex: number | undefined;
     let truncatedTasks: Task[] | undefined;
+    /*
+    FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 3):
+    Hoisted out of the truncation branches because both of them drain the queue, and the retraction half
+    of the never-evaluated announcement needs the wait each drained card had accumulated. It is the queue's
+    own per-entry count, so no third wait counter exists anywhere.
+    */
+    let drainedEntries: ReleaseQueueEntry[] = [];
     for (let index = 0; index < tasksForReleaseEvaluation.length; index += 1) {
       if (expired()) { breakIndex = index; break; }
       const task = tasksForReleaseEvaluation[index]!;
@@ -2224,6 +2327,20 @@ export async function runHoldReleaseSweep(
       }
       evaluatedTaskIds.add(task.id);
     }
+    /*
+    FNXC:HoldReleaseFairWindow 2026-11-24-13:05 (RUFU-1064 Code Review, held-card exclusion):
+    The pass's own verdicts, gathered once, after the loop and before anything reads them. The never-evaluated
+    sentence is qualified two ways — absent from `evaluatedTaskIds` AND absent from `result.held` — and the
+    first alone is not enough, because the dependency release arm pushes `{ reason: "sweep-budget-exhausted" }`
+    onto `result.held` and breaks WITHOUT recording the card as evaluated (`hold-release.ts`'s budget-break
+    return). That card is a queue member the pass examined and refused, sitting BEFORE the break, so it is
+    neither consumed nor re-enqueued — it just ages, and after three such passes it would have carried
+    "the sweep has not examined this card … no gate refused it" while the same pass printed it in `held=N`,
+    re-announcing every window forever. That is AC2 inverted: a real refusal manufacturing the sentence whose
+    whole job is to distinguish a never-examined card from a refused one. Every other held arm already records the card as
+    evaluated, so this set only ever bites that one arm plus any future arm that forgets to.
+    */
+    const heldThisPass = new Set(result.held.map((held) => held.taskId));
     if (breakIndex !== undefined) { result.budgetTruncated = true; result.unevaluatedCount = tasksForReleaseEvaluation.length - breakIndex;
       /*
       FNXC:HoldReleaseTruncationRotation 2026-10-16-19:56 (RUFU-698 Step 3):
@@ -2244,14 +2361,87 @@ export async function runHoldReleaseSweep(
       const nonArmedTail = truncatedTail.filter((taskId) => !armedIds.has(taskId));
       if (armedTail.length > 0) armedDeferredTailsByProject.set(projectKey, armedTail.slice(0, MAX_ARMED_PRIORITY_IDS));
       else armedDeferredTailsByProject.delete(projectKey);
-      if (nonArmedTail.length > 0) deferredTailsByProject.set(projectKey, nonArmedTail.slice(0, MAX_ROTATED_DEFERRED_IDS));
-      else deferredTailsByProject.delete(projectKey);
+      /*
+      FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 1/2/3):
+      The non-armed half enters the fairness queue instead of replacing one. The order of the three calls
+      is the contract:
+      1. `consume(evaluatedTaskIds)` first, so a card this pass examined has LEFT before anything is
+         appended. That ordering is what stops a just-served id from re-entering ahead of an id that was
+         never admitted - the displacement that made a naive queue livelock at its ceiling on a board
+         larger than it - and it makes the pass's own evaluation record, the same `Set` RUFU-807's badge
+         clear already treats as sole authority, the only thing that advances the queue. No break index and
+         no second counter participates.
+      2. `deferRemaining()` before `enqueue`, so the pass count ages the cards that were already standing
+         there and a card deferred for the first time starts at 1.
+      3. `enqueue(nonArmedTail)` appends to the TAIL and skips members, so a waiting card keeps its
+         position instead of being pushed behind every newly-deferred card by the next pass. Its return is
+         the count the replaced `.slice(0, MAX_ROTATED_DEFERRED_IDS)` threw away: ids the ceiling could not
+         hold are refused and reported, never silently lost.
+      A pass that evaluated no queued non-armed card consumes nothing and the advanced field prints 0 - a
+      pass under armed-front pressure reports standing still instead of looking like a pass that moved.
+      */
+      const drained = queue.consume(evaluatedTaskIds);
+      drainedEntries = drained;
+      /*
+      Always set on a truncated pass, zero included: the field exists to distinguish "the queue moved by 0"
+      from "there was no queue", and a result object that omits the zero leaves the tests and any future
+      surface with the printed line as the only witness.
+      */
+      result.fairnessAdvancedCount = drained.length;
+      queue.deferRemaining(heldThisPass);
+      /*
+      FNXC:HoldReleaseFairWindow 2026-11-24-13:20 (RUFU-1064, the queue's own population):
+      The tail is a slice of the ORDERED BOARD list, not of the held-candidate list — `allTasks` carries every
+      card on the board because the same list is the pass's dependency and occupancy snapshot, and the
+      candidate loop discards a non-hold card two lines after resolving its IR. Carrying the unfiltered tail
+      therefore put cards that await no release into the queue, aged them, and announced them: the repro in
+      `hold-release-starved-announce.test.ts` measured a card sitting in a `complete` column receive "Release
+      sweep has not examined this card for 3 consecutive truncated passes … no gate refused it", a sentence
+      whose entire purpose is to tell a refusal apart from a non-examination in the lane that admires work.
+      So only a card this pass could have evaluated is carried, and the two reasons a card could not be are
+      the sweep's own existing authorities: the one predicate that skips a card BEFORE its IR read (a paused,
+      backed-off, or premise-parked card is deliberately not examined, and giving it a head slot both wastes
+      the slot and announces a card whose pause is already narrated on its own face), and the hold-trait
+      check the loop applies two lines after resolving an IR. `cachedWorkflowIr` is the sweep's own
+      synchronous cache hit — prefetched for every candidate id above, and answering `undefined` rather than a
+      guess — so a card it cannot answer for keeps the existing behaviour and stays carried.
+      */
+      const carriedTail = new Set(
+        tasksForReleaseEvaluation
+          .slice(breakIndex)
+          .filter((task) => {
+            if (sweepSkipsCardBeforeIrResolution(task, deps.now())) return false;
+            const ir = cachedWorkflowIr(task.id);
+            return ir === undefined || isHeldTask(ir, task);
+          })
+          .map((task) => task.id),
+      );
+      const queueRefused = queue.enqueue(nonArmedTail.filter((taskId) => carriedTail.has(taskId)));
+      if (queueRefused > 0) result.fairnessDroppedCount = queueRefused;
       truncatedTasks = tasksForReleaseEvaluation.slice(breakIndex);
     } else {
-      // A pass that finished inside its budget examined everyone: the inversion is over by definition.
-      deferredTailsByProject.delete(projectKey);
+      /*
+      FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 1):
+      A pass that finished inside its budget examined everyone, so the inversion is over by definition and
+      the queue is emptied rather than left to decay. Consume still runs first so the cards it reached on
+      the way out report their wait - the retraction line is owed to them too.
+      */
+      const drained = queue.consume(evaluatedTaskIds);
+      drainedEntries = drained;
+      if (drained.length > 0) result.fairnessAdvancedCount = drained.length;
+      queue.clear();
       armedDeferredTailsByProject.delete(projectKey);
     }
+    /*
+    FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 2):
+    Read AFTER the pass's own bookkeeping, because the question the field answers is "how many cards are
+    waiting when this pass finishes", and the queue's size before the loop is a different number that
+    belongs to the previous pass. A pass that truncates for the first time on an empty queue still owes the
+    depth it just created, and a pass that emptied it reports nothing rather than a zero - the zero case
+    that must be printed is `fairness-advanced`, which is the one that can lie by absence.
+    */
+    if (queue.size > 0) result.fairnessQueueCount = queue.size;
+    else delete result.fairnessQueueCount;
     /*
     FNXC:HoldReleaseArmedPriority 2026-11-21-06:35 (RUFU-807 Step 3):
     Name the cards this pass never reached — the ARMED ones only — from the same in-memory rows the loop
@@ -2314,6 +2504,78 @@ export async function runHoldReleaseSweep(
         .slice(0, MAX_STARVATION_WRITES_PER_PASS)
         .map((task) => task.id);
       if (reachedStarvedCards.length > 0) await clearHoldReleaseStarvationBadges(store, reachedStarvedCards);
+    }
+    /*
+    FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 3, AC2):
+    Say it on the card, from the queue's own per-entry pass count - the only wait measurement a non-armed
+    card behind the horizon has, because RUFU-807's episode is written for ARMED cards alone and extending
+    that population is out of this card's scope. Sits after the loop beside RUFU-393's publisher for that
+    publisher's own stated reason: an awaited History write inside the measured region would charge the
+    diagnostic to the phase whose cost it exists to explain.
+
+    Both halves run every truncating pass, and the retraction half also runs on a pass that finished inside
+    budget, because a card that waited three passes and was finally reached is owed the second sentence on
+    the same surface the first one appeared. Caps are the queue's, for RUFU-871's reason: the first pass
+    that discovers a 222-card starved population must not spend its own exhausted budget narrating all 222.
+    */
+    /*
+    FNXC:HoldReleaseFairWindow 2026-11-24-06:20 (RUFU-1064 Code Review P0):
+    ONE clock reading for both announcement halves, and the announce window derived from it once. Each half
+    used to call `deps.now()` for itself while the dedupe key is `floor(now / window)`, so a pass whose two
+    halves straddled a window boundary filed a card's wait line under one window and its retraction under the
+    next: the wait stayed deduped in the bucket it was written into while a fresh bucket was already open, so
+    a card that is finally reached can re-announce itself on the very pass that resolves it. One reading
+    removes that race and removes one clock read from a pass that is already out of budget.
+    */
+    const announceNowMs = deps.now();
+    const announceWindow = announceBucket(announceNowMs);
+    if (drainedEntries.length > 0) {
+      const resolved = await announceNeverEvaluatedResolved(store, drainedEntries, MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS, announceNowMs);
+      if (resolved.announcedCount > 0) result.neverEvaluatedResolvedCount = resolved.announcedCount;
+      if (resolved.cappedCount > 0 || resolved.failedCount > 0) {
+        schedulerLog.warn(
+          `Hold-release never-evaluated retraction degraded: announced=${resolved.announcedCount} `
+          + `suppressed=${resolved.suppressedCount} failed=${resolved.failedCount} capped=${resolved.cappedCount} `
+          + `(cap ${MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS})`,
+        );
+      }
+    }
+    if (breakIndex !== undefined && queue.size > 0) {
+      /*
+      FNXC:HoldReleaseFairWindow 2026-11-24-06:20 (RUFU-1064 Code Review P0):
+      The queue selects who may speak, and it excludes the cards it has already been ACCEPTED into this
+      window for. That exclusion is the fix and not an optimisation: selecting purely by wait and letting the
+      store's dedupe answer refuse them charged a per-pass write slot for every refusal, so on a queue that
+      advances by nothing the same head twenty cards consumed the cap on every pass and the cards below them
+      received no line in any pass - AC2 defeated by the mechanism written to deliver it. The selection also
+      carries the queue position out of its own single walk, replacing an `indexOf` per waiting card
+      (quadratic against a 5000-deep bound, recomputed on every truncated pass). The call ceiling below is the
+      announce module's hostile-store backstop, not the write cap: rows stay capped at
+      `MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS` ACCEPTED writes per pass.
+      */
+      const notices = queue.waitingToAnnounce(
+        NEVER_EVALUATED_ANNOUNCE_AFTER_PASSES,
+        announceWindow,
+        MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS * NEVER_EVALUATED_ATTEMPT_MULTIPLIER,
+        heldThisPass,
+      );
+      if (notices.length > 0) {
+        const announced = await announceNeverEvaluatedCards(store, notices, MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS, announceNowMs);
+        /*
+        Only ACCEPTED writes mark the window. Marking a suppression repeats the P0 one level up - the card
+        would sit mute for a whole window on the strength of a write that never landed - and marking a
+        failure mutes the exact card whose History line is missing.
+        */
+        queue.markAnnounced(announced.acceptedTaskIds, announceWindow);
+        if (announced.announcedCount > 0) result.neverEvaluatedAnnouncedCount = announced.announcedCount;
+        if (announced.cappedCount > 0 || announced.failedCount > 0) {
+          schedulerLog.warn(
+            `Hold-release never-evaluated announcement degraded: announced=${announced.announcedCount} `
+            + `suppressed=${announced.suppressedCount} failed=${announced.failedCount} capped=${announced.cappedCount} `
+            + `(cap ${MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS})`,
+          );
+        }
+      }
     }
     /*
     FNXC:WipAdmissionPark 2026-11-02-07:10 (RUFU-393):
@@ -2379,7 +2641,36 @@ export async function runHoldReleaseSweep(
     const starvedField = (): string => (result.starvedArmedCount ? `, starved-armed=${result.starvedArmedCount}` : "");
     const oldestDeferredField = (): string =>
       (result.oldestDeferredAgeMs ? `, oldest-deferred=${result.oldestDeferredAgeMs}ms` : "");
-    const summary = `Hold-release sweep: project=${projectKey}: ${sweepMs}ms (prefetch ${prefetchMs}ms, ir-resolve ${irResolveMs}ms, evaluate ${evaluateMs}ms over ${allTasks.length} tasks${phasesSummary(evaluateMs)})${slotFields()}${armedField()}${starvedField()}${oldestDeferredField()}${rotationField()}, released=${result.released.length}, held=${result.held.length}`
+    /*
+    FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 2, AC2/AC3):
+    The four fairness numbers, each its OWN field, outside the reconciling parenthesis and outside
+    `rotated-deferred`, in the style RUFU-807 set with `armed-first` / `starved-armed`. `rotated-deferred`
+    keeps its asserted identity with the previous pass's `unevaluatedCount`
+    (hold-release-sweep-budget-fit.test.ts) untouched - these fields describe the QUEUE and what the pass
+    did to it, which is a different quantity, and folding them in would break that contract on any board
+    where the truncated tail holds both a served card and a never-admitted one.
+
+    - `fairness-queue` how many cards stand in the queue waiting for a turn;
+    - `fairness-advanced` how many of them this pass EXAMINED. This one prints zero on a truncated pass
+      instead of going absent: RUFU-1064's hole was that a pass which evaluated nobody and a pass that
+      advanced the queue by fifty printed the same `rotated-deferred=500`, and a field that disappears on
+      a zero cannot carry the news that zero is the news;
+    - `fairness-dropped` ids the queue's memory ceiling refused to admit - the count the replaced
+      `.slice(0, MAX_ROTATED_DEFERRED_IDS)` threw away, which is also the precondition under which the
+      pass bound stops holding, so its absence from a truncated pass is what makes `fairness-advanced`
+      small by measurement rather than by assertion;
+    - `never-evaluated-announced` / `never-evaluated-resolved` how many History lines this pass wrote for a
+      card that has stood behind the horizon since this process started, and how many it retracted.
+    */
+    const fairnessQueueField = (): string => (result.fairnessQueueCount ? `, fairness-queue=${result.fairnessQueueCount}` : "");
+    const fairnessAdvancedField = (): string =>
+      (result.budgetTruncated || result.fairnessAdvancedCount ? `, fairness-advanced=${result.fairnessAdvancedCount ?? 0}` : "");
+    const fairnessDroppedField = (): string => (result.fairnessDroppedCount ? `, fairness-dropped=${result.fairnessDroppedCount}` : "");
+    const neverEvaluatedField = (): string =>
+      (result.neverEvaluatedAnnouncedCount ? `, never-evaluated-announced=${result.neverEvaluatedAnnouncedCount}` : "");
+    const neverEvaluatedResolvedField = (): string =>
+      (result.neverEvaluatedResolvedCount ? `, never-evaluated-resolved=${result.neverEvaluatedResolvedCount}` : "");
+    const summary = `Hold-release sweep: project=${projectKey}: ${sweepMs}ms (prefetch ${prefetchMs}ms, ir-resolve ${irResolveMs}ms, evaluate ${evaluateMs}ms over ${allTasks.length} tasks${phasesSummary(evaluateMs)})${slotFields()}${armedField()}${starvedField()}${oldestDeferredField()}${rotationField()}${fairnessQueueField()}${fairnessAdvancedField()}${fairnessDroppedField()}${neverEvaluatedField()}${neverEvaluatedResolvedField()}, released=${result.released.length}, held=${result.held.length}`
       + (result.budgetTruncated ? `, budget-truncated unevaluated=${result.unevaluatedCount ?? 0}` : "")
       + (sweepMs > budgetMs ? `, budgetOverrunMs=${sweepMs - budgetMs}` : "")
       + `, reads(settings=${counters.settings}, tasks=${counters.tasks}, batchSelections=${counters.batchSelections}, selections=${counters.selections}, definitions=${counters.definitions}, handoffMarkers=${counters.handoffMarkers}, prompts=${counters.prompts}, workItems=${counters.workItems}, evalSettings=${counters.evalSettings})`

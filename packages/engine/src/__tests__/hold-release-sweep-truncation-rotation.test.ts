@@ -325,8 +325,16 @@ describe("hold-release sweep truncation rotation (RUFU-698)", () => {
     expect(second.budgetTruncated).toBe(true);
     expect(heldOrder(second)).toEqual(["ARMED-1"]);
     expect(second.armedPriorityCount).toBe(1);
-    // RUFU-698's window is intact: the non-armed deferred cards still rotate, just BEHIND the armed one.
-    expect(second.rotatedDeferredCount).toBe(2);
+    // RUFU-698's window is intact: the non-armed deferred card still rotates, just BEHIND the armed one.
+    /*
+    FNXC:HoldReleaseFairWindow 2026-11-24-13:28 (RUFU-1064, the queue's own population):
+    Was 2. The second entry was always `D-BLOCK`, which rests in a traitless column: the loop `continue`s past
+    it two lines after resolving its IR, so it never needed a fairness slot, never consumed one honestly, and
+    was measured receiving the "has not examined this card … no gate refused it" History line because of it.
+    The queue now carries only cards this pass could have evaluated, so the deferred non-armed population here
+    is the one real waiter.
+    */
+    expect(second.rotatedDeferredCount).toBe(1);
 
     /*
     Pass 3 runs the whole board inside its budget: armed partition, then the deferred non-armed tail, then
@@ -339,9 +347,12 @@ describe("hold-release sweep truncation rotation (RUFU-698)", () => {
     expect(third.budgetTruncated).toBeUndefined();
     expect(heldOrder(third)).toEqual(["ARMED-1", "A-PLAIN-1", "A-PLAIN-2"]);
     expect(new Set(heldOrder(third)).size).toBe(3);
-    // All three deferred entries from pass 2 rotate, D-BLOCK included — it is rotated and then skipped by
-    // its own column check, which is why it never appears in `held`.
-    expect(third.rotatedDeferredCount).toBe(3);
+    /*
+    All three DEFERRED entries from pass 2 rotate. `D-BLOCK` is no longer one of them: pass 2's tail carried
+    only the cards this pass could have evaluated (see RUFU-1064's queue-population note above), and a card in
+    a traitless column is skipped by the loop's own column check, so it holds no slot to rotate from.
+    */
+    expect(third.rotatedDeferredCount).toBe(2);
 
     const line = [...warn.mock.calls].map((call) => String(call[0])).find((l) => l.includes("armed-first="));
     expect(line).toContain("armed-first=1");
@@ -375,8 +386,14 @@ describe("hold-release sweep truncation rotation (RUFU-698)", () => {
     */
     const second = await runHoldReleaseSweep(storeWith(tasks, clock, { blowDeadline: true, armed: armedIds }), deps);
     expect(second.armedPriorityCount).toBe(200);
-    expect(second.rotatedDeferredCount).toBeGreaterThan(0);
-    expect(second.rotatedDeferredCount).toBeLessThan(201);
+    /*
+    FNXC:HoldReleaseFairWindow 2026-11-24-13:28 (RUFU-1064, the queue's own population):
+    This board's ONLY non-armed card is `D-BLOCK`, which sits in a traitless column the candidate loop skips.
+    Since the queue carries just the cards a pass could have evaluated, the non-armed deferred population is
+    empty and the field is absent — the honest answer, where the old run reported a rotation of one card that
+    awaited no release.
+    */
+    expect(second.rotatedDeferredCount).toBeUndefined();
     // The armed front is queue-ordered, and the deadline dies in the first one's arm.
     expect(heldOrder(second)).toEqual(["ARM-001"]);
 
