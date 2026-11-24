@@ -2,6 +2,7 @@ import { defineConfig } from "vitest/config";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { computeMaxWorkers } from "../core/src/__test-utils__/vitest-workers";
+import { withFusionTreeExcludes } from "../core/src/__test-utils__/vitest-collection-exclude";
 
 const maxWorkers = computeMaxWorkers();
 
@@ -12,6 +13,7 @@ export default defineConfig({
     },
   },
   test: {
+    exclude: withFusionTreeExcludes(["**/node_modules/**", "**/.git/**"]),
     include: ["src/**/*.test.ts"],
     setupFiles: [resolve(__dirname, "../core/src/__test-utils__/vitest-setup.ts")],
     globalSetup: [resolve(__dirname, "../core/src/__test-utils__/vitest-teardown.ts")],

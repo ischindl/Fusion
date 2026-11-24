@@ -13,6 +13,13 @@ files, a quarantined file is never also a gate member, a canary is never hidden,
 narrow.
 */
 
+/*
+FNXC:VitestCollectionScope 2026-11-21-05:05 (RUFU-618):
+The collection-defect predicate is shared with the quarantine ledger guard: run output that collected
+scratch-worktree copies is rejected as gate/ledger EVIDENCE by both consumers, from one definition.
+*/
+import { isCollectionDefectPath } from "./collection-defect-evidence.mjs";
+
 function asSet(values) {
   return values instanceof Set ? values : new Set(values ?? []);
 }
@@ -43,6 +50,17 @@ export function evaluateEngineCoreGate({ members, fileExists, quarantinedFiles =
 
   const seen = new Set();
   for (const member of list) {
+    /*
+    FNXC:VitestCollectionScope 2026-11-21-05:05 (RUFU-618):
+    An allow-list member under a scratch/working-copy tree means the selection was justified by run
+    output that collected other cards' worktree copies — a collection defect, never flake evidence.
+    Such a member is refused before any existence/quarantine check (a copy DOES exist on disk, which
+    is exactly why the weaker checks would wave it through).
+    */
+    if (isCollectionDefectPath(member)) {
+      violations.push({ kind: "collection-defect-member", file: member });
+      continue;
+    }
     if (seen.has(member)) violations.push({ kind: "duplicate-member", file: member });
     seen.add(member);
     if (typeof fileExists !== "function" || !fileExists(member)) {
@@ -87,6 +105,27 @@ export function evaluatePgGate({
   const gateSet = asSet(gate);
   const violations = [];
 
+  /*
+  FNXC:VitestCollectionScope 2026-11-21-05:05 (RUFU-618):
+  Any input list whose entries cite a scratch/working-copy tree was derived from a collection that
+  ran other cards' whole-repo copies (RUFU-618's measured false red). Such evidence may never
+  justify a canary selection, an exclusion, or a quarantine row — report the collection defect and
+  skip the entry from the normal dispositions, which would launder copied paths into ledger truth.
+  */
+  for (const [listName, values] of [
+    ["gateMembers", gate],
+    ["discoveredPgFiles", discovered],
+    ["excludedPgFiles", excluded],
+    ["quarantinedPgFiles", quarantined],
+  ]) {
+    for (const file of values) {
+      if (isCollectionDefectPath(file)) {
+        violations.push({ kind: "collection-defect-evidence", file, list: listName });
+      }
+    }
+  }
+  const isDefect = (file) => isCollectionDefectPath(file);
+
   for (const canary of requiredCanaries) {
     if (!gateSet.has(canary)) {
       violations.push({ kind: "required-canary-dropped", file: canary });
@@ -94,6 +133,7 @@ export function evaluatePgGate({
   }
 
   for (const member of gate) {
+    if (isDefect(member)) continue; // already reported as collection-defect-evidence
     if (!discovered.has(member)) {
       violations.push({ kind: "canary-file-missing", file: member });
     }
@@ -114,6 +154,7 @@ export function evaluatePgGate({
   is the only owner of the reverse direction for the blocking PG lane.
   */
   for (const file of excluded) {
+    if (isDefect(file)) continue; // already reported as collection-defect-evidence
     if (!discovered.has(file)) {
       violations.push({ kind: "stale-exclude", file });
     } else if (!gateSet.has(file) && !quarantined.has(file)) {

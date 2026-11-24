@@ -122,6 +122,25 @@ export function extractConcreteExcludes(source) {
   while ((match = excludePattern.exec(commentFree))) {
     let index = match.index + match[0].length;
     while (/\s/.test(commentFree[index] ?? "")) index += 1;
+    /*
+    FNXC:VitestCollectionScope 2026-11-21-02:10 (RUFU-618):
+    Package configs now compose their excludes as `exclude: withFusionTreeExcludes([...])`, so the
+    scan must see through exactly that call: an inline array literal inside it is scanned like a
+    bare exclude array; an identifier argument (e.g. `withFusionTreeExcludes(quarantinedDashboardTests)`)
+    is covered by the typed-const declaration pass below, which reads the declaration itself.
+    */
+    const wrapper = /^withFusionTreeExcludes\s*\(\s*/.exec(commentFree.slice(index));
+    if (wrapper) {
+      const arrayIndex = index + wrapper[0].length;
+      if (commentFree[arrayIndex] === "[") {
+        const array = extractBalancedArray(commentFree, arrayIndex);
+        if (array != null) {
+          collect(array);
+          excludePattern.lastIndex = arrayIndex + array.length;
+        }
+      }
+      continue;
+    }
     if (commentFree[index] !== "[") continue;
     const array = extractBalancedArray(commentFree, index);
     if (array == null) continue;
@@ -226,8 +245,38 @@ export function extractTestExcludeEntries(configSource) {
   const constArrays = collectTypedConstArrays(commentFree);
 
   for (const open of opens) {
-    if (open.char !== "[" || open.key !== "exclude" || open.parentKey !== "test") continue;
-    const arrayText = extractBalancedArray(commentFree, open.openIndex);
+    if (open.parentKey !== "test" || open.key !== "exclude") continue;
+    let arrayStart = -1;
+    let identifierArg = null;
+    if (open.char === "[") {
+      arrayStart = open.openIndex;
+    } else if (open.char === "(") {
+      /*
+      FNXC:VitestCollectionScope 2026-11-21-02:10 (RUFU-618):
+      `exclude: withFusionTreeExcludes([...])` records the call paren as the `exclude` container
+      (scanOpens keys the `(` with `exclude` and its inner `[` with `exclude` as parent). Read the
+      inner array through the paren only when the callee is exactly withFusionTreeExcludes — an
+      unknown function wrapping an exclude is a census violation, never silently scanned here.
+      An identifier argument (`withFusionTreeExcludes(someConst)`) resolves through typed const arrays.
+      */
+      if (!/exclude:\s*withFusionTreeExcludes\s*\($/.test(commentFree.slice(Math.max(0, open.openIndex - 120), open.openIndex + 1))) continue;
+      let cursor = open.openIndex + 1;
+      while (/\s/.test(commentFree[cursor] ?? "")) cursor += 1;
+      if (commentFree[cursor] === "[") {
+        arrayStart = cursor;
+      } else {
+        const idMatch = /^([A-Za-z_$][\w$]*)/.exec(commentFree.slice(cursor));
+        if (idMatch) identifierArg = idMatch[1];
+      }
+    }
+    if (identifierArg !== null) {
+      for (const [name, files] of constArrays) {
+        if (name === identifierArg) for (const file of files) excludes.add(file);
+      }
+      continue;
+    }
+    if (arrayStart === -1) continue;
+    const arrayText = extractBalancedArray(commentFree, arrayStart);
     if (arrayText == null) continue;
     for (const file of extractConcreteTestFiles(arrayText)) excludes.add(file);
     // A test-level exclude may reference typed const arrays instead of (or in addition to) literals.
@@ -303,4 +352,135 @@ function withoutStringLiterals(text) {
     out += character;
   }
   return out;
+}
+
+/*
+FNXC:VitestCollectionScope 2026-11-21-03:05 (RUFU-618):
+Generic code-context property scan for the collection-hygiene census. A census reusing the
+exclude-only scanners could not answer "does this config set test.root/test.dir" (the plugin-exemption
+premise) nor see an `exclude:` written as a bare identifier reference. The tokenizer tracks strings
+and comments so no key inside prose or a path literal ever counts, and reports, per occurrence of
+`<name>:`, the enclosing container key (parentKey), the value form, and the callee name when the
+value is a call (so `exclude: withFusionTreeExcludes([...])` reads as form=call callee=wrapper).
+*/
+export function findPropertyOccurrences(source, name) {
+  const found = [];
+  const stack = [];
+  const calleeStack = [];
+  const frameChar = [];
+  const scopeStack = [];
+  let ident = "";
+  let pendingKey = null;
+  let quote = null;
+  let escaped = false;
+  let i = 0;
+  const skipTrivia = (from) => {
+    let j = from;
+    while (j < source.length) {
+      const c = source[j];
+      if (/\s/.test(c)) { j += 1; continue; }
+      if (c === "/" && source[j + 1] === "*") {
+        const end = source.indexOf("*/", j + 2);
+        return end === -1 ? source.length : end + 2;
+      }
+      if (c === "/" && source[j + 1] === "/") {
+        const end = source.indexOf("\n", j);
+        return end === -1 ? source.length : end + 1;
+      }
+      return j;
+    }
+    return j;
+  };
+  while (i < source.length) {
+    const c = source[i];
+    if (quote) {
+      if (escaped) escaped = false;
+      else if (c === "\\") escaped = true;
+      else if (c === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "`") { quote = c; ident = ""; i += 1; continue; }
+    if (c === "/" && (source[i + 1] === "*" || source[i + 1] === "/")) { i = skipTrivia(i); continue; }
+    if (/[A-Za-z0-9_$]/.test(c)) { ident += c; i += 1; continue; }
+    if (/\s/.test(c)) { i += 1; continue; }
+
+    if (ident) {
+      if (c === ":") {
+        if (ident === name) {
+          // skipTrivia takes the start index ONLY; a stray `source` first argument once made
+          // vStart coerce to 0 and misrecorded every occurrence from the file head (RUFU-618).
+          const vStart = skipTrivia(i + 1);
+          const calleeMatch = /^([A-Za-z_$][\w$]*)\s*\(/.exec(source.slice(vStart));
+          const isCall = calleeMatch !== null;
+          const isArray = source[vStart] === "[";
+          const identMatch = !isCall && !isArray ? /^([A-Za-z_$][\w$]*)/.exec(source.slice(vStart)) : null;
+          found.push({
+            parentKey: stack.length ? stack[stack.length - 1] : null,
+            form: isCall ? "call" : isArray ? "array" : identMatch ? "identifier" : "other",
+            callee: isCall ? calleeMatch[1] : null,
+            /*
+            FNXC:VitestCollectionScope 2026-11-21-03:25 (RUFU-618):
+            enclosingCall is the nearest ancestor call's callee and nearestTestOrCoverage is the
+            closest enclosing `test:`/`coverage:` container key. Both exist so the census can tell an
+            exclude the wrapper ALREADY governs (an `exclude:` key inside an object literal written
+            inside withFusionTreeExcludes([...]) — the dashboard quality-shard map shape) from one
+            that escaped wrapping, and can scope the coverage exemption by nearest governing
+            container instead of by immediate parent.
+            */
+            enclosingCall: calleeStack.length ? calleeStack[calleeStack.length - 1] : null,
+            nearestTestOrCoverage:
+              [...scopeStack].reverse().find((key) => key === "test" || key === "coverage") ?? null,
+          });
+        }
+        pendingKey = ident;
+        ident = "";
+        i += 1;
+        continue;
+      }
+      ident = "";
+    }
+      if (c === "{" || c === "[" || c === "(") {
+        // Nearest named call (or array/object) on a single stack keyed by the container char, so
+        // ancestor queries never desync on nested anonymous containers.
+        let calleeName = null;
+        if (c === "(") {
+          let k = i - 1;
+          while (k >= 0 && /\s/.test(source[k])) k -= 1;
+          const end = k + 1;
+          while (k >= 0 && /[A-Za-z0-9_$]/.test(source[k])) k -= 1;
+          calleeName = k + 1 < end ? source.slice(k + 1, end) : null;
+        } else {
+          // `[`/`{`: inherit the nearest named call of the nearest enclosing call ancestor, or the
+          // assignment-declaration name of the outermost named-array declaration (ident flushed at
+          // the preceding `=`/`:`/whitespace and re-readable backwards).
+          for (let k = calleeStack.length - 1; k >= 0; k -= 1) {
+            if (calleeStack[k] && frameChar[k] === "(") {
+              calleeName = calleeStack[k];
+              break;
+            }
+          }
+          if (!calleeName) {
+            let k = i - 1;
+            while (k >= 0 && /\s/.test(source[k])) k -= 1;
+            const end = k + 1;
+            while (k >= 0 && /[A-Za-z0-9_$]/.test(source[k])) k -= 1;
+            calleeName = k + 1 < end ? source.slice(k + 1, end) : null;
+          }
+        }
+        stack.push(pendingKey);
+        calleeStack.push(calleeName);
+        frameChar.push(c);
+        scopeStack.push(pendingKey);
+        pendingKey = null;
+      } else if (c === "}" || c === "]" || c === ")") {
+        stack.pop();
+        calleeStack.pop();
+        frameChar.pop();
+        scopeStack.pop();
+        pendingKey = null;
+      }
+    i += 1;
+  }
+  return found;
 }

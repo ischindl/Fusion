@@ -59,6 +59,17 @@ const EXPECTED_GATE_CHECKS = [
   check("no-node-only-core-imports-in-dashboard"),
   check("pi-versions-pinned"),
   check("workspace-package-graph"),
+  /*
+  FNXC:DockerWorkspaceManifestGate 2026-11-24-04:55 (RUFU-618, pre-existing drift repair):
+  check-docker-workspace-manifests (landed in 7d9ee51757) has been in main's `test:gate:static` prefix
+  while this mirror never learned of it, so the deep-equal census was red on main before RUFU-618 touched
+  anything (measured: `git show refs/heads/main:package.json` carries the validator, `git show
+  refs/heads/main:scripts/__tests__/run-static-gate-checks.test.mjs` mentions it zero times). A
+  permanently-red drift guard cannot report the drift it exists to catch — the same reasoning RUFU-324
+  recorded for the two entries above it — so it is restored here at its live chain position rather than
+  left to hide every future insertion.
+  */
+  check("docker-workspace-manifests"),
   check("lockfile-importers"),
   check("no-test-timeout-appeasement"),
   check("no-comment-assertions-in-tests"),
@@ -95,6 +106,19 @@ const EXPECTED_GATE_CHECKS = [
   below compares positionally.
   */
   check("prompt-volatility"),
+  /*
+  FNXC:VitestCollectionScope 2026-11-24-04:45 (RUFU-618):
+  Appends the 23rd validator, check-vitest-collection-hygiene, at the end of the blocking chain. Vitest
+  ignores .gitignore, so a repository-rooted collection executes the whole-repo test copies Fusion keeps
+  under .fusion/worktrees, .fusion/recovery/worktrees, .worktrees, and .tmp-* trees — measured 2026-10-10:
+  one filtered run reported 23 failures that were all other cards' copies while the real test passed, and
+  the AGENTS.md deletion ratchet tells an agent to quarantine a test it sees failing. The guard belongs in
+  the BLOCKING chain rather than an advisory step because its failure mode is the destruction of green
+  tests, and it appends (never inserts) so the contiguous validator prefix keeps the order package.json
+  declares, which the deep-equal mirror below compares positionally. Pinned on its own below for the same
+  reason RUFU-257/266/324 pinned theirs.
+  */
+  check("vitest-collection-hygiene"),
 ];
 
 function createFixture() {
@@ -136,6 +160,20 @@ test("blocking gate chain enforces the generated skill catalog drift check", () 
   assert.ok(
     checks.includes(check("fusion-skill-sync")),
     "scripts/check-fusion-skill-sync.mjs must stay in the contiguous blocking validator prefix of test:gate:static",
+  );
+});
+
+/*
+FNXC:VitestCollectionScope 2026-11-24-04:45 (RUFU-618):
+Explicit membership pin for the collection-hygiene census, mirroring the RUFU-265 precedent above: the
+deep-equal mirror is updated in the same edit that would remove a validator, so only a named assertion
+catches the chain losing the guard that stops vitest collecting other cards' scratch-tree copies.
+*/
+test("blocking gate chain enforces vitest collection hygiene", () => {
+  const checks = readStaticGateChecks();
+  assert.ok(
+    checks.includes(check("vitest-collection-hygiene")),
+    "scripts/check-vitest-collection-hygiene.mjs must stay in the contiguous blocking validator prefix of test:gate:static",
   );
 });
 

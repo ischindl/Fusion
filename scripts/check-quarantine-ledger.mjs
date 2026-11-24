@@ -21,6 +21,7 @@ policy guard reads exclusions through the SAME scanner this lockstep guard alrea
 unchanged; `extractConcreteExcludes` is now imported rather than defined locally.
 */
 import { extractConcreteExcludes, stripComments, extractBalancedArray, extractConcreteTestFiles } from "./lib/vitest-config-parse.mjs";
+import { findScratchWorktreeCitations } from "./lib/collection-defect-evidence.mjs";
 
 /*
 FNXC:QuarantineLockstep 2026-09-30-10:20:
@@ -126,6 +127,24 @@ export function findLockstepViolations({ rootDir, ledger, packageConfigs = disco
   const violations = [];
   for (const entry of Array.isArray(ledger?.entries) ? ledger.entries : []) {
     const file = normalizeRepoPath(entry?.file ?? "");
+    /*
+    FNXC:VitestCollectionScope 2026-11-21-05:10 (RUFU-618):
+    Quarantine evidence produced by a run that collected scratch-worktree copies (paths under
+    `.fusion/worktrees/`, `.fusion/recovery/`, `.worktrees/`, `.tmp-fn-*`, `.tmp-kb-*`) proves a
+    COLLECTION DEFECT, never flakiness — the measured 2026-10-10 run reported 23 failures that were
+    all other cards' copies while the real file passed on `main`. A `reason` quoting such output
+    cannot justify evicting a green test under the on-sight quarantine / deletion ratchet, so the
+    row is rejected here and the collection wiring (check-vitest-collection-hygiene.mjs) is the
+    actual remedy.
+    */
+    const citations = findScratchWorktreeCitations(entry?.reason ?? "");
+    if (citations.length > 0) {
+      violations.push({
+        kind: "collection-defect-evidence",
+        file,
+        detail: `quarantine reason quotes scratch-worktree run output (${citations.slice(0, 3).join(", ")}${citations.length > 3 ? ", …" : ""}) — fix the collection wiring instead; this run proves a collection defect, not a flake (RUFU-618)`,
+      });
+    }
     const filePath = path.join(rootDir, file);
     if (!existsSync(filePath)) {
       violations.push({ kind: "missing-file", file, detail: "ledger entry names no file on disk" });

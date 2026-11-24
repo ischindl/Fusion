@@ -237,3 +237,64 @@ test("gate-policy guard contains no hand-maintained mirror shapes", () => {
   // Non-vacuous: the scan must actually be looking at a real, sizable guard.
   assert.ok(code.includes("evaluateEngineCoreGate") && code.includes("evaluatePgGate"));
 });
+
+/*
+FNXC:VitestCollectionScope 2026-11-21-05:15 (RUFU-618):
+Vitest does not honor .gitignore, so a run rooted above ignored scratch trees executed other cards'
+whole-repo test copies and reported 23 failures while the real file passed on main. A gate member
+or PG-list entry citing such a tree is that false output laundered into a selection, so both
+evaluators refuse it as a collection defect — before the existence checks, because a scratch copy
+DOES exist on disk, which is exactly why weaker checks would wave it through.
+*/
+test("engine-core: a member under a scratch worktree tree is refused as collection-defect evidence", () => {
+  const result = evaluateEngineCoreGate({
+    members: [
+      "src/__tests__/a.test.ts",
+      ".fusion/worktrees/rufu-195/src/__tests__/copied.test.ts",
+      ".fusion/recovery/worktrees/rufu-298/src/__tests__/copied2.test.ts",
+      ".worktrees/azure-quail/src/__tests__/copied3.test.ts",
+    ],
+    fileExists: ALL_EXIST,
+  });
+  const defects = result.violations.filter((v) => v.kind === "collection-defect-member");
+  assert.equal(defects.length, 3, `expected three scratch-tree members flagged, got ${JSON.stringify(result.violations)}`);
+  assert.ok(!kindsOf(result).includes("member-file-missing"), "defect members must not double-report as missing files");
+});
+
+test("engine-core: a clean allow-list stays clean around the collection-defect check (non-vacuity)", () => {
+  const result = evaluateEngineCoreGate({
+    members: ["src/__tests__/a.test.ts", "src/__tests__/b.test.ts"],
+    fileExists: ALL_EXIST,
+  });
+  assert.deepEqual(result.violations, []);
+});
+
+test("pg-gate: scratch-tree entries in any input list are flagged once as collection-defect evidence", () => {
+  const result = evaluatePgGate({
+    requiredCanaries: ["postgres/canary.test.ts"],
+    gateMembers: ["postgres/canary.test.ts", ".fusion/worktrees/rufu-195/postgres/copied.test.ts"],
+    discoveredPgFiles: ["postgres/canary.test.ts", "postgres/other.test.ts"],
+    excludedPgFiles: [".fusion/recovery/worktrees/rufu-298/postgres/copied.test.ts"],
+    quarantinedPgFiles: ["postgres/other.test.ts"],
+  });
+  const defects = result.violations.filter((v) => v.kind === "collection-defect-evidence");
+  assert.deepEqual(
+    defects.map((v) => v.list).sort(),
+    ["excludedPgFiles", "gateMembers"],
+    "each defective list must name itself exactly once",
+  );
+  // The copy must not ALSO surface through the normal dispositions (no laundering, no double-noise).
+  assert.ok(!kindsOf(result).includes("canary-file-missing"), "a flagged copy must not double-report as a missing canary");
+  assert.ok(!kindsOf(result).includes("stale-exclude"), "a flagged copy must not double-report as a stale exclude");
+});
+
+test("pg-gate: the clean fixture remains clean with the collection-defect scan in place", () => {
+  const result = evaluatePgGate({
+    requiredCanaries: ["postgres/canary.test.ts"],
+    gateMembers: ["postgres/canary.test.ts"],
+    discoveredPgFiles: ["postgres/canary.test.ts", "postgres/other.test.ts"],
+    excludedPgFiles: [],
+    quarantinedPgFiles: [],
+  });
+  assert.deepEqual(result.violations, []);
+});

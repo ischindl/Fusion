@@ -2,6 +2,7 @@ import { defineConfig, mergeConfig } from "vitest/config";
 
 import baseConfig from "./vitest.config";
 import { computeMaxWorkers } from "./src/__test-utils__/vitest-workers";
+import { withFusionTreeExcludes } from "./src/__test-utils__/vitest-collection-exclude";
 import { collectPgTimeoutBoundaryObserverEnv } from "./src/__test-utils__/pg-setup-participation";
 
 /*
@@ -56,6 +57,9 @@ export default mergeConfig(
       },
       define: pgTimeoutObserverDefines,
       maxWorkers: computeMaxWorkers({ maxCap: PG_MAX_WORKERS }),
+      // RUFU-618 defense-in-depth: mergeConfig concatenates this with the base config's
+      // wrapped exclude, so the pg lane can never collect scratch-tree copies.
+      exclude: withFusionTreeExcludes([]),
       minWorkers: 1,
     },
   }),

@@ -184,6 +184,8 @@ The isolation checker is run as a watched child for its before and after passes.
 FNXC:TestInfrastructure 2026-10-31-22:53 (RUFU-330 merge): RUFU-330 restored this same `check-changeset-migration-references` entry from its own base, where `check-nonlatin-tracked-text` had not landed yet. The two repairs are the same content, so the merge keeps this superset — both entries, in canonical pretest order — rather than the branch's one-entry block. -->
 - `check-changeset-migration-references`
 - `check-nonlatin-tracked-text`
+<!-- FNXC:VitestCollectionScope 2026-11-24-05:05 (RUFU-618): appends the vitest collection-hygiene census. Vitest ignores .gitignore, so a run rooted at the repository collects the whole-repo test copies Fusion keeps under .fusion/worktrees, .fusion/recovery/worktrees, .worktrees and .tmp-* trees — measured 2026-10-10 as one filtered run reporting 23 failures that were every one another card's copy while the real file passed on main. It sits in the blocking pretest chain because its failure mode is an agent quarantining or deleting a GREEN test under the deletion ratchet. -->
+- `check-vitest-collection-hygiene`
 <!-- pretest-validators:end -->
 
 `check-runtime-skill-loader-drift` enforces the Claude/Grok runtime skill loaders' clean rename-diff, and
@@ -1040,7 +1042,92 @@ When unit and PostgreSQL disagree on the same seam, run the PostgreSQL lane firs
 fences and a hand-written fake drifts silently the moment production gains a required input field, so a
 green pg lane over a red unit file is evidence about **which side is stale**.
 
+## Test collection scope: what a run may never execute
+
+<!--
+FNXC:VitestCollectionScope 2026-11-24-05:20 (RUFU-618): documents the collection-scope contract, its
+single source of truth, the measured config-discovery rule, both guards, and the quarantine immunity
+that closes the destruction path this defect created.
+-->
+
+**Vitest does not honor `.gitignore`.** A run whose root sits above Fusion's own scratch trees collects
+the whole-repository test copies those trees hold and executes them as though they belonged to the
+checkout it was launched from. Measured on `main` `7a16814fe2` (2026-10-10):
+`packages/dashboard/node_modules/.bin/vitest run workspace-documentation --reporter=dot --silent=passed-only`
+reported `Test Files 23 failed | 3 passed (26)` for a filter naming **one** file, and every failure path
+began `.fusion/worktrees/…` or `.fusion/recovery/worktrees/…` — stale copies belonging to other cards,
+while the primary-checkout file passed. 24 copies of that single file existed, and 13 672
+`*.test.ts`/`*.test.tsx` files were reachable under `.fusion/recovery/worktrees` alone. The population
+grows monotonically because task worktrees survive merges.
+
+**One constant, one invariant.** `packages/core/src/__test-utils__/vitest-collection-exclude.ts` is the
+single source of truth, exporting `FUSION_TEST_EXCLUDE_GLOBS` (`.fusion`, `.worktrees`, `.tmp-fn-*`,
+`.tmp-kb-*` at any depth and as a bare directory entry) and `withFusionTreeExcludes(existing)`, which
+returns existing entries first and appends the canonical globs de-duplicated. It imports nothing, so it
+resolves from every config including a root-scope launch that has no `vitest` installed at the root.
+Every test-level `exclude` in `packages/**` composes it — additive only: curated skiplists,
+`quarantinedDashboardTests`, and the `engine-core` allow-list membership are untouched, and `include`
+is never widened. `coverage.exclude` is deliberately exempt: it filters reports, not collection.
+
+**Setting `exclude` REPLACES Vitest's defaults**, so any config that composes the wrapper must restate
+the two stock entries (`node_modules`, `.git`) inside its own argument — the repo-root config does, and
+omitting them collects the pnpm workspace-linked copies of package tests under `node_modules/`.
+
+**Config discovery, measured on this repo (vitest 4.1.10 / vite 6.4.1).** A launch directory that owns a
+Vitest config uses its own config and never consults the root one; a launch directory that owns **no**
+config walks UP to the nearest ancestor config. That is why `vitest.config.ts` exists at the repository
+root: it is deliberately minimal (no environment, setup files, projects, or `defineConfig` import — the
+root has no `vitest` dependency) and it is the enforcement point for exactly the invocations the false
+red came from, namely root-cwd and scratch-tree launches. Every `packages/*` and `plugins/*` lane owns a
+config, so per-package lanes are unaffected. Run Vitest through its package anyway —
+`pnpm --filter @fusion/<pkg> exec vitest run <file>` — because only that loads the package's
+environment, setup files, aliases, and projects.
+
+**Two guards, because a config that only *says* the excludes proves nothing.**
+
+1. **Static census** — `pnpm check:vitest-collection` (`scripts/check-vitest-collection-hygiene.mjs`,
+   also in `pretest`, `pretest:full`, `test:gate:static`, and the Lint CI job) reads every
+   `vitest*.config.*` in the tree through the comment-stripping scanner
+   (`scripts/lib/vitest-config-parse.mjs`, not a hand-rolled regex) and requires each collection-scope
+   `exclude` to be governed by the wrapper. Plugin configs are exempt **only while** none sets
+   `test.root`/`test.dir` — a redirected plugin root could collect anywhere, so the exemption prints its
+   premise and a `test.root` cancels it. It also restates the canonical glob list on purpose: deleting a
+   glob from the constant alone reddens the census instead of staying silently consistent. Current
+   measurement: 40 configs census, 26 plugin configs exempt.
+2. **Real-collector fixture guard** — `scripts/__tests__/vitest-collection-excludes-fusion-tree.test.mjs`
+   (auto-run by `pnpm test:scripts`, also its own blocking CI step, and standalone as
+   `pnpm test:vitest-collection-guard`) builds a bounded temp fixture and spawns the repository's own
+   vitest binary twice. The **control** pass, with no excludes, must collect every planted file (6),
+   otherwise the guarded pass is vacuous — the lesson from the Vitest 4 upgrade, where a config whose
+   `include` matched nothing "passed" forever. The **guarded** pass must collect only the non-scratch
+   control (1). Measured wall time ~0.55 s, single sequential spawn, fixture removed in `finally`. The
+   fixture names sit inside the canonical families but are not real trees (`.fusion/guard-fixture-1/…`),
+   so it can never touch a live card's directory.
+
+**Deleting the copies is never the fix.** `.fusion/recovery/worktrees/rufu-286-*`-style copies hold
+unmerged card work and `.fusion/worktrees/rufu-*` belong to live cards (the work-preservation rule).
+Nothing in this contract removes, prunes, or "cleans" a scratch tree; it only makes collection refuse
+to read them.
+
+**To extend the contract:** add the glob to `FUSION_TEST_EXCLUDE_GLOBS` and to `REQUIRED_GLOBS` in the
+census in the same commit, then run `pnpm check:vitest-collection` and
+`pnpm test:scripts -- scripts/__tests__/vitest-collection-hygiene.test.mjs
+scripts/__tests__/vitest-collection-excludes-fusion-tree.test.mjs`.
+
 ## Quarantine ledger and the deletion ratchet
+
+**Run output is admissible evidence only for tests the checkout owns (RUFU-618).** A failure path under
+`.fusion/`, `.worktrees/`, or `.tmp-fn-*`/`.tmp-kb-*` was produced by a collection defect, not by the
+test: it is another card's copy of that file executing under this checkout (see **Test collection
+scope**). Such output may not produce a `scripts/lib/test-quarantine.json` row, an `engine-core`
+allow-list eviction, or a deletion, and `pnpm check:quarantine-ledger --strict` now refuses the row
+outright with kind `collection-defect-evidence` naming the cited path, saying the run proves a collection
+defect rather than a flake — so an agent is not left reading it as a "file missing" error and repairing
+the wrong thing. The gate side shares the predicate in `scripts/lib/collection-defect-evidence.mjs`:
+`evaluateEngineCoreGate` reports `collection-defect-member` for an allow-list member under a scratch tree
+(instead of noticing it accidentally as `member-file-missing`) and `evaluatePgGate` reports
+`collection-defect-evidence` for a canary or exclusion citing one. Both keep every pre-existing
+violation kind and the `quarantined`/`canary-*` behavior intact.
 
 Flaky tests are quarantined ON SIGHT and deleted on a 2-week clock. The ledger remains a simple JSON record, while `scripts/check-quarantine-ledger.mjs` mechanically checks every ledger/exclude pair (see the AGENTS.md standing rule "Flaky Tests Are Quarantined on Sight").
 

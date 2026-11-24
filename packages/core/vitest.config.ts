@@ -1,6 +1,7 @@
 import { defineConfig } from "vitest/config";
 import { resolve } from "node:path";
 import { computeMaxWorkers } from "./src/__test-utils__/vitest-workers";
+import { withFusionTreeExcludes } from "./src/__test-utils__/vitest-collection-exclude";
 
 const maxWorkers = computeMaxWorkers();
 
@@ -62,7 +63,7 @@ export default defineConfig({
     into the core suite. (Never write the include glob literally inside this comment: its `*` slash `*`
     sequence closes a block comment.)
     */
-    exclude: [],
+    exclude: withFusionTreeExcludes([]),
     setupFiles: [
       "./src/__test-utils__/vitest-setup.ts",
     ],

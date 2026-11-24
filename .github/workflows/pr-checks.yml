@@ -96,6 +96,25 @@ jobs:
       - name: Quarantine deletion ratchet
         run: pnpm check:quarantine-ledger
 
+      # Vitest does not honor `.gitignore`, so a test run rooted at the repository collects the
+      # whole-repository test copies Fusion keeps in ignored scratch trees. Measured on main
+      # 2026-10-10: one filtered run reported 23 failures, every one another card's copy under
+      # `.fusion/worktrees/` or `.fusion/recovery/worktrees/`, while the real file passed — and the
+      # AGENTS.md deletion ratchet tells an agent to quarantine a test it sees failing. This step is
+      # the static half of the invariant (every config composes the shared excludes); the step below
+      # is the dynamic half. Both are also in `pretest` and `test:gate:static`; this makes the
+      # failure visible in CI as its own named step instead of inside `pnpm test`'s pretest chain.
+      - name: Vitest collection hygiene
+        run: pnpm check:vitest-collection
+
+      # Parses proving a config SAYS the excludes cannot show vitest applies them — a glob that
+      # stopped matching anything the collector walks would keep every parser test green. This runs
+      # the repository's own vitest binary over a bounded fixture: a control pass that must collect
+      # every planted scratch copy (without it the guarded pass is vacuous) and a guarded pass that
+      # must collect none. ~1s, single sequential spawn, fixture tree only.
+      - name: Vitest collection fixture guard
+        run: pnpm test:scripts -- scripts/__tests__/vitest-collection-excludes-fusion-tree.test.mjs
+
   typecheck:
     name: Typecheck
     runs-on: ubuntu-latest

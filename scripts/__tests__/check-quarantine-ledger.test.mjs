@@ -349,3 +349,44 @@ test("--json output includes lockstep violations", () => {
     assert.deepEqual(JSON.parse(stdout.text).lockstep, []);
   } finally { rmSync(rootDir, { recursive: true, force: true }); }
 });
+
+/*
+FNXC:VitestCollectionScope 2026-11-21-05:20 (RUFU-618):
+Evidence immunity for the quarantine ratchet. The on-sight quarantine rule tells an agent to evict
+a test that fails without a real bug in the change; measured 2026-10-10, a filtered run from the
+primary checkout reported 23 failures that were all stale whole-repo copies under ignored scratch
+trees while the real file passed on main. A ledger reason quoting THAT output must never justify an
+exclusion — the collection wiring, not the test, is the defect. The control half keeps the rule
+honest: a reason citing `.fusion/tasks/...` runtime data paths is legitimate (tests may read real
+Fusion data directories) and must stay clean.
+*/
+test("a reason quoting scratch-worktree run output is a collection-defect-evidence violation", () => {
+  const rootDir = tempRoot();
+  try {
+    const entry = {
+      file: "packages/engine/src/healthy.test.ts",
+      reason: "failed twice: .fusion/worktrees/rufu-195/packages/engine/src/healthy.test.ts:41:30 assertion mismatch",
+      quarantinedAt: "2026-07-12",
+    };
+    const ledgerPath = ledgerFixture(rootDir, entry);
+    const violations = findLockstepViolations({ rootDir, ledger: readLedger(ledgerPath) });
+    assert.deepEqual(
+      violations.map((v) => v.kind),
+      ["collection-defect-evidence"],
+      `expected only the collection-defect violation, got ${JSON.stringify(violations)}`,
+    );
+  } finally { rmSync(rootDir, { recursive: true, force: true }); }
+});
+
+test("a reason citing .fusion runtime data paths (not scratch worktrees) stays clean", () => {
+  const rootDir = tempRoot();
+  try {
+    const entry = {
+      file: "packages/engine/src/healthy.test.ts",
+      reason: "reads .fusion/tasks/FN-001/attachments fixture; raced with cleanup sweep",
+      quarantinedAt: "2026-07-12",
+    };
+    const ledgerPath = ledgerFixture(rootDir, entry);
+    assert.deepEqual(findLockstepViolations({ rootDir, ledger: readLedger(ledgerPath) }), []);
+  } finally { rmSync(rootDir, { recursive: true, force: true }); }
+});

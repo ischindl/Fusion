@@ -1,11 +1,13 @@
 import { defineConfig } from "vitest/config";
 import { resolve } from "node:path";
 import { computeMaxWorkers } from "../core/src/__test-utils__/vitest-workers";
+import { withFusionTreeExcludes } from "../core/src/__test-utils__/vitest-collection-exclude";
 
 const maxWorkers = computeMaxWorkers();
 
 export default defineConfig({
   test: {
+    exclude: withFusionTreeExcludes(["**/node_modules/**", "**/.git/**"]),
     globals: true,
     setupFiles: [
       "./src/__tests__/setup-test-isolation.ts",

@@ -128,6 +128,16 @@ const PRETEST_CHECKS = [
   stayed green, because lint/typecheck/build/gate do not look at non-ASCII text.
   */
   "scripts/check-nonlatin-tracked-text.mjs",
+  /*
+  FNXC:VitestCollectionScope 2026-11-24-05:05 (RUFU-618):
+  Appends the vitest collection-hygiene census to the canonical pretest chain, so `pnpm verify:fast`
+  runs it too. Vitest ignores .gitignore, so without this guard a run rooted at the repository collects
+  the whole-repo test copies Fusion keeps under .fusion/worktrees, .fusion/recovery/worktrees, .worktrees
+  and .tmp-* trees — measured 2026-10-10 as 23 failures that were all other cards' copies while the real
+  test passed. Its failure mode is an agent quarantining or deleting a GREEN test under the deletion
+  ratchet, so it belongs in the blocking pretest chain, not an advisory step.
+  */
+  "scripts/check-vitest-collection-hygiene.mjs",
 ];
 const STATIC_STEP_IDS = PRETEST_CHECKS.map((script) => `static-check:${script.slice("scripts/".length, -".mjs".length)}`);
 const PRETEST_VALIDATORS_START = "<!-- pretest-validators:start -->";

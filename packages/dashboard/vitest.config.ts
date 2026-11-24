@@ -3,6 +3,7 @@ import react from "@vitejs/plugin-react";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { computeMaxWorkers } from "../core/src/__test-utils__/vitest-workers";
+import { withFusionTreeExcludes } from "../core/src/__test-utils__/vitest-collection-exclude";
 
 const maxWorkers = computeMaxWorkers({ defaultCap: 3 });
 
@@ -563,51 +564,51 @@ if (!deepLaneEnabled) {
 export const dashboardQualityProjectGlobs = {
   "dashboard-app-quality-foundation-api": {
     include: qualityAppFoundationApiShardTests,
-    exclude: quarantinedDashboardTests,
+    exclude: withFusionTreeExcludes(quarantinedDashboardTests),
   },
   "dashboard-app-quality-foundation-ui": {
     include: qualityAppFoundationUiShardTests,
-    exclude: quarantinedDashboardTests,
+    exclude: withFusionTreeExcludes(quarantinedDashboardTests),
   },
   "dashboard-app-quality-foundation-hooks-utils": {
     include: qualityAppFoundationHooksAndUtilsTests,
-    exclude: quarantinedDashboardTests,
+    exclude: withFusionTreeExcludes(quarantinedDashboardTests),
   },
   "dashboard-app-quality-components-a": {
     include: qualityAppComponentBatchATests,
-    exclude: quarantinedDashboardTests,
+    exclude: withFusionTreeExcludes(quarantinedDashboardTests),
   },
   "dashboard-app-quality-components-b": {
     include: qualityAppComponentBatchBTests,
-    exclude: quarantinedDashboardTests,
+    exclude: withFusionTreeExcludes(quarantinedDashboardTests),
   },
   "dashboard-app-quality-app": {
     include: qualityAppAppOnlyTests,
-    exclude: quarantinedDashboardTests,
+    exclude: withFusionTreeExcludes(quarantinedDashboardTests),
   },
   "dashboard-app-quality-chat": {
     include: qualityAppChatOnlyTests,
-    exclude: quarantinedDashboardTests,
+    exclude: withFusionTreeExcludes(quarantinedDashboardTests),
   },
   "dashboard-app-quality-settings": {
     include: qualityAppSettingsOnlyTests,
-    exclude: quarantinedDashboardTests,
+    exclude: withFusionTreeExcludes(quarantinedDashboardTests),
   },
   "dashboard-api-quality": {
     include: qualityApiTests,
-    exclude: quarantinedDashboardTests,
+    exclude: withFusionTreeExcludes(quarantinedDashboardTests),
   },
   "dashboard-browser-touch": {
     include: browserTouchTests,
-    exclude: quarantinedDashboardTests,
+    exclude: withFusionTreeExcludes(quarantinedDashboardTests),
   },
   "dashboard-app-quality-backfill": {
     include: qualityAppBackfillTests,
-    exclude: [...backfillAppExclude, ...quarantinedDashboardTests],
+    exclude: withFusionTreeExcludes([...backfillAppExclude, ...quarantinedDashboardTests]),
   },
   "dashboard-api-quality-backfill": {
     include: qualityApiBackfillTests,
-    exclude: [...backfillApiExclude, ...quarantinedDashboardTests],
+    exclude: withFusionTreeExcludes([...backfillApiExclude, ...quarantinedDashboardTests]),
   },
 } as const;
 
@@ -823,7 +824,7 @@ export default defineConfig({
     minWorkers: 1,
     fileParallelism: true,
     isolate: true,
-    exclude: quarantinedDashboardTests,
+    exclude: withFusionTreeExcludes(quarantinedDashboardTests),
     // Dashboard route and integration-heavy suites can exceed the Vitest
     // 5s default under workspace-concurrent runs.
     testTimeout: 15_000,
@@ -840,7 +841,7 @@ export default defineConfig({
           name: "dashboard-app-quality-foundation-api",
           environment: "jsdom",
           include: qualityAppFoundationApiShardTests,
-          exclude: quarantinedDashboardTests,
+          exclude: withFusionTreeExcludes(quarantinedDashboardTests),
           css: { include: [/app\//] },
         },
       },
@@ -850,7 +851,7 @@ export default defineConfig({
           name: "dashboard-app-quality-foundation-ui",
           environment: "jsdom",
           include: qualityAppFoundationUiShardTests,
-          exclude: quarantinedDashboardTests,
+          exclude: withFusionTreeExcludes(quarantinedDashboardTests),
           css: { include: [/app\//] },
         },
       },
@@ -860,7 +861,7 @@ export default defineConfig({
           name: "dashboard-app-quality-foundation-hooks-utils",
           environment: "jsdom",
           include: qualityAppFoundationHooksAndUtilsTests,
-          exclude: quarantinedDashboardTests,
+          exclude: withFusionTreeExcludes(quarantinedDashboardTests),
           css: { include: [/app\//] },
         },
       },
@@ -870,7 +871,7 @@ export default defineConfig({
           name: "dashboard-app-quality-components-a",
           environment: "jsdom",
           include: qualityAppComponentBatchATests,
-          exclude: quarantinedDashboardTests,
+          exclude: withFusionTreeExcludes(quarantinedDashboardTests),
           css: { include: [/app\//] },
         },
       },
@@ -880,7 +881,7 @@ export default defineConfig({
           name: "dashboard-app-quality-components-b",
           environment: "jsdom",
           include: qualityAppComponentBatchBTests,
-          exclude: quarantinedDashboardTests,
+          exclude: withFusionTreeExcludes(quarantinedDashboardTests),
           css: { include: [/app\//] },
         },
       },
@@ -890,7 +891,7 @@ export default defineConfig({
           name: "dashboard-app-quality-app",
           environment: "jsdom",
           include: qualityAppAppOnlyTests,
-          exclude: quarantinedDashboardTests,
+          exclude: withFusionTreeExcludes(quarantinedDashboardTests),
           css: { include: [/app\//] },
         },
       },
@@ -900,7 +901,7 @@ export default defineConfig({
           name: "dashboard-app-quality-chat",
           environment: "jsdom",
           include: qualityAppChatOnlyTests,
-          exclude: quarantinedDashboardTests,
+          exclude: withFusionTreeExcludes(quarantinedDashboardTests),
           css: { include: [/app\//] },
         },
       },
@@ -910,7 +911,7 @@ export default defineConfig({
           name: "dashboard-app-quality-settings",
           environment: "jsdom",
           include: qualityAppSettingsOnlyTests,
-          exclude: quarantinedDashboardTests,
+          exclude: withFusionTreeExcludes(quarantinedDashboardTests),
           css: { include: [/app\//] },
         },
       },
@@ -920,7 +921,7 @@ export default defineConfig({
           name: "dashboard-api-quality",
           environment: "node",
           include: qualityApiTests,
-          exclude: quarantinedDashboardTests,
+          exclude: withFusionTreeExcludes(quarantinedDashboardTests),
           css: { include: [] },
         },
       },
@@ -930,7 +931,7 @@ export default defineConfig({
           name: "dashboard-app-quality-backfill",
           environment: "jsdom",
           include: qualityAppBackfillTests,
-          exclude: [...backfillAppExclude, ...quarantinedDashboardTests],
+          exclude: withFusionTreeExcludes([...backfillAppExclude, ...quarantinedDashboardTests]),
           css: { include: [/app\//] },
         },
       },
@@ -940,7 +941,7 @@ export default defineConfig({
           name: "dashboard-browser-touch",
           environment: "node",
           include: browserTouchTests,
-          exclude: quarantinedDashboardTests,
+          exclude: withFusionTreeExcludes(quarantinedDashboardTests),
           css: { include: [] },
           testTimeout: 45_000,
           hookTimeout: 45_000,
@@ -952,7 +953,7 @@ export default defineConfig({
           name: "dashboard-api-quality-backfill",
           environment: "node",
           include: qualityApiBackfillTests,
-          exclude: [...backfillApiExclude, ...quarantinedDashboardTests],
+          exclude: withFusionTreeExcludes([...backfillApiExclude, ...quarantinedDashboardTests]),
           css: { include: [] },
         },
       },
@@ -965,7 +966,7 @@ export default defineConfig({
           // broad lane out of the default run so it doesn't duplicate the
           // curated shards + backfill, while remaining selectable via --project.
           include: deepAppInclude,
-          exclude: quarantinedDashboardTests,
+          exclude: withFusionTreeExcludes(quarantinedDashboardTests),
           // Process CSS imports only for jsdom tests that assert on
           // getComputedStyle. Node API tests do not need CSS transforms.
           css: { include: [/app\//] },
@@ -979,7 +980,7 @@ export default defineConfig({
           // Empty unless FUSION_DASHBOARD_DEEP=1 (deep escape hatch); see the
           // dashboard-app note above.
           include: deepApiInclude,
-          exclude: deepApiExclude,
+          exclude: withFusionTreeExcludes(deepApiExclude),
           css: { include: [] },
         },
       },

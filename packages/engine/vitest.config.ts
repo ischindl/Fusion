@@ -1,6 +1,7 @@
 import { defineConfig } from "vitest/config";
 import { resolve } from "node:path";
 import { computeMaxWorkers } from "../core/src/__test-utils__/vitest-workers";
+import { withFusionTreeExcludes } from "../core/src/__test-utils__/vitest-collection-exclude";
 
 const maxWorkers = computeMaxWorkers();
 
@@ -376,10 +377,10 @@ export default defineConfig({
           // quarantined file (e.g. merger-file-scope-invariant.test.ts) is
           // already absent. The quarantine excludes live in engine-default,
           // whose `src/**/*.test.ts` glob is what would otherwise pick them up.
-          exclude: [
+          exclude: withFusionTreeExcludes([
             "node_modules/**",
             "dist/**",
-          ],
+          ]),
         },
       },
       {
@@ -387,7 +388,7 @@ export default defineConfig({
         test: {
           name: "engine-default",
           include: ["src/**/*.test.ts"],
-          exclude: [
+          exclude: withFusionTreeExcludes([
             /*
             FNXC:EngineTests 2026-08-22-21:57 (RUFU-156):
             EVICTED the RUFU-072 quarantine of
@@ -502,7 +503,7 @@ export default defineConfig({
             FNXC:EngineTests 2026-06-14-02:11:
             FN-6433 rescued the AI-merge suites by replacing broad activeSessionRegistry cleanup with path-scoped cleanup, so the default engine lane should execute them again. The soft-delete blocker residue suite was deleted under the ratchet because deterministic soft-delete deadlock coverage already owns that invariant.
             */
-          ],
+          ]),
         },
       },
       {
@@ -511,7 +512,7 @@ export default defineConfig({
           name: "engine-reliability",
           include: ["src/__tests__/reliability-interactions/**/*.test.ts"],
           // Slow reliability files tier into engine-slow through the broad glob above.
-          exclude: ["src/**/*.slow.test.ts"],
+          exclude: withFusionTreeExcludes(["src/**/*.slow.test.ts"]),
           // These tests assert event ordering across real worktrees. Parallel
           // execution under merger load caused subprocess-guard timeouts and
           // SQLite rowid interleaving (e.g. FN-5521 hit

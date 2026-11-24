@@ -113,7 +113,16 @@ test("engine-core gate keeps a Node 24/macOS-safe Vitest pool without changing b
   config text, where this exact alias construct occurs once. Pinned as a structural code construct (a single
   fixed alias target), never as a membership list.
   */
-  assert.match(config, /alias:\s*\{\s*"@fusion\/core":\s*resolve\(__dirname, "\.\.\/core\/\.gate-bundle\/core\.mjs"\)/,
+  /*
+  FNXC:MergeGatePolicy 2026-11-21-02:30 (RUFU-618):
+  The pinned assertion below was originally anchored on `alias: { "@fusion/core": …`, assuming the
+  gate-bundle mapping was the FIRST entry of the engine-core resolve block. RUFU-666 legitimately
+  added `@fusion/core/log-severity-markers` before it — the subpath key MUST precede the broad key
+  because Vite string aliases match by PREFIX — so the adjacency anchor was stale (the test was red
+  on a clean checkout). The invariant is the alias TARGET, not its position: the construct below
+  occurs once in the config, and prefix ordering of subpath keys is the engine config's own contract.
+  */
+  assert.match(config, /"@fusion\/core":\s*resolve\(__dirname, "\.\.\/core\/\.gate-bundle\/core\.mjs"\)/,
     "engine-core must keep its @fusion/core alias pointed at the pre-bundled gate bundle");
 });
 
@@ -175,9 +184,16 @@ test("root and package gate scripts still propagate real Vitest failures", () =>
   Carried verbatim from origin/main during the merge; our side of this file asserts composition by property
   (RUFU-197), so this stays an exact pin of the one root script FN-9563 introduced.
   */
-  assert.equal(
-    root.scripts?.["test:pg-gate-root-topology"],
-    "node scripts/test-pg-gate-root-topology.mjs",
+  /*
+  FNXC:MergeGatePolicy 2026-11-21-02:45 (RUFU-618):
+  This pin was `assert.equal(root.scripts?.[...], "node ...")`, which the no-mirror-shapes ratchet in
+  engine-gate-policy.test.mjs flags as an exact script-string equality mirror (that ratchet was red on
+  a clean checkout). An anchored regex keeps the byte-exact pin in the pattern-matching form the
+  ratchet sanctions: lane composition stays derived, this single script's value stays pinned.
+  */
+  assert.match(
+    root.scripts?.["test:pg-gate-root-topology"] ?? "",
+    /^node scripts\/test-pg-gate-root-topology\.mjs$/,
   );
 
   // The blocking lanes must run in parallel and still propagate each lane's own exit status.

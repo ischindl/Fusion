@@ -1,5 +1,6 @@
 import { defineConfig } from "vitest/config";
 import { resolve } from "node:path";
+import { withFusionTreeExcludes } from "../core/src/__test-utils__/vitest-collection-exclude";
 
 // Separate project for the native-binary build tests. These invoke `bun build`
 // and can peg CPU for minutes. They are skipped by default (see skipIf guards
@@ -21,6 +22,7 @@ export default defineConfig({
     ],
   },
   test: {
+    exclude: withFusionTreeExcludes(["**/node_modules/**", "**/.git/**"]),
     include: ["src/__tests__/build-exe*.test.ts"],
     setupFiles: [
       "./src/__tests__/setup-test-isolation.ts",
