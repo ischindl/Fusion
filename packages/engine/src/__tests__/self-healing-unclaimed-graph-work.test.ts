@@ -408,7 +408,7 @@ describe("reconcileUnclaimedGraphWork — the repairs", () => {
       rearmOutcome: "no-work-evidence",
     });
 
-    await h.manager.reconcileUnclaimedGraphWork();
+    const outcome = await h.manager.reconcileUnclaimedGraphWork();
 
     const [row] = repairRows(h.auditRows);
     const metadata = row?.metadata as Record<string, unknown>;
@@ -422,6 +422,76 @@ describe("reconcileUnclaimedGraphWork — the repairs", () => {
     expect(history).toMatch(/\[unclaimed-graph-work\]/);
     expect(history).toContain("no-work-evidence");
     expect(history).not.toMatch(/will run/);
+    /*
+    FNXC:UnclaimedWorkOwnerReachability 2026-11-24-11:41 (RUFU-1177):
+    The per-pass tally is a partition, not a running total. A card the authority refused was examined and
+    moved nowhere, which is `withheld`; leaving it uncounted made `examined` exceed every bucket summed and
+    hid the cost of widening the candidate filter in exactly the bucket that stopped being read.
+    */
+    expect(outcome.examined).toBe(outcome.redriven + outcome.rearmed + outcome.replanned + outcome.named + outcome.withheld);
+  });
+
+  /*
+  FNXC:UnclaimedWorkOwnerReachability 2026-11-24-11:41 (RUFU-1177):
+  The sweep's half of the defect. The candidate pre-filter used to require `attempt === 0 && !waitReason`
+  on a terminal row, which decided deferral one layer ABOVE the seam that owns the question, and the seam
+  then answered a `queued` WIP card with `hold-release-sweep` — an owner that skips every non-hold lane.
+  These are the four production cards' shapes (RUFU-408 / RUFU-604 / RUFU-638 / RUFU-707: `in-progress`,
+  `status: "queued"`, empty `error`, a `failed` `steps#N:step-execute` row), run end to end through the
+  pass rather than through the pure seam. All three were red before the change: the first because the
+  pre-filter never admitted a waitReason-stamped row, the other two because the status arm decided first.
+  */
+  describe("the candidate filter may not decide what the seam decides", () => {
+    const deadStepExecuteRow = (overrides: Partial<WorkflowWorkItem> = {}) => planningRow({
+      state: "failed", attempt: 0, waitReason: null, nodeId: "steps", nodeInstanceId: "steps#1:step-execute",
+      sourceColumn: "in-progress", lastError: "workflow-continuation-failed", ...overrides,
+    });
+
+    it("examines a terminal row whose vestigial waitReason the old filter read as a live wait", async () => {
+      const h = harness({ items: [terminalRow({ waitReason: "planning" })] });
+
+      const outcome = await h.manager.reconcileUnclaimedGraphWork();
+
+      // The row is terminal; the stamp is what the deferral was BEFORE terminalization. The pass must look.
+      expect(outcome.examined).toBe(1);
+      expect(outcome.replanned).toBe(1);
+      expect(outcome.examined).toBe(outcome.redriven + outcome.rearmed + outcome.replanned + outcome.named + outcome.withheld);
+    });
+
+    it("names a releaser for a queued WIP card waiting on file scope, and never one that skips its lane", async () => {
+      const h = harness({
+        taskOverrides: { column: "in-progress", status: "queued", overlapBlockedBy: "RUFU-524" },
+        items: [deadStepExecuteRow({ waitReason: "planning" })],
+      });
+
+      const outcome = await h.manager.reconcileUnclaimedGraphWork();
+
+      expect(outcome.withheld).toBe(1);
+      const [row] = withheldRows(h.auditRows);
+      const metadata = row?.metadata as Record<string, unknown>;
+      expect(metadata?.owner).toBe("queue-release-sweep");
+      expect(metadata?.owner).not.toBe("hold-release-sweep");
+      // A live predecessor wait is a real wait: no redrive budget burns against it, and nothing is rewritten.
+      expect(h.transitions).toHaveLength(0);
+      expect(repairWrites(h.taskWrites)).toHaveLength(0);
+    });
+
+    it("hands the dead step-execute row to the re-arm authority once no blocker explains the queue state", async () => {
+      // RUFU-408's exact stored shape: `in-progress`, `status: "queued"`, empty `error`, a `failed`
+      // `steps#1:step-execute` row with attempt 0 and waitReason NULL.
+      const h = harness({
+        taskOverrides: { column: "in-progress", status: "queued" },
+        items: [deadStepExecuteRow()],
+      });
+
+      const outcome = await h.manager.reconcileUnclaimedGraphWork();
+
+      // The card reaches this state the moment its predecessor releases. It is the hand-off the old
+      // refusal could never make, and the re-arm still owns every write it performs.
+      expect(outcome.rearmed).toBe(1);
+      expect(attemptExecutionRearmMock).toHaveBeenCalledTimes(1);
+      expect(attemptExecutionRearmMock.mock.calls[0]?.[1]).toMatchObject({ failedNode: "steps#1:step-execute" });
+    });
   });
 
   it("signals needs-replan for a terminal planning-lane row that has a durable spec", async () => {

@@ -44,6 +44,13 @@ export interface UnclaimedWorkFacts {
   planningColumns: Set<string>;
   /** Lanes the card's own IR resolves as WIP. */
   wipColumns: Set<string>;
+  /**
+   * Lanes carrying the `hold` trait, which is the ONE condition `isHeldTask` grants and therefore the only
+   * lanes `runHoldReleaseSweep()` reads a card in. Kept separate from `planningColumns` because that set
+   * also admits `intake`-trait lanes, and naming the release sweep for a card sitting in one is the same
+   * false owner in a different coat (RUFU-1177).
+   */
+  holdColumns: Set<string>;
   /** False when the IR is missing or names no columns at all — the seam then refuses to decide. */
   lanesReadable: boolean;
 }
@@ -59,15 +66,25 @@ export interface UnclaimedWorkFacts {
 export function resolveUnclaimedWorkLanes(ir: WorkflowIr | undefined): UnclaimedWorkFacts {
   const planningColumns = new Set<string>();
   const wipColumns = new Set<string>();
+  const holdColumns = new Set<string>();
   const columns = (ir as { columns?: Array<{ id: string; traits?: unknown[] }> } | undefined)?.columns ?? [];
   for (const column of columns) {
     if (typeof column?.id !== "string" || column.id.length === 0) continue;
     const flags = resolveColumnFlags(column as never);
     if (flags.countsTowardWip === true) wipColumns.add(column.id);
+    /*
+    FNXC:UnclaimedWorkOwnerReachability 2026-11-24-11:21 (RUFU-1177):
+    This mirrors `isHeldTask` (`execution/hold-release.ts:553`) clause for clause — a column that resolves,
+    with `resolveColumnFlags(...).hold === true` — because it answers the question "will that sweep look at
+    a card standing here", and both sides of that question must read the SAME shared core predicate.
+    It deliberately does NOT reuse the planning-lane condition below: `countsTowardWip` and the `intake`
+    trait are that set's business, not the release sweep's.
+    */
+    if (flags.hold === true) holdColumns.add(column.id);
     const traits = new Set((column.traits ?? []).map((trait) => typeof trait === "string" ? trait : (trait as { trait?: string })?.trait ?? ""));
     if (flags.countsTowardWip !== true && (traits.has("hold") || traits.has("intake"))) planningColumns.add(column.id);
   }
-  return { planningColumns, wipColumns, lanesReadable: columns.length > 0 };
+  return { planningColumns, wipColumns, holdColumns, lanesReadable: columns.length > 0 };
 }
 
 /**
@@ -152,10 +169,16 @@ export async function classifyUnclaimedWorkForTask(
       sourceMetadata: task.sourceMetadata as UnclaimedGraphWorkInput["task"]["sourceMetadata"],
       autoMerge: settings ? resolveEffectiveAutoMerge(task, settings) : undefined,
       hasDurableSpec: options.hasDurableSpec,
+      // The two columns a queued episode is published into, passed through verbatim (absent stays absent).
+      // Never inferred here: an empty value is the honest "nothing explains this queue state", which is what
+      // makes the seam fall through to the graph row instead of naming a releaser that has nothing to release.
+      blockedBy: task.blockedBy,
+      overlapBlockedBy: task.overlapBlockedBy,
     },
     items,
     planningColumns: lanes.planningColumns,
     wipColumns: lanes.wipColumns,
+    holdColumns: lanes.holdColumns,
     lanesReadable: lanes.lanesReadable,
     liveness: options.liveness ?? "idle",
     holdRelease: options.holdRelease,

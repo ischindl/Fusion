@@ -175,6 +175,13 @@ export type UnclaimedGraphWorkOwner =
   | "drain-window"
   | "planning-continuation-drain"
   | "hold-release-sweep"
+  /**
+   * The pass that owns `overlapBlockedBy`/`blockedBy` and releases a queue wait
+   * (`SelfHealingManager.reconcileReleasedOverlapWaits`). Named instead of `hold-release-sweep`
+   * whenever a queue state is explained by a blocker column, because that sweep reads exactly those
+   * two columns and acts on them; see the reachability rule in `evaluateUnclaimedGraphWork`.
+   */
+  | "queue-release-sweep"
   | "stranded-continuation-reclaim"
   | "wake-seams"
   | "lease-holder"
@@ -230,7 +237,13 @@ export interface UnclaimedGraphWorkEpisode {
 }
 
 export interface UnclaimedGraphWorkInput {
-  task: Pick<Task, "id" | "column" | "status" | "error" | "paused" | "userPaused" | "updatedAt" | "sourceMetadata"> & {
+  task: Pick<
+    Task,
+    | "id" | "column" | "status" | "error" | "paused" | "userPaused" | "updatedAt" | "sourceMetadata"
+    // The two blocker columns a queued episode is written from. Carried because they are the ONLY
+    // evidence that a `status === "queued"` card is waiting on something another pass will release.
+    | "blockedBy" | "overlapBlockedBy"
+  > & {
     /** Resolved effective auto-merge, not the raw project setting. */
     autoMerge?: boolean;
     /** Whether a durable specification exists for this card. */
@@ -242,6 +255,19 @@ export interface UnclaimedGraphWorkInput {
   planningColumns: ReadonlySet<string>;
   /** Lanes the card's own IR resolves as WIP. A WF-004 board may resolve a lane that is not `in-progress`. */
   wipColumns: ReadonlySet<string>;
+  /**
+   * Lanes whose IR column carries the `hold` trait — the EXACT predicate `isHeldTask`
+   * (`execution/hold-release.ts:553`, `resolveColumnFlags(column).hold === true`) grants, and the only
+   * set of lanes `runHoldReleaseSweep()` will read a card in.
+   *
+   * FNXC:UnclaimedWorkOwnerReachability 2026-11-24-11:21 (RUFU-1177):
+   * This is a SEPARATE set from `planningColumns` on purpose. A planning lane is `hold` OR `intake`,
+   * and an intake-trait lane is NOT read by the release sweep (`hold-release.ts:2062` skips every card
+   * whose column lacks the hold trait), so reusing the planning set would keep naming an owner that
+   * cannot reach the card — the same false claim reached through a second lane vocabulary, which is
+   * what Step 2 of this task names explicitly.
+   */
+  holdColumns: ReadonlySet<string>;
   /** Whether either question could be answered at all. */
   lanesReadable: boolean;
   liveness: "live" | "idle";
@@ -273,7 +299,14 @@ const TASK_ITEM_STATES_AFFECTING_OWNERSHIP = new Set<string>([
 
 const TERMINAL_STATES_WITHOUT_AN_OWNER = new Set<string>(["failed", "cancelled"]);
 
-/** Statuses whose owning layer must be allowed to finish before any pass touches the card. */
+/**
+ * Statuses whose owning layer must be allowed to finish before any pass touches the card.
+ *
+ * FNXC:UnclaimedWorkOwnerReachability 2026-11-24-11:21 (RUFU-1177): the `queued` entry is NOT
+ * unconditional. It names `hold-release-sweep`, whose reach is lane-bounded to the `hold` trait, so the
+ * ladder below consults `holdColumns` and the card's blocker columns before honouring it. A bare lookup
+ * here is what let a card in `in-progress` be waved off to a sweep that skips every non-hold lane.
+ */
 const OTHER_OWNER_STATUSES: ReadonlyMap<string, UnclaimedGraphWorkOwner> = new Map<string, UnclaimedGraphWorkOwner>([
   ["planning", "live-session"],
   ["needs-replan", "triage"],
@@ -339,6 +372,40 @@ would never be consulted — while a stale merge episode left on a card that lat
 lane would veto the repair of a genuinely dead execution row. That is precisely the two-sweeps-waiting-on-
 each-other deadlock the exclusion of the admission-stall episodes above was written to end.
 */
+
+/*
+FNXC:UnclaimedWorkOwnerReachability 2026-11-24-11:21 (RUFU-1177):
+Does the card stand in a lane the hold/release sweep will read? An ABSENT `holdColumns` is answered
+"no", never guessed: the set is required on the input, so a caller that could not resolve the IR passes
+an empty one, and a hand-built input (a test double) that omits it must not get to name a lane-bounded
+owner it never measured. Failing closed here is what keeps the reachability claim honest by construction.
+*/
+function standsOnHoldLane(input: UnclaimedGraphWorkInput): boolean {
+  const lanes = input.holdColumns as ReadonlySet<string> | undefined;
+  return lanes?.has(input.task.column) === true;
+}
+
+/*
+FNXC:UnclaimedWorkOwnerReachability 2026-11-24-11:21 (RUFU-1177):
+Does a `status === "queued"` card name a blocker that another pass will release? A queue state has two
+producers, both writing through `TaskStore.transitionQueuedEpisode`: the dependency dispatch gate
+(`blockedBy`) and the file-scope overlap gate (`overlapBlockedBy`, `executor/overlap-acquisition-park.ts`,
+which by RUFU-896's design writes NO `error` field). `reconcileReleasedOverlapWaits` reads and clears
+those same two columns, so pointing at them names an actor that provably consults the field this claim
+points at — which is the whole content of "reachable owner".
+
+A queued state with NEITHER column set explains nothing, and the caller falls through to the ladder that
+decides the graph row. That is the deliberate asymmetry: falling through is what finally lets a WIP card
+with a dead `step-execute` row reach `execution-rearm`, and the queue-wait arm is what stops that fall
+through from burning the re-arm ladder while a predecessor still legitimately holds the file scope.
+Measured on the four triggering cards: every one carries `overlap_blocked_by` (RUFU-524 / RUFU-563, both
+`in-review`) and 10-11 `task:overlap-acquisition-parked` rows in 24 h, so the wait is live, not stale.
+*/
+function queueWaitOwner(input: UnclaimedGraphWorkInput): UnclaimedGraphWorkOwner | undefined {
+  const overlap = typeof input.task.overlapBlockedBy === "string" ? input.task.overlapBlockedBy.trim() : "";
+  const dependency = typeof input.task.blockedBy === "string" ? input.task.blockedBy.trim() : "";
+  return overlap.length > 0 || dependency.length > 0 ? "queue-release-sweep" : undefined;
+}
 
 /** Does any durable record already announce this failure? Absence is NOT health — see the module note. */
 function hasDurableRecoveryRecord(input: UnclaimedGraphWorkInput): boolean {
@@ -428,7 +495,26 @@ export function evaluateUnclaimedGraphWork(input: UnclaimedGraphWorkInput): Uncl
   }
   const statusOwner = input.task.status ? OTHER_OWNER_STATUSES.get(input.task.status) : undefined;
   if (statusOwner) {
-    return decide("owned-elsewhere", { ...base, owner: statusOwner, retryAfterMs: UNCLAIMED_GRAPH_WORK_STALENESS_MS });
+    /*
+    FNXC:UnclaimedWorkOwnerReachability 2026-11-24-11:21 (RUFU-1177):
+    A refusal may not name an owner that cannot reach the card. `hold-release-sweep` is the only entry in
+    `OTHER_OWNER_STATUSES` whose reach is lane-bounded: `runHoldReleaseSweep()` resolves the IR and then
+    `continue`s past every card whose column lacks the hold trait (`hold-release.ts:2062`), so for a card
+    standing in WIP or intake that token was a card SAYING somebody waits for it while nobody does.
+    Measured on the live board, the seam itself recorded the false claim four times over:
+    `{"code":"owned-elsewhere","owner":"hold-release-sweep","column":"in-progress","nodeSeam":"step-execute"}`
+    on RUFU-408 / RUFU-604 / RUFU-638 / RUFU-707, while `OTHER_OWNER_STATUSES` decided 44 lines BEFORE the
+    terminal-row branch, so the WIP + `step-execute` re-arm route was never even evaluated for them.
+
+    Ordered answer: hold-trait lane -> the release sweep really does read this card; otherwise a named
+    blocker -> the pass that releases queue waits really does read those columns; otherwise FALL THROUGH
+    and classify the graph row instead of waving the card off.
+    */
+    const ownerIsReachable = statusOwner !== "hold-release-sweep" || standsOnHoldLane(input);
+    const waitOwner = ownerIsReachable ? undefined : queueWaitOwner(input);
+    if (ownerIsReachable || waitOwner) {
+      return decide("owned-elsewhere", { ...base, owner: ownerIsReachable ? statusOwner : waitOwner!, retryAfterMs: UNCLAIMED_GRAPH_WORK_STALENESS_MS });
+    }
   }
   const inPlanningLane = input.planningColumns.has(input.task.column);
   const inWipLane = input.wipColumns.has(input.task.column);
@@ -453,11 +539,36 @@ export function evaluateUnclaimedGraphWork(input: UnclaimedGraphWorkInput): Uncl
   /* Shape B/C — a terminalized row that no dispatcher can ever read.    */
   /* ------------------------------------------------------------------ */
   if (TERMINAL_STATES_WITHOUT_AN_OWNER.has(item.state)) {
-    if (item.attempt > 0 || item.waitReason !== null) {
-      // `attempt > 0` is the graph's own retry ladder, and a terminal row that stopped WITHIN it is
-      // already inside a bound. Only attempt 0 — a row terminalized before its first dispatch — is
-      // the shape no ladder ever claimed.
-      return decide("owned-elsewhere", { ...base, owner: "stranded-continuation-reclaim", retryAfterMs: UNCLAIMED_GRAPH_WORK_STALENESS_MS });
+    /*
+    FNXC:UnclaimedWorkOwnerReachability 2026-11-24-11:21 (RUFU-1177):
+    What still defers an already-terminal row. The old bail was `attempt > 0 || waitReason !== null` and it
+    handed the row to `stranded-continuation-reclaim`, a sweep that REFUSES non-active states by design
+    (`failed` is not in `ACTIVE_WORKFLOW_WORK_ITEM_STATES`) - so the bail's only product was a second
+    unreachable owner. Both of its clauses are refuted by measurement over the whole item table
+    (25,248 `failed` + 1,828 `cancelled` rows, read 2026-11-24):
+    - `attempt > 0` on a terminal row: ZERO rows. The graph's retry ladder re-drives as `retrying`; it
+      never terminalizes with an attempt count, so that clause could not fire and cannot be a bound here.
+      The bounds that do apply are `terminal-recorded`, this seam's own redrive budget, and the re-arm
+      authority's budget - all of which stay in force below.
+    - a non-NULL `waitReason` on a terminal row: 2,530 `failed`/`planning` + 110 `failed`/`capacity` +
+      386 `cancelled`/`planning` + 147 `cancelled`/`capacity`. The production vocabulary for `waitReason`
+      is the CLOSED set `planning`, `capacity`, NULL (the only two write sites in the engine are
+      `planning` and `capacity`; the live table agrees), and neither is a wait once the row is terminal -
+      nothing polls a terminal row for either. It is the vestigial stamp of the last deferral, set before
+      terminalization and never cleared. A pause is not in this vocabulary at all: it rides on the TASK row
+      (`paused` / `userPaused`) and is already decided above by `operator-held`. So there is no pause-class
+      subset of `waitReason` to carve out, and the deferring set on a terminal row is empty.
+
+    What genuinely defers is a LIVE LEASE and nothing else: it is a claim some agent holds on THIS row
+    right now, and stealing one is worse than leaving a row deferred.
+    */
+    const terminalLeaseExpiresAt = parseInstant(item.leaseExpiresAt);
+    if (terminalLeaseExpiresAt !== null && terminalLeaseExpiresAt > input.now) {
+      return decide("owned-elsewhere", {
+        ...base,
+        owner: "lease-holder",
+        retryAfterMs: Math.max(UNCLAIMED_GRAPH_WORK_STALENESS_MS, terminalLeaseExpiresAt - input.now),
+      });
     }
     if (hasDurableRecoveryRecord(input)) {
       return decide("terminal-recorded", { ...base, owner: "operator", retryAfterMs: UNCLAIMED_GRAPH_WORK_STALENESS_MS });

@@ -1984,7 +1984,12 @@ cards returned zero rows, and the pass's own result tally was dropped by both re
 (`reconcileUnclaimedGraphWork().then(() => undefined)`), so "nothing happened" and "nothing was claimable"
 were the same silent thing and got diagnosed with hand-written SQL.
 
-The pair restores the two facts a refusal has to carry: what was refused, and who owns the card instead. Its
+The pair restores the two facts a refusal has to carry: what was refused, and who owns the card instead. The
+`owner` token is where the second fact lives, and it must name an actor that can actually reach the row —
+RUFU-1177 added `queue-release-sweep` for a card whose `queued` state a blocker column explains, because the
+previous answer named the hold/release sweep from any lane, and that sweep `continue`s past every card whose
+column lacks the `hold` trait. A refusal that names an unreachable owner is worse than no owner: it is a
+durable record that closes the question. Its
 event name is deliberately absent from the curated delivery-pipeline catalogue, exactly like its acted half,
 and is documented here as prose so `run-audit-catalogue.test.ts` stays in lock-step.
 
@@ -2016,7 +2021,14 @@ verbs (`redrive`, `rearm`, `replan`) are never gated there — each is bounded b
 to.
 
 A pass that examined anything also logs its totals (`examined / redriven / rearmed / replanned / named /
-withheld`), at `warn` when it acted and `debug` otherwise; zero-candidate passes stay silent. The level split
+withheld`), at `warn` when it acted and `debug` otherwise; zero-candidate passes stay silent. The totals are a
+partition, not a running total (RUFU-1177): every card the pass looked at lands in exactly one bucket, and a
+hand-off the delegated authority refused (`no-work-evidence`, `not-eligible`, a CAS loss,
+`node-unresolvable`) counts as `withheld` — examined, nothing moved. Leaving that card in no bucket made
+`examined` exceed every bucket summed, which hid the cost of the widened candidate filter in precisely the
+bucket nobody read. The candidate filter itself asks one question and no more: does this card carry a row no
+dispatcher can read. Reading `attempt` or `waitReason` there would decide deferral above the seam, and
+measured, it kept 42 terminal-row cards from ever being examined. The level split
 follows the diagnostics rule for this subsystem, and the vocabulary is `log/debug/warn/error` — this logger
 has no `info`, and calling the missing method threw inside the pass's own `try/catch`, which is how a
 totals line turned into a swallowed warning on every pass until the falsification run caught it.

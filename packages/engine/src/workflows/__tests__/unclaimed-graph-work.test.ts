@@ -5,6 +5,15 @@ plus the data states the card set was clustered on: `attempt > 0`, `waitReason` 
 a `failed` item, and `status` NULL / `"failed"` / `"stuck-killed"` / `"queued"`. A new code with no
 case here is a hole the next sweep will fall into, so this file is the ledger of what the seam
 promises.
+
+FNXC:UnclaimedWorkOwnerReachability 2026-11-24-11:21 (RUFU-1177):
+Two of the states this ledger originally recorded encoded an UNREACHABLE owner and were rewritten to the
+new truth rather than left green: `status === "queued"` naming `hold-release-sweep` from any lane, and a
+terminal row with `attempt > 0` or a `waitReason` stamp naming `stranded-continuation-reclaim`. What this
+file now additionally promises is stated as one invariant and tested as one: an `owned-elsewhere` whose
+deciding row is already terminal must name an owner that can act on that row. `queued` is no longer a
+single-row table entry — its answer depends on lane and on the blocker columns, so it has its own
+describe block covering the combination.
 */
 import { describe, expect, it } from "vitest";
 import type { WorkflowWorkItem } from "@fusion/core";
@@ -28,6 +37,13 @@ const PUMP_BEHIND_MS = UNCLAIMED_GRAPH_WORK_DRAIN_PROGRESS_GRACE_MS * 3;
 
 const PLANNING_LANES = new Set(["todo", "hold", "triage"]);
 const WIP_LANES = new Set(["in-progress"]);
+/*
+FNXC:UnclaimedWorkOwnerReachability 2026-11-24-11:21 (RUFU-1177):
+Deliberately NARROWER than PLANNING_LANES: `todo` and `triage` carry the intake trait, which makes them
+planning lanes but NOT lanes the hold/release sweep reads. A fixture that set holdColumns = planningColumns
+could not express the false-owner bug at all, which is why the two are separate inputs.
+*/
+const HOLD_LANES = new Set(["hold"]);
 
 function row(overrides: Partial<WorkflowWorkItem> = {}): WorkflowWorkItem {
   return {
@@ -72,6 +88,10 @@ function card(overrides: Partial<UnclaimedGraphWorkInput["task"]> = {}): Unclaim
     sourceMetadata: null,
     autoMerge: true,
     hasDurableSpec: true,
+    // Both blocker columns default to "nothing explains a queue state", so a test that wants a live wait
+    // states it and the fall-through case stays honest by default.
+    blockedBy: null,
+    overlapBlockedBy: null,
     ...overrides,
   } as UnclaimedGraphWorkInput["task"];
 }
@@ -82,6 +102,7 @@ function input(overrides: Partial<UnclaimedGraphWorkInput> = {}): UnclaimedGraph
     items: [row()],
     planningColumns: PLANNING_LANES,
     wipColumns: WIP_LANES,
+    holdColumns: HOLD_LANES,
     lanesReadable: true,
     liveness: "idle",
     drain: { windowLimit: 20, reachedByDueWindow: true, drainProgressAgeMs: PUMP_BEHIND_MS },
@@ -124,7 +145,6 @@ describe("evaluateUnclaimedGraphWork — refusals that name an owner", () => {
   it.each([
     ["failed", "operator"],
     ["stuck-killed", "operator"],
-    ["queued", "hold-release-sweep"],
     ["needs-replan", "triage"],
     ["planning", "live-session"],
     ["awaiting-approval", "wake-seams"],
@@ -132,6 +152,110 @@ describe("evaluateUnclaimedGraphWork — refusals that name an owner", () => {
     const decision = evaluateUnclaimedGraphWork(input({ task: card({ status }) }));
     expect(decision.code).toBe("owned-elsewhere");
     expect(decision.owner).toBe(owner);
+  });
+  // `queued` is absent from this table on purpose: it was the one entry whose named owner is lane-bounded,
+  // so its answer is no longer a function of the status alone. See "who may be named for a queued card".
+
+  /*
+  FNXC:UnclaimedWorkOwnerReachability 2026-11-24-11:21 (RUFU-1177):
+  THE invariant, tested as a combination and not as one card. A card in WIP whose latest `step-execute`
+  row is `failed`, whose `task.error` is empty (RUFU-896's overlap park deliberately writes no error), and
+  whose card status is the `queued` the overlap gate published, was answered `owned-elsewhere` /
+  `hold-release-sweep` — a sweep that skips every non-hold lane — on RUFU-408 / RUFU-604 / RUFU-638 /
+  RUFU-707. Each row below is one axis of the shape (lane × blocker × row state × attempt × waitReason),
+  and every expected owner is one that can act on the deciding row.
+  */
+  describe("who may be named for a queued card", () => {
+    const deadStepExecute = { state: "failed" as const, nodeId: "execute", nodeInstanceId: "step-execute:1", attempt: 0, waitReason: null, lastError: "workflow-continuation-failed" };
+    const wipQueued = (overrides: Partial<UnclaimedGraphWorkInput> = {}, taskPatch: Partial<UnclaimedGraphWorkInput["task"]> = {}) => input({
+      task: card({ column: "in-progress", status: "queued", ...taskPatch }),
+      items: [row({ ...deadStepExecute, sourceColumn: "in-progress" })],
+      nodeSeam: "step-execute",
+      ...overrides,
+    });
+
+    it("names the hold/release sweep only when the card stands on a hold-trait lane", () => {
+      const decision = evaluateUnclaimedGraphWork(input({
+        task: card({ column: "hold", status: "queued" }),
+        items: [row({ state: "runnable", waitReason: "planning" })],
+      }));
+      expect(decision).toMatchObject({ code: "owned-elsewhere", owner: "hold-release-sweep" });
+    });
+
+    it("names the queue-release pass, not the hold/release sweep, for a WIP card waiting on file scope", () => {
+      // The measured shape of all four triggering cards: overlap_blocked_by names a live predecessor.
+      const decision = evaluateUnclaimedGraphWork(wipQueued({}, { overlapBlockedBy: "RUFU-524" }));
+      expect(decision).toMatchObject({ code: "owned-elsewhere", owner: "queue-release-sweep" });
+      expect(decision.owner).not.toBe("hold-release-sweep");
+      expect(unclaimedWorkMeansStarved(decision)).toBe(false);
+    });
+
+    it("names the queue-release pass for a dependency wait too, since that pass owns both columns", () => {
+      const decision = evaluateUnclaimedGraphWork(wipQueued({}, { blockedBy: "RUFU-524" }));
+      expect(decision).toMatchObject({ owner: "queue-release-sweep" });
+    });
+
+    it("hands the dead execution row to the re-arm authority once no blocker explains the queue state", () => {
+      // The second symptom subshape, and the state the card reaches the moment its predecessor releases:
+      // the queue state has no explanation, so the seam classifies the ROW and names an owner that serves
+      // `step-execute` in a WIP lane instead of waving the card off.
+      const decision = evaluateUnclaimedGraphWork(wipQueued());
+      expect(decision).toMatchObject({ code: "terminal-node-orphan", action: "rearm", owner: "execution-rearm" });
+      expect(unclaimedWorkMeansStarved(decision)).toBe(true);
+    });
+
+    it("does not name the hold/release sweep from an intake-trait lane either", () => {
+      // Same false owner in a different coat: `todo` is a planning lane but no hold-trait lane, so a
+      // `queued` card there falls through to the row, which a planning lane answers with a replan.
+      const decision = evaluateUnclaimedGraphWork(input({
+        task: card({ column: "todo", status: "queued" }),
+        items: [row({ state: "failed", nodeId: "execute", nodeInstanceId: null, waitReason: null })],
+        nodeSeam: "execute",
+      }));
+      expect(decision.owner).not.toBe("hold-release-sweep");
+      expect(decision).toMatchObject({ code: "terminal-node-orphan", action: "replan", owner: "triage" });
+    });
+
+    it("still prefers a real hold-trait lane over the row, because that sweep owns the card's release", () => {
+      const decision = evaluateUnclaimedGraphWork(input({
+        task: card({ column: "hold", status: "queued", overlapBlockedBy: "RUFU-524" }),
+        items: [row({ ...deadStepExecute, sourceColumn: "hold" })],
+        nodeSeam: "step-execute",
+      }));
+      expect(decision).toMatchObject({ code: "owned-elsewhere", owner: "hold-release-sweep" });
+    });
+
+    it.each(["planning", "capacity"] as const)("reads a `%s` waitReason stamped on a terminal row as vestigial, not as a wait", (waitReason) => {
+      // Measured on the live item table: 2,530 failed/planning and 110 failed/capacity rows exist, and
+      // nothing polls a terminal row for either. `holdColumns` is empty here, so no lane-bounded owner is
+      // even available to name — the row must still reach the re-arm authority.
+      const decision = evaluateUnclaimedGraphWork(input({
+        task: card({ column: "in-progress" }),
+        items: [row({ ...deadStepExecute, sourceColumn: "in-progress", waitReason })],
+        nodeSeam: "step-execute",
+        holdColumns: new Set<string>(),
+      }));
+      expect(decision).toMatchObject({ code: "terminal-node-orphan", action: "rearm", owner: "execution-rearm" });
+    });
+
+    it("defers a terminal row that a live lease still covers, because stealing a claim is worse than waiting", () => {
+      const decision = evaluateUnclaimedGraphWork(input({
+        task: card({ column: "in-progress" }),
+        items: [row({ ...deadStepExecute, sourceColumn: "in-progress", leaseOwner: "agent-1", leaseExpiresAt: new Date(NOW + 60_000).toISOString() })],
+        nodeSeam: "step-execute",
+      }));
+      expect(decision).toMatchObject({ code: "owned-elsewhere", owner: "lease-holder" });
+      expect(decision.retryAfterMs).toBeGreaterThan(0);
+    });
+
+    it("keeps `terminal-recorded` binding ahead of the re-arm route", () => {
+      const decision = evaluateUnclaimedGraphWork(input({
+        task: card({ column: "in-progress", error: "EXECUTION_REARM_EXHAUSTED: budget spent" }),
+        items: [row({ ...deadStepExecute, sourceColumn: "in-progress" })],
+        nodeSeam: "step-execute",
+      }));
+      expect(decision).toMatchObject({ code: "terminal-recorded", owner: "operator" });
+    });
   });
 
   it("refuses a lane that neither plans nor executes", () => {
@@ -345,9 +469,19 @@ describe("evaluateUnclaimedGraphWork — shape B/C (a terminalized row nobody ca
     expect(decision.code).toBe("terminal-node-orphan");
   });
 
-  it("leaves a terminalized row that stopped inside the retry ladder to that ladder", () => {
+  /*
+  FNXC:UnclaimedWorkOwnerReachability 2026-11-24-11:21 (RUFU-1177):
+  This case asserted the OLD invariant — that `attempt > 0` on a terminal row means the graph's retry
+  ladder still owns it, and may be handed to `stranded-continuation-reclaim`. Both halves are refuted: the
+  ladder re-drives as `retrying` and never terminalizes with an attempt count (ZERO of 25,248 `failed`
+  items carry `attempt > 0`), and that reclaim sweep refuses non-active states by design, so it could never
+  have taken the row. It is rewritten to the truth it should have stated: a terminal row is a terminal row
+  whatever its counter says, and the bounds that apply are `terminal-recorded`, this seam's redrive budget,
+  and the re-arm authority's own budget.
+  */
+  it("classifies a terminal row carrying a stale ladder counter as the orphan it is", () => {
     const decision = evaluateUnclaimedGraphWork(input({ items: [row({ ...failedStepExecute, attempt: 2, nodeInstanceId: null })], nodeSeam: "execute" }));
-    expect(decision).toMatchObject({ code: "owned-elsewhere", action: "none", owner: "stranded-continuation-reclaim" });
+    expect(decision).toMatchObject({ code: "terminal-node-orphan", action: "replan", owner: "triage" });
   });
 
   it("prefers a live row over a terminal one — a card is not idle while a row is active", () => {

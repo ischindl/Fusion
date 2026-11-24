@@ -843,6 +843,7 @@ const UNCLAIMED_GRAPH_WORK_OWNER_LABEL: Record<string, string> = {
   "drain-window": "the continuation drain's FIFO window",
   "planning-continuation-drain": "the planning continuation drain",
   "hold-release-sweep": "the hold/release sweep",
+  "queue-release-sweep": "the pass that releases a queue wait (file-scope overlap or dependency)",
   "stranded-continuation-reclaim": "the stranded-continuation reclaim sweep",
   "wake-seams": "a graph wake seam",
   "lease-holder": "the agent holding the lease",
@@ -14377,8 +14378,23 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
             */
             const carriesPlanningWait = items.some((item) =>
               (item.state === "runnable" || item.state === "retrying") && item.waitReason === "planning");
-            const carriesTerminalOrphan = items.some((item) =>
-              (item.state === "failed" || item.state === "cancelled") && (item.attempt ?? 0) === 0 && !item.waitReason);
+            /*
+            FNXC:UnclaimedWorkOwnerReachability 2026-11-24-11:41 (RUFU-1177):
+            "Carries a row no dispatcher can read" is the whole question a pre-filter may answer. The
+            previous shape also required `(attempt ?? 0) === 0 && !waitReason`, which quietly moved the
+            deferral decision UP into the filter and so re-committed, one layer earlier, the exact error the
+            seam just lost: `attempt` and `waitReason` on a terminal row are not liveness, and a filter that
+            reads them as if they were never even asks the seam — so a card no ladder ever claimed stayed
+            invisible instead of becoming a finding. Measured on the live item table: the stricter filter hid
+            42 additional cards carrying a terminal row (147 admitted, 189 with the vestigial clauses
+            dropped), and ZERO of 25,248 `failed` rows carry `attempt > 0` anyway, so the clause filtered
+            nothing it claimed to protect while costing 42 cards their only witness.
+            Deferral still exists — it lives in the seam's lease arm, `terminal-recorded`, and the redrive
+            budget, each of which reads the row's real state and the card's own history. Cost of the
+            widening is bounded: the extra candidates each cost one PROMPT.md read plus one audit-tail read,
+            and the paired `-no-action` record is deduped per (code, action) over a 6 h window.
+            */
+            const carriesTerminalOrphan = items.some((item) => item.state === "failed" || item.state === "cancelled");
             if (!carriesPlanningWait && !carriesTerminalOrphan) continue;
             outcome.examined += 1;
             /*
@@ -14444,7 +14460,19 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
               continue;
             }
             const acted = await this.actOnUnclaimedGraphWork(task, decision, { items, now });
+            /*
+            FNXC:UnclaimedWorkOwnerReachability 2026-11-24-11:41 (RUFU-1177):
+            A refusal counts as withheld. `actOnUnclaimedGraphWork` returns null when the authority it
+            handed off to said no (`no-work-evidence`, `not-eligible`, a CAS loss, `node-unresolvable`) — the
+            card was examined and nothing moved, which is exactly what `withheld` means, and the delegation
+            already recorded the durable refusal with the authority's own token. Leaving it uncounted made
+            `examined` exceed the sum of every other bucket, so the per-pass tally could not be read as a
+            partition of the cards this pass looked at. This mattered more as soon as the pre-filter widened:
+            the newly admitted terminal cards are the ones most likely to be refused for lacking checkout
+            evidence, so the uncounted bucket was where the widening's cost would have hidden.
+            */
             if (acted) outcome[acted] += 1;
+            else outcome.withheld += 1;
           } catch (error) {
             log.warn(`reconcileUnclaimedGraphWork: failed for ${snapshot.id}: ${error instanceof Error ? error.message : String(error)}`);
           }

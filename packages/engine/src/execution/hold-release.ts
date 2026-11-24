@@ -783,7 +783,12 @@ const UNCLAIMED_PLANNING_WAIT_DETAIL: Partial<Record<UnclaimedGraphWorkDecision[
   "deferred-repeating": "the row's retry deferral has been re-stamped past every horizon the drain publishes, so it never re-enters the due window",
   "lease-held": "the row carries a work-item lease that has outlasted the row's own last write",
   "behind-drain-window": `the due poll reads a FIFO of ${DUE_PLANNING_CONTINUATION_BATCH_LIMIT} rows ordered by queue rank and this row ranks past that window`,
-  "terminal-node-orphan": "the card's only work item is terminalized at attempt 0, a state no dispatcher can ever read",
+  /*
+  FNXC:UnclaimedWorkOwnerReachability 2026-11-24-12:36 (RUFU-1177):
+  Not "at attempt 0": no `failed` row ever carries an attempt count (measured: zero of 25,248), and the seam
+  stopped treating that counter as liveness, so the release sentence may not name it as the condition either.
+  */
+  "terminal-node-orphan": "the card's only work item is terminalized, a state no dispatcher can ever read",
   "terminal-recorded": "the card's only work item is terminalized and a durable failure record already names it",
 };
 
@@ -792,6 +797,13 @@ const UNCLAIMED_NEXT_ACTOR_LABEL: Record<UnclaimedGraphWorkOwner, string> = {
   "drain-window": "the continuation drain's fairness rotation",
   "planning-continuation-drain": "the planning continuation drain",
   "hold-release-sweep": "the hold/release sweep",
+  /*
+  FNXC:UnclaimedWorkOwnerReachability 2026-11-24-12:36 (RUFU-1177):
+  Byte-identical to `UNCLAIMED_GRAPH_WORK_OWNER_LABEL` in `self-healing.ts`: the release refusal and the
+  sweep's History line describe the same owner and must not read differently. The `Record<Owner, string>`
+  typing is what makes a new owner token a compile error here rather than a refusal sentence with no wording.
+  */
+  "queue-release-sweep": "the pass that releases a queue wait (file-scope overlap or dependency)",
   "stranded-continuation-reclaim": "stranded-continuation reclaim",
   "wake-seams": "the wake that lifts the wait",
   "lease-holder": "the node holding the work-item lease",
