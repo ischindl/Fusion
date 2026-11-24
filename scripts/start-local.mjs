@@ -15,6 +15,7 @@ import net from "node:net";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { hasLocalProjectMigrationInput } from "./lib/start-local-project.mjs";
+import { PortRefusalError, selectStartupPort } from "./lib/start-local-port.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const pnpm = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
@@ -29,7 +30,9 @@ Options:
   --engine            Start the full AI engine. Default.
   --no-engine         Start dashboard/API only, without the AI engine.
   --paused            Start with automation paused.
-  --port <port>       Preferred port. Default: 4050. Port 4040 is reserved.
+  --port <port>       Listen port. Default: 4050. A port you name here is used exactly or the
+                      launcher refuses and names the process holding it; without --port the
+                      first free port at/above 4050 is used. Port 4040 is reserved.
   --host <host>       Host to bind. Default: 127.0.0.1.
   --auth              Keep bearer-token auth enabled on localhost.
   --no-auth           Disable auth even for a non-localhost host.
@@ -74,6 +77,13 @@ function parseArgs(argv) {
     skipInstall: false,
     skipRegister: false,
     allow4040: false,
+    /*
+     * FNXC:PortPromise 2026-11-24-14:56 (RUFU-1166, code-review P2):
+     * Whether `--port` actually appeared. This is the whole distinction the promise turns on — the same
+     * bit `bin.ts` used to throw away for the CLI surfaces, and the reason the default keeps its
+     * walk-up behaviour while a typed number does not.
+     */
+    explicitPort: false,
     dryRun: false,
     help: false,
   };
@@ -101,6 +111,7 @@ function parseArgs(argv) {
           fail(`Invalid port: ${value}`);
         }
         opts.port = port;
+        opts.explicitPort = true;
         break;
       }
       case "--host": {
@@ -311,18 +322,31 @@ function canListen(port, host) {
   });
 }
 
-async function pickPort(preferredPort, host, allow4040) {
-  if (preferredPort === 4040 && !allow4040) {
-    warn("Port 4040 is reserved for live dashboard sessions; using 4050 instead");
-    preferredPort = 4050;
+async function pickPort(preferredPort, host, allow4040, explicit) {
+  /*
+   * FNXC:PortPromise 2026-11-24-14:56 (RUFU-1166, code-review P2):
+   * A port the operator typed is now honoured exactly, matching the promise `fn dashboard`/`fn serve`/
+   * `fn daemon` make: the launcher refuses and names the holder instead of drifting to the next free
+   * number and printing one line about it. The untyped default keeps walking, because "first free port
+   * at/above 4050" is what `pnpm local` promises when it picks.
+   */
+  try {
+    const decision = await selectStartupPort({
+      requestedPort: preferredPort,
+      explicit,
+      host,
+      allowReserved: allow4040,
+      canListen,
+    });
+    if (decision.note) warn(decision.note);
+    if (decision.port === null) {
+      fail(`No free port found from ${preferredPort} to ${Math.min(preferredPort + 49, 65535)} on ${host}`);
+    }
+    return decision.port;
+  } catch (error) {
+    if (error instanceof PortRefusalError) fail(error.message);
+    throw error;
   }
-
-  for (let port = preferredPort; port < preferredPort + 50 && port <= 65535; port++) {
-    if (port === 4040 && !allow4040) continue;
-    if (await canListen(port, host)) return port;
-  }
-
-  fail(`No free port found from ${preferredPort} to ${Math.min(preferredPort + 49, 65535)} on ${host}`);
 }
 
 function shouldDisableAuth(opts) {
@@ -362,7 +386,7 @@ async function main() {
   ensureProjectInitialized();
   ensureProjectRegistered(opts);
 
-  const port = await pickPort(opts.port, opts.host, opts.allow4040);
+  const port = await pickPort(opts.port, opts.host, opts.allow4040, opts.explicitPort);
   if (port !== opts.port && !(opts.port === 4040 && !opts.allow4040)) {
     warn(`Port ${opts.port} unavailable; using ${port}`);
   }

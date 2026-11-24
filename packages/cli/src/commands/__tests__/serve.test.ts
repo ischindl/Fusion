@@ -1,7 +1,8 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { installShippedSkillsIntoProject, SHIPPED_SKILL_NAMES, type ShippedSkillName } from "../claude-skills.js";
 
@@ -678,7 +679,21 @@ vi.mock("@fusion/core", async (importOriginal) => {
     };
   }),
   GlobalSettingsStore: makeConstructibleMock(function () {
-    return {};
+    /*
+    FNXC:CliTests 2026-11-24-14:56 (RUFU-1166, code-review P1 follow-up):
+    The stub has to answer `init()` and `getSettings()`, because `runServe` resolves its project path
+    through `project-context.ts`'s `getDefaultProject`, which awaits both on the real
+    `GlobalSettingsStore` (packages/core/src/config/global-settings.ts:235). A bare `{}` made every test
+    in this file die at `globalStore.init is not a function` before it reached the code under test, which
+    is also why the port-promise fixtures below could not be observed failing. An empty settings object
+    keeps the intended verdict: no default project, so the resolution falls through unchanged.
+    */
+    return {
+      init: vi.fn().mockResolvedValue(false),
+      getSettings: vi.fn().mockResolvedValue({}),
+      updateSettings: vi.fn().mockResolvedValue(undefined),
+      getDir: vi.fn().mockReturnValue("/mock/global"),
+    };
   }),
   resolveGlobalDir: vi.fn().mockReturnValue("/mock/global"),
   });
@@ -875,6 +890,45 @@ vi.mock("../project-context.js", () => ({
 
 const { runServe } = await import("../serve.js");
 const ensureProjectRegisteredModule = await import("../ensure-project-registered.js");
+
+/*
+FNXC:PortPromise 2026-11-24-14:56 (RUFU-1166, code-review P1):
+Ambient-`PORT` hygiene. Since RUFU-1166 an inherited `PORT` is an inbound promise, so on a host that
+exports it every plain `runServe(4040, {})` in this file would resolve to that number and run the real
+pre-bind probe - a socket test nobody asked for, and one that reports a killed worker rather than a red
+assertion if the port is held. The two fixtures that DO mean `PORT` set it inside their own body, which
+runs after this hook, so clearing it here costs nothing they assert.
+*/
+const ambientTestPort = process.env.PORT;
+beforeEach(() => {
+  delete process.env.PORT;
+});
+afterAll(() => {
+  if (ambientTestPort !== undefined) process.env.PORT = ambientTestPort;
+  else delete process.env.PORT;
+});
+
+/*
+FNXC:PortPromise 2026-11-24-14:56 (RUFU-1166, code-review P1):
+A port the OS just handed out and gave back. The two `PORT` fixtures below ask `runServe` to bind the
+number they name, so they must name one that is neither reserved (4040-4045 plus anything env-declared,
+see `packages/core/src/__test-utils__/port-probe-policy.ts`) nor already held by another process on the
+host - a fixed 4041 was both, and it made this file's verdict depend on what else was running.
+*/
+async function pickFreeTestPort(): Promise<number> {
+  const probe = net.createServer();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      probe.once("error", reject);
+      probe.listen(0, "127.0.0.1", () => resolve());
+    });
+    const address = probe.address();
+    if (!address || typeof address === "string") throw new Error("test fixture could not read its bound port");
+    return address.port;
+  } finally {
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+  }
+}
 
 describe("runServe", () => {
   it("C4/C7a: fn serve drives project registration and startup multi-skill paths", async () => {
@@ -1277,14 +1331,28 @@ describe("runServe", () => {
     await triggerSignal("SIGINT");
   });
 
+  /*
+  FNXC:PortPromise 2026-11-24-14:56 (RUFU-1166, code-review P1):
+  `PORT` is a promise now (serve resolves flag > env > default), so this fixture's request is an explicit
+  fixed port. Two hazards follow, and both were measured here: the production pre-bind guard would really
+  bind that number inside the vitest worker - where a collision does not report a red test, it reaches
+  `process.exit(87)` and takes the worker down - and 4041 in particular sits in the reserved band that
+  `packages/core/src/__test-utils__/port-probe-policy.ts` declares off-limits to tests (it read `env.PORT`
+  into the guard's own block-set, and a live listener on it made this fixture throw). So the fixture names
+  a port the OS just gave it, and the assertion is about the resolved intent BY VALUE: the probe must be
+  asked about exactly the number `PORT` carried, on the host the server will bind.
+  */
   it("uses process.env.PORT as fallback when no explicit CLI port is given", async () => {
     const originalPort = process.env.PORT;
-    process.env.PORT = "4041";
+    const requestedPort = await pickFreeTestPort();
+    process.env.PORT = String(requestedPort);
+    const probeBind = vi.fn(async () => true);
 
     try {
-      await runServe(4040, {});
+      await runServe(4040, { assertPortFreeDeps: { probeBind } });
+      expect(probeBind).toHaveBeenCalledWith(requestedPort, "127.0.0.1");
       expect(mocks.listenCalls[0]).toMatchObject({
-        port: 4041,
+        port: requestedPort,
         host: "127.0.0.1",
       });
       await triggerSignal("SIGINT");
@@ -1297,12 +1365,21 @@ describe("runServe", () => {
     }
   });
 
+  /*
+  FNXC:PortPromise 2026-11-24-14:56 (RUFU-1166, code-review P1):
+  The other half of the precedence table: a CLI port that is not the default outranks `PORT`, the resolved
+  request is that positional number, and because it arrived through the legacy shape (no `portIntent`
+  threaded by `bin.ts`) it stays a non-promise - so the probe never runs at all. Asserted that way, the
+  fixture states its intent explicitly and binds nothing.
+  */
   it("ignores process.env.PORT when explicit CLI port is not the default", async () => {
     const originalPort = process.env.PORT;
-    process.env.PORT = "4041";
+    process.env.PORT = String(await pickFreeTestPort());
+    const probeBind = vi.fn(async () => true);
 
     try {
-      await runServe(3000, {});
+      await runServe(3000, { assertPortFreeDeps: { probeBind } });
+      expect(probeBind).not.toHaveBeenCalled();
       expect(mocks.listenCalls[0]).toMatchObject({
         port: 3000,
         host: "127.0.0.1",

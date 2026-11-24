@@ -986,6 +986,55 @@ Bounds are env-tunable for a host whose pool is genuinely different (`FUSION_RUN
 proves `workflowWorkItem:reconcile-stranded-no-action` survives both the drain and a spill-plus-replay into the real
 table.
 
+## Launch refusals: the port promise and the database engine claim (RUFU-1166)
+
+Two startup facts used to be unqueryable because neither produced a row: a boot that could not have the port
+it was told to use, and a boot that started a second set of engine lanes against a database another process
+already owned. Both looked healthy — the first rebound to a random port while `/api/health` answered ok, the
+second ran a duplicate scheduler/triage/executor/merge fleet that no port or health check reveals. The four
+rows below are declared in `@fusion/core`'s `RunAuditMutationType` and documented here as prose, deliberately
+OUTSIDE the curated delivery-pipeline catalogue (the same exclusion RUFU-462's `runtime:heap-ceiling` and
+RUFU-279's `memory:*` trio carry): a launch refusal is not a delivery-pipeline step.
+
+- `dashboard:explicit-port-refused` — a launch that asked for a fixed port by name (`--port`, `-p`, `PORT`, or
+  an `--interactive` choice) and could not have it. Metadata `{ port, host, portSource, holderPid, stage,
+  outcome: "refused" }`, where `portSource` is `flag` | `env` | `prompt` | `default` and `stage` is `probe`
+  (the pre-store bind probe refused), `holding-page` (the migration page could not bind), or `listen`
+  (the port was free at the probe and gone by the bind). `holderPid` is the pid the OS socket table named at
+  failure time — never a pid file, which can be stale — and `null` when no socket tool answered.
+- `dashboard:inspector-port-refused` — a launch whose requested `--inspect` never bound. Node prints
+  `Starting inspector on 127.0.0.1:9229 failed: address already in use`, continues with exit code 0, and does
+  NOT auto-increment, so detection keys on `inspector.url()` rather than on a log scan. Metadata `{ port,
+  host, holderPid, outcome: "refused" }`.
+- `engine:database-claim-refused` — a process that asked to run engine lanes against a database whose single
+  engine claim another live process holds. Metadata `{ symbol, role, holderOwnerTaskId, outcome: "refused" }`.
+  `symbol` is the digest lease key (`fusion:database-engine:<sha256 prefix>`), never `host:port/database`: the
+  audit store is readable by anything with query access, and a database identity is not something a refusal
+  row needs. `holderOwnerTaskId` is the lease owner string (`pid:<pid>:<role>`).
+- `engine:database-claim-waived` — a launch that took the operator opt-out (`--allow-multiple-engines` or
+  `FUSION_ALLOW_MULTIPLE_ENGINES=1`) and started lanes beside another owner. The waiver has no visible effect
+  on a board that already serves ok, so without this row "I meant to do that" and "two owners collided by
+  accident" are indistinguishable after the fact. Metadata `{ symbol, role, source, outcome: "waived" }` with
+  `source` from `flag` | `env`.
+
+**The absence of a row is a fact too.** A port refusal raised by the pre-store probe writes no row by
+construction: refusing before `createTaskStoreForBackend` means no `store:open` provenance and no pool to
+write through, which is the point of that ordering (see `docs/architecture.md` → Port-request promise). So
+`stage` exists: the `probe` shape is exit 87 plus a startup error line and no row, and the `listen` shape is
+exit 87 with a row. Engine-claim refusals always have a store open and therefore always write their row.
+
+All four emit through the FN-9177 bounded core seam under a `<role>-boot` agent id
+(`dashboard-boot` / `serve-boot` / `daemon-boot`), so telemetry can never alter, delay, or fail the boot it is
+reporting. To count the class:
+
+```sql
+SELECT metadata->>'stage', metadata->>'portSource', count(*)
+FROM run_audit_events
+WHERE mutation_type = 'dashboard:explicit-port-refused'
+GROUP BY 1, 2
+ORDER BY 3 DESC;
+```
+
 ## Maintenance contract
 
 Adding a new catalogued run-audit event requires updating **both** the typed catalogue module (`packages/engine/src/run-audit/run-audit-catalogue.ts`) **and** this doc together — the parity test (`packages/engine/src/__tests__/run-audit-catalogue.test.ts`) fails if the documented event set and the catalogue module's set ever diverge, keeping the observability surface truthful as the real `DatabaseMutationType` union evolves. Removing an event likewise requires updating both in the same change.

@@ -347,6 +347,58 @@ export type RunAuditMutationType =
   delivery-pipeline step, so `docs/run-audit.md` documents it in prose.
   */
   | "memory:stash-read-scope"
+  /*
+  FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+  One row per launch that asked for a fixed port by name (`--port`, `-p`, `PORT`, or an `--interactive`
+  choice) and could not have it. The event exists because the pre-existing behaviour was a successful boot:
+  the bind failure was caught, `server.listen(0, host)` rebound to a random port, a warn line named nothing,
+  and `/api/health` answered ok — so "my deploy took over port 4040" and "a second dashboard is now serving
+  39217 against the same database" were the same observation. A refusal with no row would be the same hole
+  one level up.
+
+  Metadata is the closed set `port` (number), `host` (the bind interface), `portSource` (fixed enum
+  `flag` | `env` | `prompt` | `default`), `holderPid` (the pid the OS socket table named, `null` when no tool
+  answered), `stage` (fixed enum `probe` | `holding-page` | `listen`, which observation refused), and
+  `outcome` (fixed enum `refused`). Never the holder's command line, a remote URL, or the refusal sentence —
+  the sentence is on the card's startup error and in the process's stderr; the row answers "which port, which
+  holder, which observation".
+
+  Emitted through the FN-9177 bounded core seam, so an absent or hostile sink cannot alter the exit it
+  reports. A refusal raised BEFORE the store opened writes no row by construction — that ordering is the
+  point of the guard (no `store:open` provenance, no lanes), which is why `stage` exists: the absence of a
+  row beside exit 87 plus a startup error line is the `probe` shape, and the row is the `listen` shape.
+  Deliberately OUTSIDE the curated delivery-pipeline catalogue, the exclusion `runtime:heap-ceiling` carries.
+  */
+  | "dashboard:explicit-port-refused"
+  /*
+  FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+  One row per launch whose requested `--inspect` never bound. Node prints
+  `Starting inspector on 127.0.0.1:9229 failed: address already in use` and continues with exit code 0 and
+  NO auto-increment, so a debugging session that silently did not start looked exactly like a healthy boot.
+  Detection keys on `inspector.url()`, never on a log scan. Metadata is `port`, `host`, `holderPid`, and
+  `outcome: "refused"`.
+  */
+  | "dashboard:inspector-port-refused"
+  /*
+  FNXC:DatabaseEngineClaim 2026-11-24-11:13 (RUFU-1166):
+  One row per process that asked to start engine lanes against a database whose engine claim another live
+  process already holds. This is the row that makes the incident's shape queryable: two lane sets on one
+  database produced no error anywhere, because each process health-checked its own listener. Metadata is
+  `symbol` (the digest lease key — never `host:port/database`, which is a database identity an audit reader
+  does not need), `role` (fixed enum `dashboard` | `serve` | `daemon`), `holderOwnerTaskId` (the
+  `pid:<pid>:<role>` owner string the lease row carries, `null` when the lease backend could not answer), and
+  `outcome: "refused"`. Hostile sinks cannot alter the refusal: the lease, not the row, decides it.
+  */
+  | "engine:database-claim-refused"
+  /*
+  FNXC:DatabaseEngineClaim 2026-11-24-11:13 (RUFU-1166):
+  One row per launch that took the operator-opt-out (`--allow-multiple-engines` or
+  `FUSION_ALLOW_MULTIPLE_ENGINES=1`) and started lanes beside another owner. The waiver has no visible
+  effect on a board that is already serving ok, so without this row "I knew what I was doing" and "two engine
+  owners collided by accident" are indistinguishable after the fact. Metadata is `symbol`, `role`,
+  `source` (fixed enum `flag` | `env`), and `outcome: "waived"`.
+  */
+  | "engine:database-claim-waived"
   | (string & {});
 
 /** Input for recording a run-audit event. */

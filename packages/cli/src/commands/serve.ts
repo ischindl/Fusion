@@ -22,6 +22,7 @@ import {
   getEnabledPiExtensionPaths,
   hydrateGrokApiKeyFromUserSettings,
   projectPiXaiModelsToGrokCli,
+  FUSION_NON_RETRYABLE_EXIT_CODE,
 } from "@fusion/core";
 import type { AutomationRunResult, ScheduledTask } from "@fusion/core";
 import { createServer, GitHubClient, createDashboardMissionForgeReader, createSkillsAdapter, getCliPackageVersion, getProjectSettingsPath, isUnresolvedCliPackageVersion, loadTlsCredentialsFromEnv, refreshAllCustomProviderModels, registerGithubTrackingHook, resolveGitLabClient } from "@fusion/dashboard";
@@ -56,6 +57,22 @@ import {
   createPrReconcileGithubOps,
 } from "./task-lifecycle.js";
 import { promptForPort } from "./port-prompt.js";
+/*
+FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+`fn serve` and `fn daemon` honour the same promise as `fn dashboard`: a fixed port the operator named is
+bound exactly or the boot stops. The verdict and the holder read come from the shared modules, so a
+surface cannot invent a third answer.
+*/
+import {
+  assertExplicitPortFree,
+  ExplicitPortInUseError,
+  isExplicitFixedPort,
+  parsePortIntent,
+  withPromptedPort,
+  type AssertPortFreeDeps,
+  type PortIntent,
+} from "./port-request.js";
+import { formatPortConflictMessage, resolvePortHolder } from "./port-holder.js";
 import { createReadOnlyProviderSettingsView } from "./provider-settings.js";
 import { wrapAuthStorageWithApiKeyProviders } from "./provider-auth.js";
 import { getPackageManagerAgentDir } from "./auth-paths.js";
@@ -252,24 +269,34 @@ export async function runServe(
   port: number,
   // FNXC:ServeSecureByDefault 2026-07-26-16:55: `noAuth` is the explicit opt-out from
   // the always-on bearer-token default (mirrors `fn dashboard --no-auth`).
-  opts: { interactive?: boolean; paused?: boolean; host?: string; daemon?: boolean; noAuth?: boolean; noAutoRegister?: boolean; project?: string } = {},
+  opts: { interactive?: boolean; paused?: boolean; host?: string; daemon?: boolean; noAuth?: boolean; noAutoRegister?: boolean; project?: string; portIntent?: PortIntent; allowMultipleEngines?: boolean; assertPortFreeDeps?: AssertPortFreeDeps } = {},
 ) {
   serveStartTime = Date.now();
   ensureProcessDiagnostics();
 
-  // Port resolution priority: CLI --port arg > process.env.PORT > default (4040)
-  // The env var fallback is critical for Docker containers where the mesh config
-  // injects PORT as an environment variable to control the container's listen port.
-  let selectedPort = port;
-  if (!opts.interactive && (port === 4040 || port === 0) && process.env.PORT) {
-    const envPort = Number(process.env.PORT);
-    if (Number.isFinite(envPort) && envPort > 0) {
-      selectedPort = envPort;
-    }
-  }
+  const selectedHost = opts.host ?? "127.0.0.1";
+
+  /*
+  FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+  Port precedence is flag > `PORT` > default — the same table `fn dashboard` uses. `PORT` is a request in
+  its own right (it is how a container names its own listen port, and `runServe` already honoured it), so
+  it makes the port a promise too; it just is not an `--interactive` prompt, which is why the legacy shape
+  below never treated it as one.
+
+  When no intent is threaded (a harness calling `runServe` directly), the legacy resolution is preserved
+  unchanged and stays a non-promise.
+  */
+  const portLaunchIntent = opts.portIntent ?? parsePortIntent({
+    envValue: !opts.interactive && (port === 4040 || port === 0) ? process.env.PORT ?? null : null,
+    defaultValue: port,
+    host: selectedHost,
+  });
+  let portIntent = portLaunchIntent;
+  let selectedPort = portIntent.requested;
   if (opts.interactive) {
     try {
-      selectedPort = await promptForPort(port);
+      selectedPort = await promptForPort(selectedPort);
+      portIntent = withPromptedPort(portIntent, selectedPort);
     } catch (err) {
       if (err instanceof Error && err.message === "Interactive prompt cancelled") {
         console.log("Cancelled — exiting");
@@ -279,20 +306,53 @@ export async function runServe(
     }
   }
 
-  const selectedHost = opts.host ?? "127.0.0.1";
+  /*
+  FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+  The promise is checked before the holding page binds and before the backend factory opens a store, so a
+  refused boot never stamps `store:open` provenance and never starts an engine lane.
+  */
+  /*
+  FNXC:PortPromise 2026-11-24-13:58 (RUFU-1166, code-review P1):
+  `assertPortFreeDeps` is the test seam for this call. Without it a unit test whose fixture names a port
+  (e.g. `process.env.PORT = "4041"`) performs a REAL bind of that port inside the vitest worker, and a
+  collision there does not report a red test - it reaches `process.exit(87)` and kills the worker. The
+  production default is unchanged: a real bind of exactly the address the server will use.
+  */
+  try {
+    await assertExplicitPortFree(portIntent, opts.assertPortFreeDeps);
+  } catch (error) {
+    if (error instanceof ExplicitPortInUseError) {
+      console.error(`[serve] ${error.message}`);
+      process.exit(FUSION_NON_RETRYABLE_EXIT_CODE);
+    }
+    throw error;
+  }
+
   const cwd = await resolveRuntimeProjectPath();
 
   /*
-  FNXC:MigrationHoldingPage 2026-07-19-12:05:
+  FNXC:MigrationHoldingPage 2026-11-24-11:13 (RUFU-1166):
   `fn serve` owns a known operator-facing port before its direct backend factory
   boot. Hold that port through SQLite→PostgreSQL cutover and forward progress,
-  then release it immediately before the real listener binds. Bind failure is soft.
+  then release it immediately before the real listener binds. Bind failure is soft
+  for a request that may land elsewhere and fatal for a promised port.
   */
-  const migrationHoldingServer = await startMigrationHoldingServer({
-    port: selectedPort,
-    host: selectedHost,
-    log: (message) => console.log(`[serve] ${message}`),
-  });
+  let migrationHoldingServer: Awaited<ReturnType<typeof startMigrationHoldingServer>> = null;
+  try {
+    migrationHoldingServer = await startMigrationHoldingServer({
+      port: selectedPort,
+      host: selectedHost,
+      strict: isExplicitFixedPort(portIntent),
+      portSource: portIntent.source,
+      log: (message) => console.log(`[serve] ${message}`),
+    });
+  } catch (error) {
+    if (error instanceof ExplicitPortInUseError) {
+      console.error(`[serve] ${error.message}`);
+      process.exit(FUSION_NON_RETRYABLE_EXIT_CODE);
+    }
+    throw error;
+  }
 
   // ── CentralCore: global coordination + ntfy project ID lookup ─────────
   //
@@ -354,6 +414,24 @@ export async function runServe(
     /* FNXC:PostgresServeLifecycle 2026-07-14-18:03: A failed shared CentralCore boot occurs before serve installs signal teardown, so release the sole shared TaskStore pool and embedded lifecycle here. */
     await shutdownCentralBackendOnce().catch(() => undefined);
     throw error;
+  }
+
+  /*
+  FNXC:DatabaseEngineClaim 2026-11-24-11:13 (RUFU-1166):
+  Same seam as `fn dashboard`: the store is open, the engine manager does not exist yet, so no lane has been
+  constructed. A second `fn serve` against a database another process owns exits 87 here rather than adding a
+  second scheduler/triage/executor/merge fleet beside the first — the half of the incident that made it more
+  than cosmetic (double polling, double spend, a queue split across owners). The lease releases on shutdown.
+  */
+  let engineClaimGuard: import("./engine-claim-guard.js").GuardOutcome | null = null;
+  {
+    const { guardEngineDatabaseClaim } = await import("./engine-claim-guard.js");
+    engineClaimGuard = await guardEngineDatabaseClaim({
+      store: centralBootResult.taskStore,
+      role: "serve",
+      allowMultipleEnginesFlag: opts.allowMultipleEngines === true,
+      log: { error: (message) => console.error(message), warn: (message) => console.warn(message) },
+    });
   }
 
   let startupEngineManager: ProjectEngineManager | undefined;
@@ -583,6 +661,9 @@ export async function runServe(
       }
 
       console.error(`[serve] --project "${opts.project}" did not match any registered project`);
+      // FNXC:DatabaseEngineClaim 2026-11-24-13:58 (RUFU-1166, code-review P0): hand the lease back before any
+      // hard exit - `process.exit` runs no teardown, and a lease left `held` refuses the corrected relaunch.
+      await engineClaimGuard?.release().catch(() => undefined);
       process.exit(1);
       return null;
     }
@@ -616,6 +697,9 @@ export async function runServe(
   const primarySelection = await resolvePrimaryEngine();
   if (!primarySelection) {
     console.error("[serve] No engines started — registry empty or all engines failed to start. Exiting.");
+    // FNXC:DatabaseEngineClaim 2026-11-24-13:58 (RUFU-1166, code-review P0): see the release above; a boot
+    // that never got its lanes must still not leave a 90 s lease standing between it and its retry.
+    await engineClaimGuard?.release().catch(() => undefined);
     process.exit(1);
     return;
   }
@@ -1147,10 +1231,41 @@ export async function runServe(
   await migrationHoldingServer?.close();
   const server = app.listen(selectedPort, selectedHost);
 
-  await new Promise<void>((resolve, reject) => {
-    server.once("listening", resolve);
-    server.once("error", reject);
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once("listening", resolve);
+      server.once("error", reject);
+    });
+  } catch (error) {
+    /*
+    FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+    Second layer for a promised port (the pre-bind probe normally refuses earlier; reaching here means the
+    port was free at the probe and gone by the bind). `fn serve` never had an ephemeral fallback, so a
+    collision used to surface as an unhandled rejection and a stack trace; now it names the holder and
+    exits non-retryable, because retrying the same command against the same port reproduces it.
+    */
+    if ((error as NodeJS.ErrnoException | null)?.code === "EADDRINUSE") {
+      const holder = await resolvePortHolder({ port: selectedPort, host: selectedHost });
+      console.error(`[serve] ${formatPortConflictMessage({
+        port: selectedPort,
+        host: selectedHost,
+        source: portIntent.source,
+        holder,
+      })}`);
+      /*
+      FNXC:DatabaseEngineClaim 2026-11-24-13:58 (RUFU-1166, code-review P0):
+      This fatal exit sits AFTER the engine claim was taken, so releasing first is what keeps the operator's
+      next launch (once they have freed the port) from being refused by this process's own 90 s lease. The
+      claim lives in the central store, which `process.exit` abandons without running any teardown, so this
+      is the only place that can hand it back.
+      */
+      await engineClaimGuard?.release().catch((releaseError: unknown) => {
+        console.warn(`[serve] database engine claim release failed: ${releaseError instanceof Error ? releaseError.message : String(releaseError)}`);
+      });
+      process.exit(FUSION_NON_RETRYABLE_EXIT_CODE);
+    }
+    throw error;
+  }
 
   const actualPort = (server.address() as AddressInfo).port;
   // FNXC:RemoteAccess 2026-08-19-04:00: headless serve must publish its bound port too, or a remote
@@ -1326,6 +1441,9 @@ export async function runServe(
     });
 
     // Stop all project engines uniformly
+    await engineClaimGuard?.release().catch((error: unknown) => {
+      console.warn(`[serve] database engine claim release failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
     await engineManager.stopAll().catch((error) => {
       console.warn(`[serve] Engine shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
     });

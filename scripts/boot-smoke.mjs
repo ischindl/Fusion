@@ -77,6 +77,9 @@ export function createBootSmokePhasePlan({ attempt = 1, dataDir = "cold" } = {})
     { name: "init", assertion: "init-settles-and-writes-project-marker", concurrency: "preflight", dataDir },
     { name: "serve", assertion: "health-200", dependsOn: ["init"], attempt },
     { name: "shutdown", assertion: "sigterm-delivered-and-clean-exit", dependsOn: ["serve"] },
+    // FNXC:PortPromise 2026-11-24-13:03 (RUFU-1166): the port promise is a boot-path assertion, so it belongs
+    // in the same list the timing report and the assertion-retention test read.
+    { name: "port-promise", assertion: "occupied-explicit-port-exits-87", dependsOn: ["serve"] },
   ];
 }
 
@@ -437,6 +440,40 @@ async function bootAndVerify(attempt, registerCleanup) {
     fail(err.message, stderrBuf);
   }
   console.log(`boot-smoke: GET /api/health 200 on :${port}`);
+
+  /*
+  FNXC:PortPromise 2026-11-24-13:03 (RUFU-1166):
+  The port guard. The healthy server above now holds `port`, so a second launch that NAMES that port must be
+  refused rather than rebound: exit `87` (the non-retryable class — retrying the same command against the same
+  port reproduces the refusal) and a message naming the port it wanted. This is the whole defect this card
+  removes, asserted where the boot path is already paid for: before RUFU-1166 this exact second launch exited
+  0 with a "port in use, using <random> instead" line, kept serving, and started a second set of engine lanes
+  against the same database while `/api/health` answered ok on both.
+
+  The refused process must exit BEFORE it opens a store, so this costs one CLI startup and not a boot — which
+  is also why it is safe to run in the merge gate. It never touches port 4040: `port` is the ephemeral port
+  this attempt already requested from the OS.
+  */
+  const portGuard = await timer.measure("second-explicit-port-refused", () => runCli(
+    "fn serve (occupied explicit port)",
+    ["serve", "--port", String(port), "--host", "127.0.0.1", "--paused"],
+    { cwd: isolatedProject, env: childEnv, timeout: 60_000 },
+  ));
+  const portGuardOutput = `${portGuard.stdout ?? ""}${portGuard.stderr ?? ""}`;
+  if (portGuard.status !== 87) {
+    fail(
+      `a second \`fn serve --port ${port}\` on an occupied port exited ${portGuard.status ?? `signal ${portGuard.signal ?? "timeout"}`} instead of 87 (the non-retryable refusal)`,
+      portGuardOutput,
+    );
+  }
+  if (!portGuardOutput.includes(String(port))) {
+    fail(`the port refusal did not name the port it refused (:${port})`, portGuardOutput);
+  }
+  // The rebound wording is the defect itself; it may not come back under any phrasing of "switched".
+  if (/using port \d+ instead|switched to port \d+/i.test(portGuardOutput)) {
+    fail("a refused explicit port rebound to another port instead of stopping", portGuardOutput);
+  }
+  console.log(`boot-smoke: second \`fn serve --port ${port}\` refused with exit 87 (no rebound, no second engine)`);
 
   // FNXC:LogSeverityMarkers 2026-11-19-02:47 (RUFU-666): headless `fn serve` installs no console
   // capture, so its whole stderr (child stderr AND piped stdout accumulate in stderrBuf) must be

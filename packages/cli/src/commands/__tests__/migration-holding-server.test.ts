@@ -6,8 +6,9 @@ contract: health JSON (starting → migrating with a progress label), HTML
 holding page with 503 for navigations, JSON 503 for other API calls, and a
 close() that fully releases the port for the real app.listen().
 */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { startMigrationHoldingServer } from "../migration-holding-server.js";
+import { ExplicitPortInUseError } from "../port-request.js";
 import type { MigrationProgressEvent } from "@fusion/core";
 
 const HOST = "127.0.0.1";
@@ -130,5 +131,97 @@ describe("startMigrationHoldingServer", () => {
     } finally {
       await first!.close();
     }
+  });
+
+  /*
+  FNXC:PortPromise 2026-11-24-14:56 (RUFU-1166, code-review P1/P2):
+  The two verdicts a single bind failure can now produce, pinned side by side because they are the card:
+  a promised port is fatal and names the live holder, a request that may legally land elsewhere is soft
+  and stays cheap. The holder comes from a stubbed socket table, so no fixture needs `ss`/`lsof`/`netstat`
+  on PATH, and the tolerant arm asserts it never consults the table at all — the original bug was a boot
+  that kept running, and a holder read on that path would be a subprocess spent on nobody's question.
+  */
+  it("refuses fatally and names the holder when the port was promised", async () => {
+    const first = await startMigrationHoldingServer({ port: 0, host: HOST });
+    expect(first).not.toBeNull();
+    const port = first!.port;
+    const ssTable = [
+      "State  Recv-Q Send-Q Local Address:Port Peer Address:PortProcess",
+      "LISTEN 0      511    0.0.0.0:22         0.0.0.0:*    users:((\"sshd\",pid=1,fd=4))",
+      `LISTEN 0      511    127.0.0.1:${port}   0.0.0.0:*    users:((\"node\",pid=4242,fd=22))`,
+    ].join("\n");
+    const execCommand = vi.fn(async () => ssTable);
+
+    try {
+      const error = await startMigrationHoldingServer({
+        port,
+        host: HOST,
+        strict: true,
+        portSource: "flag",
+        holderDeps: { execCommand, platform: "linux" },
+      }).catch((thrown: unknown) => thrown);
+
+      expect(error).toBeInstanceOf(ExplicitPortInUseError);
+      const refusal = error as ExplicitPortInUseError;
+      expect(refusal.requestedPort).toBe(port);
+      expect(refusal.host).toBe(HOST);
+      expect(refusal.source).toBe("flag");
+      expect(refusal.holder).toMatchObject({ pid: 4242, command: "node" });
+      expect(refusal.message).toContain(`pid 4242`);
+      expect(refusal.message).toContain("refuses to serve on a different port");
+      expect(execCommand).toHaveBeenCalledTimes(1);
+    } finally {
+      await first!.close();
+    }
+  });
+
+  it("asks the socket table nothing when the request allowed a different port", async () => {
+    const first = await startMigrationHoldingServer({ port: 0, host: HOST });
+    expect(first).not.toBeNull();
+    const execCommand = vi.fn(async () => {
+      throw new Error("the tolerant path must not read the socket table");
+    });
+
+    try {
+      const second = await startMigrationHoldingServer({
+        port: first!.port,
+        host: HOST,
+        holderDeps: { execCommand, platform: "linux" },
+        log: () => {},
+      });
+      expect(second).toBeNull();
+      expect(execCommand).not.toHaveBeenCalled();
+    } finally {
+      await first!.close();
+    }
+  });
+
+  /*
+  FNXC:PortPromise 2026-11-24-14:56 (RUFU-1166, code-review P2):
+  The holder read is bounded observation, never an action: whatever the socket table says, this path
+  sends no signal. Asserted by pinning the tool list the stub is allowed to see — an added `kill`/`fuser`
+  call would surface here as an unexpected command rather than as a process the operator lost.
+  */
+  it("observes the holder with read-only tools only", async () => {
+    const first = await startMigrationHoldingServer({ port: 0, host: HOST });
+    expect(first).not.toBeNull();
+    const seen: string[] = [];
+    try {
+      await startMigrationHoldingServer({
+        port: first!.port,
+        host: HOST,
+        strict: true,
+        holderDeps: {
+          platform: "linux",
+          execCommand: async (command, args) => {
+            seen.push([command, ...args].join(" "));
+            return "";
+          },
+        },
+      }).catch(() => undefined);
+    } finally {
+      await first!.close();
+    }
+    expect(seen).toEqual(["ss -ltnp"]);
   });
 });

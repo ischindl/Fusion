@@ -37,6 +37,13 @@ import {
   hydrateGrokApiKeyFromUserSettings,
   projectPiXaiModelsToGrokCli,
   reportBuildProvenance,
+  /*
+  FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+  A startup refusal that happens while a store is already open records itself through the bounded core seam
+  (the same one RUFU-462's boot-time heap-ceiling row uses), so telemetry can never alter or delay the boot
+  it is reporting — and so the CLI never hand-rolls an unbounded `store.recordRunAuditEvent` call.
+  */
+  emitBoundedRunAudit,
   type WorkflowIr,
 } from "@fusion/core";
 
@@ -136,6 +143,25 @@ import {
   createPrReconcileGithubOps,
 } from "./task-lifecycle.js";
 import { promptForPort } from "./port-prompt.js";
+/*
+FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+Port intent and holder resolution live in their own modules so every launch surface answers "was this
+port promised?" and "who owns it?" the same way. See port-request.ts for the verdict table.
+*/
+import {
+  assertExplicitPortFree,
+  assertInspectorPortHealthy,
+  ExplicitPortInUseError,
+  InspectorPortUnavailableError,
+  isExplicitFixedPort,
+  parsePortIntent,
+  resolvePortBindingPolicy,
+  withPromptedPort,
+  type AssertInspectorHealthyDeps,
+  type AssertPortFreeDeps,
+  type PortIntent,
+} from "./port-request.js";
+import { formatPortConflictMessage, resolvePortHolder } from "./port-holder.js";
 import { startMigrationHoldingServer } from "./migration-holding-server.js";
 import { ensureCwdProjectRegistered } from "./ensure-project-registered.js";
 import { createReadOnlyProviderSettingsView } from "./provider-settings.js";
@@ -810,7 +836,7 @@ async function resolveDashboardAuthToken(opts: { noAuth?: boolean; token?: strin
   return tokenManager.generateToken();
 }
 
-export async function runDashboard(port: number, opts: { paused?: boolean; dev?: boolean; noEngine?: boolean; interactive?: boolean; open?: boolean; host?: string; noAuth?: boolean; token?: string; lang?: string } = {}) {
+export async function runDashboard(port: number, opts: { paused?: boolean; dev?: boolean; noEngine?: boolean; interactive?: boolean; open?: boolean; host?: string; noAuth?: boolean; token?: string; lang?: string; portIntent?: PortIntent; noEngineClaim?: boolean; allowMultipleEngines?: boolean; assertPortFreeDeps?: AssertPortFreeDeps; assertInspectorDeps?: AssertInspectorHealthyDeps } = {}) {
   // Default to localhost so the dashboard (and its shell-capable terminal API)
   // is not exposed on the LAN. Pass --host 0.0.0.0 explicitly to opt-in.
   const selectedHost = opts.host ?? "127.0.0.1";
@@ -859,6 +885,43 @@ export async function runDashboard(port: number, opts: { paused?: boolean; dev?:
       throw err;
     }
   }
+
+  /*
+  FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+  An explicit `--port` is a promise, and the promise is checked HERE — before the migration holding
+  page binds, before `createTaskStoreForBackend` opens a pool and stamps `store:open` provenance, and
+  long before any engine lane exists. The measured defect was the opposite order: the bind failure was
+  caught at `app.listen`, which rebound to `server.listen(0, host)` and kept booting, so a second
+  scheduler/prover/memory-keeper/self-healing set wrote the same Postgres while `/api/health` answered
+  ok and the operator believed their deploy had replaced the listener.
+
+  A refusal therefore has no `store:open` row and no engine lanes; that is the point of the ordering,
+  and it is what the port-guard smoke asserts. `--port 0` and the unnamed default (D1) reach no
+  refusal here at all, and a restart-respawn child defers to RUFU-513's ladder (D6).
+  */
+  const portLaunchIntent = opts.portIntent
+    ? (opts.interactive ? withPromptedPort(opts.portIntent, selectedPort) : opts.portIntent)
+    : parsePortIntent({ promptValue: opts.interactive ? selectedPort : null, defaultValue: port, host: selectedHost });
+  /*
+  FNXC:PortPromise 2026-11-24-13:58 (RUFU-1166, code-review P1):
+  `opts.assertPortFreeDeps` / `opts.assertInspectorDeps` are the test seams for the two guards below: each
+  carries the injectable bind probe / socket-table reader / inspector-url reader its guard already accepts.
+  Production passes nothing and behaviour is byte-identical; without a seam, a command-level test of the
+  refuse arm has to occupy a real socket inside the vitest worker, and a collision there kills the worker
+  via `process.exit` instead of reporting a failure.
+  */
+  const portPolicy = resolvePortBindingPolicy(portLaunchIntent);
+  const explicitPortRequested = isExplicitFixedPort(portLaunchIntent);
+  try {
+    await assertExplicitPortFree(portLaunchIntent, opts.assertPortFreeDeps);
+  } catch (error) {
+    if (error instanceof ExplicitPortInUseError) {
+      logSink.error(error.message, "dashboard");
+      process.exit(FUSION_NON_RETRYABLE_EXIT_CODE);
+    }
+    throw error;
+  }
+
   const cwd = await resolveRuntimeProjectPath();
 
   // ── TTY Detection & TUI Initialization ─────────────────────────────
@@ -1016,13 +1079,33 @@ export async function runDashboard(port: number, opts: { paused?: boolean; dev?:
   server on the selected port for the boot window: fresh navigations get a
   live "database migration in progress" page and already-open dashboard tabs
   see a "migrating" /api/health status they render as a banner. The port is
-  released (awaited) right before the real app.listen(). Bind failure is soft.
+  released (awaited) right before the real app.listen(). Bind failure is soft for a request that may
+  legally land on another port and fatal for a promised one; see `strict` below.
   */
-  const migrationHoldingServer = await startMigrationHoldingServer({
-    port: selectedPort,
-    host: selectedHost,
-    log: (message) => logSink.log(message, "dashboard"),
-  });
+  let migrationHoldingServer: Awaited<ReturnType<typeof startMigrationHoldingServer>> = null;
+  try {
+    migrationHoldingServer = await startMigrationHoldingServer({
+      port: selectedPort,
+      host: selectedHost,
+      /*
+      FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+      The holding page binds the requested port FIRST, so for an explicit request it is now the first
+      process to learn the port is gone. Failing softly here would mean "continuing boot without it"
+      and letting the real listener meet the same collision later, which is how the silent rebind class
+      survived a previous fix; for a promised port the bind failure propagates as the same fatal error.
+      The tolerant path stays for `--port 0` and the unnamed default.
+      */
+      strict: explicitPortRequested,
+      portSource: portLaunchIntent.source,
+      log: (message) => logSink.log(message, "dashboard"),
+    });
+  } catch (error) {
+    if (error instanceof ExplicitPortInUseError) {
+      logSink.error(error.message, "dashboard");
+      process.exit(FUSION_NON_RETRYABLE_EXIT_CODE);
+    }
+    throw error;
+  }
   let dashboardBackendBoot: Awaited<ReturnType<typeof createTaskStoreForBackend>>;
   try {
     dashboardBackendBoot = await phaseTime(
@@ -1054,6 +1137,53 @@ export async function runDashboard(port: number, opts: { paused?: boolean; dev?:
   setHostTaskStore(cwd, store);
   const dashboardLayer = store.getAsyncLayer();
   if (!dashboardLayer) throw new Error("Dashboard runtime requires the project PostgreSQL AsyncDataLayer");
+
+  /*
+  FNXC:DatabaseEngineClaim 2026-11-24-11:13 (RUFU-1166):
+  The store is open; no lane has been constructed. This is the seam where "no engine lane runs in a process
+  that does not hold this database's single engine claim" is enforced for the surface that produced the
+  incident — a second `fn dashboard` that started its own lane set against the same database and never once
+  complained, because each process health-checked only its own listener.
+
+  `--no-engine` is exempt: a companion process running no lanes has nothing to claim, and refusing it would
+  turn an HTTP-only helper into an outage. The claim releases on shutdown so a restart does not wait on its
+  own predecessor's lease; a kill -9 self-releases through the lease TTL instead.
+  */
+  let engineClaimGuard: import("./engine-claim-guard.js").GuardOutcome | null = null;
+  /*
+  FNXC:DatabaseEngineClaim 2026-11-24-13:58 (RUFU-1166, code-review P0):
+  ONE named release for every way this process can leave with a lease in hand. The claim is a 90-second
+  durable lease and the returned handle is the only way to shorten it, so a process that exits without
+  calling it refuses its own successor with exit 87 for up to a minute and a half. Three exits after the
+  claim is taken have to hand it back before they run: graceful shutdown, a promised port that vanished
+  between the probe and the bind, and the inspector-port guard. A failure is tolerated (the lease expires
+  by itself) and never aborts the path it sits on.
+  */
+  const releaseEngineClaim = async (): Promise<void> => {
+    const guard = engineClaimGuard;
+    if (!guard) return;
+    const { releaseEngineClaimForExit } = await import("./engine-claim-guard.js");
+    await releaseEngineClaimForExit(guard, {
+      note: "database engine claim release failed (the lease expires on its own)",
+      warn: (message) => logSink.warn(message, "dashboard"),
+    });
+  };
+  /*
+  FNXC:DatabaseEngineClaim 2026-11-24-14:56 (RUFU-1166, code-review P1):
+  The guard is now called unconditionally and answers the `--no-engine` question itself through
+  `claimRequired`, so the engine-less exemption is one tested row of its disposition table instead of an
+  `if` that only a full dashboard boot could reach.
+  */
+  {
+    const { guardEngineDatabaseClaim, engineClaimRequired } = await import("./engine-claim-guard.js");
+    engineClaimGuard = await guardEngineDatabaseClaim({
+      store,
+      role: "dashboard",
+      claimRequired: engineClaimRequired({ noEngine: opts.noEngine }),
+      allowMultipleEnginesFlag: opts.allowMultipleEngines === true || opts.noEngineClaim === true,
+      log: { error: (message) => logSink.error(message, "dashboard"), warn: (message) => logSink.warn(message, "dashboard") },
+    });
+  }
 
   // FNXC:PhysicalDeleteSqliteClass 2026-06-26-14:05:
   // Propagate the backend mode (asyncLayer) from the resolved TaskStore so
@@ -2297,6 +2427,43 @@ let dashboardListener: import("node:http").Server | null = null;
   let localNodeIdForMesh: string | undefined;
 
   // Start the AI engine unless the caller explicitly requested a UI-only process.
+  /*
+  FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+  A requested `--inspect` that never bound is a fatal condition, not a warning. Measured on this host,
+  Node logs `Starting inspector on <host>:<port> failed: address already in use` and then keeps running
+  with exit code 0 and does NOT auto-increment, so a debug session that silently did not start is
+  indistinguishable from a healthy boot. Detection keys on `inspector.url()`, never on a log scan.
+
+  This sits below the store on purpose: unlike the port guard it has no `store:open` symptom to avoid,
+  and a store is what lets the refusal leave a `dashboard:inspector-port-refused` run-audit row. It is
+  still above every engine lane (`startAll()` is inside the `!noEngine` block below), and it runs for a
+  `--no-engine` dashboard too.
+  */
+  try {
+    await assertInspectorPortHealthy(opts.assertInspectorDeps);
+  } catch (error) {
+    if (error instanceof InspectorPortUnavailableError) {
+      logSink.error(error.message, "dashboard");
+      void emitBoundedRunAudit(store, {
+        agentId: "dashboard-boot",
+        runId: `dashboard-inspector-${process.pid}`,
+        domain: "database",
+        mutationType: "dashboard:inspector-port-refused",
+        target: "dashboard",
+        metadata: {
+          port: error.requestedPort,
+          host: error.host,
+          holderPid: error.holder?.pid ?? null,
+          outcome: "refused",
+        },
+      }, { log: { warn: (message) => logSink.warn(message, "dashboard") } });
+      await releaseEngineClaim();
+      engineClaimGuard = null;
+      process.exit(FUSION_NON_RETRYABLE_EXIT_CODE);
+    }
+    throw error;
+  }
+
   if (tui) tui.setLoadingStatus(DASHBOARD_STARTUP_STATUS.startingEngine);
   if (!noEngine) {
     // ── ProjectEngineManager: uniform engine lifecycle for all projects ──
@@ -2735,6 +2902,18 @@ let dashboardListener: import("node:http").Server | null = null;
       if (shutdownInProgress) process.exit(shutdownExitCode);
       shutdownInProgress = true;
       armHardExitWatchdog();
+
+      /*
+      FNXC:DatabaseEngineClaim 2026-11-24-11:13 (RUFU-1166):
+      Release the database engine claim first, so a restart that follows a clean shutdown is not refused by
+      the lease its own predecessor is still holding. A kill -9 never reaches this line and self-releases
+      through the lease TTL instead.
+      */
+      try {
+        await releaseEngineClaim();
+      } finally {
+        engineClaimGuard = null;
+      }
 
       // Log active handles at shutdown for diagnostics
       const handleTypes: Record<string, number> = {};
@@ -3193,8 +3372,53 @@ let dashboardListener: import("node:http").Server | null = null;
   const isRestartRespawnChild = process.env[FUSION_RESTART_RESPAWN_CHILD_ENV] === "1";
   let bindRetries = 0;
 
-  server.on("error", (err: NodeJS.ErrnoException) => {
+  server.on("error", async (err: NodeJS.ErrnoException) => {
     if (err.code === "EADDRINUSE") {
+      /*
+      FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+      Second layer for a promised port. The pre-bind `assertExplicitPortFree` normally refuses earlier,
+      so reaching here means the port was free at the probe and gone by the time `app.listen` ran - the
+      probe-to-launch window. The old behaviour on exactly this branch was `server.listen(0, host)`, i.e.
+      serve on a port nobody configured; for a promised port that is now fatal, and the holder is read
+      from the OS socket table at this moment because the pre-bind answer may already be stale.
+
+      A restart-respawn child is NOT in this arm: its probe was deferred (D6) precisely because its
+      predecessor is releasing the port, and RUFU-513's bounded ladder below is the shipped fix.
+      */
+      if (portPolicy === "refuse") {
+        const holder = await resolvePortHolder({ port: selectedPort, host: selectedHost });
+        logSink.error(formatPortConflictMessage({
+          port: selectedPort,
+          host: selectedHost,
+          source: portLaunchIntent.source,
+          holder,
+        }), "dashboard");
+        void emitBoundedRunAudit(store, {
+          agentId: "dashboard-boot",
+          runId: `dashboard-explicit-port-${process.pid}`,
+          domain: "database",
+          mutationType: "dashboard:explicit-port-refused",
+          target: "dashboard",
+          metadata: {
+            port: selectedPort,
+            host: selectedHost,
+            portSource: portLaunchIntent.source,
+            holderPid: holder?.pid ?? null,
+            outcome: "refused",
+            stage: "listen",
+          },
+        }, { log: { warn: (message) => logSink.warn(message, "dashboard") } });
+        /*
+        FNXC:DatabaseEngineClaim 2026-11-24-13:58 (RUFU-1166, code-review P0):
+        The claim was taken further up this boot, and `process.exit` runs no teardown, so hand the lease back
+        here: otherwise the operator's very next launch - once they have stopped the holder this message just
+        named - is refused by the doomed boot that is still holding it.
+        */
+        await releaseEngineClaim();
+        engineClaimGuard = null;
+        process.exit(FUSION_NON_RETRYABLE_EXIT_CODE);
+        return;
+      }
       const action = resolveAddressInUseAction({
         isRespawnChild: isRestartRespawnChild,
         attempt: bindRetries,
@@ -3216,12 +3440,16 @@ let dashboardListener: import("node:http").Server | null = null;
           `Port ${selectedPort} is still in use after ${RESTART_RESPAWN_BIND_MAX_ATTEMPTS} restart bind attempts — refusing to start on an ephemeral port. Stop whatever is holding ${selectedPort} and relaunch with: fn dashboard`,
           "dashboard",
         );
+        await releaseEngineClaim();
+        engineClaimGuard = null;
         process.exit(1);
         return;
       }
       server.listen(0, selectedHost);
     } else {
       logSink.error(`Failed to start server: ${err.message}`, "dashboard");
+      await releaseEngineClaim();
+      engineClaimGuard = null;
       process.exit(1);
     }
   });
@@ -3239,7 +3467,37 @@ let dashboardListener: import("node:http").Server | null = null;
     });
 
     if (actualPort !== selectedPort) {
-      logSink.warn(`Port ${selectedPort} in use, using ${actualPort} instead`, "dashboard");
+      /*
+      FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+      For a promised port this line is an unreachable-invariant failure: every path that could have
+      bound a different number now closes or exits before reaching `listening`. Reaching it means a
+      future regression reintroduced the silent rebind, and a warn line is exactly how the original
+      defect hid, so it is fatal here.
+      */
+      if (portPolicy === "refuse") {
+        logSink.error(
+          `Invariant failure: this process bound ${actualPort} although port ${selectedPort} was requested explicitly. Refusing to serve a port nobody configured.`,
+          "dashboard",
+        );
+        await releaseEngineClaim();
+        engineClaimGuard = null;
+        process.exit(FUSION_NON_RETRYABLE_EXIT_CODE);
+        return;
+      }
+      /*
+      FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+      The unnamed default keeps its rebind (D1) - RUFU-513 shipped and pinned that verdict - but the
+      sentence stops being anonymous. `Port 4040 in use, using 34325 instead` with no holder is the line
+      that let four dashboard processes pile up on one database, because nothing in it said what to stop.
+      */
+      const holder = await resolvePortHolder({ port: selectedPort, host: selectedHost });
+      logSink.warn(
+        `Port ${selectedPort} in use, using ${actualPort} instead`
+        + (holder
+          ? ` (port ${selectedPort} is held by pid ${holder.pid}${holder.command ? ` (${holder.command})` : ""}; stop that process or pass --port explicitly to take it back)`
+          : ` (holder unknown; run \`ss -ltnp\` to find who holds ${selectedPort})`),
+        "dashboard",
+      );
     }
 
     /*
@@ -4224,6 +4482,14 @@ fact"); this is the same verdict applied to the self-restart path.
 fails loudly: the parent has already released the fd at process exit, so a 10 s budget that still cannot
 bind means something else deliberately holds the port, and a silently relocated dashboard is worse than a
 dead one.
+
+FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+This matrix is now reached only for a request that never promised a fixed port. RUFU-503 asked for a fatal
+refusal on the *unspecified* default too, but RUFU-513 shipped and pinned the opposite verdict for that
+shape after the spec was approved, so the `silent-rebind` leg stands for it and for `--port 0`; the
+promise check lives in exactly one place, `resolvePortBindingPolicy` in `commands/port-request.ts`, and an
+explicitly named port is refused before this handler is ever armed (D1/D6). Flipping the default's verdict
+later is one line there plus one test here.
 */
 export function resolveAddressInUseAction(input: {
   isRespawnChild: boolean;
@@ -4419,6 +4685,15 @@ export function registerSelfRespawnForMode(
  * Port 4040 processes are never killed — the child binds its own port.
  */
 export function classifyDashboardFatalExit(error: unknown): { exitCode: number; nonRetryable: boolean } {
+  /*
+  FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+  A promised port that cannot be bound is a misconfiguration, not a transient: retrying the same
+  command against the same port produces the same collision, so it rides the non-retryable class the
+  supervisor already honours (exit 87, no respawn loop).
+  */
+  if (error instanceof ExplicitPortInUseError || error instanceof InspectorPortUnavailableError) {
+    return { exitCode: FUSION_NON_RETRYABLE_EXIT_CODE, nonRetryable: true };
+  }
   if (isPostgresUniqueError(error) || error instanceof ProjectPartitionRekeyError) {
     return { exitCode: FUSION_NON_RETRYABLE_EXIT_CODE, nonRetryable: true };
   }
@@ -4754,7 +5029,7 @@ export async function runDashboardSupervised(
     SUPERVISE_MAX_RESTARTS or incur crash backoff.
     */
     if (exitCode === FUSION_NON_RETRYABLE_EXIT_CODE) {
-      logError("[dashboard:supervisor] dashboard stopped after a non-retryable unique constraint or project partition identity reconciliation failure; inspect the preceding startup error.");
+      logError("[dashboard:supervisor] dashboard stopped on a non-retryable condition: a unique constraint or project partition identity reconciliation failure, an explicitly requested port already held by another process, or a requested --inspect port that never bound; inspect the preceding startup error.");
       exitProcess(exitCode);
       return;
     }

@@ -26,6 +26,7 @@ import {
   projectPiXaiModelsToGrokCli,
   reconcileClaudeCliPaths,
   reportBuildProvenance,
+  FUSION_NON_RETRYABLE_EXIT_CODE,
 } from "@fusion/core";
 import type { AutomationRunResult, ScheduledTask } from "@fusion/core";
 import { createServer, GitHubClient, createDashboardMissionForgeReader, createSkillsAdapter, getCliPackageVersion, getProjectSettingsPath, isUnresolvedCliPackageVersion, loadTlsCredentialsFromEnv, refreshAllCustomProviderModels, registerGithubTrackingHook, resolveGitLabClient } from "@fusion/dashboard";
@@ -56,6 +57,22 @@ import {
   createPrReconcileGithubOps,
 } from "./task-lifecycle.js";
 import { promptForPort } from "./port-prompt.js";
+/*
+FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+`fn daemon` follows the same promise rule as the other two surfaces. Its DEFAULT stays `0` — a random
+port is what the daemon has always asked for and what keeps a companion launch able to start beside a
+running board — but a number the operator typed by hand is honoured exactly or the boot stops.
+*/
+import {
+  assertExplicitPortFree,
+  ExplicitPortInUseError,
+  isExplicitFixedPort,
+  parsePortIntent,
+  withPromptedPort,
+  type AssertPortFreeDeps,
+  type PortIntent,
+} from "./port-request.js";
+import { formatPortConflictMessage, resolvePortHolder } from "./port-holder.js";
 import { createReadOnlyProviderSettingsView } from "./provider-settings.js";
 import {
   ensureClaudeSkillsForAllProjectsOnStartup,
@@ -194,10 +211,29 @@ export interface DaemonOptions {
   interactive?: boolean;
   /** Just print/generate token without starting server */
   tokenOnly?: boolean;
+  /*
+  FNXC:DatabaseEngineClaim 2026-11-24-11:13 (RUFU-1166):
+  Operator opt-out from the single-engine-per-database claim (`--allow-multiple-engines`), mirrored by
+  `FUSION_ALLOW_MULTIPLE_ENGINES=1`. Taking it records `engine:database-claim-waived`, because the waiver has
+  no visible symptom on a board that is already serving ok.
+  */
+  allowMultipleEngines?: boolean;
   /** Disable cwd auto-registration */
   noAutoRegister?: boolean;
   /** Preferred primary project (id or name). */
   project?: string;
+  /**
+   * FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+   * Threaded by `fn daemon` so a hand-typed `--port` is known to be hand-typed. Absent means the caller
+   * is a harness that merely wants a free port, which keeps its tolerance.
+   */
+  portIntent?: PortIntent;
+  /**
+   * FNXC:PortPromise 2026-11-24-13:58 (RUFU-1166, code-review P1):
+   * Test seam for the pre-bind promise check (injectable bind probe / socket-table reader). Production
+   * leaves it unset, which keeps the real bind probe; a test that names a port must not occupy it for real.
+   */
+  assertPortFreeDeps?: AssertPortFreeDeps;
 }
 
 export async function runDaemon(opts: DaemonOptions = {}) {
@@ -255,10 +291,19 @@ export async function runDaemon(opts: DaemonOptions = {}) {
     }
   }
 
-  let selectedPort = opts.port ?? 0;
+  const selectedHost = opts.host ?? "127.0.0.1";
+
+  /*
+  FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+  The promise check runs before the holding page, before CentralCore, and before any engine manager, so a
+  refused daemon never opens a store and never starts a lane.
+  */
+  let portIntent = opts.portIntent ?? parsePortIntent({ defaultValue: opts.port ?? 0, host: selectedHost });
+  let selectedPort = portIntent.requested;
   if (opts.interactive) {
     try {
       selectedPort = await promptForPort(selectedPort);
+      portIntent = withPromptedPort(portIntent, selectedPort);
     } catch (err) {
       if (err instanceof Error && err.message === "Interactive prompt cancelled") {
         console.log("Cancelled — exiting");
@@ -267,24 +312,44 @@ export async function runDaemon(opts: DaemonOptions = {}) {
       throw err;
     }
   }
+  try {
+    await assertExplicitPortFree(portIntent, opts.assertPortFreeDeps);
+  } catch (error) {
+    if (error instanceof ExplicitPortInUseError) {
+      console.error(`[daemon] ${error.message}`);
+      process.exit(FUSION_NON_RETRYABLE_EXIT_CODE);
+    }
+    throw error;
+  }
 
-  const selectedHost = opts.host ?? "127.0.0.1";
   const cwd = await resolveRuntimeProjectPath();
 
   /*
-  FNXC:MigrationHoldingPage 2026-07-19-12:10:
+  FNXC:MigrationHoldingPage 2026-11-24-11:13 (RUFU-1166):
   A daemon with an explicit port has an operator-reachable HTTP address while
   engine startup may run the SQLite→PostgreSQL cutover, so bind the holding
   server before starting engines and forward runtime progress. Port 0 is
-  deliberately excluded: no browser can know the ephemeral URL before listen.
+  deliberately excluded: no browser can know the ephemeral URL before listen. For a
+  promised port a bind failure is fatal rather than "continue without the page".
   */
-  const migrationHoldingServer = selectedPort > 0
-    ? await startMigrationHoldingServer({
+  let migrationHoldingServer: Awaited<ReturnType<typeof startMigrationHoldingServer>> = null;
+  if (selectedPort > 0) {
+    try {
+      migrationHoldingServer = await startMigrationHoldingServer({
         port: selectedPort,
         host: selectedHost,
+        strict: isExplicitFixedPort(portIntent),
+        portSource: portIntent.source,
         log: (message) => console.log(`[daemon] ${message}`),
-      })
-    : null;
+      });
+    } catch (error) {
+      if (error instanceof ExplicitPortInUseError) {
+        console.error(`[daemon] ${error.message}`);
+        process.exit(FUSION_NON_RETRYABLE_EXIT_CODE);
+      }
+      throw error;
+    }
+  }
 
   // ── CentralCore: global coordination + ntfy project ID lookup ─────────
   let ntfyProjectId: string | undefined;
@@ -520,6 +585,49 @@ export async function runDaemon(opts: DaemonOptions = {}) {
   );
 
   const store = primaryEngine.getTaskStore();
+  /*
+  FNXC:DatabaseEngineClaim 2026-11-24-11:13 (RUFU-1166):
+  The daemon's claim is enforced at the first moment a TaskStore exists, which for this surface is after the
+  primary engine booted (`fn daemon` has no shared store boot of its own — it opens stores through the engine
+  manager). A process that is not the owner therefore tears every lane back down and exits non-retryable
+  before the HTTP layer, the hybrid executor, or the notifier come up, rather than staying up as a second
+  lane set. `fn serve --daemon` and `fn dashboard` take the claim BEFORE any lane is constructed; moving this
+  seam earlier for standalone `fn daemon` needs a store boot of its own and is left as the follow-up named in
+  the task record.
+
+  FNXC:DatabaseEngineClaim 2026-11-24-13:58 (RUFU-1166, code-review P0):
+  The returned outcome is bound, not discarded. The claim is a durable lease (90 s, renewed every 30 s) and
+  `claimDatabaseEngineExecution` releases it only through the handle it returns, so a daemon that dropped the
+  outcome left its `symbol_locks` row `held` with up to 90 seconds still to run after a clean exit. The next
+  `fn daemon` inside that window is refused with exit 87, so under a `Restart=always` process manager a
+  deliberate `systemctl restart` became a refusal loop plus a real outage for up to a minute and a half — the
+  opposite of what this card promises for its other two surfaces. `shutdown()` below therefore releases first,
+  so a restart following a clean stop is never refused by the lease its own predecessor is still holding; a
+  kill -9 never reaches that line and self-releases through the lease TTL instead.
+  */
+  let engineClaimGuard: import("./engine-claim-guard.js").GuardOutcome | null = null;
+  const releaseEngineClaim = async (): Promise<void> => {
+    const guard = engineClaimGuard;
+    if (!guard) return;
+    const { releaseEngineClaimForExit } = await import("./engine-claim-guard.js");
+    await releaseEngineClaimForExit(guard, {
+      note: "[daemon] database engine claim release failed (the lease expires on its own)",
+      warn: (message) => console.warn(message),
+    });
+  };
+  {
+    const { guardEngineDatabaseClaim } = await import("./engine-claim-guard.js");
+    engineClaimGuard = await guardEngineDatabaseClaim({
+      store,
+      role: "daemon",
+      allowMultipleEnginesFlag: opts.allowMultipleEngines === true,
+      log: { error: (message) => console.error(message), warn: (message) => console.warn(message) },
+      exit: (code): never => {
+        void engineManager.stopAll().catch(() => undefined);
+        process.exit(code);
+      },
+    });
+  }
   /*
   FNXC:MergeQueue 2026-07-15-11:40:
   Share the daemon primary TaskStore with the host pi extension so agent fn_* tools reuse the engine pool (no dual-boot).
@@ -1034,10 +1142,43 @@ export async function runDaemon(opts: DaemonOptions = {}) {
   await migrationHoldingServer?.close();
   const server = app.listen(selectedPort, selectedHost);
 
-  await new Promise<void>((resolve, reject) => {
-    server.once("listening", resolve);
-    server.once("error", reject);
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once("listening", resolve);
+      server.once("error", reject);
+    });
+  } catch (error) {
+    /*
+    FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+    Second layer for a promised port (the probe above normally refuses first; arriving here means the port
+    was free at the probe and gone by the bind). The daemon had no fallback and no handler, so this used to
+    end as an unhandled rejection; it now names the holder and exits non-retryable.
+    */
+    if ((error as NodeJS.ErrnoException | null)?.code === "EADDRINUSE") {
+      const holder = await resolvePortHolder({ port: selectedPort, host: selectedHost });
+      console.error(`[daemon] ${formatPortConflictMessage({
+        port: selectedPort,
+        host: selectedHost,
+        source: portIntent.source,
+        holder,
+      })}`);
+      /*
+      FNXC:DatabaseEngineClaim 2026-11-24-13:58 (RUFU-1166, code-review P0):
+      Same release discipline as `shutdown()` above: this hard exit happens AFTER the engine claim was taken,
+      so walking away without releasing it would leave the lease `held` for up to 90 s and refuse the very
+      relaunch the operator makes once they have freed the port. Release first, tolerate any failure (the
+      lease expires by itself), then exit non-retryable.
+      */
+      try {
+        await releaseEngineClaim();
+      } catch {
+        // best-effort: the lease expires on its own
+      }
+      engineClaimGuard = null;
+      process.exit(FUSION_NON_RETRYABLE_EXIT_CODE);
+    }
+    throw error;
+  }
 
   const actualPort = (server.address() as AddressInfo).port;
 
@@ -1108,6 +1249,23 @@ export async function runDaemon(opts: DaemonOptions = {}) {
   const shutdown = async (signal?: NodeJS.Signals) => {
     if (shuttingDown) return;
     shuttingDown = true;
+
+    /*
+    FNXC:DatabaseEngineClaim 2026-11-24-13:58 (RUFU-1166, code-review P0):
+    Release the database engine claim FIRST, ahead of the executor, engine-manager, and store teardown, for
+    two independent reasons. (1) Latency: every step below adds to the window in which the lease is still
+    `held` while this process is going away, and that window is exactly what refuses the next `fn daemon`
+    with exit 87. (2) Reachability: the claim lives in the primary engine's TaskStore, and
+    `engineManager.stopAll()` below is what closes that store, so a release attempted after it would be
+    writing a lease row into a closed store. A release failure stays a warning — the lease expires on its own
+    — so telemetry and lease bookkeeping can never abort the shutdown that the operator asked for.
+    */
+    try {
+      await releaseEngineClaim();
+    } catch {
+      // best-effort: a lease this process could not hand back still expires on its own
+    }
+    engineClaimGuard = null;
 
     /*
     FNXC:PostgresResourceLifecycle 2026-07-14-21:48:

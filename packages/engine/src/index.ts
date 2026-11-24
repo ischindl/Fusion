@@ -1296,6 +1296,29 @@ export {
   type EngineStartAttemptInfo,
   type EngineStartFailureRecord,
 } from "./project-engine-manager.js";
+/*
+FNXC:DatabaseEngineClaim 2026-11-24-11:13 (RUFU-1166):
+The single-engine-per-database claim, exported so every lane-owning launch surface (`fn dashboard`,
+`fn serve`, `fn daemon`) asks the same question before constructing an engine manager: does another live
+process own this database? The claim lives in the engine package because the invariant is about engine
+lanes — a second process's lanes are what double-poll and double-spend — not about the CLI that happens to
+start them. See `project/database-engine-claim.ts`.
+*/
+export {
+  claimDatabaseEngineExecution,
+  describeDatabaseEngineIdentity,
+  databaseEngineClaimSymbol,
+  databaseEngineClaimOwner,
+  formatDatabaseEngineClaimRefusalMessage,
+  DATABASE_ENGINE_CLAIM_LEASE_MS,
+  DATABASE_ENGINE_CLAIM_RENEW_MS,
+  DATABASE_ENGINE_CLAIM_SYMBOL_PREFIX,
+  type DatabaseEngineClaimDisposition,
+  type DatabaseEngineClaimHolder,
+  type DatabaseEngineClaimHost,
+  type DatabaseEngineClaimOutcome,
+  type DatabaseEngineClaimRole,
+} from "./project/database-engine-claim.js";
 export {
   acquireEngineSingleton,
   computeEngineLockFilePath,

@@ -357,7 +357,8 @@ The terminal UI is localized. `--lang <code>` (one of `en`, `zh-CN`, `zh-TW`,
 
 | Option | Description |
 |---|---|
-| `--port`, `-p` | Dashboard HTTP port (default `4040`). |
+| `--port`, `-p` | Dashboard HTTP port (default `4040`). A port you name is a promise: if it is already in use the command exits with code `87` naming the process that holds it, instead of switching to a random port. The unnamed default (`4040`) still rebinds silently, and `--port 0` still asks the OS for any free port. |
+| `--allow-multiple-engines` | Start engine lanes even when another running process owns this database's single engine claim. Records `engine:database-claim-waived`; the env form is `FUSION_ALLOW_MULTIPLE_ENGINES=1`. |
 | `--host` | Host to bind (default `127.0.0.1`, localhost only). Pass `0.0.0.0` to expose on all interfaces. |
 | `--token <token>` | Bearer token to use. Default: `$FUSION_DASHBOARD_TOKEN` → `$FUSION_DAEMON_TOKEN` → auto-generated. |
 | `--no-auth` | Disable bearer-token auth. Not recommended when binding to `0.0.0.0`. |
@@ -372,6 +373,23 @@ Documented on the CLI side because the two facts an operator needs after a faile
 FNXC:DashboardRestart 2026-11-18-19:43:
 The `--inspect` skip of supervision is deliberate (the debugger port is already owned by the launch), so the self-restart path must carry execArgv itself; stating the skip here is what stops the old 409 remedy text from looking correct.
 -->
+<!--
+FNXC:DatabaseEngineClaim 2026-11-24-14:56 (RUFU-1166):
+Documented on the CLI side because the refusal is the only thing an operator sees when their second launch
+stops, and the two facts that make the wait interpretable - the lease lifetime and the release-on-stop rule -
+were previously readable only in the engine source.
+-->
+#### One engine per database
+
+Every launch that starts AI engine lanes - `fn dashboard`, `fn serve`, `fn daemon`, and `fn desktop` - first takes the single **engine claim** on the database it resolved to, before any scheduler, executor, or notifier is constructed. Two engine owners on one database means two schedulers, provers, memory keepers, and self-healing sweeps writing the same rows, and no port or health check reveals it.
+
+- A refused launch exits with code `87` and names the holder as a process (`pid 4242 (a running fn serve)`) plus the remaining lease lifetime. It never prints a connection string, and it records `engine:database-claim-refused`.
+- The claim is a lease with a **90-second** lifetime, renewed every 30 seconds. A graceful stop hands it back first, ahead of the engine-lane teardown, so a `systemctl restart` following a clean `systemctl stop` is never refused by the lease its own predecessor still held. A `kill -9` never reaches that release, and the lease expires on its own inside the TTL.
+- The replacement process a supervising parent spawns for the dashboard's **System** restart may wait a short bounded window (10 seconds) for the exiting parent's lease, because that handover is expected. No other launch waits: a collision elsewhere is a real overlap, and sitting out a 90-second lease inside a `Restart=always` loop is an outage, not a retry.
+- Accept the overlap deliberately with `--allow-multiple-engines` or `FUSION_ALLOW_MULTIPLE_ENGINES=1`; that path records `engine:database-claim-waived`, so the overlap stays visible after the fact.
+- `fn dashboard --no-engine` starts no lanes, contends for nothing, and therefore claims nothing: an engine-less HTTP companion is never refused on this ground and keeps running beside the engine host.
+- The database is identified by `host:port/database` (or an embedded-cluster marker), so the claim follows the database and never the port. Two launches on different databases may share a host in peace; two pointed at one database collide even when they bind different ports - which is exactly the shape that used to boot silently.
+
 #### Restart, supervision, and exit status
 
 `POST /api/system/restart` schedules the same graceful shutdown the dashboard **System** panel uses and answers `202` when it was scheduled. A `409` means this launch cannot restart itself and its text names the actual missing piece: an explicit `--no-supervise` launch, an unresolvable entry point, or a host with no restart wiring. `--supervise` and `--no-supervise` are compatibility flags; they do not decide the outcome.
@@ -599,7 +617,7 @@ fn serve --interactive
 
 | Option | Description |
 |---|---|
-| `--port`, `-p` | Port for the API server (default `4040`). |
+| `--port`, `-p` | Port for the API server (default `4040`). A port you name is a promise — busy means exit `87` naming its holder, never a random port. |
 | `--host` | Host to bind (default `127.0.0.1`, localhost only). Pass `0.0.0.0` to expose on all interfaces. |
 | `--paused` | Start with engine paused (automation disabled). |
 | `--interactive` | Interactive port selection. |
@@ -641,7 +659,7 @@ fn daemon [--port <port>] [--host <host>] [--token <token>] [--paused] [--intera
 
 | Option | Description |
 |---|---|
-| `--port`, `-p` | Port for the daemon server (default: auto-assigned). |
+| `--port`, `-p` | Port for the daemon server (default: auto-assigned). An explicitly named port is a promise — busy means exit `87` naming its holder. |
 | `--host` | Host to bind (default `127.0.0.1`, localhost only). Pass `0.0.0.0` to expose on all interfaces. |
 | `--token` | Set a specific daemon token. If not provided, a random token is generated and printed. |
 | `--paused` | Start with engine paused (automation disabled). |
@@ -1808,6 +1826,7 @@ Subcommands: `search`, `install`, `get`.
 | `--dev` | `fn dashboard`, `fn desktop` |
 | `--no-auth` | `fn dashboard`, `fn desktop`, `fn chat` |
 | `--no-engine` | `fn dashboard` |
+| `--allow-multiple-engines` | `fn dashboard`, `fn serve`, `fn daemon` |
 | `--attach` | `fn task create` |
 | `--depends` | `fn task create` |
 | `--node` | `fn task create` |

@@ -71,6 +71,7 @@ If you already cloned without LFS, run `git lfs install` then `git lfs pull` to 
 pnpm local             # fast local dashboard/API + AI engine startup on a safe localhost port
 pnpm local --no-engine # fast local dashboard/API-only startup
 pnpm local --prebuild <none|client|full>  # local dashboard/API + AI engine startup with an explicit prebuild level
+pnpm local --port 4100  # bind exactly 4100, or refuse and name the process holding it
 pnpm dev               # source-mode CLI; dashboard gets a client-only prebuild, other commands skip it
 pnpm dev:watch         # dashboard + engine; gracefully restart runtime source after active agents drain
 FUSION_DEV_PREBUILD=full pnpm dev dashboard  # production-like full workspace prebuild
@@ -88,6 +89,14 @@ pnpm build:all         # full workspace build (includes desktop/mobile)
 pnpm verify:workspace  # deep opt-in verification: lint -> test:full -> build
 pnpm typecheck         # workspace typechecks
 ```
+
+<!--
+FNXC:PortPromise 2026-11-24-14:56 (RUFU-1166):
+`pnpm local` used to walk up from the port you named and print one warning line, so a developer starting a
+second instance could not tell which process had taken their port and a scripted launcher silently landed
+somewhere else. A typed --port now behaves like the promise the CLI surfaces make.
+-->
+`pnpm local` keeps the same port promise the CLI launch surfaces make: a port you name with `--port` is bound exactly, or the launcher stops and names the process holding it (a read-only `ss -ltnp` / `lsof` observation; it never kills anything). Without `--port` it still takes the first free port at or above `4050`, and `--allow-4040` remains the opt-in for the reserved operator port.
 
 ## Sharing a dev server (`pnpm dev --tunnel`)
 

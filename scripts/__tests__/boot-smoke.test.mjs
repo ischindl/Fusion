@@ -78,12 +78,13 @@ test("removeTempDir uses the provided maxRetries/retryDelayMs overrides", () => 
 test("boot plan overlaps independent preflight checks while retaining all smoke assertions", () => {
   for (const dataDir of ["cold", "warm"]) {
     const plan = createBootSmokePhasePlan({ attempt: 2, dataDir });
-    assert.deepEqual(plan.map((phase) => phase.name), ["help", "init", "serve", "shutdown"]);
+    assert.deepEqual(plan.map((phase) => phase.name), ["help", "init", "serve", "shutdown", "port-promise"]);
     assert.deepEqual(plan.map((phase) => phase.assertion), [
       "help-exits-0-and-mentions-serve",
       "init-settles-and-writes-project-marker",
       "health-200",
       "sigterm-delivered-and-clean-exit",
+      "occupied-explicit-port-exits-87",
     ]);
     assert.equal(plan.filter((phase) => phase.concurrency === "preflight").length, 2);
     assert.equal(plan.find((phase) => phase.name === "serve").attempt, 2);

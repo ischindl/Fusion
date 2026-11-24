@@ -27,6 +27,18 @@ export {
   normalizeSymbolLockKey,
   extractSymbolLockIdentity,
   symbolLocksConflict,
+  /*
+  FNXC:DatabaseEngineClaim 2026-11-24-11:13 (RUFU-1166):
+  The durable symbol-lock lease is the product's existing cross-process, fenced, TTL'd claim primitive, and
+  it is the only lease a launch surface may take on the database before engine lanes start. Exported here so
+  `claimDatabaseEngineExecution` in @fusion/engine consumes the SAME store-owned lease the scheduler uses,
+  rather than opening a second connection or growing a bespoke lease table (the anti-pattern that let a
+  second `store:open` provenance row appear per extra engine owner).
+  */
+  acquireSymbolLocksAsync,
+  renewSymbolLocksAsync,
+  releaseSymbolLocksAsync,
+  inspectSymbolLockConflictsAsync,
 } from "./task-store/symbol-locks.js";
 export {
   hasOwnDeclaredSymbols,

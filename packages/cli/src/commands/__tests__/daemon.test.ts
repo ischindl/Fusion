@@ -629,11 +629,33 @@ resolveCliPackageVersionInfo: vi.fn(() => ({ version: "0.0.0-test", isUnresolved
   registerGithubTrackingHook: vi.fn(),
 }));
 
+/*
+FNXC:DatabaseEngineClaim 2026-11-24-14:56 (RUFU-1166, code-review P0):
+The daemon answers the database engine claim at boot, so the harness answers it too and records what
+happens to the lease handle. The shared `teardownSequence` is the point: the P0 defect was not that the
+release was missing but that it sat behind the teardown that closes the store holding the lease, so a
+graceful restart was refused for up to the lease TTL. Ordering is the assertion, not the call.
+*/
+const { claimEngineExecutionMock, engineClaimReleaseMock, teardownSequence } = vi.hoisted(() => {
+  const sequence: string[] = [];
+  const release = vi.fn(async () => { sequence.push("claim-release"); });
+  return {
+    teardownSequence: sequence,
+    engineClaimReleaseMock: release,
+    claimEngineExecutionMock: vi.fn(async () => ({
+      disposition: "claimed",
+      symbol: "fusion:database-engine:test",
+      release,
+    })),
+  };
+});
+
 vi.mock("@fusion/engine", async (importOriginal) => {
   const { createCliEngineMock } = await import("../../test/mockCoreEngine");
   return createCliEngineMock(() => importOriginal<typeof import("@fusion/engine")>(), {
     createFusionAuthStorage: vi.fn(() => mocks.authStorage),
     createFusionModelRegistry: mocks.createFusionModelRegistryMock,
+    claimDatabaseEngineExecution: claimEngineExecutionMock,
     ProjectEngine: mocks.projectEngineCtor,
     ProjectEngineManager: vi.fn().mockImplementation(function (centralCore: any, options: any) {
     const engines = new Map<string, any>();
@@ -656,6 +678,7 @@ vi.mock("@fusion/engine", async (importOriginal) => {
       has: vi.fn((id: string) => engines.has(id)),
       ensureEngine: vi.fn(async (id: string) => engines.get(id)),
       stopAll: vi.fn(async () => {
+        teardownSequence.push("engine-stop");
         for (const engine of engines.values()) await engine.stop();
         engines.clear();
       }),
@@ -1007,6 +1030,26 @@ describe("runDaemon", () => {
     await runDaemon({});
     await triggerSignal("SIGINT");
     expect(process.exit).toHaveBeenCalledWith(130);
+  });
+
+  /*
+  FNXC:DatabaseEngineClaim 2026-11-24-14:56 (RUFU-1166, code-review P0):
+  The graceful-restart half of the one-engine-per-database promise. The claim is a 90-second lease and the
+  only thing that shortens it is the handle the guard returns, so a `systemctl restart` following a clean
+  `systemctl stop` used to be refused with exit 87 for up to a minute and a half - the daemon refusing to
+  start because its own predecessor still held the database. Release must therefore run BEFORE the
+  engine-manager teardown that closes the store the lease lives in, which is what the sequence asserts.
+  */
+  it("hands the database engine claim back before tearing the engine lanes down", async () => {
+    teardownSequence.length = 0;
+    await runDaemon({});
+    expect(claimEngineExecutionMock).toHaveBeenCalledTimes(1);
+    expect(engineClaimReleaseMock).not.toHaveBeenCalled();
+
+    await triggerSignal("SIGINT");
+
+    expect(engineClaimReleaseMock).toHaveBeenCalledTimes(1);
+    expect(teardownSequence).toEqual(["claim-release", "engine-stop"]);
   });
 
   it("auto-loads installed plugins during startup", async () => {

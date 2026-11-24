@@ -21,11 +21,15 @@ boot window and releases it just before the real server's app.listen():
 - All other /api/* requests get 503 JSON so in-flight app fetches fail cleanly
   instead of parsing HTML.
 
-Bind failures (e.g. port already in use) are soft: boot proceeds without the
-holding page and the existing app.listen EADDRINUSE fallback still applies.
+Bind failures (e.g. port already in use) are soft for a request that may legally land elsewhere:
+`--port 0` and the unspecified default. For an explicitly requested fixed port they are FATAL - see
+`strict` below - because the app.listen ephemeral fallback no longer applies to a promised port
+(RUFU-1166): the process exits 87 naming the holder instead of serving a port nobody configured.
 */
 import { createServer, type Server } from "node:http";
 import { formatMigrationProgress, type MigrationProgressEvent } from "@fusion/core";
+import { ExplicitPortInUseError, type PortSource } from "./port-request.js";
+import { resolvePortHolder, type PortHolderDeps } from "./port-holder.js";
 
 export interface MigrationHoldingServer {
   /** The actual bound port (useful when 0 was requested in tests). */
@@ -40,6 +44,23 @@ interface StartOptions {
   readonly port: number;
   readonly host: string;
   readonly log?: (message: string) => void;
+  /**
+   * FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+   * True when the caller was handed a fixed port the operator named. A bind failure then throws
+   * {@link ExplicitPortInUseError} rather than returning null, because the caller's promise cannot be
+   * honoured and the boot must not continue into a doomed listener.
+   */
+  readonly strict?: boolean;
+  /** Only consulted when `strict` is set, so the thrown error can name where the port came from. */
+  readonly portSource?: PortSource;
+  /*
+  FNXC:PortPromise 2026-11-24-13:58 (RUFU-1166, code-review P1):
+  Injectable socket-table reader, forwarded to {@link resolvePortHolder} on the strict branch. Production
+  leaves it unset and shells out to `ss`/`lsof`/`netstat` exactly as before; a test injects a stub so the
+  strict arm can be asserted without those binaries on PATH (CI containers legitimately lack them) and
+  without spending their probe timeout on every run.
+  */
+  readonly holderDeps?: PortHolderDeps;
 }
 
 /*
@@ -154,14 +175,26 @@ export async function startMigrationHoldingServer(
     res.end(renderHoldingPage());
   });
 
-  const bound = await new Promise<boolean>((resolve) => {
-    server.once("error", (error: NodeJS.ErrnoException) => {
-      options.log?.(`migration holding page not available (${error.code ?? error.message}); continuing boot without it`);
-      resolve(false);
-    });
-    server.listen(options.port, options.host, () => resolve(true));
+  const bindFailure = await new Promise<NodeJS.ErrnoException | null>((resolve) => {
+    server.once("error", (error: NodeJS.ErrnoException) => resolve(error));
+    server.listen(options.port, options.host, () => resolve(null));
   });
-  if (!bound) return null;
+  if (bindFailure) {
+    /*
+    FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+    Two different verdicts on one event, decided by whether a promise was broken. Soft for an ephemeral
+    or unnamed-default request - the boot proceeds and the real listener picks an available port. Fatal
+    for a promised one, and the holder comes from the OS socket table at this instant rather than from
+    anything cached earlier, because the whole point of the incident was that the holder changed
+    between observations.
+    */
+    if (options.strict) {
+      const holder = await resolvePortHolder({ port: options.port, host: options.host }, options.holderDeps);
+      throw new ExplicitPortInUseError(options.port, options.host, options.portSource ?? "flag", holder);
+    }
+    options.log?.(`migration holding page not available (${bindFailure.code ?? bindFailure.message}); continuing boot without it`);
+    return null;
+  }
 
   const address = server.address();
   const port = typeof address === "object" && address !== null ? address.port : options.port;

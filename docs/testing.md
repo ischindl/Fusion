@@ -140,7 +140,7 @@ Use the narrowest command that exercises the behavior you changed, then broaden 
 ```bash
 pnpm test              # gate suite + changed-only affected tests (bounded; never full-suite)
 pnpm test:gate         # the merge gate: curated engine-core suite + CI-shape test
-pnpm smoke:boot        # boot smoke: CLI --help + init marker + real serve /api/health
+pnpm smoke:boot        # boot smoke: CLI --help + init marker + real serve /api/health + explicit-port refusal
 pnpm smoke:pipeline    # opt-in, non-blocking real Git/PostgreSQL Coding pipeline smoke
 pnpm verify:fast       # TEST-FREE: static check:* gates + bootstrap + scoped typecheck/build + CLI build + dist migration-asset contract + boot smoke
 pnpm test:full         # full workspace suite — explicit opt-in only
@@ -148,6 +148,22 @@ pnpm lint              # lint all packages
 pnpm build             # build workspace packages (excludes desktop/mobile; skips unchanged plugins safely)
 pnpm verify:workspace  # deep opt-in verification: lint -> test:full -> build (NOT the merge gate)
 ```
+
+**Boot smoke also proves the port promise (RUFU-1166).** After `/api/health` answers on its ephemeral port,
+`scripts/boot-smoke.mjs` spawns a second `fn serve --port <that port>` and requires exit `87` with the
+refusal naming the port, and it fails if the output ever contains rebound wording (`using port N instead`,
+`switched to port N`). That is the symptom-level assertion for a defect that used to look like a successful
+boot: a refused explicit port rebound to `server.listen(0)`, kept serving on a random port, and started a
+second set of engine lanes against the same database. The refused process exits before it opens a store, so
+the phase costs one CLI startup rather than a boot, and the port it tests is the ephemeral port the attempt
+already requested from the OS — the guard never binds or touches the reserved operator port. The phase list is
+`createBootSmokePhasePlan`, and `scripts/__tests__/boot-smoke.test.mjs` pins the assertion names, so a new
+boot assertion belongs in both places. The unit-level tables live in
+`packages/cli/src/commands/__tests__/port-request.test.ts` (precedence, refusal, `--port 0`, prompt),
+`packages/cli/src/commands/__tests__/port-holder.test.ts` (the `ss`/`lsof`/`netstat`+`tasklist` parsers and
+the honest `null` when no tool answers), and `packages/engine/src/project/__tests__/database-engine-claim.test.ts`
+(the claim's decision table over an injected lease backend, including the refuse-open shapes).
+
 
 ### Normal-test pre-gate diagnostics
 

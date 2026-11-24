@@ -521,7 +521,9 @@ PR:
 Options:
   --project, -P <name>       Target a specific project (bypasses CWD detection); the reserved
                              value @default targets the project named by fn project set-default
-  --port, -p <port>          Dashboard/serve port (default: 4040)
+  --port, -p <port>          Dashboard/serve port (default: 4040). A port you name is a promise: if it is
+                             already held, the launch stops with an error naming the holder instead of
+                             silently serving another port. Use --port 0 to let the OS choose.
   --host <host>              Serve host (default: 127.0.0.1 — localhost only; pass 0.0.0.0 to expose)
   --token <token>            Dashboard/daemon bearer token. Default: $FUSION_DASHBOARD_TOKEN, $FUSION_DAEMON_TOKEN, or auto-generated.
   --no-auth                  Disable bearer-token auth for dashboard/desktop/serve (local-only; not recommended on 0.0.0.0)
@@ -529,6 +531,12 @@ Options:
   --paused                   Start with engine paused (automation disabled)
   --dev                      Start dashboard in development mode
   --no-engine                Start dashboard only (no AI engine)
+  --allow-multiple-engines     Waive the one-engine-per-database guard on dashboard/serve/daemon. By
+                             default a second engine-capable launch against a database another process
+                             already owns stops with exit 87, because two lane sets mean two schedulers,
+                             provers, memory keepers and self-healing sweeps writing one board. Use only
+                             where that overlap is deliberate; it is recorded as
+                             engine:database-claim-waived. Env equivalent: FUSION_ALLOW_MULTIPLE_ENGINES=1
   --supervise                (default) Run with auto-restart on crash and System-panel restart support
   --no-supervise             Run the dashboard without the supervising parent process
   --lang <locale>            Terminal-UI locale for this run (en, zh-CN, zh-TW, fr, es, ko, pt-BR); the browser dashboard resolves its own language
@@ -1013,16 +1021,28 @@ export async function main() {
           initNativePatch();
         }
 
-        const portIdx = args.indexOf("--port");
-        const portIdxShort = args.indexOf("-p");
-        const pi = portIdx !== -1 ? portIdx : portIdxShort;
-        const port = pi !== -1 ? parseInt(args[pi + 1], 10) : 4040;
+        /*
+        FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+        This parse site used to collapse "the operator typed `--port 4040`" and "nobody typed anything"
+        into the same number 4040, so the promise was unrecoverable by the time `runDashboard` bound. The
+        intent is computed HERE - flag presence, `PORT`, the restart-respawn marker, the host - and
+        threaded down; `port` is then derived from it so the two can never disagree, and a garbage flag
+        value is refused instead of reaching `app.listen(NaN)`.
+        */
+        // FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166): Deliberate dynamic import: the port-intent table and
+        // the holder read are only reached on the three engine-owning launch paths, and bin.ts stays lean for
+        // every other `fn` invocation (RUFU-537's bundle rule). The await cost is one module load on a path
+        // that is about to boot a server anyway. FNXC:PortPromise 2026-11-24-13:58: the argv read itself moved
+        // into parseLaunchPortIntent so the wiring (respawn marker, flag-vs-default) is one testable function
+        // shared by all three surfaces instead of three copies that can drift.
+        const { parseLaunchPortIntent, rejectInvalidPortFlag } = await import("./commands/port-request.js");
+        const { intent: dashPortIntent, rawFlagValue: dashPortFlag, host } = parseLaunchPortIntent("dashboard", args);
+        rejectInvalidPortFlag("dashboard", dashPortFlag, dashPortIntent);
+        const port = dashPortIntent.requested;
         const paused = args.includes("--paused");
         const dev = args.includes("--dev");
         const noEngine = args.includes("--no-engine");
         const interactive = args.includes("--interactive");
-        const dashHostIdx = args.indexOf("--host");
-        const host = dashHostIdx !== -1 && dashHostIdx + 1 < args.length ? args[dashHostIdx + 1] : undefined;
         const noAuth = args.includes("--no-auth");
         const dashTokenIdx = args.indexOf("--token");
         const token = dashTokenIdx !== -1 && dashTokenIdx + 1 < args.length ? args[dashTokenIdx + 1] : undefined;
@@ -1050,47 +1070,58 @@ export async function main() {
         }
         if (supervise) {
           const { runDashboardSupervised } = await import("./commands/dashboard.js");
-          await runDashboardSupervised(port);
+          await runDashboardSupervised(port, { portIntent: dashPortIntent, paused, dev, noEngine, interactive, host, noAuth, token, lang, allowMultipleEngines: args.includes("--allow-multiple-engines") });
         } else {
-          await runDashboard(port, { paused, dev, noEngine, interactive, host, noAuth, token, lang });
+          await runDashboard(port, { paused, dev, noEngine, interactive, host, noAuth, token, lang, portIntent: dashPortIntent, allowMultipleEngines: args.includes("--allow-multiple-engines") });
         }
         break;
       }
 
       case "serve": {
-        const portIdx = args.indexOf("--port");
-        const portIdxShort = args.indexOf("-p");
-        const pi = portIdx !== -1 ? portIdx : portIdxShort;
-        const port = pi !== -1 ? parseInt(args[pi + 1], 10) : 4040;
+        /*
+        FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+        Same rule as dashboard: `PORT` is an inbound request (it is how a container names its own listen
+        port), so it makes the port a promise too, and the precedence flag > env > default is decided once
+        in parsePortIntent instead of being re-derived inside `runServe`.
+        */
+        // FNXC:PortPromise 2026-11-24-13:58 (RUFU-1166): shared argv read, dynamically imported for the same
+        // bundle-lean rule as the dashboard case above.
+        const { parseLaunchPortIntent, rejectInvalidPortFlag } = await import("./commands/port-request.js");
+        const { intent: servePortIntent, rawFlagValue: servePortFlag, host } = parseLaunchPortIntent("serve", args);
+        rejectInvalidPortFlag("serve", servePortFlag, servePortIntent);
+        const port = servePortIntent.requested;
         const paused = args.includes("--paused");
         const interactive = args.includes("--interactive");
-        const hostIdx = args.indexOf("--host");
-        const host = hostIdx !== -1 && hostIdx + 1 < args.length ? args[hostIdx + 1] : undefined;
         const daemon = args.includes("--daemon");
         // FNXC:ServeSecureByDefault 2026-07-26-17:00: `fn serve` is authenticated by
         // default; `--no-auth` is the explicit local-trust opt-out (mirrors dashboard).
         const noAuth = args.includes("--no-auth");
         const project = getFlagValue(args, "--project");
         const noAutoRegister = args.includes("--no-auto-register");
-        await runServe(port, { paused, interactive, host, daemon, noAuth, project, noAutoRegister });
+        await runServe(port, { paused, interactive, host, daemon, noAuth, project, noAutoRegister, portIntent: servePortIntent, allowMultipleEngines: args.includes("--allow-multiple-engines") });
         break;
       }
 
       case "daemon": {
-        const portIdx = args.indexOf("--port");
-        const portIdxShort = args.indexOf("-p");
-        const pi = portIdx !== -1 ? portIdx : portIdxShort;
-        const port = pi !== -1 ? parseInt(args[pi + 1], 10) : 0;
+        /*
+        FNXC:PortPromise 2026-11-24-11:13 (RUFU-1166):
+        The daemon's default is 0 - deliberately ephemeral, and it stays ephemeral - but a number the
+        operator typed by hand is a promise on this surface exactly as it is on the other two.
+        */
+        // FNXC:PortPromise 2026-11-24-13:58 (RUFU-1166): shared argv read, dynamically imported for the same
+        // bundle-lean rule as the dashboard case above.
+        const { parseLaunchPortIntent, rejectInvalidPortFlag } = await import("./commands/port-request.js");
+        const { intent: daemonPortIntent, rawFlagValue: daemonPortFlag, host } = parseLaunchPortIntent("daemon", args);
+        rejectInvalidPortFlag("daemon", daemonPortFlag, daemonPortIntent);
+        const port = daemonPortIntent.requested;
         const paused = args.includes("--paused");
         const interactive = args.includes("--interactive");
-        const hostIdx = args.indexOf("--host");
-        const host = hostIdx !== -1 && hostIdx + 1 < args.length ? args[hostIdx + 1] : undefined;
         const tokenIdx = args.indexOf("--token");
         const token = tokenIdx !== -1 && tokenIdx + 1 < args.length ? args[tokenIdx + 1] : undefined;
         const tokenOnly = args.includes("--token-only");
         const project = getFlagValue(args, "--project");
         const noAutoRegister = args.includes("--no-auto-register");
-        await runDaemon({ port, paused, interactive, host, token, tokenOnly, project, noAutoRegister });
+        await runDaemon({ port, paused, interactive, host, token, tokenOnly, project, noAutoRegister, portIntent: daemonPortIntent, allowMultipleEngines: args.includes("--allow-multiple-engines") });
         break;
       }
 

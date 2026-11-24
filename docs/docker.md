@@ -280,6 +280,23 @@ docker run --rm \
 
 ## Notes
 
+### A named port is a promise (RUFU-1166)
+
+`docker run -p 4040:4040 … fusion dashboard --port 4040` names the port twice, and both names are now
+promises: if the container's own `4040` is already taken, the container exits with code `87` and prints the
+process holding the port instead of quietly booting on a random one. That is a deliberate change from the
+previous behaviour, where the bind failure rebound to `server.listen(0)` — the container reported healthy,
+`/api/health` answered, and a second set of engine lanes came up against the same Postgres while the old
+listener kept serving the host's `4040`.
+
+- `PORT=…` in the environment counts as a named request too (it is how a container names its own listen port),
+  so it is refused the same way rather than being treated as a hint.
+- Unnamed launches are unchanged: the default `4040` still rebinds when busy, and `--port 0` (or an unset port
+  for `fn daemon`) still asks the OS for any free port.
+- To keep a container that must not fail on a busy port, resolve the port at runtime and pass it explicitly,
+  or run `fn daemon` without `--port` and publish the OS-assigned port.
+- Nothing in Fusion signals, kills, or replaces the holder it names; the operator decides.
+
 - The container runs as the non-root `node` user.
 - The builder stage runs `pnpm build` with `NODE_OPTIONS=--max-old-space-size=6144`. The dashboard's
   `vite build` exceeds V8's default old-space on a stock Docker Desktop VM and aborts the image build
