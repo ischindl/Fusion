@@ -4847,6 +4847,13 @@
       "description": "Esta tarjeta está planificada e inactiva, pero su paso a trabajo en curso sigue siendo rechazado, así que permanece donde está hasta que se libere un hueco.",
       "suggestedAction": "Revisa qué ocupa la columna de trabajo en curso y su límite, o mueve la tarjeta tú mismo.",
       "descriptionWithFacts": "{{facts}} Esta tarjeta está planificada e inactiva, así que permanece donde está hasta que se libere un puesto.",
+      "badgeNeutral": "Esperando para entrar en trabajo en curso",
+      "headlineGate": "Esperando en la barrera {{gate}} ({{waited}})",
+      "headlineGateUnspecified": "Esperando en la barrera {{gate}}",
+      "descriptionGateHoldersUnrecorded": "La barrera {{gate}} rechazó el paso de esta tarjeta a trabajo en curso y no informó de ningún ocupante.",
+      "descriptionGateHoldersEmpty": "La barrera {{gate}} rechazó el paso de esta tarjeta a trabajo en curso y ninguna tarjeta está registrada como ocupante de lo que necesita.",
+      "descriptionGateWithHolders": "La barrera {{gate}} rechazó el paso de esta tarjeta a trabajo en curso. Ocupado por {{holders}}.",
+      "suggestedActionGate": "Abre el historial de esta tarjeta: la entrada que la barrera {{gate}} escribió ahí dice qué está esperando.",
       "facts": {
         "noLimit": "No se consultó ningún grupo de capacidad para esta espera.",
         "limitOnly": "El límite de {{limit}} en {{pool}} está completo.",

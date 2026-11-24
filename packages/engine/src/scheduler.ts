@@ -60,7 +60,7 @@ import { resolveProjectColumnsForRoles, resolveWorkflowIrForTask, resolveWorkflo
 import type { WorkflowIr, WorkflowIrV2, WorkflowSelectionCache } from "@fusion/core";
 import type { ColumnRoleTraitFlags } from "@fusion/core";
 
-import { checkAndRecordUnplannedExecutionBlock, runHoldReleaseSweep, isUnplannedForExecution, type SlotReservation, type HoldReleasePass } from "./execution/hold-release.js";
+import { checkAndRecordUnplannedExecutionBlock, runHoldReleaseSweep, isUnplannedForExecution, type SlotReservation, type HoldReleasePass, refuseReservation } from "./execution/hold-release.js";
 import { evaluateParkedAgentTaskLink } from "./agents/task-agent-sync.js";
 import { decideMissionSymbolAdmission, resolveMissionFeatureForTask } from "./missions/mission-symbol-admission.js";
 import { computeRecoveryDecision, formatDelay, MAX_RECOVERY_RETRIES } from "./healing/recovery-policy.js";
@@ -1095,6 +1095,27 @@ function computeConcurrencyGateDiagnostic(params: {
     // U6: additive only — present when flag-ON, omitted otherwise.
     ...(params.perColumnGates ? { perColumnGates: params.perColumnGates } : {}),
   };
+}
+
+/*
+FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+The cards standing in the way of a concurrency refusal, read off the SAME diagnostic that produced its History
+sentence, so the stall episode and that sentence can never name different people. Unioned over EVERY binding
+rather than narrowed to the first: when `maxConcurrent` and the semaphore bind together, naming only one gate's
+occupants would list some of the cards in the way and silently drop the rest, a partial claim dressed as a
+complete one.
+
+`undefined` when nothing binds is a refusal and not an oversight: a diagnostic with no binding gate has no
+occupant set that caused anything, and answering `[]` there would assert "full at zero occupancy" — the exact
+conflation RUFU-372 names, where an empty list means a genuine limit-0 refusal and absence means unrecorded.
+*/
+function concurrencyHolders(diagnostic: ConcurrencyGateDiagnostic): string[] | undefined {
+  if (diagnostic.bindingGates.length === 0) return undefined;
+  const ids = new Set<string>();
+  for (const gate of diagnostic.bindingGates) {
+    for (const id of diagnostic.holders[gate] ?? []) ids.add(id);
+  }
+  return ids.size > 0 ? [...ids] : undefined;
 }
 
 export function formatConcurrencyLimitReason(diagnostic: ConcurrencyGateDiagnostic): string {
@@ -3631,7 +3652,7 @@ export class Scheduler {
               // live read); the refusal marker re-reads the SAME fact, so forward the pass and the
               // recorder's read becomes a memo hit instead of a second PROMPT.md round trip.
               await checkAndRecordUnplannedExecutionBlock(this.store, task, guardIr!, pass);
-              return null;
+              return refuseReservation(pass, task.id, { gate: "unplanned-for-execution" });
             }
           } catch {
             // IR resolution failure: fall through to the filesystem/other guards below,
@@ -3661,7 +3682,7 @@ export class Scheduler {
               action: `queued — unmet dependencies: ${unmetDeps.join(", ")}`,
             });
             this.options.onBlocked?.(task, unmetDeps);
-            return null;
+            return refuseReservation(pass, task.id, { gate: "unmet-dependencies" });
           }
 
           if (this.options.missionStore && task.sliceId) {
@@ -3681,7 +3702,7 @@ export class Scheduler {
               if (missionBlocked) {
                 await this.store.updateTask(task.id, { status: "queued" });
                 await this.logDispatchQueuedReason(task.id, "queued — mission is blocked");
-                return null;
+                return refuseReservation(pass, task.id, { gate: "mission-blocked" });
               }
             } catch (err: unknown) {
               const errorMessage = err instanceof Error ? err.message : String(err);
@@ -3725,7 +3746,7 @@ export class Scheduler {
                 nextRecoveryAt: null,
               });
               await this.store.logEntry(task.id, message, validation.reason);
-              return null;
+              return refuseReservation(pass, task.id, { gate: "filesystem-validation" });
             }
             const attempt = decision.nextState.recoveryRetryCount ?? MAX_RECOVERY_RETRIES;
             await this.store.updateTask(task.id, {
@@ -3739,7 +3760,7 @@ export class Scheduler {
               `Task retained in ${task.column} for in-place specification repair — filesystem validation failed (attempt ${attempt}/${MAX_RECOVERY_RETRIES} in ${formatDelay(decision.delayMs)})`,
               validation.reason,
             );
-            return null;
+            return refuseReservation(pass, task.id, { gate: "filesystem-validation" });
           }
 
           if (typeof this.store.getTasksDir === "function") {
@@ -3782,7 +3803,7 @@ export class Scheduler {
                   nextRecoveryAt: null,
                 });
                 await this.store.logEntry(task.id, error, staleness.reason);
-                return null;
+                return refuseReservation(pass, task.id, { gate: "spec-staleness" });
               }
               const stalenessAttempt = stalenessDecision.nextState.recoveryRetryCount ?? MAX_RECOVERY_RETRIES;
               await this.store.updateTask(task.id, {
@@ -3796,7 +3817,7 @@ export class Scheduler {
                 `Task retained in ${task.column} for in-place specification repair — specification is stale (attempt ${stalenessAttempt}/${MAX_RECOVERY_RETRIES} in ${formatDelay(stalenessDecision.delayMs)})`,
                 staleness.reason,
               );
-              return null;
+              return refuseReservation(pass, task.id, { gate: "spec-staleness" });
             }
           }
 
@@ -3812,7 +3833,7 @@ export class Scheduler {
               await this.store.updateTask(task.id, { status: "queued" });
               await this.logDispatchQueuedReason(task.id, "queued — user paused (manual move to todo)");
             }
-            return null;
+            return refuseReservation(pass, task.id, { gate: "stale-snapshot" });
           }
           let observedOverlapBlockedBy = freshTask.overlapBlockedBy ?? null;
 
@@ -3828,7 +3849,7 @@ export class Scheduler {
               await agents.handoffTaskToWorkflowExecutor(ownerId, task.id, undefined, { requireUnavailableOwner: true });
             }
             // The handoff emits task:updated. Admit only a fresh pass, never the stale assigned snapshot.
-            return null;
+            return refuseReservation(pass, task.id, { gate: "assignee-unavailable" });
           }
 
           if (freshTask.checkedOutBy && this.options.leaseManager) {
@@ -3848,7 +3869,7 @@ export class Scheduler {
               await this.options.leaseManager.reconcileLeaseRow(freshTask.id);
               await this.store.updateTask(freshTask.id, { status: "queued" });
               await this.logDispatchQueuedReason(freshTask.id, "queued — checkout lease recovery blocked dispatch");
-              return null;
+              return refuseReservation(pass, task.id, { gate: "checkout-lease-recovery" });
             }
           }
 
@@ -3875,11 +3896,11 @@ export class Scheduler {
           }
           if (latestSettings.globalPause) {
             schedulerLog.log(`Task ${task.id} dispatch aborted — globalPause became active mid-pass`);
-            return null;
+            return refuseReservation(pass, task.id, { gate: "global-pause" });
           }
           if (latestSettings.enginePaused) {
             schedulerLog.log(`Task ${task.id} dispatch aborted — enginePaused became active mid-pass`);
-            return null;
+            return refuseReservation(pass, task.id, { gate: "engine-pause" });
           }
 
           let effectiveNode = resolveEffectiveNode(freshTask, settings);
@@ -3899,7 +3920,7 @@ export class Scheduler {
                 schedulerLog.log(`Task ${task.id} dispatch blocked — ${nodeValidation.reason}`);
                 await this.store.logEntry(task.id, nodeValidation.reason);
               }
-              return null;
+              return refuseReservation(pass, task.id, { gate: "node-routing" });
             }
             this.wasNodeDispatchValidationBlocked.delete(task.id);
           }
@@ -3959,7 +3980,7 @@ export class Scheduler {
                     schedulerLog.warn(`Task ${task.id} failed to emit node:handoff:parked audit: ${error instanceof Error ? error.message : String(error)}`);
                   }
                 }
-                return null;
+                return refuseReservation(pass, task.id, { gate: "node-handoff-park" });
               }
 
               await this.store.logEntry(task.id, `Owning-node handoff applied: ${handoffDecision.reason}`);
@@ -4021,7 +4042,7 @@ export class Scheduler {
                   schedulerLog.log(`Task ${task.id} dispatch blocked — ${decision.reason}`);
                   await this.store.logEntry(task.id, decision.reason);
                 }
-                return null;
+                return refuseReservation(pass, task.id, { gate: "node-unavailable" });
               }
               this.wasNodeBlocked.delete(task.id);
               if (decision.fallbackToLocal) {
@@ -4054,7 +4075,7 @@ export class Scheduler {
               const settleAgeMs = Number.isFinite(movedAtMs) ? Math.max(0, Date.now() - movedAtMs) : dispatchSettleMs;
               if (settleAgeMs < dispatchSettleMs) {
                 schedulerLog.log(`Task ${task.id} was engine-requeued ${settleAgeMs}ms ago — waiting ${dispatchSettleMs}ms settle window before redispatch`);
-                return null;
+                return refuseReservation(pass, task.id, { gate: "oscillation-settle" });
               }
               this.recentEngineTodoRequeues.delete(task.id);
             }
@@ -4103,7 +4124,7 @@ export class Scheduler {
               },
             }, { log: schedulerLog });
             schedulerLog.warn(`Task ${task.id} auto-paused after dispatch oscillation threshold ${dispatchOscillationThreshold} was exceeded (${nextDispatchStormCount} cycles)`);
-            return null;
+            return refuseReservation(pass, task.id, { gate: "dispatch-oscillation" });
           }
 
           /*
@@ -4130,7 +4151,7 @@ export class Scheduler {
             }
             await this.store.updateTask(task.id, { status: "queued", blockedBy: null });
             await this.logDispatchQueuedReason(task.id, `queued — mission lineage blocked: ${missionAdmission.reason}`);
-            return null;
+            return refuseReservation(pass, task.id, { gate: "mission-lineage" });
           }
 
           if (settings.groupOverlappingFiles && missionAdmission.kind === "coarse-fallback") {
@@ -4146,7 +4167,15 @@ export class Scheduler {
                   action: `queued — waiting for ${overlapLease.kind} file-scope lease ${overlapLease.id} (column=${overlapLease.column}, lease=${overlapLease.kind})`,
                 });
                 await this.rollbackRunningAgentsForQueuedTodoTask(task.id);
-                return null;
+                /*
+                FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+                This is the branch the whole card was measured from. It already named `overlapLease.id` in the
+                card's own History line, so the holder is forwarded rather than invented, and NO occupancy is:
+                this gate arbitrates a lease over files, has no count of anything, and must not be reported with
+                another gate's numbers. Until now the sweep had nothing to read here and labelled the refusal
+                "a slot was found but the move was refused", then stapled the pool's 3-of-10 sample to it.
+                */
+                return refuseReservation(pass, task.id, { gate: "file-scope-lease", holders: [overlapLease.id] });
               }
 
               if (observedOverlapBlockedBy) {
@@ -4271,7 +4300,29 @@ export class Scheduler {
               : `queued — higher-priority lifecycle admission started: task=${admittedTaskId}`;
             await this.store.updateTask(task.id, { status: "queued" });
             await this.logDispatchQueuedReason(task.id, reason);
-            return null;
+            /*
+            FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+            Two different verdicts share this branch and the sentence above already picks between them, so the
+            forwarded gate does too: `exhausted` means a concurrency gate is at its limit, while a defined
+            `admittedTaskId` means this card LOST the slot to a higher-priority admission. The second is not a
+            capacity shortage and must never be reported as one — the same two-shapes-one-label defect RUFU-372
+            removed from the audit row, arriving one level down.
+
+            Holders are forwarded, counts deliberately are NOT, and that asymmetry is the point. The holder set
+            `computeConcurrencyGateDiagnostic` was just built from is the answer to "who is in my way", and it is
+            already in the History sentence. The `used`/`limit` figures are not forwarded because the diagnostic
+            reports up to THREE independent limits (`maxConcurrent`, `maxWorktrees`, `semaphore`) and any number of
+            them can bind at once — collapsing three measurements into the episode's single occupants/limit pair
+            would pick one and present it as the refusal's number, which is this card's defect wearing a
+            different hat. The full per-gate breakdown stays where it is complete: the card's History line.
+            */
+            return refuseReservation(pass, task.id, exhausted
+              ? {
+                  gate: "concurrency-limit",
+                  ...(concurrencyHolders(freshDiagnostic) !== undefined
+                    ? { holders: concurrencyHolders(freshDiagnostic) } : {}),
+                }
+              : { gate: "higher-priority-admission", holders: [admittedTaskId as string] });
           }
 
           // admitNext acquired and registered the host slot atomically with the
@@ -4305,7 +4356,11 @@ export class Scheduler {
                   task.id,
                   `queued — symbol contention: symbol=${conflict?.symbolKey ?? "unknown"} holder=${conflict?.ownerTaskId ?? "unknown"}`,
                 );
-                return null;
+                return refuseReservation(pass, task.id, {
+                  gate: "symbol-contention",
+                  // The symbol owner this branch already printed to History; absent when the conflict named none.
+                  ...(conflict?.ownerTaskId ? { holders: [conflict.ownerTaskId] } : {}),
+                });
               }
               acquiredSymbols = missionAdmission.symbols;
               await this.store.logEntry(task.id, `symbol-lock admission acquired: ${missionAdmission.symbols.join(", ")}`);

@@ -4847,6 +4847,13 @@
       "description": "Cette carte est planifiée et inactive, mais son passage en cours de réalisation continue d'être refusé ; elle reste en place jusqu'à la libération d'une place.",
       "suggestedAction": "Vérifiez ce qui occupe la colonne en cours de réalisation et sa limite, ou déplacez vous-même la carte.",
       "descriptionWithFacts": "{{facts}} Cette carte est planifiée et inactive ; elle reste donc en place jusqu'à la libération d'une place.",
+      "badgeNeutral": "En attente d'entrée en travail en cours",
+      "headlineGate": "En attente à la barrière {{gate}} ({{waited}})",
+      "headlineGateUnspecified": "En attente à la barrière {{gate}}",
+      "descriptionGateHoldersUnrecorded": "La barrière {{gate}} a refusé le passage de cette carte en travail en cours et n'a signalé aucun détenteur.",
+      "descriptionGateHoldersEmpty": "La barrière {{gate}} a refusé le passage de cette carte en travail en cours et aucune carte n'est enregistrée comme détenant ce dont elle a besoin.",
+      "descriptionGateWithHolders": "La barrière {{gate}} a refusé le passage de cette carte en travail en cours. Détenu par {{holders}}.",
+      "suggestedActionGate": "Ouvrez l'historique de cette carte : l'entrée écrite par la barrière {{gate}} indique ce qu'elle attend.",
       "facts": {
         "noLimit": "Aucun réservoir de capacité n'a été consulté pour cette attente.",
         "limitOnly": "La limite de {{limit}} pour {{pool}} est atteinte.",

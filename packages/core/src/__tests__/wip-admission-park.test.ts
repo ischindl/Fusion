@@ -425,3 +425,250 @@ describe("formatWipAdmissionStallWait", () => {
     expect(wipAdmissionStallAgeMs(episode, Date.parse("2026-11-01T00:00:00.000Z"))).toBe(0);
   });
 });
+
+/*
+FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+Which gate refused, and only that gate's numbers. Measured on one real card: it sat `todo/queued` for 2 d 20 h
+through 159 refusals, and every episode recorded `occupants: 3, limit: 10` beside a code claiming the move was
+refused AFTER a slot was found, while the card's own history line said it was waiting for a file-scope lease.
+The refusal was real; the attribution was invented downstream. These tests pin the repaired rule: a refusal
+names the gate that authored it, and occupancy may sit beside a refusal only when that gate measured it.
+*/
+describe("reservation-gate-refused — a named gate's verdict reaches the episode", () => {
+  it("is a registered code, ranked where its sibling arm sits so the label cannot flicker", async () => {
+    const mod = await import("../tasks/wip-admission-park.js");
+    expect(mod.WIP_ADMISSION_STALL_CODES).toContain("reservation-gate-refused");
+    expect(mod.WIP_ADMISSION_GATE_SPECIFICITY["reservation-gate-refused"])
+      .toBe(mod.WIP_ADMISSION_GATE_SPECIFICITY["move-rejected-or-no-slot"]);
+    // A measured full column still outranks an unmeasured reservation refusal.
+    expect(mod.WIP_ADMISSION_GATE_SPECIFICITY["reservation-gate-refused"])
+      .toBeLessThan(mod.WIP_ADMISSION_GATE_SPECIFICITY["downstream-full"]);
+  });
+
+  it("keeps a two-day wait's age when the gate it names gets corrected", () => {
+    // The relabelling this card exists to enable must not restart the clock, which is why the gate is not in
+    // the signature: RUFU-442's regression was a bound whose identity changed on every cycle.
+    const first = wipAdmissionStallWrite(undefined, observation({
+      code: "reservation-gate-refused",
+      gate: "file-scope-lease",
+      heldBy: ["RUFU-372"],
+    }), NOW - 48 * HOUR)!;
+    const corrected = wipAdmissionStallWrite(first, observation({
+      code: "reservation-gate-refused",
+      gate: "dispatch-oscillation",
+    }), NOW)!;
+    expect(corrected.firstAt).toBe(first.firstAt);
+    expect(corrected.stallCount).toBe(2);
+    expect(corrected.gate).toBe("dispatch-oscillation");
+  });
+
+  it("records the gate the refusing branch named", () => {
+    const episode = wipAdmissionStallWrite(undefined, observation({
+      code: "reservation-gate-refused",
+      gate: "file-scope-lease",
+      heldBy: ["RUFU-372"],
+    }), NOW)!;
+    expect(episode.gate).toBe("file-scope-lease");
+    expect(readWipAdmissionStallEpisode({ [WIP_ADMISSION_STALL_METADATA_KEY]: episode })?.gate)
+      .toBe("file-scope-lease");
+  });
+});
+
+describe("occupancy belongs only to the gate that measured it", () => {
+  /*
+  The guard is parameterized over the CLOSED gate vocabulary rather than written for the file-scope lease,
+  because the defect was never "the lease gate happened to get numbers": it was that any gate's silence was
+  answered with the pool's arithmetic. A test naming one gate would let the next gate re-inherit them.
+  */
+  const NON_CAPACITY_GATES = [
+    "unplanned-for-execution", "unmet-dependencies", "mission-blocked", "mission-lineage",
+    "filesystem-validation", "file-scope-lease", "spec-staleness", "stale-snapshot",
+    "assignee-unavailable", "checkout-lease-recovery", "global-pause", "engine-pause",
+    "node-routing", "node-handoff-park", "node-unavailable", "oscillation-settle",
+    "dispatch-oscillation", "symbol-contention", "higher-priority-admission", "unknown",
+  ] as const;
+
+  it.each([...NON_CAPACITY_GATES])("drops every occupancy for gate=%s", (gate) => {
+    const episode = wipAdmissionStallWrite(undefined, observation({
+      code: "reservation-gate-refused",
+      gate,
+      // What the collapsing label used to staple on: the pool's sample, from a pass that had concluded ROOM.
+      poolId: "builtin:coding:in-progress",
+      occupants: 3,
+      limit: 10,
+    }), NOW)!;
+    expect(episode.gate).toBe(gate);
+    expect(episode.occupants).toBeUndefined();
+    expect(episode.limit).toBeUndefined();
+    /*
+    The pool IDENTITY goes too, not just the two counts. A `poolId` beside a refusal tells a reader where to go
+    look for the blocker, and for a gate-named refusal the blocker is not in that pool — it is a lease, a symbol
+    lock, a dependency, or a pause. RUFU-372's honest-absence rule exists so that "nothing was consulted" and
+    "consulted and empty" stay different claims; `poolId` with no counts is a third shape that is neither, and a
+    card that reads "builtin:coding … (no numbers)" still sends the operator to the wrong place.
+    */
+    expect(episode.poolId).toBeUndefined();
+    expect(episode.code).toBe("reservation-gate-refused");
+  });
+
+  it.each(["downstream-full", "column-capacity", "move-rejected-or-no-slot"] as const)(
+    "keeps the pool's own counts for the capacity-shaped verdict %s",
+    (code) => {
+      const episode = wipAdmissionStallWrite(undefined, observation({
+        code,
+        poolId: "builtin:coding:in-progress",
+        occupants: 10,
+        limit: 10,
+      }), NOW)!;
+      expect(episode.occupants).toBe(10);
+      expect(episode.limit).toBe(10);
+    },
+  );
+
+  it("keeps a holder set an authoring gate named beside an occupancy it dropped", () => {
+    // The holder came from the refusing branch, not from the pool, so it survives while the counts do not.
+    const episode = wipAdmissionStallWrite(undefined, observation({
+      code: "reservation-gate-refused",
+      gate: "file-scope-lease",
+      heldBy: ["RUFU-372"],
+      occupants: 3,
+      limit: 10,
+    }), NOW)!;
+    expect(episode.heldBy).toEqual(["RUFU-372"]);
+    expect(episode.occupants).toBeUndefined();
+  });
+
+  it("does not let a gate or a count bleed into the next observation of the same wait", () => {
+    const withGate = wipAdmissionStallWrite(undefined, observation({
+      code: "reservation-gate-refused",
+      gate: "file-scope-lease",
+      heldBy: ["RUFU-372"],
+    }), NOW)!;
+    // An observer that measured no gate reports no gate; the reader sees absence, not the stale claim.
+    // Past the refresh floor, so this is a refresh of one wait rather than a rejected duplicate write.
+    const plain = wipAdmissionStallWrite(withGate, observation({ code: "downstream-full", occupants: 10, limit: 10 }), NOW + WIP_ADMISSION_STALL_REFRESH_FLOOR_MS)!;
+    expect(plain.gate).toBeUndefined();
+    expect(plain.heldBy).toBeUndefined();
+    expect(plain.firstAt).toBe(withGate.firstAt);
+    expect(plain.occupants).toBe(10);
+  });
+
+  it("degrades an unrecognized gate to absent instead of guessing", () => {
+    const stored = {
+      code: "reservation-gate-refused",
+      gate: "made-up-gate",
+      signature: "s", nodeId: "parse", fromColumn: "todo", toColumn: "in-progress",
+      firstAt: new Date(NOW).toISOString(), lastAt: new Date(NOW).toISOString(), stallCount: 1,
+    };
+    expect(readWipAdmissionStallEpisode({ [WIP_ADMISSION_STALL_METADATA_KEY]: stored })?.gate).toBeUndefined();
+  });
+
+  it("`unknown` is a claim an authoring gate makes, never a value a read error invents", async () => {
+    const types = await import("../types.js");
+    expect(types.isWipRefusalGate("unknown")).toBe(true);
+    const stored = {
+      code: "reservation-gate-refused",
+      signature: "s", nodeId: "parse", fromColumn: "todo", toColumn: "in-progress",
+      firstAt: new Date(NOW).toISOString(), lastAt: new Date(NOW).toISOString(), stallCount: 1,
+    };
+    expect(readWipAdmissionStallEpisode({ [WIP_ADMISSION_STALL_METADATA_KEY]: stored })?.gate).toBeUndefined();
+  });
+});
+
+describe("the withheld reservation names its gate on the chip", () => {
+  const RESERVATION_REFUSED_SENTENCE
+    = "Waiting to enter work-in-progress: an admission gate refused the reservation; see the gate named on this card";
+
+  it("derives a stall for a reservation refusal that carries no capacity measurement at all", async () => {
+    // Aged past the escalation floor: the first hour of a withheld crossing stays off the chip by design.
+    const episode = wipAdmissionStallWrite(undefined, observation({
+      code: "reservation-gate-refused",
+      gate: "file-scope-lease",
+      heldBy: ["RUFU-372"],
+    }), NOW - 2 * HOUR)!;
+    const stall = await deriveTaskStallReason(
+      makeTask({ sourceMetadata: { [WIP_ADMISSION_STALL_METADATA_KEY]: episode } }),
+      ctx(),
+    );
+    expect(stall?.code).toBe("wip-admission-throttled");
+    expect(stall?.reason).toBe(RESERVATION_REFUSED_SENTENCE);
+    expect(stall?.refusalGate).toBe("file-scope-lease");
+    // The pool never refused this card, so no pool number may ride along to the chip.
+    expect(stall?.capacityOccupants).toBeUndefined();
+    expect(stall?.capacityLimit).toBeUndefined();
+  });
+
+  it("names no gate for a capacity-shaped wait, so the slot wording stays", async () => {
+    const episode = wipAdmissionStallWrite(undefined, observation({
+      code: "downstream-full", poolId: "p", occupants: 10, limit: 10,
+    }), NOW - 2 * HOUR)!;
+    const stall = await deriveTaskStallReason(
+      makeTask({ sourceMetadata: { [WIP_ADMISSION_STALL_METADATA_KEY]: episode } }),
+      ctx(),
+    );
+    expect(stall?.refusalGate).toBeUndefined();
+    expect(stall?.capacityLimit).toBe(10);
+  });
+
+  it("is silent while the wait is under the escalation floor, gate or no gate", async () => {
+    const episode = wipAdmissionStallWrite(undefined, observation({
+      code: "reservation-gate-refused", gate: "file-scope-lease",
+    }), NOW - 60_000)!;
+    const stall = await deriveTaskStallReason(
+      makeTask({ sourceMetadata: { [WIP_ADMISSION_STALL_METADATA_KEY]: episode } }),
+      ctx(),
+    );
+    expect(stall).toBeUndefined();
+  });
+
+  /*
+  FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+  The chip was structurally unreachable for the exact card this card is about. The refusing gate authors
+  `status: "queued"` on the row it refuses — that is how a queued card says it is waiting — and the guard here
+  suppressed the derivation for ANY non-empty status, so RUFU-353 carried 159 refusals across 2 d 20 h and
+  never once rendered a badge. The suppression was written for a live dispatch transient; it silently covered
+  the one status a refusal itself writes.
+  */
+  it("derives for a queued card, because `queued` is the status a refusing gate itself authors", async () => {
+    const episode = wipAdmissionStallWrite(undefined, observation({
+      code: "reservation-gate-refused", gate: "file-scope-lease", heldBy: ["RUFU-372"],
+    }), NOW - 2 * HOUR)!;
+    const stall = await deriveTaskStallReason(
+      makeTask({ status: "queued", sourceMetadata: { [WIP_ADMISSION_STALL_METADATA_KEY]: episode } }),
+      ctx(),
+    );
+    expect(stall?.code).toBe("wip-admission-throttled");
+    expect(stall?.refusalGate).toBe("file-scope-lease");
+  });
+
+  /*
+  The exemption is one status wide, chosen by identity rather than by age, and this is the case that proves it
+  did not become "show the chip whenever a card is idle enough": a card in a status some OTHER lane authored
+  still defers to that lane. `planning` is the sharpest example — a card pinned there has a live planner turn,
+  and a WIP badge on top of it would contradict the planning stall that owns the card.
+  */
+  it.each(["planning", "failed", "needs-replan", "finalizing"] as const)(
+    "stays silent for a card whose %s status another lane authored",
+    async (status) => {
+      const episode = wipAdmissionStallWrite(undefined, observation({
+        code: "reservation-gate-refused", gate: "file-scope-lease",
+      }), NOW - 2 * HOUR)!;
+      const stall = await deriveTaskStallReason(
+        makeTask({ status, sourceMetadata: { [WIP_ADMISSION_STALL_METADATA_KEY]: episode } }),
+        ctx(),
+      );
+      expect(stall).toBeUndefined();
+    },
+  );
+
+  it("still respects the escalation floor for a queued card, so a fresh refusal stays off the chip", async () => {
+    const episode = wipAdmissionStallWrite(undefined, observation({
+      code: "reservation-gate-refused", gate: "file-scope-lease",
+    }), NOW - 5 * 60_000)!;
+    const stall = await deriveTaskStallReason(
+      makeTask({ status: "queued", sourceMetadata: { [WIP_ADMISSION_STALL_METADATA_KEY]: episode } }),
+      ctx(),
+    );
+    expect(stall).toBeUndefined();
+  });
+});

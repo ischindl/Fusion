@@ -25,8 +25,23 @@ import {
   clearHoldReleaseStarvationPatch,
   holdReleaseStarvationWrite,
   readHoldReleaseStarvationEpisode,
+  /*
+  FNXC:WipRefusalAttribution 2026-11-24-16:58 (RUFU-1059 Step 5):
+  The execution-lane branch is asserted through the same exported table the derivation reads, not through a
+  copy typed into this file. A sentence retyped here would keep passing after the copy changed to lie.
+  */
+  WIP_ADMISSION_GATE_REFUSED_STALL_REASON,
+  WIP_ADMISSION_STALL_SENTENCES,
   type TaskStallReasonContext,
 } from "../tasks/task-stall-reason.js";
+/*
+FNXC:CapacityAttribution 2026-11-24-17:24 (RUFU-1059 Step 5):
+The escalation floor is imported from the park module that OWNS it, not from the derivation module: that
+module only imports the constant, so importing it from there yields `undefined` and every fixture built
+from it silently becomes an Invalid Date. The floor is asserted from its owner so a widened bound cannot
+be hidden behind a re-export.
+*/
+import { WIP_ADMISSION_STALL_ESCALATION_FLOOR_MS } from "../tasks/wip-admission-park.js";
 import { PRE_MERGE_STEPS_NOT_RUN_BLOCKER, STALE_CONTENT_APPROVAL_BLOCKER } from "../merge/task-merge.js";
 import type { Task, WorkflowStepResult } from "../types.js";
 
@@ -724,5 +739,184 @@ describe("deriveTaskStallReason — planning admission lane", () => {
     it("clears at the key level so every other provenance key on the carrier survives", () => {
       expect(clearHoldReleaseStarvationPatch()).toEqual({ holdReleaseStarvation: null });
     });
+  });
+});
+
+/*
+FNXC:WipRefusalAttribution 2026-11-24-16:58 (RUFU-1059 Step 5):
+The execution-lane branch of the derivation, and specifically the ONE guard this card relaxed: `status:
+"queued"` no longer suppresses the stall reason.
+
+The measured defect this covers is RUFU-353. Its refusing branch (`reserveSlot`'s file-scope arm) wrote
+`status: "queued"` through `transitionQueuedEpisode` while it also wrote the durable admission episode, and
+the old guard read any non-empty status as "another lane owns this card's explanation". Nothing else
+announced the card — the release sweep never owns `queued`, and only a successful dispatch clears it — so
+159 refusals across 2 d 20 h produced no chip, no waited time, and no badge.
+
+What makes the relaxation honest is the ESCALATION floor two lines below it in the product code, and these
+tests are the proof of that: a `queued` card whose wait is under the floor still yields nothing, so a card
+mid-dispatch cannot be chipped. The exemption is by status IDENTITY, and every other non-empty status is
+asserted to keep suppressing exactly as before.
+*/
+
+/** A withheld hold->WIP crossing, aged past the escalation floor by default so the branch is allowed to speak. */
+function wipEpisode(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    wipAdmissionStall: {
+      code: "reservation-gate-refused",
+      nodeId: "hold-release-sweep",
+      signature: "capacity|todo->in-progress",
+      fromColumn: "todo",
+      toColumn: "in-progress",
+      firstAt: new Date(NOW - (WIP_ADMISSION_STALL_ESCALATION_FLOOR_MS + 3_600_000)).toISOString(),
+      lastAt: new Date(NOW - 60_000).toISOString(),
+      stallCount: 159,
+      ...overrides,
+    },
+  };
+}
+
+/** A card resting in the lane it was refused at, which is the only place the crossing claim is still true. */
+function wipLaneTask(overrides: Partial<Task> = {}): Task {
+  return makeTask({ column: "todo", status: undefined, paused: false, ...overrides });
+}
+
+describe("deriveTaskStallReason — withheld WIP admission crossing", () => {
+  it("a queued card aged past the escalation floor names its wait — the RUFU-353 silence is gone", async () => {
+    const waitedMs = WIP_ADMISSION_STALL_ESCALATION_FLOOR_MS + 3_600_000;
+    const stall = await deriveTaskStallReason(
+      wipLaneTask({ status: "queued", sourceMetadata: wipEpisode() }),
+      ctx(),
+    );
+    expect(stall?.code).toBe("wip-admission-throttled");
+    expect(stall?.reason).toBe(WIP_ADMISSION_GATE_REFUSED_STALL_REASON);
+    // The REAL elapsed wait, not the floor that admitted it to the badge.
+    expect(stall?.waitedMs).toBe(waitedMs);
+  });
+
+  it("a queued card still inside the escalation floor stays silent — mid-dispatch is not a stall", async () => {
+    // This is the guard that makes the relax safe. Remove the floor in the product code and this test is
+    // the one that says so; if it can be deleted without failure, `todo` has become a permanent badge.
+    await expect(
+      deriveTaskStallReason(
+        wipLaneTask({
+          status: "queued",
+          sourceMetadata: wipEpisode({ firstAt: new Date(NOW - 5 * 60_000).toISOString() }),
+        }),
+        ctx(),
+      ),
+    ).resolves.toBeUndefined();
+  });
+
+  it.each([
+    "planning",
+    "executing",
+    "merging",
+    "needs-replan",
+    "failed",
+    "blocked",
+  ] as const)("a live status (%s) still suppresses exactly as before the relax", async (status) => {
+    await expect(
+      deriveTaskStallReason(wipLaneTask({ status, sourceMetadata: wipEpisode() }), ctx()),
+    ).resolves.toBeUndefined();
+  });
+
+  it("an empty status behaves as absent, unchanged by the relax", async () => {
+    const stall = await deriveTaskStallReason(
+      wipLaneTask({ status: "" as Task["status"], sourceMetadata: wipEpisode() }),
+      ctx(),
+    );
+    expect(stall?.code).toBe("wip-admission-throttled");
+  });
+
+  it("a queued refusal that named its holder reaches the operator as a holder, not as an empty pool", async () => {
+    // The measured card carried `overlapBlockedBy`; the gate that refused it names a lease holder and
+    // consulted no pool. Both halves must survive onto the derived reason, or the chip that Step 5 makes
+    // visible would be less informative than the client-side `overlap-block` chip it replaces.
+    const stall = await deriveTaskStallReason(
+      wipLaneTask({
+        status: "queued",
+        overlapBlockedBy: "lease-RUFU-1035",
+        sourceMetadata: wipEpisode({
+          gate: "file-scope-lease",
+          heldBy: ["RUFU-1035"],
+          oldestHolderAgeMs: 90 * 60_000,
+        }),
+      }),
+      ctx(),
+    );
+    expect(stall?.refusalGate).toBe("file-scope-lease");
+    expect(stall?.capacityHeldBy).toEqual(["RUFU-1035"]);
+    expect(stall?.capacityOldestHolderAgeMs).toBe(90 * 60_000);
+    // A gate that never asked a pool must not be shown a pool.
+    expect(stall?.capacityPoolId).toBeNull();
+    expect(stall).not.toHaveProperty("capacityOccupants");
+    expect(stall).not.toHaveProperty("capacityLimit");
+  });
+
+  it("an unrecorded holder set stays unrecorded rather than rendering as nobody holds it", async () => {
+    const stall = await deriveTaskStallReason(
+      wipLaneTask({ status: "queued", sourceMetadata: wipEpisode({ gate: "unmet-dependencies" }) }),
+      ctx(),
+    );
+    // `undefined` (never recorded) and `[]` (recorded, empty) are opposite claims (RUFU-372).
+    expect(stall).not.toHaveProperty("capacityHeldBy");
+  });
+
+  it("a recorded-empty holder set survives as an empty array, distinct from never recorded", async () => {
+    const stall = await deriveTaskStallReason(
+      wipLaneTask({ status: "queued", sourceMetadata: wipEpisode({ heldBy: [] }) }),
+      ctx(),
+    );
+    expect(stall?.capacityHeldBy).toEqual([]);
+  });
+
+  it("a stored gate outside the closed vocabulary degrades the field, never the wait", async () => {
+    const stall = await deriveTaskStallReason(
+      wipLaneTask({ status: "queued", sourceMetadata: wipEpisode({ gate: "a-gate-nobody-authored" }) }),
+      ctx(),
+    );
+    expect(stall?.code).toBe("wip-admission-throttled");
+    expect(stall?.waitedMs).toBeGreaterThan(0);
+    expect(stall).not.toHaveProperty("refusalGate");
+  });
+
+  it.each(Object.entries(WIP_ADMISSION_STALL_SENTENCES))(
+    "episode code %s maps 1:1 onto its exported sentence",
+    async (code, sentence) => {
+      const stall = await deriveTaskStallReason(
+        wipLaneTask({ status: "queued", sourceMetadata: wipEpisode({ code }) }),
+        ctx(),
+      );
+      expect(stall?.code).toBe("wip-admission-throttled");
+      expect(stall?.reason).toBe(sentence);
+    },
+  );
+
+  it("the positional guard still holds — a card no longer on its refused column claims nothing", async () => {
+    await expect(
+      deriveTaskStallReason(wipLaneTask({ column: "in-progress", status: "queued", sourceMetadata: wipEpisode() }), ctx()),
+    ).resolves.toBeUndefined();
+  });
+
+  it("a pause still defers to the pause family, queued status or not", async () => {
+    await expect(
+      deriveTaskStallReason(wipLaneTask({ status: "queued", paused: true, sourceMetadata: wipEpisode() }), ctx()),
+    ).resolves.toBeUndefined();
+    await expect(
+      deriveTaskStallReason(wipLaneTask({ status: "queued", userPaused: true, sourceMetadata: wipEpisode() }), ctx()),
+    ).resolves.toBeUndefined();
+  });
+
+  it("a live dependency outranks the admission chip — a real blocker beats a withheld crossing", async () => {
+    const stall = await deriveTaskStallReason(
+      wipLaneTask({
+        status: "queued",
+        dependencies: ["DEP-1"],
+        sourceMetadata: wipEpisode(),
+      }),
+      ctx({ resolveDependency: async (id) => ({ id, column: "in-progress" }) }),
+    );
+    expect(stall?.code).toBe("dependency-blocker");
   });
 });

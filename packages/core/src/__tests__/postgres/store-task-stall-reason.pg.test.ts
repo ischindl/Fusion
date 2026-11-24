@@ -19,7 +19,13 @@ import {
   type SharedPgTaskStoreHarness,
 } from "../../__test-utils__/pg-test-harness.js";
 import * as schema from "../../postgres/schema/index.js";
-import { HELD_HUMAN_REVIEW_STALL_REASON, PLAN_ADMISSION_THROTTLED_STALL_REASON, type TaskStallReason } from "../../tasks/task-stall-reason.js";
+import { HELD_HUMAN_REVIEW_STALL_REASON, PLAN_ADMISSION_THROTTLED_STALL_REASON, WIP_ADMISSION_GATE_REFUSED_STALL_REASON, type TaskStallReason } from "../../tasks/task-stall-reason.js";
+/*
+FNXC:WipRefusalAttribution 2026-11-24-17:26 (RUFU-1059 Step 5):
+The escalation floor is imported from its owner so this fixture is aged PAST the real bound rather than
+past a number copied into the test. A copied number would keep passing if the bound moved.
+*/
+import { WIP_ADMISSION_STALL_ESCALATION_FLOOR_MS } from "../../tasks/wip-admission-park.js";
 import { PRE_MERGE_STEPS_NOT_RUN_BLOCKER } from "../../merge/task-merge.js";
 import { AWAITING_REVIEW_REVISION_STALL_REASON } from "../../tasks/review-revision-wait.js";
 import type { TaskStore } from "../../store.js";
@@ -354,6 +360,63 @@ pgTest("TaskStore stallReason hydration parity (PostgreSQL)", () => {
     const sites = await readAllSites(store, "STLR-BLOCKED2", "stallreasonliveblockedfixture");
     expectSitesAgree(sites);
     expect(sites.detail?.code).toBe("dependency-blocker");
+  });
+
+  /*
+  FNXC:WipRefusalAttribution 2026-11-24-17:26 (RUFU-1059 Step 5):
+  The PostgreSQL half of the proof that a withheld WIP crossing is visible on the board. The pure derivation
+  is covered in task-stall-reason.test.ts; this file exists because the four hydration sites build their
+  stall context through DIFFERENT plumbing, and the `slim` board row is the surface the measured card
+  actually went dark on (RUFU-353: 159 refusals, 2 d 20 h, no chip).
+
+  The fixture is the measured shape, not a convenience shape: `status: "queued"` written by the refusing
+  gate itself, an episode aged past the escalation floor, and a gate that named a holder and consulted no
+  pool. Asserting `refusalGate` and `capacityHeldBy` at every site is the point — those are the fields that
+  make the chip true, and the modified-since site has a recorded history of dropping derived fields.
+  */
+  it("reports an aged WIP-admission refusal on a queued card on all four read sites", async () => {
+    const firstAt = new Date(Date.now() - (WIP_ADMISSION_STALL_ESCALATION_FLOOR_MS + 3_600_000)).toISOString();
+    await seedTask("STLR-WIPREFUSE", {
+      column: "todo",
+      description: "stallreasonwipfixture queued refused card",
+      set: {
+        status: "queued",
+        sourceMetadata: {
+          wipAdmissionStall: {
+            code: "reservation-gate-refused",
+            gate: "file-scope-lease",
+            nodeId: "hold-release-sweep",
+            signature: "capacity|todo->in-progress",
+            fromColumn: "todo",
+            toColumn: "in-progress",
+            firstAt,
+            lastAt: new Date(Date.now() - 60_000).toISOString(),
+            stallCount: 159,
+            heldBy: ["STLR-HOLDER"],
+            oldestHolderAgeMs: 90 * 60_000,
+          },
+        },
+      },
+    });
+    const store = h.store();
+
+    const sites = await readAllSites(store, "STLR-WIPREFUSE", "stallreasonwipfixture");
+    expectSitesAgree(sites);
+    expect(sites.detail?.code).toBe("wip-admission-throttled");
+    expect(sites.detail?.reason).toBe(WIP_ADMISSION_GATE_REFUSED_STALL_REASON);
+    // The slim board row is the reported failure surface: its absence was the bug.
+    expect(sites.slim?.code).toBe("wip-admission-throttled");
+
+    for (const [site, value] of Object.entries(sites) as [string, TaskStallReason | undefined][]) {
+      expect(value?.waitedMs, `waitedMs missing at site "${site}"`)
+        .toBeGreaterThan(WIP_ADMISSION_STALL_ESCALATION_FLOOR_MS);
+      expect(value?.refusalGate, `refusalGate dropped at site "${site}"`).toBe("file-scope-lease");
+      expect(value?.capacityHeldBy, `capacityHeldBy dropped at site "${site}"`).toEqual(["STLR-HOLDER"]);
+      // A gate that never consulted a pool must not be shown one at any site.
+      expect(value?.capacityPoolId, `capacityPoolId invented at site "${site}"`).toBeNull();
+      expect(value, `capacityOccupants invented at site "${site}"`).not.toHaveProperty("capacityOccupants");
+      expect(value, `capacityLimit invented at site "${site}"`).not.toHaveProperty("capacityLimit");
+    }
   });
 
   it("carries no reason on clean, moving, or terminal cards across all sites", async () => {

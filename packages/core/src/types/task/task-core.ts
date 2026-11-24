@@ -974,6 +974,81 @@ export interface TaskUnclaimedGraphWorkEpisode {
   redriveCount?: number;
 }
 
+/*
+FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+The gate that refused a hold->WIP reservation, named. This vocabulary exists because the seam that makes
+the refusal could only ever answer "no": `Scheduler.reserveSlot` returned a bare `null` from each of its
+21 refusal branches, `issueRelease` turned that into `{ released: false }`, and the release sweep folded
+every one of those branches into the single arm `move-rejected-or-no-slot`. Measured on one card: a
+file-scope lease held by another card refused it 159 times over 2 d 20 h while its stall episode reported
+`occupants: 3, limit: 10` — the occupancy of a pool the refusing gate never consulted, numbers that prove
+the opposite of the label they rode under.
+
+Membership is measured, not designed: one literal per enclosing refusal branch of `reserveSlot`, with two
+branches that share a check collapsed (`filesystem-validation`, `spec-staleness`) and one branch that
+reports two distinct verdicts split (`concurrency-limit` / `higher-priority-admission`). `unknown` is a
+member and not a fallback, because a branch that cannot name itself is a finding to fix, and a silent null
+is exactly the shape that produced the defect this type removes.
+
+Deliberately OUT of `wipAdmissionParkSignature`, like every other property on the episode: two writers
+observe one wait at different precision, and a field they can disagree on would restart `firstAt` the
+moment better information arrived — RUFU-442's failure mode. The measured proof is that the signature is
+built from a hardcoded `reason: "capacity"` spelling (`wipAdmissionSignatureFrom` in the engine), so
+re-labelling a wrong gate never resets the age of a two-day wait.
+*/
+export const TASK_WIP_REFUSAL_GATES = [
+  /** Not yet planned for execution (`isUnplannedForExecution`). */
+  "unplanned-for-execution",
+  /** A dependency edge is unmet. */
+  "unmet-dependencies",
+  /** Its mission is blocked. */
+  "mission-blocked",
+  /** Its mission lineage blocked admission. */
+  "mission-lineage",
+  /** Worktree/branch filesystem validation refused it. */
+  "filesystem-validation",
+  /** The spec on disk no longer matches the spec the card was planned from. */
+  "spec-staleness",
+  /** The row drifted out from under the pass (column change, or it was paused mid-pass). */
+  "stale-snapshot",
+  /** Its assigned agent could not take the work. */
+  "assignee-unavailable",
+  /** A checkout-lease claim could not be recovered. */
+  "checkout-lease-recovery",
+  /** The project-wide pause is engaged. */
+  "global-pause",
+  /** The engine pause is engaged. */
+  "engine-pause",
+  /** Node-level routing declined the dispatch. */
+  "node-routing",
+  /** A handoff parked the card at its node instead of dispatching it. */
+  "node-handoff-park",
+  /** The unavailable-node policy withheld the node. */
+  "node-unavailable",
+  /** A settle window after a prior dispatch is still open. */
+  "oscillation-settle",
+  /** Repeated dispatch storms auto-paused the card. */
+  "dispatch-oscillation",
+  /** Another card's file-scope lease overlaps the files this card would edit. */
+  "file-scope-lease",
+  /** A concurrency gate (maxConcurrent / maxWorktrees / host semaphore) is at its limit. */
+  "concurrency-limit",
+  /** A higher-priority lifecycle admission took the slot this card was offered. */
+  "higher-priority-admission",
+  /** A mission symbol lock is held by another card. */
+  "symbol-contention",
+  /** The refusing branch could not name itself. A finding to fix, never a silent null. */
+  "unknown",
+] as const satisfies readonly string[];
+
+/** Which gate refused a hold->WIP reservation. See `TASK_WIP_REFUSAL_GATES` for what each member means. */
+export type TaskWipRefusalGate = (typeof TASK_WIP_REFUSAL_GATES)[number];
+
+/** Closed-vocabulary guard for a persisted gate id; an unknown stored value degrades the FIELD, not the episode. */
+export function isWipRefusalGate(gate: unknown): gate is TaskWipRefusalGate {
+  return typeof gate === "string" && (TASK_WIP_REFUSAL_GATES as readonly string[]).includes(gate);
+}
+
 /**
  * Which gate refused the crossing. The literals are the vocabulary the hold/release sweep ALREADY
  * computes (`hold-release.ts`'s `trackHeld` reasons) plus the boundary's own RUFU-372 source enum, so
@@ -1013,7 +1088,21 @@ export type TaskWipAdmissionStallCode =
    * the repository do not hold, or the authoritative plan could not be read at all. Readiness, not capacity
    * and not the move — no slot was requested, so no pool or reservation can be the answer.
    */
-  | "plan-premise-unmet";
+  | "plan-premise-unmet"
+  /*
+  FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+  A gate other than capacity refused the reservation, and which one it was is carried on the episode's
+  `gate` field. This code exists to be the HONEST arm for every refusal the sweep cannot attribute to a
+  capacity measurement, so the arm that used to swallow all of them — `move-rejected-or-no-slot`, whose
+  own sentence claims a slot was found and the move then refused — keeps its narrow true meaning: a slot
+  really was offered and the in-transaction move really did refuse it.
+
+  Rank in the specificity table is 3, deliberately equal to `move-rejected-or-no-slot` and below
+  `downstream-full`/`column-capacity`. A capacity-measured arm must not be erased by a coarser
+  reservation-gate-refused observation arriving later, and this code must not erase one either, so the two
+  never out-rank each other; the label cannot oscillate between them.
+  */
+  | "reservation-gate-refused";
 
 /**
  * Durable withheld-crossing episode for one card (RUFU-393). Absent or `null` means "no withheld
@@ -1068,6 +1157,21 @@ export interface TaskWipAdmissionStallEpisode {
   genuinely means "full at zero occupancy" and must not be conflated with "nobody knows".
   */
   heldBy?: string[];
+  /*
+  FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+  WHICH gate refused, as opposed to `code`, which names the shape of the verdict. The two are different
+  axes and both are needed: `code` answers "what kind of refusal was this" from whichever writer observed
+  it more precisely, `gate` answers "which door shut" and only the reservation seam can answer that.
+
+  A PROPERTY and not identity, for the RUFU-442 reason every other field here has: the gate a card bumps
+  into can change while the same wait continues (a lease holder releases, the concurrency gate then binds),
+  and folding it into the identity would restart `firstAt` on a card that has waited two days.
+
+  Absent means the observation did not come from the reservation seam — a graph park, a column-capacity
+  refusal, or a row written before this field existed. Absent is NOT "no gate", and no surface may render
+  it as one.
+  */
+  gate?: TaskWipRefusalGate;
   /**
    * How long the LONGEST-held occupant has been standing in the pool, in ms, measured from its own
    * column-entry instant (`columnMovedAt`, falling back to `updatedAt` only when that is absent).

@@ -8,6 +8,7 @@ import {
   type TaskPlanAdmissionStallCode,
   type TaskPlanAdmissionStallEpisode,
   type TaskWipAdmissionStallCode,
+  type TaskWipRefusalGate,
 } from "../types.js";
 /*
 FNXC:WipAdmissionPark 2026-11-02-07:10 (RUFU-393):
@@ -178,6 +179,21 @@ export interface TaskStallReason {
   capacityHeldBy?: string[];
   /** How long the pool's longest-held occupant has stood there, in ms. */
   capacityOldestHolderAgeMs?: number;
+  /*
+  FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+  WHICH gate refused, on the reservation seam's own vocabulary (`TaskWipRefusalGate`) — not to be confused
+  with `capacityGate` above, which answers a different question in a different vocabulary: which member of
+  the CAPACITY family bound. A card refused by another card's file-scope lease reports `refusalGate:
+  "file-scope-lease"` and no capacity gate at all, and that distinction is the whole deliverable: before
+  it, the only identity a refusing card could carry was a capacity label plus the occupancy of a pool that
+  never refused it.
+
+  `null` and absent are the same honest claim here and both mean "this observation did not come from the
+  reservation seam" — a graph park, a column-capacity refusal, or a row written before this field existed.
+  Neither may be rendered as "no gate" or as "unknown gate", because `"unknown"` is itself a member of the
+  vocabulary reserved for a branch that ran and could not name itself.
+  */
+  refusalGate?: TaskWipRefusalGate | null;
 }
 
 /** The task fields the derivation reads. `getTaskMergeBlocker`/`getTaskCompletionBlocker` take
@@ -381,6 +397,18 @@ premise verdict rides the episode and the task history, not the badge.
 export const WIP_ADMISSION_PLAN_PREMISE_STALL_REASON =
   "Waiting to enter work-in-progress: the card's own plan-premise contract does not hold, so release is withheld until its plan is verified again";
 
+/*
+FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+Deliberately does NOT name a slot, a pool, or a limit. This sentence is the honest arm for every refusal
+the reservation seam attributed to a specific gate, and the gate's own name arrives through `refusalGate`
+rather than through this string, because the sentence is fixed copy rendered in seven locales while the
+gate is a measurement. The wording that used to cover these cards — "a slot was found but the move was
+refused" — asserted a capacity check that in the measured case had concluded the opposite, so a sentence
+naming a slot is now reserved for the one arm that genuinely found one.
+*/
+export const WIP_ADMISSION_GATE_REFUSED_STALL_REASON =
+  "Waiting to enter work-in-progress: an admission gate refused the reservation; see the gate named on this card";
+
 /** Code union of the persisted WIP-admission episode — the gates the row itself can carry (RUFU-393). */
 type WipAdmissionEpisodeCode = TaskWipAdmissionStallCode;
 
@@ -395,6 +423,7 @@ export const WIP_ADMISSION_STALL_SENTENCES: Record<WipAdmissionEpisodeCode, stri
   "awaiting-planning": WIP_ADMISSION_AWAITING_PLANNING_STALL_REASON,
   "awaiting-approval": WIP_ADMISSION_AWAITING_APPROVAL_STALL_REASON,
   "plan-premise-unmet": WIP_ADMISSION_PLAN_PREMISE_STALL_REASON,
+  "reservation-gate-refused": WIP_ADMISSION_GATE_REFUSED_STALL_REASON,
 };
 
 /** Code union of the persisted episode — the codes the row itself can carry (RUFU-273). */
@@ -713,7 +742,22 @@ function deriveWipAdmissionStall(
   // A claim about a crossing is only true while the card still waits at that crossing.
   if (task.column !== episode.fromColumn) return undefined;
   if (task.paused === true || task.userPaused === true) return undefined;
-  if (typeof task.status === "string" && task.status.length > 0) return undefined;
+  /*
+  FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+  `"queued"` is the one status the REFUSING GATE writes about itself, so it can no longer be read as "some
+  other lane owns this card's explanation". Measured on RUFU-353: `reserveSlot`'s file-scope branch called
+  `transitionQueuedEpisode`, whose row write sets `status: "queued"` (`audit-ops.ts:344`), and that guard
+  then refused to derive any stall for the card — which is how 159 refusals across 2 d 20 h produced a
+  completely silent card face. The release sweep never owns that status either; only a successful dispatch
+  clears it, so nothing was announcing these cards.
+
+  The exemption is by STATUS IDENTITY, not by age, and stays narrow: every other non-empty status
+  (`"planning"`, `"executing"`, `"merging"`, ...) really is a card with live work in flight, and chipping
+  those would mark routine dispatch abnormal. RUFU-273's concern for a fresh queued card is answered one
+  line below by the escalation floor, which keeps any wait under an hour off the badge whatever its status,
+  so this cannot chip a card that is mid-dispatch.
+  */
+  if (typeof task.status === "string" && task.status.length > 0 && task.status !== "queued") return undefined;
 
   const waitedMs = wipAdmissionStallAgeMs(episode, context.now ?? Date.now());
   if (waitedMs < WIP_ADMISSION_STALL_ESCALATION_FLOOR_MS) return undefined;
@@ -740,6 +784,8 @@ function deriveWipAdmissionStall(
     ...(episode.limit !== undefined ? { capacityLimit: episode.limit } : {}),
     ...(episode.heldBy !== undefined ? { capacityHeldBy: episode.heldBy } : {}),
     ...(episode.oldestHolderAgeMs !== undefined ? { capacityOldestHolderAgeMs: episode.oldestHolderAgeMs } : {}),
+    // Which door shut, on the reservation seam's vocabulary. Absent stays absent, never "unknown".
+    ...(episode.gate !== undefined ? { refusalGate: episode.gate } : {}),
   };
 }
 

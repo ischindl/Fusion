@@ -543,6 +543,29 @@ Two additions make the row answer the question instead:
 | `capacityOldestHolderAgeMs` | Age of the longest-held occupant, or `null`. Answers "is a slot busy or just wedged?" — 5 s old is normal churn, 2 d 19 h is the incident shape. |
 | `capacityComputeOutcome`, `capacityStoreOutcome`, `capacityAgentGateError` | Fixed enums describing how much of the snapshot could be taken at all: `complete` / `partial` / `timed-out` / `threw`, `ok` / `failed` / `not-required`, `store-rejected` / `unavailable`. The failure of the diagnostic is itself reportable, because a diagnostic that fails silently is what left 185 rows unanswerable. `unavailable` means no agent ledger was reachable at all — agent rows live on `AgentStore`, never on the `TaskStore` the other inputs come from, so both production wirings resolve a reader explicitly (the executor's own store, else the task store's `getIntakeOwnerAgentStore()`); a row that says `unavailable` names missing wiring, not an empty agent set. |
 
+<!-- FNXC:CapacityAttribution 2026-11-24-16:42 (RUFU-1059): whose numbers these are, widened without changing one key on this row. -->
+
+**Whose numbers these are (RUFU-1059).** Every row above describes the gate that refused *this* run. The
+hold/release sweep is a second, separate producer of the same fact, and it previously got this wrong in a
+way no row could expose: the reservation seam answered with a bare `null`, so a refusal authored by a
+file-scope lease, a symbol lock, or a pause was labelled `move-rejected-or-no-slot` and then published with
+the pool counts the sweep had sampled minutes earlier at the room-check that had just concluded there was
+room. Three consequences now bind that producer:
+
+- **A refusal names its gate.** The reservation seam returns its verdict together with the refusing gate
+  from the closed `TaskWipRefusalGate` vocabulary, and the sweep publishes that gate rather than guessing.
+  `unknown` is the floor a branch earns by refusing without naming itself; silence is unreachable.
+- **A non-pool gate records no counts.** `poolId`, `occupants` and `limit` reach the durable episode only
+  through core's `wipAdmissionCountsAreOwn`, so a refusal that never consulted a pool carries none of them —
+  and carries no pool identity either, because a pool named beside a lease-shaped refusal points an operator
+  at a place where the blocker is not. RUFU-372's honest-absence rule holds unchanged: absent means "no pool
+  was asked", `[]` means "asked and empty".
+- **Holder identity reaches the operator off the card, not off this table.** The audit row caps holder ids
+  at 5 and is readable by nobody on the board; the answer an operator actually sees travels through the
+  episode (cap 20), the History line the refusing branch writes, and the stall chip on the card face — all
+  three from the same accepted write, so they cannot disagree. A `holders not recorded` History line beside a
+  card whose own History already named a lease holder was the measured symptom this removed.
+
 The keys are emitted by ONE site (`execute-workflow-graph.ts`'s suspended branch) through the bounded
 wrapper, which owns a wall-clock bound, never rethrows, and resolves its own store/settings/IR reads inside
 that bound — a deferral `catch` may perform at most one await and it must be the wrapper's, because in this

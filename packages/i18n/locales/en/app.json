@@ -7962,6 +7962,13 @@
       "description": "This card is planned and idle, but its crossing into work-in-progress keeps being refused, so it stays where it is until a slot or a release frees it.",
       "suggestedAction": "Check what occupies the work-in-progress column and its limit, or move the card yourself.",
       "descriptionWithFacts": "{{facts}} This card is planned and idle, so it stays where it is until a slot frees.",
+      "badgeNeutral": "Waiting to enter work-in-progress",
+      "headlineGate": "Waiting at the {{gate}} gate ({{waited}})",
+      "headlineGateUnspecified": "Waiting at the {{gate}} gate",
+      "descriptionGateHoldersUnrecorded": "The {{gate}} gate refused this card's crossing into work-in-progress, and reported no holder.",
+      "descriptionGateHoldersEmpty": "The {{gate}} gate refused this card's crossing into work-in-progress, and no card is recorded as holding what it needs.",
+      "descriptionGateWithHolders": "The {{gate}} gate refused this card's crossing into work-in-progress. Held by {{holders}}.",
+      "suggestedActionGate": "Open this card's history: the entry the {{gate}} gate wrote there names what it is waiting for.",
       "facts": {
         "noLimit": "No capacity pool was consulted for this wait.",
         "limitOnly": "The {{pool}} limit of {{limit}} is full.",

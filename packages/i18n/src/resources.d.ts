@@ -9339,7 +9339,11 @@ export default interface Resources {
       },
       "wip-admission-throttled": {
         "badgeLabel": "Waiting for a WIP slot",
+        "badgeNeutral": "Waiting to enter work-in-progress",
         "description": "This card is planned and idle, but its crossing into work-in-progress keeps being refused, so it stays where it is until a slot or a release frees it.",
+        "descriptionGateHoldersEmpty": "The {{gate}} gate refused this card's crossing into work-in-progress, and no card is recorded as holding what it needs.",
+        "descriptionGateHoldersUnrecorded": "The {{gate}} gate refused this card's crossing into work-in-progress, and reported no holder.",
+        "descriptionGateWithHolders": "The {{gate}} gate refused this card's crossing into work-in-progress. Held by {{holders}}.",
         "descriptionWithFacts": "{{facts}} This card is planned and idle, so it stays where it is until a slot frees.",
         "facts": {
           "fill": "The {{pool}} limit of {{limit}} is full ({{used}} in use).",
@@ -9351,8 +9355,11 @@ export default interface Resources {
           "noLimit": "No capacity pool was consulted for this wait."
         },
         "headline": "Waiting for a work-in-progress slot ({{waited}})",
+        "headlineGate": "Waiting at the {{gate}} gate ({{waited}})",
+        "headlineGateUnspecified": "Waiting at the {{gate}} gate",
         "headlineUnspecified": "Waiting for a work-in-progress slot",
-        "suggestedAction": "Check what occupies the work-in-progress column and its limit, or move the card yourself."
+        "suggestedAction": "Check what occupies the work-in-progress column and its limit, or move the card yourself.",
+        "suggestedActionGate": "Open this card's history: the entry the {{gate}} gate wrote there names what it is waiting for."
       }
     },
     "stash": {

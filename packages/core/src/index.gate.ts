@@ -1864,6 +1864,17 @@ export {
   wipAdmissionParkSignature,
   isWipAdmissionStallCode,
   wipAdmissionStallAgeMs,
+  /*
+  FNXC:CapacityAttribution 2026-11-24-16:20 (RUFU-1059): in BOTH barrels, which is the rule RUFU-547 states
+  above for a shared name. `wipAdmissionCountsAreOwn` is asked by core's writer before it stores an occupancy and
+  by the engine's publisher before it hands one over; a gate lane that could not import it would have to restate
+  the ownership table, and a restated table is exactly how one seam ends up keeping counts another seam dropped.
+  The specificity table and the code registry travel for the same reason - a reader must be able to ask the
+  registry instead of re-typing it.
+  */
+  wipAdmissionCountsAreOwn,
+  WIP_ADMISSION_GATE_SPECIFICITY,
+  WIP_ADMISSION_STALL_CODES,
   formatWipAdmissionStallWait,
   WIP_ADMISSION_STALL_REFRESH_FLOOR_MS,
   WIP_ADMISSION_STALL_ESCALATION_FLOOR_MS,
@@ -1880,6 +1891,7 @@ export {
   WIP_ADMISSION_AWAITING_PLANNING_STALL_REASON,
   WIP_ADMISSION_AWAITING_APPROVAL_STALL_REASON,
   WIP_ADMISSION_PLAN_PREMISE_STALL_REASON,
+  WIP_ADMISSION_GATE_REFUSED_STALL_REASON,
 } from "./tasks/task-stall-reason.js";
 
 /*
@@ -1912,7 +1924,13 @@ export type { StrandedContinuationReclaimAnnouncement, StrandedContinuationRecla
 export type { TaskPlanAdmissionStallCode, TaskPlanAdmissionStallEpisode } from "./types.js";
 export type { TaskHoldReleaseStarvationCode, TaskHoldReleaseStarvationEpisode } from "./types.js";
 export type { TaskDeterministicSpecRejectionEpisode } from "./types.js";
-export type { TaskWipAdmissionStallCode, TaskWipAdmissionStallEpisode } from "./types.js";
+export type { TaskWipAdmissionStallCode, TaskWipAdmissionStallEpisode, TaskWipRefusalGate } from "./types.js";
+/*
+FNXC:WipRefusalAttribution 2026-11-24-16:20 (RUFU-1059): the closed refusal-gate vocabulary in BOTH barrels.
+A persisted `gate` is read back by core and written by the engine, so a lane that cannot name the members cannot
+validate one, and an unvalidated gate id is a code the dashboard has no copy for.
+*/
+export { TASK_WIP_REFUSAL_GATES, isWipRefusalGate } from "./types.js";
 export type { TaskBranchConflictRecoveryEpisode } from "./types.js";
 export {
   getStalePausedReviewSignal,

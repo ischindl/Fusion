@@ -35,6 +35,8 @@ import {
   ACTIVE_WORKFLOW_WORK_ITEM_STATES,
   clearWipAdmissionStallPatch,
   formatWipAdmissionStallWait,
+  isWipRefusalGate,
+  wipAdmissionCountsAreOwn,
   readWipAdmissionStallEpisode,
   resolveWorkflowIrForTask,
   WIP_ADMISSION_STALL_METADATA_KEY,
@@ -44,6 +46,7 @@ import {
   type Task,
   type TaskStore,
   type TaskWipAdmissionStallCode,
+  type TaskWipRefusalGate,
   type TaskWipAdmissionStallEpisode,
   type WorkflowIr,
   type WorkflowIrColumn,
@@ -372,6 +375,14 @@ export interface WipAdmissionParkContext {
   */
   heldBy?: string[];
   oldestHolderAgeMs?: number;
+  /*
+  FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+  Which gate refused, forwarded from the reservation seam. It rides the SAME accepted write as the counts so
+  the episode, the audit row, the History line, and the card-face chip all name one gate for one refusal;
+  the History sentence reads it from here rather than paraphrasing the code, because the code says what
+  shape the verdict took and the gate says which door actually shut.
+  */
+  gate?: TaskWipRefusalGate;
 }
 
 /**
@@ -419,6 +430,7 @@ export async function recordWipAdmissionPark(
       ...(context.limit !== undefined ? { limit: context.limit } : {}),
       ...(context.heldBy !== undefined ? { heldBy: context.heldBy } : {}),
       ...(context.oldestHolderAgeMs !== undefined ? { oldestHolderAgeMs: context.oldestHolderAgeMs } : {}),
+      ...(context.gate !== undefined ? { gate: context.gate } : {}),
     },
     now,
   );
@@ -470,7 +482,20 @@ async function announceWipAdmissionPark(store: TaskStore, taskId: string, episod
   const oldestHold = typeof episode.oldestHolderAgeMs === "number"
     ? ` (longest ${formatWipAdmissionStallWait(episode.oldestHolderAgeMs)})`
     : "";
-  const action = `WIP admission withheld: refused at ${episode.fromColumn} to ${episode.toColumn} (gate: ${episode.code}${occupancy}${holders}${oldestHold})`;
+  /*
+  FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+  This line used to print `(gate: ${episode.code})`, which labelled the VERDICT SHAPE as though it were the
+  gate — the same conflation this card removes everywhere else, reproduced in the one sentence whose job is
+  to name the gate. The two axes are now printed apart and each is omitted when it has no value: `verdict`
+  is what the observing writer could conclude, `gate` is which door the reservation seam refused at. A gate
+  is said to be unreported rather than left out silently, because the three absence shapes (a graph park,
+  a column-capacity refusal, a row predating the field) are exactly what an operator must be able to tell
+  apart from a branch that ran and could not name itself, which reports `gate: unknown`.
+  */
+  const gateClause = episode.gate === undefined
+    ? ", gate not reported by this observer"
+    : `, gate: ${episode.gate}`;
+  const action = `WIP admission withheld: refused at ${episode.fromColumn} to ${episode.toColumn} (verdict: ${episode.code}${gateClause}${occupancy}${holders}${oldestHold})`;
   // The two deferring gates are ordinary resting states with their own announcers — a card waiting on the
   // planner is reported by the planning-lane family (RUFU-273), a card waiting on approval by the approval
   // path. Writing marker+audit for them stays valuable (age becomes diagnosable), but an hourly History
@@ -542,11 +567,32 @@ export async function publishWipAdmissionHold(
     poolId?: string;
     occupants?: number;
     limit?: number;
+    /*
+    FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+    `gate` and `heldBy` are the refusal seam's own report; `poolId`/`occupants`/`limit` are the release
+    sweep's pool measurement. They arrive on the SAME call and must never be conflated: the measured defect
+    was a file-scope-lease refusal published with the pool's occupancy stapled to it. Callers pass what they
+    measured; `wipAdmissionCountsAreOwn` below decides what may be stored, so a named-gate refusal never
+    carries a pool count whoever published it.
+    */
+    gate?: TaskWipRefusalGate;
+    heldBy?: string[];
   },
   now: number,
 ): Promise<void> {
   const code = wipAdmissionParkCodeForHeldReason(observation.heldReason);
   if (!code) return;
+  // The gate rides the held reason (`reservation-gate-refused:<gate>`), so it is parsed rather than trusted.
+  const parsedGate = wipRefusalGateFromHeldReason(observation.heldReason);
+  /*
+  FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+  The refusal's own numbers are filtered HERE rather than at each caller, because "does this occupancy belong
+  to this verdict?" is one question with one answer, and the answer is core's `wipAdmissionCountsAreOwn` — the
+  same predicate the core writer asks before it stores anything. Callers therefore pass whatever they measured
+  and this decides what may be stored, which is what keeps a future publish site from re-inventing the
+  conflation: a gate-named refusal cannot carry a pool count no matter which arm published it.
+  */
+  const countsAreOwn = wipAdmissionCountsAreOwn(code, parsedGate);
   await recordWipAdmissionPark(
     store,
     task,
@@ -555,9 +601,12 @@ export async function publishWipAdmissionHold(
       nodeId: readWipAdmissionStallEpisode(task.sourceMetadata)?.nodeId ?? WIP_ADMISSION_SWEEP_NODE,
       fromColumn: observation.fromColumn,
       toColumn: observation.toColumn,
-      ...(observation.poolId !== undefined ? { poolId: observation.poolId } : {}),
-      ...(observation.occupants !== undefined ? { occupants: observation.occupants } : {}),
-      ...(observation.limit !== undefined ? { limit: observation.limit } : {}),
+      // The pool identity is a claim about WHO refused, so it travels under the same predicate as the counts.
+      ...(countsAreOwn && observation.poolId !== undefined ? { poolId: observation.poolId } : {}),
+      ...(countsAreOwn && observation.occupants !== undefined ? { occupants: observation.occupants } : {}),
+      ...(countsAreOwn && observation.limit !== undefined ? { limit: observation.limit } : {}),
+      ...(observation.heldBy !== undefined ? { heldBy: observation.heldBy } : {}),
+      ...(parsedGate !== undefined ? { gate: parsedGate } : {}),
     },
     now,
   );
@@ -642,7 +691,39 @@ const SWEEP_ARM_TO_PARK_CODE: Readonly<Record<string, TaskWipAdmissionStallCode>
   "no-downstream-capacity-column": "no-downstream-capacity-column",
   "move-rejected-or-no-slot": "move-rejected-or-no-slot",
   "awaiting-approval": "awaiting-approval",
+  /*
+  FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+  The arm the reservation seam's verdict arrives under. UNPARAMETERISED in the park code on purpose: the
+  gate name is carried alongside it on the episode, and folding the gate into the CODE would put a field
+  that can legitimately change mid-wait (a lease holder releases, then the concurrency gate binds) in front
+  of the one property this whole module protects — `firstAt`, the age of a wait that has not changed.
+  */
+  "reservation-gate-refused": "reservation-gate-refused",
 };
+
+/*
+FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+The sweep's held reasons are built as `reservation-gate-refused:<gateId>` so the gate survives the trip from the
+reservation seam to the durable episode without a second channel that could disagree. The suffix is parsed
+against core's closed vocabulary rather than passed through, because a held reason is a string that any
+future sweep arm can build: an unvalidated suffix would put a code the dashboard has no copy for onto the
+row, which is the failure mode `readWipAdmissionStallEpisode` refuses on read and this refuses on write.
+An unparseable suffix degrades to "no gate", never to `"unknown"` — `unknown` is the vocabulary member a
+branch earns by running and failing to name itself, not a value a parse failure may claim.
+*/
+const WIP_REFUSAL_ARM_PREFIX = "reservation-gate-refused:";
+
+/** Parse the gate out of a `reservation-gate-refused:<gate>` held reason, or `undefined` when it carries none. */
+export function wipRefusalGateFromHeldReason(reason: string): TaskWipRefusalGate | undefined {
+  if (!reason.startsWith(WIP_REFUSAL_ARM_PREFIX)) return undefined;
+  const suffix = reason.slice(WIP_REFUSAL_ARM_PREFIX.length);
+  return isWipRefusalGate(suffix) ? suffix : undefined;
+}
+
+/** Build the sweep's held reason for a named refusal gate. One spelling, so the parser above can trust it. */
+export function wipRefusalHeldReason(gate: TaskWipRefusalGate): string {
+  return `${WIP_REFUSAL_ARM_PREFIX}${gate}`;
+}
 
 /** Map a sweep `trackHeld` reason onto a park gate, or `undefined` when that arm must not park. */
 export function wipAdmissionParkCodeForHeldReason(reason: string): TaskWipAdmissionStallCode | undefined {
@@ -650,6 +731,8 @@ export function wipAdmissionParkCodeForHeldReason(reason: string): TaskWipAdmiss
   if (direct) return direct;
   // `awaiting-planning:<reason>` is parameterized by the readiness probe; the gate is one thing.
   if (reason.startsWith("awaiting-planning")) return "awaiting-planning";
+  // `reservation-gate-refused:<gateId>` is parameterized by the refusing gate; the park code is one thing.
+  if (reason.startsWith(WIP_REFUSAL_ARM_PREFIX)) return "reservation-gate-refused";
   return undefined;
 }
 

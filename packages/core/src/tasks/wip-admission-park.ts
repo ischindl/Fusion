@@ -26,6 +26,8 @@ Why each rule below exists is measured on the card this task implements:
 */
 import {
   WIP_ADMISSION_STALL_METADATA_KEY,
+  isWipRefusalGate,
+  type TaskWipRefusalGate,
   type TaskWipAdmissionStallCode,
   type TaskWipAdmissionStallEpisode,
 } from "../types.js";
@@ -41,13 +43,23 @@ import {
  * pool is full" on one unchanged condition, which is RUFU-372's two-shapes-one-label defect re-created
  * one level up.
  */
-const WIP_ADMISSION_GATE_SPECIFICITY: Record<TaskWipAdmissionStallCode, number> = {
+export const WIP_ADMISSION_GATE_SPECIFICITY: Record<TaskWipAdmissionStallCode, number> = {
   "scheduler-seam": 0,
   "capacity-rejection-without-facts": 1,
   "awaiting-planning": 2,
   "awaiting-approval": 2,
   "no-downstream-capacity-column": 3,
   "move-rejected-or-no-slot": 3,
+  /*
+  FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+  Parity with `move-rejected-or-no-slot` by deliberate choice, so the code cannot flicker between the two:
+  whichever arrives last keeps the other's label rather than out-ranking it. They are different claims — one
+  says a slot was offered and the move refused, the other says a named gate refused the reservation — and a
+  card cannot honestly be described by both for one crossing, so the tie is settled by not letting either
+  writer win. A capacity-measured arm still sharpens it, because `downstream-full` and `column-capacity` sit
+  at 4.
+  */
+  "reservation-gate-refused": 3,
   "downstream-full": 4,
   "column-capacity": 4,
   /*
@@ -67,6 +79,39 @@ const WIP_ADMISSION_GATE_SPECIFICITY: Record<TaskWipAdmissionStallCode, number> 
   */
   "plan-premise-unmet": 4,
 };
+
+/**
+ * Which verdicts may carry an occupancy at all.
+ *
+ * `downstream-full` and `column-capacity` are the sweep measuring its own pool. `move-rejected-or-no-slot` is
+ * the honest fallback for a pass that consulted the pool and got no finer verdict anywhere — no reservation
+ * seam, or a host whose store supplies no `reserveSlot` — so the pool sample genuinely is the relevant
+ * observation. `scheduler-seam` deliberately is NOT in the set: a structural hand-off never consulted a pool,
+ * which RUFU-372 measured as 98 of 152 rows blaming capacity in a project with zero in-progress cards.
+ */
+const WIP_ADMISSION_COUNT_OWNERS: readonly TaskWipAdmissionStallCode[] = [
+  "downstream-full",
+  "column-capacity",
+  "move-rejected-or-no-slot",
+];
+
+/*
+FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+ONE predicate decides whether an occupancy belongs to a verdict, asked by the core writer that stores it and by
+the engine loop that supplies it, so the two can never hold different opinions about who owns a number. The
+second clause matters even though the two arms look disjoint: a gate name and a capacity-measured code arriving
+on ONE observation is a contradiction about a single crossing, and the contradiction is resolved toward the
+specific claim — the gate that refused — by dropping the count rather than by keeping both and hoping a reader
+can tell which half is true. That hope is precisely what produced a card reading "3 of 10 slots held" while
+waiting on a file-scope lease.
+*/
+export function wipAdmissionCountsAreOwn(
+  code: TaskWipAdmissionStallCode,
+  gate: TaskWipRefusalGate | undefined,
+): boolean {
+  if (gate !== undefined) return false;
+  return WIP_ADMISSION_COUNT_OWNERS.includes(code);
+}
 
 /**
  * Same wait, better information: on a refresh the gate may be sharpened, never duller. Without this the
@@ -103,7 +148,12 @@ export const WIP_ADMISSION_STALL_REFRESH_FLOOR_MS = 15 * 60_000;
 export const WIP_ADMISSION_STALL_ESCALATION_FLOOR_MS = 60 * 60_000;
 
 /** Fixed vocabulary guard: a stored code outside this set is treated as no episode at all. */
-const WIP_ADMISSION_STALL_CODES: readonly TaskWipAdmissionStallCode[] = [
+/*
+FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+The table is exported so a surface reads the ranking instead of restating it, and the code-exists test can ask
+the registry rather than a hard-coded list that drifts the first time a code is added.
+*/
+export const WIP_ADMISSION_STALL_CODES: readonly TaskWipAdmissionStallCode[] = [
   "scheduler-seam",
   "column-capacity",
   "capacity-rejection-without-facts",
@@ -122,6 +172,7 @@ const WIP_ADMISSION_STALL_CODES: readonly TaskWipAdmissionStallCode[] = [
   the only reader of this set.
   */
   "plan-premise-unmet",
+  "reservation-gate-refused",
 ];
 
 /** True when `code` is one the row may carry. Keeps the union the single source of truth. */
@@ -178,6 +229,15 @@ export interface WipAdmissionStallObservation {
   */
   heldBy?: string[];
   oldestHolderAgeMs?: number;
+  /*
+  FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+  Which gate refused, from the reservation seam. Like the counts it is NOT identity and it does NOT spread:
+  `shape` is rebuilt from each observation, so an observation that cannot name a gate drops the gate a
+  previous one named. That is deliberate and is the same posture the pool counts already take — a claim a
+  writer cannot currently support must not survive on the strength of an older observation, which is how a
+  two-day-old `occupants` figure ended up decorating a refusal it had nothing to do with.
+  */
+  gate?: TaskWipRefusalGate;
 }
 
 /** Upper bound on persisted holder ids. A pool's occupants can exceed any display budget, so the stored
@@ -236,11 +296,22 @@ export function readWipAdmissionStallEpisode(
       && candidate.oldestHolderAgeMs >= 0
     ? candidate.oldestHolderAgeMs
     : undefined;
-  const { heldBy: _rawHeldBy, oldestHolderAgeMs: _rawAge, ...rest } = candidate;
+  /*
+  FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+  The gate degrades as a FIELD alongside the holder forensics, on the same grounds: a stored value outside
+  the closed vocabulary means the writer predates it or the payload was hand-edited, and losing the gate
+  name must not silence the fact that the card is being refused. An unreadable gate reads back as absent,
+  which every surface renders as "not from the reservation seam", never as `"unknown"` — that member is
+  reserved for a branch that ran and could not identify itself, and substituting it here would invent a
+  measurement out of a parse failure.
+  */
+  const gate = isWipRefusalGate(candidate.gate) ? candidate.gate : undefined;
+  const { heldBy: _rawHeldBy, oldestHolderAgeMs: _rawAge, gate: _rawGate, ...rest } = candidate;
   return {
     ...(rest as TaskWipAdmissionStallEpisode),
     ...(heldBy ? { heldBy } : {}),
     ...(oldestHolderAgeMs !== undefined ? { oldestHolderAgeMs } : {}),
+    ...(gate !== undefined ? { gate } : {}),
   };
 }
 
@@ -261,14 +332,32 @@ export function wipAdmissionStallWrite(
   observedAt: number = Date.now(),
 ): TaskWipAdmissionStallEpisode | undefined {
   const now = new Date(observedAt).toISOString();
+  /*
+  FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+  The occupancy is copied only for a verdict whose own author measured it. This line is where the measured
+  defect died: the release sweep concluded there was ROOM, and the collapse that turned that pass into
+  "the move was refused" stapled the room-proving sample (3 of 10) onto the refusal anyway, for 159 passes
+  over 2 d 20 h, beside a history line naming a file-scope lease. A refusal that names its gate therefore
+  carries that gate's holder set and NO pool count, because the gate that refused was never the pool.
+  */
+  const countsAreOwns = wipAdmissionCountsAreOwn(observation.code, observation.gate);
   const forensics = {
-    ...(observation.poolId !== undefined ? { poolId: observation.poolId } : {}),
-    ...(observation.occupants !== undefined ? { occupants: observation.occupants } : {}),
-    ...(observation.limit !== undefined ? { limit: observation.limit } : {}),
+    /*
+    FNXC:CapacityAttribution 2026-11-24-16:20 (RUFU-1059):
+    The pool IDENTITY travels under the same predicate as the counts, not outside it. `poolId` beside a refusal
+    is an instruction to go look at that pool for the blocker, and for a gate-named refusal the blocker is not
+    there - it is a lease, a lock, or a pause. RUFU-372's honest-absence rule is about what an absent field
+    claims, and `poolId` without counts claims "this pool, but no numbers", which is the same half-truth that
+    shipped as "3 of 10 slots held" next to a file-scope lease. Silence is the answer that cannot mislead.
+    */
+    ...(countsAreOwns && observation.poolId !== undefined ? { poolId: observation.poolId } : {}),
+    ...(countsAreOwns && observation.occupants !== undefined ? { occupants: observation.occupants } : {}),
+    ...(countsAreOwns && observation.limit !== undefined ? { limit: observation.limit } : {}),
     ...(normalizeHeldBy(observation.heldBy) !== undefined ? { heldBy: normalizeHeldBy(observation.heldBy) } : {}),
     ...(normalizeHolderAgeMs(observation.oldestHolderAgeMs) !== undefined
       ? { oldestHolderAgeMs: normalizeHolderAgeMs(observation.oldestHolderAgeMs) }
       : {}),
+    ...(observation.gate !== undefined ? { gate: observation.gate } : {}),
   };
   const shape = {
     code: observation.code,

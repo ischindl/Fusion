@@ -73,6 +73,7 @@ import {
   type TaskStore,
   type Task,
   type TaskReleaseGateVerdict,
+  type TaskWipRefusalGate,
   type WorkflowIr,
   type WorkflowIrNode,
   type WorkflowIrV2,
@@ -106,7 +107,7 @@ only in an in-process `Map` that a restart wipes and that never reaches the card
 durable episode is what turns "the engine knew why and said nothing" into an operator-visible wait; the
 refresh floor inside `wipAdmissionStallWrite` is what makes calling it from a poll safe.
 */
-import { publishWipAdmissionHold, wipAdmissionReleaseAttemptIsCooling } from "./wip-admission-park.js";
+import { publishWipAdmissionHold, wipAdmissionReleaseAttemptIsCooling, wipRefusalGateFromHeldReason, wipRefusalHeldReason } from "./wip-admission-park.js";
 import {
   MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS,
   NEVER_EVALUATED_ANNOUNCE_AFTER_PASSES,
@@ -167,7 +168,18 @@ per-scheduler-pass observation record: it accumulates non-overlapping phase timi
 STABLE INPUT FACTS (prompt contents, work-item list, settings snapshot) keyed by task id for the
 pass only. It is deliberately never module-scoped — a cross-pass cache would be a stale-read bug.
 Computed release VERDICTS are never cached here; only the facts a verdict reads.
-*/
+
+  FNXC:HoldReleaseSweep 2026-11-24-16:42 (RUFU-1059):
+  `refusalVerdicts` is one stated exception to that last sentence, and the exception is narrow enough to state
+  exactly rather than soften. It holds a refusal the reserving arm OBSERVED on this very pass — a verdict that
+  already happened, was already acted on, and is being remembered so a later reader does not re-derive it — not
+  a memo of a computation this pass has not done. It exists precisely so no consumer recomputes a verdict: the
+  reservation seam used to answer `null`, which forced the sweep's publish loop to answer "which gate refused"
+  by guessing from the room-check it had run minutes earlier, and a guess about a gate is how a card blocked by
+  a file-scope lease got told to empty a column that was 30 percent full. Entry lifetime is still one pass
+  (last writer wins, read back by `issueRelease` immediately after its own call), so nothing here survives into
+  another pass and the cross-pass staleness rule above is untouched.
+  */
 
 /** A settings snapshot as the sweep's own store returns it (structural to avoid a new import). */
 type HoldReleaseSettingsSnapshot = Awaited<ReturnType<TaskStore["getSettings"]>>;
@@ -247,6 +259,63 @@ export interface HoldReleasePass {
    * `phases`/`recorded`, so `unattributed` keeps its meaning.
    */
   wallNet<T>(name: string, fn: () => T | Promise<T>): Promise<T>;
+  /*
+  FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+  Which gate refused each card's reservation during THIS pass, keyed by task id. This exists because the
+  reservation seam could say only "no": `Scheduler.reserveSlot` returned a bare `null` from each of its 21
+  refusal branches, `issueRelease` turned that into `{ released: false }`, and the sweep folded every one of
+  them into `move-rejected-or-no-slot` — a label claiming a slot had been found. Measured consequence: a card
+  refused 159 times over 2 d 20 h by another card's file-scope lease was reported as a capacity problem, with
+  the occupancy of a pool that had never been consulted.
+
+  Why a pass field and not the return value: `reserveSlot` is an OPTIONAL dep whose `null` is load-bearing as
+  "no reservation" for the fake stores and the non-sweep release surfaces, so widening its return union would
+  break every implementer to carry data only the sweep consumes. The pass is already the per-pass context
+  threaded INTO `reserveSlot` (`pass?: HoldReleasePass`) and already in `issueRelease`'s hand, so the verdict
+  travels the same path the reservation did, and a pass-less call degrades to exactly today's behaviour
+  instead of inventing an attribution nobody measured.
+
+  One entry per task per pass, last writer wins: a card is reserved for at most one target column per pass,
+  and `issueRelease` reads the entry immediately after its own call, before any later candidate can write.
+  */
+  refusalVerdicts: Map<string, WipReservationRefusal>;
+}
+
+/*
+FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+The verdict a refusing branch reports. `gate` is required and closed, so a branch cannot refuse without naming
+itself; `holders` carries ONLY the cards that specific branch can name as standing in its way.
+
+There is deliberately NO occupancy or limit field on this type, and that absence IS the invariant rather than an
+oversight. A refusal may reach an operator with counts only when the gate reporting them measured them, and the
+reservation seam's gates almost never do: the file-scope branch arbitrates a lease over files and holds no count
+of anything, while the concurrency branch holds up to THREE independent limits (`maxConcurrent`, `maxWorktrees`,
+the host semaphore) that can bind simultaneously and cannot be honestly collapsed into one occupants/limit pair.
+Forwarding a number from any of them would re-create the measured defect, a refusal carrying someone else's
+arithmetic, which is what the publish loop below exists to make impossible. A gate that genuinely arbitrates a
+single count can add the field when it exists; inventing one now cannot.
+
+`holders` is plural because the refusing gates come in both shapes: a lease or a symbol lock has one owner, a
+full concurrency gate has as many owners as are binding. Absence means the gate could name nobody, and every
+surface renders that as "not recorded", never as "nobody holds it".
+*/
+export interface WipReservationRefusal {
+  gate: TaskWipRefusalGate;
+  /** The cards this gate can name as holding what it needs. Never a pool's occupant sample. */
+  holders?: string[];
+}
+
+/**
+ * Report a refused reservation and return the `null` the seam has always returned.
+ *
+ * Every refusal branch of `reserveSlot` ends by calling this rather than returning a bare `null`, so "did not
+ * reserve" and "which gate said no" can never again arrive apart. With no pass (a non-sweep release surface,
+ * or a store that injects no pass) it stays a plain `null`: there is no sweep to inform, and fabricating a
+ * verdict here would be the same invention this card removes.
+ */
+export function refuseReservation(pass: HoldReleasePass | undefined, taskId: string, refusal: WipReservationRefusal): null {
+  pass?.refusalVerdicts.set(taskId, refusal);
+  return null;
 }
 
 /** Build a fresh per-pass observation record. Never reuse across passes. */
@@ -276,6 +345,7 @@ function createHoldReleasePass(now: () => number, counters?: SweepCounters): Hol
     slotCalls: 0,
     promptMemo: new Map(),
     workItemMemo: new Map(),
+    refusalVerdicts: new Map(),
     counters,
     recordedMs: () => recorded,
     async wall<T>(name: string, fn: () => T | Promise<T>): Promise<T> {
@@ -569,7 +639,15 @@ export type UnplannedAdmissionReason = Exclude<UnplannedForExecutionEvaluation["
 
 export type WipAdmissionResult =
   | { released: true; task: Task }
-  | { released: false; rejection?: WipAdmissionRejection; detail?: string; reason?: UnplannedAdmissionReason };
+  /*
+  FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+  `refusal` is the reservation seam's own verdict, present exactly when a gate refused the reservation and
+  absent when nothing was refused (no reservation was attempted, or the caller injected no pass for the
+  verdict to travel on). It is a separate field from `rejection` on purpose: `rejection` is the WIRE code a
+  remote client switches on, and FN-8471's measured lesson is that a new code with no client case prints a
+  raw key at an operator. `refusal` is engine-internal attribution and never reaches a wire client.
+  */
+  | { released: false; rejection?: WipAdmissionRejection; detail?: string; reason?: UnplannedAdmissionReason; refusal?: WipReservationRefusal };
 
 type IssueReleaseResult = WipAdmissionResult;
 
@@ -1830,6 +1908,14 @@ export async function runHoldReleaseSweep(
     full the pool was.
     */
     const capacityFactsByTaskId = new Map<string, { poolId: string; occupants: number; limit: number }>();
+    /*
+    FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+    Which gate refused, kept per candidate beside the capacity facts so the post-loop publish can decide what
+    each refusal is allowed to carry. Filled at the same site that turns a verdict into a held reason, so the
+    reason and the verdict the publish loop reads cannot have come from different observations — and kept out
+    of the pass map on purpose: the pass map is what the scheduler writes, this is what THIS sweep saw.
+    */
+    const refusalVerdictsByTaskId = new Map<string, WipReservationRefusal>();
     const targetByTaskId = new Map<string, string>();
     const irCache = deps.irCache ?? new Map<string, WorkflowIr>();
     const selectionCache = deps.selectionCache ?? new Map<string, { workflowId: string; stepIds: string[] } | undefined>();
@@ -2321,7 +2407,18 @@ export async function runHoldReleaseSweep(
         its bounded record too. Divergence between the two writes below is the bug class this branch is about,
         which is why ONE derived value is passed to both.
         */
-        const heldReason = releaseResult.rejection ?? "move-rejected-or-no-slot";
+        /*
+        FNXC:WipRefusalAttribution 2026-11-22-07:42 (RUFU-1059, resolved onto RUFU-758 at rebase):
+        Two identities now travel on one refusal and both are honest, so both are read. `rejection` is the
+        release primitive's own reason-bearing code (RUFU-758's premise arm); `refusal` is the gate the
+        reservation seam named (`WipReservationRefusal`, this card). The named gate wins because it can also
+        carry holders; a rejection code still wins over the codeless fallback, and
+        `move-rejected-or-no-slot` keeps its exact original claim: nothing named itself.
+        */
+        const heldReason = releaseResult.refusal
+          ? wipRefusalHeldReason(releaseResult.refusal.gate)
+          : releaseResult.rejection ?? "move-rejected-or-no-slot";
+        if (releaseResult.refusal) refusalVerdictsByTaskId.set(task.id, releaseResult.refusal);
         trackHeld(task.id, heldReason, deps.now());
         result.held.push({ taskId: task.id, reason: heldReason });
       }
@@ -2597,11 +2694,31 @@ export async function runHoldReleaseSweep(
       const heldTask = heldTaskById.get(heldEntry.taskId);
       if (!heldTask) continue;
       const facts = capacityFactsByTaskId.get(heldEntry.taskId);
+      /*
+      FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+      The invariant this loop enforces, in one sentence: a refusal may carry the counts of the gate that
+      measured them and no others. `capacityFactsByTaskId` is populated only on the arm that concluded the pool
+      had ROOM, so until now it was being stapled to refusals that arm never produced — including the measured
+      case, a file-scope-lease refusal published with `occupants: 3, limit: 10` beside it, numbers that
+      disprove the label they travelled under.
+
+      The pool triple is therefore passed through whenever this pass measured one, and `publishWipAdmissionHold`
+      refuses it for any named-gate refusal — the ownership rule is core's `wipAdmissionCountsAreOwn`, asked at
+      the store boundary rather than here, so a publish site added later cannot re-invent the conflation. What
+      this loop does attach for a named gate is that gate's OWN holder set, when the refusing branch could name
+      one; see `WipReservationRefusal` for why no counts travel from the seam even from the gate that holds them.
+      An unnamed `move-rejected-or-no-slot` keeps the pool facts, because on that path the sweep's own capacity
+      measurement genuinely is the relevant observation.
+      */
+      const refusalGate = wipRefusalGateFromHeldReason(heldEntry.reason);
+      const refusal = refusalGate ? refusalVerdictsByTaskId.get(heldEntry.taskId) : undefined;
       await publishWipAdmissionHold(store, heldTask, {
         fromColumn: heldTask.column,
         toColumn: targetByTaskId.get(heldEntry.taskId) ?? "none",
         heldReason: heldEntry.reason,
+        // Pass what this pass measured; `publishWipAdmissionHold` decides what the verdict may keep.
         ...(facts ? { poolId: facts.poolId, occupants: facts.occupants, limit: facts.limit } : {}),
+        ...(refusal?.holders !== undefined ? { heldBy: refusal.holders } : {}),
       }, deps.now());
     }
 
@@ -3080,9 +3197,17 @@ async function issueRelease(
 
       FNXC:WorkflowScheduling 2026-07-15-12:55:
       A held card re-attempts release on every sweep, so a full board reprinted this line per task per poll and buried real scheduler events. Being at capacity is the expected steady state, not an event: debug-only (`FUSION_DEBUG=scheduler`).
+
+      FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+      The seam used to hand back a bare `null` here, which is how twenty-one unrelated gates ended up under one
+      sentence claiming a slot had been found. The refusing branch has now recorded WHICH gate it was on the
+      pass, so the verdict is read back and forwarded; when no pass exists there is genuinely nothing to
+      report and the refusal stays unattributed rather than being guessed at. Still debug-only: forwarding a
+      verdict is not a reason to re-print a line every poll.
       */
       schedulerLog.debug(`Hold release for ${task.id} deferred — no reservable slot for ${target}`);
-      return { released: false };
+      const refusal = options.pass?.refusalVerdicts.get(task.id);
+      return { released: false, ...(refusal ? { refusal } : {}) };
     }
   }
 

@@ -1163,6 +1163,131 @@ describe("stallReason — the withheld hold→WIP crossing", () => {
       expect(calls.some((call) => call.key === "stall.wip-admission-throttled.facts.noLimit")).toBe(true);
     });
   });
+
+  /*
+  FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+  The refusal happened; the attribution did not. Measured on one card: it sat `todo/queued` for 2 d 20 h while
+  its episode carried a file-scope-lease refusal, and every surface rendered "Waiting for a work-in-progress
+  slot" with "3 of 10 slots held" — a caption pointing at a knob that could not move it, over a limit that had
+  just said there was room. So the gate-named refusal gets its OWN copy, and the assertions below are of the
+  strongest available kind for this file: the capacity keys must be asked for NOT AT ALL, not merely displaced.
+  */
+  describe("a refusal that names its gate stops claiming slots", () => {
+    it("renders the gate instead of a slot headline", () => {
+      const { t, calls } = makeT();
+      const stall = {
+        ...serverStall("wip-admission-throttled"),
+        waitedMs: 48 * 60 * 60_000,
+        refusalGate: "file-scope-lease",
+        capacityHeldBy: ["FN-353"],
+      } as never;
+
+      const result = resolveStallReason(subject({ column: "todo", stallReason: stall }), { t });
+
+      expect(result?.code).toBe("wip-admission-throttled");
+      const headline = calls.find((call) => call.key === "stall.wip-admission-throttled.headlineGate");
+      expect(headline).toBeDefined();
+      expect(headline?.resolved).toContain("file-scope-lease");
+      expect(headline?.resolved).toContain("2 d 0 h");
+      // The slot caption is not merely outweighed — it is never requested for a gate-named refusal.
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.headline")).toBe(false);
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.badgeLabel")).toBe(false);
+      expect(`${result?.badgeLabel} ${result?.headline}`.toLowerCase()).not.toContain("slot");
+    });
+
+    it("carries no capacity sentence for a gate the pool never refused", () => {
+      const { t, calls } = makeT();
+      const stall = {
+        ...serverStall("wip-admission-throttled"),
+        refusalGate: "file-scope-lease",
+        capacityHeldBy: ["FN-353"],
+      } as never;
+
+      resolveStallReason(subject({ column: "todo", stallReason: stall }), { t });
+
+      const capacityKeys = calls.filter((call) => call.key.startsWith("stall.wip-admission-throttled.facts."));
+      expect(capacityKeys.map((call) => call.key)).toEqual([]);
+      const description = calls.find((call) => call.key === "stall.wip-admission-throttled.descriptionGateWithHolders");
+      expect(description?.resolved).toContain("file-scope-lease");
+      expect(description?.resolved).toContain("FN-353");
+    });
+
+    it("distinguishes a holder set that is unrecorded from one that is empty", () => {
+      const unrecorded = makeT();
+      resolveStallReason(
+        subject({
+          column: "todo",
+          stallReason: {
+            ...serverStall("wip-admission-throttled"),
+            refusalGate: "global-pause",
+          } as never,
+        }),
+        { t: unrecorded.t },
+      );
+      expect(unrecorded.calls.some((call) => call.key === "stall.wip-admission-throttled.descriptionGateHoldersUnrecorded")).toBe(true);
+
+      const empty = makeT();
+      resolveStallReason(
+        subject({
+          column: "todo",
+          stallReason: {
+            ...serverStall("wip-admission-throttled"),
+            refusalGate: "symbol-contention",
+            capacityHeldBy: [],
+          } as never,
+        }),
+        { t: empty.t },
+      );
+      expect(empty.calls.some((call) => call.key === "stall.wip-admission-throttled.descriptionGateHoldersEmpty")).toBe(true);
+      expect(empty.calls.some((call) => call.key === "stall.wip-admission-throttled.descriptionGateHoldersUnrecorded")).toBe(false);
+    });
+
+    it("reads the gate off the card's own episode when the server row predates it", () => {
+      const { t, calls } = makeT();
+      const sourceMetadata = {
+        [WIP_ADMISSION_STALL_METADATA_KEY]: {
+          code: "reservation-gate-refused",
+          gate: "file-scope-lease",
+          signature: "capacity|todo->in-progress",
+          nodeId: "parse",
+          fromColumn: "todo",
+          toColumn: "in-progress",
+          lastAt: ISO_T,
+          firstAt: ISO_T,
+          stallCount: 1,
+          heldBy: ["FN-353"],
+        },
+      } as never;
+
+      resolveStallReason(
+        subject({ column: "todo", sourceMetadata, stallReason: serverStall("wip-admission-throttled") }),
+        { t },
+      );
+
+      const description = calls.find((call) => call.key === "stall.wip-admission-throttled.descriptionGateWithHolders");
+      expect(description?.resolved).toContain("file-scope-lease");
+      expect(calls.some((call) => call.key.startsWith("stall.wip-admission-throttled.facts."))).toBe(false);
+    });
+
+    it("keeps the slot wording byte-for-byte for a refusal that names no gate", () => {
+      const { t, calls } = makeT();
+      const stall = {
+        ...serverStall("wip-admission-throttled"),
+        waitedMs: 3 * 60 * 60_000,
+        capacityPoolId: "in-progress",
+        capacityLimit: 2,
+        capacityOccupants: 2,
+        capacityHeldBy: ["FN-1"],
+      } as never;
+
+      resolveStallReason(subject({ column: "todo", stallReason: stall }), { t });
+
+      // Every row already on the board was written without a gate; none of them may change wording today.
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.headline")).toBe(true);
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.facts.fill")).toBe(true);
+      expect(calls.some((call) => call.key.startsWith("stall.wip-admission-throttled.descriptionGate"))).toBe(false);
+    });
+  });
 });
 
 /*

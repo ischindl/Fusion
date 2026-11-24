@@ -4847,6 +4847,13 @@
       "description": "이 카드는 계획이 완료되어 대기 중이지만, 작업 중 열로 이동이 계속 거부되어 슬롯이나 릴리스가 해제될 때까지 현재 위치에 남아 있습니다.",
       "suggestedAction": "작업 중 열을 무엇이 점유하는지와 한도를 확인하거나, 직접 카드를 이동하세요.",
       "descriptionWithFacts": "{{facts}} 이 카드는 계획이 완료되어 대기 중이므로 슬롯이 해제될 때까지 현재 위치에 남아 있습니다.",
+      "badgeNeutral": "작업 진행 진입 대기 중",
+      "headlineGate": "{{gate}} 게이트에서 대기 중 ({{waited}})",
+      "headlineGateUnspecified": "{{gate}} 게이트에서 대기 중",
+      "descriptionGateHoldersUnrecorded": "{{gate}} 게이트가 이 카드의 작업 진행 진입을 거부하고 보유자를 보고하지 않았습니다.",
+      "descriptionGateHoldersEmpty": "{{gate}} 게이트가 이 카드의 작업 진행 진입을 거부했으며 필요한 자원을 보유 중인 카드가 기록되지 않았습니다.",
+      "descriptionGateWithHolders": "{{gate}} 게이트가 이 카드의 작업 진행 진입을 거부했습니다. 보유자: {{holders}}.",
+      "suggestedActionGate": "이 카드의 기록을 여세요. {{gate}} 게이트가 남긴 항목이 대기 중인 대상을 알려줍니다.",
       "facts": {
         "noLimit": "이 대기에서는 용량 풀을 조회하지 않았습니다.",
         "limitOnly": "{{pool}} 한도 {{limit}}이 모두 찼습니다.",

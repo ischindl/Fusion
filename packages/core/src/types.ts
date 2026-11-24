@@ -663,6 +663,8 @@ import {
   HOLD_RELEASE_STARVATION_METADATA_KEY,
   DETERMINISTIC_SPEC_REJECTION_METADATA_KEY,
   WIP_ADMISSION_STALL_METADATA_KEY,
+  TASK_WIP_REFUSAL_GATES,
+  isWipRefusalGate,
   BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY,
   STRANDED_CONTINUATION_RECLAIM_METADATA_KEY,
   EXECUTION_REARM_EPISODE_METADATA_KEY,
@@ -684,6 +686,8 @@ export {
   HOLD_RELEASE_STARVATION_METADATA_KEY,
   DETERMINISTIC_SPEC_REJECTION_METADATA_KEY,
   WIP_ADMISSION_STALL_METADATA_KEY,
+  TASK_WIP_REFUSAL_GATES,
+  isWipRefusalGate,
   BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY,
   STRANDED_CONTINUATION_RECLAIM_METADATA_KEY,
   EXECUTION_REARM_EPISODE_METADATA_KEY,
@@ -699,7 +703,7 @@ export type { TaskPlanAdmissionStallCode, TaskPlanAdmissionStallEpisode } from "
  * operator-reset patch clears it, so both lanes must resolve the same declared type. */
 export type { TaskHoldReleaseStarvationCode, TaskHoldReleaseStarvationEpisode } from "./types/task/task-core.js";
 export type { TaskDeterministicSpecRejectionEpisode } from "./types/task/task-core.js";
-export type { TaskWipAdmissionStallCode, TaskWipAdmissionStallEpisode } from "./types/task/task-core.js";
+export type { TaskWipAdmissionStallCode, TaskWipAdmissionStallEpisode, TaskWipRefusalGate } from "./types/task/task-core.js";
 export type { TaskBranchConflictRecoveryEpisode } from "./types/task/task-core.js";
 export type { StrandedContinuationReclaimEpisode, StrandedContinuationReclaimAnnouncement } from "./types/task/task-core.js";
 export type { TaskUnclaimedGraphWorkEpisode } from "./types/task/task-core.js";

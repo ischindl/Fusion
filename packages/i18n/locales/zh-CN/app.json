@@ -4847,6 +4847,13 @@
       "description": "此卡片已计划且空闲，但进入“进行中”的转换持续被拒绝，因此在有槽位或放行释放它之前会停留在当前位置。",
       "suggestedAction": "检查“进行中”列被什么占用及其上限，或自行移动该卡片。",
       "descriptionWithFacts": "{{facts}} 此卡片已计划且空闲，因此在有槽位释放之前会停留在当前位置。",
+      "badgeNeutral": "等待进入进行中工作",
+      "headlineGate": "在 {{gate}} 关卡等待（{{waited}}）",
+      "headlineGateUnspecified": "在 {{gate}} 关卡等待",
+      "descriptionGateHoldersUnrecorded": "{{gate}} 关卡拒绝了此卡片进入进行中工作，且未报告任何持有者。",
+      "descriptionGateHoldersEmpty": "{{gate}} 关卡拒绝了此卡片进入进行中工作，且没有卡片被记录为持有所需资源。",
+      "descriptionGateWithHolders": "{{gate}} 关卡拒绝了此卡片进入进行中工作。由 {{holders}} 持有。",
+      "suggestedActionGate": "打开此卡片的历史记录：{{gate}} 关卡写入的条目说明了它在等待什么。",
       "facts": {
         "noLimit": "此次等待未查询任何容量池。",
         "limitOnly": "{{pool}} 的上限 {{limit}} 已满。",

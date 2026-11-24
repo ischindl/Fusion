@@ -4847,6 +4847,13 @@
       "description": "Este cartão está planejado e parado, mas sua entrada em trabalho em andamento continua sendo recusada, então ele fica onde está até uma vaga ou liberação.",
       "suggestedAction": "Verifique o que ocupa a coluna de trabalho em andamento e o limite dela, ou mova o cartão você mesmo.",
       "descriptionWithFacts": "{{facts}} Este cartão está planejado e ocioso, então permanece onde está até uma vaga ser liberada.",
+      "badgeNeutral": "Aguardando para entrar em trabalho em andamento",
+      "headlineGate": "Aguardando no portão {{gate}} ({{waited}})",
+      "headlineGateUnspecified": "Aguardando no portão {{gate}}",
+      "descriptionGateHoldersUnrecorded": "O portão {{gate}} recusou a passagem deste cartão para trabalho em andamento e não informou nenhum detentor.",
+      "descriptionGateHoldersEmpty": "O portão {{gate}} recusou a passagem deste cartão para trabalho em andamento e nenhum cartão está registrado como detentor do que ele precisa.",
+      "descriptionGateWithHolders": "O portão {{gate}} recusou a passagem deste cartão para trabalho em andamento. Detido por {{holders}}.",
+      "suggestedActionGate": "Abra o histórico deste cartão: a entrada que o portão {{gate}} escreveu ali indica o que ele espera.",
       "facts": {
         "noLimit": "Nenhum grupo de capacidade foi consultado para esta espera.",
         "limitOnly": "O limite de {{limit}} em {{pool}} está cheio.",

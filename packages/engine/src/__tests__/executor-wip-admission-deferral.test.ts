@@ -53,6 +53,24 @@ milliseconds.
 */
 const NOW = Date.now();
 
+/*
+FNXC:WipAdmissionPark 2026-11-19-21:35 (RUFU-1059):
+Two clocks, two fixtures, and the difference is the whole reason three cases here were red.
+
+`wipAdmissionParkDefersDispatch`/`wipAdmissionParkDefersGraphEntry` take `now` as a parameter, so the
+predicate tests below pass the fixed `NOW` and stay deterministic forever. `executeCore` does NOT forward a
+clock: its deferral check runs on real wall-clock `Date.now()`. A fixture whose `lastAt` is anchored to the
+fixed `NOW` is therefore a time bomb for exactly those cases — the marker ages past the 15-minute refresh
+floor as soon as the wall clock moves more than a floor beyond 2026-11-02T12:00Z, the deferral correctly
+expires, and the test that meant to pin "still defers" asserts against a marker that is legitimately stale.
+
+Measured on base head 784db8371e with this file untouched: 3 failed / 26 passed, the three being the
+`executeCore` deferral cases, i.e. pre-existing rot, not behaviour a change broke. The fix is at the shared
+factory rather than per test: a marker that is meant to read as FRESH is anchored to the clock the surface
+under test actually uses.
+*/
+
+/** Fresh-marker episode for the surfaces that run on a parameterised clock (`NOW`). */
 function episode(overrides: Record<string, unknown> = {}) {
   return {
     code: "scheduler-seam",
@@ -67,6 +85,20 @@ function episode(overrides: Record<string, unknown> = {}) {
   };
 }
 
+/**
+ * Fresh-marker episode for `executeCore`, which measures freshness against real `Date.now()`. Same one-minute
+ * offset, same three-hour age, anchored to the clock that judges it, so the marker is fresh today, tomorrow,
+ * and in a year.
+ */
+function episodeLiveNow(overrides: Record<string, unknown> = {}) {
+  const liveNow = Date.now();
+  return episode({
+    lastAt: new Date(liveNow - 60_000).toISOString(),
+    firstAt: new Date(liveNow - 3 * 60 * 60_000).toISOString(),
+    ...overrides,
+  });
+}
+
 function parkedTask(overrides: Partial<Task> = {}): Task {
   return {
     id: TASK_ID,
@@ -75,6 +107,14 @@ function parkedTask(overrides: Partial<Task> = {}): Task {
     sourceMetadata: { [WIP_ADMISSION_STALL_METADATA_KEY]: episode() },
     ...overrides,
   } as Task;
+}
+
+/** A card parked by a marker that is fresh on the real wall clock — the shape `executeCore` sees. */
+function parkedTaskLiveNow(overrides: Partial<Task> = {}): Task {
+  return parkedTask({
+    sourceMetadata: { [WIP_ADMISSION_STALL_METADATA_KEY]: episodeLiveNow() },
+    ...overrides,
+  } as Task);
 }
 
 function buildDeps() {
@@ -145,7 +185,7 @@ describe("executeCore — the outer dispatch surface honors the marker", () => {
   it("defers dispatch without claiming graph routing", async () => {
     const deps = buildDeps();
 
-    await executeCore(deps as never, parkedTask({ updatedAt: new Date(NOW).toISOString() }));
+    await executeCore(deps as never, parkedTaskLiveNow({ updatedAt: new Date(NOW).toISOString() }));
 
     // The whole point: the graph is never entered to re-discover a boundary it cannot cross.
     expect(deps.executeWorkflowGraph).not.toHaveBeenCalled();
@@ -159,7 +199,7 @@ describe("executeCore — the outer dispatch surface honors the marker", () => {
 
   it("keeps deferring across repeated dispatches, which is the hot loop it exists to stop", async () => {
     const deps = buildDeps();
-    const task = parkedTask({ updatedAt: new Date(NOW).toISOString() });
+    const task = parkedTaskLiveNow({ updatedAt: new Date(NOW).toISOString() });
 
     for (let i = 0; i < 5; i += 1) await executeCore(deps as never, task);
 
@@ -410,9 +450,9 @@ describe("executeCore — the outer surface never starves in-lane work", () => {
     deps.hasInLaneWorkflowWork = wipAdmissionInLaneWorkProbe(
       probeStore({ items: [{ nodeId: "plan-review", state: "runnable" }] }) as never,
     );
-    const task = parkedTask({
+    const task = parkedTaskLiveNow({
       updatedAt: new Date(NOW).toISOString(),
-      sourceMetadata: { [WIP_ADMISSION_STALL_METADATA_KEY]: episode({ code: "downstream-full" }) },
+      sourceMetadata: { [WIP_ADMISSION_STALL_METADATA_KEY]: episodeLiveNow({ code: "downstream-full" }) },
     });
 
     await executeCore(deps as never, task);
@@ -425,9 +465,9 @@ describe("executeCore — the outer surface never starves in-lane work", () => {
     deps.hasInLaneWorkflowWork = wipAdmissionInLaneWorkProbe(
       probeStore({ items: [{ nodeId: "parse", state: "runnable" }] }) as never,
     );
-    const task = parkedTask({
+    const task = parkedTaskLiveNow({
       updatedAt: new Date(NOW).toISOString(),
-      sourceMetadata: { [WIP_ADMISSION_STALL_METADATA_KEY]: episode({ code: "downstream-full" }) },
+      sourceMetadata: { [WIP_ADMISSION_STALL_METADATA_KEY]: episodeLiveNow({ code: "downstream-full" }) },
     });
 
     for (let i = 0; i < 20; i += 1) await executeCore(deps as never, task);

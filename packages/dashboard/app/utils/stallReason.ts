@@ -811,7 +811,60 @@ function wipAdmissionReason(
 ): StallReason {
   const { t } = context;
   const waited = typeof server.waitedMs === "number" ? formatWipAdmissionStallWait(server.waitedMs) : undefined;
-  const badgeLabel = t("stall.wip-admission-throttled.badgeLabel", "Waiting for a WIP slot");
+  /*
+  FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
+  A refusal that names its gate is not a slot shortage, and the copy must stop claiming one. The measured shape
+  of the defect: a card whose ONLY refusal came from the file-scope lease gate was captioned "Waiting for a
+  work-in-progress slot" with "N of M slots held", while its own history line said it was waiting for a lease.
+  The refusal happened; the attribution did not.
+
+  The gate is resolved FIRST, before any capacity copy is composed, and that ordering is load-bearing rather
+  than stylistic: the slot badge and the pool sentence are produced by `t()` calls, so composing them and then
+  discarding them would still ask for them — leaving the card face holding two descriptions of one refusal and
+  the translation surface recording both. A gate-named refusal asks for the slot keys NEVER, which is what lets
+  a test assert their absence instead of their displacement.
+
+  What travels instead is the gate and the holders THAT gate reported, with no occupancy at all: the writer
+  refuses pool numbers for a gate-named refusal, and this surface refuses them again, so an older row that still
+  holds them is not re-quoted either. An episode with no gate — a `downstream-full` crossing, or any wait
+  recorded before this vocabulary existed — keeps the slot wording byte-for-byte, which is what makes the change
+  safe to ship against the rows already on the board.
+  */
+  const gate = server.refusalGate ?? importWipAdmissionFacts(subject)?.refusalGate;
+  if (gate) {
+    // Same three-way holder discipline `capacityGateFactsSentence` uses: unrecorded, genuinely empty, and named
+    // are three answers, and collapsing the first two is the conflation RUFU-372 removed one field over.
+    const holders = (hasCapacityFacts(server) ? server : (importWipAdmissionFacts(subject) ?? server)).capacityHeldBy;
+    return {
+      code: "wip-admission-throttled",
+      badgeLabel: t("stall.wip-admission-throttled.badgeNeutral", "Waiting to enter work-in-progress"),
+      headline: waited
+        ? t("stall.wip-admission-throttled.headlineGate", "Waiting at the {{gate}} gate ({{waited}})", { gate, waited })
+        : t("stall.wip-admission-throttled.headlineGateUnspecified", "Waiting at the {{gate}} gate", { gate }),
+      description: holders === undefined
+        ? t(
+          "stall.wip-admission-throttled.descriptionGateHoldersUnrecorded",
+          "The {{gate}} gate refused this card's crossing into work-in-progress, and reported no holder.",
+          { gate },
+        )
+        : holders.length === 0
+          ? t(
+            "stall.wip-admission-throttled.descriptionGateHoldersEmpty",
+            "The {{gate}} gate refused this card's crossing into work-in-progress, and no card is recorded as holding what it needs.",
+            { gate },
+          )
+          : t(
+            "stall.wip-admission-throttled.descriptionGateWithHolders",
+            "The {{gate}} gate refused this card's crossing into work-in-progress. Held by {{holders}}.",
+            { gate, holders: holders.join(", ") },
+          ),
+      suggestedAction: t(
+        "stall.wip-admission-throttled.suggestedActionGate",
+        "Open this card's history: the entry the {{gate}} gate wrote there names what it is waiting for.",
+        { gate },
+      ),
+    };
+  }
   /*
   FNXC:CapacityGateFacts 2026-11-02-22:25 (RUFU-372):
   The gate facts, phrased as ONE sentence here rather than as a per-surface paraphrase: every consumer of
@@ -823,6 +876,7 @@ function wipAdmissionReason(
   nobody" would be a fabrication when the set was never recorded, and the two arrived at the same UI once
   already — that conflation is what made a full pool and an unconsulted one read identically for 235 rows.
   */
+  const badgeLabel = t("stall.wip-admission-throttled.badgeLabel", "Waiting for a WIP slot");
   const facts = capacityGateFactsSentence(server, subject, t);
   return {
     code: "wip-admission-throttled",
@@ -857,11 +911,12 @@ an empty array means a genuinely empty pool. This helper only renames; it never 
 */
 function importWipAdmissionFacts(
   subject: StallSubject | undefined,
-): Pick<TaskStallReason, "capacityPoolId" | "capacityOccupants" | "capacityLimit" | "capacityHeldBy" | "capacityOldestHolderAgeMs"> | undefined {
+): Pick<TaskStallReason, "capacityPoolId" | "capacityOccupants" | "capacityLimit" | "capacityHeldBy" | "capacityOldestHolderAgeMs" | "refusalGate"> | undefined {
   const episode = readWipAdmissionStallEpisode(subject?.sourceMetadata);
   if (!episode) return undefined;
   return {
     capacityPoolId: episode.poolId ?? null,
+    ...(episode.gate !== undefined ? { refusalGate: episode.gate } : {}),
     ...(episode.occupants !== undefined ? { capacityOccupants: episode.occupants } : {}),
     ...(episode.limit !== undefined ? { capacityLimit: episode.limit } : {}),
     ...(episode.heldBy !== undefined ? { capacityHeldBy: episode.heldBy } : {}),
