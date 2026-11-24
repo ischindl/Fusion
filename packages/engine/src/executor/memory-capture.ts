@@ -26,6 +26,12 @@ import type {
 import { captureMemory, resolveStashMemorySettings } from "@fusion/core";
 import { basename } from "node:path";
 import { executorLog } from "../logger.js";
+import {
+  memoryCaptureCursorPatch,
+  mergeMemoryCaptureCursor,
+  readMemoryCaptureCursor,
+  type TaskMemoryCaptureCursor,
+} from "./memory-capture-cursor.js";
 
 /*
 FNXC:RUFU121StashSettingsInCore 2026-08-18-19:53:
@@ -79,18 +85,41 @@ export function buildTaskTranscriptEvents(
 }
 
 /**
- * Builder implementation with the `status`-entry flag. The public
- * {@link buildTaskTranscriptEvents} is the spec-fixed default (status entries
- * skipped); the trigger calls this directly so inclusion is applied by the
- * caller around the builder per executorSessionCaptureIncludeStatus.
+ * FNXC:MemoryCaptureCursor 2026-11-24-18:15 (RUFU-978):
+ * One emitted event plus `coveredEnd`, the count of agent-log entries that event consumed
+ * counted from the START of the array. This is the walk's only export-worthy shape because it
+ * is what makes "send only what is past the cursor" loss-free: the durable cursor is defined
+ * exclusively in terms of these values, so it can only ever land on an event boundary. For
+ * three consecutive `text` entries glued into ONE event the only reachable values are 0 and 3,
+ * never 1 or 2 — a run can be fully sent or fully un-sent, never half of each.
+ *
+ * `coveredEnd` is cumulative and monotonic, and it counts entries the walker SKIPPED too (a
+ * `thinking` entry is consumed even though it is never uploaded), so a cursor sitting at
+ * `coveredEnd` means "every entry before this index is accounted for", which is exactly the
+ * claim the position makes. Entries the walker skips are therefore not lost by a cursor that
+ * advances past them — they were never going to be uploadable.
  */
-function buildTaskTranscriptEventsWithStatus(
+export type TaskTranscriptWalkStep = {
+  event: MemoryCaptureEvent;
+  coveredEnd: number;
+};
+
+/**
+ * The single walker. Every emitted event carries the entry count it consumed, and the public
+ * builder below is a projection over it (`walk.map(w => w.event)`), so there is exactly ONE
+ * mapping rule in this file and the cursor cannot drift from it.
+ *
+ * `metadata.line` is derived from the FULL-array position (`i + 1`), never from a sliced
+ * sub-array, so a capture re-fired after a restart reports the same line numbers for the same
+ * entries even though only the tail of the log is being sent.
+ */
+function walkTaskTranscriptEvents(
   entries: AgentLogEntry[],
   taskId: string,
   status: string,
   project: TaskTranscriptProject,
   includeStatus: boolean,
-): MemoryCaptureEvent[] {
+): TaskTranscriptWalkStep[] {
   const metaFor = (line: number): Record<string, unknown> => ({
     taskId,
     status,
@@ -98,7 +127,7 @@ function buildTaskTranscriptEventsWithStatus(
     project: project.project,
     project_name: project.project_name,
   });
-  const events: MemoryCaptureEvent[] = [];
+  const steps: TaskTranscriptWalkStep[] = [];
   let i = 0;
   while (i < entries.length) {
     const entry = entries[i];
@@ -112,53 +141,89 @@ function buildTaskTranscriptEventsWithStatus(
         joined += entries[j].text ?? "";
         j += 1;
       }
-      events.push({
-        event_type: "assistant_message",
-        content: joined.slice(0, TRANSCRIPT_CONTENT_MAX_CHARS),
-        created_at: entry.timestamp,
-        metadata: metaFor(line),
+      steps.push({
+        event: {
+          event_type: "assistant_message",
+          content: joined.slice(0, TRANSCRIPT_CONTENT_MAX_CHARS),
+          created_at: entry.timestamp,
+          metadata: metaFor(line),
+        },
+        coveredEnd: j,
       });
       i = j;
     } else if (entry.type === "tool") {
       const toolName = (entry.text ?? "").slice(0, TRANSCRIPT_CONTENT_MAX_CHARS);
-      events.push({
-        event_type: "tool_use",
-        content: toolName,
-        tool_name: toolName,
-        created_at: entry.timestamp,
-        metadata: metaFor(line),
+      steps.push({
+        event: {
+          event_type: "tool_use",
+          content: toolName,
+          tool_name: toolName,
+          created_at: entry.timestamp,
+          metadata: metaFor(line),
+        },
+        coveredEnd: i + 1,
       });
       i += 1;
     } else if (entry.type === "tool_result") {
-      events.push({
-        event_type: "tool_result",
-        content: (entry.text ?? "").slice(0, TRANSCRIPT_CONTENT_MAX_CHARS),
-        created_at: entry.timestamp,
-        metadata: metaFor(line),
+      steps.push({
+        event: {
+          event_type: "tool_result",
+          content: (entry.text ?? "").slice(0, TRANSCRIPT_CONTENT_MAX_CHARS),
+          created_at: entry.timestamp,
+          metadata: metaFor(line),
+        },
+        coveredEnd: i + 1,
       });
       i += 1;
     } else if (entry.type === "tool_error") {
-      events.push({
-        event_type: "tool_error",
-        content: `ERROR: ${entry.text ?? ""}`.slice(0, TRANSCRIPT_CONTENT_MAX_CHARS),
-        created_at: entry.timestamp,
-        metadata: metaFor(line),
+      steps.push({
+        event: {
+          event_type: "tool_error",
+          content: `ERROR: ${entry.text ?? ""}`.slice(0, TRANSCRIPT_CONTENT_MAX_CHARS),
+          created_at: entry.timestamp,
+          metadata: metaFor(line),
+        },
+        coveredEnd: i + 1,
       });
       i += 1;
     } else if (entry.type === "status" && includeStatus) {
-      events.push({
-        event_type: "status",
-        content: (entry.text ?? "").slice(0, TRANSCRIPT_CONTENT_MAX_CHARS),
-        created_at: entry.timestamp,
-        metadata: metaFor(line),
+      steps.push({
+        event: {
+          event_type: "status",
+          content: (entry.text ?? "").slice(0, TRANSCRIPT_CONTENT_MAX_CHARS),
+          created_at: entry.timestamp,
+          metadata: metaFor(line),
+        },
+        coveredEnd: i + 1,
       });
       i += 1;
     } else {
-      // `thinking` (and any unrecognized type): never uploaded.
+      // `thinking` (and any unrecognized type): never uploaded, but still CONSUMED — the
+      // next emitted event's coveredEnd counts it, so a cursor may advance past it.
       i += 1;
     }
   }
-  return events;
+  return steps;
+}
+
+/**
+ * Builder implementation with the `status`-entry flag. The public
+ * {@link buildTaskTranscriptEvents} is the spec-fixed default (status entries
+ * skipped); the trigger walks directly so inclusion is applied by the caller
+ * per executorSessionCaptureIncludeStatus.
+ *
+ * FNXC:MemoryCaptureCursor 2026-11-24-18:15 (RUFU-978): this is now a projection over the one
+ * walker, so the event mapping, arity and truncation rules are unchanged by construction —
+ * only the covered-entry count is added, and only for the trigger's cursor arithmetic.
+ */
+function buildTaskTranscriptEventsWithStatus(
+  entries: AgentLogEntry[],
+  taskId: string,
+  status: string,
+  project: TaskTranscriptProject,
+  includeStatus: boolean,
+): MemoryCaptureEvent[] {
+  return walkTaskTranscriptEvents(entries, taskId, status, project, includeStatus).map((s) => s.event);
 }
 
 /**
@@ -230,10 +295,17 @@ export async function triggerTaskMemoryCapture(
   const taskStatus = anchorKind === "failure" ? (task.status ?? "failed") : "done";
   const taskTitle = task.title ?? "";
 
-  // Completion-gated synchronously BEFORE any await: two back-to-back completions of the same
-  // task must never both attempt capture (the gate must not race across the settings read).
-  // RUFU-122: the gate covers the WHOLE capture (transcript + anchor) — the single
-  // captureMemory call below is the only write, so one gate pass is sufficient.
+  /*
+  FNXC:MemoryCaptureCursor 2026-11-24-18:15 (RUFU-978):
+  This synchronous Set gate stays exactly where it is and it is NOT a content dedupe: it is the
+  concurrency guard for the window a durable read cannot cover, because the cursor read is itself
+  an await. The completion seam and the terminal-failure seam can both fire for one task inside
+  the same tick, and only a check that runs BEFORE the first await stops both from attempting the
+  upload. The durable cursor is the separate position record that survives the process. One guard
+  each — the Set answers "is a capture already in flight here", the cursor answers "what has the
+  backend confirmed storing" — and the `executor_captured_memory_tasks` retention census keeps
+  that meaning.
+  */
   if (capturedMemoryTaskIds.has(task.id)) return;
   capturedMemoryTaskIds.add(task.id);
 
@@ -282,7 +354,36 @@ export async function triggerTaskMemoryCapture(
         ? Math.floor(rawMaxEvents)
         : 20_000;
 
-    let transcript: MemoryCaptureEvent[] = [];
+    /*
+    FNXC:MemoryCaptureCursor 2026-11-24-18:15 (RUFU-978):
+    The durable position, read only now that every pre-existing gate has passed — a capture that
+    returns before this point (memory disabled, non-Stash backend) must not touch the row at all.
+
+    Two sources are merged, never one: the in-scope `task` object and the live row. That is not
+    belt-and-braces, it is the two seams disagreeing by construction — the completion seam passes
+    its own pre-clear object (`signalTaskComplete` fires after the row was cleared but hands over
+    the earlier snapshot), while the failure and graph-failure seams re-read the row. Taking the
+    HIGHER position is what makes a stale snapshot harmless; the cursor is never lowered below
+    what either source reported, whatever else happens in this function.
+
+    The live read is optional and independently guarded: an absent or throwing `getTask` degrades
+    to the in-scope value rather than losing the capture, because every existing capture mock in
+    the suite is a three-method store and a cursor that could not be read must cost at worst one
+    re-upload, never the transcript.
+    */
+    let liveSourceMetadata: Record<string, unknown> | undefined;
+    try {
+      const liveRow = await store.getTask?.(task.id);
+      liveSourceMetadata = liveRow?.sourceMetadata;
+    } catch {
+      liveSourceMetadata = undefined;
+    }
+    const position = mergeMemoryCaptureCursor(
+      readMemoryCaptureCursor(task.sourceMetadata),
+      readMemoryCaptureCursor(liveSourceMetadata),
+    );
+
+    let selected: TaskTranscriptWalkStep[] = [];
     if (sessionCaptureEnabled) {
       // Public reader only (TaskStore.getAgentLogs); minimal mock stores may
       // lack the seam — degrade to an empty transcript (anchor-only capture).
@@ -292,20 +393,55 @@ export async function triggerTaskMemoryCapture(
           `${task.id}: agent-log.jsonl missing or pruned; transcript capture no-op (anchor still fires)`,
         );
       } else {
-        transcript = buildTaskTranscriptEventsWithStatus(
+        const walk = walkTaskTranscriptEvents(
           entries,
           task.id,
           taskStatus,
           { project, project_name: projectNameMeta },
           includeStatus,
         );
-        if (transcript.length > maxEvents) {
+        // Everything past the recorded position, and nothing at or before it. Because the filter
+        // is on `coveredEnd` (an event boundary), a glued `text` run is either wholly sent or
+        // wholly withheld — there is no partial-run shape reachable from a cursor.
+        selected = walk.filter((step) => step.coveredEnd > position.entries);
+        if (selected.length === 0 && position.entries > entries.length) {
+          // `pruneAgentLogFiles` rewrites agent-log.jsonl, so the array is append-mostly but NOT
+          // monotonic in length and entry indices are not a durable identity. A position past the
+          // end of the current log therefore means "retention removed lines I already uploaded",
+          // not "I have new work": send nothing and leave the position exactly where it stands.
+          // Rewinding to the shorter log would re-upload the surviving tail from line 1, which is
+          // the duplicate this card exists to remove.
           executorLog.warn(
-            `${task.id}: transcript has ${transcript.length} events, exceeds executorSessionCaptureMaxEvents=${maxEvents}; keeping the most recent ${maxEvents} (full log remains on disk)`,
+            `${task.id}: agent log has ${entries.length} entries, below the recorded capture position ${position.entries} (log pruned); position kept, nothing new to upload`,
           );
-          transcript = transcript.slice(-maxEvents);
+        }
+        if (selected.length > maxEvents) {
+          // The documented tail cap, applied to the ALREADY-past-the-cursor window. The dropped
+          // prefix still counts as covered — the full log stays on disk and the cap is an
+          // operator-chosen bound — so the position advances past it rather than re-offering it.
+          executorLog.warn(
+            `${task.id}: transcript has ${selected.length} events, exceeds executorSessionCaptureMaxEvents=${maxEvents}; keeping the most recent ${maxEvents} (full log remains on disk)`,
+          );
+          selected = selected.slice(-maxEvents);
         }
       }
+    }
+
+    /*
+    FNXC:MemoryCaptureCursor 2026-11-24-18:15 (RUFU-978) anchor rule, the whole branch table:
+    - a confirmed anchor is already stored AND nothing lies past the position -> send NOTHING AT
+      ALL, not even a repeat anchor. This is the AC1 restart guard: the re-fired capture after a
+      process restart is the exact case that used to duplicate the entire session.
+    - otherwise send [...selected, anchor] exactly as before, i.e. the anchor is appended when
+      there is new transcript content, when NO anchor was ever confirmed stored (the terminal
+      marker must not be silently lost), or when the log is empty/pruned (today's anchor-only
+      path). The anchor kind stays the SEAM's identity, never a task.status read.
+    */
+    if (position.anchorKind !== null && selected.length === 0) {
+      executorLog.debug(
+        `${task.id}: memory capture already confirmed at position ${position.entries} with a ${position.anchorKind} anchor; nothing new to upload`,
+      );
+      return;
     }
 
     /*
@@ -328,7 +464,7 @@ export async function triggerTaskMemoryCapture(
       rootDir,
       resolved,
       `fusion-task-${task.id}`,
-      [...transcript, anchor],
+      [...selected.map((step) => step.event), anchor],
       {
         taskId: task.id,
         projectRoot: rootDir,
@@ -336,20 +472,61 @@ export async function triggerTaskMemoryCapture(
         ...(projectName ? { projectName } : {}),
       },
     );
-    if (!result.ok) {
-      // No-op backend / transient failure — do not fail the run.
-      //
-      // FNXC:StashSessionCapture 2026-08-19-07:30:
-      // (RUFU-122 review fix) The operator's best-effort contract (2026-08-18
-      // request, requirement 2) is a WARN log when a task's capture upload fails
-      // mid-stream. The Stash sink has no logger of its own; it reports the
-      // outcome through MemoryCaptureResult (ok=false, inserted = leading
-      // successful chunks), so this branch is where that warn must surface —
-      // at debug level a partial transcript upload (tail lost, only the first
-      // 100-event chunks stored) would be invisible at default log levels.
+
+    /*
+    FNXC:MemoryCaptureCursor 2026-11-24-18:15 (RUFU-978):
+    Advance the position ONLY over content the backend confirmed, and only here — the last
+    statement that can still change it. Two rules carry the whole risk of this card:
+
+    - `ok === true` means every chunk stored, so the position may sit at the last SENT event's
+      coveredEnd and the anchor is confirmed. `ok === false` from the Stash sink means a LEADING
+      prefix of STASH_EVENT_BATCH_CHUNK_SIZE chunks landed and the loop stopped (memory-backend-
+      stash.ts), so `inserted` credits transcript events from the front only. It is capped at
+      `selected.length - 1` because the anchor is the final event of the final chunk: an
+      `inserted` that reached it would have had to store everything, which `ok:false` denies.
+      A non-integer, negative or absent `inserted` credits nothing at all, and the anchor is never
+      recorded on a failed upload.
+    - The accepted residual, stated honestly: a mid-failure retry may re-send an already-stored
+      prefix, because `inserted` counts rows the backend accepted, not the events it had never
+      seen (a server-side dedupe lands in `deduped`, not `inserted`). Losing the tail is the worse
+      failure and re-send is today's only behavior, so this card keeps the re-send rather than
+      inventing a second dedupe to hide it.
+
+    The write is best-effort and last: an upload that already happened must not be reported as a
+    failure because its position could not be persisted, and a rejected write costs only the
+    position (the next capture re-sends, which is today's behavior, not a regression).
+    */
+    let nextEntries = position.entries;
+    let nextAnchorKind = position.anchorKind;
+    if (result.ok) {
+      if (selected.length > 0) nextEntries = selected[selected.length - 1]!.coveredEnd;
+      nextAnchorKind = anchorKind;
+    } else {
       executorLog.warn(
         `${task.id}: task memory capture incomplete (ok=false, inserted=${result.inserted}, non-blocking)`,
       );
+      const rawInserted = result.inserted;
+      const credited =
+        typeof rawInserted === "number" && Number.isInteger(rawInserted) && rawInserted >= 0
+          ? Math.min(rawInserted, selected.length - 1)
+          : 0;
+      if (credited > 0) nextEntries = selected[credited - 1]!.coveredEnd;
+    }
+
+    const nextCursor: TaskMemoryCaptureCursor = {
+      // Belt-and-braces on the rule above: no branch of this function may lower the position.
+      entries: Math.max(nextEntries, position.entries),
+      anchorKind: nextAnchorKind,
+      at: new Date().toISOString(),
+    };
+    if (nextCursor.entries !== position.entries || nextCursor.anchorKind !== position.anchorKind) {
+      try {
+        await store.updateTask?.(task.id, { sourceMetadataPatch: memoryCaptureCursorPatch(nextCursor) });
+      } catch (error) {
+        executorLog.warn(
+          `${task.id}: memory-capture cursor write failed (best-effort, upload already completed): ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
     }
   } catch (error) {
     executorLog.warn(

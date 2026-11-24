@@ -9,12 +9,18 @@
  * spy, so no network write is ever attempted.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import type { AgentLogEntry } from "@fusion/core";
 import {
   buildTaskTranscriptEvents,
   triggerTaskMemoryCapture,
   TRANSCRIPT_CONTENT_MAX_CHARS,
 } from "../executor/memory-capture.js";
+import {
+  MEMORY_CAPTURE_CURSOR_METADATA_KEY,
+  readMemoryCaptureCursor,
+  type TaskMemoryCaptureCursor,
+} from "../executor/memory-capture-cursor.js";
 import { TaskExecutorGraphFacades } from "../executor/task-executor-graph-facades.js";
 
 const { mockCaptureMemory, mockHandleGraphFailureImpl } = vi.hoisted(() => ({
@@ -430,5 +436,307 @@ describe("handleGraphFailure facade terminal-failure seam (RUFU-122)", () => {
     const result = await facade.handleGraphFailureForTest(FAILED, undefined);
     expect(result).toBe("impl-sentinel");
     expect(mockCaptureMemory).not.toHaveBeenCalled();
+  });
+});
+
+/*
+FNXC:MemoryCaptureCursor 2026-11-24-18:15 (RUFU-978):
+Regression suite for the durable per-task capture cursor.
+
+The axis these cases exist on is the PROCESS boundary. Every capture test above runs in one
+process with one `capturedMemoryTaskIds` Set, which is precisely the shape that could never
+observe the defect: the in-memory Set hides the duplicate, and a restart is what empties it. So
+each case here builds a store that persists the cursor the way the task row does - a closure
+holding `sourceMetadata`, `getTask` handing it back, and `updateTask` applying a KEY-LEVEL merge
+like `packages/core/src/task-store/task-update.ts` does - and each simulated engine restart is a
+FRESH Set over that same durable row.
+
+Both directions of the contract are asserted, because one alone passes on a trivial
+implementation: a cursor that only ever skips proves restart-resistance by LOSING the tail, while
+a cursor that only ever re-sends proves continuation by DUPLICATING the head. No timers, no
+network, no polling - the fake store is synchronous in-memory state.
+*/
+describe("durable capture cursor across restarts (RUFU-978)", () => {
+  const md5 = (value: string) => createHash("md5").update(value).digest("hex");
+  /** The stored identity AC1 counts: (session_id, event_type, created_at, md5(content)). */
+  const identityOf = (sessionId: string, event: any): string =>
+    [sessionId, event.event_type, event.created_at ?? "", md5(String(event.content ?? ""))].join("|");
+
+  // Alternating text/tool so no two text entries glue: 10 entries produce 10 events, all with
+  // distinct content, so a re-upload is a duplicate IDENTITY and not merely a second call.
+  const ALT10 = Array.from({ length: 10 }, (_, i) =>
+    i % 2 === 0 ? entry("text", `say ${i + 1}`, i + 1) : entry("tool", `tool ${i + 1}`, i + 1),
+  );
+
+  function durableStore(opts: {
+    log: AgentLogEntry[];
+    sourceMetadata?: Record<string, unknown>;
+    settings?: Record<string, unknown>;
+  }) {
+    const row: { sourceMetadata?: Record<string, unknown> } = { sourceMetadata: opts.sourceMetadata };
+    const updateTask = vi.fn(async (_id: string, updates: { sourceMetadataPatch?: Record<string, unknown> | null }) => {
+      // Mirrors task-update.ts: a patch merges at KEY level and never replaces the object, so an
+      // unrelated provenance key on the row survives every cursor write.
+      if (updates.sourceMetadataPatch === null) row.sourceMetadata = undefined;
+      else if (updates.sourceMetadataPatch !== undefined) {
+        row.sourceMetadata = { ...(row.sourceMetadata ?? {}), ...updates.sourceMetadataPatch };
+      }
+      return { id: TASK.id, sourceMetadata: row.sourceMetadata } as any;
+    });
+    const store: any = {
+      getSettings: async () => ({ memoryEnabled: true, memoryBackendType: "stash", ...(opts.settings ?? {}) }),
+      getSecretsStore: async () => ({
+        revealSecret: async () => ({ key: "stash-api-key", plaintextValue: "k" }),
+      }),
+      getAgentLogs: async () => opts.log,
+      getTask: async () => ({ id: TASK.id, title: TASK.title, status: "done", sourceMetadata: row.sourceMetadata }),
+      updateTask,
+    };
+    return {
+      store,
+      updateTask,
+      /** The raw stored value, for asserting what was WRITTEN, not what a reader infers. */
+      raw: () => row.sourceMetadata?.[MEMORY_CAPTURE_CURSOR_METADATA_KEY],
+      /** The normalized read: the position the next capture in a new process would see. */
+      cursor: () => readMemoryCaptureCursor(row.sourceMetadata),
+      /** Seeds an unrelated provenance key so a wholesale write would be visible. */
+      seedForeignKey: () => {
+        row.sourceMetadata = { ...(row.sourceMetadata ?? {}), duplicateOfTaskIds: ["RUFU-000"] };
+      },
+      foreignKeySurvived: () => row.sourceMetadata?.duplicateOfTaskIds,
+    };
+  }
+
+  /** One simulated engine process: a fresh in-memory Set over the same durable row. */
+  const engineProcess = (store: any) => ({
+    store,
+    capturedMemoryTaskIds: new Set<string>(),
+    rootDir: "/home/schindler/git/proj-alpha",
+  });
+
+  const cursorAt = (
+    positions: number,
+    anchorKind: "completion" | "failure" | null,
+  ): Record<string, unknown> => ({
+    [MEMORY_CAPTURE_CURSOR_METADATA_KEY]: { entries: positions, anchorKind, at: "2026-11-24T18:15:00.000Z" },
+  });
+
+  const uploadedEvents = () => mockCaptureMemory.mock.calls.map((call) => call[3] as any[]);
+
+  beforeEach(() => {
+    mockCaptureMemory.mockReset();
+    mockCaptureMemory.mockResolvedValue({ ok: true, inserted: 1, deduped: 0 });
+  });
+
+  it("AC1 and the symptom repro: three restarts over an unchanged log leave exactly one copy of every identity", async () => {
+    // The exact reproduction from the card: round 1 captures, rounds 2 and 3 are what a process
+    // restart looks like (fresh Set, same row, same unchanged log). On the pre-fix code every
+    // round re-uploaded the whole transcript plus a second and third terminal anchor.
+    const s = durableStore({ log: ALT10 });
+
+    for (let round = 0; round < 3; round += 1) {
+      await triggerTaskMemoryCapture(engineProcess(s.store), TASK, "completion");
+    }
+
+    expect(mockCaptureMemory).toHaveBeenCalledTimes(1);
+    const identities = uploadedEvents()
+      .flat()
+      .map((event) => identityOf("fusion-task-FN-99", event));
+    expect(identities).toHaveLength(11); // 10 transcript + 1 anchor, uploaded once in total
+    expect(new Set(identities).size).toBe(identities.length);
+    expect(s.cursor()).toMatchObject({ entries: 10, anchorKind: "completion" });
+  });
+
+  it("AC3 second direction: a capture after new log lines sends only what is past the cursor", async () => {
+    const log: AgentLogEntry[] = [entry("tool", "a", 1), entry("tool", "b", 2), entry("tool", "c", 3)];
+    const s = durableStore({ log });
+
+    await triggerTaskMemoryCapture(engineProcess(s.store), TASK, "completion");
+    expect(mockCaptureMemory).toHaveBeenCalledTimes(1);
+
+    // The shape the in-memory mark used to swallow: lines 4 and 5 exist now, and they are the
+    // only transcript content that may go out.
+    log.push(entry("tool", "d", 4), entry("tool", "e", 5));
+    await triggerTaskMemoryCapture(engineProcess(s.store), TASK, "completion");
+
+    expect(mockCaptureMemory).toHaveBeenCalledTimes(2);
+    const events = uploadedEvents()[1];
+    expect(events).toHaveLength(3); // 2 new transcript events + the anchor
+    expect(events.slice(0, 2).map((e) => e.metadata?.line)).toEqual([4, 5]);
+    expect(events[0].content).toBe("d");
+    expect(events[1].content).toBe("e");
+    expect(events[2].event_type).toBe("task_completion");
+    expect(s.cursor()).toMatchObject({ entries: 5, anchorKind: "completion" });
+  });
+
+  it("AC2 no rewind: a log shorter than the cursor sends nothing and does not lower the position", async () => {
+    // pruneAgentLogFiles rewrites agent-log.jsonl, so entry indices are not a durable identity and
+    // the array is not monotonic in length. Rewinding here would re-upload the surviving tail.
+    const s = durableStore({
+      log: [entry("tool", "a", 1), entry("tool", "b", 2), entry("tool", "c", 3)],
+      sourceMetadata: cursorAt(6, "completion"),
+    });
+
+    await triggerTaskMemoryCapture(engineProcess(s.store), TASK, "completion");
+
+    expect(mockCaptureMemory).not.toHaveBeenCalled();
+    expect(s.updateTask).not.toHaveBeenCalled();
+    expect(s.cursor()).toMatchObject({ entries: 6, anchorKind: "completion" });
+  });
+
+  it("a stale in-scope row cannot undo the position the live row reports", async () => {
+    // signalTaskComplete fires after the row is cleared but hands over the EARLIER object, which
+    // carries no cursor at all. The merge takes the higher position, so the stale half is inert.
+    const s = durableStore({
+      log: [entry("tool", "a", 1), entry("tool", "b", 2), entry("tool", "c", 3)],
+      sourceMetadata: cursorAt(2, null),
+    });
+
+    await triggerTaskMemoryCapture(
+      engineProcess(s.store),
+      { id: TASK.id, title: TASK.title, status: "done" },
+      "completion",
+    );
+
+    const events = uploadedEvents()[0];
+    expect(events).toHaveLength(2); // only line 3 plus the anchor
+    expect(events[0]).toMatchObject({ event_type: "tool_use", content: "c", metadata: { line: 3 } });
+    expect(s.cursor()).toMatchObject({ entries: 3, anchorKind: "completion" });
+  });
+
+  it("partial upload honesty: only the confirmed leading prefix advances, and no anchor is recorded", async () => {
+    // MemoryCaptureResult.ok === false means a leading prefix of 100-event chunks landed and the
+    // loop stopped. The anchor is the final event of the final chunk, so it is NOT proven stored.
+    mockCaptureMemory.mockResolvedValue({ ok: false, inserted: 1, deduped: 0 });
+    const s = durableStore({ log: [entry("tool", "a", 1), entry("tool", "b", 2), entry("tool", "c", 3)] });
+
+    await triggerTaskMemoryCapture(engineProcess(s.store), TASK, "completion");
+
+    expect(mockCaptureMemory).toHaveBeenCalledTimes(1);
+    expect(s.cursor()).toMatchObject({ entries: 1, anchorKind: null });
+    expect(s.raw()).toMatchObject({ anchorKind: null });
+  });
+
+  it("event-boundary exactness: a glued text run moves the cursor to the whole run, never to 1", async () => {
+    // Three text entries are ONE assistant_message. A cursor of 1 would leave entries 2-3 in a
+    // half-sent run that no later capture could reconstruct (created_at comes from entry 1).
+    const s = durableStore({ log: [entry("text", "Hello ", 1), entry("text", "world", 2), entry("text", "!", 3)] });
+
+    await triggerTaskMemoryCapture(engineProcess(s.store), TASK, "completion");
+    expect(s.cursor().entries).toBe(3);
+
+    await triggerTaskMemoryCapture(engineProcess(s.store), TASK, "completion");
+    expect(mockCaptureMemory).toHaveBeenCalledTimes(1);
+  });
+
+  it("gates that upload nothing write nothing: memory disabled and a non-Stash backend never touch the row", async () => {
+    const disabled = durableStore({ log: ALT10, settings: { memoryEnabled: false } });
+    await expect(triggerTaskMemoryCapture(engineProcess(disabled.store), TASK, "completion")).resolves.toBeUndefined();
+    expect(mockCaptureMemory).not.toHaveBeenCalled();
+    expect(disabled.updateTask).not.toHaveBeenCalled();
+
+    const qmd = durableStore({ log: ALT10, settings: { memoryBackendType: "qmd" } });
+    await expect(triggerTaskMemoryCapture(engineProcess(qmd.store), TASK, "completion")).resolves.toBeUndefined();
+    expect(mockCaptureMemory).not.toHaveBeenCalled();
+    expect(qmd.updateTask).not.toHaveBeenCalled();
+  });
+
+  it("the cursor rides a key-level patch and leaves the other sourceMetadata keys alone", async () => {
+    // A wholesale sourceMetadata write would orphan duplicateOfTaskIds, which task-update.ts
+    // merges key-by-key precisely to prevent. This is the assertion that would catch one.
+    const s = durableStore({ log: [entry("tool", "a", 1)] });
+    s.seedForeignKey();
+
+    await triggerTaskMemoryCapture(engineProcess(s.store), TASK, "completion");
+
+    expect(s.cursor()).toMatchObject({ entries: 1, anchorKind: "completion" });
+    expect(s.foreignKeySurvived()).toEqual(["RUFU-000"]);
+    expect(s.updateTask.mock.calls[0][1]).toEqual({
+      sourceMetadataPatch: { [MEMORY_CAPTURE_CURSOR_METADATA_KEY]: expect.objectContaining({ entries: 1 }) },
+    });
+  });
+
+  it("a degraded store with no getTask and no updateTask still captures once and never throws", async () => {
+    // Every pre-existing capture mock in the suite is this three-method shape; the cursor must be
+    // optional calls so those stores keep working exactly as before.
+    const store = {
+      getSettings: async () => ({ memoryEnabled: true, memoryBackendType: "stash" }),
+      getSecretsStore: async () => ({ revealSecret: async () => ({ key: "stash-api-key", plaintextValue: "k" }) }),
+      getAgentLogs: async () => [entry("tool", "a", 1)],
+    } as any;
+
+    await expect(triggerTaskMemoryCapture(engineProcess(store), TASK, "completion")).resolves.toBeUndefined();
+    expect(mockCaptureMemory).toHaveBeenCalledTimes(1);
+    expect(store.updateTask).toBeUndefined();
+  });
+
+  it("a throwing getTask degrades the position read and still uploads", async () => {
+    const s = durableStore({ log: [entry("tool", "a", 1)] });
+    s.store.getTask = async () => {
+      throw new Error("store down");
+    };
+
+    await expect(triggerTaskMemoryCapture(engineProcess(s.store), TASK, "completion")).resolves.toBeUndefined();
+    expect(mockCaptureMemory).toHaveBeenCalledTimes(1);
+    expect(s.cursor()).toMatchObject({ entries: 1, anchorKind: "completion" });
+  });
+
+  it("tail cap plus cursor: the dropped prefix counts as covered, so the position reaches the end", async () => {
+    const s = durableStore({ log: ALT10, settings: { executorSessionCaptureMaxEvents: 5 } });
+
+    await triggerTaskMemoryCapture(engineProcess(s.store), TASK, "completion");
+
+    const events = uploadedEvents()[0];
+    expect(events).toHaveLength(6); // 5 kept transcript events + anchor
+    expect(events.slice(0, 5).map((e) => e.metadata?.line)).toEqual([6, 7, 8, 9, 10]);
+    // Lines 1..5 were deliberately not sent, but they are past-the-cursor content the operator's
+    // cap retired; the position covers them so no later capture re-offers them.
+    expect(s.cursor().entries).toBe(10);
+  });
+
+  it("executorSessionCaptureEnabled false moves no transcript position but still records the anchor", async () => {
+    const s = durableStore({ log: ALT10, settings: { executorSessionCaptureEnabled: false } });
+
+    await triggerTaskMemoryCapture(engineProcess(s.store), TASK, "completion");
+    expect(uploadedEvents()[0]).toHaveLength(1);
+    expect(s.cursor()).toMatchObject({ entries: 0, anchorKind: "completion" });
+
+    await triggerTaskMemoryCapture(engineProcess(s.store), TASK, "completion");
+    expect(mockCaptureMemory).toHaveBeenCalledTimes(1);
+  });
+
+  it("executorSessionCaptureIncludeStatus true lets status entries participate in the covered walk", async () => {
+    const s = durableStore({
+      log: [entry("text", "work", 1), entry("status", "Step 1 done", 2), entry("tool", "read", 3)],
+      settings: { executorSessionCaptureIncludeStatus: true },
+    });
+
+    await triggerTaskMemoryCapture(engineProcess(s.store), TASK, "completion");
+
+    expect(uploadedEvents()[0].map((e) => e.event_type)).toEqual([
+      "assistant_message",
+      "status",
+      "tool_use",
+      "task_completion",
+    ]);
+    expect(s.cursor().entries).toBe(3);
+  });
+
+  it("a malformed stored cursor degrades to a first capture instead of being trusted", async () => {
+    // A position of "10" (a string) or an unknown anchor kind can only come from a foreign or
+    // hand-edited row. Trusting either would skip real content, so both read as "nothing stored".
+    const s = durableStore({
+      log: ALT10,
+      sourceMetadata: {
+        [MEMORY_CAPTURE_CURSOR_METADATA_KEY]: { entries: "10", anchorKind: "bogus", at: 12345 },
+      },
+    });
+
+    await triggerTaskMemoryCapture(engineProcess(s.store), TASK, "completion");
+
+    expect(uploadedEvents()[0]).toHaveLength(11); // whole transcript + anchor, position read as 0
+    expect(s.cursor()).toMatchObject({ entries: 10, anchorKind: "completion" });
+    expect(s.raw()).toMatchObject({ entries: 10, anchorKind: "completion" });
+    expect(typeof (s.raw() as any).at).toBe("string");
   });
 });

@@ -299,10 +299,50 @@ Capture is **best-effort / fail-closed / non-blocking**:
 
 ### Per-task completion capture
 
-In addition to chat transcripts, Fusion emits a `task_completion` memory event (session id
-`fusion-task-<taskId>`) when a task completes, so a task's finishing state is recorded in the
-operator's memory. Like chat capture, this is completion-gated (at most once per task),
-best-effort, and non-blocking.
+In addition to chat transcripts, Fusion uploads the task's `agent-log.jsonl` transcript and a
+terminal anchor event (`task_completion` or `task_failure`, session id `fusion-task-<taskId>`)
+when a task terminalizes, so both the working conversation and the finishing state land in the
+operator's memory. Like chat capture, this is best-effort and non-blocking.
+
+**The capture is position-based and durable per task, not merely completion-gated.** Each task
+carries a capture cursor on its own row, at key level in `task.sourceMetadata.memoryCaptureCursor`,
+recording how many agent-log entries the backend confirmed storing (`entries`), which terminal
+anchor it confirmed (`anchorKind`), and when the position was written (`at`). A capture therefore
+sends only the transcript content **past** that position, and because the position only ever lands
+on an event boundary, a run of consecutive assistant-text entries is either wholly sent or wholly
+withheld — never half-stored and half-lost. The position rides the task row rather than a local
+file or an in-process map, so an engine restart, or a different node sharing the same database,
+resumes at the same place: three restarts in a row leave exactly one copy of every stored event.
+A log that retention has since shrunk below the recorded position neither sends anything nor
+lowers the position — that shape means "lines already uploaded were removed", not "there is new
+work".
+
+**Anchor rule.** If a terminal anchor is already confirmed stored and nothing lies past the
+position, the capture sends **nothing at all** — not even a repeat anchor. Otherwise the anchor is
+appended after the new transcript content, which is also what happens when no anchor was ever
+confirmed and when the log is missing or pruned away (anchor-only, with a warning). The anchor's
+kind is decided by the seam that fires the capture, never by `task.status`.
+
+**Partial-upload rule.** When the backend reports a partial failure, only the leading events it
+actually accepted advance the position, and the anchor is never recorded — the anchor is the final
+event of the final chunk, so a stopped-chunk failure proves it was not stored. The accepted
+residual: a retry after a mid-upload failure may re-send an already-stored prefix, because losing
+the tail of a transcript is unrecoverable while a duplicate is only noise. The write itself is
+best-effort and happens last: an upload that already landed is never reported as a failure just
+because its position could not be persisted.
+
+The synchronous in-memory gate (`capturedMemoryTaskIds`) remains **only** as the intra-process
+concurrency guard — it stops two seams firing for one task inside the same tick, the window a
+durable read cannot cover because the read is itself an await. It is not a content dedupe and no
+longer carries that job; there is exactly one position record and no second dedupe anywhere, neither
+a write-time unique index on the Stash side nor a read-side collapse.
+
+<!-- FNXC:MemoryCaptureCursor 2026-11-24-18:43 (RUFU-978):
+Documented the durable cursor contract here because the operator-visible symptom was ~4.7M
+re-uploaded rows in `fusion-task-*` sessions: the only gate that existed was a process-local Set,
+so a restart re-uploaded the whole transcript and a task whose capture already ran could never
+deliver lines produced later. Both halves were one missing fact (the confirmed position), which is
+why the fix is one position record rather than a second dedupe path. -->
 
 ---
 
