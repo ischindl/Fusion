@@ -194,6 +194,17 @@ export type NestedRegistrationDecision =
  * a nested probe tree left inside a scratch directory that a live merge session is still holding;
  * refusing every child of an active parent would put this whole class back out of reach. The veto is
  * therefore the exact nested path plus the resume reservation, and containment does the rest.
+ *
+ * FNXC:TempWorktreeSweep 2026-11-24-21:59 (RUFU-544): the same exactness runs the other way, and it is
+ * an accepted residual exposure, not an oversight: an `active-session` deferral returned here bounds
+ * only this pass. In the scratch-sweep lane the caller's enumeration half still force-removes an aged,
+ * sessionless PARENT tree (`git worktree remove --force <parent>` in `cleanupStaleTempMergeWorktrees`),
+ * which deletes a deferred child's directory recursively and lets the following `git worktree prune`
+ * clear its record. Measured against real git in
+ * `self-healing-tempdir-sweep-nested-registration.real-git.test.ts`: the child's deferral row is written
+ * and the same sweep pass then destroys that child's tree through its parent. A caller that needs a held
+ * child's DIRECTORY to survive must hold the parent path too, because this helper's answer is about
+ * registrations it is authorized to deregister, never about who else may delete the tree.
  */
 export type NestedRegistrationDeferralReason = "young" | "active-session" | "resume-reserved";
 
@@ -406,7 +417,10 @@ export type ContainedRegistrationCleanup = NestedRegistrationRemoval & {
  * Deregisters everything still registered under a worktree path that has already been removed.
  *
  * Call it only AFTER the parent removal succeeded: a worktree kept by any landing gate (undelivered
- * content, unverifiable state, live session) still owns everything inside it.
+ * content, unverifiable state, live session) still owns everything inside it. "Kept" is decided on the
+ * parent's OWN exact path — the landing lane asks `activeSessionRegistry.isPathActive(parentPath)`, so a
+ * session on a child does not preserve the parent, and in this lane a parent the lane did preserve is
+ * genuinely untouched including everything nested in it, because this leg never ran.
  */
 export async function cleanupRegistrationsUnderRemovedWorktree(input: {
   /** Repository whose registration inventory holds the survivors. */

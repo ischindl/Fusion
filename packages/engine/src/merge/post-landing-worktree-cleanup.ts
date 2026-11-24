@@ -288,6 +288,14 @@ only registrations strictly below it are eligible. It runs AFTER the parent remo
 so a worktree kept by any existing gate (deliverable, unverifiable, active session) is never touched, and
 the nested live-session veto stays for a child a session is still driving.
 
+FNXC:WorktreeCleanup 2026-11-24-21:59 (RUFU-544):
+Both session gates here are exact-path and each is asked only about the path this lane is acting on: the
+parent gate on the landed worktree's own path (canonicalized as well as raw) and the child gate on the
+child's own registered path. A session somewhere else in the tree therefore neither preserves the parent
+nor shields a child, and "kept by an active session" must not be read as "a session exists anywhere below
+this path". The scratch sweep documents the mirrored residual exposure — an aged, sessionless parent
+tree force-removed over a session-held child — in `worktree-nested-registrations.ts`.
+
 A failure here must never reopen a landing that already succeeded: the commits are on the default branch,
 so a child that cannot be reaped is recorded for the next pass rather than turned into a merge failure or
 a backward card move.

@@ -28899,6 +28899,12 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
    * FNXC:TempWorktreeSweep 2026-10-02-16:05 (RUFU-290): a nested registration must be judged by the
    * SAME clock as the clean-room directory containing it, or one pass deletes content the other is
    * still protecting.
+   *
+   * FNXC:TempWorktreeSweep 2026-11-24-21:59 (RUFU-544): the shared clock is only HALF the safety bound.
+   * The other half is `activeSessionRegistry.isPathActive`, which is an exact-path map lookup: this gate
+   * never consults whether a session holds some ancestor or descendant of the entry it is timing, and
+   * the session check never consults this clock. See the exact-path statement and its measured residual
+   * exposure on `cleanupStaleTempMergeWorktrees`.
    */
   private tempMergeReapAgeMs(earlyRelease: boolean): number {
     return Math.max(
@@ -28950,6 +28956,12 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
    * Runs BEFORE the directory enumeration so a parent clean-room tree is never recursively deleted
    * while a registration still points into it. Returns the paths whose directory is already gone —
    * only `git worktree prune` clears those, and the caller prunes after its own removals.
+   *
+   * FNXC:TempWorktreeSweep 2026-11-24-21:59 (RUFU-544): the session veto this pass applies is the
+   * CHILD'S OWN exact registered path (plus the resume reservation) and nothing ancestral — see
+   * `removeDescendantRegistrations` and the exact-path statement on `cleanupStaleTempMergeWorktrees`.
+   * A deferral written here bounds only THIS pass's authority: an aged, sessionless parent is still
+   * force-removed by the enumeration half below, which deletes the deferred child's tree with it.
    *
    * FNXC:CapacityModel 2026-10-02-18:28 (RUFU-290):
    * This pass is hygiene, NOT slot recovery, and nothing here may be written as if it freed capacity.
@@ -29055,7 +29067,34 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
    * clean-room root plus legacy `.fusion/ai-merge/` and `tmpdir()` locations
    * used by older engine versions.
    *
-   * Safety is bounded by age gates plus active-session checks.
+   * Safety is bounded by an age gate plus `activeSessionRegistry.isPathActive` — and the path surface of
+   * that check is EXACT, not ancestral. Each half asks only about the one path it is acting on: the
+   * nested pass asks the child's own registered path (`removeDescendantRegistrations` → `isPathActive`),
+   * and this enumeration half asks the scratch entry's own path (canonicalized and raw). A live session
+   * therefore protects precisely the path it registered and nothing else — never a parent scratch
+   * directory, and never a child nested inside one.
+   *
+   * Both directions of that exactness are load-bearing, and one of them is an accepted residual
+   * exposure rather than a bug:
+   * - A session holding a PARENT scratch path does not veto reaping an aged nested child. That is
+   *   required: the motivating RUFU-267 leak was a probe tree aging inside a scratch directory a live
+   *   merge session kept holding for hours, so a parent-path veto would put the whole class back out of
+   *   reach (`ActiveSessionRegistry.isPathActive` is an exact-path map lookup and cannot see the child).
+   * - A session holding a CHILD path does not veto this enumeration half's recursive teardown of an
+   *   aged, sessionless PARENT: `git worktree remove --force <parent>` deletes the parent tree
+   *   recursively, the child's working directory included, and the following `git worktree prune` then
+   *   clears the child's record too. Measured against real git (the `.real-git.test.ts` residual arm):
+   *   the nested pass defers the held child and writes its `active-session` row, and the SAME pass then
+   *   destroys that child's tree via its parent. The deferral is a statement about the nested pass's own
+   *   authority, not a promise that the directory survives the sweep.
+   *
+   * FNXC:TempWorktreeSweep 2026-11-24-21:59 (RUFU-544):
+   * The one-line safety summary above used to name no path surface for the session check at all, so a
+   * reader could only supply the ordinary ancestor-walking meaning and act on it: skip cleaning a nested
+   * scratch tree because a parent session "vetoes" it (no such veto exists), or trust that a session on a
+   * child protects that child's tree from a parent sweep (it does not). RUFU-544 states the measured
+   * surface in place of the ambiguous one. No reaping, deferral, age-gate or metadata behavior changed;
+   * the two directions and the residual exposure above are exactly what RUFU-290 shipped.
    *
    * FNXC:TempWorktreeSweep 2026-10-02-16:05 (RUFU-290): two halves, one budget. The registration-driven
    * pass (`sweepNestedTempRegistrations`) handles everything the directory walk cannot see — nested

@@ -350,9 +350,35 @@ export type GitMutationType =
    *     | "nested-registration"          // reaped a registration nested inside a clean-room tree
    *     | "outside-containment"          // registration found under `.ai-merge` but outside every scratch authority
    *     | "registration-residue-pruned"  // directory already gone; `git worktree prune` cleared the record
+   *     // RUFU-544: values listed because a sweep emits them, so a query can name them:
+   *     | "young"                        // nested leg: entry under the reap floor. There is no aggregate row
+   *                                      // for age (see `worktree:merge-temp-nested-deferred`), so this per-path
+   *                                      // row is the only trace a sub-age child was seen at all.
+   *     | "resume-reserved"              // nested leg: a CLI session can resume this worktree, so it is not garbage.
+   *                                      // Emitted by the scratch-sweep lane ONLY — the landing lane passes no
+   *                                      // resume predicate (see `cleanupRegistrationsUnderRemovedWorktree`).
+   *     | "done-task-stale"              // enumeration half: removed on the post-completion grace floor
+   *     | "deleted-task"                 // enumeration half: removed on the early floor because the named card is gone
+   *     | "lookup-error"                 // enumeration half: the task lookup threw, the conservative floor applied,
+   *                                      // and the entry was then removed (a lookup error alone writes no row —
+   *                                      // the reason rides the removal row it ended up on)
+   *     | "git-prune-failed"             // enumeration half: the trailing `git worktree prune` itself threw
    *   error?: string;
    * }
    * ```
+   * Every value above is written by a named site in `self-healing.ts`: the enumeration half composes
+   * `reason` from its `cleanupReason` selector (`stale` / `done-task-stale` / `deleted-task` /
+   * `lookup-error`) plus its per-guard values, and the nested leg forwards the decision's own verdict
+   * (`nested-registration`, `git-remove-failed`, or its `deferredReason`: `young` / `active-session` /
+   * `resume-reserved`).
+   *
+   * FNXC:RunAudit 2026-11-24-21:59 (RUFU-544):
+   * This union was completed from measurement, not from the code's imagination: a throwaway real-git
+   * pass produced `young`, `done-task-stale` and `deleted-task` rows that this comment had never
+   * declared, so an operator could query a real value only by guessing it. The same card removed the
+   * mirror-image defect from the sibling row below. Every value here must stay tied to an emitting
+   * path — a documented value no emitter writes is a query that silently returns nothing, and an
+   * emitted value missing here is a query nobody knows to run.
    */
   | "worktree:tempdir-sweep"
   /**
@@ -367,6 +393,22 @@ export type GitMutationType =
    * ```
    * Emitted through the bounded best-effort seam, so an absent, throwing, or hanging sink cannot
    * change what was reaped. Paths live only on the per-path `worktree:tempdir-sweep` rows.
+   *
+   * This row has NO `outcome` field and never has (RUFU-544), and it is written only when something
+   * was actually removed or attempted and failed (`removedCount > 0 || failedCount > 0`). Deferrals are
+   * never reported here — they are their own `worktree:merge-temp-nested-deferred` row — so a query for
+   * an outcome value on this event is always empty by construction, not because nothing was deferred.
+   *
+   * FNXC:RunAudit 2026-11-24-21:59 (RUFU-544):
+   * RUFU-290's code review left this row with an `outcome: removed | partial | failed | deferred`
+   * vocabulary. The provenance trace settles what shipped: `git log -S` finds no commit on any ref —
+   * in `run-audit.ts` or in `docs/run-audit.md` — that ever wrote that union, and the landing blob
+   * `de320c35bf` already carried the counter-only shape quoted above. The finding was real about the
+   * review-era tree and void about the product, so the fix is this sentence rather than a deletion.
+   * The rejected alternative — emitting `outcome: "deferred"` here when a pass deferred without writing
+   * a deferred row — was rejected because the only deferrals that reach that branch are sub-age ones,
+   * whose silence is the deliberate design recorded on the row below, and because it would redefine a
+   * removal row to sometimes mean "nothing removed" for the queries that already read it.
    */
   | "worktree:merge-temp-nested-removed"
   /**
@@ -379,7 +421,13 @@ export type GitMutationType =
    * }
    * ```
    * Sub-age entries are counted, not announced: one row per pass per fresh worktree would be noise,
-   * and the enumeration sweep stays silent for the same class.
+   * and the enumeration sweep stays silent for the same class. That silence is exactly this aggregate
+   * row — a sub-age child still gets its per-path `worktree:tempdir-sweep` row (`reason: "young"`), so
+   * "not announced" never means "untraceable".
+   *
+   * `resume-reserved` is emitted by the scratch-sweep lane alone: `sweepNestedTempRegistrations` is the
+   * only caller that supplies a resume-reservation predicate, so a `task-worktree`-attributed deferred
+   * row is always `active-session`.
    */
   | "worktree:merge-temp-nested-deferred"
   /**
@@ -402,6 +450,11 @@ export type GitMutationType =
    * then cleared, and `residueRemainingCount` is what the re-read still finds. Nested cleanup never
    * changes the merge outcome, so a non-`cleared` outcome means a leak an operator can act on, not a
    * failed landing. Paths, branch names, and error text are never recorded.
+   *
+   * This is the ONLY RUFU-290 row carrying an `outcome` at all, and therefore the only one an operator
+   * can query `outcome = 'deferred'` against (RUFU-544): the aggregate
+   * `worktree:merge-temp-nested-removed` row is counter-only, so the same query there is empty by
+   * construction rather than empty because nothing was deferred.
    */
   | "worktree:post-landing-nested-registration"
   | "merge:reuse-handoff-acquired"

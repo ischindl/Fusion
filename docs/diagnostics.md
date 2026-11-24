@@ -380,7 +380,18 @@ The class line is appended to the message text, so it reaches the operator throu
 | Engine boot singleton guard | the `Engine start failed: …` runtime log line |
 | Stale-tmpdir sweep | the `cleaned …` engine log line for each scratch directory it reaps |
 
-The sweep is the **remedy**, not another annotated record: its `worktree:tempdir-sweep` audit row carries counts and fixed reasons only, never the class or a path, because the inode figures are a filesystem measurement and the sweep's own contract forbids putting paths in run-audit. Where the class is concerned, the sweep reduces how often the other three records have to be written at all.
+The sweep is the **remedy**, not another annotated record: its `worktree:tempdir-sweep` audit row carries no tmpfs class and no inode figures — the sweep never calls the annotators — because the inode figures are a filesystem measurement. What that row *does* carry is ids and fixed reasons, including the `path` of the scratch entry it acted on: it is the per-path row (see [`run-audit.md`](run-audit.md) → "Worktree registrations nested inside a scratch tree", where the same rows are the only place those paths are recorded). Where the class is concerned, the sweep reduces how often the other three records have to be written at all.
+
+<!--
+FNXC:TempFsDiagnostics 2026-11-24-21:59 (RUFU-544):
+The paragraph above used to state that this row never carries a path, and that half of the sentence was
+wrong about the shipped row: every `worktree:tempdir-sweep` emit site in `self-healing.ts` writes
+`path` into metadata, and `docs/run-audit.md` names this event the per-path row for exactly that reason.
+RUFU-397's correction (the row carries no *class*) was right and stands; only the path clause was an
+over-reach. Kept as a separate dated note rather than an edit of the 2026-11-03 one, so the reason that
+note was written stays readable. An operator told to expect no path would search the wrong surface for
+the scratch directory a sweep actually reaped.
+-->
 
 Because a creation failure targets a path that by definition does not exist — the socket file was never bound, the scratch directory was never made — the probe reads the target and then its nearest existing ancestors, up to four levels, and stops at the filesystem root. The class line therefore names the path it actually measured (`on /var/folders/…`, not the phantom path that failed), and an unreadable chain yields no opinion rather than a guess.
 

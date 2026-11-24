@@ -188,11 +188,21 @@ describeIfGit("SelfHealingManager temp-merge sweep — nested registrations (rea
   so the parent stayed protected for a full day while its two nested probes aged. Directory-prefix
   discovery never listed the probes, and `git worktree prune` is a no-op while a registered path still
   exists, so nothing could take them. The nested child must therefore be reaped on its own merits —
-  same task-id extraction, same age gate, same session veto — independently of whether the parent is
-  reapable in this pass.
+  same age gate, same exact-path session check applied to the CHILD'S OWN path — independently of
+  whether the parent is reapable in this pass.
+
+  FNXC:TempWorktreeSweep 2026-11-24-21:59 (RUFU-544):
+  The wording above used to promise a shared "session veto" with no path surface named, which reads as a
+  veto travelling with the tree. It does not: `activeSessionRegistry.isPathActive` is an exact-path map
+  lookup. A session on the parent's path protects only that parent path — the un-reapable-parent case
+  below proves the aged child is reaped anyway. A session on a child's path protects only that child: "
+  defers and reports a nested registration an active session holds" pins the direction where the
+  deferral holds, and "records a held nested child's deferral and still removes it with its aged,
+  sessionless parent" pins the direction where it does not. RUFU-544 reworded this so no reader can
+  infer an ancestor veto that no code path implements.
   */
   describe.each([
-    { label: "a live session (merge in flight)", protect: (parent: string) => activeSessionRegistry.registerPath(parent, { taskId: "FN-2510", kind: "ai-merge", ownerKey: "FN-2510" }) },
+    { label: "a live session holds the parent's exact path (merge in flight) — and protects only it", protect: (parent: string) => activeSessionRegistry.registerPath(parent, { taskId: "FN-2510", kind: "ai-merge", ownerKey: "FN-2510" }) },
     { label: "an age below the reap floor", protect: (parent: string) => age(parent, FRESH_MS) },
   ])("when the parent scratch is un-reapable by $label", ({ protect }) => {
     it("reaps the aged nested registration while leaving the parent untouched", async () => {
@@ -221,7 +231,7 @@ describeIfGit("SelfHealingManager temp-merge sweep — nested registrations (rea
     age(parent, FRESH_MS);
     age(fresh, FRESH_MS);
     age(aged, AGED_MS);
-    const { manager } = managerFor([makeTask("FN-2510", "done")]);
+    const { manager, audits } = managerFor([makeTask("FN-2510", "done")]);
 
     await sweep(manager);
 
@@ -229,6 +239,19 @@ describeIfGit("SelfHealingManager temp-merge sweep — nested registrations (rea
     expect(registeredWorktreePaths(repo)).not.toContain(aged);
     expect(existsSync(fresh)).toBe(true);
     expect(registeredWorktreePaths(repo)).toContain(fresh);
+    /*
+    FNXC:TempWorktreeSweep 2026-11-24-21:59 (RUFU-544):
+    The surviving sibling is also the pin for a documented audit value. `young` is in the
+    `worktree:tempdir-sweep` reason vocabulary, and the aggregate deferral row deliberately omits age,
+    so this per-path row is the ONLY record that a sub-age child was seen at all. Without it an operator
+    querying the documented value would get nothing, which is the same false negative RUFU-544 removed
+    from the aggregate row's vocabulary.
+    */
+    expect(sweepAudits(audits)).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        metadata: expect.objectContaining({ path: fresh, success: false, reason: "young" }),
+      }),
+    ]));
   });
 
   it("defers and reports a nested registration an active session holds", async () => {
@@ -249,6 +272,52 @@ describeIfGit("SelfHealingManager temp-merge sweep — nested registrations (rea
         metadata: expect.objectContaining({ path: held, success: false, reason: "active-session" }),
       }),
     ]));
+  });
+
+  /*
+  FNXC:TempWorktreeSweep 2026-11-24-21:59 (RUFU-544):
+  The accepted residual exposure, pinned as shipped rather than as wished. The nested pass defers a
+  child whose OWN exact path is session-held and records that deferral on both of its rows; the
+  enumeration half then force-removes an aged, sessionless PARENT tree that contains that same child, and
+  its trailing `git worktree prune` clears the child's registration — so the deferral row and the child's
+  destruction are written by ONE sweep pass. Asserted against real git because the wording this replaces
+  read as if a deferral protected the directory: it bounds only this pass's deregistration authority.
+  Keeping a held child's tree alive requires holding its parent path too; "defers and reports a nested
+  registration an active session holds" above is the young-parent contrast in which the child does
+  survive the pass.
+  */
+  it("records a held nested child's deferral and still removes it with its aged, sessionless parent", async () => {
+    const parent = addScratchWorktree(repo, "fusion-ai-merge-FN-2510-abc123");
+    const held = addScratchWorktree(parent, "probe-integration");
+    age(parent, VERY_AGED_MS);
+    age(held, VERY_AGED_MS);
+    activeSessionRegistry.registerPath(held, { taskId: "FN-2510", kind: "workflow-step", ownerKey: "FN-2510#workflow-step" });
+    const { manager, audits } = managerFor([makeTask("FN-2510", "done")]);
+
+    await sweep(manager);
+
+    // The nested pass refused to touch the child itself, and said so on both of its rows.
+    expect(sweepAudits(audits)).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        metadata: expect.objectContaining({ path: held, success: false, reason: "active-session" }),
+      }),
+    ]));
+    expect(audits).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        mutationType: "worktree:merge-temp-nested-deferred",
+        metadata: expect.objectContaining({ authority: "clean-room-root", deferredCount: 1, deferredReason: "active-session" }),
+      }),
+    ]));
+    // And the enumeration half's parent teardown is what actually destroyed it.
+    expect(sweepAudits(audits)).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        metadata: expect.objectContaining({ path: parent, success: true, reason: "done-task-stale" }),
+      }),
+    ]));
+    // The exposure itself: no gate stands between an aged parent and a session-held child's tree.
+    expect(existsSync(parent)).toBe(false);
+    expect(existsSync(held)).toBe(false);
+    expect(registeredWorktreePaths(repo)).toEqual([repo]);
   });
 
   it("never deletes a registration outside authorized scratch containment, and reports it", async () => {
