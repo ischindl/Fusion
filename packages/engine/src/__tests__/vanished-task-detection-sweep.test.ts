@@ -399,6 +399,51 @@ describe("vanished-work audit row bound (RUFU-523)", () => {
     expect(auditRows[1].metadata).toMatchObject({ unmergedCommitCount: 4 });
   });
 
+  /*
+  FNXC:VanishedWorkDeliveryVerdict 2026-11-24-11:19 (RUFU-1170):
+  The interaction RUFU-1170's intake demanded by name, because the row bound and the notice key move in
+  OPPOSITE directions when a branch's delivery verdict arrives. A card measured once at `1` under
+  `row-missing-branch-unmerged` and later measured at `0` changes BOTH dedupe surfaces: the audit
+  signature carries `unmergedCommitCount` (and the reason), and the mailbox key carries the `reason`
+  (`system:vanished-work:<id>:<reason>:<bucket>`) — so the notice key alone would happily accept a
+  SECOND message under the new reason inside the same 6 h bucket. Only the gate can be what keeps the
+  card quiet, which is what this case pins: the row is written again (the observation genuinely changed,
+  and RUFU-523's bound exists to re-report changed observations, not to suppress them), while the
+  mailbox is never asked a second time.
+  */
+  it("re-reports a delivery verdict in run-audit without asking the mailbox a second time", async () => {
+    writeTaskDir("RUFU-1170", { id: "RUFU-1170", column: "in-review" });
+    let commits = 1;
+    const store = storeWith({});
+    const args = {
+      store,
+      messageStore: { sendMessageOnce } as never,
+      rootDir: tasksDir,
+      probe: async () => commits,
+      // Same 6 h window: an unchanged `now` proves nothing here is being suppressed by bucket expiry.
+      now: NOW,
+    };
+
+    const first = await detectVanishedTaskDirs(args);
+    expect(first.findings[0].reason).toBe("row-missing-branch-unmerged");
+    expect(first.alerted).toBe(1);
+    expect(auditRows).toHaveLength(1);
+
+    commits = 0;
+    const second = await detectVanishedTaskDirs({ ...args, now: NOW + 60_000 });
+
+    // The finding is still reported, with its new shape, and the row follows it.
+    expect(second.findings[0].reason).toBe("row-missing-branch-missing");
+    expect(auditRows).toHaveLength(2);
+    expect(auditRows[1].metadata).toMatchObject({ unmergedCommitCount: 0, reason: "row-missing-branch-missing" });
+
+    // And the mailbox is not consulted again — not deduped by the store, never called at all. The
+    // summary counts it as suppressed by class, the same accounting RUFU-690's tombstone classes use.
+    expect(sendMessageOnce).toHaveBeenCalledTimes(1);
+    expect(second.alerted).toBe(0);
+    expect(second.suppressed).toBe(1);
+  });
+
   it("re-asserts an unresolved finding once the cooldown window re-arms it", async () => {
     writeTaskDir("RUFU-525", { id: "RUFU-525", column: "in-review" });
     const store = storeWith({});

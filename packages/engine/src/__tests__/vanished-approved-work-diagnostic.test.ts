@@ -41,6 +41,7 @@ vi.mock("../logger.js", () => ({
 
 import {
   VANISHED_WORK_ALERT_COOLDOWN_MS,
+  createUnmergedCommitProbe,
   detectVanishedTaskDirs,
   vanishedAlertKey,
 } from "../notification/vanished-task-detection.js";
@@ -137,19 +138,80 @@ const ARCHIVE_OWNED: TaskIdPresence = {
   rowExistsAnywhere: true, liveRowExists: false, tombstoned: false, tombstonedAt: null, inArchive: true,
 };
 
-/** The default probe runs `git` against `rootDir`, so the sweep's root must be a real repository. */
+/**
+ * The default probe runs `git` against `rootDir`, so the sweep's root must be a real repository.
+ *
+ * FNXC:VanishedWorkDeliveryVerdict 2026-11-24-11:19 (RUFU-1170):
+ * Every branch commit here is CONTENT-BEARING (one real file write per commit), which is the shape
+ * the real RUFU-225 branch had and the shape the task-worktree hook enforces. The fixture used to
+ * build them with `git commit --allow-empty`; measured on git 2.56.1, a branch of empty commits
+ * changes no bytes at all, so under the branch-level delivery semantics it correctly reads 0 and
+ * leaves the unmerged class. Keeping the empty-commit fixture would have made the RUFU-225 positive
+ * control assert a shape that genuinely carries nothing at risk. No assertion is weakened by this:
+ * the control still proves the probe measures work in this repository, at the same value.
+ *
+ * Each branch below carries the landing strategy its fixture exists to measure, named in its own
+ * comment so the four shapes stay tellable apart: four of the six refs in the operator's measured
+ * pass (2026-11-22T23:31Z) were already on `main`, and the shipped `rev-list` count reported every
+ * one of them as unmerged.
+ */
 function setupRepo(): string {
   const dir = mkdtempSync(join(tmpdir(), "rufu-436-vanished-"));
   execSync("git init -b main", { cwd: dir, encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"] });
   const run = (command: string) => execSync(command, { cwd: dir, encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"] });
+  const commitFile = (name: string, body: string, message: string) => {
+    writeFileSync(join(dir, name), body);
+    run("git add -A");
+    run(`git commit -qm '${message}'`);
+  };
   run('git config user.email "test@example.com"');
   run('git config user.name "Test"');
   run("git commit --allow-empty -m 'init'");
-  // RUFU-225's real surviving shape: a task branch one commit ahead of the integration base.
-  run("git checkout -b fusion/rufu-225");
-  run("git commit --allow-empty -m 'test(RUFU-225): pin review-verdict advance'");
-  run("git checkout main");
+
+  // UNMERGED (the positive control): RUFU-225's real surviving shape, one commit on no other ref.
+  run("git checkout -qb fusion/rufu-225");
+  commitFile("rufu-225.test.ts", "// pin review-verdict advance\n", "test(RUFU-225): pin review-verdict advance");
+  run("git checkout -q main");
+
+  // UNMERGED, two commits — the operator's `fusion/rufu-195` reading (rev-list 2, cherry 2, real).
+  run("git checkout -qb fusion/rufu-195");
+  commitFile("rufu-195-a.ts", "// rufu-195 part a\n", "feat(RUFU-195): first half");
+  commitFile("rufu-195-b.ts", "// rufu-195 part b\n", "feat(RUFU-195): second half");
+  run("git checkout -q main");
+
+  // SQUASH-LANDED, one commit — the `fusion/rufu-1028` shape that reported 1 and was a FALSE finding.
+  // Landed the way this project lands by default: the branch's patch arrives as ONE commit on main.
+  run("git checkout -qb fusion/rufu-1028");
+  commitFile("rufu-1028.ts", "// rufu-1028 landed content\n", "feat(RUFU-1028): delivered content");
+  run("git checkout -q main");
+  run("git cherry-pick -n fusion/rufu-1028");
+  run("git commit -qm 'feat(RUFU-1028): squash-landed on main'");
+
+  // SQUASH-LANDED, THREE commits — the RUFU-450 shape. One landing commit carries all three patches,
+  // so no individual branch commit's patch-id matches anything on main; measured on git 2.56.1,
+  // `git cherry` reports '+' for all three. This is why the verdict must be about the BRANCH.
+  run("git checkout -qb fusion/rufu-450 main");
+  commitFile("rufu-450-1.ts", "// rufu-450 step 1\n", "feat(RUFU-450): step 1");
+  commitFile("rufu-450-2.ts", "// rufu-450 step 2\n", "feat(RUFU-450): step 2");
+  commitFile("rufu-450-3.ts", "// rufu-450 step 3\n", "feat(RUFU-450): step 3");
+  run("git checkout -q main");
+  run("git merge --squash fusion/rufu-450");
+  run("git commit -qm 'feat(RUFU-450): squash-landed three commits on main'");
+
+  // PART DELIVERED / PART NEW — the delivered half arrived as a squash landing, then new work was
+  // committed on top of the (untouched) branch tip, so real undelivered content remains. The id is
+  // arbitrary; only the shape matters.
+  run("git checkout -qb fusion/rufu-1041 main");
+  commitFile("rufu-1041-shipped.ts", "// rufu-1041 delivered half\n", "feat(RUFU-1041): delivered half");
+  run("git checkout -q main");
+  run("git cherry-pick -n fusion/rufu-1041");
+  run("git commit -qm 'feat(RUFU-1041): squash-landed the first half on main'");
+  run("git checkout -q fusion/rufu-1041");
+  commitFile("rufu-1041-undelivered.ts", "// rufu-1041 never landed\n", "feat(RUFU-1041): never-landed half");
+  run("git checkout -q main");
+
   // fusion/rufu-282 is deliberately never created — the card never executed, so no ref was ever made.
+  // It is the UNPROBED control: the probe must answer `null` for it, never `0`.
   return dir;
 }
 
@@ -192,7 +254,7 @@ describeIfGit("vanished-approved-work diagnostic — what RUFU-282's shape repor
     writeTaskDir("RUFU-282", planApprovedMirror());
     writeTaskDir("RUFU-225", codeApprovedMirror());
 
-    // No `probe` override: the sweep's real `git rev-list` probe runs against the temp repo.
+    // No `probe` override: the sweep's real branch-delivery probe runs against the temp repo.
     const summary = await detectVanishedTaskDirs({
       store: storeWith(),
       messageStore: { sendMessageOnce } as never,
@@ -301,5 +363,126 @@ describeIfGit("vanished-approved-work diagnostic — what RUFU-282's shape repor
     // Three passes, three audit rows, one presence read per pass — and still no consumer but the mailbox.
     expect(auditRows).toHaveLength(3);
     expect(presenceCalls).toBe(3);
+  });
+});
+
+/*
+FNXC:VanishedWorkDeliveryVerdict 2026-11-24-11:19 (RUFU-1170):
+This block is the symptom verification for the alarm that was wrong on a third of its own findings.
+Measured 2026-11-22T23:31Z against the production checkout: six `task:vanished-approved-work`
+findings carried a positive `unmergedCommitCount`, and for `fusion/rufu-1028` and `fusion/rufu-1040`
+`git cherry main <ref>` reports the patch already on `main`, so those two asserted unmerged work that
+does not exist; 34 positive rows across all projects in 6 h were untrustworthy by the same mechanism.
+The cause is the instrument, not the work: `git rev-list --count <branch> --not <base>` answers how
+FAR AHEAD a ref sits, and this project lands by squash (`directMergeCommitStrategy="always-squash"`),
+which leaves every delivered branch permanently one revision ahead of a base that already holds its
+content.
+
+Every case below runs the sweep with NO `probe` override against a real repository, so no fake can be
+what makes it pass, and each names the landing strategy its branch carries:
+
+- `RUFU-1028`: one commit, landed on `main` as one squash commit. Reports 1 today (AC1).
+- `RUFU-450`: THREE commits landed as ONE squash commit. Reports 3 today (AC1b). Measured on git
+  2.56.1, `git cherry` marks every one of the three `+`, because an N-commit squash has exactly one
+  landing patch and N-1 of its commits can never be matched individually — which is why a per-commit
+  rule does not fix this card and the assertion is about the BRANCH leaving the unmerged class, not
+  about the digit shrinking.
+- `RUFU-195` / `RUFU-1041`: genuinely undelivered content, which must stay positive AND stay loud, so
+  this block cannot be satisfied by muting the alarm.
+- `RUFU-282`: the ref was never created, so the probe must keep answering `null` (AC3).
+*/
+
+/** Mirror with no authored verdict: the row-evidence half of these fixtures is deliberately plain. */
+function plainMirror(id: string): Record<string, unknown> {
+  return { id, column: "in-review", workflowStepResults: [] };
+}
+
+describeIfGit("vanished-work delivery verdict (RUFU-1170) — the branch, not its commit tally", () => {
+  /** One card, one mirror, the default probe, the real mailbox seam. */
+  async function sweepOne(id: string, now = NOW) {
+    writeTaskDir(id, plainMirror(id));
+    const summary = await detectVanishedTaskDirs({
+      store: storeWith(),
+      messageStore: { sendMessageOnce } as never,
+      rootDir: repo,
+      now,
+    });
+    return { summary, finding: findRef(summary.findings, id) };
+  }
+
+  it("AC1: scores a one-commit squash-landed branch as delivered and pages nobody", async () => {
+    const { summary, finding } = await sweepOne("RUFU-1028");
+
+    // The content is provably on main, so nothing is at risk: 0, not the ancestry distance of 1.
+    expect(finding.unmergedCommitCount).toBe(0);
+    // The shape changes, not just the digit: the card leaves the unmerged class entirely.
+    expect(finding.reason).not.toContain("branch-unmerged");
+    expect(finding.reason).toBe("row-missing-branch-missing");
+
+    // Recorded exactly as before (the finding stays countable), and not announced.
+    expect(auditRows).toHaveLength(1);
+    expect(auditRows[0].mutationType).toBe("task:vanished-approved-work");
+    expect(auditRows[0].metadata).toMatchObject({ unmergedCommitCount: 0, reason: "row-missing-branch-missing" });
+    expect(summary.alerted).toBe(0);
+    expect(summary.suppressed).toBe(1);
+    expect(sendMessageOnce).not.toHaveBeenCalled();
+  });
+
+  it("AC1b: scores a THREE-commit squash landing as delivered, proving the verdict is about the branch", async () => {
+    const { summary, finding } = await sweepOne("RUFU-450");
+
+    // Three commits, one landing patch: a per-commit rule reports 2 here and calls the card at risk.
+    expect(finding.unmergedCommitCount).toBe(0);
+    expect(finding.reason).not.toContain("branch-unmerged");
+    expect(finding.reason).toBe("row-missing-branch-missing");
+
+    expect(auditRows).toHaveLength(1);
+    expect(summary.alerted).toBe(0);
+    expect(summary.suppressed).toBe(1);
+    expect(sendMessageOnce).not.toHaveBeenCalled();
+  });
+
+  it("AC2: keeps a genuinely unmerged branch positive and still pages for it", async () => {
+    const { summary, finding } = await sweepOne("RUFU-195");
+
+    // Matches the operator's own hand reading for this shape (rev-list 2, cherry 2 — both real).
+    expect(finding.unmergedCommitCount).toBe(2);
+    expect(finding.reason).toBe("row-missing-branch-unmerged");
+    expect(auditRows).toHaveLength(1);
+    expect(summary.alerted).toBe(1);
+    expect(sendMessageOnce).toHaveBeenCalledTimes(1);
+  });
+
+  it("AC2: keeps a part-delivered / part-new branch positive, because half a landing is not a landing", async () => {
+    const { summary, finding } = await sweepOne("RUFU-1041");
+
+    // One of the two commits landed (cherry marks it '-'); the other is new, so the count is 1 and
+    // the finding keeps its unmerged shape. Proving the delivered half is not muting the card.
+    expect(finding.unmergedCommitCount).toBe(1);
+    expect(finding.reason).toBe("row-missing-branch-unmerged");
+    expect(auditRows).toHaveLength(1);
+    expect(summary.alerted).toBe(1);
+    expect(sendMessageOnce).toHaveBeenCalledTimes(1);
+  });
+
+  it("AC3: answers null for a ref that was never made and for a base that cannot be resolved", async () => {
+    // A measurement that could not run must never reach 0. Two distinct ways for it to fail to run.
+    const probe = createUnmergedCommitProbe(repo);
+    expect(await probe("fusion/rufu-282")).toBeNull();
+    expect(await probe("fusion/definitely-not-a-real-branch-rufu-1170")).toBeNull();
+
+    // The branch exists and carries content; the BASE is unreadable, so the verdict cannot be formed.
+    const probeAgainstUnreadableBase = createUnmergedCommitProbe(repo, "refs/heads/no-such-integration-branch");
+    expect(await probeAgainstUnreadableBase("fusion/rufu-195")).toBeNull();
+
+    // Non-vacuity: the same probe over the same branch with a readable base answers a number, so the
+    // nulls above are "could not measure" and not "this harness measures nothing".
+    expect(await probe("fusion/rufu-195")).toBe(2);
+
+    // And through the sweep, an un-probeable branch keeps its alarming label rather than reading 0.
+    const { finding } = await sweepOne("RUFU-282");
+    expect(finding.unmergedCommitCount).toBeNull();
+    expect(finding.reason).toBe("state-unresolved");
+    expect(sendMessageOnce).toHaveBeenCalledTimes(1);
   });
 });

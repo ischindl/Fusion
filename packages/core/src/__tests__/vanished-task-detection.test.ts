@@ -87,12 +87,23 @@ describe("classifyVanishedTaskDir", () => {
     expect(finding!.salvage.hint).toContain("do not re-plan the work from scratch");
   });
 
-  it("names the lost branch as the salvage target instead of hiding it when the branch is gone too", () => {
+  /*
+  FNXC:VanishedWorkDeliveryVerdict 2026-11-24-11:19 (RUFU-1170): this case used to be titled "when the
+  branch is gone too", because `unmergedCommitCount: 0` came from `rev-list --count` and meant either
+  "the ref is an ancestor of main" or "the ref does not exist". The probe's existence guard answers
+  `null` for a missing ref, so a `0` now asserts DELIVERY of a ref that exists, and the hint stopped
+  claiming the branch was deleted. Both readings still select this reason, and the salvage target is
+  unchanged: the card record is what is lost either way.
+  */
+  it("reports the nothing-at-risk class for a delivered-or-absent branch and keeps naming the ref", () => {
     const finding = classifyVanishedTaskDir(input({ unmergedCommitCount: 0 }))!;
     expect(finding.reason).toBe("row-missing-branch-missing");
     expect(finding.salvage.salvageTarget).toBe("fusion/rufu-225");
     expect(finding.salvage.hint).toContain("task.json");
     expect(finding.salvage.hint).toContain("reflog");
+    // The hint no longer asserts the ref was deleted; it names what is actually unrecoverable.
+    expect(finding.salvage.hint).toContain("No undelivered commit was found");
+    expect(finding.salvage.hint).not.toContain("The branch is gone");
   });
 
   it("classifies a tombstoned row as vanished work while its id stays reserved", () => {
@@ -101,10 +112,11 @@ describe("classifyVanishedTaskDir", () => {
     expect(finding.salvage.hint).toContain("allowResurrection");
   });
 
-  it("classifies a tombstone whose branch is already gone as mirror-only recovery", () => {
+  it("classifies a tombstone whose branch proves nothing as mirror-and-resurrection recovery", () => {
     const finding = classifyVanishedTaskDir(input({ row: TOMBSTONE, unmergedCommitCount: 0 }))!;
     expect(finding.reason).toBe("row-tombstoned-branch-missing");
-    expect(finding.salvage.hint).toContain("Only the disk mirror survives");
+    expect(finding.salvage.hint).toContain("disk mirror");
+    expect(finding.salvage.hint).toContain("allowResurrection");
   });
 
   it("keeps an unprobeable branch visible as state-unresolved rather than calling it lost", () => {
@@ -218,22 +230,34 @@ describe("tombstone branch state (RUFU-690)", () => {
   });
 });
 
+/*
+FNXC:VanishedWorkDeliveryVerdict 2026-11-24-11:19 (RUFU-1170):
+The gate gained a second argument, and these cases are why it needed one. The reason list alone cannot
+say "nothing is at risk": a card with no row anywhere whose branch was PROVABLY delivered moves from
+`row-missing-branch-unmerged` to `row-missing-branch-missing`, a class the reason list has never
+suppressed, so without the count clause the delivered card keeps paging under a new label. `null` stays
+alarming — an unmeasured branch is the RUFU-690 unknown, not an all-clear — and a positive keeps paging
+for both row shapes, so this is not a mute button.
+*/
 describe("vanishedFindingRequiresOperatorNotice", () => {
   it("pages for proven work and for a card with no row anywhere", () => {
-    expect(vanishedFindingRequiresOperatorNotice("row-missing-branch-unmerged")).toBe(true);
-    expect(vanishedFindingRequiresOperatorNotice("row-missing-branch-missing")).toBe(true);
-    expect(vanishedFindingRequiresOperatorNotice("state-unresolved")).toBe(true);
-    expect(vanishedFindingRequiresOperatorNotice("row-tombstoned-branch-unmerged")).toBe(true);
+    // A positive count is the alarm's whole meaning: commits not proven delivered.
+    expect(vanishedFindingRequiresOperatorNotice("row-missing-branch-unmerged", 3)).toBe(true);
+    expect(vanishedFindingRequiresOperatorNotice("row-missing-branch-missing", 3)).toBe(true);
+    expect(vanishedFindingRequiresOperatorNotice("state-unresolved", 3)).toBe(true);
+    expect(vanishedFindingRequiresOperatorNotice("row-tombstoned-branch-unmerged", 3)).toBe(true);
   });
 
   it("holds the alarm for the two tombstone classes that prove nothing", () => {
-    expect(vanishedFindingRequiresOperatorNotice("row-tombstoned-branch-missing")).toBe(false);
-    expect(vanishedFindingRequiresOperatorNotice("row-tombstoned-branch-unprobed")).toBe(false);
+    // Counted first in the argument order these cases were written for: a tombstone is suppressed even
+    // when the count is unknown, exactly as RUFU-690 shipped it.
+    expect(vanishedFindingRequiresOperatorNotice("row-tombstoned-branch-missing", 0)).toBe(false);
+    expect(vanishedFindingRequiresOperatorNotice("row-tombstoned-branch-unprobed", null)).toBe(false);
   });
 
-  it("covers every reason in the taxonomy, so a new class cannot default to alarming", () => {
-    // Non-vacuous against the enum: if a reason is added and not classified here, the lists go stale
-    // and the union check below stops being exhaustive at compile time.
+  it("never pages for a branch whose delivery was PROVEN, in any reason class", () => {
+    // `0` is only reachable from a ref that exists and was measured as delivered, so it may quiet the
+    // notice in EVERY class — including the two `row-missing-*` values the reason list never suppressed.
     const all: VanishedTaskDirReason[] = [
       "row-missing-branch-unmerged",
       "row-missing-branch-missing",
@@ -242,7 +266,51 @@ describe("vanishedFindingRequiresOperatorNotice", () => {
       "row-tombstoned-branch-unprobed",
       "state-unresolved",
     ];
-    const decided = all.filter((reason) => typeof vanishedFindingRequiresOperatorNotice(reason) === "boolean");
-    expect(decided).toHaveLength(all.length);
+    for (const reason of all) {
+      expect(vanishedFindingRequiresOperatorNotice(reason, 0)).toBe(false);
+    }
+  });
+
+  it("keeps the unmeasured branch alarming, and never reads null as zero", () => {
+    // The RUFU-690 tri-state: the two classes the count CANNOT rescue.
+    expect(vanishedFindingRequiresOperatorNotice("state-unresolved", null)).toBe(true);
+    expect(vanishedFindingRequiresOperatorNotice("row-tombstoned-branch-unprobed", null)).toBe(false);
+    // ...and for the row-missing shape, an un-probeable branch is still the RUFU-225 alarm.
+    expect(vanishedFindingRequiresOperatorNotice("row-missing-branch-missing", null)).toBe(true);
+    expect(vanishedFindingRequiresOperatorNotice("row-missing-branch-unmerged", null)).toBe(true);
+  });
+
+  it("covers every reason in the taxonomy, so a new class cannot default to alarming", () => {
+    /*
+    FNXC:VanishedWorkDeliveryVerdict 2026-11-24-11:19 (RUFU-1170): the expectation table is a `Record`
+    over the reason union, which is what makes "a new class must be classified here" a COMPILE-TIME
+    requirement: add a value to `VanishedTaskDirReason` and this literal fails typecheck on the missing
+    key. The previous shape filtered a hand-listed array by `typeof === "boolean"`, which every reason
+    passes whether or not anyone decided its alarm. Each class is asked both a positive and an unknown
+    count, because the gate now reads both.
+    */
+    const expectation: Record<VanishedTaskDirReason, { positiveCount: boolean; unprobed: boolean }> = {
+      // No row anywhere: the RUFU-225 shape, alarming on both row halves.
+      "row-missing-branch-unmerged": { positiveCount: true, unprobed: true },
+      "row-missing-branch-missing": { positiveCount: true, unprobed: true },
+      // A tombstone is an explanation of the row, so it stays audit-only however the branch reads...
+      // `row-tombstoned-branch-unmerged` with an UNKNOWN count is a combination the classifier cannot
+      // produce (a tombstone whose probe failed is named `row-tombstoned-branch-unprobed`), and the
+      // answer it gets is the rule's, not a lookup: only the two NAMED tombstone classes are quiet and
+      // everything else alarms, which is what keeps a new class from defaulting to silence.
+      "row-tombstoned-branch-unmerged": { positiveCount: true, unprobed: true },
+      "row-tombstoned-branch-missing": { positiveCount: false, unprobed: false },
+      "row-tombstoned-branch-unprobed": { positiveCount: false, unprobed: false },
+      // ...unless nothing accounts for the row at all, which is the unknown that must page.
+      "state-unresolved": { positiveCount: true, unprobed: true },
+    };
+    const reasons = Object.keys(expectation) as VanishedTaskDirReason[];
+    expect(reasons).toHaveLength(6);
+    for (const reason of reasons) {
+      expect(vanishedFindingRequiresOperatorNotice(reason, 2)).toBe(expectation[reason].positiveCount);
+      expect(vanishedFindingRequiresOperatorNotice(reason, null)).toBe(expectation[reason].unprobed);
+      // A proven delivery is the one answer that quiets every class, including the alarming ones.
+      expect(vanishedFindingRequiresOperatorNotice(reason, 0)).toBe(false);
+    }
   });
 });

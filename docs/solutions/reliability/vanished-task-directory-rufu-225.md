@@ -104,6 +104,10 @@ Branch cleanup is deliberately loss-averse, and that is the only reason any work
   `continue`s on any candidate whose `uniqueCommitCount > 0`, counted by `inspectOrphanedBranch` as
   `git rev-list --count <branch> --not main`. RUFU-225 measures **3**, so it is skipped and never
   reaches `git branch -d`. The prune that does happen records `branch:orphan-prune` with the tip sha.
+  (RUFU-1170 left this guard's count alone on purpose: it asks a *distance* question about a branch it is
+  about to delete, where "ahead of main" is the right predicate. The vanished-work detector's count — the
+  one that decides whether work is LOST — no longer uses this command; see
+  [`vanished-work-delivery-verdict-counted-ancestry-distance-rufu-1170.md`](vanished-work-delivery-verdict-counted-ancestry-distance-rufu-1170.md).)
 - The step is also cadence-gated (`maintenancePaused || !gitWorktreeChurnDue`), so it does not run on
   every tick — but on this host `main` is 2013 commits ahead of `origin/main`, which makes the churn
   gate due, so the survival above is the unmerged-count guard doing its job, not the gate hiding it.
@@ -139,7 +143,9 @@ Branch cleanup is deliberately loss-averse, and that is the only reason any work
   create-in-flight race that the 7-day bound was protecting.
 - **Probe bound 50 per sweep**; anything past it is reported as `state-unresolved` rather than
   dropped, and a missing ref is *never* read as "0 unmerged commits" (`rev-parse --verify` first —
-  `rev-list --count <missing-ref>` exits 0 with `0`).
+  `rev-list --count <missing-ref>` exits 0 with `0`). That existence guard is still tier 1 after
+  RUFU-1170 replaced the count itself, and it is why `0` can be read as a delivery proof: a ref that does
+  not exist answers `null`, never `0`.
 - **Purge hardening**: the audit row (`task:row-purged-for-resurrection`) and the parent delete share
   one transaction; a failed audit write raises `TombstonePurgeUnauditedError` and the tombstone stays
   intact. The child purge moved after the commit and is best-effort, which is safe only because
@@ -246,7 +252,9 @@ stay that way by design — the content lands as RUFU-739's commit, not as any o
 absence of a board row, and the branch's unmerged commit count. A salvage card changes none of them — the
 mirror still reads `column: in-review` with its approved `code-review` row, the row is still absent, and
 `git rev-list --count main..fusion/rufu-225` is still `3` (re-measured 2026-11-20) because no card is
-authorized to merge or push that branch. So the classification stays `row-missing-branch-unmerged` on its
+authorized to merge or push that branch. Under RUFU-1170's delivery verdict the finding is unchanged for
+the same reason: the branch has no patch-equivalent content on `main`, so the count is still `3` and the
+classification is still `row-missing-branch-unmerged` — the change silenced delivered cards, not this one. So the classification stays `row-missing-branch-unmerged` on its
 own cadence, and delivering the *work* provably cannot clear the *finding*. That is the intended asymmetry:
 the sweep's job is to say "approved work exists outside the board", not to keep score of which cards have
 been re-homed. Delivering under a new identity — which is what RUFU-739 had to do, because RUFU-294's row is

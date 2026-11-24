@@ -122,7 +122,18 @@ export type RunAuditMutationType =
   `row-tombstoned-branch-unprobed` and `state-unresolved` when the branch could not be probed, the
   former when a soft-delete tombstone already accounts for the row) and `gateApproved` says whether a
   gate actually approved the card. Do not read a row with `gateApproved: false` as a false positive — it
-  is the same disappearance, just not yet an approved one. One row is written per (finding signature,
+  is the same disappearance, just not yet an approved one.
+
+  FNXC:VanishedWorkDeliveryVerdict 2026-11-24-11:19 (RUFU-1170):
+  `unmergedCommitCount` keeps its key, its type and its tri-state, and its MEANING was wrong. It used to
+  be `git rev-list --count <branch> --not <base>` — an ancestry distance no squash-landed branch can ever
+  fall to, which is this project's default landing path — so delivered cards were filed as lost work
+  (measured 2026-11-22T23:31Z: 2 false of 6 findings). `createUnmergedCommitProbe` now proves delivery per
+  BRANCH, and the row reads accordingly: `null` = a read the verdict needed could not run (never collapse
+  it into `0`), `0` = the content is PROVEN on the integration branch, a positive = commits genuinely not
+  proven delivered. The key list above gained nothing and lost nothing; the tri-state already had the room
+  for a delivery claim, and renaming a persisted fixed enum is not this row's business. A proven `0` still
+  writes this row (its signature legitimately changed) and sends no mailbox notice. One row is written per (finding signature,
   cooldown window) — RUFU-523 — and only the alarming reasons also raise a mailbox notice: the two
   tombstone classes with no proven unmerged commit stay audit-only, so "nobody was paged" and "nothing was
   recorded" remain distinguishable from this table alone.

@@ -310,7 +310,17 @@ export interface PlanningAdmissionBranchEvidence {
    * answers `false` for an absent one.
    */
   worktreeUsable: boolean;
-  /** Commits on the branch that are not on the integration base; `undefined` = probe failed/unrun. */
+  /**
+   * Commits on the branch that are not PROVEN DELIVERED to the integration base; `undefined` = probe
+   * failed/unrun.
+   *
+   * FNXC:VanishedWorkDeliveryVerdict 2026-11-24-11:19 (RUFU-1170): this shared probe used to report
+   * ancestry distance (`git rev-list --count <branch> --not <base>`), so a card whose stale branch had
+   * been squash-delivered — this project's default landing path — claimed `recoverable-work` forever on
+   * content that was already on `main`. It now answers at branch level, which makes the rung below
+   * content-based: a delivered branch answers `0` and the card falls to the residual code, while a
+   * branch that really still holds undelivered commits keeps its positive and keeps its label.
+   */
   uniqueCommitCount: number | undefined;
 }
 
