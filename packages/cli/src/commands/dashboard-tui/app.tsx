@@ -3043,19 +3043,44 @@ function authorInitials(name: string): string {
 
 type GitPane = "status" | "branches" | "worktrees" | "commits" | "changes";
 
+/*
+FNXC:CliTuiPushGate 2026-11-20-16:29:
+RUFU-621 added the `blocked` phase. It deliberately carries no commit list: the notice states only the
+behind count this view already holds, so it still renders when `listCommits` is empty or shorter than
+`ahead`, which is the state where a confirm box would have shown an empty commit list over a push git
+was going to refuse.
+*/
 type PushModalState =
   | { phase: "confirm"; commits: GitCommit[] }
+  | { phase: "blocked" }
   | { phase: "pushing" }
   | { phase: "done"; message: string; isError: boolean };
+
+/*
+FNXC:CliTuiPushGate 2026-11-23-11:16:
+RUFU-621. The push overlays must carry their own width. Yoga measures an `position="absolute"` box with
+auto width against an undefined available width, and ink forwards that NaN to `cli-truncate` for every
+`wrap="truncate"` descendant, which throws `TypeError: Expected `columns` to be a finite number, got
+NaN` out of the layout pass and kills the frame. Before this bound the PushModal was unrenderable for
+any branch that actually had commits to list — the confirmation the operator had to pass through to
+push could not paint, which is why nobody had seen the RUFU-337 F-7 affordance defect live on this
+surface. Width uses the same bounded-modal expression as the Board "New Task" modal, so a long commit
+subject truncates inside the box instead of overflowing the terminal.
+*/
+function pushOverlayWidth(cols: number): number {
+  return Math.min(80, Math.max(40, cols - 8));
+}
 
 function PushModal({
   status,
   commits,
+  width,
   onConfirm,
   onCancel,
 }: {
   status: GitStatus;
   commits: GitCommit[];
+  width: number;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -3074,6 +3099,7 @@ function PushModal({
       borderColor="cyanBright"
       paddingX={2}
       paddingY={1}
+      width={width}
       backgroundColor="black"
     >
       <Text bold color="white">{t("tui.gitPushModalTitle", "Push to remote")}</Text>
@@ -3098,6 +3124,42 @@ function PushModal({
       )}
       <Box height={1} />
       <Text dimColor>{t("tui.gitPushModalHints", "[Enter] push  [Esc] cancel")}</Text>
+    </Box>
+  );
+}
+
+/*
+FNXC:CliTuiPushGate 2026-11-20-16:29:
+RUFU-621. Module scope, never inside GitView: a component declared in another component's render is a
+new element type on every render, so React remounts its subtree (repo standing rule).
+This notice replaces the push confirmation while the branch is behind. Enter deliberately does nothing
+here — offering a push that git can only refuse as a non-fast-forward is the defect being removed, and
+the TUI has no pull/rebase capability, so the only honest action is to name the count, hedge it as the
+value measured at the last fetch, and point at the remedy. Esc alone dismisses; the refresh and fetch
+keys belong to the Git view the notice sits on top of.
+*/
+function PushBlockedNotice({ behind, width, onClose }: { behind: number; width: number; onClose: () => void }) {
+  const { t } = useTranslation("cli");
+  useInput((_input, key) => {
+    if (key.escape) { onClose(); }
+  });
+  return (
+    <Box
+      flexDirection="column"
+      borderStyle="round"
+      borderColor="cyanBright"
+      paddingX={2}
+      paddingY={1}
+      width={width}
+      backgroundColor="black"
+    >
+      <Text bold color="yellow">
+        {t("tui.gitPushBlockedTitle", "Push blocked: {{count}} commit(s) behind origin (as of last fetch).", { count: behind })}
+      </Text>
+      <Box height={1} />
+      <Text dimColor>{t("tui.gitPushBlockedRemedy", "Sync first: run git pull --rebase, then press [r] to refresh.")}</Text>
+      <Box height={1} />
+      <Text dimColor>{t("tui.gitPushDismissHint", "[Esc] dismiss")}</Text>
     </Box>
   );
 }
@@ -3182,25 +3244,47 @@ function GitView({ state, controller }: { state: DashboardState; controller: Das
     });
   }, [data, projectPath, selectedCommit?.sha]);
 
+  /*
+  FNXC:CliTuiPushGate 2026-11-20-16:27:
+  RUFU-621, the second surface of the RUFU-337 F-7 push-affordance defect (the dashboard Git Manager
+  got its gate in RUFU-347). The TUI must never dispatch a push that git cannot fast-forward, and the
+  decision may only come from the ahead/behind state this view already reads — no extra fetch.
+  `runPush` is therefore the ONLY `data.git.push` call site in this file. It re-reads the live behind
+  count through `gitStatusRef` because the confirm modal can sit open across the 5 s auto-refresh or
+  an [F] fetch that changes the measurement, and both GitView and PushModal mount an ink `useInput`
+  hook over this closure (ink 7 dispatches through `useEffectEvent`, i.e. the latest render's body).
+  */
+  const gitStatusRef = useRef(gitStatus);
+  gitStatusRef.current = gitStatus;
+
+  const runPush = useCallback(() => {
+    if (!data || !projectPath) return;
+    if ((gitStatusRef.current?.behind ?? 0) > 0) {
+      // Belt against a stale-open confirm: the measurement moved under the modal, so explain instead
+      // of dispatching a push git would refuse.
+      setPushModal({ phase: "blocked" });
+      return;
+    }
+    setPushModal({ phase: "pushing" });
+    data.git.push(projectPath).then((result) => {
+      setPushModal({ phase: "done", message: result.output || (result.success ? t("tui.gitPushSuccessful", "Push successful") : t("tui.gitPushFailed", "Push failed")), isError: !result.success });
+      if (result.success) {
+        setTimeout(() => { setPushModal(null); void refresh(); }, 2000);
+      }
+    }).catch((err: unknown) => {
+      setPushModal({ phase: "done", message: err instanceof Error ? err.message : String(err), isError: true });
+    });
+  }, [data, projectPath, refresh, t]);
+
   useInput((input, key) => {
     if (pushModal) {
-      if (pushModal.phase === "confirm") {
-        if (key.return) {
-          setPushModal({ phase: "pushing" });
-          if (data && projectPath) {
-            data.git.push(projectPath).then((result) => {
-              setPushModal({ phase: "done", message: result.output || (result.success ? t("tui.gitPushSuccessful", "Push successful") : t("tui.gitPushFailed", "Push failed")), isError: !result.success });
-              if (result.success) {
-                setTimeout(() => { setPushModal(null); void refresh(); }, 2000);
-              }
-            }).catch((err: unknown) => {
-              setPushModal({ phase: "done", message: err instanceof Error ? err.message : String(err), isError: true });
-            });
-          }
-          return;
-        }
-        if (key.escape) { setPushModal(null); return; }
-      }
+      /*
+      FNXC:CliTuiPushGate 2026-11-20-16:27:
+      One Enter used to reach two handlers at once — this hook and PushModal's own — and ink has no
+      event-propagation stop, so a single keystroke dispatched `git push` twice. Enter and Esc for the
+      confirm phase belong to PushModal alone; this branch now only swallows keys while an overlay is
+      up. The `done` phase keeps dismissing here because no PushModal is mounted for it.
+      */
       if (pushModal.phase === "done" && (pushModal.isError || key.escape)) {
         setPushModal(null);
         return;
@@ -3220,8 +3304,15 @@ function GitView({ state, controller }: { state: DashboardState; controller: Das
 
     if (input === "r") { void refresh(); return; }
 
+    /*
+    FNXC:CliTuiPushGate 2026-11-20-16:29:
+    The push key used to gate on `ahead` alone, so a branch behind its upstream was offered a
+    confirmation it could only fail (git rejects the non-fast-forward and the operator saw a bare
+    `Push failed`). Both halves of the state this view already reads decide now: ahead with nothing
+    behind confirms, anything behind explains instead. Nothing here fetches to sharpen the number.
+    */
     if (input === "P" && gitStatus && gitStatus.ahead > 0) {
-      setPushModal({ phase: "confirm", commits });
+      setPushModal(gitStatus.behind > 0 ? { phase: "blocked" } : { phase: "confirm", commits });
       return;
     }
 
@@ -3297,6 +3388,19 @@ function GitView({ state, controller }: { state: DashboardState; controller: Das
   const isNarrow = cols < NARROW_THRESHOLD;
   const leftWidth = Math.max(24, Math.floor(cols * 0.35));
   const rightWidth = cols - leftWidth - 1;
+
+  /*
+  FNXC:CliTuiPushGate 2026-11-20-16:29:
+  The advertised affordance must agree with what the key can actually do. `ahead > 0` alone advertised
+  `[P] push` on a branch git would refuse as a non-fast-forward, so while `behind > 0` the footer names
+  the blocked state with its count instead of the key. The base `tui.gitFooterHints` string keeps both
+  of its interpolation slots unchanged; only the value interpolated into `{{push}}` gained a third case.
+  */
+  const pushFooterSlot = !gitStatus || gitStatus.ahead <= 0
+    ? ""
+    : gitStatus.behind > 0
+      ? t("tui.gitFooterPushBlocked", "push blocked: behind {{count}}  ", { count: gitStatus.behind })
+      : "[P] push  ";
 
   return (
     <Box flexDirection="column" flexGrow={1} overflow="hidden">
@@ -3590,7 +3694,7 @@ function GitView({ state, controller }: { state: DashboardState; controller: Das
       {/* Footer */}
       <Box paddingX={1} flexDirection="row" gap={1}>
         <Text dimColor>
-          {t("tui.gitFooterHints", "[r] refresh  {{push}}[F] fetch  [↑↓] rows  [←→] status▸branches{{worktrees}}▸commits▸changes  [p] project  [Esc/s] back", { push: gitStatus && gitStatus.ahead > 0 ? "[P] push  " : "", worktrees: worktrees.length > 1 ? "▸worktrees" : "" })}
+          {t("tui.gitFooterHints", "[r] refresh  {{push}}[F] fetch  [↑↓] rows  [←→] status▸branches{{worktrees}}▸commits▸changes  [p] project  [Esc/s] back", { push: pushFooterSlot, worktrees: worktrees.length > 1 ? "▸worktrees" : "" })}
         </Text>
         {isNarrow && (
           <Text dimColor>{t("tui.narrowModeIndicator", "[narrow]")} {activePane}</Text>
@@ -3616,21 +3720,13 @@ function GitView({ state, controller }: { state: DashboardState; controller: Das
             <PushModal
               status={gitStatus}
               commits={commits}
-              onConfirm={() => {
-                setPushModal({ phase: "pushing" });
-                if (data && projectPath) {
-                  data.git.push(projectPath).then((result) => {
-                    setPushModal({ phase: "done", message: result.output || (result.success ? t("tui.gitPushSuccessful", "Push successful") : t("tui.gitPushFailed", "Push failed")), isError: !result.success });
-                    if (result.success) {
-                      setTimeout(() => { setPushModal(null); void refresh(); }, 2000);
-                    }
-                  }).catch((err: unknown) => {
-                    setPushModal({ phase: "done", message: err instanceof Error ? err.message : String(err), isError: true });
-                  });
-                }
-              }}
+              width={pushOverlayWidth(cols)}
+              onConfirm={runPush}
               onCancel={() => setPushModal(null)}
             />
+          )}
+          {pushModal.phase === "blocked" && (
+            <PushBlockedNotice behind={gitStatus?.behind ?? 0} width={pushOverlayWidth(cols)} onClose={() => setPushModal(null)} />
           )}
           {pushModal.phase === "pushing" && (
             <Box

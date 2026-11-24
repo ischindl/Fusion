@@ -12,7 +12,7 @@ vi.mock("../utils.js", () => ({
 }));
 import { DashboardTUI } from "../controller.js";
 import { createInitialState } from "../state.js";
-import type { ProjectItem, TaskItem, AgentItem, AgentDetailItem, ModelItem, SettingsValues, TaskDetailData } from "../state.js";
+import type { ProjectItem, TaskItem, AgentItem, AgentDetailItem, ModelItem, SettingsValues, TaskDetailData, GitStatus, GitCommit, GitCommitDetail, GitBranch, GitWorktree } from "../state.js";
 
 function newController(): DashboardTUI {
   return new DashboardTUI();
@@ -43,6 +43,38 @@ function makeSystemInfo() {
   };
 }
 
+/*
+FNXC:CliTuiPushGate 2026-11-22-23:21:
+RUFU-621. `git status -sb` is what the real data layer parses ahead/behind from, so the fixture speaks
+the same shape the view consumes rather than shelling out to git. `behind` is the whole subject of the
+suite, so every case names it explicitly instead of inheriting a zero.
+*/
+function makeGitStatus(over: Partial<GitStatus> = {}): GitStatus {
+  return {
+    branch: "main",
+    detached: false,
+    ahead: 0,
+    behind: 0,
+    staged: [],
+    unstaged: [],
+    untracked: [],
+    remoteUrl: "git@example.com:acme/fusion.git",
+    lastFetchAt: null,
+    ...over,
+  };
+}
+
+function makeGitCommits(count: number): GitCommit[] {
+  return Array.from({ length: count }, (_unused, i) => ({
+    sha: `c0${i}`.padEnd(40, "0"),
+    shortSha: `c0${i}`,
+    subject: `local commit ${i + 1}`,
+    authorName: "Test Author",
+    relativeTime: "2 minutes ago",
+    isoTime: new Date(0).toISOString(),
+  }));
+}
+
 function makeInteractiveData(opts: {
   projects?: ProjectItem[];
   tasks?: TaskItem[];
@@ -63,6 +95,22 @@ function makeInteractiveData(opts: {
     generateShortLivedToken: (ttlMs: number) => Promise<{ token?: string; tokenType: "short-lived"; expiresAt: string | null }>;
     getRemoteUrl: (tokenType: "persistent" | "short-lived", ttlMs?: number) => Promise<{ url: string; tokenType: "persistent" | "short-lived"; expiresAt: string | null }>;
     getQrPayload: (tokenType: "persistent" | "short-lived", ttlMs?: number, format?: "text" | "terminal" | "image/svg") => Promise<{ url: string; expiresAt: string | null; format: "text" | "image/svg" | "terminal"; data?: string }>;
+  }>;
+  /*
+  FNXC:CliTuiPushGate 2026-11-22-23:21:
+  RUFU-621. The Git view's push affordance is decided by `ahead`/`behind`, so the affordance tests have
+  to stand the measurement up per case. This is the shared-factory override (same shape as `remote`):
+  the defaults below stay exactly as they were so every pre-existing test keeps its green `ahead: 0,
+  behind: 0` fixture, and only the push-gate suite overrides.
+  */
+  git?: Partial<{
+    getStatus: () => Promise<GitStatus>;
+    listCommits: () => Promise<GitCommit[]>;
+    showCommit: (sha: string) => Promise<GitCommitDetail>;
+    listBranches: () => Promise<GitBranch[]>;
+    listWorktrees: () => Promise<GitWorktree[]>;
+    push: (projectPath: string) => Promise<{ success: boolean; output: string }>;
+    fetch: (projectPath: string) => Promise<{ success: boolean; output: string }>;
   }>;
 } = {}) {
   const projects = opts.projects ?? [];
@@ -122,17 +170,7 @@ function makeInteractiveData(opts: {
     listModels: () => models,
     remote,
     git: {
-      getStatus: async () => ({
-        branch: "main",
-        detached: false,
-        ahead: 0,
-        behind: 0,
-        staged: [],
-        unstaged: [],
-        untracked: [],
-        remoteUrl: "",
-        lastFetchAt: null,
-      }),
+      getStatus: async () => makeGitStatus(),
       listCommits: async () => [],
       showCommit: async () => ({
         sha: "",
@@ -148,6 +186,7 @@ function makeInteractiveData(opts: {
       listWorktrees: async () => [],
       push: async () => ({ success: true, output: "" }),
       fetch: async () => ({ success: true, output: "" }),
+      ...(opts.git ?? {}),
     },
     tasks: {
       getTaskDetail: async () => taskDetail,
@@ -183,6 +222,12 @@ afterEach(() => {
 async function waitForFrameContains(lastFrame: () => string | undefined, text: string, timeoutMs = 10_000) {
   await vi.waitFor(() => {
     expect(lastFrame() ?? "").toContain(text);
+  }, { timeout: timeoutMs });
+}
+
+async function waitForFrameNotContains(lastFrame: () => string | undefined, text: string, timeoutMs = 10_000) {
+  await vi.waitFor(() => {
+    expect(lastFrame() ?? "").not.toContain(text);
   }, { timeout: timeoutMs });
 }
 
@@ -1327,6 +1372,252 @@ describe("LogsPanel narrow formatting", () => {
   });
 });
 
+/*
+FNXC:CliTuiPushGate 2026-11-22-23:21:
+RUFU-621 — the CLI TUI half of the RUFU-337 F-7 push-affordance defect (the dashboard Git Manager got
+its gate in RUFU-347). The invariant under test is not "a helper returns false": it is that the rendered
+terminal never ADVERTISES a push key, never OPENS a confirmation, and never DISPATCHES `git push` while
+the ahead/behind state this same view already read reports `behind > 0`. Every case below drives real
+keystrokes through ink's stdin against a `git.getStatus()` fixture, because the two mounted `useInput`
+hooks (GitView's and PushModal's) are exactly what a helper-level test cannot see — and what let one
+Enter dispatch the push twice before this card.
+*/
+describe("Git view push affordance is gated by its own behind count", () => {
+  const gitProject: ProjectItem = { id: "p1", name: "fusion", path: "/home/operator/repos/fusion" };
+
+  function renderGitView(opts: {
+    ahead: number;
+    behind: number;
+    commits?: GitCommit[];
+    push?: (projectPath: string) => Promise<{ success: boolean; output: string }>;
+    columns?: number;
+    rows?: number;
+    /*
+    FNXC:CliTuiPushGate 2026-11-23-11:16:
+    For the case where the measurement MOVES while the confirmation is already open — the 5 s auto-refresh
+    or an [F] fetch lands a new behind count — the fixture is read back from a ref, so the test can flip
+    the number between keystrokes exactly as a real refresh would.
+    */
+    statusRef?: { current: GitStatus };
+  }) {
+    const controller = newController();
+    controller.setSystemInfo(makeSystemInfo());
+    controller.setInteractiveData(makeInteractiveData({
+      projects: [gitProject],
+      git: {
+        getStatus: opts.statusRef
+          ? async () => opts.statusRef!.current
+          : async () => makeGitStatus({ ahead: opts.ahead, behind: opts.behind }),
+        listCommits: async () => opts.commits ?? makeGitCommits(opts.ahead),
+        push: opts.push ?? (async () => ({ success: true, output: "" })),
+      },
+    }));
+    controller.setMode("interactive");
+    controller.setInteractiveView("git");
+    const rendered = render(renderDashboardAppNode(controller));
+    setTerminalSize(rendered, opts.columns ?? 200, opts.rows ?? 50);
+    rendered.rerender(renderDashboardAppNode(controller));
+    // `controller` rides along because one case below has to re-point the data layer while an overlay is
+    // on screen, which is exactly what the production wiring does on a reconnect.
+    return { ...rendered, controller };
+  }
+
+  it("blocks the push key and names the count, the hedge, and the remedy while behind", async () => {
+    const push = vi.fn(async (_projectPath: string) => ({ success: true, output: "" }));
+    const { lastFrame, stdin, unmount } = renderGitView({ ahead: 2, behind: 3, push });
+
+    // The `↓3` status chip is the proof that the async measurement has landed in this frame; it is
+    // rendered by the untouched status line, so old and new code both paint it and the two assertions
+    // below cannot pass vacuously on a frame whose footer is still blank. Reading the slot off a frame
+    // we know is loaded also makes a regression fail with an assertion diff instead of a test timeout.
+    await waitForFrameContains(lastFrame, "↓3");
+    const footer = lastFrame() ?? "";
+    // The advertised affordance is the first half of the defect: no `[P] push` on a branch git refuses.
+    expect(footer).toContain("push blocked: behind 3");
+    expect(footer).not.toContain("[P] push");
+
+    // The key still answers, but with the explanation instead of a confirmation.
+    stdin.write("P");
+    await waitForFrameContains(lastFrame, "Push blocked: 3 commits behind");
+    expect(lastFrame() ?? "").toContain("as of last fetch");
+    expect(lastFrame() ?? "").toContain("git pull --rebase");
+
+    // Enter inside the notice must dispatch nothing — this is the reported symptom.
+    stdin.write("\r");
+    await waitForFrameUpdateAfterInput();
+    expect(push).not.toHaveBeenCalled();
+
+    // Esc dismisses for real: no empty frame left behind, and the Git footer returns.
+    stdin.write("\u001b");
+    await waitForFrameNotContains(lastFrame, "Push blocked");
+    await waitForFrameContains(lastFrame, "push blocked: behind 3");
+    expect(push).not.toHaveBeenCalled();
+    unmount();
+  });
+
+  it.each([
+    { behind: 1, plural: false },
+    { behind: 2, plural: true },
+  ])("renders the plural=$plural notice at behind=$behind", async ({ behind, plural }) => {
+    const push = vi.fn(async (_projectPath: string) => ({ success: true, output: "" }));
+    const { lastFrame, stdin, unmount } = renderGitView({ ahead: 2, behind, push });
+
+    await waitForFrameContains(lastFrame, `↓${behind}`);
+    expect(lastFrame() ?? "").toContain(`push blocked: behind ${behind}`);
+    expect(lastFrame() ?? "").not.toContain("[P] push");
+    stdin.write("P");
+    await waitForFrameContains(lastFrame, `Push blocked: ${behind} commit${plural ? "s" : ""} behind`);
+    // The other leaf must not be the one that rendered (an en catalog missing `_one` shows plural for 1).
+    expect(lastFrame() ?? "").not.toContain(`Push blocked: ${behind} commit${plural ? "es" : "s"} behind`);
+
+    stdin.write("\r");
+    await waitForFrameUpdateAfterInput();
+    expect(push).not.toHaveBeenCalled();
+    unmount();
+  });
+
+  it("keeps the working push working and dispatches it exactly once", async () => {
+    const push = vi.fn(async (_projectPath: string) => ({ success: true, output: "" }));
+    const { lastFrame, stdin, unmount } = renderGitView({ ahead: 2, behind: 0, push });
+
+    await waitForFrameContains(lastFrame, "[P] push");
+    expect(lastFrame() ?? "").not.toContain("push blocked");
+    expect(lastFrame() ?? "").toContain("↑2");
+
+    stdin.write("P");
+    await waitForFrameContains(lastFrame, "Push to remote");
+    /*
+    FNXC:CliTuiPushGate 2026-11-23-11:16:
+    This is also the regression assertion for a defect the keyboard harness uncovered: the confirmation
+    box was an auto-width absolutely-positioned overlay, so yoga measured its `wrap="truncate"` commit
+    rows against an undefined width and ink handed that NaN to cli-truncate, which threw out of the
+    layout pass. Pressing P on a branch with commits therefore could not paint the modal at all. The
+    overlay now bounds its own width (see `pushOverlayWidth`), and the rendered subject row is the proof.
+    */
+    expect(lastFrame() ?? "").toContain("local commit 2");
+    expect(lastFrame() ?? "").toContain("[Enter] push");
+
+    // One Enter reached two mounted useInput hooks before RUFU-621 and pushed twice.
+    stdin.write("\r");
+    await vi.waitFor(() => {
+      expect(push).toHaveBeenCalledTimes(1);
+    });
+    await waitForFrameContains(lastFrame, "Push successful");
+
+    stdin.write("\u001b");
+    await waitForFrameNotContains(lastFrame, "Push successful");
+    await waitForFrameContains(lastFrame, "[P] push");
+    // Unmount before the 2 s success auto-dismiss timer can fire into a torn-down tree.
+    unmount();
+  });
+
+  it("keeps the commit rows of the confirmation painted at a narrow terminal", async () => {
+    const push = vi.fn(async (_projectPath: string) => ({ success: true, output: "" }));
+    const { lastFrame, stdin, unmount } = renderGitView({ ahead: 2, behind: 0, push, columns: 60, rows: 30 });
+
+    await waitForFrameContains(lastFrame, "[P] push");
+    stdin.write("P");
+    await waitForFrameContains(lastFrame, "Push to remote");
+    expect(lastFrame() ?? "").toContain("local commit 1");
+    expect(push).not.toHaveBeenCalled();
+    unmount();
+  });
+
+  /*
+  FNXC:CliTuiPushGate 2026-11-23-11:16:
+  The gate is only as honest as the freshest measurement it can see. A confirmation opened while
+  behind === 0 stays open across the Git view's 5 s auto-refresh, and that refresh can bring a behind
+  count back. `runPush` re-reads `gitStatusRef` at dispatch time, so the keystroke that would have
+  pushed turns into the same blocked notice the key itself shows. This drives that race with real
+  frames: the confirm is painted, the fixture moves, Enter is pressed, and push stays at zero calls.
+  */
+  it("refuses a confirmation that a refresh left behind", async () => {
+    const statusRef = { current: makeGitStatus({ ahead: 2, behind: 0 }) };
+    const push = vi.fn(async (_projectPath: string) => ({ success: true, output: "" }));
+    const { lastFrame, stdin, unmount, controller } = renderGitView({ ahead: 2, behind: 0, push, statusRef });
+
+    await waitForFrameContains(lastFrame, "[P] push");
+    stdin.write("P");
+    await waitForFrameContains(lastFrame, "Push to remote");
+
+    // The branch moves behind while the modal is on screen. The [r] key is swallowed while an overlay is
+    // up, so the refresh arrives the way a production reconnect delivers one: a new data layer, which
+    // re-runs GitView's refresh effect and re-measures under the open confirmation.
+    statusRef.current = makeGitStatus({ ahead: 2, behind: 4 });
+    controller.setInteractiveData(makeInteractiveData({
+      projects: [gitProject],
+      git: {
+        getStatus: async () => statusRef.current,
+        listCommits: async () => makeGitCommits(2),
+        push,
+      },
+    }));
+    await waitForFrameContains(lastFrame, "push blocked: behind 4");
+    expect(lastFrame() ?? "").toContain("Push to remote");
+
+    stdin.write("\r");
+    await vi.waitFor(() => {
+      expect(lastFrame() ?? "").toContain("Push blocked: 4 commits behind");
+    });
+    expect(push).not.toHaveBeenCalled();
+    unmount();
+  });
+
+  it("offers nothing and dispatches nothing when there is nothing ahead", async () => {
+    const push = vi.fn(async (_projectPath: string) => ({ success: true, output: "" }));
+    const { lastFrame, stdin, unmount } = renderGitView({ ahead: 0, behind: 1, push });
+
+    // `↓1` proves the measurement landed; ahead=0 then means the slot must stay empty.
+    await waitForFrameContains(lastFrame, "↓1");
+    expect(lastFrame() ?? "").not.toContain("[P] push");
+    expect(lastFrame() ?? "").not.toContain("push blocked");
+
+    stdin.write("P");
+    await waitForFrameUpdateAfterInput();
+    expect(lastFrame() ?? "").not.toContain("Push to remote");
+    expect(lastFrame() ?? "").not.toContain("Push blocked");
+
+    stdin.write("\r");
+    await waitForFrameUpdateAfterInput();
+    expect(push).not.toHaveBeenCalled();
+    unmount();
+  });
+
+  it("leaves the footer untouched at ahead=0 behind=0", async () => {
+    const { lastFrame, unmount } = renderGitView({ ahead: 0, behind: 0 });
+    // With nothing ahead and nothing behind no arrow chip renders, so the branch name from the
+    // `gitStatus &&` block is what proves the measurement has arrived before asserting the slot is empty.
+    await waitForFrameContains(lastFrame, "main");
+    const frame = lastFrame() ?? "";
+    // No ahead chip, and neither push slot variant, on a branch with nothing to push.
+    expect(frame).not.toContain("↑2");
+    expect(frame).not.toContain("[P] push");
+    expect(frame).not.toContain("push blocked");
+    unmount();
+  });
+
+  it.each([{ columns: 200, rows: 50 }, { columns: 60, rows: 30 }])(
+    "keeps the blocked slot legible at $columns x $rows",
+    async ({ columns, rows }) => {
+      const push = vi.fn(async (_projectPath: string) => ({ success: true, output: "" }));
+      const { lastFrame, stdin, unmount } = renderGitView({ ahead: 2, behind: 3, push, columns, rows });
+
+      // A footer hint that wraps is fine; one that silently drops at a narrow width is the defect.
+      // `↓3` is the loaded-measurement anchor; the slot is then read synchronously off the same frame.
+      await waitForFrameContains(lastFrame, "↓3");
+      expect(lastFrame() ?? "").toContain("push blocked: behind");
+      expect(lastFrame() ?? "").not.toContain("[P] push");
+
+      stdin.write("P");
+      await waitForFrameContains(lastFrame, "Push blocked");
+      stdin.write("\r");
+      await waitForFrameUpdateAfterInput();
+      expect(push).not.toHaveBeenCalled();
+      unmount();
+    },
+  );
+});
+
 describe("stripLeadingDetailedTimestamp", () => {
   it.each([
     ["clean message", "clean message"],
@@ -1338,3 +1629,4 @@ describe("stripLeadingDetailedTimestamp", () => {
     expect(stripLeadingDetailedTimestamp(message)).toBe(expected);
   });
 });
+
