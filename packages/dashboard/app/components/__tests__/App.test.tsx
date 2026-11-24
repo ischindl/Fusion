@@ -8674,6 +8674,83 @@ describe("RUFU-326 stored Chat launch mode owns the keyboard Chat target", () =>
     expect(screen.queryByTestId("chat-keep-alive")).toBeNull();
   });
 
+  /*
+   * FNXC:DashboardShortcuts 2026-11-24-02:24:
+   * RUFU-603 closed the two Step-4 matrix gaps RUFU-326's review named. Surface selection reads the shell plus the
+   * stored launch mode and NEVER the navigation placement, so the same two assertions must hold whichever way the
+   * operator's nav is arranged, and press-again-closes must be proven on the popover side too, not only asserted by
+   * the `view` cases. Both cases assert the SURFACE that appears or disappears — the keep-alive host is kept mounted
+   * when inactive, so `aria-hidden` is the observable and presence alone proves nothing — never a mock callback.
+   */
+  /*
+   * Sidebar placement is the placement `resolveChatListShortcutTarget` never looks at, and it is exactly the shape
+   * that could regress quietly: the footer anchor does not exist there, so a target decision that fell back to the
+   * popover would have no host to anchor to. In **view** mode the key must still land on the single Chat page host.
+   */
+  it("opens the Chat page on the keyboard in sidebar placement and returns to the Board on the second press", async () => {
+    mockUseViewportMode.mockReturnValue("desktop");
+    localStorage.setItem("fusion:chat-launch-mode", "view");
+    vi.mocked(fetchSettings).mockResolvedValue({
+      ...defaultSettings,
+      navigationPlacement: "sidebar" as const,
+      rightSidebarEnabled: false,
+    });
+
+    render(<App />);
+
+    await screen.findByTestId("left-sidebar-nav");
+    expect(screen.queryByTestId("desktop-nav-chat-panel")).toBeNull();
+
+    pressChatShortcut();
+
+    const chatHost = await screen.findByTestId("chat-keep-alive");
+    expect(chatHost).not.toHaveAttribute("aria-hidden");
+    const chatSurfaces = await screen.findAllByTestId("canonical-chat-host");
+    expect(chatSurfaces).toHaveLength(1);
+    expect(chatHost.contains(chatSurfaces[0])).toBe(true);
+    // Placement must not change the surface: no popover, and exactly one sidebar Chat destination.
+    expect(screen.queryByTestId("chat-tool-popover")).toBeNull();
+    expect(screen.getAllByTestId("sidebar-nav-chat")).toHaveLength(1);
+
+    pressChatShortcut();
+
+    // The destination the rewritten docs now claim, for this placement too: the Board, not the popover.
+    expect(await screen.findByTestId("chat-keep-alive")).toHaveAttribute("aria-hidden", "true");
+    expect(screen.getByTestId("board-keep-alive")).not.toHaveAttribute("aria-hidden");
+  });
+
+  /*
+   * The popover branch's close was copied verbatim through RUFU-326 and stayed unpinned, so nothing proved press two
+   * closes the popover in place rather than leaving it stuck or routing somewhere else. The footer anchor the popover
+   * was opened against must also survive its own close intact, which is the leftover-affordance check.
+   */
+  it.each([
+    ["the stored popup mode", "popup"],
+    ["no stored value", null],
+  ] as const)("closes the anchored popover in place on the second press for %s", async (_label, stored) => {
+    mockUseViewportMode.mockReturnValue("desktop");
+    if (stored !== null) localStorage.setItem("fusion:chat-launch-mode", stored);
+    vi.mocked(fetchSettings).mockResolvedValue(toolSettings());
+
+    render(<App />);
+
+    pressChatShortcut();
+
+    expect(await screen.findByTestId("chat-tool-popover")).toBeInTheDocument();
+    // Popup mode must never mount the page host on the way to the popover.
+    expect(screen.queryByTestId("chat-keep-alive")).toBeNull();
+
+    pressChatShortcut();
+
+    await waitFor(() => expect(screen.queryByTestId("chat-tool-popover")).toBeNull());
+    expect(screen.queryByTestId("right-dock-body")).toBeNull();
+    // The anchor is left behind clean: one enabled control named Chat, not an orphaned or duplicated affordance.
+    const anchors = screen.getAllByTestId("desktop-nav-chat-panel");
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0]).toBeEnabled();
+    expect(anchors[0]).toHaveAccessibleName("Chat");
+  });
+
   it("keeps opening the anchored popover when no launch mode is stored", async () => {
     mockUseViewportMode.mockReturnValue("desktop");
     vi.mocked(fetchSettings).mockResolvedValue(toolSettings());
