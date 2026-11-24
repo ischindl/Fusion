@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { TaskStore, Task } from "@fusion/core";
 import {
   RestartRecoveryCoordinator,
+  classifyMissingWorktreeSessionStartFailure,
   extractMissingWorktreePathFromSessionStartFailure,
   isInReviewMissingWorktreeSessionStartFailure,
   isMissingWorktreeSessionStartFailure,
@@ -9,7 +10,10 @@ import {
   isRecoverableMissingWorktreeReviewFailure,
   isRecoverableMissingWorktreeReviewFailureNoProgress,
   isRecoverableMissingWorktreeReviewFailureWithProgress,
+  isRecoverableWorkspaceMemberCheckoutReviewFailure,
+  isWorkspaceMemberCheckoutMissingFailure,
 } from "../healing/restart-recovery-coordinator.js";
+import { WorkspaceMemberEvidenceError } from "../worktree/workspace-review-evidence.js";
 import { NO_PROGRESS_REQUEUE_BUDGET_EXHAUSTED_PREFIX } from "../healing/no-progress-requeue-budget.js";
 
 function createTask(overrides: Partial<Task>): Task {
@@ -296,5 +300,150 @@ describe("restart recovery resolves the board's own wip lane", () => {
     await coordinator.recoverInterruptedRuns();
 
     expect(store.updateTask).not.toHaveBeenCalled();
+  });
+});
+
+/*
+FNXC:WorkspaceReviewEvidence 2026-11-24-00:05 (RUFU-466):
+The shipped capture guard (RUFU-519) refuses a workspace card whose member checkout vanished, and the
+park it leaves behind (`status: "failed"` plus the wrapped classification) was admitted by NO arm of this
+family: the session-start arms key on `Refusing to start coding agent in ...`, which that sentence never
+contains. SANE-538 therefore sat terminalized with `merge_retries=0`, no audit row, no notification.
+
+These cases pin the DEDICATED matcher and, just as strictly, what it must NOT claim: the honest floor
+(`workspace-member-base-unresolvable`, a commit genuinely absent from the CORRECT member store) and the
+session-start family, whose shared matcher has three CLI/dashboard retry surfaces behind it and stays
+byte-identical.
+*/
+describe("isWorkspaceMemberCheckoutMissingFailure / review admission (RUFU-466)", () => {
+  const MEMBER = "lager-2026";
+  const MISSING_PATH = "/repo/.fusion/worktrees/sane-538/lager-2026";
+
+  /** Exactly what `WorkspaceMemberEvidenceError` says for reasonCode `member-worktree-missing`. */
+  const memberError = new WorkspaceMemberEvidenceError(MEMBER, MISSING_PATH, "member-worktree-missing");
+  const classification = `workspace-member-worktree-missing:${MEMBER}`;
+  const memberMessage = `Workspace repository "${MEMBER}" has no worktree at ${MISSING_PATH}; the path resolves to an enclosing repository, so its evidence cannot be measured there.`;
+
+  /** Bare typed classification. */
+  const bare = classification;
+  /** Behind the merger-ai wrapper. */
+  const oneWrapper = `Cannot capture fresh merge evidence for workspace task SANE-538: ${classification} - ${memberMessage}`;
+  /** Behind both wrappers, i.e. the literal `task.error` of a parked card. */
+  const bothWrappers = `AUTO_MERGE_RETRY_REJECTED: ${oneWrapper}`;
+  /** The pre-RUFU-519 shape parked on live cards such as SANE-538: raw git stderr behind the wrapper. */
+  const legacyRawStderr = [
+    "AUTO_MERGE_RETRY_REJECTED: Cannot capture fresh merge evidence for workspace task SANE-538:",
+    "Command failed: git rev-parse --verify 08646aed96e0f9852036e0173a7b693d7ccbb0d3^{commit}",
+    "fatal: Needed a single revision",
+  ].join("\n");
+  const sessionStart = `Refusing to start coding agent in missing worktree: ${MISSING_PATH}`;
+
+  const parked = (overrides: Partial<Task> = {}): Task => createTask({
+    column: "in-review",
+    status: "failed",
+    error: bothWrappers,
+    ...overrides,
+  });
+
+  it("emits the classification the matcher hunts for (producer and matcher cannot drift)", () => {
+    // The matcher keys on a shared constant, so the shipped error must still read byte-for-byte as pinned.
+    expect(memberError.classification).toBe(classification);
+    expect(isWorkspaceMemberCheckoutMissingFailure(memberError.classification)).toBe(true);
+  });
+
+  it.each([
+    ["bare typed classification", bare],
+    ["behind the merger-ai wrapper", oneWrapper],
+    ["behind both wrappers (the parked row)", bothWrappers],
+    ["the pre-RUFU-519 raw-stderr shape", legacyRawStderr],
+  ])("admits the member-missing refusal %s", (_label, error) => {
+    expect(isWorkspaceMemberCheckoutMissingFailure(error)).toBe(true);
+  });
+
+  it("never admits the honest floor: a base missing from the CORRECT member store", () => {
+    const unresolvable = new WorkspaceMemberEvidenceError(MEMBER, MISSING_PATH, "member-base-unresolvable");
+    expect(unresolvable.classification).toBe(`workspace-member-base-unresolvable:${MEMBER}`);
+    expect(isWorkspaceMemberCheckoutMissingFailure(unresolvable.classification)).toBe(false);
+    expect(isWorkspaceMemberCheckoutMissingFailure(
+      `AUTO_MERGE_RETRY_REJECTED: Cannot capture fresh merge evidence for workspace task SANE-538: ${unresolvable.classification} - ${unresolvable.message}`,
+    )).toBe(false);
+    // Even a sentence carrying both literals fails closed toward the floor, not toward recovery.
+    expect(isWorkspaceMemberCheckoutMissingFailure(`${bothWrappers} ${unresolvable.classification}`)).toBe(false);
+  });
+
+  it("does not claim a session-start refusal, which stays with its own arms", () => {
+    expect(isWorkspaceMemberCheckoutMissingFailure(sessionStart)).toBe(false);
+    expect(isMissingWorktreeSessionStartFailure(sessionStart)).toBe(true);
+  });
+
+  it("leaves the shared session-start matchers untouched by this class", () => {
+    // Three CLI/dashboard retry surfaces key on these two; neither may start claiming this class.
+    expect(isMissingWorktreeSessionStartFailure(bothWrappers)).toBe(false);
+    // The optional second parameter is the caller's RESOLVED answer; pass it explicitly both ways so this
+    // assertion never depends on legacy-lane membership instead.
+    expect(isInReviewMissingWorktreeSessionStartFailure(parked(), true)).toBe(false);
+    expect(isInReviewMissingWorktreeSessionStartFailure(parked(), false)).toBe(false);
+    // A session-start taxonomy honest about its own scope: this refusal is not a session start.
+    expect(classifyMissingWorktreeSessionStartFailure(bothWrappers)).toBe("unknown");
+  });
+
+  it("a failed-status member-missing park admits the new arm and NOT the merge-active arm", () => {
+    // This class arrives only as a failed park at the merge door, never as a `merging*` status, so it
+    // routes the review family and never the merge-active family.
+    const task = parked();
+    expect(isRecoverableWorkspaceMemberCheckoutReviewFailure(task, REVIEW_LANES)).toBe(true);
+    expect(isMergeActiveMissingWorktreeSessionStartFailure(task, REVIEW_LANES)).toBe(false);
+    expect(isRecoverableMissingWorktreeReviewFailure(task, REVIEW_LANES)).toBe(true);
+  });
+
+  it("keeps the merge-active arm for a merging-status session-start park (non-regression)", () => {
+    const task = parked({ status: "merging" });
+    const sessionStartTask = { ...task, error: sessionStart };
+    expect(isMergeActiveMissingWorktreeSessionStartFailure(sessionStartTask, REVIEW_LANES)).toBe(true);
+    expect(isRecoverableMissingWorktreeReviewFailure(sessionStartTask, REVIEW_LANES)).toBe(true);
+    expect(isRecoverableWorkspaceMemberCheckoutReviewFailure(sessionStartTask, REVIEW_LANES)).toBe(false);
+  });
+
+  it("keeps the session-start progress/no-progress arms admitting what they admitted before", () => {
+    const withProgress = parked({ error: sessionStart, steps: [{ status: "done" } as never] });
+    expect(isRecoverableMissingWorktreeReviewFailureWithProgress(withProgress, REVIEW_LANES)).toBe(true);
+    expect(isRecoverableMissingWorktreeReviewFailureNoProgress(withProgress, REVIEW_LANES)).toBe(false);
+  });
+
+  it.each([
+    ["paused", { paused: true }],
+    ["outside every review lane", { column: "done" }],
+    ["not a failed park", { status: null }],
+    ["carrying no error at all", { error: null }],
+  ])("rejects a member-missing-shaped card that is %s", (_label, overrides) => {
+    expect(isRecoverableWorkspaceMemberCheckoutReviewFailure(parked(overrides), REVIEW_LANES)).toBe(false);
+    expect(isRecoverableMissingWorktreeReviewFailure(parked(overrides), REVIEW_LANES)).toBe(false);
+  });
+
+  it("admits on a RENAMED review lane when the caller supplies the resolved set", () => {
+    const renamed: ReadonlySet<string> = new Set(["signoff", "in-review"]);
+    expect(isRecoverableWorkspaceMemberCheckoutReviewFailure(parked({ column: "signoff" }), renamed)).toBe(true);
+    expect(isRecoverableWorkspaceMemberCheckoutReviewFailure(parked({ column: "signoff" }), REVIEW_LANES)).toBe(false);
+  });
+
+  it("rejects non-string errors rather than stringifying them", () => {
+    expect(isWorkspaceMemberCheckoutMissingFailure(undefined)).toBe(false);
+    expect(isWorkspaceMemberCheckoutMissingFailure(new Error(bothWrappers))).toBe(false);
+    expect(isWorkspaceMemberCheckoutMissingFailure(null)).toBe(false);
+  });
+
+  it.each([
+    "Not a valid object name",
+    "not a git repository",
+  ])("admits the legacy wrapper paired with the `%s` refusal", (stderr) => {
+    expect(isWorkspaceMemberCheckoutMissingFailure(
+      `AUTO_MERGE_RETRY_REJECTED: Cannot capture fresh merge evidence for workspace task SANE-538: fatal: ${stderr}`,
+    )).toBe(true);
+  });
+
+  it("does not admit bare git stderr that carries no workspace-evidence wrapper", () => {
+    // An unrelated rev-parse failure must not be swept as if the checkout were the problem.
+    expect(isWorkspaceMemberCheckoutMissingFailure("fatal: Needed a single revision")).toBe(false);
+    expect(isWorkspaceMemberCheckoutMissingFailure("git rev-parse --verify deadbeef failed")).toBe(false);
   });
 });

@@ -8,6 +8,17 @@
 
 - **Lifecycle containment (FN-207/FN-217):** Automatic work advances through intake, hold, WIP, review, and completion. Only a revision may move a card backward: Plan Review `REVISE` may move WIP to hold, while Code Review, verification, or merge-fix `REVISE` may move review to WIP only with named pending remediation. Timeouts, retries, graph routing, cleanup, dependency recovery, contamination recovery, worktree recovery, and merge failure repair stay in the current lifecycle role. Automatic moves may never target intake or move backward out of terminal lanes.
 
+<!-- FNXC:RefusalOwnership 2026-11-24-00:52 (RUFU-466):
+     Every refusal that can park a card needs a named recovery owner, and the admission check that grants it must
+     read the literal the refusal actually writes. RUFU-519 turned a wrong-repository git failure into a named
+     condition (`workspace-member-worktree-missing:<member>`) so a lane could act on it, but no lane ever matched
+     that sentence: `recoverMissingWorktreeReviewFailures` admitted only its three `Refusing to start coding agent
+     in ...` session-start literals. SANE-538 sat `status: "failed"` in review with `merge_retries=0`, zero audit
+     rows, and no notification — ownerless by omission, while two docs described a "workspace-task exclusion" that
+     made the gap read as intentional.
+-->
+- **Standing Rule: A Refusal Class Must Have an Owner, and the Doc Must Match the Code.** When a lane learns to refuse a card by name, the same change names the lane that can undo it, and the matcher consumes the SAME exported literal the producer writes — a repeated string on the matching side is a drift that silently orphans every parked card. When a sweep's behavior changes, its rows in `docs/self-healing-backward-move-audit.md` and `docs/architecture.md` change in the same commit: a stale "requeues to todo" or "workspace tasks are excluded" line is not merely wrong, it disguises a missing admission arm as a design decision. Recovery that stays in its lane writes no column, whatever an inherited outcome string says — the legacy `"requeue-todo"` name is not a destination.
+
 ### Standing Rule: Prefer `main` For Direct Work; Use Worktrees For Branches
 
 Agents may implement and commit **directly on `main`** when the change belongs on main (docs/rules, small fixes the operator wants on main, operator explicitly said so, etc.).

@@ -292,4 +292,55 @@ describe("workspace merge readiness", () => {
       });
     });
   });
+
+  /*
+  FNXC:WorkspaceReviewEvidence 2026-11-24-00:32 (RUFU-466):
+  SANE-538's own reading of its members, pinned so the card's real blocker cannot be mistaken for an
+  emptiness problem. Two of its three members contribute nothing - `lager-manager` sits exactly on its
+  recorded base (`ahead: false`, zero files, because `workspace-review-evidence.ts` computes `ahead` as a
+  BOOLEAN over `rev-list --count`), and a net-zero member carries commits whose content cancels out
+  (`ahead: true`, `netZero: true`, zero files). Neither is a refusal: readiness must absorb both. What
+  stopped that card was its third member's checkout having vanished from disk - a capture refusal, decided
+  upstream of this function, which is why the readiness half stays untouched and only its non-veto is
+  nailed down here.
+  */
+  describe("a zero-contribution member is never a veto", () => {
+    const sane538 = {
+      id: "SANE-538",
+      repositoryScope: { state: "confirmed" as const, repositories: ["saneca", "lager-2026", "lager-manager"] },
+      workspaceWorktrees: {
+        saneca: { worktreePath: "/saneca/.fusion/worktrees/sane-538/saneca", branch: "fusion/sane-538", baseCommitSha: "a".repeat(40) },
+        "lager-2026": { worktreePath: "/saneca/.fusion/worktrees/sane-538/lager-2026", branch: "fusion/sane-538", baseCommitSha: "b".repeat(40) },
+        "lager-manager": { worktreePath: "/saneca/.fusion/worktrees/sane-538/lager-manager", branch: "fusion/sane-538", baseCommitSha: "c".repeat(40) },
+      },
+      modifiedFiles: ["saneca/src/lockfile-drift.ts"],
+    };
+
+    it("carries a fresh member and two net-zero members as one ready workspace", () => {
+      expect(resolveWorkspaceMergeReadiness(sane538, new Set(["saneca"]), new Set(["lager-2026", "lager-manager"]))).toEqual({
+        kind: "ready",
+        repositories: ["lager-2026", "lager-manager", "saneca"],
+        preservedFiles: ["saneca/src/lockfile-drift.ts"],
+      });
+    });
+
+    it("drops a member sitting exactly on its base from the obligations without vetoing the workspace", () => {
+      // A member with no commit on the task branch is in neither contribution set and has no landedSha, so
+      // it contributes no obligation - and the other member's fresh diff still classifies ready.
+      expect(resolveWorkspaceMergeReadiness(sane538, new Set(["saneca"]), new Set())).toEqual({
+        kind: "ready",
+        repositories: ["saneca"],
+        preservedFiles: ["saneca/src/lockfile-drift.ts"],
+      });
+    });
+
+    it("keeps the operator-repair refusal for a card that owes commits and evidences none", () => {
+      // The non-veto above must not become a vacuous truth: with no contribution at all and no commit-free
+      // declaration, this function still refuses. Its capture-level sibling is the real-git suite.
+      expect(resolveWorkspaceMergeReadiness(sane538, new Set(), new Set())).toMatchObject({
+        kind: "blocked",
+        reason: expect.stringContaining("no evidenced landing obligations"),
+      });
+    });
+  });
 });

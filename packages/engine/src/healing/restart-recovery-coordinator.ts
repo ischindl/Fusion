@@ -5,6 +5,13 @@ import { resolveProjectColumnsForRoles } from "@fusion/core";
 import { moveTaskToContainedBackwardTarget } from "../execution/lifecycle-move.js";
 import { setImmediate as setImmediateCb } from "node:timers";
 import { NO_PROGRESS_REQUEUE_BUDGET_EXHAUSTED_PREFIX } from "./no-progress-requeue-budget.js";
+/*
+FNXC:WorkspaceReviewEvidence 2026-11-24-00:05 (RUFU-466):
+The matcher consumes the producer's OWN literal rather than restating it, so a reword on the capture side
+cannot silently orphan every parked card. `healing/` is below `worktree/` in the dependency order and
+nothing in that module's closure imports this file, so this edge adds no cycle.
+*/
+import { WORKSPACE_MEMBER_WORKTREE_MISSING_CLASSIFICATION_PREFIX } from "../worktree/workspace-review-evidence.js";
 
 /*
 FNXC:WorkflowResolvedColumns 2026-07-31-15:20 (fleet — the one arm left after main made the others required):
@@ -163,6 +170,83 @@ export function isInReviewMissingWorktreeSessionStartFailure(
     && isMissingWorktreeSessionStartFailure(task.error);
 }
 
+/*
+FNXC:WorkspaceReviewEvidence 2026-11-24-00:05 (RUFU-466):
+A second, SEPARATE matcher for a second refusal that has the same recoverable shape but none of the same
+words. The shipped capture guard (RUFU-519) refuses a workspace card whose member checkout vanished from
+disk by naming the member and the missing path - `workspace-member-worktree-missing:<member>` behind
+`Cannot capture fresh merge evidence for workspace task <id>: ` behind `AUTO_MERGE_RETRY_REJECTED: `.
+Before this predicate that sentence was admitted by NOTHING: the three session-start arms key on
+`Refusing to start coding agent in ...`, which this sentence does not contain, so the card sat
+`status: "failed"` in review with `merge_retries=0`, no audit row, and no notification - the ownership
+half of SANE-538.
+
+WHY NOT WIDEN `MISSING_WORKTREE_SESSION_PREFIXES` INSTEAD: `isMissingWorktreeSessionStartFailure` has
+eight consumers (three retry surfaces in `cli/src/commands/task.ts`, `cli/src/extension.ts` and
+`dashboard/src/routes/register-task-workflow-routes.ts`, plus five engine sites). Folding a merge-door
+refusal into a session-start taxonomy would hand those CLI/dashboard retry surfaces a class whose
+metadata they do not clear, and would make `classifyMissingWorktreeSessionStartFailure` - a session-start
+taxonomy - name something it never describes. This class therefore gets its own predicate, joins the
+combiner, and stays out of the session-start family entirely.
+
+MATCHED AS A SUBSTRING because of the two wrappers above; a `startsWith` test could never fire. The
+member-missing prefix `workspace-member-worktree-missing:` and the honest floor
+`workspace-member-base-unresolvable` are disjoint literals, so the substring test cannot admit the floor.
+*/
+
+/**
+ * The pre-RUFU-519 shape of the same refusal. Cards parked by an older build carry raw git stderr behind
+ * the wrapper (`git rev-parse --verify <sha>^{commit}` -> `fatal: Needed a single revision`) because the
+ * typed error did not exist yet. Live examples include SANE-538. Without this arm those parks stay
+ * ownerless across a deploy even though the code that could recover them is running; with it they get
+ * exactly the bounded recovery a fresh refusal gets.
+ *
+ * The bound is the honest floor, not a counter: after a re-acquire the recapture runs against the
+ * rebuilt member store, so if that base is GENUINELY gone the new build parks the card with
+ * `workspace-member-base-unresolvable`, which this predicate refuses. A legacy park can therefore buy
+ * one re-acquire, never a loop.
+ */
+const LEGACY_MEMBER_EVIDENCE_WRAPPER = "Cannot capture fresh merge evidence for workspace task";
+const LEGACY_MEMBER_EVIDENCE_STDERR_MARKERS = [
+  "Needed a single revision",
+  "Not a valid object name",
+  "not a git repository",
+] as const;
+
+/**
+ * True when the error names a workspace MEMBER CHECKOUT that is gone, in its shipped classification form
+ * or in the pre-RUFU-519 raw-stderr form. Deliberately false for `workspace-member-base-unresolvable`
+ * (the commit is missing from the CORRECT store - not re-acquirable) and for session-start refusals
+ * (owned by the existing arms).
+ */
+export function isWorkspaceMemberCheckoutMissingFailure(error: unknown): boolean {
+  if (typeof error !== "string") return false;
+  /* Fail closed on the honest floor even if both literals somehow ride one sentence. */
+  if (error.includes("workspace-member-base-unresolvable")) return false;
+  if (error.includes(WORKSPACE_MEMBER_WORKTREE_MISSING_CLASSIFICATION_PREFIX)) return true;
+  if (!error.includes(LEGACY_MEMBER_EVIDENCE_WRAPPER)) return false;
+  return LEGACY_MEMBER_EVIDENCE_STDERR_MARKERS.some((marker) => error.includes(marker));
+}
+
+/**
+ * Admission for the review-family arm of `recoverMissingWorktreeReviewFailures`.
+ *
+ * No `hasStepProgress` split and no merge-status arm, unlike the session-start pair: this class arrives
+ * ONLY as a `status: "failed"` park written at the merge door (`route-graph-merge-failure-to-retry`'
+ * fenced `parkTaskFailed`), never as a `merging*` status, and the preserved `workspaceWorktrees` member
+ * map IS the progress this recovery must not lose - requiring step status would drop cards whose work
+ * lives entirely in the member map.
+ */
+export function isRecoverableWorkspaceMemberCheckoutReviewFailure(
+  task: Task,
+  reviewColumns: ReadonlySet<string>,
+): boolean {
+  return reviewColumns.has(task.column)
+    && !task.paused
+    && task.status === "failed"
+    && isWorkspaceMemberCheckoutMissingFailure(task.error);
+}
+
 export function isRecoverableMissingWorktreeReviewFailure(
   task: Task,
   reviewColumns: ReadonlySet<string>,
@@ -171,7 +255,14 @@ export function isRecoverableMissingWorktreeReviewFailure(
      of the three inner ones on the legacy id — the half-conversion shape this program keeps finding. */
   return isRecoverableMissingWorktreeReviewFailureWithProgress(task, reviewColumns)
     || isRecoverableMissingWorktreeReviewFailureNoProgress(task, reviewColumns)
-    || isMergeActiveMissingWorktreeSessionStartFailure(task, reviewColumns);
+    || isMergeActiveMissingWorktreeSessionStartFailure(task, reviewColumns)
+    /*
+    FNXC:WorkspaceReviewEvidence 2026-11-24-00:05 (RUFU-466): the fourth arm. Kept in lockstep with the
+    sweep's own inline disjunction by the combiner-parity test in restart-recovery-coordinator.test.ts;
+    the two copies are duplicated logic on purpose (the sweep computes `mergeActive` in the same pass) and
+    that test is what stops them from becoming two different contracts.
+    */
+    || isRecoverableWorkspaceMemberCheckoutReviewFailure(task, reviewColumns);
 }
 
 export class RestartRecoveryCoordinator {

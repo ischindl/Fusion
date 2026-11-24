@@ -46,6 +46,23 @@ recovery lane can act on rather than a git error string.
 */
 export type WorkspaceMemberEvidenceFailure = "member-worktree-missing" | "member-base-unresolvable";
 
+/*
+FNXC:WorkspaceReviewEvidence 2026-11-24-00:05 (RUFU-466):
+ONE literal for BOTH halves of this contract. The capture side authors this prefix into
+`WorkspaceMemberEvidenceError#classification`, and the recovery side (RUFU-466: the dedicated
+`isWorkspaceMemberCheckoutMissingFailure` matcher in `restart-recovery-coordinator.ts`) matches a parked
+`task.error` against it. When the producer owned the string and the matcher repeated it as a second
+literal, a reword on either side silently orphaned every parked card: no admission, no audit row, no
+notification, which is exactly how SANE-538 sat terminalized with `merge_retries=0`.
+
+Matched as a SUBSTRING by the consumer, because the parked sentence carries two wrappers over this
+classification: `AUTO_MERGE_RETRY_REJECTED: ` (route-graph-merge-failure-to-retry) and
+`Cannot capture fresh merge evidence for workspace task <id>: ` (merger-ai). The trailing colon is part
+of the constant so a prefix test can never admit `...-unresolvable:<member>`.
+*/
+export const WORKSPACE_MEMBER_WORKTREE_MISSING_CLASSIFICATION_PREFIX =
+  "workspace-member-worktree-missing:";
+
 export class WorkspaceMemberEvidenceError extends Error {
   readonly repository: string;
   readonly worktreePath: string;
@@ -61,9 +78,17 @@ export class WorkspaceMemberEvidenceError extends Error {
     this.reasonCode = reasonCode;
   }
 
-  /** Stable classification consumed by the merge-content descriptor and by finalize reporting. */
+  /**
+   * Stable classification consumed by the merge-content descriptor and by finalize reporting.
+   *
+   * FNXC:WorkspaceReviewEvidence 2026-11-24-00:05 (RUFU-466): the missing-member branch is DERIVED from
+   * the shared constant rather than restated, so the value the recovery matcher hunts for cannot drift
+   * away from the value this error emits. Output is byte-identical to the previous template form.
+   */
   get classification(): string {
-    return `workspace-${this.reasonCode}:${this.repository}`;
+    return this.reasonCode === "member-worktree-missing"
+      ? `${WORKSPACE_MEMBER_WORKTREE_MISSING_CLASSIFICATION_PREFIX}${this.repository}`
+      : `workspace-${this.reasonCode}:${this.repository}`;
   }
 }
 

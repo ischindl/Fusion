@@ -260,6 +260,7 @@ import {
   isMergeActiveMissingWorktreeSessionStartFailure,
   isRecoverableMissingWorktreeReviewFailureNoProgress,
   isRecoverableMissingWorktreeReviewFailureWithProgress,
+  isRecoverableWorkspaceMemberCheckoutReviewFailure,
   MERGE_ACTIVE_MISSING_WORKTREE_STATUSES,
 } from "./healing/restart-recovery-coordinator.js";
 import { extractMissingModulePath, isNonContinuableSessionError, isProviderThrottleEnvelopeError, isStaleWorktreeModuleResolutionError } from "./errors/transient-error-detector.js";
@@ -27633,9 +27634,16 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
    * `assertValidWorktreeSession()` in `pi.ts`, classified centrally via
    * `MISSING_WORKTREE_SESSION_PREFIXES` /
    * `classifyMissingWorktreeSessionStartFailure()` in
-   * `restart-recovery-coordinator.ts`.
-   * We clear stale worktree metadata and failure state, keep step progress and
-   * retry counters, then requeue to todo for a clean retry.
+   * `restart-recovery-coordinator.ts`, AND for the workspace member-checkout refusal raised at the merge
+   * door, classified by the dedicated `isRecoverableWorkspaceMemberCheckoutReviewFailure` (RUFU-466).
+   * We clear stale worktree metadata and failure state, keep step progress, the retry counters and - for a
+   * workspace card - the whole per-member checkout map.
+   *
+   * FNXC:LifecycleContainment 2026-08-28-03:03 (restated here because this doc said otherwise until
+   * RUFU-466): recovery is IN PLACE. It performs no column move and requeues to `todo` nowhere; the
+   * primitive's `"requeue-todo"` return string is a legacy name its own comment already flags, and the
+   * sentence this doc carried ("then requeue to todo") is what made the missing admission arm on the
+   * fourth arm's class look like an intentional workspace exclusion when it was only never wired.
    * Skips tasks not eligible for auto-merge processing (global `autoMerge`
    * off without an explicit per-task `autoMerge: true` override) — PR-based
    * review flow owns lifecycle until human merge.
@@ -27707,7 +27715,34 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
           task,
           recoverable: isRecoverableMissingWorktreeReviewFailureWithProgress(task, reviewColumns)
             || isRecoverableMissingWorktreeReviewFailureNoProgress(task, reviewColumns)
-            || isMergeActiveMissingWorktreeSessionStartFailure(task, reviewColumns),
+            || isMergeActiveMissingWorktreeSessionStartFailure(task, reviewColumns)
+            /*
+            FNXC:WorkspaceReviewEvidence 2026-11-24-00:05 (RUFU-466): the fourth admission arm, and the one
+            that gives a parked workspace card its ONLY owner.
+
+            WHY THIS SWEEP AND NOT A NEW ONE: downstream of admission the workspace machinery already worked.
+            `workspaceMode` is already passed to the triple proof below, and `autoRecoverWorktreeSessionStartFailure`
+            is map-preserving for workspace tasks (it normalizes the stale singular metadata, clears only the
+            singular `worktree`/`branch`, and NEVER writes `column`). The only thing that never happened was
+            the candidate check, so a second recovery owner would have duplicated every one of those
+            guarantees. The stale "workspace-task exclusion" in the backward-move audit doc described no code
+            that existed; that stale prose is what made this gap look intentional.
+
+            CONSEQUENCE OF THE ROUTING BELOW: `mergeActive` stays exactly as computed, so this class - which
+            can only arrive as a `status: "failed"` park written at the merge door - takes the REVIEW family:
+            `task:missing-worktree-review` on repair, `task:missing-worktree-review-no-action` on a withheld
+            guard, and `task:auto-recover-worktree-session-metadata` with `source: "in-review-sweep"`. No new
+            audit event type and no merge-active-family row for this class.
+
+            CONVERGENCE, honestly stated: the cleared park stays in its review lane (the primitive writes no
+            column) and is re-dispatched; acquisition rebuilds the missing member checkout. If acquisition
+            cannot rebuild it, the recapture refuses with the same named sentence and the card is re-admitted,
+            until `worktreeSessionRetryCount` reaches `MAX_WORKTREE_SESSION_RETRIES` and
+            `task:auto-recover-worktree-session-exhausted` leaves the card human-visible IN REVIEW. A base
+            genuinely missing from the CORRECT member store is never in this loop at all: it parks as
+            `workspace-member-base-unresolvable`, which the matcher refuses.
+            */
+            || isRecoverableWorkspaceMemberCheckoutReviewFailure(task, reviewColumns),
           mergeActive: isMergeActiveMissingWorktreeSessionStartFailure(task, reviewColumns),
         };
       }));
@@ -27761,6 +27796,18 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
             continue;
           }
 
+          /*
+          FNXC:WorkspaceReviewEvidence 2026-11-24-00:05 (RUFU-466):
+          For a member-checkout-missing park this recovery records `classification: "unknown"` in
+          `task:auto-recover-worktree-session-metadata`, and that is the honest value, not a gap to fill.
+          `classifyMissingWorktreeSessionStartFailure` is a SESSION-START taxonomy - its three values are the
+          three `assertValidWorktreeSession()` refusals - and a merge-door evidence refusal is not one of
+          them. Growing it a fourth value would make a field named `classification` for session starts name
+          something it never observed, and would push this class into the shared matcher's vocabulary, which
+          three CLI/dashboard retry surfaces consume. The classification this row would want to carry is already
+          durable and queryable where it was authored: in `task.error` (the parked row) and on the descriptor
+          door's `repositories.reason`. Query `task:missing-worktree-review` by target, not by taxonomy.
+          */
           const result = await autoRecoverWorktreeSessionStartFailure(this.store, task, {
             failure: task.error,
             source: mergeActiveCandidate ? "merge-active-sweep" : "in-review-sweep",
@@ -27791,7 +27838,13 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       }
 
       if (recovered > 0) {
-        log.log(`Recovered ${recovered} unusable-worktree review failure(s) → todo`);
+        /*
+        FNXC:WorkspaceReviewEvidence 2026-11-24-00:05 (RUFU-466): this line said "-> todo" while the
+        recovery it reports writes no column at all. A log line that names a destination the code never
+        writes is how an in-place recovery keeps being described (in docs, in tickets, in the next card's
+        premise) as a requeue.
+        */
+        log.log(`Recovered ${recovered} unusable-worktree review failure(s) -> cleared in place for re-dispatch`);
       }
       return recovered;
     } catch (err: unknown) {

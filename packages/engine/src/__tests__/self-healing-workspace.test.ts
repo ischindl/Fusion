@@ -18,16 +18,21 @@ Surfaces (FN-5893):
 - regression: a single-repo (non-workspace) task → reconcilers behave identically.
 */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { EventEmitter } from "node:events";
 import { execSync } from "node:child_process";
-import { existsSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { hasZeroCommitDeliveryAuthorization, type Settings, type Task, type TaskStore, type WorkspaceLandIntent, WORKSPACE_PARTIAL_LAND_EVIDENCE_UNAVAILABLE_PREFIX, WORKSPACE_PARTIAL_LAND_UNRECOVERABLE_PREFIX } from "@fusion/core";
 import { SelfHealingManager } from "../self-healing.js";
+import { isRecoverableMissingWorktreeReviewFailure } from "../healing/restart-recovery-coordinator.js";
+import { MAX_WORKTREE_SESSION_RETRIES } from "../healing/self-healing-constants.js";
 import { classifyBranchProbeError } from "../self-healing-git-evidence.js";
 import { activeSessionRegistry, executingTaskLock } from "../agents/active-session-registry.js";
 import { landWorkspaceTask } from "../merge/merger-ai.js";
 import { createWorkspaceFixture, hasGit, type WorkspaceFixture } from "./_workspace-fixture.js";
+/* RUFU-466: the recording store now lives in a shared underscore fixture (see that file for why a second
+hand-written copy of this fake is a liability). */
+import { createStore, type RecordingStore } from "./_self-healing-store-fake.js";
 
 const describeIfGit = hasGit ? describe : describe.skip;
 
@@ -37,95 +42,6 @@ const BRANCH = "fusion/fn-7001";
 function configureIdentity(dir: string): void {
   execSync('git config user.email "test@example.com"', { cwd: dir, stdio: "pipe" });
   execSync('git config user.name "Test"', { cwd: dir, stdio: "pipe" });
-}
-
-interface RecordingStore extends EventEmitter {
-  tasks: Map<string, Task>;
-  emitted: Array<{ event: string; payload: unknown }>;
-  enqueued: string[];
-  updateTask: ReturnType<typeof vi.fn>;
-  updateTaskAtomic: ReturnType<typeof vi.fn>;
-  mergeWorkspaceWorktreeEntry: ReturnType<typeof vi.fn>;
-  moveTask: ReturnType<typeof vi.fn>;
-}
-
-function createStore(rows: Task[], settings: Partial<Settings> = {}): TaskStore & RecordingStore {
-  const emitter = new EventEmitter();
-  const tasks = new Map<string, Task>(rows.map((t) => [t.id, t]));
-  const emitted: Array<{ event: string; payload: unknown }> = [];
-  const enqueued: string[] = [];
-  const realEmit = emitter.emit.bind(emitter);
-  const store = Object.assign(emitter, {
-    tasks,
-    emitted,
-    enqueued,
-    getSettings: vi.fn().mockResolvedValue({ autoMerge: true, globalPause: false, enginePaused: false, taskStuckTimeoutMs: 60_000, ...settings } as unknown as Settings),
-    /*
-    FNXC:WorkflowIrEpoch 2026-11-09-11:35 (RUFU-517):
-    RUFU-584 made SelfHealingManager.batchWorkflowIrCache() construct `new EpochedWorkflowIrCache(() =>
-    store.workflowDefinitionEpoch())`, and that constructor calls the epoch function EAGERLY for its
-    initial stamp — so a fake store without the seam throws a bare TypeError inside the sweep, which the
-    sweep's own try/catch swallows. The visible symptom was silent: three workspace recovery tests saw
-    `recovered: 0`, no `updateTask`, no enqueue, and no log line. A board that never writes a workflow
-    definition needs a constant epoch, which is what the sibling stale-overlap fixture already returns.
-    */
-    workflowDefinitionEpoch: vi.fn().mockReturnValue(0),
-    workflowSelectionEpoch: vi.fn().mockReturnValue(0),
-    listTasks: vi.fn(async (opts?: { column?: string; includeDeleted?: boolean }) => {
-      const all = [...tasks.values()].filter((task) => opts?.includeDeleted || !task.deletedAt);
-      return opts?.column ? all.filter((t) => t.column === opts.column) : all;
-    }),
-    getTask: vi.fn(async (id: string) => tasks.get(id) ?? null),
-    updateTask: vi.fn(async (id: string, patch: Partial<Task>) => {
-      const cur = tasks.get(id);
-      if (cur) tasks.set(id, { ...cur, ...patch } as Task);
-      return tasks.get(id) as Task;
-    }),
-    // Recovery park clears are compare-and-set writes, so the fake needs the same seam the product uses.
-    updateTaskAtomic: vi.fn(async (id: string, mutate: (live: Task) => Partial<Task> | null) => {
-      const cur = tasks.get(id);
-      if (!cur) return null;
-      const patch = mutate(cur);
-      if (!patch) return null;
-      tasks.set(id, { ...cur, ...patch } as Task);
-      return tasks.get(id) as Task;
-    }),
-    mergeWorkspaceWorktreeEntry: vi.fn(async (
-      id: string,
-      repoRel: string,
-      patch: Partial<NonNullable<Task["workspaceWorktrees"]>[string]>,
-      options?: { requireExistingEntry?: boolean; clearSingularWorktree?: boolean },
-    ) => {
-      const current = tasks.get(id);
-      if (!current) throw new Error(`Task ${id} not found`);
-      const workspaceWorktrees = current.workspaceWorktrees ?? {};
-      const existing = workspaceWorktrees[repoRel];
-      if (options?.requireExistingEntry && !existing) return current;
-      const updated = {
-        ...current,
-        workspaceWorktrees: { ...workspaceWorktrees, [repoRel]: { ...existing, ...patch } },
-        ...(options?.clearSingularWorktree ? { worktree: undefined, branch: undefined } : {}),
-      } as Task;
-      tasks.set(id, updated);
-      return updated;
-    }),
-    moveTask: vi.fn(async (id: string, column: string) => {
-      const cur = tasks.get(id);
-      const next = { ...(cur ?? { id }), column } as Task;
-      tasks.set(id, next);
-      return next;
-    }),
-    logEntry: vi.fn().mockResolvedValue(undefined),
-    appendAgentLog: vi.fn().mockResolvedValue(undefined),
-    recordRunAuditEvent: vi.fn().mockResolvedValue(undefined),
-    peekMergeQueue: vi.fn().mockReturnValue([]),
-    getRootDir: vi.fn().mockReturnValue("/tmp/test"),
-    emit: (event: string, payload?: unknown) => {
-      emitted.push({ event, payload });
-      return realEmit(event, payload);
-    },
-  }) as unknown as TaskStore & RecordingStore;
-  return store;
 }
 
 function managerOptions(store: TaskStore, rootDir: string, opts: Record<string, unknown> = {}): Record<string, unknown> {
@@ -2014,5 +1930,267 @@ describeIfGit("workspace-aware self-healing (Phase D U1)", () => {
     const cleanedAfterBound = await manager.reconcileOrphanedWorkspaceWorktrees();
     // No more successful removals (repo-a already gone) and no crash.
     expect(cleanedAfterBound).toBe(0);
+  });
+});
+
+/*
+FNXC:WorkspaceReviewEvidence 2026-11-24-00:05 (RUFU-466):
+The ownership half of SANE-538. RUFU-519 made the capture refuse with a NAMED condition
+(`workspace-member-worktree-missing:<member>` naming the member and the missing path) instead of a raw
+`git rev-parse` failure that reads like data loss, but the parked card that sentence leaves behind was
+admitted by no arm of `recoverMissingWorktreeReviewFailures`: the three session-start arms key on
+`Refusing to start coding agent in ...`. The card therefore sat `status: "failed"` in review with
+`merge_retries=0`, zero audit rows from any family, and no notification - ownerless by omission, while
+the backward-move-audit doc described a "workspace-task exclusion" that made it look deliberate.
+
+Assertions are on the audit row AND the row mutation, never on "no error was thrown": the pre-fix shape
+also threw nothing.
+
+The member paths here are deliberately fictional and inside a scratch workspace root - never
+`/home/schindler/saneca`, which is outside this worktree's boundary and belongs to another board.
+*/
+describe("recoverMissingWorktreeReviewFailures: a vanished workspace member checkout (RUFU-466)", () => {
+  const MEMBER = "lager-2026";
+  const MEMBER_PATH = "/ws/.fusion/worktrees/sane-538/lager-2026";
+  const CLASSIFICATION = `workspace-member-worktree-missing:${MEMBER}`;
+  const MEMBER_MESSAGE = `Workspace repository "${MEMBER}" has no worktree at ${MEMBER_PATH}; the path resolves to an enclosing repository, so its evidence cannot be measured there.`;
+  /** The literal parked `task.error`: both wrappers over the typed classification. */
+  const MEMBER_MISSING_PARK = `AUTO_MERGE_RETRY_REJECTED: Cannot capture fresh merge evidence for workspace task SANE-538: ${CLASSIFICATION} - ${MEMBER_MESSAGE}`;
+  /** What an older build parked (no typed error existed): raw git stderr behind the same wrapper. */
+  const LEGACY_RAW_STDERR_PARK = [
+    "AUTO_MERGE_RETRY_REJECTED: Cannot capture fresh merge evidence for workspace task SANE-538:",
+    "Command failed: git rev-parse --verify 08646aed96e0f9852036e0173a7b693d7ccbb0d3^{commit}",
+    "fatal: Needed a single revision",
+  ].join("\n");
+  /** The honest floor: the object is missing from the CORRECT member store, which is not re-acquirable. */
+  const BASE_UNRESOLVABLE_PARK = `AUTO_MERGE_RETRY_REJECTED: Cannot capture fresh merge evidence for workspace task SANE-538: workspace-member-base-unresolvable:${MEMBER} - Workspace repository "${MEMBER}" has no recorded base reachable from ${MEMBER_PATH}.`;
+  const SESSION_START_PARK = `Refusing to start coding agent in missing worktree: /ws/.fusion/worktrees/sane-538/saneca`;
+
+  /** Three members, the SANE-538 shape: one real change and two net-zero members sitting on their base. */
+  const members = (): NonNullable<Task["workspaceWorktrees"]> => ({
+    saneca: { worktreePath: "/ws/.fusion/worktrees/sane-538/saneca", branch: "fusion/sane-538", baseCommitSha: "6dc32ef7aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+    "lager-2026": { worktreePath: MEMBER_PATH, branch: "fusion/sane-538", baseCommitSha: "08646aed96e0f9852036e0173a7b693d7ccbb0d3" },
+    "lager-manager": { worktreePath: "/ws/.fusion/worktrees/sane-538/lager-manager", branch: "fusion/sane-538", baseCommitSha: "cde00efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+  });
+
+  function parkedCard(overrides: Partial<Task> = {}): Task {
+    const old = new Date(Date.now() - 10 * 60_000).toISOString();
+    return {
+      id: "SANE-538",
+      title: "Workspace card parked by a vanished member checkout",
+      column: "in-review",
+      status: "failed",
+      error: MEMBER_MISSING_PARK,
+      branch: "fusion/sane-538",
+      worktree: null,
+      paused: false,
+      dependencies: [],
+      attachments: [],
+      log: [],
+      steps: [{ id: "s1", status: "done" }, { id: "s2", status: "done" }],
+      workspaceWorktrees: members(),
+      createdAt: old,
+      updatedAt: old,
+      columnMovedAt: old,
+      ...overrides,
+    } as unknown as Task;
+  }
+
+  function harness(rows: Task[], settings: Partial<Settings> = {}) {
+    const store = createStore(rows, settings);
+    // No workspace.json on disk: workspace mode here is proven from the member map, as production does
+    // for a configured task whose config read is unavailable.
+    const manager = new SelfHealingManager(store, { rootDir: tmpRoot } as never);
+    return { store, manager };
+  }
+
+  function auditRows(store: ReturnType<typeof createStore>, type: string): Array<Record<string, unknown>> {
+    return (store.recordRunAuditEvent.mock.calls as Array<[Record<string, unknown>]>)
+      .map(([row]) => row)
+      .filter((row) => row?.mutationType === type)
+      .map((row) => (row.metadata ?? {}) as Record<string, unknown>);
+  }
+
+  /** Every row this sweep's two families can write; a non-admitted card writes none of them. */
+  const FAMILY_ROWS = [
+    "task:missing-worktree-review",
+    "task:missing-worktree-review-no-action",
+    "task:reconcile-missing-worktree-merge-active",
+    "task:reconcile-missing-worktree-merge-active-no-action",
+    "task:auto-recover-worktree-session-metadata",
+    "task:auto-recover-worktree-session-exhausted",
+  ];
+  function familyRowCount(store: ReturnType<typeof createStore>): number {
+    return FAMILY_ROWS.reduce((sum, type) => sum + auditRows(store, type).length, 0);
+  }
+
+  let tmpRoot = "";
+  beforeEach(() => {
+    tmpRoot = mkdtempSync(path.join(os.tmpdir(), "fusion-member-missing-"));
+  });
+  afterEach(() => {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("sweeps a member-missing park IN PLACE with the review-family row and the member map preserved", async () => {
+    const { store, manager } = harness([parkedCard()]);
+
+    const recovered = await manager.recoverMissingWorktreeReviewFailures();
+
+    expect(recovered).toBe(1);
+    // The REVIEW family, asserted by type: this class arrives only as a failed park at the merge door.
+    const repair = auditRows(store, "task:missing-worktree-review");
+    expect(repair).toHaveLength(1);
+    expect(repair[0]).toMatchObject({ priorStatus: "failed", retries: 1 });
+    expect(auditRows(store, "task:reconcile-missing-worktree-merge-active")).toHaveLength(0);
+
+    const metadata = auditRows(store, "task:auto-recover-worktree-session-metadata");
+    expect(metadata).toHaveLength(1);
+    expect(metadata[0]).toMatchObject({ source: "in-review-sweep" });
+
+    const live = store.tasks.get("SANE-538")!;
+    // Park cleared, in place.
+    expect(live.status).toBeNull();
+    expect(live.error).toBeNull();
+    expect(live.column).toBe("in-review");
+    expect(store.moveTask).not.toHaveBeenCalled();
+    // The member map is the card's only pointer to its per-repo checkouts: preserved, entry for entry.
+    expect(Object.keys(live.workspaceWorktrees ?? {}).sort()).toEqual(["lager-2026", "lager-manager", "saneca"]);
+    expect(live.workspaceWorktrees?.[MEMBER]?.baseCommitSha).toBe("08646aed96e0f9852036e0173a7b693d7ccbb0d3");
+    // Only the SINGULAR worktree/branch are cleared, so acquisition rebuilds the member.
+    expect(live.worktree).toBeNull();
+    expect(live.branch).toBeNull();
+    // The budget this class consumes is the worktree-session one, and it grew.
+    expect(live.worktreeSessionRetryCount).toBe(1);
+    expect(live.mergeRetries ?? 0).toBe(0);
+  });
+
+  it("sweeps the pre-RUFU-519 raw-stderr park to the same outcome (live SANE-538 shape)", async () => {
+    const { store, manager } = harness([parkedCard({ error: LEGACY_RAW_STDERR_PARK })]);
+
+    const recovered = await manager.recoverMissingWorktreeReviewFailures();
+
+    expect(recovered).toBe(1);
+    expect(auditRows(store, "task:missing-worktree-review")).toHaveLength(1);
+    const live = store.tasks.get("SANE-538")!;
+    expect(live.status).toBeNull();
+    expect(live.error).toBeNull();
+    expect(live.worktreeSessionRetryCount).toBe(1);
+    expect(Object.keys(live.workspaceWorktrees ?? {})).toHaveLength(3);
+  });
+
+  it("records the member classification on the recovery History line", async () => {
+    /*
+    The 200-character bound belongs to `failureExcerpt` (it slices `task.error`), NOT to the History line:
+    the line carries its own prose around that excerpt, so slicing the LINE at 200 cuts the excerpt off
+    before it starts and proves nothing. Assert the exact excerpt the primitive computes, then assert the
+    classification survives THAT bound - the full member path may legitimately be truncated here, which is
+    why the member-plus-path assertion lives in the capture test instead.
+    */
+    const { store, manager } = harness([parkedCard()]);
+
+    await manager.recoverMissingWorktreeReviewFailures();
+
+    const expectedExcerpt = MEMBER_MISSING_PARK.slice(0, 200);
+    expect(expectedExcerpt).toContain(CLASSIFICATION);
+    const history = (store.logEntry.mock.calls as Array<[string, string]>).map(([, message]) => message);
+    const line = history.find((message) => message.includes("Auto-recovered"));
+    expect(line).toBeDefined();
+    expect(line).toContain(expectedExcerpt);
+    expect(line).toContain(CLASSIFICATION);
+  });
+
+  it("emits the review-family no-action row when auto-merge processing is withheld, leaving the row untouched", async () => {
+    // Today this card emits NOTHING at all: it is never listed as a candidate, so the withheld-guard
+    // path never runs. Admission is what makes the existing operator visibility reachable.
+    const { store, manager } = harness([parkedCard()], { autoMerge: false });
+
+    const recovered = await manager.recoverMissingWorktreeReviewFailures();
+
+    expect(recovered).toBe(0);
+    const noAction = auditRows(store, "task:missing-worktree-review-no-action");
+    expect(noAction).toHaveLength(1);
+    expect(noAction[0]).toMatchObject({ reason: "auto-merge-off", priorStatus: "failed" });
+    const live = store.tasks.get("SANE-538")!;
+    expect(live.status).toBe("failed");
+    expect(live.error).toBe(MEMBER_MISSING_PARK);
+    expect(store.updateTask).not.toHaveBeenCalled();
+  });
+
+  it("leaves a user-paused member-missing park untouched with no row (pause is the operator's own hold)", async () => {
+    const { store, manager } = harness([parkedCard({ paused: true })]);
+
+    const recovered = await manager.recoverMissingWorktreeReviewFailures();
+
+    expect(recovered).toBe(0);
+    expect(familyRowCount(store)).toBe(0);
+    expect(store.updateTask).not.toHaveBeenCalled();
+  });
+
+  it("never sweeps the honest floor: a base missing from the CORRECT member store stays refused", async () => {
+    // Re-acquiring cannot restore a commit that is absent from the right object store, so sweeping this
+    // class would convert an honest refusal into an unbounded re-acquire loop.
+    const { store, manager } = harness([parkedCard({ error: BASE_UNRESOLVABLE_PARK })]);
+
+    const recovered = await manager.recoverMissingWorktreeReviewFailures();
+
+    expect(recovered).toBe(0);
+    expect(familyRowCount(store)).toBe(0);
+    const live = store.tasks.get("SANE-538")!;
+    expect(live.status).toBe("failed");
+    expect(live.error).toBe(BASE_UNRESOLVABLE_PARK);
+  });
+
+  it("keeps a merging-status session-start card on the merge-active family (non-regression)", async () => {
+    const card = parkedCard({ error: SESSION_START_PARK, status: "merging", worktree: "/ws/gone", workspaceWorktrees: undefined });
+    const { store, manager } = harness([card]);
+
+    await manager.recoverMissingWorktreeReviewFailures();
+
+    expect(auditRows(store, "task:reconcile-missing-worktree-merge-active").length).toBeGreaterThanOrEqual(1);
+    expect(auditRows(store, "task:missing-worktree-review")).toHaveLength(0);
+    expect(auditRows(store, "task:missing-worktree-review-no-action")).toHaveLength(0);
+  });
+
+  it("stops at the declared budget and leaves the card human-visible in review", async () => {
+    // Convergence is bounded: each pass re-acquires, a failed re-acquire re-parks with the same named
+    // sentence, and the MAX-th pass must NOT keep looping silently.
+    const { store, manager } = harness([parkedCard({ worktreeSessionRetryCount: MAX_WORKTREE_SESSION_RETRIES })]);
+
+    const recovered = await manager.recoverMissingWorktreeReviewFailures();
+
+    expect(recovered).toBe(0);
+    const exhausted = auditRows(store, "task:auto-recover-worktree-session-exhausted");
+    expect(exhausted).toHaveLength(1);
+    expect(exhausted[0]).toMatchObject({ source: "in-review-sweep", maxRetries: MAX_WORKTREE_SESSION_RETRIES });
+    // No repair row over an exhaustion, and the card is still parked where the operator can see it.
+    expect(auditRows(store, "task:missing-worktree-review")).toHaveLength(0);
+    const live = store.tasks.get("SANE-538")!;
+    expect(live.column).toBe("in-review");
+    expect(live.status).toBe("failed");
+  });
+
+  it.each([
+    ["the shipped classification park", () => parkedCard(), true],
+    ["the pre-RUFU-519 raw-stderr park", () => parkedCard({ error: LEGACY_RAW_STDERR_PARK }), true],
+    ["the honest-floor park", () => parkedCard({ error: BASE_UNRESOLVABLE_PARK }), false],
+    ["a session-start failed park", () => parkedCard({ error: SESSION_START_PARK, workspaceWorktrees: undefined }), true],
+    ["a merging-status session-start park", () => parkedCard({ error: SESSION_START_PARK, status: "merging", workspaceWorktrees: undefined }), true],
+    ["a paused park", () => parkedCard({ paused: true }), false],
+    ["a park outside every review lane", () => parkedCard({ column: "done" }), false],
+    ["a card with no parked status", () => parkedCard({ status: null }), false],
+    ["a card with no error", () => parkedCard({ error: null }), false],
+  ])("combiner parity: %s is admitted iff the sweep reaches it (asked=%s)", async (_label, make, expected) => {
+    // The sweep duplicates the combiner's disjunction inline because it computes `mergeActive` in the same
+    // pass. This test is what keeps the two copies from becoming two different contracts.
+    const card = make();
+    const { store, manager } = harness([card]);
+
+    await manager.recoverMissingWorktreeReviewFailures();
+
+    const admittedByCombiner = isRecoverableMissingWorktreeReviewFailure(card, new Set(["in-review"]));
+    expect(admittedByCombiner).toBe(expected);
+    // Reaching the recovery seam (repair, no-action, or exhaustion row) is the sweep's own answer.
+    expect(familyRowCount(store) > 0).toBe(expected);
   });
 });

@@ -51,7 +51,7 @@ Stages that cannot satisfy all three must either (a) tighten predicate to requir
 | recoverDriftedAgentTaskLinks | 6126 | agent assigned to terminal/missing task | n/a | task-link mismatch | clear assignment | RECONCILE-ONLY | keep | n/a | n/a |
 | recoverOrphanedAgents | 6180 | dead parent/direct-report linkage | n/a | org topology checks | pause/delete/reparent decisions | RECONCILE-ONLY | keep | n/a | n/a |
 | recoverStaleHeartbeatRuns | 6372 | stale heartbeat run records | run age thresholds | pid/age mismatch | terminate run records | RECONCILE-ONLY | keep | n/a | n/a |
-| recoverMissingWorktreeReviewFailures | 6516 | in-review failed OR merge-active (`merging`/`merging-pr`/`merging-fix`) session-start missing/unusable worktree | classifier-based | error classifier proof only | autoRecover requeue to todo | BACKWARD | tightened | triple proof + classifier proof + `allowsAutoMergeProcessing` + workspace-task exclusion | gate requeue; emit `task:missing-worktree-review-no-action` or `task:reconcile-missing-worktree-merge-active-no-action`; successful merge-active recovery clears `worktree`/`branch`/`sessionFile`, resets the worktree-session retry budget, increments `recoveryRetryCount` as the bounded stale-metadata clear counter, emits `task:reconcile-missing-worktree-merge-active`, and requeues to todo preserving progress |
+| recoverMissingWorktreeReviewFailures | 6516 | in-review failed OR merge-active (`merging`/`merging-pr`/`merging-fix`) session-start missing/unusable worktree, OR an in-review failed workspace member-checkout-missing capture refusal (RUFU-466) | classifier-based | error classifier proof only | autoRecover clears the park IN PLACE | BACKWARD | tightened | triple proof + classifier proof + `allowsAutoMergeProcessing` | gate requeue; emit `task:missing-worktree-review-no-action` or `task:reconcile-missing-worktree-merge-active-no-action`; successful merge-active recovery clears `worktree`/`branch`/`sessionFile`, resets the worktree-session retry budget, increments `recoveryRetryCount` as the bounded stale-metadata clear counter, emits `task:reconcile-missing-worktree-merge-active`; every successful recovery writes no column and preserves `workspaceWorktrees` entry for entry (the primitive's terminal `outcome: "requeue-todo"` is a legacy name), emitting `task:missing-worktree-review` for the review family |
 | recoverPartialProgressNoTaskDoneFailures | 6586 | in-review failed no-task-done with partial progress | bounded by `MAX_TASK_DONE_RETRIES` | no-task-done + partial progress + retry budget | clear error + move to todo preserveProgress | BACKWARD | tighten | triple proof + retry-budget predicates | gate move; emit `task:partial-progress-no-task-done-no-action` |
 | recoverApprovedTriageTasks | 6706 | triage planning specified stale | `APPROVED_TRIAGE_RECOVERY_GRACE_MS` | planning idle + valid PROMPT.md | recoverApprovedTriageTask callback | FORWARD | keep | n/a | n/a |
 | recoverStarvedRefinementTriageTasks | 6827 | refinement planning stale | `STARVED_REFINEMENT_RECOVERY_GRACE_MS` | no progress idle | requeue/annotation in triage | RECONCILE-ONLY | keep | n/a | n/a |
@@ -83,7 +83,22 @@ Ghost-review, stale-incomplete-review, in-progress-limbo, generic terminal-failu
 ### recoverMissingWorktreeReviewFailures
 - Existing classifier proof is necessary but not sufficient for backward movement.
 - Tightened: require full triple-proof before auto requeue, and keep `allowsAutoMergeProcessing` as the first lifecycle gate so `autoMerge:false` remains terminal-until-merged.
-- Merge-active rows (`merging`, `merging-pr`, `merging-fix`) with the same unusable-worktree session-start signature are now owned here before interrupted/deadlocked merge sweeps can re-drive the phantom path. Workspace tasks are annotation-only in this path; per-repo land recovery remains workspace-owned.
+- Merge-active rows (`merging`, `merging-pr`, `merging-fix`) with the same unusable-worktree session-start signature are owned here before interrupted/deadlocked merge sweeps can re-drive the phantom path.
+<!-- FNXC:WorkspaceReviewEvidence 2026-11-24-00:32 (RUFU-466):
+   Two claims in this section were stale, and the stale prose is what made an admission gap look like a
+   design decision. (1) "autoRecover requeue to todo" / "requeues to todo preserving progress": no recovery
+   here writes a column at all (`auto-recover-worktree-session.ts` sets `recoveryColumn = task.column`); the
+   `"requeue-todo"` string is a legacy outcome NAME the primitive's own comment flags. (2) "Workspace tasks
+   are annotation-only in this path": this sweep never annotated a workspace card — it never LISTED one, because
+   admission keyed solely on the three `Refusing to start coding agent in ...` session-start literals, so SANE-538
+   sat `status: "failed"` at the merge door with `merge_retries=0`, zero audit rows, and no notification.
+   The arm added in RUFU-466 recognizes the shipped `workspace-member-worktree-missing:` classification (plus the
+   pre-RUFU-519 raw-stderr shape already parked on live cards), and recovery keeps the whole per-member checkout
+   map, because that map is the only pointer acquisition has to rebuild the member from.
+   What IS workspace-owned is a different state: a PARTIALLY LANDED card belongs to RUFU-451's per-repo land
+   recovery (`task:reconcile-workspace-partial-land`), not to this sweep.
+-->
+- Admission now covers four arms: the three session-start shapes and the workspace member-checkout refusal at the merge door. `workspace-member-base-unresolvable` stays non-admissible — re-acquiring cannot restore a commit absent from the correct object store — and the shared session-start matcher was not widened. Convergence is bounded by `worktreeSessionRetryCount` against `MAX_WORKTREE_SESSION_RETRIES`, ending in `task:auto-recover-worktree-session-exhausted` with the card still visibly in review.
 
 ### recoverPartialProgressNoTaskDoneFailures
 - Retry-budget alone can still reopen tasks under active/residual execution races.
