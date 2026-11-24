@@ -98,14 +98,22 @@ describe("planning prompt-write surfaces", () => {
     expect(updateTask).toHaveBeenCalledTimes(1);
     /*
     FNXC:PlanArtifactPersistence 2026-09-24-00:45:
-    The authoritative read-back is exactly ONE getTask. This assertion counted 2 until FN-258
-    (14babc48fb) deleted the pre-write `store.getTask` that used to read `repositoryScope` before
-    publishing; the count was never updated, so the case was red at main tip long before RUFU-281
-    (verified by running this file at 5bb42c13fc: same 2-vs-1 assertion failure).
-    The invariant this case owns is unchanged: the write must be verified by reading the task back,
-    and a promptless read-back must reject rather than report success.
+    The authoritative read-back is the LAST of these reads. This assertion originally counted ONE
+    `store.getTask`; FN-258 (14babc48fb) deleted a pre-write scope read and the count was never updated,
+    and RUFU-693's step-shape guard (`submissionRequiresExecutableSteps`, 2026-11-13) then added its own
+    pre-write row read, so the case sat red at main tip with a 2-vs-1 failure that described nothing but
+    its own staleness. Measured and re-pinned 2026-11-24 (RUFU-1151): the count is TWO reads — the shape
+    guard's row read before the write, then the authoritative read-back after it — and the grammar guard
+    added by RUFU-1151 reads the row ONLY when a `## Plan Premises` section actually breaks its grammar,
+    which a premises-free document like this one never does, so this fixture's count is unchanged by that
+    card. Asserting the count still earns its keep: an added unconditional pre-read would be exactly the
+    regression a census catches.
+
+    The invariant this case owns is unchanged: the write must be verified by reading the task back, and a
+    promptless read-back must reject rather than report success.
     */
-    expect(getTask).toHaveBeenCalledTimes(1);
+    expect(getTask).toHaveBeenCalledTimes(2);
+    expect(getTask).toHaveBeenNthCalledWith(2, TASK_ID);
     expect(getTask).toHaveBeenCalledWith(TASK_ID);
     expect(getText(result)).toContain("could not be verified");
   });

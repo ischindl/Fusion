@@ -44,6 +44,10 @@ import type { AgentReflectionService } from "./agents/agent-reflection.js";
 import { createLogger } from "./logger.js";
 // FNXC:PlanArtifactPersistence 2026-07-26-03:55: PROMPT.md is filesystem-only; mirror plan writes into the DB.
 import { mirrorPlanToProjectDb } from "./plan-artifact-writeback.js";
+// FNXC:PlanPremiseGrammar 2026-11-24-02:29 (RUFU-1151): the premise-grammar verdict is one detector
+// shared with `TriageProcessor.validateGeneratedPrompt`, imported from the detector module directly (not
+// the barrel) so this tool's import graph stays free of the fs-reading sibling detector.
+import { detectUnparseablePlanPremises, type PlanPremiseGrammarFinding } from "./spec-validation/plan-premise-grammar.js";
 import { fetchWebContent, WebFetchError } from "./util/web-fetch.js";
 import type { RunAuditor } from "./util/run-audit.js";
 /*
@@ -2997,6 +3001,7 @@ export type PlanPromptWriteRefusalReason =
   | "planning-reset-fenced"
   | "invalid-step-headings"
   | "missing-implementation-steps"
+  | "invalid-plan-premises"
   | "duplicated-prompt-section"
   | "prompt-read-back-mismatch"
   | "prompt-shrink-rejected";
@@ -3024,6 +3029,23 @@ const PLAN_PROMPT_WRITE_REFUSAL_GUIDANCE: Record<PlanPromptWriteRefusalReason, s
   */
   "missing-implementation-steps":
     "Nothing was persisted: the submitted plan produces zero executable steps, so the board would publish it and the graph would immediately fail it at the parse node. Rewrite the COMPLETE plan including `## Steps` with `### Step N: <title>` headings (a heading without a colon and a title is not a step), then call `fn_task_prompt_write` again with the full document. Only if this card genuinely produces no code, declare `**No commits expected:** true` instead. Do not use a generic file-write tool: PROMPT.md is published through this tool only.",
+  /*
+  FNXC:PlanPremiseGrammar 2026-11-24-02:29 (RUFU-1151):
+  A `## Plan Premises` section whose lines are not `- {JSON object}` bullets is refused HERE rather than
+  at the release door. Measured 2026-11-21: RUFU-1100 (a prose sentence directly after the heading) and
+  RUFU-1148 (every premise wrapped in backticks) were both authored by the planner, both published as
+  ready-looking `todo` cards with `status` null and no `error`, and the only trace of the cause was one
+  History sentence written by `checkPlanPremises` — hours and one board decision after the bytes existed.
+
+  The guidance therefore has to be fixable in the turn that received it: it says nothing persisted, quotes
+  the parser's reason and its own `Plan Premises line N` sentence (both ride the refusal `detail` above
+  this string, not a restatement here), names the bullets-only shape, and points at a re-submission of the
+  COMPLETE document through THIS tool. It must not read as an outage to retry with the same bytes, and it
+  must not send the planner to a generic file-write tool — PROMPT.md is published through this seam only
+  (RUFU-693's rule, which applies identically here).
+  */
+  "invalid-plan-premises":
+    "Nothing was persisted: the `## Plan Premises` section cannot be parsed, so every fact in it is unverifiable and the release door would refuse this card when it tried to start. Fix the SHAPE of the section — each non-blank line between `## Plan Premises` and the next `##` heading must be exactly one `- {\"kind\":\"file-exists\",\"path\":\"src/a.ts\"}` bullet, with no backticks around the bullet and no prose sentence, HTML comment, or command inside the section; notes belong in the paragraph BEFORE the heading. Then call `fn_task_prompt_write` again with the COMPLETE document. Do not use a generic file-write tool: PROMPT.md is published through this tool only.",
   /*
   FNXC:PromptSpecIntegrity 2026-11-11-07:05 (RUFU-536):
   The store refuses a submission that carries one section twice, and the planner must hear it as a
@@ -3144,19 +3166,72 @@ refusal writes one durable History line -- counts and the reason only, never pla
 (card, reason, byte count) through `logEntryOnce`; the duck-typed `logEntry` fallback stays on the same
 path because `logEntry` emits `task:updated` unconditionally (RUFU-382), and a store without the once-seam
 must still narrate the refusal rather than lose it.
+
+FNXC:PlanPremiseGrammar 2026-11-24-02:29 (RUFU-1151):
+The notice is now one shared helper over a caller-built `{ action, dedupeKey }` pair instead of a
+hard-coded pair, because the premise-grammar refusal needs the same durability guarantee and a second
+copy of this try/once-or-logEntry/fallback ladder is how the two refusals' notices drift apart. Each
+caller still owns its own action text and its own dedupe key, so the long-standing
+`missing-implementation-steps` key shape is unchanged; the new premise key buckets per PARSER reason
+(`invalid-line` / `invalid-json` / `invalid-premise`) rather than per byte count, because the parser's
+refusal is a property of the shape and repeating it for every retyped byte count is noise.
 */
-async function recordPlanWriteRefusalNotice(store: TaskStore, taskId: string, receivedBytes: number): Promise<void> {
-  const action = `Plan write refused: no executable steps (receivedBytes=${receivedBytes}, parsedStepCount=0)`;
-  const dedupeKey = `plan-prompt-write-refused:${taskId}:missing-implementation-steps:${receivedBytes}`;
+async function recordPlanWriteRefusalNotice(
+  store: TaskStore,
+  taskId: string,
+  notice: { readonly action: string; readonly dedupeKey: string },
+): Promise<void> {
   try {
     if (typeof store.logEntryOnce === "function") {
-      await store.logEntryOnce(taskId, { action, dedupeKey, windowMs: 6 * 60 * 60 * 1000 });
+      await store.logEntryOnce(taskId, { action: notice.action, dedupeKey: notice.dedupeKey, windowMs: 6 * 60 * 60 * 1000 });
       return;
     }
-    await store.logEntry(taskId, action);
+    await store.logEntry(taskId, notice.action);
   } catch {
     // The refusal stands on its own; a History write must never become a lifecycle dependency.
   }
+}
+
+/*
+FNXC:PlanPremiseGrammar 2026-11-24-02:29 (RUFU-1151):
+One question, asked of the bytes this tool is about to publish: does the submitted document carry a
+`## Plan Premises` section that cannot be parsed? The verdict comes from the SAME detector
+`validateGeneratedPrompt` reports (spec-validation/plan-premise-grammar.ts), so a spec cannot pass one
+seam and fail the other.
+
+Absence and emptiness are NOT refusals here — `detectUnparseablePlanPremises` answers null for
+`missing-section` and `empty-section`, copying the release door's RUFU-246 pass-through rather than the
+parser's strictness. Refusing them would withhold every premises-free plan this writer has ever accepted.
+
+The one stand-down is a material shrink, decided through the SAME `isMaterialPromptShrink` comparison
+`submissionRequiresExecutableSteps` uses for the same reason: a truncated tool-call argument cuts a
+bullet mid-JSON, which reads as `invalid-json`, and answering that with "fix your bullet shape" invites
+exactly the shorter retry that loses the spec. The store's `prompt-shrink-rejected` refusal carries the
+recovery pointer at the largest durable copy and is the more actionable answer, so this guard yields to
+it. Any FAILURE to read the row also stands down (fail-open: no evidence gathered, no verdict), while a
+proven absent row is evidence that no prior spec exists and therefore cannot be shrunk -- so it refuses.
+*/
+async function submissionHasUnparseablePlanPremises(
+  store: TaskStore,
+  taskId: string,
+  content: string,
+): Promise<PlanPremiseGrammarFinding | null> {
+  const finding = detectUnparseablePlanPremises(content);
+  if (!finding) return null;
+  let priorPrompt: string | null | undefined;
+  try {
+    const task = await store.getTask(taskId);
+    priorPrompt = (task as { prompt?: string | null } | null)?.prompt;
+  } catch {
+    return null;
+  }
+  if (fusionCore.isMaterialPromptShrink(
+    fusionCore.promptByteLength(priorPrompt ?? ""),
+    Buffer.byteLength(content, "utf8"),
+  )) {
+    return null;
+  }
+  return finding;
 }
 
 export function createTaskPromptWriteTool(
@@ -3245,20 +3320,50 @@ export function createTaskPromptWriteTool(
         2. the store's material-shrink guard -- handled by standing this one down (see
            `submissionRequiresExecutableSteps`), since only the store can measure the durable copy;
         3. this shape refusal.
-        Declared once and called at both fence points: two copies of the refusal is how the notice and the
+
+        FNXC:PlanPremiseGrammar 2026-11-24-02:29 (RUFU-1151) widened the ladder to four ranks with the
+        premise-grammar refusal, and it sits LAST for the same reason rank 3 does: the reset fence and the
+        material-shrink guard both answer a question the planner can act on immediately ("you were
+        superseded", "your argument was truncated — recover the large copy"), while a shape refusal invites
+        a rewrite a truncated submission cannot survive. It is declared once and called at both fence points
+        exactly like `requireExecutableSteps`, because two copies of a refusal is how the notice and the
         reason drift apart.
         */
         const requireExecutableSteps = async (): Promise<void> => {
           if (await submissionRequiresExecutableSteps(store, taskId, params.content)) {
             const receivedBytes = Buffer.byteLength(params.content, "utf8");
-            await recordPlanWriteRefusalNotice(store, taskId, receivedBytes);
+            await recordPlanWriteRefusalNotice(store, taskId, {
+              action: `Plan write refused: no executable steps (receivedBytes=${receivedBytes}, parsedStepCount=0)`,
+              dedupeKey: `plan-prompt-write-refused:${taskId}:missing-implementation-steps:${receivedBytes}`,
+            });
             throw new PlanPromptWriteRefusalError(
               "missing-implementation-steps",
               `the submitted plan produced zero executable steps (receivedBytes=${receivedBytes}, parsedStepCount=0)`,
             );
           }
         };
+        /*
+        FNXC:PlanPremiseGrammar 2026-11-24-02:29 (RUFU-1151):
+        The premise refusal throws BEFORE any write, so a refused submission leaves zero bytes behind —
+        the property whose absence made RUFU-1100 and RUFU-1148 look like published, ready plans. The
+        detail carries the parser's own reason and its own `Plan Premises line N ...` sentence so the
+        planner can fix the section without re-deriving why it was refused; the remedy text lives in
+        `PLAN_PROMPT_WRITE_REFUSAL_GUIDANCE`.
+        */
+        const requireValidPlanPremises = async (): Promise<void> => {
+          const premiseFinding = await submissionHasUnparseablePlanPremises(store, taskId, params.content);
+          if (!premiseFinding) return;
+          await recordPlanWriteRefusalNotice(store, taskId, {
+            action: `Plan write refused: unparseable ## Plan Premises (${premiseFinding.reason}): ${premiseFinding.detail}`,
+            dedupeKey: `plan-prompt-write-refused:${taskId}:invalid-plan-premises:${premiseFinding.reason}`,
+          });
+          throw new PlanPromptWriteRefusalError(
+            "invalid-plan-premises",
+            `the submitted \`## Plan Premises\` section is unparseable (${premiseFinding.reason}): ${premiseFinding.detail}`,
+          );
+        };
         await requireExecutableSteps();
+        await requireValidPlanPremises();
         // Workspace membership is derived from workspace.json at task start; PROMPT.md is plan-only.
         const promptUpdate = { prompt: params.content };
         if (canPersist) {
@@ -3276,8 +3381,9 @@ export function createTaskPromptWriteTool(
                 `Planning for ${taskId} was reset before PROMPT.md could be persisted`,
               );
             }
-            // Re-run the shape refusal behind this fence re-check (see the ordering contract above).
+            // Re-run the shape refusals behind this fence re-check (see the ordering contract above).
             await requireExecutableSteps();
+            await requireValidPlanPremises();
             const updated = await store.withTaskLock(taskId, () => store.updateTaskUnlocked(taskId, promptUpdate, runContext));
             if (store.isBackendMode()) {
               await store.reconcileSpecDriftWhilePlanningLocked(updated).catch((error: unknown) => {

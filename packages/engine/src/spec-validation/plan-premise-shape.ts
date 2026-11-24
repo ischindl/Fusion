@@ -18,13 +18,28 @@ literal in this repository's largest source file), and the verdict it produces,
 delivery is attached. Refusing at Plan Review costs a string comparison.
 
 FNXC:PlanValidation 2026-10-01 (boundary respected, RUFU-727):
-`TriageProcessor.validateGeneratedPrompt` deliberately stays unchanged. That seam validates the PLAN
-ARTIFACT's shape at generation time (sections present, premises parseable, external-integration evidence
-cited) and its failure mode is a regenerated spec inside the planning session; it has no access to the
+`TriageProcessor.validateGeneratedPrompt` deliberately stays unchanged BY THIS GATE. That seam validates
+the PLAN ARTIFACT's shape at generation time (sections present, external-integration evidence cited) and
+its failure mode is a regenerated spec inside the planning session; it has no access to the
 effective write-scope classification and no lifecycle authority. This rule is a CROSS-SECTION contradiction
 between `## Plan Premises` and `## File Scope` whose remedy is a revision request, so it belongs in the
 Plan Review node beside the other deterministic gate (`external-integration-evidence.ts`), which is what
 reaches the graph's plan-replan loop and charges no reviewer call or review-revision budget.
+
+FNXC:PlanValidation 2026-11-24-02:29 (RUFU-1151) — the boundary, restated because the sentence above lied:
+This note used to list "premises parseable" among what `validateGeneratedPrompt` checks. It never did.
+`parsePlanPremises` had exactly two engine consumers before RUFU-1151 — the release door
+(`execution/plan-premise-check.ts`, which refuses the card) and this module (which DISCARDS an unparseable
+result, `detectSelfConsumingPremises` returning no findings when `!parsed.ok`) — and neither is a planning
+seam. That gap is what the two planner-facing refusals added on 2026-11-24 close: `fn_task_prompt_write`
+and `validateGeneratedPrompt` now both refuse an unparseable `## Plan Premises` section through
+`spec-validation/plan-premise-grammar.ts`, so the clause is finally true — but for a NEW reason, and it is
+true of a different module. The boundary this gate must not cross is unchanged and is now explicit:
+grammar is a property of ONE section, decidable at the byte level where the bytes are written, so it lives
+at the intake seams; a self-consuming premise is a contradiction BETWEEN two sections and needs the
+classified write scope, so it stays a Plan Review revision request. Do not fold one into the other: a
+reader who wants to know where a malformed premise section is refused must be sent to the grammar module,
+never here, and a reader who wants to know why a valid premise set still refuses must be sent here.
 */
 
 /** The premise kinds that forbid content rather than requiring it. */

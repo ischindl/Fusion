@@ -8,6 +8,7 @@ import type { Task, TaskStore, WorkflowIr } from "@fusion/core";
 import { buildManualRetryResetPatch } from "@fusion/core";
 import { admitTaskToWip, disposePremiseRecheck } from "../execution/hold-release.js";
 import { checkPlanPremises, type PlanPremiseCheckResult } from "../execution/plan-premise-check.js";
+import { detectUnparseablePlanPremises } from "../spec-validation/plan-premise-grammar.js";
 import { TRIAGE_PLAN_PREMISE_INVALIDATED_BY_DELIVERY_LOG_ACTION, TRIAGE_PLAN_PREMISE_REJECTED_REPLAN_LOG_ACTION } from "../execution/plan-premise-ladder.js";
 
 const roots: string[] = [];
@@ -223,6 +224,49 @@ describe("stateless plan premise release gate", () => {
     expect(unavailable.task).toMatchObject({ column: "todo", status: null });
     // Transient unavailable reads never count against the escalation ladder.
     expect(unavailable.task.sourceMetadata?.planPremiseRejection).toBeUndefined();
+  });
+
+  /*
+  FNXC:PlanPremiseGrammar 2026-11-24-02:29 (RUFU-1151):
+  This card moved the premise-grammar refusal EARLIER (the writer and the planning validator now both
+  catch it); it did NOT move the door. The task boundary is explicit: prevention must not weaken the door,
+  because an artifact can still reach disk through finalization's raw write path, and the door is the only
+  thing standing between a card and the execution lane. So the three shapes that are now refused at plan
+  time are asserted HERE as well, at the real seam, and the shared-verdict half is checked against the SAME
+  detector the seams use: a shape the door refuses is a shape the detector names, and a shape the detector
+  passes is a shape the door does not refuse. Two seams disagreeing about one artifact is the drift this
+  case exists to catch.
+  */
+  it("still refuses the shapes the planning seams now catch, through the door itself", async () => {
+    const shapes: ReadonlyArray<readonly [string, string]> = [
+      // RUFU-1100's shape: a prose sentence between the heading and the first bullet.
+      ["a prose sentence after the heading", '# Task\n\n## Plan Premises\n\nAlphaUpdatesEnabled is on at HEAD.\n- {"kind":"text-present","path":"App.tsx","literal":"alphaUpdatesEnabled"}\n\n## Steps\n'],
+      // RUFU-1148's shape: every premise wrapped in backticks.
+      ["backtick-wrapped premises", '# Task\n\n## Plan Premises\n\n- `{"kind":"text-present","path":"App.tsx","literal":"alphaUpdatesEnabled"}`\n\n## Steps\n'],
+      ["an HTML comment inside the section", '# Task\n\n## Plan Premises\n\n<!-- verified with grep -->\n- {"kind":"text-present","path":"App.tsx","literal":"alphaUpdatesEnabled"}\n\n## Steps\n'],
+    ];
+    for (const [label, prompt] of shapes) {
+      const f = await fixture('{"kind":"text-present","path":"App.tsx","literal":"alphaUpdatesEnabled"}');
+      f.task.prompt = prompt;
+      const verdict = await checkPlanPremises(f.store, f.task);
+      expect(verdict.outcome, label).toBe("invalid-contract");
+      // The door still says which line, from the parser's own sentence, with no structured violations.
+      expect(verdict.detail, label).toMatch(/Plan Premises line \d+/);
+      expect(verdict.premiseViolations, label).toEqual([]);
+      // One detector, one verdict: the planner-facing seam names exactly what the door refuses.
+      expect(detectUnparseablePlanPremises(prompt), label).not.toBeNull();
+    }
+
+    // And the pass-throughs the door has always had stay had: a well-formed set evaluates, and a plan
+    // with no section at all releases vacuously rather than being refused as an invalid contract.
+    const wellFormed = await fixture('{"kind":"text-present","path":"App.tsx","literal":"alphaUpdatesEnabled"}');
+    expect((await checkPlanPremises(wellFormed.store, wellFormed.task)).outcome).toBe("satisfied");
+    expect(detectUnparseablePlanPremises(wellFormed.task.prompt!)).toBeNull();
+
+    const noSection = await fixture('{"kind":"text-present","path":"App.tsx","literal":"alphaUpdatesEnabled"}');
+    noSection.task.prompt = "# Task\n\n## Steps\n\n1. do the thing\n";
+    expect((await checkPlanPremises(noSection.store, noSection.task)).outcome).toBe("satisfied");
+    expect(detectUnparseablePlanPremises(noSection.task.prompt!)).toBeNull();
   });
 
   it("rechecks the live premise after reservation and rejects a race", async () => {

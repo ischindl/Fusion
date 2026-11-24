@@ -252,6 +252,9 @@ import { mergeEffectiveSettings } from "./project/effective-settings.js";
 throttle site and the reconciliation sweep cannot disagree about how old a waiting card is. */
 import { planningAdmissionAgeMs } from "./planning-admission-stall.js";
 import { detectDanglingTaskDocReferences, formatDanglingDiagnostic } from "./spec-validation/task-document-references.js";
+// FNXC:PlanPremiseGrammar 2026-11-24-02:29 (RUFU-1151): the same detector `fn_task_prompt_write` reports,
+// imported from the module rather than the barrel so this planner file does not pull the fs-reading sibling.
+import { detectUnparseablePlanPremises, formatPlanPremiseGrammarDiagnostic } from "./spec-validation/plan-premise-grammar.js";
 import { buildSessionSkillContext } from "./cli-runtime/session-skill-context.js";
 import {
   extractCommandBinaries,
@@ -6447,6 +6450,39 @@ export class TriageProcessor {
       planLog.warn(`${taskId}: ${diagnostic}`);
       await this.store.logEntry(taskId, `Generated plan validation failed: ${diagnostic}`);
       return diagnostic;
+    }
+
+    /*
+    FNXC:PlanPremiseGrammar 2026-11-24-02:29 (RUFU-1151):
+    A `## Plan Premises` section that cannot be parsed is refused HERE, at planning time, instead of being
+    published as a ready-looking card and refused hours later when `checkPlanPremises` gates its release.
+    The two measured exemplars are RUFU-1100 (a prose sentence directly after the heading, `Plan Premises
+    line 116`) and RUFU-1148 (every premise wrapped in backticks, line 90): both specs were content-correct,
+    both sat in `todo` with `status` null and no `error`, and the only record of the cause was one History
+    line the release door wrote after the fact.
+
+    This is deliberately the SAME verdict `fn_task_prompt_write` reports — one detector
+    (`spec-validation/plan-premise-grammar.ts`), one verdict — and it is reported as an ordinary deterministic
+    spec failure so the existing planning-refusal recovery owns the outcome rather than a new owner being
+    added here: inside a live Plan Review `REVISE` episode it charges the Plan Review replan budget and parks
+    at the cap (RUFU-251), and the second byte-identical refusal parks through the RUFU-485 episode whose
+    identity IS this diagnostic. That last fact is why the returned string comes straight from the formatter:
+    a diagnostic that shifted between passes would silently reset the park and buy another session.
+
+    It runs before `inspectPromptDocument` on purpose. Both can fire on one document and the premise
+    diagnostic is the more actionable of the two: it names a line and a shape to rewrite, while a duplicated
+    section names two sections to compare.
+
+    Absence and emptiness are NOT refusals here — the detector answers null for `missing-section` and
+    `empty-section`, copying the release door's RUFU-246 pass-through, because the majority of live specs
+    state no premises and every premises-free validator fixture must keep resolving `null`.
+    */
+    const premiseGrammarFinding = detectUnparseablePlanPremises(promptContent);
+    if (premiseGrammarFinding) {
+      const premiseDiagnostic = formatPlanPremiseGrammarDiagnostic(premiseGrammarFinding);
+      planLog.warn(`${taskId}: ${premiseDiagnostic}`);
+      await this.store.logEntry(taskId, `Generated plan validation failed: unparseable ## Plan Premises (${premiseGrammarFinding.reason})`);
+      return premiseDiagnostic;
     }
 
     /*
