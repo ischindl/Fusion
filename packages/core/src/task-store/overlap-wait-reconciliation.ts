@@ -71,6 +71,13 @@ export async function reconcileTaskOverlapWaitsImpl(
     wipById.set(id, new Set(await resolveTaskWipColumns(store, id, irCache)));
   }
   /*
+  FNXC:OverlapWaitRelease 2026-11-25-15:03 (RUFU-882 — read this map's KEYS, not just its values):
+  These two maps answer for exactly the ids in `refs` and for nothing else, so `refs.has(id)` is the question
+  a release call site has to ask before it builds a lane bag. The ids below are re-read inside the transaction
+  and can name a holder this loop never saw; handing such an id an empty set is what RUFU-882 removes, because
+  an empty `wipColumns` removes a guard while an empty `completeColumns` only withholds a release.
+  */
+  /*
   FNXC:OverlapWaitRelease 2026-11-18-01:03 (RUFU-1043):
   The `vacant` face may only speak about a holder resting in a lane that cannot deliver work, so the
   holder's OWN lane vocabulary is resolved here and shared through the same `irCache` the other two lane
@@ -100,6 +107,12 @@ export async function reconcileTaskOverlapWaitsImpl(
   at "2 unwired now, baseline allows 0" — and the only legal way to record a genuinely-wired site in that
   baseline is to declare it known-UNWIRED, which would permanently blind the ratchet to a real regression
   here. Writing the two lookups out twice is the price of the gate reading the truth off the call site.
+
+  FNXC:LaneWiring 2026-11-25-15:03 (RUFU-882): the ternary guard that now wraps each literal stays VISIBLE to
+  that scan, and that is why the fix is written this way rather than as a resolver helper. The census unwraps
+  a conditional argument (`objectLiteralsFrom`) and scores the site wired when EITHER branch supplies the
+  lane key, so `refs.has(id) ? { completeColumns: …, wipColumns: … } : undefined` keeps both sites watched —
+  verified against the Step-0 baseline of this card, which is the only place that number is recorded.
   */
   const emptyLanes: ReadonlySet<string> = new Set<string>();
   const outcome = await layer.transactionImmediate(async (tx) => {
@@ -142,10 +155,22 @@ export async function reconcileTaskOverlapWaitsImpl(
     for (const row of rows) {
       const episode = { ...row, observation: row.observation ?? {} } as TaskOverlapWait;
       const blocker = blockers.get(row.blockerTaskId);
-      const reason = overlapPredecessorRelease(episode, blocker, {
+      /*
+      FNXC:OverlapWaitRelease 2026-11-25-15:03 (RUFU-882 — an id this pass never pre-read gets NO lane bag):
+      `refs` is built from the two reads above the transaction; this loop keys on `row.blockerTaskId` read
+      INSIDE it, and `transitionQueuedEpisode` holds the same per-task advisory lock, so a new holder id can be
+      published into that window and the compare-and-set fence below still matches (it fences on `raw`, the
+      in-transaction row). An id outside `refs` therefore has no resolved vocabulary, and `?? emptyLanes` here
+      used to hand it an empty WIP set — which does not merely withhold a `complete` answer, it DELETES the
+      first conjunct of `delivered`/`vacant`, releasing a holder that is standing in a WIP lane with a concrete
+      delivery and no persisted checkout. `refs.has(...)` is the honest question, and `emptyLanes` survives for
+      what it does name: a board that declares its lifecycle traits and declares no such lane (the resolvers
+      keep their legacy floor for every degraded board, so a resolved empty set is never "unread").
+      */
+      const reason = overlapPredecessorRelease(episode, blocker, refs.has(row.blockerTaskId) ? {
         completeColumns: completeById.get(row.blockerTaskId) ?? emptyLanes,
         wipColumns: wipById.get(row.blockerTaskId) ?? emptyLanes,
-      }, { hasLiveWorkItem: liveWorkItemBlockerIds.has(row.blockerTaskId),
+      } : undefined, { hasLiveWorkItem: liveWorkItemBlockerIds.has(row.blockerTaskId),
         holderLaneCannotDeliver: blocker ? holderLaneCannotDeliver(row.blockerTaskId, blocker.column) : false });
       if (reason) released.set(row.blockerTaskId, reason);
       else released.delete(row.blockerTaskId);
@@ -235,10 +260,16 @@ export async function reconcileTaskOverlapWaitsImpl(
       const id = current[key];
       if (!id) continue;
       const blocker = blockers.get(id);
-      const reason = released.get(id) ?? overlapPredecessorRelease({ observedAt: now }, blocker, {
+      /*
+      FNXC:OverlapWaitRelease 2026-11-25-15:03 (RUFU-882): same rule as the episode loop, same reason — the
+      declared marker is re-read from `current` inside the transaction, so it can name an id the pre-read never
+      saw. `released.get(id)` above can only hold an answer this pass already refused for that id, so the
+      fallback call is where an unresolved bag would otherwise reach the predicate.
+      */
+      const reason = released.get(id) ?? overlapPredecessorRelease({ observedAt: now }, blocker, refs.has(id) ? {
         completeColumns: completeById.get(id) ?? emptyLanes,
         wipColumns: wipById.get(id) ?? emptyLanes,
-      }, { hasLiveWorkItem: liveWorkItemBlockerIds.has(id),
+      } : undefined, { hasLiveWorkItem: liveWorkItemBlockerIds.has(id),
         holderLaneCannotDeliver: blocker ? holderLaneCannotDeliver(id, blocker.column) : false });
       // A declared dependency on a reset task is still real work, not a file-scope lease.
       if (ownComplete || (reason && !(key === "blockedBy" && reason === "reset" && current.dependencies?.includes(id)))) {

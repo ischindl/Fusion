@@ -28,7 +28,8 @@ the store's reconciliation seam, and the self-healing sweep — never a private 
     delivery itself for the Git freshness gate.
 */
 
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
+import * as schema from "../../postgres/schema/index.js";
 import { it, expect, beforeAll, beforeEach, afterEach, afterAll } from "vitest";
 import {
   pgDescribe,
@@ -36,6 +37,7 @@ import {
   type SharedPgTaskStoreHarness,
 } from "../../__test-utils__/pg-test-harness.js";
 import { BUILTIN_CODING_WORKFLOW_IR } from "../../index.js";
+import { taskAdvisoryLockKey } from "../../task-store/task-advisory-lock.js";
 import { reconcileReleasedOverlapWaits } from "../../../../engine/src/self-healing/released-overlap-waits.js";
 
 const h: SharedPgTaskStoreHarness = createSharedPgTaskStoreTestHarness({
@@ -258,6 +260,34 @@ pgDescribe("the delivered release face as a general invariant (RUFU-469)", () =>
     expect(await readVictim(reviewHolder.waiter.id)).toMatchObject(RELEASED);
   });
 
+  /*
+  FNXC:OverlapWaitRelease 2026-11-25-15:03 (RUFU-882 — the honest-empty lane set is a fact, not a gap):
+  This is the shape RUFU-469 could not have covered and the reason the new refusal is narrow. A board that
+  DECLARES its lifecycle traits and names no WIP lane answers `resolveTaskWipColumns` with a genuinely empty
+  set, and a delivered holder with no checkout must still release there. Had RUFU-882 made an empty bag
+  suspicious wholesale rather than an unresolved one, this case would be RUFU-341's permanent freeze wearing a
+  new name. The trait-less floor above and this board are the two different empty answers, kept apart. This
+  file had no honest-empty case before RUFU-882 — every other row here either declared a WIP lane or stripped
+  every trait and fell to the floor — so a change that collapsed "unresolvable" and "honestly empty" into one
+  value would have found this suite green.
+  */
+  it("releases on a board that declares lifecycle traits but NO WIP lane — an empty answer that is a fact", async () => {
+    const workflowId = await seedWorkflow((ir) => {
+      for (const column of ir.columns ?? []) {
+        // A board with no implementation lane at all: dropping the `wip` trait alone is refused by the IR
+        // validator, because a capacity-released hold column requires a downstream WIP lane to release into.
+        column.traits = (column.traits ?? [])
+          .filter((trait) => !["wip", "hold"].includes((trait as { trait?: string }).trait ?? ""));
+      }
+      // Proves this is the DECLARED empty answer, not the legacy floor: lifecycle traits still survive here.
+      expect((ir.columns ?? []).some((column) => (column.traits ?? []).length > 0)).toBe(true);
+    }, "Lifecycle traits with no WIP lane (delivered release)");
+
+    const { holder, waiter } = await seed({ holderColumn: "in-review", holderWorkflowId: workflowId });
+    expect((await h.store().reconcileTaskOverlapWaits(waiter.id)).clearedBlockerIds).toContain(holder.id);
+    expect(await readVictim(waiter.id)).toMatchObject(RELEASED);
+  });
+
   it("keeps the reset declared-dependency carve-out unwidened and leaves dependencies intact", async () => {
     const { holder, waiter } = await seed({ holderColumn: "in-review", declaredDependency: true });
     // Declaring a dependency is a planning act, so the card already sits `needs-replan` rather than the
@@ -280,5 +310,124 @@ pgDescribe("the delivered release face as a general invariant (RUFU-469)", () =>
     const [episode] = await h.store().listTaskOverlapWaits(waiter.id);
     expect(episode?.observation?.deliveries?.[0]).toMatchObject({ landedSha: "a1b2c3d4e5f60718" });
     expect(episode?.phase).not.toBe("cancelled");
+  });
+});
+
+/*
+FNXC:OverlapWaitRelease 2026-11-25-15:03 (RUFU-882 — the reported window is a stale pre-read, and only a real
+lock can open it):
+
+The open Code Review finding on RUFU-469 named one sentence in `reconcileTaskOverlapWaits`:
+`wipColumns: wipById.get(id) ?? emptyLanes`. The two maps are filled for the ids in `refs`, and `refs` is built
+from `store.listTaskOverlapWaits(taskId)` plus `store.getTask(taskId)` — both BEFORE `transactionImmediate`
+opens. Both release call sites then key their lookup on ids read INSIDE that transaction (`row.blockerTaskId`,
+then `current.overlapBlockedBy`). `transitionQueuedEpisode` takes the SAME per-task advisory lock, so a new
+holder id published in that window is visible to the pass and absent from `refs` — and for such an id the
+fallback did not withhold a release, it REMOVED the guard that holds one: the `delivered` face's first conjunct
+is `!lanes.wipColumns.has(column)`, so an empty set is vacuously true, and a holder standing in a WIP lane with
+concrete delivery and no persisted checkout released its waiter. That is the exact inversion of the rule
+RUFU-469 was written to install.
+
+This case is the ONLY place the fix can be shown red on the unfixed tree, because the substitution is invisible
+to any input the predicate can see: an empty WIP set is a legitimate fact about a board, and only the caller
+knows whether it observed one. Synchronization is the real lock, not a sleep — the holder transaction takes the
+per-task advisory lock and waits until `pg_locks` shows THIS key's contended wait, which is the proof that the
+reconciliation pass finished both pre-reads and is parked inside its own transaction. The competing marker then
+publishes atomically with the lock's release. The key match is exact (`classid`/`objid` are the unsigned high/low
+halves of the `hashtextextended` int8, widened through `oid`, the cast chain `advisory-locks.ts` documents), so a
+foreign advisory lock in this database cannot open the window early and turn this into a false green.
+
+The refusal's cost is one pass, and the case says so: the same pass still cancels the wait it CAN settle (the
+lane-free `reset` face, which proves the transaction ran and made progress), the next pass resolves the holder
+and refuses because the WIP lane is the truth, and the pass after that releases the moment the lane earns it.
+On the unfixed tree this case cannot pass: `clearedBlockerIds` names the late holder and the marker is gone.
+*/
+pgDescribe("a holder published inside the release transaction (RUFU-882)", () => {
+  it("keeps the wait for a holder the pass never resolved, and costs exactly one pass", async () => {
+    const store = h.store();
+    // The waiter's ORIGINAL holder is reset out from under it: `reset` reads no lane, so settling that episode
+    // is the witness that the raced pass executed its release loop rather than no-oping before it.
+    const original = await store.createTask({ description: "predecessor reset before the pass ran" });
+    const waiter = await store.createTask({ description: "waiter whose marker is republished mid-pass" });
+    await h.layer().db.execute(sql`UPDATE project.tasks SET "column"='todo' WHERE id=${waiter.id}`);
+    await store.transitionQueuedEpisode(waiter.id, {
+      signature: `file-scope:${original.id}`,
+      blockedBy: null,
+      overlapBlockedBy: original.id,
+      action: `File-scope overlap: waiting for lease held by ${original.id}`,
+    });
+    await store.resetTaskPublication(original.id, "todo");
+
+    // The late holder: concrete delivery, no checkout, standing in a WIP lane. Resolved, it refuses; unresolved
+    // on the unfixed tree, it releases. It exists BEFORE the race and is simply never named to the pass.
+    const late = await store.createTask({ description: "holder published inside the window" });
+    await store.updateTask(late.id, {
+      mergedAt: "2026-11-24T10:00:00.000Z",
+      mergeDetails: {
+        mergeConfirmed: true,
+        commitSha: "f00dfeed12345678",
+        landedFiles: ["packages/core/src/task-store/overlap-wait-reconciliation.ts"],
+        mergeTargetBranch: "main",
+      },
+      worktree: null,
+    } as never);
+    await h.layer().db.execute(sql`UPDATE project.tasks SET "column"='in-progress' WHERE id=${late.id}`);
+    await store.updateSettings({ autoMerge: true, globalPause: false, enginePaused: false });
+
+    const lockKey = taskAdvisoryLockKey(h.layer().projectId, waiter.id);
+    const admin = h.adminSql();
+    /** A contended wait on THIS key: the pass is past its pre-reads and parked inside its own transaction. */
+    const passIsParkedAtTheLock = async () => (await admin`
+      SELECT 1 FROM pg_locks l
+       WHERE l.locktype = 'advisory' AND NOT l.granted
+         AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+         AND l.classid::oid::bigint = ((hashtextextended(${lockKey}, 0)::bigint >> 32) & 4294967295)
+         AND l.objid::oid::bigint   =  (hashtextextended(${lockKey}, 0)::bigint & 4294967295)
+       LIMIT 1`).length > 0;
+
+    let releaseWindow!: () => void;
+    const windowEntered = new Promise<void>((resolve) => { releaseWindow = resolve; });
+    const competingWriter = h.layer().transactionImmediate(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`);
+      await windowEntered;
+      await tx.execute(sql`UPDATE project.tasks SET "overlap_blocked_by"=${late.id}, "status"='queued' WHERE id=${waiter.id}`);
+      const [seen] = await tx.select({ marker: schema.project.tasks.overlapBlockedBy })
+        .from(schema.project.tasks).where(eq(schema.project.tasks.id, waiter.id));
+      // A write that matched nothing under this connection's project context would silently leave the pass a
+      // resolved holder and this case green for the wrong reason. Refuse that shape here, not in an assertion.
+      if (seen?.marker !== late.id) throw new Error("the competing marker did not land on the waiter row");
+    });
+
+    try {
+      const reconciliation = store.reconcileTaskOverlapWaits(waiter.id);
+      for (let attempt = 0; attempt < 400; attempt += 1) {
+        if (await passIsParkedAtTheLock()) break;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      releaseWindow();
+      const raced = await reconciliation;
+      await competingWriter;
+
+      // The pass ran its loop, settled the one episode its vocabulary allowed, and refused to reason at all
+      // about a holder it had never read: no release face, and both admission gates stay shut.
+      expect(raced).toMatchObject({ cancelledCount: 1, clearedBlockerIds: [] });
+      const held = await store.getTask(waiter.id);
+      expect(held.overlapBlockedBy).toBe(late.id);
+      expect(held.status).toBe("queued");
+
+      // Cost of the refusal: one pass. Resolved now, the same holder is refused because its WIP lane is the
+      // truth — a correct refusal, not a freeze — and it releases the moment its real lane earns it.
+      expect(await store.reconcileTaskOverlapWaits(waiter.id)).toMatchObject({ clearedBlockerIds: [] });
+      expect((await store.getTask(waiter.id)).overlapBlockedBy).toBe(late.id);
+
+      await h.layer().db.execute(sql`UPDATE project.tasks SET "column"='in-review' WHERE id=${late.id}`);
+      expect((await store.reconcileTaskOverlapWaits(waiter.id)).clearedBlockerIds).toContain(late.id);
+      const released = await store.getTask(waiter.id);
+      expect(released.overlapBlockedBy ?? null).toBeNull();
+      expect(released.status ?? null).toBeNull();
+    } finally {
+      releaseWindow();
+      await competingWriter.catch(() => undefined);
+    }
   });
 });

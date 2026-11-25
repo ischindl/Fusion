@@ -18,6 +18,10 @@ The two lane sets the release decision reasons over, passed as ONE bag so a call
 complete lanes it already had and silently omit the WIP lanes the new face refuses on. Every existing
 caller passed `completeColumns` positionally; widening it here is what forces both to resolve the WIP
 lanes for the same holder rather than defaulting to an empty set, which would release a live lease.
+
+THE PARAMETER IS `OverlapReleaseLanes | undefined` (RUFU-882, see the block below the interface): absent means
+this caller never resolved the holder's vocabulary and the lane faces refuse. It stays a REQUIRED positional
+argument rather than an optional one, so no call site can quietly stop supplying it.
 */
 export interface OverlapReleaseLanes {
   /** Lanes that end the predecessor's obligation outright (the `complete` face). */
@@ -25,6 +29,51 @@ export interface OverlapReleaseLanes {
   /** Lanes that treat the predecessor as still executing regardless of its checkout (the `delivered` face). */
   wipColumns: ReadonlySet<string>;
 }
+
+/*
+FNXC:OverlapWaitRelease 2026-11-25-15:03 (RUFU-882 — an unresolved lane bag is fail-OPEN, not merely unknown):
+THE INVARIANT: "I could not resolve this holder's lane vocabulary" is not the same fact as "this board declares
+no such lane". The first refuses every face that reasons over lanes (`complete`, `delivered`, `vacant`); the
+second is an honest answer and behaves exactly as it always has. A caller that resolved nothing passes ABSENT
+(`undefined`), never a bag of empty sets.
+
+WHY THE DIRECTION MATTERS MORE HERE THAN AT `completeColumns`. Both lane conjuncts read `.has(column)`, but they
+fail in opposite directions. An empty `completeColumns` withholds a release — that was RUFU-341's freeze, and the
+legacy floor in `resolveTaskCompleteColumns` answers it. An empty `wipColumns` DELETES A GUARD: the `delivered`
+face's first conjunct is `!lanes.wipColumns.has(...)`, so an empty set makes it vacuously true, and a holder
+concretely delivered with no persisted checkout — the final-merge window — releases while it is standing in a
+WIP lane. That is the exact inversion of this face's own contract ("Admission treats WIP as active by column
+role regardless of checkout", the first conjunct of `delivered` documented below), and it admits a waiter whose
+predecessor is still working.
+
+WHY THE CALLER COULD EVER HAVE NOTHING: the reconciliation seam builds its holder set BEFORE the transaction
+(`store.listTaskOverlapWaits` + `store.getTask`), while both release call sites key their lookup on ids read
+INSIDE it (`row.blockerTaskId`, then `current[key]`). `transitionQueuedEpisode` takes the same per-task advisory
+lock and can publish a new holder id into that window, and the final compare-and-set fences on the in-transaction
+row, so that id was never pre-read. The bag for an id nobody read is therefore absent by construction, and an
+empty set was a fact this pass never observed.
+
+THE REJECTED ALTERNATIVE, rejected on evidence rather than taste: resolve the miss inside `transactionImmediate`
+instead. `resolveTaskWipColumns` / `resolveTaskCompleteColumns` read through `store`, not through `tx`, so
+resolving inside the release transaction means taking a SECOND pool connection while the per-task advisory lock
+and that transaction are both open. `DEFAULT_POOL_MAX` is 3, and RUFU-453 measured what contends for those same
+slots (1993 ms of pure slot-wait for an idle audit INSERT). A fix that can exhaust the connection pool to avoid
+one delayed pass trades a wedge for a worse one, and it would put a lane read inside the very lock window that
+RUFU-1043 moved the liveness read INTO this transaction to close.
+
+IN-FILE AGREEMENT, not a new decision: `OverlapReleaseLiveness.holderLaneCannotDeliver` already encodes this
+rule one argument over — RUFU-1043 documents that `resolveTaskLifecycleColumns` returning `undefined` is mapped
+to "cannot answer", never to "no delivering lane", because RUFU-341 records that a missing lane answer has three
+causes and only one of them means absence. This block extends that existing decision from the lifecycle read to
+the lane bag; it does not invent a second policy.
+
+THE COST, stated honestly because refusing too eagerly is RUFU-341 pointed the other way: a refusal costs AT MOST
+ONE reconciliation pass. The next pass pre-reads the rows this pass just saw, so `refs` names the holder and the
+bag resolves from the board's real vocabulary, and the release happens on that pass if the holder's real state
+earns it. Nothing here retries, widens a timeout, or adds a face. `overlap-wait-release-lane-resolution.test.ts`
+pins the decision table; the PG case in `overlap-wait-release-delivered-faces.pg.test.ts` pins the staleness
+window and its anti-freeze companion, because a refusal that never resolves is the freeze this family removed.
+*/
 
 /*
 FNXC:OverlapWaitRelease 2026-11-04-02:10 (RUFU-373):
@@ -115,7 +164,7 @@ export interface OverlapReleaseLiveness {
 export function overlapPredecessorRelease(
   episode: Pick<TaskOverlapWait, "observedAt" | "observation">,
   blocker: Task | undefined,
-  lanes: OverlapReleaseLanes,
+  lanes: OverlapReleaseLanes | undefined,
   liveness: OverlapReleaseLiveness = {},
 ): OverlapPredecessorRelease | undefined {
   if (typeof episode.observation?.blockerResetAt === "string") return "reset";
@@ -124,6 +173,14 @@ export function overlapPredecessorRelease(
   if ((blocker.log ?? []).some((entry) => Date.parse(entry.timestamp) > Date.parse(episode.observedAt)
     && /^Reset replaced the original description/.test(entry.action))) return "reset";
   if (blocker.deletedAt) return "deleted";
+  /*
+  FNXC:OverlapWaitRelease 2026-11-25-15:03 (RUFU-882 — an unresolved bag refuses the lane faces):
+  Everything below reads a lane set, so a caller that never resolved this holder's vocabulary stops here. The
+  three faces above answer from the episode and the holder row alone and keep their exact order; the cost of
+  stopping is one reconciliation pass, because the next pass resolves the bag (see the block on
+  `OverlapReleaseLanes` for why an empty set was never a safe substitute).
+  */
+  if (!lanes) return undefined;
   if (lanes.completeColumns.has(blocker.column)) return "complete";
   /*
   FNXC:OverlapWaitRelease 2026-11-04-10:00 (RUFU-469):

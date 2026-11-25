@@ -94,3 +94,29 @@ describe("overlapPredecessorRelease — vacant holder face", () => {
       holder({}), LANES, VACANT)).toBe("reset");
   });
 });
+
+/*
+FNXC:OverlapWaitRelease 2026-11-25-15:03 (RUFU-882 — `vacant` is a lane face too):
+Every `vacant` conjunct reads a lane set, so the face cannot speak about a holder whose vocabulary the caller
+never resolved. Handing it an empty bag made the WIP conjunct vacuously true and released a holder standing in a
+WIP lane — the identical fail-open the `delivered` face carried, one face later. The full decision table is
+`overlap-wait-release-lane-resolution.test.ts`; these rows keep the invariant adjacent to the face's own suite,
+and the lane-free faces (`missing`, `deleted`, `reset`) keep answering ahead of the guard.
+*/
+describe("overlapPredecessorRelease — an unresolved lane bag refuses the vacant face (RUFU-882)", () => {
+  it("releases nothing for the holder shape a resolved board releases", () => {
+    expect(overlapPredecessorRelease(episode, holder({}), undefined, VACANT)).toBeUndefined();
+  });
+
+  it("refuses a holder resting in a WIP lane rather than guessing that no WIP lane exists", () => {
+    expect(overlapPredecessorRelease(episode, holder({ column: "in-progress" }), undefined, VACANT)).toBeUndefined();
+  });
+
+  it("keeps the faces that read no lanes answering ahead of the guard", () => {
+    expect(overlapPredecessorRelease(episode, undefined, undefined)).toBe("missing");
+    expect(overlapPredecessorRelease(episode, holder({ deletedAt: "2026-11-17T00:00:00.000Z" }), undefined))
+      .toBe("deleted");
+    expect(overlapPredecessorRelease({ ...episode, observation: { blockerResetAt: "2026-11-17T00:00:00.000Z" } },
+      holder({}), undefined, VACANT)).toBe("reset");
+  });
+});
