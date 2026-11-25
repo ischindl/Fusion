@@ -17,6 +17,7 @@ what a refusing branch already held; this file pins the second slice's rules at 
 */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Task } from "@fusion/core";
+import { WIP_ADMISSION_STALL_METADATA_KEY, WIP_ADMISSION_STALL_REFRESH_FLOOR_MS, wipAdmissionCountsDisproveFullness } from "@fusion/core";
 import { TaskExecutor } from "../executor.js";
 import { WorkflowGraphTaskRunner } from "../workflows/workflow-graph-task-runner.js";
 import { resetWorkflowRunSuspendedNoticeState } from "../executor/run-suspended-notice.js";
@@ -361,5 +362,116 @@ describe("task:workflow-run-suspended — every capacity-bearing row answers the
     await executor.executeWorkflowGraph(first.task);
 
     expect(first.rows()).toHaveLength(1);
+  });
+});
+
+/*
+FNXC:WipAdmissionSampleConsistency 2026-11-23-09:25 (RUFU-942):
+Surface 2 of three. This row is the only one of the three that reads its numbers from TWO sources: the raw
+refusal triple rides straight from the suspension, while `stallCode`/`stallPoolId` ride from the episode the
+writer just accepted. RUFU-524 is exactly what that split costs once the writer lets a claim survive a
+refresh its own counts refute — one object carrying `stallCode: "downstream-full"` beside
+`capacityOccupants: 1, capacityLimit: 4`, i.e. "the pool is out of slots" next to the arithmetic that
+contradicts it, in the store an operator queries when the card face reads wrong.
+
+So the rule is asserted on the row the emit site assembles, not only on the shared sentence: this row is
+where the two sources meet, and a fix that only softened the copy would leave the pairing queryable here.
+The exhaustion codes are spelled out below rather than imported from the shared table on purpose — a fix
+that narrowed that table must not be able to make this assertion vacuous.
+*/
+const POOL_EXHAUSTION_STALL_CODES = ["downstream-full", "column-capacity"];
+
+/** The pairing this card removes: a claim that the pool is out of slots, beside room in it. */
+function expectNoUnprovenExhaustion(meta: Record<string, unknown>) {
+  if (!POOL_EXHAUSTION_STALL_CODES.includes(String(meta.stallCode))) return;
+  expect(wipAdmissionCountsDisproveFullness(meta.capacityOccupants as number | undefined, meta.capacityLimit as number | undefined)).toBe(false);
+}
+
+describe("task:workflow-run-suspended — the stall code is re-proved by the sample that reports it", () => {
+  beforeEach(() => {
+    resetWorkflowRunSuspendedNoticeState();
+    vi.useRealTimers();
+  });
+
+  function suspensionFor(
+    park: Record<string, unknown>,
+    capacity: { column: string; occupants: number; limit: number },
+  ) {
+    return {
+      nodeId: "start",
+      reason: "capacity",
+      fromColumn: "todo",
+      toColumn: "in-progress",
+      source: "column-capacity",
+      capacity,
+      park: { eligible: true, ...park },
+    };
+  }
+
+  it("keeps the exhaustion code while the pool that refusal counted really is full", async () => {
+    const h = harness(suspensionFor(
+      { code: "downstream-full", poolId: "WF-001", occupants: 2, limit: 2 },
+      { column: "in-progress", occupants: 2, limit: 2 },
+    ));
+
+    await new TaskExecutor(h.store, REPO).executeWorkflowGraph(h.task);
+
+    const meta = h.rows()[0].metadata;
+    expect(meta.stallCode).toBe("downstream-full");
+    expect(meta.capacityOccupants).toBe(2);
+    expectNoUnprovenExhaustion(meta);
+  });
+
+  it("never carries the previous pass's exhaustion code onto the row that reports the freed pool", async () => {
+    const h = harness(suspensionFor(
+      { code: "downstream-full", poolId: "WF-001", occupants: 1, limit: 1 },
+      { column: "in-progress", occupants: 1, limit: 1 },
+    ));
+    const executor = new TaskExecutor(h.store, REPO);
+    await executor.executeWorkflowGraph(h.task);
+
+    const first = h.rows()[0].metadata;
+    expect(first.stallCode).toBe("downstream-full");
+    /*
+    The card now carries the episode that write accepted — the same bytes a later pass reads back — moved
+    past the refresh floor so the next pass is a real record rather than the suppressed repeat RUFU-393
+    bounds. `firstAt` stays where the first pass put it: aging the episode is what a floor's passing looks
+    like, and the storm bound is exactly what this fix must not disturb.
+    */
+    const patch = (h.store.updateTask.mock.calls as any[][])
+      .map((call) => call[1])
+      .find((p) => p?.sourceMetadataPatch?.[WIP_ADMISSION_STALL_METADATA_KEY]);
+    expect(patch).toBeDefined();
+    const carried = patch.sourceMetadataPatch[WIP_ADMISSION_STALL_METADATA_KEY];
+    (h.task as any).sourceMetadata = {
+      ...(h.task as any).sourceMetadata,
+      [WIP_ADMISSION_STALL_METADATA_KEY]: {
+        ...carried,
+        lastAt: new Date(Date.now() - WIP_ADMISSION_STALL_REFRESH_FLOOR_MS - 60_000).toISOString(),
+      },
+    };
+
+    // The next pass over the same card: a slot freed, so the crossing is still refused but the pool is not full.
+    vi.mocked(WorkflowGraphTaskRunner.prototype.run).mockResolvedValue({
+      disposition: "suspended",
+      outcome: "failure",
+      visitedNodeIds: [],
+      suspension: suspensionFor(
+        { code: "move-rejected-or-no-slot", poolId: "WF-001", occupants: 1, limit: 4 },
+        { column: "in-progress", occupants: 1, limit: 4 },
+      ),
+    } as any);
+    await executor.executeWorkflowGraph(h.task);
+
+    expect(h.rows()).toHaveLength(2);
+    const second = h.rows()[1].metadata;
+    expect(second.stallCode).toBe("move-rejected-or-no-slot");
+    expect(second.capacityOccupants).toBe(1);
+    expect(second.capacityLimit).toBe(4);
+    expectNoUnprovenExhaustion(second);
+    // A label change and nothing else: the episode keeps its age, its count, and its pool identity.
+    expect(second.stallFirstAt).toBe(first.stallFirstAt);
+    expect(second.stallCount).toBe(2);
+    expect(second.stallPoolId).toBe("WF-001");
   });
 });

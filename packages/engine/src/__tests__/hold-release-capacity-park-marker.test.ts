@@ -308,6 +308,97 @@ describe("hold/release sweep publishes the withheld crossing onto the card", () 
     expect(deferred).toBeUndefined();
   });
 
+  /*
+  FNXC:WipAdmissionSampleConsistency 2026-11-23-07:55 (RUFU-942):
+  Two consecutive passes over ONE card must not hand the operator a label from one and counts from the other.
+  `capacityFactsByTaskId` is rewritten by every pass that enters the capacity branch, while the episode's gate
+  code was inherited through `moreSpecificWipAdmissionGate` — so a pass that measured room and was refused by
+  the in-transaction move published rank-4 `downstream-full` beside its own below-limit sample. Measured on
+  RUFU-524: `code: "downstream-full"` with `occupants: 1`, `limit: 4`, rendering "The WF-001 limit of 4 is full
+  (1 in use)". Pass 1 here is the honest full pool (acceptance 4 — its assertions are the ones above, byte
+  identical); pass 2 is the freed pool, and the pair is what the writer must never publish.
+  */
+  it("never pairs a freed pool's counts with the earlier pass's exhaustion label", async () => {
+    vi.spyOn(schedulerLog, "log").mockImplementation(() => {});
+    const contender = task({ id: "READY", column: "todo" });
+    const liveOccupant = task({ id: "LIVE", column: "in-progress" });
+    // Pass 1 really is full: one slot, one live occupant. Pass 2 raises the limit, so the same occupant is 1 of 4.
+    const settings: Record<string, unknown> = { maxConcurrent: 1 };
+    const harness = storeWith([contender, liveOccupant], singleWipIr(), settings, false);
+    const time = clock();
+
+    const first = await runHoldReleaseSweep(harness.store, { now: time.now });
+    expect(first.held).toContainEqual({ taskId: "READY", reason: "downstream-full" });
+    const firstEpisode = episodeOf(harness)!;
+    expect(firstEpisode).toMatchObject({ code: "downstream-full", poolId: WF, occupants: 1, limit: 1 });
+    const historyThroughPassOne = harness.history.length;
+
+    settings.maxConcurrent = 4;
+    time.advance(WIP_ADMISSION_STALL_REFRESH_FLOOR_MS);
+    const second = await runHoldReleaseSweep(harness.store, { now: time.now });
+
+    expect(second.held).toContainEqual({ taskId: "READY", reason: "move-rejected-or-no-slot" });
+    const published = episodeOf(harness)!;
+    // The arm THIS pass measured, with THIS pass's numbers — never the older, sharper exhaustion claim.
+    expect(published).toMatchObject({ code: "move-rejected-or-no-slot", poolId: WF, occupants: 1, limit: 4 });
+    expect(String(published.code)).not.toBe("downstream-full");
+    // Relabelling is not a new wait: the identity, the age and the storm bound all carry over.
+    expect(published.signature).toBe(firstEpisode.signature);
+    expect(published.firstAt).toBe(firstEpisode.firstAt);
+    expect(Number(published.stallCount)).toBe(Number(firstEpisode.stallCount) + 1);
+
+    // Surface 2 of 3: the History line for pass 2 alone. `awaiting-planning` deliberately publishes no History
+    // line, so this is the only arm at this seam that can show the rendered pair.
+    const passTwoHistory = harness.history.slice(historyThroughPassOne).join("\n");
+    expect(passTwoHistory).toContain("move-rejected-or-no-slot");
+    expect(passTwoHistory).not.toContain("downstream-full");
+  });
+
+  /*
+  FNXC:WipAdmissionSampleConsistency 2026-11-23-07:55 (RUFU-942):
+  The stale label was not only cosmetic — `wipAdmissionParkDefersGraphEntry` reads `episode.code`, so a card
+  whose real arm was `awaiting-planning` but whose inherited label still said `downstream-full` matched no
+  in-lane remedy and had its planning dispatch dropped: the RUFU-393 code-review P0 freeze, re-entered through
+  the label instead of the gate. Pre-change this case is RED on both halves: the published code is
+  `downstream-full` and the deferral is non-undefined.
+  */
+  it("keeps the planning dispatch of a card whose freed-pool pass measured a planning wait, not a full pool", async () => {
+    vi.spyOn(schedulerLog, "log").mockImplementation(() => {});
+    // `needs-replan` is the readiness arm `awaiting-planning:needs-replan`, reached only once capacity clears.
+    const contender = task({ id: "READY", column: "todo", status: "needs-replan" });
+    const liveOccupant = task({ id: "LIVE", column: "in-progress" });
+    const settings: Record<string, unknown> = { maxConcurrent: 1 };
+    // No work items: the in-lane probe answers "nothing to run", so ONLY the gate code can spare this dispatch.
+    const harness = storeWith([contender, liveOccupant], singleWipIr(), settings, true);
+    const time = clock();
+
+    const first = await runHoldReleaseSweep(harness.store, { now: time.now });
+    expect(first.held).toContainEqual({ taskId: "READY", reason: "downstream-full" });
+
+    settings.maxConcurrent = 4;
+    time.advance(WIP_ADMISSION_STALL_REFRESH_FLOOR_MS);
+    const second = await runHoldReleaseSweep(harness.store, { now: time.now });
+
+    expect(second.held.some((held) => held.taskId === "READY" && String(held.reason).startsWith("awaiting-planning"))).toBe(true);
+    const published = episodeOf(harness)!;
+    /*
+    FNXC:WipAdmissionSampleConsistency 2026-11-25-13:49 (RUFU-942 ∩ RUFU-1059):
+    The label is this pass's own measurement; the numbers are deliberately ABSENT. RUFU-1059's ownership
+    table stores an occupancy only for the arm that measured the pool, and a readiness gate refused the
+    crossing before any pool verdict, so the honest record here is `awaiting-planning` with no counts at all
+    (RUFU-372: an absent count means no pool was asked by this verdict, never an empty pool). The sample
+    still did its work — it is what refuted the inherited `downstream-full` at the ONE writer — it just may
+    not travel with a label that did not measure it. The load-bearing claim below is unchanged: the stale
+    exhaustion label is gone, so the planning dispatch is not deferred.
+    */
+    expect(published).toMatchObject({ code: "awaiting-planning" });
+    expect(published).not.toHaveProperty("occupants");
+    expect(published).not.toHaveProperty("limit");
+
+    const deferred = await wipAdmissionParkDefersGraphEntry(contender, wipAdmissionInLaneWorkProbe(harness.store), time.now());
+    expect(deferred).toBeUndefined();
+  });
+
   it("defers the same verdict once the card's only unfinished work is the crossing itself", async () => {
     vi.spyOn(schedulerLog, "log").mockImplementation(() => {});
     const contender = task({ id: "READY", column: "todo" });

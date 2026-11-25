@@ -36,7 +36,6 @@ import {
   clearWipAdmissionStallPatch,
   formatWipAdmissionStallWait,
   isWipRefusalGate,
-  wipAdmissionCountsAreOwn,
   readWipAdmissionStallEpisode,
   resolveWorkflowIrForTask,
   WIP_ADMISSION_STALL_METADATA_KEY,
@@ -372,6 +371,18 @@ export interface WipAdmissionParkContext {
   accepted episode write as the counts, so the audit row, the History line, and the card-face notice all
   describe the same instant — three surfaces, one measurement, which is what stops them disagreeing the
   way three separate reads did during the incident.
+
+  FNXC:WipAdmissionSampleConsistency 2026-11-23-08:10 (RUFU-942): "the ONE snapshot that measured the
+  refusal" is now enforced rather than merely asserted. Two producers reach this context — the hold/release
+  sweep, which forwards its real `poolId`/`occupants`/`limit`, and the graph's suspended arm, which may
+  forward no counts at all — and RUFU-393 let the sweep's sharper label be inherited across a refresh. That
+  pair of rules put an inherited `downstream-full` next to a later pass's `occupants: 1, limit: 4` on one
+  record (measured on RUFU-524). The reconciliation lives in the ONE writer, `wipAdmissionStallWrite`:
+  a code this pass did not measure is published only while this pass's own counts still support it. Neither
+  producer nor any renderer may re-implement that check — a per-surface guard is the second-authority
+  defect RUFU-372 removed. A fact-less witness is not a refutation (RUFU-372 honest absence), which is why
+  the graph arm's missing counts keep the ratchet instead of dulling the label; an exhaustion claim that
+  arrives with NO counts at all is RUFU-853's surface, deliberately not this one.
   */
   heldBy?: string[];
   oldestHolderAgeMs?: number;
@@ -572,8 +583,8 @@ export async function publishWipAdmissionHold(
     `gate` and `heldBy` are the refusal seam's own report; `poolId`/`occupants`/`limit` are the release
     sweep's pool measurement. They arrive on the SAME call and must never be conflated: the measured defect
     was a file-scope-lease refusal published with the pool's occupancy stapled to it. Callers pass what they
-    measured; `wipAdmissionCountsAreOwn` below decides what may be stored, so a named-gate refusal never
-    carries a pool count whoever published it.
+    measured; core's `wipAdmissionCountsAreOwn` — asked by the ONE writer, `wipAdmissionStallWrite` — decides
+    what may be stored, so a named-gate refusal never carries a pool count whoever published it.
     */
     gate?: TaskWipRefusalGate;
     heldBy?: string[];
@@ -585,14 +596,18 @@ export async function publishWipAdmissionHold(
   // The gate rides the held reason (`reservation-gate-refused:<gate>`), so it is parsed rather than trusted.
   const parsedGate = wipRefusalGateFromHeldReason(observation.heldReason);
   /*
-  FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
-  The refusal's own numbers are filtered HERE rather than at each caller, because "does this occupancy belong
-  to this verdict?" is one question with one answer, and the answer is core's `wipAdmissionCountsAreOwn` — the
-  same predicate the core writer asks before it stores anything. Callers therefore pass whatever they measured
-  and this decides what may be stored, which is what keeps a future publish site from re-inventing the
-  conflation: a gate-named refusal cannot carry a pool count no matter which arm published it.
+  FNXC:WipAdmissionSampleConsistency 2026-11-25-13:49 (RUFU-942):
+  The measured triple is forwarded RAW, and only core's writer filters it. RUFU-1059 first filtered it here as
+  well as at the store boundary, and the duplicate was load-bearing in the wrong direction: the two rules that
+  read those numbers live in `wipAdmissionStallWrite` — the RUFU-1059 ownership predicate that decides whether
+  an occupancy may be STORED, and the RUFU-942 sample-consistency predicate that decides whether an inherited
+  exhaustion label may be PUBLISHED — so a pass that measured `1 of 4` and was refused by a readiness gate
+  reached the writer with no numbers at all, could not refute its own stale `downstream-full`, and kept its
+  dispatch deferred. The publication site therefore reports what it observed; the ONE writer decides what the
+  record keeps. Stored content is unchanged for every arm RUFU-1059 covers, because the writer asks the same
+  predicate on the same inputs — what changes is only that a measurement is no longer discarded before the
+  label rule can see it.
   */
-  const countsAreOwn = wipAdmissionCountsAreOwn(code, parsedGate);
   await recordWipAdmissionPark(
     store,
     task,
@@ -602,9 +617,9 @@ export async function publishWipAdmissionHold(
       fromColumn: observation.fromColumn,
       toColumn: observation.toColumn,
       // The pool identity is a claim about WHO refused, so it travels under the same predicate as the counts.
-      ...(countsAreOwn && observation.poolId !== undefined ? { poolId: observation.poolId } : {}),
-      ...(countsAreOwn && observation.occupants !== undefined ? { occupants: observation.occupants } : {}),
-      ...(countsAreOwn && observation.limit !== undefined ? { limit: observation.limit } : {}),
+      ...(observation.poolId !== undefined ? { poolId: observation.poolId } : {}),
+      ...(observation.occupants !== undefined ? { occupants: observation.occupants } : {}),
+      ...(observation.limit !== undefined ? { limit: observation.limit } : {}),
       ...(observation.heldBy !== undefined ? { heldBy: observation.heldBy } : {}),
       ...(parsedGate !== undefined ? { gate: parsedGate } : {}),
     },

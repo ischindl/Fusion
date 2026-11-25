@@ -2702,9 +2702,10 @@ export async function runHoldReleaseSweep(
       case, a file-scope-lease refusal published with `occupants: 3, limit: 10` beside it, numbers that
       disprove the label they travelled under.
 
-      The pool triple is therefore passed through whenever this pass measured one, and `publishWipAdmissionHold`
-      refuses it for any named-gate refusal — the ownership rule is core's `wipAdmissionCountsAreOwn`, asked at
-      the store boundary rather than here, so a publish site added later cannot re-invent the conflation. What
+      The pool triple is therefore passed through whenever this pass measured one, and the ONE writer refuses
+      it for any named-gate refusal — the ownership rule is core's `wipAdmissionCountsAreOwn`, asked at the
+      store boundary rather than here, so a publish site added later cannot re-invent the conflation and a
+      measurement is never discarded before the writer's own label rule has seen it (RUFU-942). What
       this loop does attach for a named gate is that gate's OWN holder set, when the refusing branch could name
       one; see `WipReservationRefusal` for why no counts travel from the seam even from the gate that holds them.
       An unnamed `move-rejected-or-no-slot` keeps the pool facts, because on that path the sweep's own capacity

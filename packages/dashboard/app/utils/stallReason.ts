@@ -12,6 +12,7 @@ import {
   OPERATOR_CLOSURE_MESSAGE,
   PAUSE_REASON_LABELS,
   readWipAdmissionStallEpisode,
+  wipAdmissionCountsDisproveFullness,
 } from "@fusion/core";
 import { elapsedSinceMs } from "./dataFreshness";
 /*
@@ -967,13 +968,27 @@ function capacityGateFactsSentence(
   if (!hasCapacityFacts(facts)) return undefined;
 
   const parts: string[] = [];
-  parts.push(
-    limit === undefined
-      ? t("stall.wip-admission-throttled.facts.noLimit", "No capacity pool was consulted for this wait.")
-      : occupants === undefined
-        ? t("stall.wip-admission-throttled.facts.limitOnly", "The {{pool}} limit of {{limit}} is full.", { pool: poolId ?? "work-in-progress", limit })
-        : t("stall.wip-admission-throttled.facts.fill", "The {{pool}} limit of {{limit}} is full ({{used}} in use).", { pool: poolId ?? "work-in-progress", limit, used: occupants }),
-  );
+  /*
+  FNXC:WipAdmissionSampleConsistency 2026-11-23-09:00 (RUFU-942):
+  Both fullness sentences say "is full", so both are spoken only while the two numbers on the row leave that
+  reading open. RUFU-524 is what an unguarded one reads as: "The WF-001 limit of 4 is full (1 in use)" — the
+  second clause refuting the first, on the surface operators actually watch, because an exhaustion label
+  inherited across a refresh was rendered beside the next pass's counts. Step 1 makes that pairing
+  unproducible at the writer; this is the second half of the rule, and the ORDER is the point: a renderer
+  that refused the pairing instead of the writer would leave the lie in the durable episode, the History
+  line, and run-audit, and only the chip would be honest. It re-uses the writer's own arithmetic and never
+  re-derives which gate bound (RUFU-372), and an unreported count disproves nothing, so `facts.limitOnly`
+  and the `capacityPoolId: null` / counts-absent sentences are untouched.
+  */
+  if (!wipAdmissionCountsDisproveFullness(occupants, limit)) {
+    parts.push(
+      limit === undefined
+        ? t("stall.wip-admission-throttled.facts.noLimit", "No capacity pool was consulted for this wait.")
+        : occupants === undefined
+          ? t("stall.wip-admission-throttled.facts.limitOnly", "The {{pool}} limit of {{limit}} is full.", { pool: poolId ?? "work-in-progress", limit })
+          : t("stall.wip-admission-throttled.facts.fill", "The {{pool}} limit of {{limit}} is full ({{used}} in use).", { pool: poolId ?? "work-in-progress", limit, used: occupants }),
+    );
+  }
   if (heldBy === undefined) {
     parts.push(t("stall.wip-admission-throttled.facts.holdersUnrecorded", "Holders are not recorded."));
   } else if (heldBy.length === 0) {

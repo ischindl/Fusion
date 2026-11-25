@@ -470,14 +470,25 @@ describe("hold/release sweep stops re-paying for a move-rejected-or-no-slot refu
       // The bound engages DESPITE the rank-4 label. A `code`-keyed design reserves again here.
       expect(harness.reserveCalls).toHaveLength(1);
 
-      // And the label stays rank-4 across a REFRESH that was really earned by a codeless refusal, which is
-      // what proves the code-keyed design could never recover on its own, rather than merely starting wrong.
+      /*
+      FNXC:WipAdmissionSampleConsistency 2026-11-25-03:12 (RUFU-942):
+      THIS is the pass where the counter-proof earns its keep, and the counter-proof itself is unchanged: the
+      bound engaged at pass 2 while the ROW still read the pre-stamped rank-4 label (the clock starts at T0,
+      so passes 1 and 2 are inside the refresh floor and write nothing — a code-keyed design would have
+      declined to skip this card at exactly that pass). What RUFU-942 removed is the sentence BELOW that
+      assertion, which demanded the rank-4 claim SURVIVE the first accepted refresh. Its own sample read
+      `occupants: 0, limit: 4`, so the surviving label was the RUFU-524 defect written as a contract: an
+      exhaustion verdict beside the numbers that refute it. The honest expectation is now the arm this pass
+      actually measured, carried with this pass's real sample; the age and the repeat counter are untouched,
+      which is what proves the relabel is a label correction and not a restarted clock.
+      */
       time.advance(WIP_ADMISSION_STALL_REFRESH_FLOOR_MS - PASS_MS);
       await runHoldReleaseSweep(harness.store, harness.deps(time.now));
       expect(harness.reserveCalls).toHaveLength(2);
       const refreshed = episodeOf(harness.markerPatches.at(-1));
       expect(refreshed).toBeDefined();
-      expect(String(refreshed?.code)).toBe(sharpenedCode);
+      expect(String(refreshed?.code)).toBe("move-rejected-or-no-slot");
+      expect(refreshed).toMatchObject({ occupants: 0, limit: 4 });
     });
   }
 

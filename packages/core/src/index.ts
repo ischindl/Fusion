@@ -2342,6 +2342,7 @@ export {
   clearWipAdmissionStallPatch,
   wipAdmissionParkSignature,
   isWipAdmissionStallCode,
+  wipAdmissionCountsDisproveFullness,
   wipAdmissionStallAgeMs,
   wipAdmissionCountsAreOwn,
   WIP_ADMISSION_GATE_SPECIFICITY,

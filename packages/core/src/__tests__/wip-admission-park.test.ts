@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest";
 import type { Task } from "../types.js";
 import {
+  WIP_ADMISSION_POOL_EXHAUSTION_CODES,
   WIP_ADMISSION_STALL_ESCALATION_FLOOR_MS,
   WIP_ADMISSION_STALL_REFRESH_FLOOR_MS,
   clearWipAdmissionStallPatch,
   formatWipAdmissionStallWait,
+  wipAdmissionCountsAreOwn,
   readWipAdmissionStallEpisode,
   wipAdmissionParkSignature,
+  wipAdmissionPoolClaimProven,
+  wipAdmissionCountsDisproveFullness,
   wipAdmissionStallAgeMs,
   wipAdmissionStallWrite,
   type WipAdmissionStallObservation,
@@ -404,6 +408,150 @@ describe("deriveTaskStallReason — wip-admission-throttled", () => {
     });
     const stall = await deriveTaskStallReason(both, planningCtx);
     expect(stall?.code).toBe("wip-admission-throttled");
+  });
+});
+
+/*
+FNXC:WipAdmissionSampleConsistency 2026-11-23-06:30 (RUFU-942):
+The pair (gate label, occupancy counts) is rendered on three operator surfaces from ONE stored episode, so
+the two halves must come from ONE measurement. RUFU-393 froze the episode's IDENTITY (RUFU-442's flood bound)
+and let the gate label be SHARPENED in place so a lazy witness could not erase a measured one. What neither
+rule authorized was a sharpened label surviving into a sample that disproves it: on a refresh `code` was
+inherited while `poolId`/`occupants`/`limit` were replaced, so an "exhaustion" claim and the numbers that
+refute it landed in one record. Measured on RUFU-524 (project Fusion, 2026-11-10 ~20:01Z): `code:
+"downstream-full"` beside `occupants: 1, limit: 4`, which rendered on the card face as "The WF-001 limit of 4
+is full (1 in use)". These tests are the carriers for that symptom and are RED on the pre-change tree.
+*/
+describe("wipAdmissionStallWrite - an inherited claim is re-proved by the publishing sample", () => {
+  const t0 = Date.parse("2026-11-01T00:00:00.000Z");
+  const refresh = t0 + WIP_ADMISSION_STALL_REFRESH_FLOOR_MS;
+
+  /** Pass 1: the pool genuinely measured full, so the exhaustion label is that pass's own honest claim. */
+  function fullPoolEpisode() {
+    return wipAdmissionStallWrite(undefined, observation({
+      code: "downstream-full",
+      poolId: "WF-001",
+      occupants: 4,
+      limit: 4,
+    }), t0)!;
+  }
+
+  for (const arm of ["move-rejected-or-no-slot", "awaiting-planning", "awaiting-approval"] as const) {
+    it(`a ${arm} pass below the limit never inherits the exhaustion claim (RUFU-524 shape)`, () => {
+      const published = wipAdmissionStallWrite(fullPoolEpisode(), observation({
+        code: arm,
+        poolId: "WF-001",
+        occupants: 1,
+        limit: 4,
+      }), refresh)!;
+      expect(published.code).toBe(arm);
+      /*
+      FNXC:WipAdmissionSampleConsistency 2026-11-25-13:46 (RUFU-942 ∩ RUFU-1059):
+      What the record does with the sample is a SECOND rule with its own owner: RUFU-1059's
+      `wipAdmissionCountsAreOwn` publishes an occupancy only for the arm that measured the pool, so the two
+      readiness gates store the corrected label with NO numbers at all — a reading that is honest precisely
+      because the pair is absent (RUFU-372). The expectation is asked of that table instead of typed per arm,
+      so this stays a test of the relabel rule and never becomes a second copy of the ownership table.
+      Either way the card's own claim holds: the label is the arm the publishing pass measured.
+      */
+      if (wipAdmissionCountsAreOwn(arm, undefined)) {
+        expect(published.occupants).toBe(1);
+        expect(published.limit).toBe(4);
+      } else {
+        expect(published).not.toHaveProperty("occupants");
+        expect(published).not.toHaveProperty("limit");
+      }
+      // The label changed; the AGE did not. Relabelling must never restart the clock.
+      expect(published.firstAt).not.toBe(published.lastAt);
+    });
+  }
+
+  it("holds column-capacity to the same rule as downstream-full", () => {
+    const claimed = wipAdmissionStallWrite(undefined, observation({
+      code: "column-capacity",
+      poolId: "WF-001",
+      occupants: 4,
+      limit: 4,
+    }), t0)!;
+    const published = wipAdmissionStallWrite(claimed, observation({
+      code: "move-rejected-or-no-slot",
+      poolId: "WF-001",
+      occupants: 1,
+      limit: 4,
+    }), refresh)!;
+    expect(published.code).toBe("move-rejected-or-no-slot");
+    expect(published.occupants).toBe(1);
+  });
+
+  it("keeps the storm bound intact while relabelling: stallCount grows and firstAt is preserved", () => {
+    const first = fullPoolEpisode();
+    const published = wipAdmissionStallWrite(first, observation({
+      code: "move-rejected-or-no-slot",
+      poolId: "WF-001",
+      occupants: 1,
+      limit: 4,
+    }), refresh)!;
+    expect(published.stallCount).toBe(first.stallCount + 1);
+    expect(published.firstAt).toBe(first.firstAt);
+    expect(published.signature).toBe(first.signature);
+  });
+
+  it("a producer owns its own claim: a first write is published exactly as measured", () => {
+    const published = wipAdmissionStallWrite(undefined, observation({
+      code: "downstream-full",
+      poolId: "WF-001",
+      occupants: 1,
+      limit: 4,
+    }), t0)!;
+    expect(published.code).toBe("downstream-full");
+  });
+});
+
+describe("wipAdmissionPoolClaimProven", () => {
+  it("names exactly the two exhaustion gates as pool-exhaustion claims", () => {
+    expect([...WIP_ADMISSION_POOL_EXHAUSTION_CODES].sort()).toEqual(["column-capacity", "downstream-full"]);
+  });
+
+  it("is disproven only by finite numbers that fail occupants >= limit", () => {
+    expect(wipAdmissionPoolClaimProven("downstream-full", 4, 4)).toBe(true);
+    expect(wipAdmissionPoolClaimProven("column-capacity", 5, 4)).toBe(true);
+    expect(wipAdmissionPoolClaimProven("downstream-full", 1, 4)).toBe(false);
+    expect(wipAdmissionPoolClaimProven("column-capacity", 0, 0)).toBe(true);
+  });
+
+  it("treats absent or non-finite numbers as NOT disproven (RUFU-372 honest absence)", () => {
+    expect(wipAdmissionPoolClaimProven("downstream-full", undefined, undefined)).toBe(true);
+    expect(wipAdmissionPoolClaimProven("downstream-full", 1, undefined)).toBe(true);
+    expect(wipAdmissionPoolClaimProven("downstream-full", undefined, 4)).toBe(true);
+    expect(wipAdmissionPoolClaimProven("downstream-full", Number.NaN, 4)).toBe(true);
+    expect(wipAdmissionPoolClaimProven("downstream-full", Number.POSITIVE_INFINITY, 4)).toBe(true);
+  });
+
+  it("never questions a code that makes no exhaustion claim", () => {
+    for (const code of ["scheduler-seam", "awaiting-planning", "awaiting-approval", "move-rejected-or-no-slot",
+      "no-downstream-capacity-column", "capacity-rejection-without-facts", "plan-premise-unmet"] as const) {
+      expect(wipAdmissionPoolClaimProven(code, 0, 4)).toBe(true);
+    }
+  });
+
+  /*
+  FNXC:WipAdmissionSampleConsistency 2026-11-23-10:05 (RUFU-942):
+  The arithmetic is exported on its own because the card face is handed `capacityOccupants`/`capacityLimit`
+  without the gate that produced them and must ask the identical question. These two lines are the reason the
+  predicate is shared rather than restated: if either side ever grows its own branch, this fails here instead
+  of shipping a chip that contradicts the record it renders.
+  */
+  it("exposes the same arithmetic the renderer needs, and agrees with the gated claim every time", () => {
+    expect(wipAdmissionCountsDisproveFullness(1, 4)).toBe(true);
+    expect(wipAdmissionCountsDisproveFullness(4, 4)).toBe(false);
+    expect(wipAdmissionCountsDisproveFullness(5, 4)).toBe(false);
+    expect(wipAdmissionCountsDisproveFullness(undefined, 4)).toBe(false);
+    expect(wipAdmissionCountsDisproveFullness(1, undefined)).toBe(false);
+    expect(wipAdmissionCountsDisproveFullness(Number.NaN, 4)).toBe(false);
+
+    for (const [occupants, limit] of [[1, 4], [4, 4], [5, 4], [0, 0], [undefined, 4], [1, undefined], [Number.NaN, 4]] as const) {
+      expect(wipAdmissionPoolClaimProven("downstream-full", occupants, limit)).toBe(!wipAdmissionCountsDisproveFullness(occupants, limit));
+    }
   });
 });
 

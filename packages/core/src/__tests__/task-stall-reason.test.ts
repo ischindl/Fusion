@@ -43,7 +43,15 @@ be hidden behind a re-export.
 */
 import { WIP_ADMISSION_STALL_ESCALATION_FLOOR_MS } from "../tasks/wip-admission-park.js";
 import { PRE_MERGE_STEPS_NOT_RUN_BLOCKER, STALE_CONTENT_APPROVAL_BLOCKER } from "../merge/task-merge.js";
-import type { Task, WorkflowStepResult } from "../types.js";
+/*
+FNXC:WipAdmissionSampleConsistency 2026-11-23-09:55 (RUFU-942):
+The episode writer and the two gate sentences it chooses are asserted here too, because the stall this file
+derives is what the card face renders — a rule enforced only in the writer would still be publishable from
+here by any caller that handed this arm a hand-built episode.
+*/
+import { wipAdmissionStallWrite } from "../tasks/wip-admission-park.js";
+import { WIP_ADMISSION_DOWNSTREAM_FULL_STALL_REASON, WIP_ADMISSION_MOVE_REFUSED_STALL_REASON } from "../tasks/task-stall-reason.js";
+import { WIP_ADMISSION_STALL_METADATA_KEY, type Task, type WorkflowStepResult } from "../types.js";
 
 const NOW = Date.parse("2026-09-01T12:00:00.000Z");
 
@@ -918,5 +926,50 @@ describe("deriveTaskStallReason — withheld WIP admission crossing", () => {
       ctx({ resolveDependency: async (id) => ({ id, column: "in-progress" }) }),
     );
     expect(stall?.code).toBe("dependency-blocker");
+  });
+});
+
+/*
+FNXC:WipAdmissionSampleConsistency 2026-11-23-09:55 (RUFU-942):
+Surface 3 of three: the derivation every board read hydrates. The card chip and the run-audit row both render
+numbers this file assembled, so an unproven pairing that survived the writer would still reach an operator
+through here — which is why the rule is asserted on the derived stall and not only inside the writer.
+
+Two consecutive passes of the REAL writer produce the fixture rather than a hand-written episode, because
+that is the shape RUFU-524 actually had on a real card: a full pool on the first pass, a slot freed on the
+second, and one record that described both at once (gate `downstream-full` beside `1 of 4 slots held`).
+*/
+describe("deriveTaskStallReason — a WIP-admission gate claim is its own sample's", () => {
+  const OBSERVED = { nodeId: "hold-release-sweep", fromColumn: "hold", toColumn: "in-progress", poolId: "WF-001" };
+  const SIGNATURE = "capacity|hold->in-progress";
+
+  it("names the gate the freed pool measured, beside the counts of that same pass", async () => {
+    const full = wipAdmissionStallWrite(undefined, { ...OBSERVED, code: "downstream-full", signature: SIGNATURE, occupants: 2, limit: 2 }, NOW - 3 * 3_600_000)!;
+    const freed = wipAdmissionStallWrite(full, { ...OBSERVED, code: "move-rejected-or-no-slot", signature: SIGNATURE, occupants: 1, limit: 4 }, NOW - 2 * 3_600_000)!;
+
+    const stall = await deriveTaskStallReason(
+      planningTask({ column: "hold", sourceMetadata: { [WIP_ADMISSION_STALL_METADATA_KEY]: freed } }),
+      planningCtx(),
+    );
+
+    expect(stall?.code).toBe("wip-admission-throttled");
+    expect(stall?.capacityOccupants).toBe(1);
+    expect(stall?.capacityLimit).toBe(4);
+    // The sentence IS the claim. A slot freed between the passes means the earlier pass's exhaustion
+    // sentence may not ride the later pass's numbers.
+    expect(stall?.reason).toBe(WIP_ADMISSION_MOVE_REFUSED_STALL_REASON);
+    expect(stall?.reason).not.toBe(WIP_ADMISSION_DOWNSTREAM_FULL_STALL_REASON);
+  });
+
+  it("keeps the exhaustion sentence while a pass's own counts put the pool at its limit", async () => {
+    const full = wipAdmissionStallWrite(undefined, { ...OBSERVED, code: "downstream-full", signature: SIGNATURE, occupants: 4, limit: 4 }, NOW - 2 * 3_600_000)!;
+
+    const stall = await deriveTaskStallReason(
+      planningTask({ column: "hold", sourceMetadata: { [WIP_ADMISSION_STALL_METADATA_KEY]: full } }),
+      planningCtx(),
+    );
+
+    expect(stall?.reason).toBe(WIP_ADMISSION_DOWNSTREAM_FULL_STALL_REASON);
+    expect(stall?.capacityOccupants).toBe(4);
   });
 });

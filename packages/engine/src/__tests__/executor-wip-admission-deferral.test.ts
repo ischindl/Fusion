@@ -21,7 +21,7 @@ work`) are the same function read from two sides, and a suite that tests one sid
 */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Task, WorkflowIr } from "@fusion/core";
-import { WIP_ADMISSION_STALL_METADATA_KEY, WIP_ADMISSION_STALL_REFRESH_FLOOR_MS } from "@fusion/core";
+import { WIP_ADMISSION_STALL_METADATA_KEY, WIP_ADMISSION_STALL_REFRESH_FLOOR_MS, wipAdmissionParkSignature, wipAdmissionStallWrite } from "@fusion/core";
 import { executeCore, type ExecuteCoreDeps } from "../executor/execute-core.js";
 import { buildExecuteCoreDeps } from "../executor/deps-bags.js";
 import {
@@ -393,6 +393,38 @@ describe("wipAdmissionParkDefersGraphEntry — the shared entry decision", () =>
   it("never drops a dispatch for `awaiting-approval`", async () => {
     const task = parkedTask({ sourceMetadata: { [WIP_ADMISSION_STALL_METADATA_KEY]: episode({ code: "awaiting-approval" }) } });
     await expect(wipAdmissionParkDefersGraphEntry(task, async () => false, NOW)).resolves.toBeUndefined();
+  });
+
+  /*
+  FNXC:WipAdmissionSampleConsistency 2026-11-23-08:20 (RUFU-942):
+  The other half of the fix, which the sweep-seam test cannot see because it asserts the OPPOSITE direction.
+  RUFU-942 stops an inherited exhaustion label surviving into a sample that refutes it; the cheap way to make
+  the two halves agree would be to stop deferring whenever the counts are below the limit, and that would
+  delete RUFU-442's and RUFU-393's bound — the 16 536-row storm this guard exists to stop. So the relabelled
+  arm, produced here by the REAL writer rather than by a fixture literal, must still defer. Identity and
+  counts are untouched by the relabel; only the claim is.
+  */
+  it("keeps deferring for the relabelled arm the writer publishes, so the storm bound survives the fix", async () => {
+    // The SAME writer the sweep publishes through, not a fixture literal: this asserts what RUFU-942 leaves
+    // on the row, read straight back by the deferral that consumes it.
+    const published = wipAdmissionStallWrite(undefined, {
+      code: "move-rejected-or-no-slot",
+      signature: wipAdmissionParkSignature({ reason: "capacity", fromColumn: "todo", toColumn: "in-progress" }),
+      nodeId: "hold-release-sweep",
+      fromColumn: "todo",
+      toColumn: "in-progress",
+      poolId: "WF-001",
+      occupants: 1,
+      limit: 4,
+    }, NOW)!;
+    expect(published.code).toBe("move-rejected-or-no-slot");
+    expect(published.occupants).toBe(1);
+
+    const task = parkedTask({ sourceMetadata: { [WIP_ADMISSION_STALL_METADATA_KEY]: published } });
+    const deferred = await wipAdmissionParkDefersGraphEntry(task, async () => false, NOW);
+    expect(deferred?.episode.code).toBe("move-rejected-or-no-slot");
+    // A refusal with room still in the pool is a refusal: it is not an exhaustion claim, and it is not free.
+    expect(wipAdmissionGateHasInLaneRemedy(deferred!.episode.code)).toBe(false);
   });
 
   it("dispatches a capacity-parked card that still has Plan Review work in its own column", async () => {

@@ -643,7 +643,22 @@ dashboard's card face reads the capacity facts (pool, fill, holders) straight of
 handed — validation, no I/O — so nothing store-shaped crosses into the browser graph, while the derivation
 module that reads a whole Task stays out (it reaches `merge/task-merge.js` and `node:crypto`).
 */
-export { formatWipAdmissionStallWait, readWipAdmissionStallEpisode } from "./tasks/wip-admission-park.js";
+/*
+FNXC:WipAdmissionSampleConsistency 2026-11-25-03:12 (RUFU-942):
+`wipAdmissionCountsDisproveFullness` joins the two above for the same reason and the same reason only: the
+card-face facts sentence says "is full", and the renderer must be able to ask whether the two numbers on the
+row leave that reading open (RUFU-524 rendered "The WF-001 limit of 4 is full (1 in use)"). It re-uses the
+WRITER's arithmetic rather than restating `occupants < limit` a second time, so the chip and the durable
+episode can never disagree about what the counts mean. It is a pure predicate over two numbers it is handed
+— no gate, no store, no I/O — so nothing engine- or store-shaped crosses into the browser graph.
+Omitting it here is invisible to typecheck and vitest (both resolve the package barrel) and fails only
+`pnpm build`, which is the trap the note above records.
+*/
+export {
+  formatWipAdmissionStallWait,
+  readWipAdmissionStallEpisode,
+  wipAdmissionCountsDisproveFullness,
+} from "./tasks/wip-admission-park.js";
 
 export type { OverlapWaitPhase, OverlapWaitDecision, OverlapWaitFreshness, OverlapWaitLandedPath, OverlapWaitDeliverySnapshot, OverlapWaitDeliveryProof, OverlapWaitReceipt, TaskOverlapWait, OverlapWaitClaim, OverlapWaitExecutionIdentity } from "./types/task/task-overlap-wait.js";
 

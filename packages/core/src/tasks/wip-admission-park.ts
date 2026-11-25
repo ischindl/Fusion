@@ -125,6 +125,81 @@ function moreSpecificWipAdmissionGate(
   return WIP_ADMISSION_GATE_SPECIFICITY[incoming] >= WIP_ADMISSION_GATE_SPECIFICITY[existing] ? incoming : existing;
 }
 
+/*
+FNXC:WipAdmissionSampleConsistency 2026-11-23-06:30 (RUFU-942):
+Which gate labels assert that a capacity pool has ZERO free slots. The list is an explicit allowlist, so a
+new code defaults to NOT claiming exhaustion — the repo's convention for a predicate that must not acquire
+an unproven member by omission. `no-downstream-capacity-column` is deliberately out: it says the boundary
+has no pool to measure, which is not a claim that some pool is full.
+
+Why the predicate exists at all: `moreSpecificWipAdmissionGate` lets a label survive a refresh it did not
+re-measure (RUFU-393, so a lazy `scheduler-seam` witness cannot erase the arm the sweep measured), while
+`occupants`/`limit`/`poolId` are replaced with the newest sample every accepted write. Those two rules were
+individually justified and jointly unsound: the inherited claim and the numbers that refute it land in one
+record. Measured on RUFU-524 (project Fusion, 2026-11-10 ~20:01Z) — `code: "downstream-full"`, `poolId:
+"WF-001"`, `occupants: 1`, `limit: 4`, `stallCount: 5`. `1 >= 4` is false, so the label and the pair cannot
+come from one measurement, and the card face rendered "The WF-001 limit of 4 is full (1 in use)".
+
+RUFU-442 and RUFU-372 freeze the announcement's IDENTITY and its COUNTS so a sustained wait emits at most 4
+records/hour/card. Neither rule authorizes freezing an INHERITED CLAIM past the sample that publishes it:
+a frozen identity bounds the storm, a frozen verdict serves the lie. So the sharpening ladder stays exactly
+as RUFU-393 built it, and `wipAdmissionPublishedCode` adds the one missing condition — a code that was not
+measured by the publishing pass must still be true of that pass's own numbers.
+*/
+export const WIP_ADMISSION_POOL_EXHAUSTION_CODES: readonly TaskWipAdmissionStallCode[] = [
+  "downstream-full",
+  "column-capacity",
+];
+
+/**
+ * True unless `code` claims an exhausted pool AND the sample disproves it.
+ *
+ * Absent or non-finite numbers are NOT disproving, which is RUFU-372's honest-absence rule read the other
+ * way: an absent count means no pool was consulted, never an empty one, so the graph's fact-less
+ * `scheduler-seam` witness keeps RUFU-393's ratchet untouched instead of dulling a measured label. Only a
+ * real measurement can contradict a real claim.
+ */
+export function wipAdmissionPoolClaimProven(
+  code: TaskWipAdmissionStallCode,
+  occupants: number | undefined,
+  limit: number | undefined,
+): boolean {
+  if (!(WIP_ADMISSION_POOL_EXHAUSTION_CODES as readonly string[]).includes(code)) return true;
+  return !wipAdmissionCountsDisproveFullness(occupants, limit);
+}
+
+/*
+FNXC:WipAdmissionSampleConsistency 2026-11-23-08:55 (RUFU-942):
+The arithmetic half of the rule above, split out because the card face is handed the same pair of numbers
+without the gate that produced them and must ask the identical question: "do the counts I am about to print
+leave room?". Exported so that surface re-uses the writer's arithmetic instead of restating it — two copies
+of `occupants < limit` drift the moment one of them grows a NaN branch. This is the ONLY authority on that
+question and it answers nothing else: it never names a gate, so the RUFU-372 rule that a rendering surface
+must not re-derive WHICH gate bound stays intact. Counts absent or unparseable answer "nothing is
+disproven" — an unrecorded number is not evidence of a free slot (RUFU-372's honest absence), which is what
+keeps a fact-less witness from dulling a genuine exhaustion claim.
+*/
+export function wipAdmissionCountsDisproveFullness(occupants: number | undefined, limit: number | undefined): boolean {
+  if (typeof occupants !== "number" || typeof limit !== "number") return false;
+  if (!Number.isFinite(occupants) || !Number.isFinite(limit)) return false;
+  return occupants < limit;
+}
+
+/**
+ * The code a write may publish: the specificity-resolved label, unless that label was inherited from an
+ * earlier pass and the numbers being written right now refute it. A relabel never touches `firstAt`,
+ * `stallCount`, or `signature` — the storm bound and the age claim are exactly what the identity protects.
+ */
+function wipAdmissionPublishedCode(
+  resolved: TaskWipAdmissionStallCode,
+  observation: WipAdmissionStallObservation,
+): TaskWipAdmissionStallCode {
+  if (resolved === observation.code) return resolved;
+  return wipAdmissionPoolClaimProven(resolved, observation.occupants, observation.limit)
+    ? resolved
+    : observation.code;
+}
+
 /**
  * Minimum spacing between two records (row write + audit row) of one card's UNCHANGED withheld
  * crossing. A changed condition always records immediately; this bounds only repetition.
@@ -360,7 +435,6 @@ export function wipAdmissionStallWrite(
     ...(observation.gate !== undefined ? { gate: observation.gate } : {}),
   };
   const shape = {
-    code: observation.code,
     signature: observation.signature,
     nodeId: observation.nodeId,
     fromColumn: observation.fromColumn,
@@ -370,7 +444,15 @@ export function wipAdmissionStallWrite(
 
   // A different wait is a new episode: it restarts the clock and resets the repeat counter.
   if (existing && existing.signature !== observation.signature) {
-    return { ...shape, lastAt: now, firstAt: now, stallCount: 1 };
+    // The publishing pass measured this arm itself, so `wipAdmissionPublishedCode` is a no-op here: the
+    // writer never invents a code no observer reported (RUFU-942).
+    return {
+      ...shape,
+      code: wipAdmissionPublishedCode(observation.code, observation),
+      lastAt: now,
+      firstAt: now,
+      stallCount: 1,
+    };
   }
 
   const lastAtMs = existing ? Date.parse(existing.lastAt) : Number.NaN;
@@ -380,8 +462,12 @@ export function wipAdmissionStallWrite(
 
   return {
     ...shape,
-    // Same wait, better information: the gate may be sharpened, never duller. See the specificity table.
-    code: existing ? moreSpecificWipAdmissionGate(existing.code, observation.code) : observation.code,
+    // Same wait, better information: the gate may be sharpened, never duller (RUFU-393) — but a label this
+    // pass did NOT measure is published only while this pass's own counts still support it (RUFU-942).
+    code: wipAdmissionPublishedCode(
+      existing ? moreSpecificWipAdmissionGate(existing.code, observation.code) : observation.code,
+      observation,
+    ),
     lastAt: now,
     firstAt: existing?.firstAt ?? now,
     stallCount: (existing?.stallCount ?? 0) + 1,

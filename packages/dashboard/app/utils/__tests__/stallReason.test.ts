@@ -1162,6 +1162,64 @@ describe("stallReason — the withheld hold→WIP crossing", () => {
 
       expect(calls.some((call) => call.key === "stall.wip-admission-throttled.facts.noLimit")).toBe(true);
     });
+
+    /*
+    FNXC:WipAdmissionSampleConsistency 2026-11-23-08:45 (RUFU-942):
+    Surface 1 of three. RUFU-524 reached the card face reading "The WF-001 limit of 4 is full (1 in use)"
+    because an exhaustion label inherited across a refresh was rendered beside the counts of the pass that
+    followed it. Step 1 makes that pairing unproducible; this guard is the renderer's own refusal to repeat
+    the claim if a row ever carries it again (a pre-fix stored episode, a hand-written row). It asserts only
+    that the card cannot OVER-CALL: the numbers on the row decide whether a fullness sentence is spoken, and
+    nothing here re-derives which gate bound — the core predicate is the shared rule, and it treats an
+    absent count as "not disproven" rather than "not full", so RUFU-372's honest absence survives.
+    */
+    it("refuses every fullness sentence when the reported counts show room", () => {
+      const { t, calls } = makeT();
+      const stall = {
+        ...serverStall("wip-admission-throttled"),
+        capacityPoolId: "WF-001",
+        capacityLimit: 4,
+        capacityOccupants: 1,
+        capacityHeldBy: ["RUFU-500"],
+      } as never;
+
+      const result = resolveStallReason(subject({ column: "todo", stallReason: stall }), { t });
+
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.facts.fill")).toBe(false);
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.facts.limitOnly")).toBe(false);
+      // Suppressing the false claim must not silence the card: it still names who is in the pool.
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.facts.holders")).toBe(true);
+      expect(result?.description).toBeTruthy();
+    });
+
+    it("keeps naming the limit full when the fill was never reported, because absence disproves nothing", () => {
+      const { t, calls } = makeT();
+      const stall = {
+        ...serverStall("wip-admission-throttled"),
+        capacityPoolId: "WF-001",
+        capacityLimit: 4,
+      } as never;
+
+      resolveStallReason(subject({ column: "todo", stallReason: stall }), { t });
+
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.facts.limitOnly")).toBe(true);
+    });
+
+    it("keeps the proven fill sentence at the boundary where the pool really is at its limit", () => {
+      const { t, calls } = makeT();
+      const stall = {
+        ...serverStall("wip-admission-throttled"),
+        capacityPoolId: "WF-001",
+        capacityLimit: 4,
+        capacityOccupants: 4,
+      } as never;
+
+      resolveStallReason(subject({ column: "todo", stallReason: stall }), { t });
+
+      const fill = calls.find((call) => call.key === "stall.wip-admission-throttled.facts.fill");
+      expect(fill).toBeDefined();
+      expect(JSON.stringify(fill?.resolved ?? "")).toContain("4");
+    });
   });
 
   /*
