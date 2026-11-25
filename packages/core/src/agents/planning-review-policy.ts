@@ -25,6 +25,77 @@
  * \`packages/engine/src/spec-validation/plan-premise-shape.ts\`); the wording here exists so the shape is never
  * written, which is the only outcome that costs no revision round at all.
  */
+/*
+FNXC:PlanningBoundaryHonesty 2026-11-24-23:45 (RUFU-792):
+The sanctioned line below is the ONLY honest way a specification may hand off a verification step that its
+own lane could not measure. It exists because there was no such marker: RUFU-790 delivered a 313-line spec
+whose Step 6 verification was never run and never admitted as unrun, so Plan Review could not tell a lane
+limit from planner carelessness — the exact distinction review exists to make. The shape is modelled on the
+existing `upstream-pending-verification` marker in AGENTS.md, which covers external-integration evidence
+only and deliberately says nothing about a test baseline.
+
+It is declared HERE rather than in `packages/engine/src/execution/prompt-layers.ts` (which the intake File
+Scope proposed) because that module's rule is that the serialized system prompt carries config-time inputs
+only and is byte-stable per role (RUFU-267, guarded by `scripts/check-prompt-volatility.mjs`). This text is
+per-role stable, but it must also survive a user workflow that overrides the default planner prompt, so it
+reaches the planner through the policy constants below and through the specification REQUEST, neither of
+which is a serialized system prompt. Placement in this module is deliberate: planning and Plan Review read
+the same string, so the promise and the adjudication of the promise cannot drift apart.
+*/
+export const UNVERIFIED_VERIFICATION_BASELINE_MARKER = "Verification baseline: unverified (planning lane, read-only boundary)";
+
+/*
+FNXC:PlanningBoundaryHonesty 2026-11-24-23:45 (RUFU-792):
+One declaration of what the checkout-free planning lane's read-only boundary withholds, what it still
+permits, and what a spec must therefore say. Both consumers read it: `wrapToolsWithBoundary` in
+`packages/engine/src/pi.ts` composes its refusal sentences from these names, and
+`formatPlanningWorkspaceBoundarySection()` puts the same facts in front of the planner before it guesses.
+
+`usableTools` MUST stay identical to the module-private `readOnlyTools` set in `pi.ts` (read, glob, grep,
+find, ls). That set is not exported, so the agreement cannot be import-checked; it is proven behaviorally
+by `packages/engine/src/__tests__/planning-session-boundary-writes.test.ts`, which calls every tool named
+here through the wrapped set and requires each to return `ok: true`. Add a tool to one side without the
+other and that suite goes red, which is the only enforcement available.
+*/
+export const PLANNING_READ_ONLY_BOUNDARY_CONTRACT = {
+  refusedTools: ["bash", "fn_run_verification"],
+  usableTools: ["read", "grep", "find", "ls", "glob"],
+  publicationSurfaces: ["fn_task_prompt_write", "fn_task_document_write"],
+  consequence: `No test, build, lint, or typecheck baseline can be measured in this lane, so a specification that promises verification declares \`${UNVERIFIED_VERIFICATION_BASELINE_MARKER}\` instead of claiming a measured result.`,
+} as const;
+
+/** `"a, b and c"` — one place so a refusal and a prompt section never phrase the same list differently. */
+function enumerateNames(names: readonly string[]): string {
+  if (names.length === 0) return "";
+  if (names.length === 1) return names[0];
+  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+/**
+ * The planning-lane declaration of its own workspace boundary, in the request the planner reads.
+ *
+ * Takes no inputs on purpose: it is a constant projection of {@link PLANNING_READ_ONLY_BOUNDARY_CONTRACT},
+ * so it is directly testable in `@fusion/core` and cannot become per-request prompt-volatile state. It is
+ * interpolated into the specification request built by `buildSpecificationPrompt`, ahead of the project
+ * commands, so the boundary is declared before the model is handed the commands it cannot run. Its text may
+ * not contain the two-word phrase that `packages/engine/src/__tests__/triage-planning-prompt-single-source.test.ts`
+ * forbids across the whole planning request, so write "once per request" wherever that idea is needed.
+ */
+export function formatPlanningWorkspaceBoundarySection(): string {
+  const { refusedTools, usableTools, publicationSurfaces, consequence } = PLANNING_READ_ONLY_BOUNDARY_CONTRACT;
+  return [
+    "## Planning Workspace Boundary",
+    "",
+    `This planning lane runs under a deliberate read-only workspace boundary: \`${enumerateNames(refusedTools)}\` are refused, so this lane cannot run its own checks. Read the repository with \`${enumerateNames(usableTools)}\` and publish with \`${enumerateNames(publicationSurfaces)}\`.`,
+    "",
+    consequence,
+    "",
+    UNVERIFIED_VERIFICATION_BASELINE_MARKER,
+    "",
+    "Still name every concrete command the executor must run and the observable result each one produces. Do not write that a command passed when this lane did not run it.",
+  ].join("\n");
+}
+
 export const PLANNING_COMPLETENESS_POLICY = `## Mandatory Planning Completeness Procedure
 
 Before writing the final PROMPT.md:
@@ -36,6 +107,7 @@ Before writing the final PROMPT.md:
 5. Keep scope disciplined. Reuse current architecture and documented patterns unless the reporter contract requires a redesign. Put optional cleanup and adjacent ideas outside the active steps.
 6. Add a mandatory \`## Plan Premises\` section containing one to a few atomic, refutable facts that the implementation depends on. Each bullet must be exactly one JSON object using only \`file-exists\`, \`file-absent\`, \`text-present\`, or \`text-absent\`; use a project-relative path and a non-empty literal for text facts. Do not write goals, prose, shell commands, globs, regular expressions, or tautologies as premises. Never premise an absence (\`file-absent\`, or a \`text-absent\` literal) on a path this plan's own File Scope declares it will write: running the plan is what would falsify that premise, so it can never be verified against the delivered commit. Either premise on a path the plan does not touch, or state the intended end state as a tested Completion Criterion instead. The sibling failure to avoid is quoting a \`text-present\` literal out of source this plan's own Steps rewrite: such a premise is true only on the pre-work tree, so a card that finishes its work into a rewritten file reads as a stale plan. Quote a fact that must STAY true after the edit, or move it into the Completion Criteria.
 7. Before persisting PROMPT.md, perform a fresh holistic completeness pass across the whole ledger. Try to disprove the plan by checking referenced paths and patterns, missing consumers, contradictory steps, uncovered failure orderings, and acceptance criteria without tests. Fix all gaps in one pass.
+8. Treat the planning lane's read-only workspace boundary as deliberate, not as an obstacle to route around: \`bash\` and \`fn_run_verification\` are refused here, so a verification baseline cannot be measured in this lane. Establish repository facts with \`read\`, \`grep\`, \`find\`, \`ls\`, and \`glob\`. In every step that promises verification and in the Completion Criteria, carry the literal line \`${UNVERIFIED_VERIFICATION_BASELINE_MARKER}\` while still naming each concrete command and the observable result it must produce. Do not claim anything passed that this lane did not run; an unverified baseline is honest documentation here, and Plan Review REVISEs it only when the spec asserts measured results it cannot substantiate.
 
 On a revision, treat the cumulative revision ledger as durable decisions unless a later entry explicitly supersedes one: preserve resolved items, address every unresolved item surgically, and rerun the complete procedure instead of checking only the latest comment.`;
 
@@ -59,5 +131,6 @@ Before choosing a verdict:
 4. Review at specification altitude. Block when a required behavior, surface, ordering, safety constraint, or proof is missing or the stated approach cannot work. A plan does not need to be internally seamless to be executable — judge whether a competent implementer would build the right thing from it, not whether every section agrees with every other section.
 5. If REVISE is necessary, batch **all independently discoverable blocking findings** into this one verdict; do not stop after the first defect. Give each blocker a stable ID, cite the affected section or repository evidence, and state the concrete PROMPT.md correction.
 6. After a same-session PROMPT.md edit, verify that the edit resolved what you asked for. Confine that check to the changed sections and their direct dependencies; a fresh whole-artifact re-derivation at this point produces new observations rather than new information.
+7. Read the line \`${UNVERIFIED_VERIFICATION_BASELINE_MARKER}\` as honest documentation of a lane limit, not as an automatic REVISE: the planning lane is read-only in its checkout-free shape, so a planner there genuinely cannot measure what it names. Do not REVISE merely because a baseline is unverified. REVISE when the spec asserts measured results it cannot substantiate, when it promises verification while omitting that marker, or when it leaves the executor without concrete commands and expected results. Where your own lane can run the check, measure it instead of asking the planner to.
 
 APPROVE when the plan is executable and verifiable, not when it is cosmetically perfect. If returning REVISE, the verdict notes must contain the complete blocking checklist because those notes are the durable input to the next planning round.`;

@@ -3448,7 +3448,15 @@ export {
   type RemediationAttemptClaimDisposition,
   type ArbitrationFailureFence,
 } from "./workflows/workflow-step-results.js";
-export { PLAN_REVIEW_COMPLETENESS_POLICY } from "./agents/planning-review-policy.js";
+// FNXC:PlanningBoundaryHonesty 2026-11-24-23:45 (RUFU-792): mirror of index.ts — the planning-lane boundary
+// contract and its unverified-baseline marker are read by planning (which refuses) and by Plan Review (which
+// adjudicates), and the engine-core gate lane bundles from THIS barrel, so the export must exist in both.
+export {
+  PLAN_REVIEW_COMPLETENESS_POLICY,
+  PLANNING_READ_ONLY_BOUNDARY_CONTRACT,
+  UNVERIFIED_VERIFICATION_BASELINE_MARKER,
+  formatPlanningWorkspaceBoundarySection,
+} from "./agents/planning-review-policy.js";
 /*
 FNXC:GateBarrelSync 2026-07-19-01:10:
 Cutover (IR-driven lifecycle) barrel sync — same failure class as the classifyReviewLease incident above, found again when U4's resolveWipBudgetColumns threw "is not a function" in the engine-core hold/release sweep and silently zeroed all scheduler releases (scheduler-workflow-cutover gate suite 10/28 red). RULE: every runtime export the cutover adds to index.ts MUST be mirrored here; the engine-core gate bundle builds @fusion/core from THIS barrel. This block mirrors the cutover's lifecycle modules (transition policy, lifecycle traits, capacity budget, IR pin/drift, review-level preset, legacy adoption, creation column).

@@ -766,7 +766,28 @@ private memory. The contract below is what makes a refusal pay for itself.
 - **It is bounded.** The echoed target is sanitized (control characters become spaces, whitespace collapses, 160-character cap), so the whole sentence stays inside the 600-character per-row read preview of `fn_task_logs_read` (`AGENT_LOG_READ_DETAIL_PREVIEW_MAX`) and the alternative is never the part a reader loses. Ordering is the substance of this rule: an alternative appended after a long path is truncated away.
 - **It remains a hard refusal.** The predicate, the allowlist, and the read-only extra roots are unchanged; nothing became permitted. A refusal still returns `isError: true`, `ok: false`, no `details` key, and never reaches the wrapped tool.
 
-The two refusals that already carried remedies — the read-only workspace boundary of a planning session and its `.fusion` write allowlist — keep their text as the style reference for the pattern. Coverage lives in `packages/engine/src/__tests__/worktree-boundary-refusal-teaching.test.ts`, which asserts the ordering, the 160-character echo bound, and that every by-ref command the message recommends is itself runnable inside the lane.
+Only the `.fusion` write allowlist refusal genuinely carried its remedy before this contract was written: its message enumerates the two paths a planning or review session may write. The read-only workspace boundary of a planning session did **not** — until RUFU-792 both of its arms returned one flat sentence (`This session has a read-only workspace boundary and cannot run shell or verification commands.`) that named neither a tool nor an alternative, which is the pattern this section exists to end. Coverage lives in `packages/engine/src/__tests__/worktree-boundary-refusal-teaching.test.ts`, which asserts the ordering, the 160-character echo bound, and that every by-ref command the message recommends is itself runnable inside the lane.
+
+<!--
+FNXC:BoundaryRefusalTeaching 2026-11-24-23:50 (RUFU-792):
+The correction above is measured, not stylistic. RUFU-790 spent 14 refused `bash` calls over two and a half
+hours and RUFU-791 eight, and the fourteenth refusal on the first card — two hours and seventeen minutes after
+the first — still described the boundary without naming a tool. The refusal and the prompt declaration below
+are the two halves: the declaration is prevention, the refusal is recovery, and the marker line is what lets
+Plan Review tell an environment limit from an unfinished plan.
+-->
+
+#### The Planning Read-Only Boundary Refuses Twice And Teaches Once
+
+A planning or Plan Review session runs under `readOnlyBoundary`, which refuses `bash` and `fn_run_verification` outright (FN-158: a planner and a Plan Reviewer must not reach into the operator's checkout). That boundary is deliberate and **stays closed**; only its self-evidence changed.
+
+- **The first refusal of an arm teaches.** It names the five readers the lane does allow — `read`, `grep`, `find`, `ls`, `glob` — before it states the prohibition, and it states the consequence: a specification that cannot measure its verification baseline must carry the literal line `Verification baseline: unverified (planning lane, read-only boundary)`.
+- **Guidance is session-scoped and keyed per tool name** in a set held inside one `wrapToolsWithBoundary()` call. A repeat of the same arm gets a strictly shorter reminder that still says `read-only`; a session built afresh after a restart or escalation is taught from scratch, because a process that lost its context loses the advice with it. The worst case a session pays is therefore one teaching turn per arm, not one per call.
+- **The message stays under 600 characters** (`AGENT_LOG_READ_DETAIL_PREVIEW_MAX`), because the agent-log read surface clips a tool-error row there and the offer is the first thing a reader loses when the ordering is inverted. The teaching message measures 294 characters and its repeat 99.
+- **No `details` key is attached.** That absence is the published property separating a boundary refusal from an action-gate refusal (above), and the log surface reads `error`, so a payload would falsify a contract while teaching nothing.
+- **The prompt declares the boundary up front.** `buildSpecificationPrompt()` in `packages/engine/src/triage.ts` interpolates `formatPlanningWorkspaceBoundarySection()` ahead of the `## Project Commands` block, so the planner reads the limit before it is handed the test and build commands the lane will refuse. It sits in the request and not in the byte-stable system prompt (`prompt-layers.ts`, RUFU-267) and must survive a user workflow that overrides the default planner prompt.
+
+The marker, the boundary contract it derives from, and that prompt section have exactly one declaration site: `PLANNING_READ_ONLY_BOUNDARY_CONTRACT`, `UNVERIFIED_VERIFICATION_BASELINE_MARKER`, and `formatPlanningWorkspaceBoundarySection()` in `packages/core/src/agents/planning-review-policy.ts`, exported from both `index.ts` and `index.gate.ts`. Planning and Plan Review read the same constant, so the promise and the judgment of the promise cannot drift. Coverage is `packages/core/src/__tests__/planning-boundary-honesty.test.ts`, `packages/engine/src/__tests__/planning-session-boundary-writes.test.ts`, and `packages/engine/src/__tests__/planning-boundary-prompt-declaration.test.ts`.
 
 ## Declared Tool Surface in the CLI Bridges
 

@@ -59,6 +59,8 @@ import {
   resolveToolOutputBudget,
   matchStepHeadings,
   applyNonInteractiveGitEnv,
+  PLANNING_READ_ONLY_BOUNDARY_CONTRACT,
+  UNVERIFIED_VERIFICATION_BASELINE_MARKER,
 } from "@fusion/core";
 import type {
   AgentPermissionPolicyActionCategory,
@@ -2522,6 +2524,21 @@ export function wrapToolsWithBoundary(
     return normalizedWritableAllowlist.some((root) => isSameOrInsidePath(root, requestedCanonical));
   };
 
+  /*
+  FNXC:BoundaryRefusalTeaching 2026-11-24-23:50 (RUFU-792):
+  One teaching turn per refused arm per session. Measured in two planning sessions' agent logs: RUFU-790 paid
+  14 `bash` refusals and RUFU-791 paid 8, every one answered with the same context-free sentence, so the model
+  learned the boundary only empirically and each repetition cost a full turn. Keyed by TOOL NAME, not by
+  session, because the intake's complaint is about repeating the SAME call: a single session-wide flag would
+  leave the second arm with no teaching at all once the first arm had consumed it. Worst case is therefore two
+  teaching turns per session, and no card can spend fourteen turns on one refusal again.
+
+  Declared here, next to `isAllowlistedWritePath`, because `wrapToolsWithBoundary()` runs once per session (its
+  single call site builds the tool chain for one session) — this state is session-scoped by construction and is
+  NOT a module-level cache; the boundary test asserts a freshly built wrapper still receives the full teaching.
+  */
+  const planningGuidanceGiven = new Set<string>();
+
   return tools.map((tool) => {
     // Only wrap tools that access the filesystem
     const fileToolNames = new Set(["read", "write", "edit", "glob", "grep", "find", "ls", "bash", "fn_run_verification"]);
@@ -2544,7 +2561,28 @@ export function wrapToolsWithBoundary(
         // Check path argument for file operations
         const pathArg = params.path as string | undefined;
         if (readOnlyBoundary && (tool.name === "bash" || tool.name === "fn_run_verification")) {
-          return boundaryRejection("This session has a read-only workspace boundary and cannot run shell or verification commands.");
+          /*
+          FNXC:BoundaryRefusalTeaching 2026-11-24-23:50 (RUFU-792):
+          The boundary itself is deliberate and stays closed (FN-158: a planner and a Plan Reviewer must not
+          reach into the operator's checkout); only its self-evidence changed. The sentence now leads with the
+          five readers this lane does allow and names the consequence the planner owes — an unmeasured baseline
+          must be declared with the sanctioned marker — because RUFU-790 handed over a 313-line spec with an
+          unmeasured verification step and no note saying why. Usable tools come FIRST and the whole first
+          message stays under `AGENT_LOG_READ_DETAIL_PREVIEW_MAX` (600), the RUFU-914 lesson: a tool-error row
+          is clipped there by `fn_task_logs_read`, so a remedy parked after the prohibition is the first thing
+          a reader loses. Carried as the message alone with NO `details` key — that absence is the published
+          property separating a boundary refusal from an action-gate refusal (`docs/agents.md`), and the log
+          surface reads `error`, so a payload would falsify the contract and teach nothing.
+          */
+          const { usableTools, refusedTools } = PLANNING_READ_ONLY_BOUNDARY_CONTRACT;
+          const alreadyTaught = planningGuidanceGiven.has(tool.name);
+          planningGuidanceGiven.add(tool.name);
+          const message = alreadyTaught
+            ? `Still refused: ${tool.name} under this read-only planning boundary. Use ${usableTools.join(", ")} instead.`
+            : `Use ${usableTools.join(", ")} to inspect the repository; this lane has a read-only workspace boundary `
+              + `and refuses ${refusedTools.join(" and ")}. A specification that cannot measure its verification `
+              + `baseline here must state: ${UNVERIFIED_VERIFICATION_BASELINE_MARKER}.`;
+          return boundaryRejection(message);
         }
         if (
           readOnlyBoundary

@@ -4245,7 +4245,16 @@ export {
   type RemediationAttemptClaimDisposition,
   type ArbitrationFailureFence,
 } from "./workflows/workflow-step-results.js";
-export { PLAN_REVIEW_COMPLETENESS_POLICY } from "./agents/planning-review-policy.js";
+// FNXC:PlanningBoundaryHonesty 2026-11-24-23:45 (RUFU-792): the planning-lane boundary contract and its
+// unverified-baseline marker are read by two lanes (planning refuses, Plan Review adjudicates), so the single
+// declaration lives in planning-review-policy.ts and must be exported from BOTH barrels — the engine-core
+// gate lane bundles from index.gate.ts and an unexported constant would surface only in the lane nobody checks.
+export {
+  PLAN_REVIEW_COMPLETENESS_POLICY,
+  PLANNING_READ_ONLY_BOUNDARY_CONTRACT,
+  UNVERIFIED_VERIFICATION_BASELINE_MARKER,
+  formatPlanningWorkspaceBoundarySection,
+} from "./agents/planning-review-policy.js";
 // FNXC:SqliteRemoval 2026-07-14: Export async audit reader so engine tests can
 // query run-audit events in backend mode (sync getRunAuditEvents returns [] in PG mode).
 export { queryRunAuditEvents } from "./task-store/async/async-audit.js";
