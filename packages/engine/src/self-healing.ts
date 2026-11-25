@@ -212,6 +212,14 @@ import { moveTaskToContainedBackwardTarget, type ContainedLifecycleMoveResult } 
 import { emitBoundedRunAudit, emitBoundedRunAuditWithOutcome } from "./util/emit-bounded-run-audit.js";
 import { runLongTermMemoryMaintenance, type LongTermMemoryMaintenanceResult } from "./memory/long-term-consolidation.js";
 /*
+FNXC:MemoryBudget 2026-11-23 (RUFU-965):
+The sweep's provably-exhausted verdict used to end at a run-audit row, which no board surface reads. This
+is the handoff to the human: one Mailbox notice per stuck file per window, through the message store this
+manager already holds. RUFU-349 is why the wiring passes `this.options.messageStore` and never a duck-typed
+`store.getMessageStore?.()` — that spelling resolved to undefined in production and the notice never fired.
+*/
+import { notifyLongTermMemoryNonConvergence } from "./memory/long-term-memory-notice.js";
+/*
 FNXC:EmptyLandEvidence 2026-09-25-10:55 (RUFU-293): one classifier behind the merge guards and this
 sweep, so a recovery lane can never again accuse an executor of lost work on an unsanctioned premise.
 */
@@ -11043,6 +11051,20 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       }, { log }),
       log,
     });
+
+    /*
+     * FNXC:MemoryBudget 2026-11-23 (RUFU-965):
+     * The notice is fire-and-report: it may add a Mailbox row and it may fail, and neither may change what
+     * this sweep returned. Awaits are bounded inside `sendMessageOnce`, and every rejection is caught in the
+     * notice module, so a hostile or absent mailbox cannot turn a completed maintenance pass into a failure.
+     */
+    if (result.nonConvergentFindings.length > 0) {
+      await notifyLongTermMemoryNonConvergence({
+        messageStore: this.options.messageStore,
+        findings: result.nonConvergentFindings,
+        log: (message) => log.warn(message),
+      });
+    }
 
     if (result.overBudget > 0 || result.failures > 0 || result.rewritten > 0) {
       /*

@@ -43,7 +43,9 @@ Fusion currently has two related but distinct memory systems:
 | `MEMORY_INSIGHTS_PATH` | `.fusion/memory/memory-insights.md` | `memory-insights.ts` |
 | `MEMORY_AUDIT_PATH` | `.fusion/memory/memory-audit.md` | `memory-insights.ts` |
 | `MEMORY_LONG_TERM_BYTE_BUDGET` | `32768` (32 KiB) | `packages/engine/src/memory/memory-budget.ts` |
-| `MEMORY_LONG_TERM_MAINTENANCE_MAX_BYTES` | `8388608` (8 MiB) | `packages/engine/src/memory/memory-budget.ts` |
+| `MEMORY_LONG_TERM_HOT_TARGET_BYTES` | `24576` (24 KiB, `floor(budget * 0.75)`) — the drain's landing size: the roll-up retires the oldest whole `## ` sections into `ARCHIVE-YYYY-MM-DD.md` until the hot file sits under this target, so a re-run cannot immediately re-breach the budget | `packages/engine/src/memory/memory-budget.ts` |
+| `MEMORY_LONG_TERM_WRITE_CEILING_BYTES` | `49152` (48 KiB, `floor(budget * 1.5)`) — the **write** ceiling: past it, `fn_memory_append` refuses a long-term append loss-free (RUFU-965, invariant 7) | `packages/engine/src/memory/memory-budget.ts` |
+| `MEMORY_LONG_TERM_MAINTENANCE_MAX_BYTES` | `8388608` (8 MiB) — above this the sweep reports the file and refuses to parse it at all | `packages/engine/src/memory/memory-budget.ts` |
 | `MAX_MEMORY_LENGTH` | `50000` characters (UTF-16 code units, not bytes) | `packages/engine/src/agents/memory-limits.ts` (re-exported from `packages/engine/src/agents/agent-instructions.ts`; also imported by `packages/engine/src/agent-tools.ts`) |
 
 ### 1.3 Exported Surface (Post-Migration)
@@ -99,10 +101,21 @@ Runtime backend resolution uses an internal `MemorySettings` shape with `memoryB
 7. The long-term `MEMORY.md` byte budget is **code-owned**, not a settings knob. `MEMORY_LONG_TERM_BYTE_BUDGET`
    is the single number both the write path (`fn_memory_append`) and the maintenance path
    (`reconcile-long-term-memory-budget`) compare against, so the append report and the sweep can never
-   disagree about what "over budget" means. An append that breaches it still succeeds: the confirmation
+   disagree about what "over budget" means. **Over budget still succeeds**, up to a point: the confirmation
    message reports measured bytes, budget, percentage, and entry count instead of refusing to record the
-   lesson. Daily-layer files keep their original unmeasured confirmation wording, because the budget is a
-   long-term working-set bound and daily files are rolling dated logs. "Over budget" is a write-time and
+   lesson. Past `MEMORY_LONG_TERM_WRITE_CEILING_BYTES` — or for a single long-term entry bigger than
+   `MEMORY_LONG_TERM_HOT_TARGET_BYTES`, the one shape the roll-up can never retire without emptying the
+   file — the append is **refused** (RUFU-965): the budgeted file is left byte-identical and the caller's
+   markdown is written verbatim into the **previous calendar day's** dated daily file of the same scope,
+   preceded by a provenance line naming the run day, which guard fired, and the three remedies
+   (consolidate, split, archive). The refusal is loss-free by construction, and the landing spot is never
+   the run-day file, because `memory-dreams.ts` replaces that one with a processed stub. The refusal
+   measures with a `stat()` size only — it never reads or parses the budgeted file, so a multi-megabyte
+   notebook costs one syscall to check.
+   The ceiling is a **constant for the same reason the budget is**: a knob would hand the escape hatch back
+   to the writer that just proved it cannot self-limit. Daily-layer files keep their original unmeasured
+   confirmation wording and are never budget-checked, because the budget is a long-term working-set bound
+   and daily files are rolling dated logs. "Over budget" is a write-time and
    maintenance statement only — what actually reaches a model is decided by the injection clamp,
    invariant 9.
 8. Long-term memory maintenance is **default-on and loss-free**. It runs from self-healing (startup
@@ -112,7 +125,7 @@ Runtime backend resolution uses an internal `MemorySettings` shape with `memoryB
    unless a memory backup covering that file succeeded in the same pass after the bytes were read.
    Within-budget files are never rewritten. See `docs/run-audit.md` → *Long-term memory budget
    maintenance* for the `memory:long-term-*` rows this emits.
-9. **The budget, the injection clamp, and the session cap are three different numbers on three different surfaces.**
+9. **The budget, the write ceiling, the injection clamp, and the session cap are four different numbers on four different surfaces.**
    `MEMORY_LONG_TERM_BYTE_BUDGET` (32 KiB) is the **write-time** working-set budget: `fn_memory_append`
    reports against it and `reconcile-long-term-memory-budget` consolidates against it. `MAX_MEMORY_LENGTH`
    (50,000 characters, `packages/engine/src/agents/memory-limits.ts`, re-exported from
@@ -151,11 +164,29 @@ Runtime backend resolution uses an internal `MemorySettings` shape with `memoryB
    while its index is newest-kept, a separate undecided contract with its own follow-up. RUFU-824 changed no
    constant either: 50,000 characters is roughly 14K tokens, which is what a 64K-context chat model can afford inline
    (`FNXC:ChatContextBudget 2026-08-20-11:56`).
+   RUFU-965 adds a **fourth** number, the write ceiling, and it sits *between* two of the three above, which is
+   the whole point of its value: `MEMORY_LONG_TERM_HOT_TARGET_BYTES` (24,576) < `MEMORY_LONG_TERM_BYTE_BUDGET`
+   (32,768) < `MEMORY_LONG_TERM_WRITE_CEILING_BYTES` (49,152) <= `MAX_MEMORY_LENGTH` expressed in bytes (50,000).
+   Each strict inequality owns a claim. Above the hot target, so every file the write path accepts is still
+   inside the population `planLongTermMemoryRollup` can retire from. Below the clamp, and the arithmetic that
+   makes that comparison legal is that a UTF-8 **byte** count is never fewer than the decoded UTF-16
+   **character** count (a 4-byte code point decodes to at most 2 code units, a 2- or 3-byte one to exactly 1),
+   so content of at most 49,152 bytes has at most 49,152 characters and can never be clipped by
+   `clampMemoryKeepingNewest` — "accepted" really means "injected whole at wake". A ceiling set at, say, 2x the
+   budget would have landed *above* the clamp and re-created the silent-degradation symptom at a lower
+   percentage. **When durable memory no longer fits either bound**, the agent's move is to write to the daily
+   layer, which is not budget-checked and is searchable, and leave the budgeted file to an operator: past the
+   ceiling the append is refused, so consolidating, splitting, or archiving is no longer the writer's job to
+   improvise (invariant 7).
 10. **The long-term budget is enforced at the drain only, so a size limit has to be decided at the write seam
-    (RUFU-939).** Two automation writers touch a long-term `MEMORY.md` and **neither is bounded by anything**.
-    `fn_memory_append`'s long-term branch measures *after* the bytes are on disk (`memoryAppendConfirmation` ->
+    (RUFU-939).** Two automation writers touch a long-term `MEMORY.md`. **One is now bounded and one is not**
+    (RUFU-965 closed the append half; the dreams half is the named residual under R4 below):
+    `fn_memory_append`'s long-term branch used to measure *after* the bytes were on disk
+    (`memoryAppendConfirmation` ->
     `measureLongTermMemory` -> `formatLongTermMemoryAppendReport`, `packages/engine/src/agents/agent-tools.ts:5888`,
-    `:5899`, `:5904`) and renders a report instead of refusing - invariant 7 makes that the contract - and
+    `:5899`, `:5904`) and render a report instead of refusing; since RUFU-965 it `stat()`s the target first and
+    refuses at the ceiling before writing (invariant 7), while the report below the ceiling is still the contract,
+    and
     `maybeRunDreams` appends its own `## Dream Updates <dateKey>` block at `memory-dreams.ts:156` (project) and
     `:219` (agent) with no budget read, after an LLM output whose length nothing bounds. The seam that does exist,
     `reconcile-long-term-memory-budget`, is a **mover of whole, unedited sections**, and that single property
@@ -174,7 +205,11 @@ Runtime backend resolution uses an internal `MemorySettings` shape with `memoryB
     Decided limits, one seam and one owner each, in R-numbered form in
     `docs/solutions/reliability/memory-budget-refills-faster-than-curation-drains-it.md`: **R1** 4,096 B per
     long-term append and 8,192 B per new section, refused *before* the write inside `createMemoryAppendTool` -
-    today only a convention plus a measurement, because the seam reports; **R2** keep >= 2 sections and none over
+    today only a convention plus a measurement, because the seam reports; **R1 is partly product code since
+    RUFU-965** - the seam now refuses before the write, on total file size against the ceiling and on one
+    incoming section against the hot target, landing the refused markdown loss-free in the previous day's
+    daily file - while the two per-unit sizes above stay a convention and R1's shape is otherwise unchanged;
+    **R2** keep >= 2 sections and none over
     the hot target, product code in `long-term-consolidation.ts`, because only a drain can split or move the
     newest unit; **R3** demotion writes solely into a free past `YYYY-MM-DD.md` key, already enforced
     (`assertSafeDemotionDateKeys`, `DAILY_MEMORY_RE` in `memory-backend.ts:55`, and the two shipped classes proving
@@ -184,8 +219,9 @@ Runtime backend resolution uses an internal `MemorySettings` shape with `memoryB
     measures 0 B here; **R5** the budget bounds the hot tier and never total storage, so the cold tier grows
     without bound by design. Ownership, stated so no one reaches for a knob that does not exist: **operator today**
     = the dreams flag, `memoryBackupRetention`/`memoryBackupScope`, and the maintenance cadence, none of which is
-    a size limit, and none of the four size constants (`MEMORY_LONG_TERM_BYTE_BUDGET`,
-    `MEMORY_LONG_TERM_HOT_TARGET_BYTES`, `MAX_INDEX_BYTES`, `MAX_MEMORY_LENGTH`) is a settings surface; **harness
+    a size limit, and none of the five size constants (`MEMORY_LONG_TERM_BYTE_BUDGET`,
+    `MEMORY_LONG_TERM_HOT_TARGET_BYTES`, `MEMORY_LONG_TERM_WRITE_CEILING_BYTES`, `MAX_INDEX_BYTES`,
+    `MAX_MEMORY_LENGTH`) is a settings surface; **harness
     only** = running a curation, censusing the population, measuring refill against a durable baseline, and
     proving the retrieval surface - it cannot bound a write, covers two agent trees per run where the sweep covers
     every `agent-*` directory, and its conservation ledger still cannot see the cold tier

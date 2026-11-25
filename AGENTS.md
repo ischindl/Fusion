@@ -672,6 +672,33 @@ is required to be present in the bytes read back from disk. The archive's FILENA
 — a dated path is a path, and paths are what this family's contract forbids.
 -->
 
+<!--
+FNXC:MemoryBudget 2026-11-23-11:22 (RUFU-965):
+The drain side converged; the write side did not. A measured refill of +2,302 B/day against a 32 KiB
+working-set bound meant the bound was crossed roughly every 14 days by ordinary appends, and each of those
+appends had succeeded — the seam only reported the breach it had just created. So `fn_memory_append` now
+refuses long-term appends at a code-owned `MEMORY_LONG_TERM_WRITE_CEILING_BYTES` (48 KiB, deliberately
+floor(budget * 1.5) and under MAX_MEMORY_LENGTH so nothing it accepts is something the injection clamp
+would drop), and at one incoming section larger than the hot target, which is the single shape the roll-up
+can never retire without emptying the file. A refusal is loss-free: the budgeted file stays byte-identical
+and the caller's markdown is written verbatim into the PREVIOUS calendar day's dated daily file of the same
+scope — never the run-day file, which `memory-dreams.ts` replaces with a processed stub. The guard measures
+by `stat().size` and never reads or parses the budgeted file, because a guard that slurps a multi-megabyte
+notebook to learn its size is the cost this card exists to stop. The ceiling is a constant for the same
+reason the budget is: a knob would hand the escape hatch back to the writer that just proved it cannot
+self-limit.
+
+RUFU-665's both-false `collapseCanConverge` / `retirementCanConverge` pair is also no longer audit-only.
+No board surface can read run-audit, so the one verdict in this family that says an operator must act was
+delivered to a table nobody opens: the same pair now also rides the maintenance result and raises one
+Mailbox notice per file per window (`system:memory-long-term-notice:<scope>:<owner>:w<bucket>`, bucket
+width imported from `LONG_TERM_MEMORY_OVER_BUDGET_AUDIT_COOLDOWN_MS`, never a copied six-hour literal), and
+it is collected BEFORE the audit cooldown's early return so a cooldown-suppressed row cannot also silence
+the human. This adds no metadata key to any `memory:*` row and no new event: the notice is a second
+delivery of an existing measurement. The path may appear in the Mailbox body an operator acts on and never
+in a row or in message metadata, and a memory heading, entry body, or error string belongs to neither.
+-->
+
 
 - RUFU-462: the dashboard emits `runtime:heap-ceiling` once per boot whose V8 heap ceiling nobody chose (no `--max-old-space-size` in `execArgv` and none in `NODE_OPTIONS`, so V8 used its platform default), because a board can be OOM-killed repeatedly under the supervisor while `/api/health` answers `ok` on every probe — the ceiling, not the restart count, is the fact that explains those deaths, and no surface named it. The emission point is `reportHeapCeilingAtBoot()`, called only from `createServer()` so the CLI boot, the embedded desktop host, and tests share one decision; the log line fires on every boot while the warning, the Mailbox notice (one per UTC day, `heap-ceiling:v8-default:<day-bucket>` through the same one-shot `sendMessageOnce` seam the retention notice uses), and this row are gated on `isV8Default`, so a host permanently on the default is not nagged while the condition stays countable. Metadata is a byte count, the fixed three-value site enum, and one boolean (`heapLimitBytes`, `source`, `isV8Default`); the raw `NODE_OPTIONS` string is never recorded anywhere — that variable legitimately carries connection strings and credential arguments, the audit store is readable by anything with query access, and `source` names the site rather than its contents — and `runId` carries the pid instead of a path. Emission uses the FN-9177 bounded core seam under agentId `dashboard-boot`, so an absent or hostile sink cannot alter the boot it reports, and the observation is strictly read-only: the product never sets, raises, defaults, or injects a ceiling (the runbook's rule that a ceiling is never raised as a fix for a leak still holds). Like RUFU-279's `memory:*` trio the event is intentionally outside the curated delivery-pipeline catalogue, so `docs/run-audit.md` documents it in prose and `run-audit-catalogue.test.ts`'s table-for-table lock-step stays green; it is declared in `@fusion/core`'s `RunAuditMutationType` (RUFU-259's placement for dashboard-emitted rows), not the engine's `DatabaseMutationType`.
 - RUFU-212: `verification:resource-bound-engaged` records a verification-class spawn that ran inside the CPU/IO/memory resource envelope and `verification:resource-bound-sustained` records such a run whose duration reached the 120s sustained threshold; a bare-fallback spawn emits neither, so the absent row is the signal the host could not be bounded. Metadata is ids/counts/fixed buckets only (`lane`, `rung`, `quotaBucket` as a share of the whole machine, `durationBucket`, numeric weight/memory ceilings only when set); command lines, file paths, and error text are never recorded, and both events use `emitBoundedRunAudit` under agentId `verification` so telemetry can never alter or delay the verification.

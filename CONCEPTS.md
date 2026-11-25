@@ -344,6 +344,16 @@ The sub-budget size a converged long-term memory file is shrunk to (`MEMORY_LONG
 75% of the budget). Converging *to* the budget would re-breach on the next append inside the same
 maintenance interval and spend another backup snapshot on a file the pass had just fixed.
 
+### Write ceiling
+The largest long-term `MEMORY.md` the **write** path will help create (`MEMORY_LONG_TERM_WRITE_CEILING_BYTES`,
+150% of the budget, sized off the injection clamp rather than the budget so nothing it accepts is something
+injection would drop). Between the budget and the ceiling an append still succeeds and only reports; past
+the ceiling — or for a single entry bigger than the Hot target, the one shape the Roll-up can never retire —
+`fn_memory_append` refuses. A refusal is **loss-free**: the budgeted file is left byte-identical and the
+caller's markdown is written verbatim into the previous calendar day's dated daily file of the same scope,
+which the dreams pass never replaces. Like the budget, it is code-owned: a knob would hand the escape hatch
+back to the writer that just proved it cannot self-limit.
+
 ### Cold tier (archived long-term memory)
 `ARCHIVE-YYYY-MM-DD.md`, a flat sibling of the `MEMORY.md` it came from, one file per retirement day and
 appended to by later sweeps. It is retired long-term content and reports the `long-term` layer with the

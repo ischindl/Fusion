@@ -657,9 +657,14 @@ Two placement rules, both learned the expensive way:
 - **Never let a tick's census dump into a lane's long-term `MEMORY.md`.** The file has a code-owned
   budget (`MEMORY_LONG_TERM_BYTE_BUDGET`, the working-set bound enforced by the append tool and the
   consolidation sweep — `packages/engine/src/memory/memory-budget.ts`) precisely because it is injected
-  into agent context. A tick that pastes its full scan into that file evicts the lane's own durable
-  notes: one merger tick produced a 54 762-byte entry, larger than the whole budget, whose tail was the
-  census output itself and whose merge-decision reasoning was truncated away. Lane tools therefore print
+  into agent context, and a code-owned write ceiling (`MEMORY_LONG_TERM_WRITE_CEILING_BYTES`, same module)
+  because a bound that only reports is one a writer outgrows on the day it appends. A tick that pastes its
+  full scan into that file evicts the lane's own durable notes: one merger tick produced a 54 762-byte
+  entry, larger than the whole budget, whose tail was the census output itself and whose merge-decision
+  reasoning was truncated away. That entry is refused at the seam rather than absorbed: past the ceiling, or
+  for one section bigger than the hot target, `fn_memory_append` leaves the budgeted file byte-identical and
+  writes the markdown verbatim into the previous calendar day's daily file of the same scope (RUFU-965).
+  Lane tools therefore print
   a compact authority-only default by default and make the verbose mode opt-in, and lane instructions
   say plainly that the output is not to be pasted into long-term memory. The size bound is asserted
   against the constant in `packages/core/src/__tests__/workflow-role-agent-defaults-merger.test.ts`.

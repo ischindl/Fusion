@@ -941,7 +941,11 @@ QMD-backed memory behavior also applies to agent-private memory workspaces under
 - Agent-memory writes from tool and non-tool paths (including `processAgentMemoryDreams()`) schedule agent-specific QMD refreshes so new dreams/long-term updates remain discoverable without manual reindexing.
 
 **Long-term memory converges by moving, never by rewriting (RUFU-665).** A long-term `MEMORY.md` over
-`MEMORY_LONG_TERM_BYTE_BUDGET` has exactly two legal fates, and the maintenance pass now owns both: collapse
+`MEMORY_LONG_TERM_BYTE_BUDGET` has two legal fates that the maintenance pass owns, and a third fate belongs
+to the seam that created the breach (RUFU-965): past `MEMORY_LONG_TERM_WRITE_CEILING_BYTES`, or for one
+section bigger than the hot target, `fn_memory_append` refuses and leaves the budgeted file byte-identical,
+landing the caller's markdown verbatim in the previous calendar day's daily file of the same scope. The two
+the pass owns: collapse
 sections that are *provably* the same entry, and retire whole oldest sections into the cold tier. The
 ordering is load-bearing at three levels. Duplicates collapse **before** sections retire, because collapsing
 removes provably redundant text while retiring moves text the author may still want — the reverse order

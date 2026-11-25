@@ -321,3 +321,140 @@ describe("self-healing long-term memory budget sweep", () => {
     expect(source.split('name: "reconcile-long-term-memory-budget"').length - 1).toBe(2);
   });
 });
+
+/*
+FNXC:MemoryBudget 2026-11-23 (RUFU-965):
+The sweep's provably-exhausted verdict used to end at a run-audit row, and no board surface reads
+run-audit - so a file the automation cannot fix reported its own un-fixability to a table nobody opens.
+These cases own the other half: the sweep must hand that verdict to the operator's Mailbox, once per
+window, without the notice being able to alter the sweep. The fake store below deliberately carries NO
+`getMessageStore` method: RUFU-349 measured a duck-typed `store.getMessageStore?.()` resolving to
+undefined in production, and had this wiring used that spelling these cases would fail exactly the way
+that defect failed silently.
+*/
+describe("self-healing hands a provably non-convergent file to the operator mailbox", () => {
+  /** One section past the hot target: retirement cannot move it without emptying the file. */
+  function exhaustedMemory(): string {
+    return `# Project Memory\n\n## The only note\n${"u".repeat(MEMORY_LONG_TERM_HOT_TARGET_BYTES + 12_000)}\n`;
+  }
+
+  function fakeMailbox(insert = true) {
+    const calls: Array<{ content: string; key: string; metadata?: Record<string, unknown> }> = [];
+    return {
+      calls,
+      messageStore: {
+        sendMessageOnce: vi.fn(async (input: { content: string; metadata?: Record<string, unknown> }, key: string) => {
+          calls.push({ content: input.content, key, metadata: input.metadata });
+          // The real store collapses a repeated key in its conflict handling and reports the row was not
+          // inserted, which is what turns two sweeps in one window into one notice.
+          return { inserted: insert };
+        }),
+      },
+    };
+  }
+
+  async function seededRoot(content: string): Promise<string> {
+    const root = await tempRoot();
+    await mkdir(join(root, ".fusion", "memory"), { recursive: true });
+    await writeFile(join(root, ".fusion", "memory", "MEMORY.md"), content);
+    return root;
+  }
+
+  it("reaches the mailbox naming the file an operator has to act on", async () => {
+    const root = await seededRoot(exhaustedMemory());
+    const memoryPath = join(root, ".fusion", "memory", "MEMORY.md");
+    const mailbox = fakeMailbox();
+    const rows: AuditRow[] = [];
+
+    const result = await new SelfHealingManager(fakeStore(rows), {
+      rootDir: root,
+      messageStore: mailbox.messageStore,
+    } as never).reconcileLongTermMemoryBudget();
+
+    expect(result?.nonConvergentFindings).toHaveLength(1);
+    expect(mailbox.calls).toHaveLength(1);
+    expect(mailbox.calls[0].content).toContain(memoryPath);
+    expect(mailbox.calls[0].key).toContain("system:memory-long-term-notice:project:");
+    // Ids/counts only in metadata; the path stays in the prose an operator reads.
+    expect(JSON.stringify(mailbox.calls[0].metadata)).not.toContain(".fusion/");
+  });
+
+  it("stays quiet for a file the cold tier can still converge", async () => {
+    const root = await seededRoot(overBudgetMemory(300, 3));
+    const mailbox = fakeMailbox();
+    const rows: AuditRow[] = [];
+
+    const result = await new SelfHealingManager(fakeStore(rows), {
+      rootDir: root,
+      messageStore: mailbox.messageStore,
+    } as never).reconcileLongTermMemoryBudget();
+
+    expect(result?.nonConvergentFindings).toEqual([]);
+    expect(mailbox.calls).toEqual([]);
+  });
+
+  it("sends nothing when no mailbox is registered, which is the one-shot CLI shape", async () => {
+    const root = await seededRoot(exhaustedMemory());
+    const rows: AuditRow[] = [];
+
+    const result = await new SelfHealingManager(fakeStore(rows), { rootDir: root } as never)
+      .reconcileLongTermMemoryBudget();
+
+    // The verdict is still on the result and still audited; only the message is absent.
+    expect(result?.nonConvergentFindings).toHaveLength(1);
+    expect(rows.some((row) => row.mutationType === "memory:long-term-over-budget")).toBe(true);
+  });
+
+  it("keys one window once across sweeps of an unchanged file", async () => {
+    const root = await seededRoot(exhaustedMemory());
+    const mailbox = fakeMailbox();
+    const rows: AuditRow[] = [];
+    const manager = new SelfHealingManager(fakeStore(rows), {
+      rootDir: root,
+      messageStore: mailbox.messageStore,
+    } as never);
+
+    await manager.reconcileLongTermMemoryBudget();
+    await manager.reconcileLongTermMemoryBudget();
+
+    expect(mailbox.calls).toHaveLength(2);
+    expect(mailbox.calls[0].key).toBe(mailbox.calls[1].key);
+  });
+
+  it("cannot be failed by a hostile mailbox", async () => {
+    const root = await seededRoot(exhaustedMemory());
+    const rows: AuditRow[] = [];
+    const messageStore = {
+      sendMessageOnce: vi.fn(async () => { throw new Error("mailbox down"); }),
+    };
+
+    const result = await new SelfHealingManager(fakeStore(rows), {
+      rootDir: root,
+      messageStore,
+    } as never).reconcileLongTermMemoryBudget();
+
+    // The sweep still returns its full result and still records its finding in audit.
+    expect(result?.nonConvergentFindings).toHaveLength(1);
+    expect(result?.scanned).toBeGreaterThan(0);
+    expect(rows.some((row) => row.mutationType === "memory:long-term-over-budget")).toBe(true);
+    expect(messageStore.sendMessageOnce).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves the memory file untouched whichever way the mailbox behaved", async () => {
+    const root = await seededRoot(exhaustedMemory());
+    const memoryPath = join(root, ".fusion", "memory", "MEMORY.md");
+    const before = await readFile(memoryPath, "utf8");
+
+    for (const messageStore of [
+      undefined,
+      { sendMessageOnce: async () => { throw new Error("mailbox down"); } },
+      { sendMessageOnce: async () => ({ inserted: true }) },
+    ]) {
+      await new SelfHealingManager(fakeStore([]), { rootDir: root, messageStore } as never)
+        .reconcileLongTermMemoryBudget();
+    }
+
+    // Byte-identical: the notice reports a state, it never repairs one by force.
+    expect(await readFile(memoryPath, "utf8")).toBe(before);
+  });
+});

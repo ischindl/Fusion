@@ -544,6 +544,12 @@ export type LongTermMemoryMaintenanceResult = {
   rewritten: number;
   skippedTooLarge: number;
   failures: number;
+  /**
+   * Files this pass proved it cannot bring under budget (`collapseCanConverge: false` beside
+   * `retirementCanConverge: false`). RUFU-965 added this: the audit row already carried the pair, but no
+   * board surface reads run-audit, so the verdict needed a caller that can reach an operator.
+   */
+  nonConvergentFindings: LongTermMemoryNonConvergentFinding[];
 };
 
 /** Default cooldown between identical over-budget findings: 6 hours. */
@@ -602,6 +608,40 @@ function auditTargetFor(target: LongTermMemoryTarget): string {
 function identityOf(target: LongTermMemoryTarget): Record<string, unknown> {
   return { scope: target.scope, ...(target.agentId ? { agentId: target.agentId } : {}) };
 }
+
+/*
+FNXC:MemoryBudget 2026-11-23 (RUFU-965):
+RUFU-665 made this pass report `collapseCanConverge` / `retirementCanConverge` and wired the both-false
+verdict into exactly one consumer: the `memory:long-term-over-budget` run-audit row. No board surface
+reads run-audit, so a file the automation provably cannot fix recorded its own un-fixability forever
+with nobody told (measured on this checkout: three files, 19 MB / 581 % of budget, 172 KB in ONE
+`## ` section, 429 KB with ZERO sections). These findings are the handoff to a caller that CAN reach a
+human. Nothing is re-derived here: it is the same pair, collected once per finding.
+*/
+/**
+ * One file the pass proved it cannot bring under budget.
+ *
+ * Carries ids, counts, and one flag — never a heading, an entry body, or error text, because this family's
+ * audit contract forbids quoting author content into a report, and a list that grew a content field would
+ * invite the notice to do exactly that. The `path` is the one address a caller needs to say which file to
+ * act on, and it stays out of run-audit metadata (see `identityOf`, which never emits one).
+ */
+export type LongTermMemoryNonConvergentFinding = {
+  /** Which budget the file failed: the project file, or one durable agent's own file. */
+  scope: LongTermMemoryScope;
+  /** Set for `agent` scope; absent for the project-scope file. */
+  agentId?: string;
+  /** The budgeted file an operator must act on. */
+  path: string;
+  /** Measured bytes of that file. */
+  bytes: number;
+  /** The budget it failed, so a caller never re-derives a multiple from a different constant. */
+  budgetBytes: number;
+  /** `## ` sections parsed from the file, or 0 when the file was never parsed. */
+  entryCount: number;
+  /** True when the file is above `MEMORY_LONG_TERM_MAINTENANCE_MAX_BYTES` and cannot even be opened. */
+  tooLarge: boolean;
+};
 
 type PendingRewrite = {
   target: LongTermMemoryTarget;
@@ -665,6 +705,7 @@ export async function runLongTermMemoryMaintenance(
     rewritten: 0,
     skippedTooLarge: 0,
     failures: 0,
+    nonConvergentFindings: [],
   };
 
   async function emitFinding(input: {
@@ -687,6 +728,25 @@ export async function runLongTermMemoryMaintenance(
     collapseCanConverge: boolean;
     retirementCanConverge: boolean;
   }): Promise<void> {
+    /*
+     * FNXC:MemoryBudget 2026-11-23 (RUFU-965):
+     * Collected BEFORE the cooldown early-return below, and deliberately not after it. A file that has been
+     * stuck for weeks is exactly the file whose audit row is in cooldown, so a list collected on the other
+     * side of that return would be empty for precisely the population the operator is needed for. The two
+     * rate limiters stay independent: the row keeps its own signature-keyed cooldown (which RUFU-665's note
+     * says must not absorb these booleans) and the notice owns its own window.
+     */
+    if (!input.collapseCanConverge && !input.retirementCanConverge) {
+      result.nonConvergentFindings.push({
+        scope: input.target.scope,
+        ...(input.target.agentId ? { agentId: input.target.agentId } : {}),
+        path: input.target.path,
+        bytes: input.bytes,
+        budgetBytes,
+        entryCount: input.entryCount,
+        tooLarge: input.tooLarge,
+      });
+    }
     const signature = longTermMemoryOverBudgetSignature({
       scope: input.target.scope,
       agentId: input.target.agentId,

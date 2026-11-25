@@ -11,7 +11,7 @@ import { appendFile, mkdir, readFile, readdir, realpath, stat, writeFile } from 
 import { existsSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
-import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import * as fusionCore from "@fusion/core";
 import type { Agent, AgentState, AgentCapability, AgentUpdateInput, AgentLogEntry, Artifact, ArtifactCreateInput, ArtifactWithTask, Task, TaskDocument, TaskDocumentCreateInput, TaskStore, RunMutationContext, MessageStore, Message, SourceType, Settings, ResearchRun, ResearchRunStatus, TaskCreateInput, ReflectionStore, ApprovalRequestStore, ProjectSettings, ChatStore, WorkflowSettingDefinition, GoalStatus, WorkflowIrNode, IdeationCandidate, MissionWithHierarchy, DbTransaction } from "@fusion/core";
 import { listTraits, isBuiltinWorkflowId, isTaskNotFoundError, renderTaskCommentSection, AgentStore, validateColumnAgentBindings, ColumnAgentBindingError, stripApprovalBypassFlags, WorkflowSettingRejectionError, resolveEffectiveSettingsById, resolveWorkflowIrById, findOrphanedSettingValues, BUILTIN_WORKFLOW_SETTINGS, MAX_TASK_LIST_TEXT_CHARS, TASK_BOARD_READ_CAVEAT, formatCurrentTaskLine, normalizeWorkflowIcon, parseWorkflowIr, WorkflowIrError, assertColumnTraitsValid, ColumnTraitValidationError, formatAgentTimestamp, formatAgentDiagnosticLines, withAgentPendingApprovalCounts, isArchiveMemoryFileName } from "@fusion/core";
@@ -25,7 +25,7 @@ import { HEARTBEAT_REVIEW_VERDICTS, recordHeartbeatReviewVerdict, type Heartbeat
 import { emitBoundedRunAudit } from "./util/emit-bounded-run-audit.js";
 import { STORE_RETRY_GUIDANCE, dependencyDomainRefusal, dependencyRefusalResult, recordDependencyRefusal, stepLifecycleNoopResult, storeErrorResult, storeWriteFailure } from "./tool-store-errors.js";
 import { computeCrossParentDiagnosticClaim, computeCrossParentDiagnosticClaimId, computeParentIntentClaimId, DASHBOARD_USER_ID, dailyMemoryPath, ensureOpenClawMemoryFiles, evaluateImplementationTaskBind, extractAgentProvisioningRequest, findSameAgentDuplicates, getMemoryBackendCapabilities, getProjectMemory, isEphemeralAgent, memoryLongTermPath, normalizeMessageParticipant, reconcileDeterministicDuplicate, resolveAgentProvisioningPolicy, resolveMemoryBackend, resolveMemorySearchTopic, resolveResearchSettings, resolveTaskGithubTracking, runDeterministicDuplicateGuard, scheduleQmdProjectMemoryRefresh, searchProjectMemory, shouldSkipBackgroundQmdRefresh, stashPageOrderNote, type StashSecretsReader, AgentTextCharsetError, assertAgentTextAllowed, isDuplicatedPromptSectionError, isPromptShrinkRejectedError, largestPriorPromptBytes, MEMORY_SNIPPET_STRIDE_LINES, MEMORY_SNIPPET_WINDOW_LINES, countMemoryTermMatches, deriveMemoryQueryTerms, dropLineOverlappingMemoryHits, hasProjectMemoryContent } from "@fusion/core";
-import { formatLongTermMemoryAppendReport, formatMemorySize, measureLongTermMemory, type LongTermMemoryScope } from "./memory/memory-budget.js";
+import { formatLongTermMemoryAppendReport, formatMemorySize, measureLongTermMemory, evaluateLongTermMemoryWrite, formatLongTermMemoryWriteRefusal, type LongTermMemoryScope, type LongTermMemoryWriteDecision } from "./memory/memory-budget.js";
 /*
 FNXC:MemoryInlineClamp 2026-11-21-06:49 (RUFU-824): this module previously kept its own private
 `MAX_MEMORY_LENGTH = 50_000` for the identity-tool refusal, separate from the injection clamp in
@@ -867,6 +867,15 @@ type AgentMemoryContext = {
 
 type MemoryToolOptions = {
   agentMemory?: AgentMemoryContext;
+  /*
+  FNXC:MemoryBudget 2026-11-23-10:27 (RUFU-965):
+  Clock for the refused-append landing spot. A note refused by the long-term write ceiling lands in the
+  PREVIOUS-calendar-day dated file of the same scope, because the dreams pass overwrites the RUN-DAY file
+  with a processed stub (`memory-dreams.ts:158` project, `:221` agent), so today's file is the one place a
+  rescued note would be erased. Tests pin that non-obvious choice, so the day has to be injectable; the
+  production default is the host clock.
+  */
+  now?: () => Date;
   /*
   FNXC:MemoryFocusEngine 2026-08-13-15:57: optional per-conversation memory
   focus/topic from the enclosing session (chat_sessions.memory_focus). When set,
@@ -6173,6 +6182,106 @@ async function memoryAppendConfirmation(params: {
   }
 }
 
+/**
+ * The landing spot for a note the long-term write ceiling refused: the previous-calendar-day dated file of
+ * the SAME scope, created if missing.
+ *
+ * FNXC:MemoryBudget 2026-11-23-10:27 (RUFU-965):
+ * Refusing a memory write must not lose it — the whole reason RUFU-279 made the budget advisory was that a
+ * tool which refuses to record a lesson loses the lesson permanently. So the refused bytes are re-filed
+ * verbatim, and the destination is chosen by three constraints:
+ *
+ * 1. It must be a file the read lanes already enumerate. The dated daily layer is matched by `DAILY_MEMORY_RE`
+ *    (`memory-backend.ts:55`) and its mirror `CANONICAL_DAILY_MEMORY_RE` (`project-memory.ts:467`), listed by
+ *    both window lanes (`memory-backend.ts:820`, `:1074`) and served by the `fn_memory_get` disk fallback, so
+ *    the note is searchable and readable with no new surface. The cold tier (`ARCHIVE-*.md`) is NOT the
+ *    landing spot: RUFU-665 owns it and this card must not write it.
+ * 2. It must not be the RUN-DAY file, which the dreams pass replaces with a stub.
+ * 3. It must not be `MEMORY.md`, the file whose size is the reason for the refusal.
+ *
+ * The previous calendar day satisfies all three. Nothing prunes dated memory files — measured: no `unlink`
+ * or `rm` of a `YYYY-MM-DD.md` exists anywhere under `packages/core/src/memory`, `packages/engine/src/memory`,
+ * or `packages/engine/src/agents` — so the landing spot does not quietly expire.
+ */
+async function writeRefusedLongTermNote(params: {
+  destinationPath: string;
+  content: string;
+  runDay: string;
+  refusal: LongTermMemoryWriteDecision;
+  scopeLabel: string;
+}): Promise<void> {
+  const reason = params.refusal.refusal ?? "file-over-ceiling";
+  // A plain provenance line, not a `## ` heading: a heading would make the rescue note look like a durable
+  // memory entry in the index, and this line is metadata about a refusal, not a lesson.
+  const provenance = `<!-- Refused from ${params.scopeLabel} long-term MEMORY.md on ${params.runDay} (long-term write ceiling, ${reason}). Remedy: consolidate, split, or archive. Note kept verbatim below. -->`;
+  const body = `\n${provenance}\n${params.content}\n`;
+  // The directory may not exist yet (an agent tree that never wrote a daily note), and a rescue that
+  // depends on someone having written a daily note first is not a rescue.
+  await mkdir(dirname(params.destinationPath), { recursive: true });
+  await appendFile(params.destinationPath, body, "utf-8");
+}
+
+/**
+ * Measure a long-term append against the write ceiling and refuse it loss-free when it breaches.
+ *
+ * FNXC:MemoryBudget 2026-11-23-10:27 (RUFU-965):
+ * ONE guard for BOTH scopes, because guarding only one branch is the defect shape: the agent branch and the
+ * project branch of `createMemoryAppendTool` each called `appendFile` unmeasured, and the measured live
+ * damage sits in an agent tree (19,037,757 B against a 32,768 B budget).
+ *
+ * Measurement is `stat().size` and never a read: the guard runs on every long-term append, and parsing a
+ * multi-megabyte memory file to learn its length is the cost this avoids. Returns `null` when the write may
+ * proceed, so the accepted band keeps its byte-for-byte original confirmation sentence.
+ */
+async function refuseLongTermMemoryAppend(params: {
+  targetPath: string;
+  destinationPath: string;
+  scopeLabel: string;
+  content: string;
+  written: string;
+  runDay: string;
+  onLanded: () => void;
+}): Promise<{ content: [{ type: "text"; text: string }]; details: Record<string, unknown>; isError: true } | null> {
+  const currentBytes = await stat(params.targetPath).then((st) => st.size).catch(() => 0);
+  const decision = evaluateLongTermMemoryWrite({
+    currentBytes,
+    incomingBytes: Buffer.byteLength(params.written, "utf8"),
+  });
+  if (decision.accepted) return null;
+
+  await writeRefusedLongTermNote({
+    destinationPath: params.destinationPath,
+    content: params.content,
+    runDay: params.runDay,
+    refusal: decision,
+    scopeLabel: params.scopeLabel,
+  });
+  params.onLanded();
+
+  return {
+    content: [{
+      type: "text" as const,
+      text: formatLongTermMemoryWriteRefusal({
+        decision,
+        scopeLabel: params.scopeLabel,
+        destinationPath: params.destinationPath,
+      }),
+    }],
+    details: {
+      code: "MEMORY_LONG_TERM_WRITE_CEILING",
+      refusal: decision.refusal,
+      destinationPath: params.destinationPath,
+      currentBytes: decision.currentBytes,
+      incomingBytes: decision.incomingBytes,
+      resultingBytes: decision.resultingBytes,
+      ceilingBytes: decision.ceilingBytes,
+      budgetBytes: decision.budgetBytes,
+      convergenceTargetBytes: decision.convergenceTargetBytes,
+    },
+    isError: true as const,
+  };
+}
+
 export function createMemoryAppendTool(rootDir: string, settings?: MemoryToolSettings, options?: MemoryToolOptions): ToolDefinition {
   return {
     name: "fn_memory_append",
@@ -6197,6 +6306,15 @@ export function createMemoryAppendTool(rootDir: string, settings?: MemoryToolSet
       const charsetRefusal = agentTextRefusal("content", content);
       if (charsetRefusal) return charsetRefusal;
       const scope = params.scope ?? "project";
+      /*
+      FNXC:MemoryBudget 2026-11-23-10:27 (RUFU-965):
+      The landing spot is the PREVIOUS UTC calendar day, one day back on the injected clock. UTC because
+      both daily-path helpers key on `toISOString().slice(0, 10)`, so a local-time subtraction could name a
+      day that has not ended yet in the only calendar these filenames use.
+      */
+      const runClock = (options?.now ?? (() => new Date()))();
+      const landingClock = new Date(runClock.getTime() - 24 * 60 * 60 * 1000);
+      const runDay = runClock.toISOString().slice(0, 10);
 
       if (scope === "agent") {
         if (!options?.agentMemory) {
@@ -6208,6 +6326,27 @@ export function createMemoryAppendTool(rootDir: string, settings?: MemoryToolSet
           ? agentMemoryFilePath(rootDir, agentMemory.agentId)
           : agentDailyFilePath(rootDir, agentMemory.agentId);
         const written = `\n${content}\n`;
+        if (params.layer === "long-term") {
+          const ceilingRefusal = await refuseLongTermMemoryAppend({
+            targetPath,
+            destinationPath: agentDailyFilePath(rootDir, agentMemory.agentId, landingClock),
+            // The formatter supplies the word "long-term"; passing the layer here would double it.
+            scopeLabel: "agent",
+            content,
+            written,
+            runDay,
+            onLanded: () => {
+              if (resolveMemoryBackend(settings).type === "qmd") {
+                void refreshAgentMemoryQmdIndex(rootDir, agentMemory).catch((err) => {
+                  log.warn(
+                    `Agent memory QMD index refresh failed for ${agentMemory.agentId}: ${err instanceof Error ? err.message : String(err)}`,
+                  );
+                });
+              }
+            },
+          });
+          if (ceilingRefusal) return ceilingRefusal;
+        }
         await appendFile(targetPath, written, "utf-8");
         if (resolveMemoryBackend(settings).type === "qmd") {
           void refreshAgentMemoryQmdIndex(rootDir, agentMemory).catch((err) => {
@@ -6235,6 +6374,22 @@ export function createMemoryAppendTool(rootDir: string, settings?: MemoryToolSet
       await ensureOpenClawMemoryFiles(rootDir);
       const targetPath = params.layer === "long-term" ? memoryLongTermPath(rootDir) : dailyMemoryPath(rootDir);
       const written = `\n${content}\n`;
+      if (params.layer === "long-term") {
+        const ceilingRefusal = await refuseLongTermMemoryAppend({
+          targetPath,
+          destinationPath: dailyMemoryPath(rootDir, landingClock),
+          scopeLabel: "project",
+          content,
+          written,
+          runDay,
+          onLanded: () => {
+            if (resolveMemoryBackend(settings).type === "qmd") {
+              scheduleQmdProjectMemoryRefresh(rootDir);
+            }
+          },
+        });
+        if (ceilingRefusal) return ceilingRefusal;
+      }
       await appendFile(targetPath, written, "utf-8");
       if (resolveMemoryBackend(settings).type === "qmd") {
         scheduleQmdProjectMemoryRefresh(rootDir);

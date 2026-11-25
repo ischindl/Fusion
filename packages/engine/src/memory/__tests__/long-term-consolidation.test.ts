@@ -12,6 +12,7 @@ import {
   type LongTermMemoryAuditEmit,
   type LongTermMemoryBackupReceipt,
 } from "../long-term-consolidation.js";
+import { MEMORY_LONG_TERM_HOT_TARGET_BYTES } from "../memory-budget.js";
 
 /**
  * RUFU-279: the durable `MEMORY.md` files had no maintenance path at all. These tests own the two
@@ -1090,5 +1091,210 @@ describe("longTermMemoryOverBudgetSignature", () => {
     });
     // Ids, bucketed counts, and fixed flags only — never a path, heading, or entry text.
     expect(signature).toMatch(/^[a-z-]+:[a-zA-Z0-9._-]+:b\d+:e\d+:(nodup|dup):(noconf|conf):(toolarge|parseable)$/);
+  });
+});
+
+/*
+FNXC:MemoryBudget 2026-11-23 (RUFU-965):
+RUFU-665 computed `collapseCanConverge` / `retirementCanConverge` and sent the both-false verdict only
+into the `memory:long-term-over-budget` run-audit row, which no board surface reads. These cases own the
+handoff: the same verdict, collected once per finding on the maintenance RESULT, so a caller can reach an
+operator. The classification is measured through the real pass rather than declared, because "no remedy
+converges this file" is a fact about a file - a fixture that asserted its own verdict would test the
+notice and nothing else.
+*/
+describe("runLongTermMemoryMaintenance non-convergent findings (RUFU-965)", () => {
+  /** A body distinctive enough that its absence proves no author text rode along on a finding. */
+  const SECRET = "NEVER-COPY-THIS-MEMORY-BODY-4f2b8e";
+
+  function distinctBody(i: number): string {
+    return `${SECRET} ${i} ${"a durable convention that must survive ".repeat(3)}`;
+  }
+
+  /** Every section distinct, so the duplicate collapse removes nothing. */
+  function distinctMemory(count: number): string {
+    const lines = ["# Project Memory", ""];
+    for (let i = 0; i < count; i++) lines.push(`## Convention ${i}`, distinctBody(i), "");
+    return `${lines.join("\n")}\n`;
+  }
+
+  /**
+   * One section past the convergence target AND past the budget. A within-budget file emits no finding
+   * at all, so the exhausted population is a subset of the over-budget population.
+   */
+  function singleOversizedSection(): string {
+    return `# Project Memory\n\n## The only note\n${"u".repeat(MEMORY_LONG_TERM_HOT_TARGET_BYTES + 12_000)}\n`;
+  }
+
+  /** A file with no `## ` sections: retirement has nothing to select from this file. */
+  function preambleOnlyMemory(): string {
+    return `# Project Memory\n\n${distinctBody(0)}\n\n${"- a bullet under no heading\n".repeat(1_200)}\n`;
+  }
+
+  /**
+   * Over budget WITH its duplicates and inside budget without them - the only shape that makes
+   * `collapseCanConverge` true, which is what the "do not page a human" case needs.
+   */
+  function duplicateDrivenMemory(): string {
+    const lines = ["# Project Memory", ""];
+    for (let i = 0; i < 120; i++) {
+      lines.push(`## Convention ${i}`, distinctBody(i), "");
+      lines.push(`## Convention ${i}`, distinctBody(i), "");
+    }
+    return `${lines.join("\n")}\n`;
+  }
+
+  async function runProjectPass(root: string, options: Record<string, unknown> = {}) {
+    const audit = collectAudit();
+    const result = await runLongTermMemoryMaintenance({
+      rootDir: root,
+      audit: audit.emit,
+      // The two booleans come from the PLAN, before any write, so classification is measurable without a
+      // working backup manager - and a rewrite the backup guard refused keeps the same classification,
+      // which is itself the recorded premise. Nothing is rewritten here, which keeps every
+      // "the file is untouched" assertion honest.
+      createBackup: async () => { throw new Error("backup intentionally unavailable in this test"); },
+      ...options,
+    } as never);
+    return { result, audit };
+  }
+
+  function overBudgetRow(audit: ReturnType<typeof collectAudit>) {
+    return audit.rows.find((row) => row.event === "memory:long-term-over-budget");
+  }
+
+  it("counts a file whose newest section alone exceeds the convergence target", async () => {
+    const root = await makeTempProject();
+    const path = await writeProjectMemory(root, singleOversizedSection());
+
+    const { result, audit } = await runProjectPass(root);
+
+    expect(result.nonConvergentFindings).toHaveLength(1);
+    expect(result.nonConvergentFindings[0]).toMatchObject({
+      scope: "project",
+      path,
+      tooLarge: false,
+      entryCount: 1,
+    });
+    // The trigger pair is false on the audit row too - measured, not assumed from the fixture's shape.
+    expect(overBudgetRow(audit)?.metadata).toMatchObject({
+      collapseCanConverge: false,
+      retirementCanConverge: false,
+    });
+  });
+
+  it("counts a file with no `## ` sections at all", async () => {
+    const root = await makeTempProject();
+    await writeProjectMemory(root, preambleOnlyMemory());
+
+    const { result } = await runProjectPass(root);
+
+    expect(result.nonConvergentFindings).toHaveLength(1);
+    expect(result.nonConvergentFindings[0]).toMatchObject({ entryCount: 0, tooLarge: false });
+  });
+
+  it("counts a file the pass refused to even open, flagged as too large", async () => {
+    const root = await makeTempProject();
+    await writeProjectMemory(root, distinctMemory(200));
+
+    // `maxBytes` is injectable precisely so this shape is testable without a multi-megabyte fixture.
+    const { result } = await runProjectPass(root, { maxBytes: 1_024 });
+
+    expect(result.nonConvergentFindings).toHaveLength(1);
+    expect(result.nonConvergentFindings[0]).toMatchObject({ tooLarge: true, entryCount: 0 });
+  });
+
+  it("leaves out a file the duplicate collapse alone can fix", async () => {
+    const root = await makeTempProject();
+    await writeProjectMemory(root, duplicateDrivenMemory());
+
+    const { result, audit } = await runProjectPass(root);
+
+    expect(result.overBudget).toBeGreaterThan(0);
+    expect(overBudgetRow(audit)?.metadata).toMatchObject({ collapseCanConverge: true });
+    expect(result.nonConvergentFindings).toEqual([]);
+  });
+
+  it("leaves out a file the cold tier can still converge, even with every section distinct", async () => {
+    const root = await makeTempProject();
+    await writeProjectMemory(root, distinctMemory(200));
+
+    const { result, audit } = await runProjectPass(root);
+
+    expect(result.overBudget).toBeGreaterThan(0);
+    // Distinct sections make the collapse useless, but RUFU-665's retirement still reaches this
+    // population, so paging a human over it would be a false alarm. This assertion protects that silence.
+    expect(overBudgetRow(audit)?.metadata).toMatchObject({
+      collapseCanConverge: false,
+      retirementCanConverge: true,
+    });
+    expect(result.nonConvergentFindings).toEqual([]);
+  });
+
+  it("emits no finding and no row for a within-budget file", async () => {
+    const root = await makeTempProject();
+    await writeProjectMemory(root, memoryContent(3, { duplicateOf: 1 }));
+
+    const { result, audit } = await runProjectPass(root, { budgetBytes: 100_000 });
+
+    expect(result.withinBudget).toBe(1);
+    expect(result.nonConvergentFindings).toEqual([]);
+    expect(audit.rows).toEqual([]);
+  });
+
+  it("collects the list even when the audit cooldown suppressed the row", async () => {
+    const root = await makeTempProject();
+    await writeProjectMemory(root, singleOversizedSection());
+    const state = new Map<string, number>();
+    const clock = { t: 0 };
+    const runOnce = () => runProjectPass(root, {
+      overBudgetAuditState: state,
+      now: () => clock.t,
+      cooldownMs: 6 * 60 * 60 * 1000,
+    });
+
+    const first = await runOnce();
+    clock.t = 60_000;
+    const second = await runOnce();
+
+    // The cooldown did its job on the ROW...
+    expect(first.result.findingsEmitted).toBe(1);
+    expect(second.result.findingsEmitted).toBe(0);
+    expect(second.result.suppressedFindings).toBe(1);
+    // ...and the operator population did NOT go empty with it. That is the placement this step pins: a
+    // list collected after the early-return would be empty for exactly the longest-stuck files.
+    expect(second.result.nonConvergentFindings).toHaveLength(1);
+    expect(second.result.nonConvergentFindings[0].path).toBe(first.result.nonConvergentFindings[0].path);
+  });
+
+  it("carries ids, counts and the path - never a heading, an entry body, or error text", async () => {
+    const root = await makeTempProject();
+    await writeProjectMemory(root, preambleOnlyMemory());
+
+    const { result } = await runProjectPass(root);
+
+    expect(result.nonConvergentFindings).toHaveLength(1);
+    const serialized = JSON.stringify(result.nonConvergentFindings);
+    expect(serialized).not.toContain(SECRET);
+    expect(serialized).not.toContain("a bullet under no heading");
+    expect(serialized).not.toContain("Convention");
+    expect(serialized).not.toContain("backup intentionally unavailable");
+    // A closed shape: an extra field would let the next consumer reach for content it must not quote.
+    expect(Object.keys(result.nonConvergentFindings[0]).sort()).toEqual([
+      "budgetBytes", "bytes", "entryCount", "path", "scope", "tooLarge",
+    ]);
+  });
+
+  it("reports the agent scope with its agentId and the project scope without one", async () => {
+    const root = await makeTempProject();
+    await writeProjectMemory(root, singleOversizedSection());
+    await writeAgentMemory(root, "agent-9", singleOversizedSection());
+
+    const { result } = await runProjectPass(root);
+
+    expect(result.nonConvergentFindings).toHaveLength(2);
+    const byScope = new Map(result.nonConvergentFindings.map((finding) => [finding.scope, finding]));
+    expect(byScope.get("project")).not.toHaveProperty("agentId");
+    expect(byScope.get("agent")).toMatchObject({ agentId: "agent-9" });
   });
 });

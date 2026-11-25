@@ -1479,7 +1479,22 @@ an un-parsed file proves nothing about either — while a parsed over-budget fil
 `retirementCanConverge: true`, so `tooLarge: true` beside both false can now only mean the sweep never
 read the file. The ceiling itself stays a skip: reclassifying it as a cost bound on *rewriting* rather
 than on *reading* is a separate decision about how much of a 13 MB file maintenance may hold in memory
-per pass. `memory:long-term-consolidated` gained `hotTargetBytes` (the sub-budget
+per pass.
+
+**Both false is also a Mailbox notice now, not only a row** (RUFU-965). No board surface can read
+run-audit, so the one verdict in this family that says *an operator has to act* was the one fact the rows
+could not deliver: a file the automation cannot fix reported its own un-fixability to a table nobody
+opens. The same pair the row already carries, collected on the maintenance result, now also sends one
+Mailbox notice per affected file per window — keyed per scope and owner over a bucket of the same width as
+the audit cooldown above, so the notice keeps its own cadence instead of inheriting the row's dedupe, and
+staying silent for a file either remedy can still converge. Nothing about the rows changed for it: this
+family gains **no** new metadata key, no new event, and no path, because the notice is a second delivery of
+an existing measurement rather than a new one. Where the path may appear is the dividing line this family
+already drew — the Mailbox **body** names the file an operator has to open, while the row and the message
+**metadata** carry ids, bucketed counts and fixed flags only, and a memory heading, an entry body or an
+error string belongs to neither.
+
+`memory:long-term-consolidated` gained `hotTargetBytes` (the sub-budget
 convergence target the hot file is shrunk to, deliberately below `budgetBytes` so a converged file does
 not re-breach on the next append), `rolledUpSections` and `rolledUpBytes`. `rolledUpBytes` is the
 retirement delta **only** — `bytesBefore - bytesAfter` would also count the collapse, which the row

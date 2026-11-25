@@ -71,6 +71,52 @@ is non-deterministic and cannot prove losslessness; and a subdirectory is refuse
 /** Convergence target for the hot file: strictly below the budget, leaving append headroom. */
 export const MEMORY_LONG_TERM_HOT_TARGET_BYTES = Math.floor(MEMORY_LONG_TERM_BYTE_BUDGET * 0.75);
 
+/*
+FNXC:MemoryBudget 2026-11-23-10:27 (RUFU-965):
+RUFU-279 made the budget *reported* and RUFU-665 made maintenance able to *converge*, but neither put a
+number on the write seam: both branches of `createMemoryAppendTool` called `appendFile` with no size check
+of any kind, so the only thing standing between a memory file and any size at all was the sweep's cadence.
+That is how a lane's `MEMORY.md` reached 19,037,757 B against a 32,768 B budget (measured this session,
+58,098 % of budget) while the separate 50,000-character injection clamp silently dropped ~98 % of it out
+of every wake prompt. RUFU-665's roll-up can retire whole sections out of such a file, so an oversized file
+is no longer permanently broken — but the write path could still grow a file past the population the
+roll-up can reach at all: above `MEMORY_LONG_TERM_MAINTENANCE_MAX_BYTES` (8 MiB) maintenance never parses
+the file, and one section bigger than the hot target is the single shape `planLongTermMemoryRollup`
+deliberately refuses to retire (retiring it would empty the file — `noop(false)`,
+`long-term-consolidation.ts:265-266`). Both shapes are permanent, and both are created by ONE write.
+
+The fix is a ceiling on the write side, derived so the chain
+
+  MEMORY_LONG_TERM_HOT_TARGET_BYTES (24,576) < MEMORY_LONG_TERM_BYTE_BUDGET (32,768)
+    < MEMORY_LONG_TERM_WRITE_CEILING_BYTES (49,152) <= MAX_MEMORY_LENGTH expressed in bytes (50,000)
+
+holds, because each strict inequality owns one claim:
+
+- ceiling > hot target: every file the write path accepts is still inside the population
+  `planLongTermMemoryRollup` can retire from, so accepting a write can never have made the file one the
+  sweep must refuse forever. The band between the budget and the ceiling is deliberate append headroom —
+  the same reasoning as the hot target's 25 % margin, mirrored upward for the writer.
+- ceiling <= the injection clamp measured in BYTES: a UTF-8 byte count is never fewer than the decoded
+  UTF-16 code-unit count (a 4-byte code point decodes to at most 2 code units, a 2- or 3-byte one to 1),
+  so content of at most 49,152 bytes has at most 49,152 characters and can never be clipped by
+  `clampMemoryKeepingNewest`. Accepted therefore really means injected-whole-at-wake; a ceiling of e.g.
+  2x budget would have put the ceiling *above* the clamp and re-created the silent-degradation symptom
+  this card was filed for, just at a lower percentage. `memory-write-ceiling.test.ts` proves both edges
+  arithmetically instead of trusting this sentence.
+
+It is a constant for the same reason the budget is one (invariant 7 of `docs/memory-plugin-contract.md`):
+a settings knob is policy a writer can leave unset, and the writer here is exactly the component that
+just demonstrated it cannot self-limit. There is deliberately no override, per-project ceiling, or
+environment escape hatch.
+*/
+
+/**
+ * Hard ceiling on the byte size of a long-term `MEMORY.md` the write path will accept. Between the
+ * budget and this number an append still succeeds and still reports the breach; at or beyond it the
+ * append is refused and the note lands in the dated daily layer instead.
+ */
+export const MEMORY_LONG_TERM_WRITE_CEILING_BYTES = Math.floor(MEMORY_LONG_TERM_BYTE_BUDGET * 1.5);
+
 /**
  * Filename prefix of the cold tier. A cold file is always `ARCHIVE-YYYY-MM-DD.md`.
  *
@@ -258,6 +304,118 @@ export function formatMemorySize(bytes: number): string {
 export function formatMemoryBudgetStatus(report: LongTermMemoryBudgetReport): string {
   const entries = `${report.entryCount} ${report.entryCount === 1 ? "entry" : "entries"}`;
   return `${formatMemorySize(report.bytes)} of ${formatMemorySize(report.budgetBytes)} budget (${report.budgetPercent}%, ${entries})`;
+}
+
+/*
+FNXC:MemoryBudget 2026-11-23-10:27 (RUFU-965):
+Pure gate in front of a long-term append: no IO, no module state, no logging, so a fixture is two numbers.
+The CALLER measures (one `stat`, never a parse, so a 2 MB file costs the same as an empty one) and the
+guard decides, which keeps the decision testable without staging a memory tree and keeps the measurement
+out of a pure function.
+
+Two conditions, and the second one is the reason the first one is not enough:
+- `file-over-ceiling` bounds the RESULTING file, which is the invariant a reader cares about.
+- `single-entry-over-convergence-target` bounds the INCOMING unit. Without it the ceiling is bypassable in
+  one call: `MEMORY_LONG_TERM_WRITE_CEILING_BYTES` (49,152 B) sits above `MEMORY_LONG_TERM_HOT_TARGET_BYTES`
+  (24,576 B), so a single 40 KB section is accepted by a file-size-only guard while it is exactly the shape
+  `planLongTermMemoryRollup` refuses to retire, because retiring it would leave an empty hot file. Accept
+  that note once and the file is over budget with zero movable bytes forever — which is precisely the
+  measured live shape at `agent-5683bf15` (172,178 B in one 146 KB-plus section). Bounding the incoming
+  bytes is what makes the ceiling un-bypassable.
+*/
+
+/** Which of the two ceiling conditions refused a long-term write. */
+export type LongTermMemoryWriteRefusalCode = "file-over-ceiling" | "single-entry-over-convergence-target";
+
+/** Decision from {@link evaluateLongTermMemoryWrite}; carries the measurement either way so no caller re-stats. */
+export type LongTermMemoryWriteDecision = {
+  accepted: boolean;
+  /** Present only when `accepted` is false. */
+  refusal?: LongTermMemoryWriteRefusalCode;
+  /** UTF-8 bytes of the budgeted file as measured before the write (0 when absent). */
+  currentBytes: number;
+  /** UTF-8 bytes the append would add, in the file's `\n${content}\n` wrapper. */
+  incomingBytes: number;
+  /** `currentBytes + incomingBytes` — the size this write would have produced. */
+  resultingBytes: number;
+  budgetBytes: number;
+  ceilingBytes: number;
+  convergenceTargetBytes: number;
+  /** `resultingBytes / budgetBytes` as a whole percentage, so a refusal quotes the same figure the accepted-band report does. */
+  budgetPercent: number;
+};
+
+/**
+ * Decide whether a long-term memory append may write, from sizes alone.
+ *
+ * FNXC:MemoryBudget 2026-11-23-10:27 (RUFU-965):
+ * A file measured at 0 bytes (absent) is accepted, which is the same reading `measureLongTermMemory`
+ * takes for an empty file — an absent memory file is not a breach, and refusing the first note an agent
+ * ever writes would make the guard refuse the thing it exists to protect.
+ */
+export function evaluateLongTermMemoryWrite(params: {
+  currentBytes: number;
+  incomingBytes: number;
+  budgetBytes?: number;
+  ceilingBytes?: number;
+  convergenceTargetBytes?: number;
+}): LongTermMemoryWriteDecision {
+  const budgetBytes = params.budgetBytes ?? MEMORY_LONG_TERM_BYTE_BUDGET;
+  const ceilingBytes = params.ceilingBytes ?? MEMORY_LONG_TERM_WRITE_CEILING_BYTES;
+  const convergenceTargetBytes = params.convergenceTargetBytes ?? MEMORY_LONG_TERM_HOT_TARGET_BYTES;
+  const currentBytes = Math.max(0, Math.floor(params.currentBytes));
+  const incomingBytes = Math.max(0, Math.floor(params.incomingBytes));
+  const resultingBytes = currentBytes + incomingBytes;
+  const base = {
+    currentBytes,
+    incomingBytes,
+    resultingBytes,
+    budgetBytes,
+    ceilingBytes,
+    convergenceTargetBytes,
+    budgetPercent: budgetBytes > 0 ? Math.round((resultingBytes / budgetBytes) * 100) : 100,
+  };
+
+  // File-size first: when both fire, the operator's job starts with the file they already have, and the
+  // remedy sentence names splitting as well, so nothing actionable is lost by this order.
+  if (resultingBytes > ceilingBytes) {
+    return { ...base, accepted: false, refusal: "file-over-ceiling" };
+  }
+  if (incomingBytes > convergenceTargetBytes) {
+    return { ...base, accepted: false, refusal: "single-entry-over-convergence-target" };
+  }
+  return { ...base, accepted: true };
+}
+
+/**
+ * The operator-facing refusal sentence. Distinct from the charset refusal's `Nothing was persisted.`:
+ * here content DOES land somewhere, and a refusal that implied otherwise would send the author to look
+ * for a note that is safely in the daily layer.
+ *
+ * FNXC:MemoryBudget 2026-11-23-10:27 (RUFU-965): RUFU-965 — the reason must name a remedy the caller can
+ * actually take, so it states the destination path of the refused text and the three operator moves
+ * (consolidate, split, archive). It never claims maintenance will do the shrinking: past this line the
+ * sweep may be unable to, which is what the notice in `long-term-memory-notice.ts` is for.
+ */
+export function formatLongTermMemoryWriteRefusal(params: {
+  decision: LongTermMemoryWriteDecision;
+  scopeLabel: string;
+  destinationPath: string;
+}): string {
+  const { decision } = params;
+  const reason = decision.refusal === "single-entry-over-convergence-target"
+    ? `this one entry (${formatMemorySize(decision.incomingBytes)}) is larger than the ${formatMemorySize(decision.convergenceTargetBytes)} convergence target, and budget maintenance cannot retire a section that big without emptying the file`
+    : `the file would reach ${formatMemorySize(decision.resultingBytes)} against the code-owned long-term write ceiling of ${formatMemorySize(decision.ceilingBytes)}`;
+  return (
+    `Refused ${params.scopeLabel} long-term memory append: ${reason}. ` +
+    `Measured ${formatMemorySize(decision.currentBytes)} on disk + ${formatMemorySize(decision.incomingBytes)} appended = ` +
+    `${formatMemorySize(decision.resultingBytes)} (${decision.budgetPercent}% of the ${formatMemorySize(decision.budgetBytes)} budget). ` +
+    `The budgeted MEMORY.md was NOT modified. ` +
+    `Your note was saved verbatim to ${params.destinationPath}, which \`fn_memory_search\` and \`fn_memory_get\` read, ` +
+    `so nothing was lost. ` +
+    `To fix the file an operator must act: consolidate related entries into one, split an oversized entry into smaller \`## \` sections, ` +
+    `or archive whole entries into \`ARCHIVE-YYYY-MM-DD.md\` in the same memory folder.`
+  );
 }
 
 /**

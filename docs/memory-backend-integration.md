@@ -368,13 +368,25 @@ RUFU-461's code review (finding F1) measured that this subsection had substitute
 the memory budget that card was about and had generalized that cap to every memory integration no matter which store
 it wrote through. Two ceilings must stay named distinctly here. NOTE_CONTENT_MAX_LENGTH (1 MiB = 1,048,576 bytes) is a hard
 refusal on writes to the notes table; RUFU-279's MEMORY_LONG_TERM_BYTE_BUDGET (32 KiB = 32,768 bytes) is measured
-per long-term MEMORY.md and only reports and schedules consolidation, never refuses. They differ by a factor of 32
+per long-term MEMORY.md and only reports and schedules consolidation, never refuses (RETIRED by RUFU-965 — see
+the block directly below; the report half is still true below the write ceiling, the never-refuses half is not).
+They differ by a factor of 32
 and in semantics, so no sentence may collapse them into one ceiling on "memory storage": RUFU-461's sibling pack
 notes at 1,505,099 / 1,504,574 / 1,501,742 bytes each exceed 1,048,576 and none was ever refused, because a pack
 file is not a notes-table row. A report of the shape "a memory save grew one file forever" is checked against the
 32 KiB budget first -- RUFU-461's reported file at 444,550 bytes is 13.6x over that budget while sitting under the
 notes cap, so the notes cap could not have flagged it. Worked examples cite measured bytes from the card's own
 evidence, never a rounded figure with no source. -->
+
+<!-- FNXC:MemoryBackendIntegration 2026-11-23-11:24 (RUFU-965):
+The sentence below said long-term memory "is never refused", and RUFU-965 retired that contract: the
+append seam now refuses past MEMORY_LONG_TERM_WRITE_CEILING_BYTES. The distinction this subsection exists
+to protect is untouched — the two bounds still differ by a factor of 32, belong to two different stores,
+and are chosen by which store content goes through. What changed is the memory side's semantics: reporting
+alone was not a bound, because a measured refill of +2,302 B/day against a 32 KiB working-set bound crossed
+it roughly every 14 days with nobody refusing anything, and the refused-write objection ("you would lose
+the lesson") is answered by making the refusal loss-free rather than by keeping the write.
+-->
 
 ### Two size ceilings, in two stores, with opposite semantics
 
@@ -391,14 +403,18 @@ API answers `400` with `content must be a string up to 1 MiB`
 fails and nothing partial lands. This bound belongs to the **notes table**, so an integration meets it only
 for content it actually writes through that store or its API.
 
-**Fusion's own long-term memory is measured at 32 KiB and is never refused.**
+**Fusion's own long-term memory is measured at 32 KiB, reports there, and refuses past a ceiling.**
 `MEMORY_LONG_TERM_BYTE_BUDGET = 32 * 1024` in `packages/engine/src/memory/memory-budget.ts` is RUFU-279's
 bound: UTF-8 bytes counted **per long-term memory file** — `.fusion/memory/MEMORY.md` (project scope) and
 `.fusion/agent-memory/<agentId>/MEMORY.md` (one per durable agent), exactly the files
 `discoverLongTermMemoryTargets` enumerates. It is measured in two places: the `fn_memory_append` write path
-and the `reconcile-long-term-memory-budget` maintenance sweep. Crossing it produces **honest reporting plus
-scheduled maintenance, never a refusal** — a memory tool that declined to record a lesson because its file
-was large would lose the lesson permanently, while the crowding the budget guards against is only expensive.
+and the `reconcile-long-term-memory-budget` maintenance sweep. Crossing **the budget** produces honest
+reporting plus scheduled maintenance, not a refusal: a memory tool that declined to record a lesson the
+moment its file grew would lose ordinary notes to a bound that is only about context crowding. Crossing the
+**write ceiling** (`MEMORY_LONG_TERM_WRITE_CEILING_BYTES`, 48 KiB, RUFU-965) — or writing one section bigger
+than the hot target — does refuse, and the refused markdown is kept loss-free in the previous calendar day's
+dated daily file of the same scope, so the lesson survives while the working set stops growing. Reporting
+and refusing are therefore both true of this one file, at two different numbers.
 The breach surfaces as `memory:long-term-over-budget`, `memory:long-term-consolidated`, and
 `memory:long-term-consolidation-failed`, documented in
 [Long-term memory budget maintenance](./run-audit.md#long-term-memory-budget-maintenance-rufu-279). The
