@@ -194,7 +194,18 @@ export class NativeSandboxBackend implements SandboxBackend {
       };
       options.signal?.addEventListener("abort", onAbort, { once: true });
 
+      /*
+      FNXC:VerificationLiveness 2026-11-25-00:39 (RUFU-936):
+      This is the streaming path every task-lane `fn_run_verification` takes (the executor always
+      resolves a backend), and until now it produced no liveness signal at all: the tool emitted one
+      heartbeat before awaiting this stream, so a command that ran past the stuck detector's 600 s
+      window killed its own agent session with `reason=inactivity` while this child process lived.
+      `options.onActivity?.()` is called per chunk, ahead of the overflow guard, because a command
+      that has filled its buffer is demonstrably still running - silence is the only thing that may
+      read as idleness. Everything below stays byte-identical: accumulation, maxBuffer, timeout, abort.
+      */
       child.stdout?.on("data", (chunk: Buffer) => {
+        options.onActivity?.();
         if (stdoutOverflow) return;
         if (stdout.length + chunk.length > options.maxBuffer) {
           stdoutOverflow = true;
@@ -205,6 +216,7 @@ export class NativeSandboxBackend implements SandboxBackend {
       });
 
       child.stderr?.on("data", (chunk: Buffer) => {
+        options.onActivity?.();
         if (stderrOverflow) return;
         if (stderr.length + chunk.length > options.maxBuffer) {
           stderrOverflow = true;

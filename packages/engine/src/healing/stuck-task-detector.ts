@@ -362,9 +362,21 @@ export class StuckTaskDetector {
    * name-only tool calls refresh liveness without contributing loop-thrash evidence.
    *
    * In step-session mode, called with step-scoped keys (e.g., "FN-200-step-0").
+   *
+   * FNXC:VerificationLiveness 2026-11-25-00:39 (RUFU-936):
+   * Resolves through `findTrackedEntry` (direct key first, canonical task id second) instead of the
+   * bare map lookup it used to perform. The asymmetry was a real liveness drop, not a style slip:
+   * `beginVerification`/`endVerification`/`recordIgnoredStepUpdate` all resolved canonically, while the
+   * executor's activity-recorder closure is wired with the BARE task id
+   * (`run-implementation.ts`: `recordActivity: () => stuckDetector?.recordActivity(task.id)`) and the
+   * step-session lane tracks its live session under `"<taskId>-step-<N>"`. So on a reused primary
+   * session executing a step, every verification heartbeat - and every text delta - was silently
+   * dropped, leaving the entry the poll loop actually classifies with a stale `lastActivity`.
+   * Direct-key precedence is preserved by `findTrackedEntry`, so a parallel step wave keeps its own
+   * counters: a heartbeat naming the bare id can only reach an entry when no live key matches it.
    */
   recordActivity(taskId: string, signal?: ActivitySignal): void {
-    const entry = this.tracked.get(taskId);
+    const entry = this.findTrackedEntry(taskId);
     if (entry) {
       entry.lastActivity = Date.now();
       entry.activitySinceProgress++;
@@ -440,7 +452,10 @@ export class StuckTaskDetector {
 
   /**
    * FNXC:Reliability 2026-06-17-16:05:
-   * fn_run_verification owns its subprocess timeout and emits line/synthetic heartbeats while alive. During that bounded active window, no-progress loop/churn classification is suspended because subprocess output is forward progress, not agent churn.
+   * fn_run_verification owns its subprocess timeout and emits liveness while alive: per output chunk from the streaming backends and per output line on the direct path, plus a synthetic quiet-interval heartbeat that spans the verification-slot queue wait. During that bounded active window the stuck detector treats the session as healthy work - no inactivity, loop, or churn verdict - because subprocess output is forward progress, not agent churn.
+   *
+   * FNXC:VerificationLiveness 2026-11-25-00:39 (RUFU-936):
+   * "emits line/synthetic heartbeats while alive" above was the contract, and the sandboxed streaming path did not honour it: it called the heartbeat exactly once, before awaiting the stream. That half is fixed at the source (sandbox streaming callback plus the tool-lane quiet-interval timer); this bracket is what governs the verdict, and it stays bounded by the command's own deadline so the suppression can never outlive a wedged subprocess.
    *
    * FNXC:VerificationResourceBound 2026-09-10-12:13:
    * Decision record: the detector spawns nothing — it only brackets already-running verification
@@ -575,16 +590,32 @@ export class StuckTaskDetector {
     const noProgressMs = now - entry.lastProgressAt;
     const verificationActive = this.isVerificationActive(entry, now);
 
-    // Check inactivity first — if there's been zero activity, it's just inactive
-    if (inactivityMs >= timeoutMs) {
-      return "inactivity";
-    }
+    /*
+    FNXC:VerificationLiveness 2026-11-25-00:39 (RUFU-936):
+    A live verification bracket now suppresses the inactivity verdict too, so this check moved ABOVE
+    it. The order used to be the other way round, and the comment there even documented that inactivity
+    "remains unsuppressed above" - which is what made the bracket useless on the exact failure it was
+    built for: a card's `fn_run_verification` was budgeted 900 s (workspace scope) while
+    `taskStuckTimeoutMs` is 600 000 ms, so the detector killed the session at ten minutes with
+    `reason=inactivity` while the subprocess was alive and the bracket was open. RUFU-512 recorded that
+    kill twice, 39 days apart, and both times the tool result was discarded mid-call.
 
-    // FN-6598: active verification output is healthy progress for loop/churn
-    // accounting, but inactivity remains unsuppressed above and the verification
-    // deadline restores normal detection if the subprocess never ends.
+    The suppression is bounded by the bracket's own deadline, not by this classifier's goodwill:
+    `verificationDeadlineAt` is the maximum of any open command's timeout plus
+    VERIFICATION_DEADLINE_GRACE_MS and clears when the active count reaches zero, so a wedged command
+    or a lost end signal re-enters detection at open + timeout + 5 s grace. Worst case from that moment
+    to the kill is one quiet-interval tail (VERIFICATION_LIVENESS_GRACE_MS = 11 s, after which the
+    verification stops emitting liveness) plus a full `taskStuckTimeoutMs` of silence plus one 30 s
+    poll: with the shipped defaults that is roughly timeout + 11 minutes. No branch below this point
+    changed - loop, no-progress-churn, recovery-in-progress and waiting-on-input behave byte-identically.
+    */
     if (verificationActive) {
       return null;
+    }
+
+    // No output, no heartbeat, and no live verification: the session is genuinely inactive.
+    if (inactivityMs >= timeoutMs) {
+      return "inactivity";
     }
 
     // FN-5168: only escalate to churn after loop recovery already had one chance
@@ -788,7 +819,10 @@ export class StuckTaskDetector {
    * - **loop**: `lastProgressAt` older than `taskStuckTimeoutMs` AND `activitySinceProgress >= 60`
    *   AND thrash evidence (repetitive tool fingerprints in the recent window, or
    *   ignored step-update rebuffs ≥ 10). High activity without thrash is not a loop.
-   * - Active `fn_run_verification`: suppresses loop/no-progress-churn until the command ends or its own deadline elapses; inactivity remains governed by `lastActivity`.
+   * - Active `fn_run_verification`: suppresses inactivity, loop and no-progress-churn while the bracket
+   *   is open and inside its own deadline (the maximum open command timeout plus a 5 s grace). Once
+   *   that deadline passes with no end signal, all three branches resume, so a wedged subprocess cannot
+   *   blind this poller forever (RUFU-936).
    */
   private async checkStuckTasks(): Promise<void> {
     if (this.tracked.size === 0) return;

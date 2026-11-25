@@ -200,7 +200,16 @@ export class ContainerSandboxBackend implements SandboxBackend {
       };
       options.signal?.addEventListener("abort", onAbort, { once: true });
 
+      /*
+      FNXC:VerificationLiveness 2026-11-25-00:39 (RUFU-936):
+      The container backend owns its own spawn-and-accumulate loop rather than delegating to the
+      native one, so the per-chunk liveness hook has to be forwarded here too - a backend that
+      streams without forwarding it would leave a long `fn_run_verification` on docker/podman with
+      only the caller's synthetic quiet-interval heartbeat. Forwarded before the overflow guard for
+      the same reason as the native backend; accumulation and buffer behavior are unchanged.
+      */
       child.stdout?.on("data", (chunk: Buffer) => {
+        options.onActivity?.();
         if (stdoutOverflow) return;
         if (stdout.length + chunk.length > options.maxBuffer) {
           stdoutOverflow = true;
@@ -211,6 +220,7 @@ export class ContainerSandboxBackend implements SandboxBackend {
       });
 
       child.stderr?.on("data", (chunk: Buffer) => {
+        options.onActivity?.();
         if (stderrOverflow) return;
         if (stderr.length + chunk.length > options.maxBuffer) {
           stderrOverflow = true;

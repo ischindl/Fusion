@@ -6,9 +6,10 @@
  * root can sit silently for 20+ minutes, tripping the stuck-task-detector's
  * inactivity watchdog and killing the session. This tool:
  *
- *  - Streams stdout/stderr line-by-line and fires a heartbeat on every line so
- *    the watchdog sees continuous activity.
- *  - Emits a synthetic heartbeat every 60s even when the command is quiet.
+ *  - Streams stdout/stderr and fires a heartbeat on every output line (non-sandboxed) or chunk
+ *    (sandbox backend stream) so the watchdog sees continuous activity.
+ *  - Emits a synthetic liveness heartbeat every quiet interval (default 60s) even when the command
+ *    is silent, spanning the verification-slot queue wait and both backend branches.
  *  - Enforces a configurable hard timeout with SIGTERM → SIGKILL escalation.
  *  - Auto-detects a missing bootstrap (node_modules/.modules.yaml) and prepends
  *    a `pnpm install --prefer-offline` when the command is package-scoped.
@@ -51,6 +52,16 @@ const NORMAL_EXIT_REAP_GRACE_MS = 500;
 export const DEFAULT_TIMEOUT_PACKAGE_SEC = 300;
 export const DEFAULT_TIMEOUT_WORKSPACE_SEC = 900;
 export const MAX_TIMEOUT_SEC = 1800;
+
+/*
+FNXC:VerificationLiveness 2026-11-25-00:39 (RUFU-936):
+Grace past the command's own bound during which its supervisor is still guaranteed to be reaping the
+process tree (non-sandboxed maxLifetimeMs = timeoutMs + SIGKILL_GRACE_MS + 1_000; the native streaming
+backend reaps at timeout + 6_000). Synthetic quiet-interval liveness stops at timeoutMs plus this
+grace, so a wedged command can never keep refreshing the stuck detector's lastActivity forever - that
+is the RUFU-215 false-liveness direction this card must not open while fixing the opposite one.
+*/
+export const VERIFICATION_LIVENESS_GRACE_MS = SIGKILL_GRACE_MS + 1_000;
 
 /*
 FNXC:Verification 2026-06-21-12:05:
@@ -673,6 +684,14 @@ export interface RunVerificationOptions {
   timeoutMs: number;
   expectFailure?: boolean;
   onHeartbeat: () => void;
+  /**
+   * FNXC:VerificationLiveness 2026-11-25-00:39 (RUFU-936):
+   * Cadence of the synthetic quiet-interval liveness heartbeat. Injectable (default
+   * `QUIET_HEARTBEAT_INTERVAL_MS`) so tests assert the cadence with fake timers instead of waiting
+   * a real minute - the AGENTS rule "Do Not Add Slow Tests" is what puts it here rather than in a
+   * new constant that the test would then have to outlive.
+   */
+  quietHeartbeatIntervalMs?: number;
   onLine?: (line: string) => void;
   /** When true, skip the process-wide verification slot (tests only). */
   bypassVerificationSlot?: boolean;
@@ -713,10 +732,65 @@ export interface RunVerificationOptions {
 export async function runVerificationCommand(
   opts: RunVerificationOptions,
 ): Promise<VerificationResult> {
-  if (opts.bypassVerificationSlot) {
-    return runVerificationCommandUnlocked(opts);
+  /*
+  FNXC:VerificationLiveness 2026-11-25-00:39 (RUFU-936):
+  The liveness heartbeat is started HERE, outside the slot acquisition and outside either backend
+  branch, because that is the only point that covers the whole pending lifetime of the call. A timer
+  planted at the spawn site misses two real windows: the queue behind the process-wide verification
+  slot (the limit is the MIN of registered project caps, default 1, so a card can wait minutes for a
+  permit another card holds, with no subprocess of its own), and the sandboxed branch, which is the
+  branch production actually runs and which emitted no liveness at all after its single pre-stream
+  heartbeat. Card RUFU-512 died here twice: `fn_run_verification` at 15:44:15Z, kill sentence at
+  15:54:36Z, reason=inactivity, and no tool result anywhere in its 3037 agent-log entries.
+  */
+  const stopLiveness = startQuietLiveness(opts);
+  try {
+    if (opts.bypassVerificationSlot) {
+      return await runVerificationCommandUnlocked(opts);
+    }
+    return await withVerificationSlot(() => runVerificationCommandUnlocked(opts), opts.signal);
+  } finally {
+    // No liveness leak: the timer can never outlive the pending call (resolve, timeout kill, abort,
+    // spawn error, or a throw from the slot wrapper), and it cannot fire after the call has settled.
+    stopLiveness();
   }
-  return withVerificationSlot(() => runVerificationCommandUnlocked(opts), opts.signal);
+}
+
+/**
+ * FNXC:VerificationLiveness 2026-11-25-00:39 (RUFU-936):
+ * Owns the one synthetic liveness heartbeat for a pending verification: it starts before the caller
+ * waits for a verification slot, ticks every quiet interval, and stops at the command's own bound
+ * plus `VERIFICATION_LIVENESS_GRACE_MS`. Backend cooperation is not assumed - a third-party or
+ * future backend that streams without invoking `SandboxRunStreamingOptions.onActivity` is still
+ * covered, which is what makes "a live verification is never scored as agent inactivity"
+ * backend-agnostic by construction rather than a property of the native backend.
+ * When `timeoutMs <= 0` the caller declared an unbounded command and, exactly as the replaced
+ * in-branch timer did, the heartbeat has no ceiling of its own.
+ *
+ * @returns a stop function that must be called from a finally block.
+ */
+function startQuietLiveness(opts: RunVerificationOptions): () => void {
+  const intervalMs = opts.quietHeartbeatIntervalMs ?? QUIET_HEARTBEAT_INTERVAL_MS;
+  if (!(intervalMs > 0)) return () => {};
+  const startedAt = Date.now();
+  const ceilingMs = opts.timeoutMs > 0 ? opts.timeoutMs + VERIFICATION_LIVENESS_GRACE_MS : undefined;
+  const timer = setInterval(() => {
+    if (ceilingMs !== undefined && Date.now() - startedAt >= ceilingMs) {
+      // Past the ceiling the subprocess is provably reaped; hand the silence back to the watchdog.
+      clearInterval(timer);
+      return;
+    }
+    /*
+    FNXC:EngineDiagnostics 2026-07-26-09:33:
+    Quiet-interval heartbeats fire for the life of a long verify command. They keep the stuck detector
+    alive but are not operator events - debug-only (FUSION_DEBUG=executor).
+    */
+    executorLog.debug(
+      `[fn_run_verification] still running ${Math.round((Date.now() - startedAt) / 1000)}s, emitting liveness heartbeat... (${opts.command})`,
+    );
+    opts.onHeartbeat();
+  }, intervalMs);
+  return () => clearInterval(timer);
 }
 
 async function runVerificationCommandUnlocked(
@@ -777,20 +851,14 @@ async function runVerificationCommandUnlocked(
     let settled = false;
 
     // ── Quiet-interval synthetic heartbeat ──────────────────────────────────
-    let lastLineMs = Date.now();
-    const quietTimer = setInterval(() => {
-      const silenceMs = Date.now() - lastLineMs;
-      if (silenceMs >= QUIET_HEARTBEAT_INTERVAL_MS) {
-        /*
-        FNXC:EngineDiagnostics 2026-07-26-09:33:
-        Quiet-interval heartbeats fire every 60s for the life of a long verify command. They keep the stuck detector alive but are not operator events — debug-only (FUSION_DEBUG=executor).
-        */
-        executorLog.debug(
-          `[fn_run_verification] command quiet for ${Math.round(silenceMs / 1000)}s, still running... (${command})`,
-        );
-        onHeartbeat();
-      }
-    }, QUIET_HEARTBEAT_INTERVAL_MS);
+    /*
+    FNXC:VerificationLiveness 2026-11-25-00:39 (RUFU-936):
+    The quiet-interval timer used to live in THIS branch only, which is exactly why a whole class of
+    long verifications died of it: the executor always resolves a sandbox backend, so control returned
+    at the early return above and this timer was never armed. It is now owned by `runVerificationCommand`
+    (`startQuietLiveness`), which spans the slot queue wait and both branches, so this branch keeps its
+    per-line heartbeats and there stays exactly one quiet-interval source per pending verification.
+    */
 
     // ── Hard timeout ────────────────────────────────────────────────────────
     let killTimer: ReturnType<typeof setTimeout> | null = null;
@@ -822,7 +890,6 @@ async function runVerificationCommandUnlocked(
       for (const line of lines) {
         const lineWithNewline = line + "\n";
         appendToBuffer(stdoutBuf, lineWithNewline);
-        lastLineMs = Date.now();
         onHeartbeat();
         onLine?.(lineWithNewline);
       }
@@ -837,7 +904,6 @@ async function runVerificationCommandUnlocked(
       for (const line of lines) {
         const lineWithNewline = line + "\n";
         appendToBuffer(stderrBuf, lineWithNewline);
-        lastLineMs = Date.now();
         onHeartbeat();
         onLine?.(lineWithNewline);
       }
@@ -847,7 +913,6 @@ async function runVerificationCommandUnlocked(
     child.on("close", (code, signal) => {
       if (settled) return;
       settled = true;
-      clearInterval(quietTimer);
       clearTimeout(hardTimer);
       if (killTimer) clearTimeout(killTimer);
 
@@ -893,7 +958,6 @@ async function runVerificationCommandUnlocked(
     child.on("error", (err) => {
       if (settled) return;
       settled = true;
-      clearInterval(quietTimer);
       clearTimeout(hardTimer);
       if (killTimer) clearTimeout(killTimer);
       const durationMs = Date.now() - startMs;
@@ -975,6 +1039,14 @@ async function runSandboxedVerificationCommand(opts: Pick<RunVerificationOptions
     maxBuffer: MAX_OUTPUT_BYTES,
     signal: opts.signal,
     env: { COREPACK_ENABLE_DOWNLOAD_PROMPT: "0" },
+    /*
+    FNXC:VerificationLiveness 2026-11-25-00:39 (RUFU-936):
+    Forward the liveness hook into the stream itself. The single `opts.onHeartbeat()` above was what
+    this bracket's documented contract promised ("emits line/synthetic heartbeats while alive"), but it
+    was the only heartbeat this path ever produced: after that call the function just awaited the
+    stream, so a command that outlived `taskStuckTimeoutMs` (600 s) was scored as an idle agent.
+    */
+    onActivity: opts.onHeartbeat,
   });
   const verification = sandboxOutcomeToResult(opts.command, opts.cwd, startedAt, opts.expectFailure === true, result);
   opts.bound?.reportCompletion(verification.durationMs);
@@ -1020,6 +1092,13 @@ export interface CreateRunVerificationToolOpts {
   taskId: string;
   /** Called on every output line AND on synthetic quiet-interval heartbeats. */
   recordActivity: () => void;
+  /**
+   * FNXC:VerificationLiveness 2026-11-25-00:39 (RUFU-936):
+   * Overrides the synthetic liveness cadence handed down to `runVerificationCommand`. Production
+   * passes nothing and keeps `QUIET_HEARTBEAT_INTERVAL_MS`; the seam exists so the symptom test can
+   * prove the cadence (and that it stops at the command's own ceiling) under fake timers.
+   */
+  quietHeartbeatIntervalMs?: number;
   /** Project-level default timeout budget in milliseconds. Values <= 0 disable the override and preserve legacy per-scope defaults. */
   verificationCommandTimeoutMs?: number;
   /**
@@ -1059,6 +1138,7 @@ export function createRunVerificationTool(
     sandboxPolicy,
     taskId,
     recordActivity,
+    quietHeartbeatIntervalMs,
     verificationCommandTimeoutMs,
     resourceBound,
     auditHost,
@@ -1225,6 +1305,7 @@ export function createRunVerificationTool(
             timeoutMs,
             expectFailure,
             onHeartbeat: recordActivity,
+            quietHeartbeatIntervalMs,
             sandboxBackend,
             sandboxPolicy,
             resourceBound,

@@ -633,6 +633,68 @@ describe("StuckTaskDetector", () => {
       vi.useRealTimers();
     });
 
+    it("suppresses the inactivity verdict while a verification bracket is open inside its deadline", async () => {
+      /*
+      FNXC:VerificationLiveness 2026-11-25-00:39 (RUFU-936):
+      This is the ordering half of the defect. The inactivity branch was evaluated BEFORE
+      `verificationActive` and returned outright, so the bracket that exists precisely to cover a long
+      verification could not save the session it was opened for. Measured on the reproduction card:
+      verification dispatched 15:44:15Z, kill sentence 15:54:36Z, no tool result in 3037 agent-log
+      entries - while the bracket was open and the subprocess alive.
+      */
+      const onStuck = vi.fn();
+      const customDetector = new StuckTaskDetector(createMockStore({
+        getSettings: vi.fn().mockResolvedValue({ taskStuckTimeoutMs: 60_000 }),
+      }), { onStuck });
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const session = createMockSession();
+      customDetector.trackTask("FN-6598", session);
+      customDetector.beginVerification("FN-6598", 120_000);
+
+      // A silent subprocess inside the bracket: past the watchdog window, still inside the command's
+      // own 120 s budget, which is exactly the shape the pre-fix classifier killed.
+      vi.advanceTimersByTime(61_000);
+
+      expect(customDetector.classifyStuckReason("FN-6598", 60_000)).toBeNull();
+      await customDetector.checkNow();
+      expect(onStuck).not.toHaveBeenCalled();
+      expect(session.dispose).not.toHaveBeenCalled();
+      expect(customDetector.trackedCount).toBe(1);
+
+      customDetector.stop();
+      vi.useRealTimers();
+    });
+
+    it("resumes inactivity detection once the verification deadline elapses with no end signal", async () => {
+      /*
+      FNXC:VerificationLiveness 2026-11-25-00:39 (RUFU-936):
+      The safety net the pre-fix ordering provided must not be weakened by the suppression above: a
+      lost end signal returns detection at open + command timeout + grace, and the kill keeps the exact
+      sentence shape the operator's evidence and the tests key on.
+      */
+      const onStuck = vi.fn();
+      const store = createMockStore({
+        getSettings: vi.fn().mockResolvedValue({ taskStuckTimeoutMs: 60_000 }),
+      });
+      const logEntry = store.logEntry as ReturnType<typeof vi.fn>;
+      const customDetector = new StuckTaskDetector(store, { onStuck });
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const session = createMockSession();
+      customDetector.trackTask("FN-6598", session);
+      customDetector.beginVerification("FN-6598", 60_000); // deadline = open + 60s budget + 5s grace
+
+      vi.advanceTimersByTime(65_001); // deadline passed, and nothing ever called endVerification
+
+      expect(customDetector.classifyStuckReason("FN-6598", 60_000)).toBe("inactivity");
+      await customDetector.checkNow();
+      expect(onStuck).toHaveBeenCalledWith(expect.objectContaining({ taskId: "FN-6598", reason: "inactivity" }));
+      expect(session.dispose).toHaveBeenCalledTimes(1);
+      expect(logEntry).toHaveBeenCalledWith("FN-6598", expect.stringContaining("reason=inactivity"));
+
+      customDetector.stop();
+      vi.useRealTimers();
+    });
+
     it("resumes loop detection after verification ends and activity churn continues", () => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
       detector.trackTask("FN-6598", createMockSession());

@@ -40,6 +40,19 @@ export interface SandboxRunStreamingOptions {
   maxBuffer: number;
   signal?: AbortSignal;
   env?: NodeJS.ProcessEnv;
+  /**
+   * FNXC:VerificationLiveness 2026-11-25-00:39 (RUFU-936):
+   * Optional per-chunk liveness hook for long-running streamed commands. The stuck detector's
+   * `taskStuckTimeoutMs` (default 600 s) is shorter than a workspace-scoped verification budget
+   * (900 s default, 1 800 s hard cap), so a command that runs quietly for ten minutes killed its own
+   * agent session with `reason=inactivity` while its subprocess was alive: the tool lane's only
+   * heartbeat source on this path was a single call made before the stream started.
+   * Contract: invoke once per stdout/stderr chunk, before any buffer-overflow short-circuit, so a
+   * loud command refreshes liveness chunk by chunk. Optional and best-effort — a backend that never
+   * calls it is still covered by the caller's quiet-interval heartbeat, which is why the invariant
+   * stays backend-agnostic. Accumulation, `maxBuffer`, timeout, and abort behavior must not change.
+   */
+  onActivity?: () => void;
 }
 
 export type SandboxStreamingResult =

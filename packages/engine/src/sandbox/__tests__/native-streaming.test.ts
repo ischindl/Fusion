@@ -133,6 +133,46 @@ describe("NativeSandboxBackend.runStreaming", () => {
     await expect(promise).resolves.toEqual({ outcome: "success", stdout: "", stderr: "abcde", bufferOverflow: true });
   });
 
+  it("invokes the activity callback once per stdout and stderr chunk", async () => {
+    /*
+    FNXC:VerificationLiveness 2026-11-25-00:39 (RUFU-936):
+    This stream is the path every task-lane `fn_run_verification` takes, and a command that outlived
+    `taskStuckTimeoutMs` used to earn `reason=inactivity` on it because nothing here ever reported
+    that the child was still writing. Per-chunk liveness is what the bracket's heartbeat contract
+    promised, so the callback is asserted here rather than trusted from the option's JSDoc.
+    */
+    const child = new FakeChild();
+    spawnMock.mockReturnValue(child as any);
+    const backend = new NativeSandboxBackend();
+    const onActivity = vi.fn();
+
+    const promise = backend.runStreaming("echo", { cwd: "/tmp", timeout: 1000, maxBuffer: 1024, onActivity });
+    child.stdout.write("a\n");
+    child.stderr.write("b\n");
+    child.stdout.write("c\n");
+    child.emit("close", 0, null);
+
+    await expect(promise).resolves.toEqual({ outcome: "success", stdout: "a\nc\n", stderr: "b\n", bufferOverflow: false });
+    expect(onActivity).toHaveBeenCalledTimes(3);
+  });
+
+  it("still reports liveness for a chunk the buffer-overflow guard drops", async () => {
+    // A command that has filled its buffer is demonstrably alive; retention and liveness are separate
+    // concerns, so the guard must not silence the heartbeat. Accumulation stays truncated identically.
+    const child = new FakeChild();
+    spawnMock.mockReturnValue(child as any);
+    const backend = new NativeSandboxBackend();
+    const onActivity = vi.fn();
+
+    const promise = backend.runStreaming("echo", { cwd: "/tmp", timeout: 1000, maxBuffer: 5, onActivity });
+    child.stdout.write("abcdef");
+    child.stdout.write("ignored");
+    child.emit("close", 0, null);
+
+    await expect(promise).resolves.toEqual({ outcome: "success", stdout: "abcde", stderr: "", bufferOverflow: true });
+    expect(onActivity).toHaveBeenCalledTimes(2);
+  });
+
   it("uses win32 branch without process group", async () => {
     platformSpy.mockReturnValue("win32");
     const child = new FakeChild(8877);

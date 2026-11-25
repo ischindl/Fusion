@@ -133,6 +133,44 @@ describe("runVerificationCommand", { timeout: 30000 }, () => {
     expect(backend.runStreaming).toHaveBeenCalledWith("echo sandboxed", expect.objectContaining({ cwd: tempDir }));
     expect(result).toMatchObject({ success: true, stdout: "sandboxed" });
   });
+
+  it("forwards a live activity hook into the sandbox stream (RUFU-936)", async () => {
+    /*
+    FNXC:VerificationLiveness 2026-11-25-00:39:
+    This is the branch the executor always takes (run-implementation.ts resolves a backend), and it
+    used to hand the backend nothing but cwd/timeout/maxBuffer, so a long command produced no liveness
+    and the stuck detector killed the session that was waiting on it. The streaming-arguments assertion
+    above stays `objectContaining`, so widening the options must not break it - this case pins the
+    half that the widened option has to be callable and wired to the caller's heartbeat.
+    */
+    let activity: (() => void) | undefined;
+    const onHeartbeat = vi.fn();
+    const backend: SandboxBackend = {
+      capabilities: () => ({ id: "bubblewrap", supportsNetworkPolicy: true, supportsFilesystemPolicy: true, supportsStreaming: true, platform: "any" }),
+      prepare: vi.fn(async () => {}),
+      run: vi.fn(),
+      runStreaming: vi.fn(async (_command, options) => {
+        activity = options.onActivity;
+        expect(activity).toBeTypeOf("function");
+        activity?.();
+        return { outcome: "success" as const, stdout: "", stderr: "", bufferOverflow: false };
+      }),
+      dispose: vi.fn(async () => {}),
+    };
+
+    const result = await runVerificationCommand({
+      command: "pnpm test",
+      cwd: tempDir,
+      timeoutMs: 1_000,
+      onHeartbeat,
+      bypassVerificationSlot: true,
+      sandboxBackend: backend,
+      sandboxPolicy: { allowNetwork: false, allowedWritePaths: [] },
+    });
+
+    expect(result).toMatchObject({ success: true });
+    expect(onHeartbeat).toHaveBeenCalledTimes(2); // the pre-stream dispatch beat plus the per-chunk hook
+  });
   const workspaceRoot = fileURLToPath(new URL("../../../../", import.meta.url));
 
   describe("command normalization", () => {
