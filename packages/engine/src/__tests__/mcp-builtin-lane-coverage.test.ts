@@ -68,8 +68,16 @@ const LEDGER: LedgerRow[] = [
   ["packages/engine/src/mcp/mcp-resolution.ts",76,"D","store resolver",undefined,"store entrypoint",true],
   ["packages/engine/src/mcp/mcp-resolution.ts",94,"D","projectRoot",undefined,"store forwards root",true],
   ["packages/core/src/config/mcp-config.ts",93,"D","effective resolver",undefined,"resolution chokepoint",true],
-  ["packages/dashboard/src/routes/register-config-mcp-pi-settings-routes.ts",84,"R","explicit projectRoot",undefined,"server probe root"],
-  ["packages/dashboard/src/routes/register-config-mcp-pi-settings-routes.ts",106,"R","scopedStore",undefined,"server settings root"],
+  // FNXC:MemoryMcpCoverage 2026-11-23-01:45 (RUFU-733): both pi-settings resolver calls moved 86 lines down (84->170,
+  // 106->192) because RUFU-733 inserted the `PiSettingsRootUnavailableError` + `requireProjectRootDir` root seam above
+  // them. The rows still name the same two physical calls; only the pinned line moved, and the R bucket's meaning is
+  // unchanged - the probe root and the store root are both the scoped project root now, never the serve root.
+  // FNXC:MemoryMcpCoverage 2026-11-25-11:02 (RUFU-733 code review P0): moved 34 further lines (170->204, 192->226) by
+  // the `PI_SETTINGS_UNTRUSTED_PROJECT` trust block added to the same seam. Same two physical calls, same R meaning;
+  // only the pinned line moved again. Every other unmatched row in this ledger is pre-existing line drift in files
+  // this card never touches (measured identical at base f63c88612d and again at this card's base e23068ba9f).
+  ["packages/dashboard/src/routes/register-config-mcp-pi-settings-routes.ts",204,"R","explicit projectRoot",undefined,"server probe root"],
+  ["packages/dashboard/src/routes/register-config-mcp-pi-settings-routes.ts",226,"R","scopedStore",undefined,"server settings root"],
 ].map(([file, line, bucket, expression, type, reason, passesBuiltIns]) => ({ file, line, bucket, expression, type, reason, passesBuiltIns }));
 
 const secretReader: McpSecretReader = { revealSecret: async () => { throw new Error("unexpected secret"); } };

@@ -64,9 +64,15 @@ const SCAN_ROOTS = [
 
 /**
  * Read-only / non-agent sites, each carrying the evidence that makes it safe. None of these is a spawn or
- * session root: they read configuration, rank known projects, or manage pi's own extension settings.
- * `agent-heartbeat.ts` and the pi SettingsManager routes are write-capable roots for NON-agent tool
- * surfaces; both are recorded in this card's findings as follow-up cards rather than silently allowed.
+ * session root: they read configuration or rank known projects.
+ *
+ * FNXC:AgentCwdRatchet 2026-11-20-22:36 (RUFU-733):
+ * The six entries this file used to carry for `packages/dashboard/src/routes/register-config-mcp-pi-settings-routes.ts`
+ * are GONE. Those pi settings / package-manager routes now resolve their root from the scoped store and refuse
+ * with `PiSettingsRootUnavailableError` when it is unknown, so they no longer touch the serve root at all and
+ * need no waiver. `FOLLOW_UP_NON_AGENT` stays because `agent-heartbeat.ts` (RUFU-731) still consumes it.
+ * Deleting the entries is only honest while the route file contains zero `process.cwd()` calls; the ratchet
+ * matches a key by trimmed line and counts occurrences, so a re-introduced call fails on counts, not silently.
  */
 const READ_ONLY = "read-only; never a spawn or session cwd";
 const FOLLOW_UP_NON_AGENT = "non-agent surface at the serve root; RUFU-334 records it as a follow-up card";
@@ -131,42 +137,6 @@ const ALLOW_LIST: AllowlistEntry[] = [
     line: 300,
     signature: "const cwd = resolve(process.cwd());",
     reason: `Ranks known projects by proximity for a list response. ${READ_ONLY}`,
-  },
-  {
-    file: "packages/dashboard/src/routes/register-config-mcp-pi-settings-routes.ts",
-    line: 215,
-    signature: "const settingsManager = SettingsManager.create(process.cwd(), agentDir);",
-    reason: `Operator-facing pi extension/settings management rooted at the serve directory. Not an AI-agent session, so outside this invariant; it is a write-capable root and RUFU-334 files it: ${FOLLOW_UP_NON_AGENT}`,
-  },
-  {
-    file: "packages/dashboard/src/routes/register-config-mcp-pi-settings-routes.ts",
-    line: 244,
-    signature: "const settingsManager = SettingsManager.create(process.cwd(), agentDir);",
-    reason: `Second settings route, same shape as the audited site above: ${FOLLOW_UP_NON_AGENT}`,
-  },
-  {
-    file: "packages/dashboard/src/routes/register-config-mcp-pi-settings-routes.ts",
-    line: 282,
-    signature: "const cwd = process.cwd();",
-    reason: `Local for the package-manager route below: ${FOLLOW_UP_NON_AGENT}`,
-  },
-  {
-    file: "packages/dashboard/src/routes/register-config-mcp-pi-settings-routes.ts",
-    line: 283,
-    signature: "const settingsManager = SettingsManager.create(process.cwd(), agentDir);",
-    reason: `Extension-management route: ${FOLLOW_UP_NON_AGENT}`,
-  },
-  {
-    file: "packages/dashboard/src/routes/register-config-mcp-pi-settings-routes.ts",
-    line: 306,
-    signature: "const cwd = process.cwd();",
-    reason: `Local for the package-manager route below: ${FOLLOW_UP_NON_AGENT}`,
-  },
-  {
-    file: "packages/dashboard/src/routes/register-config-mcp-pi-settings-routes.ts",
-    line: 307,
-    signature: "const settingsManager = SettingsManager.create(process.cwd(), agentDir);",
-    reason: "Package-management route (DefaultPackageManager), write-capable for pi extension installs, still not an AI-agent session: " + FOLLOW_UP_NON_AGENT,
   },
 ];
 

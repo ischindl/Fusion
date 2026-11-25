@@ -2398,6 +2398,29 @@ Features:
 - Enable/disable discovered extensions
 - Manage extension, skill, prompt, and theme path lists in one place
 
+<!--
+FNXC:PiSettingsScope 2026-11-24-07:46 (RUFU-733):
+Operator-facing scope of the panel, both halves of which were wrong before this card. The list is read from
+and written to the SAME named scope - the global Pi settings file at `<agentDir>/settings.json` - so a save
+writes back exactly what the panel showed and repeated saves cannot duplicate or relocate entries. The root the
+panel operates on is the selected project's root, taken from the scoped store; it is never the directory the
+server was launched from. An unknown root is a loud refusal (HTTP 503, code `pi_settings_root_unavailable`) and
+nothing is read or written. Deliberately NOT claimed here: project-scoped installation and project settings
+editing, because the panel neither calls the package manager's project-local install path nor reads project
+settings.
+
+FNXC:PiSettingsProjectTrust 2026-11-25-11:02 (RUFU-733 code review P0):
+"Does not read project settings" is also a security boundary, not only a display rule: the merged settings
+view is where this package reads the npm executable it spawns, so a route that rooted itself in a selected
+project while trusting that project's file would let the viewed project name the binary an install execs.
+The routes construct every settings manager with the project layer refused, and the operator sentence above
+says so in plain words.
+-->
+
+What the panel edits:
+- **Scope:** the **global** Pi settings file (`<agentDir>/settings.json`). The package, extension, skill, prompt, and theme lists you see are the global ones, and a save writes the same global lists - a project's own Pi settings are neither shown nor merged in, so saving cannot move project entries into your global file. The panel does not open that project file at all, which also means a project you are only viewing cannot decide which package-manager binary an install here runs.
+- **Root:** the root of the project you are currently viewing, resolved from its scoped store. If that root cannot be determined, the panel reports it and writes nothing rather than falling back to the directory Fusion was started in.
+
 For related global/project configuration behavior, see [Settings reference](./settings-reference.md).
 
 ## Dynamic list performance

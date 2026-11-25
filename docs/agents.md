@@ -744,10 +744,29 @@ A session inherits its working directory for real: the model's shell tool starts
   | `SCHEDULED_EVAL_MISSING_WORKING_DIRECTORY` | `packages/engine/src/scheduling/cron-runner.ts` | the scheduled evaluator was never given a project root |
   | `SANDBOX_WRITABLE_ROOT_MISSING` | `packages/engine/src/sandbox/sandbox-exec-policy.ts` | a sandboxed run has no explicit writable root to build its profile from |
   | `ProtectedCheckoutError` | `@fusion/core` agent cwd policy | the resolved root is a declared protected checkout |
+  | `pi_settings_root_unavailable` | `packages/dashboard/src/routes/register-config-mcp-pi-settings-routes.ts` (`PiSettingsRootUnavailableError`, HTTP 503) | a pi settings or pi package request has no resolvable project root, so nothing is read or written |
+
+<!--
+FNXC:AgentWorkingDirectoryPolicy 2026-11-24-07:46 (RUFU-733):
+The last row is a NON-agent surface: the dashboard pi settings/package-manager routes are not agent lanes and
+`assertAgentCwdAllowed` is deliberately not called there. It is listed beside the lane codes because the
+refusal shape is the same contract — a surface that cannot name its root refuses instead of defaulting —
+and because the operator grep that finds one code must find the other. Before RUFU-733 those routes fell
+back to the process directory and appeared in the ratchet allow-list as a waiver; that waiver is gone.
+-->
 - **`@fusion/pi-claude-cli` never reads the process directory at all.** The package is a standalone pi extension with zero `@fusion/*` imports, so it carries its own contract (`resolveRequiredCwd`), and it returns the declared cwd verbatim — no `resolve`/`normalize` — because ACP warm-session reuse compares cwd by identity. Its ratchet rule is zero `process.cwd()` call sites across the whole package, including the root `index.ts`.
 - **No server path in a spawn argument.** A probe or session must not grant itself access to the tree it was launched from (`--add-dir <serve root>` was the incident's write vector).
 
-Exemptions live in the ratchet test, not in new code: `packages/engine/src/__tests__/agent-cwd-ratchet.test.ts` scans `packages/engine/src`, `packages/dashboard/src`, and the whole `packages/pi-claude-cli` package (test files excluded), and every allow-listed `process.cwd()` site carries the evidence and reason it is exempt — read-only watchdog discovery, the heartbeat research root, and operator-owned pi configuration. Adding a new launch path that inherits its directory fails that test; adding a genuinely legitimate read means adding an entry with a reason.
+Exemptions live in the ratchet test, not in new code: `packages/engine/src/__tests__/agent-cwd-ratchet.test.ts` scans `packages/engine/src`, `packages/dashboard/src`, and the whole `packages/pi-claude-cli` package (test files excluded), and every allow-listed `process.cwd()` site carries the evidence and reason it is exempt — read-only watchdog discovery and the heartbeat research root. Adding a new launch path that inherits its directory fails that test; adding a genuinely legitimate read means adding an entry with a reason.
+
+<!--
+FNXC:AgentWorkingDirectoryPolicy 2026-11-24-07:46 (RUFU-733):
+The exemption list above used to end with "and operator-owned pi configuration": six allow-list rows waived the
+dashboard pi settings / package-manager routes for building `SettingsManager` and `DefaultPackageManager` on the
+serve directory. RUFU-733 rooted those routes at the scoped project root and made an unknown root the named 503
+above, so the rows and the phrase are gone. Keeping the phrase would have described a waiver the ratchet no
+longer grants, which is how a missing admission arm reads as a design decision.
+-->
 
 ### Worktree Boundary Refusals Name Their Target And Their Alternative
 
