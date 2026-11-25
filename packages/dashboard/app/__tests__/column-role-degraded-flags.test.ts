@@ -40,6 +40,19 @@ This is a deliberate behaviour change and is pinned here so it stays deliberate.
 
 const COMPONENTS = ["Column.tsx", "ListView.tsx"] as const;
 
+/*
+Reads a component's source with its comments removed. Every source-level guard in this file needs
+the same preparation, and for the same reason: an FNXC note is allowed to QUOTE the forbidden shape
+while explaining why it is forbidden, and a guard that matches prose reports a regression nobody
+wrote. Kept as one function so a fourth ratchet cannot forget the stripping step, which is the only
+reason the two guards below agree about what a file contains.
+*/
+function readComponentCode(file: (typeof COMPONENTS)[number]): string {
+  return readFileSync(resolve(__dirname, "../components", file), "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/(^|[^:])\/\/.*$/gm, "$1");
+}
+
 const fetchBoardWorkflowsMock = vi.fn();
 const workflowSseHandlers: Record<string, () => void> = {};
 
@@ -105,9 +118,9 @@ function mappingPayload(taskWorkflowId: string): BoardWorkflowsPayload {
         columns: [{ id: "shared", name: "Shared", flags: { countsTowardWip: true } }],
       },
       {
-        id: "workflow-archived",
-        name: "Archived workflow",
-        columns: [{ id: "shared", name: "Shared", flags: { archived: true } }],
+        id: "workflow-review",
+        name: "Review workflow",
+        columns: [{ id: "shared", name: "Shared", flags: { mergeBlocker: true, humanReview: true } }],
       },
     ],
     taskWorkflowIds: { "FN-mapped": taskWorkflowId },
@@ -125,7 +138,6 @@ function renderMappingList() {
     onMergeTask: vi.fn(async () => ({ merged: false })),
     onResetTask: vi.fn(async () => task),
     onDuplicateTask: vi.fn(async () => task),
-    onArchiveTask: vi.fn(async () => task),
     onRevertTask: vi.fn(async () => ({ reverted: false })),
     onOpenDetail: vi.fn(),
     onNewTask: vi.fn(),
@@ -170,12 +182,7 @@ describe("board surfaces resolve column roles per column, not per board", () => 
   reads as perfectly reasonable code — which is why it needs a guard rather than a comment.
   */
   it.each(COMPONENTS)("%s decides no column role from the board-level workflowMode flag", (file) => {
-    const source = readFileSync(resolve(__dirname, "../components", file), "utf8");
-
-    /* Comments explain the removal and legitimately contain the old shape; strip them first. */
-    const code = source
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/(^|[^:])\/\/.*$/gm, "$1");
+    const code = readComponentCode(file);
 
     const boardLevelRoleTernaries = code.match(
       /workflowMode\s*\?[^;]*?column(?:Flags)?[^;]*?===\s*"(?:todo|triage|in-progress|in-review|done)"/g,
@@ -190,12 +197,78 @@ describe("board surfaces resolve column roles per column, not per board", () => 
   /*
   Completeness: the ratchet above is vacuous if the file stopped asking role questions altogether.
   This fails if a refactor drops the helpers rather than converting to them.
+
+  FNXC:WorkflowResolvedColumns 2026-11-23-12:41 (RUFU-998): the floor is per file, and its number is
+  a MEASUREMENT, not a target.
+
+  It used to be one shared `>= 3` for both components. `Column.tsx` legitimately asks the role
+  question twice, and nothing more: the WIP question (`isWipProcessingColumn`) and the terminal one
+  (`isCompleteColumn`). The third question used to be the review lane, and FN-514 deleted its control
+  outright. Column.tsx:768 still carries that deletion's own words: "FN-514 REMOVED the review
+  column's Auto-merge toggle", ending "the header now ends with the History button". A lane-header
+  control that no longer renders cannot ask a role question, so the honest count went to 2 and the
+  shared floor of 3 stayed, leaving this test red on `main` for every card that ran it.
+
+  Raising the number to 3 was not available: it would demand inventing a role question to satisfy an
+  assertion, which is the appeasement this repo's rules forbid. Neither was deletion, which would
+  have thrown away the only guard against a refactor silently dropping the helpers. What was wrong
+  was that ONE constant encoded TWO different files' question counts, so a legitimate reduction in
+  one file read as a regression in both. Each file now records its own measured count; ListView is
+  unchanged at 11 call sites, comfortably above its 3.
+
+  Lowering a floor here is a deliberate act and must stay one: re-measure the file, and say which
+  affordance's removal the new count reflects.
   */
+  const ROLE_QUESTION_FLOOR: Record<(typeof COMPONENTS)[number], number> = {
+    /* WIP (isWipProcessingColumn) + terminal (isCompleteColumn). The third, the review lane, left with FN-514. */
+    "Column.tsx": 2,
+    /* Row actions, badges, progress, move targets and bulk actions all ask per-column or per-task role questions. */
+    "ListView.tsx": 3,
+  };
+
   it.each(COMPONENTS)("%s actually uses the shared role helpers", (file) => {
     const source = readFileSync(resolve(__dirname, "../components", file), "utf8");
 
     expect(source).toMatch(/from "\.\.\/utils\/columnRoles"/);
-    expect(source.match(/is[A-Za-z]+ColumnRole\(/g)?.length ?? 0).toBeGreaterThanOrEqual(3);
+    const roleQuestions = source.match(/is[A-Za-z]+ColumnRole\(/g)?.length ?? 0;
+    expect(
+      roleQuestions,
+      `${file}: asked the shared role helpers this many times, at or above its recorded floor of ${ROLE_QUESTION_FLOOR[file]}`,
+    ).toBeGreaterThanOrEqual(ROLE_QUESTION_FLOOR[file]);
+  });
+
+  /*
+  FNXC:WorkflowResolvedColumns 2026-11-23-12:41 (RUFU-998):
+  THE SECOND SHAPE OF THE SAME REGRESSION, which the ternary ratchet above could not see.
+
+  `Column.tsx` answered the terminal question for a while as
+  `columnFlags?.complete === true || (!workflowMode && column === "done")`. It is not a ternary, so
+  the ternary ratchet matched nothing; and read alone the `!workflowMode` arm looks like a careful
+  legacy guard. It is the same board-level boolean standing in for a per-column question: on a
+  workflow-mode board whose terminal lane carries no resolved traits it answers false, so the
+  done-lane affordance disappears exactly where the helper's documented degrade is what makes it
+  survive. RUFU-546 converted the site (Column.tsx records the replay), and this guard is what keeps
+  the conversion from decaying back through a form the old guard never matched.
+
+  Matched on `&&`, deliberately and precisely. `ListView.tsx` contains four legitimate
+  `if (!workflowMode || !selectedWorkflow) return` early-exits that ask a RENDERING question, not a
+  role question; an `||`-tolerant pattern would report all four as regressions and the guard would
+  be switched off within a card or two for being noisy.
+
+  Scoped to COMPONENTS on purpose. `utils/columnRoles.ts` compares against `"done"`, `"in-progress"`
+  and `"in-review"` as its documented no-metadata degrade, which is the ONE legal home for those
+  literals; scanning it here would make the guard punish the file that exists to hold them.
+  */
+  it.each(COMPONENTS)("%s degrades to a legacy column id only through the shared helper", (file) => {
+    const code = readComponentCode(file);
+
+    const inlineLegacyDegrades = code.match(/!\s*workflowMode\s*&&\s*column(?:Id)?\s*===\s*"/g);
+
+    expect(
+      inlineLegacyDegrades,
+      `${file}: a legacy-id degrade belongs in utils/columnRoles.ts, where its absence-of-traits condition is named; `
+        + `an inline \`!workflowMode && column === "..."\` answers a per-column question with a board-level boolean`,
+    ).toBeNull();
   });
 
   /*
@@ -301,8 +374,26 @@ describe("board surfaces resolve column roles per column, not per board", () => 
   /*
   FNXC:WorkflowResolvedColumns 2026-10-04-22:40:
   A live ListView must recompute row actions when the board refresh changes a task's workflow
-  mapping. Reused column ids intentionally have different traits here: the same card changes from
-  complete to archived, so Archive must disappear and Revert must become available without remounting.
+  mapping. Reused column ids intentionally have different traits here, so the same card changes role
+  without remounting and the row face follows its OWN workflow.
+
+  FNXC:TaskArchiveRemoval 2026-11-23-12:41 (RUFU-998): what this row used to assert, and why it cannot.
+
+  It was authored on 2026-10-04 against a board that still had an Archive menu entry, and it drove the
+  remap `complete -> wip -> archived`, asserting Archive appears, vanishes, and is replaced by Revert.
+  FN-295 (`d3204c1eeb`, "remove task archiving") had already deleted the affordance this test names:
+  `ListView.tsx` carries no `onArchiveTask`, no `isArchivedColumnRole`, and no `archive` menu action,
+  and `archived` is gone from `BoardWorkflowColumnFlags` altogether. The test stayed green for its own
+  author because FN-9486 was written on a tree predating that deletion; merge `9ecab8cae6` (2026-10-05)
+  put the new test and the removal into one tree for the first time, and every card since has inherited
+  a red it did not cause.
+
+  A test asserting a deliberately removed contract guards nothing, so the repair is the invariant, not
+  the affordance. Which menu entry a row owns is still a per-task role question, decided by
+  `isCompleteColumnRole(taskColumnFlags, task.column)` at ListView's Revert entry; so is whether the
+  row shows a step count, which the WIP trait grants and the review trait withholds. Those two are
+  therefore driven across three real traits, terminal, WIP and review, which is the original test's
+  whole point, and the third stage now ends on a live lane instead of a deleted one.
   */
   it("updates rendered row actions when a task remaps between colliding workflow columns", async () => {
     let currentPayload = mappingPayload("workflow-complete");
@@ -321,7 +412,14 @@ describe("board surfaces resolve column roles per column, not per board", () => 
     const row = document.querySelector("[data-id='FN-mapped']");
     expect(row).not.toBeNull();
     fireEvent.contextMenu(row!, { clientX: 24, clientY: 24 });
-    expect(await screen.findByRole("menuitem", { name: "Archive" })).toBeTruthy();
+    /*
+    The card carries a landed commit (`mergeDetails.commitSha`), so the terminal lane offers Revert as an
+    ENABLED entry. An enabled entry is the stronger witness: it means the per-task lookup resolved THIS
+    task's own workflow, since a neighbouring workflow's union could only have produced it by accident.
+    */
+    expect(await screen.findByRole("menuitem", { name: "Revert" })).toBeEnabled();
+    /* The terminal lane reports the stage through badges, not a step count. */
+    expect(row!.querySelector(".list-progress-label")).toBeNull();
 
     currentPayload = mappingPayload("workflow-wip");
     await act(async () => {
@@ -330,25 +428,51 @@ describe("board surfaces resolve column roles per column, not per board", () => 
     });
 
     await waitFor(() => {
-      expect(screen.queryByRole("menuitem", { name: "Archive" })).toBeNull();
+      /* The same row element, not a remount: the recompute must reach the node already on screen. */
       expect(screen.queryByRole("menuitem", { name: "Revert" })).toBeNull();
       expect(row!.querySelector(".list-progress-label")).toHaveTextContent("0/1");
-      expect(row!.querySelector(".list-status-badge")).toHaveTextContent("Shared");
     });
 
-    currentPayload = mappingPayload("workflow-archived");
+    currentPayload = mappingPayload("workflow-review");
     await act(async () => {
       workflowSseHandlers["workflow:updated"]?.();
       await Promise.resolve();
     });
 
     await waitFor(() => {
-      expect(screen.getByRole("menuitem", { name: "Revert" })).toBeTruthy();
+      /* The review lane answers with its running-gate badge, so the WIP step count must go away again. */
       expect(row!.querySelector(".list-progress-label")).toBeNull();
-      expect(row!.querySelector(".list-status-badge")).toHaveTextContent("-");
+      expect(screen.queryByRole("menuitem", { name: "Revert" })).toBeNull();
     });
+    /*
+    FNXC:WorkflowResolvedColumns 2026-11-23-13:58 (RUFU-998): the review lane withdraws the terminal
+    lane's entry too, so the three stages answer the same question in three different ways --
+    `complete` offers Revert, `countsTowardWip` withdraws it and shows a step count, and the review
+    traits withdraw both. Nothing is re-mounted between the stages: `row` is captured once, before the
+    first remap, and every later assertion reads it through that same handle -- if React replaced the
+    row instead of reconciling it, the captured node would be detached and the stage-2 step-count
+    assertion would be reading an orphaned subtree. That is what makes this a live-recomputation test
+    rather than a render-once test.
 
-    fireEvent.click(screen.getByRole("button", { name: "Bulk Edit" }));
-    expect(screen.getByRole("checkbox", { name: "Select FN-mapped" })).toBeDisabled();
+    Mid-task correction, recorded because the opposite was asserted first and then logged: an earlier
+    draft of this file claimed an already-open context menu keeps a stale entry list across a remap.
+    That was wrong and this assertion is the proof -- the claim came from a broken fixture of this
+    card's own making, which named a third workflow id the payload never declared, so the per-task
+    lookup fell through and offered the cross-workflow union (whose `complete` re-added Revert). A
+    missing fixture entry looked exactly like a stale menu. Do not re-add that claim without first
+    checking that the payload declares the workflow the task points at.
+    */
+
+    /*
+    FNXC:TaskArchiveRemoval 2026-11-23-12:41 (RUFU-998): this test used to end with
+    `expect(checkbox "Select FN-mapped").toBeDisabled()`, and that assertion's subject no longer exists.
+    In the tree its author wrote it against, the row checkbox carried
+    `disabled={isTaskArchivedColumn(task)}`, so an archived row could not be bulk-selected. FN-295
+    (`d3204c1eeb`) deleted the archived role, and with it both `isTaskArchivedColumn` and the `disabled`
+    prop: neither of ListView's two row checkboxes has a disabled path at all today. Asserting
+    `toBeEnabled()` in its place would be unfalsifiable, a green that no product change could turn red,
+    so the assertion is gone rather than weakened. Selectability itself is covered by the bulk-edit
+    suites that can still make it fail.
+    */
   });
 });
