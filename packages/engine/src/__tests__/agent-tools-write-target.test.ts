@@ -17,16 +17,22 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { TaskStore } from "@fusion/core";
 
-const { loadWorkspaceConfig } = vi.hoisted(() => ({ loadWorkspaceConfig: vi.fn() }));
+const { loadWorkspaceConfig, promoteHeldTask } = vi.hoisted(() => ({
+  loadWorkspaceConfig: vi.fn(),
+  promoteHeldTask: vi.fn(),
+}));
 import {
+  createArtifactRegisterTool,
   createInstallWorktreeDependenciesTool,
   createTaskDocumentReadTool,
   createTaskDocumentWriteTool,
   createTaskFileScopeAddTool,
   createTaskLogTool,
   createTaskLogToolWithContext,
+  createTaskPromoteTool,
   createTaskPromptWriteTool,
   createTaskUpdateTool,
+  createWorkflowSelectTool,
 } from "../agent-tools.js";
 import { createTaskUpdateTool as createExecutorTaskUpdateTool } from "../executor/create-task-update-tool.js";
 import { createTaskDoneTool } from "../executor/create-task-done-tool.js";
@@ -38,6 +44,11 @@ import { deriveMergeDurableWriteCallSites } from "./_merge-durable-write-callsit
 vi.mock("@fusion/core", async (importOriginal) => {
   const { createEngineCoreMock } = await import("../test/mockCore.js");
   return createEngineCoreMock(() => importOriginal<typeof import("@fusion/core")>(), { loadWorkspaceConfig });
+});
+
+vi.mock("../execution/hold-release.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../execution/hold-release.js")>();
+  return { ...actual, promoteHeldTask };
 });
 
 const BOUND = "RUFU-269";
@@ -54,6 +65,8 @@ function storeFake(overrides: Record<string, unknown> = {}) {
     updateStep: vi.fn(async (id: string) => ({ id })),
     updateTaskCustomFields: vi.fn(async () => ({ ok: true })),
     updateTaskAtomic: vi.fn(async () => ({})),
+    selectTaskWorkflowAndReconcile: vi.fn(async (id: string) => ({ id, enabledWorkflowSteps: [], reconciliation: { rehomedFrom: null, preserved: true, fromColumn: "hold", toColumn: "todo" } })),
+    getTaskWorkflowSelection: vi.fn(async () => undefined),
     isBackendMode: vi.fn(() => false),
     ...overrides,
   } as unknown as TaskStore & Record<string, ReturnType<typeof vi.fn>>;
@@ -95,6 +108,25 @@ describe("symptom: the RUFU-275 incident", () => {
       expect(store[key].mock.calls, `${key} must hold zero bytes after the refusal}`).toHaveLength(0);
     }
   });
+
+  /*
+  FNXC:CrossCardWriteAuth 2026-11-23-09:01 (RUFU-663):
+  RUFU-281's reviewer found the second incident on this card by hand: the same call shape with a target made
+  only of whitespace was reported SUCCESSFUL and wrote the session's own card, because the seam read a blank
+  as "no target named". The original block above proves a foreign id no longer misfiles; this proves the
+  other way a named target can go wrong -- a miss WITHIN the card, which no foreign-id sweep can see.
+  "" is deliberately absent here: it is the documented "no target" sentinel and still writes the bound card.
+  */
+  it("a blank target is refused and leaves the bound card's log untouched too", async () => {
+    for (const blank of ["   ", "\t", "\n"]) {
+      const store = storeFake();
+      const result = await run(createTaskLogTool(store, BOUND), { message: "blank-target note", task_id: blank });
+
+      expect(result.isError, `blank target ${JSON.stringify(blank)} was accepted`).toBe(true);
+      expect(result.details).toMatchObject({ writeTarget: "refused", refusalCode: "unsafe-target-id" });
+      expect(store.logEntry.mock.calls, `a blank target still wrote a log entry`).toHaveLength(0);
+    }
+  });
 });
 
 describe("fn_task_log — honours an explicit target", () => {
@@ -117,6 +149,15 @@ describe("fn_task_log — honours an explicit target", () => {
     const result = await run(createTaskLogTool(store, BOUND), { message: "x", task_id: `../${OTHER}` });
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain("Nothing was written");
+    expect(store.logEntry).not.toHaveBeenCalled();
+  });
+
+  it("refuses a blank target on the run-context lane too, writing no entry", async () => {
+    const store = storeFake();
+    const tool = createTaskLogToolWithContext(store, BOUND, { runId: "run-1", nodeId: null });
+    const result = await run(tool, { message: "ctx blank", task_id: "   " });
+    expect(result.isError).toBe(true);
+    expect(result.details).toMatchObject({ writeTarget: "refused", refusalCode: "unsafe-target-id" });
     expect(store.logEntry).not.toHaveBeenCalled();
   });
 
@@ -156,6 +197,33 @@ describe("fn_task_document_write / read — honour an explicit target", () => {
     const result = await run(createTaskDocumentWriteTool(store, BOUND), { key: "notes", content: "x", task_id: OTHER, id: "FN-1" });
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain("conflicting targets");
+    expect(store.upsertTaskDocument).not.toHaveBeenCalled();
+  });
+
+  /*
+  FNXC:CrossCardWriteAuth 2026-11-23-09:01 (RUFU-663):
+  The blank case of this family, and the ordering that makes it a refusal rather than a rescue: a whitespace
+  `task_id` beside a perfectly honourable foreign `id` must NOT collapse into "the caller meant the other one".
+  The two spellings disagree and one of them is unusable, so no reading of intent survives that picks a card.
+  */
+  it("refuses a blank task_id beside a valid id spelling, writing no document", async () => {
+    const store = storeFake();
+    const result = await run(createTaskDocumentWriteTool(store, BOUND), { key: "notes", content: "x", task_id: "   ", id: OTHER });
+    expect(result.isError).toBe(true);
+    expect(result.details).toMatchObject({ writeTarget: "refused", refusalCode: "unsafe-target-id" });
+    expect(store.upsertTaskDocument).not.toHaveBeenCalled();
+
+    const readStore = storeFake();
+    const read = await run(createTaskDocumentReadTool(readStore, BOUND), { task_id: "   " });
+    expect(read.isError).toBe(true);
+    expect(readStore.getTaskDocuments).not.toHaveBeenCalled();
+  });
+
+  it("refuses a blank target on the write side without touching either card's documents", async () => {
+    const store = storeFake();
+    const result = await run(createTaskDocumentWriteTool(store, BOUND), { key: "notes", content: "x", task_id: "   " });
+    expect(result.isError).toBe(true);
+    expect(result.details).toMatchObject({ writeTarget: "refused", refusalCode: "unsafe-target-id" });
     expect(store.upsertTaskDocument).not.toHaveBeenCalled();
   });
 });
@@ -324,6 +392,251 @@ describe("lane-local write tools refuse a foreign target", () => {
     const accepted = await run(tool, { message: "build broke here" });
     expect(accepted.isError).toBeFalsy();
     expect(report).toHaveBeenCalledWith("build broke here");
+  });
+});
+
+/*
+FNXC:CrossCardWriteAuth 2026-11-23-09:01 (RUFU-663):
+The blank-target member of every refusing family, one table so no lane is covered by a prose claim. RUFU-281's
+reviewer could only report the seam because each lane's own test asked about a foreign id; a blank is the shape
+those tables never sent, and it is the shape the seam used to read as "no target named" -- so a refusing tool
+could refuse a foreign card and still write its own. The assertion is the same for every row: a failed call in
+the refusal namespace, and the write or command that row exists to protect did not happen at all. Asserted as
+structure and disposition, never as the sentence.
+*/
+describe("every refusing lane refuses a blank target and performs no write", () => {
+  const blankCases: Array<{ name: string; build: (store: TaskStore, dir?: string) => { execute?: (...args: any[]) => any }; params: Record<string, unknown>; observe: (store: TaskStore & Record<string, ReturnType<typeof vi.fn>>, extra: { dir?: string }) => void }> = [
+    {
+      name: "fn_task_prompt_write",
+      build: (store) => createTaskPromptWriteTool(store, BOUND),
+      params: { content: "# Replacement spec" },
+      observe: (store) => {
+        for (const key of ["updateTask", "updateTaskUnlocked", "logEntry"]) expect(store[key]).not.toHaveBeenCalled();
+      },
+    },
+    {
+      name: "fn_task_file_scope_add",
+      build: (store) => createTaskFileScopeAddTool(store, BOUND),
+      params: { files: ["packages/engine/src/x.ts"] },
+      observe: (store) => expect(store.updateTask).not.toHaveBeenCalled(),
+    },
+    {
+      name: "fn_task_update (board lane)",
+      build: (store) => createTaskUpdateTool(store, BOUND),
+      params: { step: 1, status: "done", summary: "did the thing" },
+      observe: (store) => expect(store.updateStep).not.toHaveBeenCalled(),
+    },
+    {
+      name: "fn_task_update (executor lane)",
+      build: (store) => createExecutorTaskUpdateTool({ store, resolveTaskCustomFieldDefs: async () => undefined, loopRecoveryState: new Map() }, BOUND, new Map(), { current: null }),
+      params: { step: 1, status: "done", summary: "wrote a step on a blank target" },
+      observe: (store) => {
+        expect(store.updateStep).not.toHaveBeenCalled();
+        expect(store.updateTask).not.toHaveBeenCalled();
+      },
+    },
+    {
+      name: "fn_review_dispute",
+      build: (store) => createReviewDisputeTool({ store, getRunContextFor: () => undefined }, BOUND),
+      params: { findingId: "f-1", rationale: "not mine to dispute" },
+      observe: (store) => expect(store.updateTaskAtomic).not.toHaveBeenCalled(),
+    },
+  ];
+
+  for (const testCase of blankCases) {
+    it(`${testCase.name} refuses a blank task_id and performs no store call`, async () => {
+      const store = storeFake();
+      const result = await run(testCase.build(store), { ...testCase.params, task_id: "   " });
+      expect(result.isError, `${testCase.name} accepted a blank target`).toBe(true);
+      expect(result.details).toMatchObject({ writeTarget: "refused", refusalCode: "unsafe-target-id" });
+      testCase.observe(store);
+    });
+  }
+
+  it("fn_task_done neither completes nor parks a card on a blank target", async () => {
+    const store = storeFake();
+    const onDone = vi.fn();
+    const tool = createTaskDoneTool(
+      {
+        store,
+        getRunContextFor: () => undefined,
+        workflowLifecycleMovesInFlight: new Set(),
+        persistTokenUsage: async () => {},
+        getTaskCompletionBlocker: async () => undefined,
+        evaluateTaskVerdictProviders: async () => ({ ok: true }),
+        verifyWorktreeInvariants: async () => ({ ok: true }),
+      } as never,
+      BOUND,
+      "/repo",
+      "# spec",
+      new Map(),
+      onDone,
+    );
+    const result = await run(tool, { outcome: "completed", summary: "done on a blank target", task_id: "   " });
+    expect(result.isError).toBe(true);
+    expect(result.details).toMatchObject({ refusalCode: "unsafe-target-id" });
+    expect(onDone).not.toHaveBeenCalled();
+    for (const key of ["updateTask", "updateTaskUnlocked", "updateStep", "updateTaskAtomic", "logEntry"]) {
+      expect(store[key], `${key} must not run after a blank-target refusal`).not.toHaveBeenCalled();
+    }
+  });
+
+  it("fn_run_verification refuses before executing the command", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rufu663-verify-"));
+    try {
+      const marker = join(dir, "wrote-a-file");
+      const tool = createRunVerificationTool({
+        worktreePath: dir,
+        rootDir: dir,
+        taskId: BOUND,
+        recordActivity: vi.fn(),
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      });
+      const result = await run(tool, { command: `touch ${marker}`, scope: "package", task_id: "   " });
+      expect(result.isError).toBe(true);
+      expect(result.details).toMatchObject({ refusalCode: "unsafe-target-id" });
+      expect(existsSync(marker), "a blank target still executed the command").toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fn_report_build_failure refuses a blank target with the merge verdict untouched", async () => {
+    const report = vi.fn();
+    const tool = createReportBuildFailureTool(BOUND, report);
+    const refused = await run(tool, { message: "build broke on a blank target", task_id: "   " });
+    expect(refused.isError).toBe(true);
+    expect(refused.details).toMatchObject({ refusalCode: "unsafe-target-id" });
+    expect(report).not.toHaveBeenCalled();
+
+    // The bound-card default stays intact, so the refusal did not arrive by disabling the tool.
+    const accepted = await run(tool, { message: "build broke here" });
+    expect(accepted.isError).toBeFalsy();
+    expect(report).toHaveBeenCalledWith("build broke here");
+  });
+
+  it("fn_install_worktree_dependencies refuses a blank target and runs no command", async () => {
+    const runConfiguredCommand = vi.fn(async () => ({ stdout: "", stderr: "", exitCode: 0 }));
+    const store = storeFake();
+    const tool = createInstallWorktreeDependenciesTool(store, BOUND, {
+      rootDir: "/repo",
+      runConfiguredCommand,
+      getSettings: async () => ({}),
+    });
+    const result = await run(tool, { decision: "install", command: "pnpm install", task_id: "   " });
+    expect(result.isError).toBe(true);
+    expect(result.details).toMatchObject({ refusalCode: "unsafe-target-id" });
+    expect(runConfiguredCommand).not.toHaveBeenCalled();
+  });
+});
+
+/*
+FNXC:CrossCardWriteAuth 2026-11-23-09:01 (RUFU-663):
+RUFU-281 added `?.trim()` to these two tools but resolved the target with `params.task_id?.trim() ||
+currentTaskId`, so a whitespace id fell through `||` onto the session's own card: `fn_workflow_select`
+rewrote that card's `task_workflow_selection` and `fn_task_promote` RELEASED a held card into execution,
+both reported as success. They are the seam-bypassing half of the write surface, so the ruling is pinned on
+all three outcomes at once — the omitted default and a named foreign id must be byte-identical to their
+pre-fix behaviour (the fix moved the decision onto the resolver without moving the result), and the blank
+must refuse with nothing written. Structure and disposition only, never the sentence.
+*/
+describe("seam-bypassing lanes (workflow select / promote) resolved through the seam", () => {
+  it("fn_workflow_select honours an explicit foreign id and the omitted default, but refuses a blank", async () => {
+    promoteHeldTask.mockClear();
+
+    const foreign = storeFake();
+    const foreignResult = await run(createWorkflowSelectTool(foreign, BOUND), {
+      workflow_id: "builtin:coding",
+      task_id: OTHER,
+    });
+    expect(foreignResult.isError).toBeFalsy();
+    expect(foreign.selectTaskWorkflowAndReconcile.mock.calls.map((call) => call[0])).toEqual([OTHER]);
+
+    const omitted = storeFake();
+    const omittedResult = await run(createWorkflowSelectTool(omitted, BOUND), { workflow_id: "builtin:coding" });
+    expect(omittedResult.isError).toBeFalsy();
+    expect(omitted.selectTaskWorkflowAndReconcile.mock.calls.map((call) => call[0])).toEqual([BOUND]);
+
+    const padded = storeFake();
+    const paddedResult = await run(createWorkflowSelectTool(padded, BOUND), {
+      workflow_id: "builtin:coding",
+      task_id: `  ${OTHER}  `,
+    });
+    expect(paddedResult.isError).toBeFalsy();
+    expect(padded.selectTaskWorkflowAndReconcile.mock.calls.map((call) => call[0])).toEqual([OTHER]);
+
+    const blank = storeFake();
+    const blankResult = await run(createWorkflowSelectTool(blank, BOUND), {
+      workflow_id: "builtin:coding",
+      task_id: "   ",
+    });
+    expect(blankResult.isError, "a whitespace target re-homed a card").toBe(true);
+    expect(blankResult.details).toMatchObject({ writeTarget: "refused", refusalCode: "unsafe-target-id", requestedTaskId: "   " });
+    expect(blank.selectTaskWorkflowAndReconcile, "the refusal still wrote a workflow selection").not.toHaveBeenCalled();
+  });
+
+  it("fn_task_promote releases the default or named card, never a blank-named one", async () => {
+    const omitted = storeFake();
+    promoteHeldTask.mockClear();
+    promoteHeldTask.mockResolvedValue({ released: true, toColumn: "todo" });
+    const omittedResult = await run(createTaskPromoteTool(omitted, BOUND), {});
+    expect(omittedResult.isError).toBeFalsy();
+    expect(promoteHeldTask.mock.calls.map((call) => call[1])).toEqual([BOUND]);
+
+    const foreign = storeFake();
+    promoteHeldTask.mockClear();
+    promoteHeldTask.mockResolvedValue({ released: true, toColumn: "todo" });
+    const foreignResult = await run(createTaskPromoteTool(foreign, BOUND), { task_id: OTHER });
+    expect(foreignResult.isError).toBeFalsy();
+    expect(promoteHeldTask.mock.calls.map((call) => call[1])).toEqual([OTHER]);
+
+    const blank = storeFake();
+    promoteHeldTask.mockClear();
+    const blankResult = await run(createTaskPromoteTool(blank, BOUND), { task_id: "   " });
+    expect(blankResult.isError, "a whitespace target released a held card").toBe(true);
+    expect(blankResult.details).toMatchObject({ writeTarget: "refused", refusalCode: "unsafe-target-id", requestedTaskId: "   " });
+    expect(promoteHeldTask, "the refusal still released a card").not.toHaveBeenCalled();
+    promoteHeldTask.mockClear();
+  });
+
+  /*
+  FNXC:CrossCardWriteAuth 2026-11-23-09:01 (RUFU-663):
+  The third seam-bypassing lane: `registerArtifactForAgent` resolved its target with
+  `params.taskId ?? options?.defaultTaskId`, and `??` only short-circuits on null/undefined, so a whitespace
+  string survived to `store.registerArtifact` and registered a row under an id no card owns -- reported as
+  success. This lane also has a third legitimate outcome the seam has no word for (a genuinely unassociated
+  artifact when the lane carries no default card), so it asks the seam's blank predicate rather than the seam
+  itself. Pinned all three: named target honoured, omitted target falls to the default card, blank refuses
+  with zero artifact rows and zero inbox notifications.
+  */
+  it("fn_artifact_register on the agent-bound lane honours a named or omitted target and refuses a blank", async () => {
+    const store = storeFake();
+    store.registerArtifact = vi.fn(async (input: Record<string, unknown>) => ({ id: "ART-1", ...input }));
+    const blankResult = await run(
+      createArtifactRegisterTool(store, "agent-1", undefined, { defaultTaskId: BOUND }),
+      { type: "document", title: "t", content: "body", mimeType: "text/markdown", taskId: "   " },
+    );
+    expect(blankResult.isError, "a whitespace target registered an artifact").toBe(true);
+    expect(blankResult.details).toMatchObject({ writeTarget: "refused", refusalCode: "unsafe-target-id", requestedTaskId: "   " });
+    expect(store.registerArtifact, "the refusal still wrote an artifact row").not.toHaveBeenCalled();
+
+    const named = storeFake();
+    named.registerArtifact = vi.fn(async (input: Record<string, unknown>) => ({ id: "ART-2", ...input }));
+    const namedResult = await run(
+      createArtifactRegisterTool(named, "agent-1", undefined, { defaultTaskId: BOUND }),
+      { type: "document", title: "t", content: "body", mimeType: "text/markdown", taskId: OTHER },
+    );
+    expect(namedResult.isError).toBeFalsy();
+    expect((named.registerArtifact.mock.calls[0]![0] as { taskId?: string }).taskId).toBe(OTHER);
+
+    const defaulted = storeFake();
+    defaulted.registerArtifact = vi.fn(async (input: Record<string, unknown>) => ({ id: "ART-3", ...input }));
+    const defaultedResult = await run(
+      createArtifactRegisterTool(defaulted, "agent-1", undefined, { defaultTaskId: BOUND }),
+      { type: "document", title: "t", content: "body", mimeType: "text/markdown" },
+    );
+    expect(defaultedResult.isError).toBeFalsy();
+    expect((defaulted.registerArtifact.mock.calls[0]![0] as { taskId?: string }).taskId).toBe(BOUND);
   });
 });
 

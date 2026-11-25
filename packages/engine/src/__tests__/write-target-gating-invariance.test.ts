@@ -111,4 +111,37 @@ describe("write-target resolution leaves gating classifications untouched", () =
     expect(refusal?.details).toMatchObject({ writeTarget: "refused" });
     expect(refusal?.details).not.toHaveProperty("approval");
   });
+
+  /*
+  FNXC:CrossCardWriteAuth 2026-11-23-09:01 (RUFU-663):
+  RUFU-663's blank-target refusal is a NEW member of the same family and must classify exactly like the
+  foreign-target refusal beside it, or a card that merely mistyped its target would read to the gate as a
+  permission event. Paired rather than standalone: both refusals are compared against the same no-target
+  baseline, so the two cannot drift apart in either direction.
+  */
+  it.each(TOOLS)("%s classifies a blank-target refusal as non-gate evidence, exactly like the foreign-target refusal", async (toolName) => {
+    const withoutTarget = evaluateAgentActionGate({ agentId: "a1", toolName, args: {}, permissionPolicy: approvalRequiredPolicy });
+    const withBlankTarget = evaluateAgentActionGate({
+      agentId: "a1",
+      toolName,
+      args: { task_id: "   " },
+      permissionPolicy: approvalRequiredPolicy,
+    });
+    const classification = (decision: Record<string, unknown>) => ({
+      category: decision.category,
+      disposition: decision.disposition,
+      operation: decision.operation,
+      resourceType: decision.resourceType,
+    });
+    expect(classification(withBlankTarget as Record<string, unknown>), toolName)
+      .toEqual(classification(withoutTarget as Record<string, unknown>));
+
+    // And the refusal the tool actually returns stays in the write-target namespace, carrying no approval shape,
+    // for the blank case as for the foreign case above.
+    const { guardBoundWriteTarget } = await import("../task-write-target.js");
+    const blankRefusal = guardBoundWriteTarget(BOUND, { task_id: "   " }, toolName);
+    expect(blankRefusal?.isError, toolName).toBe(true);
+    expect(blankRefusal?.details, toolName).toMatchObject({ writeTarget: "refused", refusalCode: "unsafe-target-id" });
+    expect(blankRefusal?.details, toolName).not.toHaveProperty("approval");
+  });
 });

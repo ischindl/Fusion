@@ -42,7 +42,13 @@ export interface WriteTargetRefusal {
   code: WriteTargetRefusalCode;
   toolName: string;
   boundTaskId: string;
-  /** The foreign target the caller asked for, as supplied (trimmed). */
+  /**
+   * The target the caller asked for, as supplied; trimmed when the value resolves to a target.
+   *
+   * FNXC:CrossCardWriteAuth 2026-11-23-09:01 (RUFU-663):
+   * "as supplied" is load-bearing for the blank-target refusal, whose whole point is to name the bytes the
+   * caller actually sent (a whitespace string) rather than the trimmed empty value it collapses to.
+   */
   requestedTaskId: string;
   /** Operator/caller-facing sentence; states the reason and that nothing was written. */
   message: string;
@@ -67,14 +73,44 @@ export interface WriteTargetErrorResult {
  * an explicit empty string). `invalidType` means the key WAS supplied but cannot be an id (a number, an
  * object, …) — that is still a supplied target, so it must fail closed. RUFU-281's whole defect class is
  * a supplied target being treated as absent, so guessing here would recreate the bug.
+ *
+ * `blank` is the sibling arm of `invalidType`, added because RUFU-281's first version documented
+ * absent-vs-supplied correctly for the *type* case only and still collapsed a whitespace string into
+ * "no target named".
  */
-type TargetParam = { value?: string; invalidType?: string };
+type TargetParam = { value?: string; invalidType?: string; /** Present-but-whitespace raw value; the exact bytes matter to the refusal. */ blank?: string };
+
+/*
+FNXC:CrossCardWriteAuth 2026-11-23-09:01 (RUFU-663):
+RUFU-281's reviewer found the one shape its own docstring half-documenting left open: this function treated
+any string whose `.trim()` is empty as "no target supplied", so `task_id:"   "` resolved to the session-bound
+card with `explicit:false` and the tool reported success. That is a silent within-card miss — the same
+invariant class as the RUFU-275 incident this module exists to close, just one card closer.
+
+The ruling encoded here: ABSENT is `undefined`, `null`, or the documented `""` sentinel (a zero-length value
+is what the schemas advertise as "no target"); SUPPLIED-BUT-INVALID is any string of length > 0 that trims
+to nothing. Only the first may fall back to the bound card; the second is reported, never honoured, so the
+caller learns its target was not used instead of watching the wrong card receive the bytes.
+*/
+/**
+ * The one blank-target predicate: a value the caller really sent, and that cannot name a card because it is
+ * only whitespace. The documented `""` sentinel is NOT blank -- it is the schemas' advertised "no target".
+ *
+ * FNXC:CrossCardWriteAuth 2026-11-23-09:01 (RUFU-663):
+ * Exported so lanes that do not carry the seam's canonical `task_id` spelling (the artifact lane names its
+ * field `taskId` and can legitimately bind no card at all) ask the same question of a supplied value instead
+ * of re-deciding blank-vs-absent a second time. Two predicates for one rule is how the two lanes drift.
+ */
+export function isBlankSuppliedTargetId(value: unknown): boolean {
+  return typeof value === "string" && value.length > 0 && value.trim().length === 0;
+}
 
 function readTargetParam(params: unknown, key: string): TargetParam {
   if (typeof params !== "object" || params === null) return {};
   const raw = (params as Record<string, unknown>)[key];
   if (raw === undefined || raw === null) return {};
   if (typeof raw !== "string") return { invalidType: typeof raw };
+  if (isBlankSuppliedTargetId(raw)) return { blank: raw };
   const trimmed = raw.trim();
   return trimmed.length > 0 ? { value: trimmed } : {};
 }
@@ -124,6 +160,31 @@ export function resolveWriteTarget(
 
   const taskIdValue = taskIdParam.value;
   const idValue = idParam.value;
+
+  /*
+  FNXC:CrossCardWriteAuth 2026-11-23-09:01 (RUFU-663):
+  A supplied-but-blank target is a refusal, in BOTH dispositions, and it is checked here — after `invalidType`
+  and BEFORE the conflict detection — for two ordered reasons. Behind `invalidType` because a non-string is the
+  more specific fact about the same argument (one caller, one unusable value, one answer). Ahead of the conflict
+  check because a blank in one spelling must never be laundered into a write by a valid id in the other:
+  `{ task_id: "   ", id: OTHER }` refuses rather than honouring OTHER, because the caller's intent is
+  demonstrably unresolved and guessing which card it meant is the defect this module was written to remove.
+  Both dispositions answer identically — a `honours` tool has no more authority to guess than a `refuses` one.
+  */
+  const blankSupplied = taskIdParam.blank ?? idParam.blank;
+  if (blankSupplied !== undefined) {
+    const blankKey = taskIdParam.blank !== undefined ? "task_id" : "id";
+    return {
+      ok: false,
+      refusal: refusal(
+        "unsafe-target-id",
+        toolName,
+        boundTaskId,
+        blankSupplied,
+        `ERROR: ${toolName} refuses its ${blankKey} target ${JSON.stringify(blankSupplied)}: a supplied card id that is only whitespace cannot name a card, and this tool does not fall back to another card on a target it could not read. Nothing was written. Omit ${blankKey} to write to ${boundTaskId}.`,
+      ),
+    };
+  }
 
   if (taskIdValue && idValue && taskIdValue !== idValue) {
     return {

@@ -56,7 +56,7 @@ The closure park reports through the same synthetic-run id family as the executo
 freeze, so one query over `task:external-block-parked` finds a frozen card whichever lane froze it.
 */
 import { generateSyntheticRunId } from "./util/run-audit.js";
-import { guardBoundWriteTarget, resolveWriteTarget, writeTargetErrorResult } from "./task-write-target.js";
+import { guardBoundWriteTarget, isBlankSuppliedTargetId, resolveWriteTarget, writeTargetErrorResult } from "./task-write-target.js";
 import { computeApprovalDedupeKey } from "./agents/agent-action-gate.js";
 import { MessageDeliveryAutoRecoveryHandler } from "./auto-recovery-handlers/message-delivery.js";
 import { emitGoalRetrievalAudit } from "./goals/goal-anchoring-audit.js";
@@ -3833,6 +3833,12 @@ export function createChatArtifactTools(store: TaskStore, messageStore?: Message
  * when no target is named — the invariant RUFU-281 asks of every write tool. Both branches are pinned in
  * `agent-artifact-tools.test.ts` ("prefers an explicit taskId over the defaultTaskId" and the default-task
  * case) plus the cross-card case in `write-target-conformance.test.ts`.
+ *
+ * FNXC:CrossCardWriteAuth 2026-11-23-09:01 (RUFU-663):
+ * "unwired" no longer holds for a blank target. `??` passes a whitespace string straight through, so the
+ * COMPLIANT verdict rested on a value that could not name a card being written to the registry as if it did.
+ * The lane now consults the seam's blank predicate at the head of `registerArtifactForAgent`, which covers
+ * the agent-bound and chat shapes in one place; the omitted-target and named-target branches are unchanged.
  */
 export interface ArtifactRegisterToolOptions {
   baseDir?: string;
@@ -3847,6 +3853,30 @@ async function registerArtifactForAgent(
   options?: ArtifactRegisterToolOptions,
 ) {
   let storeWriteAttempted = false;
+  /*
+  FNXC:CrossCardWriteAuth 2026-11-23-09:01 (RUFU-663):
+  `params.taskId ?? options?.defaultTaskId` survives a whitespace string untouched -- `??` only short-circuits
+  on null/undefined -- so a blank target used to reach `store.registerArtifact` and register a row under an id
+  no card owns, reported as success. This lane is outside `resolveWriteTarget` because it names its field
+  `taskId` and has a third legitimate outcome the seam has no word for: genuinely unassociated (the agent-bound
+  lane with no `defaultTaskId`). So the guard asks the seam's own blank predicate of the supplied value and
+  answers with the seam's own refusal envelope and code, sitting before the payload reads, before
+  `assertReviewArtifactGenerationEligible`, and before `store.registerArtifact` -- zero artifact rows and zero
+  inbox notifications on a refusal. The absent-target branch below is untouched: omitting the target still
+  means the default card, or a genuinely unassociated artifact.
+  */
+  const suppliedTargetId: string | undefined = params.taskId;
+  if (typeof suppliedTargetId === "string" && isBlankSuppliedTargetId(suppliedTargetId)) {
+    return writeTargetErrorResult({
+      code: "unsafe-target-id",
+      toolName: "fn_artifact_register",
+      boundTaskId: options?.defaultTaskId ?? "",
+      requestedTaskId: suppliedTargetId,
+      message:
+        `ERROR: fn_artifact_register refuses its task_id target ${JSON.stringify(suppliedTargetId)}: a supplied card id that is only whitespace cannot name a card. ` +
+        `Nothing was registered${options?.defaultTaskId ? `; omit task_id to register on ${options.defaultTaskId}` : "; supply a real task id to associate the artifact with a card"}.`,
+    });
+  }
   try {
     /*
     FNXC:AgentTextCharset 2026-11-04-12:08 (RUFU-307): artifact title/description/inline content all render
@@ -4531,10 +4561,22 @@ export function createWorkflowSelectTool(store: TaskStore, currentTaskId: string
       "next executes its steps. Use fn_workflow_list to find valid IDs.",
     parameters: workflowSelectParams,
     execute: async (_id: string, params: Static<typeof workflowSelectParams>) => {
-      // FNXC:CrossCardWriteAuth 2026-09-24-00:45: RUFU-281 disposition COMPLIANT — the declared `task_id` wins
-      // and the session card is only the omitted-target default, so the guard is "the write names the target".
-      // Pinned both ways by write-target-conformance.test.ts.
-      const taskId = params.task_id?.trim() || currentTaskId;
+      /*
+      FNXC:CrossCardWriteAuth 2026-09-24-00:45: RUFU-281 disposition COMPLIANT — the declared `task_id` wins
+      and the session card is only the omitted-target default, so the guard is "the write names the target".
+      Pinned both ways by write-target-conformance.test.ts.
+
+      FNXC:CrossCardWriteAuth 2026-11-23-09:01 (RUFU-663):
+      That COMPLIANT verdict was reached through `params.task_id?.trim() || currentTaskId`, which also silently
+      re-homed a whitespace target onto the session's own card -- a durable `task_workflow_selection` write to
+      a card nobody named, reported as success. The invariant is not the seam's alone: a supplied blank target
+      is a refusal in every lane a card write is reachable from. The decision therefore moves onto the shared
+      resolver, keeping the same disposition (`honours`) and the same byte-identical outcomes for a named id
+      and for an omitted one -- both still pinned by the conformance sweep's two branches.
+      */
+      const target = resolveWriteTarget(currentTaskId, params, { toolName: "fn_workflow_select", disposition: "honours" });
+      if (!target.ok) return writeTargetErrorResult(target.refusal);
+      const taskId = target.taskId;
       try {
         const { enabledWorkflowSteps: enabled, reconciliation } =
           await store.selectTaskWorkflowAndReconcile(taskId, params.workflow_id);
@@ -4607,10 +4649,20 @@ export function createTaskPromoteTool(store: TaskStore, currentTaskId: string): 
       "is not held, is still waiting on planning or plan review, or the destination is full.",
     parameters: taskPromoteParams,
     execute: async (_id: string, params: Static<typeof taskPromoteParams>) => {
-      // FNXC:CrossCardWriteAuth 2026-09-24-00:45: RUFU-281 disposition COMPLIANT — declared `task_id` wins over
-      // the session-card default; the default (release THIS card) stays intact. Both branches pinned by
-      // write-target-conformance.test.ts.
-      const taskId = params.task_id?.trim() || currentTaskId;
+      /*
+      FNXC:CrossCardWriteAuth 2026-09-24-00:45: RUFU-281 disposition COMPLIANT — declared `task_id` wins over
+      the session-card default; the default (release THIS card) stays intact. Both branches pinned by
+      write-target-conformance.test.ts.
+
+      FNXC:CrossCardWriteAuth 2026-11-23-09:01 (RUFU-663):
+      Same trim-collapse, same defect, and the costliest kind of silent miss: promoting releases a held card
+      into execution. A `task_id` of only whitespace now refuses through the shared resolver before
+      `promoteHeldTask` is reached, so no card is released on a target the tool could not read. The omitted
+      default (release THIS card) and an explicit foreign id both keep their exact prior outcome.
+      */
+      const target = resolveWriteTarget(currentTaskId, params, { toolName: "fn_task_promote", disposition: "honours" });
+      if (!target.ok) return writeTargetErrorResult(target.refusal);
+      const taskId = target.taskId;
       try {
         const outcome = await promoteHeldTask(store, taskId);
         if (outcome.released) {

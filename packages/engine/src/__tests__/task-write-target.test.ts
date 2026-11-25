@@ -29,9 +29,42 @@ function refusalOf(result: ReturnType<typeof honour>) {
 
 describe("resolveWriteTarget — honours disposition", () => {
   it("defaults to the bound card only when no target was named", () => {
+    // Only the genuinely absent shapes live here: the key omitted, the value nullish, and the documented
+    // empty-string sentinel. A whitespace string is NOT one of them — see the blank-target case below
+    // (RUFU-663 removed it from this assertion, which had been pinning the silent bound-card fallback).
     expect(honour({ message: "hi" })).toEqual({ ok: true, taskId: BOUND, explicit: false });
-    expect(honour({ message: "hi", task_id: "   " })).toEqual({ ok: true, taskId: BOUND, explicit: false });
+    expect(honour({ message: "hi", task_id: undefined })).toEqual({ ok: true, taskId: BOUND, explicit: false });
+    expect(honour({ message: "hi", task_id: "" })).toEqual({ ok: true, taskId: BOUND, explicit: false });
     expect(honour(undefined)).toEqual({ ok: true, taskId: BOUND, explicit: false });
+  });
+
+  /*
+  FNXC:CrossCardWriteAuth 2026-11-23-09:01 (RUFU-663):
+  The RUFU-281 reviewer's finding, encoded as the assertion that replaces the removed one: a target that was
+  PRESENT but cannot name a card is a refusal, not an invitation to write the session's own card. Asserted as
+  structure and code only (repo rule: tests never assert prose or comments), because the sentence is the
+  caller-facing explanation while the disposition is the contract.
+  */
+  it("refuses a supplied target that is only whitespace instead of falling back to the bound card", () => {
+    for (const blank of [" ", "\t", "\n", " \t\n "]) {
+      const refusal = refusalOf(honour({ message: "hi", task_id: blank }));
+      expect(refusal.code).toBe("unsafe-target-id");
+      expect(refusal.requestedTaskId).toBe(blank);
+      expect(refusal.boundTaskId).toBe(BOUND);
+    }
+  });
+
+  it("refuses a blank target in either spelling, so a valid id in the other field cannot launder it", () => {
+    expect(refusalOf(honour({ task_id: "   " })).code).toBe("unsafe-target-id");
+    expect(refusalOf(honour({ id: "   " })).code).toBe("unsafe-target-id");
+    // A blank beside a perfectly honourable foreign id still refuses: the two spellings disagree and one of
+    // them is unusable, so no read of caller intent survives to pick a card.
+    expect(refusalOf(honour({ task_id: "   ", id: OTHER })).code).toBe("unsafe-target-id");
+    expect(refusalOf(honour({ task_id: "\t", id: BOUND })).code).toBe("unsafe-target-id");
+    // The documented `""` sentinel is absent, not blank, so the alias keeps being honoured.
+    expect(honour({ task_id: "", id: OTHER })).toEqual({ ok: true, taskId: OTHER, explicit: true });
+    // Ordering pin: the more specific fact about an argument wins, so a non-string outranks a blank alias.
+    expect(refusalOf(honour({ task_id: 42, id: "  " })).code).toBe("unsafe-target-id");
   });
 
   it("writes the named card for task_id and for its id alias", () => {
@@ -99,6 +132,28 @@ describe("resolveWriteTarget — refuses disposition", () => {
 
   it("fails closed on a supplied non-string target", () => {
     expect(refusalOf(refuse({ task_id: 42 })).code).toBe("unsafe-target-id");
+  });
+
+  /*
+  FNXC:CrossCardWriteAuth 2026-11-23-09:01 (RUFU-663):
+  A `refuses` tool has no more right to guess at a blank target than a `honours` one, so both dispositions
+  answer the identical unsafe-target-id code. The bound card is NOT written either, which is what the
+  per-tool and conformance cases prove with store-call counts.
+  */
+  it("refuses a whitespace-only target with the same code the honours lane gives", () => {
+    for (const blank of [" ", "\t", "\n", " \t\n "]) {
+      const refusal = refusalOf(refuse({ content: "x", task_id: blank }));
+      expect(refusal.code).toBe("unsafe-target-id");
+      expect(refusal.requestedTaskId).toBe(blank);
+      expect(refusal.boundTaskId).toBe(BOUND);
+    }
+    expect(refusalOf(refuse({ task_id: "   ", id: OTHER })).code).toBe("unsafe-target-id");
+    expect(refusalOf(refuse({ id: "   " })).code).toBe("unsafe-target-id");
+  });
+
+  it("still resolves the bound card for the genuinely absent target shapes", () => {
+    expect(refuse({ content: "x", task_id: undefined })).toEqual({ ok: true, taskId: BOUND, explicit: false });
+    expect(refuse({ content: "x", task_id: "" })).toEqual({ ok: true, taskId: BOUND, explicit: false });
   });
 });
 

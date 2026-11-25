@@ -177,6 +177,59 @@ describe("write-target conformance sweep", () => {
   → "…with inferred mimeType and default task", and its explicit-override branch in "prefers an explicit taskId
   over the defaultTaskId"; the HONOURS default branch is pinned in `agent-tools-write-target.test.ts`.)
   */
+  /*
+  FNXC:CrossCardWriteAuth 2026-11-23-09:01 (RUFU-663):
+  The blank-target sweep over the SAME inventory. RUFU-281's reviewer found the defect by hand because the
+  sweep only ever asked about a FOREIGN id, and a whitespace target was the shape the seam kept reading as
+  "no target named" -- so every lane answered by writing the card it was already bound to and reporting
+  success. Asking the same question of a blank is what turns that single hand-found bug into a property of the
+  write surface: `isError`, the refusal namespace, and strictly ZERO calls on the tool's own write mock. The
+  zero-call assertion is deliberately stronger than the foreign-target case above, which only rules out
+  OTHER and BOUND: here nothing is written to any card, because the caller named none it could honour.
+  */
+  for (const entry of sweep) {
+    it(`${entry.label} refuses a whitespace-only target and writes nothing anywhere`, async () => {
+      const store = storeFake();
+      if (entry.label === "fn_task_promote") {
+        promoteHeldTask.mockClear();
+      }
+      const result = await entry.build(store).execute!("call", { ...entry.params, task_id: "   " });
+
+      expect(result.isError, `${entry.label} accepted a target that cannot name a card`).toBe(true);
+      expect(result.details, `${entry.label} did not report a write-target refusal`).toMatchObject({
+        writeTarget: "refused",
+        refusalCode: "unsafe-target-id",
+        // The refusal must name the bytes that were actually sent, not the trimmed empty value they collapse to.
+        requestedTaskId: "   ",
+      });
+      const writeMock = entry.write(store);
+      expect(writeMock.mock.calls, `${entry.label} wrote bytes after refusing a blank target`).toHaveLength(0);
+    });
+  }
+
+  /*
+  FNXC:CrossCardWriteAuth 2026-11-23-09:01 (RUFU-663):
+  The documented `""` sentinel is the OTHER half of the ruling and must stay absent, not blank: it is what the
+  schemas advertise as "no target", and RUFU-663's fix had to leave it honoured while refusing "   ". Pinned
+  here on the two lanes whose default is a real write, so a future edit cannot merge the two shapes again.
+  */
+  it("keeps the empty-string sentinel meaning the bound card on the honours default lanes", async () => {
+    const store = storeFake();
+    promoteHeldTask.mockClear();
+    promoteHeldTask.mockResolvedValueOnce({ released: true, toColumn: "todo" });
+
+    const select = await createWorkflowSelectTool(store, BOUND).execute!("call", {
+      workflow_id: "builtin:coding",
+      task_id: "",
+    });
+    expect(select.isError).toBeFalsy();
+    expect(store.selectTaskWorkflowAndReconcile.mock.calls.map((call) => call[0])).toEqual([BOUND]);
+
+    const promote = await createTaskPromoteTool(store, BOUND).execute!("call", { task_id: "" });
+    expect(promote.isError).toBeFalsy();
+    expect(promoteHeldTask.mock.calls.map((call) => call[1])).toEqual([BOUND]);
+  });
+
   const defaultTargetSweep = [
     {
       label: "fn_task_promote",
