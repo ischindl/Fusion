@@ -45,8 +45,20 @@ export function setLogLevelMarkerCapture(active: boolean): void {
  * When false, producers emit byte-clean text so pipes, `grep`, and JSON
  * consumers see plain stderr.
  */
+/*
+FNXC:DashboardBrowserSafeCore 2026-11-25-00:44 (RUFU-943):
+The leaf this file is (`imports nothing`, shared with the dashboard TUI's log sink) is browser-reachable
+both by that TUI path and through `process/logger.ts`, so an unguarded `process.env` here ran in the
+browser: `captureInstalled` is false until `captureConsole()` installs, and `withSeverityMarker` consults
+this predicate on EVERY `log`/`warn`/`error` call — so the first logger call made by a dashboard page
+before any capture was installed threw `ReferenceError: process is not defined` out of the log statement.
+Guarded with the repo's established shape (`types/agents/agents.ts`, `workflows/workflow-ir-resolver.ts`).
+Node behavior is byte-identical and the per-call re-read contract from RUFU-666 above is untouched: a
+browser now sees `undefined`, which is the documented off state, so it emits byte-clean text — what a
+browser's stderr-equivalent should carry anyway.
+*/
 export function shouldEmitLogLevelMarkers(): boolean {
   if (captureInstalled) return true;
-  const raw = process.env.FUSION_LOG_SEVERITY_MARKERS?.trim();
+  const raw = typeof process !== "undefined" ? process.env?.FUSION_LOG_SEVERITY_MARKERS?.trim() : undefined;
   return raw === "1" || raw === "true";
 }

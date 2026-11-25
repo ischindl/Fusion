@@ -47,8 +47,25 @@ function withSeverityMarker(level: "info" | "warn" | "error", payload: string): 
 FNXC:EngineDiagnostics 2026-07-26-09:45:
 Core process-supervisor emits `spawned pid=…` on every supervised child (fn_run_verification, scripts, etc.), which filled the TUI log pane. `debug()` matches the engine logger: off by default, opt-in via FUSION_DEBUG=process-supervisor (or 1/all/*).
 */
+/*
+FNXC:DashboardBrowserSafeCore 2026-11-25-00:44 (RUFU-943):
+This read sits behind a call, which is why `core-types-browser-leaf.test.ts` does not report it — a read
+that only runs when something calls `debug()` cannot break module evaluation. It still has to be guarded,
+because this module IS browser-reachable (the guard's derived set reaches it as
+`types.ts -> types/merge/merge-policy.ts -> process/logger.ts`, and merge-policy constructs a logger in
+its own module body), so any browser that reaches a logger method evaluated a bare `process.env` read in a
+context with no `process` binding and died with `ReferenceError: process is not defined` — the same class
+RUFU-492 hit at page load, one call later instead of at load.
+
+Use the repo's established browser-safe env-read shape (the guard `types/agents/agents.ts` applies to
+`FUSION_APPROVAL_GRANT_TTL_MS` and `workflows/workflow-ir-resolver.ts` to its TTL). Node behavior is
+byte-identical — `typeof process` is never "undefined" there, and `process.env` always exists — and a
+browser now resolves `undefined`, which is exactly what an unset `FUSION_DEBUG` means on Node: debug
+logging off. The read stays inside the function: the per-call re-read that lets a long-lived process
+toggle `FUSION_DEBUG` without recreating loggers is the documented contract above.
+*/
 function isDebugEnabled(prefix: string): boolean {
-  const raw = process.env.FUSION_DEBUG?.trim();
+  const raw = typeof process !== "undefined" ? process.env?.FUSION_DEBUG?.trim() : undefined;
   if (!raw) return false;
   if (raw === "1" || raw === "true" || raw === "all" || raw === "*") return true;
   return raw

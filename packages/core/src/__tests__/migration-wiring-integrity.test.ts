@@ -9,8 +9,9 @@ it.
 
 FNXC:ReviewConvergence 2026-08-22-18:58:
 These assertions used to live inside src/__tests__/postgres/schema-applier.test.ts, whose comment
-claimed they "run in the merge gate" — they did not: the gate runs four named files via
-`test:unit-gate` plus two *.pg.test.ts files, and that PostgreSQL-integration file is in neither.
+claimed they "run in the merge gate" — they did not: the gate ran four named files via
+`test:unit-gate` (six since RUFU-943 admitted the browser-safety guard) plus two *.pg.test.ts files, and
+that PostgreSQL-integration file is in neither.
 The drift it was meant to catch then landed twice (0064, then FN-149's 0065 with the ceiling left
 at 0064), and the second one made every Fusion startup fail: the binary applied 0065, recorded it,
 then rejected its own database through assertBinaryNotOlderThanDatabase.
