@@ -88,6 +88,19 @@ describe("GET /api/plugins/registry", () => {
     expect((linearRes.body as { plugins: Array<{ id: string }> }).plugins.map((plugin) => plugin.id)).toEqual([
       "fusion-plugin-linear-import",
     ]);
+
+    /*
+    FNXC:BundledPlugins 2026-11-25-03:13 (RUFU-981 slice 1):
+    The registry is the install surface for a plugin the operator has never seen before, so its one
+    discoverability requirement is that its own name finds it and nothing else. Exact-array (not
+    `toContain`) is the assertion that matters: a second entry carrying "telegram" in tags would be a
+    real ambiguity an operator would hit, and a toContain would hide it.
+    */
+    const telegramRes = await performGet(buildApp(pluginStore), "/api/plugins/registry?q=telegram");
+    expect(telegramRes.status).toBe(200);
+    expect((telegramRes.body as { plugins: Array<{ id: string }> }).plugins.map((plugin) => plugin.id)).toEqual([
+      "fusion-plugin-telegram",
+    ]);
   });
 
   it("filters by category", async () => {

@@ -276,7 +276,7 @@ When a real thinking effort is resolved, Fusion requests `reasoning.summary: "de
 In **Settings → Notifications**, use **Test message inbox** or **Test room reply** to exercise the full message-dispatch pipeline (`NotificationService.dispatch` → provider delivery), not just a raw ntfy POST.
 
 Fusion automatically falls back to ntfy's JSON publish format when a notification title or message contains non-Latin-1 characters, converts notification priority to ntfy's required integer scale (`1=min`, `2=low`, `3=default`, `4=high`, `5=urgent`), and truncates outgoing titles/messages to ntfy's documented size limits before sending.
-| `webhookUrl` | `string` | `undefined` | Webhook endpoint URL. Must be `http://` or `https://`. Part of legacy flat settings. |
+| `webhookUrl` | `string` | `undefined` | Webhook endpoint URL. Must be `http://` or `https://`. Part of legacy flat settings. May carry a `fn_token` query credential when it points back at this daemon's own dashboard (see [Generic webhook payload](#generic-webhook-payload)); that stored URL is then a credential readable by any authenticated settings reader. |
 | `webhookFormat` | `"slack" \| "discord" \| "generic"` | `"generic"` | Webhook payload format. Part of legacy flat settings. |
 | `webhookEvents` | `string[]` | `[]` | Event filter for webhook notifications. Empty/omitted means all events. Part of legacy flat settings. |
 | `notificationProviders` | `NotificationProviderConfig[]` | `[]` | Array of pluggable notification provider configurations. Each entry uses `{ id, name, enabled, config }` and is dispatched by provider ID (for example `ntfy` or `webhook`). |
@@ -449,23 +449,27 @@ With `webhookFormat: "generic"` the provider POSTs one JSON object per event:
 ```json
 {
   "event": "planning-awaiting-input",
-  "timestamp": "2026-11-20T04:21:00.000Z",
+  "timestamp": "2026-11-25T20:16:00.000Z",
   "project": { "id": "project-a" },
+  "message": "Task \"RUFU-782: Telegram bridge\" is awaiting your input during planning",
   "task": { "id": "RUFU-782", "title": "Telegram bridge" },
   "metadata": { "pausedReason": "workflow-input:ask-branch@…: Which branch?" },
   "clickUrl": "http://127.0.0.1:4040/?projectId=project-a&taskId=RUFU-782"
 }
 ```
 
-`project.id` is the configured `projectId` and is what a receiver must route on: task ids are project-local
-(see [docs/multi-project.md](multi-project.md)), so `task.id` alone cannot identify a card. The key is
-**absent** when no project id is configured, rather than `{ "id": null }`, so a receiver can tell "no project
-was configured" from an empty-string id. `clickUrl` is a deep link for humans and is not a routing field.
+- `project.id` is the configured `projectId` and is what a receiver must route on: task ids are project-local (see [docs/multi-project.md](multi-project.md)), so `task.id` alone cannot identify a card. The key is always present (RUFU-981), and `null` is the honest "no project bound" answer, so a receiver never branches on two body shapes. `clickUrl` is a deep link for humans and is not a routing field.
+- `message` is the human sentence the provider already synthesizes for the event (RUFU-981). It was previously dropped by the generic branch and used only for the `slack` and `discord` bodies, so a generic receiver had to re-derive prose from per-event metadata keys that differ per emitter. It is a headline, not the whole story: events that carry a real question or reason also carry it in `metadata` (for example `pausedReason` for `planning-awaiting-input`, `reason` plus `action` for `task-wedged`).
+- The `slack` (`{ text }`) and `discord` (`{ content }`) bodies are unchanged by these additions.
 
 The bundled **Telegram Bridge** plugin (`plugins/fusion-plugin-telegram`) is the in-repo consumer of this
 payload: point `webhookUrl` at `POST /api/plugins/fusion-plugin-telegram/fusion?key=<ingestSecret>` and it
 delivers each project's events into its own Telegram topic and turns an operator's answer into a steering
 comment that resumes the parked card. See the plugin README for the BotFather setup and its settings.
+The provider sends only `Content-Type` and no `Authorization` header, so a receiver that is not exempted
+from the daemon-token gate has to authenticate through the `?fn_token=` query fallback — a bearer token in
+this setting is then returned to any authenticated reader of it. Weigh that before saving such a URL; the
+Telegram ingest route above is exempted and carries its own `?key=` secret instead.
 
 #### ntfy provider config
 

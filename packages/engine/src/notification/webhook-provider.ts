@@ -250,15 +250,33 @@ export class WebhookNotificationProvider implements NotificationProvider {
     Task ids are project-local (docs/multi-project.md), so a receiver of the generic payload could not
     tell which project an event belonged to: the project only appeared inside `clickUrl`, which is a
     deep-link string and not a field a receiver may parse for routing. The Telegram bridge plugin needs
-    `project.id` to pick the per-project topic and the project's own TaskStore, so the payload now
-    carries it as a first-class key. Additive only - `projectId` is the already-configured value used
-    by buildNtfyClickUrl, and when it is unset the `project` key is absent rather than `{ id: undefined }`,
-    so a receiver can distinguish "no project was configured" from "the project id is the empty string".
+    `project.id` to pick the per-project topic and the project's own TaskStore, so the payload carries it
+    as a first-class key.
+
+    FNXC:NotificationWebhookPayload 2026-11-25-20:16 (RUFU-981):
+    The generic body now names two facts the generic branch used to withhold, and both keys join the
+    GENERIC body only.
+    1) `project.id` is ALWAYS present and `null` is the honest "no project bound" value, where RUFU-782
+       first shipped the key as absent when unconfigured. A receiver that has to branch on two body
+       shapes is a receiver that silently mis-routes the second one, and `null` still keeps "no project
+       was configured" apart from the empty-string id RUFU-782 refused to conflate.
+    2) The human sentence. `sendNotification()` already synthesizes it through `formatMessage()` and
+       passed it here, but only the slack and discord branches used it, so every generic receiver
+       re-derived prose from per-emitter metadata keys that differ event by event (`reason`+`action` for
+       a wedge, `awaitingApprovalReason` for an approval, nothing at all for `failed` and
+       `awaiting-user-review`). Shipping the computed `message` makes the provider's own wording the
+       single source.
+    The slack `{ text }` and discord `{ content }` branches stay byte-identical, and `formatMessage()`'s
+    switch is untouched: a new case there would silently rewrite bodies that existing receivers already
+    parse.
     */
     return {
       event: payload.event,
       timestamp: new Date().toISOString(),
-      ...(this.config.projectId ? { project: { id: this.config.projectId } } : {}),
+      project: {
+        id: this.config.projectId ?? null,
+      },
+      message,
       task: {
         id: payload.taskId,
         title: payload.taskTitle,

@@ -106,9 +106,9 @@ describe("WebhookNotificationProvider", () => {
   /*
   FNXC:WebhookPayload 2026-11-20-02:49 (RUFU-782):
   Task ids are project-local, so a generic-webhook receiver must be able to scope an event to a
-  project without parsing `clickUrl`. These two cases pin both halves of the contract: the key is
-  present next to the existing top-level keys, and it is ABSENT (not `{ id: undefined }`, which
-  survives a JSON round-trip as an empty object) when no project was configured.
+  project without parsing `clickUrl`. RUFU-981 later made the key unconditional (`{ id: null }` when no
+  project is bound), so its companion "absent when unconfigured" case was dropped here — the live
+  negative case is `generic payload sends project.id null when no project is bound` below.
   */
   it("generic payload carries project.id alongside the existing top-level keys", async () => {
     fetchMock.mockResolvedValue({ ok: true, status: 200, statusText: "OK" });
@@ -135,18 +135,6 @@ describe("WebhookNotificationProvider", () => {
     expect(payload.metadata).toEqual(
       expect.objectContaining({ pausedReason: expect.stringContaining("workflow-input:") }),
     );
-  });
-
-  it("generic payload omits the project key entirely when no projectId is configured", async () => {
-    fetchMock.mockResolvedValue({ ok: true, status: 200, statusText: "OK" });
-    await provider.initialize({ webhookUrl: "https://example.com/hook", webhookFormat: "generic" });
-
-    await provider.sendNotification("in-review", { taskId: "FN-1", taskTitle: "My Task", event: "in-review" });
-
-    const [, requestInit] = fetchMock.mock.calls[0] as [string, RequestInit];
-    const payload = JSON.parse(String(requestInit.body));
-    expect("project" in payload).toBe(false);
-    expect(payload.task).toEqual({ id: "FN-1", title: "My Task" });
   });
 
   it("sendNotification returns success on HTTP 200", async () => {
@@ -303,5 +291,133 @@ describe("WebhookNotificationProvider", () => {
     const body = JSON.parse(String(requestInit.body));
     expect(body.text).toContain('Task "FN-1:');
     expect(body.text).toContain("...");
+  });
+
+  /*
+  FNXC:NotificationWebhookPayload 2026-11-18-14:45:
+  RUFU-981 slice 1. One Fusion instance hosts several projects and the Telegram plugin runs
+  one bot across all of them, so the generic body must name the project instead of hiding it
+  inside clickUrl. `project.id` is always present and null is the honest "no project bound"
+  answer, because a receiver that has to branch on two body shapes is a receiver that
+  silently mis-routes the second one.
+  */
+  it("generic payload names the configured project", async () => {
+    fetchMock.mockResolvedValue({ ok: true, status: 200, statusText: "OK" });
+    await provider.initialize({
+      webhookUrl: "https://example.com/hook",
+      webhookFormat: "generic",
+      dashboardHost: "http://dash",
+      projectId: "RUFU-PROJECT",
+    });
+
+    await provider.sendNotification("in-review", { taskId: "FN-1", taskTitle: "My Task", event: "in-review" });
+
+    const [, requestInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(String(requestInit.body));
+    expect(body.project).toEqual({ id: "RUFU-PROJECT" });
+  });
+
+  it("generic payload sends project.id null when no project is bound", async () => {
+    fetchMock.mockResolvedValue({ ok: true, status: 200, statusText: "OK" });
+    await provider.initialize({ webhookUrl: "https://example.com/hook", webhookFormat: "generic" });
+
+    await provider.sendNotification("in-review", { taskId: "FN-1", taskTitle: "My Task", event: "in-review" });
+
+    const [, requestInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(String(requestInit.body));
+    expect(body.project).toEqual({ id: null });
+  });
+
+  /*
+  FNXC:NotificationWebhookPayload 2026-11-18-14:45:
+  The generic body used to discard the sentence formatMessage() had already built, which left
+  a receiver to re-derive prose from metadata keys that differ per emitter. These fixtures are
+  copied from the real NotificationService emission sites and deliberately set NO
+  `metadata.message`, because none of the seven in-scope emitters writes that key: a fixture
+  that set it would let a provider ship an empty `message` and stay green.
+  */
+  it.each([
+    [
+      "planning-awaiting-input",
+      { taskId: "RUFU-782", taskTitle: "Telegram discussion channel", event: "planning-awaiting-input", metadata: { notificationDedupeKey: "workflow-transition:RUFU-782:awaiting-user-input", notificationKind: "workflow-awaiting-user-input", workflowStatus: "awaiting-user-input", pausedReason: "workflow-input:planning@1782751605619: Which files should this plan cover?" } },
+      "is awaiting your input during planning",
+    ],
+    [
+      "cli-agent-awaiting-input",
+      { taskId: "RUFU-782", taskTitle: "Telegram discussion channel", event: "cli-agent-awaiting-input", metadata: { notificationDedupeKey: "workflow-transition:RUFU-782:awaiting-cli-approval", notificationKind: "workflow_cli_approval", workflowStatus: "awaiting-cli-approval", pausedReason: "workflow-cli-approval:bash" } },
+      "has a CLI agent waiting for workflow_cli_approval",
+    ],
+    [
+      "task-wedged",
+      { taskId: "RUFU-782", taskTitle: "Telegram discussion channel", event: "task-wedged", metadata: { wedgeReason: "merge-blocker", reason: "the merge door is refusing this card", action: "clear the blocker or bypass the review lane", gate: "code-review", notificationDedupeKey: "task-wedge:episode-1" } },
+      'Event "task-wedged"',
+    ],
+    [
+      "message:agent-to-user",
+      { taskId: "RUFU-782", taskTitle: "Telegram discussion channel", event: "message:agent-to-user", metadata: { messageId: "msg-1", fromId: "agent-ceo", fromType: "agent", fromName: "CEO", toId: "user:dashboard", toType: "user", toName: "Operator", type: "agent-to-user", preview: "Should I ship the outbound slice?" } },
+      "From: CEO → You: Should I ship the outbound slice?",
+    ],
+    [
+      "awaiting-approval",
+      { taskId: "RUFU-782", taskTitle: "Telegram discussion channel", event: "awaiting-approval", metadata: { awaitingApprovalReason: "plan-review-replan-cap" } },
+      "needs approval because Plan Review requested revisions repeatedly",
+    ],
+    [
+      "awaiting-user-review",
+      { taskId: "RUFU-782", taskTitle: "Telegram discussion channel", event: "awaiting-user-review" },
+      "needs human review before it can proceed",
+    ],
+    [
+      "failed",
+      { taskId: "RUFU-782", taskTitle: "Telegram discussion channel", event: "failed" },
+      "has failed and needs attention",
+    ],
+  ] as Array<[string, Record<string, unknown>, string]>) (
+    "generic payload carries the provider sentence for %s without any metadata.message hint",
+    async (event, payload, expectedPart) => {
+      fetchMock.mockResolvedValue({ ok: true, status: 200, statusText: "OK" });
+      await provider.initialize({
+        webhookUrl: "https://example.com/hook",
+        webhookFormat: "generic",
+        dashboardHost: "http://dash",
+        projectId: "RUFU-PROJECT",
+      });
+
+      await provider.sendNotification(event, payload as never);
+
+      const [, requestInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+      const body = JSON.parse(String(requestInit.body));
+      expect(typeof body.message).toBe("string");
+      expect(body.message.trim().length).toBeGreaterThan(0);
+      expect(body.message).toContain(expectedPart);
+      expect(body.metadata?.message).toBeUndefined();
+    },
+  );
+
+  /*
+  FNXC:NotificationWebhookPayload 2026-11-18-14:45:
+  The new keys belong to the generic body only. slack and discord bodies are what existing
+  receivers already parse, so these assert the WHOLE body with toEqual: a project or message
+  key leaking into either format fails here rather than at someone else's webhook.
+  */
+  it("slack body stays exactly { text } and discord body stays exactly { content }", async () => {
+    for (const [format, key] of [["slack", "text"], ["discord", "content"]] as const) {
+      fetchMock.mockReset();
+      fetchMock.mockResolvedValue({ ok: true, status: 200, statusText: "OK" });
+      provider = new WebhookNotificationProvider();
+      await provider.initialize({
+        webhookUrl: "https://example.com/hook",
+        webhookFormat: format,
+        dashboardHost: "http://dash",
+        projectId: "RUFU-PROJECT",
+      });
+
+      await provider.sendNotification("in-review", { taskId: "FN-1", taskTitle: "My Task", event: "in-review" });
+
+      const [, requestInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(JSON.parse(String(requestInit.body))).toEqual({
+        [key]: 'Task "My Task" is ready for review',
+      });
+    }
   });
 });
