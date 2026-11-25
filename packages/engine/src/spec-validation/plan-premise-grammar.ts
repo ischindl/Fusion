@@ -1,4 +1,5 @@
-import { parsePlanPremises } from "@fusion/core";
+import { findPlanPremisesContractViolation, PLAN_PREMISES_BULLETS_ONLY_RULE, PLAN_PREMISES_CONTRACT_REASONS } from "@fusion/core";
+import type { PlanPremisesContractReason } from "@fusion/core";
 
 /*
 FNXC:PlanPremiseGrammar 2026-11-24-02:29 (RUFU-1151):
@@ -29,23 +30,22 @@ pass-through, not the parser's strictness, is therefore the contract copied here
 the door can stay byte-identical as defence in depth.
 */
 
-/** The parse reasons that mean "the section is written, but not in the bullet grammar". */
-export const PLAN_PREMISE_GRAMMAR_FAILURE_REASONS = [
-  "invalid-line",
-  "invalid-json",
-  "invalid-premise",
-] as const;
+/**
+ * The parse reasons that mean "the section is written, but not in the bullet grammar".
+ *
+ * FNXC:TaskAdmission 2026-11-25-15:20 (RUFU-894): this is core's exported contract list, not a copy of it. The
+ * list used to be typed out here beside a local re-call of `parsePlanPremises`, which is how a second gate
+ * acquires a second opinion; the verdict now comes from `findPlanPremisesContractViolation`, the same predicate
+ * the publication gate (`tasks/prompt-document-integrity.ts`) and the release door agree on.
+ */
+export const PLAN_PREMISE_GRAMMAR_FAILURE_REASONS = PLAN_PREMISES_CONTRACT_REASONS;
 
-export type PlanPremiseGrammarFailureReason = (typeof PLAN_PREMISE_GRAMMAR_FAILURE_REASONS)[number];
+export type PlanPremiseGrammarFailureReason = PlanPremisesContractReason;
 
 /** One grammar refusal: the parser's own reason plus its own `Plan Premises line N ...` sentence. */
 export interface PlanPremiseGrammarFinding {
   readonly reason: PlanPremiseGrammarFailureReason;
   readonly detail: string;
-}
-
-function isGrammarFailure(reason: string): reason is PlanPremiseGrammarFailureReason {
-  return (PLAN_PREMISE_GRAMMAR_FAILURE_REASONS as readonly string[]).includes(reason);
 }
 
 /**
@@ -60,10 +60,8 @@ function isGrammarFailure(reason: string): reason is PlanPremiseGrammarFailureRe
  * a blank-only "paragraph" is not a refusal — a stray-note repro must use a NON-blank line.
  */
 export function detectUnparseablePlanPremises(promptContent: string): PlanPremiseGrammarFinding | null {
-  const parsed = parsePlanPremises(promptContent);
-  if (parsed.ok) return null;
-  if (!isGrammarFailure(parsed.reason)) return null;
-  return { reason: parsed.reason, detail: parsed.detail };
+  const violation = findPlanPremisesContractViolation(promptContent);
+  return violation ? { reason: violation.reason, detail: violation.detail } : null;
 }
 
 /**
@@ -96,6 +94,14 @@ export function formatPlanPremiseGrammarDiagnostic(finding: PlanPremiseGrammarFi
   return [
     `REVISE — malformed \`## Plan Premises\` section (${finding.reason}): ${finding.detail}.`,
     "Fix the SHAPE, not the facts: every non-blank line between the `## Plan Premises` heading and the next `##` heading must be exactly one bullet of the form `- {\"kind\":\"file-exists\",\"path\":\"src/a.ts\"}` — the dash, one space, then a bare JSON object.",
-    "Do not wrap a bullet in backticks, do not put a prose sentence, an HTML comment, or a shell command inside the section, and keep any note or caveat in the paragraph BEFORE the heading. Re-emit the complete PROMPT.md after the fix.",
+    /*
+    FNXC:TaskAdmission 2026-11-25-15:20 (RUFU-894):
+    The rule sentence is the shared `PLAN_PREMISES_BULLETS_ONLY_RULE`, not a fourth hand-written copy of it.
+    This is also the ONLY channel that teaches the rule to the fast-planning lane, whose prompt is five
+    characters from its own 7 500 cap and therefore cannot hold it (see the note on
+    `FAST_PLANNING_COMPLETENESS_POLICY`): the fast lane learns the shape at the moment a refusal makes it
+    actionable.
+    */
+    `Do not wrap a bullet in backticks or put a shell command inside the section; ${PLAN_PREMISES_BULLETS_ONLY_RULE}. Re-emit the complete PROMPT.md after the fix.`,
   ].join(" ");
 }

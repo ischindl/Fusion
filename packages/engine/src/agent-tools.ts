@@ -24,7 +24,7 @@ The tool body below owns schema-shaped refusals only; candidacy, content proof, 
 import { HEARTBEAT_REVIEW_VERDICTS, recordHeartbeatReviewVerdict, type HeartbeatReviewVerdict } from "./review/record-review-verdict.js";
 import { emitBoundedRunAudit } from "./util/emit-bounded-run-audit.js";
 import { STORE_RETRY_GUIDANCE, dependencyDomainRefusal, dependencyRefusalResult, recordDependencyRefusal, stepLifecycleNoopResult, storeErrorResult, storeWriteFailure } from "./tool-store-errors.js";
-import { computeCrossParentDiagnosticClaim, computeCrossParentDiagnosticClaimId, computeParentIntentClaimId, DASHBOARD_USER_ID, dailyMemoryPath, ensureOpenClawMemoryFiles, evaluateImplementationTaskBind, extractAgentProvisioningRequest, findSameAgentDuplicates, getMemoryBackendCapabilities, getProjectMemory, isEphemeralAgent, memoryLongTermPath, normalizeMessageParticipant, reconcileDeterministicDuplicate, resolveAgentProvisioningPolicy, resolveMemoryBackend, resolveMemorySearchTopic, resolveResearchSettings, resolveTaskGithubTracking, runDeterministicDuplicateGuard, scheduleQmdProjectMemoryRefresh, searchProjectMemory, shouldSkipBackgroundQmdRefresh, stashPageOrderNote, type StashSecretsReader, AgentTextCharsetError, assertAgentTextAllowed, isDuplicatedPromptSectionError, isPromptShrinkRejectedError, largestPriorPromptBytes, MEMORY_SNIPPET_STRIDE_LINES, MEMORY_SNIPPET_WINDOW_LINES, countMemoryTermMatches, deriveMemoryQueryTerms, dropLineOverlappingMemoryHits, hasProjectMemoryContent } from "@fusion/core";
+import { computeCrossParentDiagnosticClaim, computeCrossParentDiagnosticClaimId, computeParentIntentClaimId, DASHBOARD_USER_ID, dailyMemoryPath, ensureOpenClawMemoryFiles, evaluateImplementationTaskBind, extractAgentProvisioningRequest, findSameAgentDuplicates, getMemoryBackendCapabilities, getProjectMemory, isEphemeralAgent, memoryLongTermPath, normalizeMessageParticipant, reconcileDeterministicDuplicate, resolveAgentProvisioningPolicy, resolveMemoryBackend, resolveMemorySearchTopic, resolveResearchSettings, resolveTaskGithubTracking, runDeterministicDuplicateGuard, scheduleQmdProjectMemoryRefresh, searchProjectMemory, shouldSkipBackgroundQmdRefresh, stashPageOrderNote, type StashSecretsReader, AgentTextCharsetError, assertAgentTextAllowed, isDuplicatedPromptSectionError, isPromptDocumentUnpublishableError, isPromptShrinkRejectedError, PLAN_PREMISES_BULLETS_ONLY_RULE, largestPriorPromptBytes, MEMORY_SNIPPET_STRIDE_LINES, MEMORY_SNIPPET_WINDOW_LINES, countMemoryTermMatches, deriveMemoryQueryTerms, dropLineOverlappingMemoryHits, hasProjectMemoryContent } from "@fusion/core";
 import { formatLongTermMemoryAppendReport, formatMemorySize, measureLongTermMemory, evaluateLongTermMemoryWrite, formatLongTermMemoryWriteRefusal, type LongTermMemoryScope, type LongTermMemoryWriteDecision } from "./memory/memory-budget.js";
 /*
 FNXC:MemoryInlineClamp 2026-11-21-06:49 (RUFU-824): this module previously kept its own private
@@ -3054,7 +3054,7 @@ const PLAN_PROMPT_WRITE_REFUSAL_GUIDANCE: Record<PlanPromptWriteRefusalReason, s
   (RUFU-693's rule, which applies identically here).
   */
   "invalid-plan-premises":
-    "Nothing was persisted: the `## Plan Premises` section cannot be parsed, so every fact in it is unverifiable and the release door would refuse this card when it tried to start. Fix the SHAPE of the section — each non-blank line between `## Plan Premises` and the next `##` heading must be exactly one `- {\"kind\":\"file-exists\",\"path\":\"src/a.ts\"}` bullet, with no backticks around the bullet and no prose sentence, HTML comment, or command inside the section; notes belong in the paragraph BEFORE the heading. Then call `fn_task_prompt_write` again with the COMPLETE document. Do not use a generic file-write tool: PROMPT.md is published through this tool only.",
+    `Nothing was persisted: the \`## Plan Premises\` section cannot be parsed, so every fact in it is unverifiable and the release door would refuse this card when it tried to start. Fix the SHAPE of the section — each non-blank line between \`## Plan Premises\` and the next \`##\` heading must be exactly one \`- {"kind":"file-exists","path":"src/a.ts"}\` bullet, with no backticks around the bullet and no shell command inside the section; ${PLAN_PREMISES_BULLETS_ONLY_RULE}. Then call \`fn_task_prompt_write\` again with the COMPLETE document. Do not use a generic file-write tool: PROMPT.md is published through this tool only.`,
   /*
   FNXC:PromptSpecIntegrity 2026-11-11-07:05 (RUFU-536):
   The store refuses a submission that carries one section twice, and the planner must hear it as a
@@ -3507,6 +3507,18 @@ export function createTaskPromptWriteTool(
         if (isDuplicatedPromptSectionError(err)) {
           onWriteRefused?.({ reason: "duplicated-prompt-section", detail: err.message });
           return planPromptWriteRefusalResult(taskId, "duplicated-prompt-section", err.message);
+        }
+        /*
+        FNXC:TaskAdmission 2026-11-25-15:20 (RUFU-894):
+        The store's publication gate also refuses an unparseable `## Plan Premises` section, so a document
+        that reached the row boundary by another route is reported with its real cause. The refusal KIND is
+        chosen from the issue the store named, never assumed: only the premise class maps onto the existing
+        `invalid-plan-premises` guidance, and any other blocking rule falls through to the generic store
+        error rather than borrowing premise advice that cannot fix it.
+        */
+        if (isPromptDocumentUnpublishableError(err) && err.kind === "plan-premises-unparseable") {
+          onWriteRefused?.({ reason: "invalid-plan-premises", detail: err.message });
+          return planPromptWriteRefusalResult(taskId, "invalid-plan-premises", err.message);
         }
         /*
         FNXC:PromptWriteIntegrity 2026-11-11-22:52 (RUFU-534):

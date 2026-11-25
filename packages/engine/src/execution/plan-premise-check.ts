@@ -1,4 +1,4 @@
-import { parsePlanPremises, type PlanPremise, type Task, type TaskStore } from "@fusion/core";
+import { parsePlanPremises, type PlanPremisesContractReason, type PlanPremise, type Task, type TaskStore } from "@fusion/core";
 import { createHash } from "node:crypto";
 import { relative } from "node:path";
 import { readFile } from "node:fs/promises";
@@ -132,8 +132,22 @@ export async function checkPlanPremises(store: TaskStore, task: Task): Promise<P
   refusing absent/empty sections; this pass-through lives in the checker, which is the surface that
   decides release, so parser strictness and release behavior cannot drift into each other.
   */
+  /*
+  FNXC:PlanPremises 2026-11-25-15:20 (RUFU-894):
+  The class name rides in the sentence, not just in the discriminated `outcome`. `detail` is the only
+  thing that reaches History (`outcome:` of the refusal log action), the episode's `lastDetail`, the
+  terminal park's error, and the wire's `detail`, and none of those carriers keep the `outcome` field -
+  so a reader looking at a card saw a parser sentence ("Plan Premises line 60 is not an allowed atomic
+  premise") with no indication of WHICH of the four premise failures it was, which is what made an
+  intake-shadowed card look like a plan that needed rewriting when nothing about its plan was wrong.
+  The prefix is one bounded line over the parser's own sentence: the per-line sentences stay byte-identical
+  (they are pinned, and the line number is the fact the planner needs), and only the classifier is added.
+  Vacuous `missing-section` / `empty-section` never reach this arm, so no vacuous release gains a refusal
+  sentence, and the RUFU-485 episode identity moves with the detail it was already keyed on.
+  */
   if (!parsed.ok && parsed.reason !== "missing-section" && parsed.reason !== "empty-section") {
-    return { outcome: "invalid-contract", detail: bounded(parsed.detail), promptFingerprint, premiseViolations: [] };
+    const reason: PlanPremisesContractReason = parsed.reason;
+    return { outcome: "invalid-contract", detail: bounded(`invalid-contract (parser reason=${reason}): ${parsed.detail}`), promptFingerprint, premiseViolations: [] };
   }
   const premises = parsed.ok ? parsed.premises : [];
   if (premises.length === 0) return { outcome: "satisfied", promptFingerprint, premiseViolations: [] };

@@ -1407,6 +1407,11 @@ export async function updateTaskUnlockedImpl(store: TaskStore, id: string, updat
         refusal. Producers that construct a document (specification hygiene, the plan-artifact write
         path) run the same report on their own post-hygiene string so they hear about it in their own
         vocabulary instead of through a rejected write.
+
+        FNXC:TaskAdmission 2026-11-25-15:20 (RUFU-894): the same seam is now premise-aware without a new
+        call site — `inspectPromptDocument` also asks the release door's own grammar predicate, so a
+        `## Plan Premises` section this card would refuse forever is rejected here, before the row commit,
+        instead of publishing a ready-looking card whose refusal only appears hours later.
         */
         assertPromptDocumentPublishable(id, updates.prompt);
         await mkdir(dir, { recursive: true });

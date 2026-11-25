@@ -4,6 +4,7 @@ import {
   detectUnparseablePlanPremises,
   formatPlanPremiseGrammarDiagnostic,
 } from "../spec-validation/plan-premise-grammar.js";
+import { PLAN_PREMISES_BULLETS_ONLY_RULE } from "@fusion/core";
 
 /*
 FNXC:PlanPremiseGrammar 2026-11-24-02:29 (RUFU-1151):
@@ -129,6 +130,19 @@ describe("formatPlanPremiseGrammarDiagnostic", () => {
     expect(diagnostic).toContain("`- {");
     expect(diagnostic).toContain("backticks");
     expect(diagnostic).toContain("paragraph BEFORE the heading");
+  });
+
+  it("quotes the shared rule string, which is the only channel the fast-planning lane has for it", () => {
+    /*
+    FNXC:TaskAdmission 2026-11-25-15:20 (RUFU-894):
+    `FAST_PLANNING_COMPLETENESS_POLICY` sits five characters under its 7 500-character cap, so it cannot state
+    the bullets-only rule the way the standard planning prompt, the Plan Review criterion, and the PROMPT.md
+    template do (all three pin that in `packages/core/src/__tests__/plan-premises.test.ts`). The fast lane
+    therefore learns the rule here, at refusal time - and this assertion is what keeps that channel from
+    drifting into a fourth hand-worded copy of the rule.
+    */
+    const finding = detectUnparseablePlanPremises(PROSE_INTRO)!;
+    expect(formatPlanPremiseGrammarDiagnostic(finding)).toContain(PLAN_PREMISES_BULLETS_ONLY_RULE);
   });
 
   it("echoes no plan prose beyond the parser's own sentence", () => {

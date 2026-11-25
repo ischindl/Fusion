@@ -254,8 +254,17 @@ export type {
 } from "./merge/human-merge-approval.js";
 export { describeHumanMergeTaken } from "./task-store/human-merge-approval-ops.js";
 export type { HumanMergeMutationRefusal, HumanMergeMutationResult, HumanMergeTakenEvidence, RecordHumanMergeDecisionInput, SetHumanMergeApprovalLockInput, UpdateHumanMergeReceiptInput, UpdateHumanMergeRejectionInput } from "./task-store/human-merge-approval-ops.js";
-export { PLAN_PREMISE_KINDS, parsePlanPremises } from "./planner/plan-premises.js";
-export type { PlanPremise, PlanPremiseKind, PlanPremisesParseResult } from "./planner/plan-premises.js";
+/*
+FNXC:PlanPremiseAuthoring 2026-11-25-18:29 (RUFU-894):
+The premise contract leaves this barrel as ONE predicate and ONE rule sentence, not as a grammar that each
+consumer re-derives. `findPlanPremisesContractViolation` is what the release door, the planner-facing
+grammar detector, and the publication integrity gate all call, so no two of them can disagree about what a
+`- {json}` bullet is; `PLAN_PREMISES_BULLETS_ONLY_RULE` is the same sentence an author reads and the
+refusal that rejects it quotes. `index.gate.ts` must mirror both names — the engine's spec-validation lane
+reaches them through the gate slice.
+*/
+export { PLAN_PREMISE_KINDS, PLAN_PREMISES_CONTRACT_REASONS, PLAN_PREMISES_BULLETS_ONLY_RULE, findPlanPremisesContractViolation, parsePlanPremises } from "./planner/plan-premises.js";
+export type { PlanPremise, PlanPremiseKind, PlanPremisesContractReason, PlanPremisesParseResult } from "./planner/plan-premises.js";
 export { canonicalizePlan, createCurrentPlanEvidence, diffSpecLocks, isSpecLockActive, isUnavailablePlanLockError, PLAN_LOCK_UNAVAILABLE_DIAGNOSTIC, SPEC_LOCK_PARSER_VERSION, UnavailablePlanLockError } from "./planner/spec-lock.js";
 export { evaluateSpecDrift, hasPriorLockDivergence, isCurrentSpecDriftReport } from "./planner/drift-report.js";
 export type { CanonicalPlan, CanonicalPlanSection, CurrentPlanEvidence, PlanEvidenceBindings, SpecLock, SpecLockDiff, SpecLockSection, SpecParseReason } from "./planner/spec-lock.js";
@@ -276,7 +285,7 @@ The one-generation-per-section report and its publication refusal are exported f
 EVERY producer of a durable PROMPT.md asks the same detector — the store boundary, the specification
 hygiene writer, and the plan-mirror tool cannot each carry their own idea of a duplicate.
 */
-export { assertPromptDocumentPublishable, inspectPromptDocument, isDuplicatedPromptSectionError, DuplicatedPromptSectionError } from "./tasks/prompt-document-integrity.js";
+export { assertPromptDocumentPublishable, inspectPromptDocument, isDuplicatedPromptSectionError, isPromptDocumentUnpublishableError, DuplicatedPromptSectionError, PromptDocumentUnpublishableError } from "./tasks/prompt-document-integrity.js";
 export type { PromptDocumentIntegrityReport, PromptIntegrityIssue, PromptIntegrityIssueKind } from "./tasks/prompt-document-integrity.js";
 /*
 FNXC:StepSingleSource 2026-11-11-07:05 (RUFU-536):

@@ -15,7 +15,7 @@ accepted. Asserted through the real tool body, not a mock of its conclusion.
 */
 import { describe, expect, it, vi } from "vitest";
 
-import { PromptShrinkRejectedError, type TaskStore } from "@fusion/core";
+import { PLAN_PREMISES_BULLETS_ONLY_RULE, PromptShrinkRejectedError, type TaskStore } from "@fusion/core";
 import { createTaskPromptWriteTool, type PlanPromptWriteRefusalReason } from "../agent-tools.js";
 import { STORE_RETRY_GUIDANCE } from "../tool-store-errors.js";
 
@@ -173,6 +173,14 @@ describe("fn_task_prompt_write refuses an unparseable ## Plan Premises section",
     expect(text).toContain("backticks");
     expect(text).toContain("paragraph BEFORE the heading");
     expect(text).toContain("fn_task_prompt_write");
+    /*
+    FNXC:TaskAdmission 2026-11-25-15:20 (RUFU-894):
+    The guidance quotes the shared `PLAN_PREMISES_BULLETS_ONLY_RULE` rather than a fourth hand-worded copy of
+    it. That string is also the ONLY place the fast-planning lane ever learns the rule - its prompt is five
+    characters under its own cap and cannot hold the sentence - so a drift here would leave the fast lane with
+    no statement of the contract at all.
+    */
+    expect(text).toContain(PLAN_PREMISES_BULLETS_ONLY_RULE);
   });
 
   it("does not echo the plan prose into the refusal", async () => {

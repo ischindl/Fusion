@@ -2843,21 +2843,84 @@ is advanced, and the patch follows the ladder — refusal 1 records the episode 
 2 sets needs-replan, refusal 3 parks failed with the exhaustion sentinel. An outcome race (re-check
 came back satisfied/unavailable/other) still writes nothing and reports the race to the door.
 */
+/*
+FNXC:PlanPremises 2026-11-25-15:20 (RUFU-894):
+A publication that wrote nothing has THREE causes, and until now the caller could not tell them apart
+because all three returned the same sentinel `unavailable` check whose detail said "lost its
+source-column race". That one sentence made a real contract refusal read as a race: a card whose prompt
+holds a prose premise line was answered with a retryable race sentence while the only thing that could
+move it was editing line N. The cause is now a discriminated value the doors must consume, and each arm
+names the class it actually measured:
+- `moved-or-paused`: the refusal the door measured is real; only the episode write was withheld because
+  the row moved or an operator took the card. The door keeps naming `plan-premise-invalid` / `-stale`
+  with the MEASURED detail.
+- `already-parked`: the terminal park landed between the door's candidate read and this lock, so the
+  honest class is the existing `plan-premise-exhausted` - an operator action, not a retry.
+- `source-race`: the row was re-evaluated under the lock and now says something DIFFERENT, which is the
+  only situation where `source-changed` is a promise the wire can keep.
+No new rejection code and no new episode semantics: every value maps onto a code that already exists.
+*/
+export type PremiseReplanNoWrite = "source-race" | "moved-or-paused" | "already-parked";
+
+/** What one premise publication measured, whether it wrote, and - when it wrote nothing - why. */
+export interface PlanPremisePublication {
+  check: PlanPremiseCheckResult;
+  escalation: PlanPremiseEscalation | null;
+  noWrite: PremiseReplanNoWrite | null;
+}
+
+/** The two refusal classes a release door can measure on the row it is releasing. */
+export type MeasuredPremiseRefusal = Extract<PlanPremiseCheckResult, { outcome: "stale" | "invalid-contract" }>;
+
+/**
+ * Decide what a release door may tell the operator about a premise refusal, given why the publication
+ * that was supposed to record it did or did not write.
+ *
+ * `measured` is the refusal the door itself computed on the row it was releasing (typed to the two
+ * refusal classes, because a door only calls this after measuring one of them); `published.check` is
+ * the verdict taken under the publication lock. The rule is that a refusal never borrows a race word:
+ * only a re-evaluation that DISAGREES with the door (a genuine drift) may answer `source-changed`, and
+ * a card that is already parked answers with the exhaustion code that names its own remedy.
+ */
+export function disposePremisePublication(
+  published: Pick<PlanPremisePublication, "check" | "noWrite">,
+  measured: MeasuredPremiseRefusal,
+  raceDetail: string,
+): PremiseRecheckDisposition {
+  if (published.noWrite === "already-parked") {
+    return { action: "refuse", rejection: "plan-premise-exhausted", detail: measured.detail };
+  }
+  if (published.noWrite === "moved-or-paused") return disposePremiseRecheck(measured, raceDetail);
+  return disposePremiseRecheck(published.check, raceDetail);
+}
+
 async function publishPremiseReplan(
   store: TaskStore,
   taskId: string,
   expectedColumn: string,
   expected: "stale" | "invalid-contract",
   door: { planReviewNodeId: string },
-): Promise<{ check: PlanPremiseCheckResult; escalation: PlanPremiseEscalation | null }> {
-  let final: { check: PlanPremiseCheckResult; escalation: PlanPremiseEscalation | null } = {
-    check: { outcome: "unavailable", detail: "Plan premise check lost its source-column race", promptFingerprint: "", premiseViolations: [] },
+): Promise<PlanPremisePublication> {
+  /*
+  FNXC:PlanPremises 2026-11-25-15:20 (RUFU-894):
+  This sentinel is what a caller sees only when the atomic transaction never ran at all - a store that
+  refused the transaction, which is a probe that did not answer, so `unavailable` is the honest outcome.
+  It is no longer reachable for the three no-write arms: each of those stamps `noWrite`, and
+  `disposePremisePublication` reads that instead of this detail. Do not route a refusal through here -
+  an arm that has a class must name its class.
+  */
+  let final: PlanPremisePublication = {
+    check: { outcome: "unavailable", detail: "Plan premise publication did not run", promptFingerprint: "", premiseViolations: [] },
     escalation: null,
+    noWrite: null,
   };
   let episode: PlanPremiseRejectionEpisode | null = null;
   let parkedNow = false;
   await store.updateTaskAtomic(taskId, async (live) => {
-    if (live.column !== expectedColumn || live.paused === true || live.userPaused === true) return null;
+    if (live.column !== expectedColumn || live.paused === true || live.userPaused === true) {
+      final = { ...final, noWrite: "moved-or-paused" };
+      return null;
+    }
     /*
     FNXC:PlanPremises 2026-09-16-04:08:
     RUFU-246 refuse-to-touch: once the live row carries a terminal premise park, this publisher
@@ -2865,7 +2928,10 @@ async function publishPremiseReplan(
     Release doors short-circuit parked cards before reaching here; this guard closes the race where
     the park lands between a door's candidate read and this lock.
     */
-    if (isPlanPremiseParkTerminal(live)) return null;
+    if (isPlanPremiseParkTerminal(live)) {
+      final = { ...final, noWrite: "already-parked" };
+      return null;
+    }
     /*
     FNXC:PlanPremises 2026-09-16-04:08:
     RUFU-246 removes the synthetic fast-lane "satisfied" verdict: Fast cards evaluate their premises
@@ -2873,10 +2939,10 @@ async function publishPremiseReplan(
     disagreement there reported a permanent source-changed race and stalled escalation forever.
     */
     const checked: PlanPremiseCheckResult = await checkPlanPremises(store, live);
-    final = { check: checked, escalation: null };
+    final = { check: checked, escalation: null, noWrite: "source-race" };
     if (checked.outcome !== expected) return null;
     const step = advancePlanPremiseRejectionEpisode(live, { planReviewNodeId: door.planReviewNodeId, check: checked });
-    final = { check: checked, escalation: step.escalation };
+    final = { check: checked, escalation: step.escalation, noWrite: null };
     episode = step.episode;
     const sourceMetadataPatch = { [PLAN_PREMISE_REJECTION_METADATA_KEY]: step.episode };
     if (step.escalation === "park") {
@@ -3116,7 +3182,17 @@ async function issueRelease(
     const premiseCheck = await checkPlanPremises(store, task);
     if (premiseCheck.outcome === "stale" || premiseCheck.outcome === "invalid-contract") {
       const recorded = await publishPremiseReplan(store, task.id, options.expectedColumn ?? task.column, premiseCheck.outcome, { planReviewNodeId });
-      const disposition = disposePremiseRecheck(recorded.check, "Plan premise changed during release");
+      /*
+      FNXC:PlanPremiseDisposition 2026-11-25-15:20 (RUFU-894):
+      The disposition is decided from TWO verdicts plus the publication's no-write reason, never from the
+      publication's sentinel alone. Before this, a card refused here for a prose premise line could be
+      answered with "Plan premise check lost its source-column race" - a sentence describing a race that
+      never happened, on a code the wire marks retryable - simply because the episode write was withheld
+      (the row moved, or an operator had already taken the card). The refusal that card earned was real,
+      so it is named with the class and the measured detail; only a re-evaluation under the lock that
+      DISAGREES with this door still answers `source-changed`.
+      */
+      const disposition = disposePremisePublication(recorded, premiseCheck, "Plan premise changed during release");
       if (disposition.action === "refuse") {
         return { released: false, rejection: disposition.rejection, detail: disposition.detail };
       }
@@ -3342,7 +3418,7 @@ async function issueRelease(
           return { released: false, rejection: "plan-premise-unavailable", detail: failure.detail };
         }
         const recorded = await publishPremiseReplan(store, task.id, originalColumn, failure.outcome, { planReviewNodeId });
-        const disposition = disposePremiseRecheck(recorded.check, failure.detail);
+        const disposition = disposePremisePublication(recorded, failure, failure.detail);
         if (disposition.action === "refuse") {
           return { released: false, rejection: disposition.rejection, detail: disposition.detail };
         }

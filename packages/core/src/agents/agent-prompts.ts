@@ -17,6 +17,19 @@
 
 import type { AgentCapability, AgentPromptTemplate, AgentPromptsConfig } from "../types.js";
 import { FAST_PLANNING_COMPLETENESS_POLICY, PLANNING_COMPLETENESS_POLICY } from "./planning-review-policy.js";
+/*
+FNXC:PlanPremiseAuthoring 2026-11-25-18:52 (RUFU-894):
+The `## Plan Premises` line of the PROMPT.md template below interpolates `PLAN_PREMISES_BULLETS_ONLY_RULE`
+instead of restating it. A planner that writes a plain sentence under that heading produced a card no
+release pass would ever start (measured on RUFU-1040: one prose line -> `invalid-line` -> refusal on every
+hold->WIP attempt), and the template was a fourth hand-written copy of the rule, so it could tell the
+author something the refusing gate disagreed with. One constant read by the template, both policy
+procedures, the publication refusal and both refusal channels cannot drift.
+
+The import points at the pure leaf `planner/plan-premises-rule.js`, not at the parser module that enforces
+the rule: this prompt is in the dashboard's browser bundle and `plan-premises.ts` imports `node:path`.
+*/
+import { PLAN_PREMISES_BULLETS_ONLY_RULE } from "../planner/plan-premises-rule.js";
 // FNXC:WorkflowLifecycleColumns 2026-07-30-11:00: these are ROLE comparisons, not column
 // guards — the planner LANE is named `triage` and stays named that. See PLANNER_AGENT_ROLE.
 import { PLANNER_AGENT_ROLE } from "../types/task/task-log.js";
@@ -458,7 +471,7 @@ Follow this structure exactly:
 
 ## Plan Premises
 
-- {One exact JSON object per bullet. Use only \`{"kind":"file-exists|file-absent","path":"project/relative/path"}\` or \`{"kind":"text-present|text-absent","path":"project/relative/path","literal":"exact non-empty text"}\`. Include one to a few real, atomic implementation assumptions; never prose, commands, globs, regex, goals, or tautologies. A premise states a fact that is already true and stays true while the plan runs, so never write an absence premise (\`file-absent\`, or a \`text-absent\` literal) for a path listed in your own \`## File Scope\` — the plan creating or rewriting that path is what would falsify the premise, and Plan Review refuses the spec as self-contradictory. If the end state you want is that a marker or file is GONE once the work lands, put it in the tested acceptance criteria, not in Premises. The other way a premise pins the card to its pre-work state is a \`text-present\` literal quoted from a file this plan's own Steps rewrite: keep only facts that stay true after the edit.}
+- {One exact JSON object per bullet. Use only \`{"kind":"file-exists|file-absent","path":"project/relative/path"}\` or \`{"kind":"text-present|text-absent","path":"project/relative/path","literal":"exact non-empty text"}\`. Include one to a few real, atomic implementation assumptions; never prose, commands, globs, regex, goals, or tautologies. ${PLAN_PREMISES_BULLETS_ONLY_RULE} - the board reads this section as machine facts, so a line in another shape is a refusal, not a note. A premise states a fact that is already true and stays true while the plan runs, so never write an absence premise (\`file-absent\`, or a \`text-absent\` literal) for a path listed in your own \`## File Scope\` — the plan creating or rewriting that path is what would falsify the premise, and Plan Review refuses the spec as self-contradictory. If the end state you want is that a marker or file is GONE once the work lands, put it in the tested acceptance criteria, not in Premises. The other way a premise pins the card to its pre-work state is a \`text-present\` literal quoted from a file this plan's own Steps rewrite: keep only facts that stay true after the edit.}
 
 ## Surface Enumeration
 

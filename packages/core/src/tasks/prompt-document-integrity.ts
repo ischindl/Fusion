@@ -18,8 +18,11 @@ forking them is how the two views drift apart again. Anything that needs the ver
 module, so the write path and the lock can never disagree.
 
 Refusal policy is deliberately narrower than the report. `blocking` is set for the duplication
-classes only, because those are the ones the lock cannot recover from and the ones this invariant
-names. The other findings — a section that is merely missing, a region whose boundary cannot be
+classes and for an unparseable `## Plan Premises` section. The duplication classes are the ones the
+lock cannot recover from; the premise class is refused because the release door's refusal of the same
+grammar is terminal and renewed every pass, so the writer that could still rewrite the section is the
+only place the defect is fixable (RUFU-894). The other findings — a section that is merely missing, a
+region whose boundary cannot be
 resolved, a successor heading missing from the section vocabulary — are reported and never refused:
 they have a lifecycle owner elsewhere (planning refusal recovery, hygiene repair), and refusing a
 publication on a *geometry* judgment the lock itself tolerates would create a refusal with no
@@ -30,6 +33,7 @@ no rewritten content, so a caller cannot accidentally persist a "repaired" docum
 */
 
 import { canonicalizePlan, type SpecLockSection, type SpecParseReason } from "../planner/spec-lock.js";
+import { findPlanPremisesContractViolation, PLAN_PREMISES_BULLETS_ONLY_RULE } from "../planner/plan-premises.js";
 import {
   ORIGINAL_DESCRIPTION_HEADING,
   ORIGINAL_DESCRIPTION_START_MARKER,
@@ -48,7 +52,20 @@ export type PromptIntegrityIssueKind =
   /** A generated start marker whose end boundary cannot be resolved from the document. */
   | "original-description-region-unresolved"
   /** The heading after a generated region is not in the section vocabulary (template drift). */
-  | "original-description-successor-unknown";
+  | "original-description-successor-unknown"
+  /**
+   * The AUTHORED `## Plan Premises` section carries a line its closed bullet grammar refuses.
+   *
+   * FNXC:TaskAdmission 2026-11-25-15:20 (RUFU-894): refused at the write boundary, not at release. A prose
+   * line in that section is a card that can never be released and never says why: the release door refuses
+   * `invalid-line` / `invalid-json` / `invalid-premise` on every pass, and the card's own `text-absent`
+   * premises keep re-verifying that the defect is still unrepaired, so no repair is discoverable (measured
+   * on RUFU-679, beside the RUFU-1100 prose and RUFU-1148 backtick exemplars RUFU-1151 named). The verdict
+   * is `findPlanPremisesContractViolation`'s - the predicate the release door's own grammar check shares -
+   * and it reads the region-masked document, so premises the operator merely quoted can never refuse a
+   * publication. Absent and empty sections stay unreported here: they are vacuous releases (RUFU-246).
+   */
+  | "plan-premises-unparseable";
 
 export interface PromptIntegrityIssue {
   kind: PromptIntegrityIssueKind;
@@ -97,6 +114,33 @@ export class DuplicatedPromptSectionError extends Error {
 
 export function isDuplicatedPromptSectionError(value: unknown): value is DuplicatedPromptSectionError {
   return value instanceof DuplicatedPromptSectionError;
+}
+
+/*
+FNXC:TaskAdmission 2026-11-25-15:20 (RUFU-894):
+A second refusal class, deliberately not a widened `DuplicatedPromptSectionError`. The older class names a
+specific defect in its own name, message, and `reason` field, and its consumers report it to the planner as
+`duplicated-prompt-section` (agent-tools) with the attribution that the board could not tell which
+generation is current. Reporting a prose line inside `## Plan Premises` under that name would tell a
+planner to fold two generations together to fix a section that has one - RUFU-651's exact complaint about a
+refusal whose report misnames the cause. One class per rule keeps every existing refusal byte-identical.
+*/
+/** Publication refusal for a blocking integrity rule that is not a duplication. */
+export class PromptDocumentUnpublishableError extends Error {
+  readonly taskId: string;
+  readonly kind: PromptIntegrityIssueKind;
+
+  constructor(taskId: string, issue: PromptIntegrityIssue) {
+    super(`PROMPT.md for ${taskId} cannot be published (${issue.kind}): ${issue.detail}`);
+    this.name = "PromptDocumentUnpublishableError";
+    this.taskId = taskId;
+    this.kind = issue.kind;
+  }
+}
+
+/** Guard for the non-duplication publication refusal (same `instanceof` discipline as the sibling guard). */
+export function isPromptDocumentUnpublishableError(value: unknown): value is PromptDocumentUnpublishableError {
+  return value instanceof PromptDocumentUnpublishableError;
 }
 
 const DUPLICATE_REASONS: readonly SpecParseReason[] = ["mission-duplicate", "section-duplicate"];
@@ -169,27 +213,43 @@ export function inspectPromptDocument(candidate: string): PromptDocumentIntegrit
     });
   }
 
+  // 4) The premise contract the release door will enforce, asked of the SAME predicate the door satisfies.
+  //    A section the door will refuse on every pass is refused here instead, where the author can still
+  //    rewrite it. `duplicatedSections` stays untouched: this is not a duplication class.
+  const premiseViolation = findPlanPremisesContractViolation(candidate);
+  if (premiseViolation) {
+    issues.push({
+      kind: "plan-premises-unparseable",
+      blocking: true,
+      detail: `${premiseViolation.detail} (${premiseViolation.reason}); ${PLAN_PREMISES_BULLETS_ONLY_RULE}.`,
+    });
+  }
+
   const blockingIssues = issues.filter((issue) => issue.blocking);
   return { ok: blockingIssues.length === 0, issues, blockingIssues, duplicatedSections };
 }
 
 /**
- * The store-boundary gate: refuse a candidate that would publish a duplicated section.
+ * The store-boundary gate: refuse a candidate that would publish a document the board cannot read.
  *
- * Throws `DuplicatedPromptSectionError` naming the first offending section. Call it BEFORE the row
- * commits so a refusal is a total no-op — nothing is written, and the caller keeps the previous
- * durable document, its approval fingerprint, and its evidence untouched.
+ * Throws `DuplicatedPromptSectionError` naming the first offending section for the duplication classes, and
+ * `PromptDocumentUnpublishableError` for any other blocking rule, so a refusal never reports the wrong
+ * cause. Call it BEFORE the row commits so a refusal is a total no-op — nothing is written, and the caller
+ * keeps the previous durable document, its approval fingerprint, and its evidence untouched.
  */
 export function assertPromptDocumentPublishable(taskId: string, candidate: string): void {
   const report = inspectPromptDocument(candidate);
   const first = report.blockingIssues[0];
   if (!first) return;
-  throw new DuplicatedPromptSectionError(
-    taskId,
-    first.section,
-    first.reason ?? "original-description-duplicate",
-    first.detail,
-  );
+  if (first.kind === "section-duplicate" || first.kind === "original-description-heading-duplicated") {
+    throw new DuplicatedPromptSectionError(
+      taskId,
+      first.section,
+      first.reason ?? "original-description-duplicate",
+      first.detail,
+    );
+  }
+  throw new PromptDocumentUnpublishableError(taskId, first);
 }
 
 /** Count authored `## Original Description` H2s, skipping the generated region and fenced code blocks. */

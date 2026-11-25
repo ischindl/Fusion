@@ -6500,10 +6500,22 @@ export class TriageProcessor {
     */
     const integrity = inspectPromptDocument(promptContent);
     if (!integrity.ok) {
-      const offending = integrity.blockingIssues.map((issue) => issue.section ? `"${issue.section}" (${issue.reason})` : issue.reason).join(", ");
-      const diagnostic = `PROMPT.md repeats a section outside the operator-request block: ${offending}. ${integrity.blockingIssues[0]?.detail ?? ""}`;
+      /*
+      FNXC:TaskAdmission 2026-11-25-15:20 (RUFU-894):
+      The diagnostic is derived from the issues, not from a duplication sentence. Naming every blocking
+      finding as "repeats a section outside the operator-request block" told a planner to fold two
+      generations together to fix a document that had one generation and a prose line inside
+      `## Plan Premises`, and this string is reused as the RUFU-485 deterministic-rejection identity, so a
+      misnamed cause also misdirects the repair loop that reads it. The kinds are printed, and each issue
+      carries its own actionable detail.
+      */
+      const offending = integrity.blockingIssues
+        .map((issue) => (issue.section ? `${issue.kind} "${issue.section}" (${issue.reason})` : issue.kind))
+        .join(", ");
+      const details = integrity.blockingIssues.map((issue) => issue.detail).join(" ");
+      const diagnostic = `PROMPT.md cannot be published as generated (${offending}). ${details}`;
       planLog.warn(`${taskId}: ${diagnostic}`);
-      await this.store.logEntry(taskId, `Generated plan validation failed: duplicated PROMPT.md section — ${offending}`);
+      await this.store.logEntry(taskId, `Generated plan validation failed: unpublishable PROMPT.md (${offending})`);
       return diagnostic;
     }
 

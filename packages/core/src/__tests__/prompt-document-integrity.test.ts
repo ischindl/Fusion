@@ -17,6 +17,7 @@ import {
   assertPromptDocumentPublishable,
   inspectPromptDocument,
   isDuplicatedPromptSectionError,
+  isPromptDocumentUnpublishableError,
 } from "../tasks/prompt-document-integrity.js";
 import {
   ORIGINAL_DESCRIPTION_END_MARKER,
@@ -37,8 +38,15 @@ function generatedRegion(body: string): string {
   return `## Original Description\n\n${START}\n${body}\n${END}\n`;
 }
 
-/** One clean generation of every lockable section, in the planner template's order. */
-const PLAN_TAIL = `## What This Delivers\n\nOne line of operator-visible outcome.\n\n## Before -> After Transformation\n\nBefore: two generations. After: one.\n\n## Mission\n\nPublish one generation per section.\n\n## Plan Premises\n\n- Assumed vitest.\n\n## File Scope\n\n- packages/core/src/store.ts\n\n## Steps\n\n### Step 0: Preflight\n\n- [ ] Read the contract\n\n### Step 1: Implementation\n\n- [ ] Ship it\n\n## Completion Criteria\n\n- [ ] Targeted tests green\n\n## Do NOT\n\n- No second detector\n\n## Non-Goals\n\n- No rewrite of the operator's request\n\n## Dependencies\n\n- None\n\n## Mission Lineage\n\n- None\n\n## Documentation & Delivery\n\n- CHANGELOG entry\n\n## Testing & Verification\n\n- Targeted vitest\n`;
+/**
+ * One clean generation of every lockable section, in the planner template's order.
+ *
+ * FNXC:TaskAdmission 2026-11-25-15:20 (RUFU-894): the `## Plan Premises` body is a real `- {json}` bullet,
+ * not a prose note. This is the shared CLEAN fixture for the whole publication-gate suite, so a prose
+ * bullet here would make every "clean document publishes" case refuse, and the shape this file exists to
+ * pin would be asserted against a document the release door would itself reject.
+ */
+const PLAN_TAIL = `## What This Delivers\n\nOne line of operator-visible outcome.\n\n## Before -> After Transformation\n\nBefore: two generations. After: one.\n\n## Mission\n\nPublish one generation per section.\n\n## Plan Premises\n\n- {"kind":"file-exists","path":"packages/core/src/store.ts"}\n\n## File Scope\n\n- packages/core/src/store.ts\n\n## Steps\n\n### Step 0: Preflight\n\n- [ ] Read the contract\n\n### Step 1: Implementation\n\n- [ ] Ship it\n\n## Completion Criteria\n\n- [ ] Targeted tests green\n\n## Do NOT\n\n- No second detector\n\n## Non-Goals\n\n- No rewrite of the operator's request\n\n## Dependencies\n\n- None\n\n## Mission Lineage\n\n- None\n\n## Documentation & Delivery\n\n- CHANGELOG entry\n\n## Testing & Verification\n\n- Targeted vitest\n`;
 
 const CLEAN = `# Task: one generation per section\n\n${generatedRegion("please fix the lockfile drift")}\n${PLAN_TAIL}`;
 
@@ -51,7 +59,9 @@ function gateOutcome(document: string): string {
     assertPromptDocumentPublishable("RUFU-536", document);
     return "published";
   } catch (error) {
-    return isDuplicatedPromptSectionError(error) ? `refused:${error.section ?? "original-description"}` : `other:${String(error)}`;
+    if (isDuplicatedPromptSectionError(error)) return `refused:${error.section ?? "original-description"}`;
+    if (isPromptDocumentUnpublishableError(error)) return `refused:${error.kind}`;
+    return `other:${String(error)}`;
   }
 }
 
@@ -198,12 +208,97 @@ describe("prompt section vocabulary", () => {
 
   it.each(templateSuccessors)("resolves a region followed by %s", (heading) => {
     expect(isKnownPromptSectionHeading(heading)).toBe(true);
-    const document = `${generatedRegion("quoted operator request")}\n${heading}\n\ncontent\n`;
+    // The body is a valid premise bullet rather than the word "content": this vocabulary loop runs over
+    // `## Plan Premises` too, and a prose body there is a genuine publication refusal (RUFU-894), not a
+    // region-geometry finding. A bullet is inert content for every other heading in the loop.
+    const document = `${generatedRegion("quoted operator request")}\n${heading}\n\n- {"kind":"file-exists","path":"src/a.ts"}\n`;
     expect(findGeneratedOriginalDescriptionRange(document)).not.toBeNull();
     expect(inspectPromptDocument(document).ok).toBe(true);
   });
 
   it("does not treat an arbitrary heading as a region boundary", () => {
     expect(isKnownPromptSectionHeading("## Wholly Synthetic Section")).toBe(false);
+  });
+});
+
+/*
+FNXC:TaskAdmission 2026-11-25-15:20 (RUFU-894):
+The release door refused a `## Plan Premises` section whose body was a sentence (`invalid-line`) on every
+pass, while the writer that could still rewrite that section was never told. RUFU-679 sat in `todo` with
+`status` null and no `error`, its premise lines sitting verbatim inside the fenced region the planner had to
+quote the operator's request in; the RUFU-1100 prose and RUFU-1148 backtick exemplars RUFU-1151 named are the
+same shape. The publication gate now asks the release door's OWN grammar predicate, so the refusal lands where
+the author can act on it - and because it reads the region-masked document, premises the operator merely
+quoted can never refuse a publication. Absent and empty sections stay vacuous releases (RUFU-246).
+*/
+describe("inspectPromptDocument — the premise contract is enforced where it can be repaired", () => {
+  const PREMISE_LINE = '- {"kind":"file-exists","path":"packages/core/src/store.ts"}';
+  /*
+  Swap the authored section's body rather than appending a second `## Plan Premises`: an appended section is
+  a duplication, and a duplication would be the refusal under test instead of the premise grammar.
+  */
+  const withPremises = (body: string) => CLEAN.replace(PREMISE_LINE, body);
+
+  it("refuses a prose bullet inside the authored section, and says which line and which shape", () => {
+    const document = withPremises("- Assumed the lockfile drift reproduces on a clean checkout.");
+    const report = inspectPromptDocument(document);
+    const issue = report.blockingIssues.find((candidate) => candidate.kind === "plan-premises-unparseable");
+    expect(issue?.blocking).toBe(true);
+    expect(issue?.detail).toContain("must be one JSON object bullet");
+    expect(issue?.detail).toContain("invalid-line");
+    /* The repair sentence names the rule, not only the symptom. */
+    expect(issue?.detail).toContain("the section body holds nothing but");
+    expect(gateOutcome(document)).toBe("refused:plan-premises-unparseable");
+  });
+
+  it("refuses a premise wrapped in backticks, the shape that shipped as RUFU-1148", () => {
+    const document = withPremises('- `{"kind":"file-exists","path":"packages/core/src/store.ts"}`');
+    expect(inspectPromptDocument(document).blockingIssues.map((issue) => issue.kind)).toContain(
+      "plan-premises-unparseable",
+    );
+  });
+
+  it("never refuses on premises the operator merely quoted, even prose-shaped ones", () => {
+    const shadow = ["- premise: repo builds with pnpm", '- premise: the suite is green on main', "  confidence: high"].join("\n");
+    const document = `# Task: quoted premises\n\n${generatedRegion(shadow)}\n${PLAN_TAIL}`;
+    const report = inspectPromptDocument(document);
+    expect(report.ok).toBe(true);
+    expect(report.issues).toEqual([]);
+    expect(gateOutcome(document)).toBe("published");
+  });
+
+  it("publishes a document with no premises and one whose premises all hold", () => {
+    const withoutPremises = CLEAN.replace(`## Plan Premises\n\n${PREMISE_LINE}\n\n`, "");
+    expect(withoutPremises).not.toContain("## Plan Premises");
+    expect(inspectPromptDocument(withoutPremises).ok).toBe(true);
+    expect(gateOutcome(withoutPremises)).toBe("published");
+    expect(gateOutcome(CLEAN)).toBe("published");
+  });
+
+  it("reports the premise class as a refusal that is not a duplication, leaving duplicatedSections empty", () => {
+    const document = withPremises("- Prose instead of a bullet.");
+    const report = inspectPromptDocument(document);
+    /*
+    `duplicatedSections` feeds the step-preservation path. A premise refusal must never populate it, or the
+    board would try to recover a previous generation of sections that were never duplicated.
+    */
+    expect(report.duplicatedSections).toEqual([]);
+    let message = "";
+    let kind = "";
+    try {
+      assertPromptDocumentPublishable("RUFU-679", document);
+      expect.unreachable("an unparseable authored premise section must refuse publication");
+    } catch (error) {
+      expect(isDuplicatedPromptSectionError(error)).toBe(false);
+      expect(isPromptDocumentUnpublishableError(error)).toBe(true);
+      kind = (error as { kind: string }).kind;
+      message = (error as Error).message;
+    }
+    expect(kind).toBe("plan-premises-unparseable");
+    /* The message names the real cause, never the duplication story that would send a planner to fold two
+    generations together over one malformed bullet. */
+    expect(message).toContain("RUFU-679");
+    expect(message).toContain("plan-premises-unparseable");
+    expect(message).not.toContain("twice");
   });
 });

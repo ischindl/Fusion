@@ -5,11 +5,11 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Task, TaskStore, WorkflowIr } from "@fusion/core";
-import { buildManualRetryResetPatch } from "@fusion/core";
-import { admitTaskToWip, disposePremiseRecheck } from "../execution/hold-release.js";
+import { buildManualRetryResetPatch, ORIGINAL_DESCRIPTION_END_MARKER, ORIGINAL_DESCRIPTION_START_MARKER } from "@fusion/core";
+import { admitTaskToWip, disposePremisePublication, disposePremiseRecheck } from "../execution/hold-release.js";
 import { checkPlanPremises, type PlanPremiseCheckResult } from "../execution/plan-premise-check.js";
 import { detectUnparseablePlanPremises } from "../spec-validation/plan-premise-grammar.js";
-import { TRIAGE_PLAN_PREMISE_INVALIDATED_BY_DELIVERY_LOG_ACTION, TRIAGE_PLAN_PREMISE_REJECTED_REPLAN_LOG_ACTION } from "../execution/plan-premise-ladder.js";
+import { buildPlanPremiseExhaustedError, TRIAGE_PLAN_PREMISE_INVALIDATED_BY_DELIVERY_LOG_ACTION, TRIAGE_PLAN_PREMISE_REJECTED_REPLAN_LOG_ACTION } from "../execution/plan-premise-ladder.js";
 
 const roots: string[] = [];
 const ir: WorkflowIr = {
@@ -44,6 +44,15 @@ async function fixture(premise: string | string[], fileText = "export const alph
     prompt: `# Task\n\n## Plan Premises\n\n${bullets}\n\n## Steps\n`,
   } as Task;
   const reserve = vi.fn(() => ({ release: vi.fn() }));
+  /*
+  FNXC:PlanPremiseDisposition 2026-11-25-15:20 (RUFU-894):
+  One-shot hook fired immediately BEFORE an atomic mutation's closure reads the live row. The premise
+  publication's no-write arms are all races between the door's candidate read and that closure, so a
+  test that wants to stand in one of those arms has to move the live row at exactly that instant. One
+  shot, because the arms are single events: a hook that stayed attached would also mutate whatever
+  later write the door performs and blame the wrong seam.
+  */
+  const hooks: { once?: () => void | Promise<void> } = {};
   const allocate = vi.fn(() => join(root, "worktree"));
   const moveTaskIf = vi.fn(async (_id: string, target: string, predicate: (live: Task) => boolean | Promise<boolean>, options?: { allocateWorktree?: (names: Set<string>) => string | null }) => {
     if (!(await predicate(task))) return { task, moved: false };
@@ -55,6 +64,11 @@ async function fixture(premise: string | string[], fileText = "export const alph
     getRootDir: () => root,
     getSettings: vi.fn(async () => ({ maxConcurrent: 3 })),
     updateTaskAtomic: vi.fn(async (_id, mutate) => {
+      if (hooks.once) {
+        const fire = hooks.once;
+        hooks.once = undefined;
+        await fire();
+      }
       const patch = await mutate(task);
       if (patch) {
         // Mirror the real store's key-preserving sourceMetadataPatch merge semantics so the
@@ -76,7 +90,7 @@ async function fixture(premise: string | string[], fileText = "export const alph
     }),
     moveTaskIf,
   } as unknown as TaskStore;
-  return { root, task, store, reserve, allocate, moveTaskIf };
+  return { root, task, store, reserve, allocate, moveTaskIf, hooks };
 }
 
 afterEach(async () => Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))));
@@ -103,6 +117,50 @@ function commitPathAsDirectory(root: string, relative: string, message: string):
   git(["commit", "-qm", message]);
   const entry = git(["ls-tree", "-l", "HEAD", "--", relative]);
   if (!entry.startsWith("040000 ")) throw new Error(`Fixture cannot commit ${relative} as a directory entry; HEAD lists: ${entry || "<nothing>"}`);
+}
+
+/*
+FNXC:TaskAdmission 2026-11-25-15:20 (RUFU-894):
+The RUFU-679 shape, as a durable fixture. A generated spec repeats the operator's request verbatim inside
+the `<!-- fusion-original-description:start -->` ... `:end -->` region, so an operator who pastes a
+plan-like document puts a SECOND `## Plan Premises` heading above the one the planner authored. The
+markers come from `@fusion/core` rather than being retyped, so this fixture cannot drift from the geometry
+the parser masks, and `## What This Delivers` is the accepted marker successor the region resolver
+terminates on - the same shape a real generated spec has.
+*/
+/**
+ * A generated spec whose verbatim intake block quotes a plan-like document. Both bullet inputs are complete
+ * document lines (each already carrying its `- ` marker), so the fixture states exactly what the file holds.
+ */
+function generatedSpecWithIntakeShadow(options: { intakeBullets: string; authoredBullets: string }): string {
+  return [
+    "# Retire the capacity re-dispatch loop",
+    "",
+    "## Original Description",
+    ORIGINAL_DESCRIPTION_START_MARKER,
+    "",
+    "Pasted from the previous attempt's spec:",
+    "",
+    "## Plan Premises",
+    "",
+    options.intakeBullets,
+    "",
+    ORIGINAL_DESCRIPTION_END_MARKER,
+    "",
+    "## What This Delivers",
+    "",
+    "A card waiting for a slot stops restarting its workflow every pass.",
+    "",
+    "## Plan Premises",
+    "",
+    options.authoredBullets,
+    "",
+    "## Steps",
+    "",
+    "### Step 0: Preflight",
+    "",
+    "Read the touched files.",
+  ].join("\n");
 }
 
 describe("stateless plan premise release gate", () => {
@@ -472,6 +530,210 @@ describe("stateless plan premise release gate", () => {
     const result = await admitTaskToWip(f.store, { now: Date.now, reserveSlot: f.reserve, allocateWorktree: (_task: Task, names: Set<string>) => f.allocate(names) }, f.task, "doing", ir);
     expect(result).toMatchObject({ released: true, task: { column: "doing" } });
     expect(f.task.sourceMetadata?.planPremiseRejection).toBeUndefined();
+  });
+
+  /*
+  FNXC:TaskAdmission 2026-11-25-15:20 (RUFU-894):
+  An operator's words cannot write the card's contract. RUFU-679 measured the shape: the intake block
+  quoted a plan-like document carrying two `- {"premise":...,"confidence":...,"verification":...}` bullets,
+  the planner's real section sat below the end marker, and first-match section scanning read only the
+  quoted copy. The card was refused `plan-premise-invalid` forever - and because its own `text-absent`
+  premises re-verified each pass that the quoted defect was still unrepaired, no repair was discoverable.
+  These two cases pin both directions of the shadow: the intake copy can never refuse a valid authored
+  contract, and it can never satisfy a broken one.
+  */
+  it("releases a card whose authored premises are shadowed by a quoted Plan Premises section", async () => {
+    const f = await fixture('{"kind":"text-present","path":"App.tsx","literal":"alphaUpdatesEnabled"}');
+    f.task.prompt = generatedSpecWithIntakeShadow({
+      intakeBullets: [
+        '- {"premise":"every pass installs a new continuation row, so deferring the previous one cannot stop the loop","confidence":"high","verification":"46 ghost rows after restart"}',
+        '- {"premise":"listDueWorkflowWorkItems is the only reader of retry_after","confidence":"high","verification":"no next_check_at column"}',
+      ].join("\n"),
+      authoredBullets: '- {"kind":"text-present","path":"App.tsx","literal":"alphaUpdatesEnabled"}',
+    });
+    const result = await admitTaskToWip(f.store, { now: Date.now, reserveSlot: f.reserve, allocateWorktree: (_task: Task, names: Set<string>) => f.allocate(names) }, f.task, "doing", ir);
+    expect(result).toMatchObject({ released: true, task: { column: "doing" } });
+    // The shadowed card owes no refusal episode: nothing about its own contract refused it.
+    expect(f.task.sourceMetadata?.planPremiseRejection).toBeUndefined();
+    expect(f.reserve).toHaveBeenCalledOnce();
+    expect(f.moveTaskIf).toHaveBeenCalledOnce();
+  });
+
+  it("refuses plan-premise-invalid on the AUTHORED section when the quoted intake copy is well formed", async () => {
+    const f = await fixture('{"kind":"text-present","path":"App.tsx","literal":"alphaUpdatesEnabled"}');
+    f.task.prompt = generatedSpecWithIntakeShadow({
+      intakeBullets: '- {"kind":"text-present","path":"App.tsx","literal":"alphaUpdatesEnabled"}',
+      authoredBullets: "- the reclaim sweep re-queues the hold, so the loop cannot end",
+    });
+    const result = await admitTaskToWip(f.store, { now: Date.now }, f.task, "doing", ir);
+    expect(result).toMatchObject({ released: false, rejection: "plan-premise-invalid" });
+    // The refusal names the authored line, which is the line the planner has to edit.
+    expect(result.detail).toMatch(/Plan Premises line \d+/);
+    expect(f.task.sourceMetadata?.planPremiseRejection).toMatchObject({ escalation: "hold" });
+  });
+
+  /*
+  FNXC:TaskAdmission 2026-11-25-15:20 (RUFU-894):
+  Three classes, three dispositions, one seam. RUFU-727 made an absent or empty section VACUOUS (a
+  release), kept a grammar failure a contract refusal, and made the card's own delivery release with
+  evidence. Collapsing any pair of them is what produced a card that could not be released and could not
+  be repaired, so the distinctness itself is the assertion - a table that maps two of the three onto the
+  same disposition cannot catch a future merge of the arms.
+  */
+  it("keeps the vacuous, contract-refusal, and delivery-invalidated classes distinct at the door", async () => {
+    const premise = '{"kind":"text-present","path":"App.tsx","literal":"alphaUpdatesEnabled"}';
+    // (1) Vacuous: no authored section at all -> released, no episode.
+    const vacuous = await fixture(premise);
+    vacuous.task.prompt = "# Task\n\n## Steps\n\n1. do the thing\n";
+    const vacuousResult = await admitTaskToWip(vacuous.store, { now: Date.now }, vacuous.task, "doing", ir);
+    // (2) Contract violation: the authored section holds a prose bullet -> refused.
+    const broken = await fixture(premise);
+    broken.task.prompt = "## Plan Premises\n\n- the reclaim sweep re-queues the hold\n\n## Steps\n";
+    const brokenResult = await admitTaskToWip(broken.store, { now: Date.now }, broken.task, "doing", ir);
+    // (3) Delivery-invalidated: the card's own branch consumed the fact -> released with evidence.
+    const delivered = await fixture(premise);
+    const git = (args: string[]) => execFileSync("git", args, { cwd: delivered.root, stdio: "ignore" });
+    git(["checkout", "-q", "-b", "fusion/fn-375-t"]);
+    writeFileSync(join(delivered.root, "App.tsx"), "export const footer = true;\n");
+    git(["add", "-A"]);
+    git(["commit", "-qm", "feat: retire the assumed flag", "-m", "Fusion-Task-Id: FN-375-T"]);
+    delivered.task.branch = "fusion/fn-375-t";
+    const deliveredResult = await admitTaskToWip(delivered.store, { now: Date.now }, delivered.task, "doing", ir);
+
+    expect(vacuousResult).toMatchObject({ released: true });
+    expect(brokenResult).toMatchObject({ released: false, rejection: "plan-premise-invalid" });
+    expect(deliveredResult).toMatchObject({ released: true });
+    // Distinctness of the dispositions, not just of the two booleans.
+    expect(brokenResult.released).not.toBe(vacuousResult.released);
+    expect("rejection" in brokenResult).toBe(true);
+    expect("rejection" in deliveredResult).toBe(false);
+    expect(broken.task.sourceMetadata?.planPremiseRejection).toBeDefined();
+    expect(vacuous.task.sourceMetadata?.planPremiseRejection).toBeUndefined();
+    expect(delivered.task.sourceMetadata?.planPremiseRejection).toBeUndefined();
+    expect(brokenResult.detail).not.toBe("Plan premise check lost its source-column race");
+    expect(brokenResult.rejection).not.toBe("source-changed");
+    expect(brokenResult.rejection).not.toBe("plan-premise-unavailable");
+  });
+
+  /*
+  FNXC:PlanPremiseDisposition 2026-11-25-15:20 (RUFU-894):
+  A premise refusal is only honest if it names its class, and the four ways a premise publication can
+  decline to write used to share one sentence: "Plan premise check lost its source-column race". That
+  sentence was false in three of the four cases and true in the fourth, which is what made a card with a
+  prose premise line look retryable when the only remedy was editing line N. Each arm is asserted here
+  from the door, with the real escalation ladder behind it, because the mapping is what the operator
+  reads: the rejection code plus the detail that carries `invalid-contract` and the parser's line number.
+  What must stay unchanged in all four is the ladder itself: a no-write arm writes no episode.
+  */
+  describe("a publication that writes nothing names the class it measured", () => {
+    /** The authored-section grammar failure RUFU-1040 published: one prose sentence where a bullet belongs. */
+    const PROSE_PLAN = "## Plan Premises\n\n- the reclaim sweep re-queues the hold, so the loop cannot end\n\n## Steps\n";
+    /** The same card with a parseable section whose one fact is not true of the committed tree. */
+    const FALSE_BULLET_PLAN = '{"kind":"text-present","path":"App.tsx","literal":"alphaUpdatesEnabled"}';
+
+    const raceSentinel = "Plan premise check lost its source-column race";
+
+    it("names plan-premise-invalid when the row moved or was taken, so only the episode write was withheld", async () => {
+      const f = await fixture(FALSE_BULLET_PLAN);
+      f.task.prompt = PROSE_PLAN;
+      // An operator pauses the card in the instant between the door's read and the publication lock.
+      f.hooks.once = () => { f.task.paused = true; };
+      const result = await admitTaskToWip(f.store, { now: Date.now }, f.task, "doing", ir);
+      expect(result).toMatchObject({ released: false, rejection: "plan-premise-invalid" });
+      expect(result.detail).toContain("invalid-contract (parser reason=invalid-line)");
+      expect(result.detail).toMatch(/Plan Premises line 3 must be one JSON object bullet/);
+      expect(result.detail).not.toContain(raceSentinel);
+      // The withheld write stays withheld, and the operator's own hold is not touched.
+      expect(f.task.sourceMetadata?.planPremiseRejection).toBeUndefined();
+      expect(f.task.paused).toBe(true);
+      expect(f.moveTaskIf).not.toHaveBeenCalled();
+    });
+
+    it("names plan-premise-exhausted when the terminal park landed between the door and the lock", async () => {
+      const f = await fixture(FALSE_BULLET_PLAN);
+      f.task.prompt = PROSE_PLAN;
+      const parkedEpisode = {
+        signature: "parked-by-an-earlier-pass", refusalCount: 3, lastDetail: "plan premises no longer true",
+        lastAt: new Date().toISOString(), escalation: "park" as const, detailHash: "0".repeat(64),
+      };
+      const parkError = buildPlanPremiseExhaustedError("stale detail from the earlier pass");
+      f.hooks.once = () => {
+        f.task.status = "failed";
+        f.task.error = parkError;
+        f.task.sourceMetadata = { ...(f.task.sourceMetadata ?? {}), planPremiseRejection: parkedEpisode };
+      };
+      const result = await admitTaskToWip(f.store, { now: Date.now }, f.task, "doing", ir);
+      // The class that names its own remedy (an operator action), not a retry the card cannot use.
+      expect(result).toMatchObject({ released: false, rejection: "plan-premise-exhausted" });
+      expect(result.detail).toContain("invalid-contract (parser reason=invalid-line)");
+      expect(result.detail).not.toContain(raceSentinel);
+      // RUFU-246 refuse-to-touch: the park this arm found standing is byte-identical afterwards.
+      expect(f.task.error).toBe(parkError);
+      expect(f.task.sourceMetadata?.planPremiseRejection).toMatchObject(parkedEpisode);
+      expect(f.moveTaskIf).not.toHaveBeenCalled();
+    });
+
+    it("keeps a genuine under-lock disagreement on the class it re-measured, not on a race word", async () => {
+      // The card's tree never carried the literal, so a parseable section is stale, not malformed.
+      const f = await fixture(FALSE_BULLET_PLAN, "export const footer = true;\n");
+      f.task.prompt = PROSE_PLAN;
+      // The plan is repaired (or re-read as the planner rewrote it) while the door was deciding.
+      f.hooks.once = () => { f.task.prompt = `# Task\n\n## Plan Premises\n\n- ${FALSE_BULLET_PLAN}\n\n## Steps\n`; };
+      const result = await admitTaskToWip(f.store, { now: Date.now }, f.task, "doing", ir);
+      expect(result).toMatchObject({ released: false, rejection: "plan-premise-stale" });
+      expect(result.detail).toContain("alphaUpdatesEnabled");
+      expect(result.rejection).not.toBe("source-changed");
+      expect(result.detail).not.toContain(raceSentinel);
+      expect(f.task.sourceMetadata?.planPremiseRejection).toBeUndefined();
+    });
+
+    it("reserves source-changed for the one arm where the next attempt really does differ", async () => {
+      // The committed tree DOES carry the literal, so the re-check under the lock comes back satisfied.
+      const f = await fixture(FALSE_BULLET_PLAN);
+      f.task.prompt = PROSE_PLAN;
+      f.hooks.once = () => { f.task.prompt = `# Task\n\n## Plan Premises\n\n- ${FALSE_BULLET_PLAN}\n\n## Steps\n`; };
+      const result = await admitTaskToWip(f.store, { now: Date.now }, f.task, "doing", ir);
+      expect(result).toMatchObject({ released: false, rejection: "source-changed" });
+      // `source-changed` keeps its promise: the sentence describes the drift, and the ladder wrote nothing.
+      expect(result.detail).toBe("Plan premise changed during release");
+      expect(result.detail).not.toContain(raceSentinel);
+      expect(f.task.sourceMetadata?.planPremiseRejection).toBeUndefined();
+    });
+  });
+
+  /*
+  FNXC:PlanPremiseDisposition 2026-11-25-15:20 (RUFU-894):
+  The table itself, pinned as data, so a future arm cannot fall back into a default that borrows a word
+  it did not earn. The sentinel `Plan premise publication did not run` is deliberately absent from every
+  arm: it is a store that refused the transaction, and no measured refusal may be rendered as that.
+  */
+  it("maps every publication no-write reason to a refusal class that names it", () => {
+    const contract = (outcome: "stale" | "invalid-contract"): PlanPremiseCheckResult =>
+      ({ outcome, detail: `${outcome} detail (parser reason=invalid-line): Plan Premises line 3`, promptFingerprint: "f".repeat(64), premiseViolations: [] } as PlanPremiseCheckResult);
+    const measured = contract("invalid-contract");
+    const race = "Plan premise changed during release";
+    const underLockStale = contract("stale");
+    const underLockSatisfied = { outcome: "satisfied", promptFingerprint: "f".repeat(64), premiseViolations: [] } as PlanPremiseCheckResult;
+
+    expect(disposePremisePublication({ check: measured, noWrite: "moved-or-paused" }, measured, race))
+      .toEqual({ action: "refuse", rejection: "plan-premise-invalid", detail: measured.detail });
+    expect(disposePremisePublication({ check: measured, noWrite: "already-parked" }, measured, race))
+      .toEqual({ action: "refuse", rejection: "plan-premise-exhausted", detail: measured.detail });
+    expect(disposePremisePublication({ check: underLockStale, noWrite: "source-race" }, measured, race))
+      .toEqual({ action: "refuse", rejection: "plan-premise-stale", detail: underLockStale.detail });
+    expect(disposePremisePublication({ check: underLockSatisfied, noWrite: "source-race" }, measured, race))
+      .toEqual({ action: "refuse", rejection: "source-changed", detail: race });
+    // A publication that DID write keeps the measured class, so the escalation ladder is unaffected.
+    expect(disposePremisePublication({ check: measured, noWrite: null }, measured, race))
+      .toEqual({ action: "refuse", rejection: "plan-premise-invalid", detail: measured.detail });
+    for (const arm of [
+      disposePremisePublication({ check: measured, noWrite: "moved-or-paused" }, measured, race),
+      disposePremisePublication({ check: measured, noWrite: "already-parked" }, measured, race),
+      disposePremisePublication({ check: underLockStale, noWrite: "source-race" }, measured, race),
+      disposePremisePublication({ check: measured, noWrite: null }, measured, race),
+    ]) {
+      expect(arm.action === "refuse" && arm.detail).not.toContain("lost its source-column race");
+    }
   });
 
   /*

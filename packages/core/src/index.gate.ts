@@ -200,8 +200,15 @@ export type {
 } from "./merge/human-merge-approval.js";
 export { describeHumanMergeTaken } from "./task-store/human-merge-approval-ops.js";
 export type { HumanMergeMutationRefusal, HumanMergeMutationResult, HumanMergeTakenEvidence, RecordHumanMergeDecisionInput, SetHumanMergeApprovalLockInput, UpdateHumanMergeReceiptInput, UpdateHumanMergeRejectionInput } from "./task-store/human-merge-approval-ops.js";
-export { PLAN_PREMISE_KINDS, parsePlanPremises } from "./planner/plan-premises.js";
-export type { PlanPremise, PlanPremiseKind, PlanPremisesParseResult } from "./planner/plan-premises.js";
+/*
+FNXC:PlanPremiseAuthoring 2026-11-25-18:29 (RUFU-894):
+Mirrored from index.ts for the same reason the integrity report below is: the engine's deterministic
+spec-validation lane (`spec-validation/plan-premise-grammar.ts`) and the release door import the shared
+premise predicate from `@fusion/core`, and under the gate bundle that import resolves here. A name missing
+from this barrel is not a type error at the call site — it is a gate slice that fails to boot.
+*/
+export { PLAN_PREMISE_KINDS, PLAN_PREMISES_CONTRACT_REASONS, PLAN_PREMISES_BULLETS_ONLY_RULE, findPlanPremisesContractViolation, parsePlanPremises } from "./planner/plan-premises.js";
+export type { PlanPremise, PlanPremiseKind, PlanPremisesContractReason, PlanPremisesParseResult } from "./planner/plan-premises.js";
 export { canonicalizePlan, createCurrentPlanEvidence, diffSpecLocks, isSpecLockActive, isUnavailablePlanLockError, PLAN_LOCK_UNAVAILABLE_DIAGNOSTIC, SPEC_LOCK_PARSER_VERSION, UnavailablePlanLockError } from "./planner/spec-lock.js";
 export { evaluateSpecDrift, hasPriorLockDivergence, isCurrentSpecDriftReport } from "./planner/drift-report.js";
 export type { CanonicalPlan, CanonicalPlanSection, CurrentPlanEvidence, PlanEvidenceBindings, SpecLock, SpecLockDiff, SpecLockSection, SpecParseReason } from "./planner/spec-lock.js";
@@ -223,7 +230,7 @@ Mirrored from index.ts: the one-generation-per-section report and its publicatio
 transitively by the gate files through task-update.ts and the planning write path, so the gate barrel
 must name them the same way the full barrel does.
 */
-export { assertPromptDocumentPublishable, inspectPromptDocument, isDuplicatedPromptSectionError, DuplicatedPromptSectionError } from "./tasks/prompt-document-integrity.js";
+export { assertPromptDocumentPublishable, inspectPromptDocument, isDuplicatedPromptSectionError, isPromptDocumentUnpublishableError, DuplicatedPromptSectionError, PromptDocumentUnpublishableError } from "./tasks/prompt-document-integrity.js";
 export type { PromptDocumentIntegrityReport, PromptIntegrityIssue, PromptIntegrityIssueKind } from "./tasks/prompt-document-integrity.js";
 export { mergeReDerivedSteps } from "./tasks/step-rederivation.js";
 export type { StepReDerivationResult } from "./tasks/step-rederivation.js";
