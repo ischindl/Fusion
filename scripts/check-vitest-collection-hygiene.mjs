@@ -35,6 +35,7 @@ the other check-* validators' invocation shape.
 import { readFileSync, readdirSync, statSync, existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { execFileSync } from "node:child_process";
 import { findPropertyOccurrences } from "./lib/vitest-config-parse.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -64,6 +65,39 @@ function collectConfigFiles(root, dir, out) {
 }
 
 /**
+ * Paths git reports as ignored (directories arrive with a trailing slash), relative to `root`.
+ *
+ * FNXC:VitestCollectionHygiene 2026-11-26-17:26 (RUFU-1232):
+ * The census must describe the tree CI and a clean checkout actually contain. A generated, git-ignored
+ * bundle tree is not that tree. Measured: `packages/desktop/deploy/` is ignored by `.gitignore:114` and
+ * exists only in a checkout that built the desktop deploy artifacts, and its generated
+ * `vitest.config.ts` carries `exclude: quarantinedDesktopTests` (a value identifier the static parser
+ * cannot fold), so `pnpm test:gate` was RED on a developer machine and GREEN in CI and in a fresh worktree
+ * (40 configs OK there vs 41 with 1 violation here). Same class as RUFU-618's phantom red: a verdict about
+ * a path nothing real was ever tested in. Measured files are censused; an ignored file CANNOT be censused,
+ * because tracked files are never ignored, so this filter can only ever remove a phantom - never hide a
+ * config a build would ship.
+ */
+function listIgnoredRelativePaths(root) {
+  try {
+    const stdout = execFileSync(
+      "git",
+      ["-C", root, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory"],
+      { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+    );
+    return stdout.split("\n").filter((line) => line.length > 0);
+  } catch {
+    return []; // not a git tree (fixture runs): census everything, as before
+  }
+}
+
+function isIgnoredByGit(ignoredPrefixes, rel) {
+  return ignoredPrefixes.some((prefix) => prefix.endsWith("/")
+    ? rel.startsWith(prefix)
+    : rel === prefix);
+}
+
+/**
  * Run every census rule over a tree. `root` defaults to the repository, but a fixture root is legal
  * and is what makes the guard's rejection path observable (see the FNXC note above).
  */
@@ -84,7 +118,15 @@ export function runCollectionHygieneCensus({ root = repoRoot } = {}) {
   }
 
   // Rules 2-4 — every vitest config in the tree.
-  const configs = collectConfigFiles(root, root, []).sort();
+  // Git-ignored paths are dropped before the census: an ignored generated bundle tree is invisible to CI and
+  // to a clean checkout, so censusing it manufactures a local-only red (see the FNXC note above).
+  const ignoredPrefixes = listIgnoredRelativePaths(root);
+  let ignoredSkipped = 0;
+  const configs = collectConfigFiles(root, root, []).filter((rel) => {
+    if (!isIgnoredByGit(ignoredPrefixes, rel)) return true;
+    ignoredSkipped += 1;
+    return false;
+  }).sort();
   let pluginExempt = 0;
   for (const rel of configs) {
     const src = readFileSync(path.join(root, rel), "utf8");
@@ -130,7 +172,7 @@ export function runCollectionHygieneCensus({ root = repoRoot } = {}) {
     );
   }
 
-  return { violations, notes, configCount: configs.length, pluginExempt };
+  return { violations, notes, configCount: configs.length, pluginExempt, ignoredSkipped, configs };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
@@ -161,7 +203,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
     }
   }
 
-  const { violations, notes, configCount, pluginExempt } = runCollectionHygieneCensus({ root });
+  const { violations, notes, configCount, pluginExempt, ignoredSkipped } = runCollectionHygieneCensus({ root });
   for (const note of notes) console.log(`note: ${note}`);
   if (violations.length > 0) {
     console.error(`vitest collection hygiene: ${violations.length} violation(s) across ${configCount} configs`);
@@ -169,5 +211,5 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
     console.error(`Fix: compose every test-level exclude as ${WRAPPER}([...]) from ${CONSTANTS_FILE} (RUFU-618).`);
     process.exit(1);
   }
-  console.log(`vitest collection hygiene OK: ${configCount} configs census, every collection-scope exclude governed by ${WRAPPER}; ${pluginExempt} plugin configs exempt (plugin-scoped roots)`);
+  console.log(`vitest collection hygiene OK: ${configCount} configs census, every collection-scope exclude governed by ${WRAPPER}; ${pluginExempt} plugin configs exempt (plugin-scoped roots)${ignoredSkipped ? `; ${ignoredSkipped} git-ignored config(s) not censused` : ""}`);
 }

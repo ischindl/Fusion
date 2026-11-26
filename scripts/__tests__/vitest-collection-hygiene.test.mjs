@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "nod
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { execFileSync } from "node:child_process";
 import { runCollectionHygieneCensus } from "../check-vitest-collection-hygiene.mjs";
 
 /*
@@ -178,4 +179,23 @@ test("the real repository passes the census it just failed in fixtures", () => {
   const { violations, configCount } = runCollectionHygieneCensus({ root: repoRoot });
   assert.ok(configCount >= 10, `census should see every package and plugin config, saw ${configCount}`);
   assert.deepEqual(violations, [], `real repository violates collection hygiene: ${violations.join(" | ")}`);
+});
+
+test("a git-ignored config is never censused, while every tracked one still is", () => {
+  /*
+  FNXC:VitestCollectionHygiene 2026-11-26-17:30 (RUFU-1232):
+  Measured on a machine that had built the desktop deploy artifacts: `packages/desktop/deploy/` is ignored by
+  `.gitignore` and its generated `vitest.config.ts` carries `exclude: <identifier>`, so `pnpm test:gate` was
+  RED here while CI and a fresh worktree (which lack the ignored tree entirely) were GREEN. The census must
+  describe the tree a clean checkout has: an ignored path is not evidence about anyone's test collection.
+  Asserted as a set relationship over the real repository, because "the filter removes only phantoms" is only
+  falsifiable against the tracked set: tracked files are never ignored, so a censused config that is not
+  tracked can only be a phantom.
+  */
+  const { configs } = runCollectionHygieneCensus({ root: repoRoot });
+  const tracked = new Set(execFileSync("git", ["-C", repoRoot, "ls-files", "*vitest*.config.*"], { encoding: "utf8" })
+    .split("\n").filter((line) => line.length > 0));
+  const untracked = configs.filter((rel) => !tracked.has(rel));
+  assert.deepEqual(untracked, [], `census included config(s) git does not track: ${untracked.join(" | ")}`);
+  assert.ok(tracked.size > 0, "the repository must track its vitest configs for this assertion to mean anything");
 });
