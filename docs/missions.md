@@ -647,6 +647,20 @@ interface MissionFixFeatureLineage {
 }
 ```
 
+#### Non-recursive remediation text (RUFU-865)
+
+A generated fix never inherits its predecessor's prose. Both dimensions used to be composed *from* the previous generation - `` `Fix: ${source.title}` `` for the title and `[source.description, cause].join("\n\n")` for the body - so a chain grew one marker and roughly 7,000 characters per round. Measured 2026-11-02 on one project: six generations of the same work reached 8 `Fix:` prefixes and 56,257 characters, and the round-eight card was about to be planned with that accumulated text as its spec. Composition now happens in exactly one shared pure module, `packages/core/src/tasks/remediation-composition.ts`, which both mission stores and the review-remediation step-name formatter call:
+
+| Surface | Composed shape | Why it cannot grow |
+| --- | --- | --- |
+| Title | `Fix #<round> of <source id>: <root headline>` | The predecessor travels as an **identifier** (its `taskId`, else its feature id), never as its title. Text is stripped of any inherited `Fix:` or `Fix #n of X:` marker before the single marker is written, so an already-prefixed source is reduced rather than extended. Bounded to `MAX_REMEDIATION_HEADLINE_CHARS` (160) on a word boundary. |
+| Description | `## Round <n> delta` with this round's failure detail, then `## Previous round` naming the predecessor, then `## Root brief` | The immediate predecessor's body is not an input to its successor; the constant **root** brief is. Per-round growth is therefore one delta, not one more copy of the history. |
+| Round number | `lineage depth + 1`, from the same walk that resolves the retry-budget root | Never parsed out of inherited text, so a contaminated or re-rooted source cannot invent its own round. |
+
+Growth is bounded by a code-owned horizon: `MAX_REMEDIATION_DETAIL_CHARS` (8,000 - the ceiling the product already ships for delivered comment bodies) caps one round's delta, and `MAX_REMEDIATION_BODY_CHARS` (20,000 - below the measured failure and below the 100,000-character limit that governs operator-authored text) caps the whole brief. Trimming is never silent: the brief carries a visible `round delta clipped at <cap> of <original> characters` notice naming where the full text lives, and the production store inserts one `warning` mission event (`code: "remediation-detail-truncated"`, metadata carrying feature/source ids, round, cap, original length and which surface was clipped - never the clipped prose) in the same transaction that creates the feature. The deprecated sync store composes through the same helpers and emits no event of its own, so the two stores cannot drift in text while only one announces a trim.
+
+Planner-authored `PROMPT.md` files, task documents, and operator-written descriptions are deliberately **not** bounded here - only generated remediation text is.
+
 The fix feature is **auto-planned** (converted to tasks) for immediate execution. Each fix increments the **canonical root feature's** `implementationAttemptCount`; generated fixes never receive a fresh budget. With the default retry budget of 3 (`DEFAULT_IMPLEMENTATION_RETRY_BUDGET`), requests 1–3 mint one remediation each and request 4 mints nothing, records `budget-exhausted`, and blocks the root.
 
 Missing, cyclic, or legacy blocked lineage fails closed. A pre-migration blocked root without an explicit stop reason cannot mint remediation and cannot be implicitly resumed.

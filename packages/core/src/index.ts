@@ -1466,6 +1466,28 @@ export {
 } from "./tasks/remediation-steps.js";
 export type { RemediationStepInput } from "./tasks/remediation-steps.js";
 /*
+FNXC:RemediationGrowth 2026-11-23-03:50 (RUFU-865 Step 3): the non-recursive remediation composition
+vocabulary is exported from BOTH barrels. `index-exports.test.ts` only guards duplicate names, so a name
+missing from the gate barrel fails silently as an engine import error rather than a red barrel test.
+*/
+export {
+  boundRemediationHeadline,
+  composeRemediationBody,
+  composeRemediationTitle,
+  containsRemediationTruncationNotice,
+  MAX_REMEDIATION_BODY_CHARS,
+  MAX_REMEDIATION_DETAIL_CHARS,
+  MAX_REMEDIATION_HEADLINE_CHARS,
+  remediationMarkerCount,
+  remediationTruncationNotices,
+  stripRemediationPrefixes,
+} from "./tasks/remediation-composition.js";
+export type {
+  ComposeRemediationBodyInput,
+  ComposeRemediationTitleInput,
+  ComposedRemediationBody,
+} from "./tasks/remediation-composition.js";
+/*
 FNXC:StepRoleVocabulary 2026-11-18-14:53 (RUFU-659): the ONE step-role vocabulary, mirrored into BOTH
 barrels — the engine-core gate project resolves `@fusion/core` through index.gate.ts, so an omission there
 makes every zero-diff finalize lane TypeError. Same named list in both files.

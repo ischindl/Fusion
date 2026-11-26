@@ -19,6 +19,7 @@ import { ValidatorRunOwnershipLostError, type GeneratedFixFeatureOptions } from 
 import type { Database } from "../db/db.js";
 import { fromJson, toJson, toJsonNullable } from "../db/db.js";
 import { FEATURE_LOOP_TRANSITIONS, normalizeMissionAssertionOrigin, normalizeMissionAssertionScope, normalizeMissionAssertionType, renderValidationCause, ROLLUP_OWNED_MILESTONE_STATUSES, ROLLUP_OWNED_MISSION_STATUSES, selectNextSerialMissionSlice, shouldApplyRecomputedStatus, VALIDATION_INFLIGHT_STALE_MAX_AGE_MS } from "./mission-types.js";
+import { composeRemediationBody, composeRemediationTitle } from "../tasks/remediation-composition.js";
 import type { Goal, GoalStatus } from "../goals/goal-types.js";
 import type {
   Mission,
@@ -3495,10 +3496,11 @@ export class MissionStore extends EventEmitter<MissionStoreEvents> {
    * @param sourceFeatureId - The feature that failed validation
    * @param runId - The validator run that failed
    * @param failedAssertionIds - IDs of assertions that failed
-   * @param failureReason - Optional observed-vs-expected detail (R6) appended to
-   *   the Fix Feature description so the remediation agent sees what behavior was
-   *   wrong rather than only which assertion ids failed.
-   * @param title - Optional title for the fix feature (defaults to "Fix: {sourceTitle}")
+   * @param failureReason - Optional observed-vs-expected detail (R6) that becomes THIS round's delta in the
+   *   Fix Feature description, so the remediation agent sees what behavior was wrong rather than only which
+   *   assertion ids failed. It is not appended to the predecessor's text (RUFU-865).
+   * @param title - Optional explicit title. When omitted, the title composes as
+   *   `Fix #<round> of <source id>: <root headline>` from the lineage walk — never from the predecessor's title.
    * @returns The created fix feature, or throws if retry budget is exhausted
    * @throws Error if source feature not found
    */
@@ -3591,12 +3593,36 @@ export class MissionStore extends EventEmitter<MissionStoreEvents> {
     const reasonText = failureReason?.trim();
     // FNXC:MissionValidationDiagnostics 2026-07-23-12:00: Generated remediation carries the same normalized cause as its event so operators and executors never need to reconstruct a validator failure.
     const causeText = diagnostics ? renderValidationCause(diagnostics) : undefined;
-    const fixDescription = [sourceFeature.description, causeText ?? (reasonText ? `## Verification failure detail\n${reasonText}` : undefined)].filter(Boolean).join("\n\n") || undefined;
+    /*
+    FNXC:RemediationGrowth 2026-11-23-04:40 (RUFU-865 Step 4):
+    Parity with the PostgreSQL store, deliberately NOT new life for this class. This SQLite path is deprecated
+    (RUFU-141) but still constructs and triages features — `mission-rollup-feature-counts.test.ts` builds it
+    directly — so leaving the recursion here would keep a second, divergent composition alive. It also would
+    not stay second: `scheduler.ts` and `mission-execution-loop.ts` reconcile a whole slice's fix chain through
+    `reconcileSupersededGeneratedFixFeatures`, which walks `generatedFromFeatureId` across whichever store wrote
+    each row, so one chain could carry two different round-number conventions. It therefore calls the SAME
+    helpers, with the round derived from the lineage walk rather than from text.
+    The async store's truncation `warning` event is NOT replicated: its sibling writes no mission event here
+    either, and inventing an event surface for a deprecated store would widen the contract this task owns.
+    A trim stays visible in the text itself, which is where a reader meets it.
+    */
+    const { root, depth } = this.resolveFixLineage(sourceFeatureId, sourceFeature);
+    const round = depth + 1;
+    const sourceLabel = sourceFeature.taskId ?? sourceFeature.id;
+    const deltaText = causeText ?? (reasonText ? `## Verification failure detail\n${reasonText}` : undefined);
+    const composedBody = composeRemediationBody({
+      round,
+      sourceLabel,
+      baseDescription: root.description,
+      deltaText,
+      priorLabel: sourceLabel,
+    });
+    const fixDescription = composedBody.body || undefined;
 
     const fixFeature: MissionFeature = {
       id: fixFeatureId,
       sliceId: sourceFeature.sliceId,
-      title: title ?? `Fix: ${sourceFeature.title}`,
+      title: title ?? composeRemediationTitle({ sourceLabel, round, headline: root.title }),
       description: fixDescription,
       acceptanceCriteria: sourceFeature.acceptanceCriteria,
       status: "defined",
@@ -3667,6 +3693,28 @@ export class MissionStore extends EventEmitter<MissionStoreEvents> {
     });
 
     return fixFeature;
+  }
+
+  /**
+   * FNXC:RemediationGrowth 2026-11-23-04:40 (RUFU-865 Step 4):
+   * Walks `generatedFromFeatureId` up to the budget-owning root and reports the hop count as the round,
+   * mirroring `AsyncMissionStore.resolveFixRoot`, so both stores number the same lineage identically.
+   * Unreadable or cyclic ancestry STOPS the walk rather than looping: a legacy row this deprecated store
+   * cannot resolve is given round 1 — the shape a fresh root already has — and never a number invented by
+   * parsing inherited text, which is the failure this task removes.
+   */
+  private resolveFixLineage(sourceFeatureId: string, sourceFeature: MissionFeature): { root: MissionFeature; depth: number } {
+    const seen = new Set<string>([sourceFeatureId]);
+    let root = sourceFeature;
+    let depth = 0;
+    while (root.generatedFromFeatureId) {
+      const parent = this.getFeature(root.generatedFromFeatureId);
+      if (!parent || seen.has(parent.id)) break;
+      seen.add(parent.id);
+      root = parent;
+      depth += 1;
+    }
+    return { root, depth };
   }
 
   /**

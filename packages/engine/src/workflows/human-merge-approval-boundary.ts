@@ -39,6 +39,7 @@ import {
   isHumanMergeApprovalEnabled,
   isValidFileScopeEntry,
   extractFileScopeTokens,
+  formatRemediationStepName,
   locateFileScopeSection,
   resolveHumanMergeDecision,
   resolvePendingHumanMergeRejection,
@@ -317,7 +318,14 @@ export async function publishHumanMergeCorrection(
   }
 
   const appended = await deps.store.appendRemediationSteps(taskId, plan.steps.map((step) => ({
-    name: `Fix: ${step.title}`,
+    /*
+    FNXC:RemediationGrowth 2026-11-23-03:25 (RUFU-865 Step 2):
+    This seam used to inline `Fix: ${step.title}`, bypassing the shared formatter. A correction plan whose
+    title already echoed a `Fix:` from the prior wave therefore doubled its own prefix, and the second wave
+    of a human merge refusal started with the first wave's name. Routing through formatRemediationStepName
+    strips-then-prefixes and bounds the headline, so one card carries one marker per step at any wave.
+    */
+    name: formatRemediationStepName({ title: step.title, detail: step.detail }),
     status: "pending" as const,
     remediation: {
       wave: rejection.remediationGeneration,

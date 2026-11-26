@@ -1,4 +1,12 @@
 import type { TaskStep } from "../types/task/task-log.js";
+import { boundRemediationHeadline, MAX_REMEDIATION_HEADLINE_CHARS, stripRemediationPrefixes } from "./remediation-composition.js";
+
+/*
+FNXC:RemediationGrowth 2026-11-23-03:20 (RUFU-865 Step 2):
+The prefix stripper is re-exported from the shared composition module rather than duplicated here, so a
+name seam and a title seam can never disagree about what counts as an inherited marker.
+*/
+export { stripRemediationPrefixes };
 
 export interface RemediationStepInput {
   name?: string;
@@ -16,11 +24,20 @@ export interface RemediationStepInput {
  * Code Review titles are short operator-facing headlines, while bodies can hold 4,000-character
  * explanations. Render the title on task cards, list rows, and detail progress, but preserve the
  * body in remediation.detail for deduplication and executor instructions.
+ *
+ * FNXC:RemediationGrowth 2026-11-23-03:20 (RUFU-865 Step 2):
+ * The name is now stripped before it is re-prefixed and bounded to MAX_REMEDIATION_HEADLINE_CHARS. A
+ * model-echoed `Fix:` inside a correction plan used to double the prefix on every wave, because the old
+ * formatter prefixed whatever text arrived without looking at it. Stripping first makes the marker
+ * idempotent, so wave two carries one marker, not two. `remediation.detail` keeps the FULL text
+ * untouched: `hasOpenEquivalentRemediationStep` deduplicates on it, so bounding the headline must not
+ * reach into it. The `Fix: ` prefix itself stays, and no gate word (`review`, `verification`, `test`,
+ * `qa`) is introduced, because the collision-free-name rule in remediation-steps.test.ts forbids it.
  */
 export function formatRemediationStepName(input: { title?: string; detail?: string; name?: string }): string {
   const source = [input.title, input.detail, input.name].find((value) => value?.trim()) ?? "review finding";
-  const detail = source.replace(/\s+/g, " ").trim();
-  return `Fix: ${detail || "review finding"}`;
+  const headline = boundRemediationHeadline(source, MAX_REMEDIATION_HEADLINE_CHARS);
+  return `Fix: ${headline || "review finding"}`;
 }
 
 /** Structural provenance, rather than a step name, classifies appended review work. */

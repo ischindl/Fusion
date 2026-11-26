@@ -47,7 +47,7 @@ A vertically-scoped, independently-completable chunk of a Milestone, containing 
 The smallest unit of mission work: a single deliverable evaluated against its Contract Assertions. A Feature carries both a board status (its workflow column, e.g. done) and a loop state (its execution phase); the two are distinct and can legitimately disagree mid-flight, but a done Feature that never reached a terminal loop state is an invariant violation that will stall its Slice.
 
 ### Fix Feature
-A Feature auto-generated from a failed Validator Run to carry the remediation work for the assertions that failed, linked back to the Feature it descends from.
+A Feature auto-generated from a failed Validator Run to carry the remediation work for the assertions that failed, linked back to the Feature it descends from. Its title names the Feature it repairs plus its round (`Fix #3 of FN-123: …`) rather than repeating its predecessor's title, and its description carries only that round's delta plus a pointer back to the predecessor. *Remediation round* is the lineage depth of that Fix Feature below the root Feature, so a round-eight card reads like a round-one card.
 
 ## Projects
 

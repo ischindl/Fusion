@@ -7,6 +7,7 @@ import {
   type Task,
   type TaskStep,
 } from "../index.js";
+import { MAX_REMEDIATION_HEADLINE_CHARS, remediationMarkerCount } from "../tasks/remediation-composition.js";
 import { appendRemediationStepsImpl } from "../task-store/remediation-step-ops.js";
 
 const remediation = (detail: string, status: TaskStep["status"] = "pending", wave = 1): TaskStep => ({
@@ -92,6 +93,76 @@ describe("review remediation steps", () => {
     const multiLine = formatRemediationStepName({ title: "Short\n  headline\tfor operators" });
     expect(multiLine).toBe("Fix: Short headline for operators");
     expect(multiLine).not.toContain("\n");
+  });
+
+  /*
+  FNXC:RemediationGrowth 2026-11-23-03:30 (RUFU-865 Step 2):
+  The reported chain grew one `Fix:` per round because the formatter prefixed whatever text arrived, and an
+  echo of the previous wave's name therefore doubled the marker. These cases pin the replacement contract:
+  strip then prefix, bound the headline, and leave remediation.detail (the dedup and instruction surface)
+  carrying the full text.
+  */
+  it("strips an echoed marker so the name carries exactly one", () => {
+    const echoed = formatRemediationStepName({ title: "Fix: Fix: inverted condition" });
+    expect(echoed).toBe("Fix: inverted condition");
+    expect(remediationMarkerCount(echoed)).toBe(1);
+
+    const composedEcho = formatRemediationStepName({ title: "Fix #7 of STAS-356: resolver error" });
+    expect(composedEcho).toBe("Fix: resolver error");
+    expect(remediationMarkerCount(composedEcho)).toBe(1);
+
+    /* Step 5 consumer seam: the formatter's OWN output is a legal input, so a re-format cannot nest. */
+    expect(formatRemediationStepName({ title: composedEcho })).toBe(composedEcho);
+    /* A generated-fix CARD title reaches this seam verbatim (a remediation step is named from the card). */
+    expect(formatRemediationStepName({ title: "Fix #8 of STAS-356: Folder-share agent MCP access" }))
+      .toBe("Fix: Folder-share agent MCP access");
+  });
+
+  it("bounds a long headline while keeping remediation.detail whole", () => {
+    const long = "resolver error in mounted workspace ".repeat(40).trim();
+    const name = formatRemediationStepName({ detail: long });
+    expect(name.length).toBeLessThanOrEqual(`Fix: `.length + MAX_REMEDIATION_HEADLINE_CHARS);
+    expect(remediationMarkerCount(name)).toBe(1);
+
+    /* Dedup and executor instructions read remediation.detail, so bounding the name must not touch it. */
+    const step = { name, status: "pending" as const, remediation: { wave: 1, gate: "Code Review", gateStepId: "code-review", detail: long } };
+    expect(step.remediation.detail).toBe(long);
+    expect(hasOpenEquivalentRemediationStep([step], { remediation: { wave: 2, gate: "Code Review", gateStepId: "code-review", detail: long } })).toBe(true);
+  });
+
+  it("falls back to a marker-only name when the text was nothing but markers", () => {
+    expect(formatRemediationStepName({ detail: "Fix: Fix: " })).toBe("Fix: review finding");
+  });
+
+  it("keeps one marker per name across two review waves on one card", () => {
+    const waveOne = formatRemediationStepName({ title: "stale cache after mount", detail: "Long reviewer explanation of wave one." });
+    /* Wave two receives wave one's published name back, which is how the echo used to arrive. */
+    const echoOnly = formatRemediationStepName({ title: waveOne, detail: "Long reviewer explanation of wave two." });
+    const echoPlusNewWork = formatRemediationStepName({ title: `${waveOne} and refresh the assertion` });
+
+    /* The shipped contract: an echo is reduced, never nested, at any wave. */
+    expect(waveOne).toBe("Fix: stale cache after mount");
+    expect(echoOnly).toBe("Fix: stale cache after mount");
+    expect(echoPlusNewWork).toBe("Fix: stale cache after mount and refresh the assertion");
+    for (const name of [waveOne, echoOnly, echoPlusNewWork]) {
+      expect(remediationMarkerCount(name)).toBe(1);
+      expect(name).not.toContain("Fix: Fix:");
+      expect(name.length).toBeLessThanOrEqual("Fix: ".length + MAX_REMEDIATION_HEADLINE_CHARS);
+    }
+
+    /*
+    Counter-proof that this test is not vacuous: the old formatter prefixed whatever arrived, so feeding it
+    the previous wave's published name produced a nested marker. Assert that shape is what was removed.
+    */
+    const legacyWaveTwo = `Fix: ${waveOne}`;
+    expect(remediationMarkerCount(legacyWaveTwo)).toBe(2);
+    expect(legacyWaveTwo).toContain("Fix: Fix:");
+    expect(echoOnly).not.toBe(legacyWaveTwo);
+
+    /* A wave with its own distinct finding gets its own name, not its predecessor's. */
+    const distinctWaveTwo = formatRemediationStepName({ title: "unhandled gitlink in workspace acquisition" });
+    expect(distinctWaveTwo).not.toBe(waveOne);
+    expect(distinctWaveTwo.startsWith(waveOne)).toBe(false);
   });
 
   it("recognizes open equivalence structurally", () => {

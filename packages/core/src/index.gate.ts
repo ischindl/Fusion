@@ -1135,6 +1135,27 @@ export {
 } from "./tasks/remediation-steps.js";
 export type { RemediationStepInput } from "./tasks/remediation-steps.js";
 /*
+FNXC:RemediationGrowth 2026-11-23-03:50 (RUFU-865 Step 3): mirrored with `index.ts` deliberately. The engine
+imports through this gate barrel, and a name present only in `index.ts` produces no test failure there.
+*/
+export {
+  boundRemediationHeadline,
+  composeRemediationBody,
+  composeRemediationTitle,
+  containsRemediationTruncationNotice,
+  MAX_REMEDIATION_BODY_CHARS,
+  MAX_REMEDIATION_DETAIL_CHARS,
+  MAX_REMEDIATION_HEADLINE_CHARS,
+  remediationMarkerCount,
+  remediationTruncationNotices,
+  stripRemediationPrefixes,
+} from "./tasks/remediation-composition.js";
+export type {
+  ComposeRemediationBodyInput,
+  ComposeRemediationTitleInput,
+  ComposedRemediationBody,
+} from "./tasks/remediation-composition.js";
+/*
 FNXC:StepRoleVocabulary 2026-11-18-14:53 (RUFU-659): mirrored into BOTH barrels — the engine-core gate
 project resolves `@fusion/core` through THIS file, so an omission here TypeErrors the finalize guard in
 the merge gate. Same named list as index.ts.

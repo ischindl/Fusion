@@ -16,6 +16,7 @@ import * as schema from "../postgres/schema/index.js";
 import type { AsyncDataLayer } from "../postgres/data-layer.js";
 import { boundMissionEventReason, classifyMissionResumeBlockers, FEATURE_LOOP_REPAIR_TRANSITIONS, buildMissionStatusEventMetadata, featureValidationRepairEligibility, FEATURE_LOOP_TRANSITIONS, normalizeMissionAssertionType, normalizeMissionTransitionActorForEvent, renderValidationCause, ROLLUP_OWNED_MILESTONE_STATUSES, ROLLUP_OWNED_MISSION_STATUSES, selectNextSerialMissionSlice, shouldApplyRecomputedStatus, VALIDATION_INFLIGHT_STALE_MAX_AGE_MS } from "../missions/mission-types.js";
 import { normalizeMissionBlockerReason } from "../missions/mission-blockers.js";
+import { composeRemediationBody, composeRemediationTitle } from "../tasks/remediation-composition.js";
 import type {
   Mission,
   Milestone,
@@ -2355,10 +2356,15 @@ export class AsyncMissionStore extends EventEmitter<MissionStoreEvents> {
   /**
    * A generated fix is never a new budget owner. Resolve its parent chain while
    * the caller transaction is open; missing or cyclic evidence fails closed.
+   *
+   * FNXC:RemediationGrowth 2026-11-23-03:45 (RUFU-865 Step 3): the walk also returns its DEPTH, because the
+   * round number a remediation title carries must come from lineage, never from parsing inherited text.
+   * Depth is hops from the source up to the root, so a root's own fix is round #1.
    */
-  private async resolveFixRoot(handle: QueryHandle, feature: MissionFeature, owningRunId?: string): Promise<MissionFeature> {
+  private async resolveFixRoot(handle: QueryHandle, feature: MissionFeature, owningRunId?: string): Promise<{ root: MissionFeature; depth: number }> {
     const seen = new Set<string>();
     let current = feature;
+    let depth = 0;
     while (current.generatedFromFeatureId) {
       if (seen.has(current.id)) throw new Error("MISSION_LINEAGE_UNRESOLVED: cyclic generated-fix lineage");
       seen.add(current.id);
@@ -2375,9 +2381,10 @@ export class AsyncMissionStore extends EventEmitter<MissionStoreEvents> {
         throw new ValidatorRunOwnershipLostError(owningRunId);
       }
       current = parent;
+      depth += 1;
     }
     if (seen.has(current.id)) throw new Error("MISSION_LINEAGE_UNRESOLVED: cyclic generated-fix lineage");
-    return current;
+    return { root: current, depth };
   }
 
   private async getRootStop(handle: QueryHandle, rootFeatureId: string) {
@@ -2408,7 +2415,7 @@ export class AsyncMissionStore extends EventEmitter<MissionStoreEvents> {
     */
     const outcome = await this.layer.transactionImmediate(async (tx): Promise<
       | { kind: "existing"; feature: MissionFeature }
-      | { kind: "created"; feature: MissionFeature }
+      | { kind: "created"; feature: MissionFeature; truncationEvent?: MissionEvent }
       | { kind: "exhausted" }
       | { kind: "stopped"; reason: string }
     > => {
@@ -2424,7 +2431,7 @@ export class AsyncMissionStore extends EventEmitter<MissionStoreEvents> {
       if (locked.length === 0) throw new Error(`Feature ${sourceFeatureId} not found`);
       const source = await getFeature(tx, sourceFeatureId);
       if (!source) throw new Error(`Feature ${sourceFeatureId} not found`);
-      const root = await this.resolveFixRoot(tx, source, options.requireCurrentRun ? runId : undefined);
+      const { root, depth } = await this.resolveFixRoot(tx, source, options.requireCurrentRun ? runId : undefined);
       // Lock the canonical owner, not the generated child that happened to fail.
       const rootLocked = await tx.select({ id: schema.project.missionFeatures.id }).from(schema.project.missionFeatures)
         .where(and(
@@ -2471,11 +2478,33 @@ export class AsyncMissionStore extends EventEmitter<MissionStoreEvents> {
         return { kind: "exhausted" };
       }
 
+      /*
+      FNXC:RemediationGrowth 2026-11-23-03:45 (RUFU-865 Step 3):
+      This was the body-append the operator measured but could not locate: `[source.description, cause].join("\n\n")`
+      put the PREDECESSOR's text first and the new cause after, which is exactly
+      `position(substr(body(N),1,150) in body(N+1)) = 1`, and `Fix: ${source.title}` nested one marker per
+      generation. Composition now goes through the shared module: the title names the predecessor by
+      identifier and lineage-derived round, and the brief carries this round's delta plus a pointer back,
+      with the constant ROOT description (not the accumulating predecessor text) as the one carried context.
+      Text composition is the only thing that changed here: the idempotency guards above, the root retry
+      budget below, `acceptanceCriteria`, and the stop/ownership checks are untouched.
+      */
+      const round = depth + 1;
+      const sourceLabel = source.taskId ?? source.id;
+      const deltaText = causeText ?? (reasonText ? `## Verification failure detail\n${reasonText}` : undefined);
+      const composedBody = composeRemediationBody({
+        round,
+        sourceLabel,
+        baseDescription: root.description,
+        deltaText,
+        priorLabel: sourceLabel,
+      });
+
       const feature: MissionFeature = {
         id: this.generateId("F"),
         sliceId: source.sliceId,
-        title: title ?? `Fix: ${source.title}`,
-        description: [source.description, causeText ?? (reasonText ? `## Verification failure detail\n${reasonText}` : undefined)].filter(Boolean).join("\n\n") || undefined,
+        title: title ?? composeRemediationTitle({ sourceLabel: source.taskId ?? source.id, round, headline: root.title }),
+        description: composedBody.body || undefined,
         acceptanceCriteria: source.acceptanceCriteria,
         status: "defined",
         createdAt: now,
@@ -2488,6 +2517,40 @@ export class AsyncMissionStore extends EventEmitter<MissionStoreEvents> {
       };
       await createFeature(tx, feature);
       await insertFixFeatureLineage(tx, { id: this.generateId("FFL"), sourceFeatureId, fixFeatureId: feature.id, runId, failedAssertionIds, createdAt: now });
+
+      /*
+      FNXC:RemediationGrowth 2026-11-23-03:45 (RUFU-865 Step 3):
+      A trim may not be silent. When the horizon bound the brief, one `warning` mission event records WHICH
+      card and WHICH cap in the same transaction that wrote the feature, following the precedent of
+      `repairFeatureValidationState`. Metadata is ids/counts/fixed enums only: the clipped prose never
+      enters the event, and `eventType: "warning"` is reused rather than widening MISSION_EVENT_TYPES.
+      */
+      let truncationEvent: MissionEvent | undefined;
+      if (composedBody.truncated) {
+        const slice = await getSlice(tx, source.sliceId);
+        const milestone = slice ? await getMilestone(tx, slice.milestoneId) : undefined;
+        const owningMission = milestone ? await getMission(tx, milestone.missionId) : undefined;
+        if (owningMission) {
+          truncationEvent = {
+            id: this.generateId("ME"),
+            missionId: owningMission.id,
+            eventType: "warning",
+            description: "generated remediation detail truncated",
+            metadata: {
+              code: "remediation-detail-truncated",
+              featureId: feature.id,
+              sourceFeatureId,
+              round,
+              capChars: composedBody.capChars,
+              originalChars: composedBody.originalChars,
+              truncatedSurface: composedBody.truncatedSurface,
+            },
+            timestamp: now,
+            seq: (await getMaxEventSeq(tx)) + 1,
+          };
+          await insertMissionEvent(tx, truncationEvent);
+        }
+      }
       const bumped = await tx
         .update(schema.project.missionFeatures)
         .set({
@@ -2502,7 +2565,7 @@ export class AsyncMissionStore extends EventEmitter<MissionStoreEvents> {
         ))
         .returning({ id: schema.project.missionFeatures.id });
       if (bumped.length !== 1) throw new Error(`Feature ${root.id} retry budget changed while creating its generated fix`);
-      return { kind: "created", feature };
+      return { kind: "created", feature, ...(truncationEvent ? { truncationEvent } : {}) };
     });
     if (outcome.kind === "existing") return outcome.feature;
     if (outcome.kind === "exhausted") {
@@ -2515,6 +2578,7 @@ export class AsyncMissionStore extends EventEmitter<MissionStoreEvents> {
     }
     const feature = outcome.feature;
     this.emit("feature:created", feature);
+    if (outcome.truncationEvent) this.emit("mission:event", outcome.truncationEvent);
     const updatedSource = await getFeature(this.db, sourceFeatureId);
     if (updatedSource) this.emit("feature:updated", updatedSource);
     this.emit("fix-feature:created", { feature, sourceFeatureId, runId, failedAssertionIds });
