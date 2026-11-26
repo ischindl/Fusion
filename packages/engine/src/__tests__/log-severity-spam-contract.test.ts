@@ -54,11 +54,23 @@ describe("log severity spam contract (source)", () => {
     }
   });
 
-  it("maintenance batch per-step success uses debug, not log", () => {
-    const src = readSrc("self-healing.ts");
-    expect(src).toMatch(/log\.debug\(`Maintenance batch 1 step "\$\{fn\.name\}" succeeded`\)/);
-    expect(src).toMatch(/log\.debug\(`Maintenance batch 2 step "\$\{fn\.name\}" succeeded`\)/);
-    expect(src).not.toMatch(/log\.log\(`Maintenance batch [123] step "\$\{fn\.name\}" succeeded`\)/);
+  it("maintenance batch progress is one info summary per batch, never per-step info", () => {
+    /*
+    FNXC:MaintenanceStepVisibility 2026-11-26-21:55 (RUFU-1223):
+    The old contract pinned per-step `succeeded` lines at debug. RUFU-1223 deleted them: a step's cost is
+    now reported by the batch summary (steps that ran, wall clock, slowest step by name, failures) plus a
+    warn-level line for a step still in flight past the bound, so a HUNG step — one that never returns to
+    be timed — is still named. This file's anti-spam purpose is unchanged and is now asserted directly:
+    no per-step success line may come back at info level.
+    */
+    const src = withoutComments(readSrc("self-healing.ts"));
+    expect(src).not.toMatch(/log\.(log|warn)\(`Maintenance batch [12] step "\$\{(?:fn|step)\.name\}" succeeded`\)/);
+    // Exactly one info-level summary per batch, carrying the project it belongs to.
+    expect(src).toContain(
+      "`Maintenance ${batchLabel} complete (project=${projectId}): ${ran}/${steps.length} steps in",
+    );
+    // The stall notice rides warn, and it is bounded by the repeat-suppressed seam rather than a raw call.
+    expect(src).toMatch(/maintenanceStepStallLog\.logOnce\([\s\S]{0,600}"warn",\s*\);/);
   });
 
   it("all type=info skill diagnostics (Requested skill listings and not-found) route to debug", () => {

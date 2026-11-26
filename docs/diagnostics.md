@@ -926,3 +926,41 @@ unowned, or was it never examined?" — is asked once per incident, not per poll
 `packages/engine/src/logger.ts` keeps `debug()` for steady-state, and widening the audit's no-action event to
 cover the quiet half was rejected because no board surface can read run-audit. Pinned by
 `self-healing-stranded-hold-continuation.test.ts`.
+
+## Maintenance batch progress and the stalled step (RUFU-1223)
+
+The stranded-hold counters above answer "did this sweep look at my card?" — but only once the sweep runs. The
+two maintenance batches are a long **sequential** list of sweeps executed once per cycle per project, and every
+fact about their progress was `debug()`: per-step success, per-step timing, and the cycle total. On a heavy
+project (measured: `proj_9326d74a133b421a`, 1 013 live cards) that meant a card whose owning sweep had a
+deterministic remedy was indistinguishable from one the sweep had refused. Measured on `RUFU-1207`: its
+`workflow_work_items` row sat `state=running` with `lease_expires_at=2026-11-25T14:54:27Z` — expired ~31 h —
+`evaluateStrandedContinuationReclaim` answers `requeue / dead-lease` for exactly that shape, and the row
+survived two engine restarts without the sweep ever naming it. Absence of a repair and absence of an
+examination produced the same board.
+
+Two lines are now emitted at the always-visible level, per project, per cycle:
+
+```
+Maintenance batch 1 complete (project=proj_…): 57/57 steps in 214118ms, slowest "reconcile-vanished-task-dirs" 98234ms, failed=2
+Maintenance batch 2 step "recover-orphaned-planning" has not completed after 120004ms (project=proj_…)
+```
+
+- `ran/steps` — how many steps actually executed. A ratio below 1 means the cycle aborted mid-batch, which is
+  the reading that was previously unobtainable at all.
+- `slowest "<name>"` — which step owns the cycle's wall clock. A batch that never advances is nearly always
+  one step eating it.
+- `failed=N` — steps that threw. Each still logs its own named error line.
+- The second line is the stall watchdog. A hung step never returns to be timed, so timing alone cannot report
+  one; the in-flight step is recorded **before** it is awaited and a watchdog interval names it once it passes
+  the bound. The line is suppressed per `(project, batch, step)` per stall window, so a two-hour hang is a
+  handful of lines rather than a flood, while a new episode on the same step always re-announces (the stall
+  window signature carries the step's own start stamp).
+- The project id is read defensively; a store that cannot answer degrades to `project=unscoped` rather than
+  throwing, because a diagnostic that can break the batch it reports on is the defect class this section
+  documents.
+
+Test seams `maintenanceStepStallWarnMs` / `maintenanceStepWatchdogIntervalMs` exist so the stall line is
+provable in milliseconds instead of real minutes (no slow tests). Pinned by
+`self-healing-maintenance-step-visibility.test.ts`; the anti-spam half is pinned in
+`log-severity-spam-contract.test.ts` (no per-step `succeeded` line may return at info level).

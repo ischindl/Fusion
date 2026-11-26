@@ -778,6 +778,31 @@ import {
 const log = createLogger("self-healing");
 
 /*
+FNXC:MaintenanceStepVisibility 2026-11-26-21:55 (RUFU-1223):
+The maintenance batches are a long SEQUENTIAL list of sweeps run once per cycle per project, and until
+this change every fact about their progress was `log.debug`: per-step success, per-step timing, and the
+cycle total. A heavy project whose cycle never advances past step N is therefore indistinguishable from
+a project whose recovery ran and found nothing. Measured on `proj_9326d74a133b421a` (1 013 live cards):
+`RUFU-1207` carries a `workflow_work_items` row `state=running`, `lease_expires_at=2026-11-25T14:54:27Z`
+— expired ~31 h — and `evaluateStrandedContinuationReclaim` answers `requeue / dead-lease` for exactly
+that shape, yet the row survived two engine restarts and the sweep's own per-item log never named it.
+Same for `RUFU-1223`, which had no `Stranded-hold sweep:` line for this project at all. Absence of the
+owner's row and absence of the owner's examination looked identical, which is the defect.
+
+Two facts are now reported at info level, per project, per cycle:
+- one summary per batch: which project, how many of its steps actually ran, the batch wall clock, the
+  slowest step by name, and how many steps threw;
+- a stall announcement for the step currently in flight once it passes the bound — because a step that
+  HANGS never returns to be timed, and a hung step is the shape that starves every step behind it.
+Both are bounded: the summary is one line per batch per cycle, and the stall line is suppressed per
+(step, stall window) by `createRepeatSuppressedLog`, so a 2-hour hang is a handful of lines, not a flood.
+*/
+const MAINTENANCE_STEP_STALL_WARN_MS = 60_000;
+const MAINTENANCE_STEP_WATCHDOG_INTERVAL_MS = 30_000;
+/** Per-(batch, step) suppression so a sustained stall re-announces once per stall window, not per watchdog tick. */
+const maintenanceStepStallLog = createRepeatSuppressedLog();
+
+/*
 FNXC:SelfHealingRepoRoot 2026-11-20-06:37 (RUFU-804):
 The self-healing sweeps that use `rootDir` as the git working directory share ONE refusal vocabulary.
 `worktree:repo-root-refused` is a single event for the whole family (sweep identity is the fixed
@@ -1112,6 +1137,15 @@ export interface OverlapBlockerRelease {
 export interface SelfHealingOptions {
   /** Project root directory (parent of .worktrees/) */
   rootDir: string;
+  /*
+   * FNXC:MaintenanceStepVisibility 2026-11-26-21:55 (RUFU-1223):
+   * Test seam for how long one maintenance step may sit in flight before the watchdog announces it
+   * (default `MAINTENANCE_STEP_STALL_WARN_MS`). Production leaves it unset; a test that waits 60 s of
+   * real time to prove a stall line exists is a slow test this repo forbids.
+   */
+  maintenanceStepStallWarnMs?: number;
+  /** Test seam for the watchdog's own poll period (default `MAINTENANCE_STEP_WATCHDOG_INTERVAL_MS`). */
+  maintenanceStepWatchdogIntervalMs?: number;
   /** Refreshes authoritative provider PR state before external-merge recovery. */
   reconcileFreshExternalPrs?: () => Promise<number>;
   /** Injected only by tests; production uses exact profile + daemon-ancestry discovery. */
@@ -4691,6 +4725,100 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     return reaped;
   }
 
+  /*
+  FNXC:MaintenanceStepVisibility 2026-11-26-21:55 (RUFU-1223):
+  The step currently executing, so the watchdog can name a step that HANGS. A hung step never returns
+  to be timed, so timing alone cannot report it — and a hung step starves every step queued behind it in
+  the same cycle. One manager exists per project, so this field cannot mix projects.
+  */
+  private maintenanceStepInFlight: { batch: string; name: string; startedAt: number } | null = null;
+
+  /**
+   * Run one maintenance batch sequentially and report where the cycle actually spent its time.
+   *
+   * Two rules this upholds:
+   * - A step that never returns is still named. `maintenanceStepInFlight` is set before the step is
+   *   awaited and a watchdog interval (which keeps firing while the step awaits I/O) announces the
+   *   in-flight step once it passes the bound, suppressed per stall window.
+   * - Silence is never evidence of an empty pass. The per-batch summary names the project, how many of
+   *   its steps ran at all, the wall clock, the slowest step, and how many steps threw, so "recovery
+   *   never reached step N for this project" is a reading rather than an inference from missing rows.
+   */
+  private async runMaintenanceStepList(
+    batchLabel: string,
+    steps: Array<{ name: string; fn: () => Promise<unknown> }>,
+  ): Promise<void> {
+    /*
+    Read the project id defensively: this line exists to make a stalled batch visible, so a store that
+    cannot answer the question (a bare fake in a narrow test, a store opened before its pg layer exists)
+    must degrade to `unscoped`, not throw and take the whole batch down with it.
+    */
+    const layerReader = (this.store as Partial<{ getAsyncLayer: () => { projectId?: string } | undefined }>)
+      .getAsyncLayer;
+    const projectId =
+      (typeof layerReader === "function" ? layerReader.call(this.store)?.projectId : undefined) || "unscoped";
+    const stallWarnMs = this.options.maintenanceStepStallWarnMs ?? MAINTENANCE_STEP_STALL_WARN_MS;
+    const watchdogIntervalMs = this.options.maintenanceStepWatchdogIntervalMs ?? MAINTENANCE_STEP_WATCHDOG_INTERVAL_MS;
+    const batchStartedAt = Date.now();
+    let ran = 0;
+    let failed = 0;
+    let slowestName = "";
+    let slowestMs = 0;
+    /*
+    The stall key is (project, batch, step) and its signature carries the in-flight step's own start
+    stamp, so a NEW stall episode is always a changed signature and re-announces, while a sustained one
+    re-announces once per window. Keying on the step alone would silence a second episode that happened
+    to land in the same window index; resetting the whole ledger at batch end would have let one project
+    re-announce another project's ongoing stall.
+    */
+    const watchdog = setInterval(() => {
+      const inFlight = this.maintenanceStepInFlight;
+      if (!inFlight || inFlight.batch !== batchLabel) return;
+      const ageMs = Date.now() - inFlight.startedAt;
+      if (ageMs < stallWarnMs) return;
+      maintenanceStepStallLog.logOnce(
+        log,
+        `${projectId}|${batchLabel}|${inFlight.name}`,
+        `${inFlight.startedAt}:${Math.floor(ageMs / stallWarnMs)}`,
+        `Maintenance ${batchLabel} step "${inFlight.name}" has not completed after ${ageMs}ms (project=${projectId})`,
+        "warn",
+      );
+    }, watchdogIntervalMs);
+    watchdog.unref?.();
+
+    let loopError: unknown = null;
+    try {
+      for (const step of steps) {
+        this.maintenanceStepInFlight = { batch: batchLabel, name: step.name, startedAt: Date.now() };
+        const stepStartedAt = Date.now();
+        try {
+          await step.fn();
+        } catch (stepErr) {
+          failed++;
+          log.error(`Maintenance ${batchLabel} step "${step.name}" failed: ${stepErr instanceof Error ? stepErr.message : String(stepErr)}`);
+        }
+        const stepMs = Date.now() - stepStartedAt;
+        ran++;
+        if (stepMs > slowestMs) {
+          slowestMs = stepMs;
+          slowestName = step.name;
+        }
+        await yieldEventLoop();
+      }
+    } catch (listErr) {
+      loopError = listErr;
+    } finally {
+      clearInterval(watchdog);
+      this.maintenanceStepInFlight = null;
+    }
+
+    log.log(
+      `Maintenance ${batchLabel} complete (project=${projectId}): ${ran}/${steps.length} steps in ${Date.now() - batchStartedAt}ms, ` +
+        `slowest "${slowestName}" ${slowestMs}ms${failed > 0 ? `, failed=${failed}` : ""}`,
+    );
+    if (loopError) throw loopError;
+  }
+
   private async runMaintenance(): Promise<void> {
     this.beginWorkflowCacheBatch();
     if (this.maintenanceRunning) {
@@ -4938,15 +5066,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
            git/worktree churn steps; a /proc-less host returns 0 with no audit row. */
         { name: "reap-orphaned-worktree-git-children", fn: () => (maintenancePaused || !gitWorktreeChurnDue ? Promise.resolve(0) : this.reapOrphanedWorktreeGitChildren()) },
       ];
-      for (const fn of batch1Fns) {
-        try {
-          await fn.fn();
-          log.debug(`Maintenance batch 1 step "${fn.name}" succeeded`);
-        } catch (stepErr) {
-          log.error(`Maintenance batch 1 step "${fn.name}" failed: ${stepErr instanceof Error ? stepErr.message : String(stepErr)}`);
-        }
-        await yieldEventLoop();
-      }
+      await this.runMaintenanceStepList("batch 1", batch1Fns);
 
       const recoverySettings = await this.store.getSettings();
       if (recoverySettings.globalPause || recoverySettings.enginePaused) {
@@ -5209,15 +5329,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           { name: "surface-db-corruption", fn: () => this.surfaceDbCorruption() },
           { name: "audit-no-commits-expected-candidates", fn: () => this.auditNoCommitsExpectedCandidates() },
         ];
-        for (const fn of batch2Fns) {
-          try {
-            await fn.fn();
-            log.debug(`Maintenance batch 2 step "${fn.name}" succeeded`);
-          } catch (stepErr) {
-            log.error(`Maintenance batch 2 step "${fn.name}" failed: ${stepErr instanceof Error ? stepErr.message : String(stepErr)}`);
-          }
-          await yieldEventLoop();
-        }
+        await this.runMaintenanceStepList("batch 2", batch2Fns);
       }
 
       const elapsedMs = Date.now() - startMs;
