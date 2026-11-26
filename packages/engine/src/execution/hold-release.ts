@@ -66,6 +66,9 @@ import {
   /* FNXC:HoldReleaseArmedPriority 2026-11-21-08:25 (RUFU-807 Step 4): the episode shape the refusal
    * wording is handed, so the suffix takes the observation itself rather than a re-derived summary. */
   type TaskHoldReleaseStarvationEpisode,
+  /* FNXC:HoldReleaseReadFields 2026-11-26-17:27 (RUFU-1207): the declared read-set type, so the pass
+   * states which wide columns a release decision can address instead of receiving all of them. */
+  type TaskListReadField,
   type PlanPremiseRejectionEpisode,
   /* FNXC:HumanPlanApproval 2026-09-15-06:24: FN-408 per-card decision gate. */
   isHumanPlanApprovalEnabled,
@@ -1565,6 +1568,44 @@ const SLOW_SWEEP_WARN_MS = 2_000;
 FNXC:WorkflowScheduling 2026-08-09-08:16:
 Issue #3364 requires a bounded sweep to stop starting new awaits after its budget, not to claim cancellation of an already-issued database call. Preamble truncation therefore emits the same measured one-line warning as loop truncation, including the unscanned count and overrun, so a stalled control plane is diagnosable even before card evaluation begins.
 */
+/*
+FNXC:HoldReleaseReadFields 2026-11-26-17:27 (RUFU-1207):
+The release pass declares the wide fields it actually reads, so the store stops shipping the ones no
+release decision can address.
+
+Measured on the live board this defect starves (project `proj_9326d74a133b421a`, 1 200 live rows),
+2026-11-26:
+- `explain (analyze, buffers)` for the pass's own row filter reports `Execution Time: 4.965 ms`
+  (`Seq Scan on tasks … Buffers: shared hit=1022`), while the pass line reads
+  `prefetch 13014ms … scanned=0, heldCandidates=0, budget-truncated unevaluated=1010,
+  budgetOverrunMs=2398`. So the 13 s is NOT the query — it is this process hydrating ~43 MB of row
+  text while the host sits at `load average: 20.75` with 108 Postgres backends. A pass whose only
+  expensive leg is CPU-starved hydration ends under its own budget having evaluated nothing, which is
+  exactly the measured 1 release per 24 h for 446 held cards.
+- Wide-column bytes shipped per pass over that project: `log` 63 MB (already excluded),
+  `workflow_step_results` 9.98 MB, `description` 4.97 MB, `comments` 3.70 MB, `summary` 3.40 MB,
+  `source_metadata` 3.14 MB, `steps` 722 kB, `steering_comments` 275 kB, `attachments` 8 kB.
+
+Declared members (the closed `TaskListReadField` union): `workflowStepResults` (`isPlanReviewSatisfied`),
+`description` (the seed-prompt predicate, `isUnplannedSeedPrompt(prompt, task.id, task.title,
+task.description)`), `source` (`task.sourceMetadata` stall episodes plus the persisted plan-handoff
+shape), and `steps` (that same handoff shape). Dropped: `summary`, `comments` + `steeringComments`,
+`attachments` — the property inventory of this file names no read of them, and `log` stays out through
+`excludeLog`. The saving is the parse, not the transfer: every dropped column is jsonb the driver
+would otherwise hand to JSON.parse for a card this pass may only release or hold.
+
+`slim: true` stays rejected for the reason already audited below the call site — it re-derives `steps`
+from each card's `PROMPT.md` and blanks `prInfo`/`review`/`attachments`, so release decisions could
+shift as a side effect of a bandwidth change. A declared read-set buys the same bandwidth with
+neither side effect, and is a strict SUBSET of today's row by construction.
+*/
+const SWEEP_READ_FIELDS = [
+  "description",
+  "steps",
+  "source",
+  "workflowStepResults",
+] as const satisfies readonly TaskListReadField[];
+
 const SWEEP_BUDGET_MS = 10_000;
 const inFlightSweepProjects = new Set<string>();
 /*
@@ -2107,7 +2148,7 @@ export async function runHoldReleaseSweep(
     decisions. Do not restore the unmemoised wording, and do not switch this sweep to `slim` on the
     strength of the cache alone.
     */
-    const allTasks = await store.listTasks({ includeArchived: false, selectionCache, selectionReadTally, irCache, definitionReadTally, derive: false, excludeLog: true });
+    const allTasks = await store.listTasks({ includeArchived: false, selectionCache, selectionReadTally, irCache, definitionReadTally, derive: false, excludeLog: true, fields: SWEEP_READ_FIELDS });
     counters.batchSelections += selectionReadTally.batched;
     counters.selections += selectionReadTally.singles;
     counters.definitions += definitionReadTally.definitions;

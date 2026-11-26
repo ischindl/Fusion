@@ -106,8 +106,34 @@ describe("board-shaped engine reads carry the read shape their consumer audit ju
       expect(options).toContain("excludeLog: true");
       // And it stays non-slim: `slim` would re-parse PROMPT.md per card and could shift release decisions.
       expect(options).not.toContain("slim: true");
+      /*
+      FNXC:HoldReleaseReadFields 2026-11-26-17:27 (RUFU-1207):
+      The same site must now DECLARE its wide read-set. The pass's expensive leg is hydration, not SQL
+      (`explain (analyze)` says 4.965 ms while the pass spends 13 s and truncates at `scanned=0`), so a
+      future edit that drops the declaration silently puts ~7.5 MB of jsonb parse back on the leg that
+      is already over budget. A guard on the call shape is what keeps that from being invisible.
+      */
+      expect(options, `${label} must declare which wide columns a release decision reads`).toContain("fields: SWEEP_READ_FIELDS");
     });
   }
+
+  /*
+  FNXC:HoldReleaseReadFields 2026-11-26-17:27 (RUFU-1207):
+  The declaration is only honest if the members are exactly what the pass reads. Assert both halves:
+  the named set, and the absence of any read of a column the declaration drops. Adding a consumer of
+  `.summary` / `.comments` / `.attachments` to this file without widening the declaration would hand it
+  `undefined` and change a release decision silently — this test is the door.
+  */
+  it("the hold-release declaration names exactly the wide fields the pass reads", () => {
+    const src = readFileSync(SRC("execution/hold-release.ts"), "utf8");
+    const declared = src.match(/const SWEEP_READ_FIELDS = \[([\s\S]*?)\]/);
+    expect(declared, "the hold-release pass must keep its declared read-set").not.toBeNull();
+    const members = [...declared![1].matchAll(/"([a-zA-Z]+)"/g)].map((match) => match[1]).sort();
+    expect(members).toEqual(["description", "source", "steps", "workflowStepResults"]);
+    for (const dropped of ["summary", "comments", "steeringComments", "attachments"]) {
+      expect(src, `the pass must not read .${dropped} while its declaration drops it`).not.toContain(`task.${dropped}`);
+    }
+  });
 
   it("the retention reason for merge eligibility really is a log-content read", () => {
     // Guarding the guard: the reason project-engine keeps `log` is `hasAutoHealableVerificationBufferFailure`
