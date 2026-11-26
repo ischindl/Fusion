@@ -64,6 +64,47 @@ export interface DatabaseEngineClaimHolder {
   /** The owner that holds the lease: `pid:<pid>:<role>`, the same string the lock row stores. */
   readonly ownerTaskId: string;
   readonly expiresAt: string;
+  /**
+   * What the pid inside `ownerTaskId` measured as when this refusal was formed. Absent means the outcome
+   * was built by a caller that never probed — never "it is not a process".
+   */
+  readonly liveness?: DatabaseEngineClaimHolderLiveness;
+}
+
+/**
+ * What a liveness probe can honestly answer about the pid a lease names.
+ *
+ * `unknown` is a third answer, not a hedge: `process.kill(pid, 0)` cannot tell "no such process" from
+ * "this process may not ask", and an unknown must keep the refusal standing rather than round down to
+ * `dead` — taking a lease from a live owner is the exact two-schedulers failure the claim prevents.
+ */
+export type DatabaseEngineClaimHolderLiveness = "alive" | "dead" | "unknown";
+
+/** The pid a lease owner string names, or null when the owner is not a `pid:<pid>:<role>` shape. */
+export function parseDatabaseEngineClaimHolderPid(ownerTaskId?: string | null): number | null {
+  const match = ownerTaskId ? /^pid:(\d+):([a-z-]+)$/.exec(ownerTaskId) : null;
+  if (!match) return null;
+  const pid = Number(match[1]);
+  return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+}
+
+/**
+ * Is the process this lease names still running? Signal 0 asks without touching it.
+ *
+ * `EPERM` counts as alive — the process exists and only our permission to signal it is missing. Any other
+ * failure answers `unknown` and keeps the refusal.
+ */
+export function probeProcessLiveness(pid: number): DatabaseEngineClaimHolderLiveness {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return "unknown";
+  try {
+    process.kill(pid, 0);
+    return "alive";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ESRCH") return "dead";
+    if (code === "EPERM") return "alive";
+    return "unknown";
+  }
 }
 
 export interface DatabaseEngineClaimOutcome {
@@ -166,6 +207,15 @@ export interface ClaimDatabaseEngineExecutionInput {
   retryIntervalMs?: number;
   host?: DatabaseEngineClaimHost;
   log?: (message: string) => void;
+  /**
+   * Liveness probe over a lease holder's pid; production is `probeProcessLiveness`.
+   *
+   * FNXC:DatabaseEngineClaim 2026-11-26-17:02 (RUFU-1220):
+   * Injectable so a test names the scenario instead of depending on whether pid 4242 happens to exist on
+   * the machine running the suite — a liveness verdict carried over from the host clock is exactly the
+   * flake this seam refuses.
+   */
+  probeHolderLiveness?: (pid: number) => DatabaseEngineClaimHolderLiveness;
 }
 
 /**
@@ -203,6 +253,26 @@ export async function claimDatabaseEngineExecution(
   let acquired: { acquired: boolean; conflicts: readonly SymbolLockConflict[] };
   const deadline = Date.now() + Math.max(0, input.retryWindowMs ?? 0);
   const retryIntervalMs = input.retryIntervalMs ?? 500;
+  const probeLiveness = input.probeHolderLiveness ?? probeProcessLiveness;
+  /*
+  FNXC:DatabaseEngineClaim 2026-11-26-17:02 (RUFU-1220):
+  A lease whose named pid is PROVEN DEAD is reclaimed on the spot, once, instead of being waited out.
+
+  Measured 2026-11-26: a `fn serve` (pid 2367910) stopped cleanly at 17:30:14 without releasing its claim,
+  and five successor boots between 17:30:19 and 17:31:05 were each refused with "pid 2367910 (a running
+  `fn serve`) holds the engine claim … expires in ~67s". Engine outage: 17:30:14 → 17:32:42. The guard
+  asserted a fact it had never measured — by the last refusal the holder had been dead for two minutes —
+  and the TTL was its only recovery mechanism, so every shutdown that fails to release costs a full lease
+  plus a start-limit burn against the unit.
+
+  Liveness is sound here where a pid-based timeout generally is not: a live holder's own pid is by
+  definition alive, so pid recycling measures `alive` and keeps the refusal. The reclaim deletes only the
+  row whose owner string matches the dead holder (`releaseSymbolLocksAsync` is owner-scoped), so a live
+  engine that has since retaken the symbol can never lose its lease through this path.
+
+  One attempt per claim, and `unknown` is not an invitation to guess.
+  */
+  let deadHolderReclaimAttempted = false;
   for (;;) {
     try {
       acquired = await host.acquire(input.store, symbol, owner, leaseMs);
@@ -212,7 +282,23 @@ export async function claimDatabaseEngineExecution(
       log(`database engine claim unavailable (lease backend failed: ${error instanceof Error ? error.message : String(error)})`);
       return { disposition: "unavailable", symbol, release: noop };
     }
-    if (acquired.acquired || Date.now() >= deadline) break;
+    if (acquired.acquired) break;
+
+    const blockedBy = acquired.conflicts[0];
+    const blockedPid = parseDatabaseEngineClaimHolderPid(blockedBy?.ownerTaskId);
+    if (!deadHolderReclaimAttempted && blockedPid !== null && probeLiveness(blockedPid) === "dead") {
+      deadHolderReclaimAttempted = true;
+      try {
+        await host.release(input.store, symbol, blockedBy!.ownerTaskId);
+        log(`database engine claim reclaimed from a dead holder (pid ${blockedPid}); its process is gone, so its lease does not wait out its TTL`);
+      } catch (error) {
+        // A reclaim that cannot be written leaves the pre-existing verdict — budget included — standing.
+        log(`database engine claim dead-holder reclaim failed (the lease expires on its own): ${error instanceof Error ? error.message : String(error)}`);
+      }
+      continue;
+    }
+
+    if (Date.now() >= deadline) break;
     await new Promise((resolve) => {
       const timer = setTimeout(resolve, retryIntervalMs);
       timer.unref?.();
@@ -221,8 +307,13 @@ export async function claimDatabaseEngineExecution(
 
   if (!acquired.acquired) {
     const conflict = acquired.conflicts[0];
+    const conflictPid = parseDatabaseEngineClaimHolderPid(conflict?.ownerTaskId);
     const holder: DatabaseEngineClaimHolder | undefined = conflict
-      ? { ownerTaskId: conflict.ownerTaskId, expiresAt: conflict.expiresAt }
+      ? {
+          ownerTaskId: conflict.ownerTaskId,
+          expiresAt: conflict.expiresAt,
+          liveness: conflictPid === null ? "unknown" : probeLiveness(conflictPid),
+        }
       : undefined;
     return {
       disposition: "refused",
@@ -268,8 +359,19 @@ export function formatDatabaseEngineClaimRefusalMessage(input: {
   */
   const owner = input.holder?.ownerTaskId ?? null;
   const ownerMatch = owner ? /^pid:(\d+):([a-z-]+)$/.exec(owner) : null;
+  /*
+  FNXC:DatabaseEngineClaim 2026-11-26-17:02 (RUFU-1220):
+  "a running `fn serve`" was printed from the lease row alone, which is how a holder that had already
+  exited cleanly was described as running while its dead lease refused five boots. The sentence now states
+  what the guard measured, and says so when it could not measure.
+  */
+  const holderRoleText = ownerMatch ? `\`fn ${ownerMatch[2]}\`` : "process";
   const holderText = ownerMatch
-    ? `pid ${ownerMatch[1]} (a running \`fn ${ownerMatch[2]}\`) holds the engine claim for it`
+    ? input.holder?.liveness === "alive"
+      ? `pid ${ownerMatch[1]} (a running ${holderRoleText}) holds the engine claim for it`
+      : input.holder?.liveness === "dead"
+        ? `pid ${ownerMatch[1]} (a ${holderRoleText} that has already exited, whose lease outlived it and whose reclaim this launch could not complete) holds the engine claim for it`
+        : `pid ${ownerMatch[1]} (a ${holderRoleText} whose liveness this launch could not prove) holds the engine claim for it`
     : owner
       ? `process "${owner}" holds the engine claim for it`
       : "another live process holds the engine claim for it";

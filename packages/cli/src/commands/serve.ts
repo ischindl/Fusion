@@ -663,7 +663,10 @@ export async function runServe(
       console.error(`[serve] --project "${opts.project}" did not match any registered project`);
       // FNXC:DatabaseEngineClaim 2026-11-24-13:58 (RUFU-1166, code-review P0): hand the lease back before any
       // hard exit - `process.exit` runs no teardown, and a lease left `held` refuses the corrected relaunch.
-      await engineClaimGuard?.release().catch(() => undefined);
+      // A swallowed release is how a clean exit becomes a 90-second outage: name it, do not hide it.
+      await engineClaimGuard?.release().catch((releaseError: unknown) => {
+        console.warn(`[serve] database engine claim release failed: ${releaseError instanceof Error ? releaseError.message : String(releaseError)}`);
+      });
       process.exit(1);
       return null;
     }
@@ -699,7 +702,11 @@ export async function runServe(
     console.error("[serve] No engines started — registry empty or all engines failed to start. Exiting.");
     // FNXC:DatabaseEngineClaim 2026-11-24-13:58 (RUFU-1166, code-review P0): see the release above; a boot
     // that never got its lanes must still not leave a 90 s lease standing between it and its retry.
-    await engineClaimGuard?.release().catch(() => undefined);
+    // FNXC:DatabaseEngineClaim 2026-11-26-17:02 (RUFU-1220): the failure is logged, never swallowed — a
+    // release that silently failed is indistinguishable from one that never ran, and both cost a TTL.
+    await engineClaimGuard?.release().catch((releaseError: unknown) => {
+      console.warn(`[serve] database engine claim release failed: ${releaseError instanceof Error ? releaseError.message : String(releaseError)}`);
+    });
     process.exit(1);
     return;
   }
@@ -1430,6 +1437,27 @@ export async function runServe(
     }
 
     /*
+    FNXC:DatabaseEngineClaim 2026-11-26-17:02 (RUFU-1220):
+    The claim is released as the FIRST awaited step of shutdown, ahead of every teardown that can be slow
+    or can die. The lease is a 90-second row in the shared store and the only thing that shortens it is this
+    handle, so wherever the release sits in the chain is how long a successor must wait to be admitted.
+
+    Measured on this host, 2026-11-26: `fn serve` pid 2367910 accepted the stop at 17:30:12, printed its
+    active-handle line, exited `code=0` at 17:30:14 — and its claim survived it. Five successor engine boots
+    between 17:30:19 and 17:31:05 were each refused with `pid 2367910 (a running \`fn serve\`) holds the
+    engine claim … expires in ~67s`, and the engine stayed down 17:30:14 → 17:32:42. Nothing logged a
+    release failure, so the release never ran: the awaited step in front of it truncated the chain and the
+    process was gone before this line. `fn daemon` already releases first for exactly this reason
+    (`__tests__/daemon.test.ts` asserts `["claim-release", "engine-stop"]`); serve was the remaining lane.
+
+    Ordering is the assertion, not the call: a failed release stays a warning (best-effort, idempotent) so it
+    can never abort the rest of shutdown, and the lease TTL stays the backstop it already is.
+    */
+    await engineClaimGuard?.release().catch((error: unknown) => {
+      console.warn(`[serve] database engine claim release failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+
+    /*
     FNXC:HybridExecutorBoot 2026-09-26-02:26:
     RUFU-322: serve has no shutdown-step timeout wrapper (unlike dashboard's `timeShutdownStep`), so the
     bound on waiting for an in-flight project boot lives inside `HybridExecutor.shutdown()`
@@ -1441,9 +1469,6 @@ export async function runServe(
     });
 
     // Stop all project engines uniformly
-    await engineClaimGuard?.release().catch((error: unknown) => {
-      console.warn(`[serve] database engine claim release failed: ${error instanceof Error ? error.message : String(error)}`);
-    });
     await engineManager.stopAll().catch((error) => {
       console.warn(`[serve] Engine shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
     });

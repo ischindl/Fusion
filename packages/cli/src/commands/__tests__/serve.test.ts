@@ -728,11 +728,35 @@ resolveCliPackageVersionInfo: vi.fn(() => ({ version: "0.0.0-test", isUnresolved
   registerGithubTrackingHook: vi.fn(),
 }));
 
+/*
+FNXC:DatabaseEngineClaim 2026-11-26-17:02 (RUFU-1220):
+serve answers the one-engine-per-database claim at boot and holds a 90-second lease row in the shared
+store. The P1 defect was never a missing release call — it was where that call sat: behind the awaited
+teardown steps, so a shutdown truncated before it left the lease standing and the successor was refused
+until the TTL expired (measured 2026-11-26: pid 2367910 exited `code=0` at 17:30:14, five boots refused
+with `expires in ~67s`, engine down until 17:32:42). The shared `teardownSequence` is therefore the
+assertion: ordering, not the call.
+*/
+const { claimEngineExecutionMock, engineClaimReleaseMock, teardownSequence } = vi.hoisted(() => {
+  const sequence: string[] = [];
+  const release = vi.fn(async () => { sequence.push("claim-release"); });
+  return {
+    teardownSequence: sequence,
+    engineClaimReleaseMock: release,
+    claimEngineExecutionMock: vi.fn(async () => ({
+      disposition: "claimed",
+      symbol: "fusion:database-engine:test",
+      release,
+    })),
+  };
+});
+
 vi.mock("@fusion/engine", async (importOriginal) => {
   const { createCliEngineMock } = await import("../../test/mockCoreEngine");
   return createCliEngineMock(() => importOriginal<typeof import("@fusion/engine")>(), {
     createFusionAuthStorage: vi.fn(() => mocks.authStorage),
     createFusionModelRegistry: mocks.createFusionModelRegistryMock,
+    claimDatabaseEngineExecution: claimEngineExecutionMock,
     ProjectEngine: mocks.projectEngineCtor,
     ProjectEngineManager: vi.fn().mockImplementation(function (centralCore: any, options: any) {
     const engines = new Map<string, any>();
@@ -790,6 +814,7 @@ vi.mock("@fusion/engine", async (importOriginal) => {
       has: vi.fn((id: string) => engines.has(id) || starting.has(id)),
       ensureEngine: vi.fn(async (id: string) => ensureEngine(id)),
       stopAll: vi.fn(async () => {
+        teardownSequence.push("engine-stop");
         for (const engine of engines.values()) await engine.stop();
         engines.clear();
         starting.clear();
@@ -1250,6 +1275,61 @@ describe("runServe", () => {
     expect(listenCall.server.close).toHaveBeenCalledTimes(1);
     expect(mocks.taskStores[0].close).not.toHaveBeenCalled();
     expect(mocks.backendShutdowns[0]).toHaveBeenCalledTimes(1);
+  });
+
+  /*
+  FNXC:DatabaseEngineClaim 2026-11-26-17:02 (RUFU-1220):
+  The lease is a row with a 90-second expiry and the only thing that shortens it is the handle the guard
+  returns, so wherever the release sits in the shutdown chain is how long a successor must wait before it
+  is admitted. Measured on this host: `fn serve` pid 2367910 accepted the stop at 17:30:12, printed its
+  active-handle line, exited `code=0` at 17:30:14 — and the release, which sat behind the awaited hybrid-executor
+  step, never ran. Five successor boots between 17:30:19 and 17:31:05 exited 87 naming that dead pid as
+  running, and the engine stayed down until 17:32:42.
+
+  So the assertion is ORDERING, and it is asserted against the step that can hang: a release that only
+  exists when the steps behind it complete is not a release.
+  */
+  it("hands the database engine claim back before any teardown step that can be slow or die", async () => {
+    teardownSequence.length = 0;
+    await runServe(4040, {});
+    expect(claimEngineExecutionMock).toHaveBeenCalledTimes(1);
+    expect(engineClaimReleaseMock).not.toHaveBeenCalled();
+
+    await triggerSignal("SIGTERM");
+
+    expect(engineClaimReleaseMock).toHaveBeenCalledTimes(1);
+    expect(teardownSequence[0]).toBe("claim-release");
+    expect(teardownSequence).toContain("engine-stop");
+    expect(teardownSequence.indexOf("claim-release"))
+      .toBeLessThan(teardownSequence.indexOf("engine-stop"));
+  });
+
+  it("releases the claim when the engine-manager teardown never finishes", async () => {
+    // The shape the ordering exists for: the step behind the release hangs and the process dies there.
+    // Under the old sequence the lease survived such an exit and the successor paid the full TTL.
+    teardownSequence.length = 0;
+    await runServe(4040, {});
+    const { ProjectEngineManager } = await import("@fusion/engine");
+    const manager = vi.mocked(ProjectEngineManager).mock.results[0]?.value;
+    expect(manager).toBeDefined();
+    manager.stopAll.mockImplementationOnce(() => new Promise(() => {}));
+
+    await triggerSignal("SIGTERM");
+
+    expect(teardownSequence).toContain("claim-release");
+    expect(teardownSequence[0]).toBe("claim-release");
+  });
+
+  it("names a failed claim release instead of swallowing it", async () => {
+    // A silent release failure is indistinguishable from a release that never ran, and both cost a TTL:
+    // every serve release site now logs, so `journalctl` answers which one it was.
+    engineClaimReleaseMock.mockRejectedValueOnce(new Error("pool closed"));
+    await runServe(4040, {});
+
+    await triggerSignal("SIGTERM");
+
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("database engine claim release failed"));
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("pool closed"));
   });
 
   it("enables HybridExecutor when env override is set and shuts it down before engine stop", async () => {

@@ -6,6 +6,7 @@ import {
   databaseEngineClaimSymbol,
   describeDatabaseEngineIdentity,
   formatDatabaseEngineClaimRefusalMessage,
+  parseDatabaseEngineClaimHolderPid,
   type DatabaseEngineClaimHost,
 } from "@fusion/engine";
 
@@ -67,6 +68,9 @@ describe("claimDatabaseEngineExecution", () => {
     const host = stubHost("held");
     const outcome = await claimDatabaseEngineExecution({
       store: durableStore, identity: "127.0.0.1:5432/fusion", role: "dashboard", host,
+      // The scenario is a LIVE owner. The liveness verdict is named here rather than inherited from
+      // whether pid 4242 happens to exist on the machine running the suite (RUFU-1220).
+      probeHolderLiveness: () => "alive",
     });
     expect(outcome.disposition).toBe("refused");
     expect(outcome.holder?.ownerTaskId).toBe("pid:4242:dashboard");
@@ -111,6 +115,8 @@ describe("claimDatabaseEngineExecution", () => {
     const outcome = await claimDatabaseEngineExecution({
       store: durableStore, identity: "127.0.0.1:5432/fusion", role: "dashboard", host,
       retryWindowMs: 250, retryIntervalMs: 50,
+      // The predecessor this window exists for is exiting, not gone: its liveness stays asserted.
+      probeHolderLiveness: () => "alive",
     });
     // The respawn child may find the lease still held by the process exiting in its favour; past the
     // window the refusal stands, because a lease that outlives 10s belongs to a process that is not dying.
@@ -126,6 +132,103 @@ describe("claimDatabaseEngineExecution", () => {
   expiry, so a released claim must be admitted immediately, not after the TTL: a restart of a
   cleanly-stopped process is the common case, not the exception.
   */
+  /*
+  FNXC:DatabaseEngineClaim 2026-11-26-17:02 (RUFU-1220):
+  The TTL is a backstop, not the only recovery. Measured 2026-11-26: `fn serve` pid 2367910 exited cleanly
+  at 17:30:14 without releasing, and five successors were refused until 17:31:05 with "pid 2367910 (a running
+  `fn serve`) holds the engine claim" while the engine stayed down 17:30:14 → 17:32:42. A lease whose named
+  pid is proven dead is therefore reclaimed on the spot, because a live holder's own pid is by definition
+  alive and no recycling can fake that verdict.
+  */
+  it("reclaims a lease whose holder pid is proven dead instead of waiting out the TTL", async () => {
+    const released: string[] = [];
+    let holder: string | null = "pid:4242:serve";
+    const host: DatabaseEngineClaimHost = {
+      async acquire() {
+        return holder
+          ? { acquired: false, conflicts: [{ symbolKey: "x", ownerTaskId: holder, expiresAt: new Date(Date.now() + 60_000).toISOString() }] }
+          : { acquired: true, conflicts: [] };
+      },
+      async renew() { return true; },
+      async release(_store, _symbol, owner) { released.push(owner); holder = null; },
+    };
+    const logs: string[] = [];
+    const outcome = await claimDatabaseEngineExecution({
+      store: durableStore, identity: "127.0.0.1:5432/fusion", role: "serve", host,
+      probeHolderLiveness: (pid) => (pid === 4242 ? "dead" : "alive"),
+      log: (message) => logs.push(message),
+    });
+
+    expect(outcome.disposition).toBe("claimed");
+    // Only the dead holder's own row is released — the reclaim is owner-scoped, never symbol-wide.
+    expect(released).toEqual(["pid:4242:serve"]);
+    expect(logs.join("\n")).toContain("reclaimed from a dead holder");
+    expect(logs.join("\n")).toContain("4242");
+    await outcome.release();
+  });
+
+  it("attempts the dead-holder reclaim once, so a lease that survives it stays a refusal", async () => {
+    let acquireCalls = 0;
+    let releaseCalls = 0;
+    // The row refuses to go away: the reclaim is attempted, fails to free anything, and the refusal stands.
+    const host: DatabaseEngineClaimHost = {
+      async acquire() {
+        acquireCalls += 1;
+        return { acquired: false, conflicts: [{ symbolKey: "x", ownerTaskId: "pid:4242:serve", expiresAt: new Date(Date.now() + 60_000).toISOString() }] };
+      },
+      async renew() { return true; },
+      async release() { releaseCalls += 1; },
+    };
+    const outcome = await claimDatabaseEngineExecution({
+      store: durableStore, identity: "127.0.0.1:5432/fusion", role: "serve", host,
+      probeHolderLiveness: () => "dead",
+    });
+    expect(outcome.disposition).toBe("refused");
+    expect(releaseCalls).toBe(1);
+    expect(acquireCalls).toBe(2);
+    expect(outcome.holder?.liveness).toBe("dead");
+  });
+
+  it("keeps the refusal when it cannot prove the holder dead, rather than guessing a lease away", async () => {
+    const host = stubHost("held");
+    const outcome = await claimDatabaseEngineExecution({
+      store: durableStore, identity: "127.0.0.1:5432/fusion", role: "dashboard", host,
+      // EPERM-shaped: the process exists, only the probe's permission is missing. Guessing `dead` here is
+      // what would boot a second scheduler beside a live one.
+      probeHolderLiveness: () => "unknown",
+    });
+    expect(outcome.disposition).toBe("refused");
+    expect(outcome.holder?.liveness).toBe("unknown");
+    expect(host.releaseCalls).toBe(0);
+  });
+
+  it("says what it measured about the holder, instead of calling a dead pid running", () => {
+    const expiresAt = new Date(Date.now() + 30_000).toISOString();
+    const alive = formatDatabaseEngineClaimRefusalMessage({
+      identityLabel: "host:5432/fusion", holder: { ownerTaskId: "pid:4242:serve", expiresAt, liveness: "alive" },
+    });
+    expect(alive).toContain("a running `fn serve`");
+
+    const unproven = formatDatabaseEngineClaimRefusalMessage({
+      identityLabel: "host:5432/fusion", holder: { ownerTaskId: "pid:4242:serve", expiresAt, liveness: "unknown" },
+    });
+    expect(unproven).toContain("could not prove");
+    expect(unproven).not.toContain("a running");
+
+    const dead = formatDatabaseEngineClaimRefusalMessage({
+      identityLabel: "host:5432/fusion", holder: { ownerTaskId: "pid:4242:serve", expiresAt, liveness: "dead" },
+    });
+    expect(dead).toContain("already exited");
+    expect(dead).not.toContain("a running");
+  });
+
+  it("parses only a pid-shaped lease owner, so an unowned row is never read as a dead process", () => {
+    expect(parseDatabaseEngineClaimHolderPid("pid:4242:dashboard")).toBe(4242);
+    expect(parseDatabaseEngineClaimHolderPid("legacy-owner")).toBeNull();
+    expect(parseDatabaseEngineClaimHolderPid("pid:0:serve")).toBeNull();
+    expect(parseDatabaseEngineClaimHolderPid(null)).toBeNull();
+  });
+
   it("admits the next claimant as soon as the holder releases, not when its lease would expire", async () => {
     // A host that models the row: one holder at a time, freed only by release().
     let heldBy: string | null = null;
