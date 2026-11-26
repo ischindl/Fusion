@@ -470,10 +470,48 @@ describe("hold-release sweep evaluate attribution (RUFU-209)", () => {
     expect(printed).toHaveLength(1);
     expect(printed[0]!).toContain("budget-truncated unevaluated=0");
     expect(printed[0]!).toContain(
-      "(release-config=0ms, dependency=0ms, readiness=0ms, issue-release=0ms, prompt=0ms, unplanned=0ms, workitem=0ms, handoff=0ms, slot=0ms, unattributed=0ms)",
+      "(candidate-filter=0ms, armed-read=0ms, order-build=0ms, release-config=0ms, dependency=0ms, readiness=0ms, issue-release=0ms, prompt=0ms, unplanned=0ms, workitem=0ms, handoff=0ms, slot=0ms, unattributed=0ms)",
     );
     expect(printed[0]!).toContain("reads(settings=1");
     expect(board.fsPromptReads()).toBe(0);
     expect(board.store.getSettings).toHaveBeenCalledTimes(1);
+  });
+
+  /*
+  FNXC:HoldReleasePreambleAttribution 2026-11-26-19:19 (RUFU-1207):
+  The production measurement this test exists for:
+
+      Hold-release sweep: project=proj_9326d74a133b421a: 213220ms (prefetch 1779ms, ir-resolve 7ms,
+      evaluate 211434ms over 1012 tasks (release-config=6ms, …, slot=4918ms), unattributed=198473ms)
+
+  `heldCandidates=3` proves only three cards ever reached a release decision, so 198 s of zero-named time
+  was the once-per-pass preparation over the whole board - the candidate list, the armed-continuation read,
+  the starvation deficits, the fairness-queue prune/window and the order sort. A bucket that is DECLARED
+  but never recorded would satisfy a field-list assertion and still leave the residual anonymous, so this
+  asserts both halves: each preamble leg records real time, and the whole list reconciles to `evaluate`.
+  */
+  it("charges the whole-board preparation to named preamble legs, so the residual cannot hide it", async () => {
+    const board = await makeBoardStore(buildBigBoard());
+    const lines = captureLogLines();
+    await runHoldReleaseSweep(board.store, {
+      now: monotonicMsClock(),
+      reserveSlot: board.reserveSlot,
+      isTaskActive: () => false,
+    });
+
+    const line = summaries(lines)[0]!;
+    const phaseList = /\(([^)]*unattributed=\d+ms)\)/.exec(line);
+    expect(phaseList, line).not.toBeNull();
+    const byName = new Map([...phaseList![1]!.matchAll(/([a-z-]+)=(\d+)ms/g)].map(([, name, ms]) => [name, Number(ms)] as const));
+
+    // Recorded, not merely printed: under the 1 ms clock a leg that ran records at least one tick.
+    for (const leg of ["candidate-filter", "armed-read", "order-build"]) {
+      expect(byName.get(leg), `${leg} missing from ${phaseList![1]}`).toBeGreaterThan(0);
+    }
+
+    // Reconciliation: the named list plus the residual IS the evaluate figure.
+    const evaluateMs = Number(/evaluate (\d+)ms/.exec(line)![1]);
+    const namedSum = [...byName.entries()].reduce((sum, [name, ms]) => (name === "unattributed" ? sum : sum + ms), 0);
+    expect(namedSum + byName.get("unattributed")).toBe(evaluateMs);
   });
 });

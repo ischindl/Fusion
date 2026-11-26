@@ -1973,7 +1973,21 @@ export async function runHoldReleaseSweep(
     nested buckets already claimed, so the listed values plus `unattributed` reconcile to
     `evaluate` — `unattributed` is the honest residual, never a hidden slice.
     */
-    const PHASE_ORDER = ["release-config", "dependency", "readiness", "issue-release", "prompt", "unplanned", "workitem", "handoff", "slot"] as const;
+    /*
+    FNXC:HoldReleasePreambleAttribution 2026-11-26-19:19 (RUFU-1207):
+    The three preamble legs are now named because the residual became the whole story. Measured on
+    proj_9326d74a133b421a after the read-set fix landed and the pass started scanning for real:
+
+        evaluate 211434ms over 1012 tasks (release-config=6ms, … slot=4918ms), unattributed=198473ms
+
+    198 s of a 211 s pass had no name, and the named buckets say why: `heldCandidates=3` means only three
+    cards ever reached `release-config`, so the pass was NOT spending its time on release decisions at all -
+    it was spending it on the per-pass preparation that runs once over the whole board before the candidate
+    loop: building the candidate id list, reading armed continuations for ~1 000 ids, collecting starvation
+    deficits, pruning/windowing the fairness queue and sorting the order. `unattributed` stays the honest
+    residual; these three names exist so the next cut is decidable from one log line instead of from a guess.
+    */
+    const PHASE_ORDER = ["candidate-filter", "armed-read", "order-build", "release-config", "dependency", "readiness", "issue-release", "prompt", "unplanned", "workitem", "handoff", "slot"] as const;
     /*
     FNXC:HoldReleaseSlotAttribution 2026-10-16-17:19 (RUFU-698 Step 1):
     Printed as its OWN group after the reconciling parenthesis, never inside it: the existing
@@ -2204,7 +2218,6 @@ export async function runHoldReleaseSweep(
     degrade-to-default fail-soft and its per-card retry are untouched. Charged to `irResolveMs`, the same
     bucket as before, so a regression here shows up on the same token operators already read.
     */
-    const irPrefetchStartedMs = deps.now();
     /*
     FNXC:HoldReleaseArmedPriority 2026-11-21-04:05 (RUFU-807 Step 2):
     Hoisted out of the `expired()` guard because a SECOND consumer needs the exact same list: the armed
@@ -2212,10 +2225,20 @@ export async function runHoldReleaseSweep(
     can never disagree about who this pass was going to evaluate — a paused, backed-off, or premise-parked
     card draws no IR read (RUFU-246) and claims no armed slot either, which is what keeps the armed
     partition from spending its guaranteed budget on cards the loop would `continue` past anyway.
+
+    FNXC:HoldReleasePreambleAttribution 2026-11-26-19:19 (RUFU-1207):
+    The candidate filter used to sit inside the `ir-resolve` window, so its CPU cost over the whole board
+    was charged to a token that names IR resolution - a second inaccuracy of the same kind that left
+    198 473 ms of a 211 434 ms pass in `unattributed`. It is now its own bucket and the IR window starts
+    after it, so `ir-resolve` means only the IR prefetch it actually performs.
     */
-    const sweepCandidateIds = allTasks
-      .filter((task) => !sweepSkipsCardBeforeIrResolution(task, deps.now()))
-      .map((task) => task.id);
+    const sweepCandidateIds = await pass.time(
+      "candidate-filter",
+      async () => allTasks
+        .filter((task) => !sweepSkipsCardBeforeIrResolution(task, deps.now()))
+        .map((task) => task.id),
+    );
+    const irPrefetchStartedMs = deps.now();
     if (!expired() && sweepCandidateIds.length > 0) {
       // `resolverStore` is the sweep's counting facade, so the definition reads this performs land in
       // `reads(definitions=…)` rather than vanishing from the tally. No `definitionReadTally` is passed:
@@ -2242,13 +2265,46 @@ export async function runHoldReleaseSweep(
     dispatcher and board ordering cannot drift; retain allTasks as the occupancy
     and dependency snapshot rather than changing the global listTasks order.
     */
-    const armedIds = await readArmedContinuationTaskIds(store, sweepCandidateIds, expired());
+    const armedIds = await pass.net("armed-read", () => readArmedContinuationTaskIds(store, sweepCandidateIds, expired()));
+    /*
+    FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 1):
+    The non-armed window a pass competes at the front of is the HEAD of this project's fairness queue, not
+    a copy of last pass's truncated tail. `prune` runs against the candidate set this pass already
+    computed - the same authority `readArmedContinuationTaskIds` uses two lines above - because a card that
+    left the board cannot be evaluated and must not hold a head slot; `window` then reads the head run
+    without consuming it, so the queue only advances on `evaluatedTaskIds` after the loop. The window size
+    stays `MAX_ROTATED_DEFERRED_IDS`; the population behind it is bounded by the queue's own, larger
+    ceiling, which is the difference between "carried in order to a later pass" and "never reaches the
+    front".
+
+    FNXC:HoldReleasePreambleAttribution 2026-11-26-19:19 (RUFU-1207):
+    Declared here, outside the timed closure, because the queue outlives the ordering: the post-loop
+    `consume`/`deferRemaining`/`enqueue`/`waitingToAnnounce` sites below all read this same object.
+    */
+    const queue = releaseQueueFor(projectKey);
     /*
     FNXC:HoldReleaseArmedPriority 2026-11-22-22:25 (RUFU-1167):
     Taken from the candidate rows this pass already holds, before the order is built, so the deficit read
     cannot spend the sweep's budget: it performs no query and no awaits.
     */
-    const starvationDeficits = collectStarvationDeficits(allTasks);
+    /*
+    FNXC:HoldReleasePreambleAttribution 2026-11-26-19:19 (RUFU-1207):
+    Moved inside the `order-build` window. RUFU-1167's requirement was that the deficit read performs no
+    query and no await and is taken from rows this pass already holds before the order is built; all three
+    hold verbatim inside the closure, which calls no store and awaits nothing - the only change is that the
+    time it costs is now charged to a named bucket instead of to `unattributed`.
+    */
+    const evaluationOrder = await pass.net("order-build", () => {
+      const starvationDeficits = collectStarvationDeficits(allTasks);
+      queue.prune(sweepCandidateIds);
+      return orderTasksForReleaseEvaluation(
+        sortTasksByQueueOrder(allTasks),
+        armedIds,
+        armedDeferredTailsByProject.get(projectKey),
+        queue.window(MAX_ROTATED_DEFERRED_IDS),
+        starvationDeficits,
+      );
+    });
     /*
     FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 1):
     The non-armed window a pass competes at the front of is the HEAD of this project's fairness queue, not
@@ -2260,15 +2316,6 @@ export async function runHoldReleaseSweep(
     ceiling, which is the difference between "carried in order to a later pass" and "never reaches the
     front".
     */
-    const queue = releaseQueueFor(projectKey);
-    queue.prune(sweepCandidateIds);
-    const evaluationOrder = orderTasksForReleaseEvaluation(
-      sortTasksByQueueOrder(allTasks),
-      armedIds,
-      armedDeferredTailsByProject.get(projectKey),
-      queue.window(MAX_ROTATED_DEFERRED_IDS),
-      starvationDeficits,
-    );
     if (evaluationOrder.armedCount > 0) result.armedPriorityCount = evaluationOrder.armedCount;
     if (evaluationOrder.rotatedDeferredCount > 0) result.rotatedDeferredCount = evaluationOrder.rotatedDeferredCount;
     const tasksForReleaseEvaluation = evaluationOrder.tasks;

@@ -128,16 +128,21 @@ describe("hold-release sweep slot attribution (RUFU-698)", () => {
 
     /*
     Children are recorded as full wall windows and never enter `phases`, so the reconciling parenthesis
-    keeps RUFU-209's meaning byte-for-byte: the field set and its order are unchanged, and the listed
-    values plus `unattributed` still reconcile to `evaluate`.
+    keeps RUFU-209's meaning: the listed values plus `unattributed` still reconcile to `evaluate`.
+
+    FNXC:HoldReleasePreambleAttribution 2026-11-26-19:19 (RUFU-1207):
+    The field set grew by the three preamble legs (candidate-filter, armed-read, order-build), so this
+    assertion reads the buckets BY NAME instead of by position — a positional read made every field
+    addition to the contract a silent index shift in the test that exists to guard that contract.
     */
-    const reconcile = /\(release-config=(\d+)ms, dependency=(\d+)ms, readiness=(\d+)ms, issue-release=(\d+)ms, prompt=(\d+)ms, unplanned=(\d+)ms, workitem=(\d+)ms, handoff=(\d+)ms, slot=(\d+)ms, unattributed=(\d+)ms\)/.exec(line!);
-    expect(reconcile).not.toBeNull();
-    const numbers = reconcile!.slice(1).map(Number);
-    const slotMs = numbers[8]!;
-    const unattributedMs = numbers[9]!;
+    const phaseList = /\(([^)]*unattributed=\d+ms)\)/.exec(line!);
+    expect(phaseList).not.toBeNull();
+    const byName = new Map([...phaseList![1]!.matchAll(/([a-z-]+)=(\d+)ms/g)].map(([, name, ms]) => [name, Number(ms)] as const));
+    const slotMs = byName.get("slot")!;
+    const unattributedMs = byName.get("unattributed")!;
     const evaluateMs = Number(/evaluate (\d+)ms/.exec(line!)![1]);
-    expect(numbers.slice(0, 9).reduce((sum, ms) => sum + ms, 0) + unattributedMs).toBe(evaluateMs);
+    const namedSum = [...byName.entries()].reduce((sum, [name, ms]) => (name === "unattributed" ? sum : sum + ms), 0);
+    expect(namedSum + unattributedMs).toBe(evaluateMs);
     expect(slotMs).toBeGreaterThan(0);
     /*
     FNXC:HoldReleaseSlotResidual 2026-11-17-23:44 (RUFU-719 Step 1):

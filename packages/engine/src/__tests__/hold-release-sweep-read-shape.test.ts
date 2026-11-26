@@ -320,10 +320,16 @@ describe("hold-release sweep read shape (RUFU-202)", () => {
     // assertion encoding the pre-sync 5-field shape). Both fields are now named explicitly — the
     // guard keeps its bite: any EXTRA option still fails. `definitions: 0` is the invariant under
     // `derive: false`: the list performs no workflow-definition reads of its own.
+    //
+    // FNXC:HoldReleaseReadSet 2026-11-26-19:19 (RUFU-1207):
+    // `fields` is the closed read-set the pass declares (9c1aed5c5c). It is named here rather than
+    // wildcarded because this guard's whole value is that a silently WIDER read fails: the pass was
+    // shipping 43 MB of row text per pass (`summary` 3.4 MB, `comments` 3.7 MB) that it never reads.
     expect(listTasks).toHaveBeenCalledWith({
       includeArchived: false,
       derive: false,
       excludeLog: true,
+      fields: ["description", "steps", "source", "workflowStepResults"],
       selectionCache: expect.any(Map),
       selectionReadTally: { batched: 0, singles: 0 },
       irCache: expect.any(Map),
