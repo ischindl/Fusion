@@ -19,6 +19,17 @@
 -->
 - **Standing Rule: A Refusal Class Must Have an Owner, and the Doc Must Match the Code.** When a lane learns to refuse a card by name, the same change names the lane that can undo it, and the matcher consumes the SAME exported literal the producer writes — a repeated string on the matching side is a drift that silently orphans every parked card. When a sweep's behavior changes, its rows in `docs/self-healing-backward-move-audit.md` and `docs/architecture.md` change in the same commit: a stale "requeues to todo" or "workspace tasks are excluded" line is not merely wrong, it disguises a missing admission arm as a design decision. Recovery that stays in its lane writes no column, whatever an inherited outcome string says — the legacy `"requeue-todo"` name is not a destination.
 
+### Standing Rule: A Dependency May Not Point At A Card That Cannot Itself Run
+
+An edge onto a card whose every live continuation is `held` with no scheduled wake and no lease owner is not a wait — it is an **inherited deadlock**. The card is born blocked and, from the lane, looks exactly like work that will eventually run. That is how a board accumulates dust.
+
+- **Measured 2026-11-26T15:40Z on this board:** 216 live `task` work items are `held`, 212 of them with `retry_after` NULL and `lease_owner` NULL (oldest authored 2026-09-10), and 264 open cards were older than 14 days.
+- **Enforced at creation** by `assertNoImmovableCarrierDependency` (`packages/core/src/task-store/task-creation.ts`), called from BOTH create entry points, over the pure classifier `findImmovableCarrierDependencies` (`packages/core/src/task-store/errors.ts`), which refuses with `ImmovableCarrierDependencyError` naming the holder, its `blockedReason`, and the remedy. Wiring is proven by `packages/core/src/__tests__/postgres/store-immovable-carrier-dep.pg.test.ts`.
+- The classifier is deliberately narrow: a held row carrying a future `retry_after` WILL be re-polled, a held row with a `leaseOwner` HAS an owner, and **one** runnable/running row releases the whole carrier. A dependency with no live work item is allowed — absence of a row is not proof of a deadlock.
+- Admission **fails open** when the work-item read itself errors. A guard that turns a broken read into a refused card makes intake hostage to the store under repair.
+- The guard covers creation only. `task deps set` remains unguarded, and that is the honest scope: closing it means the same predicate on the update path, not a second opinion about what `held` means.
+- For the agent-side rule this encodes, see the closed-loop directive: *no new card may depend on a card whose live work item is `held` or which sits blocked in WIP.*
+
 ### Standing Rule: Prefer `main` For Direct Work; Use Worktrees For Branches
 
 Agents may implement and commit **directly on `main`** when the change belongs on main (docs/rules, small fixes the operator wants on main, operator explicitly said so, etc.).

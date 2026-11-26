@@ -7,7 +7,7 @@
  * instance as its first parameter and performs byte-identical work.
  */
 import {TaskStore, storeLog} from "../store.js";
-import {InvalidFileScopeError, SelfDefeatingDependencyError, detectSelfDefeatingDependency, TombstonedTaskResurrectionError} from "./errors.js";
+import {InvalidFileScopeError, ImmovableCarrierDependencyError, SelfDefeatingDependencyError, detectSelfDefeatingDependency, findImmovableCarrierDependencies, TombstonedTaskResurrectionError} from "./errors.js";
 import {and, eq, inArray, isNull, sql} from "drizzle-orm";
 import {mkdir, readFile, rename, rm} from "node:fs/promises";
 import {join} from "node:path";
@@ -289,6 +289,8 @@ export async function createTaskBackendImpl(store: TaskStore, input: TaskCreateI
         selfDefeatingDep.operandTaskId,
       );
     }
+
+    await assertNoImmovableCarrierDependency(store, input.title, input.dependencies ?? []);
 
     // Resolve settings (same logic as the SQLite path).
     let resolvedSettings = options?.settings;
@@ -1104,6 +1106,28 @@ export async function createTaskImpl(store: TaskStore, input: TaskCreateInput, o
     return store.createTaskBackend(input, options);
 }
 
+/*
+FNXC:DependencyAdmission 2026-11-26-16:05 (RUFU-1232):
+Both creation entry points (`createTaskImpl` and the reserved-id path) consult this ONE guard, because a
+dependency edge written by a lesser surface would recreate the deadlock the rule removes.
+
+Fail-open is deliberate and is the narrower choice: when the work-item read itself errors, intake stays
+possible and the edge is allowed. A guard that turns a broken read into a refused card would make
+dependency admission hostage to the same store that is already the thing under repair.
+*/
+async function assertNoImmovableCarrierDependency(
+  store: TaskStore,
+  title: string | undefined,
+  dependencies: readonly string[],
+): Promise<void> {
+  const dependencyIds = [...new Set(dependencies.map((dependencyId) => dependencyId.trim()).filter((dependencyId) => dependencyId.length > 0))];
+  if (dependencyIds.length === 0 || typeof store.listWorkflowWorkItemsForTasks !== "function") return;
+  const itemsByTaskId = await store.listWorkflowWorkItemsForTasks(dependencyIds, { kinds: ["task"] }).catch(() => null);
+  if (!itemsByTaskId) return;
+  const carriers = findImmovableCarrierDependencies(itemsByTaskId);
+  if (carriers.length > 0) throw new ImmovableCarrierDependencyError(title?.trim() ?? "", carriers);
+}
+
 export async function createTaskWithReservedIdImpl(store: TaskStore, input: TaskCreateInput, options: { taskId: string; createdAt?: string; updatedAt?: string; prompt?: string; applyDefaultWorkflowSteps?: boolean; invokeTaskCreatedHook?: boolean; ownershipExemption?: IntakeOwnershipExemption; },): Promise<Task> {
     // U8/R6: apply the reviewLevel creation-time preset (maps level -> enabledWorkflowSteps; explicit wins).
     input = applyReviewLevelPreset(input);
@@ -1119,6 +1143,8 @@ export async function createTaskWithReservedIdImpl(store: TaskStore, input: Task
         selfDefeatingDep.operandTaskId,
       );
     }
+
+    await assertNoImmovableCarrierDependency(store, input.title, input.dependencies ?? []);
 
     if (input.proposalClaimId) {
       /*

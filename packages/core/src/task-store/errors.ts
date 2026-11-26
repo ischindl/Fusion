@@ -175,6 +175,76 @@ export class SelfDefeatingDependencyError extends Error {
   }
 }
 
+/** The minimum live-work-item shape the immovable-carrier classifier reads. Extra columns are ignored. */
+export interface CarrierWorkItemShape {
+  state: string;
+  retryAfter?: string | number | null;
+  leaseOwner?: string | null;
+  blockedReason?: string | null;
+}
+
+/*
+FNXC:DependencyAdmission 2026-11-26-16:05 (RUFU-1232):
+An edge onto a card that cannot itself run is not a wait, it is an INHERITED DEADLOCK.
+
+Measured 2026-11-26T15:40Z in this project's own board: 216 live `task` work items sit `held`, 212 of them
+with `retry_after` NULL and `lease_owner` NULL — parked with no scheduled wake and no owner, the oldest
+authored 2026-09-10. A card filed against one of those is born blocked and is indistinguishable in the
+lane from work that will eventually run, which is how a board accumulates 264 cards older than 14 days.
+
+This fired on its own author: the card that exists to release orphaned file-scope holds was itself first
+filed with `dependencies: [RUFU-1043, RUFU-1035]`, both of which are `held` `plan-review` continuations. The
+edge had to be cleared by hand after the fact.
+
+The rule is deliberately narrower than "the blocker looks stuck": a held item that carries a future
+`retry_after` WILL be re-polled, and a held item with a live `leaseOwner` HAS an owner. Only a card whose
+EVERY live task continuation is held with no scheduled wake and no lease owner refuses, so one runnable or
+running row releases the whole carrier. Detection never runs on a guess about lane names or task status.
+*/
+export interface ImmovableCarrier {
+  taskId: string;
+  blockedReason: string | null;
+}
+
+/**
+ * Pure classifier over already-fetched live work items, so the admission decision is testable without a
+ * database and cannot drift from a prompt. Returns the carriers that refuse, in the order given.
+ */
+export function findImmovableCarrierDependencies(
+  itemsByTaskId: Iterable<readonly [string, readonly CarrierWorkItemShape[] | undefined]>,
+): ImmovableCarrier[] {
+  const carriers: ImmovableCarrier[] = [];
+  for (const [taskId, items] of itemsByTaskId) {
+    if (!items || items.length === 0) continue;
+    const everyRowParked = items.every((item) => (
+      item.state === "held"
+      && (item.retryAfter === null || item.retryAfter === undefined)
+      && (item.leaseOwner === null || item.leaseOwner === undefined)
+    ));
+    if (everyRowParked) {
+      carriers.push({ taskId, blockedReason: items[0]?.blockedReason ?? null });
+    }
+  }
+  return carriers;
+}
+
+/*
+FNXC:DependencyAdmission 2026-11-26-16:05 (RUFU-1232):
+The refusal names its own remedy, because the creator is the recovery owner and a refusal without a door is
+how a card gets created anyway and then dies blocked.
+*/
+export class ImmovableCarrierDependencyError extends Error {
+  readonly code = "IMMOVABLE_CARRIER_DEPENDENCY" as const;
+
+  constructor(readonly taskTitle: string, readonly carriers: readonly ImmovableCarrier[]) {
+    const named = carriers.map((carrier) => carrier.blockedReason
+      ? `${carrier.taskId} (held on ${carrier.blockedReason})`
+      : `${carrier.taskId} (held with no scheduled wake)`).join(", ");
+    super(`Task "${taskTitle}" cannot depend on ${named}: every live continuation of that card is held with no scheduled wake and no lease owner, so the prerequisite will not move on its own and this card inherits the deadlock. Either create the card WITHOUT that dependency, or file the un-stucking work as its own card and depend on that instead.`);
+    this.name = "ImmovableCarrierDependencyError";
+  }
+}
+
 /*
 FNXC:TaskExecutionTaskCreation 2026-08-21-23:16:
 FN-125 prevents a task from blocking on work it spawned, independent of which
