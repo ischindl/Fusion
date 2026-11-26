@@ -113,7 +113,13 @@ function fakeStore(options: FakeOptions = {}) {
   const store = {
     getSettings: async () => ({}),
     getTaskWorkflowSelectionAsync: async () => null,
-    getTaskWorkflowSelection: async () => null,
+    /*
+    FNXC:TestFixtureDuplicateKeys 2026-11-24-22:09 (RUFU-932):
+    `getTaskWorkflowSelection` was declared twice in this literal: a dead `async () => null` stub above the
+    counting version below. Object literals resolve duplicate keys last-one-wins, so the stub never answered a
+    single read and `calls.selectionReads` has always counted the real reader. The dead stub is removed by
+    RUFU-932, which added `scripts/check-no-duplicate-test-object-keys.mjs` to keep the class reddened.
+    */
     getTaskWorkflowSelection: () => {
       if (options.selectionReads === false) return undefined;
       calls.selectionReads += 1;

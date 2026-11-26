@@ -198,12 +198,6 @@ function createHarness(options: {
   const store = {
     getAgent: vi.fn(async () => agent),
     getCachedAgent: vi.fn().mockReturnValue(null),
-    /*
-    The orphan reconcile enumerates by state (`listAgents({ state: "running" })`), so the fake answers the
-    same shape rather than the whole roster: a harness whose agent is not `running` has nothing to reconcile.
-    */
-    listAgents: vi.fn(async (filter?: { state?: string }) =>
-      !filter?.state || filter.state === agent.state ? [agent] : []),
     assignTask: vi.fn(async () => agent),
     claimTaskForAgent: vi.fn(async () => ({ ok: false, reason: "task_not_found" })),
     handoffTaskToWorkflowExecutor: vi.fn(async () => ({ ok: true, task: { id: "RUFU-783" } })),
@@ -275,6 +269,18 @@ function createHarness(options: {
     getRatingSummary: vi.fn(async () => undefined),
     appendRunLog: vi.fn(async () => undefined),
     getAgentsByReportsTo: vi.fn(async () => []),
+    /*
+    The orphan reconcile enumerates by state (`listAgents({ state: "running" })`), and this fake answers
+    every enumeration with the harness's own agent, so a harness whose agent is not `running` still sees a
+    roster. That is the shape every case here was written against.
+
+    FNXC:TestFixtureDuplicateKeys 2026-11-24-22:09 (RUFU-932):
+    `listAgents` used to be declared a second time near the top of this literal with a filter-aware body
+    (`!filter?.state || filter.state === agent.state ? [agent] : []`) beside a note claiming the fake
+    respected the state filter. Object literals resolve duplicate keys last-one-wins, so that filter-aware
+    version never ran and its note described a fake that did not exist. The dead declaration is removed and
+    the note now describes the surviving one, which ignores the filter.
+    */
     listAgents: vi.fn(async () => [agent]),
   } as unknown as AgentStore;
 

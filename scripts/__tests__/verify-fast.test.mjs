@@ -138,6 +138,16 @@ const PRETEST_CHECKS = [
   ratchet, so it belongs in the blocking pretest chain, not an advisory step.
   */
   "scripts/check-vitest-collection-hygiene.mjs",
+  /*
+  FNXC:TestFixtureDuplicateKeys 2026-11-24-22:09 (RUFU-932):
+  Appends the duplicate-object-key guard to the canonical pretest chain, so `pnpm verify:fast` runs it too.
+  A test fake that declares one key twice runs only the LAST declaration, so the earlier double is dead code
+  that reads as configuration while the suite stays green - RUFU-522 measured three such keys with 27 of 27
+  cases passing. ESLint global-ignores packages/!(dashboard) test files and every __tests__ directory on
+  purpose, so no-dupe-keys cannot reach the area where the doubles live and no other pretest member reads
+  object literals at all.
+  */
+  "scripts/check-no-duplicate-test-object-keys.mjs",
 ];
 const STATIC_STEP_IDS = PRETEST_CHECKS.map((script) => `static-check:${script.slice("scripts/".length, -".mjs".length)}`);
 const PRETEST_VALIDATORS_START = "<!-- pretest-validators:start -->";

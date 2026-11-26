@@ -82,18 +82,17 @@ vi.mock("@fusion/engine", () => ({
   ExperimentFinalizeService: vi.fn(),
   ExperimentFinalizeStateError: class MockError extends Error {},
   isInReviewMissingWorktreeSessionStartFailure: vi.fn(),
-  workflowListParams: {},
-  workflowGetParams: {},
-  workflowSelectParams: {},
-  workflowCreateParams: {},
-  workflowUpdateParams: {},
-  workflowDeleteParams: {},
-  workflowValidateParams: {},
-  workflowSettingsParams: {},
-  traitListParams: {},
   normalizeAgentLogPaging: vi.fn(() => ({ limit: 100, offset: 0 })),
   renderAgentLogEntries: vi.fn(() => ""),
   buildTaskAgentLogReadText: vi.fn(() => ""),
+  /*
+  FNXC:TestFixtureDuplicateKeys 2026-11-24-22:09 (RUFU-932):
+  This barrel mock carried these nine keys TWICE. A later card appended the block it needed without
+  noticing the identical block above, and an object literal keeps only the LAST declaration, so the first
+  nine lines were dead code that read as configuration. RUFU-932 removed the dead copy; no value changed.
+  `scripts/check-no-duplicate-test-object-keys.mjs` now reddens the class, which ESLint cannot reach
+  because it global-ignores these test files on purpose.
+  */
   workflowListParams: {},
   workflowGetParams: {},
   workflowValidateParams: {}, // FNXC:Round10 FN-7911 added this export to @fusion/engine barrel

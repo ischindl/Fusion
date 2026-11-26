@@ -119,6 +119,20 @@ const EXPECTED_GATE_CHECKS = [
   reason RUFU-257/266/324 pinned theirs.
   */
   check("vitest-collection-hygiene"),
+  /*
+  FNXC:TestFixtureDuplicateKeys 2026-11-24-22:09 (RUFU-932):
+  Appends the 24th validator, check-no-duplicate-test-object-keys, at the end of the blocking chain. A test
+  fake that declares one key twice runs only the LAST declaration, so the earlier double is dead code that
+  reads as configuration while the suite stays green: RUFU-522 measured three such keys in
+  unrun-pre-merge-gate-wedge.test.ts with 27 of 27 cases passing, and RUFU-686 collapsed that instance
+  without any gate noticing either event. ESLint global-ignores packages/!(dashboard) test files and every
+  __tests__ directory on purpose (eslint.config.mjs:295-299), so no-dupe-keys can never reach the area where
+  the doubles live and this check is the only machine that reads those literals. Measured in-chain cost:
+  `pnpm test:gate:static` moved 16.76 s -> 18.7 s with this member, and it appends (never inserts) so the
+  contiguous validator prefix keeps the order package.json declares, which the deep-equal mirror below
+  compares positionally.
+  */
+  check("no-duplicate-test-object-keys"),
 ];
 
 function createFixture() {

@@ -49,7 +49,12 @@ function makeStore(task: Task, settingsOverrides: Partial<MutableSettings> = {})
     getSettings: vi.fn(async () => settings),
     getTask: vi.fn(async () => task),
     listTasks: vi.fn(async ({ column }: { column?: string } = {}) => (column === task.column ? [task] : [])),
-    getTask: vi.fn(async () => task),
+    /*
+    FNXC:TestFixtureDuplicateKeys 2026-11-24-22:09 (RUFU-932):
+    `getTask` was declared twice in this one `Object.assign` literal with identical bodies, so the first
+    `vi.fn()` instance was built and then shadowed (object literals resolve duplicate keys last-one-wins).
+    The shadowed copy is removed; the surviving fake answers exactly as it always did.
+    */
     updateTask: vi.fn(async (_id: string, updates: Partial<Task>) => Object.assign(task, updates)),
     moveTask: vi.fn(async (_id: string, column: Task["column"], opts?: Record<string, unknown>) => {
       task.column = column;

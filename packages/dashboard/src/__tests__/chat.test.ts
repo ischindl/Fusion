@@ -112,16 +112,6 @@ vi.mock("@fusion/engine", () => ({
   createChatTaskDocumentTools: vi.fn(() => []),
   createChatTaskLogsReadTool: vi.fn(() => ({})),
   createWorkflowAuthoringTools: vi.fn(() => []),
-  createTaskCreateTool: vi.fn(),
-  createTaskListTool: vi.fn(),
-  createTaskShowTool: vi.fn(),
-  createTaskSearchTool: vi.fn(),
-  createHistoryReadTool: vi.fn(),
-  createListAgentsTool: vi.fn(),
-  createDelegateTaskTool: vi.fn(),
-  createTaskAssignTool: vi.fn(),
-  createGetAgentConfigTool: vi.fn(),
-  createWebFetchTool: vi.fn(),
   createGoalRetrievalTools: vi.fn(() => []),
   createMissionTools: vi.fn(() => []),
   createMemoryTools: vi.fn(() => []),
@@ -136,6 +126,14 @@ vi.mock("@fusion/engine", () => ({
   Shapes must match the call sites: the singular `create*Tool` factories are pushed as one tool each,
   while the plural factories are spread (and `createMemoryTools(...)` is `.filter`ed by `tool.name`),
   so they must return arrays.
+
+  FNXC:TestFixtureDuplicateKeys 2026-11-24-22:09 (RUFU-932):
+  This factory declared ten of these keys twice: an earlier block of bare `vi.fn()` entries above this one
+  shadowed them here (object literals resolve duplicate keys last-one-wins), so `createTaskCreateTool` and its
+  nine siblings had been returning `{}` all along and the `vi.fn()` copies were dead code. All ten dead
+  declarations are removed and the note above now describes this block alone. Three keys here
+  (`createGoalRetrievalTools`, `createMemoryTools`, `createResearchTools`) were also declared twice with
+  byte-identical `vi.fn(() => [])` values, so their later copy is the one removed and no value changed.
   */
   createTaskCreateTool: vi.fn(() => ({})),
   createTaskListTool: vi.fn(() => ({})),
@@ -147,10 +145,7 @@ vi.mock("@fusion/engine", () => ({
   createTaskAssignTool: vi.fn(() => ({})),
   createGetAgentConfigTool: vi.fn(() => ({})),
   createWebFetchTool: vi.fn(() => ({})),
-  createGoalRetrievalTools: vi.fn(() => []),
   createIdeationTools: vi.fn(() => []),
-  createMemoryTools: vi.fn(() => []),
-  createResearchTools: vi.fn(() => []),
   /*
   FNXC:ChatToolset 2026-07-26-12:00:
   #2376 chat permission-parity imported task-lifecycle / identity / evaluation factories into chat.ts.

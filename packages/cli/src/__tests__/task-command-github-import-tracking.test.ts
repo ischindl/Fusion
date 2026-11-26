@@ -32,7 +32,6 @@ vi.mock("../project-context.js", () => ({
       // best-effort, mirrors production closeProjectStore
     }
   }),
-  createLocalStore: vi.fn(async () => new (taskStoreCtorMock as unknown as new () => unknown)()),
   asLocalProjectContext: vi.fn((store: unknown) => ({
     projectId: process.cwd(),
     projectPath: process.cwd(),
@@ -41,6 +40,14 @@ vi.mock("../project-context.js", () => ({
     store,
   })),
   createLocalStore: vi.fn(async () => new (taskStoreCtorMock as any)()),
+  /*
+  FNXC:TestFixtureDuplicateKeys 2026-11-24-22:09 (RUFU-932):
+  `createLocalStore` was declared twice inside this one literal. The earlier copy carried an
+  `as unknown as new () => unknown` cast and was dead code, because an object literal resolves duplicate
+  keys last-one-wins; the `as any` form kept here is what every case in this file has always executed.
+  RUFU-932 removed the dead declaration and changed no runtime value. The class is now gated by
+  `scripts/check-no-duplicate-test-object-keys.mjs`, which ESLint cannot provide for these files.
+  */
 }));
 
 vi.mock("@fusion/dashboard", () => ({

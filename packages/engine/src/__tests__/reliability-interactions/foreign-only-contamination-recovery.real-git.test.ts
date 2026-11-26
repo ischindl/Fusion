@@ -52,14 +52,18 @@ describe("reliability interaction: foreign-only contamination recovery", () => {
       getTask: vi.fn(async () => ({ column: "in-review" })),
       logEntry: vi.fn(async () => {}),
       moveTask: vi.fn(async () => {}),
-      logEntry: vi.fn(async () => {}),
+      /*
+      FNXC:TestFixtureDuplicateKeys 2026-11-24-22:09 (RUFU-932):
+      This fake declared `logEntry` twice with identical bodies, so one of the two `vi.fn()` instances was
+      never reachable through the store; the dead copy is gone and the assertions below still observe the
+      surviving call-through. See the `column` note further down for the same literal's second duplicate.
+      */
       updateTask: vi.fn(async () => {}),
     } as any;
     const runAudit = { database: vi.fn(async () => {}), git: vi.fn(), filesystem: vi.fn(), sandbox: vi.fn() } as any;
 
     const result = await recoverForeignOnlyContamination({
       id: "FN-8001",
-      column: "in-review",
       branch: "fusion/fn-x",
       worktree: worktreePath,
       baseCommitSha: baseSha,
@@ -69,6 +73,13 @@ describe("reliability interaction: foreign-only contamination recovery", () => {
       FNXC:LifecycleContainment 2026-09-22-14:05:
       A recovery snapshot can become stale while its real-git repair awaits. The persisted column
       must remain the authority so a concurrent operator move is never rebound from this old value.
+
+      FNXC:TestFixtureDuplicateKeys 2026-11-24-22:09 (RUFU-932):
+      The stale snapshot this case is about is THIS `column: "todo"`. The literal also carried
+      `column: "in-review"` at its top, which this late key has always overridden, because an object literal
+      resolves duplicate keys last-one-wins; that dead twin is removed. The persisted row the recovery reads
+      is still `in-review` (the `getTask` fake above), and the assertion on a logged `'in-review'` is what
+      proves the authority is the persisted value rather than this stale one.
       */
       column: "todo",
     } as any, { repoDir, taskStore: store, runAudit, integrationBranch: "main" });
