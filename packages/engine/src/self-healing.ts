@@ -14240,10 +14240,40 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
    * silent so run-audit is not flooded by normal graph ownership.
    */
   async reconcileStrandedHoldContinuations(): Promise<number> {
+    // Declared outside the `try` so the pass-level `catch` can report how far the sweep got: a `let` inside
+    // the `try` block is out of scope in its own `catch` clause, which is what made the first draft of this
+    // diagnostic uncompilable.
+    let strandedHoldPages = 0;
+    let strandedHoldExamined = 0;
+    let strandedHoldCandidates = 0;
+    let repaired = 0;
     try {
       const graceMs = 60_000;
       let offset = 0;
-      let repaired = 0;
+      /*
+      FNXC:StrandedHoldContinuationRecovery 2026-11-26-20:41 (RUFU-1223):
+      The pass reported only what it FIXED, so on a card that needed it the board was silent either way —
+      "nothing was stranded" and "this card was never examined" printed the same nothing. Measured: a hold
+      card with a real hand-authored `PROMPT.md`, no active continuation, no park, no dependencies and 24 h
+      of lane age sat 3.5 h with zero rows anywhere, while the same sweep emitted 4 rows in 24 h for one card
+      in ANOTHER project. Answering "why is this card unowned?" meant disproving every silent bail by hand
+      against the database and the file system (task-missing / workflow-ir-unreadable / column-missing-in-ir /
+      prompt-missing / seed-prompt / active-continuation / plan-review-passed / triage-owned / retry-owned /
+      planning-recovery-owned), because the classifier's `candidate: false` contract writes nothing — the
+      RUFU-1050 lesson ("a pass that classifies a candidate and writes nothing is indistinguishable from a
+      pass that never ran, which is how 136 cards survived every previous sweep unnoticed") still applied to
+      this sweep's silent half. Only the LOUD half (a card examined and decided on) reaches run-audit, and no
+      board surface can read run-audit anyway. So the pass now counts what it looked at and names why each
+      card was not a candidate, in one line per project per batch: `pages=0` means the sweep never ran here,
+      `examined=N seeded=0 silent-bails=N (classifier:<reason>=N)` says which predicate owns the card. A
+      pass-level throw now reports how far it got, because a sweep that died on page 2 and one that found
+      nothing used to leave the same single line.
+      */
+      const strandedHoldProjectId = this.store.getAsyncLayer?.()?.projectId ?? null;
+      const strandedHoldBails = new Map<string, number>();
+      const bumpStrandedHoldBail = (reason: string) => {
+        strandedHoldBails.set(reason, (strandedHoldBails.get(reason) ?? 0) + 1);
+      };
       const live = (taskId: string) => isTaskPlanningOrExecutionLive(taskId, {
         isTaskActive: this.options.isTaskActive,
         getPlanningTaskIds: this.options.getPlanningTaskIds,
@@ -14259,7 +14289,10 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       const strandedHoldSelectionCache: WorkflowSelectionCache = new Map();
       const evaluate = async (taskId: string) => {
         const task = await this.store.getTask(taskId);
-        if (!task) return null;
+        if (!task) {
+          bumpStrandedHoldBail("task-missing");
+          return null;
+        }
         /*
         FNXC:OperatorClosurePark 2026-11-20-23:05 (RUFU-648):
         A terminal-until-human park is not a stranded hold: its continuation is not lost, it is unwanted.
@@ -14273,9 +14306,15 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         const freshSettings = await this.store.getSettings();
         const freshEnginePaused = freshSettings.globalPause === true || freshSettings.enginePaused === true;
         const ir = await resolveWorkflowIrForTask(this.store, task.id, strandedHoldIrCache, strandedHoldSelectionCache);
-        if (!("columns" in ir)) return null;
+        if (!("columns" in ir)) {
+          bumpStrandedHoldBail("workflow-ir-unreadable");
+          return null;
+        }
         const column = ir.columns.find((entry) => entry.id === task.column);
-        if (!column) return null;
+        if (!column) {
+          bumpStrandedHoldBail("column-missing-in-ir");
+          return null;
+        }
         const continuations = await this.store.listWorkflowWorkItemsForTask(task.id);
         let promptContent: string | null = null;
         try { promptContent = await readFile(getPromptPath(this.store.getTasksDir(), task.id), "utf8"); } catch { /* missing prompts are quiet non-candidates */ }
@@ -14302,12 +14341,19 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         2,733 live cards (146 MiB stored) on the board this leak was diagnosed on, so a 500-row page
         decoded up to ~28 MiB of JSON the sweep threw away.
         */
+        strandedHoldPages += 1;
         const tasks = await this.store.listTasks({ slim: false, includeArchived: false, includeDeleted: false, limit: 500, offset, excludeLog: true });
         await prefetchWorkflowSelections(this.store, tasks.map((entry) => entry.id), strandedHoldSelectionCache);
         for (const snapshot of tasks) {
           try {
             const initial = await evaluate(snapshot.id);
-            if (!initial || !initial.result.candidate) continue;
+            if (!initial) continue;
+            strandedHoldExamined += 1;
+            if (!initial.result.candidate) {
+              bumpStrandedHoldBail(`classifier:${initial.result.reason}`);
+              continue;
+            }
+            strandedHoldCandidates += 1;
             const audit = async (type: "task:reconcile-stranded-hold-continuation" | "task:reconcile-stranded-hold-continuation-no-action", reason?: string, state = initial) => {
               const key = `${state.task.id}:${reason ?? "seeded"}`;
               if (type.endsWith("no-action") && this.strandedHoldContinuationNoActionAudited.has(key)) return;
@@ -14340,14 +14386,24 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
               ? await lifecycleLock.call(this.store, snapshot.id, reconcileUnderLifecycleLock, { holderLabel: "sweep" })
               : await reconcileUnderLifecycleLock();
             if (seeded) repaired += 1;
-          } catch (error) { log.warn(`reconcileStrandedHoldContinuations: failed for ${snapshot.id}: ${error instanceof Error ? error.message : String(error)}`); }
+          } catch (error) {
+            bumpStrandedHoldBail("per-task-threw");
+            log.warn(`reconcileStrandedHoldContinuations: failed for ${snapshot.id}: ${error instanceof Error ? error.message : String(error)}`);
+          }
         }
         if (tasks.length < 500) break;
         offset += tasks.length;
       }
+      const strandedHoldBailTotal = [...strandedHoldBails.values()].reduce((sum, count) => sum + count, 0);
+      const strandedHoldTopBails = [...strandedHoldBails.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 6)
+        .map(([reason, count]) => `${reason}=${count}`)
+        .join(", ");
+      log.log(`Stranded-hold sweep: project=${strandedHoldProjectId ?? "unknown"} pages=${strandedHoldPages} examined=${strandedHoldExamined} candidates=${strandedHoldCandidates} seeded=${repaired} silent-bails=${strandedHoldBailTotal}${strandedHoldTopBails ? ` (${strandedHoldTopBails})` : ""}`);
       return repaired;
     } catch (error) {
-      log.warn(`reconcileStrandedHoldContinuations failed: ${error instanceof Error ? error.message : String(error)}`);
+      log.warn(`reconcileStrandedHoldContinuations failed after pages=${strandedHoldPages} examined=${strandedHoldExamined} seeded=${repaired}: ${error instanceof Error ? error.message : String(error)}`);
       return 0;
     }
   }

@@ -895,3 +895,34 @@ Contract an operator and a future maintainer both need:
 
 Related surfaces: `/metrics` (RUFU-081) reports process-level latency and runtime sampling; this endpoint
 reports per-route cost, which is the level the board investigation actually needed.
+
+## Stranded-hold sweep counters (RUFU-1223)
+
+A self-healing pass that classifies and writes nothing is indistinguishable from a pass that never ran — the
+RUFU-1050 lesson, which still applied to `reconcile-stranded-hold-continuations`' quiet half. Measured on a
+board where one hold card had a real hand-authored `PROMPT.md`, no active continuation, no park, no
+dependencies and 24 h of lane age: it sat 3.5 h with zero rows anywhere, while the same sweep emitted 4 rows
+in 24 h for a single card in another project (GEDA-1041, reason `paused`). Answering "did anything ever look
+at this card?" required disproving every classifier reason by hand against the database and the file system.
+
+The pass now prints one line per project per batch:
+
+```
+Stranded-hold sweep: project=proj_… pages=3 examined=1012 candidates=0 seeded=0 silent-bails=987 (classifier:seed-prompt=900, classifier:no-pre-release-review=80, prompt-missing=7)
+```
+
+- `pages=0` — the sweep never reached this project at all.
+- `examined` — cards whose row, workflow IR and lane resolved, i.e. cards the classifier actually decided on.
+- `candidates` — cards the classifier called stranded, the only ones that may be seeded.
+- `silent-bails` with the top six reasons — everything the classifier refused. A `classifier:<reason>` entry is
+  the shared classifier's `candidate: false` contract, which writes no audit row by design; an unwrapped name
+  (`workflow-ir-unreadable`, `column-missing-in-ir`, `parked-against-rediscovery`, `per-task-threw`) is the
+  sweep's own bail in front of the classifier.
+- A pass-level throw now reports `pages=`/`examined=`/`seeded=` too, so a sweep that died on page 2 no longer
+  prints the same line as one that found nothing.
+
+The line stays at the always-visible level (not `debug()`) because the question it answers — "is this card
+unowned, or was it never examined?" — is asked once per incident, not per poll; the per-poll chatter rule in
+`packages/engine/src/logger.ts` keeps `debug()` for steady-state, and widening the audit's no-action event to
+cover the quiet half was rejected because no board surface can read run-audit. Pinned by
+`self-healing-stranded-hold-continuation.test.ts`.

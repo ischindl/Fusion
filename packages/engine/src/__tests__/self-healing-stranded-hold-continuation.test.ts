@@ -253,4 +253,35 @@ describe("FN-8592 stranded hold continuation recovery", () => {
     store.getSettings.mockResolvedValue({ globalPause: false, enginePaused: false } as Settings);
     await expect(manager.reconcileStrandedHoldContinuations()).resolves.toBe(1);
   });
+
+  /*
+  FNXC:StrandedHoldContinuationRecovery 2026-11-26-20:41 (RUFU-1223):
+  Behavior half of the pass summary. A card whose prompt is missing bails with `candidate: false`, which by
+  contract writes no run-audit row — that is the legitimate quiet path. What was NOT legitimate was that the
+  quiet path was indistinguishable from the sweep never having run: the operator-side question "did anything
+  ever look at my card?" had no artifact at all. The summary line is what the question is now answered from.
+  */
+  it("names what it examined and why each card was not a candidate, so silence is not the only answer", async () => {
+    const task = strandedTask();
+    const store = storeFor(task);
+    store.getTasksDir.mockReturnValue(root);
+    // Deliberately no PROMPT.md: the classifier must bail quietly (`prompt-missing`, candidate false).
+    const manager = new SelfHealingManager(store, { rootDir: root });
+    const seen: string[] = [];
+    const errorSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => { seen.push(String(args[0])); });
+
+    await expect(manager.reconcileStrandedHoldContinuations()).resolves.toBe(0);
+    errorSpy.mockRestore();
+
+    const summary = seen.find((line) => line.includes("Stranded-hold sweep:"));
+    expect(summary).toBeDefined();
+    expect(summary).toContain("pages=1");
+    expect(summary).toContain("examined=1");
+    expect(summary).toContain("candidates=0");
+    expect(summary).toContain("seeded=0");
+    const tally = summary!.slice(summary!.indexOf("silent-bails"));
+    expect(tally).toBe("silent-bails=1 (classifier:prompt-missing=1)");
+    expect(store.seedStrandedPlanReviewContinuation).not.toHaveBeenCalled();
+    expect(recordRunAuditEventMock).not.toHaveBeenCalled();
+  });
 });
