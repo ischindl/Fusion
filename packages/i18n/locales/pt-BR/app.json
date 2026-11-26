@@ -4769,6 +4769,8 @@
     },
     "merge-blocker": {
       "suggestedAction": "Open the Review tab to resolve the merge blocker.",
+      "declinedAction": "The merge lane declined gate {{gate}} ({{code}}): {{remedy}}",
+      "declinedActionUnnamed": "The merge lane declined this card ({{code}}): {{remedy}}",
       "badgeLabel": "Merge blocked",
       "headline": "Merge is blocked"
     },

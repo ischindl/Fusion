@@ -16,10 +16,12 @@ import type {
   WorkflowIr,
   WorkflowStepResult as CoreWorkflowStepResult,
   WorkflowWorkItem,
+  GateReleaseContentInput,
 } from "@fusion/core";
 import {
   ACTIVE_WORKFLOW_WORK_ITEM_STATES,
   computePlanApprovalFingerprint,
+  STALE_CONTENT_APPROVAL_BLOCKER,
   isPlanReviewSatisfied,
   /* FNXC:HumanPlanApproval 2026-09-15-06:24: FN-408 publishes its per-card decision hold with the satisfied review result. */
   HUMAN_PLAN_APPROVAL_REASON,
@@ -44,7 +46,14 @@ import { resolveWorkflowGateActivityClaim } from "./workflow-gate-activity.js";
 import type { ImplementationExit } from "./implementation-exit.js";
 import type { WorkflowGraphTaskRunResult } from "../workflows/workflow-graph-task-runner.js";
 import { WorkflowGraphTaskRunner } from "../workflows/workflow-graph-task-runner.js";
-import { resolveResumePlacement } from "../workflows/resume-placement.js";
+import {
+  gateEvidenceIdentity,
+  hasContentBearingGateEvidence,
+  reentryWithoutNewEvidence,
+  resolveResumePlacement,
+} from "../workflows/resume-placement.js";
+import { probeReviewedCommitAncestry } from "../merge/merge-content-capture.js";
+import { recordMergeLaneDecline } from "../merge/merge-lane-decline-notice.js";
 /* FNXC:HumanMergeApproval 2026-09-17-18:09: FN-514's per-card delivery barrier and its create-only PR handoff. */
 /* FNXC:HumanMergeApproval 2026-09-17-22:32: FN-514 P0 remediation — the graph is also the rejection-processing owner. */
 import {
@@ -209,6 +218,38 @@ Read the test-mode zero at RECORD time rather than binding it at module load. Th
 production and in suites; late binding is what lets a regression test drive a real cooldown through the real
 writer and reader instead of asserting against a stubbed clock.
 */
+/*
+FNXC:GateReleaseAuthority 2026-11-24-20:04 (RUFU-604):
+Prices the content a review approval was earned against, for placement only. The ancestry is measured
+against the card's own branch ref and the latest row that recorded a commit, because that is the comparison
+the release question actually asks; a card whose approval recorded no commit cannot be priced by ancestry at
+all, and reports `unknown` rather than a guessed shape. Runs in the main checkout, where the task's branch
+ref and its reviewed commit both resolve from the shared object store.
+*/
+async function captureMergeContentForPlacement(
+  deps: ExecuteWorkflowGraphDeps,
+  task: TaskDetail,
+  settings: Settings,
+): Promise<GateReleaseContentInput | undefined> {
+  try {
+    const rootDir = await deps.store.getRootDir();
+    const descriptor = await captureMergeContentDescriptor(task, {
+      workspaceRootDir: rootDir,
+      settings: settings as unknown as Record<string, unknown>,
+    });
+    const reviewed = [...(task.workflowStepResults ?? [])]
+      .reverse()
+      .find((row) => typeof row.reviewedCommitSha === "string" && row.reviewedCommitSha.length > 0);
+    const reviewedCommitAncestry = reviewed?.reviewedCommitSha
+      ? await probeReviewedCommitAncestry(rootDir, reviewed.reviewedCommitSha, task.branch ?? "HEAD")
+      : "unknown";
+    return { descriptor, reviewedCommitAncestry };
+  } catch {
+    // No descriptor means "not asked", never "approved": the resolver keeps its recorded-refusal route.
+    return undefined;
+  }
+}
+
 function principalHoldBackoffBaseMs(): number {
   return process.env.VITEST || process.env.NODE_ENV === "test" ? 0 : 15_000;
 }
@@ -1299,6 +1340,10 @@ export async function executeWorkflowGraph(
         columnBoundaryHooks: deps.buildColumnBoundaryHooks(task, resolvedRunId),
       });
       let result: WorkflowGraphTaskRunResult;
+      // Hoisted for the disposition guard below, which runs after the placement scope has closed.
+      let withheldGateNodeIds: string[] | undefined;
+      let gateIdentityBeforeRun: string | undefined;
+      let resumeNodeIdsForGuard: string | undefined;
       try {
         const loadedDetail = await deps.store.getTask(task.id);
         /*
@@ -1352,11 +1397,26 @@ export async function executeWorkflowGraph(
          * as a source and drops it only when it is not a top-level node or sits at/behind a released
          * gate, so the passthrough survives everywhere it was ever correct.
          */
+        /*
+        FNXC:GateReleaseAuthority 2026-11-24-20:05 (RUFU-604):
+        The fresh content route. A caller that CAN measure content prices it here and hands the facts to the
+        resolver, which answers through the same shared authority the merge door uses. Without it the graph
+        could only react to a refusal some earlier door had already written down, and the FIRST false green -
+        the one RUFU-558 and RUFU-760 each produced, a review work item closing `succeeded` seconds after the
+        merge refused that same content - would still slip through. Bounded on purpose: the capture runs only
+        for a card carrying content-binding gate evidence, since for any other card no descriptor can change
+        an answer; a capture failure yields no descriptor, which the authority reads as "not asked" and never
+        as approval.
+        */
+        const mergeContent = columnAgentIr && hasContentBearingGateEvidence(detail)
+          ? await captureMergeContentForPlacement(deps, detail, settings)
+          : undefined;
         const placement = columnAgentIr
           ? resolveResumePlacement({
               ir: columnAgentIr,
               task: detail,
               ...(continuation?.nodeId ? { continuationNodeId: continuation.nodeId } : {}),
+              ...(mergeContent ? { content: mergeContent } : {}),
             })
           : undefined;
         // A resolver answer this IR cannot run (a substituted/defaulted IR disagreeing with the
@@ -1382,6 +1442,12 @@ export async function executeWorkflowGraph(
             + `(source: ${placement.source}, released gates: ${placement.releasedNodeIds.join(",") || "none"})`,
           );
         }
+        // Captured before the run: the guard below asks whether this gate's evidence moved at all.
+        withheldGateNodeIds = placement?.withheldNodeIds;
+        resumeNodeIdsForGuard = resumeNodeId;
+        gateIdentityBeforeRun = resumeNodeId
+          ? gateEvidenceIdentity(detail.workflowStepResults, resumeNodeId)
+          : undefined;
         result = await runner.run(detail, settings, resumeNodeId, continuationContext);
       } catch (err) {
         if (continuation) {
@@ -1735,10 +1801,60 @@ export async function executeWorkflowGraph(
       `noteWorkflowRunSuspended` is what ends a notice now, and a genuinely new wait (different node,
       reason, or column boundary) still changes the signature and reports immediately.
       */
+      const resumeNodeIdForGuard = resumeNodeIdsForGuard;
       if (result.disposition === "failed") {
         await closeContinuation("failed");
         await deps.handleGraphFailure(task, result);
       } else if (result.disposition === "completed") {
+        /*
+        FNXC:GateReleaseAuthority 2026-11-24-20:06 (RUFU-604):
+        The disposition guard. A run placed AT a gate whose release the merge door refused exists to RE-EARN
+        an approval, so the only thing that can make it a success is new evidence at that gate. If the gate's
+        row identity never moved, no reviewer was dispatched and nothing was authored, and settling
+        `succeeded` would rebuild the exact false green this card removes: RUFU-558 and RUFU-760 each closed
+        review work items `succeeded` on unchanged `workflow_step_results` with zero reviewer sessions, while
+        the merge item behind each one ended `failed`.
+
+        Nothing here moves a column, clears the door's durable refusal, or invents a verdict. The run is
+        marked failed so the card keeps the door's stated reason and the next pass dispatches the reviewer the
+        content actually needs - a deferral is a refusal, never a completion.
+        */
+        const liveAfterRun = await deps.store.getTask(task.id).catch(() => undefined);
+        const gateIdentityAfterRun = resumeNodeIdForGuard
+          ? gateEvidenceIdentity(liveAfterRun?.workflowStepResults, resumeNodeIdForGuard)
+          : undefined;
+        if (reentryWithoutNewEvidence({
+          ir: columnAgentIr,
+          task: liveAfterRun,
+          placement: { placedNodeId: resumeNodeIdForGuard, withheldNodeIds: withheldGateNodeIds },
+          gateIdentityBeforeRun,
+          gateIdentityAfterRun,
+        })) {
+          await deps.store.logEntry(
+            task.id,
+            `[workflow-graph] ${task.id}: re-entry at '${resumeNodeIdForGuard}' dispatched no reviewer and authored no evidence `
+            + " - the merge door's refusal of this content still stands, so this run cannot be a success",
+          ).catch(() => undefined);
+          /*
+          FNXC:MergeLaneDecline 2026-11-24-20:07 (RUFU-604):
+          The refused green is also written down as a record. RUFU-558's review work item closed `succeeded`
+          four seconds after the lane refused that content and RUFU-760's four, with nothing on either card
+          carrying the refusal, so the board read as progress and every following merge item failed again. A
+          refusal that lives only in the engine log cannot contradict a green that was already recorded; a
+          refusal the card itself carries can. Best-effort and bounded inside its own seam, because a record
+          that cannot land must never change what this run decided.
+          */
+          if (liveAfterRun) {
+            await recordMergeLaneDecline({
+              store: deps.store,
+              task: liveAfterRun,
+              reason: `${STALE_CONTENT_APPROVAL_BLOCKER} (re-entry at '${resumeNodeIdForGuard ?? "unknown"}' recorded no reviewer session)`,
+              runContext: deps.getRunContextFor(task.id),
+            }).catch(() => undefined);
+          }
+          await closeContinuation("failed");
+          return;
+        }
         await closeContinuation("succeeded");
         const live = await deps.store.getTask(task.id).catch(() => task);
         if ((live as TaskDetail).mergeDetails?.mergeConfirmed === true && (live as TaskDetail).column !== await resolveCompleteColumnFor(deps.store, task.id)) {

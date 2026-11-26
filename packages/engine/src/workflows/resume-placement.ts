@@ -41,8 +41,13 @@ import {
   isHoldToWipBoundary,
   isPlanReviewSatisfied,
   isReviewGateNode,
+  evaluateGateRelease,
+  isStaleContentApprovalBlocker,
   isTerminalPlanReviewCloseRow,
+  requiresContentReviewProof,
   resolveColumnFlags,
+  type GateReleaseContentInput,
+  type GateReleaseReasonCode,
   type Task,
   type WorkflowIr,
   type WorkflowIrNode,
@@ -93,6 +98,13 @@ export interface ResumePlacement {
   source: ResumePlacementSource;
   /** Gate node ids whose latest row releases them — never re-dispatched from this placement. */
   releasedNodeIds: string[];
+  /**
+   * Gate node ids that WOULD have released on status evidence alone and were withheld by the merge door's
+   * recorded content refusal. This is RUFU-604's disagreement made visible: the two halves answered the
+   * same question apart, and a gate sitting in this list used to be advanced past as if it were green.
+   * Names the gate a re-entry must re-run, and names nothing when the two halves agree.
+   */
+  withheldNodeIds?: string[];
   mismatch?: ResumePlacementMismatch;
 }
 
@@ -101,6 +113,15 @@ export interface ResumePlacementInput {
   task: Task;
   /** The durable continuation's node id, when one exists. */
   continuationNodeId?: string;
+  /*
+   * The content standing in front of the merge door, supplied by a caller that CAN measure it (RUFU-604,
+   * Step 2). The resolver never shells out, so this parameter is the only way a fresh content fact reaches a
+   * placement; the door's recorded refusal is the fallback for callers that cannot. Both routes answer
+   * through the same shared authority and produce the identical deferral - the fresh route prices the
+   * content, the recorded route remembers having priced it. Absent means neither was possible, and that
+   * withholds nothing: absence of an ask is not a refusal.
+   */
+  content?: GateReleaseContentInput;
   /** Injected clock for determinism; unused today, declared so a staleness rule cannot sneak in. */
   now?: () => number;
 }
@@ -139,14 +160,100 @@ function latestRowFor(results: WorkflowStepResult[] | undefined, stepId: string)
  * resume treated the card's END as a gate it had passed on the way forward, placed the run on the node after
  * Plan Review, and the card executed its steps and completed as ordinary work. A close authorises closing,
  * never executing.
+ *
+ * FNXC:GateReleaseAuthority 2026-11-24-19:51 (RUFU-604):
+ * The fifth refusal is the merge door's own. This predicate used to answer the whole question from
+ * `row.status === "passed"`, while the content half of the same question (`reviewInputFingerprint`) was
+ * decided only in core's `evaluateStep`, so the two halves disagreed by construction and the disagreement
+ * was the defect. Measured on RUFU-558: the door refused at 23:48:08 UTC, and four seconds later the review
+ * WORK ITEM went `succeeded` with no reviewer session dispatched, because this leg released the gate,
+ * `firstUnreleasedSuccessor` placed the run on the node AFTER Code Review, and the review node was never
+ * re-entered to re-earn the approval.
+ *
+ * `contentRefusal` carries the door's recorded answer (see `recordedMergeContentRefusal`). It is
+ * ADDITIVE ONLY: it can turn a row that would release into one that does not, and it can never release a
+ * row the four status legs refused. That direction is what keeps RUFU-599 reproduction 3 closed while this
+ * leg is live. A plan-domain gate is immune by `requiresContentReviewProof`, which is where the FN-9234
+ * plan-text-versus-diff exclusion continues to hold.
  */
-export function isGateReleased(row: WorkflowStepResult | undefined): boolean {
+export function isGateReleased(
+  row: WorkflowStepResult | undefined,
+  contentRefusal?: GateReleaseReasonCode,
+): boolean {
   if (!row) return false;
   if (row.supersededAt != null) return false;
   if (isTerminalPlanReviewCloseRow(row)) return false;
+  if (contentRefusal && requiresContentReviewProof(row.workflowStepId, row)) return false;
   if (isPlanReviewSatisfied(row)) return true;
   if (row.status === "passed") return true;
-  return row.status === "skipped" && typeof row.bypassedBy === "string" && row.bypassedBy.trim().length > 0;
+  if (row.status !== "skipped") return false;
+  /*
+   * An operator waiver authorizes exactly as much here as the merge door allows: the same audited trio
+   * `evaluateStep` demands. A waiver that names an operator but records no time and no reason was never an
+   * audited decision, and RUFU-604's whole defect is one half reading a missing fact as approval.
+   */
+  return Boolean(row.bypassedBy?.trim() && row.bypassedAt && row.bypassReason);
+}
+
+/*
+FNXC:GateReleaseAuthority 2026-11-24-19:51 (RUFU-604):
+Reads the door's OWN recorded refusal off the card, which is what keeps `resolveResumePlacement` pure: the
+resolver never shells out to git, it consumes a decision a door already measured and persisted. The door
+already writes the class it decided into the durable refusal ("... pre-merge approval recorded against
+different content") and `isStaleContentApprovalBlocker` is the classifier that already matches that wrapped
+form, so this is a read of a record, not a second verdict.
+
+Applying it to every content-binding gate rather than the single gate that refused is fail-closed on
+purpose: the recorded sentence does not name the gate, and a re-review can only add evidence. It self-clears
+when the durable error changes, so the worst a stale record can cost is one redundant review pass on a card
+whose content is genuinely moving, which is the behaviour such a card needs anyway.
+*/
+/*
+FNXC:GateReleaseAuthority 2026-11-24-19:52 (RUFU-604):
+The one place the graph asks the door's content question, reached from BOTH routes so they cannot drift.
+
+- The FRESH route: a caller that can measure content passes `content`, and the answer is the shared
+  authority's own verdict - `evaluateGateRelease`, the very function the merge door's admission decision is
+  composed from - which names the git shape. The two live victims were one sentence in two git shapes:
+  RUFU-558's reviewed `9d51254ead` IS an ancestor of tip `df1f59956a` (the tip advanced), RUFU-760's
+  `5e173f47ba` is NOT an ancestor of `0034d0cb97` (history diverged after a rebase, so the approved content
+  is not in the branch at all). The codes separate them because the operator remedy differs - re-review the
+  new commits versus reconcile the branch - while the release refusal itself is identical.
+- The RECORDED route: a caller that cannot shell out passes nothing, and the door's own recorded refusal
+  answers in its place. That sentence carries no git topology, and inventing one would be worse than
+  admitting the gap, so it yields `content-mismatch-ancestry-unprobed`.
+
+Both routes return one closed enum, pass one plan-domain guard, and apply in one direction - a refusal can
+withdraw a release, never grant one - which is what makes the two routes produce an identical deferral. The
+plan-domain guard runs FIRST: a plan fingerprint binds plan text and never a diff, so no content fact, fresh
+or recorded, may withhold a plan gate (FN-9234).
+*/
+export function mergeContentRefusalFor(
+  task: Task,
+  workflowStepId: string,
+  row: WorkflowStepResult | undefined,
+  content?: GateReleaseContentInput,
+): GateReleaseReasonCode | undefined {
+  if (!requiresContentReviewProof(workflowStepId, row ?? {})) return undefined;
+  if (content?.descriptor) {
+    const release = evaluateGateRelease(task, { workflowStepId, content });
+    return !release.releases && isContentRefusalCode(release.reasonCode) ? release.reasonCode : undefined;
+  }
+  // Nothing to price against, and a door that already refused: the recorded refusal is the fact this route holds.
+  return isStaleContentApprovalBlocker(task.error ?? "") ? "content-mismatch-ancestry-unprobed" : undefined;
+}
+
+/** Reason codes that name the content in front of the door rather than the row's own status. */
+export function isContentRefusalCode(code: GateReleaseReasonCode): boolean {
+  return code === "content-mismatch-tip-advanced"
+    || code === "content-mismatch-history-diverged"
+    || code === "content-mismatch-ancestry-unprobed"
+    || code === "content-unprovable";
+}
+
+/** Cheap pre-check for whether capturing a descriptor could possibly change anything on this card. */
+export function hasContentBearingGateEvidence(task: Task): boolean {
+  return (task.workflowStepResults ?? []).some((row) => requiresContentReviewProof(row.workflowStepId, row));
 }
 
 /**
@@ -242,7 +349,7 @@ function classifyMismatch(task: Task, ir: WorkflowIr): ResumePlacementMismatch |
 }
 
 export function resolveResumePlacement(input: ResumePlacementInput): ResumePlacement {
-  const { ir, task, continuationNodeId } = input;
+  const { ir, task, continuationNodeId, content } = input;
   if (ir.version !== "v2") {
     return { source: "start", releasedNodeIds: [] };
   }
@@ -250,8 +357,19 @@ export function resolveResumePlacement(input: ResumePlacementInput): ResumePlace
   const order = forwardOrder(ir);
   const gateNodes = ir.nodes.filter((node) => isGateNode(node) && order.index.has(node.id));
   const releasedNodeIds: string[] = [];
+  const withheldNodeIds: string[] = [];
   for (const node of gateNodes) {
-    if (isGateReleased(latestRowFor(task.workflowStepResults, node.id))) releasedNodeIds.push(node.id);
+    const row = latestRowFor(task.workflowStepResults, node.id);
+    const contentRefusal = mergeContentRefusalFor(task, node.id, row, content);
+    if (isGateReleased(row, contentRefusal)) {
+      releasedNodeIds.push(node.id);
+      continue;
+    }
+    /*
+     * The one place the two halves' disagreement is observable, and the reason RUFU-604 exists: this row's
+     * status evidence ALONE would have released the gate, and the content in front of the door refuses it.
+     */
+    if (row && contentRefusal && isGateReleased(row)) withheldNodeIds.push(node.id);
   }
   const released = new Set(releasedNodeIds);
   const mismatch = classifyMismatch(task, ir);
@@ -273,6 +391,40 @@ export function resolveResumePlacement(input: ResumePlacementInput): ResumePlace
       nodeId: acceptedCloseNodeId,
       source: "after-released-gate",
       releasedNodeIds,
+      ...(withheldNodeIds.length ? { withheldNodeIds } : {}),
+      ...(mismatch ? { mismatch } : {}),
+    };
+  }
+
+  /*
+  FNXC:GateReleaseAuthority 2026-11-24-19:53 (RUFU-604):
+  A gate the merge door refused is NOT progress, so the run is placed AT it rather than behind it. Dropping
+  the gate from the released set is necessary but not sufficient, for the same structural reason RUFU-599
+  reproduction 3 needed the close rule: placement takes the FURTHEST legal candidate, and both the column
+  entry for `in-review` and a continuation parked at the merge node sit past the refused gate. RUFU-558 and
+  RUFU-760 each rode exactly that: the run landed on `merge-gate`, the review node was never entered, the
+  work item closed `succeeded`, and the merge refused the same content a second time.
+
+  The earliest withheld gate wins over any continuation, because honouring a continuation parked past it is
+  the oscillation being removed. `source` stays `after-released-gate`: the placement is still gate evidence
+  read strictly, and keeping the word keeps the existing skip announcement live so the deferral stays
+  visible on the card instead of becoming a silent re-entry.
+
+  A withheld gate standing BEFORE the furthest released gate pins nothing: the run that cleared a later gate
+  already passed through it, and re-running a gate behind the released frontier is RUFU-292's replay defect,
+  which stays closed.
+  */
+  const furthestReleasedSoFar = releasedNodeIds.reduce((best, id) => Math.max(best, order.index.get(id) ?? -1), -1);
+  const withheldAhead = withheldNodeIds
+    .map((id) => ({ id, at: order.index.get(id) ?? -1 }))
+    .filter((entry) => entry.at > furthestReleasedSoFar)
+    .sort((a, b) => a.at - b.at)[0];
+  if (withheldAhead) {
+    return {
+      nodeId: withheldAhead.id,
+      source: "after-released-gate",
+      releasedNodeIds,
+      ...(withheldNodeIds.length ? { withheldNodeIds } : {}),
       ...(mismatch ? { mismatch } : {}),
     };
   }
@@ -326,7 +478,7 @@ export function resolveResumePlacement(input: ResumePlacementInput): ResumePlace
   }
 
   if (!chosen) {
-    return { source: "start", releasedNodeIds, ...(mismatch ? { mismatch } : {}) };
+    return { source: "start", releasedNodeIds, ...(withheldNodeIds.length ? { withheldNodeIds } : {}), ...(mismatch ? { mismatch } : {}) };
   }
 
   /*
@@ -347,10 +499,10 @@ export function resolveResumePlacement(input: ResumePlacementInput): ResumePlace
   if (chosen.source !== "continuation") {
     const consumer = ledgerConsumerInsteadOfRewrite(ir, ir.nodes.find((node) => node.id === chosen.nodeId), task);
     if (consumer) {
-      return { nodeId: consumer.id, source: "ledger-progress", releasedNodeIds, ...(mismatch ? { mismatch } : {}) };
+      return { nodeId: consumer.id, source: "ledger-progress", releasedNodeIds, ...(withheldNodeIds.length ? { withheldNodeIds } : {}), ...(mismatch ? { mismatch } : {}) };
     }
   }
-  return { nodeId: chosen.nodeId, source: chosen.source, releasedNodeIds, ...(mismatch ? { mismatch } : {}) };
+  return { nodeId: chosen.nodeId, source: chosen.source, releasedNodeIds, ...(withheldNodeIds.length ? { withheldNodeIds } : {}), ...(mismatch ? { mismatch } : {}) };
 }
 
 /*
@@ -535,19 +687,35 @@ export async function announceReleasedGateSkip(
   placement: ResumePlacement,
 ): Promise<void> {
   const skipped = placement.releasedNodeIds;
-  if (skipped.length === 0) return;
+  const withheld = placement.withheldNodeIds ?? [];
+  if (skipped.length === 0 && withheld.length === 0) return;
   if (placement.source !== "after-released-gate" && placement.source !== "ledger-progress") return;
   if (!sinks?.logEntry) return;
   const key = `${taskId}#released-gate-skip`;
-  const signature = [skipped.join(","), placement.nodeId ?? "none", placement.source].join("|");
+  /*
+  FNXC:GateReleaseAuthority 2026-11-24-19:54 (RUFU-604):
+  The withheld set joins the episode signature. Without it a card that skipped `code-review` on stale
+  evidence and later ALSO had it withheld would be swallowed by the dedupe of the earlier sentence, which
+  is how a deferral becomes invisible: the measured RUFU-558 sequence printed the skip line and never
+  printed the refusal, so the card's History showed a green gate and no reason.
+  */
+  const signature = [
+    skipped.join(","),
+    withheld.join(","),
+    placement.nodeId ?? "none",
+    placement.source,
+  ].join("|");
   if (announcedEpisodes.get(key) === signature) return;
   announcedEpisodes.set(key, signature);
   try {
     await sinks.logEntry(
       taskId,
-      `[workflow-graph] ${taskId}: resume skipped released gate(s): ${skipped.join(", ")}`
+      `[workflow-graph] ${taskId}: resume skipped released gate(s): ${skipped.join(", ") || "none"}`
       + ` (placed at '${placement.nodeId ?? "unknown"}', source: ${placement.source})`
-      + " — their durable evidence already authorizes them; a re-entry never re-runs a passed or operator-waived gate",
+      + " - their gate evidence is accepted by the merge door as well as by the graph; a re-entry never re-runs a gate whose approval is still valid for this content"
+      + (withheld.length > 0
+        ? `. Withheld, NOT skipped, and due to be re-run: ${withheld.join(", ")} — the approval standing there was refused for the content now in front of the door`
+        : ""),
     );
   } catch {
     /* a dead log sink must not change the placement */
@@ -576,8 +744,10 @@ export function pinContradictedByGateEvidence(input: {
   ir: WorkflowIr;
   task: Task;
   pinnedNodeId: string;
+  /** Live content facts from a caller that could measure them; the resolver stays pure (RUFU-604). */
+  content?: GateReleaseContentInput;
 }): string | undefined {
-  const { ir, task, pinnedNodeId } = input;
+  const { ir, task, pinnedNodeId, content } = input;
   if (ir.version !== "v2") return undefined;
   const order = forwardOrder(ir);
   const pinnedIndex = order.index.get(pinnedNodeId);
@@ -586,7 +756,111 @@ export function pinContradictedByGateEvidence(input: {
     if (node.id === pinnedNodeId) break;
     if (!isGateNode(node)) continue;
     const row = latestRowFor(task.workflowStepResults, node.id);
-    if (row && !isGateReleased(row)) return node.id;
+    // The same refusal the placement reads, so the pin claim and the graph can never disagree about
+    // whether a gate ahead of the pin was ever released (RUFU-604: two answers to one question is the bug).
+    if (row && !isGateReleased(row, mergeContentRefusalFor(task, node.id, row, content))) return node.id;
   }
   return undefined;
+}
+
+/*
+FNXC:GateReleaseAuthority 2026-11-24-19:55 (RUFU-604):
+The disposition guard, and why it needs the row's IDENTITY rather than a session counter. When a run is
+placed AT a content-binding review gate because the door refused that gate's evidence, the only honest ways
+to finish that run are: a reviewer session ran (which necessarily records a `pending` row and then a
+terminal row for that step), or the gate's evidence changed. If the gate's latest row is byte-identical
+before and after the run, NOTHING was re-earned, and a `succeeded` work item would be a green the card
+never performed. That is precisely the shape measured on RUFU-558 and RUFU-760: six review WORK ITEMS
+closed `succeeded` across the two cards with zero reviewer sessions dispatched and `workflow_step_results`
+unchanged, each one followed by a merge item that ended `failed`.
+
+Row identity (startedAt + completedAt + status) is the observable that answers "did anything get authored",
+because an optional-group dispatch writes a lease row BEFORE any model call. A run that dispatches nothing
+therefore cannot move it, and a run that dispatches cannot fail to.
+*/
+export function gateEvidenceIdentity(
+  results: WorkflowStepResult[] | undefined,
+  stepId: string,
+): string | undefined {
+  const row = latestRowFor(results, stepId);
+  if (!row) return undefined;
+  return `${row.startedAt ?? ""}|${row.completedAt ?? ""}|${row.status}`;
+}
+
+/*
+FNXC:GateReleaseAgreement 2026-11-24-19:56 (RUFU-604 review F-1/F-2):
+The withheld-gate computation and the re-entry guard are ONE production decision, not two inline snippets
+the executor happens to repeat. They live here because they must agree by construction: the ids that pin
+placement are the same ids the completed disposition asks about, and if the executor computed them twice the
+two could drift - which is the same defect RUFU-604 is about, one level down. Both are called by the graph
+executor on its real entry path, so a test that drives a withheld gate drives production, not a re-derived
+copy of the rule.
+*/
+/** Gates whose status evidence would release while the merge door refuses the content: see `isGateReleased`. */
+export function withheldContentGates(input: {
+  ir?: WorkflowIr | undefined;
+  startNodeId: string;
+  task: Task | undefined;
+  content?: GateReleaseContentInput | undefined;
+}): string[] {
+  const { ir, startNodeId, task } = input;
+  if (!ir || !task || ir.version !== "v2") return [];
+  const order = forwardOrder(ir);
+  const start = order.index.get(startNodeId);
+  if (start === undefined) return [];
+  const withheld: string[] = [];
+  // The placed gate itself counts: the shape RUFU-604 measured places the card AT the gate whose approval the
+  // door refused, so a helper that only looked ahead would report nothing withheld on exactly that card.
+  for (const node of order.nodes) {
+    if (!isGateNode(node)) continue;
+    const row = latestRowFor(task.workflowStepResults, node.id);
+    if (!row) continue;
+    // Status evidence alone must release for this to be a disagreement; a gate the graph already refuses
+    // needs no withholding - it is already not being skipped.
+    if (!isGateReleased(row)) continue;
+    if (mergeContentRefusalFor(task, node.id, row, input.content)) withheld.push(node.id);
+  }
+  return withheld;
+}
+
+/**
+ * True when a re-entry placed at a withheld gate authored no evidence: the placement decision, the same
+ * withheld computation, and the before/after row identity are taken together so the caller cannot pass a
+ * withheld set from a different measurement than the identities it compares.
+ */
+export function reentryWithoutNewEvidence(input: {
+  ir?: WorkflowIr | undefined;
+  task: Task | undefined;
+  content?: GateReleaseContentInput | undefined;
+  /** The placement the run was actually given: its node and the ids withheld when it was resolved. */
+  placement: { placedNodeId?: string; withheldNodeIds?: string[] };
+  gateIdentityBeforeRun?: string;
+  gateIdentityAfterRun?: string;
+}): boolean {
+  const withheld = withheldContentGates({
+    ir: input.ir,
+    startNodeId: input.placement.placedNodeId ?? "",
+    task: input.task,
+    content: input.content,
+  });
+  return reviewRerunLacksNewEvidence({
+    placedNodeId: input.placement.placedNodeId,
+    withheldNodeIds: withheld.length > 0 ? withheld : input.placement.withheldNodeIds,
+    gateIdentityBeforeRun: input.gateIdentityBeforeRun,
+    gateIdentityAfterRun: input.gateIdentityAfterRun,
+  });
+}
+
+export function reviewRerunLacksNewEvidence(input: {
+  /** The node the run was placed at. */
+  placedNodeId?: string;
+  /** Gate ids withheld by the door's recorded content refusal (`ResumePlacement.withheldNodeIds`). */
+  withheldNodeIds?: string[];
+  /** `gateEvidenceIdentity` of that gate's latest row, taken before the run and after it. */
+  gateIdentityBeforeRun?: string;
+  gateIdentityAfterRun?: string;
+}): boolean {
+  const { placedNodeId, withheldNodeIds } = input;
+  if (!placedNodeId || !withheldNodeIds?.includes(placedNodeId)) return false;
+  return input.gateIdentityBeforeRun === input.gateIdentityAfterRun;
 }

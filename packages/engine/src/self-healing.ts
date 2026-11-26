@@ -305,6 +305,13 @@ import { createRepeatSuppressedLog } from "./util/repeat-suppressed-log.js";
 import { probeRepoRootIsGitRepository, type RepoRootProbeResult } from "./self-healing/repo-root-probe.js";
 import { captureMergeContentDescriptor } from "./merge/merge-content-capture.js";
 import { rerouteSingularStaleContentToReview } from "./merge/stale-content-review-reroute.js";
+/*
+FNXC:MergeLaneDecline 2026-11-25-15:40 (RUFU-604 Step 4):
+The sweep authors its refused re-seed through the SAME engine seam the merge lanes use, so a refusal written
+by self-healing and a refusal written by the merge door reach the card, its History line, and the mailbox the
+same way. Two authoring shapes, one record format.
+*/
+import { recordMergeLaneRerouteDecline } from "./merge/merge-lane-decline-notice.js";
 import {
   classifyUnrunGatePark,
   isFailedNoVerdictPreMergeReviewResult,
@@ -18152,6 +18159,24 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         await this.store.logEntry(task.id, `[pre-merge] Cleared the stale-content merge park after re-seeding review lane '${reroute.nodeId ?? "code-review"}' against current content.`);
       }
       log.warn(`Stale content approval for ${task.id} re-seeded at ${reroute.nodeId ?? "code-review"}`);
+    } else if (reroute.reason === "active-continuation" && reroute.workflowStepId) {
+      /*
+      FNXC:MergeLaneDecline 2026-11-25-15:40 (RUFU-604 Step 4):
+      The re-seed was refused, so the refusal is written down. RUFU-760 is the measured case: the re-seed was
+      refused `active-continuation`, the review work item closed `succeeded` four seconds later with no
+      reviewer session behind it, and 54 further merge items failed against content the card never re-earned.
+      Nothing on that card said a re-review had been asked for and denied.
+
+      The record self-closes: it stands only while the refused row is still the newest, so a continuation that
+      genuinely re-reviews and authors a new row retires it without any lane having to remember to. A refusal
+      that lives only in the sweep's log could not contradict a green that had already been recorded.
+      */
+      await recordMergeLaneRerouteDecline({
+        store: this.store,
+        task,
+        gate: reroute.workflowStepId,
+        refusal: reroute.reason,
+      }).catch(() => undefined);
     }
 
     const auditKey = `${task.id}:${reroute.reason}:${reroute.nodeId ?? ""}:${parkShape ?? ""}`;

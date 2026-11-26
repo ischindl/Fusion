@@ -15,7 +15,7 @@ FNXC:SpecLockGuard 2026-11-19-10:15 (RUFU-535): `fn task lock-census` reads thro
 seams the approval funnel uses — the probe, the binding derivation, and the spec reader — so a census
 row can never disagree with the lock the next approval attempt will hit.
 */
-import { probeSpecLockReadiness, readTaskPlanPrompt, specLockBindings, type SpecLockDisposition, type SpecLockRecoveryOwner, type Task } from "@fusion/core";
+import { probeSpecLockReadiness, readTaskPlanPrompt, specLockBindings, mergeLaneDeclineState, mergeLaneDeclineRemedy, type SpecLockDisposition, type SpecLockRecoveryOwner, type Task } from "@fusion/core";
 import { createInterface } from "node:readline/promises";
 import type { PlanningQuestion, PlanningSummary } from "@fusion/core";
 import { createSession, createTaskFromPlanSession, ensureDurablePlanningSessionStore, getSession as getPlanningSession, submitResponse, validateSession, RateLimitError, SessionNotFoundError, InvalidSessionStateError } from "@fusion/dashboard/planning";
@@ -1585,6 +1585,18 @@ async function runTaskShowWithStore(id: string, store: TaskStore) {
   if (duplicateLineage) {
     console.log(`  Duplicate of: ${duplicateLineage}`);
   }
+  /*
+  FNXC:MergeLaneDecline 2026-11-25-15:20 (RUFU-604 Step 5):
+  The refusal a merge lane authored, on the card that was refused. Before this, `fn task show` on a card the
+  door refused every pass printed a Column, a Node, and nothing else: the refusal lived in the lane's log, so
+  the operator's own read surface agreed the card was fine. Printed only while the refusal STANDS — a gate
+  whose newest row is no longer the refused row has been re-reviewed, and its record stays as history rather
+  than being reported as today's problem.
+  */
+  const declineLine = formatMergeLaneDeclineLine(task);
+  if (declineLine) {
+    console.log(declineLine);
+  }
   console.log();
 
   // Steps
@@ -1647,6 +1659,25 @@ the merge door's own blocker sentence and the canonical admission decision. No r
 construction — `gateStatus` and `gateVerdict` are closed-enum tokens — so the sentence cannot leak reviewer
 notes, and it never claims an approval or a move that did not happen.
 */
+/*
+FNXC:MergeLaneDecline 2026-11-25-15:20 (RUFU-604 Step 5):
+One line for `fn task show`, kept pure for the same reason `formatApprovalBlockerRefusal` is: the CLI's value
+is the WORDS in front of an operator, and asserting them must not need a store, a repo, or a worktree.
+
+It DECIDES nothing. The closed `code`, the named gate, and whether the refusal still stands all come from
+`mergeLaneDeclineState`, the same read the board uses, so the CLI and the dashboard cannot disagree about
+whether a card is refused. The remedy is engine-owned data quoted verbatim (the same text the detail banner
+shows), never paraphrased here, and the refusal's own sentence is deliberately absent: it is authority prose
+that can be reworded, and a surface that quoted it would change wording every time.
+*/
+export function formatMergeLaneDeclineLine(task: Task): string | null {
+  const state = mergeLaneDeclineState(task);
+  if (!state?.open) return null;
+  const { code, gate, at } = state.decline;
+  const gateClause = gate ? `gate \`${gate}\`` : "this card";
+  return `  Merge decline: ${code} on ${gateClause} since ${formatAgentTimestamp(at)} - ${mergeLaneDeclineRemedy(code)}`;
+}
+
 export function formatApprovalBlockerRefusal(id: string, detail: PreMergeGateApprovalDetail): string {
   const carrier = [
     detail.gateStatus && `status ${detail.gateStatus}`,

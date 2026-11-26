@@ -814,6 +814,91 @@ describe("resolveStallReason — the server field outranks the client classifier
     expect(result?.description).toBe("canonical blocker sentence from the authority");
   });
 
+  /*
+  FNXC:MergeLaneDecline 2026-11-24-21:04 (RUFU-604 Step 5):
+  THE POINTER MUST POINT AT THE REFUSAL, NOT AT THE TAB THAT ALREADY ANSWERED.
+
+  The visible half of the defect: a card the merge lane had refused for stale content rendered "Open the
+  Review tab to resolve the merge blocker" — sending the operator to a Review tab whose gates all read
+  passed, which is how a refusal with a named gate and a named remedy became an instruction to re-check the
+  thing that was not wrong. The refusal's own `remedy` is engine-owned data (a reworded remedy must not
+  strand a translation); the FRAME around it is translator-owned, so these assert the recorded
+  (key, fallback) pair plus the interpolation, exactly as the neighbouring cases do.
+
+  Two keys rather than one optional interpolation, and the unnamed variant is asserted to leak no literal
+  `{{gate}}` into the DOM. The no-decline case is pinned too: the ordinary pointer is what every other
+  merge blocker must keep.
+
+  The closed `code` is interpolated into both frames on purpose: `stale-content` and `history-diverged` are
+  different git topologies needing different operator actions, and a surface that showed only the remedy
+  would render them indistinguishably while leaving nothing to quote back.
+  */
+  it("a refusal that named its gate replaces the generic pointer, carrying gate, code and remedy", () => {
+    const { t, call, keys } = makeT();
+    const result = resolveStallReason(
+      subject({
+        column: "in-review",
+        stallReason: {
+          ...serverStall("merge-blocker"),
+          mergeLaneDecline: {
+            code: "stale-content",
+            gate: "code-review",
+            at: ISO_T,
+            remedy: "re-review the current content to re-earn the approval",
+          },
+        },
+      }),
+      { t },
+    );
+
+    expect(call("stall.merge-blocker.declinedAction")!.fallback).toBe(
+      "The merge lane declined gate {{gate}} ({{code}}): {{remedy}}",
+    );
+    expect(call("stall.merge-blocker.declinedAction")!.resolved).toBe(
+      "The merge lane declined gate code-review (stale-content): re-review the current content to re-earn the approval",
+    );
+    // The pointer that caused the symptom is gone the moment the refusal speaks for itself.
+    expect(keys()).not.toContain("stall.merge-blocker.suggestedAction");
+    // The code is untouched: a decline is the REASON an existing code was reached, not a new condition.
+    expect(result?.code).toBe("merge-blocker");
+  });
+
+  it("a refusal that named no gate says so without leaking a literal placeholder", () => {
+    const { t, call, keys } = makeT();
+    resolveStallReason(
+      subject({
+        column: "in-review",
+        stallReason: {
+          ...serverStall("merge-blocker"),
+          mergeLaneDecline: {
+            code: "reroute-declined",
+            at: ISO_T,
+            remedy: "a re-review was refused by this lane's own rule; raise or clear that rule, or run the gate",
+          },
+        },
+      }),
+      { t },
+    );
+
+    const unnamed = call("stall.merge-blocker.declinedActionUnnamed");
+    expect(unnamed!.fallback).toBe("The merge lane declined this card ({{code}}): {{remedy}}");
+    expect(unnamed!.resolved).not.toContain("{{");
+    expect(unnamed!.resolved).toContain("reroute-declined");
+    expect(unnamed!.resolved).toContain("a re-review was refused");
+    expect(call("stall.merge-blocker.declinedAction")).toBeUndefined();
+    expect(keys()).not.toContain("stall.merge-blocker.suggestedAction");
+  });
+
+  it("an ordinary merge blocker with no recorded refusal keeps the original pointer verbatim", () => {
+    const { t, call } = makeT();
+    resolveStallReason(subject({ column: "in-review", stallReason: serverStall("merge-blocker") }), { t });
+
+    expect(call("stall.merge-blocker.suggestedAction")!.fallback).toBe(
+      "Open the Review tab to resolve the merge blocker.",
+    );
+    expect(call("stall.merge-blocker.declinedAction")).toBeUndefined();
+  });
+
   it("maps pre-merge-gate-pending onto the merge group but keeps its own code identity", () => {
     const { t, call } = makeT();
     const result = resolveStallReason(

@@ -230,8 +230,8 @@ describe("content-binding bypass actors", () => {
 
     expect(blocker(humanFailed, manual)).toBeUndefined();
     expect(blocker(humanAbsent, manual)).toBeUndefined();
-    expect(blocker(automated, manual)).toBe("task has no provable approval for the content being merged");
-    expect(blocker(incompleteHuman, manual)).toBe("task has no provable approval for the content being merged");
+    expect(blocker(automated, manual)).toContain("task has no provable approval for the content being merged").toContain("(unprovable-content)");
+    expect(blocker(incompleteHuman, manual)).toContain("task has no provable approval for the content being merged").toContain("(unprovable-content)");
   });
 
   it("keeps fast-mode behavior unchanged for empty and absent descriptors", () => {
@@ -253,7 +253,7 @@ describe("content-binding bypass actors", () => {
       verdict: "APPROVE",
       reviewInputFingerprint: "stale",
     });
-    expect(blocker(stale, false)).toBe("task has a pre-merge approval recorded against different content");
+    expect(blocker(stale, false)).toContain("task has a pre-merge approval recorded against different content").toContain("(stale-content)");
     expect(blocker({ ...stale, ...audit, bypassedBy: "operator-1" }, false)).toBeUndefined();
   });
 });

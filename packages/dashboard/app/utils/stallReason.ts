@@ -480,6 +480,19 @@ function blockerReason(
   reason: string,
   code: Extract<StallReasonCode, "merge-blocker" | "completion-blocker" | "pre-merge-gate-pending">,
   context: StallContext,
+  /*
+  FNXC:MergeLaneDecline 2026-11-25-15:10 (RUFU-604 Step 5):
+  THE POINTER MUST POINT AT THE REFUSAL, NOT AT THE TAB THAT ALREADY ANSWERED. A card the merge lane had
+  refused for stale content rendered "Open the Review tab to resolve the merge blocker" — sending the
+  operator to a Review tab whose gates all read `passed`, which is how a refusal with a named gate and a
+  named remedy became an instruction to re-check the thing that was not wrong. While a refusal stands, the
+  refusal IS the action: its `remedy` is engine-owned data (a reworded remedy must not strand a
+  translation) framed by translator-owned copy, and the generic pointer is gone.
+
+  Two keys, not one optional interpolation: a sentence containing `{{gate}}` with no gate would leak a
+  literal placeholder into the DOM, which is the failure mode every other interpolated copy here avoids.
+  */
+  decline?: TaskStallReason["mergeLaneDecline"],
 ): StallReason {
   const { t } = context;
   if (code !== "completion-blocker") {
@@ -488,7 +501,19 @@ function blockerReason(
       badgeLabel: t("stall.merge-blocker.badgeLabel", "Merge blocked"),
       headline: t("stall.merge-blocker.headline", "Merge is blocked"),
       description: reason,
-      suggestedAction: t("stall.merge-blocker.suggestedAction", "Open the Review tab to resolve the merge blocker."),
+      suggestedAction: decline
+        ? decline.gate
+          ? t(
+              "stall.merge-blocker.declinedAction",
+              "The merge lane declined gate {{gate}} ({{code}}): {{remedy}}",
+              { gate: decline.gate, code: decline.code, remedy: decline.remedy },
+            )
+          : t(
+              "stall.merge-blocker.declinedActionUnnamed",
+              "The merge lane declined this card ({{code}}): {{remedy}}",
+              { code: decline.code, remedy: decline.remedy },
+            )
+        : t("stall.merge-blocker.suggestedAction", "Open the Review tab to resolve the merge blocker."),
     };
   }
   return {
@@ -538,7 +563,7 @@ function serverStallReason(subject: StallSubject, context: StallContext): StallR
     case "merge-blocker":
     // fallthrough: an enabled gate that has not run yet genuinely blocks the merge, so it shares the merge-blocker copy group; only its code (and therefore its test/data attribute) differs.
     case "pre-merge-gate-pending":
-      return blockerReason(server.reason, server.code, context);
+      return blockerReason(server.reason, server.code, context, server.mergeLaneDecline);
     case "dependency-blocker":
       return serverDependencyReason(subject, context);
     case "held-human-review":

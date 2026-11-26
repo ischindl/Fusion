@@ -27,6 +27,10 @@ vi.mock("../merge/stale-content-review-reroute.js", () => ({ rerouteSingularStal
 import { ProjectEngine } from "../project-engine.js";
 import { executeWorkflowStep } from "../executor/execute-workflow-step.js";
 import { RUN_AUDIT_EMIT_TIMEOUT_MS } from "../util/emit-bounded-run-audit.js";
+/* FNXC:MergeLaneDecline 2026-11-26-00:30 (RUFU-604 Step 4): the shipped stale-content refusal wording, taken
+ * from the builder that owns it rather than retyped here. The `@fusion/core` mock spreads the original
+ * module, so this resolves to the real builder while `getTaskMergeBlocker` stays stubbed. */
+import { staleContentApprovalBlockerFor } from "@fusion/core";
 
 const execFileAsync = promisify(execFile);
 const directories: string[] = [];
@@ -156,7 +160,17 @@ describe("FN-9234 review-recapture audit sink health", () => {
     const sink = hostileSink(mode);
     const task = { id: "FN-9234", column: "in-review", steps: [], workflowStepResults: [], createdAt: "2026-09-01T00:00:00.000Z", updatedAt: "2026-09-01T00:00:00.000Z" } as any;
     core.resolvePreMergeGateForTask.mockResolvedValue({ provenance: "selected", selectionAbsent: false, reviewColumns: new Set(["in-review"]), requiredPreMergeStepIds: new Set(["code-review"]) });
-    core.getTaskMergeBlocker.mockReturnValue("task has a pre-merge approval recorded against different content");
+    /*
+    FNXC:MergeLaneDecline 2026-11-26-00:30 (RUFU-604 Step 4):
+    The seam under test is no longer the bare sentence. `getTaskMergeBlocker`'s stale-content arm now
+    publishes the named refusal (`Gate '<id>' is refused (<code>) - <remedy>: <canonical sentence>`) with
+    the canonical sentence kept as the classifiable SUFFIX, because `isStaleContentApprovalBlocker` matches
+    on `endsWith` across the merge doors. This fixture hands the door a mocked blocker, so a fixture pinned
+    to the pre-RUFU-604 wording silently described a blocker the shipped door can no longer produce, and the
+    assertion below — which is the whole point of the case — could never see the code it names. Built from
+    the exported builder rather than a retyped literal so the fixture cannot drift from the wording again.
+    */
+    core.getTaskMergeBlocker.mockReturnValue(staleContentApprovalBlockerFor("code-review", "stale-content"));
     mergeContent.capture.mockResolvedValue({ kind: "singular", diff: { state: "fingerprint", fingerprint: "current" } });
     reroute.route.mockResolvedValue({ rerouted: true, reason: "seeded", nodeId: "code-review", workflowStepId: "code-review" });
     const store = { logEntry: vi.fn(async () => undefined), getStaleReviewCallbackWaiverReceipts: vi.fn().mockResolvedValue([]),
@@ -171,7 +185,7 @@ describe("FN-9234 review-recapture audit sink health", () => {
     vi.spyOn(engine, "isMergePending").mockResolvedValue(false);
     vi.spyOn(engine, "rerouteFailedNoVerdictPreMergeReview").mockResolvedValue("not-applicable");
     const result = await throughBoundedAudit(mode, sink, () => (engine as any).resolveMergeGateBlocker(store, task, {}));
-    expect(result).toBe("task has a pre-merge approval recorded against different content");
+    expect(result).toContain("task has a pre-merge approval recorded against different content").toContain("(stale-content)");
     expect(reroute.route).toHaveBeenCalledTimes(1);
   });
 });

@@ -36,6 +36,14 @@ import {
   AWAITING_REVIEW_REVISION_STALL_REASON,
   isAwaitingReviewRevision,
 } from "./review-revision-wait.js";
+/* FNXC:MergeLaneDecline 2026-11-25-15:05 (RUFU-604 Step 5): the stall authority reads the refusal record
+ * through the SAME validator the writer used, so a surface can never see a decline the record itself would
+ * not call open. Imported from the record's own module rather than re-derived from `sourceMetadata`. */
+import {
+  mergeLaneDeclineRemedy,
+  mergeLaneDeclineState,
+  type MergeLaneDeclineCode,
+} from "../merge/merge-lane-decline.js";
 
 /*
 FNXC:TaskStallReason 2026-09-01-15:35 (RUFU-174):
@@ -194,6 +202,33 @@ export interface TaskStallReason {
   vocabulary reserved for a branch that ran and could not name itself.
   */
   refusalGate?: TaskWipRefusalGate | null;
+  /*
+  FNXC:MergeLaneDecline 2026-11-25-15:05 (RUFU-604 Step 5):
+  WHICH REFUSAL produced this stall, when a merge lane authored one. Measured on RUFU-558/RUFU-760: the
+  merge door refused both cards on every pass (`AUTO_MERGE_RETRY_REJECTED: pre-merge approval recorded
+  against different content`) while the read path answered "nothing is stuck", because a card whose
+  `status` was already set never reached the decline and nothing in the vocabulary carried the refusal at
+  all. The board, the census and this authority therefore agreed a refused card was fine.
+
+  This is a WIDENING OF THE READ, not a new code: `code` stays `merge-blocker` and `reason` stays the
+  door's canonical sentence, byte-identical. A decline is the REASON an existing code was reached, and
+  inventing a `merge-lane-declined` code would put two authorities in charge of one observable condition.
+
+  Why the four fields and no others: `code` is the closed vocabulary every surface branches on (the
+  remedies differ between `stale-content` and `history-diverged` even though the refusal sentence does
+  not), `gate` names the gate the lane named when it named one, `at` is the refusal instant so a surface
+  can show that the refusal PRECEDES any later green, and `remedy` is engine-owned data the operator acts
+  on. No fingerprint, SHA, path or verdict prose travels here — those belong to the record, not the read.
+  */
+  mergeLaneDecline?: {
+    code: MergeLaneDeclineCode;
+    /** The gate the refusal named; absent means the lane named none. Never a guess. */
+    gate?: string;
+    /** ISO instant of the refusal itself, not of this read. */
+    at: string;
+    /** What the operator (or a lane) has to do for this code. */
+    remedy: string;
+  };
 }
 
 /** The task fields the derivation reads. `getTaskMergeBlocker`/`getTaskCompletionBlocker` take
@@ -1004,10 +1039,35 @@ export async function deriveTaskStallReason(
           observedAt,
         };
       }
+      /*
+      FNXC:MergeLaneDecline 2026-11-25-15:05 (RUFU-604 Step 5):
+      A refusal a merge lane recorded is attached to the code it produced, never instead of it. The read
+      asks the record itself whether it still STANDS (`mergeLaneDeclineState().open`): a gate whose newest
+      row is not the row the refusal was about has been re-reviewed, and the record survives on the card as
+      history rather than being today's stall. That single rule gives both measured edges their answer with
+      no lane having to remember to clear anything — a genuine re-review closes it, and RUFU-558's four
+      review-item greens, which authored NO row, cannot.
+
+      Attached on the two merge-refusal codes only. A card mid-remediation reports
+      `awaiting-review-revision` — an arm that exists precisely to say "the correction is already being
+      applied", and a card held on a human decision has no refusal to name — so attaching here would put a
+      stale-content claim on a sentence that means something else.
+      */
+      const decline = mergeLaneDeclineState(task);
       return {
         code: unrunGate ? "pre-merge-gate-pending" : "merge-blocker",
         reason: unrunGate && !isPreMergeStepsNotRunBlocker(blocker) ? PRE_MERGE_STEPS_NOT_RUN_BLOCKER : blocker,
         observedAt,
+        ...(decline?.open
+          ? {
+              mergeLaneDecline: {
+                code: decline.decline.code,
+                ...(decline.decline.gate ? { gate: decline.decline.gate } : {}),
+                at: decline.decline.at,
+                remedy: mergeLaneDeclineRemedy(decline.decline.code),
+              },
+            }
+          : {}),
       };
     }
     if (context.autoMergeAllowed === false) {

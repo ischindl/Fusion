@@ -85,11 +85,20 @@ describe("RUFU-300 — gate release is read from the latest row", () => {
   });
 
   it("an operator waiver releases; a collateral remediation archive does not", () => {
+    // RUFU-604: the graph releases a waiver only on the FULL audited trio, because that is the exact set FN-7720's
+    // bypass writes and the exact set the merge door verifies. A partial waiver releases at neither door.
     expect(isGateReleased(row("code-review", {
       status: "skipped",
       bypassedBy: "operator-1",
+      bypassedAt: "2026-09-24T15:00:00.000Z",
       bypassReason: "stranded no-verdict lane",
     }))).toBe(true);
+    expect(isGateReleased(row("code-review", {
+      status: "skipped", bypassedBy: "operator-1", bypassReason: "stranded no-verdict lane",
+    }))).toBe(false);
+    expect(isGateReleased(row("code-review", {
+      status: "skipped", bypassedBy: "operator-1", bypassedAt: "2026-09-24T15:00:00.000Z",
+    }))).toBe(false);
     // FN-295's collateral archive: `skipped` + remediationArchivedAt, no waiver fields.
     expect(isGateReleased(row("plan-review", { status: "skipped", remediationArchivedAt: "2026-09-24T15:00:00.000Z" }))).toBe(false);
     expect(isGateReleased(row("plan-review", { status: "skipped" }))).toBe(false);

@@ -109,13 +109,13 @@ describe("positive pre-merge approval gate", () => {
     const task = { ...base, workflowStepResults: [{ workflowStepId: "code-review", workflowStepName: "Code", status: "passed" as const, verdict: "APPROVE" as const, reviewKind: "code" as const, reviewInputFingerprint: "a" }] };
     expect(getTaskMergeBlocker(task, { requiredPreMergeStepIds: required, mergeContent: { kind: "singular", diff: { state: "fingerprint", fingerprint: "a" } } })).toBeUndefined();
     expect(getTaskMergeBlocker(task, { requiredPreMergeStepIds: required, mergeContent: { kind: "singular", diff: { state: "fingerprint", fingerprint: "b" } } }))
-      .toBe("task has a pre-merge approval recorded against different content");
+      .toContain("task has a pre-merge approval recorded against different content").toContain("(stale-content)");
   });
 
   it("fails closed when source content cannot be proven", () => {
     const task = { ...base, workflowStepResults: [{ workflowStepId: "code-review", workflowStepName: "Code", status: "passed" as const, verdict: "APPROVE" as const, reviewKind: "code" as const }] };
     expect(getTaskMergeBlocker(task, { requiredPreMergeStepIds: required, mergeContent: { kind: "singular", diff: { state: "unavailable", reason: "git" } } }))
-      .toBe("task has no provable approval for the content being merged");
+      .toContain("task has no provable approval for the content being merged").toContain("(unprovable-content)");
   });
 
   it("binds an empty-input approval only to a still-empty singular diff", () => {
@@ -281,7 +281,7 @@ describe("positive pre-merge approval gate", () => {
     */
     const row = { ...base, workflowStepResults: [emptyApprovalRow] };
     expect(getTaskMergeBlocker(row, { requiredPreMergeStepIds: required, mergeContent: unavailableContent }))
-      .toBe("task has no provable approval for the content being merged");
+      .toContain("task has no provable approval for the content being merged").toContain("(unprovable-content)");
     expect(getTaskMergeBlocker({ ...row, noCommitsExpected: true }, { requiredPreMergeStepIds: required, mergeContent: unavailableContent }))
       .toBeUndefined();
   });
@@ -293,7 +293,7 @@ describe("positive pre-merge approval gate", () => {
       expect(getTaskMergeBlocker(
         { ...base, noCommitsExpected: true, workflowStepResults: [emptyApprovalRow] },
         { requiredPreMergeStepIds: required, mergeContent: { kind: "singular", diff: { state: "unavailable", reason } } },
-      )).toBe("task has no provable approval for the content being merged");
+      )).toContain("task has no provable approval for the content being merged").toContain("(unprovable-content)");
     },
   );
 
@@ -313,7 +313,7 @@ describe("positive pre-merge approval gate", () => {
     const wedged = { ...base, workflowStepResults: [approval] };
     for (const manual of [false, true]) {
       expect(getTaskMergeBlocker(wedged, { manual, requiredPreMergeStepIds: required, mergeContent }))
-        .toBe("task has no provable approval for the content being merged");
+        .toContain("task has no provable approval for the content being merged").toContain("(unprovable-content)");
     }
 
     const downgraded = resolveUnprovenReviewApproval(approval, { workspace: false })!.downgraded;

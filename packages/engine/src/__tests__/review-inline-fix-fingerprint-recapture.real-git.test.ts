@@ -317,7 +317,7 @@ describe("inline review fingerprint recapture", () => {
       { workflowStepId: "security-review", state: "stale-content" },
       { workflowStepId: "code-review", state: "approved" },
     ]);
-    expect(getTaskMergeBlocker(live, { requiredPreMergeStepIds: required, mergeContent: descriptor })).toBe("task has a pre-merge approval recorded against different content");
+    expect(getTaskMergeBlocker(live, { requiredPreMergeStepIds: required, mergeContent: descriptor })).toContain("task has a pre-merge approval recorded against different content").toContain("(stale-content)");
 
     await expect(rerouteSingularStaleContentToReview(store, live, { requiredPreMergeStepIds: required, mergeContent: descriptor })).resolves.toMatchObject({
       rerouted: true,

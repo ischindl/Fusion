@@ -21,6 +21,7 @@ import { MERGE_BOUNDARY_RECOVERY_VALUE, MERGE_BOUNDARY_UNPROVEN_VALUE } from "..
 import { emitMergeBoundaryUnprovenParked } from "./emit-merge-boundary-unproven-audit.js";
 import type { MergeBoundaryRecoveryEvidence, MergeBoundaryUnprovenReasonCode } from "./workflow-merge-boundary.js";
 import { AUTO_MERGE_RETRY_REJECTED_PREFIX } from "../merge/stale-content-park.js";
+import { recordMergeLaneDecline } from "../merge/merge-lane-decline-notice.js";
 import { emitBoundedRunAudit } from "./emit-bounded-run-audit.js";
 import { generateSyntheticRunId } from "../util/run-audit.js";
 import type { ActiveWorktreesMap } from "./worktree-ownership.js";
@@ -462,6 +463,15 @@ export async function routeGraphMergeFailureToRetry(
       return true;
     }
 
+    /*
+    FNXC:MergeLaneDecline 2026-11-24-20:29 (RUFU-604):
+    The refusal becomes a record BEFORE the park, so the card cannot be read as anything but refused. This
+    lane's refusal used to be a log line plus an error string, and RUFU-558's review work item closed
+    `succeeded` four seconds after it was written; a green that has to coexist with a named, open decline on
+    the same card is a different kind of claim than one that overwrites a silence.
+    */
+    await recordMergeLaneDecline({ store: deps.store, task: live, reason, runContext: deps.getRunContextFor(live.id) })
+      .catch(() => undefined);
     try {
       await deps.store.logEntry(
         live.id,

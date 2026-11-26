@@ -312,11 +312,12 @@ describe("accepted Plan Review close - content descriptors and the FN-180 guaran
     expect(stateOf([closeRow(), contentRow], "plan-review", descriptor)).toBe("approved");
     expect(stateOf([closeRow(), contentRow], "code-review", descriptor)).toBe("unprovable-content");
     // The door is asked WITH the same descriptor, because that question is what the refusal depends on.
-    // FN-180's content arm emits its own gate-less sentence (`task has no provable approval for the content
-    // being merged`); only the not-approved arm names a gate id, and this task leaves that split untouched.
-    expect(hardBlocker([closeRow(), contentRow], {}, descriptor)).toBe(
+    // RUFU-604 renamed nothing about the class - the canonical sentence is still the classifiable tail. What
+    // changed is that the refusal now also names the gate and the reason code, because the gate-less wording
+    // could not tell an operator which approval had to be re-earned.
+    expect(hardBlocker([closeRow(), contentRow], {}, descriptor)).toContain(
       "task has no provable approval for the content being merged",
-    );
+    ).toContain("(unprovable-content)");
   });
 
   it("leaves the plan arm's fingerprint non-comparison exactly as an APPROVE row experiences it", () => {

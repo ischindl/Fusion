@@ -1,3 +1,6 @@
+import { exec } from "node:child_process";
+import { promisify } from "node:util";
+import { quoteShellArg } from "../executor/shell-quote.js";
 import type { MergeContentDescriptor, Task } from "@fusion/core";
 import { describeMergeContentShape } from "@fusion/core";
 import { resolveDiffBaseRef } from "../executor/worktree-git-refs.js";
@@ -6,6 +9,8 @@ import {
   captureWorkspaceReviewEvidence,
   WorkspaceMemberEvidenceError,
 } from "../worktree/workspace-review-evidence.js";
+
+const execAsync = promisify(exec);
 
 export type MergeContentCaptureDeps = {
   workspaceRootDir: string;
@@ -96,4 +101,37 @@ export async function captureMergeContentDescriptor(
     branchRef: branchRef ?? undefined,
   });
   return { kind: "singular", diff: probe };
+}
+
+/*
+FNXC:GateReleaseAuthority 2026-11-24-20:04 (RUFU-604):
+Which git shape a stale approval is sitting in. The card that produced this measured one sentence in two
+shapes - RUFU-558's reviewed commit IS an ancestor of the tip (the tip advanced over it) and RUFU-760's is
+NOT (history diverged under a rebase, so the approved content is not in the branch at all). The release
+refusal is identical either way; the operator remedy is not (re-review the new commits versus reconcile the
+branch first), so the code that names the refusal names the shape too.
+
+Tri-state by necessity: git's own exit code 1 is a PROVEN divergence, while any other failure (no such
+object, unreadable repository, timeout) is `unknown`, and `unknown` must never be collapsed into
+`diverged` - that would let an unreadable repository be reported as a history the engine proved. This is
+the same reading `worktree-create-outer.ts` applies to its own ancestor checks.
+*/
+export type ReviewedCommitAncestry = "ancestor" | "diverged" | "unknown";
+
+export async function probeReviewedCommitAncestry(
+  rootDir: string,
+  reviewedCommitSha: string,
+  tipRef: string,
+): Promise<ReviewedCommitAncestry> {
+  if (!reviewedCommitSha || !tipRef) return "unknown";
+  try {
+    await execAsync(`git merge-base --is-ancestor ${quoteShellArg(reviewedCommitSha)} ${quoteShellArg(tipRef)}`, {
+      cwd: rootDir,
+      timeout: 10_000,
+    });
+    return "ancestor";
+  } catch (err) {
+    // Exit code 1 is git's definitive "not an ancestor"; anything else is an unprobed repository.
+    return (err as { code?: number }).code === 1 ? "diverged" : "unknown";
+  }
 }

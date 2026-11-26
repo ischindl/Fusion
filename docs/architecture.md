@@ -3894,3 +3894,23 @@ The audit pair `task:merge-rearmed` / `task:merge-rearm-exhausted` is the only d
 merge re-entry, for the same reason RUFU-308's `task:execution-rearmed` exists: no lifecycle row is written.
 Documented in [docs/run-audit.md](run-audit.md) → The merge node that died with no owner, and kept out of the
 curated delivery-pipeline catalogue because a re-arm is not a step every card passes through.
+
+### Invariant: Gate release and content validity answer to one admission authority (RUFU-604)
+
+`isGateReleased` (graph resume placement) and the merge door's content check answer ONE question - "may this
+card pass this gate for THIS content" - and must never return opposing answers for the same
+(task, gate, content). The core function `evaluateGateRelease` in
+`packages/core/src/merge/pre-merge-approval.ts` owns that answer; resume placement consumes it (directly, or
+through the recorded refusal when no caller could measure the content) and `withheldContentGates` records
+where status evidence and content validity disagree, pinning placement at the refused gate instead of skipping
+it. A `succeeded` re-entry additionally requires that the gate's evidence row identity moved
+(`reentryWithoutNewEvidence`): a placement at a refused gate that authored no row cannot close green, because
+the measured failure was six review work items closed `succeeded` seconds after the merge lane refused that
+same content, with zero reviewer sessions recorded (RUFU-558 23:48:08/23:48:12, RUFU-760 00:00:45/00:00:49).
+
+Corollaries every reader must respect: a refusal the engine authors is written as
+`sourceMetadata.mergeLaneDecline` (gate, reason code, row identity, instant, topology, repository) before it
+is written as a log line; the merge blocker's canonical sentence stays the `endsWith` suffix that
+`isStaleContentApprovalBlocker` classifies on, so gate id, code, and remedy are prefixed and never substituted;
+and a workspace refusal names its failing repository - flattening six repositories into one sentence is what
+made the multi-repository case unreadable.

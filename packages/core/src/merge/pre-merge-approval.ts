@@ -428,6 +428,184 @@ export function resolveUnprovenReviewApproval(
 }
 
 /*
+FNXC:GateReleaseAuthority 2026-11-24-19:41 (RUFU-604):
+ONE authority answers two questions that had been answered apart, and the separation was the defect.
+
+Measured on two live cards (RUFU-558 and RUFU-760, 2026-11-21 23:40 to 2026-11-22 00:15 UTC, both
+`in-review`, both `status=failed` with `AUTO_MERGE_RETRY_REJECTED: pre-merge approval recorded against
+different content`): the `code-review` WORK ITEM reached `succeeded` six times across the two cards with
+zero reviewer sessions dispatched and `workflow_step_results` unmoved, and every merge item after such a
+green ended `failed`. The ordering is provably backwards on RUFU-558: the door refused at 23:48:08, the
+review item went green at 23:48:12, the merge went `running` at 23:48:13.
+
+The cause is a split question. "Is this required gate satisfied, may a run advance past it?" was answered
+by `isGateReleased` in `packages/engine/src/workflows/resume-placement.ts` from `row.status === "passed"`
+alone, while "is this approval still valid for the content now in front of me?" was answered by this
+module's `evaluateStep`, the only code that compares `reviewInputFingerprint`. A `passed` row the door
+refused as `stale-content` therefore released its gate: the run was placed on the node AFTER the review,
+the review node was never re-entered, the work item closed `succeeded` on no session, and no new review
+was ever dispatched to re-earn the approval. Each empty pass is paid model calls for no verdict.
+
+This predicate is the seam that closes the split: it composes the row's STATUS evidence (the four legs
+the graph already refused: a `supersededAt` row, an accepted terminal Plan Review close, the Plan Review
+satisfaction rule, and a `skipped` row carrying a real `bypassedBy`) with the CONTENT answer produced by
+the SAME `evaluatePreMergeApprovals` the merge door calls. It adds no comparison of its own: the
+fingerprint and repository-scope comparisons stay in `evaluateStep`, and a second copy of them anywhere
+else is the halves-disagreeing defect this export exists to remove.
+
+Boundaries that make this a sharing of one authority rather than a widening:
+- Plan-domain gates cannot be reached by the content leg. `requiresContentReviewProof` is false for them,
+  so they keep releasing on evidence alone, which is what `pre-merge-approval-plan-close.test.ts` pins.
+  A plan fingerprint binds plan text, never a diff, and cross-comparing it is the FN-9234 hazard in the
+  opposite direction.
+- The content leg runs ONLY when the caller supplied `content`. A caller with no worktree and no probe is
+  asking the evidence-only question the door itself answers when it receives no descriptor, and this
+  predicate answers that question the same way rather than inventing a refusal the door would not reach.
+  THAT is why the disposition guard in `workflow-graph-executor.ts` exists: it is the backstop for the
+  no-facts shape, so "unmeasured" can never become "approved" on a green work item.
+- Fail-closed direction: when content IS supplied, a content-binding row that cannot be matched to it
+  answers `unprovable-content` and releases nothing. The refusing side is the release, never the merge.
+*/
+
+/** Why one required gate's evidence does or does not authorise advancing a run past it. */
+export type GateReleaseReasonCode =
+  /** Status evidence and content evidence both hold; a run may advance past this gate. */
+  | "evidence-and-content"
+  /** A plan-domain or proofless gate: its evidence IS the whole answer, by the plan-domain exclusion. */
+  | "plan-domain-evidence"
+  /** An audited FN-7720 operator waiver, which is authority over a gate and not over content. */
+  | "audited-operator-waiver"
+  /** The selected row is superseded: it is no longer this plan's or this content's evidence. */
+  | "row-superseded"
+  /** An accepted terminal Plan Review close authorises closing, never advancing. */
+  | "row-terminal-plan-close"
+  /** The door's own `not-approved` answer (authored non-approval, archived carrier, bare `skipped`). */
+  | "row-not-approved"
+  /** The gate has no result row at all. */
+  | "row-missing"
+  /** Fingerprint mismatch AND the reviewed commit IS an ancestor of the tip: the tip advanced. */
+  | "content-mismatch-tip-advanced"
+  /** Fingerprint mismatch AND the reviewed commit is NOT an ancestor: history diverged (e.g. a rebase). */
+  | "content-mismatch-history-diverged"
+  /** Fingerprint mismatch whose git shape was never probed, so the code refuses to claim one. */
+  | "content-mismatch-ancestry-unprobed"
+  /** The content cannot be proven at all for this row, so no approval can be read into it. */
+  | "content-unprovable";
+
+/** The one answer `evaluateGateRelease` gives. `state` is the door's own state, never a new vocabulary. */
+export type GateReleaseDecision = {
+  workflowStepId: string;
+  releases: boolean;
+  state: PreMergeApprovalState;
+  reasonCode: GateReleaseReasonCode;
+};
+
+/**
+ * The content half of the question, supplied by a caller that CAN measure content. It is the door's own
+ * `MergeContentDescriptor`, not a new shape: a translation layer here would be a second copy of the
+ * comparison rules, which is the defect this export exists to remove. The workspace multi-repository case
+ * rides for free - `evaluateStep` matches per `reviewInputRepositoryId`, so one gate can be fresh for one
+ * repository and stale for another, and the failing repository is readable from the descriptor's
+ * `repositories.byRepository` rather than being flattened into one word.
+ */
+export type GateReleaseContentInput = {
+  /** The descriptor the door would build for the content now in front of it. */
+  descriptor?: MergeContentDescriptor;
+  /**
+   * Tri-state ancestry of the row's `reviewedCommitSha` against the current tip. Both live victims were
+   * ONE sentence in two git shapes - RUFU-558's reviewed commit `9d51254ead` IS an ancestor of tip
+   * `df1f59956a` (the tip advanced), RUFU-760's `5e173f47ba` is NOT an ancestor of `0034d0cb97` (history
+   * diverged after a rebase, so the approved content is not in the branch at all). They are distinguished
+   * because the operator remedy differs - re-review the new commits versus re-review after reconciling
+   * the branch - even though the release refusal is identical, which is why one door state
+   * (`stale-content`) still serves both.
+   */
+  reviewedCommitAncestry?: "ancestor" | "diverged" | "unknown";
+};
+
+/** The door's own options object, named so the release predicate can accept its waiver without cloning its shape. */
+type PreMergeApprovalOptions = NonNullable<Parameters<typeof evaluatePreMergeApprovals>[1]>;
+
+/** What `evaluateGateRelease` needs from the card: its gate rows and its repository scope. */
+export type GateReleaseSubject = Pick<Task, "workflowStepResults" | "repositoryScope">
+  & Partial<Pick<Task, "id" | "noCommitsExpected" | "workspaceWorktrees">>;
+
+/**
+ * The ONE release answer for one required pre-merge gate: status evidence AND content validity, decided
+ * by the same code the merge door calls. A `passed` row the door refuses for the current content releases
+ * NOTHING, and a row the door accepts releases exactly as it always has.
+ *
+ * The status refusals the graph already made run FIRST and in their existing order - a superseded row, an
+ * accepted terminal Plan Review close, then the door's own rule - because the content leg may only turn a
+ * today-released row into an unreleased one, never release the close shape. Reordering them would re-open
+ * RUFU-599 reproduction 3 (an accepted close resumed forward into its own step list).
+ *
+ * @param content When ABSENT this is the evidence-only question the door answers for a caller holding no
+ * descriptor, and it is answered identically - that is the boundary, stated so no caller can mistake
+ * unmeasured content for an approved one. The companion half of the fix is the disposition guard in
+ * `workflow-graph-executor.ts`, which refuses a `succeeded` review work item that dispatched no session
+ * and left no accepted evidence, so the no-facts shape cannot produce a false green either. When content
+ * IS supplied, a content-binding row that cannot be matched to it answers `unprovable-content` and
+ * releases nothing: the refusing side is the release, never the merge.
+ */
+export function evaluateGateRelease(
+  task: GateReleaseSubject,
+  options: {
+    workflowStepId: string;
+    /** Defaults to naming just this gate; a caller that already resolved the required set passes it. */
+    requiredPreMergeStepIds?: ReadonlySet<string>;
+    content?: GateReleaseContentInput;
+    staleReviewCallbackWaiver?: PreMergeApprovalOptions["staleReviewCallbackWaiver"];
+  },
+): GateReleaseDecision {
+  const workflowStepId = options.workflowStepId;
+  const row = latestResultForStep(task.workflowStepResults ?? [], workflowStepId);
+  if (!row) return { workflowStepId, releases: false, state: "missing", reasonCode: "row-missing" };
+  if (row.supersededAt != null) {
+    return { workflowStepId, releases: false, state: "not-approved", reasonCode: "row-superseded" };
+  }
+  if (isTerminalPlanReviewCloseRow(row)) {
+    return { workflowStepId, releases: false, state: "not-approved", reasonCode: "row-terminal-plan-close" };
+  }
+  // The plan-domain exclusion is applied HERE, the one place both halves can see it: a plan-domain gate is
+  // never handed the descriptor, so no plan-domain row can reach the content comparison at all. A plan
+  // fingerprint binds plan TEXT, never a diff, and the FN-9234 hazard is cross-comparing the two.
+  const contentBinding = requiresContentReviewProof(workflowStepId, row);
+  const required = options.requiredPreMergeStepIds ?? new Set([workflowStepId]);
+  const state = evaluatePreMergeApprovals(task, {
+    requiredPreMergeStepIds: required,
+    ...(contentBinding && options.content?.descriptor ? { mergeContent: options.content.descriptor } : {}),
+    ...(options.staleReviewCallbackWaiver ? { staleReviewCallbackWaiver: options.staleReviewCallbackWaiver } : {}),
+  }).find((gate) => gate.workflowStepId === workflowStepId)?.state ?? "missing";
+  if (state === "approved") {
+    if (!contentBinding) {
+      return { workflowStepId, releases: true, state, reasonCode: "plan-domain-evidence" };
+    }
+    if (isAuditedOperatorBypass(row)) {
+      return { workflowStepId, releases: true, state, reasonCode: "audited-operator-waiver" };
+    }
+    return { workflowStepId, releases: true, state, reasonCode: "evidence-and-content" };
+  }
+  if (state === "stale-content") {
+    const ancestry = options.content?.reviewedCommitAncestry;
+    return {
+      workflowStepId,
+      releases: false,
+      state,
+      reasonCode: ancestry === "ancestor"
+        ? "content-mismatch-tip-advanced"
+        : ancestry === "diverged"
+          ? "content-mismatch-history-diverged"
+          : "content-mismatch-ancestry-unprobed",
+    };
+  }
+  if (state === "unprovable-content") {
+    return { workflowStepId, releases: false, state, reasonCode: "content-unprovable" };
+  }
+  return { workflowStepId, releases: false, state, reasonCode: "row-not-approved" };
+}
+
+/*
 FNXC:PreMergeAdmission 2026-10-12-19:48:
 Merge admission and Workflow Results must select the same durable top-level result for each required
 pre-merge gate. The compact approval projection remains the compatibility contract for merge and

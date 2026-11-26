@@ -52,6 +52,15 @@ here by any caller that handed this arm a hand-built episode.
 import { wipAdmissionStallWrite } from "../tasks/wip-admission-park.js";
 import { WIP_ADMISSION_DOWNSTREAM_FULL_STALL_REASON, WIP_ADMISSION_MOVE_REFUSED_STALL_REASON } from "../tasks/task-stall-reason.js";
 import { WIP_ADMISSION_STALL_METADATA_KEY, type Task, type WorkflowStepResult } from "../types.js";
+/* FNXC:MergeLaneDecline 2026-11-24-21:04 (RUFU-604 Steps 4-5): the refusal record the merge lane authors,
+ * read back through the SAME derivation the board reads. Imported from the writer's own module so these
+ * cases exercise the shipped episode shape rather than a hand-typed imitation of it. */
+import {
+  declineFromGateRelease,
+  mergeLaneDeclineRemedy,
+  mergeLaneDeclineState,
+  readMergeLaneDecline,
+} from "../merge/merge-lane-decline.js";
 
 const NOW = Date.parse("2026-09-01T12:00:00.000Z");
 
@@ -179,6 +188,146 @@ describe("deriveTaskStallReason — review lane", () => {
     );
     expect(stall?.code).toBe("merge-blocker");
     expect(stall?.reason).toBe("task is marked 'failed': AUTO_MERGE_RETRY_REJECTED: merge worktree disappeared");
+  });
+
+  /*
+  FNXC:MergeLaneDecline 2026-11-24-21:04 (RUFU-604, Steps 4-5):
+  THE REFUSAL MUST BE READABLE WHERE THE STALL AUTHORITY ANSWERS.
+
+  The measured starvation: RUFU-558 and RUFU-760 sat `in-review` with `status:'failed'` and
+  `AUTO_MERGE_RETRY_REJECTED: pre-merge approval recorded against different content`, and the pre-fix read
+  path answered "nothing is stuck" for a card the merge door refused on every pass, because a card whose
+  `status` was already set was excluded from the decline read. The board, the census, and
+  `deriveTaskStallReason` all agreed the card was fine.
+
+  These four cases pin the widening and, more importantly, its three edges:
+  - the existing `code` and sentence stay BYTE-IDENTICAL — this is a widening of the read, not a new
+    vocabulary, and the assertion below is the same literal the case above already asserted;
+  - no refusal record means no field, so a healthy card cannot grow a phantom decline;
+  - a record over a row that has since been REPLACED is history, not a stall — a genuine re-review closes
+    it with no lane having to remember to;
+  - a green that authored NO row cannot erase it, which is the exact 558 shape (four `succeeded` review
+    work items, zero reviewer sessions, `workflow_step_results` unmoved).
+  */
+  describe("RUFU-604 - the merge-lane refusal is projected through the stall read", () => {
+    /** The refusal instant under test: 23:48:08Z in the live repro. */
+    const REFUSED_AT = new Date(NOW - 12_000).toISOString();
+    /** The row the refusal was about, identified by its own `startedAt`. */
+    const REFUSED_ROW_STARTED_AT = new Date(NOW - 300_000).toISOString();
+
+    function refusalRecord(code: "stale-content" | "history-diverged" = "stale-content") {
+      // Built through the writer's own mapping, so the closed code and episode id are the shipped ones.
+      const record = declineFromGateRelease(
+        {
+          workflowStepId: "code-review",
+          releases: false,
+          state: code === "stale-content" ? "stale-content" : "unprovable-content",
+          reasonCode: code === "stale-content" ? "content-mismatch-tip-advanced" : "content-mismatch-history-diverged",
+        },
+        {
+          taskId: "RUFU-174",
+          at: REFUSED_AT,
+          row: { startedAt: REFUSED_ROW_STARTED_AT, status: "passed" },
+          lastVerdict: "APPROVE_WITH_NOTES",
+        },
+      );
+      if (!record) throw new Error("refusal mapping returned nothing for a non-releasing decision");
+      return record;
+    }
+
+    /** The 558/760 shape: a failed retry-rejection park over a stale approval, refused by the merge door. */
+    function refusedCard(overrides: Partial<Task> = {}): Task {
+      return makeTask({
+        status: "failed",
+        error: `AUTO_MERGE_RETRY_REJECTED: Cannot merge RUFU-174: ${STALE_CONTENT_APPROVAL_BLOCKER}`,
+        ...overrides,
+      });
+    }
+
+    const requiredGate = () => ctx({ requiredPreMergeStepIds: new Set(["code-review"]) });
+
+    it("names the standing refusal on a card whose status is already set, with the classification byte-identical", async () => {
+      const stall = await deriveTaskStallReason(
+        refusedCard({ sourceMetadata: { mergeLaneDecline: refusalRecord() } }),
+        requiredGate(),
+      );
+
+      // The pre-existing classification, verbatim: a decline is the REASON an existing code was reached.
+      expect(stall?.code).toBe("merge-blocker");
+      expect(stall?.reason).toBe(
+        `task is marked 'failed': AUTO_MERGE_RETRY_REJECTED: Cannot merge RUFU-174: ${STALE_CONTENT_APPROVAL_BLOCKER}`,
+      );
+
+      expect(stall?.mergeLaneDecline).toEqual({
+        code: "stale-content",
+        gate: "code-review",
+        at: REFUSED_AT,
+        remedy: mergeLaneDeclineRemedy("stale-content"),
+      });
+    });
+
+    /*
+    The two git topologies the card insists must both be asserted: RUFU-558's reviewed commit IS an ancestor
+    of the tip (the tip advanced) and RUFU-760's is NOT (history diverged after a rebase). One refusal
+    sentence, two operator remedies, so the read must name them apart through the same field.
+    */
+    it("projects both content topologies through the same field, named apart by remedy", async () => {
+      for (const code of ["stale-content", "history-diverged"] as const) {
+        const stall = await deriveTaskStallReason(
+          refusedCard({ sourceMetadata: { mergeLaneDecline: refusalRecord(code) } }),
+          requiredGate(),
+        );
+        expect(stall?.mergeLaneDecline?.code).toBe(code);
+        expect(stall?.mergeLaneDecline?.remedy).toBe(mergeLaneDeclineRemedy(code));
+      }
+      expect(mergeLaneDeclineRemedy("stale-content")).not.toBe(mergeLaneDeclineRemedy("history-diverged"));
+    });
+
+    it("attaches nothing when no lane refused this card", async () => {
+      const stall = await deriveTaskStallReason(refusedCard(), requiredGate());
+
+      expect(stall?.code).toBe("merge-blocker");
+      expect(stall?.mergeLaneDecline).toBeUndefined();
+    });
+
+    it("treats a refusal over a replaced row as history, not as today's stall", async () => {
+      const reReviewedAt = new Date(NOW - 60_000).toISOString();
+      const card = refusedCard({
+        sourceMetadata: { mergeLaneDecline: refusalRecord() },
+        workflowStepResults: [{
+          workflowStepId: "code-review",
+          status: "passed",
+          verdict: "APPROVE",
+          startedAt: reReviewedAt,
+          completedAt: reReviewedAt,
+          output: "",
+          notes: "",
+          phase: "pre-merge",
+        }],
+      });
+
+      // The record survives on the card as evidence of what was refused once...
+      expect(readMergeLaneDecline(card)?.at).toBe(REFUSED_AT);
+      // ...but it no longer STANDS, because the gate's newest row is not the row the refusal was about.
+      expect(mergeLaneDeclineState(card)?.open).toBe(false);
+
+      const stall = await deriveTaskStallReason(card, requiredGate());
+      expect(stall?.mergeLaneDecline).toBeUndefined();
+      expect(stall?.code).toBe("merge-blocker");
+    });
+
+    it("a green that authored no row cannot erase the refusal, and the refusal precedes the green", async () => {
+      const card = refusedCard({ sourceMetadata: { mergeLaneDecline: refusalRecord() } });
+
+      // The 558 sequence: refusal at 23:48:08, review work item `succeeded` at 23:48:12 on UNMOVED rows.
+      const greenAt = NOW;
+      const state = mergeLaneDeclineState(card);
+      expect(state?.open).toBe(true);
+      expect(Date.parse(state!.decline.at)).toBeLessThan(greenAt);
+
+      const stall = await deriveTaskStallReason(card, { ...requiredGate(), now: greenAt });
+      expect(stall?.mergeLaneDecline?.at).toBe(REFUSED_AT);
+    });
   });
 
   /*

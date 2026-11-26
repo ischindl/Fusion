@@ -214,6 +214,21 @@ During work only, the Retry confirmation offers a **Keep the work already produc
 
 Retry refuses workflow terminal columns, active merges across the whole merge pipeline (including its review phase), and columns without a workflow entry node of their own. An orphaned stale merge stamp remains retryable after Fusion confirms that no live merger owns it. A retry interrupted during publication leaves the card paused with `restart-stage-publishing`; this durable safety fence is retained for compatibility, and selecting **Retry** again safely resumes publication.
 
+### A card its own merge lane refused
+
+<!--
+FNXC:MergeLaneDecline 2026-11-25-15:58 (RUFU-604):
+Written because the measured failure was an unreadable one: two cards sat `in-review` while their own merge
+lane refused them on every pass, and every surface an operator reads — the board, the detail view, the
+approval census — said the gates had passed. The refusal existed only in the lane's log, so a card that had
+earned nothing looked like progress and the operator had no question left to ask of it.
+-->
+
+A review gate that will not release your card now says so on the card. When a merge lane refuses a required gate, the card records the refusal with a closed reason code, the gate it refused, and the evidence row it refused, and the stall surface replaces the generic "open the Review tab" pointer with that refusal's own words: the code, the gate, and what the engine thinks will discharge it. The two content shapes read differently on purpose — an approval older than the branch (`stale-content`) wants a fresh review, while an approval whose content left the branch (`history-diverged`) wants the branch reconciled first. `fn task show` prints the same refusal as a `Merge decline:` line, and one mailbox notice arrives per refusal episode rather than per retry pass.
+
+The record is not a verdict and not an approval: it never fabricates a reviewer's answer and never waives a gate. It also does not last longer than its own premise — a fresh review of the current content authors a new row, and the refusal disappears from every surface without anyone clearing it. A card with no recorded refusal shows nothing, so an ordinary merge blocker keeps its existing wording.
+
+
 ### A card parked as Blocked for you to close
 
 <!--

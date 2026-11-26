@@ -19,7 +19,7 @@ vi.mock("@fusion/core", async (importOriginal) => ({
 vi.mock("../merge/merge-content-capture.js", () => ({ captureMergeContentDescriptor: recovery.capture }));
 vi.mock("../merge/stale-content-review-reroute.js", () => ({ rerouteSingularStaleContentToReview: recovery.reroute }));
 
-import { STALE_CONTENT_APPROVAL_BLOCKER, IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON, type Task } from "@fusion/core";
+import { STALE_CONTENT_APPROVAL_BLOCKER, IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON, mergeLaneDeclineState, readMergeLaneDecline, type Task } from "@fusion/core";
 import { SelfHealingManager } from "../self-healing.js";
 import { AUTO_MERGE_RETRY_REJECTED_PREFIX, classifyStaleContentPark } from "../merge/stale-content-park.js";
 
@@ -38,13 +38,28 @@ beforeEach(() => {
 });
 
 function createRecoveryStore(task: Task, raceRefusesClear = false) {
+  /*
+  FNXC:FakeStorePatchSemantics 2026-11-25-16:30 (RUFU-604 Step 4):
+  This fake `Object.assign`ed the whole update patch, but `sourceMetadataPatch` is a KEY-LEVEL channel: the
+  real store (`task-store/task-update.ts`) merges its keys into `task.sourceMetadata` instead of storing a
+  `sourceMetadataPatch` field on the row. A fake that skips that interpretation makes any key-level writer
+  look like it wrote nothing - this host's merge-lane-decline assertion read `undefined` off a card the
+  product had in fact written. Mirror the store here so every key-level patch in this host behaves as it
+  does in production.
+  */
+  const applyLikeStore = (target: Task, patch: Partial<Task>) => {
+    const { sourceMetadataPatch, ...rest } = patch as Partial<Task> & { sourceMetadataPatch?: Record<string, unknown> };
+    Object.assign(target, rest);
+    if (sourceMetadataPatch === null) target.sourceMetadata = undefined;
+    else if (sourceMetadataPatch) target.sourceMetadata = { ...(target.sourceMetadata ?? {}), ...sourceMetadataPatch };
+  };
   const store = {
     getSettings: vi.fn().mockResolvedValue({ autoMerge: true, globalPause: false, enginePaused: false }),
     listTasks: vi.fn().mockResolvedValue([task]),
     updateTaskAtomic: vi.fn(async (_id: string, updater: (live: Task) => Partial<Task> | null) => {
       const live = raceRefusesClear ? { ...task, paused: true } : task;
       const patch = updater(live);
-      if (patch) Object.assign(task, patch);
+      if (patch) applyLikeStore(task, patch);
       return task;
     }),
     logEntry: vi.fn().mockResolvedValue(undefined),
@@ -152,6 +167,51 @@ describe("hidden stale-content park recovery", () => {
 
     await manager.recoverMergeableReviewTasks();
     expect(recovery.reroute).toHaveBeenCalled();
+    manager.stop();
+  });
+
+  /*
+  FNXC:MergeLaneDecline 2026-11-25-16:10 (RUFU-604 Step 4):
+  The caller, not the seam. RUFU-760 is the measured shape: the recovery sweep asked for a re-review, the
+  re-seed was refused `active-continuation`, the review work item closed `succeeded` four seconds later with
+  no reviewer session behind it, and 54 further merge items failed against content the card never re-earned.
+  A seam that writes the record correctly but is never called at the refusal leaves that card silent, so this
+  drives the real sweep and reads the card back.
+  */
+  it("records the refusal on the card when the re-seed is refused an active continuation", async () => {
+    const task = hiddenTask();
+    const store = createRecoveryStore(task);
+    recovery.reroute.mockResolvedValueOnce({
+      rerouted: false, reason: "active-continuation", workflowStepId: "security-review",
+    });
+    const manager = new SelfHealingManager(store, { rootDir: "/tmp/test-project" });
+
+    await manager.recoverMergeableReviewTasks();
+
+    expect(readMergeLaneDecline(task)).toMatchObject({
+      code: "reroute-declined", gate: "security-review", topology: "singular",
+    });
+    // The stall authority reads it as a refusal that still stands, which is what puts it on the board.
+    expect(mergeLaneDeclineState(task)?.open).toBe(true);
+    manager.stop();
+  });
+
+  /*
+  FNXC:MergeLaneDecline 2026-11-25-16:10 (RUFU-604 Step 4):
+  The other half of the boundary: an OWNERSHIP verdict is not a refusal of this card's re-review.
+  `not-singular` and `operator-held` describe who may touch the card, and `no-progress` is an inability to
+  measure; recording any of them would blame the card for a fact about the lane.
+  */
+  it("records nothing for a reroute refusal that is an ownership verdict", async () => {
+    const task = hiddenTask();
+    const store = createRecoveryStore(task);
+    recovery.reroute.mockResolvedValueOnce({ rerouted: false, reason: "operator-held" });
+    const manager = new SelfHealingManager(store, { rootDir: "/tmp/test-project" });
+
+    await manager.recoverMergeableReviewTasks();
+
+    expect(recovery.reroute).toHaveBeenCalled();
+    expect(readMergeLaneDecline(task)).toBeUndefined();
     manager.stop();
   });
 });

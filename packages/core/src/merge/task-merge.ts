@@ -1,4 +1,5 @@
 import { isBranchGroupMemberLanded } from "../branch/branch-group-completion.js";
+import { mergeLaneDeclineRemedy, type MergeLaneDeclineCode } from "./merge-lane-decline.js";
 /*
 FNXC:TaskBranchTargetGuard 2026-11-05-18:40 (RUFU-702):
 The task-branch ref-shape predicate is shared with the default-branch landing-proof door so the merge-target
@@ -429,6 +430,37 @@ export const STALE_CONTENT_APPROVAL_BLOCKER =
   "task has a pre-merge approval recorded against different content";
 
 /*
+FNXC:MergeLaneDecline 2026-11-24-20:29 (RUFU-604):
+The refusal now names its reason code and its remedy, because the bare sentence could not tell an operator
+what to DO. `stale-content` measured as one sentence in two git shapes - RUFU-558's reviewed `9d51254ead` IS
+an ancestor of tip `df1f59956a`, so re-reviewing the new commits is the remedy; RUFU-760's `5e173f47ba` is
+NOT an ancestor of `0034d0cb97`, so the branch has to be reconciled first - and an operator reading the old
+wording got the same four words for both.
+
+THE CANONICAL SENTENCE STAYS THE SUFFIX, and that is a hard constraint rather than a style preference: four
+production sites and three merge doors classify this blocker through `isStaleContentApprovalBlocker`, which
+matches on `endsWith`. Prefixing is therefore the only safe direction to write in - editing the tail would
+silently disable stale-content recovery at every one of those doors, which is exactly why the wording was a
+named constant to begin with.
+*/
+export function staleContentApprovalBlockerFor(
+  workflowStepId: string | undefined,
+  code: MergeLaneDeclineCode,
+): string {
+  return namedMergeRefusal(workflowStepId, code, STALE_CONTENT_APPROVAL_BLOCKER);
+}
+
+/** One shape for every named lane refusal: which gate, which class, what to do, and the classifiable tail. */
+function namedMergeRefusal(
+  workflowStepId: string | undefined,
+  code: MergeLaneDeclineCode,
+  canonicalTail: string,
+): string {
+  const gate = workflowStepId ? `Gate '${workflowStepId}'` : "The merge lane";
+  return `${gate} is refused (${code}) - ${mergeLaneDeclineRemedy(code)}: ${canonicalTail}`;
+}
+
+/*
 FNXC:VerdictlessFailedGate 2026-09-14-13:32 (RUFU-217):
 The two sentences that report "a required pre-merge gate is refused because of its row state" are
 KEYED TEXT, not freeform prose: the self-healing stall-disposal progress reset and the failed-step
@@ -816,8 +848,16 @@ export function getTaskMergeBlocker(
   if (approval?.state === "not-approved") {
     return buildPreMergeGateApprovalBlocker(approval.workflowStepId);
   }
-  if (approval?.state === "stale-content") return STALE_CONTENT_APPROVAL_BLOCKER;
-  if (approval?.state === "unprovable-content") return "task has no provable approval for the content being merged";
+  if (approval?.state === "stale-content") {
+    return staleContentApprovalBlockerFor(approval.workflowStepId, "stale-content");
+  }
+  if (approval?.state === "unprovable-content") {
+    return namedMergeRefusal(
+      approval.workflowStepId,
+      "unprovable-content",
+      "task has no provable approval for the content being merged",
+    );
+  }
 
   /*
   FNXC:HumanMergeApproval 2026-09-17-18:09:

@@ -165,6 +165,43 @@ describe("TaskDetailModal server-backed stallReason", () => {
     expect(banner.querySelector(".task-stall-reason-description")?.textContent).toBe("verification refused: pnpm test");
   });
 
+  /*
+  FNXC:MergeLaneDecline 2026-11-24-21:04 (RUFU-604 Step 5):
+  The refused card, read by a human. Before this, a card the merge lane had refused for stale content
+  rendered the generic pointer here -- an instruction to open a Review tab whose gates all read `passed`
+  -- while the refusal itself existed only in the lane's log. The refusal's own remedy must be what the
+  action row says, naming the gate the lane named, and the pointer that sent the operator in circles must
+  be gone while the refusal stands.
+  */
+  it("states the merge lane's own refusal, naming the gate, instead of pointing at the Review tab", () => {
+    renderDetail(
+      makeTask({
+        id: "FN-SDECL",
+        column: "in-review",
+        status: "failed",
+        stallReason: {
+          code: "merge-blocker",
+          reason: "task has a pre-merge approval recorded against different content",
+          observedAt,
+          mergeLaneDecline: {
+            code: "stale-content",
+            gate: "code-review",
+            at: "2026-11-21T23:48:08.000Z",
+            remedy: "re-review the current content to re-earn the approval",
+          },
+        },
+      }),
+    );
+    const banner = screen.getByTestId("task-detail-stall-reason-FN-SDECL");
+    const action = banner.querySelector(".task-stall-reason-action")?.textContent ?? "";
+
+    expect(action).toContain("code-review");
+    expect(action).toContain("re-review the current content to re-earn the approval");
+    expect(banner.textContent).not.toMatch(/open the review tab/i);
+    // The code is unchanged: the refusal is the reason an existing code was reached.
+    expect(banner.getAttribute("data-stall-code")).toBe("merge-blocker");
+  });
+
   it("names held-human-review as a person wait, never as merge blocked", () => {
     renderDetail(
       makeTask({

@@ -9236,6 +9236,8 @@ export default interface Resources {
       },
       "merge-blocker": {
         "badgeLabel": "Merge blocked",
+        "declinedAction": "The merge lane declined gate {{gate}}: {{remedy}}",
+        "declinedActionUnnamed": "The merge lane declined this card: {{remedy}}",
         "headline": "Merge is blocked",
         "suggestedAction": "Open the Review tab to resolve the merge blocker."
       },

@@ -2158,6 +2158,7 @@ export {
   OWED_VERDICT_GATE_RERUN_ATTEMPT_LIMIT,
   requiresAuthoredReviewVerdict,
   requiresContentReviewProof,
+  evaluateGateRelease,
   resolveCollateralArchivedReviewGate,
   resolveUnprovenReviewApproval,
   COLLATERAL_ARCHIVED_REVIEW_GATE_DIAGNOSTIC,
@@ -2241,7 +2242,28 @@ export {
 export type { PostMergeCiRepositoryResolution, PostMergeCiRepositorySettings, PostMergePublishTargetFacts } from "./workflows/post-merge-ci-repository.js";
 export type { WorkflowNodeCiRepositoryConfig } from "./workflows/workflow-ir-types.js";
 export type { PostMergeEvidenceProvider, PostMergeEvidenceSource, PostMergeEvidenceReason, PostMergeEvidenceContract, PostMergeRepoFacts, DeclaredPostMergeEvidence } from "./merge/post-merge-evidence-contract.js";
-export type { PreMergeAdmissionDecision, PreMergeApproval, PreMergeApprovalState } from "./merge/pre-merge-approval.js";
+export type { PreMergeAdmissionDecision, PreMergeApproval, PreMergeApprovalState, GateReleaseDecision, GateReleaseReasonCode, GateReleaseContentInput, GateReleaseSubject } from "./merge/pre-merge-approval.js";
+
+/*
+FNXC:MergeLaneDecline 2026-11-24-19:41 (RUFU-604):
+The decline record is core-owned because both halves of the delivery pipeline read it: the engine lanes write
+it at their refusal seams, and the dashboard/CLI surfaces render `code` directly. Exported as a family, not
+piecemeal, so a surface cannot reach the prose without also reaching the code.
+*/
+export {
+  MERGE_LANE_DECLINE_METADATA_KEY,
+  clearedMergeLaneDeclinePatch,
+  declineContradictsRecordedGreen,
+  declineFromGateRelease,
+  mergeLaneDeclineEpisodeId,
+  mergeLaneDeclineLabelKey,
+  mergeLaneDeclineRemedy,
+  mergeLaneDeclineState,
+  readMergeLaneDecline,
+  withMergeLaneDecline,
+} from "./merge/merge-lane-decline.js";
+export { staleContentApprovalBlockerFor } from "./merge/task-merge.js";
+export type { MergeLaneDecline, MergeLaneDeclineCode, MergeLaneDeclineRow } from "./merge/merge-lane-decline.js";
 export {
   isBranchGroupMemberLanded,
   isBranchGroupComplete,

@@ -1724,6 +1724,7 @@ export {
   OWED_VERDICT_GATE_RERUN_ATTEMPT_LIMIT,
   requiresAuthoredReviewVerdict,
   requiresContentReviewProof,
+  evaluateGateRelease,
   resolveCollateralArchivedReviewGate,
   resolveUnprovenReviewApproval,
   COLLATERAL_ARCHIVED_REVIEW_GATE_DIAGNOSTIC,
@@ -1751,7 +1752,22 @@ export {
   clearPostMergeEvidenceRefusalPatch,
 } from "./merge/post-merge-evidence-refusal-episode.js";
 export type { PostMergeEvidenceRefusalEpisode, PostMergeEvidenceRefusalObservation, PostMergeEvidenceRefusalDecision } from "./merge/post-merge-evidence-refusal-episode.js";
-export type { PreMergeAdmissionDecision, PreMergeApproval, PreMergeApprovalState } from "./merge/pre-merge-approval.js";
+export type { PreMergeAdmissionDecision, PreMergeApproval, PreMergeApprovalState, GateReleaseDecision, GateReleaseReasonCode, GateReleaseContentInput, GateReleaseSubject } from "./merge/pre-merge-approval.js";
+
+export {
+  MERGE_LANE_DECLINE_METADATA_KEY,
+  clearedMergeLaneDeclinePatch,
+  declineContradictsRecordedGreen,
+  declineFromGateRelease,
+  mergeLaneDeclineEpisodeId,
+  mergeLaneDeclineLabelKey,
+  mergeLaneDeclineRemedy,
+  mergeLaneDeclineState,
+  readMergeLaneDecline,
+  withMergeLaneDecline,
+} from "./merge/merge-lane-decline.js";
+export { staleContentApprovalBlockerFor } from "./merge/task-merge.js";
+export type { MergeLaneDecline, MergeLaneDeclineCode, MergeLaneDeclineRow } from "./merge/merge-lane-decline.js";
 export {
   isBranchGroupMemberLanded,
   isBranchGroupComplete,
