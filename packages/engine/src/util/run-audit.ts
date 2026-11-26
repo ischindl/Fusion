@@ -1333,6 +1333,27 @@ export type DatabaseMutationType =
   /** Deduped per (card, refusal reason) companion row for a candidate the sweep deliberately left parked. Same metadata. */
   | "task:reconcile-stale-acquisition-conflict-no-action"
   /*
+  FNXC:OrphanedFileScopeHold 2026-11-26-15:50 (RUFU-1232):
+  A `held` continuation waiting on `file-scope:<blockerId>` has an owner only while the blocker can still
+  deliver. The event-driven release runs solely with an explicit release list, so a blocker that already
+  landed, was deleted, or is itself waiting left its waiters held with no claimant — measured 2026-11-26 as
+  9 waiters behind a blocker ALREADY IN `done` (oldest card 2026-09-23), 1 behind a soft-deleted blocker, and
+  169 behind a blocker that is itself `overlapBlockedBy`.
+
+  `task:reconcile-orphaned-file-scope-hold` records one release; the `-no-action` companion records one
+  examined hold this pass deliberately left standing. Metadata is a CLOSED set of ids and fixed enums —
+  { taskId, itemId, blockerTaskId, code, outcome } — where `code` is
+  `blocker-missing | blocker-deleted | blocker-terminal | blocker-itself-waiting | blocker-operator-held |
+  blocker-progressing | waiter-not-releasable | marker-already-released | lease-held | reason-unreadable |
+  transition-failed` and `outcome` is `released | withheld`. The blocker's column label, commit sha, error
+  sentence, and any file path never enter the row: they belong to the card's History line, and a sweep that
+  decides from prose is the defect this pair exists to remove. Deliberately outside the curated
+  delivery-pipeline catalogue; documented as prose in docs/run-audit.md.
+  */
+  | "task:reconcile-orphaned-file-scope-hold"
+  /** Deduped companion row for a held row this pass examined and deliberately left held. Same metadata. */
+  | "task:reconcile-orphaned-file-scope-hold-no-action"
+  /*
   FNXC:MergeNodeReArm 2026-11-21-10:35 (RUFU-834):
   The merge re-arm family: the grant, its ceiling, and the sweep's per-card discovery verdict. A merge
   re-arm writes NO lifecycle row, so the grant row is the only durable record that the re-entry happened

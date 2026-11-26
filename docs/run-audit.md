@@ -1062,6 +1062,65 @@ GROUP BY 1, 2
 ORDER BY 3 DESC;
 ```
 
+## Orphaned file-scope holds (RUFU-1232)
+
+`task:reconcile-orphaned-file-scope-hold` records one release performed by the self-healing sweep
+`reconcile-orphaned-file-scope-holds` (`packages/engine/src/self-healing/orphaned-file-scope-holds.ts`), and
+`task:reconcile-orphaned-file-scope-hold-no-action` records one held row the pass examined and deliberately
+left held. Both are emitted through the FN-9175 bounded seam under the synthetic `self-healing` agent and run
+id, and both are deliberately outside the curated delivery-pipeline catalogue, which is locked table-for-table
+against `packages/engine/src/run-audit/run-audit-catalogue.ts`.
+
+**Why the class needed an owner.** A `held` workflow work item whose `blocked_reason` is
+`file-scope:<blockerId>` is woken by `releaseFileScopeWaitingContinuations`
+(`packages/engine/src/runtimes/in-process-runtime.ts`), which is **event-driven**: it runs only with an
+explicit list of blockers that have just released their scope. A blocker that never produces such a release -
+because it already landed, was deleted, or is itself waiting behind another card - leaves its waiters `held`
+forever, and nothing in the engine ever looks at them again.
+
+**Measured 2026-11-26T15:40Z** against production rows in `project.workflow_work_items` (213 `held` `task`
+rows naming a file-scope wait, `lease_owner` NULL, `retry_after` NULL on 212 of them, so every one is visible
+to `listDueWorkflowWorkItems` and invisible to no one): 186 waiters sat behind a blocker in `todo`, and 169 of
+those blockers were themselves `overlap_blocked_by`; 10 sat behind a blocker in `in-review`; **9 sat behind a
+blocker already in `done`**, the oldest waiter authored 2026-09-23; 7 behind a blocker in `in-progress`, all 7
+of those blockers themselves blocked; 1 behind a soft-deleted blocker.
+
+**Metadata is a closed set of ids and fixed enums** - `{ taskId, itemId, blockerTaskId, code, outcome }` -
+where `outcome` is `released | withheld` and `code` names what was measured:
+
+| `code` | Meaning | Disposition |
+| --- | --- | --- |
+| `blocker-missing` | No task row answers to the id the reason names. | released |
+| `blocker-deleted` | The blocker row exists and is soft-deleted. | released |
+| `blocker-terminal` | The blocker sits in a `complete`-trait column: it has landed or closed. | released |
+| `blocker-itself-waiting` | The blocker is itself blocked by an overlap or a dependency, so the chain head cannot deliver. | released |
+| `blocker-operator-held` | A human hold stands on the blocker. | withheld |
+| `blocker-progressing` | The blocker is alive and unblocked. This is a real wait. | withheld |
+| `waiter-not-releasable` | The waiter is paused, human-held, deleted, or holds a live checkout. | withheld |
+| `marker-already-released` | This `(waiter, blocker)` pair was released in an earlier episode. | withheld |
+| `lease-held` | The held row carries a live lease; its holder owns the transition. | withheld |
+| `reason-unreadable` | The reason string does not parse to a blocker id. | withheld |
+| `transition-failed` | The fenced transition lost the race or was refused. | withheld |
+
+The blocker's column label, commit sha, error sentence, and every file path stay out of the row: they belong
+to the card's History line. A sweep that decides from prose is the defect this pair exists to remove.
+
+**The release is once per `(waiter, blocker)` for the life of the card**, recorded at key level on
+`sourceMetadata.fileScopeHoldOrphanRelease`. An absorbing condition needs an absorbing record: a blocker in
+`done` stays in `done`, so a time floor would re-release the same pair on every maintenance pass. Releasing
+the hold cannot let two cards edit the same files - the hold is an admission convenience, while the collision
+guard is re-enforced at acquisition (`executor/file-scope-lease-dispatch-gate.ts`) and at merge, both of which
+re-read live leases and refuse with the audited `task:overlap-acquisition-parked` row.
+
+```sql
+-- Was any unsatisfiable hold ever released, and for what reason?
+SELECT metadata->>'code', count(*) FROM run_audit_events
+WHERE mutation_type = 'task:reconcile-orphaned-file-scope-hold' GROUP BY 1 ORDER BY 2 DESC;
+-- Which refusals dominate, i.e. what the next slice still has to own?
+SELECT metadata->>'code', count(*) FROM run_audit_events
+WHERE mutation_type = 'task:reconcile-orphaned-file-scope-hold-no-action' GROUP BY 1 ORDER BY 2 DESC;
+```
+
 ## Maintenance contract
 
 Adding a new catalogued run-audit event requires updating **both** the typed catalogue module (`packages/engine/src/run-audit/run-audit-catalogue.ts`) **and** this doc together — the parity test (`packages/engine/src/__tests__/run-audit-catalogue.test.ts`) fails if the documented event set and the catalogue module's set ever diverge, keeping the observability surface truthful as the real `DatabaseMutationType` union evolves. Removing an event likewise requires updating both in the same change.

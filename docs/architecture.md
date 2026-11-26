@@ -3914,3 +3914,48 @@ is written as a log line; the merge blocker's canonical sentence stays the `ends
 `isStaleContentApprovalBlocker` classifies on, so gate id, code, and remedy are prefixed and never substituted;
 and a workspace refusal names its failing repository - flattening six repositories into one sentence is what
 made the multi-repository case unreadable.
+
+### Invariant: A file-scope hold whose blocker can no longer deliver must resolve to a decision, never to a permanent park (RUFU-1232)
+
+A `held` workflow work item whose `blocked_reason` names a file-scope wait is an **admission** decision, not the
+collision guard. The guard is re-enforced downstream, at acquisition
+(`packages/engine/src/executor/file-scope-lease-dispatch-gate.ts`) and again at merge, and both re-read live
+leases before anything runs. So a hold may be released without weakening collision protection, and it MUST be,
+because the only release path that existed - `releaseFileScopeWaitingContinuations` in
+`packages/engine/src/runtimes/in-process-runtime.ts` - is event-driven: it fires with an explicit list of
+blockers that have just released their scope. A blocker that will never emit that list (already landed, deleted,
+or itself waiting behind another card) therefore orphans its waiters permanently.
+
+Measured 2026-11-26T15:40Z on production `project.workflow_work_items`: 213 `held` rows naming a file-scope
+blocker, `lease_owner` NULL and `retry_after` NULL on 212 of them, with **9 waiters behind a blocker already in
+`done`** (oldest waiter 2026-09-23), 1 behind a soft-deleted blocker, and 169 behind a blocker that is itself
+`overlap_blocked_by`. Their cards held worktree slots, file-scope leases, and branch registrations while doing
+nothing, and the same shape kept a further set of WIP cards parked as `retained-wip-lease`.
+
+The owner is the self-healing sweep `reconcile-orphaned-file-scope-holds`
+(`packages/engine/src/self-healing/orphaned-file-scope-holds.ts`), registered in startup recovery and maintenance
+batch 1 immediately after `reconcile-released-overlap-waits` so the event-driven release gets first claim on any
+row both could act on. Its rules:
+
+- It releases only on a **state proof** that the blocker cannot deliver - the blocker row is missing, soft-deleted,
+  sits in a `complete`-trait column, or is itself blocked by an overlap or a dependency. Terminal-lane membership is
+  read from **column traits**, never from a literal `"done"`, so a custom board whose terminal column has another
+  id is covered; an unresolvable workflow IR is not terminal and the waiter keeps its hold.
+- It refuses, by name, every case where the blocker still can deliver. A `paused` or `userPaused` blocker is
+  `blocker-operator-held`: this sweep never releases around a human stop, and it never writes `userPaused` itself.
+  An alive, unblocked blocker is `blocker-progressing` - that is a real wait.
+- The transition is fenced exactly like the event-driven release (`expectedState: 'held'`,
+  `expectedLeaseOwner: null`) and the row is re-read for truthfulness. A fence mismatch is an ordinary race and the
+  row keeps its hold. It moves no column, clears no lease, drops no branch, and resumes no session.
+- One release per `(waiter, blocker)` for the life of the card, marked at key level on
+  `sourceMetadata.fileScopeHoldOrphanRelease` and written **after** the transition succeeds, so a refused transition
+  stays re-attemptable. An absorbing condition needs an absorbing record: a blocker in `done` stays in `done`, so a
+  time floor would re-release the same pair on every pass.
+- Every pass that examined a row answers in run-audit - `task:reconcile-orphaned-file-scope-hold` for a release,
+  `-no-action` with a closed `code` vocabulary for a refusal - and a release also writes one History line on the
+  card, because a release the operator cannot read about is indistinguishable from a vanished hold.
+
+Corollary every reader must respect: two exported literals spell this wire format
+(`FILE_SCOPE_HOLD_REASON_PREFIX` and `FILE_SCOPE_CONTINUATION_WAIT_PREFIX`). A test pins that they are equal,
+because a sweep that stops matching the string its own writer produces silently regresses to the permanent park
+this invariant removes.

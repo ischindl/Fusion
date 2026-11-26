@@ -337,6 +337,13 @@ import { cleanupLandedTaskWorktree, removeEmptyWorkspaceTaskDirectory } from "./
 import { cleanupDeletedTaskWorktrees } from "./worktree/deleted-task-worktree-cleanup.js";
 import { AutoRecoveryDispatcher } from "./healing/auto-recovery.js";
 import { reconcileReleasedOverlapWaits } from "./self-healing/released-overlap-waits.js";
+/*
+FNXC:OrphanedFileScopeHold 2026-11-26-15:50 (RUFU-1232):
+Releases a `held` planning continuation whose file-scope blocker can no longer deliver (landed, deleted, or
+itself waiting). The event-driven release in `runtimes/in-process-runtime.ts` needs an explicit release list, so
+a blocker that never produces one leaves its waiters held with no claimant at all.
+*/
+import { reconcileOrphanedFileScopeHolds } from "./self-healing/orphaned-file-scope-holds.js";
 import { reconcileLaneCapabilityMisbinds } from "./self-healing/lane-capability-reconciliation.js";
 /*
 FNXC:SweepFailureAudit 2026-11-18-17:29 (RUFU-898):
@@ -3692,6 +3699,14 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       { name: "clear-stale-blocked-by", fn: () => this.clearStaleBlockedBy().then(() => undefined) },
       { name: "reconcile-released-overlap-waits", fn: () => this.reconcileReleasedOverlapWaits().then(() => undefined) },
       /*
+      FNXC:OrphanedFileScopeHold 2026-11-26-15:50 (RUFU-1232):
+      Runs right after the event-driven release pass, not before: the release above may clear a blocker this
+      sweep would otherwise classify as unable to deliver, and a release that duplicates a sibling's work is a
+      second decision over the same row. Both are in-place transitions, so the ordering is about accuracy, not
+      about containment.
+      */
+      { name: "reconcile-orphaned-file-scope-holds", fn: () => this.reconcileOrphanedFileScopeHolds().then(() => undefined) },
+      /*
       FNXC:ProgressOwningRecovery 2026-10-06-15:13:
       A paused scope holder with blocked followers has an automatic recovery owner.
       Apply the normal age-gated rebound during startup before dependency repair so
@@ -5123,6 +5138,8 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           { name: "reconcile-soft-delete-column-drift", fn: () => this.reconcileSoftDeletedColumnDrift() },
           { name: "clear-stale-blocked-by", fn: () => this.clearStaleBlockedBy() },
           { name: "reconcile-released-overlap-waits", fn: () => this.reconcileReleasedOverlapWaits() },
+          // FNXC:OrphanedFileScopeHold 2026-11-26-15:50 (RUFU-1232): same ordering rule as the startup batch above.
+          { name: "reconcile-orphaned-file-scope-holds", fn: () => this.reconcileOrphanedFileScopeHolds() },
           { name: "auto-rebound-paused-scope-decay", fn: () => this.autoReboundPausedScopeDecay() },
           /*
            * FNXC:SelfHealing 2026-07-26-16:40:
@@ -10418,6 +10435,22 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     return reconcileReleasedOverlapWaits(this.store, (task) => this.isWorkspaceTaskLive(task).live
       || this.options.hasLiveSessionSurface?.(task.id) === true
       || this.options.getExecutingTaskIds?.().has(task.id) === true, this.options.onOverlapBlockersReleased);
+  }
+
+  /*
+  FNXC:OrphanedFileScopeHold 2026-11-26-15:50 (RUFU-1232):
+  Wrapper for the orphaned-file-scope-hold sweep. Deliberately takes NO liveness predicate: this pass never
+  resumes a session, it returns one row to `runnable`, and the acquisition gate re-reads live leases before
+  anything runs. A card with a live checkout or a live session is already excluded by its own row shape.
+  */
+  async reconcileOrphanedFileScopeHolds(): Promise<number> {
+    try {
+      const result = await reconcileOrphanedFileScopeHolds(this.store);
+      return result.released;
+    } catch (error: unknown) {
+      log.warn(`reconcileOrphanedFileScopeHolds: deferred: ${error instanceof Error ? error.message : String(error)}`);
+      return 0;
+    }
   }
 
   /*
