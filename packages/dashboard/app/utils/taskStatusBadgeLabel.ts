@@ -21,8 +21,60 @@ export interface TaskWipLifecycleBadgeContext {
   isWipColumn: boolean;
   /** The resolved workflow column name, when board metadata has loaded. */
   lifecycleLabel?: string | null;
+  /**
+   * The one card this one is waiting on, when the engine has named it. `null` means the engine asserts no
+   * wait, and the lifecycle label stays authoritative.
+   */
+  blockerTaskId?: string | null;
 }
 
+/*
+FNXC:TaskStatusBadge 2026-11-26-16:12 (RUFU-1232):
+One place decides which card a waiter names, so no surface can read the two blocker columns differently.
+`overlapBlockedBy` wins: it is the file-scope/lease wait the EXECUTOR wrote when it withheld this card, while
+`blockedBy` is the declared dependency edge. The engine's own writes outrank the authored graph.
+*/
+export function getTaskNamedBlockerId(task: { overlapBlockedBy?: string | null; blockedBy?: string | null }): string | null {
+  return task.overlapBlockedBy?.trim() || task.blockedBy?.trim() || null;
+}
+
+/*
+FNXC:TaskStatusBadge 2026-11-26-16:12 (RUFU-1232):
+"Blocked by <id>" is the operator-facing sentence for a card that occupies an implementation slot and cannot
+leave it until another card delivers. Kept separate from "Queued behind <id>" on purpose: that copy belongs to
+a card waiting for a slot, this one to a card that already holds a slot and is doing nothing in it.
+*/
+export function getTaskBlockedBehindBadgeLabel(t: TFunction<"app">, blockerTaskId: string | null): string | null {
+  return blockerTaskId ? t("tasks.statusBlockedBehind", "Blocked by {{taskId}}", { taskId: blockerTaskId }) : null;
+}
+
+/*
+Engine tokens that mean "nothing is running on this card". A blocker chip is honest only on these: on any
+other status an agent is on the card, and a badge claiming a wait the engine contradicts is the same class of
+lie in the opposite direction.
+*/
+const WAITING_ENGINE_STATUSES = new Set(["queued", "contention-hold"]);
+
+export function isWaitingEngineStatus(status: string | null | undefined): boolean {
+  return !status || !status.trim() || WAITING_ENGINE_STATUSES.has(status.trim());
+}
+
+/*
+FNXC:TaskStatusBadge 2026-11-26-16:12 (RUFU-1232) - operator: "does not bother me that WIP fills up, it
+bothers me that a card blinks In progress while it plainly cannot move because another card blocks it":
+Measured 2026-11-26T16:05Z, seven cards sat in the implementation lane with `status = "queued"` and
+`overlap_blocked_by` naming their blocker (RUFU-825 -> RUFU-687, RUFU-737 -> RUFU-524, RUFU-572 -> RUFU-825,
+RUFU-537 -> RUFU-486, RUFU-627 -> RUFU-563, RUFU-610 -> RUFU-486, RUFU-486 -> RUFU-524 - a two-deep chain
+inside WIP), and NONE of them rendered a status chip at all. The reason was structural precedence, not a
+missing string: `showQueuedBadge` excludes WIP columns, the status badge excludes `visualStatus === "queued"`,
+and the WIP lifecycle badge returned `null` for any non-empty status - so the ready-made "Queued behind X"
+copy inside `getTaskStatusLabel` was unreachable for exactly the cards it describes, and the lane header plus
+lane color were the only words the card carried.
+
+The fix is in THIS authority rather than at one call site: a WIP card whose engine status says nothing is
+running and whose blocker is named states the blocker, in place of both the lane label and the bare token.
+Cards that are genuinely running keep their existing status label untouched.
+*/
 /*
 FNXC:TaskStatusBadge 2026-08-08-03:02:
 A WIP lifecycle role supplies a badge only when the persisted status is empty: engine status,
@@ -30,13 +82,21 @@ pause, workflow-gate, and other call-site precedence remains authoritative. Reso
 workflow traits before calling this helper so renamed/custom implementation lanes receive their
 own lifecycle label; metadata gaps retain the safe legacy "In progress" fallback without writing
 that presentation state back to task.status.
+
+FNXC:TaskStatusBadge 2026-11-26-16:12 (RUFU-1232) widens exactly one clause of that rule: a named blocker may
+speak even while a status token is present, because the token is itself the waiting token (`queued`). The
+rest holds - a card whose status says an agent is on it still never takes a lifecycle or blocker chip.
 */
 export function getTaskWipLifecycleBadgeLabel(
   status: string | null | undefined,
   t: TFunction<"app">,
-  { isWipColumn, lifecycleLabel }: TaskWipLifecycleBadgeContext,
+  { isWipColumn, lifecycleLabel, blockerTaskId }: TaskWipLifecycleBadgeContext,
 ): string | null {
-  if (!isWipColumn || hasTaskStatusBadge(status)) return null;
+  if (!isWipColumn) return null;
+  if (blockerTaskId && isWaitingEngineStatus(status)) {
+    return getTaskBlockedBehindBadgeLabel(t, blockerTaskId);
+  }
+  if (hasTaskStatusBadge(status)) return null;
   return lifecycleLabel?.trim() || t("tasks.statusInProgress", "In progress");
 }
 

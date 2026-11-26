@@ -7035,7 +7035,8 @@
     "unarchived": "작업 {{taskId}} 보관 해제됨",
     "unarchiveFailed": "작업 {{taskId}} 보관 해제에 실패했습니다: {{error}}",
     "unarchiveTask": "작업 보관 해제",
-    "revertedResolutionActions": ""
+    "revertedResolutionActions": "",
+    "statusBlockedBehind": ""
   },
   "cli": {
     "versionMismatchPrefix": "설치된",

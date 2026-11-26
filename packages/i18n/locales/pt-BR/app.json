@@ -7035,7 +7035,8 @@
     "unarchived": "Tarefa {{taskId}} desarquivada",
     "unarchiveFailed": "Falha ao desarquivar a tarefa {{taskId}}: {{error}}",
     "unarchiveTask": "Desarquivar tarefa",
-    "revertedResolutionActions": "Ações de resolução de tarefas revertidas"
+    "revertedResolutionActions": "Ações de resolução de tarefas revertidas",
+    "statusBlockedBehind": ""
   },
   "cli": {
     "versionMismatchPrefix": "Sua versão instalada",

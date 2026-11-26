@@ -35,7 +35,7 @@ import {
   isNonPlanningOptionalGateBadge,
 } from "../utils/taskProgress";
 import { isTaskAgentActive } from "../utils/taskActivity";
-import { getTaskStatusBadgeLabel, getTaskWipLifecycleBadgeLabel, hasTaskStatusBadge, isTaskPlanningActive, type TaskStatusBadgeContext } from "../utils/taskStatusBadgeLabel";
+import { getTaskStatusBadgeLabel, getTaskNamedBlockerId, getTaskWipLifecycleBadgeLabel, hasTaskStatusBadge, isTaskPlanningActive, type TaskStatusBadgeContext } from "../utils/taskStatusBadgeLabel";
 import { isReviewBudgetExhaustedApproval } from "../utils/reviewBudgetApproval";
 import { useConfirm } from "../hooks/useConfirm";
 import { extractDependencyDeleteConflict, extractLineageDeleteConflict } from "../utils/taskDelete";
@@ -2621,6 +2621,8 @@ export function ListView({
                             ? getTaskWipLifecycleBadgeLabel(visualStatus, t, {
                               isWipColumn: isWipColumnRole(getTaskColumnFlags(task), task.column),
                               lifecycleLabel: getTaskColumnDisplayLabel(task),
+                              // FNXC:TaskStatusBadge 2026-11-26-16:12 (RUFU-1232): same shared authority as TaskCard.
+                              blockerTaskId: getTaskNamedBlockerId(task),
                             })
                             : null;
                           const hasStatus = ((hasTaskStatusBadge(visualStatus) && visualStatus !== "queued")
@@ -2946,6 +2948,8 @@ export function ListView({
                               ? getTaskWipLifecycleBadgeLabel(visualStatus, t, {
                                 isWipColumn: isWipColumnRole(getTaskColumnFlags(task), task.column),
                                 lifecycleLabel: getTaskColumnDisplayLabel(task),
+                                // FNXC:TaskStatusBadge 2026-11-26-16:12 (RUFU-1232): same shared authority as TaskCard.
+                                blockerTaskId: getTaskNamedBlockerId(task),
                               })
                               : null;
                             const showStatusBadge = ((hasTaskStatusBadge(visualStatus) && visualStatus !== "queued")

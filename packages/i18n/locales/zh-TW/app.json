@@ -7035,7 +7035,8 @@
     "unarchived": "工作 {{taskId}} 已取消封存",
     "unarchiveFailed": "取消封存工作 {{taskId}} 失敗：{{error}}",
     "unarchiveTask": "取消封存工作",
-    "revertedResolutionActions": ""
+    "revertedResolutionActions": "",
+    "statusBlockedBehind": ""
   },
   "cli": {
     "versionMismatchPrefix": "你安裝的",

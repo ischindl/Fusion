@@ -879,6 +879,7 @@
     "completedAt": "Completed {{date}}",
     "runtimeBreakdownPlanning": "Planning {{elapsed}}",
     "statusQueuedBehind": "Queued behind {{taskId}}",
+    "statusBlockedBehind": "Blocked by {{taskId}}",
     "duplicateDismissed": "Duplicate flag cleared for {{taskId}}",
     "fanoutHighFanoutSuffix": " (overlap bottleneck threshold: {{threshold}})",
     "agentLabel": "Agent",

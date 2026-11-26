@@ -7035,7 +7035,8 @@
     "unarchived": "任务 {{taskId}} 已取消归档",
     "unarchiveFailed": "取消归档任务 {{taskId}} 失败：{{error}}",
     "unarchiveTask": "取消归档任务",
-    "revertedResolutionActions": ""
+    "revertedResolutionActions": "",
+    "statusBlockedBehind": ""
   },
   "cli": {
     "versionMismatchPrefix": "你安装的",

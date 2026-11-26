@@ -65,7 +65,7 @@ import {
 import { ACTIVE_STATUSES, isTaskAgentActive } from "../utils/taskActivity";
 import { getPrBadgeModifierClass } from "../utils/prBadgeClass";
 import { getTaskRuntimeBreakdown, parseTimestampToMs } from "../utils/taskTiming";
-import { getTaskStatusBadgeLabel, getTaskWipLifecycleBadgeLabel, type TaskStatusBadgeContext, hasTaskStatusBadge, isTaskPlanningActive } from "../utils/taskStatusBadgeLabel";
+import { getTaskStatusBadgeLabel, getTaskNamedBlockerId, getTaskWipLifecycleBadgeLabel, type TaskStatusBadgeContext, hasTaskStatusBadge, isTaskPlanningActive } from "../utils/taskStatusBadgeLabel";
 import {
   isReviewBudgetExhaustedApproval,
   isTaskAwaitingPlanApproval,
@@ -4040,11 +4040,19 @@ function TaskCardComponent({
     ? getTaskWipLifecycleBadgeLabel(visualStatus, t, {
       isWipColumn,
       lifecycleLabel: taskColumnLabel(task.column),
+      // FNXC:TaskStatusBadge 2026-11-26-16:12 (RUFU-1232): a WIP card waiting on a named card says so.
+      blockerTaskId: getTaskNamedBlockerId(task),
     })
     : null;
+  /*
+  FNXC:TaskStatusBadge 2026-11-26-16:12 (RUFU-1232):
+  The `visualStatus !== "queued"` clause exists so a queued card never carries BOTH a status chip and the
+  queued badge family elsewhere. A WIP card has no elsewhere: `showQueuedBadge` excludes WIP columns, so the
+  exemption belongs here and only for the lifecycle label, which is what names the blocker.
+  */
   const showStatusBadge = !isPaused
     && (hasTaskStatusBadge(visualStatus) || isTransientPlannerActive || Boolean(wipLifecycleBadgeLabel))
-    && visualStatus !== "queued"
+    && (visualStatus !== "queued" || Boolean(wipLifecycleBadgeLabel))
     && !(suppressPlanningStatusBadge && isPlanningStatusBadge);
   /*
   FNXC:TaskStatusBadge 2026-07-26-14:05:

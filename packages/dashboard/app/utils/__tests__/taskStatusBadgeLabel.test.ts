@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { TFunction } from "i18next";
-import { getTaskStatusBadgeLabel, hasTaskStatusBadge, isTaskPlanningActive, PLANNER_ACTIVITY_LIVE_WINDOW_MS } from "../taskStatusBadgeLabel";
+import { getTaskNamedBlockerId, getTaskStatusBadgeLabel, getTaskWipLifecycleBadgeLabel, hasTaskStatusBadge, isTaskPlanningActive, isWaitingEngineStatus, PLANNER_ACTIVITY_LIVE_WINDOW_MS } from "../taskStatusBadgeLabel";
 
 const t = ((key: string, fallback?: string) => fallback ?? key) as TFunction<"app">;
 
@@ -126,5 +126,68 @@ describe("getTaskStatusBadgeLabel", () => {
   it("passes through non-merge statuses", () => {
     expect(getTaskStatusBadgeLabel("failed", t)).toBe("failed");
     expect(getTaskStatusBadgeLabel(null, t)).toBe("");
+  });
+});
+
+/*
+FNXC:TaskStatusBadge 2026-11-26-16:12 (RUFU-1232) - operator: "does not bother me that WIP fills up, it
+bothers me that a card blinks In progress while it plainly cannot move because another card blocks it":
+Seven cards measured in the implementation lane at 2026-11-26T16:05Z carried `status = "queued"` and an
+`overlap_blocked_by` naming their blocker, and rendered NO status chip, because three precedence rules each
+excluded them. TaskCard, the grouped ListView path, and the mobile ListView path all read this one authority,
+so the whole surface family is asserted here rather than three times in three renderers.
+*/
+describe("getTaskWipLifecycleBadgeLabel with a named blocker", () => {
+  // Interpolates like i18next so the assertion covers WHICH card the chip names, not just its wording.
+  const ti = ((key: string, fallback?: unknown, options?: Record<string, string>) => {
+    const text = typeof fallback === "string" ? fallback : key;
+    return options ? text.replace(/\{\{(\w+)\}\}/g, (_m, name: string) => options[name] ?? "") : text;
+  }) as unknown as TFunction<"app">;
+
+  const wip = { isWipColumn: true, lifecycleLabel: "Implementing" };
+
+  it("names the blocker where the card previously said nothing", () => {
+    expect(getTaskWipLifecycleBadgeLabel("queued", ti, { ...wip, blockerTaskId: "RUFU-687" }))
+      .toBe("Blocked by RUFU-687");
+    expect(getTaskWipLifecycleBadgeLabel(null, ti, { ...wip, blockerTaskId: "RUFU-524" }))
+      .toBe("Blocked by RUFU-524");
+  });
+
+  it("says the blocker rather than the lane label when both would fit", () => {
+    const label = getTaskWipLifecycleBadgeLabel(" ", ti, { ...wip, blockerTaskId: "RUFU-486" });
+    expect(label).toBe("Blocked by RUFU-486");
+    expect(label).not.toContain("Implementing");
+  });
+
+  it("claims no wait while an agent is on the card", () => {
+    for (const status of ["executing", "planning", "reviewing", "merging"]) {
+      expect(getTaskWipLifecycleBadgeLabel(status, ti, { ...wip, blockerTaskId: "RUFU-687" })).toBeNull();
+    }
+  });
+
+  it("keeps the pre-existing behavior for a WIP card that names no blocker", () => {
+    expect(getTaskWipLifecycleBadgeLabel("queued", ti, wip)).toBeNull();
+    expect(getTaskWipLifecycleBadgeLabel("", ti, wip)).toBe("Implementing");
+    expect(getTaskWipLifecycleBadgeLabel("", ti, { isWipColumn: true, lifecycleLabel: null }))
+      .toBe("In progress");
+  });
+
+  it("stays silent outside a WIP lane, where the queued badge family owns the card", () => {
+    expect(getTaskWipLifecycleBadgeLabel("queued", ti, { isWipColumn: false, blockerTaskId: "RUFU-687" })).toBeNull();
+  });
+
+  it("prefers the executor-written overlap wait over the declared dependency edge", () => {
+    expect(getTaskNamedBlockerId({ overlapBlockedBy: "RUFU-687", blockedBy: "RUFU-524" })).toBe("RUFU-687");
+    expect(getTaskNamedBlockerId({ overlapBlockedBy: "  ", blockedBy: " RUFU-524 " })).toBe("RUFU-524");
+    expect(getTaskNamedBlockerId({ overlapBlockedBy: null, blockedBy: null })).toBeNull();
+    expect(getTaskNamedBlockerId({})).toBeNull();
+  });
+
+  it("treats only the engine's own waiting tokens as able to carry the chip", () => {
+    expect(isWaitingEngineStatus("queued")).toBe(true);
+    expect(isWaitingEngineStatus("contention-hold")).toBe(true);
+    expect(isWaitingEngineStatus("")).toBe(true);
+    expect(isWaitingEngineStatus(null)).toBe(true);
+    expect(isWaitingEngineStatus("running")).toBe(false);
   });
 });

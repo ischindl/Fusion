@@ -7035,7 +7035,8 @@
     "unarchived": "Tarea {{taskId}} desarchivada",
     "unarchiveFailed": "No se pudo desarchivar la tarea {{taskId}}: {{error}}",
     "unarchiveTask": "Desarchivar tarea",
-    "revertedResolutionActions": ""
+    "revertedResolutionActions": "",
+    "statusBlockedBehind": ""
   },
   "cli": {
     "versionMismatchPrefix": "Tu",
