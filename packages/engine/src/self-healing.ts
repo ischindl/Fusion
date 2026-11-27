@@ -18300,9 +18300,16 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   FNXC:StallParkReleaseBound 2026-11-23-04:05 (RUFU-877):
   The ONE predicate and the ONE voice behind every withheld stall-park release. Five automatic arms lift
   this engine's own `in-review-stall-deadlock` pause; before this card each had its own bound or none, so a
-  card could be un-paused, stall again with nothing ever attempted, and be un-paused again forever (RUFU-852
-  measured 150 cycles in five days). The count that bounds them is authored at the park
+  card could be un-paused, stall again with nothing ever attempted, and be un-paused again forever - the class
+  RUFU-398 made queryable as a disposition row reading `priorParkCount >= 1` beside `episodeHasMergeAttempt:
+  false`. The count that bounds them is authored at the park
   (`sourceMetadata.stallParkEpisode`, see the disposition); this is the release half.
+
+  FNXC:StallParkReleaseBound 2026-11-27-12:29 (RUFU-877, correction completion):
+  Commit `5197988e1a` retired an unsourced quantity ("RUFU-852 measured 150 cycles in five days") from three
+  rationale sites but not this one, so `main` kept asserting a measurement RUFU-852 never took - that card has
+  zero steps executed. A claim retraction must scrub EVERY attribution site in the same commit; this block is
+  the site that was missed. The class is now cited only by the disposition keys that actually identify it.
 
   WHY A SHARED METHOD RATHER THAN FIVE INLINE CHECKS: the arms already drifted once - RUFU-343 records three
   guards that cancelled each other's rescue in sequence because each restated the same identity rule in
@@ -18531,7 +18538,9 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     RUFU-343's re-seed branch is the fifth guarded arm, and the guard sits BEFORE the seed rather than in
     the fenced clear below it: a refusal that arrives after `rerouteSingularStaleContentToReview` has run
     has already spent one of this card's bounded re-seed attempts to re-review content it may not release,
-    which is RUFU-852's "burn a cycle for nothing" shape. The disproven-park branch above is deliberately
+    which is the burn-a-cycle-for-nothing shape this guard exists to refuse. (Corrected 2026-11-27-12:29: this
+    shape was attributed to RUFU-852, a card that measured nothing; see the sibling block above.)
+    The disproven-park branch above is deliberately
     NOT guarded - its premise was measured false, so releasing it is a correction, not one more turn of the
     loop. `handled: false` is the existing convention for a release this lane may not perform, so the
     caller's recovery budget is not spent on a card that stays parked.
