@@ -668,6 +668,57 @@ interface RecoveryEpisode {
   stuckRunStartedAtMs?: number;
 }
 
+/*
+FNXC:HeartbeatDoneDrainGrace 2026-11-25-14:22 (RUFU-524):
+Code-owned bounds on a session that will not stop declaring a heartbeat done. Measured on
+`agent-3ac88b82`: 8,826 empty `fn_heartbeat_done` cycles across 174 episodes (worst single run 922, `run-451c5d7b`),
+all after the run row was already terminal, and 36 episodes still growing inside 24 h. The refusal answer and
+`dispose()` are requests to a runaway loop, so the engine stops paying for the loop instead.
+
+The grace is deliberately far below the 2× -timeout recovery window: a run that declared done and then hangs
+must be stopped by the completion path, not by recovery authoring a `terminated` row for work that only
+failed to stop talking.
+*/
+const HEARTBEAT_DONE_DRAIN_GRACE_MS = 10_000;
+/** Repeat calls tolerated after the accepted one before the emitting session is force-stopped. */
+const HEARTBEAT_DONE_REPEAT_CAP = 3;
+/*
+FNXC:HeartbeatRecoverySettleProof 2026-11-25-14:22 (RUFU-524):
+How long recovery waits for the execution it just terminated to settle before HOLDING its dispatch. The wait
+is short on purpose: the hold is the safe disposition and it costs nothing to wait out — the one-shot armed
+at the hold dispatches the moment the execution settles — so a longer grace would only delay a card that is
+already known to be paused. Must stay well inside the 2× -timeout recovery window.
+*/
+const RECOVERY_SETTLE_GRACE_MS = 1_000;
+
+/*
+FNXC:RunLogTerminalFence 2026-11-25-11:55 (RUFU-524, RUFU-783 delta):
+How many provider callbacks a run may still have admitted AFTER its row is closed terminal: exactly one, and
+it is the accepted `fn_heartbeat_done`'s own result callback.
+
+RUFU-783 (`64329e1de0`) moved the healthy close INSIDE that tool's execute (`closePersistedRunAtDoneBoundary`
+-> `endHeartbeatRun(runId, "completed")`), and RUFU-355/FN-9544 latches completion inside the same execute, so
+the callback carrying the tool's result — which pi fires once the execute returns — arrives after both
+refusals have armed themselves. Refuse it and the log of every HEALTHY heartbeat run ends on the `tool` row
+with no paired `tool_result`: the pairing the Activity view renders and the census that counted 8,826 empty
+cycles across 174 episodes both read that pair.
+
+One callback, not a window of them: a wider allowance would reopen the post-completion event fence RUFU-355
+exists to close, and a looping session would spend it on its own repeat cycles instead of on its boundary.
+The closing assistant text needs no admission here — `AgentLogger` buffers text (`FLUSH_INTERVAL_MS = 500`,
+`FLUSH_SIZE_BYTES = 1024`) and flushes straight into `store.appendRunLog`, past this gate — so the bound on
+the ARTIFACT is `RUN_LOG_TERMINAL_TAIL_ROWS` in `packages/core/src/agents/agent-store.ts`, which is where
+both the boundary tail and any stray flush are finally counted.
+*/
+export const RUN_LOG_TERMINAL_TAIL_CALLBACKS = 1;
+
+/** One in-flight execution body's settle witness: resolved by that body's `finally`, never by run status. */
+interface HeartbeatRunSettleSignal {
+  settled: boolean;
+  promise: Promise<void>;
+  resolve: () => void;
+}
+
 interface TrackedAgent {
   agentId: string;
   session: AgentSession;
@@ -1343,6 +1394,48 @@ export class HeartbeatMonitor {
   persisted terminal row cannot be followed by a new provider prompt.
   */
   private pendingHeartbeatRuns: Map<string, PendingHeartbeatRun> = new Map();
+  /*
+  FNXC:RunLogTerminalFence 2026-11-25-14:22 (RUFU-524):
+  Engine-side mirror of the core write fence, one level up: a run whose row is terminal gets NO further
+  rows offered at all.
+
+  `acceptsRunEvent()` admits a provider callback while the tracked entry OR the pending-run ledger names the
+  run, and `recoverUnresponsiveAgent` untracked the agent BEFORE it persisted `terminated` — after the
+  untrack the run matched only the pending-ledger branch (cleared in `executeHeartbeat`'s `finally`, which
+  a hung prompt never reaches), so a disposed-but-still-emitting session kept writing under the terminated
+  runId. That is the mechanism behind 8,826 empty `fn_heartbeat_done` cycles in 174 episodes (worst file 922,
+  `run-451c5d7b`), 36 of them still growing inside 24 h, all of them while the run row read `terminated`.
+
+  `session.dispose()` is not the guarantee: pi exposes no in-repo API to interrupt an in-flight prompt loop
+  (`packages/engine/src/pi.ts` dispose wrapper), which the harness in
+  `heartbeat-unresponsive-recovery-bound.test.ts` reproduces by keeping callbacks firing after dispose.
+  Bounded set — the fence is a brake on a live leak, not a ledger; an evicted runId can only re-open a log
+  that is already proven closed, and core's own fence still refuses those rows.
+
+  What eviction drops, and what it costs: 2,048 runIds is ~60 KB of strings at the ~30-byte id shape, and
+  at a measured production rate of ~2.5 heartbeat runs/hour (20 743 run-log files spanning 2026-08-24 ->
+  2026-11-22) one process would have to run ~34 days without a restart to reach it, so an eviction here is
+  effectively unreachable. Were it reached, the dropped entry is the OLDEST closed runId, and the only
+  consequence is that a callback for that long-dead run is offered to core once more — where core's own fence
+  (or its one lazy terminality proof) refuses it. The bound is a memory cap, never a correctness property.
+  FNXC:RunLogTerminalFence 2026-11-25-11:55 (RUFU-524, RUFU-783 delta)
+  */
+  private readonly closedRunLogIds: Set<string> = new Set();
+  private static readonly CLOSED_RUN_LOG_MAX = 2048;
+  /*
+  FNXC:RunLogTerminalFence 2026-11-25-11:55 (RUFU-524, RUFU-783 delta):
+  Post-terminal callback allowance per closed runId — the boundary's own result row, see
+  {@link RUN_LOG_TERMINAL_TAIL_CALLBACKS}. A runId absent from this map is hard-closed, which is what every
+  `terminated`/`failed` close asks for. Same FIFO bound and same insertion order as `closedRunLogIds` (the
+  eviction above drops both keys together), so the two never disagree about what is closed; an evicted runId
+  loses only its unspent allowance, which refuses a row rather than admitting one.
+  */
+  private readonly closedRunLogTails: Map<string, number> = new Map();
+  /**
+   * Settle signal per in-flight execution body, keyed by runId and resolved in `executeHeartbeat`'s
+   * `finally`. Recovery may run when no tracked entry exists, so it cannot carry this.
+   */
+  private readonly runSettleSignals: Map<string, HeartbeatRunSettleSignal> = new Map();
   private agentStartLocks: Map<string, Promise<unknown>> = new Map();
   private pollInterval: NodeJS.Timeout | null = null;
   private mailboxWakeInterval: NodeJS.Timeout | null = null;
@@ -2641,17 +2734,29 @@ export class HeartbeatMonitor {
    * Read-modify-write on purpose: the completion path owns this `resultJson` and writes it wholesale much
    * later, so the boundary may only ADD its own keys. Never throws — an acknowledgement that cannot be
    * written must not turn an accepted completion into a failed tool call.
+   *
+   * FNXC:HeartbeatDoneSinglePredicate 2026-11-25-11:55 (RUFU-524, RUFU-783 delta):
+   * It also ANSWERS, because the caller has to know whether it is standing at a boundary at all. A run whose
+   * row already records an accepted done is finished, and the only authority on that is the durable
+   * {@link hasAcceptedHeartbeatDone} — the in-process latch is the fast path in front of it and nothing more.
+   * Without this verdict the latch was the whole answer, so a second execution body under one runId (the
+   * credential-rotation lane builds a fresh session, with a fresh closure, under the same run) re-accepted a
+   * done the row had already recorded and re-drove a boundary whose close the store refused.
    */
-  private async persistHeartbeatDoneAcknowledgement(agentId: string, runId: string, summary?: string): Promise<void> {
+  private async persistHeartbeatDoneAcknowledgement(
+    agentId: string,
+    runId: string,
+    summary?: string,
+  ): Promise<"accepted" | "already-accepted"> {
     try {
       const run = await this.store.getRunDetail(agentId, runId);
       if (!run) {
         heartbeatLog.warn(`Heartbeat done ack refused reason=no-run-detail agentId=${agentId} runId=${runId}`);
-        return;
+        return "accepted";
       }
       if (hasAcceptedHeartbeatDone(run.resultJson)) {
         // Close-once: a repeat `fn_heartbeat_done` under one runId must not re-stamp the boundary instant.
-        return;
+        return "already-accepted";
       }
       const acceptedAt = new Date().toISOString();
       await this.store.saveRun({
@@ -2666,11 +2771,25 @@ export class HeartbeatMonitor {
       heartbeatLog.log(
         `Heartbeat done ack recorded agentId=${agentId} runId=${runId} acceptedAt=${acceptedAt} source=heartbeat-done`,
       );
+      /*
+      FNXC:HeartbeatDoneSinglePredicate 2026-11-27-12:12 (RUFU-524):
+      The verdict is the caller's instruction: `accepted` is what seeds the boundary's post-terminal tail and
+      what lets the tool answer `Heartbeat complete. Summary: …`. Falling off the end of this `try` returned
+      `undefined`, which read as "not accepted" everywhere it mattered — the tail never armed, so the healthy
+      run's own result row stayed refused.
+      */
+      return "accepted";
     } catch (ackErr) {
       heartbeatLog.warn(
         `Heartbeat done ack refused reason=write-failed agentId=${agentId} runId=${runId} error=${ackErr instanceof Error ? ackErr.message : String(ackErr)}`,
       );
     }
+    /*
+    A store that could not be asked is not evidence of a finished run: answering the bounded refusal here
+    would tell the model its round was a repeat when the ack never landed, and the row stays `active` for
+    recovery to settle. Claim the acceptance, as the missing-row branch above does.
+    */
+    return "accepted";
   }
 
   /**
@@ -2681,7 +2800,18 @@ export class HeartbeatMonitor {
    * with another (a lane that missed its heartbeat). The accepted done is the evidence that this run
    * reported in on time.
    */
-  private async closeHeartbeatRunAtDoneBoundary(agentId: string, runId: string): Promise<void> {
+  private async closeHeartbeatRunAtDoneBoundary(agentId: string, runId: string, tailCallbacks = 0): Promise<void> {
+    /*
+    FNXC:RunLogTerminalFence 2026-11-25-14:22 (RUFU-524):
+    The done boundary closes the row, so it closes the log.
+
+    FNXC:RunLogTerminalFence 2026-11-27-12:12 (RUFU-524, RUFU-783 delta):
+    `tailCallbacks` says whether the caller is standing INSIDE that boundary. Only the accepted call is: its
+    close runs from the tool's own execute, so pi's `onToolEnd` for it is still to come. A reaper closing a
+    row whose acknowledgement it merely READS (the stale-run sweep, the cadence reclaim) is standing nowhere,
+    and passes nothing — as does every `terminated` or `failed` close.
+    */
+    this.markRunLogClosed(runId, tailCallbacks);
     await closePersistedRunAtDoneBoundary(this.store, agentId, runId, (a, r) =>
       this.settleAgentStateAfterRunClose(a, r),
     );
@@ -2715,16 +2845,38 @@ export class HeartbeatMonitor {
    * The ordering is the contract every other reader depends on: the reclaim and the health classifier
    * both ask the row for positive evidence of accepted work, and evidence that appears only after the
    * row is terminal is a window in which a healthy lane is still reaped or still called `stuck`.
+   *
+   * FNXC:HeartbeatDoneSinglePredicate 2026-11-25-11:55 (RUFU-524, RUFU-783 delta):
+   * It also REPORTS whether it stood at a boundary, because the caller must answer from that and not from its
+   * own memory. A row that already carried the acknowledgement names a finished run — the only authority on
+   * that is {@link hasAcceptedHeartbeatDone} — and a caller that answered "Heartbeat complete" anyway was
+   * telling the model its round was fresh while the store refused the close.
    */
-  private async settleRunAtDoneBoundary(agentId: string, runId: string, summary?: string): Promise<void> {
+  private async settleRunAtDoneBoundary(
+    agentId: string,
+    runId: string,
+    summary?: string,
+  ): Promise<"accepted" | "already-accepted"> {
     try {
-      await this.persistHeartbeatDoneAcknowledgement(agentId, runId, summary);
-      await this.closeHeartbeatRunAtDoneBoundary(agentId, runId);
+      const acknowledgement = await this.persistHeartbeatDoneAcknowledgement(agentId, runId, summary);
+      /*
+      The close runs either way. `closePersistedRunAtDoneBoundary` is refuse-don't-overwrite, so re-driving it
+      on a terminal row changes nothing, while skipping it here would strand a row that carries the
+      acknowledgement but never got its close (an earlier boundary whose close write failed).
+      */
+      await this.closeHeartbeatRunAtDoneBoundary(
+        agentId,
+        runId,
+        acknowledgement === "accepted" ? RUN_LOG_TERMINAL_TAIL_CALLBACKS : 0,
+      );
+      return acknowledgement;
     } catch (settleErr) {
       // The completion tool call itself succeeded; a boundary that cannot persist must not fail it.
       heartbeatLog.warn(
         `Heartbeat done boundary refused reason=settle-threw agentId=${agentId} runId=${runId} error=${settleErr instanceof Error ? settleErr.message : String(settleErr)}`,
       );
+      // Unknown verdict: never refuse a completion the store could not be asked about.
+      return "accepted";
     }
   }
 
@@ -2791,6 +2943,125 @@ export class HeartbeatMonitor {
   }
 
   /**
+   * Remember that a run's row is terminal, so no engine path offers it another run-log row.
+   *
+   * The optional `tailCallbacks` is this run's post-terminal allowance — see
+   * {@link RUN_LOG_TERMINAL_TAIL_CALLBACKS}. First writer wins and no closer ever re-seeds it: a run that
+   * reached its boundary already owns exactly one boundary tail.
+   *
+   * @see HeartbeatMonitor.closedRunLogIds
+   * FNXC:RunLogTerminalFence 2026-11-25-14:22 (RUFU-524)
+   * FNXC:RunLogTerminalFence 2026-11-25-11:55 (RUFU-524, RUFU-783 delta)
+   */
+  private markRunLogClosed(runId: string, tailCallbacks = 0): void {
+    if (!runId || this.closedRunLogIds.has(runId)) return;
+    if (this.closedRunLogIds.size >= HeartbeatMonitor.CLOSED_RUN_LOG_MAX) {
+      const oldest = this.closedRunLogIds.values().next().value;
+      if (oldest !== undefined) {
+        this.closedRunLogIds.delete(oldest);
+        this.closedRunLogTails.delete(oldest);
+      }
+    }
+    this.closedRunLogIds.add(runId);
+    if (tailCallbacks > 0) this.closedRunLogTails.set(runId, tailCallbacks);
+  }
+
+  /** True once this process persisted (or is persisting) a terminal status for `runId`. */
+  private isRunLogClosed(runId: string): boolean {
+    return this.closedRunLogIds.has(runId);
+  }
+
+  /**
+   * Spend one post-terminal callback for `runId`, answering whether this run's boundary is still owed a
+   * row. A runId with no entry — every `terminated`/`failed` close and every spend — answers `false`.
+   * FNXC:RunLogTerminalFence 2026-11-25-11:55 (RUFU-524, RUFU-783 delta)
+   */
+  private consumeRunLogTerminalTail(runId: string): boolean {
+    const owed = this.closedRunLogTails.get(runId);
+    if (owed === undefined || owed <= 0) return false;
+    if (owed === 1) this.closedRunLogTails.delete(runId);
+    else this.closedRunLogTails.set(runId, owed - 1);
+    return true;
+  }
+
+  /**
+   * Arm the settle signal for one in-flight execution body.
+   *
+   * Recovery needs to ask "has the execution I just terminated actually finished?" and the only honest
+   * witness is that body's own `finally`: the run row goes terminal at the `fn_heartbeat_done` boundary
+   * long before the awaited provider prompt settles, so a row read can never answer it.
+   * FNXC:HeartbeatRecoverySettleProof 2026-11-25-14:22 (RUFU-524)
+   */
+  private registerRunSettleSignal(runId: string): void {
+    if (this.runSettleSignals.has(runId)) return;
+    let resolve: () => void = () => {};
+    const promise = new Promise<void>((r) => { resolve = r; });
+    this.runSettleSignals.set(runId, { settled: false, promise, resolve });
+  }
+
+  /** Resolve the settle signal for a run whose execution body has finished, whatever its status is. */
+  private settleRunExecution(runId: string): void {
+    const signal = this.runSettleSignals.get(runId);
+    if (!signal) return;
+    signal.settled = true;
+    this.runSettleSignals.delete(runId);
+    signal.resolve();
+  }
+
+  /**
+   * Has this run's execution body finished? Unknown (no signal, e.g. after a restart) counts as settled:
+   * recovery must not hold a card forever on a run this process never ran.
+   */
+  private async waitForRunSettle(runId: string, graceMs: number): Promise<"settled" | "grace-elapsed" | "unknown"> {
+    const signal = this.runSettleSignals.get(runId);
+    if (!signal) return "unknown";
+    if (signal.settled) return "settled";
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const grace = new Promise<"grace-elapsed">((resolve) => {
+      timer = setTimeout(() => resolve("grace-elapsed"), graceMs);
+      timer.unref?.();
+    });
+    try {
+      return await Promise.race([signal.promise.then(() => "settled" as const), grace]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * When recovery held its dispatch, install the one-shot that makes the card runnable the moment the
+   * execution it terminated settles. No second audit row: the hold is the event, this is its completion.
+   */
+  private dispatchHeldRecovery(agentId: string, runId: string): void {
+    const signal = this.runSettleSignals.get(runId);
+    // Already settled (or never seen by this process): release now rather than wait for the next cadence.
+    if (!signal || signal.settled) {
+      void this.releaseHeldRecovery(agentId, runId);
+      return;
+    }
+    signal.promise
+      .then(() => this.releaseHeldRecovery(agentId, runId))
+      .catch((err: unknown) => {
+        heartbeatLog.warn(`Held recovery release failed for ${agentId}/${runId}: ${err instanceof Error ? err.message : String(err)}`);
+      });
+  }
+
+  /** Clear the pause recovery authored, so the agent becomes runnable again. Keeps the audit row singular. */
+  private async releaseHeldRecovery(agentId: string, runId: string): Promise<void> {
+    try {
+      await this.resumeAgent(agentId, {
+        triggerDetail: "unresponsive-recovery",
+        triggerSource: "heartbeat-unresponsive",
+        clearPauseReason: true,
+        cascadeToTasks: false,
+      });
+      heartbeatLog.log(`Held unresponsive-recovery dispatched for ${agentId} after run ${runId} settled`);
+    } catch (err) {
+      heartbeatLog.warn(`Error resuming held agent ${agentId}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /**
    * Complete a heartbeat run with results.
    * @param agentId - The agent ID
    * @param runId - The run ID to complete
@@ -2817,6 +3088,19 @@ export class HeartbeatMonitor {
       skipStateTransition?: boolean;
     }
   ): Promise<void> {
+    /*
+    FNXC:RunLogTerminalFence 2026-11-25-14:22 (RUFU-524):
+    Every status `completeRun` writes is terminal, so from this line the run owes the log nothing. Marking
+    BEFORE the persistence awaits is the point: the leak was the window in which the row was being closed
+    while callbacks were still admitted.
+
+    FNXC:RunLogTerminalFence 2026-11-27-12:12 (RUFU-524, RUFU-783 delta):
+    Zero allowance for every close this method authors, including `completed`: the healthy boundary seeds its
+    own tail from inside the tool execute (see `closeHeartbeatRunAtDoneBoundary`), and a run completed by the
+    completion path has no accepted call whose result callback is still in flight. When the boundary already
+    closed this run, the first-write-wins rule keeps that boundary's single tail.
+    */
+    this.markRunLogClosed(runId);
     const tracked = this.trackedAgents.get(agentId);
     const ownsTrackedRun = tracked?.runId === runId;
     // Close the callback boundary before any persistence await. A provider may
@@ -4732,8 +5016,57 @@ export class HeartbeatMonitor {
         let heartbeatSummary: string | undefined;
         let heartbeatCompletionLatched = false;
         let heartbeatProgressBudgetExhausted = false;
-        let heartbeatSession: { abort?: () => void | Promise<void> } | undefined;
+        let heartbeatSession: { abort?: () => void | Promise<void>; dispose?: () => void } | undefined;
         let stdoutExcerpt = "";
+        /*
+        FNXC:HeartbeatDoneDrainGrace 2026-11-25-14:22 (RUFU-524):
+        Bounded `fn_heartbeat_done`. The refusal of a repeat call and `session.dispose()` are both requests to
+        a loop that is not obliged to honor them: on `agent-3ac88b82` the session called done hundreds of
+        times across one episode and kept emitting provider callbacks afterwards. The run must END.
+
+        Two bounds, both code-owned, both per run:
+        - a repeat cap: the (cap+1)-th call force-stops the emitting session;
+        - a drain grace: a session that declared done and then hangs is force-stopped this long after the
+          accepted call, well inside the 2× -timeout recovery window so recovery never has to author a
+          `terminated` row for work that only failed to stop talking.
+        Neither may cost a healthy round anything: the finally clears the grace the moment the execution
+        settles, so a run that finishes pays no extra dispose, no extra run, and no terminal rewrite.
+        */
+        let heartbeatDoneCallCount = 0;
+        let runExecutionSettled = false;
+        let drainGraceTimer: ReturnType<typeof setTimeout> | undefined;
+        const forceStopHeartbeatSession = (reason: string): void => {
+          if (drainGraceTimer) {
+            clearTimeout(drainGraceTimer);
+            drainGraceTimer = undefined;
+          }
+          heartbeatLog.warn(`Heartbeat force-stopped reason=${reason} agentId=${agentId} runId=${run.id}`);
+          stopHeartbeatSession();
+          try {
+            heartbeatSession?.dispose?.();
+          } catch (disposeErr) {
+            heartbeatLog.warn(`Heartbeat force-stop dispose failed agentId=${agentId} runId=${run.id}: ${disposeErr instanceof Error ? disposeErr.message : String(disposeErr)}`);
+          }
+        };
+        const armHeartbeatDrainGrace = (): void => {
+          if (drainGraceTimer) clearTimeout(drainGraceTimer);
+          drainGraceTimer = setTimeout(() => {
+            drainGraceTimer = undefined;
+            if (runExecutionSettled) return;
+            /*
+            FNXC:HeartbeatDoneDrainGrace 2026-11-25-15:58 (RUFU-524):
+            A grace that outlives its monitor is a stray timer pointed at a session nobody owns any more. The
+            monitor stops (tests tear it down, the engine shuts a lane down) while the armed handle is still
+            due; firing then aborts and disposes into a run whose host has already moved on, which measured
+            as two `heartbeat-done-boundary-closure` cases going red only inside a multi-file run and green
+            alone. Stopping the monitor is the owner saying it no longer wants the force-stop, so disarm here
+            rather than relying on the run's `finally` — a hung run is exactly the case that never reaches it.
+            */
+            if (!this.isRunning) return;
+            forceStopHeartbeatSession("done-drain-grace-elapsed");
+          }, HEARTBEAT_DONE_DRAIN_GRACE_MS);
+          drainGraceTimer.unref?.();
+        };
 
         /*
         FNXC:HeartbeatDoneTermination 2026-10-12-10:44:
@@ -4756,18 +5089,52 @@ export class HeartbeatMonitor {
         session. Admit only that exact pending run while its pre-track cancellation fence is open;
         after tracking, every terminal fence remains mandatory for provider callbacks.
         */
-        const acceptsRunEvent = (): boolean => {
-          const tracked = this.trackedAgents.get(agentId);
+        const acceptsRunEvent = (toolResultName?: string): boolean => {
+          /*
+          FNXC:RunLogTerminalFence 2026-11-25-14:22 (RUFU-524):
+          A run whose row is terminal answers nothing. This is the gate the zombie walked through: after
+          recovery untracked the agent the run matched only the pending-ledger branch below, and that entry
+          is cleared in the `finally` a hung prompt never reaches.
+
+          FNXC:RunLogTerminalFence 2026-11-25-11:55 (RUFU-524, RUFU-783 delta):
+          One callback is excepted: the accepted `fn_heartbeat_done`'s OWN result callback. RUFU-783 closes
+          the healthy row inside that tool's execute and RUFU-355 latches completion in the same execute, so
+          pi's `onToolEnd` for it arrives behind both refusals and the log lost the `tool_result` half of the
+          pair the Activity view and the census read. The allowance is spent here, before the row is written,
+          so a callback that is refused cannot have spent it, and a callback that spends it cannot be refused
+          by the fence that just armed. Nothing else qualifies: a repeat call's result, a sibling tool's
+          result, and every text/thinking delta keep the refusal — and the ARTIFACT bound stays core's
+          `RUN_LOG_TERMINAL_TAIL_ROWS`, because the closing text reaches that store through the AgentLogger's
+          own buffered flush without ever passing this gate.
+          */
+          const closedForTerminal = this.isRunLogClosed(run.id);
+          const boundaryResult =
+            closedForTerminal
+            && toolResultName === "fn_heartbeat_done"
+            && this.consumeRunLogTerminalTail(run.id);
+          if (closedForTerminal && !boundaryResult) return false;
+          /*
+          FNXC:HeartbeatLivenessTruth 2026-11-25-14:22 (RUFU-524):
+          Liveness is an event that happened, not a field a run path remembers to update. The watchdog's
+          `isAgentUnresponsive` reads `lastSeen`, and `touchRunLiveness` was called only from tool-result
+          handling — so an agent streaming text and tool calls for 40 minutes (149 such agents, worst silent
+          18.7 h) was declared unresponsive at 2× its timeout, terminated, and re-dispatched every window.
+          Every admitted callback is proof of life, so proof of life is taken HERE, at the gate every
+          callback must pass, rather than in each of the eight call sites that could forget it.
+          */
+          const live = this.trackedAgents.get(agentId);
+          if (live?.runId === run.id) live.lastSeen = Date.now();
+          const tracked = live;
           if (tracked?.runId === run.id) {
             return !tracked.eventFenceClosed
               && !tracked.cancellationRequested
-              && !heartbeatCompletionLatched
+              && (boundaryResult || !heartbeatCompletionLatched)
               && !heartbeatProgressBudgetExhausted;
           }
           const pending = this.pendingHeartbeatRuns.get(agentId);
           return pending?.runId === run.id
             && !pending.cancellationRequested
-            && !heartbeatCompletionLatched
+            && (boundaryResult || !heartbeatCompletionLatched)
             && !heartbeatProgressBudgetExhausted;
         };
         const stopHeartbeatSession = (): void => {
@@ -4785,7 +5152,26 @@ export class HeartbeatMonitor {
           stdoutExcerpt += delta.slice(0, remaining);
         };
 
+        this.registerRunSettleSignal(run.id);
+
         // Create fn_heartbeat_done tool
+        /*
+        FNXC:HeartbeatDoneSinglePredicate 2026-11-25-11:55 (RUFU-524, RUFU-783 delta):
+        One answer for "this run is already finished", written once and returned from either way of learning
+        it: the in-process latch (the call after the accepted one) or the durable row (a second execution body
+        under one runId — the credential-rotation lane builds a fresh session, with a fresh closure, under the
+        same run — whose memory never saw the first call). Only the row is asked, because the whole defect this
+        family is about was in-process truth and durable truth drifting apart; the latch is the fast path in
+        front of it, never the authority.
+        */
+        const heartbeatAlreadyCompleteAnswer = () => ({
+          content: [{
+            type: "text" as const,
+            text: "Heartbeat already complete for this run. Nothing further was recorded; this turn is ending.",
+          }],
+          details: { repeated: true },
+          terminate: true,
+        });
         const heartbeatDoneTool: ToolDefinition = {
           name: "fn_heartbeat_done",
           label: "Heartbeat Done",
@@ -4802,16 +5188,20 @@ export class HeartbeatMonitor {
             `wrapToolsWithOutputBudget` rebuilds the result with a spread.
             */
             if (heartbeatDoneRecorded) {
-              return {
-                content: [{
-                  type: "text" as const,
-                  text: "Heartbeat already complete for this run. Nothing further was recorded; this turn is ending.",
-                }],
-                details: { repeated: true },
-                terminate: true,
-              };
+              /*
+              FNXC:HeartbeatDoneDrainGrace 2026-11-25-14:22 (RUFU-524):
+              The refusal is a request; the cap is the answer. Counted per run: past the cap the emitting
+              session is force-stopped rather than refused again, which is what bounds the 922-cycle file
+              (`run-451c5d7b`) instead of declining cycle 923 politely.
+              */
+              heartbeatDoneCallCount++;
+              if (heartbeatDoneCallCount > HEARTBEAT_DONE_REPEAT_CAP) {
+                forceStopHeartbeatSession("heartbeat-done-repeat-cap");
+              }
+              return heartbeatAlreadyCompleteAnswer();
             }
             heartbeatDoneRecorded = true;
+            heartbeatDoneCallCount++;
             
             /*
             FNXC:HeartbeatTerminalBoundary 2026-10-13-07:18 (merge origin/main):
@@ -4836,8 +5226,28 @@ export class HeartbeatMonitor {
               swallows its own failures, so awaiting it can neither fail the accepted tool call nor delay
               the abort by more than a couple of bounded store writes.
               */
-              await this.settleRunAtDoneBoundary(agentId, run.id, params.summary);
+              const boundary = await this.settleRunAtDoneBoundary(agentId, run.id, params.summary);
+              /*
+              FNXC:HeartbeatDoneSinglePredicate 2026-11-25-11:55 (RUFU-524, RUFU-783 delta):
+              The row said this run had already been closed out, so this call is a repeat wearing the clothes
+              of a first call. Answering it `Heartbeat complete. Summary: …` tells the model its round was
+              accepted and its summary was taken, when nothing was recorded and the store refused the close —
+              and it is exactly the text a runaway loop was reading hundreds of times.
+              */
+              if (boundary === "already-accepted") {
+                heartbeatLog.log(
+                  `Heartbeat done refused on acknowledged run agentId=${agentId} runId=${run.id} reason=row-already-acknowledged`,
+                );
+                return heartbeatAlreadyCompleteAnswer();
+              }
               stopHeartbeatSession();
+              /*
+              FNXC:HeartbeatDoneDrainGrace 2026-11-25-14:22 (RUFU-524):
+              The accepted call ends the run only if the loop stops. Arm the bounded drain check here —
+              before the abort — so a session whose abort never settles is stopped by this boundary, not by
+              recovery's 2× -timeout termination of work that had already declared itself done.
+              */
+              armHeartbeatDrainGrace();
             }
             return {
               content: [{
@@ -5764,7 +6174,12 @@ export class HeartbeatMonitor {
             if (acceptsRunEvent()) agentLogger?.onToolStart(name, args);
           },
           onToolEnd: (name, isError, result) => {
-            if (!acceptsRunEvent()) return;
+            /*
+            FNXC:RunLogTerminalFence 2026-11-25-11:55 (RUFU-524, RUFU-783 delta):
+            The tool name is the gate's only handle on "this callback is the boundary's own result row", so it
+            is passed at the call site rather than re-derived downstream.
+            */
+            if (!acceptsRunEvent(name)) return;
             toolCallCount++;
             if (toolCallCount > MAX_HEARTBEAT_TOOL_CALLS) {
               heartbeatProgressBudgetExhausted = true;
@@ -6491,7 +6906,8 @@ export class HeartbeatMonitor {
                   onThinking: (delta) => { if (acceptsRunEvent()) agentLogger?.onThinking(delta); },
                   onToolStart: (name, args) => { if (acceptsRunEvent()) agentLogger?.onToolStart(name, args); },
                   onToolEnd: (name, isError, result) => {
-                    if (!acceptsRunEvent()) return;
+                    // FNXC:RunLogTerminalFence 2026-11-25-11:55 (RUFU-524, RUFU-783 delta): the name names the boundary's own result row.
+                    if (!acceptsRunEvent(name)) return;
                     toolCallCount++;
                     if (toolCallCount > MAX_HEARTBEAT_TOOL_CALLS) { heartbeatProgressBudgetExhausted = true; stopHeartbeatSession(); return; }
                     agentLogger?.onToolEnd(name, isError, result);
@@ -6668,6 +7084,19 @@ export class HeartbeatMonitor {
             });
           }
         } finally {
+          /*
+          FNXC:HeartbeatRecoverySettleProof / HeartbeatDoneDrainGrace 2026-11-25-14:22 (RUFU-524):
+          The execution body has now finished, whatever its status. This single line discharges both bounds:
+          the drain grace is cancelled (a healthy round pays nothing extra) and any recovery holding its
+          dispatch on this run is released. The run's STATUS never answers the settle question — the row is
+          closed `completed` at the done boundary long before this point — so this is the witness.
+          */
+          runExecutionSettled = true;
+          if (drainGraceTimer) {
+            clearTimeout(drainGraceTimer);
+            drainGraceTimer = undefined;
+          }
+          this.settleRunExecution(run.id);
           await flushAgentLogger();
           // Defensively untrack the agent — wrap in try/catch to guarantee cleanup
           // can't be blocked by an exception in untrackAgent itself.
@@ -7763,6 +8192,35 @@ export class HeartbeatMonitor {
 
     const runIdToTerminate = tracked.runId;
 
+    /*
+    FNXC:RunLogTerminalFence 2026-11-25-14:22 (RUFU-524):
+    Close the log for this run before touching the session. `dispose()` is not a stop: pi exposes no in-repo
+    API to interrupt an in-flight prompt loop, and the harness in
+    `heartbeat-unresponsive-recovery-bound.test.ts` reproduces callbacks that keep firing after dispose. The
+    fence is what keeps those callbacks from writing under a runId that is about to read `terminated`.
+
+    FNXC:RunLogTerminalFence 2026-11-25-11:55 (RUFU-524, RUFU-783 delta):
+    No allowance, deliberately. Recovery authorises the ONLY terminal close that must be silent from its first
+    refused row: the run it closes never reached a `fn_heartbeat_done` boundary, so it has no tail owed to the
+    log — the 922-cycle artifact grew entirely from rows written after this close.
+    */
+    this.markRunLogClosed(runIdToTerminate);
+
+    /*
+    FNXC:HeartbeatTerminationProof 2026-11-25-14:22 (RUFU-524):
+    Ask the loop to stop before asking whether it stopped. `dispose()` alone proves nothing — the measured
+    production shape is a provider loop that ignores teardown and keeps emitting, and pi exposes no in-repo API
+    to interrupt an in-flight prompt (`packages/engine/src/pi.ts` dispose wrapper). `abort()` is the supported
+    Pi cancellation entry point, so recovery issues both: the abort is what a cooperative runtime honours (and
+    what settles its prompt loop), the dispose is what releases the session either way. Neither is the proof;
+    the settle witness below is.
+    */
+    try {
+      await tracked.session.abort?.();
+    } catch (err) {
+      heartbeatLog.warn(`Error aborting session for ${tracked.agentId}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
     try {
       tracked.session.dispose();
     } catch (err) {
@@ -7770,6 +8228,39 @@ export class HeartbeatMonitor {
     }
 
     this.untrackAgent(tracked.agentId);
+
+    /*
+    FNXC:HeartbeatRecoverySettleProof 2026-11-25-14:22 (RUFU-524):
+    Prove termination BEFORE the verdict is authored, not before the re-dispatch only. `completeRun(terminated)`
+    records that the run was given up on, not that the work finished — the awaited provider prompt can still be
+    outstanding, and the row goes `completed` at the done boundary even earlier. Dispatching `unresponsive-recovery`
+    beside an unsettled execution is what put two live heartbeat writers under one agent identity: `agent-9b1299d4`
+    ran a terminal-cadence run concurrently with an unresponsive-recovery run, and `run-55fcf46c` (1,533 rows) /
+    `run-55b78955` (1,627 rows) interleaved under one identity.
+
+    The settle question is answered and recorded HERE — before the terminal row, the pause, and any dispatch —
+    so the episode's own audit describes the state the engine actually observed at the moment it decided,
+    rather than a second guess made after the record was already rewritten.
+    */
+    const settleOutcome = await this.waitForRunSettle(runIdToTerminate, RECOVERY_SETTLE_GRACE_MS);
+    const settleDisposition: "resumed" | "held-unsettled" = settleOutcome === "grace-elapsed"
+      ? "held-unsettled"
+      : "resumed";
+    await emitBoundedRunAudit(this.taskStore, {
+      agentId: tracked.agentId,
+      runId: runIdToTerminate,
+      domain: "database",
+      mutationType: "agent:unresponsive-recovery",
+      target: tracked.agentId,
+      metadata: {
+        agentId: tracked.agentId,
+        runId: runIdToTerminate,
+        outcome: settleDisposition,
+        elapsedMs: elapsed,
+        timeoutMs: heartbeatTimeoutMs,
+        graceMs: RECOVERY_SETTLE_GRACE_MS,
+      },
+    });
 
     // Canonically end the run record. Without this, dispose() relies on the
     // in-flight execution self-completing — which never happens when the run
@@ -7795,6 +8286,20 @@ export class HeartbeatMonitor {
       });
     } catch (err) {
       heartbeatLog.warn(`Error pausing unresponsive agent ${tracked.agentId}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    /*
+    FNXC:HeartbeatRecoverySettleProof 2026-11-25-14:22 (RUFU-524):
+    The consequence of the settle proof recorded above. The pause is unconditional — an agent whose session
+    just died is not runnable — only the dispatch waits. A held episode is never a silent skip: it named
+    itself once, and this one-shot makes the card runnable the moment the execution it terminated settles.
+    */
+    if (settleDisposition === "held-unsettled") {
+      heartbeatLog.warn(
+        `Unresponsive-recovery held for ${tracked.agentId}/${runIdToTerminate}: the terminated execution had not settled within ${RECOVERY_SETTLE_GRACE_MS}ms — dispatch deferred until it does`,
+      );
+      this.dispatchHeldRecovery(tracked.agentId, runIdToTerminate);
+      return;
     }
 
     try {

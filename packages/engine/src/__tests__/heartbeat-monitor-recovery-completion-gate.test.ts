@@ -60,6 +60,25 @@ type BackoffReader = {
 const readBackoff = (monitor: HeartbeatMonitor) =>
   (monitor as unknown as BackoffReader).getRecoveryBackoff?.(AGENT_ID);
 
+/*
+FNXC:HeartbeatRecoveryAuditRow 2026-11-25-15:50 (RUFU-524):
+A recovery episode is never silent any more. This file's earlier contract — "recovery writes no run-audit
+row" — is exactly the hole the card names (`agent:unresponsive-recovery` "was never persisted in any run"),
+so the assertion now records the new truth: one row per episode, naming its disposition. A tracked entry
+authored here by hand has no in-flight execution body in this process, so the settle proof is honestly
+"unknown", which dispatches (`resumed`) rather than holding.
+*/
+function expectRecoveryEpisode(
+  taskStore: ReturnType<typeof createMockTaskStore>,
+  outcome: "resumed" | "held-unsettled" = "resumed",
+): void {
+  const rows = taskStore.recordRunAuditEvent.mock.calls
+    .map((call) => call[0])
+    .filter((row) => row.mutationType === "agent:unresponsive-recovery");
+  expect(rows).toHaveLength(1);
+  expect(rows[0].metadata).toMatchObject({ agentId: AGENT_ID, outcome });
+}
+
 function runRecord(overrides: Partial<AgentHeartbeatRun> = {}): AgentHeartbeatRun {
   return {
     id: "run-stuck",
@@ -231,7 +250,7 @@ describe("unresponsive-recovery completion-freshness gate", () => {
       expect(session.dispose).toHaveBeenCalledTimes(1);
       expect(store.updateAgentState).toHaveBeenCalledWith(AGENT_ID, "paused");
       expect(store.updateAgentState).toHaveBeenCalledWith(AGENT_ID, "active");
-      expect(taskStore.recordRunAuditEvent).not.toHaveBeenCalled();
+      expectRecoveryEpisode(taskStore);
     });
 
     it("still recovers when the only completed run predates the stuck tick", async () => {
@@ -247,7 +266,7 @@ describe("unresponsive-recovery completion-freshness gate", () => {
       await reachRecoveryWindow();
 
       expect(session.dispose).toHaveBeenCalledTimes(1);
-      expect(taskStore.recordRunAuditEvent).not.toHaveBeenCalled();
+      expectRecoveryEpisode(taskStore);
     });
 
     it("does not mistake its own terminated or failed run records for proof of life", async () => {
@@ -265,7 +284,7 @@ describe("unresponsive-recovery completion-freshness gate", () => {
       await reachRecoveryWindow();
 
       expect(session.dispose).toHaveBeenCalledTimes(1);
-      expect(taskStore.recordRunAuditEvent).not.toHaveBeenCalled();
+      expectRecoveryEpisode(taskStore);
     });
 
     it("recovers anyway when the run-history read fails", async () => {

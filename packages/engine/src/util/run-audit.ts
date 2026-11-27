@@ -992,6 +992,26 @@ export type DatabaseMutationType =
   * ```
   * Run ids and timestamps only — no prompt content, no session transcript, no error prose.
   */
+  /*
+  * FNXC:HeartbeatRecoverySettleProof 2026-11-25-15:55 (RUFU-524):
+  * One row per unresponsive-recovery episode, naming the settle disposition the engine acted on. Before this
+  * the event existed only in prose: recovery that fired left no durable trace at all, so "recovery re-dispatched
+  * beside an execution that had not stopped" (two live heartbeat writers under one agent identity,
+  * `run-55fcf46c` 1,533 rows interleaved with `run-55b78955` 1,627 rows) was unfalsifiable after the fact.
+  * Metadata shape:
+  * ```
+  * {
+  *   agentId: string;
+  *   runId: string;                                      // the run recovery terminated
+  *   outcome: "resumed" | "held-unsettled";               // dispatched now / dispatch deferred to the settle
+  *   elapsedMs: number;                                  // measured silence off the liveness clock
+  *   timeoutMs: number;                                  // the effective per-agent heartbeat timeout
+  *   graceMs: number;                                    // how long the settle proof was awaited
+  * }
+  * ```
+  * Ids, counts and fixed enums only — no error prose, no session content, no transcript.
+  */
+  | "agent:unresponsive-recovery"
   | "agent:unresponsive-recovery-cancelled"
   | "task:release"
   | "task:pause"

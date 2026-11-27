@@ -397,6 +397,27 @@ function resolveCreationRuntimeConfig(
  */
 const agentStoreDbCache = new Map<string, Database>();
 
+/*
+FNXC:RunLogTerminalFence 2026-11-25-11:55 (RUFU-524, RUFU-783 delta):
+How many rows a run may still write AFTER its row is persisted `completed`. RUFU-783 (`64329e1de0`) moved
+the close of a healthy heartbeat INSIDE the accepted `fn_heartbeat_done` execute
+(`closePersistedRunAtDoneBoundary` -> `endHeartbeatRun(runId, "completed")` -> `saveRun` -> the fence in
+`appendRunLog`), so the rows that say "this run is over" now arrive after the fence armed itself: the done's
+own `tool_result` — the row that pairs with the `tool` row the Activity view and the zombie census both
+read — plus the closing assistant text, which the AgentLogger holds in a buffer (`FLUSH_SIZE_BYTES = 1024`,
+`FLUSH_INTERVAL_MS = 500`) and flushes as one row per flush AFTER the boundary.
+
+Zero would truncate every healthy run log at its last sentence; unbounded puts the 922-cycle leak
+(`run-451c5d7b`, 8,826 cycles across 174 episodes) straight back. Six rows is the boundary's own shape with
+one flush of headroom, and it is a hard bound: the artifact freezes at zero. `terminated`/`failed` — the
+watchdog, `startRun`'s safety net, an operator cancel — and a runId only proven terminal by a lazy read
+(a boundary this process never served) are owed NOTHING and keep the immediate freeze. The engine-side
+window that lets these rows reach this sink is `RUN_LOG_TERMINAL_TAIL_CALLBACKS` in
+`packages/engine/src/agent-heartbeat.ts`: it is counted in provider callbacks, not rows, because a text
+flush is one row out of dozens of admitted deltas — the row bound here is the artifact bound.
+*/
+export const RUN_LOG_TERMINAL_TAIL_ROWS = 6;
+
 /**
  * AgentStore manages agent lifecycle with SQLite-backed persistence.
  * Follows the same patterns as TaskStore for consistency.
@@ -3038,6 +3059,8 @@ export class AgentStore extends EventEmitter {
      * Backend-mode: delegate to async Drizzle saveRun helper.
      */
         await saveRunAsync(this.asyncLayer!.db, this.backendProjectId, run);
+    // FNXC:RunLogTerminalFence 2026-11-25-14:22 (RUFU-524): terminal row persisted → the run log closes.
+    this.fenceRunLogIfTerminal(run);
     return;
 }
 
@@ -3084,9 +3107,96 @@ export class AgentStore extends EventEmitter {
   /** Maximum byte size for any single log entry field (64 KB) to bound disk growth. */
   private static readonly RUN_LOG_ENTRY_MAX_BYTES = 64 * 1024;
 
+  /*
+  FNXC:RunLogTerminalFence 2026-11-25-14:22 (RUFU-524):
+  A heartbeat run's JSONL log is a CLOSED artifact once the run row is terminal. Measured on
+  `.fusion/agents/agent-ce645ede-runlogs-<runId>.jsonl` across 8,387 files: 174 episodes carried two or
+  more `fn_heartbeat_done` cycles and 8,826 cycles in total, the worst file (`run-451c5d7b`) holding 922 —
+  one `tool` row plus one `tool_result` at `durationMs: 1` per cycle, 2-8 s apart, 36 episodes still
+  growing inside the last 24 h — while the run's own row already said `terminated`.
+
+  The runtime cannot be the enforcement point: `session.dispose()` in `packages/engine/src/pi.ts` stops
+  nothing observable, because there is no in-repo API to interrupt an in-flight provider prompt loop. So
+  the WRITE side refuses. These three sets are the whole mechanism:
+  - `terminalRunLogRunIds` — runIds whose run row this store persisted (or proved) terminal.
+  - `runLogFenceWarned` — one operator-visible warning per (agentId, runId).
+  - `runLogFenceProofInFlight` — at most one terminality proof per runId.
+  All three are in-process and FIFO-bounded: the fence is a growth brake, not a ledger, and an evicted
+  runId can only ever re-open a log that is already proven closed.
+  */
+  private readonly terminalRunLogRunIds = new Set<string>();
+  /*
+  FNXC:RunLogTerminalFence 2026-11-25-11:55 (RUFU-524, RUFU-783 delta):
+  Remaining post-terminal rows per fenced runId. Presence in `terminalRunLogRunIds` is the fence; presence
+  HERE with a positive value is the boundary's own tail. A runId absent from this map is hard-closed, which
+  is why `terminated`/`failed` need no entry at all.
+  */
+  private readonly runLogTerminalTailRows = new Map<string, number>();
+  private readonly runLogFenceWarned = new Set<string>();
+  private readonly runLogFenceProofInFlight = new Set<string>();
+  /** Bound on each fence set above; oldest entries are evicted first (Set iteration order is insertion order). */
+  private static readonly RUN_LOG_FENCE_MAX_TRACKED = 4096;
+
   /** Return the path to the JSONL run-log file for a given agent/run pair. */
   private runLogPath(agentId: string, runId: string): string {
     return join(this.agentsDir, agentRunLogFileName(agentId, runId));
+  }
+
+  /** Keep a bounded FIFO set small enough for a long-lived daemon. */
+  private rememberInBoundedSet(tracked: Set<string>, key: string): void {
+    if (tracked.has(key)) return;
+    tracked.add(key);
+    if (tracked.size > AgentStore.RUN_LOG_FENCE_MAX_TRACKED) {
+      const oldest = tracked.values().next().value;
+      if (oldest !== undefined) tracked.delete(oldest);
+    }
+  }
+
+  /**
+   * Register a run whose row carries a terminal status. Every terminal write in the store funnels through
+   * `saveRun` (`endHeartbeatRun` and the heartbeat recovery path both end here), so this is the single
+   * place a run log may be declared closed — a second registration point would be a drift waiting to open
+   * one lane's logs while another's stay fenced.
+   */
+  private fenceRunLogIfTerminal(run: AgentHeartbeatRun): void {
+    if (run.status === "active") return;
+    const firstTerminalWrite = !this.terminalRunLogRunIds.has(run.id);
+    this.rememberInBoundedSet(this.terminalRunLogRunIds, run.id);
+    /*
+    FNXC:RunLogTerminalFence 2026-11-25-11:55 (RUFU-524, RUFU-783 delta):
+    First terminal write wins the allowance, and only the `completed` transition is owed one. A later
+    `saveRun` for an already-registered runId never re-seeds: `settleRunOnClosedRow` re-saves a closed row,
+    and an allowance handed out again there would be a second boundary tail on one artifact — the leak in a
+    new costume.
+    */
+    if (firstTerminalWrite && run.status === "completed") {
+      this.runLogTerminalTailRows.set(run.id, RUN_LOG_TERMINAL_TAIL_ROWS);
+    }
+  }
+
+  /**
+   * Prove terminality for a runId this process never persisted, so a run closed by an EARLIER engine
+   * process stays fenced after a restart. Deliberately lazy and non-blocking: one read per distinct runId
+   * (not per row), never awaited by the caller, and a refused or failed proof leaves the append path
+   * exactly as it was. The id and agent match is load-bearing — the read is keyed by runId alone.
+   */
+  private scheduleRunLogTerminalProof(agentId: string, runId: string): void {
+    if (!this.asyncLayer || this.runLogFenceProofInFlight.has(runId)) return;
+    this.runLogFenceProofInFlight.add(runId);
+    void getRunByIdAsync(this.asyncLayer.db, this.backendProjectId, runId)
+      .then((found) => {
+        if (!found || found.agentId !== agentId || found.run?.id !== runId) return;
+        if (found.run && found.run.status !== "active") {
+          // Zero allowance: a run this process never closed owes no boundary tail to the log.
+          this.rememberInBoundedSet(this.terminalRunLogRunIds, runId);
+        }
+      })
+      .catch(() => {
+        // An unreadable run table is not evidence of anything: keep appending, exactly as before.
+      })
+      .finally(() => {
+        this.runLogFenceProofInFlight.delete(runId);
+      });
   }
 
   /**
@@ -3104,6 +3214,37 @@ export class AgentStore extends EventEmitter {
   guard while writing and emitting the same safe entry for reconnect-safe live viewers.
   */
   async appendRunLog(agentId: string, runId: string, entry: AgentLogEntry): Promise<void> {
+    /*
+    FNXC:RunLogTerminalFence 2026-11-25-14:22 (RUFU-524):
+    Proven-terminal runId refuses the row outright — before the detail spill, before the file append and
+    before the `run:log` fan-out, so a zombie session cannot grow the artifact, cannot spill bodies into
+    the run's spill directory, and cannot keep repainting the dashboard SSE viewer. It never throws: an
+    append that refuses is a dropped row, while an append that raises would surface inside the runtime's
+    own logging loop. A runId nobody has persisted terminal yet schedules one proof and appends as before.
+    */
+    if (this.terminalRunLogRunIds.has(runId)) {
+      /*
+      FNXC:RunLogTerminalFence 2026-11-25-11:55 (RUFU-524, RUFU-783 delta):
+      The boundary's own tail is admitted (and counted) while its budget lasts; the budget decrement happens
+      HERE, ahead of the spill, so a row that is refused cannot have written anything. Past the budget the
+      artifact is frozen for good.
+      */
+      const owed = this.runLogTerminalTailRows.get(runId) ?? 0;
+      if (owed > 0) {
+        if (owed === 1) this.runLogTerminalTailRows.delete(runId);
+        else this.runLogTerminalTailRows.set(runId, owed - 1);
+      } else {
+        const warnKey = `${agentId}|${runId}`;
+        if (!this.runLogFenceWarned.has(warnKey)) {
+          this.rememberInBoundedSet(this.runLogFenceWarned, warnKey);
+          console.warn(
+            `[agent-store] dropped run-log append for terminal runId=${runId} (agentId=${agentId}) — run-log fence is closed`,
+          );
+        }
+        return;
+      }
+    }
+    this.scheduleRunLogTerminalProof(agentId, runId);
     const cap = AgentStore.RUN_LOG_ENTRY_MAX_BYTES;
     /*
      * FNXC:AgentLogDetailSpill 2026-11-06-00:46 (RUFU-340):

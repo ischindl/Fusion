@@ -1942,9 +1942,54 @@ Lifecycle notes:
 
 When a tracked agent misses heartbeat for `2 × heartbeatTimeoutMs`, the monitor now performs recovery (not termination). The base `heartbeatTimeoutMs` is already multiplier-scaled (`heartbeatMultiplier`) before applying this `× 2` window:
 
-1. Dispose the stuck session and untrack the stale run
-2. `pauseAgent(agentId, { pauseReason: "heartbeat-unresponsive", stopActiveRun: false })`
-3. `resumeAgent(agentId, { triggerDetail: "unresponsive-recovery", triggerSource: "heartbeat-unresponsive", clearPauseReason: true })`
+1. Close the run's log boundary, then `abort()` **and** dispose the stuck session, and untrack the stale run. The abort is issued because `dispose()` alone proves nothing about an in-flight prompt loop.
+2. **Prove the previous execution settled** (RUFU-524) before the verdict is authored. The witness is that execution body's own `finally`, never the run row: the row is closed `completed` at the `fn_heartbeat_done` boundary long before the awaited provider prompt returns. A run this process never ran answers "unknown", which counts as settled.
+3. `pauseAgent(agentId, { pauseReason: "heartbeat-unresponsive", stopActiveRun: false })` — the pause is unconditional; an agent whose session just died is not runnable.
+4. Only a settled execution is resumed: `resumeAgent(agentId, { triggerDetail: "unresponsive-recovery", triggerSource: "heartbeat-unresponsive", clearPauseReason: true })`. An execution still outstanding inside the settle grace yields a **held** episode instead — no dispatch, one `agent:unresponsive-recovery` row with `outcome: "held-unsettled"`, and a one-shot that clears the pause the moment that execution settles.
+
+**Terminal run-log fence and liveness truth (RUFU-524).** `dispose()` is not a stop: pi exposes no in-repo API
+to interrupt an in-flight prompt loop, so the measured production shape was a disposed session still emitting
+provider callbacks for hours under a `runId` whose row already read `terminated` — 8,826 empty
+`fn_heartbeat_done` cycles across 174 episodes, worst single run-log file 922 rows. Three bounds replace the
+trust: the store refuses to append a run-log row for a run whose row is terminal (`appendRunLog` in
+`@fusion/core`'s agent store, mirrored one level up by the engine's terminal-run gate inside
+`HeartbeatMonitor`'s per-run event fence); `fn_heartbeat_done` is bounded per run by a repeat cap plus a drain
+grace, so a session that declares done and then hangs is force-stopped by the completion path instead of being
+terminated later as unresponsive work; and liveness is sampled at that same fence — every admitted provider
+callback refreshes `lastSeen` — because it was previously refreshed only by tool-result handling, which is how
+agents streaming text and tool calls for 40 minutes were declared unresponsive at 2× their timeout (149 such
+agents, worst silent 18.7 h).
+
+**The boundary tail (RUFU-524, against RUFU-783).** An accepted `fn_heartbeat_done` closes its own run *from inside
+the tool execute*, which means the fence above now arms at the closing boundary of every **healthy** run, not only at
+a watchdog termination. A hard close at that instant silently truncates the run's own last words: pi reports the
+accepted call's result through `onToolEnd` *after* the execute returns, and a text delta buffered by the agent logger
+flushes on its own timer, so both land after the row is already terminal. Each fence therefore grants one small,
+code-owned allowance instead of a window of time: `RUN_LOG_TERMINAL_TAIL_ROWS` (6 rows) in `@fusion/core`'s
+`appendRunLog`, and `RUN_LOG_TERMINAL_TAIL_CALLBACKS` (1 callback) in the engine's `acceptsRunEvent`. The budget, not
+a duration, is the bound - a duration would be a race whose loser is a log row.
+
+Two rules keep the allowance from reopening the leak:
+
+- **Only a finish earns it.** The seed is written on a `completed` transition and nowhere else: a `terminated` or
+  `failed` close, a recovery close, and a terminality the writer merely *read* (the stale-run reap, the cadence
+  reclaim, a lazily-proven runId) seed zero. First writer wins; no closer re-seeds. The engine's grant goes further
+  and names its recipient: it admits that run's own `fn_heartbeat_done` result callback and nothing else, and only
+  when this process is the one that accepted the call - so a looping session cannot spend it on its next cycle.
+- **One predicate answers "finished."** `hasAcceptedHeartbeatDone` on the run row is the authority, with the
+  in-process latch as a fast path in front of it. A call that arrives on a row already carrying the acknowledgement
+  answers the bounded repeat refusal, never `Heartbeat complete. Summary: …` - the latter is a false claim that the
+  emitting model reads back as licence for another round.
+
+Consequence for readers: a terminal run's log ends with its accepted call *and that call's result*, so the
+`tool`/`tool_result` pairing the Activity view and the census both count stays intact, and nothing after it ever
+appears. The row counts a zombie used to reach (922 in one file) are now unreachable at both fences independently:
+the engine refuses the callback, and a row that reaches the store anyway is refused by the store.
+
+Both fences remember closed `runId`s in bounded FIFO sets (2,048 ids per process, ~60 KB; the engine evicts the
+closed-id set and its tail-allowance map together, so the two never disagree about what is closed). At the measured
+production rate of ~2.5 heartbeat runs/hour a process would run ~34 days without a restart to evict anything, and
+eviction costs at most one extra refused row for a long-dead run - it is a memory cap, never a correctness property.
 
 **Completion-freshness gate (STAS-308).** A silent tick is a symptom, not proof of death - the agent may
 have finished every tick since. Both decisions therefore read one bounded page of the agent's run
@@ -1973,7 +2018,8 @@ same stale entry.
 Effects:
 - Agent state transitions `running/active → paused → active`
 - Orphan reconcile uses `3 × heartbeatTimeoutMs` where the timeout is likewise multiplier-scaled first
-- `pauseReason` is set to `heartbeat-unresponsive` during recovery and cleared on resume
+- `pauseReason` is set to `heartbeat-unresponsive` during recovery and cleared on resume — when the episode is held, the pause stands until the settle one-shot clears it
+- Every episode emits exactly one `agent:unresponsive-recovery` row recording `outcome: "resumed"` or `"held-unsettled"` (ids/counts/fixed enums only; see [run-audit.md](run-audit.md))
 - Assigned tasks are not paused or unpaused by agent sleep/heartbeat recovery; unpaused work stays eligible for scheduler re-dispatch, while tasks already paused by a user retain their existing pause state
 - Resume triggers one on-demand heartbeat restart only when `runtimeConfig.enabled !== false`
 - `onTerminated` is a run-level callback for terminated heartbeat runs and is not used by unresponsive recovery
