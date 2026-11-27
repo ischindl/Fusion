@@ -441,6 +441,18 @@ Merge-gate eviction records follow a separate branch: the gate can no longer be 
 
 Capture **full runner output** before recording or quarantining a failure—for example, tee it to a file. Never pipe a dot reporter through `tail`: the summary survives while the `FAIL` identity lines needed for a quarantine entry are exactly what gets truncated.
 
+Record a parametrised case by its **source template**, never by the name the runner prints. The drift guard (`scripts/__tests__/observed-flake-register.test.mjs`) matches each `>`-separated segment of `Exact test` as a literal substring of the subject file, so `on $viewport`, `with $label`, and `at node %s` are what match, and a runner-rendered `on 'mobile'` never appears in the source and reddens the guard. Name the observed row in prose after the closing backtick, as record 14 already does (its observed case is stated as `%s` = `merge`), so the entry still says which concrete case was seen. The matcher stays literal on purpose: a template keeps matching after its concrete case row is renamed or deleted, which is precisely the drift this guard exists to catch, so loosening it would trade the guard's whole signal for one convenient form. RUFU-1091 restated the PlanningModeModal `'reconnect'` record from the rendered form after it had been recorded from runner output.
+
+<!--
+FNXC:TestFlakeRegister 2026-11-27-19:03:
+RUFU-1091. The PlanningModeModal 'reconnect' record had been written from the vitest-rendered `it.each` case
+name (`keeps 'reconnect' ... on 'mobile'`), which is not text in the subject file, so the drift guard sat red on
+main for a documentation-form reason and reported no signal at all. The convention above is the rule the record
+now follows: the register carries the source template (`$recovery`, `$viewport`, `%s`) and the observed row is
+named in prose, because the guard's literal-substring matcher is what detects a renamed or deleted case row and
+must not be relaxed to accommodate a rendered name.
+-->
+
 Source: [Runfusion/Fusion issue #2862](https://github.com/Runfusion/Fusion/issues/2862).
 
 
@@ -1028,7 +1040,7 @@ discretion, per the standing rule in AGENTS.md.
 ## Entry: PlanningModeModal 'reconnect' recovery, pool-dependent (first sighting)
 
 - **File:** `packages/dashboard/app/components/__tests__/PlanningModeModal.planning-flow.test.tsx`
-- **Exact test:** `PlanningModeModal sequential flow > keeps 'reconnect' stream-error recovery when stale duplicate reconciliation resolves on 'mobile'`
+- **Exact test:** `PlanningModeModal sequential flow > keeps $recovery stream-error recovery when stale duplicate reconciliation resolves on $viewport` (parameterized `it.each` at `packages/dashboard/app/components/__tests__/PlanningModeModal.planning-flow.test.tsx:1572`; the observed case was `$recovery` = `reconnect` on `$viewport` = `mobile`.) The runner prints this title with the placeholders interpolated, while the register guard matches the source template, so the template is what is recorded here (restated from the runner-rendered name by RUFU-1091; see the convention under Policy and escalation).
 - **Owner:** unowned — recorded rather than quarantined, per the first-sighting exception: the file retains 83 passing tests, so a file-level quarantine would evict substantial coverage over one observation. A SECOND sighting is an ordinary on-sight quarantine with no further discretion.
 - **Observed tree/SHA:** recorded while completing the merge of `main` ← `origin/main 33945a9270` (FN-9511) onto `61b7bd271b`. The conflicted hunk resolved in this merge was in a DIFFERENT test of the same file (the `Next`-button readiness hunk), so the failing case was not edited by this change.
 - **Observed frequency:** 1 of 4 runs, and only under one invocation path: `pnpm --filter @fusion/dashboard exec vitest run <file>` fails (project `dashboard-app-quality-backfill`), while `npx vitest run <file>` from `packages/dashboard` passed 84/84 twice. Same file, same code, different pool assignment.

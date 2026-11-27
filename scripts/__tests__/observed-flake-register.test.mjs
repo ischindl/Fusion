@@ -216,6 +216,33 @@ test("register classifier reddens a missing live subject and exempts the same re
     const pointed = build([record(`- **Status:** Closed 2026-09-06 — retired by ${citation}.`, survivor, survivorTitle)]);
     assert.deepEqual(pointed, [], `a closed record citing ${citation} must satisfy the evidence pointer`);
   }
+
+  /*
+  FNXC:TestFlakeRegister 2026-11-27-19:06:
+  RUFU-1091. A register record names a `.each` case by its SOURCE template, never by the runner-rendered case
+  name. The matcher is literal-substring by design: a `describe`/`it` title is compared as text against the
+  subject file, so `keeps $recovery ... on $viewport` matches the template vitest expands at runtime, while the
+  rendered `keeps 'reconnect' ... on 'mobile'` appears nowhere in the source. The rendered form is also the
+  weaker record — it survives the deletion or rename of the concrete case row it came from, which is precisely
+  the drift this guard exists to catch, so the matcher must not normalize `$var` tokens or quote characters.
+  Both directions are asserted: the template satisfies the guard, and the rendered name reddens it.
+  */
+  const paramSubject = "src/param.test.ts";
+  const paramTemplate = "keeps $recovery behavior on $viewport";
+  tree.set(
+    resolve(fixtureRoot, paramSubject),
+    `it.each([{ viewport: "mobile", recovery: "reconnect" }] as const)("${paramTemplate}", () => {});\n`,
+  );
+
+  const sourceForm = build([record("- **Status:** Active first sighting — unattributed.", paramSubject, paramTemplate)]);
+  assert.deepEqual(sourceForm, [], "a source-template .each title must satisfy the literal-substring matcher");
+
+  const renderedForm = build([record("- **Status:** Active first sighting — unattributed.", paramSubject, "keeps 'reconnect' behavior on 'mobile'")]);
+  assert.deepEqual(
+    renderedForm.map((v) => v.kind),
+    ["missing-hierarchy-segment"],
+    "a runner-rendered .each title must redden: the record names the source template and the observed row in prose",
+  );
 });
 
 test("testing guidance and the AGENTS.md exception retain record escalation evidence", () => {
