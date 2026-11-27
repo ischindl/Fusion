@@ -66,6 +66,30 @@ describe("overlap resume freshness gate", () => {
     expect(result.analysis?.deliveries[0]).toMatchObject({ landedSha: fx.c1, evidence: "git-recapture", paths: [expect.objectContaining({ path: "shared.ts" })] });
   });
 
+  /*
+  FNXC:OverlapWaitSynchronization 2026-11-26-23:41 (RUFU-1038):
+  RUFU-1038's reviewed consequence stated at the seam that has to carry it: a delivery carrying a landed SHA
+  but no file list is SETTLED evidence, so the gate may not answer "no evidence" — it must try to recapture
+  the file list and, when the SHA is not an ancestor of HEAD, refuse through the freshness path naming the
+  holder. That refusal is the repairable one (a refresh, a fetch, or a rewritten-SHA reconciliation clears it);
+  `delivery-evidence-unavailable` is the unrepairable one, and filing a sha-bearing delivery behind it is what
+  made RUFU-366's waiter loop with nothing left to try.
+  */
+  it("refuses a sha-bearing delivery with no file list through the freshness path, not the unavailable one", async () => {
+    const fx = await fixture();
+    const mock = store(fx.c1);
+    mock.getTask.mockImplementation(async (id: string) => (id === "FN-B" ? task : { id: "FN-A", summary: "Changed shared API", mergeDetails: { commitSha: fx.c1 } }));
+
+    await expect(synchronizeOverlapWaitBeforeExecution({ task, store: mock, worktreePath: fx.waitingPath, owner: "owner-1" }))
+      .rejects.toMatchObject({
+        name: "OverlapResumeSynchronizationError",
+        reason: "freshness-unproven",
+        artifacts: { episodeIds: ["episode-1"], blockerTaskIds: ["FN-A"], repositories: ["."], missingEvidence: "checkout-freshness-unproven" },
+      });
+    // The refusal left the episode retryable rather than terminal, and never claimed there was no evidence.
+    expect(mock.completeTaskOverlapWait).toHaveBeenCalledWith(expect.objectContaining({ phase: "freshness-pending" }));
+  });
+
   it("preserves every byte of a dirty stale checkout and refuses ordinary work", async () => {
     const fx = await fixture();
     await writeFile(join(fx.waitingPath, "local.txt"), "keep me exactly\n");

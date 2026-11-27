@@ -2576,6 +2576,18 @@ export type {
 } from "./tasks/task-follow-up.js";
 
 export { fileScopeLeaseBlocksCandidate, fileScopeLeaseScopeFingerprint, isSharedBarrelExportPath, isSharedBarrelOnlyMatch, normalizeOverlapScopeForTask, taskHoldsUnmergedCheckout } from "./tasks/file-scope-lease.js";
+/*
+FNXC:MergeGateBarrel 2026-11-26-23:41 (RUFU-1038): this module was the gate barrel's one missing overlap
+export, and engine production modules already value-import from it (`OVERLAP_DELIVERY_UNAVAILABLE_ERROR` in
+`executor/overlap-resume-gate.ts` and `executor/graph-failure-pure.ts`), so under the `engine-core`
+`resolve.alias` those imports had no binding to resolve to. Exporting the whole delivery-settling authority
+(`overlapDeliverySnapshots` / `hasConcreteOverlapDelivery` / `overlapDeliveryIsSettled`) is what lets the
+engine's resume seam DERIVE from core instead of re-reading `mergeDetails` itself, and it brings this barrel
+back to the file's own maintenance rule (mirror `index.ts`) rather than widening it: the module imports only
+`../types.js` (types) and `./tasks/file-scope-lease.js`, which this barrel already re-exports directly above,
+so no new module enters the gate's import graph and FN-7667's wall-time concern is untouched.
+*/
+export { OVERLAP_DELIVERY_UNAVAILABLE_ERROR, hasConcreteOverlapDelivery, isRecoverableOverlapWaitFailure, overlapDeliveryIsSettled, overlapDeliverySnapshots } from "./tasks/overlap-wait-release.js";
 export type { CheckoutEmptinessProofMap, CheckoutEmptinessVerdict, FileScopeLeaseClassification, FileScopeLeaseKind } from "./tasks/file-scope-lease.js";
 
 // ── Mission Hierarchy Types ────────────────────────────────────────────

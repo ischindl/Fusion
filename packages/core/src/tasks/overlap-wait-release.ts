@@ -126,6 +126,71 @@ export function hasConcreteOverlapDelivery(delivery: OverlapWaitDeliverySnapshot
   return Boolean(delivery.landedSha) || Array.isArray(delivery.paths) || delivery.noOp === true;
 }
 
+/*
+FNXC:OverlapWaitRelease 2026-11-26-23:41 (RUFU-1038 — one predicate answers "is this predecessor delivered"):
+THE INVARIANT: the question "does this delivery snapshot discharge the file-scope wait?" has exactly ONE
+answer in this module, and every consumer in the overlap-wait pipeline reads it here. A second spelling is
+a defect, not a style preference: two projections over one `mergeDetails` row diverge silently, and the
+divergence is a permanent refusal for the waiter rather than a cosmetic disagreement.
+
+THREE SPELLINGS THIS REPLACED, all reached from the same row:
+  1. `overlapPredecessorRelease`'s `delivered` face — `.some(hasConcreteOverlapDelivery)` (admission).
+  2. `reconcileTaskOverlapWaitsImpl`'s inline `!hasConcreteOverlapDelivery(delivery) || (delivery.evidence
+     === "unavailable" && !delivery.landedSha)` (store reconciliation).
+  3. the engine's `deliveryEvidenceFromTask` + `analyzeOverlapResume` — its own `noOp` computation, its own
+     `landedFiles === undefined` branch, and `unknown = evidence === "unavailable" || (!noOp && paths ===
+     undefined)` (the resume gate).
+Spelling 3 lost the no-op flag whenever `landedFiles` was ABSENT, so a done holder that delivered by proving
+there was nothing to merge (`noOpMerge`, live holder RUFU-366) released its waiters at admission and refused
+them at the starting line forever: the same refusal sentence re-written to History 33 times in one hour and
+73 in the next, on the warm-reuse AND the cold-acquisition path.
+
+WHY "SETTLED" IS NOT "CONCRETE": a proven no-op settles, and a snapshot that documents neither a landed sha
+nor a file list and carries no proven no-op does NOT settle — that `unavailable`-without-a-sha case is the
+store's own long-standing refusal, kept here verbatim so retirement and resume cannot diverge on it again.
+The order of the three clauses is the reviewed decision: `noOp === true` wins even beside an `unavailable`
+label, because "I verified there was nothing to deliver" is a stronger statement than "the file list could
+not be attributed", and no writer pairs the two (audited below).
+
+THE CONSEQUENCE, stated because it looks like a loosening and is not: a `landedSha`-bearing delivery whose
+file capture FAILED (`landedFilesCaptureFallback: "attribution-failed"`) IS settled. What protects a
+resuming card is not the file list — it is the gate's independent freshness proof (`missingDeliveries` ->
+`includesCommit` -> `freshness-unproven`, plus the FN-429 rewritten-delivery reconciliation), which must
+prove that sha in the checkout before the card may run. The file list only ever produced a briefing, so an
+unattributable list costs a waiter its context, never its safety. Refusing it instead was what made the
+waiter wait on a document nobody can write.
+
+THE AUDIT, measured not assumed (the question this had to answer before ordering the clauses): does any
+writer pair `landedFiles: []` with `landedFilesCaptureFallback: "attribution-failed"`? ONE writer emits that
+fallback — `captureRebaseLandedFilesForTask`'s catch arm in `packages/engine/src/merger.ts`, which can return
+an empty full-range capture — and it runs only inside `if (!isEmptyCommit && !mergeWasEmpty && recordedSha)`
+with `commitSha: recordedSha` written into the same `mergeDetails` object. So the fallback shape ALWAYS
+carries a landed sha, and the empty-list-without-a-sha combination has no producer. Every other
+`landedFiles: []` writer is a proven no-op (`noOpMerge: true` in `self-healing.ts`'s stranded and integrity
+finalizes and in `merger.ts`'s early fast-path, zero-commit finalize and unproven-warned finalize;
+`noOpVerifiedShortCircuit: true` in the rebase capture fast-path), so it settles on the no-op clause.
+
+THE PRODUCER OF THE BROKEN SHAPE, named because it is what made this a permanent refusal rather than a slow
+one: RUFU-504's commit-free landing record (`self-healing.ts`, the empty-input-approval finalize and the
+workspace commit-free discharge) writes `mergedAt` + `mergeConfirmed` + `noOpMerge` + `noOpReason` and
+DELIBERATELY omits both `commitSha` and `landedFiles` — "a tip SHA is evidence about a branch, not a landing
+this card authored". Under spelling 3 that row projected as `evidence: "unavailable"` with no sha, so
+`analyzeOverlapResume` answered `freshness-pending`; and because the gate's freshness probe only ever tests a
+delivery that HAS a sha, `missingDeliveries` stayed empty and the `freshness-unproven` path — the one path
+that could have been repaired by a recapture — never ran. The waiter therefore re-threw the same sentence on
+every dispatch with nothing left to try, which is the loop RUFU-366 recorded. A persisted
+`observation.deliveries` row from an older generation can still hold any shape; for those, an `unavailable`
+entry with no sha keeps refusing, which is the fail-closed direction. A `landedFiles` value that is not an
+array is outside this predicate's domain: `overlapDeliverySnapshots` maps it without an `Array.isArray` guard
+and throws (measured, and the retired engine reading threw at the same place, so it was never a divergence);
+the shared normalizer for that shape is RUFU-1028's, not this card's.
+*/
+export function overlapDeliveryIsSettled(delivery: OverlapWaitDeliverySnapshot): boolean {
+  if (delivery.noOp === true) return true;
+  if (delivery.evidence === "unavailable" && !delivery.landedSha) return false;
+  return hasConcreteOverlapDelivery(delivery);
+}
+
 // FNXC:OverlapWaitRelease 2026-09-17-06:38: Partial workspace/no-op metadata must not replace stronger delivery proof already captured for the waiter.
 export function mergeOverlapDeliverySnapshots(captured: OverlapWaitDeliverySnapshot[], incoming: OverlapWaitDeliverySnapshot[]): OverlapWaitDeliverySnapshot[] {
   const strength = (delivery: OverlapWaitDeliverySnapshot) => delivery.landedSha ? 3 : delivery.paths?.length ? 2 : hasConcreteOverlapDelivery(delivery) ? 1 : 0;
@@ -226,8 +291,12 @@ export function overlapPredecessorRelease(
   landed SHA read back out of the base repository (`captureSingleCommitLandedMetadata(root, landedSha)`,
   `git diff <mergeBase>..<recordedSha>`) at finalization, i.e. after the land, and the workspace finalize
   writes only once each repository has landed. The writers that run on unlanded content write no concrete
-  snapshot at all: recovery/reconcile paths stamp `landedFiles: []` (empty, so `hasConcreteOverlapDelivery`
-  refuses it) and the zero-commit hold writer sets `mergeConfirmed: false` with only an `uncommittedWorkHold`
+  snapshot at all — with one qualification RUFU-1038 measured, because the wording here was wrong about the
+  mechanism: an empty `landedFiles` is NOT refused by `hasConcreteOverlapDelivery`, whose second clause is
+  `Array.isArray(delivery.paths)` and accepts `[]`. Those `landedFiles: []` writers are safe for a different
+  reason — each also stamps the proven no-op flag it is asserting (`noOpMerge` / `noOpVerifiedShortCircuit`),
+  so the snapshot is concrete on the no-op clause and never on the empty list. Separately, the zero-commit
+  hold writer sets `mergeConfirmed: false` with only an `uncommittedWorkHold`
   block. The external-PR writer records the sha of an already-merged upstream commit, so its content is on
   the remote base branch. Stale GENERATIONS are covered by a different mechanism: a re-verification bounce
   sets `mergeDetails: null` wholesale (`cleanupMergeStateForReverification`), so a landed generation's

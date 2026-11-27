@@ -20,6 +20,8 @@ the store's reconciliation seam, and the self-healing sweep — never a private 
   * refuses while the holder stands in a WIP lane, even with delivery and no checkout, because
     `acquireTaskCheckout` moves a card into WIP before its checkout row materializes;
   * refuses with no concrete delivery at all (the lane alone is not a release);
+  * releases a holder whose delivery claim is RUFU-504's commit-free record — `noOpMerge` with no SHA and no
+    file list — because that is a landing, not an absence (RUFU-1038);
   * re-sticks: a holder that regains its checkout holds any NEW marker, so the release is not sticky;
   * follows the board's DECLARED lanes, never a literal — a renamed WIP lane still refuses, a renamed non-WIP
     lane still releases, several WIP lanes are all honoured, and a board with no lifecycle vocabulary keeps the
@@ -77,7 +79,7 @@ pgDescribe("the delivered release face as a general invariant (RUFU-469)", () =>
   async function seed(options: {
     holderColumn?: string;
     holderWorkflowId?: string;
-    delivery?: "concrete" | "none";
+    delivery?: "concrete" | "commit-free" | "none";
     worktree?: string | null;
     workspaceWorktrees?: Record<string, { worktreePath: string }> | null;
     declaredDependency?: boolean;
@@ -102,7 +104,12 @@ pgDescribe("the delivered release face as a general invariant (RUFU-469)", () =>
     const delivery = options.delivery ?? "concrete";
     await store.updateTask(holder.id, {
       mergedAt: "2026-10-01T10:32:06.893Z",
-      mergeDetails: delivery === "none" ? null : {
+      mergeDetails: delivery === "none" ? null : delivery === "commit-free" ? {
+        mergeConfirmed: true,
+        noOpMerge: true,
+        noOpReason: "zero-commit-discharged:empty-input-approval",
+        mergeTargetBranch: "main",
+      } : {
         mergeConfirmed: true,
         commitSha: "a1b2c3d4e5f60718",
         landedFiles: ["packages/core/src/tasks/overlap-wait-release.ts"],
@@ -144,6 +151,22 @@ pgDescribe("the delivered release face as a general invariant (RUFU-469)", () =>
     const { holder, waiter } = await seed({ holderColumn: "in-review" });
 
     expect(await reconcileReleasedOverlapWaits(h.store(), () => false)).toBeGreaterThan(0);
+    expect(await readVictim(waiter.id)).toMatchObject({ ...RELEASED, column: "todo" });
+  });
+
+  /*
+  FNXC:OverlapWaitRelease 2026-11-26-23:41 (RUFU-1038):
+  RUFU-504's commit-free landing record is a delivery: `noOpMerge` + `noOpReason` carry the claim, and
+  `commitSha`/`landedFiles` are DELIBERATELY absent because "a tip SHA is evidence about a branch, not a
+  landing this card authored". The store seam must read it as delivered, or the card it releases at admission
+  is refused again at the starting line — which is exactly the split RUFU-1038 removed. Asserted through the
+  production seam (not a helper) so a future projection change on either side has to pass this row.
+  */
+  it("releases a holder that delivered by proving there was nothing to merge", async () => {
+    const { holder, waiter } = await seed({ holderColumn: "in-review", delivery: "commit-free" });
+    expect(await readVictim(waiter.id)).toMatchObject(HELD(holder.id));
+
+    expect((await h.store().reconcileTaskOverlapWaits(waiter.id)).clearedBlockerIds).toContain(holder.id);
     expect(await readVictim(waiter.id)).toMatchObject({ ...RELEASED, column: "todo" });
   });
 

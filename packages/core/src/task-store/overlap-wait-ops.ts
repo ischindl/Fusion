@@ -9,7 +9,7 @@ import { getTaskActivityLogEntryLimit, truncateTaskLogOutcome } from "./comments
 /* FNXC:TaskLogProjections 2026-10-10-19:13 (RUFU-615): this raw `tx.update(tasks).set({ log })` bypasses
  * `updateTaskColumns`, so it pairs the derived columns itself. */
 import { withTaskLogProjections } from "./task-log-projections.js";
-import { overlapDeliverySnapshots, observedOverlapDeliveries, mergeOverlapDeliverySnapshots } from "../tasks/overlap-wait-release.js";
+import { hasConcreteOverlapDelivery, overlapDeliverySnapshots, observedOverlapDeliveries, mergeOverlapDeliverySnapshots } from "../tasks/overlap-wait-release.js";
 
 /*
 FNXC:OverlapWaitSynchronization 2026-09-17-00:05:
@@ -397,7 +397,11 @@ landed snapshot survives; an unlanded execution is explicitly abandoned even if 
 again before its waiter resumes. Incrementing the revision fences an in-flight synchronization owner.
 */
 export async function recordOverlapBlockerResetInTransaction(tx: DbTransaction, projectId: string, blocker: Task): Promise<void> {
-  const deliveries = overlapDeliverySnapshots(blocker).filter((delivery) => delivery.landedSha || delivery.paths !== undefined || delivery.noOp);
+  // FNXC:OverlapWaitRelease 2026-11-26-23:41 (RUFU-1038): this filter was a fourth hand-rolled spelling of
+  // "did the holder deliver something" over the same snapshot (`landedSha || paths !== undefined || noOp`).
+  // It restated `hasConcreteOverlapDelivery` exactly, so it now calls it: one reading per question, and a
+  // non-array `paths` value in a corrupt persisted row fails `Array.isArray` instead of surviving.
+  const deliveries = overlapDeliverySnapshots(blocker).filter(hasConcreteOverlapDelivery);
   const now = new Date().toISOString();
   const rows = await tx.select().from(schema.project.taskOverlapWaits).where(and(
     eq(schema.project.taskOverlapWaits.projectId, projectId), eq(schema.project.taskOverlapWaits.blockerTaskId, blocker.id),

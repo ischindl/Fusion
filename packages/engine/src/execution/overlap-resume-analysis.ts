@@ -1,20 +1,29 @@
 import { createHash } from "node:crypto";
-import type { MergeDetails, Task } from "@fusion/core";
+import { overlapDeliverySnapshots, overlapDeliveryIsSettled, type OverlapWaitDeliverySnapshot, type OverlapWaitLandedPath } from "@fusion/core";
+import type { Task } from "@fusion/core";
 
-export type LandedPathStatus = "added" | "modified" | "deleted" | "renamed";
-export interface OverlapLandedPath {
-  repository: string;
-  path: string;
-  previousPath?: string;
-  status: LandedPathStatus;
+export type LandedPathStatus = OverlapWaitLandedPath["status"];
+/*
+FNXC:OverlapWaitSynchronization 2026-11-26-23:41 (RUFU-1038):
+`OverlapLandedPath` and `OverlapDeliveryEvidence` are now ALIASES/derivations of the core snapshot types, not
+parallel shapes. Keeping the exported names means every existing importer (`executor/overlap-resume-gate.ts`
+and the resume tests) keeps compiling, while the engine can no longer carry a private field list that drifts
+from the row it is reading — which is precisely how the resume side grew its own `noOp` rule and lost the
+no-op holder class. The only fields the engine may add are the two the gate fills in later: the FN-429
+proven rewrite and its cumulative proof.
+*/
+export type OverlapLandedPath = OverlapWaitLandedPath & {
+  /**
+   * The per-path `git show` evidence the resume gate reads during its own analysis (`analyze()` in
+   * `executor/overlap-resume-gate.ts`) to tell a detail change from a contract change. It is deliberately
+   * NOT part of core's persisted `OverlapWaitLandedPath`: the snapshot stored on an overlap episode is a
+   * delivery record, not a diff, and nothing outside one analysis pass ever reads these bytes.
+   */
   diff?: string;
-}
-export interface OverlapDeliveryEvidence {
-  blockerTaskId: string;
-  blockerLineageId?: string;
-  repository: string;
-  target?: string;
-  landedSha?: string;
+};
+export interface OverlapDeliveryEvidence extends OverlapWaitDeliverySnapshot {
+  /** Narrowed to the engine-local path shape (core's snapshot + the analysis-local `diff`). */
+  paths?: OverlapLandedPath[];
   /*
   FNXC:OverlapWaitSynchronization 2026-09-15-19:20:
   FN-429. When the integration branch is rewritten (rebase, finalize, push/pull), the delivered commit keeps
@@ -24,10 +33,6 @@ export interface OverlapDeliveryEvidence {
   */
   reconciledSha?: string;
   reconciliationProof?: string;
-  summary?: string;
-  paths?: OverlapLandedPath[];
-  noOp?: boolean;
-  evidence: "merge-details" | "workspace-landing" | "git-recapture" | "unavailable";
 }
 export type OverlapResumeDecision = "resume" | "briefing" | "freshness-pending";
 export interface OverlapResumeAnalysis {
@@ -107,37 +112,56 @@ function structuralAnchors(task: Pick<Task, "prompt" | "declaredSymbols">, commo
   return [...anchors].sort();
 }
 
+/*
+FNXC:OverlapWaitSynchronization 2026-11-26-23:41 (RUFU-1038 — the resume side stopped owning a second estimate):
+This function used to re-read `mergeDetails` through its own four branches, and its third branch
+(`landedFilesCaptureFallback === "attribution-failed" || landedFiles === undefined`) never set `noOp`. A done
+holder that delivered by proving there was nothing to merge therefore arrived here as
+`evidence: "unavailable"` with `noOp` absent, `analyzeOverlapResume` saw an unknown delivery, and the waiter
+was refused at the starting line by the exact release `overlapPredecessorRelease`'s `delivered` face had
+already granted it — permanently, on every dispatch, on the warm-reuse and the cold-acquisition path alike.
+The workspace branch had drifted the same way in the other direction: it read only `workspaceLandedShas`, so
+a holder carrying `workspaceLandedFiles` with no per-repository sha fell through to repository `"."`.
+
+There is no second reading any more. The evidence IS core's snapshot (`overlapDeliverySnapshots`), plus the
+path normalization this file has always applied to landed paths, plus a stable repository order. The one
+question core cannot answer stays owned here and stays fail-closed: a holder with no `mergeDetails` yields
+`[]` from core, and an empty list handed to `analyzeOverlapResume` would resume an unmet wait silently. That
+arm keeps its synthetic `unavailable` row, and RUFU-1079 owns what that arm should eventually mean; this
+change alters none of it.
+*/
 export function deliveryEvidenceFromTask(task: Pick<Task, "id" | "lineageId" | "summary" | "mergeDetails">): OverlapDeliveryEvidence[] {
-  const details: MergeDetails | undefined = task.mergeDetails;
-  if (!details) return [{ blockerTaskId: task.id, blockerLineageId: task.lineageId, repository: ".", evidence: "unavailable" }];
-  if (details.workspaceLandedShas && Object.keys(details.workspaceLandedShas).length > 0) {
-    return Object.entries(details.workspaceLandedShas).sort(([a], [b]) => a.localeCompare(b)).map(([repository, landedSha]) => ({
-      blockerTaskId: task.id, blockerLineageId: task.lineageId, repository, landedSha,
-      target: details.mergeTargetBranch, summary: task.summary, evidence: "workspace-landing",
+  const snapshots = overlapDeliverySnapshots(task);
+  if (snapshots.length === 0) return [{ blockerTaskId: task.id, blockerLineageId: task.lineageId, repository: ".", evidence: "unavailable" }];
+  return snapshots
+    .slice()
+    .sort((a, b) => a.repository.localeCompare(b.repository))
+    .map((snapshot) => ({
+      ...snapshot,
+      paths: snapshot.paths?.map((change) => ({
+        ...change,
+        path: normalizePath(change.path),
+        ...(change.previousPath ? { previousPath: normalizePath(change.previousPath) } : {}),
+      })),
     }));
-  }
-  if (details.landedFilesCaptureFallback === "attribution-failed" || details.landedFiles === undefined) {
-    return [{ blockerTaskId: task.id, blockerLineageId: task.lineageId, repository: ".", landedSha: details.commitSha, target: details.mergeTargetBranch, summary: task.summary, evidence: "unavailable" }];
-  }
-  return [{
-    blockerTaskId: task.id, blockerLineageId: task.lineageId, repository: ".", landedSha: details.commitSha,
-    target: details.mergeTargetBranch, summary: task.summary,
-    paths: details.landedFiles.map((path) => ({ repository: ".", path: normalizePath(path), status: "modified" })),
-    noOp: details.noOpVerifiedShortCircuit === true || details.noOpMerge === true,
-    evidence: "merge-details",
-  }];
 }
 
 /**
  * Deterministic overlap analysis: only concrete delivered paths are matched against B's current
  * plan/work. Unknown delivery evidence never collapses to an empty delivery, and no model is used.
+ *
+ * FNXC:OverlapWaitSynchronization 2026-11-26-23:41 (RUFU-1038): "unknown" is no longer this file's own guess
+ * at landedness — it is the negation of the one settlement predicate in `@fusion/core`, so the release seam
+ * and the resume seam cannot answer "is this predecessor delivered?" differently. Everything below the
+ * first decision line is unchanged: `commonFiles`, `structuralAnchors` and the `decisionFingerprint` still
+ * carry the FN-429 / contract-change semantics they were built for.
  */
 export function analyzeOverlapResume(input: {
   task: Pick<Task, "prompt" | "modifiedFiles" | "declaredSymbols" | "lineageId">;
   deliveries: OverlapDeliveryEvidence[];
 }): OverlapResumeAnalysis {
   const targets = taskTargets(input.task);
-  const unknown = input.deliveries.some((delivery) => delivery.evidence === "unavailable" || (!delivery.noOp && delivery.paths === undefined));
+  const unknown = input.deliveries.some((delivery) => !overlapDeliveryIsSettled(delivery));
   const landed = input.deliveries.flatMap((delivery) => delivery.paths ?? []);
   const common = landed.filter((change) => targets.some((target) => targetMatches(target, change.repository, change.path)
     || (change.previousPath ? targetMatches(target, change.repository, change.previousPath) : false)));

@@ -4478,7 +4478,7 @@ export {
 } from "./task-store/lifecycle-outbox.js";
 export type { TaskLifecycleEventInput, TaskEnteredReviewLifecyclePayload } from "./task-store/lifecycle-outbox.js";
 
-export { OVERLAP_DELIVERY_UNAVAILABLE_ERROR, isRecoverableOverlapWaitFailure } from "./tasks/overlap-wait-release.js";
+export { OVERLAP_DELIVERY_UNAVAILABLE_ERROR, hasConcreteOverlapDelivery, isRecoverableOverlapWaitFailure, overlapDeliveryIsSettled, overlapDeliverySnapshots } from "./tasks/overlap-wait-release.js";
 
 /*
 FNXC:ExecutionReArmCeiling 2026-11-14-16:20 (RUFU-1028):

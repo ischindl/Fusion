@@ -8,7 +8,7 @@ import { resolveTaskCompleteColumns, resolveTaskWipColumns, resolveTaskLifecycle
 import { acquireTaskAdvisoryXactLock } from "./task-advisory-lock.js";
 import { readTaskRowInTransaction } from "./async/async-persistence.js";
 import { getTaskActivityLogEntryLimit, truncateTaskLogOutcome } from "./comments.js";
-import { hasConcreteOverlapDelivery, observedOverlapDeliveries, overlapDeliverySnapshots, overlapPredecessorRelease, isRecoverableOverlapWaitFailure } from "../tasks/overlap-wait-release.js";
+import { hasConcreteOverlapDelivery, observedOverlapDeliveries, overlapDeliveryIsSettled, overlapDeliverySnapshots, overlapPredecessorRelease, isRecoverableOverlapWaitFailure } from "../tasks/overlap-wait-release.js";
 
 export interface OverlapWaitReconciliationOptions {
   /** Synchronous engine liveness/policy check, repeated against the transaction's current task. */
@@ -191,8 +191,12 @@ export async function reconcileTaskOverlapWaitsImpl(
         else unresolved = true;
       } else {
         // A delivery this pass cannot name concretely keeps the wait unresolved; it is never retired either.
-        const deliveryUnproven = !concrete || deliveries.some((delivery) => !hasConcreteOverlapDelivery(delivery)
-          || (delivery.evidence === "unavailable" && !delivery.landedSha));
+        // FNXC:OverlapWaitRelease 2026-11-26-23:41 (RUFU-1038): the inline `!hasConcreteOverlapDelivery(d) ||
+        // (d.evidence === "unavailable" && !d.landedSha)` clause WAS this file's own spelling of "is my
+        // predecessor delivered" and is now the shared predicate, so retirement and the engine's resume gate
+        // cannot drift on it again. `concrete` above stays a separate short-circuit: an empty delivery SET is
+        // unresolved no matter how each hypothetical entry would score.
+        const deliveryUnproven = !concrete || deliveries.some((delivery) => !overlapDeliveryIsSettled(delivery));
         if (deliveryUnproven) unresolved = true;
         const needsCapture = !captured.length && concrete;
         /*

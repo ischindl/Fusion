@@ -46,7 +46,15 @@ describe("overlap resume analysis", () => {
 
   it("does not confuse a proven no-op with unavailable delivery evidence", () => {
     expect(analyzeOverlapResume({ task: task(plan()), deliveries: [delivery({ paths: [], noOp: true })] }).decision).toBe("resume");
-    expect(analyzeOverlapResume({ task: task(plan()), deliveries: [delivery({ paths: undefined, evidence: "unavailable" })] })).toMatchObject({ decision: "freshness-pending", reason: "delivery-evidence-unavailable" });
+    // RUFU-1038 moved this case's fixture, not its intent. The genuinely-unknown delivery is an unavailable
+    // capture with NOTHING to prove: no landed sha and no file list. The assertion used to inherit
+    // `landedSha: "c1"` from the `delivery()` helper, so it pinned the engine-only rule that an absent file
+    // list refuses even beside a provable commit — the divergence this card removed. Freshness is the resume
+    // gate's own proof (`missingDeliveries` -> `includesCommit` -> `freshness-unproven`), never the
+    // analysis's guess, so the sha-bearing half is now settled here and its refusal is pinned at the seam in
+    // `overlap-resume-delivery-authority.test.ts`. Both halves are asserted so neither can drift back.
+    expect(analyzeOverlapResume({ task: task(plan()), deliveries: [delivery({ landedSha: undefined, paths: undefined, evidence: "unavailable" })] })).toMatchObject({ decision: "freshness-pending", reason: "delivery-evidence-unavailable" });
+    expect(analyzeOverlapResume({ task: task(plan()), deliveries: [delivery({ paths: undefined, evidence: "unavailable" })] })).toMatchObject({ decision: "resume", reason: "no-common-files" });
   });
 
   it("aggregates A and C and renews identity when the plan changes", () => {
@@ -59,7 +67,20 @@ describe("overlap resume analysis", () => {
 
   it("extracts authoritative merge metadata but treats attribution fallback as unavailable", () => {
     expect(deliveryEvidenceFromTask({ id: "FN-A", mergeDetails: { commitSha: "c1", landedFiles: [], noOpVerifiedShortCircuit: true } })[0]).toMatchObject({ noOp: true, paths: [] });
-    expect(deliveryEvidenceFromTask({ id: "FN-A", mergeDetails: { commitSha: "c1", landedFiles: ["x"], landedFilesCaptureFallback: "attribution-failed" } })[0]?.evidence).toBe("unavailable");
+    // RUFU-1038: the evidence LABEL survives (core's snapshot sets `unavailable` for the same fallback), and
+    // the fallback capture is now carried as `paths` instead of being erased to `undefined`, because this
+    // file no longer owns a second reading of `mergeDetails`. It stays a settlement only because the same
+    // writer always records `commitSha` beside the fallback, and that sha is what the gate must prove.
+    expect(deliveryEvidenceFromTask({ id: "FN-A", mergeDetails: { commitSha: "c1", landedFiles: ["x"], landedFilesCaptureFallback: "attribution-failed" } })[0]).toMatchObject({ evidence: "unavailable", landedSha: "c1", paths: [{ repository: ".", path: "x", status: "modified" }] });
+  });
+
+  it("derives workspace repositories from core's snapshot union, not from shas alone", () => {
+    // The engine's private workspace branch read only `workspaceLandedShas`, so a holder that landed files
+    // without a per-repository sha fell through to repository "." — RUFU-1038's second divergence.
+    expect(deliveryEvidenceFromTask({ id: "FN-A", mergeDetails: { workspaceLandedFiles: { "repo-b": ["src/a.ts"] } } })).toMatchObject([
+      { repository: "repo-b", evidence: "workspace-landing", paths: [{ repository: "repo-b", path: "src/a.ts" }] },
+    ]);
+    expect(deliveryEvidenceFromTask({ id: "FN-A", mergeDetails: { workspaceLandedFiles: { "repo-b": [] } } })[0]).toMatchObject({ repository: "repo-b", noOp: true });
   });
 
   it("parses concrete and glob targets without any model call", () => {

@@ -353,6 +353,31 @@ describe("overlap gate refusal payload and restricted-seam persistence", () => {
     expect(writes.reconcileTaskOverlapWaits).not.toHaveBeenCalled();
   });
 
+  /*
+  FNXC:OverlapWaitSynchronization 2026-11-26-23:41 (RUFU-1038):
+  The mirror of the two refusals above, deliberately sitting beside them. A predecessor that delivered by
+  proving there was nothing to merge publishes a snapshot with `noOp: true` and NO sha and NO file list; the
+  gate must settle it and hand the card its run, because there is nothing on such a row that a freshness proof
+  could ever test. It lives in this file so the fail-closed arm above and the settling arm here are read as
+  one decision table: a change that widens one has to face the other on the same screen.
+  */
+  it("settles a published no-op delivery instead of refusing it as unavailable evidence", async () => {
+    const worktreePath = checkout();
+    const { store, writes } = storeWithoutDelivery("present");
+    store.listTaskOverlapWaits.mockResolvedValue([{
+      ...waitingEpisode,
+      observation: { deliveries: [{ blockerTaskId: "FN-A", repository: "repo-a", noOp: true, evidence: "merge-details" }] },
+    }]);
+
+    const result = await synchronizeOverlapWaitBeforeExecution({
+      task: { id: "FN-B", title: "Waiter", column: "in-progress" } as any,
+      store, worktreePath, owner: "run-1", repository: "repo-a",
+    });
+
+    expect(result.analysis?.reason).not.toBe("delivery-evidence-unavailable");
+    expect(writes.completeTaskOverlapWait).toHaveBeenCalledWith(expect.objectContaining({ phase: "ready" }));
+  });
+
   it("never resolves successfully for a restricted seam just because it cannot persist", async () => {
     const worktreePath = checkout();
     const { store, writes } = storeWithoutDelivery("absent");

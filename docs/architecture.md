@@ -4004,3 +4004,45 @@ Corollary every reader must respect: two exported literals spell this wire forma
 (`FILE_SCOPE_HOLD_REASON_PREFIX` and `FILE_SCOPE_CONTINUATION_WAIT_PREFIX`). A test pins that they are equal,
 because a sweep that stops matching the string its own writer produces silently regresses to the permanent park
 this invariant removes.
+
+### Invariant: One authority for the settlement question (RUFU-1038)
+
+The question "does this delivery snapshot discharge the file-scope wait?" has exactly **one** answer, and it is
+`overlapDeliveryIsSettled` in `packages/core/src/tasks/overlap-wait-release.ts`. Every consumer of an overlap
+delivery reads it there: the store's wait reconciliation
+(`reconcileTaskOverlapWaitsImpl` in `packages/core/src/task-store/overlap-wait-reconciliation.ts`), the engine's
+resume gate (`deliveryEvidenceFromTask` + `analyzeOverlapResume` in
+`packages/engine/src/execution/overlap-resume-analysis.ts`, reached from
+`packages/engine/src/executor/overlap-resume-gate.ts`), and the admission face
+(`overlapPredecessorRelease`'s `delivered` arm, which stays `.some(hasConcreteOverlapDelivery)`). The
+predicate is exported from **both** core barrels (`index.ts` and `index.gate.ts`), because the `engine-core`
+vitest project resolves `@fusion/core` to the gate bundle.
+
+Why one and not two: the question is asked over **one stored row** (`tasks.merge_details`) from two lanes, and
+the two answers are not allowed to disagree. A divergence here is not cosmetic and not self-healing - admission
+releases the waiter, the gate refuses it at the starting line, and the card re-fails the same sentence on every
+dispatch with its worktree, branch, and file-scope lease retained. Measured on RUFU-366: 33 refusals in one
+hour, 73 in the next, through engine restarts and manual Retry, because the shape that was refused had no sha
+left for any freshness proof to test.
+
+The rules that hold it:
+
+- The engine may not re-derive `noOp` or `evidence`. `deliveryEvidenceFromTask` is a derivation over core's
+  `overlapDeliverySnapshots`, plus the path normalization and repository order that file has always applied.
+  `OverlapDeliveryEvidence` extends `OverlapWaitDeliverySnapshot` and adds only what the gate itself computes
+  later (`reconciledSha`, `reconciliationProof`, and the analysis-local per-path `diff`).
+- "Settled" is never stricter than "delivered", with one reviewed exception: an `unavailable` capture carrying
+  **no** landed sha keeps refusing even if it lists files, because such a delivery can never be re-proven. No
+  writer produces that shape (`captureRebaseLandedFilesForTask` records `commitSha` in the same object as its
+  `landedFilesCaptureFallback`), so it exists only in rows written by older builds - and there the bias is the
+  fail-closed one.
+- A delivery with a landed sha whose file capture failed **is** settled. The safety comes from the gate's
+  independent freshness proof (`missingDeliveries` -> `includesCommit` -> `freshness-unproven`, plus the FN-429
+  rewritten-delivery reconciliation), never from the file list, which only ever produced a briefing.
+- A holder with no `mergeDetails` at all keeps the synthetic `unavailable` row. `overlapDeliverySnapshots`
+  returns `[]` for it, and an empty list handed to the analysis would resume an unmet wait silently.
+
+Corollary for anyone adding a delivery writer or a reader: if a shape can be written, it must be in
+`packages/core/src/__tests__/overlap-delivery-settlement.test.ts`, and the gate-level consequence belongs in
+`packages/engine/src/__tests__/overlap-resume-delivery-authority.test.ts`. A face proven only on the repro that
+was reported is how this class came back before.
