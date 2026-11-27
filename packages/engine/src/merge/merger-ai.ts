@@ -211,6 +211,14 @@ import {
   isAiMergeProtocolLine,
   parseReviewVerdict,
 } from "./merger-ai-prompts.js";
+/*
+FNXC:MergeWaitRefusal 2026-11-27-11:52: these two contention sentences are built from the literals the
+wait-class matcher reads, so a reword here cannot silently orphan the cards this seam already defers.
+*/
+import {
+  WORKSPACE_MERGE_DISPATCH_SUPERSEDED_INFIX,
+  WORKSPACE_REPO_LAND_BUSY_HOLDER_INFIX,
+} from "./merge-wait-refusal.js";
 
 const execFileAsync = promisify(execFile);
 const aiMergeLog = createLogger("merger-ai");
@@ -3375,7 +3383,7 @@ export class WorkspaceRepoLandBusyError extends Error {
     public readonly holderTaskId: string,
     public readonly requestingTaskId: string,
   ) {
-    super(`workspace sub-repo ${repoRel} land is in progress for task ${holderTaskId}`);
+    super(`workspace sub-repo ${repoRel}${WORKSPACE_REPO_LAND_BUSY_HOLDER_INFIX}${holderTaskId}`);
     this.name = "WorkspaceRepoLandBusyError";
   }
 }
@@ -3465,7 +3473,7 @@ export class WorkspaceReviewRequiredError extends Error {
 
 export class WorkspaceMergeDispatchSupersededError extends Error {
   constructor(public readonly taskId: string) {
-    super(`Workspace merge dispatch lease was superseded before finalization for ${taskId}`);
+    super(`Workspace${WORKSPACE_MERGE_DISPATCH_SUPERSEDED_INFIX}${taskId}`);
     this.name = "WorkspaceMergeDispatchSupersededError";
   }
 }

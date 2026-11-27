@@ -1,10 +1,14 @@
 import { resolveEngineIncarnationId, resolveEngineNodeId, type TaskStore, type WorkspaceLeaseHandle } from "@fusion/core";
+/*
+FNXC:MergeWaitRefusal 2026-11-27-11:52: the message is the literal the wait-class matcher reads.
+*/
+import { WORKSPACE_MERGE_DISPATCH_BUSY_MESSAGE_PREFIX } from "./merge-wait-refusal.js";
 
 export class WorkspaceMergeDispatchBusyError extends Error {
   readonly retryable = true;
 
   constructor(readonly holderTaskId: string, readonly requestingTaskId: string) {
-    super(`workspace merge dispatch is in progress for task ${holderTaskId}`);
+    super(`${WORKSPACE_MERGE_DISPATCH_BUSY_MESSAGE_PREFIX}${holderTaskId}`);
     this.name = "WorkspaceMergeDispatchBusyError";
   }
 }

@@ -185,6 +185,11 @@ merge pump does not name becomes an ordinary merge failure, which is the exact d
 the losing card burned a `mergeRetries` unit on another card's queue depth.
 */
 import { IntegrationLandClaimBusyError } from "./merge/integration-land-claim.js";
+/*
+FNXC:MergeWaitRefusal 2026-11-27-11:52: the enqueue-decline sentence is exported from the wait-class leaf
+because the retry router has to recognize it as a WAIT (see `classifyMergeWaitRefusal`).
+*/
+import { MERGE_ENQUEUE_REJECTED_MESSAGE_PREFIX } from "./merge/merge-wait-refusal.js";
 
 /*
 FNXC:MergeSingleFlight 2026-11-21-18:20 (RUFU-1148 Step 3):
@@ -3410,7 +3415,14 @@ export class ProjectEngine {
 
       if (!this.internalEnqueueMerge(taskId)) {
         this.removeMergeResolver(taskId, resolver);
-        resolver.reject(new Error(`Merge enqueue rejected for ${taskId}`));
+        /*
+        FNXC:MergeWaitRefusal 2026-11-27-11:52 (RUFU-670):
+        `internalEnqueueMerge` declines for two reasons and both are waits: the card is already
+        merge-active in this process's single-flight pump, or it sits in the capacity-deferred set. This
+        rejection is therefore the wait class the retry router now defers instead of parking; the
+        literal lives in the shared leaf so the router reads what this line writes.
+        */
+        resolver.reject(new Error(`${MERGE_ENQUEUE_REJECTED_MESSAGE_PREFIX}${taskId}`));
       }
     });
   }

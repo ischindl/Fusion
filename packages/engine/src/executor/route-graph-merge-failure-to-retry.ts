@@ -8,6 +8,7 @@
 import {
   allowsAutoMergeProcessing,
   isPreMergeStepsNotRunRefusal,
+  WEDGE_RENOTIFY_COOLDOWN_MS,
   type TaskDetail,
   type TaskStore,
 } from "@fusion/core";
@@ -21,6 +22,11 @@ import { MERGE_BOUNDARY_RECOVERY_VALUE, MERGE_BOUNDARY_UNPROVEN_VALUE } from "..
 import { emitMergeBoundaryUnprovenParked } from "./emit-merge-boundary-unproven-audit.js";
 import type { MergeBoundaryRecoveryEvidence, MergeBoundaryUnprovenReasonCode } from "./workflow-merge-boundary.js";
 import { AUTO_MERGE_RETRY_REJECTED_PREFIX } from "../merge/stale-content-park.js";
+/*
+FNXC:MergeWaitRefusal 2026-11-27-11:52: the wait-class deferral arm below, and the leaf that owns the
+refusal literals it matches on.
+*/
+import { classifyMergeWaitRefusal, type MergeWaitRefusalClass } from "../merge/merge-wait-refusal.js";
 import { recordMergeLaneDecline } from "../merge/merge-lane-decline-notice.js";
 import { emitBoundedRunAudit } from "./emit-bounded-run-audit.js";
 import { generateSyntheticRunId } from "../util/run-audit.js";
@@ -65,6 +71,27 @@ export type RouteGraphMergeFailureToRetryDeps = {
 };
 
 const BIT_BACKOFF_MS = [1000, 2000, 4000, 8000, 16000, 32000, 64000];
+
+/*
+FNXC:MergeWaitRefusal 2026-11-27-11:52:
+The card's History line names the wait in the operator's terms. One sentence per wait class, keyed off
+the closed enum — never the refusal prose, which is what made the old park unreadable (a card holding
+real work for 10 hours whose only trace was `integration branch claim for … is held by RUFU-926`).
+*/
+function mergeWaitSentence(waitClass: MergeWaitRefusalClass): string {
+  switch (waitClass) {
+    case "integration-land-claim-busy":
+      return "another card is inside its integration-landing burst on the shared branch";
+    case "workspace-land-busy":
+      return "a workspace sub-repo land is inside another task's critical section";
+    case "workspace-dispatch-busy":
+      return "the workspace merge dispatch lease is held by another task";
+    case "workspace-dispatch-superseded":
+      return "this pass lost its workspace merge dispatch lease and durable recovery owns the land";
+    case "merge-enqueue-deferred":
+      return "the merge pump already has this card queued or capacity-deferred in its single-flight pass";
+  }
+}
 
 async function parkTaskFailed(
   store: TaskStore,
@@ -457,6 +484,78 @@ export async function routeGraphMergeFailureToRetry(
           nodeId: failedNode,
           source: "merge-retry",
           outcome: "deferred",
+        },
+      });
+      await persistTokenUsageBestEffort(deps.persistTokenUsage, live.id);
+      return true;
+    }
+
+    /*
+    FNXC:MergeWaitRefusal 2026-11-27-11:52 (measured on RUFU-1038 and RUFU-670):
+    A refusal that means "another card is inside its write burst" or "this card is already in the
+    single-flight pump" is a WAIT, and the auto-merge pump says so on its own branch — it consumes no
+    `mergeRetries` and writes no `status`/`error` (RUFU-1148). The pump never reaches that ladder when
+    the request carries a resolver, which is always true for the graph's `merge` seam: it early-returns
+    with `rejectMergeResolvers(...)` and the same wait lands here as a rejection. Measured on RUFU-1038,
+    sixteen seconds apart on one card: 01:45:45 `Merge deferred: RUFU-926 is inside its
+    integration-landing burst … (no merge retry consumed)` and 01:46:01 `Bounded auto-merge retry request
+    rejected; parking task for human intervention: integration branch claim for
+    integration-land:root:main is held by RUFU-926`. The card then held a branch, worktree and lease
+    `failed` for ~10 hours behind a claim row that had already been released; RUFU-670 is the second
+    producer (`Merge enqueue rejected for RUFU-670`, from `internalEnqueueMerge` declining).
+
+    Same contract as the RUFU-276 arm above, generalized over the wait classes: a deferral writes no
+    `status`, no `error`, no `mergeRetries` and burns no budget, and it does not move the card. The card
+    stays review-lane and status-null, which is precisely the shape the periodic merge sweep
+    (`classifyMergeSweepAdmission`) admits again, so the next attempt needs no new owner. The refusal
+    sentence stays on the card's History line; the audit row carries ids and fixed enums only, and the
+    lease key is deliberately excluded because it embeds a branch name.
+    */
+    const wait = classifyMergeWaitRefusal(
+      reason,
+      mergeRequestRejection instanceof Error ? mergeRequestRejection.name : undefined,
+    );
+    if (wait) {
+      const holderClause = wait.holderTaskId ? ` behind ${wait.holderTaskId}` : "";
+      const waitLine = `Bounded auto-merge retry deferred: ${mergeWaitSentence(wait.class)}${holderClause} — the merge was not refused and no merge retry was consumed; the periodic merge sweep owns the next attempt.`;
+      try {
+        const logOnce = (deps.store as unknown as {
+          logEntryOnce?: (id: string, opts: {
+            action: string;
+            outcome: string;
+            dedupeKey: string;
+            windowMs: number;
+          }) => Promise<unknown>;
+        }).logEntryOnce;
+        if (typeof logOnce === "function") {
+          await logOnce.call(deps.store, live.id, {
+            action: waitLine,
+            outcome: "MergeWaitRefusalDeferred",
+            // A new holder (or a new wait class on the same card) is new information; the same wait
+            // repeating across sweep passes is not, and one line per pass buries the card's History.
+            dedupeKey: `merge-wait-refusal:${wait.class}:${wait.holderTaskId ?? "none"}`,
+            windowMs: WEDGE_RENOTIFY_COOLDOWN_MS,
+          });
+        } else {
+          await deps.store.logEntry(live.id, waitLine, undefined, deps.getRunContextFor(live.id));
+        }
+      } catch {
+        // best-effort narration; writing no task-row state is the whole point of this branch.
+      }
+      await emitBoundedRunAudit(deps.store, {
+        taskId: live.id,
+        agentId: "executor",
+        runId: deps.getRunContextFor(live.id)?.runId ?? generateSyntheticRunId("merge-wait-retry-deferred", live.id),
+        domain: "database",
+        mutationType: "task:merge-wait-retry-deferred",
+        target: live.id,
+        metadata: {
+          taskId: live.id,
+          nodeId: failedNode,
+          source: "merge-retry",
+          outcome: "deferred",
+          waitClass: wait.class,
+          holderTaskId: wait.holderTaskId,
         },
       });
       await persistTokenUsageBestEffort(deps.persistTokenUsage, live.id);

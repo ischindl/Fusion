@@ -42,6 +42,7 @@ import {
   type WorkspaceLeaseHandle,
 } from "@fusion/core";
 import { emitBoundedRunAudit, type RunAuditSinkHost } from "../util/emit-bounded-run-audit.js";
+import { integrationLandClaimBusyMessage } from "./merge-wait-refusal.js";
 
 /** One landing claimed the integration ref. Metadata: `{ taskId, holderTaskId, outcome }`. */
 export const INTEGRATION_LAND_ACQUIRED_EVENT = "merge:integration-land-acquired";
@@ -103,7 +104,12 @@ export class IntegrationLandClaimBusyError extends Error {
     readonly holderTaskId: string,
     readonly leaseKey: string,
   ) {
-    super(`integration branch claim for ${leaseKey} is held by ${holderTaskId}`);
+    /*
+    FNXC:MergeWaitRefusal 2026-11-27-11:52: the sentence is built by the shared leaf so the wait-class
+    matcher in `merge-wait-refusal.ts` consumes the literal this class actually writes. A re-typed copy
+    on the matching side is the drift that orphans every parked card.
+    */
+    super(integrationLandClaimBusyMessage(leaseKey, holderTaskId));
     this.name = "IntegrationLandClaimBusyError";
   }
 }
