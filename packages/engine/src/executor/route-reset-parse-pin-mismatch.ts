@@ -8,7 +8,7 @@
 import type { TaskDetail, TaskStore } from "@fusion/core";
 import { executorLog } from "../logger.js";
 import type { EngineRunContext } from "../util/run-audit.js";
-import { resolveTerminalColumnsFor, resolveReboundColumnFor } from "./lifecycle-columns.js";
+import {resolveTerminalColumnsFor, moveTaskToReboundLane} from "./lifecycle-columns.js";
 
 export type RouteResetParsePinMismatchDeps = {
   store: TaskStore;
@@ -48,10 +48,14 @@ export async function routeResetParsePinMismatchToRetry(
     error: null,
     graphResumeRetryCount: 0,
   }, deps.getRunContextFor(live.id));
-  const reboundColumn = await resolveReboundColumnFor(deps.store, live.id);
-  if (live.column !== reboundColumn) {
-    await deps.store.moveTask(live.id, reboundColumn, { preserveProgress: false });
-  }
+  /*
+  FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+  Contained rebound. This site clears stale parse pins and re-queues BEFORE execution, and it moves
+  with `preserveProgress: false` — it resets step progress. A card that has since reached its review
+  lane must not be pulled back to the ready lane and have its checklist wiped by a pin repair, so
+  the seam retains it in place when the destination is not the adjacent lane.
+  */
+  await moveTaskToReboundLane(deps.store, live.id, { preserveProgress: false });
   const message = "Auto-recovered: cleared stale workflow parse pins after reset/retry — task requeued before execution";
   executorLog.warn(`${live.id}: ${message}`);
   await deps.store.logEntry(live.id, message, undefined, deps.getRunContextFor(live.id));

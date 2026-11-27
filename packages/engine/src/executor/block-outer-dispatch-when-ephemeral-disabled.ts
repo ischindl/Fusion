@@ -11,7 +11,7 @@ import type { Task, TaskStore, AgentStore } from "@fusion/core";
 import { isEphemeralAgent } from "@fusion/core";
 import type { EngineRunContext } from "../util/run-audit.js";
 import { executorLog } from "../logger.js";
-import { resolveReboundColumnFor } from "./lifecycle-columns.js";
+import {moveTaskToReboundLane} from "./lifecycle-columns.js";
 import { clearDispatchBlockedLogState, logDispatchBlockedOnce } from "./dispatch-block-log.js";
 
 export type BlockOuterDispatchWhenEphemeralDisabledDeps = {
@@ -49,17 +49,21 @@ export async function blockOuterDispatchWhenEphemeralDisabled(
     }
 
     const liveTask = (await deps.store.getTask(task.id).catch(() => null)) ?? task;
-    const reboundColumn = await resolveReboundColumnFor(deps.store, liveTask.id);
-    if (liveTask.column !== reboundColumn) {
-      await deps.store.moveTask(liveTask.id, reboundColumn, {
-        preserveProgress: true,
-        preserveWorktree: true,
-        preserveResumeState: true,
-        moveSource: "engine",
-        lifecycleReason: "self-healing-session-recovery",
-        recoveryRehome: true,
-      });
-    }
+    /*
+    FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+    Routed through the contained rebound seam. This pre-dispatch gate normally sees a card in its
+    ready lane (where the seam answers already-there and moves nothing), but a card re-dispatched
+    from review must not be dumped into the ready lane by a dispatch gate — that is the same
+    containment hole RUFU-670 closes, seen from the admission side.
+    */
+    await moveTaskToReboundLane(deps.store, liveTask.id, {
+      preserveProgress: true,
+      preserveWorktree: true,
+      preserveResumeState: true,
+      moveSource: "engine",
+      lifecycleReason: "self-healing-session-recovery",
+      recoveryRehome: true,
+    });
     await deps.store.updateTask(liveTask.id, { status: "queued" }, deps.getRunContextFor(liveTask.id));
     await deps.store.logEntry(
       liveTask.id,

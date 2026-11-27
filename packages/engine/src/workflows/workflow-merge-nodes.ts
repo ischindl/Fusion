@@ -8,6 +8,19 @@ export const MERGE_BOUNDARY_UNPROVEN_VALUE = "merge-boundary-unproven";
 /** A graph-native remediation value: implementation evidence is absent, never fabricated. */
 export const MERGE_BOUNDARY_RECOVERY_VALUE = "merge-boundary-evidence-recovery";
 
+/*
+FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+ONE literal names the ready-lane merge deferral everywhere it surfaces: the merge boundary's
+`seamDeferred.reason`, the graph value the merge seam/primitive publishes, and any router that has
+to tell this class apart from a real merge failure. Producers and consumers read the same export —
+a copied sentence is how a matcher ends up naming a state nothing writes (RUFU-466's rule).
+
+It is deliberately NOT in `PRESERVED_MERGE_FAILURE_REASONS` and not terminal in
+`isTerminalMergeGraphFailureValue`: the card owes nothing and the work is proven, so the only
+missing thing is a lane crossing that KTD-2 gives to the scheduler.
+*/
+export const READY_LANE_MERGE_RETRY_VALUE = "ready-lane-merge-retry";
+
 export const PRESERVED_MERGE_FAILURE_REASONS = new Set(["implementation-incomplete", "merge-unavailable", "workspace-review-required"]);
 
 export interface WorkflowMergeNodeDeps {

@@ -9,7 +9,7 @@ import { computeRecoveryDecision, formatDelay, MAX_RECOVERY_RETRIES } from "../h
 import { executorLog } from "../logger.js";
 import type { EngineRunContext } from "../util/run-audit.js";
 import { isTaskAlreadyCompleteForNonContinuableSession } from "./completion-predicates.js";
-import { resolveReboundColumnFor } from "./lifecycle-columns.js";
+import {moveTaskToReboundLane} from "./lifecycle-columns.js";
 
 export type NonContinuableSessionDeps = {
   store: TaskStore;
@@ -103,7 +103,7 @@ export async function handleNonContinuableSessionRetry(
       sessionFile: null,
     });
     deps.markGraphExecuteSelfRequeued(task.id);
-    await deps.store.moveTask(task.id, await resolveReboundColumnFor(deps.store, task.id), { preserveResumeState: true });
+    await moveTaskToReboundLane(deps.store, task.id, { preserveResumeState: true });
     return true;
   }
 
@@ -125,6 +125,6 @@ export async function handleNonContinuableSessionRetry(
     sessionFile: null,
   });
   deps.markGraphExecuteSelfRequeued(task.id);
-  await deps.store.moveTask(task.id, await resolveReboundColumnFor(deps.store, task.id), { preserveResumeState: true });
+  await moveTaskToReboundLane(deps.store, task.id, { preserveResumeState: true });
   return true;
 }

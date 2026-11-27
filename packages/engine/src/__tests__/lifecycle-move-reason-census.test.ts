@@ -70,14 +70,42 @@ describe("engine lifecycle move reason census", () => {
      * exhausted transient execution reseed, and exhausted branch-conflict reseed. Each first
      * fences durable state, clears only automatic recovery metadata, and returns to its resolved
      * current-lifecycle lane rather than introducing a direct terminal or backward move.
+     *
+     * FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+     * 54 -> 33. RUFU-670 routed the engine's rebound family through ONE seam,
+     * `moveTaskToReboundLane`, which asks containment for the destination before it moves. Twenty-one
+     * raw `.moveTask(id, reboundColumn, …)` sites became 21 seam calls and the seam keeps the single
+     * remaining direct move (20 net). Those 21 calls were the hole: they passed no `moveSource`, and
+     * core's direction policy reads the RAW option, so an option-less move is the documented
+     * operator-compatible legacy route and the policy never saw it — which is how an approved card in
+     * review got rebound into the ready lane, where its own merge retry can no longer leave.
+     *
+     * Stated because a pin that is quietly off by one is worse than no pin: the base commit
+     * (aebafbc6f4) measured 53 windows on this tree, not 54, so this assertion was already red
+     * before this change landed. The value below is measured (`node`-replica of `directMoveWindows`
+     * over the 803 production files), not derived from the previous pin.
      */
-    expect(count).toBe(54);
+    expect(count).toBe(33);
   });
 
   it("requires direct backward-target moves to carry a registered reason", () => {
     const violations: string[] = [];
     for (const file of productionTypescriptFiles()) {
-      const source = readFileSync(file, "utf8");
+      /*
+      FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+      Scan the CODE, not the prose. `directMoveWindows` tracks quotes and parens over raw source, so
+      one apostrophe inside a comment opens a string that the scanner never closes and the window runs
+      on for tens of kilobytes: `self-healing.ts`'s `reconcile-undeclared-column` move carries the
+      sentence "this card's SOURCE column is undeclared too", and the swallowed tail happened to
+      mention `reboundTarget`, so a move with no backward target at all was reported as an
+      unregistered backward move on the base commit (measured red at aebafbc6f4, in the file this task
+      already had to touch).
+
+      Comments are blanked BEFORE windowing — in place, so byte offsets and the window count are
+      untouched — because the question this assertion asks (does this CALL target a backward column)
+      is a question about the call. Prose that merely names a resolver must never answer it.
+      */
+      const source = readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\//g, (comment) => comment.replace(/[^\n]/g, " "));
       directMoveWindows(source).forEach((window, index) => {
         if (!BACKWARD_TARGET_PATTERN.test(window)) return;
         if (!/moveSource:\s*"(?:engine|scheduler)"/.test(window)) return;

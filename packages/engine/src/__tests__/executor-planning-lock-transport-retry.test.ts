@@ -41,7 +41,6 @@ describe("executor planning lifecycle lock transport recovery", () => {
       { store, getRunContextFor: () => undefined, markGraphExecuteSelfRequeued } as never,
       current,
       new PlanningLifecycleLockTransportError("acquisition timed out after 5000ms").message,
-      async () => "todo",
     );
 
     expect(retried).toBe(true);
@@ -125,7 +124,6 @@ describe("executor planning lifecycle lock transport recovery", () => {
     await expect(reseedExhaustedTransientExecution(
       { store, getRunContextFor: () => undefined, markGraphExecuteSelfRequeued } as never,
       current,
-      async () => "todo",
     )).resolves.toBe(true);
 
     expect(store.updateTaskAtomic).toHaveBeenCalledWith(current.id, expect.any(Function));
@@ -145,7 +143,6 @@ describe("executor planning lifecycle lock transport recovery", () => {
     await expect(reseedExhaustedTransientExecution(
       { store, getRunContextFor: () => undefined, markGraphExecuteSelfRequeued } as never,
       current,
-      async () => "todo",
     )).resolves.toBe(false);
 
     expect(store.moveTask).not.toHaveBeenCalled();
@@ -164,7 +161,6 @@ describe("executor planning lifecycle lock transport recovery", () => {
       { store, getRunContextFor: () => undefined, markGraphExecuteSelfRequeued: vi.fn() } as never,
       current,
       "Planning lifecycle lock acquisition timed out after 5000ms",
-      async () => "todo",
     )).resolves.toBe(true);
     expect(store.updateTaskAtomic).toHaveBeenCalledWith(current.id, expect.any(Function));
     expect(store.moveTask).toHaveBeenCalledWith(current.id, "todo", { preserveProgress: true });

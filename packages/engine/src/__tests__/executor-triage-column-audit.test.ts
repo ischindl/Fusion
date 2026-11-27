@@ -50,9 +50,16 @@ describe("dependency-abort cleanup requeues to a DECLARED column", () => {
     /*
     The failure this pins: the card was parked in a column its workflow does not declare, where
     nothing routes it onward and only a restart-time reconcile could rescue it.
+
+    The third argument appears because the rebound now travels through `moveTaskToReboundLane`,
+    which forwards the caller's move options (RUFU-670). This dep-abort call site passes none, so the
+    forwarded value is `undefined`; the destination — the workflow's own planner column — is the
+    assertion, not the arity. `lifecycle-columns.ts` owns the seam, and
+    `review-lane-recovery-keeps-delivery-pending-card.test.ts` pins that the forwarded options reach
+    `moveTask` unchanged when a caller does supply them.
     */
-    expect(store.moveTask).toHaveBeenCalledWith("FN-DEP", "todo");
-    expect(store.moveTask).not.toHaveBeenCalledWith("FN-DEP", "triage");
+    expect(store.moveTask).toHaveBeenCalledWith("FN-DEP", "todo", undefined);
+    expect(store.moveTask).not.toHaveBeenCalledWith("FN-DEP", "triage", expect.anything());
   });
 
   /*

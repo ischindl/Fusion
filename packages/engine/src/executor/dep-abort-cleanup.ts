@@ -10,7 +10,7 @@ import { resolveTaskWorkingBranch } from "../worktree/worktree-names.js";
 import { RemovalReason } from "../worktree/worktree-pool.js";
 import { executorLog } from "../logger.js";
 import { resolveExternalExecutionCheckoutRoute } from "../execution/external-execution-checkout.js";
-import { resolveReboundColumnFor } from "./lifecycle-columns.js";
+import {moveTaskToReboundLane} from "./lifecycle-columns.js";
 
 const execAsync = promisify(exec);
 
@@ -90,6 +90,6 @@ export async function handleDepAbortCleanup(
   Resolve the rebound target from the task's own workflow (hold -> intake -> first declared
   column), the same helper the other ~16 executor rebounds already use.
   */
-  await deps.store.moveTask(taskId, await resolveReboundColumnFor(deps.store, taskId));
+  await moveTaskToReboundLane(deps.store, taskId);
   await deps.store.logEntry(taskId, "Execution stopped — work discarded, requeued for re-planning");
 }

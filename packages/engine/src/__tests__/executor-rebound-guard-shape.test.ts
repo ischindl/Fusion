@@ -52,12 +52,21 @@ describe("no rebound move is guarded by a column literal", () => {
       .map((line) => ({ file, line })),
   );
 
-  it("resolves the rebound column before every guarded rebound move", () => {
+  it("resolves the rebound destination before every guarded rebound move", () => {
     const offenders: string[] = [];
 
     lines.forEach(({ file, line: rawLine }, index) => {
       const line = rawLine;
-      if (!/moveTask\([^)]*reboundColumn/.test(line) && !/reboundColumn,/.test(line)) return;
+      /*
+      FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+      The seam this task introduced, `moveTaskToReboundLane(store, taskId, options)`, is now the
+      trigger too. A rebound admitted by `column !== "todo"` in front of a SEAM call would be the same
+      defect wearing the new shape — the guard outside the seam still decides by column literal, and
+      the seam's own containment check only ever refuses, so it cannot restore a destination a caller
+      was about to skip. Both spellings therefore get scanned.
+      */
+      const isReboundMove = /moveTask\([^)]*reboundColumn/.test(line) || /\bmoveTaskToReboundLane\(/.test(line) || /reboundColumn,/.test(line);
+      if (!isReboundMove) return;
       // Walk back a few lines to the guard that admits this move, never crossing a file boundary.
       for (let i = Math.max(0, index - 6); i <= index; i += 1) {
         const candidate = lines[i];
@@ -91,12 +100,50 @@ describe("no rebound move is guarded by a column literal", () => {
     });
 
     expect(offenders).toEqual(["1"]);
+
+    /*
+    FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+    And the SAME detection over the new shape: a column-literal guard standing in front of a seam call
+    must be an offender too, otherwise converting a site to the seam silently opts it out of this
+    check. Two triggers, one verdict.
+    */
+    const reintroducedAtSeam = [
+      `    if (live.column !== "in-review") {`,
+      `      await moveTaskToReboundLane(deps.store, task.id, { preserveProgress: true });`,
+      `    }`,
+    ];
+    const seamOffenders: string[] = [];
+
+    reintroducedAtSeam.forEach((line, index) => {
+      if (!/\bmoveTaskToReboundLane\(/.test(line)) return;
+      for (let i = Math.max(0, index - 6); i <= index; i += 1) {
+        if (/column\s*(?:===|!==)\s*["'](?:todo|triage|in-progress|in-review|done|archived)["']/.test(reintroducedAtSeam[i] ?? "")) {
+          seamOffenders.push(String(i + 1));
+        }
+      }
+    });
+
+    expect(seamOffenders).toEqual(["1"]);
   });
 
-  it("still sees the eight rebound moves it is meant to cover", () => {
-    // A guard that reports success on zero matches is worse than no guard.
-    const reboundMoves = lines.filter(({ line }) => /moveTask\([^)]*(?:rebound|Rebound)Column/.test(line));
+  it("still sees the rebound moves it is meant to cover", () => {
+    /*
+    FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+    Formerly "the eight rebound moves", counted by `/moveTask\([^)]*(?:rebound|Rebound)Column/` — a
+    pattern that necessarily collapses to one match once every rebound routes through
+    `moveTaskToReboundLane`, because the destination is resolved INSIDE the seam. Counting only the
+    old spelling would have made centralization look like the invariant had evaporated.
 
-    expect(reboundMoves.length).toBeGreaterThanOrEqual(8);
+    The covered set is therefore: calls to the seam (21 today) plus any raw move that still names a
+    rebound destination itself (the seam's own single internal move). The floor is the count this
+    change shipped with, so a rebound that silently stops going through the seam fails here.
+    */
+    const reboundMoves = lines.filter(
+      ({ line }) =>
+        /moveTask\([^)]*(?:rebound|Rebound)Column/.test(line) || /\bmoveTaskToReboundLane\(/.test(line),
+    );
+    const callSites = reboundMoves.filter(({ line }) => /await\s+moveTaskToReboundLane\(/.test(line) || /moveTask\([^)]*(?:rebound|Rebound)Column/.test(line));
+
+    expect(callSites.length).toBeGreaterThanOrEqual(21);
   });
 });

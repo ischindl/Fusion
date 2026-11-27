@@ -53,7 +53,7 @@ lost the `status`/`error` park too and the card reported nothing at all. The par
 and the edge is what degrades.
 */
 import { dependencyRefusalResult } from "../tool-store-errors.js";
-import { resolveReboundColumnFor } from "./lifecycle-columns.js";
+import {resolveReboundColumnFor, moveTaskToReboundLane} from "./lifecycle-columns.js";
 import { evaluateTaskDoneRefusal } from "./task-done-refusal.js";
 import { skipBypassTaintUpdateForRefusal } from "./completion-predicates.js";
 import { MAX_TASK_DONE_REQUEUE_RETRIES } from "./task-done-refusal-handler.js";
@@ -581,7 +581,7 @@ export function createTaskDoneTool(
               undefined,
               deps.getRunContextFor(task.id),
             );
-            await store.moveTask(taskId, await resolveReboundColumnFor(store, taskId), { preserveProgress: true });
+            await moveTaskToReboundLane(store, taskId, { preserveProgress: true });
             executorLog.log(`✗ ${taskId} failed invariant check — requeued to todo (${nextRequeueCount}/${MAX_TASK_DONE_REQUEUE_RETRIES})`);
           } else {
             await store.updateTask(taskId, {
@@ -633,7 +633,7 @@ export function createTaskDoneTool(
               undefined,
               deps.getRunContextFor(task.id),
             );
-            await store.moveTask(taskId, await resolveReboundColumnFor(store, taskId), { preserveProgress: true });
+            await moveTaskToReboundLane(store, taskId, { preserveProgress: true });
             executorLog.log(`✗ ${taskId} fn_task_done refusal (${taskDoneRefusal.refusalClass}) — requeued to todo (${nextRequeueCount}/${MAX_TASK_DONE_REQUEUE_RETRIES})`);
           } else {
             await store.updateTask(taskId, {

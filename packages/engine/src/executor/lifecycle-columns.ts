@@ -24,15 +24,28 @@
  * clears. The move TARGET was converted here in U5b; the guards in front of it were not,
  * which is the half-conversion shape: the correct target reached through a check that could
  * not see it. Each site now resolves once and uses the same value for both.
+ *
+ * FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+ * This module no longer only RESOLVES columns. `moveTaskToReboundLane` is the one place a rebound
+ * MOVE is admitted, because resolution alone cannot refuse a destination: a resolved target the
+ * source lane may not reach is a refusal, and a refusal needs to know the source lane — which is
+ * why the resolver and the guard now sit behind one call.
  */
-import type { TaskStore, WorkflowSelectionCache } from "@fusion/core";
+import type { MoveTaskOptions, TaskDetail, TaskStore, WorkflowIr, WorkflowSelectionCache } from "@fusion/core";
 import {
+  columnHasFlag,
   resolveCompleteColumn,
+  resolveContainedBackwardTarget,
   resolveLifecycleColumns,
   resolveReboundTarget,
   resolveTerminalColumns,
   resolveWorkflowIrForTask,
 } from "@fusion/core";
+import {
+  containmentLiveSignature,
+  shouldLogContainmentRefusal,
+} from "../execution/lifecycle-move.js";
+import { diagnosticSignature, logDiagnosticOnce } from "../util/durable-diagnostic-log.js";
 
 /**
  * The task's completion column, fail-soft to the legacy id. Mirrors
@@ -133,4 +146,152 @@ resolved. Checking two of six was a proxy for that; this checks the thing.
 export function declaresAnyLifecycleRole(lifecycle: ReturnType<typeof resolveLifecycleColumns>): boolean {
   if (!lifecycle) return false;
   return Object.values(lifecycle).some((columnId) => columnId !== undefined);
+}
+
+/*
+FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+Does THIS task's workflow give THIS column the `hold` (ready-lane) trait?
+
+The merge boundary asks this question because the ready lane is the one lane whose exits the
+engine does not own: `ROLE_TRANSITIONS` lets a hold card go to WIP (and that crossing is
+KTD-2's scheduler-only seam in `execution/hold-release.ts`) or back to intake. A merge-class
+column is not among them, so a merge attempt that finds the card resting in its ready lane
+cannot move it anywhere, and the store's bare `Invalid transition` was being laundered into
+`AUTO_MERGE_RETRY_FAILED`.
+
+Trait, never a column literal, so a renamed board (`queued`, `backlog`, `ready`) is covered.
+An IR that cannot be read answers `false`, which keeps today's behaviour on the degraded path
+rather than inventing a refusal the workflow was never asked about.
+*/
+export async function columnDeclaresHoldTrait(
+  store: TaskStore,
+  taskId: string,
+  columnId: string,
+): Promise<boolean> {
+  try {
+    return columnHasFlag(await resolveWorkflowIrForTask(store, taskId), columnId, "hold");
+  } catch {
+    return false;
+  }
+}
+
+/** What a guarded rebound did — or why it deliberately moved nothing. */
+export interface ReboundLaneMoveResult {
+  /** The column the rebound resolved to, for the caller's own diagnostics. */
+  reboundColumn: string;
+  moved: boolean;
+  /** The lane the card is in at decision time. */
+  column: string;
+  /** Set only when nothing moved: why the card was left where it is. */
+  disposition?: "no-task" | "already-there" | "retained";
+}
+
+/*
+FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+THE rebound move, with containment asked BEFORE the move.
+
+Twenty engine recovery sites rebound a card to `resolveReboundColumnFor` — the workflow's ready
+lane — to retry it. Each one called `store.moveTask` raw. Raw is the fail-open door: those calls
+pass no `moveSource`, and core's direction policy (`evaluateLifecycleDirectionPostcondition`,
+F1/F2/F5) reads the RAW option, so an option-less call is the documented operator-compatible
+legacy route and the policy never sees the move. The durable table then allows `in-review → todo`
+outright. Measured on the live board: an approved card sitting in review was rebound to `todo`,
+and its own merge retry could no longer leave the ready lane, because the only legal exit from a
+hold column is WIP and that crossing is the scheduler's alone.
+
+So the destination is now checked against the SOURCE lane, using core's own adjacency rule
+(`resolveContainedBackwardTarget`: review/merge-class may step back to WIP, WIP may step back to
+hold, nothing else steps back automatically). Three dispositions:
+
+- contained target IS the rebound column — the ordinary WIP → ready retry. Moves exactly as today.
+- the source is a review/merge/WIP lane and the rebound column is NOT that adjacent lane — the card
+  is retained where its delivery gate is, with one bounded History line. Review → ready skips
+  implementation, which is exactly what F2 already forbids when the mover declares itself.
+- the source lane is ungoverned (intake, or a column the workflow declares no role for), the IR
+  cannot be read, or the live row itself cannot be read — today's behaviour, unchanged. Containment
+  degrades; it never invents a destination, and it never refuses a move it was not asked about. A
+  row that merely does not exist (deleted card) is not this path — that one stops the move, because
+  there is nothing to move.
+
+The refusal is a sighting record, not a state record: it reuses `containmentLiveSignature` +
+`shouldLogContainmentRefusal` + `logDiagnosticOnce`, the same signature and window every other
+containment refusal writes, so one card cannot be silent for one refusal and chatty for another.
+*/
+export async function moveTaskToReboundLane(
+  store: TaskStore,
+  taskId: string,
+  options?: MoveTaskOptions,
+): Promise<ReboundLaneMoveResult> {
+  const reboundColumn = await resolveReboundColumnFor(store, taskId);
+  /*
+  The live row is what containment judges, so its ABSENCE must not read as a verdict. A row that
+  cannot be read — a store under repair, a partial test double — degrades to the pre-conversion move,
+  the same fail-open discipline the IR read below already follows and the same one `task-creation.ts`
+  applies to its admission guard: a guard that turns a broken read into a refusal makes recovery
+  hostage to the store it is recovering through. A read that SUCCEEDS and finds no card is a different
+  fact and still stops here, because there is nothing to move.
+  */
+  let live: TaskDetail | undefined;
+  let rowReadable = true;
+  try {
+    live = await store.getTask(taskId);
+  } catch {
+    rowReadable = false;
+  }
+  if (rowReadable && !live) return { reboundColumn, moved: false, column: reboundColumn, disposition: "no-task" };
+  if (live && live.column === reboundColumn) return { reboundColumn, moved: false, column: live.column, disposition: "already-there" };
+
+  let ir: WorkflowIr | undefined;
+  if (rowReadable && live) {
+    try {
+      ir = await resolveWorkflowIrForTask(store, taskId);
+    } catch {
+      // Hard resolution failure: containment degrades to today's move rather than inventing a
+      // refusal about a board nobody could read. (A merely MISSING definition is not this path —
+      // `resolveWorkflowIrForTask` answers with the built-in IR, whose traits ARE declared, so the
+      // default pipeline is governed here exactly as a custom v2 board is.)
+      ir = undefined;
+    }
+  }
+  if (ir && live) {
+    /*
+    The governed-source test mirrors `resolveContainedBackwardTarget`'s own class test through the
+    same `columnHasFlag` primitive it uses. It is stated here because the resolver answers
+    `undefined` for TWO different facts — "this lane steps back nowhere" and "this lane's adjacent
+    lane is undeclared" — and those two must not share a disposition: the first is ungoverned
+    (leave today's move alone), the second is governed and has nowhere legal to go (retain).
+    */
+    const governedSource = columnHasFlag(ir, live.column, "humanReview")
+      || columnHasFlag(ir, live.column, "mergeOrchestration")
+      || columnHasFlag(ir, live.column, "mergeBlocker")
+      || columnHasFlag(ir, live.column, "countsTowardWip");
+    if (governedSource) {
+      /*
+      The adjacency answer is consumed, never re-derived (the FN-6064 / F2 lesson: a mover that
+      re-encodes a shipped rule drifts from it). Both review-class lanes therefore land here with
+      different verdicts, and neither may be overruled by this seam: a human-review source resolves to
+      the implementation lane, so a ready-lane destination is RETAINED (RUFU-670's illegal hop), while
+      a merge-orchestration source resolves to the ready lane itself — RUFU-534 shipped `merge -> hold`
+      as that lane's release edge and classifies it as an ordinary work lane — so its rebound MOVES.
+      Adding a "never pull a merge lane back" arm here would refuse a crossing the workflow declares
+      legal.
+      */
+      const contained = resolveContainedBackwardTarget(ir, live.column);
+      if (contained !== reboundColumn) {
+        const signature = containmentLiveSignature(live);
+        if (shouldLogContainmentRefusal(store, taskId, `rebound-retained:${reboundColumn}`, signature)) {
+          await logDiagnosticOnce(store, taskId, {
+            action: contained
+              ? `Lifecycle rebound retained in '${live.column}' — an automatic retry may step this card back to '${contained}' at most, never into the ready lane '${reboundColumn}'; the card stays with its own delivery owner (review-lane auto-merge retry, or an operator) [RUFU-670]`
+              : `Lifecycle rebound retained in '${live.column}' — the workflow declares no adjacent implementation lane, so the ready lane '${reboundColumn}' is not a legal automatic destination; the card stays with its own delivery owner [RUFU-670]`,
+            dedupeKey: `lifecycle-containment:rebound-retained:${reboundColumn}:${diagnosticSignature(signature)}`,
+          });
+        }
+        return { reboundColumn, moved: false, column: live.column, disposition: "retained" };
+      }
+    }
+  }
+
+  await store.moveTask(taskId, reboundColumn, options);
+  return { reboundColumn, moved: true, column: reboundColumn };
 }

@@ -18,7 +18,7 @@ import type {
   WorkflowRuntimePrimitives,
 } from "../execution/runtime-primitives.js";
 import { WorkflowPlanningService } from "../workflows/workflow-planning-service.js";
-import { MERGE_BOUNDARY_RECOVERY_VALUE } from "../workflows/workflow-merge-nodes.js";
+import { MERGE_BOUNDARY_RECOVERY_VALUE, READY_LANE_MERGE_RETRY_VALUE } from "../workflows/workflow-merge-nodes.js";
 import {
   FOREACH_ACTIVE_CONTEXT_KEY,
   SEAM_GOVERNING_NODE_CONTEXT_KEY,
@@ -372,6 +372,20 @@ export function createAuthoritativeWorkflowPrimitivesFromExecutor(
           workflowId: ctx.run.workflowId,
           runId: ctx.run.runId,
         });
+        /*
+        FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+        The boundary declined the lane crossing, so the merge is NOT requested and the walk does not
+        terminalize. `ready-lane-merge-retry` is a graph failure value that `isTerminalMergeGraphFailureValue`
+        deliberately does not name, so the run ends at the merge-failure router, which defers it — the
+        card stays in its ready lane with no status written and the ready-lane release owns the next
+        attempt. Requesting a merge from the ready lane is what this refuses: before this arm the
+        boundary threw and the walk failed on an untyped error; swallowing the deferral and falling
+        through to `mergeRequester` would have been worse, because it would ask for a merge the card
+        cannot legally receive.
+        */
+        if (mergeBoundary.seamDeferred) {
+          return { outcome: "failure", value: READY_LANE_MERGE_RETRY_VALUE };
+        }
         /*
         FNXC:WorkflowMergeRecovery 2026-09-20-18:37:
         A boundary proof gap must fail closed before mergeRequester, but it is

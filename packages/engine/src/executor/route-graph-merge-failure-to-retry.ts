@@ -20,7 +20,7 @@ import type { EngineRunContext } from "../util/run-audit.js";
 import { executorLog } from "../logger.js";
 import { MERGE_BOUNDARY_RECOVERY_VALUE, MERGE_BOUNDARY_UNPROVEN_VALUE } from "../workflows/workflow-merge-nodes.js";
 import { emitMergeBoundaryUnprovenParked } from "./emit-merge-boundary-unproven-audit.js";
-import type { MergeBoundaryRecoveryEvidence, MergeBoundaryUnprovenReasonCode } from "./workflow-merge-boundary.js";
+import type { MergeBoundaryRecoveryEvidence, WorkflowMergeBoundaryResult } from "./workflow-merge-boundary.js";
 import { AUTO_MERGE_RETRY_REJECTED_PREFIX } from "../merge/stale-content-park.js";
 /*
 FNXC:MergeWaitRefusal 2026-11-27-11:52: the wait-class deferral arm below, and the leaf that owns the
@@ -36,18 +36,17 @@ export type RouteGraphMergeFailureToRetryDeps = {
   store: TaskStore;
   getRunContextFor: (taskId: string) => EngineRunContext | undefined;
   mergeRequester?: ((taskId: string) => Promise<unknown>) | null;
+  /*
+  FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+  This seam's parameter type used to RESTATE the boundary's result shape locally, which meant a new
+  field on the producer was invisible here — the deferral arm in this file could not exist while the
+  local literal named only `task` and `blocked`. It now consumes the producer's own result type, so
+  the router cannot drift from what `ensureWorkflowMergeBoundaryTask` actually answers.
+  */
   ensureWorkflowMergeBoundaryTask: (
     live: TaskDetail,
     opts: { reason: string; nodeId: string; workflowId: string; runId: string },
-  ) => Promise<{
-    task: TaskDetail;
-    blocked?: {
-      reason: string;
-      code: MergeBoundaryUnprovenReasonCode;
-      missingInstanceCount: number;
-      evidence: MergeBoundaryRecoveryEvidence;
-    };
-  }>;
+  ) => Promise<WorkflowMergeBoundaryResult>;
   persistTokenUsage: (taskId: string) => Promise<void>;
   routeGraphFailureToExecutionResume?: (
     live: TaskDetail,
@@ -236,6 +235,29 @@ export async function routeGraphMergeFailureToRetry(
       }
       if (mergeBoundary === undefined) {
         throw firstBoundaryError;
+      }
+      /*
+      FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+      A ready-lane card is a DEFERRAL, not a rejection — the same shape RUFU-276 established for the
+      not-run refusal, for the same reason: terminalizing a refusal whose remedy belongs to another
+      lane manufactures an immortal card.
+
+      Before this arm the boundary's transition refusal was indistinguishable from an outage: the
+      store rejects `ready → review/merge` because the durable table gives a hold column exactly two
+      exits (WIP — the scheduler's alone — and intake), that error escaped `ensureWorkflowMergeBoundaryTask`,
+      the boundary-try loop above retried it four times as if it were transient, and the exhausted
+      loop landed on the `AUTO_MERGE_RETRY_FAILED:` park below: a merge failure written over a
+      lane-ownership fact, `status:"failed"`, retry budget burned, and no lane able to act on it.
+
+      So: request no merge, write nothing to `status`/`error`/`mergeRetries`, burn no budget, and
+      release nothing — the card stays ready-lane and status-null, which is precisely the state the
+      ready-lane release sweep admits, and it re-enters at its own graph pin when a slot frees. The
+      durable explanation is the boundary's own deduped History line; a second line here would be a
+      second writer for one fact.
+      */
+      if (mergeBoundary.seamDeferred) {
+        await persistTokenUsageBestEffort(deps.persistTokenUsage, live.id);
+        return true;
       }
       /*
       FNXC:WorkflowMerge 2026-08-20-00:50:

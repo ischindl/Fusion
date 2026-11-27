@@ -116,7 +116,6 @@ describe("an execution-lane reseed is not planning-stranded, even after the sche
         markGraphExecuteSelfRequeued: vi.fn(),
       } as unknown as Parameters<typeof reseedExhaustedTransientExecution>[0],
       task,
-      async () => REBOUND_COLUMN,
     );
 
     expect(reseeded).toBe(true);

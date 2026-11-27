@@ -10,10 +10,7 @@ import { executorLog } from "../logger.js";
 import { generateSyntheticRunId, type EngineRunContext } from "../util/run-audit.js";
 import { emitBoundedRunAudit } from "./emit-bounded-run-audit.js";
 import { isTaskWorkComplete } from "./task-predicates.js";
-import {
-  resolveReboundColumnFor,
-  resolveTerminalColumnsFor,
-} from "./lifecycle-columns.js";
+import {resolveTerminalColumnsFor, moveTaskToReboundLane} from "./lifecycle-columns.js";
 
 export type CompletionFinalizationDeps = {
   store: TaskStore;
@@ -69,17 +66,23 @@ export async function parkCompletedBlockedTask(
   post-await `liveTask` re-read. Taking either side alone loses the other — the
   literal comes back, or the stale snapshot does.
   */
-  const reboundColumn = await resolveReboundColumnFor(deps.store, task.id);
-  if (liveTask.column !== reboundColumn) {
-    await deps.store.moveTask(task.id, reboundColumn, {
-      preserveProgress: true,
-      preserveResumeState: true,
-      preserveWorktree: true,
-      moveSource: "engine",
-      lifecycleReason: "self-healing-stranded-recovery",
-      recoveryRehome: true,
-    });
-  }
+  /*
+  FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+  The already-there guard now lives inside `moveTaskToReboundLane`, which also refuses a destination
+  this card's lane may not reach. This site is the FN-7926 completed-but-blocked park: its card has
+  finished implementation and may be sitting in review, and `recoveryRehome` skips the workflow move
+  policies — the one option that previously let a completed review-lane card be deposited into the
+  ready lane. Retaining it in place is the right answer here: the park below still records why the
+  card is not advancing, and the review lane keeps owning its delivery.
+  */
+  await moveTaskToReboundLane(deps.store, task.id, {
+    preserveProgress: true,
+    preserveResumeState: true,
+    preserveWorktree: true,
+    moveSource: "engine",
+    lifecycleReason: "self-healing-stranded-recovery",
+    recoveryRehome: true,
+  });
   await deps.store.updateTask(task.id, {
     paused: true,
     pausedReason: COMPLETED_BLOCKED_PAUSE_REASON,

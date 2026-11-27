@@ -20,7 +20,7 @@ import {
 } from "../workflows/workflow-node-handlers.js";
 import { graphActiveContextKey } from "./task-predicates.js";
 import { WorkflowReviewService } from "../workflows/workflow-review-service.js";
-import { MERGE_BOUNDARY_UNPROVEN_VALUE } from "../workflows/workflow-merge-nodes.js";
+import { MERGE_BOUNDARY_UNPROVEN_VALUE, READY_LANE_MERGE_RETRY_VALUE } from "../workflows/workflow-merge-nodes.js";
 import { SESSION_CONTENTION_HOLD_VALUE } from "../workflows/workflow-graph-executor.js";
 import { isSessionContentionError } from "../errors/transient-error-patterns.js";
 import { mergeEffectiveSettings } from "../project/effective-settings.js";
@@ -284,6 +284,15 @@ export function createAuthoritativeWorkflowSeams(
         });
         /* FNXC:WorkflowMerge 2026-08-20-00:50: FN-9157 keeps the legacy seam terminal too; a retry cannot create missing boundary proof. */
         if (mergeBoundary.blocked) return { outcome: "failure", value: MERGE_BOUNDARY_UNPROVEN_VALUE };
+        /*
+        FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+        The legacy merge seam must read the deferral exactly as the graph-native primitive does: no
+        merge request, no terminal park, a named non-terminal value. Unreachable on the shipped
+        built-ins (no built-in puts a merge node in a column the graph moves into), but a custom v2
+        board can reach it, and a seam that ignored `seamDeferred` would request a merge from a lane
+        whose transition table refuses the handoff.
+        */
+        if (mergeBoundary.seamDeferred) return { outcome: "failure", value: READY_LANE_MERGE_RETRY_VALUE };
         const mergeTask = mergeBoundary.task;
         const missingImplementationProof = await deps.getWorkflowMergeImplementationProofFailure(mergeTask);
         if (missingImplementationProof) {

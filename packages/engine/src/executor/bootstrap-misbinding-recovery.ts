@@ -12,7 +12,7 @@ import {
 import { classifyTaskWorktree } from "../worktree/worktree-pool.js";
 import { formatError } from "../logger.js";
 import type { EngineRunContext, RunAuditor } from "../util/run-audit.js";
-import { resolveReboundColumnFor } from "./lifecycle-columns.js";
+import {moveTaskToReboundLane} from "./lifecycle-columns.js";
 
 export type BootstrapMisbindingRecoveryDeps = {
   rootDir: string;
@@ -77,7 +77,7 @@ export async function tryBootstrapMisbindingRecovery(
       pausedReason: null,
     });
     deps.markGraphExecuteSelfRequeued(task.id);
-    await deps.store.moveTask(task.id, await resolveReboundColumnFor(deps.store, task.id), { preserveResumeState: false, preserveWorktree: true });
+    await moveTaskToReboundLane(deps.store, task.id, { preserveResumeState: false, preserveWorktree: true });
     return true;
   } catch (error) {
     await deps.store.logEntry(task.id, `[recovery] bootstrap re-anchor failed; falling back to contamination safety path: ${formatError(error)}`, undefined, deps.getRunContextFor(task.id));

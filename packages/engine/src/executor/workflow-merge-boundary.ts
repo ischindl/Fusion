@@ -6,7 +6,13 @@
 import type { TaskDetail, TaskStore } from "@fusion/core";
 import { hasNonTerminalSteps } from "@fusion/core";
 import type { EngineRunContext } from "../util/run-audit.js";
-import { resolveCompleteColumnFor } from "./lifecycle-columns.js";
+import {
+  containmentLiveSignature,
+  shouldLogContainmentRefusal,
+} from "../execution/lifecycle-move.js";
+import { diagnosticSignature, logDiagnosticOnce } from "../util/durable-diagnostic-log.js";
+import { READY_LANE_MERGE_RETRY_VALUE } from "../workflows/workflow-merge-nodes.js";
+import { columnDeclaresHoldTrait, resolveCompleteColumnFor } from "./lifecycle-columns.js";
 
 export type WorkflowMergeBoundaryProof = {
   hasForeachStepExecute: boolean;
@@ -30,6 +36,15 @@ export type MergeBoundaryRecoveryEvidence = {
   missingInstanceIds: string[];
 };
 
+/** Why the boundary declined to move the card, and where it therefore stayed. */
+export type MergeBoundarySeamDeferred = {
+  reason: typeof READY_LANE_MERGE_RETRY_VALUE;
+  /** The ready (hold-trait) column the card is resting in. */
+  fromColumn: string;
+  /** The merge-class column the boundary would have moved it into. */
+  targetColumn: string;
+};
+
 export type WorkflowMergeBoundaryResult = {
   task: TaskDetail;
   blocked?: {
@@ -38,6 +53,15 @@ export type WorkflowMergeBoundaryResult = {
     missingInstanceCount: number;
     evidence: MergeBoundaryRecoveryEvidence;
   };
+  /*
+  FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+  NOT a `blocked` proof gap. `blocked` means "this card's implementation is unproven, and no retry
+  may manufacture the proof" (FN-9157) — it is operator-action terminal. `seamDeferred` means the
+  opposite: the card is fine, the WORK is proven, and only the lane crossing is missing an owner.
+  Callers must therefore not terminalize it, must not burn merge-retry budget on it, and must not
+  request a merge from the wrong lane.
+  */
+  seamDeferred?: MergeBoundarySeamDeferred;
 };
 
 export type WorkflowMergeBoundaryDeps = {
@@ -187,6 +211,42 @@ export async function ensureWorkflowMergeBoundaryTask(
     );
   }
   if (alreadyAtMergeColumn) return { task: live };
+  /*
+  FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+  THE READY LANE IS NOT THE MERGE BOUNDARY'S TO LEAVE.
+
+  This seam moved the card to the merge node's column with no lane check. From the ready (hold)
+  column the durable transition table permits exactly two destinations — WIP, and back to intake —
+  and the hold→WIP crossing is KTD-2's scheduler-only authority (`execution/hold-release.ts` is the
+  sole mover across it). A merge-class target is not a legal exit at all, so the store refused the
+  move with a bare `Invalid transition` (legacy table) or a typed transition rejection (workflow
+  table), and `routeGraphMergeFailureToRetry`'s boundary-try catch laundered that refusal into
+  `AUTO_MERGE_RETRY_FAILED` — a merge failure written over a lane-ownership fact.
+
+  The card got there because an automatic recovery rebound moved it there in the first place
+  (`moveTaskToReboundLane` now refuses that half). Once it is here, the honest disposition is: move
+  nothing, request no merge, and name the next mover — the ready-lane release, which re-enters the
+  card through its own graph pin when a slot frees.
+
+  The test is the live column's `hold` TRAIT, read from the card's own workflow: no column literal,
+  so a board that calls its ready lane `queued` or `backlog` is covered, and a board whose merge
+  node sits in a review lane is untouched.
+  */
+  if (await columnDeclaresHoldTrait(deps.store, live.id, live.column)) {
+    const seamDeferred: MergeBoundarySeamDeferred = {
+      reason: READY_LANE_MERGE_RETRY_VALUE,
+      fromColumn: live.column,
+      targetColumn,
+    };
+    const signature = containmentLiveSignature(live);
+    if (shouldLogContainmentRefusal(deps.store, live.id, `merge-boundary:${READY_LANE_MERGE_RETRY_VALUE}`, signature)) {
+      await logDiagnosticOnce(deps.store, live.id, {
+        action: `Workflow merge boundary deferred in '${live.column}' — the ready lane may be released only into implementation, so merge was not requested and nothing was moved; the ready-lane release owns the next attempt (${READY_LANE_MERGE_RETRY_VALUE})`,
+        dedupeKey: `lifecycle-containment:merge-boundary:${READY_LANE_MERGE_RETRY_VALUE}:${diagnosticSignature(signature)}`,
+      });
+    }
+    return { task: live, seamDeferred };
+  }
   const moveOptions = {
     preserveProgress: true,
     moveSource: "engine" as const,
@@ -201,6 +261,16 @@ export async function ensureWorkflowMergeBoundaryTask(
     await deps.store.logEntry(live.id, `Workflow merge boundary moved task to ${targetColumn} before requesting merge`, undefined, deps.getRunContextFor(live.id));
     return { task: moved ?? { ...live, column: targetColumn } };
   }
+  /*
+  FNXC:LifecycleContainment 2026-11-27-04:40 (RUFU-670):
+  THIS RAW COLUMN WRITE IS THE TRANSITION-TABLE BYPASS and must stay below the deferral above. A
+  store that exposes no `moveTask` (a duck-typed/legacy double) gets no lifecycle validation, no
+  `task:moved` event, and no occupancy rehome from this write, so the only reason it is still safe is
+  that every lane containment governs has already returned `seamDeferred`. Do not hoist it above
+  that gate and do not add a second write path above it: the refused `ready -> review/merge` hop would
+  then land on the merge door as a merge of a card no admission lane can release.
+  Pinned by "never falls back to the raw column write for the refused hop".
+  */
   await deps.store.updateTask(live.id, { column: targetColumn } as Partial<TaskDetail>, deps.getRunContextFor(live.id));
   await deps.store.logEntry(live.id, `Workflow merge boundary moved task to ${targetColumn} before requesting merge`, undefined, deps.getRunContextFor(live.id));
   return { task: { ...live, column: targetColumn } };

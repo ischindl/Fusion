@@ -175,7 +175,7 @@ import {
   runConfiguredCommand,
 } from "./configured-command.js";
 import { buildExecutionPrompt } from "./execution-prompt.js";
-import { resolveReboundColumnFor, resolveTerminalColumnsFor } from "./lifecycle-columns.js";
+import {resolveReboundColumnFor, resolveTerminalColumnsFor, moveTaskToReboundLane} from "./lifecycle-columns.js";
 import { recoverAbortedStepSessionInPlace } from "./recover-aborted-step-session.js";
 import { detectPendingReviewBlock } from "./pending-review-block.js";
 import { detectPseudoPause } from "./pseudo-pause.js";
@@ -531,23 +531,34 @@ export async function parkPreservedWorktreeObstacle(
   return true;
 }
 
+/**
+ * FNXC:RecoveryOwnership 2026-10-06-16:13:
+ * A planning lifecycle-lock transport failure is infrastructure, so it spends the ordinary recovery
+ * cadence before its exhaustion is escalated to a fenced reseed rather than parked as a defect.
+ *
+ * FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+ * The injected `resolveReboundColumnFor` parameter is GONE. This seam used to receive a destination
+ * resolver as an argument while the move itself bypassed containment; both halves now live behind
+ * `moveTaskToReboundLane`, which resolves the lane and asks whether that lane is a legal destination
+ * from the card's live column. Keeping the parameter would advertise a second destination authority —
+ * exactly the seam this change removed.
+ */
 export async function retryPlanningLifecycleLockTransportFailure(
   deps: Pick<RunImplementationDeps, "store" | "getRunContextFor" | "markGraphExecuteSelfRequeued">,
   task: Task,
   errorMessage: string,
-  resolveReboundColumnFor: (store: TaskStore, taskId: string) => Promise<string>,
 ): Promise<boolean> {
   const decision = computeRecoveryDecision({ recoveryRetryCount: task.recoveryRetryCount, nextRecoveryAt: task.nextRecoveryAt });
   if (!decision.shouldRetry) {
     /* FNXC:RecoveryOwnership 2026-10-06-16:13: Planning-lock transport exhaustion retains executor ownership; a fenced fresh-session reseed replaces the former generic failure fallthrough. */
-    return reseedExhaustedTransientExecution(deps, task, resolveReboundColumnFor);
+    return reseedExhaustedTransientExecution(deps, task);
   }
   const attempt = decision.nextState.recoveryRetryCount;
   const delay = formatDelay(decision.delayMs);
   await deps.store.logEntry(task.id, `Planning lifecycle lock transport failure (retry ${attempt}/${MAX_RECOVERY_RETRIES} in ${delay}): ${errorMessage}`, undefined, deps.getRunContextFor(task.id));
   await deps.store.updateTask(task.id, { recoveryRetryCount: attempt, nextRecoveryAt: decision.nextState.nextRecoveryAt });
   deps.markGraphExecuteSelfRequeued(task.id);
-  await deps.store.moveTask(task.id, await resolveReboundColumnFor(deps.store, task.id), { preserveProgress: true });
+  await moveTaskToReboundLane(deps.store, task.id, { preserveProgress: true });
   return true;
 }
 
@@ -557,11 +568,16 @@ export async function retryPlanningLifecycleLockTransportFailure(
  * retry cadence is spent. Fence the reset on the live row so an operator pause or a
  * newer session wins, then re-enter the current resolved execution lane with fresh
  * session and checkout metadata rather than parking recoverable work as failed.
+ *
+ * FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+ * Its third parameter, an injected `resolveReboundColumnFor`, is GONE. The destination is resolved by
+ * `moveTaskToReboundLane`, which also asks containment whether that destination is legal from the
+ * card's live column — so a caller can no longer steer a reseed into a lane the graph would refuse,
+ * which is how an approved card ended up in the ready lane with no legal way back to its merge door.
  */
 export async function reseedExhaustedTransientExecution(
   deps: Pick<RunImplementationDeps, "store" | "getRunContextFor" | "markGraphExecuteSelfRequeued">,
   task: Task,
-  resolveReboundColumnFor: (store: TaskStore, taskId: string) => Promise<string>,
 ): Promise<boolean> {
   let reseeded = false;
   await deps.store.updateTaskAtomic(task.id, (live) => {
@@ -598,7 +614,7 @@ export async function reseedExhaustedTransientExecution(
     deps.getRunContextFor(task.id),
   );
   deps.markGraphExecuteSelfRequeued(task.id);
-  await deps.store.moveTask(task.id, await resolveReboundColumnFor(deps.store, task.id), { preserveProgress: true });
+  await moveTaskToReboundLane(deps.store, task.id, { preserveProgress: true });
   return true;
 }
 
@@ -1354,7 +1370,7 @@ export async function runImplementation(
             deps.getRunContextFor(task.id),
           );
           deps.markGraphExecuteSelfRequeued(task.id);
-          await deps.store.moveTask(task.id, await resolveReboundColumnFor(deps.store, task.id), { preserveProgress: true });
+          await moveTaskToReboundLane(deps.store, task.id, { preserveProgress: true });
           executorLog.log(`✗ ${task.id} worktree liveness failed — requeued to todo (${nextRequeueCount}/${MAX_TASK_DONE_REQUEUE_RETRIES})`);
         } else {
           await deps.store.updateTask(task.id, {
@@ -2119,7 +2135,7 @@ export async function runImplementation(
             await deps.store.logEntry(task.id, `Waiting for shared workspace resource: ${errorMessage}`, undefined, deps.getRunContextFor(task.id));
             throw err;
           } else if (isPlanningLifecycleLockTransportFailure(err, errorMessage)) {
-            if (await retryPlanningLifecycleLockTransportFailure(deps, task, errorMessage, resolveReboundColumnFor)) return;
+            if (await retryPlanningLifecycleLockTransportFailure(deps, task, errorMessage)) return;
             throw err;
           } else if (isTransientError(errorMessage)) {
             const decision = computeRecoveryDecision({
@@ -2180,7 +2196,7 @@ export async function runImplementation(
                 ...(retainedWorktree ? {} : { worktree: null, branch: null, branchWriteOrigin: "engine" as const }),
               });
               deps.markGraphExecuteSelfRequeued(task.id);
-              await deps.store.moveTask(task.id, await resolveReboundColumnFor(deps.store, task.id), { preserveProgress: true });
+              await moveTaskToReboundLane(deps.store, task.id, { preserveProgress: true });
               stuckRequeue = null; // Prevent outer finally from re-processing
               return;
             }
@@ -2191,7 +2207,7 @@ export async function runImplementation(
             }
             const externallyBlocked = await parkExternalSessionObstacle(deps, task.id, errorMessage);
             if (!externallyBlocked) {
-              await reseedExhaustedTransientExecution(deps, task, resolveReboundColumnFor);
+              await reseedExhaustedTransientExecution(deps, task);
             }
             if (accumulatedStepTokenUsage) {
               await deps.persistTaskTokenUsage(task.id, accumulatedStepTokenUsage);
@@ -3571,7 +3587,7 @@ export async function runImplementation(
               await deps.store.updateTask(task.id, { worktree: null, branch: null, branchWriteOrigin: "engine" as const, baseCommitSha: null });
               await deps.persistTokenUsage(task.id);
               deps.markGraphExecuteSelfRequeued(task.id);
-              await deps.store.moveTask(task.id, await resolveReboundColumnFor(deps.store, task.id), { preserveProgress: true });
+              await moveTaskToReboundLane(deps.store, task.id, { preserveProgress: true });
               executorLog.log(silentMessage);
             } else if (refusalHandled) {
               return;
@@ -3599,7 +3615,7 @@ export async function runImplementation(
                   deps.getRunContextFor(task.id),
                 );
                 deps.markGraphExecuteSelfRequeued(task.id);
-                await deps.store.moveTask(task.id, await resolveReboundColumnFor(deps.store, task.id), { preserveProgress: true });
+                await moveTaskToReboundLane(deps.store, task.id, { preserveProgress: true });
                 executorLog.log(`✗ ${task.id} failed after ${MAX_TASK_DONE_SESSION_RETRIES} retries — requeued to todo (${nextRequeueCount}/${MAX_TASK_DONE_REQUEUE_RETRIES})`);
               } else {
                 await deps.store.updateTask(task.id, { status: "failed", error: errorMessage });
@@ -3859,7 +3875,7 @@ export async function runImplementation(
             sessionFile: null,
           });
           deps.markGraphExecuteSelfRequeued(task.id);
-          await deps.store.moveTask(task.id, await resolveReboundColumnFor(deps.store, task.id), { preserveResumeState: true });
+          await moveTaskToReboundLane(deps.store, task.id, { preserveResumeState: true });
           await deps.persistTokenUsage(task.id);
           return;
         }
@@ -4084,7 +4100,7 @@ export async function runImplementation(
               sessionFile: null,
             });
             deps.markGraphExecuteSelfRequeued(task.id);
-            await deps.store.moveTask(task.id, await resolveReboundColumnFor(deps.store, task.id), { preserveResumeState: true });
+            await moveTaskToReboundLane(deps.store, task.id, { preserveResumeState: true });
             return;
           }
 
@@ -4096,7 +4112,7 @@ export async function runImplementation(
           */
           executorLog.warn(`⚡ ${task.id} context-overflow requeue cadence exhausted (${MAX_RECOVERY_RETRIES} attempts); reseeding fresh session`);
           await deps.store.logEntry(task.id, "Context-overflow recovery cadence exhausted; reseeding a fresh execution session.", undefined, deps.getRunContextFor(task.id));
-          await reseedExhaustedTransientExecution(deps, task, resolveReboundColumnFor);
+          await reseedExhaustedTransientExecution(deps, task);
           return;
         // Contamination recovery lives in executor because branch cross-contamination
         // is surfaced here from task execution preflight; merger empty-cherry-pick
@@ -4269,7 +4285,7 @@ export async function runImplementation(
               // recovery paths in auto-recovery-handlers/contamination.ts,
               // tryBootstrapMisbindingRecovery, and self-healing reclaim.
               deps.markGraphExecuteSelfRequeued(task.id);
-              await deps.store.moveTask(task.id, await resolveReboundColumnFor(deps.store, task.id), { preserveResumeState: true, preserveWorktree: true });
+              await moveTaskToReboundLane(deps.store, task.id, { preserveResumeState: true, preserveWorktree: true });
               return;
             }
 
@@ -4482,7 +4498,7 @@ export async function runImplementation(
           await deps.store.logEntry(task.id, `Waiting for shared workspace resource: ${errorMessage}`, undefined, deps.getRunContextFor(task.id));
           throw err;
         } else if (isPlanningLifecycleLockTransportFailure(err, errorMessage)) {
-          if (await retryPlanningLifecycleLockTransportFailure(deps, task, errorMessage, resolveReboundColumnFor)) return;
+          if (await retryPlanningLifecycleLockTransportFailure(deps, task, errorMessage)) return;
           // Exhaustion falls through to the terminal failure path below.
         } else if (isTransientError(errorMessage)) {
           // Transient network/infrastructure error — use bounded recovery policy
@@ -4545,7 +4561,7 @@ export async function runImplementation(
               ...(retainedWorktree ? {} : { worktree: null, branch: null, branchWriteOrigin: "engine" as const }),
             });
             deps.markGraphExecuteSelfRequeued(task.id);
-            await deps.store.moveTask(task.id, await resolveReboundColumnFor(deps.store, task.id), { preserveProgress: true });
+            await moveTaskToReboundLane(deps.store, task.id, { preserveProgress: true });
             return;
           }
 
@@ -4554,7 +4570,7 @@ export async function runImplementation(
           await deps.store.logEntry(task.id, `Transient error retry cadence exhausted after ${MAX_RECOVERY_RETRIES} attempts: ${errorMessage}`, errorStack ?? errorDetail, deps.getRunContextFor(task.id));
           const externallyBlocked = await parkExternalSessionObstacle(deps, task.id, errorMessage);
           if (!externallyBlocked) {
-            await reseedExhaustedTransientExecution(deps, task, resolveReboundColumnFor);
+            await reseedExhaustedTransientExecution(deps, task);
           }
           await deps.persistTokenUsage(task.id);
           executorLog.log(`⚡ ${task.id} transient retries exhausted — execution reseed requested`);
@@ -4714,7 +4730,7 @@ export async function runImplementation(
                 deps.activeWorktrees.delete(task.id);
                 executingTaskLock.release(task.id, cleanupLease);
                 cleanupLockHeld = false;
-                await deps.store.moveTask(task.id, continuationReboundColumn, { preserveResumeState: true });
+                await moveTaskToReboundLane(deps.store, task.id, { preserveResumeState: true });
               } else {
                 deps.activeWorktrees.delete(task.id);
               }

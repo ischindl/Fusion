@@ -574,9 +574,28 @@ describe("Code review verdict enforcement - fn_task_update blocking", () => {
     expect(capturedSystemPrompt).toContain("allowFullSuite: true");
     expect(capturedSystemPrompt).toContain("Do not call `fn_workflow_select` to change the workflow of the task you are executing");
     expect(capturedSystemPrompt).toContain("The only exception is when the user explicitly requested a specific workflow for this task");
-    expect(capturedSystemPrompt).toContain("Implement required in-scope work directly here");
-    expect(capturedSystemPrompt).not.toContain("set the workflow on tasks you create");
-    expect(capturedSystemPrompt).toContain("Task-execution sessions structurally withhold `fn_task_create` and `fn_delegate_task`");
+    /*
+    FNXC:AgentPrompts 2026-11-27-05:30 (RUFU-670, repairing pre-existing drift from RUFU-267):
+    This assertion pair named the ENGINE's withheld-tools block as if it still sat in the serialized
+    system prompt. 12ab8913f7 ("RUFU-267: move volatile prompt state to a request tail for
+    byte-stable prompts") relocated that block to the per-request tail and made the prompt head
+    byte-stable for every session of a configuration, so two of the three literals here could no
+    longer be answered from `opts.systemPrompt`:
+      - "Implement required in-scope work directly here" → the shipped wording is
+        "...directly in this task", carried by the core completion-guidance block (asserted below).
+      - `not.toContain("set the workflow on tasks you create")` → CONTRADICTED BY DESIGN: the
+        available-tools routing clause now stays in the byte-stable head for every executor session,
+        and the withheld notice is appended later, in the request tail, instructing the model to
+        ignore the earlier wording (last write wins). `executor-prompt.test.ts` owns that contract
+        and asserts both halves, including the head-before-tail ordering, at the seam that decides
+        it. Asserting the opposite against the assembled prompt guarded nothing and could only fail.
+      - "Task-execution sessions structurally withhold ..." → tail-only; the same rule reaches the
+        head through the core completion-guidance sentence asserted below.
+    Both failures were red at HEAD aebafbc6f4 before this card touched the file; the earlier
+    assertion (workflow-routing language present) and everything after it are unchanged.
+    */
+    expect(capturedSystemPrompt).toContain("Implement required in-scope work directly in this task");
+    expect(capturedSystemPrompt).toContain("This task-execution session cannot create or delegate tasks");
   });
 
   // Note: The EXECUTOR_SYSTEM_PROMPT constant is tested indirectly via the buildExecutionPrompt test.
@@ -977,8 +996,16 @@ describe("fn_task_add_dep tool", () => {
     deriving the expectation from the code under test makes the assertion agree with
     whatever the resolver happens to return, which is how a broken rebound target would
     slip through. Per-workflow resolution itself is covered by replan-target's own tests.
+
+    FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+    The destination is now reached through `moveTaskToReboundLane`, which resolves the rebound target,
+    asks containment whether that destination is legal from the card's live column, and only then
+    calls `store.moveTask(id, reboundColumn, options)`. Dep-abort cleanup passes no per-move options,
+    so the store sees a third positional argument whose value is `undefined` — recorded here because
+    this assertion names the concrete call, and an arity the seam does not have would otherwise look
+    like a second regression. The resolved value itself is unchanged: still `todo`.
     */
-    expect(store.moveTask).toHaveBeenCalledWith("FN-DEP", "todo");
+    expect(store.moveTask).toHaveBeenCalledWith("FN-DEP", "todo", undefined);
     // And explicitly NOT the retired legacy planner id.
     expect(store.moveTask).not.toHaveBeenCalledWith("FN-DEP", "triage");
 

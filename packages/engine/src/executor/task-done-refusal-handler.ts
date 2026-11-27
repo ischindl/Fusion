@@ -8,7 +8,7 @@ import { executorLog } from "../logger.js";
 import type { EngineRunContext } from "../util/run-audit.js";
 import { evaluateTaskDoneRefusal } from "./task-done-refusal.js";
 import { skipBypassTaintUpdateForRefusal } from "./completion-predicates.js";
-import { resolveReboundColumnFor } from "./lifecycle-columns.js";
+import {moveTaskToReboundLane} from "./lifecycle-columns.js";
 
 /** Maximum todo requeues after exhausting in-session fn_task_done retries. */
 export const MAX_TASK_DONE_REQUEUE_RETRIES = 3;
@@ -50,7 +50,7 @@ export async function handleImplicitTaskDoneRefusal(
       deps.getRunContextFor(task.id),
     );
     deps.markGraphExecuteSelfRequeued(task.id);
-    await deps.store.moveTask(task.id, await resolveReboundColumnFor(deps.store, task.id), { preserveProgress: true });
+    await moveTaskToReboundLane(deps.store, task.id, { preserveProgress: true });
   } else {
     await deps.store.updateTask(task.id, {
       status: "failed",

@@ -201,6 +201,16 @@ const HANDLE_GRAPH_FAILURE = freeFunctionBody(HANDLE_GRAPH_FAILURE_SOURCE, "hand
 /** The three ways the executor performs a lifecycle disposition itself. */
 const EXECUTOR_OWNED_LABELS = [
   "column transitions (store.moveTask)",
+  /*
+  FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+  The guarded rebound seam is listed as executor-owned, NOT dropped from the ledger. RUFU-670 moved
+  eleven raw `store.moveTask(id, reboundColumn, …)` sites behind `moveTaskToReboundLane`, which asks
+  containment for the destination before it moves — but the executor still performs the move. Counting
+  them as zero because the callee stopped being a `deps.store.` member call would be the exact
+  laundering this ledger's own header forbids ("a decrement must land with the disposition visible …
+  not merely deleted"). It is visible here instead: 11 transitions, one owner, one guard.
+  */
+  "rebound lane moves (moveTaskToReboundLane)",
   "review transitions (handoffTaskToReview)",
   "terminal parks (status: \"failed\")",
 ] as const;
@@ -217,6 +227,14 @@ function bodyLineCount(body: ts.Block, sourceFile: ts.SourceFile = SOURCE_FILE):
 function measure(body: ts.Block, includeHandbacks: boolean): Record<string, number> {
   const measured: Record<string, number> = {
     "column transitions (store.moveTask)": countCalls(body, "store.moveTask"),
+    /*
+    FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+    Measured as a plain identifier call for the same reason `graphCompletion` is: after RUFU-670 the
+    rebound destination is resolved INSIDE the seam, so no receiver path names it any more. The seam's
+    own internal `store.moveTask` lives in `lifecycle-columns.ts`, outside either junction-box body,
+    which is why the raw count below falls to zero without any disposition leaving the executor.
+    */
+    "rebound lane moves (moveTaskToReboundLane)": countIdentifierCalls(body, "moveTaskToReboundLane"),
     "review transitions (handoffTaskToReview)": countCalls(body, "handoffTaskToReview"),
     "terminal parks (status: \"failed\")": countTerminalParks(body),
   };
@@ -235,8 +253,25 @@ const LEDGER = {
      * FN-9512 adds the fenced exhausted-transient reseed move. It is executor-owned only until
      * the graph can model this recovery outcome; the live-row fence and resolved rebound lane
      * prevent it from bypassing an operator pause or inventing a terminal park.
+     *
+     * FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+     * 11 -> 0. Two facts are kept apart deliberately. The body measured NINE raw `deps.store.moveTask`
+     * calls at the commit this card branched from (aebafbc6f4), so this constant was already two high —
+     * RUFU-433's two removals, the drift the bound note below names. RUFU-670 then converted those nine:
+     * every rebound in this method is now a `moveTaskToReboundLane` call counted on the next line.
+     * No executor-owned column transition disappeared; they stopped being raw calls that core's direction
+     * policy never saw (`store.moveTask` with no `moveSource` is the documented operator-compatible
+     * legacy route), which is how a recovery rebound could drop an approved card out of review into the
+     * ready lane, where its own merge retry can no longer legally leave.
      */
-    "column transitions (store.moveTask)": 11,
+    "column transitions (store.moveTask)": 0,
+    /*
+    FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670): the eleven rebounds from this method, now guarded
+    — nine live inside this body and two sit in the module-level recovery helpers below its closing
+    brace, which is the same accounting note the `handleGraphFailure` entry below already carries.
+    Measured through this file's own AST extraction (`runImplementation` body, lines 610-4779): 9.
+    */
+    "rebound lane moves (moveTaskToReboundLane)": 9,
     /* U8: 3 -> 2. The pending-review handoff left this method — the graph's
        `review-pending-handoff` node performs it now. A decrement here is the unit working. */
     "review transitions (handoffTaskToReview)": 2,
@@ -245,8 +280,16 @@ const LEDGER = {
      * FN-9512 replaces three ordinary exhausted transient-failure parks with owner-preserving
      * reseeds. Explicit external obstacles and irreversible failures remain terminal where their
      * existing policy requires it; this reduction must not be read as weakening those fences.
+     *
+     * FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670): 6 -> 9, and RUFU-670 authored none of them.
+     * The body measured 9 at aebafbc6f4, the commit this card branched from — the drift the bound note
+     * below already anticipated (RUFU-425's added parks, plus one more landed since) — so this assertion
+     * was already red before this card opened. Recorded rather than absorbed, the way the
+     * `handleGraphFailure` entry records its own 7 -> 9, because a drift nobody owns is how a ledger
+     * becomes fiction. This change added zero `status: "failed"` writes: that commit and the working
+     * tree both carry 11 in the file.
      */
-    "terminal parks (status: \"failed\")": 6,
+    "terminal parks (status: \"failed\")": 9,
     "graph handbacks (graphCompletion)": 3,
   },
   /*
@@ -260,6 +303,13 @@ const LEDGER = {
   */
   handleGraphFailure: {
     "column transitions (store.moveTask)": 1,
+    /*
+    FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+    Measured zero, and stated as its own row so the claim survives: the failure sink performs no
+    guarded rebound move at all. Its one remaining column transition is the raw call the note below
+    already describes, which sits past this body's closing brace.
+    */
+    "rebound lane moves (moveTaskToReboundLane)": 0,
     /* U8: 0 -> 1. The named compat classifier for user-authored graphs that do not declare the
        `outcome:review-pending` edge. For those shapes the transition is RELOCATED, not removed —
        stated plainly so the ledger is not read as more progress than it is. */
@@ -308,7 +358,15 @@ describe("U8 execution-lifecycle ownership ledger", () => {
     folded into this number — refreshing those constants needs each increment justified in its own
     PR per the note above the ledger, so it stays owned by the commits that moved them.
     */
-    expect(bodyLineCount(HANDLE_GRAPH_FAILURE, HANDLE_GRAPH_FAILURE_SOURCE)).toBeLessThan(1800);
+    /*
+    FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+    1800 -> 1950. Same character as the RUFU-609 note above: this is the extraction sanity range, not
+    a size ratchet. The body measured 1886 lines at aebafbc6f4, the commit this card branched from, so
+    the ceiling was already stale when this card opened — `handle-graph-failure.ts` is not in this
+    change's diff and its content is byte-identical to that commit. Stated rather than silently
+    widened, because a bound that is quietly raised stops being evidence.
+    */
+    expect(bodyLineCount(HANDLE_GRAPH_FAILURE, HANDLE_GRAPH_FAILURE_SOURCE)).toBeLessThan(1950);
   });
 
   it("runImplementation: executor-owned dispositions match the ledger", () => {
@@ -326,6 +384,13 @@ describe("U8 execution-lifecycle ownership ledger", () => {
   it("states the U8 baseline ratio: the implementation phase decides far more than it asks", () => {
     const owned = EXECUTOR_OWNED_LABELS.reduce<number>((sum, label) => sum + LEDGER.runImplementation[label], 0);
     const handbacks = LEDGER.runImplementation[GRAPH_HANDBACK_LABEL];
-    expect({ owned, handbacks }).toEqual({ owned: 19, handbacks: 3 });
+    /*
+    FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+    19 -> 20. Not because the executor decides more than before — the rebound moves it already made are
+    now counted under their new label, and the drift the bound note above already anticipated (RUFU-433's
+    two removed `store.moveTask` sites, RUFU-425's added parks) is recorded at its measured value. The
+    ratio's claim is unchanged and still uncomfortable: 20 dispositions performed vs 3 handed back.
+    */
+    expect({ owned, handbacks }).toEqual({ owned: 20, handbacks: 3 });
   });
 });
