@@ -30,13 +30,24 @@ function makeTask(overrides: Partial<Task> = {}): Task {
 }
 
 function taskWithRunningWorkflowStep(overrides: Partial<Task> = {}): Task {
+  /*
+  FNXC:CapacityProofOrBound 2026-11-27-23:02 (RUFU-616):
+  This fixture is the shared factory behind every "a pending gate means the agent is active" case in
+  this file, and it used to say `{ status: "pending", startedAt: "2026-07-16T00:00:00.000Z" }` with no
+  `leaseOwner` — a fixed date that grows staler every day the suite runs, and nobody who owns the
+  lease. That shape was accepted only because the capacity arm read the status word alone; the arm now
+  asks what a review-gate lease actually is (owner + `startedAt` inside `PLAN_REVIEW_LEASE_STALENESS_MS`,
+  the same floor `classifyReviewLease` applies), so the fixture states that instead of asserting the bug.
+  `startedAt` is derived per call rather than hardcoded, so the case cannot rot again.
+  */
   return makeTask({
     enabledWorkflowSteps: ["plan-review"],
     workflowStepResults: [{
       workflowStepId: "plan-review",
       workflowStepName: "Plan Review",
       status: "pending",
-      startedAt: "2026-07-16T00:00:00.000Z",
+      leaseOwner: "run-plan-review-fixture",
+      startedAt: new Date(Date.now() - 60_000).toISOString(),
     }],
     ...overrides,
   });

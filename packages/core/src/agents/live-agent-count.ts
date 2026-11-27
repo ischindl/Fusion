@@ -3,6 +3,7 @@ import type { TraitFlags } from "../workflows/trait-types.js";
 import type { Task } from "../types.js";
 import type { WorkflowIr } from "../workflows/workflow-ir-types.js";
 import { columnHasFlag } from "../workflows/workflow-lifecycle-traits.js";
+import { classifyReviewLease, PLAN_REVIEW_LEASE_STALENESS_MS } from "../workflows/workflow-step-results.js";
 import { isOperatorClosureDisposition, isTaskExternallyBlocked } from "../tasks/task-external-block.js";
 
 export type RunningAgentCountSource = (projectIds: readonly string[]) => Promise<Record<string, number>> | Record<string, number>;
@@ -173,9 +174,36 @@ workflow-step-result lease (U3/KTD-4; FN-8492 fails orphaned leases, so pending 
 Without counting it, an In Review column with one MERGING task and one live CODE REVIEW task
 showed 1/2 processing, and admission under-counted the live reviewer. A pending lease on an
 unpaused, non-terminal row counts as Running everywhere the shared predicate is used.
+
+FNXC:CapacityProofOrBound 2026-11-27-23:02 (RUFU-616):
+`pending ≈ live` was only true while FN-8492 could always rewrite an orphan, and it never was.
+The arm asked for the STATUS word alone, so any `pending` row — ownerless, undated, or written
+weeks ago — held a `maxConcurrent` slot forever, which is the same leak `FNXC:CapacitySlotLeak
+2026-09-19-04:07` closed for the planning arm. Measured on this host at 22:46Z: `claimed` was
+pinned at the cap while `processingCount` was 0 and no session existed to be behind the claim.
+
+The arm now asks the question the review-gate lease protocol already answers, through
+`classifyReviewLease` and its `PLAN_REVIEW_LEASE_STALENESS_MS` floor: owner + `startedAt` inside
+the floor → a live gate (`adopt`); past the floor, ownerless, or undated → `reclaim`, i.e. a
+dead lease that consumes nothing. The floor is reused, not re-declared — a second number here
+would be a second opinion about the same lease.
+
+`localNode` is deliberately NOT passed. The pre-boot narrowing (a lease stamped with THIS node
+whose `startedAt` predates this process is provably dead immediately) needs cluster identity that
+this pure core predicate does not have; engine callers that own it keep it. Without it a dead
+local lease is de-counted after the floor instead of instantly, which is the conservative
+half of the trade — a slot held 15 minutes too long, never one released from a live reviewer.
 */
-function hasLiveWorkflowStepLease(task: RunningAgentTaskShape): boolean {
-  return task.workflowStepResults?.some((result) => result.status === "pending") === true;
+function hasLiveWorkflowStepLease(task: RunningAgentTaskShape, now: number): boolean {
+  const results = task.workflowStepResults;
+  if (!results) return false;
+  for (const result of results) {
+    if (result.status !== "pending") continue;
+    if (classifyReviewLease(results, result.workflowStepId, now, PLAN_REVIEW_LEASE_STALENESS_MS).kind === "adopt") {
+      return true;
+    }
+  }
+  return false;
 }
 
 /*
@@ -254,8 +282,22 @@ Full rationale at the first marker of this name above (enrichRunningAgentTaskSha
 legacy-id literals are the flag-less fallback the enrichers exist to remove; converting here would
 guess, and a wrong guess under-reports the queued total. Fix at the CALLER by passing flags/IR.
 */
-export function isRunningAgentTask(task: RunningAgentTaskShape): boolean {
-  if (terminalKind(task) !== "none") return false;
+/*
+FNXC:CapacityProofOrBound 2026-11-27-23:02 (RUFU-616):
+This function is now the SINGLE authority for why a row holds a running-agent slot, and
+{@link isRunningAgentTask} is a projection over it. The two used to be one boolean whose arms
+could only answer yes/no, so when the board froze at `claimed == maxConcurrent` with
+`processingCount == 0` nothing could name the holder — the operator had a count and no cause
+(RUFU-372 built exactly this vocabulary for the WIP side). Each arm now returns its own name, so
+the audit row, the card's History line and this predicate quote one measurement instead of three
+interpretations. The `[]` return is a verdict, not an absence of information: an empty list is how
+a released slot is recorded.
+*/
+export function runningAgentTaskHoldReasons(
+  task: RunningAgentTaskShape,
+  now: number = Date.now(),
+): RunningAgentHoldReason[] {
+  if (terminalKind(task) !== "none") return [];
   /*
   FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
   A terminal-until-human park releases its slot, and it must be answered BEFORE the FN-209 arm below,
@@ -274,7 +316,7 @@ export function isRunningAgentTask(task: RunningAgentTaskShape): boolean {
   done still holding one of two slots with its working copy long gone; on a shared branch group that is a
   leak the group has no other way to close.
   */
-  if (isOperatorClosureDisposition(task)) return false;
+  if (isOperatorClosureDisposition(task)) return [];
   /*
   FNXC:ExternalBlock 2026-08-28-04:01:
   A non-terminal external block deliberately remains a capacity holder even though its durable
@@ -303,10 +345,10 @@ export function isRunningAgentTask(task: RunningAgentTaskShape): boolean {
   for a blocked card rather than falling through to the liveness arms — Retry resumes into the
   checkout, not into a step lease, so nothing else about the row can change this verdict.
   */
-  if (isTaskExternallyBlocked(task)) return task.checkoutProvenEmpty !== true;
-  if (task.paused || task.userPaused) return false;
+  if (isTaskExternallyBlocked(task)) return task.checkoutProvenEmpty === true ? [] : ["external-block"];
+  if (task.paused || task.userPaused) return [];
   // Rationale for excluding a dead park lives at `isFailedWipPark`, the single spelling.
-  if (isFailedWipPark(task)) return false;
+  if (isFailedWipPark(task)) return [];
   /*
   FNXC:CapacitySlotLeak 2026-09-19-04:07:
   Requisito (relato do operador): "um card sem sessão viva não pode segurar vaga de capacidade; caso
@@ -334,15 +376,72 @@ export function isRunningAgentTask(task: RunningAgentTaskShape): boolean {
   counting here and this node may admit one extra agent for the project; the durable status repair
   still clears the row later. That is strictly better than the whole board freezing for hours.
   */
-  if (task.status === "planning") return task.planningIsLive !== false;
+  if (task.status === "planning") {
+    if (task.planningIsLive === false) return [];
+    /*
+    FNXC:CapacityProofOrBound 2026-11-27-23:02 (RUFU-616):
+    `undefined` is the flag-less legacy path (dashboard footer, CLI, the synchronous semaphore leak
+    valve) and keeps today's count; it is labelled `planning-no-proof` rather than folded in with a
+    probe-confirmed claim, because the label is what tells an operator that the holder is a durable
+    row that this process cannot see, not a planner it watched start.
+    */
+    return [task.planningIsLive === true ? "planning-live-probe" : "planning-no-proof"];
+  }
   // Review statuses are not globally live: a stale status in intake/WIP must not consume capacity.
   if (ACTIVE_IN_REVIEW_AGENT_STATUSES.has(String(task.status ?? ""))) {
-    return task.columnIsReviewOrMerge ?? task.column === "in-review";
+    /*
+    FNXC:CapacityProofOrBound 2026-11-27-23:02 (RUFU-616) — INVARIANT VERDICT, behaviour unchanged:
+    This arm is lane membership, not liveness proof, and it stays that way on purpose. What protects
+    the resource here is that the statuses it accepts (`merging`, `merging-pr`, review-pipeline
+    statuses) are written by a lane that owns a durable artifact for their whole duration — the merge
+    queue entry or the hosted-gate check — and each of those has its own bounded reclaim owner
+    (FN-9304 absent-branch reconciliation, FN-8492 orphaned pending results, the merger's own retry
+    budget). A status with neither a durable artifact nor a reclaim owner would be the leak class this
+    card removes; this one has both, so it needs no new age bound.
+    */
+    return (task.columnIsReviewOrMerge ?? task.column === "in-review") ? ["review-merge-lane"] : [];
   }
   // A live gate-session lease (pending step result) is Running even with a null status.
-  if (hasLiveWorkflowStepLease(task)) return true;
+  if (hasLiveWorkflowStepLease(task, now)) return ["pending-workflow-step-lease"];
+  /*
+  FNXC:CapacityProofOrBound 2026-11-27-23:02 (RUFU-616) — INVARIANT VERDICT, behaviour unchanged:
+  WIP-column membership also stays a membership arm, and the bound that makes it honest is upstream
+  rather than inside this predicate: entering the WIP column is an in-transaction capacity
+  arbitration (`countActiveInCapacitySlot*Impl` over this same predicate) that a card can only win by
+  having a dispatch claim granted, and leaving it is owned by the release sweep. Narrowing this arm
+  further is the change the `isFailedWipPark` header already declines — "adopting it wholesale would
+  be a much larger scheduling change" — and RUFU-616's measured holders were a planning claim and a
+  dead gate lease, never a WIP row, so this arm is recorded as not-in-question rather than edited to
+  satisfy the generalisation.
+  */
   const isWip = task.columnCountsTowardWip ?? task.column === LEGACY_WIP_COLUMN_ID;
-  return isWip;
+  return isWip ? ["wip-column-membership"] : [];
+}
+
+/**
+ * Why a row consumes a running-agent slot, in the fixed vocabulary Steps 1/4/6 of RUFU-616 share.
+ * Empty means the row holds nothing: released, terminal, paused, failed debris, or a claim whose
+ * proof is missing and whose age bound has passed. Values are stable identifiers destined for
+ * `task:plan-admission-throttled` metadata, so renaming one is an audit-contract change.
+ */
+export type RunningAgentHoldReason =
+  | "planning-live-probe"
+  | "planning-no-proof"
+  | "pending-workflow-step-lease"
+  | "review-merge-lane"
+  | "wip-column-membership"
+  | "external-block";
+
+/**
+ * Returns true only for a live, unpaused top-level agent. A projection over
+ * {@link runningAgentTaskHoldReasons}: one ladder decides, this answers, so a caller that only
+ * needs the number can never disagree with the caller that wants the reason.
+ *
+ * `now` is injectable for tests. Never pass this function straight to `Array.prototype.filter`
+ * — the callback's second argument would arrive as the array index and be read as a clock.
+ */
+export function isRunningAgentTask(task: RunningAgentTaskShape, now: number = Date.now()): boolean {
+  return runningAgentTaskHoldReasons(task, now).length > 0;
 }
 
 /** Exact footer waiting membership: unpaused, non-terminal intake/hold work that is not live. */
@@ -360,7 +459,14 @@ export function isWaitingAgentTask(task: RunningAgentTaskShape): boolean {
 }
 
 export function countRunningAgentTasks(tasks: readonly RunningAgentTaskShape[]): number {
-  return tasks.filter(isRunningAgentTask).length;
+  /*
+  FNXC:CapacityProofOrBound 2026-11-27-23:02 (RUFU-616):
+  The clock is sampled ONCE for the whole list. Reading `Date.now()` per row made the verdict of a
+  row sitting on the staleness floor depend on how long the rows before it took to classify, and it
+  meant two callers counting the same list at the same instant could disagree about the cap.
+  */
+  const now = Date.now();
+  return tasks.filter((task) => isRunningAgentTask(task, now)).length;
 }
 
 export function deriveRunningAgentCounts(perProject: Record<string, number>): RunningAgentCounts {

@@ -6,10 +6,12 @@ import {
   isFailedWipPark,
   isRunningAgentTask,
   isWaitingAgentTask,
+  runningAgentTaskHoldReasons,
 } from "../agents/live-agent-count.js";
-import { isFailedWipPark as isFailedWipParkGate, isRunningAgentTask as isRunningAgentTaskGate } from "../index.gate.js";
-import { isFailedWipPark as isFailedWipParkFull } from "../index.js";
-import type { RunningAgentTaskShape } from "../agents/live-agent-count.js";
+import { isFailedWipPark as isFailedWipParkGate, isRunningAgentTask as isRunningAgentTaskGate, runningAgentTaskHoldReasons as runningAgentTaskHoldReasonsGate } from "../index.gate.js";
+import { isFailedWipPark as isFailedWipParkFull, runningAgentTaskHoldReasons as runningAgentTaskHoldReasonsFull } from "../index.js";
+import { PLAN_REVIEW_LEASE_STALENESS_MS } from "../workflows/workflow-step-results.js";
+import type { RunningAgentTaskShape, RunningAgentHoldReason } from "../agents/live-agent-count.js";
 
 function task(overrides: Partial<RunningAgentTaskShape> & Pick<RunningAgentTaskShape, "column">): RunningAgentTaskShape {
   return { columnTerminalKind: "none", ...overrides };
@@ -188,24 +190,90 @@ describe("live agent count predicates", () => {
     expect(isRunningAgentTask(task({ column: "working", columnCountsTowardWip: true, columnTerminalKind: "none" }))).toBe(true);
   });
 
-  it("counts a live pending workflow-step gate lease as running in any non-terminal lane", () => {
-    const pendingCodeReview = [{ workflowStepId: "code-review", workflowStepName: "Code Review", status: "pending" as const, startedAt: "2026-07-22T05:00:00.000Z" }];
+ it("counts a live pending workflow-step gate lease as running in any non-terminal lane", () => {
+    /*
+    FNXC:CapacityProofOrBound 2026-11-27-23:02 (RUFU-616):
+    This fixture used to be `{ status: "pending", startedAt: "2026-07-22T05:00:00.000Z" }` with no
+    `leaseOwner` — a fixed date four months stale and nobody who claimed it. Under the old arm that
+    counted as a live reviewer forever, which is the leak; the case was therefore asserting the bug
+    while naming itself "live". It now states the two facts that make a gate lease live — an owner and
+    a `startedAt` inside the staleness floor — against an injected clock, so the assertion is about the
+    lease protocol and not about the wall clock on the machine running the test.
+    */
+    const now = Date.parse("2026-11-27T23:00:00.000Z");
+    const fresh = new Date(now - 60_000).toISOString();
+    const stale = new Date(now - PLAN_REVIEW_LEASE_STALENESS_MS - 60_000).toISOString();
+    const lease = (overrides: Record<string, unknown> = {}) => [
+      { workflowStepId: "code-review", workflowStepName: "Code Review", status: "pending" as const, leaseOwner: "run-code-review-1", startedAt: fresh, ...overrides },
+    ];
+    const pendingCodeReview = lease();
     // In Review: MERGING task + live CODE REVIEW gate must both count (was 1/2).
-    expect(isRunningAgentTask(task({ column: "in-review", columnIsReviewOrMerge: true, workflowStepResults: pendingCodeReview }))).toBe(true);
+    expect(isRunningAgentTask(task({ column: "in-review", columnIsReviewOrMerge: true, workflowStepResults: pendingCodeReview }), now)).toBe(true);
     // Planning-lane gate (plan-review) with status cleared to null also counts.
-    const pendingPlanReview = [{ workflowStepId: "plan-review", workflowStepName: "Plan Review", status: "pending" as const, startedAt: "2026-07-22T05:00:00.000Z" }];
-    expect(isRunningAgentTask(task({ column: "todo", columnIsIntakeOrHold: true, workflowStepResults: pendingPlanReview }))).toBe(true);
+    const pendingPlanReview = [{ workflowStepId: "plan-review", workflowStepName: "Plan Review", status: "pending" as const, leaseOwner: "run-plan-review-1", startedAt: fresh }];
+    expect(isRunningAgentTask(task({ column: "todo", columnIsIntakeOrHold: true, workflowStepResults: pendingPlanReview }), now)).toBe(true);
     // A running gate is never Waiting.
     expect(isWaitingAgentTask(task({ column: "todo", columnIsIntakeOrHold: true, workflowStepResults: pendingPlanReview }))).toBe(false);
     // Pause and terminal columns still dominate.
-    expect(isRunningAgentTask(task({ column: "in-review", columnIsReviewOrMerge: true, workflowStepResults: pendingCodeReview, paused: true }))).toBe(false);
-    expect(isRunningAgentTask(task({ column: "in-review", columnIsReviewOrMerge: true, workflowStepResults: pendingCodeReview, userPaused: true }))).toBe(false);
-    expect(isRunningAgentTask(task({ column: "done", columnTerminalKind: "complete", workflowStepResults: pendingCodeReview }))).toBe(false);
+    expect(isRunningAgentTask(task({ column: "in-review", columnIsReviewOrMerge: true, workflowStepResults: pendingCodeReview, paused: true }), now)).toBe(false);
+    expect(isRunningAgentTask(task({ column: "in-review", columnIsReviewOrMerge: true, workflowStepResults: pendingCodeReview, userPaused: true }), now)).toBe(false);
+    expect(isRunningAgentTask(task({ column: "done", columnTerminalKind: "complete", workflowStepResults: pendingCodeReview }), now)).toBe(false);
+    /*
+    A `pending` row is only a lease while someone holds it inside the floor. These three shapes are the
+    claim-left-behind class RUFU-616 measured: the reviewer died and left the word behind.
+    */
+    const aged = lease({ startedAt: stale });
+    expect(isRunningAgentTask(task({ column: "in-review", columnIsReviewOrMerge: true, workflowStepResults: aged }), now)).toBe(false);
+    expect(isRunningAgentTask(task({ column: "in-review", columnIsReviewOrMerge: true, workflowStepResults: lease({ leaseOwner: undefined }) }), now)).toBe(false);
+    expect(isRunningAgentTask(task({ column: "in-review", columnIsReviewOrMerge: true, workflowStepResults: lease({ startedAt: undefined }) }), now)).toBe(false);
     // Terminal step records are not live leases.
     const passed = [{ workflowStepId: "code-review", workflowStepName: "Code Review", status: "passed" as const, completedAt: "2026-07-22T05:10:00.000Z" }];
-    expect(isRunningAgentTask(task({ column: "in-review", columnIsReviewOrMerge: true, workflowStepResults: passed }))).toBe(false);
+    expect(isRunningAgentTask(task({ column: "in-review", columnIsReviewOrMerge: true, workflowStepResults: passed }), now)).toBe(false);
     const failed = [{ workflowStepId: "code-review", workflowStepName: "Code Review", status: "failed" as const, completedAt: "2026-07-22T05:10:00.000Z" }];
-    expect(isRunningAgentTask(task({ column: "in-review", columnIsReviewOrMerge: true, workflowStepResults: failed }))).toBe(false);
+    expect(isRunningAgentTask(task({ column: "in-review", columnIsReviewOrMerge: true, workflowStepResults: failed }), now)).toBe(false);
+    /*
+    FNXC:CapacityProofOrBound 2026-11-27-23:02 (RUFU-616): barrel parity.
+    The `engine-core` merge-gate vitest project resolves `@fusion/core` to the REDUCED gate barrel, so
+    an export added to `index.ts` but not to `index.gate.ts` is `undefined` inside the gate while lint,
+    typecheck and build all stay green. Importing the classifier from both barrels and asserting they
+    are the same function is the only cheap check that catches that drift.
+    */
+    expect(runningAgentTaskHoldReasonsGate).toBeDefined();
+    expect(runningAgentTaskHoldReasonsGate).toBe(runningAgentTaskHoldReasonsFull);
+    expect(runningAgentTaskHoldReasonsGate(task({ column: "in-progress", columnCountsTowardWip: true }), now)).toEqual(["wip-column-membership"]);
+  });
+
+  it("names the holding arm, and the boolean is never louder than the classifier", () => {
+    /*
+    FNXC:CapacityProofOrBound 2026-11-27-23:02 (RUFU-616):
+    `isRunningAgentTask` is a projection over `runningAgentTaskHoldReasons`, and the audit vocabulary
+    is only trustworthy while the two cannot disagree. This table is the drift guard: every shape gets
+    both answers, and the assertion pins `reasons.length > 0 === isRunningAgentTask` on all of them.
+    */
+    const now = Date.parse("2026-11-27T23:00:00.000Z");
+    const fresh = new Date(now - 60_000).toISOString();
+    const cases: Array<{ shape: ReturnType<typeof task>; expected: RunningAgentHoldReason[] }> = [
+      { shape: task({ column: "todo", status: "planning", planningIsLive: true }), expected: ["planning-live-probe"] },
+      { shape: task({ column: "todo", status: "planning" }), expected: ["planning-no-proof"] },
+      { shape: task({ column: "todo", status: "planning", planningIsLive: false }), expected: [] },
+      {
+        shape: task({
+          column: "in-review",
+          columnIsReviewOrMerge: true,
+          workflowStepResults: [{ workflowStepId: "code-review", workflowStepName: "Code Review", status: "pending", leaseOwner: "run-1", startedAt: fresh }],
+        }),
+        expected: ["pending-workflow-step-lease"],
+      },
+      { shape: task({ column: "in-review", columnIsReviewOrMerge: true, status: "merging" }), expected: ["review-merge-lane"] },
+      { shape: task({ column: "in-progress", columnCountsTowardWip: true }), expected: ["wip-column-membership"] },
+      { shape: task({ column: "in-progress", columnCountsTowardWip: true, status: "failed" }), expected: [] },
+      { shape: task({ column: "todo", paused: true, status: "planning", planningIsLive: true }), expected: [] },
+    ];
+    for (const { shape, expected } of cases) {
+      const reasons = runningAgentTaskHoldReasons(shape, now);
+      expect(reasons).toEqual(expected);
+      expect(reasons.length > 0).toBe(isRunningAgentTask(shape, now));
+    }
   });
 
   it("enriches terminal, waiting, and WIP traits from board flags", () => {

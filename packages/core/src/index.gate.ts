@@ -942,6 +942,8 @@ export {
   type FailedWipParkShape,
   isWaitingAgentTask,
   countRunningAgentTasks,
+  runningAgentTaskHoldReasons,
+  type RunningAgentHoldReason,
   enrichRunningAgentTaskShape,
   enrichRunningAgentTaskShapeFromFlags,
   resolveColumnTerminalKind,
