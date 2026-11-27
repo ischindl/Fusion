@@ -31,6 +31,7 @@ import { EventEmitter } from "node:events";
 
 import { releaseHumanMergeApprovalHolds } from "../runtimes/in-process-runtime.js";
 import { SelfHealingManager } from "../self-healing.js";
+import { applyStallObservationPatchFields } from "./_stall-observation-fence-fake.js";
 
 const CANDIDATE = {
   lockGeneration: 1,
@@ -214,7 +215,7 @@ function createStallStore(task: Task, settings: Record<string, unknown> = {}): T
       const { logEntry, ...fields } = patch;
       task.log = task.log ?? [];
       task.log.push(logEntry as never);
-      Object.assign(task, fields);
+      applyStallObservationPatchFields(task, fields);
       return { applied: true, task };
     }),
     recordRunAuditEvent: vi.fn(async (event: Record<string, unknown>) => { audits.push(event); }),

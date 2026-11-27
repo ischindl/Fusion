@@ -1,4 +1,4 @@
-import { BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, EXECUTION_REARM_EPISODE_METADATA_KEY, HOLD_RELEASE_STARVATION_METADATA_KEY, MERGE_REARM_EPISODE_METADATA_KEY, PLAN_ADMISSION_STALL_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, UNCLAIMED_GRAPH_WORK_EPISODE_METADATA_KEY, type Task } from "../types.js";
+import { BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, EXECUTION_REARM_EPISODE_METADATA_KEY, HOLD_RELEASE_STARVATION_METADATA_KEY, MERGE_REARM_EPISODE_METADATA_KEY, PLAN_ADMISSION_STALL_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, STALL_PARK_EPISODE_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, UNCLAIMED_GRAPH_WORK_EPISODE_METADATA_KEY, type Task } from "../types.js";
 import { isOperatorClosureDisposition } from "./task-external-block.js";
 import type { TaskStore } from "../store.js";
 
@@ -250,6 +250,19 @@ export function buildManualRetryResetPatch(options?: { resetMergeRetries?: boole
       nothing and buys an honest chip after a Retry.
       */
       [HOLD_RELEASE_STARVATION_METADATA_KEY]: null,
+      /*
+      FNXC:StallParkReleaseBound 2026-11-23-04:05 (RUFU-877):
+      And to the stall-park release register, the next key in this one statement - the sixth instance of the
+      RUFU-395 rule. The bound refuses a guarded release while `noAttemptParkCount >= 2`, so a Retry that
+      cleared the pause but left the count standing would be a no-op: the card would be un-parked, stall
+      again on the same untouched blocker, and find every automatic arm still refusing it. Retry is the ONE
+      door that re-arms a release for a card whose blocker the operator has just gone to fix, so it must
+      reset the number the gate reads. It is a per-card door, which is the whole adjudication against a
+      project-level `stallParkReleaseCap` setting: the setting-shaped disarm already exists upstream as
+      `inReviewStallDeadlockThreshold: 0`, and a global cap would freeze every card on the board because the
+      refusal is per-card state.
+      */
+      [STALL_PARK_EPISODE_METADATA_KEY]: null,
     },
     nextRecoveryAt: null as unknown as Task["nextRecoveryAt"],
     sessionContentionWaitReason: null as unknown as Task["sessionContentionWaitReason"],

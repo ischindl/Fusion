@@ -1674,6 +1674,19 @@ export type DatabaseMutationType =
   | "memory:long-term-consolidation-failed"
   | "task:in-review-stall-deadlock-disposed"
   | "task:in-review-stall-terminal-provider-error"
+  /**
+   * FNXC:StallParkReleaseBound 2026-11-23-04:05 (RUFU-877):
+   * One guarded automatic arm refused to lift this card's own `in-review-stall-deadlock` park, because the
+   * card has re-parked `STALL_PARK_NO_ATTEMPT_PARK_LIMIT` times with no merge attempt between the parks.
+   * A withheld release is otherwise invisible - the card simply stays where it was, with the badge it
+   * already had - so the refusal needs its own row or the bound reads as a quiet freeze.
+   *
+   * Metadata is ids/counts/fixed enums only: `{ taskId, arm, code, noAttemptParkCount, limit, notice,
+   * withheldAgeMs? }`. The stall reason sentence embeds blocker prose and never enters the row; the arm
+   * vocabulary is census-tested in `stall-park-release-notice.test.ts`. Declared here (not cast in) for
+   * RUFU-263's reason: a row written under a name no schema lists cannot be queried with confidence.
+   */
+  | "task:stall-park-release-withheld"
   | "task:finalize-unproven-blocked"
   /**
    * FNXC:RunAudit 2026-08-20-02:02:

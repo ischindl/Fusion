@@ -1394,6 +1394,27 @@ RUFU-398 adds three ids/counts/booleans-only keys to the deadlock arm: `priorPar
 
 The keys are observability-only. They do not appear on the observation arm (which writes no row at all) or on `task:in-review-stall-terminal-provider-error`, they change no threshold, no log sentence and no pause payload, and they do not alter whether or when the engine parks. The transient merge-retry counter is deliberately not consulted — it is a second counter with its own reset semantics, and folding it in would be a `mergeRetries`-provenance redesign, not a measurement.
 
+RUFU-877 turned these keys into a bound, and the two families are meant to be read together: `task:in-review-stall-deadlock-disposed` says a park happened and what the merge counter looked like when it happened, while `task:stall-park-release-withheld` (the next section) says an automatic release was refused because of what those parks added up to. One query answers "which cards were released on nothing, and which of them has now stopped being released?" — group the deadlock arm's rows on `metadata->>'episodeHasMergeAttempt'` being `false` beside `priorParkCount >= 1`, then look for a `task:stall-park-release-withheld` row on the same `taskId` whose `metadata->>'noAttemptParkCount'` is at the limit. A card with the first signature and no second row is still being released automatically; a card with both is now waiting on its operator, and its card face says so.
+
+### The automatic release that was withheld because the last one achieved nothing (RUFU-877)
+
+`task:stall-park-release-withheld` is written when a guarded automatic arm declines to lift the engine's own `in-review-stall-deadlock` pause, because the card has already re-parked that many times with no merge attempt between the parks. It is written by `SelfHealingManager.stallParkReleaseIsWithheld` under `agentId: "self-healing"` and a synthetic `self-healing` run id, through the FN-9175 bounded seam, so an absent, throwing, rejecting, or hanging sink cannot change the refusal, the pause, or the arm's return value.
+
+Metadata is ids/counts/fixed enums only:
+
+- `taskId` and `arm` — `arm` is the closed five-member vocabulary `verdictless-gate-reroute`, `unrun-gate-reroute`, `recoverable-unrun-gate-clear`, `no-verdict-seed`, `stale-content-reseed`, so a query can answer which arm is holding the card without reading engine logs. The vocabulary is census-tested in `stall-park-release-arm-census.test.ts`; a sixth arm cannot enter the row unlisted.
+- `code` — the stall code from the register, never the stall *reason* sentence, because that sentence embeds the blocker's prose.
+- `noAttemptParkCount` and `limit` — the measurement the refusal rested on, quoted identically by the History line and the mailbox notice, so all three surfaces state one reading.
+- `notice` (`delivered` / `unavailable`), `source` (`self-healing`), and `withheldAgeMs` when the row can derive it from durable timestamps (`columnMovedAt`, falling back to `updatedAt`) rather than from this pass.
+
+The key set is closed and asserted as such by `stall-park-release-guard.test.ts`, which compares the row's keys exactly — that is the fence that keeps the refusal's sentence out of the table. It names **no** workflow-step id, deliberately: the refusal is about the pause rather than about one gate, and the gate identity has a different shape per arm (one id for the verdictless arm, a list of never-ran ids for the recoverable arm), so a single field would either lie or degrade into a serialized list. The card's own workflow-step rows stay the authority on which gate is stuck, and the History line points there.
+
+The bound itself, the unit (parks, not releases), the arithmetic, the five guarded sites, and the exempt arms are stated once, in [`architecture.md`](architecture.md) — *A stall-park release is bounded by what the previous release achieved*. This section covers only what the row carries.
+
+**Deduplication, bounded three different ways on purpose.** The audit row is claimed through an in-process set keyed by `(taskId, arm, noAttemptParkCount, cooldown-bucket)`, where the bucket comes from the shared `WEDGE_RENOTIFY_COOLDOWN_MS` — the bucket inside the key is what keeps a sustained refusal at roughly four rows per card per day instead of one per pass (the flood) or one per engine lifetime (RUFU-318's measured silence). The History line goes through `logEntryOnce` with an **unbucketed** key plus its own `windowMs`, because a bucketed key would make that window inert and append a byte-identical line per window. The mailbox notice is an idempotent `sendMessageOnce` keyed per `(card, window)`. A refusal moves no card, clears no pause, and resets no counter.
+
+**This event is deliberately outside the curated delivery-pipeline catalogue**, alongside RUFU-398's own disposition family, RUFU-279's `memory:*` trio, RUFU-300's resume-placement rows and RUFU-346/RUFU-338's publish rows: the catalogue is locked table-for-table against `docs/run-audit.md` by `run-audit-catalogue.test.ts`, and this row records a *withheld* lifecycle action on a card that is standing still, not a card moving through delivery. It is declared in `DatabaseMutationType` so the name is real and queryable, and documented here as prose. Do not add a table row for it.
+
 ### The gate that refused to report, recorded with no new row (RUFU-657)
 
 **owed-verdict** is this card's name for a required pre-merge gate whose latest workflow-step row is

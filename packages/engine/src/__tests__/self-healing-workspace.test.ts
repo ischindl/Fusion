@@ -22,10 +22,11 @@ import { execSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { hasZeroCommitDeliveryAuthorization, type Settings, type Task, type TaskStore, type WorkspaceLandIntent, WORKSPACE_PARTIAL_LAND_EVIDENCE_UNAVAILABLE_PREFIX, WORKSPACE_PARTIAL_LAND_UNRECOVERABLE_PREFIX } from "@fusion/core";
+import { hasZeroCommitDeliveryAuthorization, STALL_PARK_EPISODE_METADATA_KEY, STALL_PARK_NO_ATTEMPT_PARK_LIMIT, computeStallParkEpisode, type Settings, type Task, type TaskStore, type WorkspaceLandIntent, WORKSPACE_PARTIAL_LAND_EVIDENCE_UNAVAILABLE_PREFIX, WORKSPACE_PARTIAL_LAND_UNRECOVERABLE_PREFIX } from "@fusion/core";
 import { SelfHealingManager } from "../self-healing.js";
 import { isRecoverableMissingWorktreeReviewFailure } from "../healing/restart-recovery-coordinator.js";
 import { MAX_WORKTREE_SESSION_RETRIES } from "../healing/self-healing-constants.js";
+import { STALL_PARK_RELEASE_WITHHELD_EVENT } from "../notification/stall-park-release-notice.js";
 import { classifyBranchProbeError } from "../self-healing-git-evidence.js";
 import { activeSessionRegistry, executingTaskLock } from "../agents/active-session-registry.js";
 import { landWorkspaceTask } from "../merge/merger-ai.js";
@@ -485,6 +486,43 @@ describeIfGit("workspace-aware self-healing (Phase D U1)", () => {
       .map(([arg]) => arg)
       .find((arg) => (arg?.type ?? arg?.mutationType) === "task:reconcile-workspace-partial-land");
     expect(audit?.metadata).toMatchObject({ action: "re-enqueue", parkCleared: true });
+  });
+
+  /*
+  FNXC:StallParkReleaseBound 2026-11-24-19:33 (RUFU-877, exemption proof):
+  This sweep is not one of the five guarded arms, and it must stay that way with the register saturated:
+  its release is followed by a real per-repo LAND of proven work, so the next state is delivery, not another
+  stall observation. Refusing here would strand delivered work behind a counter that only counts releases
+  that lead back to the same park.
+  */
+  it("partial-land reconciler still drives an over-bound stall park: delivery is not one turn of the loop", async () => {
+    let previous: unknown;
+    for (let i = 0; i < STALL_PARK_NO_ATTEMPT_PARK_LIMIT; i += 1) {
+      previous = computeStallParkEpisode({
+        previous,
+        code: "completed-review-status-none",
+        reason: STALL_DEADLOCK_ERROR,
+        episodeHasMergeAttempt: false,
+        now: Date.now(),
+      })[STALL_PARK_EPISODE_METADATA_KEY];
+    }
+    const { store, manager } = await landedParkedCard({
+      paused: true,
+      pausedReason: "in-review-stall-deadlock",
+      error: STALL_DEADLOCK_ERROR,
+      mergeRetries: 0,
+      sourceMetadata: { [STALL_PARK_EPISODE_METADATA_KEY]: previous },
+    });
+
+    expect(await manager.reconcileWorkspacePartialLands()).toBe(1);
+    expect(store.enqueued).toEqual([TASK_ID]);
+    const row = store.tasks.get(TASK_ID)!;
+    expect(row.paused).toBe(false);
+    expect(row.pausedReason).toBeNull();
+    expect(row.status).toBeNull();
+    const audit = (store.recordRunAuditEvent as unknown as { mock: { calls: Array<[Record<string, unknown>]> } }).mock.calls
+      .map(([arg]) => arg);
+    expect(audit.filter((arg) => (arg?.type ?? arg?.mutationType) === STALL_PARK_RELEASE_WITHHELD_EVENT)).toHaveLength(0);
   });
 
   it("partial-land reconciler leaves a stall-parked card frozen when an operator pauses it meanwhile", async () => {

@@ -682,6 +682,7 @@ import {
   isWipRefusalGate,
   BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY,
   STRANDED_CONTINUATION_RECLAIM_METADATA_KEY,
+  STALL_PARK_EPISODE_METADATA_KEY,
   EXECUTION_REARM_EPISODE_METADATA_KEY,
   UNCLAIMED_GRAPH_WORK_EPISODE_METADATA_KEY,
   MERGE_REARM_EPISODE_METADATA_KEY,
@@ -705,6 +706,7 @@ export {
   isWipRefusalGate,
   BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY,
   STRANDED_CONTINUATION_RECLAIM_METADATA_KEY,
+  STALL_PARK_EPISODE_METADATA_KEY,
   EXECUTION_REARM_EPISODE_METADATA_KEY,
   UNCLAIMED_GRAPH_WORK_EPISODE_METADATA_KEY,
   MERGE_REARM_EPISODE_METADATA_KEY,
@@ -719,6 +721,22 @@ export type { TaskPlanAdmissionStallCode, TaskPlanAdmissionStallEpisode } from "
 export type { TaskHoldReleaseStarvationCode, TaskHoldReleaseStarvationEpisode } from "./types/task/task-core.js";
 export type { TaskDeterministicSpecRejectionEpisode } from "./types/task/task-core.js";
 export type { TaskWipAdmissionStallCode, TaskWipAdmissionStallEpisode, TaskWipRefusalGate } from "./types/task/task-core.js";
+/* FNXC:StallParkReleaseBound 2026-11-23-03:52 (RUFU-877): the stall-park release episode and its two
+ * pure halves, in the barrels that enumerate their siblings by name — the engine's stall disposition
+ * writes the episode, every guarded release arm reads it, and core's operator-reset patch nulls it, so
+ * all three lanes must resolve the same declared key and type. The functions are listed explicitly
+ * rather than by `export *` for the reason `readWipAdmissionStallEpisode` above states: the key constant
+ * is exported by name from task-core, and a star export of a module that imports it would make the two
+ * export sites ambiguous. */
+export type { StallParkReleaseEpisode } from "./types/task/task-core.js";
+export {
+  STALL_PARK_NO_ATTEMPT_PARK_LIMIT,
+  stallParkEpisodeSignature,
+  readStallParkReleaseEpisode,
+  computeStallParkEpisode,
+  evaluateStallParkReleaseAdmission,
+} from "./tasks/stall-park-release-episode.js";
+export type { StallParkReleaseAdmission } from "./tasks/stall-park-release-episode.js";
 export type { TaskBranchConflictRecoveryEpisode } from "./types/task/task-core.js";
 export type { StrandedContinuationReclaimEpisode, StrandedContinuationReclaimAnnouncement } from "./types/task/task-core.js";
 export type { TaskUnclaimedGraphWorkEpisode } from "./types/task/task-core.js";

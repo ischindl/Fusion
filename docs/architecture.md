@@ -74,6 +74,47 @@ Two of the four retry surfaces hold nothing but a `TaskStore`: the extension's `
 
 **What this deliberately does not claim.** The pinned tests in `packages/engine/src/__tests__/agent-tools-task-retry.test.ts` and `packages/dashboard/src/__tests__/routes-task-retry-stale-merge-status.test.ts` record that neither fence-owning surface consults `rerouteFailedNoVerdictPreMergeReview` for a card the park left `failed`: their fence call sits behind the status-none arm, so that card falls through to a generic reset plus a rebound move. Routing it into the fence is the follow-up this task names and does not perform, because changing it needs the fence's own liveness proofs, not a wider refusal.
 
+## A stall-park release is bounded by what the previous release achieved (RUFU-877)
+
+**The invariant.** The engine may lift its own `in-review-stall-deadlock` pause automatically **once per unbroken streak of parks that saw no merge attempt**; the second such park withholds the lift and escalates to the operator instead of performing it silently. The unit of the bound is **parks, not releases**, because *clearing the pause is not a release* — a release counts only once a merge attempt actually ran, and every arm that lifts this pause zeroes `mergeRetries` in the same statement that clears the pause, so that fact is decidable only at park time. The class this bounds is RUFU-398's own signature: disposition rows reading `priorParkCount >= 1` beside `episodeHasMergeAttempt: false` — a card that was released, never attempted, and parked again. Every one of those releases looked like progress on the board, and the only records of the loop were fields on a best-effort telemetry row.
+
+**The arithmetic — one table, and no other document restates it.** The register field is `noAttemptParkCount`: how many parks of the current episode (same stall code + reason) have occurred in one unbroken streak that has seen no merge attempt. The constant is `STALL_PARK_NO_ATTEMPT_PARK_LIMIT`.
+
+| event | `noAttemptParkCount` | guarded release outcome |
+| --- | --- | --- |
+| 1st park of an episode, nothing attempted before it | 1 | admitted — the release that makes an attempt reachable |
+| release #1 runs, no merge attempt, 2nd park | 2 | **refused** |
+| any release, a merge attempt ran, next park | 1 (streak broken) | admitted |
+| next park with no attempt after that | 2 | refused |
+| park under a different code/reason | 1 (fresh signature) | admitted |
+
+Why the bound is not one: refusing at the first park freezes a card, and a merge attempt is unreachable *while the card is parked*, so the first release is the only thing that makes an attempt possible at all. Board-wide disarm already exists upstream — `inReviewStallDeadlockThreshold: 0` stops the parking itself — which is why the limit is a code-owned constant and not a setting: a setting knob's only extra power would be to arm the guard below its useful value.
+
+**One writer, one reader, both in core.** `packages/core/src/tasks/stall-park-release-episode.ts` holds the key (`sourceMetadata.stallParkEpisode`), the strict structural reader, the park-time writer `computeStallParkEpisode`, and the admission predicate `evaluateStallParkReleaseAdmission`. The writer runs **inside the stall disposition's own fenced statement** (`surfaceInReviewStalls()`' deadlock arm in `packages/engine/src/self-healing.ts`), so the count and the park cannot disagree and no second store call opens a window where the park exists uncounted; it merges at KEY level because `sourceMetadata` also carries `branchContext` and other lanes' episodes. The predicate refuses only when all three conjuncts hold — the pause is this class (`isEngineAuthoredInReviewStallPark`, supplied by the caller so core never duplicates the engine's error-prefix constant), `mergeRetries <= 0`, and the count is at the limit. **A durable register, not the RUFU-398 audit rows, is the gate's input**: an accepted audit emit is not a durable row (RUFU-453 buffers it below the seam) and telemetry-as-lifecycle is the anti-pattern the FN-9175 line of work removed.
+
+**Fail-open is the designed direction.** An absent register (first park, a pre-upgrade row, a lost write), a malformed or hand-edited one, and any register anomaly read as *no facts*, which admits. Under-arming reproduces the pre-card behavior; over-arming invents a new freeze — the failure class RUFU-343, RUFU-386, RUFU-504 and RUFU-521 are fighting. Nothing in this family may turn a guard anomaly into a refusal, parse prose, or perform I/O.
+
+**Five guarded sites, one voice.** Every refusal is decided by `SelfHealingManager.stallParkReleaseIsWithheld(task, arm)` and lands **before** the arm's release write:
+
+1. `routeVerdictlessGateParkBackToReview` — arm `verdictless-gate-reroute`.
+2. `routeUnrunGateParkBackToReview` — arm `unrun-gate-reroute`.
+3. The recoverable never-ran-gate arm in `recoverMergeableReviewTasks` — arm `recoverable-unrun-gate-clear`, **the one whose ordering is load-bearing**: it clears the park *before* it seeds, so a guard placed after that clear would watch the release happen and then report it.
+4. The RUFU-391 no-verdict delegation in `recoverReviewTasksWithFailedPreMergeSteps` — arm `no-verdict-seed`, guarded before the seed is delegated, or the engine launches a review run whose card stays parked and burns one of `MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS`.
+5. RUFU-343's stale-content **re-seed** branch of `routeStaleSingularApprovalBackToReview` — arm `stale-content-reseed`, guarded before `rerouteSingularStaleContentToReview`. The seed lanes themselves (`pre-merge-gate-reseed.ts`, `stale-content-review-reroute.ts`) carry no conjunct: RUFU-343's `allowDeadlockPark` admission already refuses a seeded release unless the caller opts in, so duplicating the predicate there would create a second authority over the same decision.
+
+A withheld pass performs **no** seed, **no** clear, no `mergeRetries` reset and no `workflowIrPin*` wipe; the card keeps its park byte-identically and the next pass decides again under the same bound. Because a withheld lift is invisible by construction — the card stays exactly where it was, with the badge it already had — each refusal speaks on three surfaces: one `task:stall-park-release-withheld` row, one History line through `logEntryOnce`, and one mailbox notice per cooldown window (`deliverMailboxMessageOnce`, deliberately not a `NotificationService` wedge, which keeps one episode per card and would be swallowed by the stall wedge the card already carries).
+
+**Exempt classes, and the evidence each one carries.** An arm is exempt only when its release *is* a merge attempt or proves delivery, and `stall-park-release-arm-census.test.ts` enumerates every pause-clearing method and file and fails until each is classified guarded, guarded-at-admission, or exempt with a named reason — the population, not a note, is the test subject:
+
+- RUFU-343's **disproven-park** branch (`reason: "park-release"`): it releases only when the live merge door finds no blocker at all against current content, so the release hands the card to a real merge attempt. This is where RUFU-343/RUFU-504 and this card part: those lanes free parked cards **on proof**, this card stops releasing cards **on nothing**.
+- `reconcileReviewRevisionStallParks` (RUFU-280): an authored pre-merge `REVISE` plus unfinished steps means corrections are in flight; guarding it would strand a card mid-remediation, and RUFU-447's defer horizon already bounds the wait.
+- The workspace partial-land clear (`reconcileWorkspacePartialLands`, `enqueueWorkspaceMergeBounded`, `closeCommitFreeWorkspaceDelivery`) and the landed reconciles (`reconcileWorkspaceLandedReview`, `reconcileLandedReviewTask`, `zero-commit-finalization-guard.ts`, `post-merge-gate-reseed.ts`): each is followed by a land or proves one already done.
+- `reconcileOrphanedNonConvergenceHolds` and `reconcileTerminalBranchConflictParks`: evidence-drift and badge-only repairs that drive no merge and re-enqueue nothing.
+- `scheduling/review-dispatch-sweep.ts`: dispatches reviewer work while parked but never lifts the pause, so it cannot produce a cosmetic release.
+- Operator surfaces are never gated: Retry (`fn_task_retry` / `POST /api/tasks/:id/retry`), human lane moves, and `fn_task_bypass_review`.
+
+**Retry is the only re-arm, and it must reset the number the gate reads.** `buildManualRetryResetPatch` nulls `stallParkEpisode` in the same statement that nulls RUFU-395's register and the other episode keys: a Retry that cleared the pause but left the count standing would release the card, watch it stall on the same untouched blocker, and find every automatic arm still refusing it — a no-op wearing a badge. `stall-park-release-arm-census.test.ts` pins that the key is in that patch.
+
 ## An accepted `PROMPT.md` write never silently loses the bulk of an accepted spec (RUFU-534)
 
 <!--

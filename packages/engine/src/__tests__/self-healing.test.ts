@@ -172,6 +172,7 @@ import * as branchConflictModule from "../execution/branch-conflicts.js";
 import { createLogger } from "../logger.js";
 import { NotificationService } from "../notification/notification-service.js";
 import { classifyOwnedLandedEvidence } from "../merger.js";
+import { applyStallObservationPatchFields } from "./_stall-observation-fence-fake.js";
 
 const mockedExecSync = vi.mocked(execSync);
 const mockedExistsSync = vi.mocked(existsSync);
@@ -235,7 +236,7 @@ function createMockStore(overrides: Record<string, unknown> = {}): TaskStore & E
       if (!patch) return { applied: false, reason: "refused" };
       current.log = [...(current.log ?? []), patch.logEntry];
       const { logEntry, ...fields } = patch;
-      Object.assign(current, fields);
+      applyStallObservationPatchFields(current, fields);
       await store.logEntry(id, logEntry.action);
       if (Object.keys(fields).length > 0) await store.updateTask(id, fields);
       return { applied: true, task: current };

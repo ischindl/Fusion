@@ -458,7 +458,21 @@ export type ReviewRemediationPublicationResult = WorkflowStepResultsFencedUpdate
 export type InReviewStallObservationPatch = Partial<Pick<
   Task,
   "paused" | "pausedReason" | "status" | "error"
->> & { logEntry: TaskLogEntry };
+>> & {
+  logEntry: TaskLogEntry;
+  /**
+   * FNXC:StallParkReleaseBound 2026-11-23-04:40 (RUFU-877):
+   * KEY-LEVEL `sourceMetadata` merge, added for exactly one caller. The stall disposition authors the
+   * no-attempt release register (`stallParkEpisode`) in the SAME fenced statement as the park it counts:
+   * a count written after the fact, in a second write, is a count the engine can walk past.
+   *
+   * Per key rather than whole-column, because that column already carries `branchContext`, which RUFU-554
+   * proves is unreconstructable once lost, and the merge semantics are `updateTask`'s (`task-update.ts`
+   * spreads the patch over the current map and treats a null value as clearing that key) so the two writers
+   * of this column cannot disagree about what a null means.
+   */
+  sourceMetadataPatch?: Record<string, unknown> | null;
+};
 
 export type InReviewStallObservationCompute = (
   current: Task,
@@ -526,6 +540,20 @@ export async function applyInReviewStallObservationFencedImpl(
       if (Object.prototype.hasOwnProperty.call(patch, "pausedReason")) values.pausedReason = patch.pausedReason ?? null;
       if (Object.prototype.hasOwnProperty.call(patch, "status")) values.status = patch.status ?? null;
       if (Object.prototype.hasOwnProperty.call(patch, "error")) values.error = patch.error ?? null;
+      /*
+      FNXC:StallParkReleaseBound 2026-11-23-04:40 (RUFU-877):
+      Per-key merge of `sourceMetadata`, applied to the row re-read INSIDE the advisory lock - merging the
+      caller's stale snapshot instead would resurrect an unrelated provenance key another writer cleared
+      while this transaction waited. The value is passed as a JS object, not stringified: this column is
+      `jsonb`, and RUFU-858 measured that feeding a jsonb column pre-stringified text writes a jsonb SCALAR
+      that then poisons every project-wide read. A whole-column `null` clears the column, matching
+      `updateTask`'s documented `sourceMetadataPatch: null`.
+      */
+      if (Object.prototype.hasOwnProperty.call(patch, "sourceMetadataPatch")) {
+        values.sourceMetadata = patch.sourceMetadataPatch === null
+          ? null
+          : { ...(current.sourceMetadata ?? {}), ...patch.sourceMetadataPatch };
+      }
 
       const [updatedRow] = await tx.update(schema.project.tasks).set(values).where(and(
         eq(schema.project.tasks.id, id),

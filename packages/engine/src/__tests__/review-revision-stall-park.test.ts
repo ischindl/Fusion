@@ -15,11 +15,16 @@ import {
   AWAITING_REVIEW_REVISION_STALL_REASON,
   IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON,
   IN_REVIEW_STALL_LOG_PREFIX,
+  STALL_PARK_EPISODE_METADATA_KEY,
+  STALL_PARK_NO_ATTEMPT_PARK_LIMIT,
+  computeStallParkEpisode,
 } from "@fusion/core";
 import { IN_REVIEW_STALL_DEADLOCK_ERROR_PREFIX, IN_REVIEW_STALL_DEADLOCK_OBSERVATION_CLAUSE } from "../merge/pre-merge-gate-reseed.js";
 import { describeTaskWedgeFromStallReason } from "../notification/task-wedge-notification.js";
 import { RUN_AUDIT_EMIT_TIMEOUT_MS } from "../util/emit-bounded-run-audit.js";
 import { SelfHealingManager } from "../self-healing.js";
+import { STALL_PARK_RELEASE_WITHHELD_EVENT } from "../notification/stall-park-release-notice.js";
+import { applyStallObservationPatchFields } from "./_stall-observation-fence-fake.js";
 
 /** The one explanatory sentence this sweep writes; pinned by literal so a reword breaks the test. */
 const PARK_CLEAR_LOG_PREFIX = "[pre-merge] Cleared the engine's in-review stall park:";
@@ -133,7 +138,7 @@ function createStore(tasks: Task | Task[], settings: Record<string, unknown> = {
     if (!patch) return { applied: false, reason: "refused" };
     await (emitter as any).logEntry(taskId, patch.logEntry.action);
     const { logEntry: _logEntry, ...fields } = patch;
-    Object.assign(target, fields);
+    applyStallObservationPatchFields(target, fields);
     return { applied: true, task: target };
   });
   (emitter as any).recordRunAuditEvent = vi.fn().mockImplementation(async (event: any) => {
@@ -401,6 +406,43 @@ describe("bounded repair of an authored-revision card frozen by the earlier buil
   provenance existed to admit on. The sweep reads the predicate rather than a migration list, so widening
   the predicate is what repairs them.
   */
+  /*
+  FNXC:StallParkReleaseBound 2026-11-24-19:33 (RUFU-877, exemption proof):
+  RUFU-877's bound sits on the five arms that lift this pause to re-run a gate or a merge; this sweep is
+  not one of them, and a behavior test (not just the census) is what keeps it that way. The card here is
+  mid-revision with the register already saturated AND no merge attempt (`mergeRetries: 0`) — the exact
+  conjunct pair the guarded arms refuse on — so if this lane ever consulted the shared predicate, the
+  correction for a mis-park would become the freeze it exists to undo.
+  */
+  it("clears an over-bound awaiting-revision card: the release bound does not gate this lane", async () => {
+    let previous: unknown;
+    for (let i = 0; i < STALL_PARK_NO_ATTEMPT_PARK_LIMIT; i += 1) {
+      previous = computeStallParkEpisode({
+        previous,
+        code: "merge-blocker",
+        reason: AWAITING_REVIEW_REVISION_STALL_REASON,
+        episodeHasMergeAttempt: false,
+        now: INSIDE_HORIZON.getTime(),
+      })[STALL_PARK_EPISODE_METADATA_KEY];
+    }
+    const task = parkedForRevision({
+      id: "RUFU-877-EX",
+      mergeRetries: 0,
+      sourceMetadata: { [STALL_PARK_EPISODE_METADATA_KEY]: previous },
+    });
+    const store = createStore(task);
+    const manager = new SelfHealingManager(store, { rootDir: "/tmp/repo" });
+
+    expect(await manager.reconcileReviewRevisionStallParks()).toBe(1);
+
+    expect(task.paused).toBe(false);
+    expect(task.pausedReason).toBeNull();
+    expect(task.status).toBeNull();
+    expect(auditOfType(store, "task:merge-review-revision-park-cleared")).toHaveLength(1);
+    expect(auditOfType(store, STALL_PARK_RELEASE_WITHHELD_EVENT)).toHaveLength(0);
+    manager.stop();
+  });
+
   it("lifts the park on a notes-only revision, the shape the pre-widening admission could not see", async () => {
     const task = parkedForRevision({
       id: "RUFU-447-REPAIR",

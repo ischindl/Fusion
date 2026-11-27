@@ -97,6 +97,7 @@ import { createRunAuditor } from "../util/run-audit.js";
 import { SelfHealingManager } from "../self-healing.js";
 import { executingTaskLock } from "../agents/active-session-registry.js";
 import { RENAMED_VOCAB, lifecycleIr } from "./_workflow-vocabulary-fixture.js";
+import { applyStallObservationPatchFields } from "./_stall-observation-fence-fake.js";
 
 const RENAMED_IR = lifecycleIr(RENAMED_VOCAB, "self-healing-lifecycle", { mergeOrchestration: true });
 
@@ -146,7 +147,7 @@ function productionFaithfulStore(tasks: Task[]) {
       if (!patch) return { applied: false, reason: "refused" };
       const { logEntry, ...fields } = patch;
       if (logEntry) await (current as { log?: Array<{ timestamp: string; action: string }> }).log!.push({ timestamp: new Date().toISOString(), action: logEntry.action });
-      const next = { ...current, ...fields } as Task;
+      const next = applyStallObservationPatchFields(current, fields) as Task;
       tasksById.set(id, next);
       return { applied: true, task: next };
     }),

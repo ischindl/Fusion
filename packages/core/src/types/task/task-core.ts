@@ -1376,6 +1376,59 @@ export interface StrandedContinuationReclaimEpisode {
   lastAt: string;
 }
 
+/*
+FNXC:StallParkReleaseBound 2026-11-23-03:52 (RUFU-877):
+The durable episode register for the stall-park release / re-park oscillation, keyed here for the reasons
+RUFU-246 / RUFU-273 / RUFU-393 / RUFU-395 each established: no new `tasks` column, and key-level writes
+through `sourceMetadataPatch` so every other provenance key survives.
+
+Why a DURABLE register and not the run-audit rows RUFU-398 already writes: an accepted audit emit is not a
+durable row (RUFU-453 buffers it one level below the emit seam), and telemetry-as-lifecycle is exactly the
+anti-pattern the FN-9175 line of work removed from this repo. The register is authored by the stall
+disposition in the SAME fenced statement that authors the park, so the count and the park cannot disagree
+about what happened; the disposition's `task:in-review-stall-deadlock-disposed` row stays the cross-check
+surface.
+
+The unit is PARKS, not releases. "Clearing the pause is not a release" is the operator's own criterion: a
+release counts only once a merge attempt actually ran, and that fact is only decidable at park time from
+`mergeRetries` — which every release arm zeroes alongside the pause. A field named as a release count while
+it counts parks is what let this bound be read three different ways in the previous revision, so the field
+carries the unit in its name.
+*/
+export const STALL_PARK_EPISODE_METADATA_KEY = "stallParkEpisode" as const;
+
+/**
+ * One card's no-attempt stall-park streak (RUFU-877). Absent, `null`, or malformed means "no facts", which
+ * every reader treats as ADMIT — under-arming reproduces today's behavior, over-arming invents a new
+ * freeze, and the second is the failure mode RUFU-343 / RUFU-386 / RUFU-504 / RUFU-521 are all fighting.
+ */
+export interface StallParkReleaseEpisode {
+  /**
+   * Short digest of `code + "\n" + reason` — the stall episode identity. A digest and not the raw pair so
+   * stall prose never accumulates on the row (the reason sentence embeds the blocker text, and this key
+   * rides every task hydration). A different signature is a different episode and restarts the count at 1.
+   */
+  signature: string;
+  /** The stall code this episode parks under, kept in the clear so a reader can name the class without recomputing the digest. */
+  code: string;
+  /**
+   * How many parks of THIS episode have occurred in one unbroken streak that has seen no merge attempt.
+   * 1-based: the first no-attempt park of an episode writes 1 and is admitted, because a merge attempt is
+   * unreachable while the card is parked and that first release is what makes an attempt possible at all.
+   * A park that `mergeRetries > 0` proves an attempt ran writes 1 (the streak is broken by real delivery
+   * evidence, not by a release).
+   */
+  noAttemptParkCount: number;
+  /** ISO instant of the FIRST park of this signature's episode. Age derives from this field, never
+   *  `updatedAt` (RUFU-350's lesson: naming a card bumps the shared row clock). It is re-keyed when the
+   *  signature changes and deliberately SURVIVES a broken streak, because an attempt resetting the COUNT
+   *  does not make the card's stall episode younger; a field that meant "first park of the streak" in one
+   *  branch and "first park of the episode" in another would be two facts wearing one name. */
+  firstParkAt: string;
+  /** ISO instant of the park that wrote this value. */
+  lastParkAt: string;
+}
+
 /** One cross-project handoff pointer record (see the FNXC block above). */
 export interface TaskHandoffPointer {
   /** Registry id of the project the pointer references. */
@@ -1427,6 +1480,12 @@ export interface TaskSource {
    *   pass a slot frees) and paces only the one class with no cheap re-check. WHETHER never; WHEN for that
    *   one class. See `docs/architecture.md` section
    *   "Withheld hold->WIP crossing invariant".
+   * - stall-park release episode (RUFU-877): `stallParkEpisode` ({@link StallParkReleaseEpisode}) counts
+   *   the parks of one stall episode that no merge attempt separated — the unit is PARKS, not releases.
+   *   It is the sole authority for withholding an automatic release of the engine's own
+   *   `in-review-stall-deadlock` park at the bound; the first release of a streak always happens, and
+   *   operator Retry nulls the key. Written only by the stall disposition, in the same fenced statement
+   *   that authors the park.
    * - `followUp: { version: number }` (FNXC:TaskFollowUp 2026-09-17-15:55) marks FN-513's
    *   FOLLOW-UP sub-type of `task_refine`: a child prepared from a still-running parent's plan and
    *   in-flight implementation. It is a versioned marker rather than a new `SourceType` because a

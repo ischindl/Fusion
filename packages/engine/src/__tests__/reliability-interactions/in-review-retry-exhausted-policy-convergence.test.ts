@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Settings, Task, TaskStore } from "@fusion/core";
 import { MAX_AUTO_MERGE_RETRIES, SelfHealingManager } from "../../self-healing.js";
+import { applyStallObservationPatchFields } from "../_stall-observation-fence-fake.js";
 
 const NOW = "2026-05-23T12:00:00.000Z";
 const DEADLOCK_RECOVERY_COOLDOWN_MS = 15 * 60_000; // keep in sync with self-healing.ts:~308
@@ -102,7 +103,7 @@ function createStore(seed: Task[]): { store: Store; tasks: Map<string, Task> } {
       const patch = compute(current);
       if (!patch) return { applied: false, reason: "refused" };
       const { logEntry, ...fields } = patch;
-      const next = { ...current, ...fields } as Task;
+      const next = applyStallObservationPatchFields(current, fields) as Task;
       if (logEntry) next.log = [...(next.log ?? []), logEntry as Task["log"][number]];
       tasks.set(id, next);
       return { applied: true, task: next };

@@ -19,6 +19,7 @@ import {
 import { SelfHealingManager } from "../self-healing.js";
 import { resolveDiffBaseRef } from "../executor/worktree-git-refs.js";
 import { probeReviewDiffFingerprint } from "../worktree/review-diff-fingerprint.js";
+import { applyStallObservationPatchFields } from "./_stall-observation-fence-fake.js";
 
 /*
 FNXC:WorkflowPassCacheFixture 2026-11-02-03:45 (RUFU-318):
@@ -419,7 +420,7 @@ describe("RUFU-217 verdict-less pre-merge gate re-run", () => {
         if (!patch) return { applied: false, reason: "refused" };
         const { logEntry, ...fields } = patch;
         if (logEntry) card.log.push({ timestamp: new Date().toISOString(), action: logEntry.action });
-        Object.assign(card, fields);
+        applyStallObservationPatchFields(card, fields);
         return { applied: true, task: card };
       }),
       getTaskWorkflowSelection: vi.fn(() => ({ workflowId: "builtin:coding", stepIds: ["plan-review", "code-review"] })),

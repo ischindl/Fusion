@@ -17,6 +17,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   getBuiltinWorkflow,
   IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON,
+  buildManualRetryResetPatch,
+  readStallParkReleaseEpisode,
   resolveRequiredPreMergeStepIds,
   type Task,
   type WorkflowStepResult,
@@ -364,5 +366,175 @@ describe("recoverReviewTasksWithFailedPreMergeSteps — a dead pass is queryable
     expect(card.status).toBeNull();
     // And the second pass added no new failure row — the healthy pass stays silent.
     expect(sweepRows(store.auditRows)).toHaveLength(1);
+  });
+});
+
+/*
+FNXC:StallParkReleaseBound 2026-11-23-04:05 (RUFU-877):
+The no-verdict delegation is one of the five arms that lift the engine's own stall park, and this file
+already owns the harness that drives it end-to-end. What these cases add is the bound: a card that has
+re-parked twice with no merge attempt between the parks keeps its park, and the refusal says so on the
+card, in the mailbox, and in the audit store. The pure predicate is tested in core's
+`stall-park-release-episode.test.ts`; what is proven HERE is that this arm consults it and that a refusal
+leaves the row byte-identical.
+*/
+const noAttemptRegister = (noAttemptParkCount: number) => ({
+  stallParkEpisode: {
+    signature: "0123456789abcdef",
+    code: "merge-blocker",
+    noAttemptParkCount,
+    firstParkAt: "2026-09-26T12:00:00.000Z",
+    lastParkAt: "2026-09-26T12:41:14.089Z",
+  },
+});
+
+const withheldRows = (store: EventEmitter & Record<string, any>) =>
+  (store.auditRows as Array<Record<string, any>>).filter((row) => row.mutationType === "task:stall-park-release-withheld");
+
+describe("stall-park release bound on the no-verdict delegation", () => {
+  const run = async (card: Task) => {
+    const store = sweepStore([card]);
+    const reroute = vi.fn(async () => "rerouted" as const);
+    const manager = new SelfHealingManager(store, {
+      rootDir: ".",
+      recoverFailedPreMergeStep: vi.fn(async () => false),
+      rerouteFailedNoVerdictPreMergeReview: reroute,
+    } as never);
+    await manager.recoverReviewTasksWithFailedPreMergeSteps();
+    return { store, reroute, manager };
+  };
+
+  it("still releases on the first park of a no-attempt streak", async () => {
+    const card = parkedWorkspaceCard({ sourceMetadata: noAttemptRegister(1) });
+    const { store, reroute } = await run(card);
+
+    expect(reroute).toHaveBeenCalledTimes(1);
+    expect(card.paused).toBe(false);
+    expect(card.status).toBeNull();
+    expect(withheldRows(store)).toHaveLength(0);
+  });
+
+  it("withholds the second release of the same no-attempt streak and leaves the park byte-identical", async () => {
+    const card = parkedWorkspaceCard({ sourceMetadata: noAttemptRegister(2) });
+    const errorBefore = card.error;
+    const { store, reroute } = await run(card);
+
+    /*
+    The seed is never delegated. A refusal that arrived after the seed would have launched a review run whose
+    verdict the parked card cannot use and burned one of the bounded `MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS`
+    tries on it - the spec names that ordering as a blocking defect, not a nit.
+    */
+    expect(reroute).not.toHaveBeenCalled();
+    // And the park stands untouched: same reason, same sentence, same badge.
+    expect(card.paused).toBe(true);
+    expect(card.pausedReason).toBe(IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON);
+    expect(card.status).toBe("failed");
+    expect(card.error).toBe(errorBefore);
+    expect(store.recordRunAuditEvent).not.toHaveBeenCalledWith(expect.objectContaining({
+      mutationType: "task:review-no-verdict-park-repaired",
+    }));
+
+    const rows = withheldRows(store);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.metadata).toMatchObject({
+      taskId: "SANE-454",
+      arm: "no-verdict-seed",
+      code: "merge-blocker",
+      noAttemptParkCount: 2,
+      limit: 2,
+      notice: "unavailable",
+      source: "self-healing",
+    });
+    // The refusal reaches the card too: run-audit has no board surface.
+    expect(store.logEntry).toHaveBeenCalledWith(
+      "SANE-454",
+      expect.stringContaining("[stall-park-release-withheld]"),
+    );
+  });
+
+  it("announces a sustained refusal once per window, never once per pass", async () => {
+    const card = parkedWorkspaceCard({ sourceMetadata: noAttemptRegister(2) });
+    const store = sweepStore([card]);
+    const manager = new SelfHealingManager(store, {
+      rootDir: ".",
+      recoverFailedPreMergeStep: vi.fn(async () => false),
+      rerouteFailedNoVerdictPreMergeReview: vi.fn(async () => "rerouted" as const),
+    } as never);
+
+    await manager.recoverReviewTasksWithFailedPreMergeSteps();
+    await manager.recoverReviewTasksWithFailedPreMergeSteps();
+    await manager.recoverReviewTasksWithFailedPreMergeSteps();
+
+    expect(withheldRows(store)).toHaveLength(1);
+    expect(card.paused).toBe(true);
+  });
+
+  it("buys a fresh release with a merge attempt: the same count admits when mergeRetries proves one ran", async () => {
+    const card = parkedWorkspaceCard({ sourceMetadata: noAttemptRegister(2), mergeRetries: 1 });
+    const { store, reroute } = await run(card);
+
+    expect(reroute).toHaveBeenCalledTimes(1);
+    expect(card.paused).toBe(false);
+    expect(withheldRows(store)).toHaveLength(0);
+  });
+
+  it("admits on a malformed register: an unreadable count is no facts, not a refusal", async () => {
+    const card = parkedWorkspaceCard({ sourceMetadata: { stallParkEpisode: { noAttemptParkCount: "two" } } });
+    const { store } = await run(card);
+
+    expect(card.paused).toBe(false);
+    expect(withheldRows(store)).toHaveLength(0);
+  });
+
+  it("admits a pause this lane does not own, so the bound never reaches for another lane's park", async () => {
+    // A canonical-shaped register beside a pause the classifier does not name as the stall deadlock park.
+    const card = parkedWorkspaceCard({
+      sourceMetadata: noAttemptRegister(5),
+      pausedReason: "external-block" as Task["pausedReason"],
+    });
+    const store = sweepStore([card]);
+    const reroute = vi.fn(async () => "rerouted" as const);
+    await new SelfHealingManager(store, {
+      rootDir: ".",
+      recoverFailedPreMergeStep: vi.fn(async () => false),
+      rerouteFailedNoVerdictPreMergeReview: reroute,
+    } as never).recoverReviewTasksWithFailedPreMergeSteps();
+
+    // That arm refuses the whole recovery upstream of the bound, so no withheld row is written for it.
+    expect(reroute).not.toHaveBeenCalled();
+    expect(withheldRows(store)).toHaveLength(0);
+    expect(card.paused).toBe(true);
+  });
+
+  it("re-arms exactly one release through the operator Retry door", async () => {
+    const card = parkedWorkspaceCard({ sourceMetadata: noAttemptRegister(2) });
+    const first = await run(card);
+    expect(withheldRows(first.store)).toHaveLength(1);
+    expect(card.paused).toBe(true);
+
+    /*
+    The door itself: `buildManualRetryResetPatch` nulls this key the way it nulls RUFU-395's register. A
+    Retry that left the count standing would re-refuse the card it just released, which is the failure the
+    RUFU-395 note was written about. Applied the way `store.updateTask` applies it - key-level merge, never
+    a whole-field replace - because that merge semantics is part of the contract being tested.
+    */
+    const { sourceMetadataPatch, ...retryFields } = buildManualRetryResetPatch();
+    Object.assign(card, retryFields);
+    card.sourceMetadata = {
+      ...(card.sourceMetadata as Record<string, unknown>),
+      ...(sourceMetadataPatch as Record<string, unknown>),
+    };
+    /*
+    The store's key-level merge writes `null` rather than deleting the key (`{...current, ...patch}` in
+    `applyUpdateTaskFencedImpl`), and the reader treats a null register as no facts. Asserting the null
+    instead of an absent key is what keeps this honest about what a Retry actually persists.
+    */
+    expect(card.sourceMetadata?.stallParkEpisode).toBeNull();
+    expect(readStallParkReleaseEpisode(card.sourceMetadata)).toBeUndefined();
+
+    const second = await run(card);
+    expect(second.reroute).toHaveBeenCalledTimes(1);
+    expect(card.paused).toBe(false);
+    expect(withheldRows(second.store)).toHaveLength(0);
   });
 });

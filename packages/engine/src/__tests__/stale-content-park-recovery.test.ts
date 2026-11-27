@@ -256,6 +256,37 @@ describe("staleContentParkReleasePatch fence", () => {
     expect(fence()(live, "raw-blocker")).toEqual({ status: null, error: null, mergeRetries: 0 });
   });
 
+  /*
+  FNXC:StallParkReleaseBound 2026-11-23-04:05 (RUFU-877):
+  The exemption half of the bound, asserted where the release patch is actually built. The fence is shared by
+  both branches of `routeStaleSingularApprovalBackToReview` and deliberately carries NO register check of its
+  own — exemption is a property of the calling branch, not of the patch builder, so the guarded re-seed branch
+  refuses upstream of its own clear while RUFU-343's disproven-park branch reaches this same fence and still
+  releases. That asymmetry is the point: a pause whose premise the live merge door just measured false is a
+  correction, not one more turn of the loop this card bounds, and a register standing at the limit must not
+  turn a correction back into a hold.
+  */
+  it("releases a stall park whose register stands at the limit: exemption belongs to the branch, not the fence", () => {
+    const live = hiddenTask({
+      status: "failed", error: deadlockError, paused: true,
+      pausedReason: IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON,
+      sourceMetadata: {
+        stallParkEpisode: {
+          signature: "0123456789abcdef",
+          code: "completed-review-status-none",
+          noAttemptParkCount: 5,
+          firstParkAt: "2026-09-26T12:00:00.000Z",
+          lastParkAt: "2026-09-26T12:41:14.089Z",
+        },
+      },
+    });
+
+    expect(classifyStaleContentPark(live)).toBe("stall-deadlock");
+    expect(fence()(live, "stall-deadlock")).toEqual({
+      status: null, error: null, paused: false, pausedReason: null, mergeRetries: 0,
+    });
+  });
+
   it("refuses a pause marker whose watchdog sentence a later terminal replaced", () => {
     // The stale-content claim is still true, so only provenance separates this row from the one above:
     // the newer failure's sentence is the operator's only view of it, and this lane must not null it.

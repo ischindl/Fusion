@@ -60,7 +60,7 @@ export type {
   MissionLineageApprovalResult,
   MissionLineageSnapshot,
 } from "./tasks/symbol-lock-lineage-approval.js";
-export { AGENT_VALID_TRANSITIONS, DUPLICATE_OF_METADATA_KEY, HANDOFF_FROM_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, PLAN_ADMISSION_STALL_METADATA_KEY, HOLD_RELEASE_STARVATION_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, WIP_ADMISSION_STALL_METADATA_KEY, BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, PLANNER_OVERSIGHT_STEERING_METADATA_KEY, TRANSFERRED_TO_METADATA_KEY, EXECUTION_REARM_EPISODE_METADATA_KEY, UNCLAIMED_GRAPH_WORK_EPISODE_METADATA_KEY, MERGE_REARM_EPISODE_METADATA_KEY, REPORT_ATTACHMENT_SOURCE, assertNotWorkspaceTaskMerge, isWorkspaceTask, WorkspaceTaskMergeError, PLANNER_AGENT_ROLE, TASK_WIP_REFUSAL_GATES, isWipRefusalGate } from "./types.js";
+export { AGENT_VALID_TRANSITIONS, DUPLICATE_OF_METADATA_KEY, HANDOFF_FROM_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, PLAN_ADMISSION_STALL_METADATA_KEY, HOLD_RELEASE_STARVATION_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, WIP_ADMISSION_STALL_METADATA_KEY, BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, STALL_PARK_EPISODE_METADATA_KEY, PLANNER_OVERSIGHT_STEERING_METADATA_KEY, TRANSFERRED_TO_METADATA_KEY, EXECUTION_REARM_EPISODE_METADATA_KEY, UNCLAIMED_GRAPH_WORK_EPISODE_METADATA_KEY, MERGE_REARM_EPISODE_METADATA_KEY, REPORT_ATTACHMENT_SOURCE, assertNotWorkspaceTaskMerge, isWorkspaceTask, WorkspaceTaskMergeError, PLANNER_AGENT_ROLE, TASK_WIP_REFUSAL_GATES, isWipRefusalGate } from "./types.js";
 export { WEDGE_RENOTIFY_COOLDOWN_MS, normalizeAgentRoles, MAX_TASK_MESSAGE_LENGTH } from "./types.js";
 export { MAX_TASK_STEP_REPORTS, MAX_TASK_STEP_REPORT_SUMMARY_CHARS, appendTaskStepReport } from "./workflows/task-step-reports.js";
 export {
@@ -2405,6 +2405,19 @@ export {
   WIP_ADMISSION_STALL_ESCALATION_FLOOR_MS,
 } from "./tasks/wip-admission-park.js";
 export type { WipAdmissionStallObservation } from "./tasks/wip-admission-park.js";
+// FNXC:StallParkReleaseBound 2026-11-23-03:52 (RUFU-877):
+// The stall-park release episode's pure halves, in BOTH barrels. The engine's stall disposition writes the
+// episode inside its fenced park statement, every guarded automatic release arm reads it through the same
+// predicate, and core's operator-reset patch nulls it, so a helper missing from one barrel is invisible
+// locally and TypeError-red in the CI merge gate, the failure RUFU-807 records for its own key.
+export {
+  STALL_PARK_NO_ATTEMPT_PARK_LIMIT,
+  stallParkEpisodeSignature,
+  readStallParkReleaseEpisode,
+  computeStallParkEpisode,
+  evaluateStallParkReleaseAdmission,
+} from "./tasks/stall-park-release-episode.js";
+export type { StallParkReleaseAdmission } from "./tasks/stall-park-release-episode.js";
 export {
   WIP_ADMISSION_STALL_SENTENCES,
   WIP_ADMISSION_SCHEDULER_SEAM_STALL_REASON,

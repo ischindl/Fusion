@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { TaskStore } from "../../store.js";
 import type { AsyncDataLayer } from "../../postgres/data-layer.js";
 import * as schema from "../../postgres/schema/index.js";
@@ -185,5 +185,87 @@ pgDescribe("TaskStore in-review stall observation fence", () => {
       .where(eq(schema.project.tasks.id, task.id));
     await expect(store.applyInReviewStallObservationFenced(task.id, () => ({ logEntry: entry() })))
       .resolves.toEqual({ applied: false, reason: "task-deleted" });
+  });
+
+  /*
+  FNXC:StallParkReleaseBound 2026-11-23-04:50 (RUFU-877):
+  The disposition writes the no-attempt release register in the same statement as the park. Two facts had to
+  be proven at the seam that actually holds the lock, not by a fake:
+  - unrelated `sourceMetadata` provenance survives. The engine's fake of this method (FN-9317) spreads the
+    whole patch, so a whole-column overwrite would have looked correct there and destroyed `branchContext`
+    on a real database - the data RUFU-554 proves is unreconstructable once lost.
+  - the value lands as a jsonb OBJECT. `log` on this very statement is written through `toJsonArray`, and
+    RUFU-858 measured that feeding pre-stringified text to a jsonb column writes a SCALAR that then poisons
+    every project-wide read; a scalar here would read back as no-facts and silently disarm the bound.
+  */
+  it("merges the stall-park episode key at key level without disturbing unrelated sourceMetadata", async () => {
+    const store = h.store();
+    const task = await store.createTask({ description: "stall park episode" });
+    await store.updateTask(task.id, {
+      sourceMetadataPatch: {
+        branchContext: { assignmentMode: "shared", branch: "fusion/shared-branch" },
+        planAdmissionStall: { signature: "sweep:other", firstAt: "2026-11-20T00:00:00.000Z" },
+      },
+    });
+
+    const episode = {
+      signature: "0123456789abcdef",
+      code: "merge-blocker",
+      noAttemptParkCount: 2,
+      firstParkAt: "2026-11-23T00:00:00.000Z",
+      lastParkAt: "2026-11-23T01:00:00.000Z",
+    };
+    const outcome = await store.applyInReviewStallObservationFenced(task.id, () => ({
+      logEntry: entry("In-review stall auto-disposed [merge-blocker]: deadlock"),
+      paused: true,
+      pausedReason: "in-review-stall-deadlock",
+      status: "failed",
+      error: "deadlock",
+      sourceMetadataPatch: { stallParkEpisode: episode },
+    }));
+
+    expect(outcome).toMatchObject({ applied: true });
+    const live = await store.getTask(task.id);
+    expect(live).toMatchObject({ paused: true, pausedReason: "in-review-stall-deadlock" });
+    expect(live?.sourceMetadata?.stallParkEpisode).toEqual(episode);
+    expect(live?.sourceMetadata?.branchContext).toEqual({ assignmentMode: "shared", branch: "fusion/shared-branch" });
+    expect(live?.sourceMetadata?.planAdmissionStall).toEqual({ signature: "sweep:other", firstAt: "2026-11-20T00:00:00.000Z" });
+
+    // The column is an object, not a double-encoded scalar: a scalar reads back as no facts and disarms the bound.
+    // The project id is the harness's own `projectId` option, spelled literally as every other raw-SQL probe here does.
+    const shape = await h.adminDb().execute(sql`SELECT jsonb_typeof(source_metadata) AS shape
+      FROM project.tasks WHERE id = ${task.id} AND project_id = 'in-review-stall-fence'`);
+    expect((shape as unknown as Array<{ shape: string }>)[0]?.shape).toBe("object");
+    const episodeShape = await h.adminDb().execute(sql`SELECT jsonb_typeof(source_metadata -> 'stallParkEpisode') AS shape
+      FROM project.tasks WHERE id = ${task.id} AND project_id = 'in-review-stall-fence'`);
+    expect((episodeShape as unknown as Array<{ shape: string }>)[0]?.shape).toBe("object");
+  });
+
+  it("persists no register when the fenced decision refuses", async () => {
+    const store = h.store();
+    const task = await store.createTask({ description: "stall park refusal" });
+    await store.updateTask(task.id, { sourceMetadataPatch: { unrelated: { kept: true } } });
+
+    await expect(store.applyInReviewStallObservationFenced(task.id, () => null)).resolves.toEqual({
+      applied: false, reason: "refused",
+    });
+
+    const live = await store.getTask(task.id);
+    expect(live?.sourceMetadata).toEqual({ unrelated: { kept: true } });
+    expect(live?.sourceMetadata?.stallParkEpisode).toBeUndefined();
+  });
+
+  it("clears the column only for an explicit null patch, matching updateTask's contract", async () => {
+    const store = h.store();
+    const task = await store.createTask({ description: "stall park clear" });
+    await store.updateTask(task.id, { sourceMetadataPatch: { stallParkEpisode: { signature: "s" } } });
+
+    const outcome = await store.applyInReviewStallObservationFenced(task.id, () => ({
+      logEntry: entry("In-review stall observation"),
+      sourceMetadataPatch: null,
+    }));
+
+    expect(outcome).toMatchObject({ applied: true });
+    expect((await store.getTask(task.id))?.sourceMetadata).toBeUndefined();
   });
 });

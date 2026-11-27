@@ -189,6 +189,28 @@ because Vite's string aliases match by prefix and `@fusion/core` already names a
 import { deriveStaleReviewCallbackAttemptId, finalizePlanningSegment, isLegacyWorkspaceWorktreeLayout, resolveWorkspaceTaskWorktreeDir, chatInFlightReferenceMs } from "@fusion/core";
 /* RUFU-200: holder-side checkout-emptiness proof for dormant file-scope lease classification. */
 import { taskHoldsUnmergedCheckout, type CheckoutEmptinessProofMap } from "@fusion/core";
+/*
+FNXC:StallParkReleaseBound 2026-11-23-04:05 (RUFU-877):
+Both halves of the no-attempt stall-park bound, from their single owners in core. The park half
+(`computeStallParkEpisode`) is authored inside the stall disposition's own fenced statement, and the release
+half (`evaluateStallParkReleaseAdmission`) is consulted by every guarded automatic release arm - because the
+half that was missing was the one that remembers, across a release, that the release did not work.
+*/
+import {
+  STALL_PARK_EPISODE_METADATA_KEY,
+  STALL_PARK_NO_ATTEMPT_PARK_LIMIT,
+  computeStallParkEpisode,
+  evaluateStallParkReleaseAdmission,
+} from "@fusion/core";
+import {
+  STALL_PARK_RELEASE_WITHHELD_EVENT,
+  type StallParkReleaseWithheldArm,
+  notifyStallParkReleaseWithheld,
+  resolveStallParkReleaseAgeMs,
+  stallParkReleaseEpisodeKey,
+  stallParkReleaseLogDedupeKey,
+  stallParkReleaseLogLine,
+} from "./notification/stall-park-release-notice.js";
 import { proveDormantCheckoutEmptiness } from "./worktree/checkout-emptiness.js";
 /* RUFU-702: the census consumes the landing door's own measurement seam (integration-branch resolution
  * included) and its idempotent-notice key, so the census and the finalize gate cannot diverge about which
@@ -2477,6 +2499,14 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   private readonly unrunGateParkRecoveryAttempts = new Map<string, number>();
   private readonly unrunGateParkRecoveryBudgetLogged = new Set<string>();
   private readonly unrunGateParkAuditKeys = new Set<string>();
+  /*
+  FNXC:StallParkReleaseBound 2026-11-23-04:05 (RUFU-877):
+  In-process dedupe for the WITHHELD stall-park release row only. The keys are bucketed by the re-notify
+  window, so a refusal that persists across passes re-announces at most once per window instead of once per
+  pass (the flood) or once per engine lifetime (RUFU-318's silence). The card's History line and the mailbox
+  notice carry their own durable bounds and do not consult this set except as the fallback store seam.
+  */
+  private readonly stallParkReleaseWithheldAuditKeys = new Set<string>();
   /*
   FNXC:SelfHealingReclaim 2026-09-15-19:20:
   FN-429. Dedup keys for the pending-overlap-evidence withholding diagnostic below, so a wait that survives
@@ -18190,6 +18220,102 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   }
 
   /*
+  FNXC:StallParkReleaseBound 2026-11-23-04:05 (RUFU-877):
+  The ONE predicate and the ONE voice behind every withheld stall-park release. Five automatic arms lift
+  this engine's own `in-review-stall-deadlock` pause; before this card each had its own bound or none, so a
+  card could be un-paused, stall again with nothing ever attempted, and be un-paused again forever (RUFU-852
+  measured 150 cycles in five days). The count that bounds them is authored at the park
+  (`sourceMetadata.stallParkEpisode`, see the disposition); this is the release half.
+
+  WHY A SHARED METHOD RATHER THAN FIVE INLINE CHECKS: the arms already drifted once - RUFU-343 records three
+  guards that cancelled each other's rescue in sequence because each restated the same identity rule in
+  different words. Five copies of a refusal predicate is the same defect waiting to happen, so the arms ask
+  one question and this method answers it.
+
+  WHY THE REFUSAL MUST SPEAK: a withheld release is invisible by construction - the card stays exactly where
+  it was, with the badge it already had. A bound with no voice converts a loud, countable oscillation into a
+  quiet freeze, so every refusal writes a History line, one mailbox notice per window, and one audit row, and
+  each is bounded on its own terms (RUFU-318's shape, which is also why this is a mailbox notice and not a
+  wedge: `claimTaskWedgeNotificationEpisode` keeps ONE episode per card and this card already has one).
+
+  ORDER: the refusal is decided BEFORE the arm's release write, never after - a release performed and then
+  re-parked is the loop this card exists to stop, and for the seed-first arms a late refusal would also burn
+  a re-seed cycle for nothing. The row consulted is the one the arm already holds: no second snapshot is
+  taken here, so the guard cannot disagree with the arm about which row it is acting on.
+  */
+  private async stallParkReleaseIsWithheld(
+    task: Task,
+    arm: StallParkReleaseWithheldArm,
+  ): Promise<boolean> {
+    const decision = evaluateStallParkReleaseAdmission({
+      episode: task.sourceMetadata?.[STALL_PARK_EPISODE_METADATA_KEY],
+      mergeRetries: task.mergeRetries,
+      isEngineStallPark: isEngineAuthoredInReviewStallPark(task),
+      limit: STALL_PARK_NO_ATTEMPT_PARK_LIMIT,
+    });
+    if (decision.admitted) return false;
+
+    const now = Date.now();
+    const withheldAgeMs = resolveStallParkReleaseAgeMs(task, now);
+    const notice = await notifyStallParkReleaseWithheld({
+      messageStore: this.options.messageStore,
+      task,
+      code: decision.code,
+      noAttemptParkCount: decision.noAttemptParkCount,
+      limit: decision.limit,
+      arm,
+      ...(withheldAgeMs !== undefined ? { withheldAgeMs } : {}),
+      now,
+    });
+    /*
+    Durable per-window History line, through the once-seam so it survives an engine restart - the in-process
+    Set below is exactly what cannot be trusted for that. Run-audit has no board surface, so a refusal
+    recorded only there is invisible to the person who has to act on it.
+    */
+    const marker = `[stall-park-release-withheld] ${stallParkReleaseLogLine({
+      taskId: task.id, code: decision.code, noAttemptParkCount: decision.noAttemptParkCount, limit: decision.limit, arm,
+    })}`;
+    const logKey = stallParkReleaseLogDedupeKey(task.id, arm);
+    if (typeof this.store.logEntryOnce === "function") {
+      await this.store.logEntryOnce(task.id, {
+        action: marker,
+        outcome: "stall-park-release-withheld",
+        dedupeKey: logKey,
+        windowMs: WEDGE_RENOTIFY_COOLDOWN_MS,
+      }).catch(() => undefined);
+    } else if (!this.stallParkReleaseWithheldAuditKeys.has(`${logKey}:log`)) {
+      this.stallParkReleaseWithheldAuditKeys.add(`${logKey}:log`);
+      await this.store.logEntry(task.id, marker).catch(() => undefined);
+    }
+
+    const episodeKey = stallParkReleaseEpisodeKey(task.id, arm, decision.noAttemptParkCount, now);
+    if (!this.stallParkReleaseWithheldAuditKeys.has(episodeKey)) {
+      this.stallParkReleaseWithheldAuditKeys.add(episodeKey);
+      await emitBoundedRunAudit(this.store, {
+        taskId: task.id,
+        agentId: "self-healing",
+        runId: generateSyntheticRunId("self-healing", task.id),
+        domain: "database",
+        mutationType: STALL_PARK_RELEASE_WITHHELD_EVENT,
+        target: task.id,
+        metadata: {
+          taskId: task.id,
+          arm,
+          code: decision.code,
+          noAttemptParkCount: decision.noAttemptParkCount,
+          limit: decision.limit,
+          notice,
+          source: "self-healing",
+          ...(withheldAgeMs !== undefined ? { withheldAgeMs } : {}),
+        },
+      });
+    }
+    log.warn(`Stall-park release withheld on ${task.id} by ${arm}: ${decision.noAttemptParkCount} parks under `
+      + `stall '${decision.code}' with no merge attempt between them (limit ${decision.limit}).`);
+    return true;
+  }
+
+  /*
   FNXC:StaleContentParkRecovery 2026-10-09-20:04 (RUFU-343):
   The single fence every stale-content park release passes through, so the seed branch and the
   disproven-park branch cannot disagree about consent. It re-derives the classification from the LIVE row
@@ -18321,6 +18447,20 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
 
     if (!isStaleContentApprovalBlocker(blocker)) {
       return { handled: false, seeded: false, parkCleared: false, mergeRetriesReset: false };
+    }
+
+    /*
+    FNXC:StallParkReleaseBound 2026-11-23-04:05 (RUFU-877):
+    RUFU-343's re-seed branch is the fifth guarded arm, and the guard sits BEFORE the seed rather than in
+    the fenced clear below it: a refusal that arrives after `rerouteSingularStaleContentToReview` has run
+    has already spent one of this card's bounded re-seed attempts to re-review content it may not release,
+    which is RUFU-852's "burn a cycle for nothing" shape. The disproven-park branch above is deliberately
+    NOT guarded - its premise was measured false, so releasing it is a correction, not one more turn of the
+    loop. `handled: false` is the existing convention for a release this lane may not perform, so the
+    caller's recovery budget is not spent on a card that stays parked.
+    */
+    if (parkShape && await this.stallParkReleaseIsWithheld(task, "stale-content-reseed")) {
+      return { handled: false, seeded: false, parkShape, parkCleared: false, mergeRetriesReset: false };
     }
 
     const reroute = await rerouteSingularStaleContentToReview(this.store, task, {
@@ -18518,6 +18658,15 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
     mergeContent: CapturedMergeRecoveryContent,
     park: { shape: VerdictlessGateParkShape; gateId: string },
   ): Promise<boolean> {
+    /*
+    FNXC:StallParkReleaseBound 2026-11-23-04:05 (RUFU-877):
+    Guarded before the seed for the same reason as the stale-content arm: the seed would spend a bounded
+    verdictless-gate re-run attempt on a card whose pause this lane is no longer allowed to lift, and the
+    park would return on the next stall observation anyway. This arm clears all four park fields plus the
+    pause, so it is the most complete release of the five and the one that most convincingly looks like
+    progress while the underlying blocker is untouched.
+    */
+    if (await this.stallParkReleaseIsWithheld(task, "verdictless-gate-reroute")) return false;
     const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       requiredPreMergeStepIds: mergeGate.requiredPreMergeStepIds,
       mergeContent,
@@ -18602,6 +18751,15 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
     mergeContent: CapturedMergeRecoveryContent,
     park: { shape: UnrunGateParkShape; missingGateIds: string[] },
   ): Promise<void> {
+    /*
+    FNXC:StallParkReleaseBound 2026-11-23-04:05 (RUFU-877):
+    Second guarded arm, same placement as the first. This arm's clear lifts `status`/`error`/
+    `mergeRetries` but not the pause pair, so for a card that carries no canonical stall-deadlock park the
+    admission predicate returns admitted on its first conjunct and this call is a no-op - which is the
+    honest semantics, not a gap: the bound exists for the engine's own stall park, and refusing a release
+    of some other lane's terminal state would be this sweep reaching for a pause it does not own.
+    */
+    if (await this.stallParkReleaseIsWithheld(task, "unrun-gate-reroute")) return;
     const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       requiredPreMergeStepIds: mergeGate.requiredPreMergeStepIds,
       mergeContent,
@@ -18840,6 +18998,16 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
           snapshot object. A selection-fenced seed refusal must restore that original park exactly.
           */
           const failedPark = { ...task };
+          /*
+          FNXC:StallParkReleaseBound 2026-11-23-04:05 (RUFU-877):
+          Third guarded arm, and the one whose ordering the plan called out as the dangerous one: this arm
+          clears the park FIRST and seeds the idle gate only afterwards, so a guard placed after the clear
+          would watch the release happen and then report it. Every proof above still runs - the refusal is
+          about consent to lift this pause, not about whether the gate is really the never-ran one - and it
+          is decided before any write, so the card keeps its park byte-identical and the next pass decides
+          again under the same bound.
+          */
+          if (await this.stallParkReleaseIsWithheld(task, "recoverable-unrun-gate-clear")) continue;
           let released = false;
           await this.store.updateTaskAtomic(task.id, (live) => {
             if (!isRecoverableUnrunGatePark(live) || live.updatedAt !== snapshot.updatedAt
@@ -19375,6 +19543,16 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
           if (!(task.workflowStepResults ?? []).some((result) =>
             isFailedNoVerdictPreMergeReviewResult(result, gate.requiredPreMergeStepIds))) continue;
           noVerdictReviewTaskIds.add(task.id);
+          /*
+          FNXC:StallParkReleaseBound 2026-11-23-04:05 (RUFU-877):
+          Fourth guarded arm, and the guard sits BEFORE the seed is delegated, not in the pause lift that
+          follows it. A refusal that arrives after `rerouteFailedNoVerdictPreMergeReview` has run has already
+          launched a review run whose result the card cannot use - it stays parked either way - and has spent
+          one of the bounded `MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS` tries on it. RUFU-391's seed-while-parked
+          ordering explains why the lift happens after the seed succeeds; it does not oblige this lane to
+          START a seed it has already decided not to release. Refusing at admission costs the card nothing.
+          */
+          if (await this.stallParkReleaseIsWithheld(task, "no-verdict-seed")) continue;
           /*
           FNXC:NoVerdictReviewRecovery 2026-09-23-20:52:
           Queue admission can claim a review card between this sweep's liveness probe and the
@@ -20278,6 +20456,36 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
               empty-land ternary, and keeps both explanatory blocks above.
               */
               error: `${IN_REVIEW_STALL_DEADLOCK_ERROR_PREFIX}${signal.code} — ${repetitionCount} ${IN_REVIEW_STALL_DEADLOCK_OBSERVATION_CLAUSE}${contradictedPremise ? EMPTY_LAND_CONTRADICTION_REASON : signal.reason}`,
+              /*
+              FNXC:StallParkReleaseBound 2026-11-23-04:05 (RUFU-877):
+              The park counts itself here, in the same fenced statement that authorizes it. The class this
+              register bounds is exactly the one RUFU-398 made queryable - a card whose disposition rows read
+              `priorParkCount >= 1` beside `episodeHasMergeAttempt: false` was released, never attempted, and
+              parked again - and until this register existed the ONLY records of that loop were those two
+              fields on a best-effort telemetry event, so with no run context or a dead sink the release arms
+              were bounded by nothing and the fact was unanswerable from the board.
+              (Corrected 2026-11-26-19:40 on this card: an earlier draft of this block attributed a concrete
+              count - "150 parks over five days" - to RUFU-852, which is an unrelated card that measured
+              nothing of the kind and had no steps executed. The number was never sourced, so the claim is
+              now stated as the class RUFU-398's keys actually identify, with no unsourced quantity.)
+
+              A durable register is therefore the
+              release gate's input, not its report, and it has to be authored where the park is decided or it
+              is a count of what the engine last happened to emit.
+
+              `previous` is read off the row this transaction just re-read, so a stale snapshot cannot
+              under-count the streak, and `computeStallParkEpisode` merges at KEY level: `sourceMetadata`
+              carries `branchContext` and other lanes' episodes, so overwriting the column would be a data-
+              loss bug wearing a telemetry costume (RUFU-442's shape). The arithmetic is local - the prior
+              count, `mergeRetries`, and this signal - never a re-read of run-audit.
+              */
+              sourceMetadataPatch: computeStallParkEpisode({
+                previous: live.sourceMetadata?.[STALL_PARK_EPISODE_METADATA_KEY],
+                code: signal.code,
+                reason: signal.reason,
+                episodeHasMergeAttempt: (live.mergeRetries ?? 0) > 0,
+                now: Date.parse(timestamp),
+              }),
             };
           }
           disposition = "observation";

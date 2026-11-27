@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Task, TaskStore } from "@fusion/core";
 import { SelfHealingManager } from "../../self-healing.js";
+import { applyStallObservationPatchFields } from "../_stall-observation-fence-fake.js";
 
 function createStore(task: Task, settings: Record<string, unknown> = {}): TaskStore & EventEmitter {
   const emitter = new EventEmitter() as TaskStore & EventEmitter;
@@ -29,7 +30,7 @@ function createStore(task: Task, settings: Record<string, unknown> = {}): TaskSt
     if (!patch) return { applied: false, reason: "refused" };
     await (emitter as any).logEntry(task.id, patch.logEntry.action);
     const { logEntry: _logEntry, ...fields } = patch;
-    Object.assign(task, fields);
+    applyStallObservationPatchFields(task, fields);
     return { applied: true, task };
   });
   (emitter as any).recordRunAuditEvent = vi.fn().mockImplementation(async (event: any) => {
@@ -570,6 +571,157 @@ describe("reliability interactions: in-review stall deadlock disposition", () =>
     expect(((store as any).__auditEvents as any[]).some((event) => event.mutationType === "task:in-review-stall-deadlock-disposed")).toBe(false);
 
     manager.stop();
+  });
+
+  /*
+  FNXC:StallParkReleaseBound 2026-11-23-04:05 (RUFU-877):
+  The park now counts itself. The class is RUFU-398's own signature - disposition rows reading
+  `priorParkCount >= 1` beside `episodeHasMergeAttempt: false`, i.e. released, never attempted, parked again -
+  and until this register existed the only record of that loop was a best-effort audit row, so the release
+  gate's input has to be a field the park writes in its own fenced statement. (Corrected 2026-11-26-19:40:
+  an earlier draft cited a concrete count attributed to RUFU-852; that card measured nothing of the kind and
+  the number was never sourced, so it is gone rather than repeated.) These cases assert the ARITHMETIC AT
+  THE PARK: a first park is 1,
+  a re-park that survived no merge attempt is 2, a park after a real merge attempt breaks the streak back to
+  1, and a hand-edited register neither refuses the park nor poisons the rewrite. The DECISION those counts
+  feed lives with the release arms in `stall-park-release-guard.test.ts`; the pure function's branches live
+  in core's `stall-park-release-episode.test.ts`.
+  */
+  describe("no-attempt park register authored by the disposition", () => {
+    const REASON = "task is marked 'failed': register blocker";
+
+    // Three identical observations reach the default threshold: two in the log, one added by this pass.
+    const stalledCard = (id: string, sourceMetadata?: Record<string, unknown>) => ({
+      id,
+      column: "in-review",
+      paused: false,
+      userPaused: false,
+      status: "failed",
+      error: "register blocker",
+      steps: [{ name: "implementation", status: "done" }],
+      workflowStepResults: [],
+      worktree: `${id}/worktree`,
+      mergeDetails: {},
+      mergeRetries: 0,
+      agentId: "agent-rufu-877",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      log: Array.from({ length: 2 }, (_, index) => ({
+        timestamp: `2026-01-01T00:0${index}:00.000Z`,
+        action: `In-review stall surfaced [merge-blocker]: ${REASON}`,
+      })),
+      ...(sourceMetadata ? { sourceMetadata } : {}),
+    } as any satisfies Task);
+
+    /** Two more identical observations, so a released card is stall-eligible again on the next pass. */
+    const appendStallObservations = (task: any, firstMinute: number) => {
+      for (let i = 0; i < 2; i += 1) {
+        task.log.push({
+          timestamp: `2026-01-01T01:${String(firstMinute + i).padStart(2, "0")}:00.000Z`,
+          action: `In-review stall surfaced [merge-blocker]: ${REASON}`,
+        });
+      }
+    };
+
+    const parkOnce = async (store: TaskStore & EventEmitter, at: string) => {
+      const manager = new SelfHealingManager(store, { rootDir: "." });
+      vi.setSystemTime(new Date(at));
+      expect(await manager.surfaceInReviewStalls()).toBe(1);
+      manager.stop();
+    };
+
+    /** The release exactly as the guarded arms write it: pause and park cleared, counters untouched. */
+    const releaseAsTheArmsDo = (task: any) => {
+      Object.assign(task, { paused: false, pausedReason: null, status: "failed", error: "register blocker" });
+    };
+
+    it("counts the first stall park as one no-attempt park", async () => {
+      const task = stalledCard("RUFU-877-P1");
+      const store = createStore(task);
+      await parkOnce(store, "2026-01-01T00:20:00.000Z");
+
+      const episode = task.sourceMetadata.stallParkEpisode as Record<string, unknown>;
+      expect(episode.noAttemptParkCount).toBe(1);
+      expect(episode.code).toBe("merge-blocker");
+      expect(episode.signature).toMatch(/^[0-9a-f]{16}$/);
+      expect(Number.isFinite(Date.parse(episode.firstParkAt as string))).toBe(true);
+      /*
+      The register's closed key set. `episodeHasMergeAttempt` is deliberately NOT a member: the merge-attempt
+      evidence belongs to the disposition's audit row (RUFU-398), and a second copy here would be a second
+      place for that fact to drift. A new key must be a decision, not an accident of an object spread.
+      */
+      expect(Object.keys(episode).sort()).toEqual([
+        "code", "firstParkAt", "lastParkAt", "noAttemptParkCount", "signature",
+      ]);
+    });
+
+    it("counts a re-park that survived no merge attempt as two, keeping the episode clock", async () => {
+      const task = stalledCard("RUFU-877-P2");
+      const store = createStore(task);
+      await parkOnce(store, "2026-01-01T00:20:00.000Z");
+      const first = task.sourceMetadata.stallParkEpisode as { firstParkAt: string; signature: string };
+
+      releaseAsTheArmsDo(task);
+      appendStallObservations(task, 10);
+      await parkOnce(store, "2026-01-01T01:30:00.000Z");
+
+      const second = task.sourceMetadata.stallParkEpisode as typeof first & { noAttemptParkCount: number };
+      expect(second.noAttemptParkCount).toBe(2);
+      expect(second.signature).toBe(first.signature);
+      // firstParkAt is the EPISODE's age, not the streak's: a release changes nothing about the episode.
+      expect(second.firstParkAt).toBe(first.firstParkAt);
+    });
+
+    it("breaks the no-attempt streak when a merge attempt actually ran", async () => {
+      const task = stalledCard("RUFU-877-P3");
+      const store = createStore(task);
+      await parkOnce(store, "2026-01-01T00:20:00.000Z");
+
+      // The honest release: the card really reached the merge door, so mergeRetries grew.
+      releaseAsTheArmsDo(task);
+      task.mergeRetries = 1;
+      appendStallObservations(task, 10);
+      await parkOnce(store, "2026-01-01T01:30:00.000Z");
+
+      const episode = task.sourceMetadata.stallParkEpisode as { noAttemptParkCount: number; firstParkAt: string };
+      expect(episode.noAttemptParkCount).toBe(1);
+      // RUFU-398's lesson kept on purpose: a merge attempt is not a new episode, so the clock survives it.
+      expect(Date.parse(episode.firstParkAt)).toBeLessThan(Date.parse("2026-01-01T01:30:00.000Z"));
+
+      /*
+      The evidence for the break stays where RUFU-398 put it - on the disposition row, not in the register.
+      Asserting both from one park is what proves the register's arithmetic and the reported measurement are
+      the same reading rather than two stories about it.
+      */
+      const dispositionRow = ((store as any).__auditEvents as any[])
+        .filter((event) => event.mutationType === "task:in-review-stall-deadlock-disposed")
+        .at(-1);
+      expect(dispositionRow?.metadata.episodeHasMergeAttempt).toBe(true);
+      expect(dispositionRow?.metadata.mergeRetriesAtPark).toBe(1);
+    });
+
+    it("leaves unrelated sourceMetadata keys (branchContext and friends) intact", async () => {
+      const task = stalledCard("RUFU-877-P4", {
+        branchContext: { assignmentMode: "shared", groupId: "grp-1" },
+        planAdmissionStall: { code: "plan-admission-throttled" },
+      });
+      const store = createStore(task);
+      await parkOnce(store, "2026-01-01T00:20:00.000Z");
+
+      expect(task.sourceMetadata.branchContext).toEqual({ assignmentMode: "shared", groupId: "grp-1" });
+      expect(task.sourceMetadata.planAdmissionStall).toEqual({ code: "plan-admission-throttled" });
+      expect(task.sourceMetadata.stallParkEpisode.noAttemptParkCount).toBe(1);
+    });
+
+    it("still parks a card whose register was hand-edited to nonsense, and rewrites it as one", async () => {
+      const task = stalledCard("RUFU-877-P5", { stallParkEpisode: { noAttemptParkCount: "two" } });
+      const store = createStore(task);
+      await parkOnce(store, "2026-01-01T00:20:00.000Z");
+
+      expect(task.paused).toBe(true);
+      expect(task.pausedReason).toBe("in-review-stall-deadlock");
+      expect(task.sourceMetadata.stallParkEpisode.noAttemptParkCount).toBe(1);
+      expect(task.sourceMetadata.stallParkEpisode.code).toBe("merge-blocker");
+    });
   });
 
   /*

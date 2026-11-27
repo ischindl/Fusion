@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Task, TaskStore } from "@fusion/core";
 import { SelfHealingManager, shouldProbeEmptyLandDeadlockPremise, type SelfHealingOptions } from "../../self-healing.js";
+import { applyStallObservationPatchFields } from "../_stall-observation-fence-fake.js";
 import {
   EMPTY_LAND_CONTRADICTION_REASON,
   EMPTY_MERGE_NO_LANDED_PROOF_REASON,
@@ -77,7 +78,7 @@ function createStore(task: Task, settings: Record<string, unknown> = {}): TaskSt
     if (!patch) return { applied: false, reason: "refused" };
     await (emitter as any).logEntry(task.id, patch.logEntry.action);
     const { logEntry: _logEntry, ...fields } = patch;
-    Object.assign(task, fields);
+    applyStallObservationPatchFields(task, fields);
     return { applied: true, task };
   });
   (emitter as any).recordRunAuditEvent = vi.fn().mockImplementation(async (event: any) => {
@@ -285,7 +286,7 @@ describe("reliability interactions: stall deadlock re-proves an empty-land premi
       if (!patch) return { applied: false, reason: "refused" };
       await (store as any).logEntry(task.id, patch.logEntry.action);
       const { logEntry: _logEntry, ...fields } = patch;
-      Object.assign(task, fields);
+      applyStallObservationPatchFields(task, fields);
       return { applied: true, task };
     });
     const manager = new ProbingManager(store, { rootDir: "/tmp/repo" }, CONTRADICTED);

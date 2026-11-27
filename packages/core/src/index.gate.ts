@@ -1924,6 +1924,19 @@ export {
   WIP_ADMISSION_STALL_ESCALATION_FLOOR_MS,
 } from "./tasks/wip-admission-park.js";
 export type { WipAdmissionStallObservation } from "./tasks/wip-admission-park.js";
+// FNXC:StallParkReleaseBound 2026-11-23-03:52 (RUFU-877):
+// Mirror of the same block in index.ts, for the reason RUFU-807 states: the engine-core merge-gate vitest
+// project resolves @fusion/core through the bundle built from THIS file, and self-healing.ts plus the
+// stall-park release notice import these symbols inside the gate's transitive closure, so a barrel-only
+// omission is invisible locally and TypeError-red in CI.
+export {
+  STALL_PARK_NO_ATTEMPT_PARK_LIMIT,
+  stallParkEpisodeSignature,
+  readStallParkReleaseEpisode,
+  computeStallParkEpisode,
+  evaluateStallParkReleaseAdmission,
+} from "./tasks/stall-park-release-episode.js";
+export type { StallParkReleaseAdmission } from "./tasks/stall-park-release-episode.js";
 export {
   WIP_ADMISSION_STALL_SENTENCES,
   WIP_ADMISSION_SCHEDULER_SEAM_STALL_REASON,
@@ -1963,7 +1976,7 @@ extra sharp edge: the engine writes the key and the CORE operator-reset patch cl
 only from the full barrel would have the gate lane persist `undefined` as a literal property name while
 `buildManualRetryResetPatch` nulls the real one — an operator Retry that silently never lifts the bound.
 */
-export { PLAN_ADMISSION_STALL_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, WIP_ADMISSION_STALL_METADATA_KEY, BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, /* FNXC:HoldReleaseArmedPriority 2026-11-21-05:32 (RUFU-807 Step 3): in BOTH barrels for the reason RUFU-547 states above - the engine writes this key and core's operator-reset patch clears it, so a gate lane that could not name it would persist `undefined` as a literal property while buildManualRetryResetPatch nulled the real one. */ HOLD_RELEASE_STARVATION_METADATA_KEY } from "./types.js";
+export { PLAN_ADMISSION_STALL_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, WIP_ADMISSION_STALL_METADATA_KEY, BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, STALL_PARK_EPISODE_METADATA_KEY, /* FNXC:HoldReleaseArmedPriority 2026-11-21-05:32 (RUFU-807 Step 3): in BOTH barrels for the reason RUFU-547 states above - the engine writes this key and core's operator-reset patch clears it, so a gate lane that could not name it would persist `undefined` as a literal property while buildManualRetryResetPatch nulled the real one. */ HOLD_RELEASE_STARVATION_METADATA_KEY } from "./types.js";
 export type { StrandedContinuationReclaimAnnouncement, StrandedContinuationReclaimEpisode } from "./types.js";
 export type { TaskPlanAdmissionStallCode, TaskPlanAdmissionStallEpisode } from "./types.js";
 export type { TaskHoldReleaseStarvationCode, TaskHoldReleaseStarvationEpisode } from "./types.js";
