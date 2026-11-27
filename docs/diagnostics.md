@@ -273,6 +273,13 @@ To answer "why has this agent not woken?", read its `runtimeConfig.heartbeatIdle
 holding it to, and the dashboard's Unresponsive threshold and next-heartbeat countdowns stretch by that
 same rung. An agent with no `heartbeatIdleStreak` is not idling at all and is timed exactly as before.
 
+This section is the cadence half only. To answer the other question — what an idle tick actually cost —
+read the run row, not the ladder: the compact pre-flight turn persists the bytes it sent on its own
+`systemPrompt` / `executionPrompt` fields (RUFU-737), so `GET /api/agents/:id/prompt-sizes` reports the
+idle population's real size instead of `0`, and `GET /api/command-center/llm-telemetry?window=1h` reports
+the heartbeat lane's share of the hour's prompt tokens. Both recipes, with their measured values, live in
+[`agents.md`](agents.md) → "Reading what an idle heartbeat costs".
+
 ## Reports health stale-classifier diagnostics (`[reports-health]`)
 
 Direct-report stale decisions in `HeartbeatMonitor.buildReportsHealthSection()` now emit a structured log when an agent is marked `**stale**`.

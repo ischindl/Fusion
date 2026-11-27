@@ -345,3 +345,125 @@ describe("the idle pre-flight's session turn", () => {
     expect(h.sessions.every((entry) => entry.systemPrompt !== IDLE_PREFLIGHT_SYSTEM_PROMPT)).toBe(true);
   });
 });
+
+/*
+FNXC:HeartbeatIdlePromptObservability 2026-11-27-16:34 (RUFU-737):
+AN IDLE WAKE'S COST IS ONLY CHEAP IF SOMEBODY CAN MEASURE IT.
+
+The suite above proves the compact turn is small by reading the string it passed to the model. That is not
+the operator's number: `GET /api/agents/:id/prompt-sizes` never sees that call, it reads
+`length(data->>'systemPrompt') + length(data->>'executionPrompt')` off the persisted run row, and before
+RUFU-737 the `idle_preflight_noop` row carried neither field — so the surface drew `0` for a turn that had
+actually sent ~1.5 kB, and the acceptance median could not be computed at all. These cases therefore assert
+on the PERSISTED ROW, which is the artifact the chart and the median are built from, and they carry the
+card's own acceptance bound (median `totalChars` < 5 000) as an assertion rather than as prose.
+
+The negative half matters as much: a `WORK` tick falls through to the full briefing, and the preflight's
+sizes must not be what the operator ends up reading for it — that would under-report a real 50 kB session
+as a 1 kB one, the same lie pointing the other way.
+*/
+describe("the idle pre-flight's persisted prompt-size record", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  /** The compact turn's own head length, captured from the module rather than restated as a literal. */
+  const headChars = IDLE_PREFLIGHT_SYSTEM_PROMPT.length;
+
+  it("records the exact bytes it sent on the idle run row, under the card's 5k bound", async () => {
+    const h = preflightHarness({ answer: "NOOP", candidates: ["FN-900"] });
+
+    const run = await h.runIdleHeartbeat({ fresherSignal: "board-candidates" });
+
+    // The row carries the real head, not a placeholder and not a re-typed copy of it.
+    expect(run.systemPrompt).toBe(IDLE_PREFLIGHT_SYSTEM_PROMPT);
+    // And the real request: the same bytes the mocked session received, byte-identical.
+    const request = h.sessions[0]!.session.prompt.mock.calls[0]![0] as string;
+    expect(run.executionPrompt).toBe(request);
+
+    const totalChars = (run.systemPrompt ?? "").length + (run.executionPrompt ?? "").length;
+    expect(totalChars).toBe(headChars + request.length);
+    // The card's acceptance bound, now proven from a persisted row instead of a unit-test string.
+    expect(totalChars).toBeLessThan(5_000);
+    /*
+    Why the ASCII check belongs in a size test: the route derives the operator's number as SQL
+    `length(data->>'systemPrompt')`, which counts CHARACTERS, while every `.length` above counts UTF-16
+    code units. The two agree only while the payload stays ASCII — and a constant ASCII head is the whole
+    point of the preflight, so the equivalence that makes this test's number the same number the chart
+    draws is asserted here instead of quietly assumed.
+    */
+    expect(/[^\x00-\x7F]/.test(request)).toBe(false);
+    expect(/[^\x00-\x7F]/.test(IDLE_PREFLIGHT_SYSTEM_PROMPT)).toBe(false);
+
+    // One session and one turn: the cheap tick is still the cheap tick after gaining an observation.
+    expect(h.sessions).toHaveLength(1);
+    expect(mockedCreateResolvedSession).toHaveBeenCalledTimes(1);
+
+    // The acknowledgement the NEXT tick's suppression reads is untouched by this extra write.
+    expect(run.resultJson).toEqual(expect.objectContaining({
+      reason: "idle_preflight_noop",
+      toolCallCount: 0,
+      heartbeatDoneAccepted: true,
+    }));
+    expect((run.resultJson as { wakeCursor?: { boardState?: { autoClaimCandidates?: string[] } } }).wakeCursor
+      ?.boardState?.autoClaimCandidates).toEqual(["FN-900"]);
+  });
+
+  it("keeps the median idle pulse under 5k characters across a ladder's worth of ticks", async () => {
+    // A ladder's run of idle ticks, from one candidate to the clamp's 40: the widest request is the one
+    // that could break the bound, and the median is the number the operator asked for.
+    const candidateSets = [
+      ["FN-900"],
+      ["FN-900", "FN-901"],
+      Array.from({ length: 5 }, (_unused, index) => `FN-${700 + index}`),
+      Array.from({ length: 13 }, (_unused, index) => `FN-${800 + index}`),
+      Array.from({ length: 40 }, (_unused, index) => `FN-${900 + index}`),
+    ];
+
+    const totals: number[] = [];
+    for (const candidates of candidateSets) {
+      const h = preflightHarness({ answer: "NOOP", candidates });
+      const run = await h.runIdleHeartbeat({ fresherSignal: "board-candidates" });
+      expect(run.resultJson).toEqual(expect.objectContaining({ reason: "idle_preflight_noop" }));
+      const request = h.sessions[0]!.session.prompt.mock.calls[0]![0] as string;
+      const total = (run.systemPrompt ?? "").length + (run.executionPrompt ?? "").length;
+      // Each tick must report its OWN bytes. Without this floor a run of absent prompt fields measures as
+      // a row of zeros, which is under 5 000 and would make this very assertion green on the pre-RUFU-737
+      // tree — the false green this card was opened to delete, reproduced inside its own regression test.
+      expect(total).toBe(headChars + request.length);
+      totals.push(total);
+    }
+
+    expect(totals).toHaveLength(candidateSets.length);
+    // No tick escaped the bound, so the median cannot be propped up by the cheap ones.
+    expect(Math.max(...totals)).toBeLessThan(5_000);
+    const sorted = [...totals].sort((a, b) => a - b);
+    const median = sorted[Math.floor((sorted.length - 1) / 2)]!;
+    expect(median).toBeLessThan(5_000);
+  });
+
+  it("leaves a WORK tick's row reporting the full briefing rather than the preflight's small pair", async () => {
+    const h = preflightHarness({ answer: "WORK", secondAnswer: null });
+
+    const run = await h.runIdleHeartbeat({ fresherSignal: "board-candidates" });
+
+    // Two turns were spent, so the row must describe the expensive one.
+    expect(h.sessions.length).toBeGreaterThan(1);
+    expect(run.systemPrompt).toBeDefined();
+    expect(run.systemPrompt).not.toBe(IDLE_PREFLIGHT_SYSTEM_PROMPT);
+    // Positive proof of WHICH write won: only the full path stamps its template into `contextSnapshot`.
+    // An idle-size write landing afterwards would carry none, and the chart would then under-report a
+    // real briefing as a 1 kB turn — the same false number in the opposite direction.
+    expect(run.contextSnapshot).toEqual(expect.objectContaining({ heartbeatPromptTemplate: expect.any(String) }));
+    expect((run.resultJson ?? {}).reason).not.toBe("idle_preflight_noop");
+  });
+
+  it("persists no prompt pair at all for a tick the compact turn was never asked about", async () => {
+    // A non-eligible signal never reaches either write, so its row is exactly what it was before:
+    // the full path's own pair, and nothing smaller standing in for it.
+    const h = preflightHarness({ answer: "NOOP" });
+    const run = await h.runIdleHeartbeat({ fresherSignal: "messages" });
+    expect(h.sessions).toHaveLength(1);
+    expect(h.sessions[0]!.systemPrompt).not.toBe(IDLE_PREFLIGHT_SYSTEM_PROMPT);
+    expect(run.systemPrompt).not.toBe(IDLE_PREFLIGHT_SYSTEM_PROMPT);
+    expect(run.resultJson).not.toEqual(expect.objectContaining({ reason: "idle_preflight_noop" }));
+  });
+});

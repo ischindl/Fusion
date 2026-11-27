@@ -170,6 +170,51 @@ At least one instruction field must be provided. The legacy tool uses the same d
 
 These tools complement, but do not replace, the existing self-only `fn_read_evaluations`: an agent's self-improvement cycle still reads only its own data. Use `fn_task_create` or `fn_delegate_task` to route implementation work discovered from feedback.
 
+### Reading what an idle heartbeat costs
+
+An admissible idle tick costs the agent one tool-less question rather than a briefing (RUFU-268), and that
+question now records its own weight (RUFU-737). `HeartbeatMonitor`'s compact pre-flight turn persists the
+exact bytes it sent — the constant `IDLE_PREFLIGHT_SYSTEM_PROMPT` head plus the candidate-id request — onto
+its own run row's `systemPrompt` / `executionPrompt` fields, under the same 100,000-character truncation
+the full heartbeat path uses, and writes the same `prompt-size` log line (`template: "idle-preflight"`).
+
+Why that matters: `GET /api/agents/:id/prompt-sizes` derives every number it returns from
+`length(data->>'systemPrompt') + length(data->>'executionPrompt')`. While the idle branch wrote neither
+field, the wake type that had become cheap was the one row the surface reported as free — `0` chars — so
+its cost was not merely invisible, it dragged down the mean drawn beside every real briefing. A `WORK`
+or unavailable tick still persists exactly one prompt pair: the full briefing's, never the pre-flight's.
+
+Two numbers, both readable without leaving the board:
+
+1. **How many characters an idle wake ships.** The Agent detail view's prompt-size sparkline reads
+   `GET /api/agents/:id/prompt-sizes`, and an idle row is now a small honest number instead of `0`. For
+   the median over the idle population only, filter the rows by the reason the completion writes:
+
+   ```sql
+   SELECT percentile_cont(0.5) WITHIN GROUP (
+            ORDER BY length(data->>'systemPrompt') + length(data->>'executionPrompt')
+          ) AS median_idle_chars
+   FROM project.agent_runs
+   WHERE project_id = '<project-id>'
+     AND data->>'agentId' = '<agent-id>'
+     AND data->'resultJson'->>'reason' = 'idle_preflight_noop';
+   ```
+
+   The bound is a median under 5,000 characters. Measured against persisted rows in
+   `packages/engine/src/__tests__/heartbeat-idle-preflight.test.ts`: `[682, 690, 714, 779, 995]` for 1/2/5/13/40
+   offered candidate ids — median 714, worst case 995 (the head is 535 of it). If the query returns `NULL`,
+   the agent has no idle rows, which is not the same finding as a large one.
+
+2. **What share of the hour's prompt tokens the heartbeat lane spent.** One reader answers this, on the
+   same page the operator already uses for cost: `GET /api/command-center/llm-telemetry?window=1h` returns
+   `heartbeatPromptTokenShare`, and Command Center → Tokens renders it in the LLM hour grid. It sums the
+   `usage_events` rows whose telemetry lane is `heartbeat` over the total prompt tokens in the window. The
+   bound is under 10 %; read the panel rather than hand-rolling a second aggregation, because two
+   definitions of a lane's spend is how two surfaces start disagreeing.
+
+No packet capture is part of accepting either number: no DGX access, no `tcpdump`, no inference-host
+inspection. Both are answers the running board gives itself.
+
 ## Agent Field Parity Matrix
 
 Every first-class editable agent field has a defined create/edit/import/template behavior. This ensures consistent round-tripping across all surfaces.

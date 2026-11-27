@@ -1075,6 +1075,52 @@ function truncatePrompt(text: string, maxChars: number): string {
   return `${text.slice(0, maxChars)}\n\n... (truncated, ${text.length} chars)`;
 }
 
+/*
+FNXC:HeartbeatIdlePromptObservability 2026-11-27-16:34 (RUFU-737):
+THE COST OF AN IDLE WAKE HAS TO BE READABLE WHERE THE OPERATOR ALREADY LOOKS.
+
+RUFU-268 made an admissible idle tick cost one question instead of a briefing, but it never recorded what
+that question weighed. `GET /api/agents/:id/prompt-sizes` derives every number it shows from
+`length(data->>'systemPrompt') + length(data->>'executionPrompt')` on the run row
+(`register-agent-runtime-routes.ts`), and the `NOOP` branch returned upstream of the block that writes
+those two fields. So the population this card exists to prove cheap was reported as free: the chart drew
+`0` chars for a turn that in fact sent the preflight head plus the id list, the operator's acceptance
+median was uncomputable, and a `0` sits in the mean of every neighbouring agent's chart. Measured red
+before this change: `expected undefined to be 'You are one turn in a scheduled heart…'`, and
+`expected 0 to be greater than 0` from the route's own derivation.
+
+The rule this shape encodes: the sizes are the bytes, never a number. A `size-only` record (lengths with
+no bodies) would read `length(NULL) = 0` through the same route and re-ship the same false green, so the
+observation is written into the two fields the surface already reads, under the same `truncatePrompt
+(..., 100_000)` bound and the same `prompt-size` log vocabulary the full path uses. What the idle turn
+sent is `IDLE_PREFLIGHT_SYSTEM_PROMPT` plus exactly the request the caller passed to the model, so the
+caller reports them from the send site rather than re-deriving them.
+
+`template` names the turn that produced the bytes (`idle-preflight`), not the briefing template the
+compact turn never assembled — a size recorded beside a template that was not used is a second, wrong
+definition of a prompt size.
+*/
+
+/** The `template` label for the compact idle turn's `prompt-size` record. */
+const IDLE_PREFLIGHT_PROMPT_TEMPLATE = "idle-preflight";
+
+/** The exact bytes one compact idle turn put on the wire. */
+interface IdlePreflightSentPrompts {
+  systemPrompt: string;
+  executionPrompt: string;
+}
+
+/**
+ * The compact turn's outcome: the verdict plus, when the turn actually reached the model, the bytes it
+ * sent. The verdict vocabulary is RUFU-268's unchanged (`noop` / `work` / `unavailable`); only the result
+ * shape grew, so every existing consumer of the verdict reads the same three words.
+ */
+interface IdlePreflightTurnResult {
+  verdict: IdlePreflightVerdict;
+  /** Absent when the turn died before any bytes were sent — nothing honest can be reported then. */
+  sent?: IdlePreflightSentPrompts;
+}
+
 /**
  * Build the per-tick **Identity Snapshot** block injected into every
  * heartbeat execution prompt.
@@ -1752,8 +1798,9 @@ export class HeartbeatMonitor {
     runId: string,
     settings: Settings | undefined,
     candidateIds: string[],
-  ): Promise<IdlePreflightVerdict> {
+  ): Promise<IdlePreflightTurnResult> {
     let responseText = "";
+    let sent: IdlePreflightSentPrompts | undefined;
     try {
       const models = resolveHeartbeatSessionModels(settings, agent.runtimeConfig, agent);
       const created = await createResolvedAgentSession({
@@ -1777,8 +1824,18 @@ export class HeartbeatMonitor {
         // memory — this capture writes no agent-log row, so it has no streamed-text fidelity to preserve.
         const capture = createAssistantStreamCapture({ onText: (delta: string) => { responseText += delta; } });
         const unsubscribe = created.session.subscribe?.((event: unknown) => { capture.handleAgentEvent(event); });
+        /*
+        FNXC:HeartbeatIdlePromptObservability 2026-11-27-16:34 (RUFU-737):
+        Captured BEFORE the send, not after it: if the provider fails mid-call the bytes still went out,
+        and a turn that cost them must not report that it cost nothing. This is the only site in the
+        heartbeat that can see both halves of the compact turn — the head is the module constant and the
+        request is built here — so the caller's prompt-size record is derived from these two strings and
+        never from a re-derivation elsewhere.
+        */
+        const executionPrompt = buildIdlePreflightRequest(candidateIds);
+        sent = { systemPrompt: IDLE_PREFLIGHT_SYSTEM_PROMPT, executionPrompt };
         try {
-          await promptWithFallback(created.session, buildIdlePreflightRequest(candidateIds));
+          await promptWithFallback(created.session, executionPrompt);
         } finally {
           if (typeof unsubscribe === "function") unsubscribe();
         }
@@ -1788,10 +1845,56 @@ export class HeartbeatMonitor {
       } finally {
         try { created.session.dispose(); } catch { /* best-effort cleanup */ }
       }
-      return parseIdlePreflightVerdict(responseText);
+      return { verdict: parseIdlePreflightVerdict(responseText), sent };
     } catch (preflightErr) {
       heartbeatLog.debug(`idle-preflight-unavailable for ${agent.id} (${runId}): ${preflightErr instanceof Error ? preflightErr.message : String(preflightErr)}`);
-      return "unavailable";
+      return { verdict: "unavailable", sent };
+    }
+  }
+
+  /**
+   * Write what the compact idle turn sent onto its own run row, so the prompt-size surface reports the
+   * real cost of an idle wake instead of `0`.
+   *
+   * FNXC:HeartbeatIdlePromptObservability 2026-11-27-16:34 (RUFU-737):
+   * The write reuses the full path's mechanism verbatim — `saveRun` with `truncatePrompt(..., 100_000)`
+   * plus the same `prompt-size` log fields — because two call sites are acceptable and two definitions
+   * of a prompt size are not. It re-reads the row rather than spreading the caller's in-memory copy,
+   * because `recordAcknowledgedCompletion` has already persisted the acknowledgement onto it and a stale
+   * local spread would silently erase `heartbeatDoneAccepted`, which is the field the NEXT tick's
+   * suppression reads. Never throws: an observation that cannot be written must not turn an answered
+   * idle tick into a failed run.
+   */
+  private async persistIdlePreflightPromptObservation(
+    agent: Agent,
+    run: AgentHeartbeatRun,
+    sent: IdlePreflightSentPrompts | undefined,
+  ): Promise<void> {
+    if (!sent) return;
+    try {
+      const detail = (await this.store.getRunDetail(agent.id, run.id)) ?? run;
+      const systemPrompt = truncatePrompt(sent.systemPrompt, 100_000);
+      const executionPrompt = truncatePrompt(sent.executionPrompt, 100_000);
+      await this.store.saveRun({
+        ...detail,
+        systemPrompt,
+        executionPrompt,
+      });
+      promptSizeLog.log("prompt-size", {
+        agentId: agent.id,
+        role: agent.role,
+        runId: run.id,
+        template: IDLE_PREFLIGHT_PROMPT_TEMPLATE,
+        systemChars: sent.systemPrompt.length,
+        execChars: sent.executionPrompt.length,
+        totalChars: sent.systemPrompt.length + sent.executionPrompt.length,
+        // Structural, not measured: the only caller sits inside the no-task branch's `isNoTaskRun` guard.
+        isNoTaskRun: true,
+      });
+      // Keep the caller's reference faithful for whichever reader returns the run afterwards.
+      Object.assign(run, { systemPrompt, executionPrompt });
+    } catch (promptPersistErr) {
+      heartbeatLog.warn(`Failed to persist idle preflight prompts for ${agent.id}/${run.id}: ${promptPersistErr instanceof Error ? promptPersistErr.message : String(promptPersistErr)}`);
     }
   }
 
@@ -5300,7 +5403,8 @@ export class HeartbeatMonitor {
           });
 
           if (boardSignal) {
-            const verdict = await this.runIdlePreflightTurn(agent, run.id, heartbeatModelSettings, boardSignal.autoClaimCandidates);
+            const preflight = await this.runIdlePreflightTurn(agent, run.id, heartbeatModelSettings, boardSignal.autoClaimCandidates);
+            const verdict = preflight.verdict;
             if (verdict === "noop") {
               const acknowledgement = await this.recordAcknowledgedCompletion({
                 agent,
@@ -5309,6 +5413,16 @@ export class HeartbeatMonitor {
                 consumedMessageIds: [],
                 roomEntryIds: [],
               });
+              /*
+              FNXC:HeartbeatIdlePromptObservability 2026-11-27-16:34 (RUFU-737):
+              The run that spends no session is exactly the run the operator was told is cheap, and until
+              now nothing on its row proved that. Recorded AFTER the acknowledgement so the re-read inside
+              the helper carries the ack forward, and BEFORE `completeRun` so the terminal row it writes by
+              spreading the stored detail keeps both prompt fields. `work` and `unavailable` deliberately get
+              nothing here: they fall through to the full path, which persists its own (much larger) prompt
+              pair, and a second or smaller write would overwrite the briefing the agent actually received.
+              */
+              await this.persistIdlePreflightPromptObservation(agent, run, preflight.sent);
               heartbeatLog.debug(`idle-preflight-noop for ${agentId}: no session spent, ladder advanced`);
               await this.completeRun(agentId, run.id, {
                 status: "completed",
