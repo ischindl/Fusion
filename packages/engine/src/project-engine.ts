@@ -84,6 +84,11 @@ import { isTaskExecutionLive } from "./merge/merge-execution-exclusion.js";
 import { isMergeActiveStatus } from "./merge/merge-active-status.js";
 import { captureMergeContentDescriptor } from "./merge/merge-content-capture.js";
 import { resolveIntegrationBranch } from "./merge/integration-branch.js";
+import {
+  MERGE_BODY_SENTINEL_ID,
+  resolveMergeDrainBudgetMs,
+  waitForMergeSettle,
+} from "./merge/merge-drain-wait.js";
 import { shouldEmitUnrunPreMergeGateNotice } from "./merge/finalization-refusal-notice.js";
 import { recoverConfirmedMergePush } from "./merge/recover-confirmed-merge-push.js";
 import { resumeMissingPostMergeGate, isPostMergeGateRecoveryDue } from "./merge/post-merge-gate-reseed.js";
@@ -2158,6 +2163,22 @@ export class ProjectEngine {
     );
   }
 
+  /*
+  FNXC:MergeDrainOnStop 2026-11-27-21:05:
+  Witnesses of a merge pass this process is still running. Three fields carry the fact and none of them
+  alone is the whole truth: `mergeBodyInFlight` is the merge body promise itself (cleared at its settle),
+  `activeMergeTaskId` is this process's own merge, and `coordinatorAdmittedMergeTaskIds` is the set the
+  coordinator admitted. Only the PROMISE is something a stop can actually wait for, so it is the sole
+  gate on the drain: a caller that set the id fields without launching a body has no async work to
+  settle, and an unconditional wait there would park every `engine.stop()` in a unit test for the whole
+  budget. The id witnesses stay for naming what was abandoned.
+  */
+  private inFlightMergeTaskIds(): string[] {
+    const ids = new Set<string>(this.coordinatorAdmittedMergeTaskIds);
+    if (this.activeMergeTaskId) ids.add(this.activeMergeTaskId);
+    return [...ids];
+  }
+
   /**
    * Gracefully stop the engine and all subsystems.
    *
@@ -2241,6 +2262,49 @@ export class ProjectEngine {
         // Best-effort partial cleanup
       }
       return;
+    }
+
+    /*
+    FNXC:MergeDrainOnStop 2026-11-27-21:05 (operator-approved 2026-11-27):
+    Give an in-flight merge pass a bounded chance to settle BEFORE its abort signal exists, so a
+    redeploy stops destroying reviewed merge work. A stop on this host lands 58 times in 14 days and
+    reaches `Stopped` in 1-3 s, while a merge pass takes p50 ~39 min; the only episode resumer needs
+    two recorded approvals on an unmoved trunk, so a pass killed at its first approval lost it.
+
+    `options.drainMs` is authoritative when the caller already charged a budget (RUFU-328), including
+    `0`, so an isolation transition that has already spent its grace is never made to wait twice.
+    Anything still in flight when the budget is spent is aborted exactly as before — the drain may
+    delay the abort, it may never cancel it, and `MAX_MERGE_DRAIN_BUDGET_MS` keeps the whole wait
+    inside the unit's `TimeoutStopUSec` so a slow drain can never become a SIGKILL.
+    */
+    const mergeDrainBudgetMs =
+      options?.drainMs !== undefined
+        ? resolveMergeDrainBudgetMs(options.drainMs)
+        : resolveMergeDrainBudgetMs(process.env.FUSION_MERGE_DRAIN_BUDGET_MS);
+    if (mergeDrainBudgetMs > 0) {
+      const drained = await waitForMergeSettle({
+        budgetMs: mergeDrainBudgetMs,
+        /*
+        One predicate decides both whether there is anything to wait for and what it is called, so the
+        gate and the name can never disagree. A body promise with no id witness still counts as work:
+        it is named by a sentinel rather than reported as an empty, already-settled lane.
+        */
+        inFlightTaskIds: () => {
+          if (this.mergeBodyInFlight === null) return [];
+          const ids = this.inFlightMergeTaskIds();
+          return ids.length ? ids : [MERGE_BODY_SENTINEL_ID];
+        },
+      });
+      const observed = drained.observedTaskIds.join(", ") || MERGE_BODY_SENTINEL_ID;
+      if (drained.settled) {
+        runtimeLog.log(
+          `[merge] stop: in-flight merge ${observed} settled after ${drained.waitedMs}ms of ${drained.budgetMs}ms budget`,
+        );
+      } else {
+        runtimeLog.warn(
+          `[merge] stop: in-flight merge ${drained.abandonedTaskIds.join(", ") || observed} did not settle within ${drained.budgetMs}ms (waited ${drained.waitedMs}ms) — aborting it as before`,
+        );
+      }
     }
 
     // Abort active/pending merge work before tearing down sessions.
