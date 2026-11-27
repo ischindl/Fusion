@@ -269,6 +269,24 @@ export function translateRejectionKey(t: TFn, messageKey: string): string {
         "This card already moved on. Refresh to see where it is now.",
       );
     /*
+    FNXC:BoardRejections 2026-11-27-16:58 (RUFU-1083):
+    A card dragged straight onto Done is refused by the engine's complete-column gate-evidence check with
+    the server code `gate-evidence-missing`, and this drag pre-check must answer with the SAME sentence the
+    409 path answers with. `translateRejection` had this case and this switch did not, so the bare drag fell
+    to the `default` branch -- `t(messageKey, messageKey)` -- which re-renders the key as its own default
+    value and prints `board.rejection.gateEvidenceMissing` on the card face even though the `en` catalog
+    carries the sentence. The two switches had drifted to 21 keys vs 20 across five independent additions
+    (RUFU-662, RUFU-692/RUFU-700, RUFU-708, RUFU-713, RUFU-727); this closes the one real gap. The literal is
+    byte-identical to the `translateRejection` case, and `Column.rejection-copy-catalog.test.tsx` now
+    compares the two resolvers' outputs for every listed key, so the parity is a test subject, not a
+    coincidence.
+    */
+    case "board.rejection.gateEvidenceMissing":
+      return t(
+        "board.rejection.gateEvidenceMissing",
+        "This task can't complete yet — a required workflow gate has not reported an approving verdict.",
+      );
+    /*
     FNXC:ReleaseAdmissionWire 2026-11-18-06:22 (RUFU-727 Step 4):
     The release-admission keys resolve here through the SAME helper the 409 path uses — including
     `capacityExhausted`, whose literal moved into the helper so the drag path and the HTTP path cannot
@@ -458,6 +476,19 @@ function ColumnComponent({ column, tasks, projectId, maxWorktrees, showWorktreeG
     unknownColumn: t("board.rejection.unknownColumn", "That column doesn't exist in this task's workflow."),
     workflowMismatch: t("board.rejection.workflowMismatch", "Drag can't move a card between workflows. Use the workflow switcher instead."),
     mergeBlocked: t("board.rejection.mergeBlocked", "This task is blocked from completing until its merge step finishes."),
+    /*
+    FNXC:BoardRejections 2026-11-27-16:58 (RUFU-1083):
+    The anchor carried 13 entries while both resolvers resolved 21 keys, and the missing 8 were not random:
+    the gate-evidence key plus the 7 release-admission keys were added to the resolvers and never to this
+    object. `board.rejection.gateEvidenceMissing` was still in the `en` catalog only because RUFU-727 listed
+    it by hand -- an entry nothing in the build discovers any more, so a catalog regeneration would drop it
+    and the refusal would print its key at operators. Anchoring it here is what makes it extractor-visible.
+    The 7 release keys are deliberately NOT anchored: RUFU-727 shipped them untranslated ON PURPOSE (its
+    commit says "No locale JSON is edited: an unmapped key falls back to the shipped English literal"), so
+    anchoring them would silently reverse that decision and inject machine-review prose into 7 locales.
+    Column.rejection-copy-catalog.test.tsx states that split as an if-and-only-if instead of counting it.
+    */
+    gateEvidenceMissing: t("board.rejection.gateEvidenceMissing", "This task can't complete yet — a required workflow gate has not reported an approving verdict."),
     /*
     FNXC:ExecutionAdmissionReason 2026-10-18-09:12 (RUFU-718):
     The extractor scopes `t` to this `useTranslation("app")` binding, so the shared helpers' calls are

@@ -88,6 +88,18 @@ Two rules follow, both machine-checked:
 2. A key present in two namespaces is inert in one of them. `i18n-duplicate-keys.test.ts` scans all 28
    catalog files for intra-file duplicates and holds cross-namespace duplication at a measured
    shrink-only budget (50 leaf paths per locale in 32 groups today, `board.rejection` among them).
+3. When one copy vocabulary is resolved by two functions, the census has to compare the two functions,
+   not just cover the vocabulary once. `Column.tsx` resolves a refused card move twice -
+   `translateRejection()` keys on the rejection code and `translateRejectionKey()` on a bare `messageKey`
+   carried by the drag pre-check - and RUFU-1083 measured them at 21 keys against 20: the gate-evidence
+   reason had no case in the second one, so it fell to `default: return t(messageKey, messageKey)`. That
+   default is invisible to a catalog-backed test, because `t(key, key)` resolves correctly by lookup; the
+   raw identifier only appears when the lookup does not answer, which is the exact condition the literal
+   exists to survive. So the parity assertion must be driven by a `t()` that answers from its **second
+   argument only**, and it must enumerate every key rather than the family that was reported.
+   `Column.rejection-copy-catalog.test.tsx` now does both, and its census is derived by scanning every
+   `t("board.rejection.X")` call site in the file: 16 of the 21 keys are authored in shared helpers, so a
+   guard that scrapes `case` labels out of one switch agrees with a key nobody listed.
 
 ## Lint baseline policy
 
