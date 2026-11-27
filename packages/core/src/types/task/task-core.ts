@@ -110,11 +110,20 @@ export type {
  * refuse for three distinguishable reasons, and an operator reading the card must be able to tell
  * them apart without a database shell. `lock-transport` names the per-task planning lifecycle lock
  * requirement (dedicated session, identity check, or `pg_advisory_lock` grant) that timed out;
- * `store-unavailable` means the fence carried some other store-side rejection (e.g. a continuation
- * write failure); `cause-unknown` is the shape a card carries when the rewrap reached this build
- * without a cause at all — the RUFU-287 incident predates the cause-carrying rewrap, so its rows
- * can only be attributed to the fence itself, never to a named requirement. All three are
- * infrastructure: none of them says anything about whether the spec is writable.
+ * `store-unavailable` means a store/database failure named in the carried cause or in the
+ * parenthesized detail the rewrap preserved (e.g. a continuation write failure); `cause-unknown` is
+ * the shape a card carries when the rewrap reached this build without a cause at all — the RUFU-287
+ * incident predates the cause-carrying rewrap, so its rows can only be attributed to the fence
+ * itself, never to a named requirement. All three are infrastructure: none of them says anything
+ * about whether the spec is writable.
+ *
+ * FNXC:PlanningFenceRecovery 2026-11-27-16:36 (RUFU-486 N3):
+ * `cause-unknown` ALSO covers a refusal that carried a cause whose text names neither the lock
+ * transport nor a store-side failure — an `AbortError` from a cancelled planner turn or a
+ * programming fault reaches this value. It is not "no cause was carried": `requirement` is the axis
+ * fence episodes aggregate on (the `task:reconcile-planning-fence-park*` audit ratio and the wedge
+ * sentence both read it), so a cause that says nothing about availability must not claim the
+ * database is down, which is what RUFU-288's cause-presence rule did.
  */
 export type TaskPlanningFenceRequirement = "lock-transport" | "store-unavailable" | "cause-unknown";
 

@@ -92,7 +92,7 @@ describe("planning-fence wedge descriptor (RUFU-288)", () => {
 
     const wedge = describeTaskWedge(bare);
     expect(wedge?.reasonKey).toBe("planning-fence-unavailable");
-    expect(wedge?.reason).toContain("could not be consulted and carried no cause");
+    expect(wedge?.reason).toContain("could not be consulted and carried no identifiable availability cause");
   });
 
   it("names the fence for the pre-fix stranded row even though it carries no marker", () => {
@@ -101,7 +101,7 @@ describe("planning-fence wedge descriptor (RUFU-288)", () => {
     // The pre-fix rewrap carried no cause, so the honest sentence is the fence itself — never a
     // guess at a requirement the row cannot prove.
     expect(wedge?.reasonKey).toBe("planning-fence-unavailable");
-    expect(wedge?.reason).toContain("could not be consulted and carried no cause");
+    expect(wedge?.reason).toContain("could not be consulted and carried no identifiable availability cause");
     expect(wedge?.action).toContain("reconcile-planning-fence-park");
   });
 

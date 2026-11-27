@@ -15908,9 +15908,11 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
 
   The repair re-probes the fence instead of trusting elapsed time — it takes the SAME planning lifecycle
   lock the handoff takes. A successful grant proves the fence is reachable again, so the card is
-  re-queued on a fresh budget; a refusal classifies as `fence-still-unavailable` and performs no
+  re-queued on a fresh budget; a refusal of the lock GRANT classifies as `fence-still-unavailable` and performs no
   lifecycle write and no counter burn, so a sustained outage costs one bounded audit row per
-  (taskId, outcome, requirement) rather than a retry storm. Age is measured from the marker's
+  (taskId, outcome, requirement) rather than a retry storm. Since RUFU-486 a fault thrown INSIDE the
+  repair body is not a refusal at all: it rethrows to the generic per-card `failed for` warn, so the
+  `-no-action` : `requeued` ratio below stays a measurement of fence availability and nothing else. Age is measured from the marker's
   `firstAt`, never `task.updatedAt`: this sweep's own write bumps the shared row clock, so an
   updatedAt-derived age would strip the card's eligibility on the pass right after naming it — the
   RUFU-350 rule. Re-queueing writes `needs-replan`, the one status triage re-admits in BOTH planning
@@ -15978,7 +15980,10 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
             `workflow-unresolvable` / `lane-vocabulary-unreadable` (the planning lane cannot be
             determined, so re-seeding `needs-replan` could strand the card in a lane that never
             re-plans), `left-planning-lane`, `requeue-budget-exhausted` (`MAX_RECOVERY_RETRIES`
-            re-probes spent), and `fence-still-unavailable` / `raced`.
+            re-probes spent), and `fence-still-unavailable` / `raced`. RUFU-486:
+            `fence-still-unavailable` is reachable only when the lock GRANT refused (see the FNXC block at
+            the probe catch) — a fault inside the repair body is a sweep failure, never a vocabulary entry,
+            because an unrelated bug must not move the outage ratio.
             */
             type PlanningFenceReconcileOutcome =
               | "requeued"
@@ -16048,7 +16053,12 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
               continue;
             }
 
+            // Set on the first line of the repair body below; see the FNXC block at the probe catch.
+            let acquired = false;
             const repairUnderLifecycleLock = async (): Promise<boolean> => {
+              // RUFU-486: nothing above this line touched the store, so reaching here proves the lock
+              // was acquired and the fence answered. Everything after is repair work, not a refusal.
+              acquired = true;
               const fresh = await this.store.getTask(task.id);
               const freshPark = fresh ? getPlanningFencePark(fresh) : null;
               if (!fresh || !freshPark || fresh.userPaused === true || fresh.paused === true) {
@@ -16095,11 +16105,29 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
             };
             const lifecycleLock = (this.store as Partial<TaskStore>).withPlanningLifecycleLock;
             let didRepair = false;
+            /*
+            FNXC:PlanningFenceRecovery 2026-11-27-16:26 (RUFU-486 N1):
+            `outcome: "fence-still-unavailable"` names ONE fact: the lifecycle-lock ACQUISITION refused
+            the re-probe. RUFU-288's review found that the catch below could not express anything else,
+            because it classified a message it had synthesised itself (`<prefix>:self-healing (<msg>)`)
+            whose prefix matches unconditionally. `if (!refusal) throw probeError` was therefore
+            unreachable, and a fault inside the repair body (`getTask`, `updateTaskAtomic`, `logEntry`)
+            was written up as a fence refusal. The consequence was not cosmetic: the
+            `-no-action` : `requeued` ratio is the documented operator read on whether a fence outage is
+            still degrading planning, and laundering unrelated bugs into it corrupted that measurement
+            while the `planningFenceNoActionAudited` memo silenced the card for the rest of the episode.
+            Invariant: `acquired` separates the two failure shapes, and a body fault rethrows untouched so
+            the generic `reconcilePlanningFenceParks: failed for <id>` warn carries the original error,
+            no audit row is written, and no memo key is added. The synthetic classification and its
+            defensive `if (!refusal)` guard stay on the acquisition-failure path only.
+            */
             try {
               didRepair = lifecycleLock
                 ? await lifecycleLock.call(this.store, task.id, repairUnderLifecycleLock, { holderLabel: "sweep" }) as unknown as boolean
                 : await repairUnderLifecycleLock();
             } catch (probeError) {
+              // The fence was consulted successfully, so this is an ordinary repair bug, not an outage.
+              if (acquired) throw probeError;
               const probeMessage = probeError instanceof Error ? probeError.message : String(probeError);
               const refusal = classifyWorkflowPrincipalFenceFailure(
                 probeError,

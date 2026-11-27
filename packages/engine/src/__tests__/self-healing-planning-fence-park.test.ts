@@ -1,6 +1,19 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Settings, Task, TaskStore, WorkflowIr } from "@fusion/core";
+
+/*
+FNXC:PlanningFenceRecovery 2026-11-27-16:26 (RUFU-486):
+The sweep's honest disposition for a fault inside its own repair body is an ordinary
+`reconcilePlanningFenceParks: failed for <id>` warn, so that warn is now part of what these tests
+assert. Capturing it needs the logger spy (same shape as
+`self-healing-overlap-release-wake.test.ts`); the audit arrays alone cannot distinguish "reported as
+a sweep failure" from "silently swallowed".
+*/
+const { logger } = vi.hoisted(() => ({
+  logger: { log: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+vi.mock("../logger.js", () => ({ createLogger: vi.fn(() => logger) }));
 
 import { SelfHealingManager } from "../self-healing.js";
 import { PLANNING_FENCE_PARK_ERROR_PREFIX } from "../planning-handoff-recovery.js";
@@ -103,6 +116,11 @@ interface HarnessOptions {
   lockBehavior?: "available" | "refusing" | "unrelated";
   ir?: WorkflowIr | null;
   isTaskActive?: (taskId: string) => boolean;
+  /**
+   * RUFU-486: an error thrown from inside the repair body, i.e. AFTER the lifecycle lock was
+   * acquired. This is the shape the sweep must not classify as a fence refusal.
+   */
+  bodyFault?: Error;
 }
 
 function harness(task: Task, options: HarnessOptions = {}) {
@@ -126,6 +144,7 @@ function harness(task: Task, options: HarnessOptions = {}) {
     // Real semantics that matter here: the updater runs against the live row, and returning `null`
     // aborts the write and hands back the unchanged row.
     updateTaskAtomic: async (_id: string, updater: (live: Task) => unknown) => {
+      if (options.bodyFault) throw options.bodyFault;
       const patch = await updater(task);
       if (patch) {
         updates.push(patch as Record<string, unknown>);
@@ -159,7 +178,14 @@ function harness(task: Task, options: HarnessOptions = {}) {
 const rowsOf = (audit: Array<Record<string, unknown>>, mutationType: string) =>
   audit.filter((event) => event.mutationType === mutationType);
 
+const warned = () => logger.warn.mock.calls.map((call) => String(call[0]));
+
 describe("reconcilePlanningFenceParks (RUFU-288)", () => {
+  beforeEach(() => {
+    logger.log.mockClear();
+    logger.warn.mockClear();
+  });
+
   it("re-queues planning for a named park whose fence probe now succeeds, keeping the evidence", async () => {
     const { task, logged, audit, manager } = harness(namedPark());
 
@@ -273,6 +299,40 @@ describe("reconcilePlanningFenceParks (RUFU-288)", () => {
     expect(task.status).toBe("failed");
     expect(updates).toHaveLength(0);
     expect(rowsOf(audit, "task:reconcile-planning-fence-park")).toHaveLength(0);
+    /*
+    FNXC:PlanningFenceRecovery 2026-11-27-16:26 (RUFU-486 N1):
+    Lock ACQUISITION failed here, so `fence-still-unavailable` is the honest label and the row is
+    written. `requirement` stays the persisted episode's axis (`lock-transport` from the marker) —
+    both halves of the audit pair report the same axis, which is what makes their ratio comparable.
+    */
+    const noAction = rowsOf(audit, "task:reconcile-planning-fence-park-no-action");
+    expect(noAction).toHaveLength(1);
+    expect(noAction[0]).toMatchObject({
+      metadata: { outcome: "fence-still-unavailable", requirement: "lock-transport" },
+    });
+  });
+
+  /*
+  FNXC:PlanningFenceRecovery 2026-11-27-16:26 (RUFU-486 N1, symptom test):
+  RUFU-288's review found that the probe catch classified a SYNTHETIC message whose prefix always
+  matched, so every exception — including one thrown by the repair body after the lock was acquired
+  — was written up as `fence-still-unavailable` and memoed into silence for the rest of the episode.
+  That made the outage ratio this sweep exists to produce count unrelated bugs. A body fault is an
+  ordinary sweep failure: no audit row, no memo key, and the original error in the `failed for` warn.
+  */
+  it("reports a repair-body fault as an ordinary sweep failure, never as a fence refusal", async () => {
+    const bodyFault = new TypeError("Cannot read properties of undefined (reading 'status')");
+    const { task, updates, audit, manager } = harness(namedPark(), { lockBehavior: "available", bodyFault });
+
+    await expect(manager.reconcilePlanningFenceParks()).resolves.toBe(0);
+
+    // The lock opened (the probe ran and succeeded), so the fence is NOT unavailable.
+    expect(task.status).toBe("failed");
+    expect(updates).toHaveLength(0);
+    expect(rowsOf(audit, "task:reconcile-planning-fence-park")).toHaveLength(0);
+    expect(rowsOf(audit, "task:reconcile-planning-fence-park-no-action")).toHaveLength(0);
+    // The generic per-candidate warn carries the original error, so the bug stays visible.
+    expect(warned().some((line) => line.includes("reconcilePlanningFenceParks: failed for") && line.includes(bodyFault.message))).toBe(true);
   });
 
   it("waits out the grace window without writing or auditing a young park", async () => {

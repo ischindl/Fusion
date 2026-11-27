@@ -40,6 +40,25 @@ const PLANNING_LIFECYCLE_LOCK_TEXT_PATTERN = /Planning lifecycle lock (?:acquisi
 const MAX_FENCE_CAUSE_DEPTH = 8;
 const FENCE_DETAIL_MAX_CHARS = 300;
 
+/*
+FNXC:PlanningFenceRecovery 2026-11-27-16:36 (RUFU-486 N3):
+`requirement` is the axis fence episodes are AGGREGATED on — the `-no-action` : `requeued` audit
+ratio and the wedge sentence both read it — so each value may claim only what the carried text
+proves. RUFU-288 derived `store-unavailable` from the mere PRESENCE of a `cause`, so an unrelated
+`AbortError` (a cancelled planner turn, a `TypeError` from a broken caller) asserted that the
+database was down. Applied to the same two texts the lock pattern is applied to — every cause-chain
+link's message and the parenthesized carried detail, because RUFU-318's rewrap can lose `cause` across
+a graph boundary and keep only the detail.
+
+Deliberately narrower than the whole Postgres vocabulary: `terminating`/`terminated`/`fatal` are
+matched only as `terminating connection`, because a bare "worker was terminated" is a process kill
+and must not be reported as a store outage; `pg_advisory_lock` is absent because it names the LOCK,
+not the store, and widening `lock-transport` beyond the five canonical messages belongs to
+`PLANNING_LIFECYCLE_LOCK_TEXT_PATTERN`, not here — such text therefore lands `cause-unknown`, which
+is the honest "cannot tell". Anything the two patterns do not name stays `cause-unknown`.
+*/
+const STORE_UNAVAILABLE_TEXT_PATTERN = /\b(store|databases?|postgres(?:ql)?|connections?|sockets?|deadlocks?)\b|\bpools?\b|terminating connection|\bECONN[A-Z]*\b|\bETIMEDOUT\b|\bEHOSTUNREACH\b|\bEPIPE\b/i;
+
 export type WorkflowPrincipalFenceFailure = {
   role: string;
   requirement: TaskPlanningFenceRequirement;
@@ -61,22 +80,29 @@ export function classifyWorkflowPrincipalFenceFailure(error: unknown, message: s
   const trailing = message.slice(prefixMatch[0].length).trim();
   const carriedDetail = fenceDetailText(/^\(([\s\S]*)\)$/.exec(trailing)?.[1] ?? (trailing.length > 0 ? trailing : null));
 
-  let causeCarried = false;
+  let storeTextCarried = false;
   let link: unknown = error instanceof Error ? error.cause : undefined;
   for (let depth = 0; depth < MAX_FENCE_CAUSE_DEPTH && link !== undefined; depth += 1) {
-    causeCarried = true;
     if (isPlanningLifecycleLockTransportError(link)) {
       return { role, requirement: "lock-transport", detail: fenceDetailText(link.message) ?? carriedDetail };
     }
     if (link instanceof Error && PLANNING_LIFECYCLE_LOCK_TEXT_PATTERN.test(link.message)) {
       return { role, requirement: "lock-transport", detail: fenceDetailText(link.message) ?? carriedDetail };
     }
+    // Recorded, not returned: a DEEPER link may still be the lock transport error, which outranks a
+    // store text seen earlier, so the walk may not stop at the first store match.
+    if (link instanceof Error && STORE_UNAVAILABLE_TEXT_PATTERN.test(link.message)) storeTextCarried = true;
     link = link instanceof Error ? link.cause : undefined;
   }
   if (carriedDetail && PLANNING_LIFECYCLE_LOCK_TEXT_PATTERN.test(carriedDetail)) {
     return { role, requirement: "lock-transport", detail: carriedDetail };
   }
-  return { role, requirement: causeCarried ? "store-unavailable" : "cause-unknown", detail: carriedDetail };
+  // RUFU-486: a carried cause proves availability of NOTHING unless its own text (or the detail the
+  // rewrap preserved) names a store-side failure. `detail` semantics are unchanged.
+  if (storeTextCarried || (carriedDetail !== null && STORE_UNAVAILABLE_TEXT_PATTERN.test(carriedDetail))) {
+    return { role, requirement: "store-unavailable", detail: carriedDetail };
+  }
+  return { role, requirement: "cause-unknown", detail: carriedDetail };
 }
 
 /** Boolean form for callers that only need the class (wedge classification, graph guards). */
@@ -208,7 +234,9 @@ export function describeWorkflowPrincipalFenceRequirement(failure: WorkflowPrinc
     case "store-unavailable":
       return `store write behind the fence failed${failure.detail ? `: ${failure.detail}` : ""}`;
     case "cause-unknown":
-      return "the fence could not be consulted and carried no cause";
+      // RUFU-486: "carried no cause" would lie for a refusal that carried a cause naming neither the
+      // lock nor the store (an abort, a programming fault) — that is exactly what this value now means.
+      return "the fence could not be consulted and carried no identifiable availability cause";
   }
 }
 

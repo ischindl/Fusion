@@ -98,7 +98,7 @@ was updated.
 Four neighbouring recovery lanes were read and confirmed not to claim this card, and this fix deliberately adds
 no fifth parked shape that would need a sweep: FN-8592 `reconcile-stranded-hold-continuation` needs a real
 spec, FN-8923 `reconcile-principal-held-planning` needs an active held triage continuation, RUFU-288
-`reconcile-planning-fence-parks` keys on `PLANNING_FENCE_UNAVAILABLE`, and FN-8356 / the RUFU-297 sweeps speak
+`reconcile-planning-fence-park` keys on `PLANNING_FENCE_UNAVAILABLE`, and FN-8356 / the RUFU-297 sweeps speak
 different pause-reason vocabularies. No new run-audit event was needed either: the running-agent cap remains
 the only binding planning-throttle gate (FN-8600), and this change adds no lifecycle move to report.
 
