@@ -36,6 +36,76 @@ Startup and periodic self-healing run `reconcile-released-overlap-waits`, includ
 - The zero-config embedded PostgreSQL lifecycle uses mmap-backed primary shared memory to avoid exhausted SysV shared-memory IDs on constrained hosts.
 - The supported, tested constrained-host floor is **64MB `/dev/shm`**. Both `fn serve` and boot smoke inherit this lifecycle default; an explicit later PostgreSQL `-c shared_memory_type=…` flag remains an operator override.
 
+### One owner per embedded cluster, and the stop mode it may use (RUFU-929)
+
+An embedded cluster is one operating-system process shared by every Fusion process that can reach its data
+directory, so "which process is allowed to stop it?" is a question with a right answer and a wrong one. The
+wrong answer used to be `ownsProcess` — a boolean recording which process spawned the postmaster — and it
+caused a 4 h 28 m total blackout: see
+[An exiting process stopped an embedded cluster a live process still held](./solutions/reliability/embedded-postgres-shared-cluster-smart-shutdown-wedge.md).
+The shipped rule is evidence-based instead.
+
+- **The stop decision is one pure function over two measurements** — who holds the durable per-data-directory
+  claim, and how many live client backends PostgreSQL reports right now (`pg_stat_activity`, counted
+  cluster-wide across every database, excluding the probing session and every other process's probe).
+  When the evidence is missing, stale, or inconclusive, the answer is **issue no signal and leave the cluster
+  running**, plus one log line naming a fixed reason code. Guessing in the direction of a signal is what is
+  no longer possible.
+- **`ownsProcess` survives as a necessary condition and is no longer a sufficient one.** A process that did
+  spawn the postmaster still may not signal it while another live process has clients attached; it detaches
+  and leaves the cluster running instead.
+- **The stop that is allowed is fast, never smart.** Fast shutdown (SIGTERM) terminates client connections
+  rather than waiting for them to leave on their own. Smart shutdown (SIGINT), which is what the embedded
+  library issued by default, waits for every client — forever, when those clients belong to a surviving
+  process. Smart mode is not offered by any code path, and it is asserted never to be delivered.
+- **One environment value pins the mode: `FUSION_EMBEDDED_PG_STOP_MODE`.**
+  | Value | Behavior |
+  | --- | --- |
+  | `auto` (default) | The client census decides: fast stop when this process holds the claim and no foreign client is attached, otherwise no signal. |
+  | `never` | Never signal. The in-process equivalent of pointing Fusion at an external database container. |
+  | `fast` | Always stop in fast mode when the ownership and client evidence allows it (the `auto` allowed-branch mode). |
+  | `immediate` | SIGQUIT. A **dirty** shutdown that leaves the cluster to crash-recover its WAL on next start. Operator-selected only, never chosen automatically, and specifically never chosen because a stop is taking long. |
+  An unrecognized value falls back to `auto` and says so in the log — a typo must not buy a dirty shutdown, and must not silently re-enable the outage.
+- **A stop that does not land is reported, not escalated.** If the postmaster is still alive when the wait
+  bound expires, Fusion sends no second signal: an unresponsive cluster under fast shutdown is a cluster with
+  something still using it, which is the reason not to signal it harder.
+- **The claim lives beside the data directory, never inside it**, so PostgreSQL's own lock reclaim and
+  `isDataDirInitialized()` keep seeing an untouched `PGDATA`. It records the holder pid, the postmaster pid,
+  the port, the postmaster generation (pid + its own start time), and a per-instance token that fences
+  release: an exiting process can never delete a claim a newer boot wrote. The last delivered stop is recorded
+  in a companion per-directory file so "which mode killed my database?" stays answerable after that process is gone.
+- **Start and physical stop are serialized per data directory.** A second start or stop cannot interleave with
+  the first, and a run that discovers it lost the claim joins the existing cluster instead of stopping the
+  winner. This is what removes the observed `ready → shutting down → ready` flap inside a single boot, whose
+  authors were the transient capacity probes that boot a store and shut it down a few hundred ms later.
+- **The crash/kill path never immortalizes a dead pid.** A claim whose recorded holder is *provably* dead
+  (signal-0 probe: `ESRCH` = dead, `EPERM` = alive-but-foreign, anything else = unknown and therefore not
+  dead) is reclaimed by the next boot, which then **joins the postmaster that is still running rather than
+  starting a second one**. A claim that cannot be released is reclaimed later from the proven death of its
+  recorded pid; nothing is deleted to force it.
+- **External mode (`DATABASE_URL` set) performs no claim, no census, and no signal.** A foreign server's
+  postmaster is never Fusion's to stop, and the container workaround operators applied to escape this outage
+  keeps working unchanged.
+- **An inconclusive census never licenses a stop.** `cluster-unreachable` is the one refusal code's opposite —
+  the state in which an absent read *does* authorise a stop — so it is reserved for a definitive socket-level
+  non-existence: `ECONNREFUSED`, or a unix-socket file that is not there. A connect timeout, a reset
+  mid-flight, a permission denial, or a routing refusal means only "this probe got no answer", which on an
+  overloaded host is what a cluster with live backends looks like from outside; it reports `census-unavailable`
+  and issues no signal. The cluster stays running, and the next boot either joins it or reclaims the dead
+  holder's claim. The single exception is a rollback of the start this same call performed (reason
+  `own-start-rollback`), which is entitled by that intent alone and not by any other evidence — no other
+  situation, including an ordinary shutdown of a cluster this process spawned, may stop on an inconclusive
+  census.
+- Every refusal is announced in one log line and recorded as the run-audit event
+  [`postgres:cluster-stop-declined`](./run-audit.md), whose `reason` is the fixed vocabulary below.
+
+Refusal and outcome reason codes an operator will see
+(`embedded postgres: not stopping the cluster (<reason>)`):
+`mode-never`, `not-process-owner`, `claim-absent`, `claim-unparseable`, `claim-held-by-live-foreign`,
+`claim-held-by-dead-foreign`, `cluster-shutting-down`, `cluster-starting-up`, `census-unavailable`,
+`peer-census-live`, `foreign-client-backends-live`, `no-live-client-backends`, `cluster-unreachable`,
+`own-start-rollback`, `mode-immediate`.
+
 ## Schema migration direction and drift repair (RUFU-821)
 
 - `public.fusion_schema_migrations` is forward-only bookkeeping: each row records a numbered migration that has run, and every build ships the highest slot it contains as `SCHEMA_BASELINE_VERSION`. Fusion never applies a migration backwards, and the table is written only by the applier plus the `CREATE TABLE IF NOT EXISTS` the marker reader needs.

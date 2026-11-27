@@ -222,6 +222,35 @@ export type RunAuditMutationType =
   */
   | "store:open"
   /*
+  FNXC:ClusterOwnership 2026-11-23-08:25 (RUFU-929):
+  `postgres:cluster-stop-declined` records one embedded-cluster shutdown that the stop
+  decision REFUSED — the arm where a process that was allowed to signal a postmaster
+  walked away and left it running. RUFU-929 is the reason the row exists: the 4 h 28 m
+  outage produced 47 209 `FATAL: the database system is shutting down` lines and no row
+  anywhere saying a process had decided to stop a cluster a survivor was still using, so
+  both the failure and its fix were uncountable. A refusal is the correct answer often
+  enough (an operator pinned `never`, another process holds the claim, the census could
+  not be read) that it needs a durable surface, not a console line a repaint erases.
+
+  Metadata is ids/counts/fixed enums/booleans and exactly these keys: `outcome` (fixed
+  `declined` — an allowed stop writes no row of its own, its record is the on-disk last-stop
+  file), `intent` (`shutdown` | `own-start-rollback`), `action` (`no-signal` |
+  `detach-leave-running`), `reason` (the closed `ClusterStopReason` vocabulary), `mode` (the
+  resolved operator stop mode), `claimState` (the closed claim-read vocabulary),
+  `censusAvailable`, and when a census was read `reach`, `liveClientBackends`,
+  `fusionClientBackends`, `ownershipProbeBackends`, plus `localClientsQuiesced` and
+  `claimRetained`. `target` is `embedded-cluster:<port>` — the data-directory path is a path
+  and never enters this row, which is why the port is the locator. No refusal sentence, no
+  census text, no claim token, and no credential-bearing URL is representable here.
+
+  Taskless by nature: the cluster lifecycle belongs to a process, not to a card, so `task_id`
+  stays NULL and `agentId` is the synthetic `embedded-postgres` (never `system`, which
+  authenticates real mutations). Emitted through the FN-9177 bounded core seam, so an absent,
+  throwing, or hanging sink cannot delay or alter the shutdown it is reporting on — a refusal
+  path that stalled on telemetry would be the same class of bug this card is fixing.
+  */
+  | "postgres:cluster-stop-declined"
+  /*
   FNXC:BuildProvenance 2026-11-01-03:18 (RUFU-359):
   `build:provenance-stale` is emitted once per boot by `reportBuildProvenance` when the LOADED
   artifact is provably older than the HEAD of the Fusion workspace that owns it, i.e. the operator is

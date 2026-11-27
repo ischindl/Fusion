@@ -56,6 +56,7 @@ import {
   type PostgresConnections,
 } from "./connection.js";
 import { applySchemaBaseline, MIGRATION_BOOKKEEPING_TABLE } from "./schema-applier.js";
+import type { RunAuditSinkHost } from "../run-audit/emit-bounded-run-audit.js";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import { createAsyncDataLayer, type AsyncDataLayer } from "./data-layer.js";
 import {
@@ -231,6 +232,78 @@ interface SchemaBackendBootResult {
   readonly embeddedRuntimeLease: EmbeddedRuntimeLease | null;
   readonly embeddedRuntimeUrl: string | null;
   readonly embeddedOwnsProcess: boolean;
+  /**
+   * Pool closers the embedded stop decision drains before it reads the cluster.
+   * Grows as later pools replace the bootstrap ones — see {@link PoolQuiescer}.
+   */
+  readonly poolQuiescers: PoolQuiescer[];
+  /**
+   * Slot the refusal record's audit sink is installed into once a store exists.
+   * Shared by reference with the lifecycle built during boot.
+   */
+  readonly clusterAuditHost: ClusterAuditHost;
+}
+
+/**
+ * Closes one set of this process's PostgreSQL client pools.
+ *
+ * FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
+ * The stop decision counts client backends attached to the CLUSTER, so a pool
+ * this process still holds reads as a foreign user and every honest shutdown
+ * would decline itself. The shutdown hook fires before any caller's own teardown
+ * handler runs, so those backends are genuinely open at that moment — which is
+ * precisely the ordering the outage needed reversed.
+ *
+ * A registry rather than a direct call because the pools are created at
+ * different times than the lifecycle that must close them: the lifecycle exists
+ * before the first pool does, and the pool that serves application traffic is a
+ * DIFFERENT set than the administrative one that bootstrapped the schema.
+ * Registration is therefore pushed as each set comes into existence, and the
+ * lifecycle's seam drains the whole list. Every entry must be idempotent —
+ * `PostgresConnections.close()` memoises its own promise — because the normal
+ * shutdown path closes the same pools afterwards.
+ */
+export type PoolQuiescer = () => Promise<void>;
+
+/**
+ * Where a refused cluster stop records its row.
+ *
+ * FNXC:ClusterOwnership 2026-11-23-08:25 (RUFU-929):
+ * A mutable holder rather than a store value because the lifecycle is built before
+ * the store exists: the store opens on top of the cluster the lifecycle governs.
+ * The slot is filled by `createTaskStoreForBackend` once the TaskStore is
+ * constructed, and stays null on every path that never gets one — a refusal there
+ * still logs, it just has nowhere durable to write.
+ */
+export type ClusterAuditHost = { store: RunAuditSinkHost };
+
+export function registerPoolQuiescer(list: PoolQuiescer[], close: PoolQuiescer): void {
+  list.push(close);
+}
+
+/**
+ * Run every registered pool closer, newest first.
+ *
+ * The order matters only in the direction of safety: the pool serving live
+ * application queries is registered last and closed first, so the census sees
+ * the biggest drop earliest. A closer that throws is reported and skipped — one
+ * pool that will not close must not prevent the others from closing, and the
+ * decision downstream treats an un-quiesced lifecycle as unmeasured.
+ */
+export async function drainPoolQuiescers(list: readonly PoolQuiescer[]): Promise<void> {
+  const failures: unknown[] = [];
+  for (const close of [...list].reverse()) {
+    try {
+      await close();
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+  if (failures.length > 0) {
+    throw new Error(
+      `startup-factory: ${failures.length} PostgreSQL pool(s) did not close before the cluster stop decision`,
+    );
+  }
 }
 
 /**
@@ -444,11 +517,37 @@ async function bootSchemaBackendOnce(
   }
 
   let embeddedLifecycle: EmbeddedLifecycleLike | null = null;
+  /*
+  FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
+  Declared BEFORE the lifecycle because the lifecycle is built first and the pools
+  it must close are built after it. The seam therefore closes over this list, not
+  over a pool that does not exist yet.
+  */
+  const poolQuiescers: PoolQuiescer[] = [];
+  /*
+  FNXC:ClusterOwnership 2026-11-23-08:25 (RUFU-929):
+  The refusal record needs a store, and the store is built on the cluster this
+  lifecycle may have to refuse to stop. The holder exists so the slot can be
+  filled once that store is real; until then a refusal logs and records nothing.
+  */
+  const clusterAuditHost: ClusterAuditHost = { store: null };
   let embeddedRuntimeLease: EmbeddedRuntimeLease | null = null;
   let embeddedRuntimeUrl: string | null = null;
   let embeddedOwnsProcess = false;
   let resolvedBackend = backend;
   let embeddedDataDir: string | null = null;
+  /*
+  FNXC:ClusterOwnership 2026-11-24-16:49 (RUFU-929):
+  This branch is the whole external-mode contract: an external-mode boot claims
+  nothing, censuses nothing, and signals nothing. Every cluster-lifecycle entry
+  point (`claimClusterOwnership`, `probeClusterClients`, `decideClusterStopAction`,
+  `deliverClusterShutdown`) sits behind the lifecycle constructed here and nowhere
+  else in this file, so `embeddedLifecycle` staying null is what makes an external
+  server safe: its postmaster is somebody else's process, and `pg_ctl stop` or a
+  SIGTERM aimed at it would be an attack on a foreign database, not a shutdown.
+  The operator's own container workaround for the shared-cluster outage lives on
+  this side of the branch and must keep working untouched.
+  */
   if (backend.mode === "embedded") {
     const { EmbeddedPostgresLifecycle, defaultEmbeddedDataDir, DEFAULT_EMBEDDED_DATABASE, resolveEmbeddedMaxConnections } =
       await import("./embedded-lifecycle.js");
@@ -479,6 +578,20 @@ async function bootSchemaBackendOnce(
       postgresFlags: ["-c", `max_connections=${maxConnections}`],
       onLog: (message) => log.log(message),
       onError: (error) => log.error(String(error)),
+      /*
+      FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
+      This is the wiring the stop decision needs and cannot fetch for itself:
+      `connection.ts` is off-limits to the lifecycle, which has no handle on the
+      application's pools, and the six `stopEmbeddedRuntime()` call sites inherit
+      the seam from here without each being edited to pass one.
+      */
+      quiesceLocalClients: () => drainPoolQuiescers(poolQuiescers),
+      /*
+      FNXC:ClusterOwnership 2026-11-23-08:25 (RUFU-929):
+      Late-bound for the same reason the pools are: the store that would carry the
+      refusal row is opened on top of the cluster this object may decline to stop.
+      */
+      resolveAuditStore: () => clusterAuditHost.store,
     });
     try {
       resolvedBackend = await embeddedLifecycle.start();
@@ -519,6 +632,13 @@ async function bootSchemaBackendOnce(
           bypassProjectIsolation,
         });
     /*
+    FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
+    Register the bootstrap pools with the lifecycle's quiesce seam as soon as
+    they exist. `close()` memoises its promise, so the normal shutdown path that
+    closes these same pools later is unaffected by having them closed first.
+    */
+    registerPoolQuiescer(poolQuiescers, () => connections!.close());
+    /*
     FNXC:BootPhaseAttribution 2026-09-23-06:55:
     STAS-251. Opening the pool and applying the schema have opposite failure signatures — a
     pool that cannot connect waits on the server, a schema apply waits on the cluster-wide
@@ -538,6 +658,8 @@ async function bootSchemaBackendOnce(
       embeddedRuntimeLease,
       embeddedRuntimeUrl,
       embeddedOwnsProcess,
+      poolQuiescers,
+      clusterAuditHost,
     };
   } catch (error) {
     /*
@@ -1299,6 +1421,15 @@ export async function createTaskStoreForBackend(
     });
   }
   const asyncLayer = createAsyncDataLayer(connections, { projectId: resolvedProjectId });
+  /*
+  FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
+  Register the pools that will actually be carrying application traffic, which by
+  now may be a DIFFERENT set than the bootstrap pools the lifecycle registered
+  with — the RLS-bound replacement closed those. Without this entry the census
+  would count the live runtime pool as a foreign client and every shutdown would
+  decline itself, which is the failure this seam exists to prevent.
+  */
+  registerPoolQuiescer(boot.poolQuiescers, () => connections.close());
 
   // Step 7: construct the TaskStore in backend mode.
   /*
@@ -1332,6 +1463,15 @@ export async function createTaskStoreForBackend(
         skipPatchnodeReconcile: options.skipPatchnodeReconcileOnInit,
       });
     }
+    /*
+    FNXC:ClusterOwnership 2026-11-23-08:25 (RUFU-929):
+    Install the audit sink the moment a store exists. The lifecycle resolved this
+    slot as null for the whole of schema boot; from here on a refused cluster stop
+    has somewhere durable to say so. A construction that fails before this line
+    leaves the slot empty, which is honest: the refusal still logs, it just has no
+    row, and nothing about the stop decision changes because of it.
+    */
+    boot.clusterAuditHost.store = taskStore as unknown as RunAuditSinkHost;
     log.log(`startup phase backend.taskStore.construct: ${Date.now() - constructT0}ms`);
     options.onBootStage?.({ phase: "taskStore.construct", durationMs: Date.now() - constructT0, ok: true });
   } catch (err) {

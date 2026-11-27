@@ -30,6 +30,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import postgres from "postgres";
+import type { ClusterClientCensus } from "../../postgres/embedded-lifecycle.js";
 import {
   EmbeddedPostgresLifecycle,
   EmbeddedStartTimeoutError,
@@ -104,12 +105,41 @@ function makeDataDir(): string {
   return dir;
 }
 
+/**
+ * A census the stop decision can read without a cluster.
+ *
+ * FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
+ * `stop()` now asks an evidence layer whether anyone else is using the cluster
+ * before it signals, so every lifecycle test that reaches a stop must state that
+ * evidence. The default here is the ordinary single-process case — a reachable
+ * cluster with nobody connected — which is the situation the pre-existing tests
+ * were always describing while leaving it unsaid. Tests that want a refusal
+ * replace it with a census carrying foreign backends.
+ *
+ * It is also what keeps these tests honest about their own machinery: the real
+ * census opens a TCP connection, and this file runs parts of the start path
+ * under `vi.useFakeTimers()`, where a socket never settles.
+ */
+function censusStub(
+  overrides: Partial<Pick<ClusterClientCensus, "reach" | "liveClientBackends" | "fusionClientBackends" | "ownershipProbeBackends">> = {},
+): () => Promise<ClusterClientCensus> {
+  return async () => ({
+    reach: "ready",
+    liveClientBackends: 0,
+    fusionClientBackends: 0,
+    ownershipProbeBackends: 0,
+    sampledAt: new Date().toISOString(),
+    ...overrides,
+  });
+}
+
 function baseOptions(dataDir: string): EmbeddedLifecycleOptions {
   return {
     dataDir,
     database: "fusion",
     user: "postgres",
     password: "password",
+    probeClusterCensus: censusStub(),
   };
 }
 
@@ -1368,7 +1398,18 @@ describe("embedded-lifecycle: startup timeout (P1 #24)", () => {
     const running = { value: false };
     const stop = vi.fn(async () => {
       running.value = false;
-      if (stop.mock.calls.length === 2) resolveLateStop();
+      /*
+      FNXC:ClusterOwnership 2026-11-26-21:56 (RUFU-929 code-review P0):
+      Resolved on the FIRST call, not the second. This test used to pin two calls:
+      the timeout's `stop()` and the late rollback's. RUFU-929 removed the first -
+      a start that timed out before `acquireClusterClaim()` has no claim and no
+      countable cluster, so signalling it is exactly the evidence-less stop this
+      card forbids. The remaining call is the cancelled-start rollback, which was
+      always the authoritative reaper here: the comment in `startInternal` already
+      said the post-resolution stop is "intentionally repeated to catch a
+      postmaster that appeared after that first cleanup".
+      */
+      if (stop.mock.calls.length === 1) resolveLateStop();
     });
 
     class DelayedEmbeddedPostgres {
@@ -1405,7 +1446,12 @@ describe("embedded-lifecycle: startup timeout (P1 #24)", () => {
     releaseStart();
     await lateStop;
 
-    expect(stop).toHaveBeenCalledTimes(2);
+    // The timeout's own teardown declined, and the decline is what the operator
+    // sees; the postmaster that appeared afterwards was still reaped by the
+    // rollback, so VAL-CONN-007 (no process this process spawned survives it)
+    // holds through the intent that is entitled to it rather than through a
+    // signal issued on absent evidence.
+    expect(stop).toHaveBeenCalledTimes(1);
     expect(running.value).toBe(false);
     expect(lifecycle.isRunning()).toBe(false);
     expect(process.listenerCount("beforeExit")).toBe(beforeExitListeners);

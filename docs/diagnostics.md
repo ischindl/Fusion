@@ -172,6 +172,26 @@ When a Fusion-owned Windows embedded cluster reports the exact `0xC0000142` back
 
 The recovery budget is one per lifecycle and applies only to a post-readiness cluster Fusion started. It never restarts a joined cluster. On the terminal message, restart Fusion; if it repeats, retain the System log and bundled-runtime version for support rather than deleting the data directory.
 
+## Embedded cluster stop refusals (`embedded postgres: not stopping the cluster`, RUFU-929)
+
+When a Fusion process exits while another live process still has the embedded database open, the correct
+behavior is to leave the database running. That decision announces itself in exactly one line:
+
+- `embedded postgres: not stopping the cluster (<reason>); action=<action> dataDir=<path> clients=<n> fusion=<n> probes=<n> reach=<state>` — the census ran; the counts are the census's own numbers (`probes` are other processes' census sessions, which are deliberately not counted as clients).
+- `embedded postgres: not stopping the cluster (<reason>); action=<action> dataDir=<path> census=unavailable` — no census could be attempted, which is evidence of absence-of-evidence and therefore also "leave it running".
+- `embedded postgres: cluster claim refused (<outcome>) for <path>; this process will leave the cluster running when it exits` — the durable per-data-directory claim belongs to a live foreign holder.
+- `embedded postgres: reclaimed the cluster claim (<outcome>) on <path>` — the previous holder's recorded pid is provably dead, or its postmaster generation is gone; this boot adopted the cluster and joined the running postmaster rather than starting a second one.
+- `embedded postgres: <mode> shutdown of <path> did not complete (outcome <outcome>[, <reason>]); no further signal will be sent to this cluster` — the signal was delivered and the postmaster is alive at the wait bound. Fusion does not escalate a slow stop into a harsher mode.
+
+`<reason>` is the fixed vocabulary documented in [storage.md](./storage.md); it is never a sentence built from
+evidence, so it is safe to grep and to aggregate. The same decision is recorded durably as the run-audit event
+[`postgres:cluster-stop-declined`](./run-audit.md), whose `reason` carries the identical code without the path.
+
+One line here at shutdown is normal and healthy on a host that runs more than one Fusion process. A line at
+**every** exit is not: it means some process keeps the cluster claimed, and the claim file beside the data
+directory names its pid. `FUSION_EMBEDDED_PG_STOP_MODE=never` stops Fusion from ever signalling the cluster —
+the in-process equivalent of pointing it at an external database container.
+
 ## Process supervisor (`[process-supervisor]`)
 
 The process supervisor logs when it registers a supervised child, starts teardown, expires the grace window, escalates to `SIGKILL`, or observes a natural child exit.

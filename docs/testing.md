@@ -68,6 +68,22 @@ Use `pnpm pg:test:up`, `pnpm pg:test:status`, and `pnpm pg:test:down`; forward f
 
 On Darwin, `pnpm pg:test:status` is supported for a manually provisioned local target and performs only target resolution plus read-only health probes. It cannot start, stop, replace, repair, clean, create roles, or create databases. `pnpm pg:test:up` and `pnpm pg:test:down` remain explicitly refused on Darwin; configure `FUSION_PG_TEST_URL_BASE` for the local server you operate yourself.
 
+<!-- FNXC:PgTestProvisioning 2026-11-24-17:27: RUFU-929 - the shared-postmaster constraint is what forced a shutdown invariant's tests to be fixtures-plus-read-only rather than a live shutdown leg. -->
+
+**One cluster serves the whole PG lane, so a shutdown is never a test subject.** `scripts/pg-test-server.mjs`
+provisions one postmaster per version-platform-arch-port under `FUSION_PG_TEST_SERVER_HOME`, and
+`packages/core/src/__test-utils__/pg-test-harness.ts` isolates tests by `CREATE DATABASE ... TEMPLATE` /
+`DROP DATABASE ... WITH (FORCE)` over `uniqueDbName` — per database, never per postmaster. Consequences for any
+test that reads server state: assert **presence and lower bounds** against `pg_stat_activity` (it reports every
+concurrent worker's backends too), never an exact cluster census; and never issue `pg_ctl`, an OS signal, a
+restart, or `pg_terminate_backend` at that postmaster. A shutdown leg would raise the same SQLSTATE `57P03`
+refusal at every concurrent test and, the moment its held backend released, complete the shutdown and take the
+rest of the lane down. Where a refusal *class* is the subject — e.g. distinguishing `the database system is
+shutting down` from `... is starting up`, which share `57P03` — prove it from synthesized error objects and keep
+the real-server leg read-only over `pg_stat_activity` plus the test's own sessions. Exercise shutdown modes
+against an injected recording seam instead. See
+[the shared-cluster smart-shutdown case record](solutions/reliability/embedded-postgres-shared-cluster-smart-shutdown-wedge.md#verification-constraints-this-fix-had-to-respect).
+
 The configured identity follows `postgres@3.4.9`: role is URL username, then `PGUSERNAME`, `PGUSER`, and the OS user; password is URL password then `PGPASSWORD`; database is URL path, then `PGDATABASE`, then the role name. A role-only repair therefore still fails when its role-named database is absent. The readiness gate runs configured login, PL/pgSQL, maintenance, and admin-DDL probes. A bare or CI-shaped probe is diagnostic-only unless its independently resolved role/database is one the script provisions; no harness connect dials a path-less base URL.
 
 <!-- FNXC:PgTestProbe 2026-11-09-10:03: RUFU-517 - a TCP-only probe classified a credential-refusing foreign server on the default port as available, so three pgDescribe files crashed mid-run instead of skipping. -->

@@ -12,10 +12,15 @@
  *      starts the postgres process, and ensures the application database
  *      exists (idempotent). Returns a `ResolvedBackend` (embedded mode) with the
  *      connection URL so the connection layer (U1) can build the Drizzle pool.
- *   2. `stop()` — stops the postgres process via SIGINT (pg_ctl semantics) so
- *      no orphaned process remains (VAL-CONN-007).
- *   3. A process-exit shutdown hook is registered automatically so SIGTERM /
- *      SIGINT cleanly stop the embedded process even if the caller forgets.
+ *   2. `stop()` — decides, from live-client evidence, whether this process may
+ *      signal the postmaster at all and in which bounded mode (RUFU-929). It no
+ *      longer means "send SIGINT": inherited smart mode is gone, so a teardown
+ *      either issues a bounded fast/immediate stop or leaves the cluster
+ *      running and says why. VAL-CONN-007's "no orphaned process remains" is
+ *      about a child this process started, not about the cluster outliving it.
+ *   3. A process-exit shutdown hook is registered automatically so a SIGTERM /
+ *      SIGINT aimed at this Fusion process still runs that decision before it
+ *      exits, even if the caller forgets to call `stop()`.
  *
  * Idempotency notes (critical for VAL-CONN-006 — data persists across restarts):
  *   - `embedded-postgres`'s `.initialise()` ALWAYS runs `initdb`, which FAILS if
@@ -67,6 +72,43 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { createLogger } from "../process/logger.js";
 import { redactConnectionString } from "./credential-redact.js";
 import type { ResolvedBackend } from "./backend-resolver.js";
+/*
+FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
+The stop decision now rests on three pieces of evidence the lifecycle used to
+lack: who is connected to the cluster (`cluster-client-census`), who holds the
+durable per-data-directory claim, and what mode a stop may use
+(`cluster-ownership`, `cluster-shutdown`). They are separate modules because the
+decision must be reachable without importing `embedded-postgres`, which this
+module bundles and therefore cannot itself be barrel-exported.
+*/
+import {
+  probeClusterClients,
+  type ClusterClientCensus,
+} from "./cluster-client-census.js";
+import {
+  claimClusterOwnership,
+  decideClusterStopAction,
+  newClusterInstanceToken,
+  readClusterClaim,
+  readPostmasterGeneration,
+  releaseClusterClaim,
+  resolveClusterStopMode,
+  withClusterLifecycleLock,
+  type ClusterClaimReadState,
+  type ClusterStopDecision,
+  type ClusterStopIntent,
+  type ClusterStopMode,
+} from "./cluster-ownership.js";
+import {
+  deliverClusterShutdown,
+  type ClusterShutdownEvidence,
+  type DeliveredShutdownMode,
+} from "./cluster-shutdown.js";
+import {
+  emitBoundedRunAudit,
+  type RunAuditSinkHost,
+} from "../run-audit/emit-bounded-run-audit.js";
+import type { RunAuditEventInput } from "../types.js";
 /*
 FNXC:SchemaDriftRepair 2026-11-23-03:45 (RUFU-821):
 The embedded defaults and the postmaster.pid readers now live in `embedded-coordinates.ts`, the
@@ -988,6 +1030,54 @@ export interface EmbeddedLifecycleOptions {
    * Infinity to disable the timeout (not recommended for production).
    */
   readonly startTimeoutMs?: number;
+  /**
+   * FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
+   * Close THIS process's database clients before the stop decision is taken.
+   *
+   * The census counts client backends cluster-wide, so an un-quiesced pool of
+   * our own reads as a foreign client and every legitimate shutdown would refuse
+   * itself. The shutdown hook fires before the CLI's own teardown handlers
+   * (it is registered during `start()`), which is exactly why this process's
+   * backends are still open at that moment — the ordering the outage needed.
+   *
+   * The lifecycle cannot reach these pools itself: they are created by
+   * `startup-factory`/`connection.ts` and outlive this object. So the holder
+   * supplies the seam, and the six `stopEmbeddedRuntime()` call sites inherit it
+   * without being edited. A missing seam is treated as "could not quiesce", not
+   * as "nothing of ours is connected".
+   */
+  readonly quiesceLocalClients?: () => Promise<void>;
+  /**
+   * Seam over the cluster-wide client census. Production leaves this unset and
+   * gets {@link probeClusterClients}; tests state their evidence with it.
+   *
+   * FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
+   * This is not only a test convenience. The census is a real TCP round-trip on
+   * the exit path, and an exit path may run with a starved or faked event loop —
+   * measured: under `vi.useFakeTimers()` the probe never settles at all, so an
+   * un-injectable census can hold a shutdown open indefinitely. A caller that has
+   * a cheaper or already-in-hand reading of the same evidence may supply it.
+   */
+  readonly probeClusterCensus?: (url: string) => Promise<ClusterClientCensus>;
+  /**
+   * How long a delivered shutdown mode is waited on before reporting that the
+   * postmaster is still alive. Reporting, not escalating: see
+   * `cluster-shutdown.ts`. Defaults to 15s.
+   */
+  readonly stopWaitMs?: number;
+  /**
+   * Late-bound audit sink for the stop-decision record.
+   *
+   * FNXC:ClusterOwnership 2026-11-23-08:25 (RUFU-929):
+   * A refusal has to outlive the console line that reports it, but the lifecycle
+   * is constructed BEFORE any store exists — it exists precisely so the cluster
+   * can be brought up underneath the store that would record the refusal. So the
+   * caller supplies a resolver, not a store, and the factory installs the real
+   * host into that slot as soon as one exists. A refusal raised before then
+   * (the cancelled-start rollback path, a store that never finished constructing)
+   * has nowhere to write and reports nothing; the log line still fires.
+   */
+  readonly resolveAuditStore?: () => RunAuditSinkHost;
 }
 
 /**
@@ -998,6 +1088,34 @@ export interface EmbeddedLifecycleOptions {
  * Reuse starts (no initdb) finish in seconds, well within the bound.
  */
 export const DEFAULT_START_TIMEOUT_MS = 120_000;
+
+/*
+FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
+Re-exported so a caller can type the `probeClusterCensus` seam without importing
+the census module directly, the same way `readPortFromPostmasterPid` is exposed.
+*/
+export type { ClusterClientCensus, ClusterReachState } from "./cluster-client-census.js";
+
+/**
+ * FNXC:ClusterShutdown 2026-11-23-08:05 (RUFU-929):
+ * How long a fast-mode stop is waited on before it is REPORTED as unfinished.
+ * It is a reporting bound, not a shutdown ceiling: exceeding it delivers no
+ * second, harsher signal. It must sit well under RUFU-928's supervisor SIGKILL
+ * escalation, which owns the ceiling on how long a teardown may take at all.
+ */
+export const DEFAULT_CLUSTER_STOP_WAIT_MS = 15_000;
+
+/*
+FNXC:ClusterLifecycleLock 2026-11-23-08:55 (RUFU-929):
+The cluster lock's bound for a START is the start budget plus this allowance.
+Exceeding the bound releases the lock without cancelling the operation, so a
+bound set at the expected duration would hand the cluster to a second run while
+the first was still inside `initdb` — the exact interleaving the lock removes.
+`initdb` on a cold disk takes tens of seconds (DEFAULT_START_TIMEOUT_MS exists
+for that reason), so the allowance is the difference between a serialization
+point and a polite suggestion.
+*/
+const CLUSTER_START_LOCK_ALLOWANCE_MS = 30_000;
 
 /**
  * The marker file `initdb` writes into a data directory once initialization
@@ -1503,6 +1621,23 @@ export function findFreePort(createServerFn: () => Server = createServer): Promi
 }
 
 /**
+ * The pid of the postmaster process a library instance spawned, or null.
+ *
+ * FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
+ * `embedded-postgres@15.18.0-beta.17` declares `process` private on its server
+ * class, so this reads the field it is actually there at runtime — the same
+ * handle its own `stop()` signals. It is read defensively and a shape change
+ * yields null rather than a wrong pid, which routes the caller to the handle
+ * path instead of guessing a target.
+ */
+function spawnedChildPid(pg: EmbeddedPostgresInstance | null): number | null {
+  if (!pg) return null;
+  const child = (pg as unknown as { process?: { pid?: number | null } }).process;
+  const pid = child?.pid;
+  return typeof pid === "number" && Number.isInteger(pid) && pid > 0 ? pid : null;
+}
+
+/**
  * Manages the lifecycle of a bundled embedded PostgreSQL process.
  *
  * One instance owns one embedded cluster session (start → stop). The underlying
@@ -1513,7 +1648,15 @@ export class EmbeddedPostgresLifecycle {
   private readonly options: Required<
     Omit<
       EmbeddedLifecycleOptions,
-      "port" | "onLog" | "onError" | "initdbFlags" | "postgresFlags" | "startTimeoutMs"
+      | "port"
+      | "onLog"
+      | "onError"
+      | "initdbFlags"
+      | "postgresFlags"
+      | "startTimeoutMs"
+      | "quiesceLocalClients"
+      | "probeClusterCensus"
+      | "resolveAuditStore"
     >
   > & {
     port?: number;
@@ -1522,6 +1665,10 @@ export class EmbeddedPostgresLifecycle {
     startTimeoutMs: number;
     onLog: (message: string) => void;
     onError: (messageOrError: string | Error | unknown) => void;
+    quiesceLocalClients?: () => Promise<void>;
+    probeClusterCensus?: (url: string) => Promise<ClusterClientCensus>;
+    resolveAuditStore?: () => RunAuditSinkHost;
+    stopWaitMs?: number;
   };
 
   private pg: EmbeddedPostgresInstance | null = null;
@@ -1532,6 +1679,21 @@ export class EmbeddedPostgresLifecycle {
   // When we detect an already-running instance and connect to it, ownsProcess
   // is false and stop() is a no-op (the owning instance handles shutdown).
   private ownsProcess = true;
+  /**
+   * FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
+   * This instance's identity in the durable per-data-directory claim. Set once
+   * per lifecycle object, never reused by another instance, which is what makes
+   * release safe: an exiting lifecycle can only ever delete its own claim.
+   */
+  private readonly clusterToken = newClusterInstanceToken();
+  /** True while this instance's claim stands on `options.dataDir`. */
+  private clusterClaimHeld = false;
+  /**
+   * Postmaster generation (`pid:start-time` from `postmaster.pid`) the claim
+   * recorded. A pid alone never proves ownership across a reboot or a reused
+   * data directory; this does, and it is what makes the pid file safe to read.
+   */
+  private clusterClaimGeneration: string | null = null;
   private shutdownHookInstalled = false;
   /**
    * FNXC:WindowsDesktopPackaging 2026-07-17-22:30:
@@ -1551,6 +1713,19 @@ export class EmbeddedPostgresLifecycle {
   private recoveryAttempts = 0;
   private recoveryInFlight: Promise<void> | null = null;
   private stopRequested = false;
+  /**
+   * Nesting depth of this instance inside the per-data-directory cluster lock.
+   *
+   * FNXC:ClusterLifecycleLock 2026-11-23-08:55 (RUFU-929):
+   * The lock is a queue, so a caller already inside it must not enqueue behind
+   * itself. This is not hypothetical: `startBounded`'s timeout path calls `stop()`
+   * on the SAME instance from inside the start it is unwinding, and a nested stop
+   * that waited for its own start would sit there until the lock's timeout freed
+   * it — turning a cancelled start into a stalled one. Depth is per instance,
+   * which is exactly the right scope: a DIFFERENT lifecycle on the same data
+   * directory is the flap this lock exists to serialize and still queues.
+   */
+  private clusterLockDepth = 0;
 
   constructor(opts: EmbeddedLifecycleOptions) {
     this.options = {
@@ -1565,6 +1740,10 @@ export class EmbeddedPostgresLifecycle {
       onLog: opts.onLog ?? ((msg: string) => log.log(msg)),
       onError:
         opts.onError ?? ((err: string | Error | unknown) => log.error(String(err))),
+      quiesceLocalClients: opts.quiesceLocalClients,
+      probeClusterCensus: opts.probeClusterCensus,
+      resolveAuditStore: opts.resolveAuditStore,
+      stopWaitMs: opts.stopWaitMs ?? DEFAULT_CLUSTER_STOP_WAIT_MS,
     };
   }
 
@@ -1668,6 +1847,28 @@ export class EmbeddedPostgresLifecycle {
    * tries to start its own EmbeddedPostgresLifecycle against the same dir.
    */
   async start(): Promise<ResolvedBackend> {
+    /*
+    FNXC:ClusterLifecycleLock 2026-11-23-08:55 (RUFU-929):
+    A start is the half of the flap the outage logs showed from the other side:
+    one run reached `ready to accept connections`, another run's teardown put the
+    same postmaster down 297 ms later, and a third was ready again 45 ms after
+    that. Nothing serialized a start against a stop, so whichever sequence lost
+    still believed it had won. Both halves now run through
+    {@link withClusterLifecycleLock} on the data directory, so the join-or-spawn
+    decision and the claim it writes cannot interleave with another run's
+    teardown. The bound is the start budget plus the lock's own default because
+    `initdb` on a cold disk legitimately takes tens of seconds; the timeout
+    releases the lock rather than cancelling the start, which is the correct
+    trade — a stuck start must not freeze the cluster forever either.
+    */
+    return await this.runUnderClusterLock(
+      () => this.startUnlocked(),
+      this.options.startTimeoutMs + CLUSTER_START_LOCK_ALLOWANCE_MS,
+    );
+  }
+
+  /** The start sequence itself; {@link start} holds the cluster lock around this. */
+  private async startUnlocked(): Promise<ResolvedBackend> {
     if (this.running) {
       throw new Error("EmbeddedPostgresLifecycle already running");
     }
@@ -1687,6 +1888,20 @@ export class EmbeddedPostgresLifecycle {
       // that brought us here appear earlier. Verify against the joined instance's port
       // (never getPort(), which prefers our own requested port). See ensureJoinedDatabase.
       await this.ensureJoinedDatabase(existing.port);
+      /*
+      FNXC:ClusterLifecycleLock 2026-11-23-08:55 (RUFU-929):
+      A hard-killed holder leaves a claim naming a process that no longer exists
+      while its postmaster keeps running and every later boot merely joins it.
+      Nothing else ever rewrites that record, so the durable evidence would go on
+      describing a holder that died days ago — the one state the claim is forbidden
+      to sit in, and the reason the spec requires a stale claim to be reclaimed
+      while the live postmaster is JOINED rather than restarted. Adoption is the
+      join path's job and it buys evidence, not entitlement: `ownsProcess` stays
+      false below, so this process still cannot signal a postmaster it did not
+      spawn. `claimClusterOwnership` refuses to displace a live holder, so adoption
+      can never steal the record from a process that is still here.
+      */
+      this.adoptJoinedClaim(existing.port);
       const url = this.buildUrl(existing.port, this.options.database);
       return {
         mode: "embedded",
@@ -1909,6 +2124,15 @@ export class EmbeddedPostgresLifecycle {
     }
     this.running = true;
     this.ownsProcess = true;
+    /*
+    FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
+    Claim the cluster at the moment this process has physically started it — not
+    in `stop()`. A claim taken at teardown time would be a claim taken after the
+    decision it is meant to inform. Taking it here is also what bounds the
+    crash path: a hard kill leaves no `stop()` behind, so the claim stands until
+    a later boot proves the recording pid is dead and reclaims it.
+    */
+    this.acquireClusterClaim(port);
 
     // Register in the process-level map so other callers can detect us
     runningInstances.set(this.options.dataDir, {
@@ -1972,6 +2196,13 @@ export class EmbeddedPostgresLifecycle {
     this.recoveryInFlight = (async () => {
       this.options.onLog("embedded postgres: detected Windows DLL initialization shutdown; attempting one owned-cluster recovery");
       try {
+        /*
+        FNXC:ClusterLifecycleLock 2026-11-23-08:55 (RUFU-929):
+        Recovery brings a postmaster back up on the same data directory, so it is
+        a start sequence and takes the same lock any other start takes. Skipping
+        it would make the recovery the one path allowed to boot underneath another
+        run's teardown.
+        */
         if (this.nonAdminHandle) await this.nonAdminHandle.stop();
         else await this.pg?.stop();
         this.pg = null;
@@ -1983,7 +2214,10 @@ export class EmbeddedPostgresLifecycle {
         if (recoveryPort === undefined) {
           throw new Error("embedded postgres: recovery lost its resolved port");
         }
-        await this.startBounded(recoveryPort);
+        await this.runUnderClusterLock(
+          () => this.startBounded(recoveryPort),
+          this.options.startTimeoutMs + CLUSTER_START_LOCK_ALLOWANCE_MS,
+        );
         this.options.onLog("embedded postgres: Windows owned-cluster recovery completed; existing pools may reconnect");
       } catch (error) {
         this.running = false;
@@ -2013,15 +2247,89 @@ export class EmbeddedPostgresLifecycle {
         this.nonAdminHandle = null;
       }
     }
-    try {
-      await pg.stop();
-    } catch (error) {
-      this.options.onError(`embedded postgres: cancelled startup cleanup failed: ${String(error)}`);
-    } finally {
-      if (this.pg === pg) this.pg = null;
-      this.running = false;
-      runningInstances.delete(this.options.dataDir);
-      this.uninstallShutdownHook();
+    /*
+    FNXC:ClusterShutdown 2026-11-23-08:05 (RUFU-929):
+    A rolled-back start stops the postmaster THIS process spawned seconds ago,
+    so it runs under the `own-start-rollback` intent: the cluster may still be in
+    recovery and uncountable, and an ordinary shutdown would (correctly) refuse in
+    that state while a rollback that refused would orphan a postmaster only this
+    process can identify. The mode is the same fast mode every other stop uses —
+    before this it was the library's smart shutdown, the one class of wait that
+    produced the outage.
+    */
+    const { decision, mode, claimState, census } = await this.evaluateClusterStop("own-start-rollback");
+    if (decision.action === "stop-fast" || decision.action === "stop-immediate") {
+      await this.performClusterStop(decision.action, pg);
+    } else {
+      /*
+      FNXC:ClusterShutdown 2026-11-23-08:05 (RUFU-929):
+      A refusal is honoured even mid-rollback. `mode-never` is the operator's pin,
+      and `detach-leave-running` names another LIVE process as the claim holder —
+      signalling a shared data directory that a live process claimed is the
+      outage, and a cancelled start earns no exemption from that. The rolled-back
+      postmaster then stays running for the next boot to claim and stop, which is
+      the same recovery a hard kill relies on.
+      */
+      this.options.onError(
+        `embedded postgres: cancelled-start rollback left the cluster running ` +
+          `(${decision.reason}); the next start will claim and stop it`,
+      );
+      this.auditClusterStopDeclined({
+        intent: "own-start-rollback",
+        decision,
+        mode,
+        claimState,
+        census,
+        /*
+        A rollback never quiesces: the start it is unwinding never reached the
+        point of handing out pools, so there is nothing of ours to close, and the
+        claim is released by the teardown that follows rather than retained.
+        */
+        localClientsQuiesced: false,
+        claimRetained: false,
+      });
+    }
+    this.finishLocalTeardown();
+  }
+
+  /**
+   * Bring the ownership record of a joined cluster up to date without touching
+   * the postmaster it describes.
+   *
+   * FNXC:ClusterLifecycleLock 2026-11-23-08:55 (RUFU-929):
+   * Only an absent, provably-dead-held, or previous-generation record is replaced;
+   * a record naming a live process is left exactly as it was, and no branch of
+   * this method starts, stops, or signals anything. Teardown of a joining process
+   * releases what it adopted, which returns the record to `absent` — also honest,
+   * because this process is leaving and never owned the postmaster.
+   */
+  private adoptJoinedClaim(port: number): void {
+    const result = claimClusterOwnership(this.options.dataDir, {
+      postmasterPid: readPidFromPostmasterPid(this.options.dataDir),
+      port,
+      instanceToken: this.clusterToken,
+    });
+    if (result.outcome === "refused-live-holder") {
+      // The live holder keeps its record. This is the outage's other half staying
+      // closed: a joiner never becomes the owner of a cluster somebody else is
+      // still holding, and no later decision gets to read this process as if it were.
+      return;
+    }
+    if (result.outcome === "refused-unparseable") {
+      this.options.onLog(
+        `embedded postgres: left the unreadable ownership record on ` +
+          `${basename(dirname(this.options.dataDir)) || basename(this.options.dataDir)} in place; ` +
+          `joined the cluster without claiming it`,
+      );
+      return;
+    }
+    this.clusterClaimHeld = true;
+    this.clusterClaimGeneration = readPostmasterGeneration(this.options.dataDir);
+    if (result.outcome === "took-over-dead-holder" || result.outcome === "took-over-previous-generation") {
+      this.options.onLog(
+        `embedded postgres: joined a running cluster whose ownership record named a holder that is gone; ` +
+          `took over the record without restarting the postmaster (outcome ${result.outcome})`,
+      );
     }
   }
 
@@ -2246,63 +2554,483 @@ export class EmbeddedPostgresLifecycle {
     this.nonAdminHandle = null;
     this.running = false;
     this.ownsProcess = false;
+    /*
+    FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
+    Detaching means somebody else owns the cluster from here on, so this
+    instance must not remain the named holder. Releasing our own claim is the
+    honest counterpart to "leave it running": the next boot then claims it
+    normally instead of waiting for a pid that will never stop the cluster.
+    */
+    this.releaseClusterClaimQuietly();
     runningInstances.delete(this.options.dataDir);
   }
 
-  async stop(): Promise<void> {
-    this.stopRequested = true;
-    this.uninstallShutdownHook();
-
-    // FNXC:PostgresCutover 2026-06-27-11:10:
-    // If we didn't start the postmaster (detected an already-running instance),
-    // don't stop it — the owning instance handles shutdown.
-    if (!this.ownsProcess) {
-      this.running = false;
-      return;
-    }
-
-    // FNXC:WindowsDesktopPackaging 2026-07-14-21:40:
-    // Elevated Windows path: the postmaster was started under a dedicated
-    // non-admin user; stop it via the handle instead of embedded-postgres
-    // (which never called .start() and has no process handle).
-    if (this.nonAdminHandle) {
-      try {
-        await this.nonAdminHandle.stop();
-      } catch (err) {
-        this.options.onError(`embedded postgres: error during non-admin stop: ${String(err)}`);
-      } finally {
-        this.nonAdminHandle = null;
-        this.pg = null;
-        this.running = false;
-        runningInstances.delete(this.options.dataDir);
-      }
-      return;
-    }
-
-    if (!this.pg) {
-      this.running = false;
-      // Clean up the registry even if pg is null
-      runningInstances.delete(this.options.dataDir);
-      return;
-    }
+  /**
+   * Take the durable per-data-directory claim for this instance.
+   *
+   * FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
+   * A refused claim does NOT fail the start. This process has just physically
+   * started the postmaster, which is a fact no file can undo, and refusing to
+   * boot over a stale record would turn a bookkeeping conflict into an outage.
+   * What the refusal changes is the stop decision: without a claim of our own we
+   * are not entitled to signal, so `decideClusterStopAction` answers no-signal
+   * and the cluster outlives us. That asymmetry — boot through, decline to
+   * signal — is the safe direction of the two.
+   */
+  private acquireClusterClaim(port: number): void {
     try {
-      await this.pg.stop();
-    } catch (err) {
-      this.options.onError(`embedded postgres: error during stop: ${String(err)}`);
-    } finally {
-      this.pg = null;
-      this.running = false;
-      runningInstances.delete(this.options.dataDir);
+      const result = claimClusterOwnership(this.options.dataDir, {
+        postmasterPid: readPidFromPostmasterPid(this.options.dataDir),
+        port,
+        instanceToken: this.clusterToken,
+      });
+      this.clusterClaimHeld =
+        result.outcome === "claimed" ||
+        result.outcome === "already-mine" ||
+        result.outcome === "took-over-dead-holder" ||
+        result.outcome === "took-over-previous-generation";
+      this.clusterClaimGeneration = this.clusterClaimHeld
+        ? (result.record?.postmasterGeneration ?? null)
+        : null;
+      if (!this.clusterClaimHeld) {
+        this.options.onLog(
+          `embedded postgres: cluster claim refused (${result.outcome}) for ${this.options.dataDir}; ` +
+            `this process will leave the cluster running when it exits`,
+        );
+      } else if (result.outcome === "took-over-dead-holder" || result.outcome === "took-over-previous-generation") {
+        this.options.onLog(
+          `embedded postgres: reclaimed the cluster claim (${result.outcome}) on ${this.options.dataDir}`,
+        );
+      }
+    } catch (error) {
+      // A filesystem that will not hold the claim must not stop a boot; it does
+      // mean the stop decision loses its ownership evidence.
+      this.clusterClaimHeld = false;
+      this.options.onError(
+        `embedded postgres: could not record the cluster claim: ${String(error)}`,
+      );
+    }
+  }
+
+  private releaseClusterClaimQuietly(): void {
+    if (!this.clusterClaimHeld) return;
+    this.clusterClaimHeld = false;
+    this.clusterClaimGeneration = null;
+    try {
+      releaseClusterClaim(this.options.dataDir, this.clusterToken);
+    } catch {
+      // Nothing to do: a claim that cannot be released is reclaimed later from
+      // the proven death of the pid recorded in it.
     }
   }
 
   /**
-   * Install process-level shutdown handlers so SIGTERM/SIGINT cleanly stop the
-   * embedded postgres process (VAL-CONN-007 — no orphaned process remains).
+   * The only postmaster pid this lifecycle may legitimately signal.
+   *
+   * FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
+   * Reading `postmaster.pid` and signalling whatever is in it is the outage in
+   * its purest form: on a reused or joined data directory that pid names a
+   * postmaster another process started and clients another process is using. So
+   * the target is resolved by proof, in two ranks:
+   *  1. the pid of the child THIS object spawned, which needs no argument — it
+   *     is our own process;
+   *  2. failing that, a `postmaster.pid` pid whose GENERATION matches the one
+   *     our claim recorded. A matching generation is the only reading of the pid
+   *     file that means "still the same postmaster I started".
+   * No match, no pid: the caller then falls back to the spawned handle and never
+   * aims a signal at a shared directory on a bare pid.
+   */
+  private signalablePostmasterPid(spawned: EmbeddedPostgresInstance | null = this.pg): number | null {
+    const spawnedPid = spawnedChildPid(spawned);
+    if (spawnedPid !== null) return spawnedPid;
+    if (this.clusterClaimGeneration === null) return null;
+    const filePid = readPidFromPostmasterPid(this.options.dataDir);
+    if (filePid === null) return null;
+    return readPostmasterGeneration(this.options.dataDir) === this.clusterClaimGeneration
+      ? filePid
+      : null;
+  }
+
+  /**
+   * Read the evidence and ask the one decision function what this stop may do.
+   *
+   * FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
+   * The claim state is always read honestly, never asserted: what licenses a
+   * rollback is the intent handed to the decision, and a claim that names another
+   * LIVE process still refuses a rollback, because that is the one piece of
+   * evidence an entitlement can never override.
+   */
+  private async evaluateClusterStop(
+    intent: ClusterStopIntent,
+  ): Promise<{
+    decision: ClusterStopDecision;
+    mode: ClusterStopMode;
+    claimState: ClusterClaimReadState;
+    census: ClusterClientCensus | null;
+  }> {
+    const mode = resolveClusterStopMode().mode;
+    const claimState: ClusterClaimReadState = readClusterClaim(
+      this.options.dataDir,
+      this.clusterToken,
+    ).state;
+
+    const port = this.resolvedPort ?? readPortFromPostmasterPid(this.options.dataDir) ?? this.options.port;
+    const censusProbe = this.options.probeClusterCensus ?? ((url: string) => probeClusterClients(url));
+    const census = port
+      ? await censusProbe(this.buildUrl(port, this.options.database))
+      : null;
+
+    return {
+      census,
+      mode,
+      claimState,
+      decision: decideClusterStopAction({
+        mode,
+        /*
+        FNXC:ClusterShutdown 2026-11-23-08:05 (RUFU-929):
+        A rolled-back start is entitled by the act of spawning, and that
+        entitlement is carried by `intent` alone. The timeout path can call
+        `stop()` while `pg.start()` is still pending, and that teardown
+        legitimately clears ownership; the late instance that arrives afterwards
+        is still the process THIS call spawned, and VAL-CONN-007 requires the
+        rollback to reach it. Ownership of a claim is a different question and is
+        still asked below: a claim naming another live process refuses even a
+        rollback.
+
+        FNXC:ClusterShutdown 2026-11-26-21:56 (RUFU-929 code-review P0):
+        This call site used to ALSO pass `holdsSpawnedHandle: this.pg !== null ||
+        this.nonAdminHandle !== null`, and that is what made the refusal ladder a
+        no-op in production. `stopUnlocked()` decides before `finishLocalTeardown()`
+        nulls the handle, so the flag was true for every owned instance and every
+        evidence-less rung resolved to `stop-fast own-start-rollback` — a census
+        that timed out at 2 s, a claim the boot never wrote, and a cluster still in
+        crash recovery each delivered a fast-mode signal that disconnects the
+        surviving dashboard's backends. Four legs in
+        `embedded-lifecycle-stop-decision.test.ts` reproduced it against a real
+        reporter process (each received GOT-TERM) before this line was removed.
+        */
+        ownsProcess: this.ownsProcess || intent === "own-start-rollback",
+        claimState,
+        census,
+        intent,
+      }),
+    };
+  }
+
+  /**
+   * Deliver the allowed stop, then finish the local teardown either way.
+   *
+   * FNXC:ClusterShutdown 2026-11-23-08:05 (RUFU-929):
+   * Windows is the one platform where this module cannot deliver the named mode,
+   * so the pre-existing mechanism stays in charge there: the elevated handle's
+   * `pg_ctl -m fast` stop already names the mode, and the library's `stop()` is
+   * the non-elevated fallback. Refusing to fall back would break Windows
+   * shutdown, which is a worse regression than the mode-naming gap it leaves.
+   */
+  private async performClusterStop(
+    action: "stop-fast" | "stop-immediate",
+    spawned: EmbeddedPostgresInstance | null = this.pg,
+  ): Promise<ClusterShutdownEvidence | null> {
+    const mode: DeliveredShutdownMode = action === "stop-immediate" ? "immediate" : "fast";
+    const evidence = await deliverClusterShutdown({
+      dataDir: this.options.dataDir,
+      postmasterPid: this.signalablePostmasterPid(spawned),
+      mode,
+      waitMs: this.options.stopWaitMs,
+    });
+
+    if (evidence.outcome === "postmaster-exited") return evidence;
+
+    /*
+    FNXC:ClusterShutdown 2026-11-23-08:05 (RUFU-929):
+    Two outcomes mean the named-mode signal could not be aimed at a target, not
+    that the cluster refused to stop: the pid file named nothing live, or the
+    platform takes no such signal. Both fall back to the handle this lifecycle
+    spawned the process WITH, which is how VAL-CONN-007's "no orphan remains"
+    stays true on every shape of checkout, including the ones where the pid file
+    is not the source of truth. This fallback is never reached for a postmaster
+    that was alive and signalled — it is not a second chance after a slow stop.
+    */
+    if (
+      evidence.outcome === "platform-unsupported" ||
+      evidence.outcome === "postmaster-already-gone" ||
+      evidence.outcome === "signal-failed"
+    ) {
+      await this.stopViaSpawnedHandle(spawned);
+      return evidence;
+    }
+
+    // A stop that did not land is reported, never escalated.
+    this.options.onError(
+      `embedded postgres: ${mode} shutdown of ${this.options.dataDir} did not complete ` +
+        `(outcome ${evidence.outcome}${evidence.reason ? `, ${evidence.reason}` : ""}); ` +
+        `no further signal will be sent to this cluster`,
+    );
+    return evidence;
+  }
+
+  /**
+   * Stop the process this lifecycle spawned, through the handle it spawned it
+   * with, as the fallback when a mode-named signal had no target to aim at.
+   */
+  private async stopViaSpawnedHandle(spawned: EmbeddedPostgresInstance | null = this.pg): Promise<void> {
+    if (this.nonAdminHandle) {
+      try {
+        await this.nonAdminHandle.stop();
+      } catch (error) {
+        this.options.onError(`embedded postgres: error during non-admin stop: ${String(error)}`);
+      }
+      return;
+    }
+    if (spawned) {
+      try {
+        await spawned.stop();
+      } catch (error) {
+        this.options.onError(`embedded postgres: error during stop: ${String(error)}`);
+      }
+    }
+  }
+
+  /**
+   * Announce a refusal in one line, naming the reason code.
+   *
+   * FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
+   * The outage produced 47 209 refused connections and no line anywhere saying
+   * a process had decided to stop a cluster it should not have. A refusal is the
+   * correct outcome often enough that it has to be readable without a debugger:
+   * the reason code is the fixed vocabulary `decideClusterStopAction` returns,
+   * never a sentence built from the evidence.
+   */
+  private announceClusterStopDeclined(decision: ClusterStopDecision, census: ClusterClientCensus | null): void {
+    const counts = census
+      ? `clients=${census.liveClientBackends} fusion=${census.fusionClientBackends} probes=${census.ownershipProbeBackends} reach=${census.reach}`
+      : "census=unavailable";
+    this.options.onLog(
+      `embedded postgres: not stopping the cluster (${decision.reason}); ` +
+        `action=${decision.action} dataDir=${this.options.dataDir} ${counts}`,
+    );
+  }
+
+  /**
+   * Record a refusal durably, beside the log line that reports it.
+   *
+   * FNXC:ClusterOwnership 2026-11-23-08:25 (RUFU-929):
+   * The 4 h 28 m outage was invisible in the audit store: nothing wrote a row when a
+   * process stopped a cluster a surviving process was still using, so the incident had
+   * 47 209 refused connections and no decision to point at. Every refusal the decision
+   * function can return is a fixed enum, which is what lets this row carry the whole
+   * reason without prose. Metadata stays ids/counts/enums/booleans: the data-directory
+   * path never enters it, so `target` names the PORT instead, and the claim token (an
+   * instance identity that could be matched against another process's row) is deliberately
+   * absent. Emission is the FN-9177 bounded seam and is `void`-ed: telemetry that could
+   * hold a shutdown open is the same class of defect this card exists to remove.
+   */
+  private auditClusterStopDeclined(evidence: {
+    intent: ClusterStopIntent;
+    decision: ClusterStopDecision;
+    mode: ClusterStopMode;
+    claimState: ClusterClaimReadState;
+    census: ClusterClientCensus | null;
+    localClientsQuiesced: boolean;
+    claimRetained: boolean;
+  }): void {
+    const { intent, decision, mode, claimState, census } = evidence;
+    const port = this.resolvedPort ?? this.options.port ?? 0;
+    const metadata: Record<string, unknown> = {
+      outcome: "declined",
+      intent,
+      action: decision.action,
+      reason: decision.reason,
+      mode,
+      claimState,
+      censusAvailable: census !== null,
+      localClientsQuiesced: evidence.localClientsQuiesced,
+      claimRetained: evidence.claimRetained,
+    };
+    if (census) {
+      metadata.reach = census.reach;
+      metadata.liveClientBackends = census.liveClientBackends;
+      metadata.fusionClientBackends = census.fusionClientBackends;
+      metadata.ownershipProbeBackends = census.ownershipProbeBackends;
+    }
+    const input: RunAuditEventInput = {
+      agentId: "embedded-postgres",
+      runId: `embedded-postgres:${process.pid}`,
+      domain: "database",
+      mutationType: "postgres:cluster-stop-declined",
+      target: `embedded-cluster:${port}`,
+      metadata,
+    };
+    void emitBoundedRunAudit(this.options.resolveAuditStore?.() ?? null, input);
+  }
+
+  async stop(): Promise<void> {
+    /*
+    FNXC:ClusterLifecycleLock 2026-11-23-08:55 (RUFU-929):
+    The stop half of the flap. Serialized behind any start already running on this
+    data directory, so a teardown can no longer reach a postmaster that a
+    concurrent run is in the middle of bringing up; the evidence it then reads
+    describes a cluster that is not changing underneath it.
+    */
+    await this.runUnderClusterLock(() => this.stopUnlocked());
+  }
+
+  /**
+   * Run `operation` as the sole start/stop sequence for this data directory,
+   * re-entrantly for the instance that already holds it.
+   */
+  private async runUnderClusterLock<T>(operation: () => Promise<T>, timeoutMs?: number): Promise<T> {
+    if (this.clusterLockDepth > 0) {
+      this.clusterLockDepth += 1;
+      try {
+        return await operation();
+      } finally {
+        this.clusterLockDepth -= 1;
+      }
+    }
+    this.clusterLockDepth = 1;
+    try {
+      return await withClusterLifecycleLock(this.options.dataDir, operation, {
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      });
+    } finally {
+      this.clusterLockDepth = 0;
+    }
+  }
+
+  /** The teardown itself; {@link stop} holds the cluster lock around this. */
+  private async stopUnlocked(): Promise<void> {
+    this.stopRequested = true;
+    this.uninstallShutdownHook();
+
+    /*
+    FNXC:PostgresCutover 2026-06-27-11:10:
+    If we didn't start the postmaster (detected an already-running instance),
+    don't stop it — the owning instance handles shutdown.
+
+    FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
+    That guard survives as a NECESSARY condition and stops being a sufficient one.
+    It stays FIRST because the joiner answer must not depend on a network
+    round-trip succeeding, and because gathering evidence for a process that was
+    never allowed to signal in the first place is wasted work on the exit path.
+    What the old guard could not express is the other half: a process that DID
+    spawn the postmaster still may not signal it while another process is using
+    it — the half whose absence cost 4 h 28 m of board.
+    */
+    if (!this.ownsProcess) {
+      this.finishLocalTeardown();
+      return;
+    }
+
+    /*
+    FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
+    Quiesce before measuring, then decide. The census is a census of the whole
+    cluster, so this process's own pooled backends would otherwise be counted as
+    foreign clients and every honest shutdown would decline itself. The shutdown
+    hook fires ahead of the application's own teardown handlers, which is exactly
+    why those backends are still open at this point — reversing that ordering by
+    measurement is what this call replaces.
+    */
+    const quiesced = await this.quiesceLocalClients();
+
+    const { decision, mode, claimState, census } = await this.evaluateClusterStop("shutdown");
+
+    if (decision.action === "stop-fast" || decision.action === "stop-immediate") {
+      try {
+        await this.performClusterStop(decision.action);
+      } finally {
+        this.finishLocalTeardown();
+      }
+      return;
+    }
+
+    /*
+    FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
+    Every other answer leaves the postmaster alone. `detach-leave-running` is the
+    outage row and the live-foreign-holder row; `no-signal` covers the operator
+    pin, the joiner, the unclaimed, the already-shutting-down, and the
+    evidence-less. All of them still clear this process's own state: refusing to
+    signal is not refusing to forget.
+
+    When the quiesce failed, our own backends are still open and the census could
+    not distinguish them from a foreign user's, so the claim is deliberately left
+    standing — a claim we cannot pair with trustworthy evidence must not be handed
+    to a process that never claimed anything.
+    */
+    /*
+    FNXC:ClusterOwnership 2026-11-23-08:25 (RUFU-929):
+    The refusal is recorded before the log line is trusted to have been seen. A
+    console line is what the outage had — 47 209 refused connections and no row
+    naming the decision. `claimRetained` is the operator-relevant half: a claim
+    left standing means this process could not prove it was done with the cluster.
+    */
+    if (quiesced) this.releaseClusterClaimQuietly();
+    this.finishLocalTeardown(decision.action === "detach-leave-running");
+    this.announceClusterStopDeclined(decision, census);
+    this.auditClusterStopDeclined({
+      intent: "shutdown",
+      decision,
+      mode,
+      claimState,
+      census,
+      localClientsQuiesced: quiesced,
+      claimRetained: !quiesced,
+    });
+  }
+
+  /**
+   * Close this process's own database clients so the census measures strangers.
+   * Returns false when no seam exists or the seam threw.
+   */
+  private async quiesceLocalClients(): Promise<boolean> {
+    const seam = this.options.quiesceLocalClients;
+    if (!seam) return false;
+    try {
+      await seam();
+      return true;
+    } catch (error) {
+      this.options.onError(`embedded postgres: client quiesce failed: ${String(error)}`);
+      return false;
+    }
+  }
+
+  /**
+   * Forget the cluster locally. `keepClaim` retains the durable claim on the
+   * deliberate refusal path; every other path releases it.
+   */
+  private finishLocalTeardown(keepClaim = false): void {
+    this.uninstallShutdownHook();
+    this.pg = null;
+    this.nonAdminHandle = null;
+    this.running = false;
+    /*
+    FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
+    Teardown ends the ownership it exists to record. Without this, a second
+    `stop()` — which a shutdown hook plus an explicit caller can genuinely
+    produce — re-gathers evidence about a cluster it has already forgotten and
+    re-opens a census round-trip on the exit path.
+    */
+    this.ownsProcess = false;
+    if (!keepClaim) this.releaseClusterClaimQuietly();
+    runningInstances.delete(this.options.dataDir);
+  }
+
+  /**
+   * Install process-level shutdown handlers so a SIGTERM/SIGINT aimed at this
+   * Fusion process still runs the stop decision before it exits.
    *
    * The handler is idempotent and removes itself after firing. We attach to
    * SIGTERM and SIGINT (the common graceful-shutdown signals) and `beforeExit`
    * (normal Node termination). We do NOT attach to SIGKILL (uncatchable).
+   *
+   * FNXC:ClusterOwnership 2026-11-24-19:12 (RUFU-929):
+   * This header used to promise the handler "cleanly stop[s] the embedded
+   * postgres process (VAL-CONN-007 — no orphaned process remains)". Running the
+   * decision is what the hook guarantees; stopping the cluster is only one of
+   * its four outcomes, and "leave a live cluster running and log the refusal"
+   * is the correct one whenever another process still has it open. VAL-CONN-007
+   * was always about this process not leaking a child it started, which the
+   * re-raise contract below still delivers unchanged.
    *
    * FNXC:PostgresEmbedded 2026-06-26-16:00 (fix migration-review P1 #23):
    * The SIGTERM/SIGINT handler MUST re-raise the signal after `stop()`
@@ -2334,7 +3062,7 @@ export class EmbeddedPostgresLifecycle {
   }
 
   /**
-   * Bound shutdown handler. Stops the cluster and re-raises the original
+   * Bound shutdown handler. Runs the stop decision and re-raises the original
    * signal so the process exits with the signal's default behavior.
    *
    * FNXC:PostgresEmbedded 2026-06-26-16:05 (fix migration-review P1 #23):

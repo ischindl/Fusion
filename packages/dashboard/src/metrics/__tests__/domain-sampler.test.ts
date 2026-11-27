@@ -697,6 +697,16 @@ describe("pool occupancy gauges (RUFU-483)", () => {
           { applicationName: "fusion-runtime:", state: "idle", count: 1 },
           // Unknown Fusion-shaped names and foreign clients are a closed-set miss -> no line.
           { applicationName: "fusion-mystery:proj_a", state: "idle", count: 9 },
+          {
+            // RUFU-929: the embedded-cluster census session names itself `fusion-cluster-census`
+            // (`CLUSTER_CENSUS_APPLICATION_NAME` in packages/core/src/postgres/cluster-client-census.ts).
+            // It is a lifecycle probe, not a workload pool, so it must never appear as a `/metrics`
+            // label: an operator watching pool occupancy would read a shutdown probe as sustained
+            // demand, and every cluster-stop census would add a label to the unauthenticated surface.
+            applicationName: "fusion-cluster-census",
+            state: "active",
+            count: 3,
+          },
           { applicationName: "psql", state: "active", count: 4 },
           { applicationName: "", state: null, count: 1 },
         ],

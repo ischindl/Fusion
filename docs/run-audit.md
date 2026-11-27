@@ -1669,6 +1669,56 @@ than as a table row. It is declared in `@fusion/core`'s `RunAuditMutationType` �
 RUFU-259's dashboard-emitted `task:comment-delivery` pair — because the emitter reaches its sink through
 the core seam, not the engine's `DatabaseMutationType`.
 
+### An embedded cluster stop that the evidence refused (RUFU-929)
+
+`postgres:cluster-stop-declined` records one embedded-PostgreSQL teardown that the stop decision walked away
+from: a process that was allowed by process ownership to signal a postmaster, and left it running because the
+live-client evidence said somebody else was still using it. The event exists because of what the outage was
+measured to contain — 4 h 28 m of blackout, 47 209 `FATAL: the database system is shutting down` refusals, and
+**no row anywhere** saying a process had decided to stop a cluster a surviving process was still connected to.
+Both the failure and its fix were uncountable. A refusal is also the *correct* outcome often enough (the
+operator pinned `never`, another process holds the claim, the census could not be read) that it needs a durable
+surface rather than a console line a repaint erases.
+
+Metadata is ids/counts/fixed enums/booleans and exactly these keys: `outcome` (fixed `declined` — an allowed
+stop writes no row of its own, its record is the on-disk per-directory last-stop file), `intent`
+(`shutdown` | `own-start-rollback`), `action` (`no-signal` | `detach-leave-running`), `reason` (the closed
+`ClusterStopReason` vocabulary named in [storage.md](./storage.md)), `mode` (the resolved operator stop mode),
+`claimState` (the closed claim-read vocabulary), `censusAvailable`, `localClientsQuiesced`, `claimRetained`, and
+when a census was actually read `reach`, `liveClientBackends`, `fusionClientBackends`, and
+`ownershipProbeBackends`.
+
+Two exclusions are the point of the shape. `target` is `embedded-cluster:<port>`, never the data-directory
+path — a path is a path, and this family's contract keeps paths out of rows. And the claim token is absent: it
+is an instance identity that could be correlated against another process's row, which would turn a lifecycle
+row into a way to fingerprint co-resident deployments. No refusal sentence, no census text, and nothing
+credential-bearing is representable here, because the census runs against a URL that carries the cluster
+password and the emitted shape has no free-text field to put it in.
+
+The row is taskless by nature — a cluster lifecycle belongs to a process, not to a card — so `task_id` stays
+NULL and `agentId` is the synthetic `embedded-postgres` (never `system`, which authenticates real mutations),
+with `runId` `embedded-postgres:<pid>`. Emission goes through the FN-9177 bounded core seam and is fire-and-forget
+from the shutdown path: a refusal arm that could stall on telemetry would be the same class of defect this
+card removes, so an absent, throwing, rejecting, or hanging sink cannot delay or alter the teardown it is
+reporting on.
+
+Like RUFU-279's `memory:*` trio and RUFU-462's `runtime:heap-ceiling`, this event is deliberately absent from
+the curated delivery-pipeline catalogue: `run-audit-catalogue.test.ts` locks that list table-for-table against
+the category tables above, and whether an exiting process may signal a postmaster is not a delivery-pipeline
+step. That is why this section is prose and not a table row, and why the parity test stays green. It is
+declared in `@fusion/core`'s `RunAuditMutationType` — the same placement as the heap-ceiling row — because the
+emitter reaches its sink through the core seam, not the engine's `DatabaseMutationType`.
+
+To count the class and see which refusal is dominating:
+
+```sql
+SELECT metadata->>'reason', metadata->>'action', metadata->>'mode', count(*)
+FROM run_audit_events
+WHERE mutation_type = 'postgres:cluster-stop-declined'
+GROUP BY 1, 2, 3
+ORDER BY 4 DESC;
+```
+
 ### The task list read that was not bound to a project (RUFU-871 slice 2, staged)
 
 `task:unbound-list-read` records a task LIST read executed on a shared-PostgreSQL data layer that

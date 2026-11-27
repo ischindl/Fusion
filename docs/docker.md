@@ -251,6 +251,17 @@ docker run -p 4040:4040 \
 The named volume `fusion-home` persists the embedded database across
 `docker run` invocations; a host directory bind mount works too.
 
+<!-- FNXC:ClusterOwnership 2026-11-24-17:27: RUFU-929 - `docker stop` is the one teardown a container operator
+     actually performs, and the mode it now uses changed. -->
+`docker stop` therefore stops the embedded database in **fast** mode (the bounded mode that terminates client
+connections rather than waiting for them), not smart mode, so a container stop does not hang on a client that
+will not leave. A container normally holds exactly one Fusion process, so the ownership question that
+[the shared-cluster rule](storage.md#one-owner-per-embedded-cluster-and-the-stop-mode-it-may-use-rufu-929)
+answers barely arises here; it matters when several containers or a host process share a bind-mounted
+`/home/node/.fusion`. Pin `FUSION_EMBEDDED_PG_STOP_MODE=never` to make the container leave its volume's cluster
+running under its own power, or `immediate` for a dirty shutdown that leaves PostgreSQL to crash-recover on the
+next start.
+
 The image pre-creates `/home/node/.fusion` owned by `node`, so a fresh **named
 volume** inherits that ownership and embedded PostgreSQL can initialize on first
 run. A **bind mount** does not inherit it — the host directory's ownership wins —
