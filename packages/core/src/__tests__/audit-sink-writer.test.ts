@@ -14,6 +14,11 @@ import {
   type RunAuditSinkDeadLetter,
   type RunAuditSinkRow,
 } from "../run-audit/audit-sink-writer.js";
+import {
+  RUN_AUDIT_RUN_ID_CHARS_METADATA_KEY,
+  RUN_AUDIT_RUN_ID_FINGERPRINT_METADATA_KEY,
+  RUN_AUDIT_RUN_ID_MAX_CHARS,
+} from "../run-audit/run-id-cap.js";
 
 function row(mutationType = "task:updated", target = "FN-1") {
   return {
@@ -267,5 +272,68 @@ describe("createRunAuditSinkWriter", () => {
       spilledToDeadLetter: 0,
       deadLetterSuppressed: 0,
     });
+  });
+});
+
+/*
+FNXC:RunAuditRunIdCap 2026-11-24-19:26 (RUFU-881):
+The sink writer is the one insert path whose rows can reach disk WITHOUT ever reaching the database - an
+overflow row spills straight to the dead-letter JSONL - so the run-id bound has to be applied at accept time,
+not merely at the insert. Asserting on the rows the injected write actually received is what proves it: a cap
+applied further downstream would leave these assertions red.
+*/
+describe("run-audit sink writer run-id cap", () => {
+  it("shapes an over-long run id before the batch is written and records the evidence", async () => {
+    const { write, calls } = controllableWrite();
+    const writer = createRunAuditSinkWriter({ write, env: FAST_ENV });
+    writer.submit({ ...row(), runId: "x".repeat(RUN_AUDIT_RUN_ID_MAX_CHARS + 64) });
+    await writer.flush({ timeoutMs: 200 });
+
+    const [written] = calls[0];
+    expect(written.runId).toHaveLength(RUN_AUDIT_RUN_ID_MAX_CHARS);
+    expect(written.metadata).toMatchObject({
+      taskId: "FN-1",
+      [RUN_AUDIT_RUN_ID_CHARS_METADATA_KEY]: RUN_AUDIT_RUN_ID_MAX_CHARS + 64,
+      [RUN_AUDIT_RUN_ID_FINGERPRINT_METADATA_KEY]: expect.stringMatching(/^[0-9a-f]{16}$/),
+    });
+  });
+
+  it("leaves a legitimate run id byte-identical and adds no evidence keys", async () => {
+    const { write, calls } = controllableWrite();
+    const writer = createRunAuditSinkWriter({ write, env: FAST_ENV });
+    writer.submit({ ...row(), runId: "RUFU-881:builtin:coding:steps#0:step-execute#0" });
+    await writer.flush({ timeoutMs: 200 });
+
+    const [written] = calls[0];
+    expect(written.runId).toBe("RUFU-881:builtin:coding:steps#0:step-execute#0");
+    expect(Object.keys(written.metadata ?? {})).toEqual(["taskId"]);
+  });
+
+  it("spills an already-capped row on overflow, so the durable copy cannot outlive the cap", async () => {
+    const { sink: deadLetter, appended } = fakeDeadLetter();
+    const { write } = controllableWrite({ hang: true });
+    const writer = createRunAuditSinkWriter({
+      write,
+      deadLetter,
+      env: {
+        ...FAST_ENV,
+        FUSION_RUN_AUDIT_SINK_QUEUE_MAX: "1",
+        FUSION_RUN_AUDIT_SINK_FLUSH_WINDOW_MS: "10000",
+      },
+    });
+
+    writer.submit({ ...row(), runId: "a".repeat(RUN_AUDIT_RUN_ID_MAX_CHARS * 3) });
+    const overflowed = writer.submit({ ...row("task:moved", "FN-2"), runId: "b".repeat(RUN_AUDIT_RUN_ID_MAX_CHARS * 3) });
+    // Spilling is asynchronous; one turn settles the fake sink without draining the queue.
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(overflowed.spilled).toBe(true);
+    expect(appended).toHaveLength(1);
+    expect(appended[0]!.row.runId).toHaveLength(RUN_AUDIT_RUN_ID_MAX_CHARS);
+    expect(appended[0]!.row.metadata).toMatchObject({
+      [RUN_AUDIT_RUN_ID_CHARS_METADATA_KEY]: RUN_AUDIT_RUN_ID_MAX_CHARS * 3,
+      [RUN_AUDIT_RUN_ID_FINGERPRINT_METADATA_KEY]: expect.stringMatching(/^[0-9a-f]{16}$/),
+    });
+    await writer.stop({ timeoutMs: 1 });
   });
 });

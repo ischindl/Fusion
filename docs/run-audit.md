@@ -977,9 +977,14 @@ past the bound, and `lateRecorded` counts the ones that then actually landed —
 queryable, because the old warn line asserted a loss that usually had not happened.
 
 **The backup lives where PostgreSQL cannot reach it.** A refused batch is retried once and then appended as JSONL to
-`<rootDir>/.fusion/logs/run-audit-dead-letter.jsonl` — one line per row because every `fn` process on the host
-appends to the same file — under a byte cap (8 MB by default, `FUSION_RUN_AUDIT_DEAD_LETTER_MAX_BYTES`, measured
-against the file's existing size so a shared cap stays shared). A byte-level failure is counted as `writeFailures`,
+`<rootDir>/.fusion/logs/run-audit-dead-letter.jsonl` - one line per row because every `fn` process on the host
+appends to the same file - under a byte cap (8 MB by default, `FUSION_RUN_AUDIT_DEAD_LETTER_MAX_BYTES`, measured
+against the file's existing size so a shared cap stays shared). The `run_id` a spill carries is the capped value
+(RUFU-881, [The run-id length cap](#the-run-id-length-cap-what-a-read-may-return-what-a-write-may-store-rufu-881)):
+the drain shapes the row before it can be spilled, so the durable copy holds the same identifier the table would
+have, and because a spill file outlives the build that wrote it, `readRunAuditDeadLetter()` bounds each id again
+on the way back out - a row from an older build cannot smuggle an uncapped id into `?rows=N` or into the replay
+insert. A byte-level failure is counted as `writeFailures`,
 never thrown. Replay runs once at writer construction and is otherwise an explicit operator action
 (`TaskStore.replayRunAuditSinkDeadLetter()`); it archives by rename only after a fully clean pass, so a refused
 replay keeps its evidence on disk. The automatic pass is deliberately not on the emit path.
@@ -1012,6 +1017,74 @@ Bounds are env-tunable for a host whose pool is genuinely different (`FUSION_RUN
 `packages/core/src/__tests__/postgres/run-audit-sink-saturation.pg.test.ts`, which saturates a real runtime pool and
 proves `workflowWorkItem:reconcile-stranded-no-action` survives both the drain and a spill-plus-replay into the real
 table.
+
+## The run-id length cap: what a read may return, what a write may store (RUFU-881)
+
+An FN-8869 workflow-container instance-id accretion episode (2026-08-08) wrote 17,833 rows whose
+`run_audit_events.run_id` is 1,025-82,889 characters. Measured on the 2,946,607-row developer database that
+holds them, those rows carried 693,822,377 of the column's 808,462,553 characters. The intake counted 18,217
+rows for the same episode by matching the accretion *pattern* in the id (`(#[0-9]+:[a-z-]+){3,}`) rather than
+its length, so it is slightly larger than the over-cap population at a 1,024-character cap; the two numbers
+describe one episode counted two ways, and the length-based count is the one this section's guarantees bound.
+The read of that column is what turned a telemetry row into an availability defect: a heap snapshot taken after
+one audit read held 0.92 GiB of retained run-id strings (7,557 nodes at 0.462 GiB plus 7,556 at 0.462 GiB),
+and a second snapshot showed them gone - a single read's allocation, not a leak.
+
+One code-owned constant, `RUN_AUDIT_RUN_ID_MAX_CHARS` (1024 code points, in
+[`packages/core/src/run-audit/run-id-cap.ts`](../packages/core/src/run-audit/run-id-cap.ts)), is the single
+answer to "how long can a run id be", and it is enforced in three independent places so no one of them has to
+be correct for the guarantee to hold:
+
+- **Reads** project the column in SQL - `left(run_id, cap)` plus a `char_length(run_id) > cap` companion flag -
+  in `projectRunAuditEventColumns()`, which is the only projection any run-audit SELECT uses. Truncating in the
+  backend is the point: a route-level slice or a JS map happens after the bytes crossed the socket and after V8
+  allocated the string, which is exactly where the incident's allocation was. `runIdTruncated` is out-of-band,
+  so the returned string stays exactly the stored head prefix and an in-band ellipsis can never corrupt a
+  comparison. The saving is the socket and the reader's heap, not the disk read: an over-threshold value lives
+  in its TOAST relation and `left()` still detoasts it to compute the prefix.
+- **Writes** normalise before the row is assembled, at every seam that can name the column
+  (`recordRunAuditEventWithinTransaction`, `insertRunAuditEventsBatched`, the sink drain's own shaping, the
+  merge-coordination direct insert) plus the dead-letter spill, which is a durable copy read back later.
+- **History** is brought under the cap by `store.neutralizeOverlongRunAuditRunIds()`. Shortening is lossless
+  about the one question an audit row exists to answer: a shortened row gains `metadata.runIdChars` (the
+  original code-point count) and `metadata.runIdFingerprint` (the first 16 hex characters of its SHA-256), so
+  "which run was this?" survives its own tail being cut, and the keys stay absent on a row that fit - the only
+  reading in which they mean anything.
+
+**The two arms cost different amounts, deliberately.** The maintenance arm is registered in batch 1, runs at
+most once per `RUN_AUDIT_RUN_ID_PROBE_INTERVAL_MS`, and always bounds its candidate set by `timestamp` - the
+one indexed column (`idxRunAuditEventsTimestamp`). Measured on the real 2,946,607-row table, the windowed
+candidate statement is an `Index Scan` whose Index Cond is the floor (cost 16,812); the same statement with the
+window removed keeps the node name but loses the Index Cond, so every index row is filter-checked (cost 607,010,
+36x). Batch width changes neither plan; it exists to bound rows per transaction. The historical tail is reached
+only by the open-window arm, which is invoked, finite (it terminates on a zero pass), and registered nowhere on
+a cadence, because write normalisation makes a new over-long row impossible and a recurring whole-table search
+therefore buys no discovery while costing a TOAST-fetching scan.
+
+**What the measurement corrected, because the lesson is the durable part.** The cap was first set to 512 by
+enumerating every run-id *template* in `packages/{engine,core}/src` and instantiating each with its widest
+realistic parameters, which concluded "max 117 characters, zero producers exceed 512". That method cannot see
+what a loop puts inside an id. Grouping the real column by the id's first `:` segment instead measures every
+shape a lane has actually emitted, and `overlap-acquisition-park`'s run id reaches **756 characters** - live,
+not historical - because `episodeKey()` joins every overlapping episode hash into the key. A template read
+shows a shape; only the column holds the truth about a producer whose length is a function of its input.
+
+**Two consequences an operator needs to know.** `runId` remains an exact-match filter on the stored column, so
+once a row is neutralised a query for its original long id stops matching it; filter by `taskId`, timestamp
+range, or `metadata.runIdFingerprint` instead. And the rewrite leaves dead tuples - 380,760 of them after the
+pass that cleared the developer database's 17,833 over-cap rows, with `pg_relation_size` going 1,366 MB to
+1,394 MB - so the column loses 83.6 % of its text while the table gains no free space until you run `VACUUM`.
+This card never runs one.
+
+This event family is deliberately outside the curated delivery-pipeline catalogue above (it adds no event
+name); the parity test stays table-for-table. Pinned by
+`packages/core/src/__tests__/run-audit-run-id-cap.test.ts` (the cap, code-point counting, the at-boundary case),
+`packages/core/src/__tests__/postgres/run-audit-run-id-cap.pg.test.ts` (what the COLUMN holds, the projection,
+the arm separation, convergence, and a budget stop reported as a budget stop), and
+`packages/core/src/__tests__/run-audit-read-surface-ratchet.test.ts`, which closes the set of files allowed to
+hold a SELECT over the table and refuses a raw-SQL read of `run_id` that does not bound itself with the same
+constant - because the regression here is not a wrong projection, it is a second SELECT written three files
+away.
 
 ## Launch refusals: the port promise and the database engine claim (RUFU-1166)
 

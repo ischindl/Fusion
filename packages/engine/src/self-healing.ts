@@ -105,6 +105,8 @@ import { PRE_MERGE_STEPS_NOT_RUN_BLOCKER, loadWorkspaceConfig, type TaskMoveLane
   isPlanningLifecycleSessionLive,
   PLANNING_LIFECYCLE_RELEASE_AGE_FLOOR_MS,
   type PlanningLifecycleHolder,
+  RUN_AUDIT_RUN_ID_PROBE_INTERVAL_MS,
+  RUN_AUDIT_RUN_ID_PROBE_WINDOW_MS,
 } from "@fusion/core";
 
 /*
@@ -2224,6 +2226,16 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   private maintenanceRunning = false;
   /** Last wall-clock a batch-1 git-churn pass ran on this manager (coarse-cadence gate). */
   private lastGitWorktreeChurnAt = 0;
+  /*
+  FNXC:RunAuditRunIdCap 2026-11-24-21:05 (RUFU-881):
+  Coarse-cadence gate for the run-audit run-id neutralisation probe, shaped exactly like the git-churn gate
+  above it. The cadence is a constant because the cost is a scan of `project.run_audit_events` - the one table
+  whose pathological population this card exists to converge - and a probe that ran on every 5-minute
+  maintenance interval would put that scan in front of every other batch-1 step for a defect that recurs (if at
+  all) on a human timescale. Stamped on the manager, not in settings: the bound is a process cadence, and a
+  restart re-probing is harmless because the pass is idempotent by predicate.
+  */
+  private lastRunAuditRunIdProbeAt = 0;
   /**
    * FNXC:MemoryBudget 2026-09-29-23:56 (RUFU-279): signature → last emitted timestamp for
    * `memory:long-term-over-budget`, owned here so the rate limit survives across sweeps. The engine
@@ -4138,6 +4150,18 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     return Date.now() - this.lastGitWorktreeChurnAt >= GIT_WORKTREE_CHURN_INTERVAL_MS;
   }
 
+  /*
+  FNXC:RunAuditRunIdCap 2026-11-24-21:20 (RUFU-881):
+  Coarse-cadence gate for the run-audit run-id probe, the same instrument as `isGitWorktreeChurnDue()` above it
+  and for the same reason: without a bound, the pass would run every `maintenanceIntervalMs` (shipped default
+  300 000 ms) instead of once per `RUN_AUDIT_RUN_ID_PROBE_INTERVAL_MS`. The scan it bounds is over
+  `project.run_audit_events` — the one table this card exists to converge — so an un-gated probe would make the
+  guard the recurring load the card is removing.
+  */
+  private isRunAuditRunIdProbeDue(): boolean {
+    return Date.now() - this.lastRunAuditRunIdProbeAt >= RUN_AUDIT_RUN_ID_PROBE_INTERVAL_MS;
+  }
+
   private syncMaintenanceOnRefresh(settings: Settings): void {
     const paused = settings.globalPause || settings.enginePaused;
     if (paused) {
@@ -4883,6 +4907,18 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         this.lastGitWorktreeChurnAt = Date.now();
       }
 
+      /*
+      FNXC:RunAuditRunIdCap 2026-11-24-21:20 (RUFU-881):
+      PRE-CAPTURED for the same reason the churn flag above is: `runMaintenance()` advances the gate timestamps
+      before batch 1 executes, so a step that re-queried `isRunAuditRunIdProbeDue()` inside its own `fn` would
+      read false on every pass and never run. Advancing only when not paused mirrors the churn gate, so a
+      project waking from a pause gets its next probe instead of spending its window while idle.
+      */
+      const runAuditRunIdProbeDue = this.isRunAuditRunIdProbeDue();
+      if (!maintenancePaused && runAuditRunIdProbeDue) {
+        this.lastRunAuditRunIdProbeAt = Date.now();
+      }
+
       // Batch 1 — housekeeping (safe under pause: filesystem/db cleanup only)
       const batch1Fns: Array<{ name: string; fn: () => Promise<unknown> }> = [
         {
@@ -5059,6 +5095,47 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
             } else {
               log.debug(summary);
             }
+          },
+        },
+        /*
+        FNXC:RunAuditRunIdCap 2026-11-24-21:20 (RUFU-881):
+        The SCHEDULED arm of the run-id bound. Three properties define this step and each is a refusal of
+        something else:
+        - NOT gated by `operationalLogRetentionDays`. Retention decides how long a row lives; this decides how
+          wide one column may be. With retention disabled — the shipped default — a project still needs the
+          bound, so the neighbouring step's gate is deliberately not inherited here.
+        - Gated by the cycle's PRE-CAPTURED probe flag, which is the whole recurring-cost bound: the pass is a
+          scan of `project.run_audit_events`, whose candidate predicate is `char_length(run_id) > cap`. That
+          expression has NO access path — the table declares only `idxRunAuditEventsRunIdTimestamp`,
+          `idxRunAuditEventsTaskIdTimestamp` and `idxRunAuditEventsTimestamp`, and this card adds no index — so
+          the `timestamp >= window floor` bound the store layer applies by default is the ONLY thing that keeps
+          the scan off the whole table, and the interval is what stops it running every 5-minute tick.
+        - Windowed, never open. A pass here passes the code-owned window implicitly (the store surface defaults
+          to it), because the rows older than that window are the historical episode, and Step 2's write
+          normalisation makes it impossible for new rows to be born over the cap. A periodic whole-table search
+          therefore buys no discovery and costs a sequential scan with TOAST fetches per project per tick, from
+          a card whose purpose is removing recurring load. The open-window backfill is an invoked, finite
+          procedure and is registered NOWHERE.
+        - The rewrite leaves dead tuples, so the table's on-disk size GROWS until autovacuum reclaims it.
+          Physical shrink is an operator `VACUUM` / `VACUUM FULL` / `REINDEX` decision; this step never runs one.
+        */
+        {
+          name: "neutralize-overlong-run-audit-run-ids",
+          fn: async () => {
+            if (maintenancePaused || !runAuditRunIdProbeDue) {
+              log.debug("Maintenance batch 1 step \"neutralize-overlong-run-audit-run-ids\" skipped — probe interval has not elapsed");
+              return 0;
+            }
+            const { neutralizedCount, hitRowBudget } = await this.store.neutralizeOverlongRunAuditRunIds({
+              windowMs: RUN_AUDIT_RUN_ID_PROBE_WINDOW_MS,
+            });
+            const summary = `Maintenance batch 1 step "neutralize-overlong-run-audit-run-ids" succeeded — neutralized=${neutralizedCount} windowDays=${Math.round(RUN_AUDIT_RUN_ID_PROBE_WINDOW_MS / 86_400_000)}${hitRowBudget ? " more remaining" : ""}`;
+            if (neutralizedCount > 0) {
+              log.log(summary);
+            } else {
+              log.debug(summary);
+            }
+            return neutralizedCount;
           },
         },
         {

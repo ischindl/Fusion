@@ -21,6 +21,7 @@ import { appendFile, mkdir, open, readdir, rename, rm, stat, writeFile } from "n
 import { dirname, join } from "node:path";
 
 import type { RunAuditSinkRow } from "./audit-sink-writer.js";
+import { applyRunAuditRunIdCap } from "./run-id-cap.js";
 import { createLogger } from "../process/logger.js";
 
 export const RUN_AUDIT_DEAD_LETTER_FILENAME = "run-audit-dead-letter.jsonl";
@@ -197,8 +198,22 @@ export async function readRunAuditDeadLetter(deps: {
       if (line.trim().length === 0) continue;
       try {
         const parsed = JSON.parse(line) as RunAuditDeadLetterRow;
-        if (typeof parsed?.id === "string" && typeof parsed?.mutationType === "string") rows.push(parsed);
-        else malformed += 1;
+        if (typeof parsed?.id === "string" && typeof parsed?.mutationType === "string") {
+          /*
+          FNXC:RunAuditRunIdCap 2026-11-24-19:26 (RUFU-881):
+          The run id is capped on READ, not only on the replay write, because this file outlives builds: a
+          spill written by a build without the cap holds whatever that build accepted, and the bytes on disk
+          are the only copy of a row the database refused. Reading it back uncapped would make a replay - or
+          the `GET /api/diagnostics/run-audit-sink?rows=N` echo of these same rows - the one path that handles
+          a historical over-long value, i.e. the channel that could grow the same 675 MB again. `insertRunAuditEventsBatched` caps again on the way in; this line is what keeps an over-long id from ever becoming a
+          value a caller can hold, inspect, or route somewhere else. The evidence keys ride along, so an
+          operator reading the spill can still match a row to the run it came from.
+          */
+          const capped = applyRunAuditRunIdCap(parsed);
+          parsed.runId = capped.runId;
+          parsed.metadata = capped.metadata ?? parsed.metadata ?? null;
+          rows.push(parsed);
+        } else malformed += 1;
       } catch {
         malformed += 1;
       }

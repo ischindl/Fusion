@@ -35,6 +35,7 @@
  *   integration tests consume. They program against the stable `AsyncDataLayer`
  *   interface (U4), not the underlying driver.
  */
+import { applyRunAuditRunIdCap } from "../../run-audit/run-id-cap.js";
 import { and, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import * as schema from "../../postgres/schema/index.js";
@@ -373,7 +374,18 @@ export async function cleanupStaleMergeQueueRowsInTransaction(
       reason: "not-in-review",
     } as Record<string, unknown>,
   }));
-  await tx.insert(schema.project.runAuditEvents).values(auditValues as never);
+  /*
+  FNXC:RunAuditRunIdCap 2026-11-24-19:26 (RUFU-881):
+  This insert is the fourth chokepoint, and the only one that reaches the table without going through
+  `recordRunAuditEventWithinTransaction` / `insertRunAuditEventsBatched` - it is a bulk insert inline in the
+  stale-row cleanup transaction, and the `as never` cast means nothing type-checks its fields either. So the
+  cap is applied to every row here, at the row shape rather than to the one literal this map happens to carry
+  today: routing these rows through the per-row chokepoint instead would undo the batching the comment above
+  exists to record (20 stale rows would become 20 round-trips inside the lease-acquisition transaction).
+  */
+  await tx
+    .insert(schema.project.runAuditEvents)
+    .values(auditValues.map((row) => applyRunAuditRunIdCap(row)) as never);
 }
 
 /**

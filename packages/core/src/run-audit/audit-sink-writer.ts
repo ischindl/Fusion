@@ -23,6 +23,7 @@
 import { randomUUID } from "node:crypto";
 
 import type { RunAuditEventInput } from "../types.js";
+import { applyRunAuditRunIdCap } from "./run-id-cap.js";
 
 /** Rows buffered before the newest one is spilled to the dead letter. Bounded memory, never unbounded. */
 export const RUN_AUDIT_SINK_QUEUE_MAX = 1000;
@@ -326,7 +327,17 @@ export function createRunAuditSinkWriter(deps: {
 
   return {
     submit(event: RunAuditSinkEvent) {
-      const row: RunAuditSinkRow = {
+      /*
+      FNXC:RunAuditRunIdCap 2026-11-24-19:26 (RUFU-881):
+      The run id is shaped at the moment the sink ACCEPTS the row, not only when the batch reaches
+      `insertRunAuditEventsBatched`, because two of this writer's three exits never reach that insert: a
+      queue-overflow row spills straight to the dead-letter JSONL, and a row still buffered when the process
+      dies is lost with the queue. The spill file is the durable copy of the same text, so an uncapped id here
+      would be a copy that outlives the cap - and the diagnostics surface reads that file back to an operator.
+      Shaping at accept also means the buffer's own memory footprint is bounded, which is the half of this
+      incident that was a heap spike rather than a disk one.
+      */
+      const shaped: RunAuditSinkRow = {
         id: typeof event.id === "string" && event.id.length > 0 ? event.id : randomUUID(),
         timestamp: event.timestamp ?? new Date(now()).toISOString(),
         taskId: event.taskId ?? null,
@@ -337,6 +348,7 @@ export function createRunAuditSinkWriter(deps: {
         target: event.target,
         metadata: event.metadata ?? null,
       };
+      const row: RunAuditSinkRow = applyRunAuditRunIdCap(shaped);
 
       if (stopped) return { accepted: false, queued: false, spilled: false, queueDepth: 0 };
 

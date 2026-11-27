@@ -33,6 +33,7 @@ import {
 } from "../../postgres/data-layer.js";
 import type { ActivityLogEntry, ActivityEventType, RunAuditEventFilter } from "../../types.js";
 import type { ActivityLogRow, RunAuditEventRow } from "../row-types.js";
+import { RUN_AUDIT_RUN_ID_MAX_CHARS } from "../../run-audit/run-id-cap.js";
 
 // ── Run-audit events ─────────────────────────────────────────────────
 
@@ -46,7 +47,14 @@ export { recordRunAuditEventWithinTransaction, recordRunAuditEvent };
  * Convert a raw `run_audit_events` row into the public `RunAuditEvent` shape.
  * The `metadata` column is jsonb, so Drizzle returns it already-parsed.
  */
-function rowToRunAuditEvent(row: RunAuditEventRow): RunAuditEvent {
+/*
+FNXC:RunAuditRunIdCap 2026-11-24-20:35 (RUFU-881):
+Accepts a projected row as well as a raw one. `runIdTruncated` exists only when the SELECT asked for it
+(`projectRunAuditEventColumns` below), so this maps it through when present and leaves it absent otherwise -
+never derived from the length of `runId`, which cannot distinguish an id that was cut to the cap from one that
+was always that long.
+*/
+function rowToRunAuditEvent(row: RunAuditEventProjectedRow): RunAuditEvent {
   // The metadata column is jsonb in PostgreSQL (already-parsed). In SQLite it
   // was TEXT (needs JSON.parse). Handle both for transition safety.
   const metadata =
@@ -59,6 +67,7 @@ function rowToRunAuditEvent(row: RunAuditEventRow): RunAuditEvent {
     taskId: row.taskId,
     agentId: row.agentId,
     runId: row.runId,
+    ...(row.runIdTruncated === undefined ? {} : { runIdTruncated: row.runIdTruncated }),
     domain: row.domain,
     mutationType: row.mutationType,
     target: row.target,
@@ -74,6 +83,58 @@ function safeJsonParse(value: string | null): Record<string, unknown> | null {
     return null;
   }
 }
+
+/*
+FNXC:RunAuditRunIdCap 2026-11-24-20:35 (RUFU-881):
+The run-audit read surface projects `run_id` through SQL `left()` instead of `select()`-ing the column.
+
+Why the projection is a read-side guarantee and not just a presentation detail: the developer database holds
+17,833 rows whose stored run_id is 1,025-82,889 characters (18,229 rows carry the episode, 17,833 of them are
+over the cap, and those hold 675,561,385 of the column's 808,462,553 characters), and the only fix that helps
+a reader BEFORE the neutraliser reaches those rows is one that bounds what the database will put on the wire.
+A JSON body can be sliced in the route and an ORM row can be mapped in JS, but both of those happen after the
+bytes have crossed the socket and after V8 has allocated a string per row: the heap snapshot this card cites
+held 0.92 GiB of retained run-id strings after a single audit read (7,557 nodes at 0.462 GiB plus 7,556 at
+0.462 GiB).
+`left(run_id, N)` runs inside the backend's scan, so at most N characters of each value are ever serialised
+towards Node. The saving is the socket and the V8 heap, not the disk read - an over-threshold value lives in
+its TOAST relation and `left()` still has to detoast it to compute the prefix - and that is still the whole
+win, because the allocation that killed the board happened in the reader's process. `db.select()` cannot
+express it - it emits a bare `select "run_id"`, which has no length function anywhere in it - so every
+run-audit read names its columns.
+
+`char_length`, not `octet_length` or `length(text)`-on-code-units: PostgreSQL counts characters, the same unit
+`RUN_AUDIT_RUN_ID_MAX_CHARS` is stated in, so the SQL predicate and the TypeScript normaliser agree.
+
+The projection carries no in-band marker (no ellipsis appended): the returned string is exactly the stored
+head prefix, so a caller can compare it against a known id's prefix. The fact that it IS a truncation travels
+out-of-band in the separate `runIdTruncated` boolean, which keeps `left(run_id, N)` the only expression of the
+bound and makes it impossible for the projected value to exceed the cap by any suffix's width.
+
+Because the column list is explicit, the raw `run_id` cannot appear in the SELECT list at all - which is the
+property the ratchet test asserts on the generated SQL.
+*/
+function projectRunAuditEventColumns() {
+  return {
+    id: schema.project.runAuditEvents.id,
+    timestamp: schema.project.runAuditEvents.timestamp,
+    taskId: schema.project.runAuditEvents.taskId,
+    agentId: schema.project.runAuditEvents.agentId,
+    domain: schema.project.runAuditEvents.domain,
+    mutationType: schema.project.runAuditEvents.mutationType,
+    target: schema.project.runAuditEvents.target,
+    metadata: schema.project.runAuditEvents.metadata,
+    // The object key is both the JS property and the emitted SQL alias, so the projected value lands
+    // as `runId` and the raw column never appears in the SELECT list at all.
+    runId: sql<string>/* sql */`left(${schema.project.runAuditEvents.runId}, ${RUN_AUDIT_RUN_ID_MAX_CHARS})`,
+    runIdTruncated: sql<boolean>/* sql */`(char_length(${schema.project.runAuditEvents.runId}) > ${RUN_AUDIT_RUN_ID_MAX_CHARS})`,
+  };
+}
+
+/** A run-audit row as returned by {@link projectRunAuditEventColumns} - the raw row plus the projection's two extras. */
+type RunAuditEventProjectedRow = RunAuditEventRow & {
+  runIdTruncated?: boolean;
+};
 
 /**
  * FNXC:TaskStoreAudit 2026-06-24-09:05:
@@ -127,20 +188,31 @@ export async function queryRunAuditEvents(
   // then `.slice()`d in memory; with no rotation on `run_audit_events` this
   // pulled unbounded rows over the wire. Build the WHERE/LIMIT into the SELECT
   // chain so only the requested page is transferred.
+  /*
+  FNXC:RunAuditRunIdCap 2026-11-24-20:35 (RUFU-881):
+  Every run-audit read reaches the table through this one SELECT, so the projection is what makes the read
+  guarantee hold for surfaces this card never names - `GET /api/run-audit`, the dashboard's per-task run-audit
+  panel, and the run-audit CLI view all call `store.queryRunAuditEvents` and inherit the bound. Adding a
+  second, unprojected SELECT is the regression; `run-audit-read-surface-ratchet.test.ts` refuses it.
+  */
   const baseQuery = db
-    .select()
+    .select(projectRunAuditEventColumns())
     .from(schema.project.runAuditEvents)
     .orderBy(desc(schema.project.runAuditEvents.timestamp));
   const filtered =
     conditions.length > 0 ? baseQuery.where(and(...conditions)) : baseQuery;
   const limited =
     filter.limit && filter.limit > 0 ? filtered.limit(filter.limit) : filtered;
-  const rows = (await limited) as RunAuditEventRow[];
+  const rows = (await limited) as RunAuditEventProjectedRow[];
   return rows.map((row) => rowToRunAuditEvent(row));
 }
 
 /**
  * Count run-audit events matching a filter. Useful for dashboards/metrics.
+ *
+ * FNXC:RunAuditRunIdCap 2026-11-24-19:26 (RUFU-881): exempt from the read projection by construction - this
+ * selects `count()` and never projects `run_id`, so there is no string here for a long id to inflate. It still
+ * FILTERS on the stored column, which is why `RunAuditEventFilter.runId`'s exact-match note applies here too.
  */
 export async function countRunAuditEvents(
   db: AsyncDataLayer["db"] | DbTransaction,
@@ -190,6 +262,11 @@ export async function countRunAuditEvents(
  * which is the retained mass the heap census named. Grouping in PostgreSQL makes the transfer one row per
  * task that attempted a merge in the window and hydrates no `metadata` at all.
  * Window bounds stay inclusive on both ends so this matches `inWindow` in the dashboard's JS fold.
+ *
+ * FNXC:RunAuditRunIdCap 2026-11-24-19:26 (RUFU-881): a second exempt read surface, for the same reason and
+ * stated here because this is the query the intake's heap snapshot pointed at. Its projection is `task_id`
+ * plus `count(distinct metadata->>'phase')` - no `run_id` crosses the wire, so this card bounds nothing here
+ * and must not "help" by adding a projection this aggregate does not need.
  */
 export interface MergeAttemptPhaseCount {
   taskId: string;

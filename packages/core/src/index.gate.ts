@@ -1599,6 +1599,23 @@ export {
   RUN_AUDIT_DEAD_LETTER_MAX_BYTES,
 } from "./run-audit/run-audit-dead-letter.js";
 export type { RunAuditDeadLetterRow, RunAuditDeadLetterReadResult, RunAuditDeadLetterReplayResult } from "./run-audit/run-audit-dead-letter.js";
+/*
+FNXC:RunAuditRunIdCap 2026-11-24-19:06 (RUFU-881):
+The run-id cap is a storage invariant, so its consumers sit on both sides of the package boundary: every core
+insert chokepoint normalises through it, the read projection asserts against it, and the engine's maintenance
+batch needs the probe cadence to pre-capture its due flag. Mirrored in both barrels for the reason RUFU-453
+documented above - an import the gate barrel cannot satisfy binds `undefined` inside engine-core.
+*/
+export {
+  normalizeRunAuditRunId,
+  isRunAuditRunIdOverCap,
+  RUN_AUDIT_RUN_ID_MAX_CHARS,
+  RUN_AUDIT_RUN_ID_ABSENT_PLACEHOLDER,
+  RUN_AUDIT_RUN_ID_PROBE_INTERVAL_MS,
+  RUN_AUDIT_RUN_ID_PROBE_WINDOW_MS,
+  RUN_AUDIT_RUN_ID_NEUTRALIZE_BATCH,
+} from "./run-audit/run-id-cap.js";
+export type { RunAuditRunIdNormalisation } from "./run-audit/run-id-cap.js";
 export type {
   TaskColumnRestartEntryNode,
   TaskColumnRestartPlan,

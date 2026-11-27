@@ -238,6 +238,10 @@ export function rowToWorkflowWorkItemImpl(store: TaskStore, row: WorkflowWorkIte
     };
   }
 
+// FNXC:RunAuditRunIdCap 2026-11-24-19:26 (RUFU-881): exempt from the run-id projection on purpose - this is
+// the SQLite/test-era SYNC mapper, and its reader (`getRunAuditEventsImpl`) returns [] in backend mode, so no
+// production path can surface an unbounded id through it. The PostgreSQL read bound lives in
+// `queryRunAuditEvents`'s SQL projection, which is where bytes are actually produced.
 export function rowToRunAuditEventImpl(store: TaskStore, row: RunAuditEventRow): RunAuditEvent {
     return {
       id: row.id,

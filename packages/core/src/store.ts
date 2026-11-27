@@ -193,7 +193,15 @@ import type { RunAuditDeadLetterReadResult, RunAuditDeadLetterReplayResult } fro
 import { markLegacyAutoMergeStampsOnceImpl, appendAgentLogImpl, importLegacyAgentLogsImpl, cleanupNoOpTaskMovedActivityRowsOnceImpl, backfillCommitAssociationDiffStatsImpl } from "./task-store/workflow-integrity.js";
 import { saveWorkflowRunBranchImpl, clearNearDuplicateReferencesToImpl, selectNextTaskForAgentImpl, pauseTaskImpl, clearLinkedAgentTaskIdsImpl, listArtifactsImpl, rehomeOccupantImpl, type RehomeOccupantResult } from "./task-store/branch-group-ops.js";
 import { taskToArchiveEntryImpl, deleteTaskBackendImpl, deleteTaskIfBackendImpl, restoreFromArchiveImpl } from "./task-store/archive-lifecycle-2.js";
-import { pruneOperationalLogsAsync, pruneAgentLogFilesAsync, type OperationalLogPruneResult } from "./task-store/async/async-maintenance.js";
+import {
+  pruneOperationalLogsAsync,
+  pruneAgentLogFilesAsync,
+  neutralizeOverlongRunAuditRunIdsAsync,
+  runAuditRunIdNeutralizeNoOp,
+  type OperationalLogPruneResult,
+  type RunAuditRunIdNeutralizeResult,
+} from "./task-store/async/async-maintenance.js";
+import { RUN_AUDIT_RUN_ID_PROBE_WINDOW_MS } from "./run-audit/run-id-cap.js";
 import { reconcilePhantomCommittedReservationsAsync } from "./task-store/async/async-phantom-reservations.js";
 import { resolveTaskSymbolsForTask, type TaskSymbolResolution } from "./tasks/task-symbol-resolution.js";
 import { acquireSymbolLocksAsync, inspectSymbolLockConflictsAsync, reconcileStaleSymbolLocksAsync, releaseSymbolLocksAsync, renewSymbolLocksAsync } from "./task-store/symbol-locks.js";
@@ -5200,6 +5208,23 @@ Issue #2149 requires read-only type filtering to occur in the file-store before 
     }
     return pruneOperationalLogsAsync(this.asyncLayer, retentionMs);
   }
+  /**
+   * FNXC:RunAuditRunIdCap 2026-11-24-20:41 (RUFU-881):
+   * Shorten already-stored over-long `project.run_audit_events.run_id` values to the code-owned cap. Defaults
+   * to the bounded windowed probe arm, so a caller that forgets to think still cannot start a full-table scan;
+   * the open-window backfill arm is reached by passing `windowMs: null` explicitly. A store with no PostgreSQL
+   * layer reports a zero pass rather than running anything, because the SQLite/test-era path is out of scope
+   * for this card and inventing an equivalent there would imply a guarantee this card never measured.
+   */
+  async neutralizeOverlongRunAuditRunIds(
+    options: { windowMs?: number | null; maxRows?: number } = {},
+  ): Promise<RunAuditRunIdNeutralizeResult> {
+    if (!this.asyncLayer) {
+      return runAuditRunIdNeutralizeNoOp(options.windowMs === undefined ? RUN_AUDIT_RUN_ID_PROBE_WINDOW_MS : options.windowMs);
+    }
+    return neutralizeOverlongRunAuditRunIdsAsync(this.asyncLayer, options);
+  }
+
   pruneAgentLogFiles(retentionDays: number): { prunedFiles: number; prunedEntries: number; freedBytes: number } {
     return pruneAgentLogFilesImpl(this, retentionDays);
   }

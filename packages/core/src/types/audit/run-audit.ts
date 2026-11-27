@@ -473,6 +473,17 @@ export interface RunAuditEvent {
   agentId: string;
   /** Heartbeat run ID that initiated this mutation */
   runId: string;
+  /*
+  FNXC:RunAuditRunIdCap 2026-11-24-20:35 (RUFU-881):
+  True when `runId` is a truncated view of a longer stored value. PostgreSQL defines `char_length` in
+  characters, the same unit the cap is stated in, so this is a measurement of the stored row, not an
+  inference from the returned value's length - which cannot tell a cap-length id that was truncated from a
+  cap-length id that was always that long.
+  Present only on reads that project it (the async PostgreSQL path); a reader that gets `undefined` is
+  reading a store that has never seen an over-long id, which is exactly what the dashboard's "no over-long
+  run ids on this board" claim needs to be able to say.
+  */
+  runIdTruncated?: boolean;
   /** The domain/category of the mutation */
   domain: RunAuditDomain;
   /** Type of mutation (e.g., "task:update", "git:commit", "file:write") */
@@ -485,7 +496,17 @@ export interface RunAuditEvent {
 
 /** Filter options for querying run-audit events. */
 export interface RunAuditEventFilter {
-  /** Filter by heartbeat run ID. */
+  /*
+  FNXC:RunAuditRunIdCap 2026-11-24-19:26 (RUFU-881):
+  `runId` matches the STORED column with equality, and the read projection does not change that - it bounds
+  what comes back, not what a WHERE clause sees. The consequence a caller must know: once the neutraliser has
+  shortened a historical row, an exact query for that row's original long id stops matching it. That is not a
+  regression to paper over by prefix matching - prefix matching would silently widen every other caller's
+  filter - it is the point: the long id no longer exists, and the substitutes that keep working are `taskId`,
+  the timestamp range, any `metadata` field, and `metadata.runIdFingerprint`, which is exactly the 16 hex
+  characters of the original id's SHA-256 that `applyRunAuditRunIdCap` records at neutralisation time.
+  */
+  /** Filter by heartbeat run ID (exact match on the stored value - see the note above). */
   runId?: string;
   /** Filter by task ID. */
   taskId?: string;

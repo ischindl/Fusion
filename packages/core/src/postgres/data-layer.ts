@@ -58,6 +58,7 @@ import type { PostgresConnections } from "./connection.js";
 import type { ResolvedBackend } from "./backend-resolver.js";
 import * as schema from "./schema/index.js";
 import { PROJECT_SCHEMA } from "./schema/_shared.js";
+import { applyRunAuditRunIdCap } from "../run-audit/run-id-cap.js";
 
 /**
  * FNXC:AsyncDataLayer 2026-06-24-09:00:
@@ -219,6 +220,12 @@ export interface RunAuditEvent {
   readonly taskId: string | null;
   readonly agentId: string;
   readonly runId: string;
+  /**
+   * Set by a projection that shortened an over-long stored `runId` (see
+   * `types/audit/run-audit.ts` for the full contract, and the FNXC note there for why a reader cannot
+   * derive it from the returned value). Absent means the read did not project it, not that the row is clean.
+   */
+  readonly runIdTruncated?: boolean;
   readonly domain: string;
   readonly mutationType: string;
   readonly target: string;
@@ -328,9 +335,31 @@ async function runInTransaction<T>(
  * any prior writes in the same callback. This is the rollback coverage that
  * VAL-DATA-003 requires.
  *
+ * FNXC:RunAuditRunIdCap 2026-11-24-19:06 (RUFU-881):
+ * `input.runId` is normalised here, at the chokepoint, rather than refused by the input type. A refusal is
+ * the wrong instrument on THIS path in particular: the paragraph above is the contract — an audit insert
+ * that fails rolls back the task mutation it was paired with — so a normaliser that could throw, or a
+ * validator that could reject, would let a bad telemetry id destroy the mutation it was reporting.
+ * `normalizeRunAuditRunId` is total for exactly that reason: it truncates to the cap and maps an absent id
+ * to the lane placeholder, and it cannot throw, so the audit row is always written and the paired mutation
+ * always commits.
+ *
+ * It runs inside this function rather than in callers because `RunAuditEventInput.runId` is typed plain
+ * `string` and is populated from node-instance ids, workflow continuation ids and replayed spill rows - none
+ * of which a compile-time check can bound. This is the column the 2026-08-08 accretion episode wrote 18,229
+ * times at 1,025-82,889 characters; past this line, a lane that starts accreting again cannot make a
+ * new over-long row.
+ *
+ * The shape also carries the evidence: when a value is shortened, `applyRunAuditRunIdCap` merges
+ * `metadata.runIdChars` and `metadata.runIdFingerprint` (the original length, plus a 64-bit digest of the
+ * original id) so the row still answers "which run was this?" after its tail is gone. Both keys are absent on
+ * a row that fit, which is the overwhelmingly common case.
+ *
  * @param tx The transaction handle from `transaction()` / `transactionImmediate()`.
  * @param input The audit event input.
- * @returns The persisted event (with generated id/timestamp if not provided).
+ * @returns The persisted event (with generated id/timestamp if not provided). Its `runId` is the value that
+ *          was stored, so a caller comparing its own id against the result sees the truncation rather than
+ *          its input echoed back.
  */
 export async function recordRunAuditEventWithinTransaction(
   tx: DbTransaction,
@@ -338,16 +367,18 @@ export async function recordRunAuditEventWithinTransaction(
 ): Promise<RunAuditEvent> {
   const id = randomUUID();
   const timestamp = input.timestamp ?? new Date().toISOString();
+  // Capped BEFORE the row is assembled, so the event this function returns describes what the column holds.
+  const capped = applyRunAuditRunIdCap(input);
   const event: RunAuditEvent = {
     id,
     timestamp,
-    taskId: input.taskId ?? null,
-    agentId: input.agentId,
-    runId: input.runId,
-    domain: input.domain,
-    mutationType: input.mutationType,
-    target: input.target,
-    metadata: input.metadata ?? null,
+    taskId: capped.taskId ?? null,
+    agentId: capped.agentId,
+    runId: capped.runId,
+    domain: capped.domain,
+    mutationType: capped.mutationType,
+    target: capped.target,
+    metadata: capped.metadata ?? null,
   };
 
   await tx.insert(schema.project.runAuditEvents).values({
@@ -410,6 +441,18 @@ export type RunAuditEventBatchRow = {
  *
  * `project_id` stays omitted on purpose: the column defaults to `current_setting('fusion.project_id')`
  * and the runtime connection carries the binding, exactly as the single-row path above does.
+ *
+ * FNXC:RunAuditRunIdCap 2026-11-24-19:26 (RUFU-881):
+ * `runId` is normalised on this write rather than only at the sink writer's `submit()`, because this function
+ * has two producers and only one of them shapes its own rows: the live sink writer, and
+ * `replayRunAuditDeadLetter`, which reads JSONL lines a PREVIOUS build appended. A spill file written by a
+ * build without the cap can carry over-long ids indefinitely, and `ON CONFLICT DO NOTHING` would replay them
+ * verbatim. The sink writer's own shaping stays as it is - that is a pre-storage projection, not the
+ * guarantee; the guarantee sits where both producers meet.
+ *
+ * `applyRunAuditRunIdCap` rather than the bare normaliser, so a replayed over-long row also gains the
+ * `runIdChars` / `runIdFingerprint` evidence keys - the spill file is a copy of the pre-cap bytes, so this is
+ * the seam that converts a historical pathological id into a bounded one WITH its provenance intact.
  */
 export async function insertRunAuditEventsBatched(
   layer: AsyncDataLayer,
@@ -418,19 +461,23 @@ export async function insertRunAuditEventsBatched(
   if (rows.length === 0) return 0;
   return layer.transactionImmediate(async (tx) => {
     const result = await tx.insert(schema.project.runAuditEvents)
-      .values(rows.map((row) => ({
-        // The id travels from the writer, never from the server: a spilled row and its replay must be
-        // the same row for `(project_id, id)` to be the idempotency key at all.
-        id: row.id,
-        timestamp: row.timestamp,
-        taskId: row.taskId,
-        agentId: row.agentId,
-        runId: row.runId,
-        domain: row.domain,
-        mutationType: row.mutationType,
-        target: row.target,
-        metadata: row.metadata,
-      })))
+      .values(rows.map((row) => {
+        // One shaping per row: the digest is the only real cost and both fields come from the same verdict.
+        const capped = applyRunAuditRunIdCap(row);
+        return {
+          // The id travels from the writer, never from the server: a spilled row and its replay must be
+          // the same row for `(project_id, id)` to be the idempotency key at all.
+          id: row.id,
+          timestamp: row.timestamp,
+          taskId: row.taskId,
+          agentId: row.agentId,
+          runId: capped.runId,
+          domain: row.domain,
+          mutationType: row.mutationType,
+          target: row.target,
+          metadata: capped.metadata ?? null,
+        };
+      }))
       .onConflictDoNothing({
         target: [schema.project.runAuditEvents.projectId, schema.project.runAuditEvents.id],
       })

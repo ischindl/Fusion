@@ -5,9 +5,9 @@
  * Every case writes under a temp root: the shared vitest setup forbids touching a real `.fusion/`, and
  * the whole point of the file is that it lives outside the database failure domain.
  */
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import {
@@ -18,6 +18,11 @@ import {
   runAuditDeadLetterPath,
 } from "../run-audit/run-audit-dead-letter.js";
 import type { RunAuditSinkRow } from "../run-audit/audit-sink-writer.js";
+import {
+  RUN_AUDIT_RUN_ID_CHARS_METADATA_KEY,
+  RUN_AUDIT_RUN_ID_FINGERPRINT_METADATA_KEY,
+  RUN_AUDIT_RUN_ID_MAX_CHARS,
+} from "../run-audit/run-id-cap.js";
 
 let rootDir = "";
 beforeEach(async () => {
@@ -184,5 +189,59 @@ describe("run-audit dead letter", () => {
 
     expect((await later.append(row({ id: "row-id-2" }), "queue-overflow")).suppressed).toBe(true);
     expect(later.stats().bytes).toBe(sizeBefore);
+  });
+});
+
+/*
+FNXC:RunAuditRunIdCap 2026-11-24-19:26 (RUFU-881):
+The spill file outlives the build that wrote it, so a line appended by a build without the run-id cap is the
+one input this card cannot fix at write time. These cases pin that both consumers of such a line - the
+diagnostics read and the replay insert - bound the id themselves, which is what stops a weeks-old spill file
+from being the channel that re-feeds a pathological value into the column or into an operator's terminal.
+*/
+describe("run-audit dead letter run-id cap", () => {
+  /** Plant a JSONL line exactly as an older build (no cap) would have written it. */
+  async function plantLegacyLine(runId: string): Promise<void> {
+    const path = runAuditDeadLetterPath(rootDir);
+    await mkdir(dirname(path), { recursive: true });
+    const legacy = { ...row(), runId, spilledAt: "2026-08-09T00:00:00.000Z", reason: "batch-refused", pid: 1 };
+    await writeFile(path, `${JSON.stringify(legacy)}\n`, "utf8");
+  }
+
+  it("caps a run id that a build without the cap wrote to disk", async () => {
+    await plantLegacyLine("L".repeat(RUN_AUDIT_RUN_ID_MAX_CHARS * 2));
+
+    const read = await readRunAuditDeadLetter({ rootDir });
+    expect(read.rows).toHaveLength(1);
+    expect(read.rows[0].runId).toHaveLength(RUN_AUDIT_RUN_ID_MAX_CHARS);
+    expect(read.rows[0].metadata).toMatchObject({
+      workItemId: "wi-1",
+      [RUN_AUDIT_RUN_ID_CHARS_METADATA_KEY]: RUN_AUDIT_RUN_ID_MAX_CHARS * 2,
+      [RUN_AUDIT_RUN_ID_FINGERPRINT_METADATA_KEY]: expect.stringMatching(/^[0-9a-f]{16}$/),
+    });
+  });
+
+  it("replays a legacy line as a capped id, so the spill cannot refill the column", async () => {
+    await plantLegacyLine("L".repeat(RUN_AUDIT_RUN_ID_MAX_CHARS * 2));
+    const inserted: RunAuditSinkRow[][] = [];
+
+    const result = await replayRunAuditDeadLetter({
+      rootDir,
+      insert: async (rows) => {
+        inserted.push(rows);
+        return rows.length;
+      },
+    });
+
+    expect(result.replayed).toBe(1);
+    expect(inserted[0][0].runId).toHaveLength(RUN_AUDIT_RUN_ID_MAX_CHARS);
+  });
+
+  it("leaves a legitimate spilled id byte-identical", async () => {
+    await plantLegacyLine("agent-heartbeat:agent-abc:1764000000000");
+
+    const read = await readRunAuditDeadLetter({ rootDir });
+    expect(read.rows[0].runId).toBe("agent-heartbeat:agent-abc:1764000000000");
+    expect(read.rows[0].metadata).not.toHaveProperty(RUN_AUDIT_RUN_ID_CHARS_METADATA_KEY);
   });
 });
