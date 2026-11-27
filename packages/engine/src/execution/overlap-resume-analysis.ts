@@ -37,7 +37,13 @@ export interface OverlapDeliveryEvidence extends OverlapWaitDeliverySnapshot {
 export type OverlapResumeDecision = "resume" | "briefing" | "freshness-pending";
 export interface OverlapResumeAnalysis {
   decision: OverlapResumeDecision;
-  reason: "no-common-files" | "non-structural-overlap" | "structural-contract-change" | "contract-evidence-unavailable" | "delivery-evidence-unavailable";
+  /**
+   * `checkout-current-terminal-blocker` is the one reason that accompanies a `resume` WITHOUT a delivery
+   * artifact: the predecessor is terminal and left no landing proof, and the execution checkout itself proves
+   * it cannot be missing anything (see `terminalBlockersWithoutEvidence`). It is never produced by this file
+   * alone — it requires a proof only the caller's checkout can supply.
+   */
+  reason: "no-common-files" | "non-structural-overlap" | "structural-contract-change" | "contract-evidence-unavailable" | "delivery-evidence-unavailable" | "checkout-current-terminal-blocker";
   commonFiles: string[];
   deliveries: OverlapDeliveryEvidence[];
   decisionFingerprint: string;
@@ -129,6 +135,13 @@ question core cannot answer stays owned here and stays fail-closed: a holder wit
 `[]` from core, and an empty list handed to `analyzeOverlapResume` would resume an unmet wait silently. That
 arm keeps its synthetic `unavailable` row, and RUFU-1079 owns what that arm should eventually mean; this
 change alters none of it.
+
+FNXC:OverlapWaitSynchronization 2026-11-27-16:04 (RUFU-1079 landed that meaning): the synthetic row stays the
+analysis-level unknown, and the disposition for the one case that can be PROVEN rather than assumed — a
+terminal blocker with no artifact, over a checkout that already contains its trunk — is decided by the caller
+(`terminalBlockersWithoutEvidence` + `localTrunkContainedInCheckout` in `executor/overlap-resume-gate.ts`).
+This file still cannot tell a live blocker from a withdrawn one on its own, which is why the lane is a
+parameter of that classifier and never something this file guesses.
 */
 export function deliveryEvidenceFromTask(task: Pick<Task, "id" | "lineageId" | "summary" | "mergeDetails">): OverlapDeliveryEvidence[] {
   const snapshots = overlapDeliverySnapshots(task);
@@ -144,6 +157,35 @@ export function deliveryEvidenceFromTask(task: Pick<Task, "id" | "lineageId" | "
         ...(change.previousPath ? { previousPath: normalizePath(change.previousPath) } : {}),
       })),
     }));
+}
+
+/*
+FNXC:OverlapWaitSynchronization 2026-11-27-16:04 (RUFU-1079):
+The `unavailable` arm above stays fail-closed, but "no artifact" and "no artifact will ever arrive" are two
+states and the second one was parking real work permanently: measured 2026-11-27T16:00Z on this board 72
+`task_overlap_waits` rows across 32 cards sit in `freshness-pending`, and 27 of those cards wait behind a
+blocker that is already in `done` or `archived` (oldest attempt 486). A blocker in a terminal lane can never
+publish another commit, so such an edge has no future in which it is satisfied.
+
+Terminality is a LANE fact, so it is received as an explicit map here: `mergeDetails IS NULL` proves neither
+liveness nor withdrawal, and a `task.json` mirror is a mirror. Branch presence is never consulted either — a
+landed-and-cleaned-up blocker has no ref left to find.
+*/
+const TERMINAL_BLOCKER_COLUMNS: readonly string[] = ["done", "archived"];
+
+/** Every delivery this analysis still treats as an unknown, settled or not. */
+export function unsettledDeliveries(deliveries: readonly OverlapDeliveryEvidence[]): OverlapDeliveryEvidence[] {
+  return deliveries.filter((delivery) => !overlapDeliveryIsSettled(delivery));
+}
+
+/** The subset of unsettled deliveries whose blocker sits in a lane that can no longer publish anything. */
+export function terminalBlockersWithoutEvidence(
+  deliveries: readonly OverlapDeliveryEvidence[],
+  blockerColumnByTaskId: ReadonlyMap<string, string | undefined>,
+): OverlapDeliveryEvidence[] {
+  return deliveries.filter((delivery) => !delivery.landedSha && !delivery.reconciledSha
+    && !overlapDeliveryIsSettled(delivery)
+    && TERMINAL_BLOCKER_COLUMNS.includes(blockerColumnByTaskId.get(delivery.blockerTaskId) ?? ""));
 }
 
 /**

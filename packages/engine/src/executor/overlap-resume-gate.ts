@@ -3,7 +3,7 @@ import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { OVERLAP_DELIVERY_UNAVAILABLE_ERROR } from "@fusion/core";
 import type { OverlapWaitExecutionIdentity, Task, TaskOverlapWait, TaskStore } from "@fusion/core";
-import { analyzeOverlapResume, deliveryEvidenceFromTask, type OverlapDeliveryEvidence, type OverlapLandedPath, type OverlapResumeAnalysis } from "../execution/overlap-resume-analysis.js";
+import { analyzeOverlapResume, deliveryEvidenceFromTask, terminalBlockersWithoutEvidence, unsettledDeliveries, type OverlapDeliveryEvidence, type OverlapLandedPath, type OverlapResumeAnalysis } from "../execution/overlap-resume-analysis.js";
 import { buildOverlapResumeContext } from "../execution/overlap-resume-context.js";
 import { reconcileRewrittenDelivery } from "../execution/rewritten-delivery-reconciliation.js";
 import { emitBoundedRunAudit } from "../util/emit-bounded-run-audit.js";
@@ -128,6 +128,28 @@ async function containsCommitSafely(worktreePath: string, sha: string): Promise<
 async function isDirty(worktreePath: string): Promise<boolean> {
   const { stdout } = await execFileAsync("git", ["status", "--porcelain=v1", "--untracked-files=all"], { cwd: worktreePath });
   return stdout.length > 0;
+}
+
+/*
+FNXC:OverlapWaitSynchronization 2026-11-27-16:04 (RUFU-1079):
+Resolve ONE local trunk ref for this checkout and answer whether HEAD already contains it. The task's own
+base branch wins, then the two trunk names a Fusion checkout can carry; the FIRST ref that resolves decides,
+and a checkout with no local trunk ref answers `null`, which the caller must read as "not proven" — the same
+honest-absence rule `worktree/lane-legs.ts` applies to `no-local-trunk-ref`. No fetch and no mutation: making
+a release depend on `origin` being reachable would trade a permanent park for an intermittent one.
+*/
+const LOCAL_TRUNK_FALLBACKS: readonly string[] = ["main", "master"];
+
+async function localTrunkContainedInCheckout(worktreePath: string, baseBranch?: string | null): Promise<{ ref: string; sha: string } | null> {
+  for (const ref of [...(baseBranch ? [baseBranch] : []), ...LOCAL_TRUNK_FALLBACKS]) {
+    let sha = "";
+    try {
+      sha = (await execFileAsync("git", ["rev-parse", "--verify", "--quiet", `refs/heads/${ref}`], { cwd: worktreePath, encoding: "utf8" })).stdout.trim();
+    } catch { continue; }
+    if (!sha) continue;
+    return await containsCommitSafely(worktreePath, sha) ? { ref, sha } : null;
+  }
+  return null;
 }
 
 export interface OverlapResumeGateResult {
@@ -366,9 +388,42 @@ export async function synchronizeOverlapWaitBeforeExecution(input: {
     await persist(claims, "freshness-pending", "unavailable");
     throw new OverlapResumeSynchronizationError("freshness-unproven", "Execution checkout does not contain every delivered predecessor commit", artifactsFor("checkout-freshness-unproven"));
   }
+  /*
+  FNXC:OverlapWaitSynchronization 2026-11-27-16:04 (RUFU-1079):
+  The refusal below fires on an UNKNOWN delivery, and on this board 27 cards were parked on an unknown that can
+  never become known: their blocker reached `main` through a path that wrote no `mergeDetails`, so the artifact
+  the wait demands will never exist (measured RUFU-486, attempt 54, waiting on RUFU-524 whose landed commit
+  `a722125d05` is already an ancestor of RUFU-486's own HEAD, `git rev-list --count HEAD..main` = 0).
+
+  This seam never claims such a predecessor delivered nothing — that would be a lie about content and it would
+  be exactly the silent resume the RUFU-1038 note forbids. What it proves instead is the fact the artifact was
+  only ever a proxy for: a checkout that already contains the local trunk ref its branch was cut from cannot be
+  missing a predecessor commit. Proven that way, freshness is measured from the checkout, every unsettled
+  terminal delivery's repository counts as fresh, and the wait is released with the ordinary `ready` phase and
+  its `task:overlap-wait-released` row. Any other shape — a trunk the checkout has not caught up with, no local
+  trunk ref at all, or a single unsettled delivery from a blocker that still lives — keeps the pre-existing
+  refusal byte-for-byte, because an absence of proof may not become proof of absence.
+  */
   if (analysis!.decision === "freshness-pending") {
-    await persist(claims, "freshness-pending", "unavailable");
-    throw new OverlapResumeSynchronizationError("delivery-unavailable", OVERLAP_DELIVERY_UNAVAILABLE_ERROR, artifactsFor("delivery-evidence-unavailable"));
+    const unsettled = unsettledDeliveries(deliveries);
+    const blockerColumns = new Map<string, string | undefined>();
+    for (const blockerTaskId of new Set(unsettled.map((delivery) => delivery.blockerTaskId))) {
+      blockerColumns.set(blockerTaskId, (await input.store.getTask(blockerTaskId).catch(() => undefined))?.column);
+    }
+    const terminalUnproven = terminalBlockersWithoutEvidence(unsettled, blockerColumns);
+    const trunk = unsettled.length > 0 && terminalUnproven.length === unsettled.length
+      ? await localTrunkContainedInCheckout(input.worktreePath, input.task.baseBranch)
+      : null;
+    if (!trunk) {
+      await persist(claims, "freshness-pending", "unavailable");
+      throw new OverlapResumeSynchronizationError("delivery-unavailable", OVERLAP_DELIVERY_UNAVAILABLE_ERROR, artifactsFor("delivery-evidence-unavailable"));
+    }
+    analysis = { ...analysis!, decision: "resume", reason: "checkout-current-terminal-blocker" };
+    for (const delivery of terminalUnproven) previouslyFreshRepositories.add(delivery.repository);
+    await logReconciliationDiagnostic(
+      `${input.task.id}::terminal-unproven-release`,
+      `[overlap-sync] predecessor(s) ${[...new Set(terminalUnproven.map((delivery) => delivery.blockerTaskId))].join(", ")} are terminal with no landing artifact; this checkout already contains ${trunk.ref} (${trunk.sha.slice(0, 12)}), so freshness is proven by the checkout and the wait is released`,
+    );
   }
   const freshness = repositoryDeliveries.length ? "proven" : "not-required";
   previouslyFreshRepositories.add(repository);

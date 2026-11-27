@@ -1115,3 +1115,22 @@ first false diagnosis, so it is recorded with the flake.
 - **Measurement trap recorded with it, because it produced a wrong verdict first:** the engine suite in the PRIMARY checkout resolves `@fusion/core` through `packages/core/.gate-bundle/core.mjs`. After a direct-to-main land that bundle still carried its 13:45 mtime and `grep -c RUN_LOG_TERMINAL_TAIL_ROWS` = 0 while `agent-store.ts` was at 15:57, so the first engine run reported 5 failures and a rebuilt bundle reduced them to 2. Before believing an engine red right after a land, prove the new token is inside the bundle.
 - **Why recorded rather than quarantined:** quarantine is file-level and would evict all six RUFU-783 boundary cases that pin the reported `orphaned-run-reaped` false-`stuck` defect, over an assertion that samples a coalesced store. No timeout was widened, no retry added, no assertion relaxed or deleted, no `.skip`.
 - **What a second sighting should do:** make each post-close assertion the *wait condition* rather than a post-wait read — `flushUntil(() => the ack row exists && its status is "active")`, and the same for `agent.state !== "running"` and the terminal-write count — which keeps the ordering contract and removes the sampling race. Only if it still reproduces after that, add the `scripts/lib/test-quarantine.json` row plus the matching vitest `exclude`.
+
+<!--
+FNXC:OverlapWaitSynchronization 2026-11-27-16:09 (RUFU-1079):
+Recorded while landing the terminal-predecessor release, because the reds landed in the SAME area of the board
+as the change and the honest question ("did the escape break the production chain?") has to be answered by a
+revert experiment, not by confidence. It did not: the file is red on main with the change reverted.
+-->
+
+- **File:** `packages/engine/src/__tests__/overlap-resume-production-chain.test.ts` (11 cases; 4 red, 7 green)
+- **Exact cases:**
+  - `overlap resume production chain > uses the real terminal finalizer, FN-329 fan-out, durable drain, refresh, and transport (delivery-first)` — `AssertionError: expected 'held' to be 'succeeded'`
+  - `... (settlement-first)` — same assertion
+  - `... (restart-after-finalize)` — same assertion
+  - `overlap resume production chain > keeps the released continuation held while another dependency remains unmet` — `AssertionError: expected undefined to be 'FN-D'`
+- **Observed tree/SHA:** `main` at `fcad4f0e9c`, observed 2026-11-27 17:06–17:12 local (16:06–16:12 UTC), deterministic: 4 of 4 invocations red, both in a 7-file batch and as a solo run.
+- **Pre-existence proof:** with `packages/engine/src/execution/overlap-resume-analysis.ts` and `packages/engine/src/executor/overlap-resume-gate.ts` reverted to `HEAD` in the same checkout, the file reported `Test Files 1 failed (1)` / `Tests 4 failed | 7 passed (11)` — the identical four cases. The RUFU-1079 escape is not the cause.
+- **What the assertion actually reads:** a workflow continuation row that the chain expected to reach `succeeded` still reads `held`, and in the fourth case the held continuation's blocker id is `undefined` where `FN-D` was expected. That is a continuation-finalization question upstream of the overlap gate this file drives, and it names a real diagnosis someone owes the board — it is NOT a sampling race like the entries above.
+- **Why recorded rather than quarantined:** the four cases pin the FN-329 fan-out and durable-drain contract end to end, and quarantining the file would evict the seven green cases with it. No timeout widened, no retry added, no assertion relaxed, no `.skip`.
+- **What a second sighting should do:** open the continuation row the chain leaves `held` (its `blockedReason` and owning node) rather than re-running the file — the failure is deterministic, so the answer is in the row, not in a repeat.
