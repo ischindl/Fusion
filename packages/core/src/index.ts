@@ -1077,6 +1077,32 @@ export {
   type CompleteColumnGateTask,
 } from "./workflows/complete-column-gate-evidence.js";
 /*
+FNXC:OutsideWorkflowClosure 2026-11-28-15:11 (RUFU-1144):
+The outside-workflow closure vocabulary is exported for the move seam that authors it, the surfaces that
+render its marker, and the tests that pin its fail-closed validation. Not mirrored into
+`index.gate.ts`: the curated `engine-core` gate files reach the gate-evidence classifier transitively but
+never this module directly, matching how its sibling `complete-column-gate-evidence` is already handled.
+*/
+export {
+  CLOSURE_PROVED_VERDICTS,
+  CLOSURE_REFUSAL_CODE_BY_VERDICT,
+  CLOSURE_REFUSING_VERDICTS,
+  describeOutsideWorkflowClosureRefusal,
+  isOutsideWorkflowClosure,
+  OUTSIDE_WORKFLOW_CLOSURE_KEY,
+  OUTSIDE_WORKFLOW_CLOSURE_KINDS,
+  readOutsideWorkflowClosure,
+  refusingProofVerdicts,
+  type ClosureLegVerdict,
+  type OutsideWorkflowClosureActor,
+  type OutsideWorkflowClosureActorKind,
+  type OutsideWorkflowClosureAuthorization,
+  type OutsideWorkflowClosureKind,
+  type OutsideWorkflowClosureLegProof,
+  type OutsideWorkflowClosureRecord,
+  type OutsideWorkflowClosureRefusalCode,
+} from "./workflows/closure-disposition.js";
+/*
 FNXC:CompleteLaneBoundary 2026-11-08-13:36 (RUFU-349):
 The authoring rule and its sentence are exported so the runtime boundary can repeat the SAME advice an
 operator sees at save time. A refusal that names only the symptom ("not allowed here") sends the operator

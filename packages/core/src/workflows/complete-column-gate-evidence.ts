@@ -17,6 +17,10 @@ import {
   resolveWorkflowOptionalSteps,
 } from "./workflow-optional-steps.js";
 import { isWorkflowStepNotRun } from "./workflow-step-results.js";
+import {
+  readOutsideWorkflowClosure,
+  type OutsideWorkflowClosureRecord,
+} from "./closure-disposition.js";
 
 /*
 FNXC:CompleteColumnGateEvidence 2026-10-11-17:20 (RUFU-406):
@@ -45,11 +49,22 @@ Deliberate boundaries:
 /** Which lane a required gate belongs to. Post-merge gates are owed AFTER landing. */
 export type CompleteColumnGateLane = "pre-merge" | "post-merge";
 
+/*
+FNXC:CompleteColumnGateEvidence 2026-11-28-15:11 (RUFU-1144):
+`closure-discharged` is the FIRST new state this classifier has had, and it is a passing state for
+exactly one refusing shape. An outside-workflow closure (RUFU-1144) is a registered DECISION by an
+authorized principal that the card's delivery happened outside Fusion, so the gate that never spoke
+can no longer hold the card out of its terminal lane. It is a DISCHARGE, not evidence: no verdict is
+authored, no `workflowStepResult` row is written, and `mergeDetails` is untouched. Discharging any
+other state would silently overrule a gate that DID speak here, so `in-flight`, `not-approved`, and
+`unwaived-skip` refuse with a closure present exactly as they refuse without one.
+*/
+
 /**
  * Evidence state of one required gate, as read from its LATEST result row.
  *
- * `satisfied`/`advisory`/`waived`/`not-run` are passing states; `missing`/`in-flight`/
- * `not-approved`/`unwaived-skip` refuse. The split is exhaustive over
+ * `satisfied`/`advisory`/`waived`/`not-run`/`closure-discharged` are passing states; `missing`/
+ * `in-flight`/`not-approved`/`unwaived-skip` refuse. The split is exhaustive over
  * `WorkflowStepResult["status"]` plus the absent-row case, so an unknown status fails closed.
  */
 export type CompleteColumnGateEvidenceState =
@@ -63,6 +78,12 @@ export type CompleteColumnGateEvidenceState =
   | "not-run"
   /** Zero result rows: the required gate never ran. */
   | "missing"
+  /**
+   * Zero result rows AND the card carries a valid outside-workflow closure record (RUFU-1144). The
+   * only state that converts a `missing` finding into a pass, and the conversion is a registered
+   * discharge authorized by a named principal — never an invented gate result.
+   */
+  | "closure-discharged"
   /** Latest row `pending` — an in-flight session owns it; a move must not pre-empt the verdict. */
   | "in-flight"
   /** A durable negative opinion: `failed`, a non-approving verdict, or a `passed` row that owed one. */
@@ -85,6 +106,7 @@ const STATE_CLAUSES: Readonly<Record<CompleteColumnGateEvidenceState, string>> =
   waived: "waived by an audited operator bypass",
   "not-run": "reported it could not run",
   missing: "has no result recorded",
+  "closure-discharged": "was discharged by an operator-authorized outside-workflow closure",
   "in-flight": "is still running",
   "not-approved": "did not approve",
   "unwaived-skip": "was skipped without an audited operator waiver",
@@ -99,10 +121,12 @@ export interface CompleteColumnGateFinding {
 /**
  * The narrow card facts this classifier reads. `workspaceWorktrees` is required by the post-merge
  * helpers' delivery-shape exemption (RUFU-429); the rest are the fast-lane and gate-selection facts.
+ * `sourceMetadata` (optional on the row) is where the RUFU-1144 closure record lives — the record is
+ * read through `readOutsideWorkflowClosure`, never from a field of its own.
  */
 export type CompleteColumnGateTask = Pick<
   Task,
-  "enabledWorkflowSteps" | "workflowStepResults" | "executionMode" | "humanPlanApproval" | "workspaceWorktrees"
+  "enabledWorkflowSteps" | "workflowStepResults" | "executionMode" | "humanPlanApproval" | "workspaceWorktrees" | "sourceMetadata"
 >;
 
 /**
@@ -127,6 +151,12 @@ export interface CompleteColumnGateEvidence {
   findings: CompleteColumnGateFinding[];
   /** Present only when the required pre-merge set resolved empty, naming WHICH empty case this is. */
   emptyReason?: CompleteColumnEmptyReason;
+  /**
+   * Gate ids whose `missing` evidence was discharged by an outside-workflow closure (RUFU-1144).
+   * Absent, not empty, when no closure record was in play, so a reader can tell "nothing was
+   * discharged" from "the vocabulary exists and matched nothing".
+   */
+  closureDischargedGateIds?: string[];
   requiredPreMergeGateCount: number;
   requiredPostMergeGateCount: number;
 }
@@ -174,8 +204,18 @@ so widening the door's archive guard cannot silently widen this one too.
 export function classifyPreMergeGateEvidence(
   gateId: string,
   result: WorkflowStepResult | undefined,
+  closure?: OutsideWorkflowClosureRecord | null,
 ): CompleteColumnGateEvidenceState {
-  if (!result) return "missing";
+  if (!result) {
+    /*
+    FNXC:OutsideWorkflowClosure 2026-11-28-15:11 (RUFU-1144):
+    The ONE place a closure changes a verdict, and it is the absent-row branch only. The record is
+    validated by `readOutsideWorkflowClosure` before it can reach here, so a malformed or
+    reference-free blob in `sourceMetadata` discharges nothing — the discharge is reachable only
+    through a record the store wrote after its own authorization and proof checks.
+    */
+    return closure ? "closure-discharged" : "missing";
+  }
   // The audited override is the ONLY sanctioned way to pass a gate that never approved.
   if (isAuditedOperatorBypass(result)) return "waived";
   switch (result.status) {
@@ -235,13 +275,26 @@ export function classifyEmptyRequiredPreMergeSet(
 export function resolveCompleteColumnGateEvidence(args: {
   ir: WorkflowIr;
   task: CompleteColumnGateTask;
+  /**
+   * A closure record already validated by the caller (the move seam validates the incoming record
+   * before it evaluates the guard over the draft task). When absent, the record is read from the
+   * task's own `sourceMetadata` — the SAME validated reader, so the two sources cannot disagree.
+   */
+  closure?: OutsideWorkflowClosureRecord | null;
 }): CompleteColumnGateEvidence {
   const { ir, task } = args;
+  const closure = args.closure ?? readOutsideWorkflowClosure(task);
   const requiredPreMerge = resolveRequiredPreMergeStepIds(ir, task.enabledWorkflowSteps, task);
   const findings: CompleteColumnGateFinding[] = [];
+  const closureDischargedGateIds: string[] = [];
 
   for (const gateId of requiredPreMerge) {
-    const state = classifyPreMergeGateEvidence(gateId, findLatestWorkflowStepResult(task.workflowStepResults, gateId));
+    const state = classifyPreMergeGateEvidence(
+      gateId,
+      findLatestWorkflowStepResult(task.workflowStepResults, gateId),
+      closure,
+    );
+    if (state === "closure-discharged") closureDischargedGateIds.push(gateId);
     if (REFUSING_STATES.includes(state)) findings.push({ gateId, lane: "pre-merge", state });
   }
 
@@ -267,6 +320,9 @@ export function resolveCompleteColumnGateEvidence(args: {
     findings,
     ...(requiredPreMerge.size === 0
       ? { emptyReason: classifyEmptyRequiredPreMergeSet(ir, task) }
+      : {}),
+    ...(closureDischargedGateIds.length > 0
+      ? { closureDischargedGateIds: closureDischargedGateIds.sort((a, b) => a.localeCompare(b)) }
       : {}),
     requiredPreMergeGateCount: requiredPreMerge.size,
     requiredPostMergeGateCount: postMergeStatuses.length,

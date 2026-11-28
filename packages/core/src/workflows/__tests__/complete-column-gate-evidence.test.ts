@@ -397,3 +397,108 @@ describe("CompleteColumnGateEvidenceRejectionError", () => {
     expect(error.message).toBe("refused");
   });
 });
+
+/*
+FNXC:OutsideWorkflowClosure 2026-11-28-15:11 (RUFU-1144):
+Characterization for the ONE state a closure may change. The premise is the opposite of RUFU-406's:
+here the work WAS delivered (hand-edited, another tool, another machine) and the card has zero gate
+rows because no gate ever ran here. A closure therefore discharges `missing` and nothing else — every
+case below that keeps refusing is a gate that DID speak, and overruling it would be the guard's whole
+purpose inverted. The last two cases pin that the default stays closed: no record, no discharge.
+*/
+describe("outside-workflow closure discharge (RUFU-1144)", () => {
+  const closure = {
+    kind: "delivered-outside-workflow",
+    at: "2026-11-28T15:00:00.000Z",
+    reason: "delivered by hand on the operator's laptop",
+    authorizedBy: { principal: "agent-ce645ede", actorKind: "agent", agentId: "agent-ce645ede" },
+    authorization: { operatorCommentId: "cmt-1" },
+    proof: [{ surface: "worktree", verdict: "empty" }],
+  } as const;
+
+  const taskWithClosure = (results: WorkflowStepResult[]) => ({
+    ...taskWith(results),
+    sourceMetadata: { outsideWorkflowClosure: closure },
+  });
+
+  it("discharges a gate with zero rows, which is exactly the shape that refuses without a closure", () => {
+    const without = resolveCompleteColumnGateEvidence({
+      ir: BUILTIN_CODING_WORKFLOW_IR,
+      task: taskWith([row({ workflowStepId: "plan-review", verdict: "APPROVE_WITH_NOTES" })]),
+    });
+    const withClosure = resolveCompleteColumnGateEvidence({
+      ir: BUILTIN_CODING_WORKFLOW_IR,
+      task: taskWithClosure([row({ workflowStepId: "plan-review", verdict: "APPROVE_WITH_NOTES" })]),
+    });
+
+    expect(without).toMatchObject({ refuse: true });
+    expect(withClosure.refuse).toBe(false);
+    expect(withClosure.findings).toEqual([]);
+    expect(withClosure.closureDischargedGateIds).toEqual(["code-review"]);
+  });
+
+  it("classifies the discharged gate as its own state, never as `satisfied`", () => {
+    // A discharge must not be labelable as approving evidence — no verdict was authored.
+    expect(classifyPreMergeGateEvidence("code-review", undefined, closure)).toBe("closure-discharged");
+    expect(classifyPreMergeGateEvidence("code-review", undefined, null)).toBe("missing");
+    expect(describeCompleteColumnGateFindings(
+      [{ gateId: "code-review", lane: "pre-merge", state: "closure-discharged" }],
+      { taskId: "RUFU-1144", toColumn: "done" },
+    )).toContain("was discharged by an operator-authorized outside-workflow closure");
+  });
+
+  it.each([
+    ["a negative verdict", [row({ workflowStepId: "code-review", status: "failed" as const })], "not-approved"],
+    ["an in-flight gate", [row({ workflowStepId: "code-review", status: "pending" as const })], "in-flight"],
+    ["a review skip with no audited waiver", [row({ workflowStepId: "code-review", status: "skipped" as const })], "unwaived-skip"],
+  ])(
+    "still refuses when %s exists — a gate that spoke is evidence a closure may not overrule",
+    (_label, rows, expectedState) => {
+      const evidence = resolveCompleteColumnGateEvidence({
+        ir: BUILTIN_CODING_WORKFLOW_IR,
+        task: taskWithClosure(rows as WorkflowStepResult[]),
+      });
+
+      expect(evidence.refuse).toBe(true);
+      expect(evidence.findings).toEqual([{ gateId: "code-review", lane: "pre-merge", state: expectedState }]);
+      // The honest half of the same measurement: the closure discharges the gate that is SILENT here
+      // (plan-review carries no row in these fixtures) while the gate that spoke keeps refusing.
+      // A card is closed by a closure only when NOTHING objected — never around one objection.
+      expect(evidence.closureDischargedGateIds).toEqual(["plan-review"]);
+    },
+  );
+
+  it("leaves approved evidence classifying exactly as before with a closure present", () => {
+    const evidence = resolveCompleteColumnGateEvidence({
+      ir: BUILTIN_CODING_WORKFLOW_IR,
+      task: taskWithClosure(approvedPreMerge as WorkflowStepResult[]),
+    });
+
+    expect(evidence).toMatchObject({ refuse: false, findings: [], requiredPreMergeGateCount: 2 });
+    expect(evidence.closureDischargedGateIds).toBeUndefined();
+  });
+
+  it("refuses a malformed record: no authorization reference discharges nothing", () => {
+    const unanchored = {
+      ...taskWith([]),
+      sourceMetadata: {
+        outsideWorkflowClosure: {
+          kind: "delivered-outside-workflow",
+          at: "2026-11-28T15:00:00.000Z",
+          reason: "trust me",
+          authorizedBy: { principal: "someone", actorKind: "agent" },
+          authorization: {},
+          proof: [],
+        },
+      },
+    };
+
+    const evidence = resolveCompleteColumnGateEvidence({ ir: BUILTIN_CODING_WORKFLOW_IR, task: unanchored });
+    expect(evidence.refuse).toBe(true);
+    expect(evidence.findings.every((finding) => finding.state === "missing")).toBe(true);
+  });
+
+  it("keeps the RUFU-406 default closed when no record is present", () => {
+    expect(resolveCompleteColumnGateEvidence({ ir: BUILTIN_CODING_WORKFLOW_IR, task: taskWith([]) }).refuse).toBe(true);
+  });
+});
