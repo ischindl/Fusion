@@ -151,7 +151,13 @@ function stalledCard(id: string, overrides: Partial<Task> = {}): Task {
  * sweep read (a copy would let a swallowed patch look like a refusal).
  */
 function sweepStore(task: Task, options: { logEntryOnce?: boolean } = {}) {
-  const messageStore = { sendMessageOnce: vi.fn(async () => ({ appended: true })) };
+  /*
+  FNXC:MailboxNoticeOutcome 2026-11-27-22:20 (RUFU-408):
+  The fake used to answer `{ appended: true }`, which said nothing about whether a row was created. RUFU-408
+  made that question the helper's whole return value, so an unanswered fake now honestly reports `deduped`
+  even though this fixture means "the notice row was written". Say what a real store says.
+  */
+  const messageStore = { sendMessageOnce: vi.fn(async () => ({ message: {} as never, inserted: true })) };
   const store: Record<string, unknown> = Object.assign(new EventEmitter(), {
     messageStore,
     getSettings: vi.fn(async () => ({ autoMerge: true, globalPause: false, enginePaused: false })),
@@ -232,7 +238,7 @@ function expectRefusalSurfaces(store: any, task: Task, arm: string, noAttemptPar
     code: "completed-review-status-none",
     noAttemptParkCount,
     limit: STALL_PARK_NO_ATTEMPT_PARK_LIMIT,
-    notice: "delivered",
+    notice: "inserted",
     source: "self-healing",
   }));
   // ids / counts / fixed enums only: a closed key set is what keeps refusal prose out of the row.

@@ -541,7 +541,9 @@ describe("convergence-escalated review park (RUFU-371)", () => {
     const row = (h.recordRunAuditEvent.mock.calls as unknown as Array<[{ metadata?: Record<string, unknown> }]>)
       .map(([event]) => event.metadata)
       .find((metadata) => metadata?.reasonKey === "stall:merge-blocker");
-    expect(row).toMatchObject({ outcome: "unavailable", notice: "delivered" });
+    // FNXC:MailboxNoticeOutcome 2026-11-06-09:34 (RUFU-408): the harness fake reports a fresh insert, so
+    // the row records `inserted`; the retired value was `delivered`, which said the same thing either way.
+    expect(row).toMatchObject({ outcome: "unavailable", notice: "inserted" });
     // Three days old, not one second: the age is usable for ranking again.
     expect(Number(row?.stallAgeMs)).toBeGreaterThan(71 * 60 * 60 * 1000);
     await h.service.stop();

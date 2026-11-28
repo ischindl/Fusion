@@ -22,6 +22,7 @@ import { MERGE_BOUNDARY_RECOVERY_VALUE, MERGE_BOUNDARY_UNPROVEN_VALUE } from "..
 import { emitMergeBoundaryUnprovenParked } from "./emit-merge-boundary-unproven-audit.js";
 import type { MergeBoundaryRecoveryEvidence, WorkflowMergeBoundaryResult } from "./workflow-merge-boundary.js";
 import { AUTO_MERGE_RETRY_REJECTED_PREFIX } from "../merge/stale-content-park.js";
+import { isUnreachablePostMergeGateReason } from "../merge/auto-merge-finalization.js";
 /*
 FNXC:MergeWaitRefusal 2026-11-27-11:52: the wait-class deferral arm below, and the leaf that owns the
 refusal literals it matches on.
@@ -506,6 +507,56 @@ export async function routeGraphMergeFailureToRetry(
           nodeId: failedNode,
           source: "merge-retry",
           outcome: "deferred",
+        },
+      });
+      await persistTokenUsageBestEffort(deps.persistTokenUsage, live.id);
+      return true;
+    }
+
+    /*
+    FNXC:UnreachableGateNoticeBounded 2026-11-06-10:15 (RUFU-408):
+    A post-merge gate that CANNOT be re-seeded is a human decision, not a merge attempt that failed. RUFU-370
+    appended its bracketed terminal marker (`POST_MERGE_GATE_UNREACHABLE_MARKER`, owned by
+    `merge/auto-merge-finalization.ts`) precisely so this seam could tell the two apart, but the marker was
+    never consumed here, so a terminal refusal fell through to the GDPR-053 park:
+    `AUTO_MERGE_RETRY_REJECTED:` + `status:"failed"` after retrying a refusal whose inputs cannot change.
+    SANE-452 was found in exactly that state - merge confirmed and landed, `in-review` / `failed`, with the
+    refusal restating every ~28 s.
+
+    Same deferral contract as the RUFU-276 not-run arm above, for the same reason: writing no
+    `status`/`error` and spending no retry budget keeps the card review-lane and status-null, where the
+    review-stall/wedge authority still counts it as a stalled wait and an operator's bypass or workflow fix
+    can act on it. A terminal park is invisible to both - the recovery candidate filter requires
+    `status != failed`, so the card becomes unrepairable by the very act of parking it.
+
+    Same telemetry shape as that arm too, deliberately: one row on the existing `task:merge-unrun-gate-
+    retry-deferred` type under a distinct fixed `outcome`, through the FN-9175 bounded seam, ids and fixed
+    enums only. A deferral that writes no row anywhere is the unanswerable "why did auto-merge stop?" question
+    RUFU-276 was filed about; the refusal sentence stays out of the row and lives on the card's History line.
+    */
+    if (isUnreachablePostMergeGateReason(reason)) {
+      try {
+        await deps.store.logEntry(
+          live.id,
+          `Bounded auto-merge retry deferred: the required post-merge evidence gate cannot be re-seeded (${reason}). No terminal park is written and no retry budget is spent; this card needs an operator decision - bypass the gate or give the workflow a post-merge node that can run.`,
+          undefined,
+          deps.getRunContextFor(live.id),
+        );
+      } catch {
+        // best-effort telemetry; writing no task-row state is the whole point of this branch.
+      }
+      await emitBoundedRunAudit(deps.store, {
+        taskId: live.id,
+        agentId: "executor",
+        runId: deps.getRunContextFor(live.id)?.runId ?? generateSyntheticRunId("merge-unrun-gate-retry-deferred", live.id),
+        domain: "database",
+        mutationType: "task:merge-unrun-gate-retry-deferred",
+        target: live.id,
+        metadata: {
+          taskId: live.id,
+          nodeId: failedNode,
+          source: "merge-retry",
+          outcome: "post-merge-gate-unreachable",
         },
       });
       await persistTokenUsageBestEffort(deps.persistTokenUsage, live.id);

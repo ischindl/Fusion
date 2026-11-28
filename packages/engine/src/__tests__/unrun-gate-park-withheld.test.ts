@@ -329,7 +329,15 @@ describe("withheld never-ran gate repair — mailbox notice", () => {
     expect(input.content).toContain("active-continuation");
     // The notice body carries the park's durable age, never the blocker sentence.
     expect(input.content).toContain("park waiting");
-    expect(auditRows(store, UNRUN_GATE_PARK_NO_ACTION_EVENT)[0]!.metadata).toEqual(expect.objectContaining({ notice: "delivered" }));
+    /*
+    FNXC:MailboxNoticeOutcome 2026-11-06-09:34 (RUFU-408):
+    `inserted` is what this fake reports: it answers the same `inserted: true` on every call, so the row
+    honestly records "this pass created a message row". The durable collapse this test is actually about is
+    proven by the identical idempotency key asserted above, which is where the real store dedupes; a
+    key-aware fake here would duplicate the store's own behaviour into a harness. The retired value was
+    `delivered`, which could not tell a fresh write from a suppressed repeat at all.
+    */
+    expect(auditRows(store, UNRUN_GATE_PARK_NO_ACTION_EVENT)[0]!.metadata).toEqual(expect.objectContaining({ notice: "inserted" }));
 
     // A later window is a new episode for the operator: a fresh key, so the notice re-announces.
     vi.advanceTimersByTime(WEDGE_RENOTIFY_COOLDOWN_MS + 60_000);

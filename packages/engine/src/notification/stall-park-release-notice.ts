@@ -32,7 +32,7 @@ import {
   type MessageStore,
   type Task,
 } from "@fusion/core";
-import { deliverMailboxMessageOnce } from "./mailbox-delivery.js";
+import { deliverMailboxMessageOnce, type MailboxNoticeOutcome } from "./mailbox-delivery.js";
 import { resolveStallParkAgeMs } from "./review-escalation-notice.js";
 
 /**
@@ -123,11 +123,22 @@ export function stallParkReleaseLogLine(input: {
     + `retry it to re-arm one automatic release.`;
 }
 
+/*
+FNXC:MailboxNoticeOutcome 2026-11-27-22:20 (RUFU-408):
+This signature arrived on `main` (RUFU-877) restating `"delivered" | "unavailable"` as its own literal union
+AFTER RUFU-408 had retired that value from the shared helper, so it typechecked against a copy of a contract
+the helper no longer implements. It now names the exported `MailboxNoticeOutcome`, which is the whole point of
+exporting the union: a consumer added later cannot silently keep a stale private copy of the vocabulary.
+The arm's own behaviour is unchanged — an absent, throwing, or stalled mailbox still cannot change the
+withheld decision, and the caller records this value in the same audit row as the refusal.
+*/
 /**
  * Deliver one operator notice for a withheld stall-park release.
  *
- * Returns only `delivered` / `unavailable`: an absent, throwing, or stalled mailbox cannot change the arm's
- * decision, and the caller records the returned value in the same audit row as the refusal.
+ * Returns a `MailboxNoticeOutcome`: `inserted` when this pass created the mailbox row, `deduped` when the
+ * window's idempotency key suppressed it, `unavailable` when the mailbox is absent, throwing, or stalled.
+ * None of the three can change the arm's decision; the caller records the value in the same audit row as
+ * the refusal, so the row states honestly whether a hand-off happened on this pass.
  */
 export async function notifyStallParkReleaseWithheld(input: {
   messageStore?: Pick<MessageStore, "sendMessageOnce"> | null;
@@ -140,7 +151,7 @@ export async function notifyStallParkReleaseWithheld(input: {
   withheldAgeMs?: number;
   now?: number;
   timeoutMs?: number;
-}): Promise<"delivered" | "unavailable"> {
+}): Promise<MailboxNoticeOutcome> {
   const now = input.now ?? Date.now();
   return deliverMailboxMessageOnce(
     input.messageStore ?? undefined,

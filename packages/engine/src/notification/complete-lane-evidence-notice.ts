@@ -78,6 +78,20 @@ export function createCompleteLaneEvidenceNoticeSender(
       },
       completeLaneEvidenceNoticeKey(finding, dayBucket),
     );
-    return outcome === "delivered";
+    /*
+    FNXC:MailboxNoticeOutcome 2026-11-24-20:24 (RUFU-408):
+    This line read `outcome === "delivered"`, the value RUFU-408 retired from `deliverMailboxMessageOnce`.
+    It is the sixth consumer of that helper and the one the task's own surface enumeration missed, so nothing
+    in the spec pointed here: the comparison became type-unchecked nonsense (TS2367 — no overlap) and, had it
+    been widened rather than rejected, the sender would have answered `false` on EVERY pass, including the one
+    that genuinely wrote the row. The retired value is exactly the hazard RUFU-408 removed: a vocabulary a
+    caller could keep comparing to after it stopped meaning anything.
+
+    The boolean this factory owes its caller is "is an operator-visible notice row on the mailbox for this
+    finding", which two of the three new values satisfy: `inserted` (this pass wrote it) and `deduped` (an
+    earlier pass in this day-keyed window wrote it and the idempotency key kept it there). Only `unavailable`
+    means nobody can see it, which is why it is the sole false answer.
+    */
+    return outcome !== "unavailable";
   };
 }

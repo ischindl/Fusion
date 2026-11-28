@@ -24,7 +24,14 @@ import {
   type SharedPgTaskStoreHarness,
 } from "../../../core/src/__test-utils__/pg-test-harness.js";
 import type { Task, WorkflowStepResult } from "@fusion/core";
-import { MessageStore, type PostMergeEvidenceContract } from "@fusion/core";
+/*
+FNXC:MailboxNoticeOutcome 2026-11-24-20:24 (RUFU-408):
+`DASHBOARD_USER_ID` was referenced below but never imported, so this file's one real-mailbox assertion died with
+`ReferenceError` on every run, `main` included, and `packages/engine/tsconfig.json` excludes `src/__tests__/**`
+so no typecheck ever saw it. That assertion is the only proof that RUFU-349's mailbox half can fire at all, and
+RUFU-408 changed the sender it exercises, so the import is repaired rather than the coverage left dead.
+*/
+import { DASHBOARD_USER_ID, MessageStore, type PostMergeEvidenceContract } from "@fusion/core";
 import {
   COMPLETE_LANE_EVIDENCE_FINDING_EVENT,
   COMPLETE_LANE_EVIDENCE_METADATA_KEY,

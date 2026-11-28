@@ -46,7 +46,7 @@ import {
   readPostMergeEvidenceRefusalEpisode,
   type PostMergeEvidenceRefusalEpisode,
 } from "@fusion/core";
-import { deliverMailboxMessageOnce } from "../notification/mailbox-delivery.js";
+import { deliverMailboxMessageOnce, type MailboxNoticeOutcome } from "../notification/mailbox-delivery.js";
 import { emitBoundedRunAudit } from "../util/emit-bounded-run-audit.js";
 import { createRunAuditor, generateSyntheticRunId, type DatabaseMutationType, type RunAuditor } from "../util/run-audit.js";
 import { cleanupLandedTaskWorktree } from "./post-landing-worktree-cleanup.js";
@@ -258,6 +258,20 @@ function buildMismatchMetadata(task: Task, reason: string): Record<string, unkno
 const POST_MERGE_GATE_NOTICE_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 
 /**
+ * The bracketed terminal marker's opening, single-sourced so the producer below and every consumer that has
+ * to recognise a terminal refusal classify it from ONE string rather than re-typing a sentence fragment.
+ * Declared as the full opening bracket (not the bare words) so a consumer cannot match the phrase inside an
+ * unrelated sentence and call it terminal.
+ *
+ * FNXC:UnreachableGateNoticeBounded 2026-11-06-10:15 (RUFU-408):
+ * RUFU-370 authored this suffix so the retry router could tell "deferred, try again" from "this seam can
+ * never produce the evidence", but the router never consumed it: a terminal refusal still reached
+ * `route-graph-merge-failure-to-retry.ts` as an ordinary rejection and spent `mergeRetries` before parking
+ * `AUTO_MERGE_RETRY_REJECTED:` + `status:"failed"` - the shape SANE-452 was found in.
+ */
+export const POST_MERGE_GATE_UNREACHABLE_MARKER = "[post-merge gate unreachable: ";
+
+/**
  * The blocker sentence plus the machine-readable terminal marker. The suffix is what lets the merge-retry
  * router and an operator tell "deferred, try again" from "this seam can never produce the evidence" —
  * RUFU-370's whole point is that the two used to be one indistinguishable warn line.
@@ -266,7 +280,21 @@ export function unreachablePostMergeGateReason(
   evidenceBlocker: string,
   refusal: PostMergeGateReseedReason,
 ): string {
-  return `${evidenceBlocker} [post-merge gate unreachable: ${refusal}]`;
+  return `${evidenceBlocker} ${POST_MERGE_GATE_UNREACHABLE_MARKER}${refusal}]`;
+}
+
+/*
+FNXC:UnreachableGateNoticeBounded 2026-11-06-10:15 (RUFU-408):
+Wrap-aware (`includes`, not `startsWith`) for the same reason core's `isPreMergeStepsNotRunRefusal` is:
+by the time this sentence reaches a consumer it is usually embedded - `AiMergeFinalizationBlockedError`
+prefixes it with `AI merge finalization blocked for <id>: `, the merge queue re-emits it as an
+`error`/`reason` field, and a terminal park prefixes it with `AUTO_MERGE_RETRY_REJECTED: `. One
+predicate, so the router's deferral and any later park classifier can never disagree about which
+class a refusal is.
+*/
+/** True when a blocker, rejection, or parked error reports a post-merge gate that can never be re-seeded. */
+export function isUnreachablePostMergeGateReason(refusal: string | null | undefined): boolean {
+  return typeof refusal === "string" && refusal.includes(POST_MERGE_GATE_UNREACHABLE_MARKER);
 }
 
 export function unreachablePostMergeGateNoticeKey(
@@ -279,6 +307,47 @@ export function unreachablePostMergeGateNoticeKey(
   return `system:unrun-post-merge-gate:${taskId}:${gateId ?? "unknown"}:${refusal}:${bucket}`;
 }
 
+/*
+FNXC:UnreachableGateNoticeBounded 2026-11-06-09:34 (RUFU-408):
+RUFU-370's block above claimed "one operator-visible notice per (task, gate, refusal) per cooldown window".
+Only HALF of that was true. The MAILBOX row deduped, but the run-audit row and the deferred sentence were
+emitted unconditionally on every auto-merge pass, and every one of them still reported `notice: delivered`, so
+SANE-452 wrote a fresh `task:auto-merge-finalize-post-merge-gate-unreachable` row about every 28 seconds from
+12:07 onward with nothing changing between rows. The bound could not be written before RUFU-408 because the
+helper could not tell a fresh insert from a suppressed repeat; it can be written now.
+
+`recorded` is the answer to "did THIS pass create a new operator-visible record?":
+- `inserted` — yes, the mailbox row is new.
+- `deduped` — no, and the durable idempotency key is what keeps it no across restarts, so this class needs no
+  process-local memory at all.
+- `unavailable` — nothing can be delivered durably, so the only record this pass can add is the audit row
+  itself. Bounded by the SHIPPED refusal authority (`shouldRecordFinalizationRefusal` in
+  `finalization-refusal-notice.ts`), over the mutation type this refusal already owns in
+  `BOUNDED_REFUSAL_TYPES` — the same guard shape `recordFinalizationAudit` in this file applies, so this class
+  grows no suppression map of its own and inherits `clearFinalizationNotice`'s audit-keyspace reset for free.
+  The signature is the notice key, which already embeds the card, the gate, the refusal and the cooldown
+  bucket, so a rolled window is a different refusal state and announces again; a restart re-announces at
+  most once, which is what an in-process bound is allowed to claim.
+The audit row, the deferred sentence, and the operator handoff therefore all key off one verdict instead of
+each re-deriving its own bound, and the card stays countable as a stalled wait through the review-stall/wedge
+authority — bounding the repeat is what makes the surviving record mean something, never what hides the card.
+*/
+export interface UnreachablePostMergeGateNotice {
+  /** What the mailbox actually did with this pass's notice. */
+  notice: MailboxNoticeOutcome;
+  /** True only when this pass added a new operator-visible record; false on a suppressed repeat. */
+  recorded: boolean;
+}
+
+/*
+FNXC:UnreachableGateNoticeBounded 2026-11-28-03:20 (RUFU-408):
+Named once so the audit row and the bound it is gated by cannot disagree about which type they name. The
+string must stay identical to the member of `BOUNDED_REFUSAL_TYPES` in `finalization-refusal-notice.ts`, and
+`isBoundedFinalizationRefusal` below is what enforces that at run time: should the two ever drift, the guard
+fails toward re-announcing (loud) rather than toward never recording the refusal (silent).
+*/
+export const UNREACHABLE_POST_MERGE_GATE_TYPE = "task:auto-merge-finalize-post-merge-gate-unreachable";
+
 export async function notifyUnreachablePostMergeGate(args: {
   store: TaskStore;
   messageStore?: Pick<MessageStore, "sendMessageOnce"> | null;
@@ -290,8 +359,9 @@ export async function notifyUnreachablePostMergeGate(args: {
   now?: number;
   /** Bound on the optional mailbox write; forwarded to `deliverMailboxMessageOnce`. */
   timeoutMs?: number;
-}): Promise<"delivered" | "unavailable"> {
+}): Promise<UnreachablePostMergeGateNotice> {
   const now = args.now ?? Date.now();
+  const noticeKey = unreachablePostMergeGateNoticeKey(args.taskId, args.gateId, args.refusal, now);
   const sentence = `Auto-merge cannot finish ${args.taskId}: ${args.evidenceBlocker}, and the post-merge gate `
     + `cannot be re-seeded (${args.refusal}). The landed work is preserved — this card needs a human decision, `
     + `either an operator bypass of the gate or a workflow whose post-merge node can run.`;
@@ -311,25 +381,39 @@ export async function notifyUnreachablePostMergeGate(args: {
         refusal: args.refusal,
       },
     },
-    unreachablePostMergeGateNoticeKey(args.taskId, args.gateId, args.refusal, now),
+    noticeKey,
     args.timeoutMs,
   );
-  // Best-effort telemetry must never become a finalization dependency (FN-9175).
-  await emitBoundedRunAudit(args.store, {
-    taskId: args.taskId,
-    agentId: "merger",
-    runId: generateSyntheticRunId("auto-merge-finalize", args.taskId),
-    domain: "database",
-    mutationType: "task:auto-merge-finalize-post-merge-gate-unreachable" as DatabaseMutationType,
-    target: args.taskId,
-    metadata: {
+  /*
+  The notice key is the identity of the announcement (card + gate + refusal + cooldown bucket), so a
+  namespace prefix on the shared sighting map is all the discrimination this surface needs — no window
+  arithmetic, because a rolled bucket is a different key and therefore a genuinely new announcement.
+  */
+  const recorded = notice === "inserted"
+    || (notice === "unavailable"
+      // Same guard shape as `recordFinalizationAudit` in this file: only a refusal type the shipped
+      // authority classifies as bounded is bounded, and the signature is the notice key, so a rolled
+      // cooldown bucket is a different refusal state and is news again.
+      && isBoundedFinalizationRefusal(UNREACHABLE_POST_MERGE_GATE_TYPE)
+      && shouldRecordFinalizationRefusal(args.taskId, UNREACHABLE_POST_MERGE_GATE_TYPE, noticeKey));
+  if (recorded) {
+    // Best-effort telemetry must never become a finalization dependency (FN-9175).
+    await emitBoundedRunAudit(args.store, {
       taskId: args.taskId,
-      workflowStepId: args.gateId ?? null,
-      refusal: args.refusal,
-      notice,
-    },
-  });
-  return notice;
+      agentId: "merger",
+      runId: generateSyntheticRunId("auto-merge-finalize", args.taskId),
+      domain: "database",
+      mutationType: UNREACHABLE_POST_MERGE_GATE_TYPE as DatabaseMutationType,
+      target: args.taskId,
+      metadata: {
+        taskId: args.taskId,
+        workflowStepId: args.gateId ?? null,
+        refusal: args.refusal,
+        notice,
+      },
+    });
+  }
+  return { notice, recorded };
 }
 
 /*
@@ -344,7 +428,14 @@ The sentence names the gate, the evidence state, the disposition this pass appli
 actually did. An arm that sends no message says so rather than implying a hand-off — a History line claiming
 a notice nobody sent is the same defect as a refusal nobody was told about.
 */
-type PostMergeEvidenceNoticeOutcome = "not-sent" | "delivered" | "unavailable";
+/*
+FNXC:MailboxNoticeOutcome 2026-11-06-09:34 (RUFU-408):
+This arm set used to name the helper's retired `delivered` value, which is why a suppressed repeat could be
+rendered as "was not sent (this refusal is still retryable)" — a false sentence on a card whose notice HAD
+been delivered earlier in the same window. The set now derives from the shared exported union so it cannot
+fall behind the helper again, and `not-sent` stays reserved for the transient arm that sends no message at all.
+*/
+type PostMergeEvidenceNoticeOutcome = "not-sent" | MailboxNoticeOutcome;
 
 async function announcePostMergeEvidenceRefusal(
   store: TaskStore,
@@ -362,7 +453,15 @@ async function announcePostMergeEvidenceRefusal(
 
 /** What the mailbox actually did, in words a card reader can act on. */
 function describePostMergeEvidenceNotice(notification: PostMergeEvidenceNoticeOutcome): string {
-  if (notification === "delivered") return "was delivered to the operator mailbox";
+  if (notification === "inserted") return "was delivered to the operator mailbox";
+  /*
+  FNXC:MailboxNoticeOutcome 2026-11-06-09:34 (RUFU-408):
+  A deduped pass must claim neither a new hand-off (there was none) nor silence (there was one, earlier in
+  this window). Both previous renderings were wrong: the collapsed value routed a suppressed repeat into the
+  `not-sent` sentence below, so the card asserted the operator was never told about a refusal they had already
+  been told about.
+  */
+  if (notification === "deduped") return "was already delivered earlier in this notification window (no new message was written)";
   if (notification === "unavailable") return "could not be delivered (no mailbox store wired)";
   return "was not sent (this refusal is still retryable)";
 }
@@ -609,7 +708,7 @@ export async function finalizeProvenAutoMergeTask({
     // pending-evidence arm keys its episode by the same gate/state pair, so one read answers both.
     const owedGate = postMergeGateStatuses?.find((status) => status.state !== "not-applicable");
     if (reseed.outcome !== "seeded" && isTerminalPostMergeReseedRefusal(reseed.reason)) {
-      const notice = await notifyUnreachablePostMergeGate({
+      const handoff = await notifyUnreachablePostMergeGate({
         store,
         messageStore,
         taskId,
@@ -617,14 +716,33 @@ export async function finalizeProvenAutoMergeTask({
         refusal: reseed.reason,
         evidenceBlocker,
       });
-      await log?.(`Auto-merge finalization deferred for ${taskId}: ${evidenceBlocker}`
-        + ` [post-merge gate reseed: ${reseed.reason}; operator handoff: ${notice}]`);
+      /*
+      FNXC:UnreachableGateNoticeBounded 2026-11-06-09:34 (RUFU-408):
+      One sentence per announcement, not one per pass. Be exact about what this bounds: for the
+      merge-confirmed fast-path caller this callback is `runtimeLog.warn` (`project-engine.ts`), i.e. the ENGINE
+      log, and it never reaches the card - so the deliverable here is one engine-log line per cooldown window
+      instead of one every ~28 s. The per-task card log is bounded by `noteFinalizationPass` plus
+      `logDiagnosticOnce` and by `logPostMergeEvidenceOnce` below, not by this callback.
+      */
+      if (handoff.recorded) {
+        await log?.(`Auto-merge finalization deferred for ${taskId}: ${evidenceBlocker}`
+          + ` [post-merge gate reseed: ${reseed.reason}; operator handoff: ${handoff.notice}]`);
+      }
       /*
       FNXC:PostMergeEvidenceRefusalEpisode 2026-11-02-18:16 (RUFU-450, Step 5):
       This arm already tells the operator, but it told them on the mailbox while the CARD kept only a merged
       engine-log sentence. The card's own History now names this card by its own id — never a summary that
       lets one card's name stand for four separate observations — states the git/producer observation that
       produced the exemption decision, and repeats the notification outcome the mailbox actually returned.
+      */
+      /*
+      FNXC:UnreachableGateNoticeBounded 2026-11-06-09:34 (RUFU-408):
+      The dedupe key used to end `:${notice}`, so the identity of a refusal episode was partly decided by what
+      the mailbox did THIS pass. One unchanged refusal therefore wrote TWO durable History rows the moment the
+      vocabulary distinguished `inserted` from `deduped` - the first pass under one key, every later pass under
+      another - which is the opposite of the one-row-per-refusal this arm exists to guarantee. The episode's
+      identity is the refusal: gate + terminal + reason. The notice stays in the SENTENCE, where it describes
+      this pass, and out of the KEY, where it must not.
       */
       await logPostMergeEvidenceOnce(
         store,
@@ -634,8 +752,8 @@ export async function finalizeProvenAutoMergeTask({
         + `${producerSurface?.surface ?? "unreadable"}, landing `
         + `${producerSurface?.mergeConfirmed ? "confirmed" : "unconfirmed"}, producer `
         + `${producerSurface?.producerCanRun === false ? "cannot run" : producerSurface?.producerCanRun === true ? "can still run" : "not measured"}; `
-        + `operator notification ${describePostMergeEvidenceNotice(notice)}. ${evidenceBlocker}`,
-        `post-merge-evidence-refusal:${reseed.workflowStepId ?? "gate"}:terminal:${reseed.reason}:${notice}`,
+        + `operator notification ${describePostMergeEvidenceNotice(handoff.notice)}. ${evidenceBlocker}`,
+        `post-merge-evidence-refusal:${reseed.workflowStepId ?? "gate"}:terminal:${reseed.reason}`,
       );
       return {
         outcome: "blocked",

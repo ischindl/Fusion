@@ -28,10 +28,21 @@ function fakes() {
     },
   };
   const keys: string[] = [];
+  /*
+  FNXC:MailboxNoticeOutcome 2026-11-06-09:34 (RUFU-408):
+  This fixture said `inserted: keys.length === 1`, i.e. only the first call in the whole test could ever
+  report a fresh write. A real store dedupes PER IDEMPOTENCY KEY, so after the cooldown bucket rolled and
+  produced a genuinely new key, the honest answer is a fresh insert - and the previous shape made the
+  third call indistinguishable from a suppressed repeat. Model the real per-key conflict-ignored insert
+  so the returned vocabulary can be trusted to mean what the store meant.
+  */
+  const seenKeys = new Set<string>();
   const messageStore = {
     sendMessageOnce: vi.fn((input: { content: string }, key: string) => {
       keys.push(key);
-      return Promise.resolve({ message: {} as never, inserted: keys.length === 1 });
+      const alreadySeen = seenKeys.has(key);
+      seenKeys.add(key);
+      return Promise.resolve({ message: {} as never, inserted: !alreadySeen });
     }),
   };
   return {
@@ -98,7 +109,15 @@ describe("operator notice for an escalation the wedge service cannot represent",
       store, messageStore, task: escalated, stallCode: "merge-blocker", stallAgeMs: 80 * HOUR, now: NOW + 8 * HOUR,
     });
 
-    expect([first, repeat, later]).toEqual(["delivered", "delivered", "delivered"]);
+    /*
+    FNXC:MailboxNoticeOutcome 2026-11-06-09:34 (RUFU-408):
+    This triple previously read `["delivered", "delivered", "delivered"]`, which asserted nothing about the
+    collapse the test's own name promises, because the helper answered the same word for a fresh write and
+    a suppressed duplicate. Each arm now states its own truth: a fresh hand-off, a suppressed repeat inside
+    the window, and a fresh hand-off again once the bucket rolled. The key-set assertions below stay as the
+    durable proof that the collapse happens in the store, not in the caller.
+    */
+    expect([first, repeat, later]).toEqual(["inserted", "deduped", "inserted"]);
     expect(new Set(keys).size).toBe(2);
     expect(keys[0]).toContain("system:review-convergence-escalation:RUFU-281:3:");
     expect(reviewEscalationNoticeKey("RUFU-281", 3, NOW)).not.toBe(reviewEscalationNoticeKey("RUFU-281", 3, NOW + 7 * HOUR));

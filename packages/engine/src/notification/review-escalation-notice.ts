@@ -19,7 +19,7 @@ It changes no lifecycle, no verdict, and no column. A missing, throwing, or stal
 sweep: `deliverMailboxMessageOnce` bounds it and reports `unavailable`, which is recorded rather than raised.
 */
 import { DASHBOARD_USER_ID, type MessageStore, type Task } from "@fusion/core";
-import { deliverMailboxMessageOnce } from "./mailbox-delivery.js";
+import { deliverMailboxMessageOnce, type MailboxNoticeOutcome } from "./mailbox-delivery.js";
 import { emitBoundedRunAudit } from "../util/emit-bounded-run-audit.js";
 import type { TaskStore } from "@fusion/core";
 
@@ -78,7 +78,7 @@ export async function notifyReviewEscalationUnreachable(input: {
   stallAgeMs?: number;
   now?: number;
   timeoutMs?: number;
-}): Promise<"delivered" | "unavailable"> {
+}): Promise<MailboxNoticeOutcome> {
   const now = input.now ?? Date.now();
   const stage = input.task.reviewConvergenceStage ?? REVIEW_CONVERGENCE_HUMAN_STAGE;
   const ageHours = typeof input.stallAgeMs === "number" ? Math.floor(input.stallAgeMs / (60 * 60 * 1000)) : undefined;

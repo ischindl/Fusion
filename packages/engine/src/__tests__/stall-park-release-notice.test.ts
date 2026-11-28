@@ -146,16 +146,27 @@ describe("stall-park release withheld notice", () => {
 
     it("delivers once per window, with ids and counts only in the metadata", async () => {
       const calls: Array<{ input: Record<string, unknown>; key: string }> = [];
+      /*
+      FNXC:MailboxNoticeOutcome 2026-11-27-22:20 (RUFU-408):
+      Model the real per-key conflict-ignored insert. A store that answers nothing used to be enough,
+      because the helper reported the same value either way; now `inserted` is the answer the helper
+      forwards, so the fake has to say what a real store would say — a new idempotency key is a fresh
+      row, a repeated key is a suppressed one.
+      */
+      const seenKeys = new Set<string>();
       const store = {
         sendMessageOnce: vi.fn(async (input: Record<string, unknown>, key: string) => {
           calls.push({ input, key });
-          return { id: `MSG-${calls.length}` };
+          const inserted = !seenKeys.has(key);
+          seenKeys.add(key);
+          return { message: { id: `MSG-${calls.length}` } as never, inserted };
         }),
       } as unknown as Pick<MessageStore, "sendMessageOnce">;
       const now = Date.parse("2026-11-23T12:00:00.000Z");
 
-      await expect(notifyStallParkReleaseWithheld({ ...args, messageStore: store, now })).resolves.toBe("delivered");
-      await expect(notifyStallParkReleaseWithheld({ ...args, messageStore: store, now: now + HOUR })).resolves.toBe("delivered");
+      // The first pass in a window created the row; the second, same-window pass was suppressed.
+      await expect(notifyStallParkReleaseWithheld({ ...args, messageStore: store, now })).resolves.toBe("inserted");
+      await expect(notifyStallParkReleaseWithheld({ ...args, messageStore: store, now: now + HOUR })).resolves.toBe("deduped");
 
       expect(calls).toHaveLength(2);
       expect(calls[0]!.key).toBe(stallParkReleaseNoticeKey("RUFU-877", now));

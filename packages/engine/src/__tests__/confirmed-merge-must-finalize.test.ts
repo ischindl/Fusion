@@ -89,6 +89,49 @@ describe("FN-180 confirmed merge must finalize", () => {
     expect(task.column).toBe("done");
   });
 
+  /*
+  FNXC:PostMergeGateDeliveryShape 2026-11-06-10:40 (RUFU-408):
+  Pins the shipped completion half against the EXACT row shape the SANE-452 report carried, not a cleaner
+  fixture. That card was not merely blocked: it sat `in-review` with `status:"failed"` and an `error` holding a
+  transient pool/lock failure (`Failed query: select "next_id" ... from "project"."config" where project_id=$1`)
+  that succeeds when run by hand, i.e. a stale terminal badge from an unrelated episode, while its merge was
+  confirmed and its work had landed. The delivery-shape exemption (RUFU-429/430) must clear the card THROUGH
+  that stale badge on the FIRST pass - a card that needs a human to null the error first is the loop this task
+  is about, just one badge deeper. Pinned with zero new mechanism: this is a regression guard, so a future
+  change that makes finalization refuse a non-null `status` here must fail this test loudly.
+  */
+  it("finalizes the observed stuck shape: a workspace card carrying a stale failed status and error", async () => {
+    const task = {
+      id: "SANE-452",
+      column: "in-review",
+      status: "failed",
+      error: 'Failed query: select "next_id", "sequence_value" from "project"."config" where project_id=$1',
+      steps: [{ name: "implementation", status: "done" }],
+      enabledWorkflowSteps: ["post-merge-verification"],
+      workflowStepResults: [],
+      workspaceWorktrees: {
+        saneca: { path: "/repo/saneca/.fusion/worktrees/sane-452" },
+        "lager-manager": { path: "/repo/lager-manager/.fusion/worktrees/sane-452" },
+      },
+      mergeDetails: { mergeConfirmed: true, commitSha: "81fb15f" },
+    } as unknown as Task;
+    const store = makeStore(task);
+
+    const result = await finalizeProvenAutoMergeTask({
+      store,
+      taskId: task.id,
+      source: "workflow-graph-merge-finalize",
+      result: { task, mergeConfirmed: true, commitSha: "81fb15f" } as never,
+    });
+
+    // One pass, no operator in the loop: the stale badge does not hold the completion hostage.
+    expect(result.outcome).toBe("done");
+    expect(result.reason ?? "").not.toMatch(/post-merge gate unreachable|has not reported/);
+    expect(task.column).toBe("done");
+    // The completion must not launder itself through a NEW failure park on the way out.
+    expect(store.updateTask).not.toHaveBeenCalledWith(task.id, expect.objectContaining({ status: "failed" }));
+  });
+
   it("persists irreversible merge proof before deferring to an absent post-merge result", async () => {
     const task = {
       id: "FN-PM-proof-before-gate",

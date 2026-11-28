@@ -91,6 +91,8 @@ async function runRejectedRetryScenario(rejectionMessage: string, opts: { failLo
       return undefined;
     });
   }
+  // The shared executor mock has no audit sink; the deferral's telemetry must be observable here.
+  (store as unknown as { recordRunAuditEvent: ReturnType<typeof vi.fn> }).recordRunAuditEvent = vi.fn(async () => undefined);
   (store as any).updateTaskAtomic = vi.fn(async (id: string, reducer: (current: TaskDetail) => Partial<TaskDetail> | null, context: unknown) => {
     const patch = reducer(task);
     return patch ? store.updateTask(id, patch, context) : task;
@@ -121,6 +123,98 @@ describe("routeGraphMergeFailureToRetry — rejected merge requester", () => {
 
   it("defers a resultless pre-merge gate instead of terminally failing the card", async () => {
     const { store } = await runRejectedRetryScenario("Cannot merge FN-GDPR53-T: task has enabled pre-merge workflow steps that never ran");
+    expect(store.updateTask.mock.calls.some((call: unknown[]) => (call[1] as any)?.status === "failed")).toBe(false);
+  });
+
+  /*
+  FNXC:UnreachableGateNoticeBounded 2026-11-06-10:15 (RUFU-408):
+  A post-merge gate the engine itself reports as un-reseedable is a human decision, not a failed merge
+  attempt. RUFU-370 wrote the `[post-merge gate unreachable: <refusal>]` marker so this seam could tell the
+  two apart and never read it, so SANE-452 - merge CONFIRMED and landed - was parked `in-review` /
+  `status:"failed"` with `AUTO_MERGE_RETRY_REJECTED:`, a state every repair lane requires `status != failed`
+  to even look at. Asserted on both rejection surfaces the RUFU-276 arm names: the thrown refusal and the
+  queue's fulfilled-but-not-admitted `error` string.
+  */
+  const UNREACHABLE_REJECTION = "AI merge finalization blocked for FN-GDPR53-T: required post-merge evidence gate 'post-merge-verification' has not reported [post-merge gate unreachable: workspace]";
+
+  it("defers a terminal unreachable post-merge gate instead of terminally failing the card", async () => {
+    const { store, mergeRequester } = await runRejectedRetryScenario(UNREACHABLE_REJECTION);
+
+    expect(mergeRequester).toHaveBeenCalledTimes(1);
+    // No terminal park: the card stays review-lane and status-null where a bypass can act on it.
+    expect(store.updateTask.mock.calls.some((call: unknown[]) => (call[1] as any)?.status === "failed")).toBe(false);
+    // And no retry is spent on a refusal whose inputs cannot change.
+    expect(store.updateTask.mock.calls.some((call: unknown[]) => (call[1] as any)?.mergeRetries != null)).toBe(false);
+    const logText = store.logEntry.mock.calls.map((call: unknown[]) => call[1]).join("\n");
+    expect(logText).toContain("Bounded auto-merge retry deferred: the required post-merge evidence gate cannot be re-seeded");
+    expect(logText).toContain("operator decision");
+    expect(logText).not.toContain("parking task for human intervention");
+  });
+
+  /*
+  FNXC:UnreachableGateNoticeBounded 2026-11-28-03:30 (RUFU-408):
+  The deferral needs the SAME telemetry shape as the RUFU-276 not-run arm beside it: a card that stopped
+  auto-merging with no row anywhere is the unanswerable "why did auto-merge stop?" question RUFU-276 was
+  filed about. Paired with the ordinary-refusal case below, because a deferral that also swallowed an
+  ordinary rejection would just be a seam that stopped trying.
+  */
+  it("records the deferral on the existing deferred-retry row and keeps the refusal sentence out of it", async () => {
+    const { store } = await runRejectedRetryScenario(UNREACHABLE_REJECTION);
+    const auditCalls: Array<{ mutationType: string; metadata: Record<string, unknown> }> = (store as unknown as {
+      recordRunAuditEvent: { mock: { calls: Array<[unknown]> } };
+    }).recordRunAuditEvent?.mock.calls.map(([row]) => row as { mutationType: string; metadata: Record<string, unknown> }) ?? [];
+
+    expect(auditCalls).toContainEqual(expect.objectContaining({
+      mutationType: "task:merge-unrun-gate-retry-deferred",
+      metadata: expect.objectContaining({
+        taskId: "FN-GDPR53-T",
+        source: "merge-retry",
+        outcome: "post-merge-gate-unreachable",
+      }),
+    }));
+    // ids and fixed enums only: the refusal sentence (which carries the gate id and marker) stays on the card.
+    const row = auditCalls.find((call) => call.mutationType === "task:merge-unrun-gate-retry-deferred");
+    expect(Object.keys(row!.metadata).sort()).toEqual(["nodeId", "outcome", "source", "taskId"]);
+    expect(JSON.stringify(row!.metadata)).not.toContain("post-merge gate unreachable");
+  });
+
+  it("still parks an ordinary refusal exactly as before", async () => {
+    const { store } = await runRejectedRetryScenario("merge refused: worktree is behind the default branch");
+
+    // The deferral arms upstream claim only their own classes: an ordinary rejection keeps the GDPR-053 park,
+    // and the retry-budget path stays owned by the bounded-retry router
+    // (`merge-retry-budget-exhaustion-parks.test.ts`, untouched).
+    const parkCall = store.updateTask.mock.calls.find((call: unknown[]) => (call[1] as any)?.status === "failed");
+    expect(parkCall).toBeTruthy();
+    expect(String((parkCall![1] as any).error)).toContain("AUTO_MERGE_RETRY_REJECTED:");
+    const logText = store.logEntry.mock.calls.map((call: unknown[]) => call[1]).join("\n");
+    expect(logText).toContain("parking task for human intervention");
+    expect(logText).not.toContain("cannot be re-seeded");
+  });
+
+  it("defers the unreachable marker arriving as a not-admitted queue result", async () => {
+    const task = makeTask(await mkdtemp(join(tmpdir(), "fusion-gdpr53-unreachable-wt-")));
+    const store = createMockStore();
+    (store as any).updateTaskAtomic = vi.fn(async (_id: string, reducer: (current: TaskDetail) => Partial<TaskDetail> | null, context: unknown) => {
+      const patch = reducer(task);
+      return patch ? store.updateTask(task.id, patch, context) : task;
+    });
+
+    const handled = await routeGraphMergeFailureToRetry({
+      store,
+      getRunContextFor: () => undefined,
+      // The queue refused, and it refused with the terminal marker in its `error` field.
+      mergeRequester: vi.fn(async () => ({ error: UNREACHABLE_REJECTION })),
+      ensureWorkflowMergeBoundaryTask: vi.fn(async () => ({ task })),
+      persistTokenUsage: vi.fn(),
+    }, task, {
+      disposition: "failed",
+      outcome: "failure",
+      visitedNodeIds: ["merge"],
+      context: {},
+    } as any, "merge-seam");
+
+    expect(handled).toBe(true);
     expect(store.updateTask.mock.calls.some((call: unknown[]) => (call[1] as any)?.status === "failed")).toBe(false);
   });
 

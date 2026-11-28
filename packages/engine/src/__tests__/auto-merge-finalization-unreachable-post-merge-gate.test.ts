@@ -14,8 +14,10 @@ pin the three things that separate a terminal refusal from a transient one, and 
 must exist once it is terminal. A negative proof at the bottom shows the pre-fix shape (one indistinguishable
 deferral reason) can no longer be produced.
 */
-import { describe, expect, it, vi } from "vitest";
-import type { MessageStore, TaskStore } from "@fusion/core";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { MessageStore, Task, TaskStore } from "@fusion/core";
+
+import { resetFinalizationNoticeState } from "../merge/finalization-refusal-notice.js";
 
 import {
   isTerminalPostMergeReseedRefusal,
@@ -25,6 +27,7 @@ import {
   notifyUnreachablePostMergeGate,
   unreachablePostMergeGateNoticeKey,
   unreachablePostMergeGateReason,
+  finalizeProvenAutoMergeTask,
 } from "../merge/auto-merge-finalization.js";
 
 const GATE_ID = "post-merge-verification";
@@ -52,7 +55,27 @@ function fakeMailbox() {
       return { message: {} as never, inserted: hit === 1 };
     }),
   };
-  return { messageStore: messageStore as unknown as Pick<MessageStore, "sendMessageOnce">, seen, calls };
+  // A mutable holder, not a getter: destructuring a getter freezes its value at destructure time.
+  const counts = { insertions: 0 };
+  const wrapped = {
+    sendMessageOnce: vi.fn(async (input: { content: string; metadata: Record<string, unknown> }, key: string) => {
+      const result = await messageStore.sendMessageOnce!(input, key);
+      if (result.inserted) counts.insertions += 1;
+      return result;
+    }),
+  } as unknown as Pick<MessageStore, "sendMessageOnce">;
+  return {
+    messageStore: wrapped,
+    seen,
+    calls,
+    /** How many passes actually CREATED a message row - the number that must stay at one per window. */
+    counts,
+  };
+}
+
+/** The announcement row this file is about, counted straight off the recording store. */
+function unreachableRows(auditEvents: Array<{ mutationType: string }>): Array<{ mutationType: string; metadata: Record<string, unknown> }> {
+  return auditEvents.filter((event) => event.mutationType === "task:auto-merge-finalize-post-merge-gate-unreachable");
 }
 
 describe("terminal vs transient post-merge reseed refusals (RUFU-370)", () => {
@@ -77,8 +100,19 @@ describe("terminal vs transient post-merge reseed refusals (RUFU-370)", () => {
 });
 
 describe("operator handoff for an unreachable post-merge gate", () => {
+  /*
+  FNXC:UnreachableGateNoticeBounded 2026-11-28-03:40 (RUFU-408):
+  The `unavailable` arm is bounded by the SHIPPED transition gate in `finalization-refusal-notice.ts`, which
+  is process-wide by design (one daemon-wide instance, keyed by card and refusal state). A case that inherits
+  an earlier case's bound can pass for the wrong reason, so every case here starts from a clean authority —
+  the same reset `repeat-refusal-audit-notice.test.ts` performs for the shipped class.
+  */
+  beforeEach(() => {
+    resetFinalizationNoticeState();
+  });
+
   it("delivers one operator artifact per (task, gate, refusal) window", async () => {
-    const { store } = fakeStore();
+    const { store, auditEvents } = fakeStore();
     const { messageStore, seen } = fakeMailbox();
     const now = Date.UTC(2026, 8, 28, 7, 0, 0);
 
@@ -90,8 +124,18 @@ describe("operator handoff for an unreachable post-merge gate", () => {
       now: now + HOUR,
     });
 
-    expect(first).toBe("delivered");
-    expect(repeat).toBe("delivered");
+    expect(first.notice).toBe("inserted");
+    expect(repeat.notice).toBe("deduped");
+    /*
+    FNXC:UnreachableGateNoticeBounded 2026-11-06-09:34 (RUFU-408):
+    The repeat pass created NO new operator record, so it must not add an audit row that says otherwise.
+    Before this, every pass wrote its own row while only the mailbox row deduped: measured on SANE-452, one
+    fresh row every ~28 s from 12:07 onward, each claiming `notice: delivered`.
+    */
+    expect(first.recorded).toBe(true);
+    expect(repeat.recorded).toBe(false);
+    expect(unreachableRows(auditEvents)).toHaveLength(1);
+    expect(unreachableRows(auditEvents)[0]?.metadata).toMatchObject({ notice: "inserted" });
     // Same window -> the same idempotency key, so the store collapses the repeat to one row.
     expect(seen.size).toBe(1);
     expect(messageStore.sendMessageOnce).toHaveBeenCalledTimes(2);
@@ -121,7 +165,9 @@ describe("operator handoff for an unreachable post-merge gate", () => {
       now: Date.UTC(2026, 8, 28, 7, 0, 0),
     });
 
-    expect(outcome).toBe("unavailable");
+    expect(outcome.notice).toBe("unavailable");
+    // No mailbox means the audit row IS the operator record, so the first pass must always write it.
+    expect(outcome.recorded).toBe(true);
     const row = auditEvents.find((event) => event.mutationType === "task:auto-merge-finalize-post-merge-gate-unreachable");
     expect(row?.metadata).toMatchObject({ taskId: "STAS-288", refusal: "workspace", notice: "unavailable" });
     // The audit row carries ids and fixed enums only — the blocker sentence stays out of run-audit.
@@ -137,7 +183,218 @@ describe("operator handoff for an unreachable post-merge gate", () => {
     await expect(notifyUnreachablePostMergeGate({
       store, messageStore: hanging, taskId: "SANE-452", gateId: GATE_ID, refusal: "workspace",
       evidenceBlocker: BLOCKER, timeoutMs: 5,
-    })).resolves.toBe("unavailable");
+    })).resolves.toMatchObject({ notice: "unavailable" });
+  });
+});
+
+/*
+FNXC:UnreachableGateNoticeBounded 2026-11-06-09:34 (RUFU-408):
+SYMPTOM VERIFICATION for the reporting half of the SANE-452 report. Reproduction: a card whose post-merge
+re-seed is refused TERMINALLY (here `unsupported-store`, a refusal that can never produce the row, on a
+non-workspace card) is finalised twice, the way the auto-merge sweep finalises a stuck card every pass. Before
+this change each pass re-emitted the audit row, re-claimed `notice: delivered`, re-warned the deferred sentence,
+and — because the notice value sat inside the History dedupe key — would have written a second durable History
+row the moment a repeat was recognisable as a repeat.
+
+Two windows govern two surfaces here and are deliberately not conflated: the mailbox/audit announcement is
+bounded by the 6 h notice bucket, while the card History row is bounded by `logPostMergeEvidenceOnce`'s own
+refresh floor. `logEntryOnce` is faked to honour that window the way the real store does, because a fixture
+that accepted every call would measure the fixture's amnesia rather than the lane's one-row guarantee.
+
+Task ids are unique per case: the History fallback's process-local map is shared across the whole file, so two
+cases naming one card would measure each other's bound; the notice bound itself is the shipped authority, which
+each describe resets in `beforeEach`.
+*/
+function finalizeHarness(task: Task, seed: { unsupported?: boolean; refusal?: string } = {}) {
+  const auditEvents: Array<{ mutationType: string; metadata: Record<string, unknown> }> = [];
+  const historyRows: Array<{ action: string; dedupeKey: string }> = [];
+  const historyKeys = new Map<string, number>();
+  const logLines: string[] = [];
+  const store = {
+    getTask: vi.fn(async () => task),
+    updateTask: vi.fn(async (_id: string, patch: Partial<Task>) => {
+      const { sourceMetadataPatch, ...rest } = patch as Partial<Task> & { sourceMetadataPatch?: Record<string, unknown> | null };
+      if (sourceMetadataPatch === null) task.sourceMetadata = undefined;
+      else if (sourceMetadataPatch !== undefined) task.sourceMetadata = { ...(task.sourceMetadata ?? {}), ...sourceMetadataPatch };
+      return Object.assign(task, rest);
+    }),
+    updateTaskAtomic: vi.fn(async (_id: string, update: (current: Task) => Partial<Task> | Promise<Partial<Task>>) => Object.assign(task, await update(task))),
+    moveTask: vi.fn(async (_id: string, column: string) => Object.assign(task, { column })),
+    logEntry: vi.fn(),
+    logEntryOnce: vi.fn(async (_id: string, input: { action: string; dedupeKey: string; windowMs: number }) => {
+      if (Date.now() - (historyKeys.get(input.dedupeKey) ?? 0) < input.windowMs) return false;
+      historyKeys.set(input.dedupeKey, Date.now());
+      historyRows.push({ action: input.action, dedupeKey: input.dedupeKey });
+      return true;
+    }),
+    recordRunAuditEvent: vi.fn((input: { mutationType: string; metadata: Record<string, unknown> }) => {
+      auditEvents.push({ mutationType: input.mutationType, metadata: input.metadata });
+    }),
+    getSettings: vi.fn(async () => ({})),
+    getTaskWorkflowSelection: vi.fn(() => ({ workflowId: "builtin:coding", stepIds: task.enabledWorkflowSteps ?? [] })),
+    getTaskWorkflowSelectionAsync: vi.fn(async () => ({ workflowId: "builtin:coding", stepIds: task.enabledWorkflowSteps ?? [] })),
+    getCompletionHandoffAcceptedMarker: vi.fn(async () => null),
+  } as unknown as TaskStore;
+  (store as unknown as { moveTaskIf: unknown }).moveTaskIf = vi.fn(
+    async (_id: string, column: string, predicate: (t: Task) => unknown) => {
+      if (!await predicate(task)) return { task, moved: false };
+      return { task: await (store as unknown as { moveTask: (id: string, c: string) => unknown }).moveTask(task.id, column), moved: true };
+    },
+  );
+  /*
+  The refusal comes from the seam, not from a stubbed verdict: `unsupported-store` is exactly what the seam
+  answers when the store has no idle-seed primitive, which is what makes the hand-off terminal. Supplying the
+  primitive instead lets a case ask for a transient refusal by name.
+  */
+  if (!seed.unsupported) {
+    (store as unknown as { listWorkflowWorkItemsForTask: unknown }).listWorkflowWorkItemsForTask = vi.fn(async () => []);
+    (store as unknown as { seedWorkspaceCodeReviewContinuationIfIdle: unknown }).seedWorkspaceCodeReviewContinuationIfIdle =
+      vi.fn(async () => ({ seeded: false, reason: seed.refusal ?? "active-continuation" }));
+  }
+  const run = (mail?: Pick<MessageStore, "sendMessageOnce">) => finalizeProvenAutoMergeTask({
+    store,
+    taskId: task.id,
+    source: "self-healing",
+    ...(mail ? { messageStore: mail } : {}),
+    result: { task, mergeConfirmed: true, commitSha: task.mergeDetails?.commitSha } as never,
+    log: (message: string) => { logLines.push(message); },
+  });
+  return { store, auditEvents, historyRows, logLines, run };
+}
+
+function refusedCard(id: string): Task {
+  return {
+    id,
+    column: "in-review",
+    autoMerge: true,
+    steps: [{ name: "implementation", status: "done" }],
+    enabledWorkflowSteps: [GATE_ID],
+    workflowStepResults: [],
+    mergeDetails: { mergeConfirmed: true, commitSha: "abc123" },
+  } as unknown as Task;
+}
+
+describe("the unreachable announcement is bounded per window, not per pass (RUFU-408)", () => {
+  // Same reason as above: the no-mailbox cases measure the shipped authority, so they own a clean one.
+  beforeEach(() => {
+    resetFinalizationNoticeState();
+  });
+
+  it("writes one mailbox row, one audit row, and one deferred sentence across two finalize passes", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.UTC(2026, 10, 6, 9, 0, 0));
+    try {
+      const task = refusedCard("RUFU-408-TERMINAL");
+      const h = finalizeHarness(task, { unsupported: true });
+      const mail = fakeMailbox();
+
+      const first = await h.run(mail.messageStore);
+      const second = await h.run(mail.messageStore);
+
+      // Both passes still refuse: bounding the announcement must not quiet the refusal itself.
+      expect(first).toMatchObject({ outcome: "blocked", postMergeEvidenceBlocked: true });
+      expect(second).toMatchObject({ outcome: "blocked", postMergeEvidenceBlocked: true });
+      for (const pass of [first, second]) {
+        expect(pass.reason ?? "").toMatch(/post-merge gate unreachable: unsupported-store/);
+      }
+      // The seam re-offers the notice every pass; the durable key is what collapses it to one row.
+      expect(mail.counts.insertions).toBe(1);
+      expect(unreachableRows(h.auditEvents)).toHaveLength(1);
+      expect(unreachableRows(h.auditEvents)[0]?.metadata).toMatchObject({ notice: "inserted", refusal: "unsupported-store" });
+      expect(h.logLines).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps exactly one durable History row under one stable key and never claims the notice was not sent", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.UTC(2026, 10, 6, 9, 5, 0));
+    try {
+      const task = refusedCard("RUFU-408-HISTORY");
+      const h = finalizeHarness(task, { unsupported: true });
+      const mail = fakeMailbox();
+
+      await h.run(mail.messageStore);
+      await h.run(mail.messageStore);
+
+      const keys = h.historyRows.map((row) => row.dedupeKey);
+      expect(h.historyRows).toHaveLength(1);
+      expect(new Set(keys)).toEqual(new Set(["post-merge-evidence-refusal:gate:terminal:unsupported-store"]));
+      // The sentence describes THIS pass honestly: a notice went out earlier in the window, so it may not
+      // claim silence, and it may not claim a fresh hand-off either.
+      expect(h.historyRows[0]?.action).not.toContain("was not sent");
+      expect(h.historyRows[0]?.action).toContain("operator notification was delivered to the operator mailbox");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("writes one audit row across two passes when no mailbox store can be wired at all", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.UTC(2026, 10, 6, 9, 10, 0));
+    try {
+      const task = refusedCard("RUFU-408-NOSTORE");
+      const h = finalizeHarness(task, { unsupported: true });
+
+      await h.run();
+      await h.run();
+
+      // With no mailbox the audit row IS the operator record: it must exist, and it must not repeat.
+      expect(unreachableRows(h.auditEvents)).toHaveLength(1);
+      expect(unreachableRows(h.auditEvents)[0]?.metadata).toMatchObject({ notice: "unavailable" });
+      expect(h.logLines).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("announces again once the cooldown bucket rolls, so bounding is per-window and never permanent", async () => {
+    const { store, auditEvents } = fakeStore();
+    const { messageStore, counts } = fakeMailbox();
+    const windowStart = Date.UTC(2026, 10, 6, 0, 0, 0);
+
+    const early = await notifyUnreachablePostMergeGate({
+      store, messageStore, taskId: "RUFU-408-ROLLED", gateId: GATE_ID, refusal: "rerun-budget-exhausted",
+      evidenceBlocker: BLOCKER, now: windowStart,
+    });
+    const repeat = await notifyUnreachablePostMergeGate({
+      store, messageStore, taskId: "RUFU-408-ROLLED", gateId: GATE_ID, refusal: "rerun-budget-exhausted",
+      evidenceBlocker: BLOCKER, now: windowStart + HOUR,
+    });
+    const rolled = await notifyUnreachablePostMergeGate({
+      store, messageStore, taskId: "RUFU-408-ROLLED", gateId: GATE_ID, refusal: "rerun-budget-exhausted",
+      evidenceBlocker: BLOCKER, now: windowStart + 7 * HOUR,
+    });
+
+    expect([early.notice, repeat.notice, rolled.notice]).toEqual(["inserted", "deduped", "inserted"]);
+    expect([early.recorded, repeat.recorded, rolled.recorded]).toEqual([true, false, true]);
+    expect(counts.insertions).toBe(2);
+    expect(unreachableRows(auditEvents)).toHaveLength(2);
+  });
+
+  it("keeps a transient refusal deferring per pass without ever emitting the unreachable row", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.UTC(2026, 10, 6, 9, 15, 0));
+    try {
+      const task = refusedCard("RUFU-408-TRANSIENT");
+      const h = finalizeHarness(task, { refusal: "active-continuation" });
+      const mail = fakeMailbox();
+
+      const first = await h.run(mail.messageStore);
+      const second = await h.run(mail.messageStore);
+
+      for (const pass of [first, second]) {
+        expect(pass).toMatchObject({ outcome: "blocked", deferredPostMergeEvidence: true });
+        expect(pass.reason ?? "").toMatch(/has not reported/);
+        expect(pass.reason ?? "").not.toMatch(/post-merge gate unreachable/);
+      }
+      // An operator hand-off for a hold that can genuinely clear would be a false wedge.
+      expect(unreachableRows(h.auditEvents)).toHaveLength(0);
+      expect(mail.counts.insertions).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

@@ -591,6 +591,15 @@ import {
   resolveStallParkAgeMs,
 } from "./notification/review-escalation-notice.js";
 /*
+FNXC:MailboxNoticeOutcome 2026-11-06-09:34 (RUFU-408):
+This local restated the mailbox helper's union as its own literal, so a widening of the shared helper would
+not have reached it. It names the exported type now, because this value is written verbatim into
+`task:reconcile-review-stall-notification` metadata and must keep meaning what the helper means: `inserted` is
+a fresh hand-off, `deduped` means the operator was already told earlier in this window, `unavailable` means
+nobody could be told.
+*/
+import type { MailboxNoticeOutcome } from "./notification/mailbox-delivery.js";
+/*
 FNXC:UnrunGateParkWithheldNotice 2026-11-02-03:45 (RUFU-318): the withheld half of the never-ran-gate repair
 arm keeps its event name, key derivations, and mailbox notice in one module, so the arm owns no copy of a
 vocabulary its tests and docs also read.
@@ -12530,7 +12539,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           observedAt: stallReason.observedAt,
           now,
         });
-        let notice: "delivered" | "unavailable" | undefined;
+        let notice: MailboxNoticeOutcome | undefined;
         if (outcome === "unavailable" && isConvergenceEscalatedTask(task)) {
           // Absent convergence fields on a slim row fail safe: no notice, no false claim of one.
           notice = await notifyReviewEscalationUnreachable({

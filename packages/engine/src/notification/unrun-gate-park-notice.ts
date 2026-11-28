@@ -28,7 +28,7 @@ import {
   type MessageStore,
   type Task,
 } from "@fusion/core";
-import { deliverMailboxMessageOnce } from "./mailbox-delivery.js";
+import { deliverMailboxMessageOnce, type MailboxNoticeOutcome } from "./mailbox-delivery.js";
 import { resolveStallParkAgeMs } from "./review-escalation-notice.js";
 import type { UnrunPreMergeGateRefusalReason } from "../merge/pre-merge-gate-reseed.js";
 
@@ -137,8 +137,15 @@ export function unrunGateParkNoticeContent(input: {
 /**
  * Deliver one operator notice for a withheld never-ran-gate repair.
  *
- * Returns only `delivered` / `unavailable`; a missing, throwing, or stalled mailbox store cannot change the
- * arm's outcome, and the caller records the returned value in the same audit row as the refusal.
+ * Returns the shared `MailboxNoticeOutcome` (`inserted` / `deduped` / `unavailable`); a missing, throwing, or
+ * stalled mailbox store cannot change the arm's outcome, and the caller records the returned value in the same
+ * audit row as the refusal.
+ *
+ * FNXC:MailboxNoticeOutcome 2026-11-06-09:34 (RUFU-408):
+ * This signature previously restated `"delivered" | "unavailable"` as its own literal union instead of naming
+ * the helper's type, so it kept compiling after the shared helper's vocabulary changed meaning and silently
+ * mis-described the `notice` value stored in `task:merge-unrun-gate-park-no-action` (`UNRUN_GATE_PARK_NO_ACTION_EVENT`).
+ * It now names the exported union, which is the only way a future widening reaches this call site.
  */
 export async function notifyUnrunGateParkWithheld(input: {
   messageStore?: Pick<MessageStore, "sendMessageOnce"> | null;
@@ -150,7 +157,7 @@ export async function notifyUnrunGateParkWithheld(input: {
   withheldAgeMs?: number;
   now?: number;
   timeoutMs?: number;
-}): Promise<"delivered" | "unavailable"> {
+}): Promise<MailboxNoticeOutcome> {
   const now = input.now ?? Date.now();
   return deliverMailboxMessageOnce(
     input.messageStore ?? undefined,
