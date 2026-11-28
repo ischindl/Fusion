@@ -229,26 +229,31 @@ describe("FN-224 frozen review escalation candidate chain", () => {
     expect(row).toMatchObject({ status: "awaiting-approval", awaitingApprovalReason: "code-review-non-convergence" });
   });
 
-  it("preserves the operator-authored Plan Review replan-cap hold", async () => {
-    const row = task({
-      reviewConvergenceStage: 2,
-      reviewConvergenceEscalationCount: 2,
-      workflowStepResults: [{
-        ...task().workflowStepResults[0],
-        workflowStepId: "plan-review",
-        workflowStepName: "Plan Review",
-      }],
-    });
-    const subject = harness({}, row);
+  it("holds the terminal rung for code-review non-convergence only — the ladder cannot author the Plan Review cap hold", async () => {
+    /*
+    FNXC:PlanReviewReplanCap 2026-11-28-09:52 (RUFU-850 AC3):
+    Replaces the case that asserted the ladder COULD write `plan-review-replan-cap`. That arm was the card's
+    second writer of the cap reason and wrote it with no dispatch proof, so a REVISE that never re-planned
+    anything parked as "cap exhausted". The rung's only durable disposition is now code-review
+    non-convergence; the cap reason belongs to `parkPlanReviewReplanCapExhausted`, which reads the
+    revision-keyed ledger first. A card may therefore never receive the cap reason from this file.
+    */
+    const subject = harness({}, task({ reviewConvergenceStage: 2, reviewConvergenceEscalationCount: 2 }));
 
     await expect(subject.run({
-      kind: "plan-review-cap",
-      workflowStepId: "plan-review",
-      stepName: "Plan Review",
-      feedback: "Plan revision cap reached",
+      kind: "budget-exhausted",
+      workflowStepId: "code-review",
+      stepName: "Code Review",
+      feedback: "Revision budget reached",
       attempt: 4,
+      max: 3,
     })).resolves.toBe("human-escalated");
 
-    expect(row).toMatchObject({ status: "awaiting-approval", awaitingApprovalReason: "plan-review-replan-cap" });
+    expect(subject.row).toMatchObject({
+      status: "awaiting-approval",
+      awaitingApprovalReason: "code-review-non-convergence",
+    });
+    expect(JSON.stringify(subject.row)).not.toContain("plan-review-replan-cap");
+    expect(subject.logEntry.mock.calls.map((call) => call[1]).join("\n")).not.toContain("Plan Review replan cap");
   });
 });

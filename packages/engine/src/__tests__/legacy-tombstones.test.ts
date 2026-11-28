@@ -101,6 +101,17 @@ const DELETED_SYMBOLS: Array<{ symbol: string; why: string }> = [
   workflow-step results. Re-adding this name would recreate the second, silent authority.
   */
   { symbol: "PLAN_REVIEW_GATE_REPLAN_CAP", why: "an unread ceiling for a deleted gate; the graph's parkPlanReviewReplanCapExhausted owns the cap" },
+  /*
+  FNXC:PlanReviewReplanCap 2026-11-28-09:52 (RUFU-850 AC3):
+  The convergence ladder's Plan Review cap stop kind. It authored
+  `awaitingApprovalReason: "plan-review-replan-cap"` a second time, at the rung where no dispatch proof
+  is consulted, so a card with zero dispatched re-plans could be parked as "cap exhausted" while every
+  persisted count read 0 (STAS-360 / STAS-357). `request-pre-merge-optional-step-fix.ts` and
+  `plan-review-session-failure-budget.ts` consume the revision-keyed ledger before they park, and they
+  are the reason's only writers. Re-adding this kind to `ReviewConvergenceStop` re-creates the second,
+  proof-less authority over an operator hold.
+  */
+  { symbol: "plan-review-cap", why: "the ladder must not author the Plan Review cap hold; parkPlanReviewReplanCapExhausted parks it only after the ledger shows consumption" },
   // In-session step reviewer (U10 pt2) — a second review authority inside the implementation session.
   { symbol: "createReviewStepTool", why: "review gates are graph nodes; an in-session reviewer duplicated Plan Review" },
   { symbol: "fn_review_step", why: "the deleted in-session review tool's name must not be re-injected" },

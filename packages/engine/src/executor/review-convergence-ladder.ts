@@ -19,7 +19,6 @@ import {
   resolveWorkflowIrForTask,
 } from "@fusion/core";
 import { mergeEffectiveSettings } from "../project/effective-settings.js";
-import { moveTaskToReplanColumn } from "../execution/replan-target.js";
 import type { EngineRunContext } from "../util/run-audit.js";
 import { emitBoundedRunAudit } from "./emit-bounded-run-audit.js";
 import { runReviewArbitration } from "./review-arbitration.js";
@@ -31,8 +30,23 @@ import {
 
 export const REVIEW_CONVERGENCE_MAX_LADDER_CYCLES = 3;
 
+/*
+FNXC:PlanReviewReplanCap 2026-11-28-09:52 (RUFU-850 AC3):
+`"plan-review-cap"` is DELETED from this union. It was the second producer of the
+`awaitingApprovalReason: "plan-review-replan-cap"` operator hold and authored it with no dispatch proof, so a card
+parked there read as "the automatic replans ran out" while `planReviewReplanCount` — the only persisted count —
+showed 0 (STAS-360/STAS-357: badge 0 against a live attempt count of 9 and 10).
+
+It is unreachable, not merely unused: after RUFU-251 every production stop names `repeat-unchanged`,
+`budget-exhausted` or `empty-review-input`, and the cap's real owner — `parkPlanReviewReplanCapExhausted`, called
+from `request-pre-merge-optional-step-fix.ts` and `plan-review-session-failure-budget.ts` — consumes the
+revision-keyed ledger before it parks. Keeping the arm would also have been keeping dead code that reads as live:
+`claimedStage === 3` returns above every cap site below, so even the stage-1 replan arm could never have run.
+The cap reason now has exactly one writer, and the rung here can only ever hold for code-review
+non-convergence. `legacy-tombstones.test.ts` ratchets the deleted kind.
+*/
 export type ReviewConvergenceStop = {
-  kind: "repeat-unchanged" | "budget-exhausted" | "plan-review-cap" | "empty-review-input";
+  kind: "repeat-unchanged" | "budget-exhausted" | "empty-review-input";
   workflowStepId?: string;
   emptyInputFence?: EmptyReviewContentGateFence;
   stepName: string;
@@ -170,7 +184,7 @@ export async function routeReviewConvergenceLadder(
     const cycles = current.reviewConvergenceEscalationCount ?? 0;
     const currentStage = current.reviewConvergenceStage ?? 0;
     escalationDecision = resolveEscalationDecision(current, currentSettings);
-    const nextStage = stop.kind === "budget-exhausted" || stop.kind === "plan-review-cap"
+    const nextStage = stop.kind === "budget-exhausted"
       ? 3
       : cycles >= REVIEW_CONVERGENCE_MAX_LADDER_CYCLES || currentStage >= 2
         ? 3
@@ -179,8 +193,9 @@ export async function routeReviewConvergenceLadder(
     FNXC:ReviewConvergence 2026-08-28-11:04:
     Candidate ordering is gated by usability, not the dedicated target's enabled bit: an enabled but
     identical target must not strand a distinct execution fallback. Only repeat-unchanged may skip
-    stage one when no distinct model exists; budget exhaustion and the Plan Review cap keep their
-    existing stage-one lifecycle action, using the honest executor-remediation or replan label.
+    stage one when no distinct model exists; budget exhaustion keeps its existing stage-one lifecycle
+    action, using the honest executor-remediation label. (RUFU-850 AC3 removed the Plan Review cap from
+    this ladder — the cap parks through its own seam, which consumes the ledger first.)
     */
     claimedStage = stop.kind === "repeat-unchanged" && nextStage === 1 && escalationDecision.source === "none"
       ? 2
@@ -242,10 +257,13 @@ export async function routeReviewConvergenceLadder(
 
   if (claimedStage === 3) {
     const context = deps.getRunContextFor(taskId);
-    const isPlanReview = stop.kind === "plan-review-cap";
-    const awaitingApprovalReason = isPlanReview
-      ? "plan-review-replan-cap"
-      : "code-review-non-convergence";
+    /*
+    FNXC:PlanReviewReplanCap 2026-11-28-09:52 (RUFU-850 AC3):
+    The terminal rung holds for code-review non-convergence only. Before this it branched on a Plan Review cap
+    stop kind and wrote `plan-review-replan-cap` with no evidence that a single replan had been dispatched — the
+    reason the ladder is no longer one of that reason's writers. `parkPlanReviewReplanCapExhausted` is the owner.
+    */
+    const awaitingApprovalReason = "code-review-non-convergence";
     await deps.store.updateTask(taskId, {
       status: "awaiting-approval",
       awaitingApprovalReason,
@@ -254,9 +272,7 @@ export async function routeReviewConvergenceLadder(
     }, context);
     await deps.store.logEntry(
       taskId,
-      isPlanReview
-        ? "Plan Review replan cap exhausted — awaiting operator arbitration"
-        : "Review convergence exhausted — awaiting operator action",
+      "Review convergence exhausted — awaiting operator action",
       buildConvergenceDossier(claimedTask, stop),
       context,
     );
@@ -297,8 +313,8 @@ export async function routeReviewConvergenceLadder(
 
   const workflowIr = await resolveWorkflowIrForTask(deps.store, taskId).catch(() => undefined);
   const stepReopenPolicy = resolveStepReopenPolicy(workflowIr);
-  if (stop.kind !== "plan-review-cap"
-    && stepReopenPolicy === "none"
+  // Reached only at stage 1, which only `repeat-unchanged` can claim (both exhaustion shapes return at stage 3).
+  if (stepReopenPolicy === "none"
     && !hasPendingReviewRemediationWork(claimedTask, { stepReopenPolicy })) {
     await deps.store.updateTask(taskId, {
       status: "awaiting-approval",
@@ -315,7 +331,7 @@ export async function routeReviewConvergenceLadder(
     return "human-escalated";
   }
 
-  let mode: "alternate-model" | "executor-remediation" | "replan";
+  let mode: "alternate-model" | "executor-remediation";
   const failedStep = claimedTask.workflowStepResults?.find((result) =>
     result.workflowStepId === stop.workflowStepId && result.status === "failed");
   const remediationCheckout = resolveRemediationCheckout(claimedTask, failedStep);
@@ -336,23 +352,6 @@ export async function routeReviewConvergenceLadder(
         remediationCheckout.persist,
         stepReopenPolicy,
       );
-    } else if (stop.kind === "plan-review-cap") {
-      mode = "replan";
-      const replanColumn = await moveTaskToReplanColumn(
-        deps.store,
-        { id: taskId, column: claimedTask.column },
-        "plan-review-revise-replan",
-        undefined,
-        { workflowMoveSource: "workflow-remediation" },
-      );
-      if (!replanColumn || typeof replanColumn === "object") throw new Error("Plan Review replan target is unavailable");
-      await deps.store.updateTask(taskId, {
-        status: "needs-replan",
-        error: null,
-        recoveryRetryCount: null,
-        nextRecoveryAt: null,
-        graphResumeRetryCount: 0,
-      }, deps.getRunContextFor(taskId));
     } else {
       if (!remediationCheckout) throw new Error("Review convergence remediation checkout is unavailable");
       mode = "executor-remediation";
