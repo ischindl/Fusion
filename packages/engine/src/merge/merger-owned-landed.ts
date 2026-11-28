@@ -10,8 +10,10 @@ import { resolveTaskWorkingBranch } from "../worktree/worktree-names.js";
 import {
   COMMIT_BIRTH_CLOCK_SKEW_MS,
   COMMIT_EPOCH_FORMAT_FIELD,
+  type CommitOwnershipRefusal,
   commitDeclaresForeignProject,
   commitPredatesTaskBirth,
+  evaluateCommitOwnershipRefusal,
   taskBirthMs,
 } from "./commit-trailer-evidence.js";
 
@@ -27,6 +29,23 @@ interface OwnedLandedCommit {
   filesChanged?: number;
   insertions?: number;
   deletions?: number;
+}
+
+/**
+ * What one hydration attempt concluded about a single candidate. `refusal` is set only when the
+ * candidate CLAIMED this card and the shared leaf refused it, so "a candidate was examined and
+ * refused" and "nothing was found" stay two different facts all the way to the classify seam.
+ */
+type OwnedLandedCandidateOutcome =
+  | { commit: OwnedLandedCommit; refusal: null }
+  | { commit: null; refusal: Exclude<CommitOwnershipRefusal, null> }
+  | { commit: null; refusal: null };
+
+/** What the whole bounded search produced: the delivery, plus every candidate it had to refuse. */
+interface OwnedLandedSearchResult {
+  commit: OwnedLandedCommit | null;
+  /** Refusals across the stored-sha arm AND both greps, in encounter order. */
+  refused: Array<Exclude<CommitOwnershipRefusal, null>>;
 }
 
 export type OwnedLandedClassification =
@@ -74,6 +93,21 @@ function commitOwnedByTask(
   )) {
     return false;
   }
+  return commitClaimsTaskId(taskId, subject, body);
+}
+
+/*
+FNXC:MergeOwnership 2026-11-28-04:19:
+The attribution half of `commitOwnedByTask`, split out so the scan can name WHY a candidate was not
+credited. Refusal-first ordering is untouched: `commitOwnedByTask` still asks the two identity
+questions BEFORE this predicate runs, so an anachronistic or foreign-project commit can never fall
+through to the loose subject-anchor clause and be credited as a delivery. This helper answers only the
+narrower question, does this commit CLAIM the card at all, which is what separates a REFUSED candidate
+(it claimed the card and its own identity evidence said no) from one that merely mentioned the id in
+prose. Both shapes are the same two regexes the credit decision already used, spelled once here, which
+is what keeps the label from drifting away from the verdict.
+*/
+function commitClaimsTaskId(taskId: string, subject: string, body: string): boolean {
   if (new RegExp(`(?:^|\\n)${escapeRegexForOwnership(FUSION_TASK_ID_TRAILER_KEY)}: ${escapeRegexForOwnership(taskId)}\\s*(?:\\n|$)`).test(body)) {
     return true;
   }
@@ -83,13 +117,32 @@ function commitOwnedByTask(
   return subjectAnchor.test(subject);
 }
 
+/*
+FNXC:MergeOwnership 2026-11-28-04:19:
+The first hit of a delivery-proof grep is a CANDIDATE, never a verdict. `git log --grep=<id>` is a
+loose match by design, and since RUFU-394 the hydration step that turns a hit into a delivery can
+answer "refused" (`foreign-project`, `anachronistic`) instead of only yes/no. Reading only the first
+hit therefore let ONE poisoned commit end a whole grep pass, so a card whose real delivery sat behind
+it was classified as never landed, which pushes an executor to re-implement shipped work while the
+branch, worktree and file-scope lease stay held. Every hit of a bounded pass is now tried in `git log`
+order, and the first one that hydrates as owned short-circuits the rest, so the good path costs what
+it always cost.
+
+The scan is bounded by `OWNED_LANDED_CANDIDATE_HYDRATION_BOUND` below, which equals the ceiling each
+grep already imposes (`--max-count=20`), counted over DISTINCT candidates across the stored-sha arm
+and both greps. Raising either number must be measured first; nothing here may become an unbounded
+history walk.
+*/
+const OWNED_LANDED_CANDIDATE_HYDRATION_BOUND = 20;
+
 async function findOwnedLandedCommitForTask(
   rootDir: string,
   task: Task,
   projectNamespace?: string | null,
-): Promise<OwnedLandedCommit | null> {
+): Promise<OwnedLandedSearchResult> {
   const taskCreatedAtMs = taskBirthMs(task);
-  const tryHydrate = async (sha: string): Promise<OwnedLandedCommit | null> => {
+  const notOwned: OwnedLandedCandidateOutcome = { commit: null, refusal: null };
+  const tryHydrate = async (sha: string): Promise<OwnedLandedCandidateOutcome> => {
     try {
       await execFileAsync("git", ["merge-base", "--is-ancestor", sha, "HEAD"], { cwd: rootDir });
       /*
@@ -104,11 +157,30 @@ async function findOwnedLandedCommitForTask(
       const [resolvedSha, subject = "", body = "", epochRaw = ""] = stdout.trim().split("\x1f");
       const epochSeconds = Number(epochRaw.trim());
       const committerEpochMs = Number.isFinite(epochSeconds) && epochSeconds > 0 ? epochSeconds * 1_000 : null;
-      if (!resolvedSha || !commitOwnedByTask(task.id, subject, body, {
+      if (!resolvedSha) return notOwned;
+      /*
+      FNXC:MergeOwnership 2026-11-28-04:19: the credit decision is unchanged. `commitOwnedByTask`
+      still refuses first and remains the only thing allowed to call a commit owned; the read below
+      runs solely on the not-credited path to LABEL it, and it derives the label from the SAME shared
+      leaf (`evaluateCommitOwnershipRefusal` over the same `COMMIT_BIRTH_CLOCK_SKEW_MS`), so this file
+      cannot grow a second refusal vocabulary that disagrees with the sibling proofs. A candidate that
+      never claimed the id is plain not-owned, and an unknown namespace or unparseable clock SKIPS and
+      is never reported as a refusal.
+      */
+      if (!commitOwnedByTask(task.id, subject, body, {
         committerEpochMs,
         taskCreatedAtMs,
         projectNamespace,
-      })) return null;
+      })) {
+        const refusal = commitClaimsTaskId(task.id, subject, body)
+          ? evaluateCommitOwnershipRefusal(
+            { taskId: task.id, taskCreatedAtMs, projectNamespace: projectNamespace ?? null },
+            { body, committerEpochMs },
+            COMMIT_BIRTH_CLOCK_SKEW_MS,
+          )
+          : null;
+        return refusal ? { commit: null, refusal } : notOwned;
+      }
       const owned: OwnedLandedCommit = { sha: resolvedSha, subject };
       try {
         const { stdout: statsOut } = await execFileAsync("git", ["show", "--shortstat", "--format=", resolvedSha], {
@@ -119,15 +191,36 @@ async function findOwnedLandedCommitForTask(
       } catch {
         // stats optional
       }
-      return owned;
+      return { commit: owned, refusal: null };
     } catch {
-      return null;
+      // An unreadable candidate is absence of evidence, never a refusal of one.
+      return notOwned;
     }
   };
 
+  /*
+  One named bound over DISTINCT candidates, shared by the stored-sha arm and both greps, so adding
+  the second grep pass cannot double the worst-case cost of a delivery proof. The greps stay at
+  `--max-count=20` and the dedupe set means a sha the stored-sha arm already answered for is never
+  re-hydrated.
+  */
+  const tried = new Set<string>();
+  const refused: Array<Exclude<CommitOwnershipRefusal, null>> = [];
+  const tryCandidate = async (rawSha: string): Promise<OwnedLandedCommit | null> => {
+    const sha = rawSha.trim();
+    if (!sha || tried.has(sha)) return null;
+    if (tried.size >= OWNED_LANDED_CANDIDATE_HYDRATION_BOUND) return null;
+    tried.add(sha);
+    const outcome = await tryHydrate(sha);
+    if (outcome.refusal) refused.push(outcome.refusal);
+    return outcome.commit;
+  };
+  /* Every exit of the search reports the candidates it refused, including the exits that found nothing. */
+  const searched = (): OwnedLandedSearchResult => ({ commit: null, refused });
+
   if (task.mergeDetails?.commitSha) {
-    const ownedStored = await tryHydrate(task.mergeDetails.commitSha);
-    if (ownedStored) return ownedStored;
+    const ownedStored = await tryCandidate(task.mergeDetails.commitSha);
+    if (ownedStored) return { commit: ownedStored, refused };
   }
 
   const trailer = `${FUSION_TASK_ID_TRAILER_KEY}: ${task.id}`;
@@ -139,18 +232,25 @@ async function findOwnedLandedCommitForTask(
   for (const args of searches) {
     try {
       const { stdout } = await execFileAsync("git", args, { cwd: rootDir, encoding: "utf-8" });
-      const first = stdout.trim().split("\n").find(Boolean);
-      if (!first) continue;
-      const [sha] = first.split("\x1f");
-      if (!sha) continue;
-      const owned = await tryHydrate(sha);
-      if (owned) return owned;
+      /*
+      A plain newline split is the correct record boundary for the `%H%x1f%s` format, because a git
+      subject cannot contain a newline; a record separator (`%x1e`, as `already-merged-detector.ts`
+      and `executor/workspace-main-checkout-guard.ts` use) becomes mandatory the moment this format
+      gains `%b`, which can hold arbitrary text. Every hit is a candidate, not just the first.
+      */
+      for (const line of stdout.split("\n")) {
+        const [sha] = line.split("\x1f");
+        if (!sha) continue;
+        const owned = await tryCandidate(sha);
+        if (owned) return { commit: owned, refused };
+      }
     } catch {
-      // continue
+      // An unreadable repository must never throw out of a delivery proof: swallow and keep searching.
+      continue;
     }
   }
 
-  return null;
+  return searched();
 }
 
 export function toTaskToken(value: string): string {
@@ -165,7 +265,8 @@ export async function classifyOwnedLandedEvidence(
   const branch = resolveTaskWorkingBranch(task);
   const mergeTargetBranch = opts.mergeTargetBranch;
 
-  const ownedCommit = await findOwnedLandedCommitForTask(rootDir, task, opts.projectNamespace);
+  const search = await findOwnedLandedCommitForTask(rootDir, task, opts.projectNamespace);
+  const ownedCommit = search.commit;
   if (ownedCommit) {
     try {
       await execFileAsync("git", ["merge-base", "--is-ancestor", ownedCommit.sha, mergeTargetBranch], { cwd: rootDir });
@@ -349,6 +450,18 @@ export async function classifyOwnedLandedEvidence(
       baseCommitShaPresent: Boolean(task.baseCommitSha),
       baseReachableFromTarget,
       hasOwnedCommit: Boolean(ownedCommit),
+      /*
+      FNXC:MergeOwnership 2026-11-28-04:19: "I examined candidates and refused them" is a different
+      fact from "the greps returned nothing", and only this pair of keys says which. They land in the
+      `missing-evidence` arm alone and add no new `reason` value, because `merger.ts` interpolates
+      `reason` into `finalize-unproven: <reason>` and `self-healing.ts` dedupes on it through
+      `mergeDetails.integrityWarning.reason`; a new reason value would be a cross-card blast radius.
+      These details also ride into run-audit `task:finalize-unproven-blocked` and the card's History
+      detail JSON, so they carry a count and the closed enum values only: never a candidate sha,
+      subject, body, or error text. A refusal is evidence about the search, never a blocker of its own.
+      */
+      refusedCandidateCount: search.refused.length,
+      refusalReasons: [...new Set(search.refused)],
     },
   };
 }
