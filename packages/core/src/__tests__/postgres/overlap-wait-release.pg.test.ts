@@ -127,6 +127,7 @@ pgDescribe("released predecessor overlap recovery", () => {
     */
     expect(await h.store().reconcileTaskOverlapWaits(waiting.id, { resumeIf: () => true })).toEqual({
       cancelledCount: 0, clearedBlockerIds: [], resumed: false, retiredCount: 0, retiredBlockerIds: [],
+      cyclePartnerIds: [],
     });
     expect((await h.store().listTaskOverlapWaits(waiting.id))[0]?.phase).toBe("observed");
   });

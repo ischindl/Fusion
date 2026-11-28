@@ -514,6 +514,7 @@ describe("released-overlap-waits retirement audit", () => {
         clearedBlockerIds: ["RUFU-1008"],
         retiredCount,
         retiredBlockerIds: retiredCount ? ["RUFU-1008"] : [],
+        cyclePartnerIds: [],
       })),
       logEntry: vi.fn(async () => undefined),
       recordRunAuditEvent: vi.fn(audit ?? (async (event: unknown) => { emits.push(event as Record<string, unknown>); })),

@@ -9,6 +9,7 @@ import { acquireTaskAdvisoryXactLock } from "./task-advisory-lock.js";
 import { readTaskRowInTransaction } from "./async/async-persistence.js";
 import { getTaskActivityLogEntryLimit, truncateTaskLogOutcome } from "./comments.js";
 import { hasConcreteOverlapDelivery, observedOverlapDeliveries, overlapDeliveryIsSettled, overlapDeliverySnapshots, overlapPredecessorRelease, isRecoverableOverlapWaitFailure } from "../tasks/overlap-wait-release.js";
+import { findOverlapWaitCyclePartners, liveOverlapWaitBlockers, overlapWaitCycleNotice } from "./overlap-wait-cycle.js";
 
 export interface OverlapWaitReconciliationOptions {
   /** Synchronous engine liveness/policy check, repeated against the transaction's current task. */
@@ -25,6 +26,13 @@ export interface OverlapWaitReconciliationResult {
   retiredCount: number;
   retiredBlockerIds: string[];
   resumed: boolean;
+  /**
+   * Live predecessors of THIS card that are themselves waiting on it (mutual or multi-hop file-scope wait).
+   * RUFU-610's naming half: every other field in this result answers "was this wait released?", and none of
+   * them could answer "is this wait a deadlock?", so six withheld cards read as six ordinary waits. Detection
+   * only — no entry in this list implies a released, cancelled or resumed wait.
+   */
+  cyclePartnerIds: string[];
 }
 
 /*
@@ -118,7 +126,7 @@ export async function reconcileTaskOverlapWaitsImpl(
   const outcome = await layer.transactionImmediate(async (tx) => {
     await acquireTaskAdvisoryXactLock(tx, projectId, taskId);
     const raw = await readTaskRowInTransaction(tx, taskId, { includeDeleted: true }, projectId);
-    const result: OverlapWaitReconciliationResult = { cancelledCount: 0, clearedBlockerIds: [], retiredCount: 0, retiredBlockerIds: [], resumed: false };
+    const result: OverlapWaitReconciliationResult = { cancelledCount: 0, clearedBlockerIds: [], retiredCount: 0, retiredBlockerIds: [], resumed: false, cyclePartnerIds: [] };
     if (!raw || raw.deletedAt) return { result };
     const current = store.rowToTask(store.pgRowToTaskRow(raw));
     const rows = await tx.select().from(schema.project.taskOverlapWaits).where(and(
@@ -138,6 +146,43 @@ export async function reconcileTaskOverlapWaitsImpl(
     and the cancel, which is the exact race the `delivered` face's lane conjunct exists to refuse. One query
     for every blocker of this waiter, not one per row.
     */
+    /*
+    FNXC:OverlapWaitCycle 2026-11-28-11:58 (RUFU-610 class):
+    The reverse direction of the same edge table, read in the SAME transaction as everything else here. A
+    pre-transaction read would let the partner's own pass cancel or release its half between the read and the
+    notice, and a notice about a cycle that already broke is a false claim on a card face. One query for every
+    blocker of this waiter, mirroring the work-item liveness read directly below — not one per blocker.
+    */
+    const reverseBlockers = new Map<string, string[]>();
+    if (blockerIds.size) {
+      const reverseRows = await tx.select({
+        taskId: schema.project.taskOverlapWaits.taskId,
+        blockerTaskId: schema.project.taskOverlapWaits.blockerTaskId,
+        phase: schema.project.taskOverlapWaits.phase,
+      }).from(schema.project.taskOverlapWaits).where(and(
+        eq(schema.project.taskOverlapWaits.projectId, projectId),
+        inArray(schema.project.taskOverlapWaits.taskId, [...blockerIds]),
+      ));
+      const grouped = new Map<string, { blockerTaskId: string; phase: string | null }[]>();
+      for (const row of reverseRows) {
+        const bucket = grouped.get(row.taskId) ?? [];
+        bucket.push({ blockerTaskId: row.blockerTaskId, phase: row.phase });
+        grouped.set(row.taskId, bucket);
+      }
+      for (const [partnerId, edges] of grouped) {
+        // A deleted or terminal holder cannot be a cycle half: its own wait is cancelled by the arms below,
+        // and naming it here would report an already-resolving shape as a standing deadlock.
+        const holder = blockers.get(partnerId);
+        if (holder?.deletedAt) continue;
+        reverseBlockers.set(partnerId, liveOverlapWaitBlockers(edges));
+      }
+    }
+    const cyclePartnerIds = findOverlapWaitCyclePartners(
+      taskId,
+      liveOverlapWaitBlockers(rows.map((row) => ({ blockerTaskId: row.blockerTaskId, phase: row.phase }))),
+      reverseBlockers,
+    ).filter((partnerId) => !blockers.get(partnerId)?.deletedAt);
+    result.cyclePartnerIds = cyclePartnerIds;
     const liveWorkItemBlockerIds = new Set<string>();
     if (blockerIds.size) {
       const live = await tx.select({ taskId: schema.project.workflowWorkItems.taskId }).from(schema.project.workflowWorkItems)
@@ -323,6 +368,19 @@ export async function reconcileTaskOverlapWaitsImpl(
     if (result.clearedBlockerIds.length || result.resumed) logEntries.push({ timestamp: now, action: result.resumed
       ? "Overlap predecessor reconciled — resuming execution in place"
       : "Cleared obsolete overlap/dependency indicators", outcome: [...new Set(result.clearedBlockerIds)].join(", ") });
+    /*
+    FNXC:OverlapWaitCycle 2026-11-28-11:58 (RUFU-610 class):
+    Written only when the reverse edge was actually read and closes a cycle, and deduped by the partner set
+    rather than by a pass counter, so a six-card deadlock announces once per card instead of once per poll.
+    A card whose wait was just released by this same pass is NOT annotated: the release is the true news and
+    a cycle line beside it would contradict it, so the notice is withheld whenever this pass cleared or
+    retired anything on the offending partner. Detection writes no column, no status, no pause and releases
+    no wait — the breaker is RUFU-1246's job, not this seam's.
+    */
+    if (cyclePartnerIds.length && !result.clearedBlockerIds.length && !result.retiredBlockerIds.length) {
+      const notice = overlapWaitCycleNotice(cyclePartnerIds, now);
+      if (notice && !priorLog.some((existing) => existing.dedupeKey === notice.dedupeKey)) logEntries.push(notice);
+    }
     if (!Object.keys(values).length && !logEntries.length) return { result };
     const log = [...priorLog, ...logEntries].slice(-getTaskActivityLogEntryLimit());
     // FNXC:OverlapWaitRelease 2026-09-17-06:38: Also fence legacy writers which do not yet take the task advisory lock. A concurrent pause, Reset, retry or replacement blocker must win over this snapshot.
