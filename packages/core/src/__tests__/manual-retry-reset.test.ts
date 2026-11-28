@@ -278,7 +278,7 @@ describe("buildManualRetryResetPatch", () => {
   sweep's next pass — which re-writes it honestly if the starvation is still real. Clearing therefore
   costs nothing and buys an honest chip after a Retry.
   */
-  it("clears the plan-premise, planning-admission, deterministic-spec, branch-conflict-refusal, stranded-reclaim, unclaimed-graph-work, hold-release-starvation, merge-rearm and stall-park-release episodes at the key level, never the whole field", () => {
+  it("clears the plan-premise, planning-admission, deterministic-spec, branch-conflict-refusal, stranded-reclaim, unclaimed-graph-work, hold-release-starvation, merge-rearm, stall-park-release and workspace-teardown episodes at the key level, never the whole field", () => {
     /*
     FNXC:BranchConflictRecovery 2026-11-04-14:36 (RUFU-395):
     The third key is this family's own refusal register. RUFU-395 made `refusalCount` the sole
@@ -301,8 +301,24 @@ describe("buildManualRetryResetPatch", () => {
     concrete: the per-card door is the Retry, while the board-wide disarm stays
     `inReviewStallDeadlockThreshold: 0`.
     */
-    expect(buildManualRetryResetPatch().sourceMetadataPatch).toEqual({ planPremiseRejection: null, planAdmissionStall: null, deterministicSpecRejection: null, branchConflictRecoveryEpisode: null, strandedContinuationReclaim: null, executionRearmEpisode: null, unclaimedGraphWork: null, holdReleaseStarvation: null, mergeRearmEpisode: null, stallParkEpisode: null });
-    expect(buildManualRetryResetPatch({ resetMergeRetries: true }).sourceMetadataPatch).toEqual({ planPremiseRejection: null, planAdmissionStall: null, deterministicSpecRejection: null, branchConflictRecoveryEpisode: null, strandedContinuationReclaim: null, executionRearmEpisode: null, unclaimedGraphWork: null, holdReleaseStarvation: null, mergeRearmEpisode: null, stallParkEpisode: null });
+    /*
+    FNXC:WorkspaceTeardownPath 2026-11-27-19:46 (RUFU-537):
+    The eleventh and twelfth keys are a workspace card's teardown refusal register and its announcement
+    record, and the register follows RUFU-395's rule exactly: `stallCount` is the SOLE authority for the park
+    (`WORKSPACE_TEARDOWN_PARK_AFTER_ATTEMPTS` identical passes), so a Retry that left it standing would clear
+    nothing at all — the next pass reads the surviving count, sees the bound already spent, and skips the entry
+    as parked. That is the defect this file exists to prevent, and it is why the key is declared in core rather
+    than engine-side where the retry seam could not name it.
+
+    The notice clears for RUFU-273's reason rather than RUFU-395's: it gates no behavior, it only remembers
+    what was already said. An operator who just Retried a card whose pointer they repaired must not have it
+    stay mute because the sweep already announced the old disposition — that is the badge-older-than-the-state
+    complaint in sentence form. Unlike `wipAdmissionStall`, which stays out of this list because its release
+    owner is the capacity gate and an operator cannot lift it, both keys here have the operator as their only
+    possible owner.
+    */
+    expect(buildManualRetryResetPatch().sourceMetadataPatch).toEqual({ planPremiseRejection: null, planAdmissionStall: null, deterministicSpecRejection: null, branchConflictRecoveryEpisode: null, strandedContinuationReclaim: null, executionRearmEpisode: null, unclaimedGraphWork: null, holdReleaseStarvation: null, mergeRearmEpisode: null, stallParkEpisode: null, workspaceWorktreeTeardownStall: null, workspaceTeardownNotice: null });
+    expect(buildManualRetryResetPatch({ resetMergeRetries: true }).sourceMetadataPatch).toEqual({ planPremiseRejection: null, planAdmissionStall: null, deterministicSpecRejection: null, branchConflictRecoveryEpisode: null, strandedContinuationReclaim: null, executionRearmEpisode: null, unclaimedGraphWork: null, holdReleaseStarvation: null, mergeRearmEpisode: null, stallParkEpisode: null, workspaceWorktreeTeardownStall: null, workspaceTeardownNotice: null });
     expect(buildManualRetryResetPatch()).not.toHaveProperty("sourceMetadata");
   });
 

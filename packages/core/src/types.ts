@@ -686,6 +686,8 @@ import {
   EXECUTION_REARM_EPISODE_METADATA_KEY,
   UNCLAIMED_GRAPH_WORK_EPISODE_METADATA_KEY,
   MERGE_REARM_EPISODE_METADATA_KEY,
+  WORKSPACE_TEARDOWN_STALL_METADATA_KEY,
+  WORKSPACE_TEARDOWN_NOTICE_METADATA_KEY,
   PLANNER_OVERSIGHT_STEERING_METADATA_KEY,
   WEDGE_RENOTIFY_COOLDOWN_MS,
 } from "./types/task/task-core.js";
@@ -710,6 +712,8 @@ export {
   EXECUTION_REARM_EPISODE_METADATA_KEY,
   UNCLAIMED_GRAPH_WORK_EPISODE_METADATA_KEY,
   MERGE_REARM_EPISODE_METADATA_KEY,
+  WORKSPACE_TEARDOWN_STALL_METADATA_KEY,
+  WORKSPACE_TEARDOWN_NOTICE_METADATA_KEY,
   PLANNER_OVERSIGHT_STEERING_METADATA_KEY,
   WEDGE_RENOTIFY_COOLDOWN_MS,
 };
@@ -737,9 +741,34 @@ export {
   evaluateStallParkReleaseAdmission,
 } from "./tasks/stall-park-release-episode.js";
 export type { StallParkReleaseAdmission } from "./tasks/stall-park-release-episode.js";
+/*
+FNXC:WorkspaceTeardownPath 2026-11-27-19:05 (RUFU-537):
+The workspace-teardown register and announcement arithmetic, exported the way `stall-park-release-episode` is:
+the engine's reclaim sweep calls these and core owns the operator door over the same keys, so the arithmetic
+has one spelling rather than one per lane.
+*/
+export {
+  WORKSPACE_TEARDOWN_PARK_AFTER_ATTEMPTS,
+  WORKSPACE_TEARDOWN_DIRECTORY_SURFACE,
+  workspaceTeardownSignature,
+  readWorkspaceTeardownStallRepos,
+  readWorkspaceTeardownStallEpisode,
+  computeWorkspaceTeardownStall,
+  computeWorkspaceTeardownStallClear,
+  workspaceTeardownStallIsParked,
+  readWorkspaceTeardownNotice,
+  computeWorkspaceTeardownNotice,
+} from "./tasks/workspace-teardown-episode.js";
 export type { TaskBranchConflictRecoveryEpisode } from "./types/task/task-core.js";
 export type { StrandedContinuationReclaimEpisode, StrandedContinuationReclaimAnnouncement } from "./types/task/task-core.js";
 export type { TaskUnclaimedGraphWorkEpisode } from "./types/task/task-core.js";
+/*
+FNXC:WorkspaceTeardownPath 2026-11-27-19:05 (RUFU-537):
+The two workspace-teardown records, exported by name the way every other episode interface in this file is:
+the engine's reclaim sweep writes them and core's operator-retry patch nulls them, so both lanes must
+resolve one declared shape rather than each inventing its own.
+*/
+export type { TaskWorkspaceTeardownStallEpisode, TaskWorkspaceTeardownStallRegister, TaskWorkspaceTeardownNoticeRecord } from "./types/task/task-core.js";
 export type { PlannerOversightSteeringEpisode, PlannerSteeringBudgetEntry } from "./types/task/task-core.js";
 
 import type {

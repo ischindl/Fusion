@@ -22,6 +22,26 @@ export interface RecordingStore extends EventEmitter {
   moveTask: ReturnType<typeof vi.fn>;
 }
 
+/**
+ * Applies a store-shaped patch, translating `sourceMetadataPatch` into the KEY-LEVEL merge the real store
+ * performs and dropping keys whose patch value is `null` (null-as-delete, the same contract
+ * `updateTaskAtomic` implements). A patch carrying neither `sourceMetadata` nor `sourceMetadataPatch`
+ * passes through untouched, so an unrelated write stays byte-identical.
+ */
+function applySourceMetadataPatch(
+  current: Task,
+  patch: Partial<Task> & { sourceMetadataPatch?: Record<string, unknown> },
+): Partial<Task> {
+  const { sourceMetadataPatch, ...rest } = patch;
+  if (!sourceMetadataPatch) return rest;
+  const merged: Record<string, unknown> = { ...(current.sourceMetadata ?? {}) };
+  for (const [key, value] of Object.entries(sourceMetadataPatch)) {
+    if (value === null) delete merged[key];
+    else merged[key] = value;
+  }
+  return { ...rest, sourceMetadata: merged } as Partial<Task>;
+}
+
 export function createStore(rows: Task[], settings: Partial<Settings> = {}): TaskStore & RecordingStore {
   const emitter = new EventEmitter();
   const tasks = new Map<string, Task>(rows.map((t) => [t.id, t]));
@@ -49,18 +69,30 @@ export function createStore(rows: Task[], settings: Partial<Settings> = {}): Tas
       return opts?.column ? all.filter((t) => t.column === opts.column) : all;
     }),
     getTask: vi.fn(async (id: string) => tasks.get(id) ?? null),
-    updateTask: vi.fn(async (id: string, patch: Partial<Task>) => {
+    /*
+    FNXC:WorkspaceTeardownPath 2026-11-27-19:22 (RUFU-537):
+    `sourceMetadataPatch` is modelled as the KEY-LEVEL merge the real store performs, on both write seams, and
+    this belongs in the shared fake rather than in any one spec file: the flat spread below silently dropped
+    every key-level patch, so an engine test driving a `sourceMetadata` episode read back a row that never
+    carried it and the assertions it passed were assertions about a write the product does not perform.
+    Same rule as the shared fixture factory in AGENTS.md — one helper explains many failures, and a fake that
+    disagrees with the store teaches the next author the same trap.
+    */
+    updateTask: vi.fn(async (id: string, patch: Partial<Task> & { sourceMetadataPatch?: Record<string, unknown> }) => {
       const cur = tasks.get(id);
-      if (cur) tasks.set(id, { ...cur, ...patch } as Task);
+      if (cur) tasks.set(id, { ...cur, ...applySourceMetadataPatch(cur, patch) } as Task);
       return tasks.get(id) as Task;
     }),
     // Recovery park clears are compare-and-set writes, so the fake needs the same seam the product uses.
-    updateTaskAtomic: vi.fn(async (id: string, mutate: (live: Task) => Partial<Task> | null) => {
+    updateTaskAtomic: vi.fn(async (
+      id: string,
+      mutate: (live: Task) => (Partial<Task> & { sourceMetadataPatch?: Record<string, unknown> }) | null,
+    ) => {
       const cur = tasks.get(id);
       if (!cur) return null;
       const patch = mutate(cur);
       if (!patch) return null;
-      tasks.set(id, { ...cur, ...patch } as Task);
+      tasks.set(id, { ...cur, ...applySourceMetadataPatch(cur, patch) } as Task);
       return tasks.get(id) as Task;
     }),
     mergeWorkspaceWorktreeEntry: vi.fn(async (

@@ -1956,6 +1956,25 @@ export {
   evaluateStallParkReleaseAdmission,
 } from "./tasks/stall-park-release-episode.js";
 export type { StallParkReleaseAdmission } from "./tasks/stall-park-release-episode.js";
+/*
+FNXC:WorkspaceTeardownPath 2026-11-27-19:05 (RUFU-537):
+Same rule, same two barrels. `self-healing.ts` sits in the gate's transitive closure and now writes the
+workspace-teardown stall register and announcement record, so an omission here would be invisible locally and
+TypeError-red in the CI merge gate.
+*/
+export {
+  WORKSPACE_TEARDOWN_PARK_AFTER_ATTEMPTS,
+  WORKSPACE_TEARDOWN_DIRECTORY_SURFACE,
+  workspaceTeardownSignature,
+  readWorkspaceTeardownStallRepos,
+  readWorkspaceTeardownStallEpisode,
+  computeWorkspaceTeardownStall,
+  computeWorkspaceTeardownStallClear,
+  workspaceTeardownStallIsParked,
+  readWorkspaceTeardownNotice,
+  computeWorkspaceTeardownNotice,
+} from "./tasks/workspace-teardown-episode.js";
+export type { TaskWorkspaceTeardownStallEpisode, TaskWorkspaceTeardownStallRegister, TaskWorkspaceTeardownNoticeRecord } from "./types/task/task-core.js";
 export {
   WIP_ADMISSION_STALL_SENTENCES,
   WIP_ADMISSION_SCHEDULER_SEAM_STALL_REASON,
@@ -3494,8 +3513,14 @@ export {
   resolveWorkspaceTaskWorktreeDir,
   resolveWorkspaceRepoWorktreePath,
   isLegacyWorkspaceWorktreeLayout,
+  /*
+  FNXC:WorkspaceTeardownPath 2026-11-27-19:02 (RUFU-537):
+  Mirror of the `index.ts` entry: the gate build resolves core through this barrel, so the teardown-path
+  classifier the engine's reclaim sweep consumes has to be named here too.
+  */
+  classifyWorkspaceWorktreeTeardownPath,
 } from "./tasks/worktree-layout.js";
-export type { WorkspaceWorktreeContext } from "./tasks/worktree-layout.js";
+export type { WorkspaceWorktreeContext, WorkspaceWorktreeTeardownPathState, WorkspaceWorktreeTeardownPathFacts, WorkspaceWorktreeTeardownPathVerdict } from "./tasks/worktree-layout.js";
 export { buildTaskResetWorktreePlan, SINGULAR_RESET_WORKTREE_REPO_REL } from "./tasks/task-reset-targets.js";
 export type { BuildTaskResetWorktreePlanOptions, TaskResetWorktreePlan, TaskResetWorktreeTarget } from "./tasks/task-reset-targets.js";
 /*

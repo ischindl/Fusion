@@ -140,6 +140,52 @@ is skipped outright, with no git call, no merge-queue query, and no audit row. T
 contract lives with the `task:reconcile-orphaned-workspace-worktree` declaration in
 `packages/engine/src/util/run-audit.ts`.
 
+### A recorded path is a pointer, not an address
+
+A persisted member path says where a checkout was created, not where it lives now. Editing
+`central.projects.path` therefore leaves every terminal workspace card holding an absolute path into a root the
+project no longer uses, and a sweep that treats that string as an address must fail — which is what this sweep
+historically did, ~62 `git-teardown-failed` and ~114 `task-directory` rows per 90 minutes on one board, on
+cards that held nothing left to reclaim. Every persisted path is now classified against the CURRENT root
+*before* any git command or deletion is derived from it, and the classifier returns exactly one of five
+verdicts, each a different answer to "may this directory be deleted":
+
+| Verdict | What it means | What the sweep does |
+| --- | --- | --- |
+| `in-root` | the path is inside the current root | unchanged teardown, land-proof and ownership rules as before |
+| re-anchor | the recorded directory is gone and a real checkout exists at the path the current root derives | re-points the entry, deletes nothing, and disposes of it on the next pass (`reason: "path-reanchored"`) |
+| retire | the recorded directory is gone and nothing derives in its place | blanks the pointer and runs one `git worktree prune` of the surviving clone to drop its stale `.git/worktrees` entry (`reason: "stale-path-retired"`, `pruned: true`); **zero removals** — no `git worktree remove` runs at an address that is not there. The card stops being a candidate |
+| refuse | the directory still exists outside the current root | touches nothing and parks it (`out-of-root-existing`) |
+| refuse | the repository itself is missing | touches nothing and parks it (`repo-root-missing`) — no `git worktree` command can run at a cwd that is not there |
+
+A re-anchor never names a shared repository: a candidate equal to the workspace root or to a member's source
+checkout is rejected by the classifier itself, because under root-member reuse those directories legitimately
+appear in an entry and deleting one would destroy the user's own clone. Such a pointer, and one that git's own
+`worktree list` attributes to a different repository, are refused and **announced** — one audit row plus one
+card sentence — rather than skipped silently, which is what made the condition invisible for a full maintenance
+interval at a time.
+
+A parkable refusal is charged to a durable register keyed **per repository**
+(`sourceMetadata.workspaceWorktreeTeardownStall.repos`) and parks after `WORKSPACE_TEARDOWN_PARK_AFTER_ATTEMPTS`
+identical passes, writing exactly one `outcome: "parked"` row and one History line per member, naming the
+repository, the path, and the code. The per-repository key is not a refinement: the sweep charges the register
+once per repository ENTRY of the same card inside one pass over a key-level patch, so one episode per card meant
+a sibling's charge replaced the register read at the pass head — no member of a multi-clone card could reach the
+bound, and the one that did had its park destroyed and re-announced forever. Each charge therefore carries every
+sibling and threads an in-pass overlay of the episodes that pass already accepted. The park writes no lifecycle
+field: no status change, no pause, no column move. The register lives on the card rather than in memory because
+the sweep runs at startup recovery as well as on the interval, so a process-local counter restarts every card at
+attempt 1 on every boot. Manual Retry nulls the single key, clearing every member's park at once — a park whose
+number Retry cannot reset has no exit — and the refusal sentence is written where an operator reads it, never
+into audit metadata, which carries ids, counts and fixed enums only.
+
+The same rule ends the retained-state noise. A disposition the sweep *reached* (a leftover per-task directory it
+will not delete, a settled entry) is announced when it CHANGES and remembered on the card
+(`sourceMetadata.workspaceTeardownNotice`), keyed per repository so two surfaces on one card cannot erase each
+other's memory. It was previously deduped in process memory, which made the row once-per-boot and returned the
+whole retained backlog of every terminal workspace card on every restart — the state did not change across a
+restart, so the row should not have either.
+
 ## A card that owes no commit
 
 A card whose plan changes no tracked file — a memory-only card, an investigation card, a documentation card whose

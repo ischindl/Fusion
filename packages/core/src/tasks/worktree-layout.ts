@@ -159,3 +159,116 @@ export function isLegacyWorkspaceWorktreeLayout(
     return rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
   });
 }
+
+/*
+FNXC:WorkspaceTeardownPath 2026-11-27-19:02 (RUFU-537):
+The closed verdict set for one persisted workspace worktree path measured against the CURRENT project
+root. Declared in core beside the layout helpers it consumes because the decision is a fact about the
+layout vocabulary (`isStrictDescendantPath`, `resolveWorkspaceTaskWorktreeDir`), not about git or about
+the store, and both the engine's reclaim sweep and its tests must read the SAME closed set.
+
+Why a verdict and not a boolean. `isLegacyWorkspaceWorktreeLayout` answers only "does this entry escape
+the per-task directory", and a path from a superseded project root escapes it too. That one word made two
+opposite situations wear the same label: a genuine pre-group checkout this sweep may lawfully remove, and
+a directory under a root the project no longer uses which it must never remove. The sweep's own measured
+production symptom was the second case: after `central.projects.path` moved, terminal cards kept an
+absolute path into the OLD root, the entry loop refused them silently (`relative(root, path)` escaping)
+while the task-directory row announced `retained-legacy-layout` as `success: true` forever. Five codes,
+none of them "unknown", so no caller can fall through to a default that deletes.
+*/
+export type WorkspaceWorktreeTeardownPathState =
+  /** The persisted path is inside the current root: today's teardown behavior applies unchanged. */
+  | "in-root"
+  /** The persisted path is stale, but a real checkout exists at the path CURRENT layout derives: re-point. */
+  | "re-anchor"
+  /** The persisted directory is gone and nothing derives in its place: release the pointer, prune metadata. */
+  | "retire-unregistered"
+  /** The persisted directory still exists OUTSIDE the current root: deleting it is forbidden. */
+  | "out-of-root-existing"
+  /** The clone that would own the teardown does not exist: no git call is possible at that cwd. */
+  | "repo-root-missing";
+
+/**
+ * Everything the classifier needs, each item already measured by the caller. The classifier performs no
+ * I/O and takes no `fs` import on purpose: a decision that reaches a destructive `git worktree remove`
+ * must be re-derivable from facts the caller states, and a classifier that stats the disk itself cannot
+ * be tested across the existence combinations that decide it (this is the same discipline `assessLaneLegs`
+ * states for lane measurement — measure first, classify a closed set afterwards).
+ */
+export interface WorkspaceWorktreeTeardownPathFacts {
+  /** Canonicalised path persisted on the card (`workspaceWorktrees[repoRel].worktreePath`). */
+  persistedPath: string;
+  /** Canonicalised CURRENT project/workspace root (`rootDir`). */
+  rootDir: string;
+  /** Canonicalised clone that would run the teardown, already resolved by the caller. */
+  repoRootDir: string;
+  /** Whether that clone directory exists. False is a parkable cause, never a generic failure. */
+  repoRootExists: boolean;
+  /** Whether the persisted directory exists on disk. */
+  persistedExists: boolean;
+  /**
+   * Paths the CURRENT layout derives for this entry, each with its own existence flag, in priority order.
+   * Built by the caller — it owns `settings.worktreesDir` — and normally exactly one path,
+   * `resolveWorkspaceRepoWorktreePath(resolveWorkspaceTaskWorktreeDir(root, settings, taskId), repoRel)`.
+   *
+   * A set rather than one path because a member's path has more than one legitimate spelling (the RUFU-390
+   * root-member reuse repoints the entry at the registered worktree already holding `fusion/<id>`), and a
+   * classifier handed only the persisted string re-invents RUFU-390's false "already checked out" conflict.
+   *
+   * `classifyWorkspaceWorktreeTeardownPath` rejects candidates itself rather than trusting the caller: a
+   * candidate equal to the workspace root or to `repoRootDir` names a SHARED repository, which is never this
+   * sweep's to delete, and a candidate outside the current root is not anchored to anything.
+   */
+  derived: ReadonlyArray<{ path: string; exists: boolean }>;
+}
+
+export interface WorkspaceWorktreeTeardownPathVerdict {
+  state: WorkspaceWorktreeTeardownPathState;
+  /** For `re-anchor`, the derived path the pointer should be re-based onto. Absent for every other state. */
+  anchorPath?: string;
+}
+
+/**
+ * Classify one persisted workspace worktree path against the CURRENT project root before any destructive
+ * git operation is considered. See `WorkspaceWorktreeTeardownPathState` for what each verdict licenses.
+ *
+ * The order of the ladder is the contract:
+ * 1. A clone that is not on disk is decided first, because every other verdict is reached by running git
+ *    with that directory as `cwd` — classifying onward would license a command that cannot run.
+ * 2. In-root is decided before any existence test, so this card changes nothing for a path the sweep
+ *    already handled lawfully (including a genuine pre-group layout that sits inside the root).
+ * 3. `re-anchor` is decided BEFORE `out-of-root-existing` on purpose: when the current root has a real
+ *    checkout and only the prefix on the card is stale, the live checkout is what gets anchored, and the
+ *    stale directory is left exactly where it is. Nothing outside the current root is ever deleted, which
+ *    is the FN-9233 safety catch this card preserves rather than narrows.
+ * 4. Only a persisted directory that is gone, with nothing derived in its place, may retire the pointer.
+ *    Absence of the directory is the proof; `git worktree prune` afterwards touches only metadata that
+ *    already describes a vanished path — `git worktree remove` on a nonexistent path is never issued.
+ */
+export function classifyWorkspaceWorktreeTeardownPath(
+  facts: WorkspaceWorktreeTeardownPathFacts,
+): WorkspaceWorktreeTeardownPathVerdict {
+  if (!facts.repoRootExists) return { state: "repo-root-missing" };
+  if (isStrictDescendantPath(facts.rootDir, facts.persistedPath)) return { state: "in-root" };
+  /*
+  FNXC:WorkspaceTeardownPath 2026-11-27-19:20 (RUFU-537):
+  Which candidates may become a re-anchor target, decided HERE rather than left to the caller. A derived path
+  is the address of something a later step will `git worktree remove`, so a candidate that names a shared
+  repository would turn a pointer repair into the deletion of the user's own clone. Two exclusions, both
+  measured rather than defensive:
+  - the workspace root, or `repoRootDir` itself. The workspace root IS a repository (a workspace is a repo
+    with member repositories nested in it), and `join(root, repoRel)` is a member's SOURCE checkout, not a
+    task checkout — task members live under the task directory. Under the RUFU-390 root-member reuse the two
+    collapse to one directory, which is precisely the case that must re-anchor onto NOTHING and fall through
+    to `retire-unregistered` (directory gone) or `out-of-root-existing` (refuse, report, budget).
+  - anything outside the current root. `isStrictDescendantPath` already refuses the root itself, so this is
+    the general form, and it also covers a `worktreesDir` misconfigured to point elsewhere.
+  */
+  const anchor = facts.derived.find((candidate) => candidate.exists
+    && candidate.path !== facts.rootDir
+    && candidate.path !== facts.repoRootDir
+    && isStrictDescendantPath(facts.rootDir, candidate.path));
+  if (anchor) return { state: "re-anchor", anchorPath: anchor.path };
+  if (facts.persistedExists) return { state: "out-of-root-existing" };
+  return { state: "retire-unregistered" };
+}

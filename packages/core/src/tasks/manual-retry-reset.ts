@@ -1,4 +1,4 @@
-import { BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, EXECUTION_REARM_EPISODE_METADATA_KEY, HOLD_RELEASE_STARVATION_METADATA_KEY, MERGE_REARM_EPISODE_METADATA_KEY, PLAN_ADMISSION_STALL_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, STALL_PARK_EPISODE_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, UNCLAIMED_GRAPH_WORK_EPISODE_METADATA_KEY, type Task } from "../types.js";
+import { BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, EXECUTION_REARM_EPISODE_METADATA_KEY, HOLD_RELEASE_STARVATION_METADATA_KEY, MERGE_REARM_EPISODE_METADATA_KEY, PLAN_ADMISSION_STALL_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, STALL_PARK_EPISODE_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, UNCLAIMED_GRAPH_WORK_EPISODE_METADATA_KEY, WORKSPACE_TEARDOWN_NOTICE_METADATA_KEY, WORKSPACE_TEARDOWN_STALL_METADATA_KEY, type Task } from "../types.js";
 import { isOperatorClosureDisposition } from "./task-external-block.js";
 import type { TaskStore } from "../store.js";
 
@@ -263,6 +263,25 @@ export function buildManualRetryResetPatch(options?: { resetMergeRetries?: boole
       refusal is per-card state.
       */
       [STALL_PARK_EPISODE_METADATA_KEY]: null,
+      /*
+      FNXC:WorkspaceTeardownPath 2026-11-27-19:05 (RUFU-537):
+      And to the workspace-teardown register, the next key in this one statement. RUFU-537 moved the
+      teardown retry bound out of `orphanWorktreeRemovalFailures` (a `Map` on the manager, so a restart
+      reset every card to attempt 1 and a stale-root path was retried forever) into this durable episode.
+      The moment the bound is durable it inherits the rule RUFU-395, RUFU-1027 and RUFU-1050 each measured
+      separately: a park that reads a number Retry cannot reset has no door. Without this line an operator
+      who pressed Retry on a card parked at `out-of-root-existing` would clear its `failed` badge, and the
+      next maintenance pass would read `stallCount: 3`, skip the entry as parked, and write nothing at all
+      — a Retry that reports success while refusing the only work the card has left.
+
+      The announcement record is cleared with it, on RUFU-807's reasoning rather than RUFU-393's: the
+      sweep's next pass re-derives the disposition from live git and rewrites the key honestly if the state
+      is genuinely unchanged, so clearing costs at most one truthful repeat row instead of leaving a card
+      permanently unable to say what it is still refusing. `wipAdmissionStall` stays withheld for the
+      opposite reason — its owner is a capacity gate an operator button cannot free.
+      */
+      [WORKSPACE_TEARDOWN_STALL_METADATA_KEY]: null,
+      [WORKSPACE_TEARDOWN_NOTICE_METADATA_KEY]: null,
     },
     nextRecoveryAt: null as unknown as Task["nextRecoveryAt"],
     sessionContentionWaitReason: null as unknown as Task["sessionContentionWaitReason"],

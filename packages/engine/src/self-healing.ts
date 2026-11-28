@@ -189,6 +189,26 @@ because Vite's string aliases match by prefix and `@fusion/core` already names a
 */
 /* FNXC:StaleReviewCallbackWaiver 2026-10-01-15:20 (upstream FN-9429): the pending-code-review sweep derives the waiver attempt id through core's single resolver, so the audit row and the receipt share one identity. */
 import { deriveStaleReviewCallbackAttemptId, finalizePlanningSegment, isLegacyWorkspaceWorktreeLayout, resolveWorkspaceTaskWorktreeDir, chatInFlightReferenceMs } from "@fusion/core";
+/*
+FNXC:WorkspaceTeardownPath 2026-11-27-19:28 (RUFU-537):
+The path classifier and the durable teardown register, imported rather than restated. The classifier performs
+no I/O so every fact that could reach a `git worktree remove` is one this sweep measured and can name, and the
+register's arithmetic lives in core because core owns the operator door (`buildManualRetryResetPatch`) over the
+same keys — the arrangement RUFU-877 documents for `stall-park-release-episode` and the reason both halves sit
+in one module.
+*/
+import {
+  classifyWorkspaceWorktreeTeardownPath,
+  resolveWorkspaceRepoWorktreePath,
+  WORKSPACE_TEARDOWN_STALL_METADATA_KEY,
+  WORKSPACE_TEARDOWN_DIRECTORY_SURFACE,
+  WORKSPACE_TEARDOWN_NOTICE_METADATA_KEY,
+  computeWorkspaceTeardownNotice,
+  computeWorkspaceTeardownStall,
+  computeWorkspaceTeardownStallClear,
+  workspaceTeardownStallIsParked,
+  type TaskWorkspaceTeardownStallEpisode,
+} from "@fusion/core";
 /* RUFU-200: holder-side checkout-emptiness proof for dormant file-scope lease classification. */
 import { taskHoldsUnmergedCheckout, type CheckoutEmptinessProofMap } from "@fusion/core";
 /*
@@ -1007,7 +1027,47 @@ type WorkspaceTeardownReason =
   | "git-teardown-failed"
   | "branch-evidence-failed"
   | "branch-evidence-unknown"
+  /*
+  FNXC:WorkspaceTeardownPath 2026-11-27-19:02 (RUFU-537):
+  Three decisions the sweep could not state before this card. A persisted path that pointed at a superseded
+  project root used to be a silent `continue` in the entry loop — no reason, no row, nothing the operator
+  could query — while the task-directory row announced it as `retained-legacy-layout`. Each new code names
+  one thing the sweep actually did or actually refused:
+  `path-reanchored` re-based the pointer onto the checkout the CURRENT root derives (nothing deleted),
+  `stale-path-retired` released a pointer whose directory is gone and pruned only metadata,
+  `ambiguous-claim` refused a path more than one row could claim, and the two `out-of-root-existing` /
+  `repo-root-missing` codes are the parkable causes read straight off the path classifier.
+  */
+  | "path-reanchored"
+  | "stale-path-retired"
+  | "ambiguous-claim"
+  | "shared-repository-address"
+  | "out-of-root-existing"
+  | "repo-root-missing"
   | "task-directory";
+/*
+FNXC:WorkspaceTeardownPath 2026-11-27-19:02 (RUFU-537):
+Which failures consume the teardown retry budget. `ambiguous-claim` is deliberately ABSENT: a shared or
+foreign claim clears on its own the moment the sibling row is deleted, so charging it a budget would park
+a card over a condition that was never the card's to fix. The list exists so a park can only ever name a
+cause the sweep genuinely retried, and it is declared beside the reason type so the two cannot drift.
+*/
+type WorkspaceTeardownParkCode =
+  | "out-of-root-existing"
+  | "repo-root-missing"
+  | "git-teardown-failed"
+  | "branch-evidence-failed"
+  | "branch-evidence-unknown";
+/*
+FNXC:WorkspaceTeardownPath 2026-11-27-20:14 (RUFU-537):
+The park bound is deliberately NOT restated here. It lives in one place — core's
+`WORKSPACE_TEARDOWN_PARK_AFTER_ATTEMPTS`, which is what `computeWorkspaceTeardownStall` compares against to
+set `parked` — and the engine reads only the resulting verdict. An engine-side copy of the number would be a
+second opinion about a bound it does not enforce: the parked-check and the row's `stallCount` could then
+agree with a value the decider never used, which is RUFU-1027's bound-with-two-spellings one level up. The
+reason it is not `MAX_STARVATION_DROPS` (shared by five starvation sweeps, so a shared budget across unrelated
+loops) is recorded with the constant itself.
+*/
 /*
 FNXC:WorkspaceTeardownEvidence 2026-11-18-01:22 (RUFU-476):
 The branch outcomes at which a worktree teardown is DONE. `evidence-unknown`, `evidence-failed`, and
@@ -2346,7 +2406,42 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   `settledWorkspaceWorktreeTeardowns` suppresses repeat work: the durable blanking is what bounds entry
   rows across restarts, and this set is the in-memory bound for the directory row.
   */
-  private workspaceTaskDirectoryNoticed = new Set<string>();
+  /*
+  FNXC:WorkspaceTeardownPath 2026-11-27-19:40 (RUFU-537):
+  Surfaces this pass has already announced for, held only to keep one pass from overwriting its own write.
+  The durable `workspaceTeardownNotice` key is the authority across passes and restarts; this overlay exists
+  because the sweep reads its candidate rows ONCE at the top of a pass, so a second refusal for the same card
+  later in the same pass would otherwise recompute the record from a map that predates the first refusal and
+  silently drop the sibling surface's signature. Cleared at the head of every pass, so it is bounded by the
+  cards in one pass and never grows with the process.
+  */
+  private workspaceTeardownNoticeOverlay = new Map<string, Record<string, string>>();
+  /*
+  FNXC:WorkspaceTeardownPath 2026-11-27-22:26 (RUFU-537):
+  The stall-register twin of the notice overlay above, and for the identical reason one level down: the sweep
+  reads each candidate row ONCE at the head of a pass, then charges the register once per repository ENTRY of
+  that same row. Two entries charged in one pass would both compute from the row read before either write,
+  so the second write would replace the first one's episode — the multi-repo collision the register's per-
+  `repoRel` map exists to close, reproduced inside a single pass. The overlay carries every episode this pass
+  has accepted for a card so later reads in the same pass see them; the durable register stays the authority
+  across passes and restarts. Re-seeded per pass for the same no-suppression-by-staleness reason as above.
+  */
+  private workspaceTeardownStallOverlay = new Map<string, Record<string, TaskWorkspaceTeardownStallEpisode>>();
+  /*
+  FNXC:WorkspaceTeardownPath 2026-11-27-22:26 (RUFU-537):
+  Announcements this PROCESS made whose durable record could not be written, one entry per (card, surface)
+  holding the signature last said there. A soft-deleted row refuses `updateTask` outright
+  (`getSoftDeletedWriteConflictImpl`), so for that lane the durable notice key is unwritable by construction
+  and cannot dedupe anything. Rather than re-announce on every pass — ~4 audit rows and ~4 History lines per
+  hour per tombstone, the flood this card exists to remove — such an announcement is remembered here, which
+  bounds it to ONE per unchanged disposition per process. That is strictly more readable than the pre-RUFU-537
+  shape (a bare `continue` that said nothing at all, ever) and strictly bounded against the per-pass shape.
+  Keyed per surface holding only the latest signature, so a CHANGED disposition still gets said — a map that
+  only ever accumulated would suppress an oscillating state forever, which is suppression by staleness.
+  Deliberately separate from the overlay: the overlay dies with the pass, and this must not, or the flood
+  returns.
+  */
+  private workspaceTeardownNoticeVolatile = new Map<string, string>();
   private finalizeUnprovenWarned = new Set<string>();
   /*
    * FNXC:Lifecycle 2026-07-16-10:30:
@@ -22666,6 +22761,231 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
     return execAsync(command, options);
   }
 
+  /*
+  FNXC:WorkspaceTeardownPath 2026-11-27-19:28 (RUFU-537):
+  One refusal the sweep will not retry, announced once per card per durable signature.
+
+  WHY A HELPER AND NOT AN INLINE EMIT. These refusals are permanent states, not failures with a remedy the
+  sweep owns: an ambiguous claim clears when a sibling row goes away, and a pointer naming the workspace root
+  or a member's source checkout is corrected by a human. Neither has an automated step left to take, so the
+  ONLY thing that can be right about them is to be said once and then stop. The previous behavior was a bare
+  `continue` that said nothing at all, which is how a board accumulates dust nobody can name.
+
+  The dedupe is `workspaceTeardownNotice`, a key on the card, and NOT the in-memory `Set` this sweep used for
+  its other rows: an in-process Set re-announces the entire retained backlog on every engine restart, which is
+  the second half of the noise this card removes. Writing the signature is a key-level `sourceMetadataPatch`
+  with no lifecycle field, so a refusal notice cannot move a card, pause it, or clear a status.
+  */
+  private async announceWorkspaceTeardownDisposition(task: Task, input: {
+    surface: string;
+    signature: string;
+    /** The row this disposition authorises, performed only when the disposition has not been said before. */
+    emit: () => Promise<void>;
+  }): Promise<boolean> {
+    const overlay = this.workspaceTeardownNoticeOverlay.get(task.id) ?? {};
+    /*
+    FNXC:WorkspaceTeardownPath 2026-11-27-19:48 (RUFU-537):
+    The overlay patches the durable record's `surfaces` in place and adds nothing else to it. The first draft
+    rebuilt the record as `{ surfaces }` from scratch, which dropped its `at`, and a record without `at` fails
+    the reader's validation — so every pass read "nothing has ever been announced" and re-announced the same
+    disposition. A dedupe key that the deduper itself cannot parse is worse than no key: it looks implemented,
+    passes review, and changes nothing. Same shape as the malformed-register rule above, reached by accident.
+    */
+    const durableNotice = (task.sourceMetadata as Record<string, unknown> | undefined)?.[WORKSPACE_TEARDOWN_NOTICE_METADATA_KEY];
+    const withOverlay = Object.keys(overlay).length && durableNotice && typeof durableNotice === "object"
+      ? {
+        ...(task.sourceMetadata ?? {}),
+        [WORKSPACE_TEARDOWN_NOTICE_METADATA_KEY]: {
+          ...(durableNotice as Record<string, unknown>),
+          surfaces: {
+            ...((durableNotice as Record<string, unknown>).surfaces as Record<string, string> | undefined),
+            ...overlay,
+          },
+        },
+      }
+      : task.sourceMetadata;
+    const notice = computeWorkspaceTeardownNotice({
+      previousSourceMetadata: withOverlay,
+      surface: input.surface,
+      signature: input.signature,
+      now: Date.now(),
+    });
+    if (!notice.shouldEmit || !notice.record) return false;
+    /*
+    FNXC:WorkspaceTeardownPath 2026-11-27-22:26 (RUFU-537):
+    The fallback witness is consulted BEFORE the emit, so a tombstone's unchanged disposition is said once per
+    process and not once per pass. It can never override the durable record: when the record is readable and
+    already carries this signature, `shouldEmit` is false and this line is never reached.
+    */
+    const volatileKey = `${task.id}\u0000${input.surface}`;
+    if (this.workspaceTeardownNoticeVolatile.get(volatileKey) === input.signature) return false;
+    const next = { ...notice.record[WORKSPACE_TEARDOWN_NOTICE_METADATA_KEY], surfaces: { ...notice.record[WORKSPACE_TEARDOWN_NOTICE_METADATA_KEY].surfaces, ...overlay } };
+    let recordLanded = false;
+    try {
+      await this.store.updateTask(task.id, { sourceMetadataPatch: { [WORKSPACE_TEARDOWN_NOTICE_METADATA_KEY]: next } } as Partial<Task>);
+      recordLanded = true;
+    } catch {
+      /*
+      The durable record is unwritable for THIS row — a soft-deleted lane refuses `updateTask` outright. It
+      must never fail the sweep, and it must not silently turn the announcement into a per-pass flood either:
+      the process-local witness below is what bounds it.
+      */
+    }
+    if (recordLanded) {
+      this.workspaceTeardownNoticeOverlay.set(task.id, { ...overlay, [input.surface]: input.signature });
+    } else {
+      this.workspaceTeardownNoticeVolatile.set(volatileKey, input.signature);
+    }
+    await input.emit();
+    return true;
+  }
+
+  /*
+  FNXC:WorkspaceTeardownPath 2026-11-27-19:28 (RUFU-537):
+  One refusal the sweep will not retry, announced once. See `announceWorkspaceTeardownDisposition` for why
+  "once" is a card record and not process memory.
+  */
+  private async announceWorkspaceTeardownRefusal(task: Task, input: {
+    surface: string;
+    reason: WorkspaceTeardownReason;
+    repoRel: string;
+    worktreePath: string;
+    lane: string;
+  }): Promise<void> {
+    await this.announceWorkspaceTeardownDisposition(task, {
+      surface: input.surface,
+      signature: input.reason,
+      emit: async () => {
+        try {
+          await createRunAuditor(this.store, { runId: generateSyntheticRunId("self-healing-orphaned-workspace-worktree", task.id), agentId: "self-healing", taskId: task.id, taskLineageId: task.lineageId, phase: "reconcile-orphaned-workspace-worktree" }).database({ type: "task:reconcile-orphaned-workspace-worktree", target: task.id, metadata: { taskId: task.id, repo: input.repoRel, worktreePath: input.worktreePath, success: false, reason: input.reason, lane: input.lane, worktreeOutcome: "present", pruned: false, branch: undefined, branchOutcome: "not-evaluated", attempt: 0 } });
+        } catch { /* audit best-effort */ }
+        /*
+        FNXC:WorkspaceTeardownPath 2026-11-27-19:43 (RUFU-537):
+        The sentence is written HERE, next to the row, and not left to the row. No board surface can read
+        run-audit — a fact this repo states in several places — so a refusal that exists only as an audit row
+        is exactly as unreadable as the silent `continue` it replaced, just with better query ergonomics. The
+        wording names what the sweep refused to do and why, and deliberately does NOT name a repair command:
+        an agent-facing sentence pointing at an action nobody in the loop can perform is how RUFU-540's card
+        looped forever, and this card's whole acceptance test is "readable and final".
+        */
+        const sentence = input.reason === "shared-repository-address"
+          ? `Workspace worktree teardown for \`${input.repoRel}\` refused \`${input.worktreePath}\`: that path is a shared workspace address (the workspace root or a member's source checkout), not this card's task checkout, so nothing was removed there. The recorded pointer needs correcting by a person.`
+          : `Workspace worktree teardown for \`${input.repoRel}\` refused \`${input.worktreePath}\`: the path is claimed by another repository or by another card's row, so nothing was removed there. Which row owns the path needs confirming by a person.`;
+        try {
+          await this.store.logEntry(task.id, sentence);
+        } catch { /* history line is best-effort */ }
+      },
+    });
+  }
+
+  /*
+  FNXC:WorkspaceTeardownPath 2026-11-27-19:28 (RUFU-537):
+  Charge one pass of an untearable path to the card's durable register, and say the sentence exactly once.
+
+  WHY THE COUNT IS ON THE CARD. `orphanWorktreeRemovalFailures` stays in front of this as a fast path (it is
+  what keeps a single process from hammering a broken path, and a test pins that bound), but it is a `Map` on
+  the manager, and the sweep is registered on the maintenance interval AND run at startup recovery — so every
+  restart zeroed it and every card restarted at attempt 1. That is RUFU-1027's defect one layer down: an
+  attempt register that is not durable is not a bound. The durable episode is therefore the authority for the
+  park, and the in-memory map remains what it always was, a per-process throttle.
+
+  The park writes NO lifecycle field. It is not a `failed` status, not a pause, not a column move: lifecycle
+  containment says a timeout or a bound may not move a card, and this sweep has never had move authority. What
+  the park buys is silence on subsequent passes plus one readable sentence — the card's History line — naming
+  the repository, the path and the code, which is the sentence an operator acts on. Run-audit metadata carries
+  the code and counts, never that sentence.
+  */
+  private async chargeWorkspaceTeardownStall(task: Task, input: {
+    lane: string;
+    repoRel: string;
+    worktreePath: string;
+    /** The sweep's own canonicalised path key, passed in rather than recomputed. */
+    pathKey: string;
+    code: WorkspaceTeardownParkCode;
+  }): Promise<void> {
+    /*
+    FNXC:WorkspaceTeardownPath 2026-11-27-19:32 (RUFU-537):
+    The path arrives canonicalised from the caller on purpose. This sweep canonicalises with a local helper
+    that falls back to canonicalising the PARENT when a leaf has no target (a manually removed worktree),
+    because /var and /private/var must share one claim and one budget. A helper that re-derived the key with a
+    different function would author a park whose signature the entry loop's own parked-check could never
+    match — RUFU-1027's bound-with-two-spellings, reproduced by an argument list.
+    */
+    const pathKey = input.pathKey;
+    const overlay = this.workspaceTeardownStallOverlay.get(task.id) ?? {};
+    const charged = computeWorkspaceTeardownStall({
+      previousSourceMetadata: task.sourceMetadata,
+      overlay,
+      repoRel: input.repoRel,
+      path: pathKey,
+      code: input.code,
+      now: Date.now(),
+    });
+    const episode = charged[WORKSPACE_TEARDOWN_STALL_METADATA_KEY];
+    try {
+      await this.store.updateTask(task.id, { sourceMetadataPatch: { [WORKSPACE_TEARDOWN_STALL_METADATA_KEY]: episode } } as Partial<Task>);
+      /*
+      FNXC:WorkspaceTeardownPath 2026-11-27-22:26 (RUFU-537):
+      The overlay is written only AFTER the durable write landed, which is RUFU-382's marker-after-write
+      convention applied to the sibling hazard: the register patch is a KEY-level replace that carries every
+      repository's episode, so a sibling entry charged later in this same pass must compute over the episode
+      this line just accepted. Marking it before the write would let a refused write publish a count the
+      register does not hold — the same laundering in the opposite direction.
+      */
+      this.workspaceTeardownStallOverlay.set(task.id, { ...overlay, [input.repoRel]: charged.episode });
+    } catch {
+      // A register that cannot be written cannot bound anything. Fall back to the per-process throttle so a
+      // sustained store fault does not convert a bounded sweep into an unbounded one.
+      this.orphanWorktreeRemovalFailures.set(`${task.id}::${input.repoRel}::${pathKey}`, (this.orphanWorktreeRemovalFailures.get(`${task.id}::${input.repoRel}::${pathKey}`) ?? 0) + 1);
+      return;
+    }
+    if (!charged.episode.parked) return;
+    /*
+    FNXC:WorkspaceTeardownPath 2026-11-27-19:28 (RUFU-537):
+    Emitted once, at the crossing. `parked` is monotonic for a signature — it is false below the bound and
+    true at and above it — and the parked-entry skip at the head of the entry loop is what stops any later
+    pass from reaching this line again for the same signature. So exactly one `outcome:"parked"` row exists
+    per refusal episode, and the row is written by the pass that DECIDED, not by a later reader.
+    */
+    try {
+      await createRunAuditor(this.store, { runId: generateSyntheticRunId("self-healing-orphaned-workspace-worktree", task.id), agentId: "self-healing", taskId: task.id, taskLineageId: task.lineageId, phase: "reconcile-orphaned-workspace-worktree" }).database({ type: "task:reconcile-orphaned-workspace-worktree", target: task.id, metadata: { taskId: task.id, repo: input.repoRel, worktreePath: input.worktreePath, success: false, reason: input.code, outcome: "parked", lane: input.lane, worktreeOutcome: "present", pruned: false, branch: undefined, branchOutcome: "not-evaluated", attempt: charged.episode.stallCount, stallCount: charged.episode.stallCount, stallFirstAt: charged.episode.firstAt } });
+    } catch { /* audit best-effort */ }
+    /*
+    The sentence an operator reads. Kept out of run-audit metadata by this sweep's own contract (ids, counts
+    and fixed enums only), and kept OUT of every automated reader: it names the remedy's subject, not a
+    command, because an agent-facing message that names a repair nobody in the loop can perform is how RUFU-
+    540's loop parked a card forever. This write is what makes "readable and final" true for a card nobody
+    dispatches.
+    */
+    try {
+      await this.store.logEntry(task.id, `Workspace worktree teardown for \`${input.repoRel}\` is parked after ${charged.episode.stallCount} identical passes (${input.code}); the card keeps its pointer to ${pathKey} and this sweep will not examine it again until the pointer or the cause changes. A Retry re-arms it.`);
+    } catch { /* history line is best-effort */ }
+  }
+
+  /**
+   * Drop ONE repository's stall episode once the entry it described reached a disposition (re-anchored or
+   * retired), leaving every sibling repository's accumulated budget intact.
+   *
+   * Key-level clear on the card, and deliberately unconditional for that repository: a disposition means the
+   * refusal this register existed to bound is over, and leaving a `parked: true` episode behind would let a
+   * later recurrence of the SAME signature be skipped on its first pass — a stale success silencing a fresh
+   * failure, which is the suppression direction RUFU-877 refuses in the same way.
+   *
+   * Per-repository and not per-card because the register is one episode per repository: clearing the whole key
+   * because one member of a three-clone card finally settled would silently discard the two budgets that are
+   * still being spent, which is the multi-repo collision this register exists to close.
+   */
+  private async clearWorkspaceTeardownStall(task: Task, repoRel: string): Promise<void> {
+    const overlay = this.workspaceTeardownStallOverlay.get(task.id) ?? {};
+    const clear = computeWorkspaceTeardownStallClear({ previousSourceMetadata: task.sourceMetadata, overlay, repoRel });
+    if (!clear.changed || !clear.patch) return;
+    try {
+      await this.store.updateTask(task.id, { sourceMetadataPatch: clear.patch } as Partial<Task>);
+      const { [repoRel]: _dropped, ...rest } = overlay;
+      this.workspaceTeardownStallOverlay.set(task.id, rest);
+    } catch { /* a register that cannot be cleared re-charges on its next pass, which is bounded anyway */ }
+  }
+
   async reconcileOrphanedWorkspaceWorktrees(): Promise<number> {
     try {
       const settings = await this.store.getSettings();
@@ -22713,6 +23033,15 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
         candidates.push({ task, lane });
       }
       if (!candidates.length) return 0;
+      /*
+      FNXC:WorkspaceTeardownPath 2026-11-27-19:44 (RUFU-537):
+      The in-pass overlay is re-seeded every pass. The durable `workspaceTeardownNotice` key is what carries
+      "already announced" across passes and restarts; keeping the overlay ACROSS passes would make a card
+      permanently unable to announce a CHANGED disposition whenever the pass read a row that predated the
+      change, which is suppression by staleness — the failure direction RUFU-877 refuses.
+      */
+      this.workspaceTeardownNoticeOverlay.clear();
+      this.workspaceTeardownStallOverlay.clear();
 
       const canonicalPath = (value: string): string => {
         const absolute = resolve(value);
@@ -22754,15 +23083,165 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
         if (this.settledWorkspaceWorktreeTeardowns.has(entryKey) || (this.orphanWorktreeRemovalFailures.get(entryKey) ?? 0) >= MAX_STARVATION_DROPS) continue;
         const repoRootDir = join(this.options.rootDir, repoRel);
         const canonicalRootDir = canonicalPath(this.options.rootDir);
+        const canonicalRepoRootDir = canonicalPath(repoRootDir);
         const claims = pathClaims.get(pathKey) ?? [];
         const uniqueClaims = new Set(claims.map((claim) => `${claim.taskId}::${claim.repoRel}`));
         // FNXC:Workspace 2026-08-15-05:13: destructive terminal cleanup treats shared, foreign, and
         // misattributed paths as ambiguous. Skipping is safer than deleting another row's worktree.
-        if (uniqueClaims.size !== 1 || claims.some((claim) => !claim.candidate)
-          || !relative(canonicalRootDir, pathKey) || relative(canonicalRootDir, pathKey).startsWith("..")
-          || pathKey === canonicalRootDir || pathKey === canonicalPath(repoRootDir) || pathKey === canonicalPath(join(repoRootDir, ".git"))) continue;
+        /*
+        FNXC:WorkspaceTeardownPath 2026-11-27-19:25 (RUFU-537):
+        The two vetoes above stay, and the third condition they used to share this `if` — `relative(root,path)`
+        escaping the root — LEAVES it, because "outside the current root" is no longer a veto the sweep could
+        apply blindly: it is one of the five verdicts the path classifier returns, and two of its five answers
+        (re-anchor, retire) act on a path that escapes the root. Merging the escape test back into this silent
+        `continue` would silently restore the pre-RUFU-537 loop.
+
+        Both vetoes now announce themselves. They were the silent half of the production symptom: an entry
+        refused here wrote no row and no pointer change, while the task-directory tail announced its own view
+        of the same card as `retained-legacy-layout`, so the board showed a success-shaped row for a card
+        whose refusal was never stated anywhere. `ambiguous-claim` is not charged to the stall budget — a
+        shared or foreign claim clears on its own the moment the sibling row is deleted, so charging it would
+        park a card over a condition it was never able to fix — and `shared-repository-address` is not either,
+        because the pointer that names the workspace root or a member's source checkout is permanently wrong
+        for teardown and is corrected by a human or by RUFU-538's rebase, not by retries. Each is announced
+        once per durable signature, which is what makes "readable and final" true instead of "silent forever".
+        */
+        if (uniqueClaims.size !== 1 || claims.some((claim) => !claim.candidate)) {
+          await this.announceWorkspaceTeardownRefusal(task, { surface: repoRel, reason: "ambiguous-claim", repoRel, worktreePath, lane });
+          continue;
+        }
+        if (pathKey === canonicalRootDir || pathKey === canonicalRepoRootDir || pathKey === canonicalPath(join(repoRootDir, ".git"))) {
+          /*
+          FNXC:WorkspaceTeardownPath 2026-11-27-19:25 (RUFU-537):
+          The RUFU-390 shape, named. When a workspace member directory resolves to the workspace root
+          repository, acquisition REPOINTS the entry at the registered worktree already holding `fusion/<id>`,
+          which is a directory the workspace owns and this sweep must never remove. The refusal is correct and
+          was simply never said.
+          */
+          await this.announceWorkspaceTeardownRefusal(task, { surface: repoRel, reason: "shared-repository-address", repoRel, worktreePath, lane });
+          continue;
+        }
         const resolvedPath = resolve(worktreePath);
         if (activeSessionRegistry.isPathActive(worktreePath) || activeSessionRegistry.isPathActive(resolvedPath) || activeSessionRegistry.isPathActive(pathKey)) continue;
+        /*
+        FNXC:WorkspaceTeardownPath 2026-11-27-19:25 (RUFU-537):
+        Classify the persisted pointer against the CURRENT root before anything measures it. The facts are all
+        read here, at one site, so the classifier stays pure and the destructive code below reads exactly one
+        verdict. The derived candidate is the path the current layout would have created —
+        `<task worktree dir>/<repoRel>`, the same spelling `worktree-acquisition` writes — and the classifier
+        itself rejects a candidate that names the root or a member's source checkout, so a pointer repair can
+        never be aimed at a shared repository (FN-9233's "never delete unproven content" extended to "never
+        delete a repository that was never a task checkout").
+        */
+        const derivedMemberPath = resolveWorkspaceRepoWorktreePath(
+          resolveWorkspaceTaskWorktreeDir(this.options.rootDir, settings, task.id), repoRel);
+        const derivedCanonical = canonicalPath(derivedMemberPath);
+        const pathState = classifyWorkspaceWorktreeTeardownPath({
+          persistedPath: pathKey,
+          rootDir: canonicalRootDir,
+          repoRootDir: canonicalRepoRootDir,
+          repoRootExists: existsSync(repoRootDir),
+          persistedExists: existsSync(worktreePath),
+          derived: [{ path: derivedCanonical, exists: existsSync(derivedMemberPath) }],
+        });
+        /*
+        FNXC:WorkspaceTeardownPath 2026-11-27-19:25 (RUFU-537):
+        A parked refusal stays parked. The park binds to one `(repoRel, path, code)` signature, so an entry
+        whose path or classifier code changed is examined again from attempt 1 — a card that moved from
+        `repo-root-missing` to `out-of-root-existing` is a different problem and must not inherit the old
+        problem's exhausted budget. This is also the pass's cheap exit for the dust case: no git call, no
+        merge-queue read, no row.
+        */
+        if ((pathState.state === "out-of-root-existing" || pathState.state === "repo-root-missing")
+          && workspaceTeardownStallIsParked(task.sourceMetadata, { overlay: this.workspaceTeardownStallOverlay.get(task.id), repoRel, path: pathKey, code: pathState.state })) continue;
+        /*
+        FNXC:WorkspaceTeardownPath 2026-11-27-19:25 (RUFU-537):
+        RE-ANCHOR — the persisted directory is gone (or lives elsewhere) and a real checkout exists at the path
+        the current root derives. The sweep re-points the entry and stops: it deletes nothing here, and the
+        next pass classifies the re-pointed path as `in-root` and runs the ordinary teardown, whose existing
+        land-proof and ownership rules then decide whether anything is removed. Re-pointing in the SAME pass
+        and immediately removing at the new path would let one pass both invent an address and act on it, which
+        is the two-decision-in-one-step shape RUFU-425 forbids at a lane leg.
+
+        This is the repair that ends the production loop: the stale pointer was the reason
+        `hasWorkspaceTeardownWork` kept the card a candidate forever, and it is retired by making the pointer
+        true again, not by deleting content.
+        */
+        if (pathState.state === "re-anchor" && pathState.anchorPath) {
+          try {
+            await this.store.mergeWorkspaceWorktreeEntry(task.id, repoRel, { worktreePath: pathState.anchorPath }, { requireExistingEntry: true });
+            await this.clearWorkspaceTeardownStall(task, repoRel);
+          } catch { /* soft-deleted rows may reject best-effort settlement */ }
+          try {
+            await createRunAuditor(this.store, { runId: generateSyntheticRunId("self-healing-orphaned-workspace-worktree", task.id), agentId: "self-healing", taskId: task.id, taskLineageId: task.lineageId, phase: "reconcile-orphaned-workspace-worktree" }).database({ type: "task:reconcile-orphaned-workspace-worktree", target: task.id, metadata: { taskId: task.id, repo: repoRel, worktreePath, success: true, reason: "path-reanchored", lane, worktreeOutcome: "present", pruned: false, branch: entry.branch, branchOutcome: "not-evaluated", attempt: 0, reanchoredTo: pathState.anchorPath } });
+          } catch { /* audit best-effort */ }
+          continue;
+        }
+        /*
+        FNXC:WorkspaceTeardownPath 2026-11-27-19:25 (RUFU-537):
+        RETIRE — the persisted directory is gone and nothing derives in its place. The pointer is retired by
+        blanking it, which is the SAME metadata-only write `already-clean` settlement performs, and it runs no
+        git command at all: at a path that does not exist, `git worktree remove` has nothing to remove and
+        `git worktree prune` proves nothing about a directory outside this repository's control. Blanking is
+        what makes the card stop being a candidate — `hasWorkspaceTeardownWork` reads blank pointers as "no
+        work", and the task-directory tail then reports the actionable outcome instead of a stale-path refusal
+        re-announced forever. Nothing was deleted to reach this state; the directory was already gone.
+        */
+        if (pathState.state === "retire-unregistered") {
+          let retiredPruned = false;
+          /* Per-entry settlement flag, NOT the pass-wide `cleaned` counter: whether THIS entry's pointer
+          blanked is what licenses pruning THIS repository, and `cleaned` also counts a sibling's success. */
+          let pointerRetired = false;
+          try {
+            await this.store.mergeWorkspaceWorktreeEntry(task.id, repoRel, { worktreePath: "" }, { requireExistingEntry: true });
+            await this.clearWorkspaceTeardownStall(task, repoRel);
+            pointerRetired = true;
+            cleaned++;
+          } catch { /* soft-deleted rows may reject best-effort settlement */ }
+          /*
+          FNXC:WorkspaceTeardownPath 2026-11-27-22:26 (RUFU-537):
+          Prune the CURRENT clone even though this verdict runs no removal. The pointer named a directory this
+          repository still has a `.git/worktrees/<name>` administration entry for; blanking the pointer alone
+          leaves that entry describing a path that no longer exists, and because a blank pointer also makes
+          `hasWorkspaceTeardownWork` stop offering the card, nothing in this sweep or in
+          `reconcileDeletedTaskWorktrees` would ever revisit that address to clean it. `prune` is the metadata-
+          only command PROMPT.md Step 1 sanctioned for exactly this shape, and FN-9056 already documents it as
+          running "even for already-gone paths". The classifier decides `repo-root-missing` before it can ever
+          return this verdict, so `repoRootDir` is on disk and safe as a `cwd`.
+
+          The order is deliberate: the pointer settlement happens FIRST, so a throwing prune cannot reopen the
+          loop this verdict exists to close — at worst it leaves one stale admin entry, which the row states as
+          `pruned: false` rather than claiming a cleanup it did not perform. The disposable branch is
+          deliberately untouched here: branch deletion needs the land-proof chain, and a vanished checkout is
+          nothing for that chain to measure — proving it from absence would be exactly the non-proof FN-9056
+          refuses. That address belongs to a lane that can prove delivery.
+          */
+          if (pointerRetired) {
+            try {
+              await this.execWorkspaceTeardownGit("git worktree prune", { cwd: repoRootDir, timeout: 120_000 });
+              retiredPruned = true;
+              this.prunedWorkspaceWorktreeTeardowns.add(entryKey);
+            } catch (err: unknown) {
+              log.warn(`reconcileOrphanedWorkspaceWorktrees: prune after retiring ${worktreePath} failed for ${task.id}/${repoRel}: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }
+          try {
+            await createRunAuditor(this.store, { runId: generateSyntheticRunId("self-healing-orphaned-workspace-worktree", task.id), agentId: "self-healing", taskId: task.id, taskLineageId: task.lineageId, phase: "reconcile-orphaned-workspace-worktree" }).database({ type: "task:reconcile-orphaned-workspace-worktree", target: task.id, metadata: { taskId: task.id, repo: repoRel, worktreePath, success: true, reason: "stale-path-retired", lane, worktreeOutcome: "gone", pruned: retiredPruned, branch: entry.branch, branchOutcome: "not-evaluated", attempt: 0 } });
+          } catch { /* audit best-effort */ }
+          continue;
+        }
+        /*
+        FNXC:WorkspaceTeardownPath 2026-11-27-19:25 (RUFU-537):
+        The two parkable causes. Step 2 of this card gives them the durable budget and the single `parked`
+        row; until that budget is spent the pass stays silent about them, because RUFU-537's deliverable is a
+        row that states a state WHEN IT CHANGES, and an unchanged refusal re-measured on the next pass is not
+        a change. `in-root` — and any verdict not matched above — falls through to the teardown body below
+        unchanged.
+        */
+        if (pathState.state === "out-of-root-existing" || pathState.state === "repo-root-missing") {
+          await this.chargeWorkspaceTeardownStall(task, { lane, repoRel, worktreePath, pathKey, code: pathState.state });
+          continue;
+        }
         const branch = entry.branch;
         const branchKey = branch ? `${repoRel}::${branch}` : "";
         const branchClaimCount = branch ? new Set((branchClaims.get(branchKey) ?? []).map((claim) => claim.taskId)).size : 0;
@@ -22806,7 +23285,22 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
             const listing = await this.execWorkspaceTeardownGit("git worktree list --porcelain", { cwd: repoRootDir, timeout: 120_000 });
             const owned = listing.stdout.split("\n").some((line) => line.startsWith("worktree ") && canonicalPath(line.slice(9)) === pathKey);
             /* FNXC:Workspace 2026-08-15-05:33: Only the attributed sub-repo may prove a directory removable. */
-            if (!owned) continue;
+            /*
+            FNXC:WorkspaceTeardownPath 2026-11-27-19:45 (RUFU-537):
+            The refusal stays a refusal — a repository's own `worktree list` is the only thing that can prove a
+            directory is this entry's to remove, and it said it is not. What changes is that it is now SAID.
+            This is the other half of the phantom/misattribution shape Step 4 names: the pointer is inside the
+            current root, so the path classifier cannot see anything wrong with it, and the only witness is
+            git, whose answer used to end in a bare `continue` that left the card silently skipped on every
+            pass forever. It shares `ambiguous-claim` with the row-level guard rather than growing a sixth
+            code, because it states one fact — the path this card names is not this card's to remove — whether
+            the witness was the claim index or the repository itself. Charged to no budget: a human or a
+            rebase corrects the pointer, and retries cannot.
+            */
+            if (!owned) {
+              await this.announceWorkspaceTeardownRefusal(task, { surface: repoRel, reason: "ambiguous-claim", repoRel, worktreePath, lane });
+              continue;
+            }
             await this.execWorkspaceTeardownGit(`git worktree remove --force ${shellQuote(worktreePath)}`, { cwd: repoRootDir, timeout: 120_000 });
             worktreeRemoved = true;
             worktreeGone = !existsSync(worktreePath);
@@ -22988,37 +23482,51 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
           }
         }
         if (!WORKSPACE_TASK_DIRECTORY_REPORTED_OUTCOMES.includes(taskDirectoryOutcome)) continue;
-        const directoryNoticeKey = `${task.id}::${taskDirectoryOutcome}`;
-        if (this.workspaceTaskDirectoryNoticed.has(directoryNoticeKey)) continue;
-        this.workspaceTaskDirectoryNoticed.add(directoryNoticeKey);
-        try {
-          await createRunAuditor(this.store, {
-            runId: generateSyntheticRunId("self-healing-orphaned-workspace-worktree", task.id),
-            agentId: "self-healing",
-            taskId: task.id,
-            taskLineageId: task.lineageId,
-            phase: "reconcile-orphaned-workspace-worktree",
-          }).database({
-            type: "task:reconcile-orphaned-workspace-worktree",
-            target: task.id,
-            metadata: {
-              taskId: task.id,
-              repo: "task-directory",
-              /*
-              FNXC:WorkspaceTeardownEvidence 2026-11-18-01:22 (RUFU-476):
-              This row states a disposition the sweep reached, not the outcome of a removal attempt, so a
-              retention is not a failure: `success` is true for every row that is written, and
-              `taskDirectoryOutcome` carries what actually happened. The previous `!== "retained"` read
-              recorded a deliberate refusal as an error, which is the same self-contradicting shape the
-              entry row had.
-              */
-              success: true,
-              reason: "task-directory",
-              lane,
-              taskDirectoryOutcome,
-            },
-          });
-        } catch { /* audit best-effort */ }
+        /*
+        FNXC:WorkspaceTeardownPath 2026-11-27-19:42 (RUFU-537):
+        The retained-state row is now announced by CHANGE, not by process. RUFU-476 stopped this row from being
+        emitted for every candidate on every pass, which was the right direction and the wrong unit: the
+        suppression lived in `workspaceTaskDirectoryNoticed`, a `Set` on the manager, so the row was
+        once-per-PROCESS and the whole retained backlog of every terminal workspace card came back on every
+        engine restart. The state did not change across the restart, so the row should not have either. The
+        signature now lives on the card as `workspaceTeardownNotice`, keyed per surface, which is also why the
+        directory row and an entry row on the same card cannot erase each other's memory the way one per-card
+        signature would have.
+        */
+        await this.announceWorkspaceTeardownDisposition(task, {
+          surface: WORKSPACE_TEARDOWN_DIRECTORY_SURFACE,
+          signature: taskDirectoryOutcome,
+          emit: async () => {
+            try {
+              await createRunAuditor(this.store, {
+                runId: generateSyntheticRunId("self-healing-orphaned-workspace-worktree", task.id),
+                agentId: "self-healing",
+                taskId: task.id,
+                taskLineageId: task.lineageId,
+                phase: "reconcile-orphaned-workspace-worktree",
+              }).database({
+                type: "task:reconcile-orphaned-workspace-worktree",
+                target: task.id,
+                metadata: {
+                  taskId: task.id,
+                  repo: "task-directory",
+                  /*
+                  FNXC:WorkspaceTeardownEvidence 2026-11-18-01:22 (RUFU-476):
+                  This row states a disposition the sweep reached, not the outcome of a removal attempt, so a
+                  retention is not a failure: `success` is true for every row that is written, and
+                  `taskDirectoryOutcome` carries what actually happened. The previous `!== "retained"` read
+                  recorded a deliberate refusal as an error, which is the same self-contradicting shape the
+                  entry row had.
+                  */
+                  success: true,
+                  reason: "task-directory",
+                  lane,
+                  taskDirectoryOutcome,
+                },
+              });
+            } catch { /* audit best-effort */ }
+          },
+        });
       }
       return cleaned;
     } catch (err: unknown) { log.error(`reconcileOrphanedWorkspaceWorktrees sweep failed: ${err instanceof Error ? err.message : String(err)}`); return 0; }

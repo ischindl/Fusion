@@ -1216,6 +1216,11 @@ export type DatabaseMutationType =
   proven absent and whose prune succeeded was written as `success:false, reason:"git-teardown-failed"`,
   and because that non-verdict never settled, the same entry was re-examined with real git and DB work on
   every maintenance pass (measured ~56 rows in 30 idle minutes across six cards).
+
+  FNXC:WorkspaceTeardownPath 2026-11-27-22:45 (RUFU-537):
+  The vocabulary below is the SHIPPED set and is restated in `AGENTS.md` and `docs/run-audit.md`; the three
+  must agree, because a doc that describes the pre-change set disguises a missing admission arm as a design
+  decision. `WorkspaceTeardownReason` in `self-healing.ts` is the source of truth this list mirrors.
   - `reason: "settled"` - goal reached AND this pass removed something (worktree removed or branch deleted).
   - `reason: "already-clean"` - goal reached with nothing left to remove (path already gone, branch proven
     absent or not deletable, prune succeeded). `success:true`, and the entry's disposable `worktreePath` is
@@ -1225,9 +1230,26 @@ export type DatabaseMutationType =
   - `reason: "git-teardown-failed"` - the worktree list/remove/prune phase threw.
   - `reason: "branch-evidence-failed"` - the worktree phase succeeded and the branch land-proof chain threw.
   - `reason: "branch-evidence-unknown"` - the `show-ref` presence probe could not be answered.
-  - `reason: "task-directory"` - see below.
+  - `reason: "path-reanchored"` - the recorded pointer named a superseded project root and was re-based onto
+    the checkout the CURRENT root derives. Nothing was deleted and nothing was removed at the old address;
+    `reanchoredTo` carries the new path. The next pass runs the ordinary teardown against it.
+  - `reason: "stale-path-retired"` - the pointer's directory is gone, so the pointer was released as metadata
+    plus one `git worktree prune` of the surviving clone (`pruned: true`) to drop its stale administration
+    entry. Zero removals: the sweep never runs `git worktree remove` at an address that is not there.
+  - `reason: "ambiguous-claim"` - the path is claimed by another repository's registration, so nothing was
+    removed. Deliberately NOT charged to the retry budget: it clears on its own once the sibling row goes.
+  - `reason: "shared-repository-address"` - the pointer names the workspace root or a member's SOURCE checkout
+    (the RUFU-390 reuse shape), which is the user's own clone and never this card's to delete.
+  - `reason: "out-of-root-existing"` / `reason: "repo-root-missing"` - the two parkable path verdicts. Both
+    touch nothing; after `WORKSPACE_TEARDOWN_PARK_AFTER_ATTEMPTS` passes the entry parks.
+  - `reason: "task-directory"` - the candidate's second row; see below.
   `success` is exactly "the entry settled", so every failure class and every deliberate retention reports
-  false, and `attempt` grows only on a real failure (a bounded MAX_STARVATION_DROPS budget).
+  false, and `attempt` grows only on a real failure.
+  A parked entry writes ONE row for the whole episode with `outcome: "parked"`, `success: false`, and
+  `stallCount`/`stallFirstAt` carrying how many passes it took and when the refusal began; the passes before
+  the bound emit nothing, because an unchanged refusal re-measured is not a state change. That single row is
+  per REPOSITORY entry, not per card: the stall register is keyed by `repoRel`, so a multi-member card parks
+  each member independently and says each one exactly once.
   `branchOutcome` is the closed enum `not-evaluated` | `absent` | `deleted` | `retained-unlanded` |
   `retained-non-canonical` | `retained-duplicate-claim` | `evidence-unknown` | `evidence-failed`. Presence
   comes only from the canonical tri-state probe, so `not-evaluated` (no branch recorded) and

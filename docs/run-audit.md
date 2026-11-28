@@ -2405,6 +2405,63 @@ This event sits deliberately OUTSIDE the curated delivery-pipeline catalogue tha
 a catalogue row would imply a step every card passes through. It is documented as prose here, declared in
 the engine's `DatabaseMutationType`, and emitted under the synthetic `self-healing` agent and run id.
 
+### A workspace teardown refusal and its door (RUFU-537)
+
+`task:reconcile-orphaned-workspace-worktree` grew no event name, no metadata key beyond one added `outcome`,
+and no reason value outside one closed set — but three of its dispositions are new, and each exists because the
+row and the card had disagreeing stories about the same pointer.
+
+The shape that produced them: `central.projects.path` was edited, and terminal workspace cards kept absolute
+member paths into the superseded root. The sweep treated a persisted path as an address, so it either failed a
+git command at a directory that was never there or silently skipped an escape-the-root path, while the
+per-task-directory tail announced its own view of the same card as `retained-legacy-layout` — a success-shaped
+row for a refusal nobody had stated. Historical volume on one board was ~62 `git-teardown-failed` and ~114
+`task-directory` rows per 90 minutes, on cards holding nothing left to reclaim.
+
+The new reasons, all inside the event's existing `reason` field: `path-reanchored` and `stale-path-retired`
+(a pointer re-based onto the checkout the current root derives, and one released because its directory is gone —
+both write no deletion and report `success: true`, because reaching either deleted nothing), plus
+`ambiguous-claim` and `shared-repository-address` for the two vetoes that used to be a silent `continue` (a path
+git's own `worktree list` attributes to another repository, and a pointer naming the workspace root or a member's
+source checkout — the RUFU-390 shape, which the sweep must never remove).
+
+Retirement is metadata plus one prune, not metadata alone, and the distinction is worth the row's `pruned` key:
+a clone that outlived its task directory still carries a `.git/worktrees/<name>` administration entry naming it,
+and a blanked pointer also removes the card from this sweep's candidacy, so nothing else would ever revisit that
+address. One `git worktree prune` at the real repository root clears it; `git worktree remove` never runs at an
+address that is not there.
+
+`out-of-root-existing` and `repo-root-missing` are the two parkable causes. They carry the sweep's existing
+`success: false` and gain ONE metadata key, `outcome: "parked"`, written once at the crossing of
+`WORKSPACE_TEARDOWN_PARK_AFTER_ATTEMPTS` identical passes, alongside `stallCount` and `stallFirstAt`. Attempts
+before the bound emit no row at all: an unchanged refusal re-measured on the next maintenance pass is not a
+state change, and the number of passes is readable from the single parked row. Park rows also carry no
+delivery claim — parking says this sweep stopped looking, never that the work landed.
+
+Two rules bind the pair together, and both were the pre-fix defect. **The bound must be durable:** the attempt
+register is `sourceMetadata.workspaceWorktreeTeardownStall` on the card, not a `Map` on the manager, because
+this sweep is registered at startup recovery as well as on the maintenance interval, so a process-local counter
+restarted every card at attempt 1 on every boot — an attempt register that is not durable is not a bound. Its
+twin is that the key is declared in `@fusion/core`, so `buildManualRetryResetPatch` can null it: a park whose
+number manual Retry cannot reset has no door. **The register is keyed per repository**
+(`…Stall.repos[repoRel]`), not per card: the sweep charges it once per repository ENTRY of the same card inside
+one pass, where each charge writes the whole key at key level, so one episode per card let a sibling's charge
+replace the register computed from the row read at the pass head — no member of a multi-clone card could reach
+the bound, and the one that did had its park destroyed by the next sibling's charge and re-crossed the bound to
+re-announce its row and History sentence on every later pass. Every charge therefore carries all siblings and
+threads an in-pass overlay of the episodes that pass already accepted, and one parked row plus one sentence is
+asserted PER MEMBER. **The sentence must live where a human reads it:** the refusal wording is written to the
+card's History line and never into metadata, which stays ids, counts, and fixed enums — and it names no repair
+command, because an agent-facing message pointing at an action nobody in the loop can perform is how RUFU-540's
+card looped forever.
+
+The same change-of-state rule replaced the tail row's in-memory dedupe. Whether a disposition was already
+announced is remembered on the card as `sourceMetadata.workspaceTeardownNotice`, keyed per repository so the
+per-task-directory row and an entry row on one card cannot erase each other's memory; a card that leaves the
+sweep's candidacy stops being announced about at all, and the record is dropped with its pointer. Like
+`wipAdmissionStall`, the notice is a state record that refuses nothing and gates no behavior — it exists so
+that "we already told you" survives an engine restart, which the `Set` it replaced did not.
+
 ### The self-healing pass that died silently (RUFU-898)
 
 `sweep:pass-failure` records one pass-level abort of a self-healing maintenance sweep, and

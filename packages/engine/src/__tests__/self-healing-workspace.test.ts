@@ -1370,7 +1370,18 @@ describeIfGit("workspace-aware self-healing (Phase D U1)", () => {
 
     expect(await makeManager(store, fx.rootDir).reconcileOrphanedWorkspaceWorktrees()).toBe(0);
     expect(existsSync(worktreePath)).toBe(true);
-    expect(store.updateTask).not.toHaveBeenCalled();
+    /*
+    FNXC:WorkspaceTeardownPath 2026-11-27-19:40 (RUFU-537):
+    The guard this case owns is "a live sibling's worktree is never touched", and the seam that would touch it
+    is `mergeWorkspaceWorktreeEntry` — the only write in this loop that can retire or re-point a path. It used
+    to be asserted through `updateTask` not being called, which conflated "nothing was destroyed" with
+    "nothing was said": RUFU-537 makes an ambiguous refusal ANNOUNCE itself once through a non-destructive
+    `sourceMetadataPatch`, because the silent `continue` this assertion used to guarantee is the exact defect
+    the card removes. Deletion is still refused at the destructive seam; only the silence is gone.
+    */
+    expect(store.mergeWorkspaceWorktreeEntry).not.toHaveBeenCalled();
+    const announced = (store.tasks.get(TASK_ID)?.sourceMetadata as Record<string, any>)?.workspaceTeardownNotice;
+    expect(announced?.surfaces["repo-a"]).toBe("ambiguous-claim");
   });
 
   it("skips duplicate repo-entry claims from the same terminal task before git work", async () => {
@@ -1386,7 +1397,19 @@ describeIfGit("workspace-aware self-healing (Phase D U1)", () => {
 
     expect(await makeManager(store, fx.rootDir).reconcileOrphanedWorkspaceWorktrees()).toBe(0);
     expect(existsSync(worktreePath)).toBe(true);
-    expect(store.updateTask).not.toHaveBeenCalled();
+    expect(store.mergeWorkspaceWorktreeEntry).not.toHaveBeenCalled();
+    /*
+    FNXC:WorkspaceTeardownPath 2026-11-27-19:40 (RUFU-537):
+    "Before git work" is now checkable, not merely titled: an ambiguous claim performs no teardown command at
+    all, so a phantom member or a duplicated entry is a refusal an operator can READ rather than a card that
+    is quietly skipped on every pass forever. It is announced once per surface and charged to no retry budget,
+    because the condition clears by itself the moment the sibling entry is deleted.
+    */
+    const teardownRows = (store.recordRunAuditEvent as ReturnType<typeof vi.fn>).mock.calls
+      .map((call) => (call[0] as { metadata?: Record<string, unknown> }).metadata)
+      .filter((meta): meta is Record<string, unknown> => meta?.repo !== "task-directory");
+    expect(teardownRows.map((meta) => meta.reason)).toEqual(["ambiguous-claim", "ambiguous-claim"]);
+    expect((store.tasks.get(TASK_ID)?.sourceMetadata as Record<string, any>)?.workspaceWorktreeTeardownStall).toBeUndefined();
   });
 
   /*
@@ -1468,23 +1491,79 @@ describeIfGit("workspace-aware self-healing (Phase D U1)", () => {
     const store = createStore([one, two]);
     expect(await makeManager(store, fx.rootDir).reconcileOrphanedWorkspaceWorktrees()).toBe(0);
     expect(existsSync(worktreePath)).toBe(true);
-    expect(store.updateTask).not.toHaveBeenCalled();
+    /* FNXC:WorkspaceTeardownPath 2026-11-27-19:40 (RUFU-537): refused at the destructive seam, announced once. */
+    expect(store.mergeWorkspaceWorktreeEntry).not.toHaveBeenCalled();
   });
 
-  it("skips a path attributed to the wrong repo and a path outside the workspace root", async () => {
+  /*
+  FNXC:WorkspaceTeardownPath 2026-11-27-19:40 (RUFU-537):
+  This case used to be one silent `continue` for both shapes, which is the defect RUFU-537 removes: the two
+  paths are opposite facts and now reach opposite dispositions. `ownedByA` is a real directory claimed by the
+  wrong repository — a shared/foreign claim stays a refusal, because deleting it would destroy another row's
+  work. `outside` is a pointer to a directory that does not exist under a root the project no longer uses, and
+  that is `retire-unregistered`: the pointer is retired by blanking it, the SAME metadata-only write
+  `already-clean` settlement performs, with no git command at all — at a path that is not there,
+  `git worktree remove` has nothing to remove and `git worktree prune` proves nothing about it. Nothing is
+  deleted to reach this state; the directory was already gone, and the stale pointer was the only thing left
+  keeping the card a candidate forever.
+  */
+  it("refuses a path attributed to the wrong repo and retires a vanished path outside the workspace root", async () => {
     fx = await createWorkspaceFixture(["repo-a", "repo-b"]);
     const ownedByA = path.join(fx.repoPath("repo-a"), ".wt-wrong-owner");
     fx.git("repo-a", `git worktree add -b ${BRANCH} ${ownedByA} HEAD`);
-    const outside = path.join(path.dirname(fx.rootDir), ".outside-worktree");
+    const outside = path.join(path.dirname(fx.rootDir), `.outside-worktree-retired-${path.basename(fx.rootDir)}`);
+    /*
+    FNXC:WorkspaceTeardownPath 2026-11-27-22:26 (RUFU-537):
+    The precondition is stated, not assumed. `retire-unregistered` is chosen over `out-of-root-existing` by
+    exactly one fact — whether the directory the pointer names still exists — so a case that retires must
+    PROVE its directory is absent, and the name carries this fixture's own suffix because `dirname(rootDir)` is
+    shared by every fixture in the run. A case whose subject directory can be created by a neighbour turns a
+    classifier test into an ordering test.
+
+    The address is now a REAL registered worktree whose directory is then destroyed, because that is the shape
+    production reaches after a `central.projects.path` move and it is the only shape that can prove the retire
+    is more than a pointer write: git keeps the vanished worktree listed as `prunable` until something prunes
+    it, so `git worktree list` before and after the pass is a direct read of whether the current clone was left
+    holding an administration entry describing a path that no longer exists — the residue a blanked pointer
+    makes permanently unreachable to every later pass.
+    */
+    fx.git("repo-a", `git worktree add -b fusion/fn-7001-outside ${outside} HEAD`);
+    rmSync(outside, { recursive: true, force: true });
+    expect(existsSync(outside)).toBe(false);
+    expect(fx.git("repo-a", "git worktree list --porcelain")).toContain(outside);
     const old = new Date(Date.now() - 25 * 60 * 60_000).toISOString();
     const task = workspaceTask({
       "repo-b": { worktreePath: ownedByA, branch: BRANCH, landedSha: "landed" },
       "repo-a": { worktreePath: outside, branch: "fusion/fn-7001-outside", landedSha: "landed" },
     }, { status: "failed", updatedAt: old, columnMovedAt: old });
     const store = createStore([task]);
-    expect(await makeManager(store, fx.rootDir).reconcileOrphanedWorkspaceWorktrees()).toBe(0);
-    expect(existsSync(ownedByA)).toBe(true);
-    expect(store.updateTask).not.toHaveBeenCalled();
+    const manager = new TeardownGitCountingManager(store, managerOptions(store, fx.rootDir) as never);
+    try {
+      expect(await manager.reconcileOrphanedWorkspaceWorktrees()).toBe(1);
+      expect(existsSync(ownedByA)).toBe(true);
+      expect(store.mergeWorkspaceWorktreeEntry).toHaveBeenCalledTimes(1);
+      expect(store.mergeWorkspaceWorktreeEntry).toHaveBeenCalledWith(TASK_ID, "repo-a", { worktreePath: "" }, { requireExistingEntry: true });
+      const entryRows = (store.recordRunAuditEvent as ReturnType<typeof vi.fn>).mock.calls
+        .map((call) => (call[0] as { metadata?: Record<string, unknown> }).metadata)
+        .filter((meta): meta is Record<string, unknown> => meta?.repo !== "task-directory");
+      expect(entryRows.map((meta) => `${meta.repo}:${meta.reason}`).sort()).toEqual([
+        "repo-a:stale-path-retired", "repo-b:ambiguous-claim",
+      ]);
+      /*
+      The retirement is metadata-only in the sense that matters: it removes NO content — the directory was
+      already gone — but it does prune the clone, exactly as PROMPT.md Step 1 sanctions and as FN-9056 already
+      documents ("runs `git worktree prune` even for already-gone paths"). `pruned: true` therefore states work
+      the pass actually did, and the two reads below are the proof rather than the row's own claim.
+      */
+      const retiredRow = entryRows.find((meta) => meta.repo === "repo-a");
+      expect(retiredRow?.pruned).toBe(true);
+      expect(manager.gitCommands.filter((command) => command.startsWith("git worktree prune"))).toHaveLength(1);
+      expect(manager.gitCommands.some((command) => command.startsWith("git worktree remove"))).toBe(false);
+      expect(fx.git("repo-a", "git worktree list --porcelain")).not.toContain(outside);
+    } finally {
+      // The address lives beside the fixture root, which `cleanup()` does not own; do not leave dust beside it.
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 
   it("canonicalizes symlinked duplicate claims before destructive teardown", async () => {

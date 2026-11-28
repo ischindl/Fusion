@@ -965,6 +965,115 @@ the step path, so a shared counter would be zeroed by an operation that proves n
 */
 export const MERGE_REARM_EPISODE_METADATA_KEY = "mergeRearmEpisode" as const;
 
+/*
+FNXC:WorkspaceTeardownPath 2026-11-27-19:05 (RUFU-537):
+The register for a workspace worktree this sweep cannot tear down. The bound it carries used to live in
+`orphanWorktreeRemovalFailures`, a `Map` on the `SelfHealingManager` instance, so an engine restart reset
+every card to attempt 1 and a card whose persisted path pointed at a superseded project root was retried
+forever — the RUFU-1027 shape one layer down: a budget that is not durable is not a bound.
+
+Declared in core, beside every other episode key this file owns, for the one reason RUFU-1050 and RUFU-834
+state: the operator's Retry must be able to clear it. `buildManualRetryResetPatch` is shared by every retry
+surface and core cannot import the engine, so an engine-side key is a key the shared reset cannot name —
+which is how a park would stop having a door.
+
+It is a SIBLING of the re-arm ladders above, not a merge into them: those count lifecycle re-entries of a
+card, this counts teardown passes over one named path of one named repository, and folding them would let a
+card's merge retries spend a teardown budget that measures an unrelated loop.
+*/
+export const WORKSPACE_TEARDOWN_STALL_METADATA_KEY = "workspaceWorktreeTeardownStall" as const;
+
+/**
+ * The whole durable park register of one card (RUFU-537): one episode per repository the sweep could not
+ * tear down, keyed by its `workspaceWorktrees` key (`repoRel`).
+ *
+ * WHY A MAP AND NOT ONE EPISODE PER CARD. The reclaim sweep charges this register once per repository ENTRY
+ * of the same card in one pass, and the write is a KEY-level `sourceMetadataPatch`, so a single per-card
+ * episode meant two entries of one card overwrote each other's whole episode: only the last-iterated repo
+ * could ever reach the bound, every sibling was reset to 1 on every pass forever, and a repo that did reach
+ * the bound had its park destroyed by the sibling's next charge — which re-crossed the bound and re-emitted
+ * the `outcome:"parked"` row and its History sentence on every later pass. That is the same defect this card
+ * removes everywhere else, reproduced inside the bound itself, and it is the shape production reached: the
+ * reported saneca card carries THREE member clones, not one. `TaskWorkspaceTeardownNoticeRecord.surfaces`
+ * already solved exactly this for the announcement record, so the register mirrors it.
+ *
+ * Keyed by `repoRel` rather than by the full signature so the register stays bounded by the card's own
+ * repository set: a path or code change REPLACES that repository's episode (a different problem restarts the
+ * budget), it never accumulates a new entry per signature.
+ *
+ * An absent, malformed, or hand-edited register reads as "no attempts recorded" (fail-open), and that
+ * includes a value written by an earlier build of this same card: the key is new in this release, so no
+ * shipped row carries the old single-episode shape.
+ */
+export interface TaskWorkspaceTeardownStallRegister {
+  /** One refusal episode per repository (`workspaceWorktrees` key). Empty map reads as no attempts. */
+  repos: Record<string, TaskWorkspaceTeardownStallEpisode>;
+}
+
+/**
+ * One measured episode of workspace worktree teardown that could not reach its goal (RUFU-537), for one
+ * repository of one card. Stored inside {@link TaskWorkspaceTeardownStallRegister}.
+ *
+ * `signature` is `repoRel\u0000canonicalPath\u0000code`, written by the deciding seam and never rebuilt by a
+ * reader. The path is IN the signature on purpose: two repositories of one card, or one repository whose
+ * path was legitimately re-based, are different failures, and RUFU-442's measured defect was a bound whose
+ * key changed every cycle — so anything that moves while the same refusal stands (a re-measured count, a
+ * fresh observation timestamp) is excluded from the signature rather than folded into it.
+ *
+ * Carries ids, counts, fixed codes and instants only. The refusal sentence belongs to the card's History
+ * line and never to this record, exactly as it never enters the run-audit row the same pass writes.
+ */
+export interface TaskWorkspaceTeardownStallEpisode {
+  /** The closed park code the sweep last measured. A code change restarts `firstAt` and the budget. */
+  code: string;
+  /** Repository relative path (`workspaceWorktrees` key) this refusal is about. */
+  repoRel: string;
+  /** Canonical persisted path that could not be torn down — what an operator goes to look at. */
+  path: string;
+  /** `repoRel\u0000path\u0000code`. Written by the deciding seam, compared verbatim by the bound. */
+  signature: string;
+  /** Consecutive passes that measured this exact signature. Parked at `WORKSPACE_TEARDOWN_PARK_AFTER_ATTEMPTS`. */
+  stallCount: number;
+  /** ISO instant of the first pass that named THIS signature — the age of the refusal, not of the last observation. */
+  firstAt: string;
+  /** ISO instant of the pass that last measured it. */
+  lastAt: string;
+  /** True once the budget was spent and the entry stopped being examined at all. */
+  parked: boolean;
+}
+
+/*
+FNXC:WorkspaceTeardownPath 2026-11-27-19:05 (RUFU-537):
+The last workspace-teardown disposition this sweep ANNOUNCED, per card. The task-directory row and the
+refusal rows that share a card with it were deduped through `workspaceTaskDirectoryNoticed`, a `Set` on the
+manager instance, so every engine boot re-emitted the whole retained-state backlog. Measured at this head, a
+terminal card holding a path into a superseded project root wrote
+`taskDirectoryOutcome:"retained-legacy-layout", success:true` once per (card, outcome) per process, forever.
+
+Holding the signature in the row rather than in process memory is what makes "announced only on change"
+survive a restart, which is the whole point: the state did not change across the restart, so neither should
+the row. It is a SIBLING of the stall register above, not a merge into it — one counts attempts against a
+bound, the other remembers what was last said, and an entry can be announced without being budgeted (an
+ambiguous claim) or budgeted without a new announcement (a repeat of an already-announced refusal).
+*/
+export const WORKSPACE_TEARDOWN_NOTICE_METADATA_KEY = "workspaceTeardownNotice" as const;
+
+/**
+ * Last announced workspace-teardown disposition per surface (RUFU-537). A surface is `"directory"` for the
+ * `repo:"task-directory"` row or a `repoRel` for an entry row, and each surface stores only the signature it
+ * last published — so the record is bounded by the card's own repository set plus one, never by history.
+ *
+ * Per-surface rather than one value per card on purpose: two surfaces on one card that alternate would
+ * otherwise overwrite each other's memory and re-announce each other every pass, which is the exact noise
+ * this key removes.
+ */
+export interface TaskWorkspaceTeardownNoticeRecord {
+  /** Last announced signature per surface (`"directory"` or a `repoRel`). */
+  surfaces: Record<string, string>;
+  /** ISO instant of the pass that last wrote an announcement for this card. */
+  at: string;
+}
+
 /**
  * One measured episode of unclaimed graph work (RUFU-1050). Diagnostic plus bound; it gates nothing.
  *
@@ -1495,6 +1604,16 @@ export interface TaskSource {
    *   `in-review-stall-deadlock` park at the bound; the first release of a streak always happens, and
    *   operator Retry nulls the key. Written only by the stall disposition, in the same fenced statement
    *   that authors the park.
+   * - workspace-teardown stall register (RUFU-537): `workspaceWorktreeTeardownStall`
+   *   ({@link TaskWorkspaceTeardownStallRegister}, nullable) counts consecutive teardown passes over one
+   *   named path of one named repository that measured the same refusal, ONE EPISODE PER REPOSITORY. It is
+   *   the ONLY bound that entry has — its predecessor was an in-memory `Map`, so a restart reset every card
+   *   to attempt 1 — and operator Retry nulls the key. Per-repository rather than one episode per card
+   *   because a key-level patch of a single episode makes a card's entries erase one another's park.
+   * - workspace-teardown announcement record (RUFU-537): `workspaceTeardownNotice`
+   *   ({@link TaskWorkspaceTeardownNoticeRecord}, nullable) holds the last disposition the sweep published
+   *   for this card, which is what makes the `repo:"task-directory"` row change-triggered instead of
+   *   per-process. Diagnostic-only; gates no lifecycle move.
    * - `followUp: { version: number }` (FNXC:TaskFollowUp 2026-09-17-15:55) marks FN-513's
    *   FOLLOW-UP sub-type of `task_refine`: a child prepared from a still-running parent's plan and
    *   in-flight implementation. It is a versioned marker rather than a new `SourceType` because a

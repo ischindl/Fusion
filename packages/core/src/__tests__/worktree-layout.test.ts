@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   assertWorkspaceRepoRelPath,
+  classifyWorkspaceWorktreeTeardownPath,
   isStrictDescendantPath,
   resolveLegacyWorktreesDirLayout,
   resolveWorktreesDirCandidates,
@@ -150,5 +151,137 @@ describe("workspace worktree layout", () => {
   it("sanitizes and rejects escaping paths", () => {
     expect(sanitizePathSegment(".. A/ß ..")).toBe("A");
     for (const path of ["../api", "/api", "..", ""]) expect(() => assertWorkspaceRepoRelPath(path)).toThrow();
+  });
+
+  /*
+  FNXC:WorkspaceTeardownPath 2026-11-27-19:40 (RUFU-537):
+  The five verdicts one persisted path can receive, asserted across the existence combinations that decide
+  them rather than across the single reported case. The classifier is the ONLY thing standing between a
+  pointer stored under a superseded project root and `git worktree remove --force`, and every one of its
+  branches is a different answer to "may this directory be deleted": the reported symptom (`central.projects.path`
+  moved, terminal cards kept absolute paths into the OLD root) reaches it with three of the five shapes
+  depending on what still exists on disk, and a repro-only test would leave the other two unguarded.
+
+  Asserted as a pure function on stated facts, with no `fs` in the module under test, because a classifier
+  that stats the disk cannot be driven through the combinations that decide it — and the destructive caller
+  must be able to name every input it acted on.
+  */
+  describe("classifyWorkspaceWorktreeTeardownPath", () => {
+    const root = "/srv/projects/app";
+    const repoRoot = "/srv/projects/app/apps/api";
+    const staleRoot = "/home/old/projects/app";
+    const staleMember = "/home/old/projects/app/apps/api/.wt/FN-0001/apps/api";
+    const derived = "/srv/projects/app/.fusion/worktrees/fn-0001/apps/api";
+
+    const facts = (over: Partial<Parameters<typeof classifyWorkspaceWorktreeTeardownPath>[0]>) => ({
+      persistedPath: staleMember,
+      rootDir: root,
+      repoRootDir: repoRoot,
+      repoRootExists: true,
+      persistedExists: false,
+      derived: [{ path: derived, exists: false }],
+      ...over,
+    });
+
+    it("returns in-root for a path inside the current root, unchanged teardown behaviour", () => {
+      expect(classifyWorkspaceWorktreeTeardownPath(facts({
+        persistedPath: derived,
+        persistedExists: true,
+      }))).toEqual({ state: "in-root" });
+    });
+
+    it("re-anchors a stale path onto the checkout the current root derives", () => {
+      expect(classifyWorkspaceWorktreeTeardownPath(facts({
+        persistedExists: false,
+        derived: [{ path: derived, exists: true }],
+      }))).toEqual({ state: "re-anchor", anchorPath: derived });
+    });
+
+    it("takes the first existing candidate when a member has more than one legitimate spelling", () => {
+      /*
+      RUFU-390's root-member reuse repoints an entry at the registered worktree already holding the branch,
+      so a member path legitimately has two spellings. A classifier handed one path re-invents the false
+      "already checked out" conflict that fix removed, so it must accept a SET and pick in priority order.
+      */
+      const acquiredElsewhere = "/srv/projects/app/.fusion/worktrees/holding/apps/api";
+      expect(classifyWorkspaceWorktreeTeardownPath(facts({
+        derived: [
+          { path: "/srv/projects/app/.fusion/worktrees/fn-0001/apps/api", exists: false },
+          { path: acquiredElsewhere, exists: true },
+        ],
+      }))).toEqual({ state: "re-anchor", anchorPath: acquiredElsewhere });
+    });
+
+    it("retires a pointer whose directory is gone and whose root derives nothing in its place", () => {
+      /* Nothing is deleted to reach this verdict: the directory was already gone, and the pointer is metadata. */
+      expect(classifyWorkspaceWorktreeTeardownPath(facts({ persistedExists: false }))).toEqual({ state: "retire-unregistered" });
+    });
+
+    it("refuses a directory that still exists outside the current root", () => {
+      /*
+      The same shape as the retire case, decided by ONE fact — the directory exists. Deleting content that
+      lives under a root the project no longer claims is not this sweep's authority (FN-9233 forbids deleting
+      unproven content; a superseded root is exactly unproven), so the two verdicts may not be merged into
+      "path not found, clean it up".
+      */
+      expect(classifyWorkspaceWorktreeTeardownPath(facts({ persistedExists: true }))).toEqual({ state: "out-of-root-existing" });
+    });
+
+    it("reports the missing clone as its own parkable cause, before any other fact is consulted", () => {
+      /*
+      No `git worktree` command can run at a cwd that does not exist, so this is neither a teardown failure
+      nor something the other facts can answer. Every other fact is set to its most actionable value here to
+      prove the ordering: a classifier that checked the path first would call this a re-anchor and then fail
+      a git call in a directory that is not there.
+      */
+      expect(classifyWorkspaceWorktreeTeardownPath(facts({
+        repoRootExists: false,
+        persistedExists: true,
+        derived: [{ path: derived, exists: true }],
+      }))).toEqual({ state: "repo-root-missing" });
+    });
+
+    it("never re-anchors onto a shared repository, only refusing rather than deleting it", () => {
+      /*
+      A workspace root IS a repository and `join(root, repoRel)` is a member's SOURCE checkout, not a task
+      checkout; under RUFU-390's root-member reuse the two collapse to one directory. If either could be an
+      anchor, a pointer repair would end in `git worktree remove --force` against the user's own clone. Both
+      exclusions therefore have to hold even when the candidate exists and is inside the root.
+      */
+      expect(classifyWorkspaceWorktreeTeardownPath(facts({
+        persistedExists: true,
+        derived: [{ path: root, exists: true }],
+      }))).toEqual({ state: "out-of-root-existing" });
+      expect(classifyWorkspaceWorktreeTeardownPath(facts({
+        persistedExists: true,
+        derived: [{ path: repoRoot, exists: true }],
+      }))).toEqual({ state: "out-of-root-existing" });
+      /* A misconfigured worktreesDir pointing outside the current root is no anchor either. */
+      expect(classifyWorkspaceWorktreeTeardownPath(facts({
+        persistedExists: true,
+        derived: [{ path: "/elsewhere/fn-0001/apps/api", exists: true }],
+      }))).toEqual({ state: "out-of-root-existing" });
+    });
+
+    it("does not treat the workspace root itself as in-root, so the root is never a teardown target", () => {
+      expect(classifyWorkspaceWorktreeTeardownPath(facts({
+        persistedPath: root,
+        persistedExists: true,
+      }))).toEqual({ state: "out-of-root-existing" });
+    });
+
+    it("classifies the root-member shape with no candidate as a retirement rather than a deletion", () => {
+      /*
+      RUFU-390 root-member whose recorded path (the OLD root) is gone: the derived member candidate is the root
+      itself, which the classifier refuses as an anchor, and the directory does not exist — so the pointer is
+      retired by metadata and no git command is possible or needed.
+      */
+      expect(classifyWorkspaceWorktreeTeardownPath(facts({
+        repoRootDir: root,
+        persistedPath: staleRoot,
+        persistedExists: false,
+        derived: [{ path: root, exists: true }],
+      }))).toEqual({ state: "retire-unregistered" });
+    });
   });
 });
