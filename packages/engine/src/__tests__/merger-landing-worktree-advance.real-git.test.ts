@@ -1,15 +1,17 @@
 import { describe, it, expect, afterAll } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { execSync } from "node:child_process";
 import {
+  __test__ as refUpdateTestHooks,
   advanceIntegrationBranchRef,
   assertLandingTargetHealthy,
   listIntegrationBranchWorktrees,
   rewindBranchRef,
   rewriteCheckedOutRefBackwards,
 } from "../merge/merger-ref-update-advance.js";
+import { surfaceLandingIndexDrift, type LandingIndexDrift } from "../merge/landing-index-drift.js";
 import { autoRecoverCrossContamination } from "../execution/branch-conflicts.js";
 
 // Real-git suite for the STAS-292 landing contract: a landing must move ref,
@@ -506,6 +508,245 @@ describe("assertLandingTargetHealthy (the pre-flight guard landSquash runs)", ()
     try {
       git(fx.trunk, "git checkout --detach");
       await expect(assertLandingTargetHealthy({ rootDir: fx.landing, integrationBranch: "main" })).resolves.toEqual({});
+    } finally {
+      removeTmpDirSync(fx.root);
+    }
+  });
+});
+
+/*
+FNXC:LandingIndexDrift 2026-11-28-20:36 (RUFU-662):
+The operator's symptom, measured 2026-10-14: the `stash` project's landing checkout carried 33 imported
+staged files for ~3 days and every card in the project parked on `landing refused: … index does not
+match HEAD`, with no surface that said WHICH checkout, HOW MANY files, or whether the prescribed
+repair discards work. These cases pin the four things that claim now has to keep true against real
+git state: the refusal is unchanged, the sign separates the two staging directions, an unreadable
+delta says so instead of guessing, and the refusal's own repair demonstrably clears the wedge.
+*/
+
+/** The refusal as an object — the assertions above read its text; RUFU-662 adds a structured payload. */
+async function captureRefusal(value: Promise<unknown>): Promise<Error & { indexDrift?: LandingIndexDrift }> {
+  try {
+    await value;
+  } catch (error: unknown) {
+    return error as Error & { indexDrift?: LandingIndexDrift };
+  }
+  throw new Error("expected the landing to be refused, but it advanced");
+}
+
+describe("the abandoned-staging refusal states its cause", () => {
+  /** A minimal audit stand-in for the surfacing helper's store (row capture only). */
+  function makeDriftStore() {
+    const rows: Array<Record<string, unknown>> = [];
+    const history: string[] = [];
+    return {
+      rows,
+      history,
+      recordRunAuditEvent: async (row: Record<string, unknown>) => { rows.push(row); },
+      logEntryOnce: async (_id: string, input: { action: string }) => {
+        if (history.includes(input.action)) return false;
+        history.push(input.action);
+        return true;
+      },
+    };
+  }
+
+  it("attaches the measured drift to the refusal the existing assertions still describe", async () => {
+    const fx = setupLandscape();
+    try {
+      // The operator's shape: `git rm --cached`, i.e. the index holds the inverse of durable content.
+      git(fx.trunk, "git rm --cached tracked.txt");
+      const headTree = git(fx.trunk, "git rev-parse HEAD^{tree}");
+      const indexTree = git(fx.trunk, "git write-tree");
+
+      const refusal = await captureRefusal(
+        assertLandingTargetHealthy({ rootDir: fx.landing, integrationBranch: "main" }),
+      );
+
+      // The sentence is not the thing to change: every assertion the pre-RUFU-662 guard made still holds.
+      expect(refusal.message).toContain("landing refused:");
+      expect(refusal.message).toContain("index does not match HEAD");
+      expect(refusal.message).toContain("expected tree (= HEAD)");
+      expect(refusal.message).toContain("git restore --source=HEAD --staged --worktree");
+
+      // The same mismatch read now also answers "how much, and which way".
+      expect(refusal.indexDrift).toEqual({
+        worktreePath: fx.trunk,
+        stage: "before the landing",
+        headTree,
+        indexTree,
+        stagedFileCount: 1,
+        driftSign: "rewinds-durable-content",
+      });
+      // Read-only: measuring the delta mutates nothing.
+      expect(git(fx.trunk, "git rev-parse refs/heads/main")).toBe(fx.expectedCurrentSha);
+      expect(git(fx.trunk, "git write-tree")).toBe(indexTree);
+    } finally {
+      removeTmpDirSync(fx.root);
+    }
+  });
+
+  it("separates the staging directions an operator has to tell apart before clearing", async () => {
+    const fx = setupLandscape();
+    try {
+      git(fx.trunk, "git config core.fileMode true");
+      const cases = [
+        {
+          name: "imported deletion of content durable in HEAD",
+          prepare: () => git(fx.trunk, "git rm --cached tracked.txt"),
+          sign: "rewinds-durable-content",
+        },
+        {
+          name: "work that exists only in the index",
+          prepare: () => {
+            writeFileSync(join(fx.trunk, "commit-in-waiting.txt"), "only here\n");
+            git(fx.trunk, "git add commit-in-waiting.txt");
+          },
+          sign: "carries-new-work",
+        },
+        {
+          name: "equal add and delete",
+          prepare: () => {
+            writeFileSync(join(fx.trunk, "tracked.txt"), "uno\n");
+            git(fx.trunk, "git add tracked.txt");
+          },
+          sign: "mixed",
+        },
+        {
+          name: "mode change that moves no line",
+          prepare: () => {
+            chmodSync(join(fx.trunk, "tracked.txt"), 0o755);
+            git(fx.trunk, "git add tracked.txt");
+          },
+          sign: "content-neutral",
+        },
+      ];
+
+      for (const testCase of cases) {
+        // Between cases, the refusal's own repair — the same command an operator runs. Leaving the
+        // previous case's worktree content staged would make case 4 measure the leftover edit, not the
+        // mode change it names.
+        git(fx.trunk, "git reset -q");
+        git(fx.trunk, "git restore --source=HEAD --worktree -- .");
+        rmSync(join(fx.trunk, "commit-in-waiting.txt"), { force: true });
+        expect(git(fx.trunk, "git write-tree")).toBe(git(fx.trunk, "git rev-parse HEAD^{tree}"));
+        testCase.prepare();
+        const refusal = await captureRefusal(
+          assertLandingTargetHealthy({ rootDir: fx.landing, integrationBranch: "main" }),
+        );
+        // Each case must actually reach the guard, or its sign assertion would prove nothing.
+        expect(refusal.message, testCase.name).toContain("index does not match HEAD");
+        expect(refusal.indexDrift?.driftSign, `${testCase.name}: ${testCase.prepare}`).toBe(testCase.sign);
+      }
+    } finally {
+      removeTmpDirSync(fx.root);
+    }
+  });
+
+  it("states `unmeasurable` when the delta cannot be read, and still refuses", async () => {
+    const fx = setupLandscape();
+    const realRunGit = refUpdateTestHooks.runGit;
+    try {
+      git(fx.trunk, "git rm --cached tracked.txt");
+      // A numstat read that dies is the case that must NOT come back as a sign: defaulting to
+      // `rewinds-durable-content` would tell the operator the cleanup is safe on a failed subprocess.
+      refUpdateTestHooks.runGit = async (args: string[], cwd: string) => {
+        if (args.includes("--numstat")) throw new Error("simulated numstat failure");
+        return realRunGit(args, cwd);
+      };
+
+      const refusal = await captureRefusal(
+        assertLandingTargetHealthy({ rootDir: fx.landing, integrationBranch: "main" }),
+      );
+
+      expect(refusal.message).toContain("index does not match HEAD");
+      expect(refusal.indexDrift?.driftSign).toBe("unmeasurable");
+      expect(refusal.indexDrift?.stagedFileCount).toBe(1);
+    } finally {
+      refUpdateTestHooks.runGit = realRunGit;
+      removeTmpDirSync(fx.root);
+    }
+  });
+
+  it("reports the real drift through the surfacing helper without carrying evidence", async () => {
+    const fx = setupLandscape();
+    try {
+      git(fx.trunk, "git rm --cached tracked.txt");
+      const headTree = git(fx.trunk, "git rev-parse HEAD^{tree}");
+      const indexTree = git(fx.trunk, "git write-tree");
+      const refusal = await captureRefusal(
+        assertLandingTargetHealthy({ rootDir: fx.landing, integrationBranch: "main" }),
+      );
+      const store = makeDriftStore();
+
+      await surfaceLandingIndexDrift({
+        store: store as never,
+        taskId: "STAS-305",
+        integrationBranch: "main",
+        error: refusal,
+      });
+
+      expect(store.rows).toHaveLength(1);
+      const row = store.rows[0];
+      expect(row).toMatchObject({ domain: "git", mutationType: "merge:landing-index-drift", target: "main" });
+      expect(row.metadata).toEqual({
+        taskId: "STAS-305",
+        worktreePath: fx.trunk,
+        stagedFileCount: 1,
+        driftSign: "rewinds-durable-content",
+        outcome: "surfaced",
+      });
+      // The refusal legitimately names the staged file and both trees; the row must not repeat either.
+      const serialized = JSON.stringify(row);
+      expect(serialized).not.toContain("tracked.txt");
+      expect(serialized).not.toContain(headTree);
+      expect(serialized).not.toContain(indexTree);
+      expect(store.history[0]).toContain("1 staged file(s)");
+      expect(store.history[0]).toContain("deletes content already durable in HEAD");
+
+      // A second attempt on the same episode adds no line, and the same episode key dedupes it.
+      await surfaceLandingIndexDrift({
+        store: store as never,
+        taskId: "STAS-305",
+        integrationBranch: "main",
+        error: refusal,
+      });
+      expect(store.history).toHaveLength(1);
+      expect(store.rows).toHaveLength(2);
+    } finally {
+      removeTmpDirSync(fx.root);
+    }
+  });
+
+  it("clears the wedge: the refusal's own repair releases every later landing in the project", async () => {
+    const fx = setupLandscape();
+    try {
+      git(fx.trunk, "git rm --cached tracked.txt");
+
+      const firstRefusal = await captureRefusal(
+        runAdvance({
+          rootDir: fx.landing,
+          newSha: fx.newSha,
+          expectedCurrentSha: fx.expectedCurrentSha,
+        }),
+      );
+      expect(firstRefusal.message).toContain("index does not match HEAD");
+      expect(git(fx.trunk, "git rev-parse refs/heads/main")).toBe(fx.expectedCurrentSha);
+
+      // The repair the refusal itself prints, run by a human. This is the only place the card may run
+      // it — a product lane that ran it would be discarding somebody else's staging area.
+      git(fx.trunk, "git restore --source=HEAD --staged --worktree -- .");
+      expect(git(fx.trunk, "git write-tree")).toBe(git(fx.trunk, "git rev-parse HEAD^{tree}"));
+
+      // Same card, same landscape, nothing else changed: the gate that refused now lets it land.
+      await runAdvance({
+        rootDir: fx.landing,
+        newSha: fx.newSha,
+        expectedCurrentSha: fx.expectedCurrentSha,
+      });
+
+      expect(git(fx.trunk, "git rev-parse refs/heads/main")).toBe(fx.newSha);
+      expect(existsSync(join(fx.trunk, "landed.txt"))).toBe(true);
     } finally {
       removeTmpDirSync(fx.root);
     }

@@ -414,6 +414,75 @@ describeIfGit("landWorkspaceTask — per-repo merge loop (Phase C U1)", () => {
     expect(readFileSync(operatorDraft, "utf-8")).toBe("operator draft\n");
   });
 
+  /*
+  FNXC:LandingIndexDrift 2026-11-28-20:36 (RUFU-662):
+  The workspace lane is where the attribution could most easily name the WRONG checkout: the refusal
+  carries the path of the sub-repo whose index drifted, and a lane-level row keyed on the workspace root
+  would blame a directory that owns nothing. This case plants the drift in repo-a only and asserts the
+  row names repo-a's checkout, that repo-b's tip is untouched, and that the sub-repo still gets its
+  existing `landFailure` — the observability is additive and the partial-land result is unchanged.
+  */
+  it("attributes an abandoned-staging refusal to the sub-repo checkout whose index drifted", async () => {
+    fx = await createWorkspaceFixture(["repo-a", "repo-b"]);
+    const linkedA = addRegisteredTaskWorktreeWithEdit(fx, "repo-a", "landed feature\n");
+    const linkedB = addRegisteredTaskWorktreeWithEdit(fx, "repo-b", "landed feature\n");
+    const tipABefore = fx.git("repo-a", "git rev-parse refs/heads/main");
+    const tipBBefore = fx.git("repo-b", "git rev-parse refs/heads/main");
+    // The abandoned staging: the index of the checkout that owns repo-a's integration branch deletes
+    // content HEAD still holds. repo-b is left exactly as clean as it was.
+    fx.git("repo-a", "git rm --cached README.md");
+    const store = createStore({ merger: { allowDirtyLocalCheckoutSync: false } });
+    const task = makeTask({
+      "repo-a": { worktreePath: linkedA.worktreePath, branch: BRANCH, baseCommitSha: linkedA.baseCommitSha },
+      "repo-b": { worktreePath: linkedB.worktreePath, branch: BRANCH, baseCommitSha: linkedB.baseCommitSha },
+    });
+
+    const result = await landWorkspaceTask(store, task, fx.rootDir, {}, {
+      mergeAgent: squashMergeAgent(BRANCH),
+      reviewAgent: approveReviewAgent,
+    });
+
+    expect(result.allLanded).toBe(false);
+    expect(result.repos).toMatchObject([{ repo: "repo-a", status: "failed" }]);
+
+    /* The store double is typed as `TaskStore`, so the vi.fn surface is reached through a local view. */
+    type CapturedAuditRow = { mutationType: string; domain?: string; taskId?: string; target?: string; metadata?: Record<string, unknown> };
+    const auditCalls = (store.recordRunAuditEvent as unknown as { mock: { calls: Array<[CapturedAuditRow]> } }).mock.calls;
+    const driftRows = auditCalls
+      .map((call) => call[0])
+      .filter((row) => row.mutationType === "merge:landing-index-drift");
+    expect(driftRows).toHaveLength(1);
+    expect(driftRows[0]).toMatchObject({ domain: "git", taskId: TASK_ID, target: "main" });
+    expect(driftRows[0].metadata).toEqual({
+      taskId: TASK_ID,
+      worktreePath: fx.repoPath("repo-a"),
+      stagedFileCount: 1,
+      driftSign: "rewinds-durable-content",
+      outcome: "surfaced",
+    });
+    // The workspace root owns no integration branch; naming it would blame an empty directory. The
+    // sub-repo path legitimately starts with the root, so this is an equality claim, not a substring.
+    expect(driftRows[0].metadata?.worktreePath).not.toBe(fx.rootDir);
+    expect(driftRows[0].metadata?.worktreePath).toBe(fx.repoPath("repo-a"));
+    expect(JSON.stringify(driftRows[0].metadata)).not.toContain("README.md");
+
+    // The card is told, in words it can act on.
+    const logCalls = (store.logEntry as unknown as { mock: { calls: Array<[string, string]> } }).mock.calls;
+    const historyLines = logCalls.map((call) => call[1]);
+    expect(historyLines.some((line) => line.includes("1 staged file(s)") && line.includes("deletes content already durable in HEAD")))
+      .toBe(true);
+
+    // Nothing moved: neither the drifted repo's ref nor the clean sibling's.
+    expect(fx.git("repo-a", "git rev-parse refs/heads/main")).toBe(tipABefore);
+    expect(fx.git("repo-b", "git rev-parse refs/heads/main")).toBe(tipBBefore);
+    expect(store.mergeWorkspaceWorktreeEntry).toHaveBeenCalledWith(
+      TASK_ID,
+      "repo-a",
+      expect.objectContaining({ landFailure: expect.objectContaining({ technicalDetail: expect.stringMatching(/index does not match HEAD/) }) }),
+      { requireExistingEntry: true },
+    );
+  });
+
   it("inherits dirty-checkout sync from the same resolved merger setting as single-repository landing", async () => {
     fx = await createWorkspaceFixture(["repo-a"]);
     const linked = addRegisteredTaskWorktreeWithEdit(fx, "repo-a", "landed feature\n");

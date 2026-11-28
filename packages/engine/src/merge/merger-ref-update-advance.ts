@@ -1,6 +1,12 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { RunAuditor } from "../util/run-audit.js";
+import {
+  classifyLandingIndexDriftSign,
+  parseNumstatTotals,
+  type LandingIndexDrift,
+  type LandingIndexDriftSign,
+} from "./landing-index-drift.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -59,10 +65,23 @@ leaves the integration ref exactly where it was: there is deliberately no path
 in this file that moves the ref and leaves a checkout behind, and none that
 resets, stashes or cleans anyone's work to escape a refusal.
 */
+/*
+FNXC:LandingIndexDrift 2026-11-28-20:36 (RUFU-662):
+A refusal of THIS cause is the one landing failure whose reason is a measurable state of a checkout
+rather than a git complaint, and the refusal's message is load-bearing: real-git guards assert its
+exact wording and the operator's rule is that the sentence is not the thing to change. So the
+structured drift rides ALONGSIDE the message on the error the guard was already throwing — never in
+place of it, never appended to it. A consumer that holds the error reads `indexDrift`; a consumer that
+holds only the string still recognises the cause through `isLandingIndexDriftRefusal`.
+*/
 export class IntegrationLandingRefusedError extends Error {
-  constructor(message: string) {
+  /** Present when the refusal was an index-vs-HEAD drift; absent for every other landing refusal. */
+  readonly indexDrift?: LandingIndexDrift;
+
+  constructor(message: string, indexDrift?: LandingIndexDrift) {
     super(message);
     this.name = "IntegrationLandingRefusedError";
+    if (indexDrift) this.indexDrift = indexDrift;
   }
 }
 
@@ -125,6 +144,33 @@ interface IndexMismatch {
   headTree: string;
   indexTree: string;
   files: string[];
+  /*
+  FNXC:LandingIndexDrift 2026-11-28-20:36 (RUFU-662):
+  The same read that proves the drift also measures it. `stagedFileCount` comes from the name-only list
+  the refusal already prints, so the count a card shows and the files the refusal names can never come
+  from two different git reads; `driftSign` comes from `--numstat` and says whether the prescribed
+  repair discards content that survives in HEAD or discards the only copy of somebody's work.
+  */
+  stagedFileCount: number;
+  driftSign: LandingIndexDriftSign;
+}
+
+/**
+ * The sign of the staged delta, measured — never assumed.
+ *
+ * `--numstat` is the only read that separates the two shapes the operator has to distinguish, and a
+ * `-` field (a binary entry) contributes zero lines while its file still counts. An unmergeable index
+ * cannot be diffed at all, and a failed read is not evidence of safety: both report `unmeasurable`
+ * rather than guessing toward the sign that would make the cleanup look safe.
+ */
+async function measureStagedDeltaSign(worktreePath: string, indexTree: string): Promise<LandingIndexDriftSign> {
+  if (indexTree === "unmergeable-index") return "unmeasurable";
+  try {
+    const { stdout } = await testHooks.runGit(["diff", "--cached", "--numstat", "HEAD"], worktreePath);
+    return classifyLandingIndexDriftSign(parseNumstatTotals(stdout));
+  } catch {
+    return "unmeasurable";
+  }
 }
 
 /**
@@ -147,7 +193,14 @@ async function readIndexMismatch(worktreePath: string): Promise<IndexMismatch | 
   }
   if (indexTree === headTree) return null;
   const { stdout } = await testHooks.runGit(["diff", "--cached", "--name-only", "HEAD"], worktreePath);
-  return { headTree, indexTree, files: stdout.split("\n").filter(Boolean) };
+  const files = stdout.split("\n").filter(Boolean);
+  return {
+    headTree,
+    indexTree,
+    files,
+    stagedFileCount: files.length,
+    driftSign: await measureStagedDeltaSign(worktreePath, indexTree),
+  };
 }
 
 function describeIndexMismatch(args: {
@@ -189,7 +242,17 @@ function describeGitError(error: unknown): string {
 async function assertOwnerIndexMatchesHead(worktreePath: string, stage: string): Promise<void> {
   const mismatch = await readIndexMismatch(worktreePath);
   if (!mismatch) return;
-  throw new IntegrationLandingRefusedError(describeIndexMismatch({ worktreePath, mismatch, stage }));
+  throw new IntegrationLandingRefusedError(
+    describeIndexMismatch({ worktreePath, mismatch, stage }),
+    {
+      worktreePath,
+      stage,
+      headTree: mismatch.headTree,
+      indexTree: mismatch.indexTree,
+      stagedFileCount: mismatch.stagedFileCount,
+      driftSign: mismatch.driftSign,
+    },
+  );
 }
 
 /**
@@ -224,6 +287,23 @@ async function resolveLandingOwner(args: {
 
 function describeRefusal(error: unknown): string {
   return error instanceof IntegrationLandingRefusedError ? error.message : describeGitError(error);
+}
+
+/*
+FNXC:LandingIndexDrift 2026-11-28-20:36 (RUFU-662):
+Every refusal built from a measured `IndexMismatch` carries its structured drift, so the rule is "a
+drift refusal states its drift" rather than "whichever guard remembered to". The message is produced
+by `describeIndexMismatch` unchanged; this only adds the property beside it.
+*/
+function indexDriftFrom(worktreePath: string, mismatch: IndexMismatch, stage: string): LandingIndexDrift {
+  return {
+    worktreePath,
+    stage,
+    headTree: mismatch.headTree,
+    indexTree: mismatch.indexTree,
+    stagedFileCount: mismatch.stagedFileCount,
+    driftSign: mismatch.driftSign,
+  };
 }
 
 /**
@@ -317,6 +397,7 @@ export async function rewriteCheckedOutRefBackwards(args: {
   if (mismatch) {
     throw new IntegrationLandingRefusedError(
       describeIndexMismatch({ worktreePath, mismatch, stage: `after rewinding ${integrationBranch} to ${targetSha}` }),
+      indexDriftFrom(worktreePath, mismatch, `after rewinding ${integrationBranch} to ${targetSha}`),
     );
   }
   return { previousSha: expectedCurrentSha, newSha: targetSha };
@@ -476,9 +557,13 @@ export async function advanceIntegrationBranchRef(args: {
     });
   };
 
-  const refuse = async (message: string, advanceMode: IntegrationRefAdvanceMode | "not-attempted"): Promise<never> => {
+  const refuse = async (
+    message: string,
+    advanceMode: IntegrationRefAdvanceMode | "not-attempted",
+    indexDrift?: LandingIndexDrift,
+  ): Promise<never> => {
     await emitRefAdvance({ succeeded: false, fromSha: expectedCurrentSha, toSha: newSha, advanceMode, error: message });
-    throw new IntegrationLandingRefusedError(message);
+    throw new IntegrationLandingRefusedError(message, indexDrift);
   };
 
   let observedCurrentSha = "";
@@ -643,6 +728,9 @@ export async function advanceIntegrationBranchRef(args: {
       return refuse(
         `${describeRefusal(error)} — ${ref} stays at ${expectedCurrentSha}; this landing neither resets nor stashes that checkout.`,
         "merge-ff-only",
+        // The refusal is reworded here (the ref-stays clause), so the drift has to be re-attached by
+        // hand — a reader who catches the thrown error must still get the count and the sign.
+        error instanceof IntegrationLandingRefusedError ? error.indexDrift : undefined,
       );
     }
 

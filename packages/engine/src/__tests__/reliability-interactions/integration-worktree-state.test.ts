@@ -97,6 +97,20 @@ describe("reliability interaction: integration-worktree-state telemetry", () => 
       const advance = audits.find((event) => event.mutationType === "merge:integration-ref-advance");
       expect(advance?.metadata).toMatchObject({ refName: "refs/heads/main", succeeded: false });
       expect(JSON.stringify(advance?.metadata)).toContain("landing refused:");
+      expect(JSON.stringify(advance?.metadata)).toContain("index does not match HEAD");
+
+      /*
+      FNXC:LandingIndexDrift 2026-11-28-20:36 (RUFU-662):
+      The boundary of the new attribution, asserted where the symptom is cheapest to reproduce. This
+      deprecated `aiMergeTask` seam calls `advanceIntegrationBranchRef` directly and never passes a
+      landing lane that holds the card, so it deliberately writes no `merge:landing-index-drift` row:
+      a row here would claim an attribution this path cannot make, and the refusal's own sentence —
+      asserted just above — is already on the card. The live lanes (`runAiMerge` through `landOneRepo`,
+      and the workspace per-repo loop) are the attribution points, proven by
+      `merger-landing-worktree-advance.real-git.test.ts` and `workspace-merger.test.ts`. A row
+      appearing on this lane means a second emit site appeared, not that the cause got better.
+      */
+      expect(audits.some((event) => event.mutationType === "merge:landing-index-drift")).toBe(false);
 
       // Nothing landed and the checkout is exactly as the user left it — files AND index.
       expect(git(rootDir, "git rev-parse refs/heads/main")).toBe(mainBefore);

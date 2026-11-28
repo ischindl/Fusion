@@ -146,6 +146,72 @@ Emission is the FN-9175 bounded seam (`emitBoundedRunAudit`, never `createRunAud
 
 What the pair answers operationally: a card whose merge took unusually long was almost certainly waiting (`contended` rows with a `holderTaskId`), a card that landed immediately after another's crash took an expired row (`acquired` with `reclaimed-expired`), and a card that reached `INTEGRATION_LAND_CLAIM_STUCK` saw a holder that never released for the whole deferral ceiling. The wait itself is durable-but-not-a-failure: it advances `mergeTransientRetryCount` only, never `mergeRetries`, `status`, or `error`.
 
+### Abandoned staging in the landing checkout (RUFU-662)
+
+One checkout's index can refuse every merge in its project. The integration branch is checked out
+somewhere — usually the operator's own working directory — and the landing guard in
+`merger-ref-update-advance.ts` refuses to advance a ref whose owning checkout's index does not
+describe its HEAD (`git write-tree` != `HEAD^{tree}`), because the advance would land content that the
+checkout then reports back as a staged revert of itself. The guard is correct and this change does not
+loosen it. What was missing is the cause: the refusal surfaced only as each card's
+`AUTO_MERGE_RETRY_REJECTED: landing refused: <path> index does not match HEAD`, and three cards in one
+project looked like three card failures rather than one project wedge.
+
+`merge:landing-index-drift` is that cause as one queryable row, emitted by
+`merge/landing-index-drift.ts` through the FN-9175 bounded seam with `domain: "git"` (RUFU-430 — an
+out-of-enum domain silently destroyed every row of an event) and the integration branch as `target`
+(the NOT NULL `target` is the sibling defect). Metadata is exactly five keys:
+
+`{ taskId, worktreePath, stagedFileCount, driftSign, outcome }`
+
+* `worktreePath` is the checkout at fault — for a workspace land, the SUB-REPO's checkout, never the
+  workspace root, which owns no integration branch.
+* `stagedFileCount` comes from the same `git diff --cached --name-only HEAD` read the refusal already
+  prints, so the count and the file list can never come from two reads.
+* `driftSign` is a closed five-value enum measured from `git diff --cached --numstat HEAD`:
+  `rewinds-durable-content` (deletions dominate — the staged area deletes content HEAD still holds, so
+  the prescribed `git restore` is safe), `carries-new-work` (additions dominate — clearing it discards
+  the only copy), `mixed` (equal), `content-neutral` (no line moves at all: mode, rename, binary), and
+  `unmeasurable` (the numstat read failed, or the index holds unmerged entries and git cannot diff it).
+  A failed read is never folded into the sign that would make the cleanup look safe.
+* `outcome` is `surfaced` or `suppressed-duplicate`, closed to two values: it says whether THIS attempt
+  added the card's History line. `logDiagnosticOnce` answers only "was a row written?", so a sink that
+  refused the append is indistinguishable from a windowed dedupe and reports `suppressed-duplicate`.
+
+The two surfaces bound each other on purpose. The audit row is written on **every** merge attempt that
+the guard refused — never deduped, so a sustained wedge stays countable per attempt and per card. The
+card's History line is the **windowed-deduped** half, keyed on `landing-index-drift:` plus a digest of
+checkout, HEAD tree, and index tree, so the same stuck state re-landing on every retry stays quiet on
+the card while a repair followed by fresh drift is a new episode that announces itself again.
+
+Nothing about the merge changes. Staged paths, staged file names, diff text, line totals, the two tree
+hashes, and the refusal sentence itself never enter this row — the refusal that already carries them is
+on the card, and the row that would repeat them is a copy of a log line rather than a cause. Both
+merge lanes that hold the card (`runAiMerge` through `landOneRepo`, and the workspace per-repo loop)
+surface and then rethrow the same error instance; the deprecated `aiMergeTask` seam in `merger.ts`
+calls `advanceIntegrationBranchRef` directly and deliberately emits nothing. The helper is silent for
+every other merge failure and for a refusal that arrived as text alone, because a drift read from prose
+cannot state a file count or a sign, and inventing either is a false green.
+
+It is deliberately **outside** the curated delivery-pipeline tables — `run-audit-catalogue.test.ts`
+locks that table table-for-table against `DELIVERY_PIPELINE_RUN_AUDIT_EVENTS`, and this is a
+merge-mechanics fact about one checkout's index, not a delivery-stage verdict — so it is documented
+here as prose and found by mutation type.
+
+What the sign adds is the one thing the refusal cannot know. Its repair sentence already warns that
+`git restore --source=HEAD --staged --worktree` **discards** the staged content and tells anyone who
+wrote work to commit it first — but the refusal cannot say which side of that warning this checkout is
+on, so the operator reads the same blanket caution whether the staged state is a stale IDE action from
+last week or the only copy of an edit made five minutes ago. `driftSign` answers that per episode:
+`rewinds-durable-content` means the restore only re-materialises bytes HEAD already keeps, and
+`carries-new-work` means the restore deletes the only copy.
+
+What the row answers operationally: which checkouts are wedged (group attempt rows by `worktreePath`),
+how many cards the same drift has been refusing (attempt rows per checkout), and whether the repair is
+safe to run (`driftSign`). The row is visibility only: no automated `reset`, `clean`, `restore`, or
+discard is authorised by it, because an index is somebody's work-in-progress and discarding it is a
+deliberate human act.
+
 ## Self-healing reconciliation events
 
 Reconciliation-scoped auto-recover/reclaim events the self-healing sweep surfaces when it repairs board state after the fact.

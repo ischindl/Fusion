@@ -527,6 +527,31 @@ export type GitMutationType =
    */
   | "merge:integration-ref-advance"
   /**
+   * RUFU-662: the landing guard refused because the checkout that owns the integration branch carries
+   * abandoned staging, which refuses EVERY later merge in that project. One row per merge attempt that
+   * hit the guard (never deduped); the card History line is the windowed-deduped half.
+   *
+   * Metadata shape — five keys, ids/counts/enums only:
+   * ```ts
+   * {
+   *   taskId: string;
+   *   worktreePath: string;               // the checkout at fault, never a staged file's path
+   *   stagedFileCount: number;
+   *   driftSign: "rewinds-durable-content" | "carries-new-work" | "mixed"
+   *            | "content-neutral" | "unmeasurable";
+   *   outcome: "surfaced" | "suppressed-duplicate";   // did this attempt add the History line
+   * }
+   * ```
+   *
+   * Staged file names, staged paths, diff text, line totals, `headTree`/`indexTree`, and the refusal
+   * sentence never enter this row: the refusal that already carries them is on the card. Documented as
+   * prose in `docs/run-audit.md`, deliberately outside the curated delivery-pipeline catalogue.
+   *
+   * Producer: `merge/landing-index-drift.ts` through `emitBoundedRunAudit`, domain `git` (RUFU-430 —
+   * an out-of-enum domain silently destroyed every row of an event).
+   */
+  | "merge:landing-index-drift"
+  /**
    * HISTORICAL — no producer since STAS-292 (FNXC:LandingAdvance 2026-10-11). The auto-sync hook was
    * deleted because it was a second refresh codepath that ran only AFTER the ref had already moved
    * outside the owning checkout, which is exactly what left that checkout's index rewound. Landing now

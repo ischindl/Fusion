@@ -100,6 +100,7 @@ import { isMergeActiveStatus, shouldClearOrphanedMergeStamp } from "./merge-acti
 import { recordWorkspaceBaseBranchDecision, resolveWorkspaceRepoBaseBranch } from "../worktree/workspace-base-branch.js";
 import { captureWorkspaceReviewEvidence, WorkspaceMemberEvidenceError } from "../worktree/workspace-review-evidence.js";
 import { advanceIntegrationBranchRef, assertLandingTargetHealthy } from "./merger-ref-update-advance.js";
+import { surfaceLandingIndexDrift } from "./landing-index-drift.js";
 import { enforceAiMergeSquashGates } from "./merger-ai-squash-gates.js";
 /*
 FNXC:ZeroCommitDeliveryProof 2026-09-26-08:40 (RUFU-274):
@@ -2478,6 +2479,19 @@ export async function runAiMerge(
     noCommitsExpected: task.noCommitsExpected === true,
     mergeContent,
     store,
+  /*
+  FNXC:LandingIndexDrift 2026-11-28-20:36 (RUFU-662):
+  A landing refused for abandoned staging in the checkout that owns the integration branch is a
+  property of that checkout, not of this card — so every later card in the project is refused by the
+  same guard and the cause was visible only as N failed cards plus a stringified git sentence in one
+  card's error text. This is the one place in the singular lane that holds BOTH the card and the
+  structured refusal, so it is where the cause gets attributed: surface, then rethrow the SAME error
+  instance. Nothing else about the lane changes — the gate still refuses, the retry budget is
+  untouched, and no reset/clean/restore is introduced (discarding staged content stays a human act).
+  */
+  }).catch(async (error: unknown) => {
+    await surfaceLandingIndexDrift({ store, taskId, integrationBranch, error, log: aiMergeLog });
+    throw error;
   });
 
   if (landResult.outcome === "empty") {
@@ -4353,6 +4367,15 @@ export async function landWorkspaceTask(
         });
       }
     } catch (err: unknown) {
+      /*
+      FNXC:LandingIndexDrift 2026-11-28-20:36 (RUFU-662):
+      First statement, ahead of every classification arm, because it is observability and not a
+      decision: it attributes an abandoned-staging refusal to THIS sub-repo's checkout (the drift
+      carries the owning checkout's own path, never the workspace root) and writes nothing for any
+      other failure. Every arm below still runs unchanged — including the rethrows — so the per-repo
+      error handling and the workspace fence semantics are exactly what they were.
+      */
+      await surfaceLandingIndexDrift({ store, taskId, integrationBranch, error: err, log: aiMergeLog });
       /*
       FNXC:Workspace 2026-08-20-19:58:
       A lost repository tenancy is not a repository land failure: writing landFailure here would
