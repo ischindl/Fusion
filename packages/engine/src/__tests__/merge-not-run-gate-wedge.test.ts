@@ -484,6 +484,8 @@ function wedgeNotificationHarness(task: Task) {
     resolveColumnForRole: vi.fn(async (role: string) => (role === "complete" ? "done" : role === "review" ? "in-review" : undefined)),
     on: vi.fn(),
     off: vi.fn(),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   }) as unknown as TaskStore;
 
   const service = new NotificationService(store as never, {

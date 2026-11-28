@@ -10,6 +10,8 @@ CI blocks PRs on exactly four checks (`.github/workflows/pr-checks.yml`): **Lint
 
 Set `BOOT_SMOKE_TIMINGS=1` when invoking `pnpm smoke:boot` to print per-attempt help, init, health, and SIGTERM phase timings for diagnosis; the flag is off by default so normal gate output stays concise. Everything else — the 4-way shards, the engine slow tier, the dashboard inventory guard — runs NON-BLOCKING in `.github/workflows/full-suite.yml` on push to main.
 
+One static-chain member earns its place precisely because it is not expressible as test membership: `scripts/check-merge-fixture-store-surface.mjs` refuses a hand-rolled merge or self-healing fixture store that omits a read production now requires, and the fixture files it refuses are outside the `engine-core` allow-list — so no amount of vitest curation in CI would have caught them. See *Merge fixtures must answer production's current store surface*.
+
 Gate membership is the explicit allow-list in `packages/engine/vitest.config.ts` (`engine-core` project). Admission requires evidence of value (the test catches real regressions); tests never graduate in by default. A flaky gate test is evicted by deleting its allow-list line — the eviction PR does not need the flaky test to pass. The whole `engine-core` project must stay under ~60s wall-clock.
 
 **A ratchet that must always be true is the strongest case for gate membership, not the weakest.** `src/__tests__/legacy-tombstones.test.ts` was admitted under RUFU-1003 for that reason alone: it had reported 2 failed on every run of main for two months because one PR re-added a tombstoned module, and because nothing blocking consulted it, a correct red was indistinguishable from a stale guard and got discounted. A test whose only job is to refuse the PR that reintroduces deleted machinery is worthless in a lane that runs after the merge. The admission note beside its allow-list line carries the determinism/cost evidence and the `index.gate.ts` barrel reason `reviewer.test.ts` stays out.
@@ -220,6 +222,8 @@ FNXC:TestInfrastructure 2026-10-31-22:53 (RUFU-330 merge): RUFU-330 restored thi
 - `check-vitest-collection-hygiene`
 <!-- FNXC:TestFixtureDuplicateKeys 2026-11-24-22:09 (RUFU-932): appends the duplicate-object-key guard. An object literal keeps only the LAST declaration of a key, so a test fake that writes one key twice runs the second double while the first reads as configuration - RUFU-522 measured three such keys in `unrun-pre-merge-gate-wedge.test.ts` with 27 of 27 cases green, and no gate noticed either the defect or its repair. ESLint global-ignores `packages/!(dashboard)` test files and every `__tests__` directory on purpose, so `no-dupe-keys` cannot reach the area where the doubles live. Measured in-chain cost: `pnpm test:gate:static` moved from 16.76 s to 18.7 s with this member wired in, and the check prints its own wall clock in its `ok` line so a cost regression is visible in the gate log without anyone re-measuring. It cannot see a key overridden by a later `...CONST` spread, nor numeric or computed keys, nor runtime `Object.assign` merges. -->
 - `check-no-duplicate-test-object-keys`
+<!-- FNXC:MergeFixtureStoreSurface 2026-11-28-14:40 (RUFU-919): appends the merge-fixture store-surface guard. A hand-rolled fake store handed to `runAiMerge`, `aiMergeTask`, or `new SelfHealingManager` can answer none of the reads those consumers now make, and every layer of the toolchain accepts the hole: `as unknown as TaskStore` erases it from `tsc --noEmit`, ESLint global-ignores these test directories, lint and build never read the literals, and the suite then reports a bare assertion, a `0`, or a swallowed mutation inside the sweep's own `catch` - never the missing method. RUFU-914 paid 4 d 18 h of human time for exactly that shape (a fixture factory frozen before the merge door gained `getStaleReviewCallbackWaiverReceipts`/`getProjectId`), and a later agent misdiagnosed the same silent abort as an external blocker and froze its own card. The guard reads only those three entry points' argument position, walks aliases through the AST, and prints `file:line -> consumer requires <method>`. It prints its own wall clock for the same reason the entry above does: measured 1.5-2.0 s over 258 fixture files and 1314 handoffs, so a cost regression is visible in the gate log. It cannot see a member supplied by a runtime `Object.assign`, a mixin, a Proxy, or a store assembled across module boundaries; those handoffs are reported as suspects and fail the run rather than being guessed safe. -->
+- `check-merge-fixture-store-surface`
 <!-- pretest-validators:end -->
 
 `check-runtime-skill-loader-drift` enforces the Claude/Grok runtime skill loaders' clean rename-diff, and
@@ -360,6 +364,26 @@ Fixtures built on a real `TaskStore` (for example `reliability-interactions/_hel
 Two discipline notes, both learned on the fixture this section came from. First, repair only a fixture whose own file-scoped run is red — a fixture whose flow never reaches the door needs no mock, and adding one is noise. Second, when a file is red on more than one case, settle each missing method separately and re-run between them: one fixture can carry two independent drifts, and patching the door pair while a second missing method still aborts the pass re-creates exactly the trap this class describes.
 
 A third note, from the same class of report: a missing method is invisible when the call sits in a `try` that answers a default. Before accepting a green file whose subject is a recovery lane, re-run it once **without** `--silent=passed-only` and grep for the lane's own swallowed-catch warnings (for `SelfHealingManager`, `Unable to inspect merge queue ownership`). A warning repeated once per case means the fake, not the product, is deciding the outcome the test reports.
+
+<!--
+FNXC:MergeFixtureStoreSurface 2026-11-28-16:32 (RUFU-919):
+The prose above this line was the whole defence for this class, and three repairs (RUFU-540, FN-9475,
+RUFU-686) had each fixed FILES rather than the hole. `scripts/check-merge-fixture-store-surface.mjs` is
+the mechanical form of the invariant and runs in `pretest`, `pretest:full`, and the blocking
+`test:gate:static` chain, because the fixture population it watches — `non-executor-run-audit-sink-health.test.ts`
+and the whole `src/__tests__/reliability-interactions/**` lane — is absent from the `engine-core`
+allow-list, so no vitest membership in CI could ever have refused it.
+-->
+
+**The guard is `scripts/check-merge-fixture-store-surface.mjs`.** What it binds is the store argument **by position** at the three entry points — `runAiMerge(store, …)`, `aiMergeTask(store, …)`, `new SelfHealingManager(store, …)` — as a `CallExpression`/`NewExpression`, never as a text match: a file that merely contains the call spelling inside an assertion string (`merger-plugin-runner-wiring.test.ts`'s `expect(mergerSource).toContain("async function aiMergeTask(store: TaskStore")`) is not a handoff and is not reported. Each receiver is then classified by **provenance**, and only the class `real` — a receiver built by `new TaskStore(...)` — passes with no fixture obligation at all, because a real store answers every read by construction. Every other class either answers the required set from its own enumerable keys (an object literal, an object-literal factory, a `Object.assign({ ...BASE, ...overrides })` factory unioned with the call site's own argument keys), or **fails closed as a named suspect** — `param-receiver`, `property-receiver`, `spread-unresolved`, `factory-not-found`, `opaque-shape`, and the rest of the exported `SUSPECT_REASONS` vocabulary, which may only shrink. A receiver the resolver cannot prove is never a silent pass.
+
+The required set is **not a global union**: it is what the consumer that receives this store actually reads, and liveness is re-derived from the AST on every run. A read production moved behind `store.getX?.()` or a `typeof store.getX` test can no longer kill a fixture, so it stops being required automatically and returns the moment the guard is removed — no edit to the validator, and no drift toward the dead surface RUFU-686 refused. Each required read is pinned to the production call site it is owed because of, inside a named **enclosing function** (`assertMergeDoorReads`, `runAiMerge`, `aiMergeTask`, `batchWorkflowIrCache`, `batchWorkflowSelectionCache`), and the guard AST-proves the `.<method>(` call still exists there, so an entry cannot outlive the read that justifies it. Per-consumer conditioning is explicit: the selection-epoch read belongs to a fixture whose own file exercises `reconcilePlanningAdmissionStalls()` — the seam's sole caller — and is not owed by one that never reaches it. A store read inside those functions that is *not* owed to fixtures must be consciously placed in the non-load-bearing map with a reason; a new read appearing in a load-bearing function with no classification is itself a finding.
+
+A required read may be waived only by a named `EXEMPTIONS` entry carrying the **flow proof** — which code path proves the read is never reached — and the guard fails an unused entry, so the list can only shrink and cannot accumulate. Today that list is one entry (`workflow-lifecycle-live-e2e.pg.test.ts`, whose handoff is a `describe.each` callback boundary the resolver proves only to the shared PG harness store).
+
+**The stated blind spot, so nobody has to rediscover it:** seam classification reads store calls inside the *named enclosing functions* on the merge and sweep paths. A read production adds in a **different function** on the same path is outside the seam and needs a new entry in the validator; the guard will not volunteer it. The second limit runs the other way and is deliberate: an open factory shape (`{ ...BASE, ...overrides }`) is answered by unioning the call site's own argument keys, which over-approximates a file whose cases differ per call — one case supplying a read excuses the file.
+
+Cost, measured on this branch: **~2.5 s standalone**, and the blocking static chain runs **7.57 s with the guard against 7.66 s without it** — the entry adds wall-clock nothing because the chain fans validators out concurrently. `pnpm test:gate` stays green at a 44 s wall clock with the guard in the chain. Run it alone with `pnpm check:merge-fixture-store-surface`; `--report` prints the same findings with exit 0, which is how a repair pass gets a machine-readable census without redening a tree mid-repair.
 
 ## Fresh-worktree dist bootstrap
 
@@ -863,6 +887,59 @@ every entry needs a non-empty `reason` (empty reasons are rejected). Skip-list p
   project, delete the skip-list entry. The backfill lane then executes it.
 - The skip-list is shared verbatim with `vitest.config.ts`, which excludes the same
   globs from the backfill projects — one source of truth.
+
+## Engine-core gate admission is measured per file, not inherited
+
+The `engine-core` `include` array in `packages/engine/vitest.config.ts` is the merge gate's whole engine-lane
+allow-list, and every entry there carries its own admission evidence in the comment above it: what the file
+touches (store, network, timers, subprocesses), whether the REDUCED `index.gate.ts` barrel can resolve what it
+imports, and its measured runtime. Admission is decided per file on that evidence. A file being *important* is
+not evidence, and a file being *red* is never a reason to admit it - the same reasoning that keeps
+`reviewer.test.ts` out (that suite reaches exports the reduced barrel does not carry, so it fails 72 cases
+under `engine-core` while passing in `engine-default`).
+
+<!-- FNXC:EngineGateAdmission 2026-11-28-15:15 (RUFU-919):
+Recorded so the answer does not have to be re-derived. RUFU-540's verification found six red cases in
+`non-executor-run-audit-sink-health.test.ts` and named the reason it had survived weeks: the file appears
+zero times in the `engine-core` allow-list, so `pnpm test:gate` cannot fail on it. RUFU-919 was asked whether
+that membership should change, and the answer below is a measurement taken on this branch, not an opinion.
+-->
+
+### `non-executor-run-audit-sink-health.test.ts` is not admitted (measured 2026-11-28)
+
+| Measurement | Value |
+| --- | --- |
+| `engine-core` lane, as shipped | 24 files, 576 tests, `Duration 13.01s`, 14 s wall |
+| Same lane with the file appended | 25 files, 668 tests, `Duration 19.79s`, 21 s wall - **6 cases red** |
+| Marginal cost of admitting it | +6.78 s lane duration (+52 %), +216 ms of it assertions; the rest is module-graph weight (`transform 3.54 s → 29.94 s`, `import 51.97 s → 85.52 s` aggregated over workers) |
+| The file alone in `engine-default` | 92 tests, 227 ms assertions, `Duration 13.85 s` |
+| The file alone in `engine-core` | the same 6 red, 86 green, `Duration 5.19 s` - so the reds are the project's module graph, not lane interference |
+| `scripts/test-timings.json` quote | 6300 ms - neither the assertion time nor the cold duration above; quote the re-measurement, not the snapshot |
+
+All six failures are one family: `clears a stale terminal branch-conflict park with a <mode> audit sink` (the
+RUFU-439 cases). The cause is the reduced barrel, exactly the `reviewer.test.ts` shape: `self-healing.ts`
+imports `computePauseAccountingPatch` from `@fusion/core`, `packages/core/src/index.ts` exports it, and
+`packages/core/src/index.gate.ts` does not - so under `engine-core` the call at the terminal-park clear throws
+`...computePauseAccountingPatch is not a function`, the sweep's per-candidate catch logs `clear failed`, and the
+sweep returns `0` where the case asserts `1`. It is green in `engine-default` only because that project
+resolves the real `index.ts`.
+
+**Decision: stays out of `engine-core`.** Two independent reasons, either sufficient. First, admitting it today
+requires exporting `computePauseAccountingPatch` from `index.gate.ts`, and widening that barrel is the trade the
+config refuses to make for exactly this reason - it would buy one file's coverage by weakening the bundle that
+defines the lane. Second, the cost is not the 216 ms of assertions but a permanent 52 % on a 13 s blocking
+lane.
+
+**The prevention the missing membership was supposed to buy is already in the gate.** The six reds were a
+fixture store that had stopped answering reads production performs - the class `check-merge-fixture-store-surface`
+now blocks statically as the 25th entry of `test:gate:static`, and that guard enumerates this file's four
+`new SelfHealingManager(store, ...)` handoffs among its 1314. So the mistake that made these cases sit red for
+weeks now fails the PR that would introduce it, without this file running in the lane.
+
+**What an admission PR would have to show**, in order: `computePauseAccountingPatch` exported from
+`index.gate.ts` (or the sweep reaching it another way), the six cases green under `--project=engine-core`, the
+re-measured marginal cost accepted in the config comment as it is for every other entry, and 20 consecutive
+clean `pnpm test:gate` runs - the last of which was deliberately not burned on a refusal.
 
 ## Test-inventory harness
 

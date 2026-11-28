@@ -93,6 +93,8 @@ function buildManager({
     getSettings: vi.fn(async () => ({ globalPause, enginePaused })),
     listTasks: vi.fn(async () => tasks),
     recordRunAuditEvent,
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   } as any;
   const agentStore = {
     getAgent: vi.fn(async (agentId: string) => agents.find((agent) => agent.id === agentId) ?? null),

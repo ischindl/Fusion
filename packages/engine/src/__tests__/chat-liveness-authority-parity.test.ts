@@ -63,7 +63,10 @@ function sweepFor(startedAt: string | undefined): { manager: SelfHealingManager;
     addMessage: vi.fn(async () => ({ id: "msg-recovered" })),
   } as unknown as ChatStore;
   const manager = new SelfHealingManager(
-    { recordRunAuditEvent: vi.fn(async () => {}) } as unknown as TaskStore,
+    { recordRunAuditEvent: vi.fn(async () => {}),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
+    } as unknown as TaskStore,
     { rootDir: TEST_ROOT, chatStore },
   );
   return { manager, chatStore };

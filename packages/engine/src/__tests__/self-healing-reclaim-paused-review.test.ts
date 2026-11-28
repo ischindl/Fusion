@@ -94,6 +94,8 @@ function createStore(): TaskStore & EventEmitter {
     if (updates) Object.assign(current ?? {}, updates);
     return current;
   });
+  // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+  (emitter as any).workflowDefinitionEpoch = vi.fn(() => 0);
   return emitter;
 }
 

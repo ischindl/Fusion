@@ -76,7 +76,10 @@ function managerFor(sessions: ChatSession[], recordRunAuditEvent: ReturnType<typ
 } {
   const chatStore = chatStoreFor(sessions);
   const manager = new SelfHealingManager(
-    { recordRunAuditEvent } as unknown as TaskStore,
+    { recordRunAuditEvent,
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
+    } as unknown as TaskStore,
     { rootDir: TEST_ROOT, chatStore },
   );
   return { manager, chatStore };
@@ -291,7 +294,10 @@ describe("RUFU-144: reconcile stale in-flight chat generations", () => {
 
   it("returns 0 without touching the store when no chatStore is configured", async () => {
     const recordRunAuditEvent = vi.fn().mockResolvedValue(undefined);
-    const manager = new SelfHealingManager({ recordRunAuditEvent } as unknown as TaskStore, { rootDir: TEST_ROOT });
+    const manager = new SelfHealingManager({ recordRunAuditEvent,
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
+    } as unknown as TaskStore, { rootDir: TEST_ROOT });
 
     expect(await manager.reconcileStaleInFlightChatGenerations()).toBe(0);
     expect(recordRunAuditEvent).not.toHaveBeenCalled();
@@ -306,7 +312,10 @@ describe("RUFU-144: reconcile stale in-flight chat generations", () => {
       setInFlightGeneration: vi.fn(),
     } as unknown as ChatStore;
     const manager = new SelfHealingManager(
-      { recordRunAuditEvent } as unknown as TaskStore,
+      { recordRunAuditEvent,
+        // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+        workflowDefinitionEpoch: vi.fn(() => 0),
+      } as unknown as TaskStore,
       { rootDir: TEST_ROOT, chatStore },
     );
 
@@ -375,7 +384,10 @@ describe("ChatRestartAutoContinue: stale-generation continuation hook", () => {
   function managerWithHook(sessions: ChatSession[], options: { handler?: (id: string) => void | Promise<void> }, chatStoreOverride?: ChatStore) {
     const chatStore = chatStoreOverride ?? chatStoreFor(sessions);
     const manager = new SelfHealingManager(
-      { recordRunAuditEvent: vi.fn() } as unknown as TaskStore,
+      { recordRunAuditEvent: vi.fn(),
+        // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+        workflowDefinitionEpoch: vi.fn(() => 0),
+      } as unknown as TaskStore,
       { rootDir: TEST_ROOT, chatStore, onChatGenerationRecoveredFromStaleInFlight: options.handler },
     );
     return { manager, chatStore };
@@ -395,7 +407,10 @@ describe("ChatRestartAutoContinue: stale-generation continuation hook", () => {
     const boom = session("chat-boom", inFlight({ startedAt: minutesAgo(120), updatedAt: minutesAgo(40) }));
     const { manager, chatStore } = managerWithHook([boom], {}, undefined);
     const late = new SelfHealingManager(
-      { recordRunAuditEvent: vi.fn() } as unknown as TaskStore,
+      { recordRunAuditEvent: vi.fn(),
+        // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+        workflowDefinitionEpoch: vi.fn(() => 0),
+      } as unknown as TaskStore,
       { rootDir: TEST_ROOT, chatStore, onChatGenerationRecoveredFromStaleInFlight: vi.fn(async () => { throw new Error("manager down"); }) },
     );
     await late.reconcileStaleInFlightChatGenerations();
@@ -408,7 +423,10 @@ describe("ChatRestartAutoContinue: stale-generation continuation hook", () => {
     const late = session("chat-late", inFlight({ startedAt: minutesAgo(120), updatedAt: minutesAgo(40) }));
     const chatStore = chatStoreFor([late]);
     const manager = new SelfHealingManager(
-      { recordRunAuditEvent: vi.fn() } as unknown as TaskStore,
+      { recordRunAuditEvent: vi.fn(),
+        // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+        workflowDefinitionEpoch: vi.fn(() => 0),
+      } as unknown as TaskStore,
       { rootDir: TEST_ROOT, chatStore },
     );
     const handler = vi.fn();

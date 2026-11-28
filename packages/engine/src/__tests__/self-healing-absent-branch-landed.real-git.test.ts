@@ -45,6 +45,8 @@ function createStore(tasks: TaskMap): TaskStore & EventEmitter {
     }),
     logEntry: vi.fn(async () => undefined),
     recordRunAuditEvent: vi.fn(async () => undefined),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   }) as unknown as TaskStore & EventEmitter;
 }
 
@@ -73,6 +75,8 @@ describeIfGit("absent branch git evidence", () => {
         getTask: vi.fn(async () => task),
         getSettings: vi.fn(async () => ({ globalPause: false, enginePaused: false, autoMerge: true })),
         updateTask,
+        // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+        workflowDefinitionEpoch: vi.fn(() => 0),
       } as unknown as TaskStore;
       const manager = new SelfHealingManager(store, { rootDir: process.cwd() });
 
@@ -139,7 +143,10 @@ describeIfGit("absent branch git evidence", () => {
     const sha = git(repo, "git rev-parse HEAD");
     git(repo, "git branch fusion/fn-test-absent && git branch -D fusion/fn-test-absent");
 
-    const manager = new SelfHealingManager({} as TaskStore, { rootDir: repo });
+    const manager = new SelfHealingManager({
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
+    } as TaskStore, { rootDir: repo });
     const result = await (manager as any).isBranchTipMisboundToTask({ branch: "fusion/fn-test-absent", taskId: "FN-TEST-ABSENT", baseBranch: "main" });
     expect(result).toMatchObject({ branchMissing: true, misbound: false, branchTip: "", landed: { sha } });
   });

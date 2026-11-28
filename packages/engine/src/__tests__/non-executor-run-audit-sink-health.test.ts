@@ -128,7 +128,10 @@ describe("FN-9175 non-executor audit sink health", () => {
   describe("self-healing.ts recovery entry points", () => {
     it.each(hostileModes)("returns the reconciled count with a %s audit sink", async (mode) => {
       const sink = sinkFor(mode);
-      const store = { ...sink.host, reconcileStaleSymbolLocks: vi.fn().mockResolvedValue({ reconciled: ["task:FN-9175"] }) };
+      const store = { ...sink.host, reconcileStaleSymbolLocks: vi.fn().mockResolvedValue({ reconciled: ["task:FN-9175"] }),
+        // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+        workflowDefinitionEpoch: vi.fn(() => 0),
+      };
       const manager = new SelfHealingManager(store as any, { rootDir: "/tmp/fn-9175" });
       await expect(settleBounded(sink, () => manager.reconcileStaleSymbolLocks())).resolves.toBe(1);
       expect(store.reconcileStaleSymbolLocks).toHaveBeenCalledOnce();
@@ -170,6 +173,8 @@ describe("FN-9175 non-executor audit sink health", () => {
           return task;
         }),
         logEntry: vi.fn(async () => undefined),
+        // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+        workflowDefinitionEpoch: vi.fn(() => 0),
       };
       const manager = new SelfHealingManager(store as any, { rootDir: "/tmp/fn-9175" });
       await expect(settleBounded(sink, () => manager.reconcileUnprovenReviewApprovals())).resolves.toBe(1);
@@ -226,6 +231,8 @@ describe("FN-9175 non-executor audit sink health", () => {
         getTask: vi.fn(async () => ({ ...task })),
         updateTask: vi.fn(async (_id: string, patch: Record<string, unknown>) => { Object.assign(task, patch); }),
         logEntry: vi.fn(async () => undefined),
+        // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+        workflowDefinitionEpoch: vi.fn(() => 0),
       };
       const manager = new SelfHealingManager(store as any, { rootDir: "/tmp/rufu-314" });
       await expect(settleBounded(sink, () => manager.reconcileOrphanedNonConvergenceHolds())).resolves.toBe(1);
@@ -304,6 +311,8 @@ describe("FN-9175 non-executor audit sink health", () => {
           return task;
         }),
         logEntry: vi.fn(async () => undefined),
+        // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+        workflowDefinitionEpoch: vi.fn(() => 0),
       };
       const manager = new SelfHealingManager(store as never, { rootDir: "/tmp/rufu-439" });
       (manager as unknown as { probeBranchConflictPremise: () => Promise<"dead"> }).probeBranchConflictPremise = async () => "dead";
@@ -350,6 +359,8 @@ describe("FN-9175 non-executor audit sink health", () => {
         logEntry: vi.fn().mockResolvedValue(undefined),
         getAgentLogs: vi.fn().mockResolvedValue([]),
         parseFileScopeFromPrompt: vi.fn().mockResolvedValue([]),
+        // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+        workflowDefinitionEpoch: vi.fn(() => 0),
       };
       const manager = new SelfHealingManager(store as any, {
         rootDir: "/tmp/fn-9175",
@@ -477,7 +488,11 @@ describe("FN-9175 non-executor audit sink health", () => {
     it.each(hostileModes)("returns the finalization outcome with a %s audit sink", async (mode) => {
       const sink = sinkFor(mode);
       const task = { id: "FN-9175", title: "done", description: "", column: "done", steps: [], dependencies: [], createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
-      const store = { ...sink.host, getTask: vi.fn().mockResolvedValue(task), getSettings: vi.fn().mockResolvedValue({}), getTaskWorkflowSelection: vi.fn().mockReturnValue(undefined) };
+      const store = { ...sink.host, getTask: vi.fn().mockResolvedValue(task), getSettings: vi.fn().mockResolvedValue({}), getTaskWorkflowSelection: vi.fn().mockReturnValue(undefined),
+        // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): the merge door reads the waiver receipts and the project id unguarded (merger-ai.ts assertMergeGateStillOpen), so a fake without them throws inside the merge (docs/testing.md).
+        getStaleReviewCallbackWaiverReceipts: vi.fn(async () => []),
+        getProjectId: vi.fn(() => "test-project"),
+      };
       await expect(settleBounded(sink, () => aiMergeTask(store as any, "/tmp/fn-9175", task.id))).resolves.toMatchObject({ reason: "already-finalized", noOp: true });
       expect(store.getTask).toHaveBeenCalledWith(task.id);
     });

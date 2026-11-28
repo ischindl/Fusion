@@ -228,7 +228,10 @@ describe("staleContentParkReleasePatch fence", () => {
   const deadlockError = `In-review stall deadlock: completed-review-status-none — 4 identical in-review stall observations in one unchanged episode (stall observations, not merge attempts). ${blocker}`;
 
   const fence = () => {
-    const manager = new SelfHealingManager({} as any, { rootDir: "/tmp/test-project" });
+    const manager = new SelfHealingManager({
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
+    } as any, { rootDir: "/tmp/test-project" });
     return (live: Task, shape: ReturnType<typeof classifyStaleContentPark>) => {
       const patch = (manager as any).staleContentParkReleasePatch(live, shape);
       manager.stop();

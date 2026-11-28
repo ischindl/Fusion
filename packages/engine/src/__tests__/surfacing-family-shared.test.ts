@@ -138,6 +138,8 @@ function harness(tasks: Task[], settings: Record<string, unknown>, workflowIr: W
     getTaskWorkflowSelection: vi.fn(() => selection),
     getTaskWorkflowSelectionAsync: vi.fn(async () => selection),
     getWorkflowDefinition: vi.fn(async () => ({ ir: workflowIr })),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   } as unknown as TaskStore;
   return { manager: new SelfHealingManager(store, { rootDir: "/tmp/test-project" }), logEntry };
 }
@@ -495,6 +497,8 @@ describe("surfacing family — shared invariants (one row per sweep)", () => {
         getTaskWorkflowSelection: vi.fn(() => selection),
         getTaskWorkflowSelectionAsync: vi.fn(async () => selection),
         getWorkflowDefinition: vi.fn(async () => ({ ir: ir("todo", review) })),
+        // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+        workflowDefinitionEpoch: vi.fn(() => 0),
       } as unknown as TaskStore;
       const manager = new SelfHealingManager(store, {
         rootDir: "/tmp/test-project",
@@ -516,6 +520,8 @@ describe("surfacing family — shared invariants (one row per sweep)", () => {
         getTaskWorkflowSelection: vi.fn(() => selection),
         getTaskWorkflowSelectionAsync: vi.fn(async () => selection),
         getWorkflowDefinition: vi.fn(async () => ({ ir: ir("todo", review) })),
+        // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+        workflowDefinitionEpoch: vi.fn(() => 0),
       } as unknown as TaskStore;
       const manager = new SelfHealingManager(store, {
         rootDir: "/tmp/test-project",

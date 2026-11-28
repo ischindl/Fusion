@@ -26,6 +26,8 @@ function createStore(settings: Record<string, unknown>): TaskStore & EventEmitte
   const emitter = new EventEmitter() as TaskStore & EventEmitter;
   (emitter as any).getSettings = vi.fn().mockResolvedValue(settings);
   (emitter as any).listTasks = vi.fn().mockResolvedValue([]);
+  // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+  (emitter as any).workflowDefinitionEpoch = vi.fn(() => 0);
   return emitter;
 }
 
@@ -134,6 +136,8 @@ describe("self-healing idle-worktree sweeps skip resume-eligible CLI session wor
     (store as any).listWorkflowWorkItemsForTask = vi.fn().mockResolvedValue([{
       state: "running", leaseOwner: "executor:FN-9380", leaseExpiresAt: null,
     }]);
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    (store as any).workflowDefinitionEpoch = vi.fn(() => 0);
     const scanSpy = vi.spyOn(worktreePool, "scanIdleWorktrees").mockImplementation(async (_root, _store, _settings, options) => {
       expect(await options?.isPathLive?.(legacyLivePath)).toBe(true);
       return [freePath];

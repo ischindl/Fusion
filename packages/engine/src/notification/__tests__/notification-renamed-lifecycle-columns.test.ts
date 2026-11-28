@@ -99,6 +99,8 @@ function fixture(vocab: Vocabulary, serviceOptions?: { wedgeNotificationSettleMs
     emitMoved: (data: { task: Task; from: string; to: string }) => movedListeners.forEach((listener) => listener(data)),
     emitUpdated: (updatedTask: Task, meta?: { lanes?: TaskMoveLanes }) =>
       updatedListeners.forEach((listener) => listener(updatedTask, meta)),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   };
 
   const sendNotification = vi.fn(async () => ({ success: true, providerId: "test" }));

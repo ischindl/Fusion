@@ -101,6 +101,8 @@ function createMockStore(settingsPartial: Partial<Settings> = {}): TaskStore & E
     recordRunAuditEvent: vi.fn().mockResolvedValue(undefined),
     getTasksDir: vi.fn().mockReturnValue("/tmp/test-project/.fusion/tasks"),
     listWorkflowWorkItemsForTask: vi.fn().mockResolvedValue([]),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   };
   emitter.on("settings:updated", (payload: { settings: Settings }) => {
     currentSettings = payload.settings as unknown as Settings;

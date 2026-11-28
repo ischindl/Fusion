@@ -62,6 +62,8 @@ function storeFor(task: Task, settings: Partial<Settings> = {}) {
     // FNXC:StrandedHoldContinuation 2026-08-02-00:15: 713e9320b0 routed continuation dispatch through createPlanningContinuationDispatcher, whose capacity gate reads projectId from store.getRootDir(); the mock must expose it so drainWorkflowContinuations does not throw.
     getRootDir: vi.fn(() => "fn8592-project"),
     _items: items,
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   } as unknown as TaskStore & { _items: WorkflowWorkItem[] };
 }
 

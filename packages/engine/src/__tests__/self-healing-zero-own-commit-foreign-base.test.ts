@@ -184,6 +184,8 @@ function createStore(initialTasks: Task[], settings: Partial<Settings> = {}) {
     recordAgentActivity: vi.fn(async () => undefined),
     recordRunAuditEvent: vi.fn(async () => undefined),
     clearStaleExecutionStartBranchReferences: vi.fn(() => []),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   }) as unknown as TaskStore & EventEmitter;
 
   return { mergedSettings, store, tasks, updateTask, updateTaskAtomic, moveTask, logEntry };

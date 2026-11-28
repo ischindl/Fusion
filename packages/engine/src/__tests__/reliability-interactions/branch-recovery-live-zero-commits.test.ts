@@ -36,6 +36,8 @@ function createStore(): TaskStore & EventEmitter {
   (emitter as any).moveTask = vi.fn().mockResolvedValue(undefined);
   (emitter as any).logEntry = vi.fn().mockResolvedValue(undefined);
   (emitter as any).recordRunAuditEvent = vi.fn().mockResolvedValue(undefined);
+  // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+  (emitter as any).workflowDefinitionEpoch = vi.fn(() => 0);
   return emitter;
 }
 
@@ -107,6 +109,8 @@ describe("reliability interactions: live-zero reclaim", () => {
       setTaskWorkflowRun: vi.fn().mockResolvedValue(undefined),
       deleteTaskWorkflowRun: vi.fn().mockResolvedValue(undefined),
       updateTaskWorkflowStep: vi.fn().mockResolvedValue(undefined),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
     } as any;
 
     const recovery = new RestartRecoveryCoordinator(statefulStore, {

@@ -134,6 +134,8 @@ function createHarness(task: Task, settings: Partial<Settings> = {}) {
     }),
     on: vi.fn(),
     off: vi.fn(),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   }) as unknown as TaskStore;
 
   const service = new NotificationService(store as never, {
@@ -464,6 +466,8 @@ describe("reconcile review stall wedge notifications", () => {
       }),
       on: vi.fn(),
       off: vi.fn(),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
     }) as unknown as TaskStore;
     const service = new NotificationService(store as never, {
       messageStore: { on: () => undefined, sendMessageOnce: sendMessageOnce as never } as never,

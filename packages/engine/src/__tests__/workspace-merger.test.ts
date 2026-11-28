@@ -863,6 +863,9 @@ describe("workspace merge defense-in-depth (non-routed doors keep throwing)", ()
     } as unknown as Task;
     const store = {
       getTask: vi.fn(async () => workspaceTask),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): the merge door reads the waiver receipts and the project id unguarded (merger-ai.ts assertMergeGateStillOpen), so a fake without them throws inside the merge (docs/testing.md).
+      getStaleReviewCallbackWaiverReceipts: vi.fn(async () => []),
+      getProjectId: vi.fn(() => "test-project"),
     } as unknown as TaskStore;
     await expect(runAiMerge(store, "/x", TASK_ID)).rejects.toMatchObject({
       name: "WorkspaceTaskMergeError",

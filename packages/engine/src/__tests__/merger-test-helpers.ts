@@ -249,6 +249,26 @@ export function createMockStore(taskOverrides: Partial<Task> = {}, allTasks: Tas
     recordVerificationCachePass: vi.fn(),
     getStaleReviewCallbackWaiverReceipts: vi.fn().mockResolvedValue([]),
     getProjectId: vi.fn().mockReturnValue("test-project"),
+    /*
+    FNXC:MergeFixtureStoreSurface 2026-11-28-11:48 (RUFU-919):
+    `SelfHealingManager.batchWorkflowIrCache()` builds its epoch guard as `() =>
+    this.store.workflowDefinitionEpoch()` (self-healing.ts:2357) and calls it UNGUARDED, so a fake store
+    without the seam makes the whole sweep die on `this.store.workflowDefinitionEpoch is not a function`
+    inside the sweep's own catch - the failure arrives as a bare assertion, not as the TypeError. The
+    A constant `0` is the honest neutral: these fixtures never write a workflow definition mid-pass, so
+    the pass's cached entry must never be invalidated. Precedent: the same seam in
+    self-healing-planning-admission-stall.test.ts and self-healing-stale-overlap-blocker.test.ts.
+    Repaired here because every fixture that takes its store from this factory inherits the seam once
+    (measured: 2 of the 412 base violations were this factory's files) rather than 126 times per file.
+
+    `workflowSelectionEpoch()` is deliberately NOT stubbed here: its only reader is
+    `batchWorkflowSelectionCache()` (self-healing.ts:2365), whose single call site sits inside
+    `reconcilePlanningAdmissionStalls()` (self-healing.ts:21008), and no file whose store comes from this
+    factory drives that sweep. Measured by removal: deleting the key from this factory leaves the guard
+    green, so a stub here would be the dead surface RUFU-686 refused to add. It belongs to the two files
+    that do drive the sweep, and it sits there.
+    */
+    workflowDefinitionEpoch: vi.fn(() => 0),
   } as unknown as TaskStore;
 }
 

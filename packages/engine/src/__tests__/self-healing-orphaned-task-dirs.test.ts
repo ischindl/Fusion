@@ -21,6 +21,8 @@ describe("SelfHealingManager orphaned task-dir maintenance", () => {
       reconcileOrphanedTaskDirs,
       pruneOperationalLogs: vi.fn(() => ({ deletedTotal: 0, deletedByTable: {} })),
       pruneAgentLogFiles: vi.fn(() => ({ prunedFiles: 0, prunedEntries: 0, freedBytes: 0 })),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
     } as any;
 
     const manager = new SelfHealingManager(store, { rootDir: "/tmp/fusion-self-healing-orphaned-task-dirs-test" });

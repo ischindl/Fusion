@@ -105,6 +105,8 @@ function makeHarness(seed: Partial<Task> = {}): Harness {
     }),
     logEntry: vi.fn(async (_id: string, action: string) => { history.push(action); }),
     recordRunAuditEvent: vi.fn(async (input: Record<string, unknown>) => { auditEvents.push(input); }),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   };
 
   const manager = new SelfHealingManager(store as unknown as TaskStore, { rootDir: "/repo" } as never);
@@ -354,6 +356,8 @@ function makeHarnessOff(): Harness {
     logEntryOnce: async () => true,
     logEntry: async () => undefined,
     recordRunAuditEvent: async (input: Record<string, unknown>) => { auditEvents.push(input); },
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   } as unknown as TaskStore, { rootDir: "/repo" } as never);
   const reject = async () => {
     await (manager as unknown as {

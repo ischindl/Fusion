@@ -101,6 +101,8 @@ describe("terminal task maintenance containment", () => {
       logEntry: vi.fn((id: string) => id === "KB-031"
         ? Promise.reject(new TaskDeletedError(id, "2026-09-15T00:00:00.000Z"))
         : Promise.resolve(undefined)),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
     };
     const manager = new SelfHealingManager(store as any, { rootDir: "/repo", getExecutingTaskIds: () => new Set() });
 
@@ -124,6 +126,8 @@ describe("terminal task maintenance containment", () => {
         ? Promise.reject(new Error("storage unavailable"))
         : Promise.resolve(undefined)),
       logEntry: vi.fn().mockResolvedValue(undefined),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
     };
     const manager = new SelfHealingManager(store as any, { rootDir: "/repo", getExecutingTaskIds: () => new Set() });
 

@@ -22,6 +22,8 @@ function managerFor(rootDir: string, projectId = "proj-test", options: Record<st
   const store = {
     getSettings: vi.fn(async () => ({ globalPause: false, enginePaused: false })),
     getAsyncLayer: vi.fn(() => ({ projectId })),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   } as never;
   return new SelfHealingManager(store, { rootDir, ...options } as never);
 }

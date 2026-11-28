@@ -151,6 +151,8 @@ function createStore(rows: Task[], settings: Partial<Settings> = {}): TaskStore 
       emitted.push({ event, payload });
       return realEmit(event, payload);
     },
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   }) as unknown as TaskStore & RecordingStore;
   return store;
 }

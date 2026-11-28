@@ -29,6 +29,8 @@ function createStore(): TaskStore & EventEmitter {
   (emitter as any).logEntry = vi.fn().mockResolvedValue(undefined);
   (emitter as any).recordRunAuditEvent = vi.fn().mockResolvedValue(undefined);
   (emitter as any).clearStaleExecutionStartBranchReferences = vi.fn().mockReturnValue([]);
+  // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+  (emitter as any).workflowDefinitionEpoch = vi.fn(() => 0);
   return emitter;
 }
 
@@ -53,6 +55,8 @@ describe("reliability interactions: stale cached-base branch reclaim", () => {
     statefulStore.getTask = vi.fn(async () => task);
     statefulStore.updateTask = vi.fn(async (_id: string, updates: Record<string, unknown>) => Object.assign(task, updates));
     statefulStore.moveTask = vi.fn(async (_id: string, col: string) => { task.column = col; });
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    statefulStore.workflowDefinitionEpoch = vi.fn(() => 0);
 
     vi.spyOn(branchConflicts, "inspectBranchConflict").mockResolvedValueOnce({ kind: "tip-already-merged", livePath: null, tipSha: "abc123def456", integrationRef: "main" } as any);
     const restart = new RestartRecoveryCoordinator(statefulStore, { resumeOrphaned: vi.fn().mockResolvedValue(undefined) } as any);

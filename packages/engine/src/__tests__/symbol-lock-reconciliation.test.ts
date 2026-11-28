@@ -8,7 +8,10 @@ describe("SelfHealingManager symbol-lock reconciliation", () => {
       .mockResolvedValueOnce({ reconciled: ["pkg/a.ts#a"], skipped: ["pkg/live.ts#a"] })
       .mockResolvedValue({ reconciled: [], skipped: ["pkg/live.ts#a"] });
     const recordRunAuditEvent = vi.fn().mockResolvedValue(undefined);
-    const manager = new SelfHealingManager({ reconcileStaleSymbolLocks, recordRunAuditEvent } as unknown as TaskStore, { rootDir: "/tmp/symbol-lock-test" });
+    const manager = new SelfHealingManager({ reconcileStaleSymbolLocks, recordRunAuditEvent,
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
+    } as unknown as TaskStore, { rootDir: "/tmp/symbol-lock-test" });
     await expect(manager.reconcileStaleSymbolLocks()).resolves.toBe(1);
     await expect(manager.reconcileStaleSymbolLocks()).resolves.toBe(0);
     await expect(manager.reconcileStaleSymbolLocks()).resolves.toBe(0);

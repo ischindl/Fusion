@@ -295,7 +295,10 @@ function installFinalizationAtomics(store: TaskStore): void {
 describe("SelfHealingManager", () => {
   it("refreshes authoritative PR evidence instead of completing persisted merged mirrors", async () => {
     const reconcileFreshExternalPrs = vi.fn(async () => 1);
-    const manager = new SelfHealingManager({} as never, {
+    const manager = new SelfHealingManager({
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
+    } as never, {
       rootDir: "/tmp/external-pr-closeout",
       reconcileFreshExternalPrs,
     });

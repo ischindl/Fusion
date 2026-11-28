@@ -82,6 +82,8 @@ function createStore(tasks: Task[], workflowIr: WorkflowIr | undefined) {
        definitions rather than the task's own selection. Without this the renamed card is never even
        considered, and the test fails upstream of the target it is about. */
     listWorkflowDefinitions: vi.fn(async () => (workflowIr ? [{ ir: workflowIr }] : [])),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   } as unknown as TaskStore;
   return { store, moveTask };
 }

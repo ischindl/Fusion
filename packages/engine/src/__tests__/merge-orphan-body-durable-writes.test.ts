@@ -197,6 +197,9 @@ describe("FN-8923 orphan merge-body durable writes", () => {
         updateTask,
         logEntry: vi.fn().mockResolvedValue(undefined),
         appendAgentLog: vi.fn().mockResolvedValue(undefined),
+        // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): the merge door reads the waiver receipts and the project id unguarded (merger-ai.ts assertMergeGateStillOpen), so a fake without them throws inside the merge (docs/testing.md).
+        getStaleReviewCallbackWaiverReceipts: vi.fn(async () => []),
+        getProjectId: vi.fn(() => "test-project"),
       };
       await expect(runAiMerge(store as never, "/tmp/fn-8923", "FN-8923", { signal: controller.signal })).rejects.toBeInstanceOf(Error);
       expect(store.getTask).toHaveBeenCalledWith("FN-8923");

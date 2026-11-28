@@ -36,6 +36,8 @@ function createStore(sinkMode: "capture" | "absent" | "throw" | "reject" | "pend
     listTasks: vi.fn().mockResolvedValue([]),
     walCheckpoint: vi.fn().mockReturnValue({ busy: 0, log: 0, checkpointed: 0 }),
     ...(recordRunAuditEvent ? { recordRunAuditEvent } : {}),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   });
   return { store, recordRunAuditEvent };
 }

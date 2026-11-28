@@ -49,6 +49,8 @@ function makeStore(tasks: Task[], settings: Partial<Settings> = {}) {
     getTask: vi.fn(async (id: string) => byId.get(id)),
     logEntry: vi.fn(async () => undefined),
     recordRunAuditEvent: vi.fn(async (event: any) => audits.push(event.mutationType)),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   });
   return { store: store as unknown as TaskStore & EventEmitter, byId, audits };
 }

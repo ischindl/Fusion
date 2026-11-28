@@ -49,6 +49,8 @@ describe("reconcile pending wedge notifications", () => {
     const store = Object.assign(new EventEmitter(), {
       getSettings: vi.fn(async () => ({ globalPause: false, enginePaused: false } as Settings)),
       listTasks: vi.fn(async () => [pendingTask("FN-WEDGE-OLD", old), pendingTask("FN-WEDGE-YOUNG", young)]),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
     }) as unknown as TaskStore;
     completePendingWedgeNotificationMock.mockResolvedValue({ outcome: "rearmed" });
     const manager = new SelfHealingManager(store, { rootDir: "/repo" });
@@ -81,6 +83,8 @@ describe("reconcile pending wedge notifications", () => {
         return true;
       }),
       on: vi.fn(), off: vi.fn(),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
     }) as unknown as TaskStore;
     const service = new NotificationService(store as any, { messageStore: { on: () => undefined, sendMessageOnce } as any, wedgeNotificationSettleMs: 1_000 });
     service.registerProvider({ getProviderId: () => "test", isEventSupported: () => true, sendNotification: dispatch });
@@ -120,6 +124,8 @@ describe("reconcile pending wedge notifications", () => {
         task = { ...task, wedgeNotification: { reasonKey, episodeId: `${taskId}:${reasonKey}`, status: "active", transitionedAt: new Date().toISOString() } };
         return { claimed: true, episodeId: `${taskId}:${reasonKey}` };
       }),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
     }) as unknown as TaskStore;
     const service = new NotificationService(store as any, { wedgeNotificationSettleMs: 1_000 });
     service.registerProvider({ getProviderId: () => "test", isEventSupported: () => true, sendNotification: dispatch });
@@ -144,6 +150,8 @@ describe("reconcile pending wedge notifications", () => {
     const store = Object.assign(new EventEmitter(), {
       getSettings: vi.fn(async () => ({ globalPause: false, enginePaused: false } as Settings)),
       listTasks: vi.fn(async () => [pendingTask("FN-WEDGE-DEFERRED", since)]),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
     }) as unknown as TaskStore;
     const manager = new SelfHealingManager(store, { rootDir: "/repo" });
 

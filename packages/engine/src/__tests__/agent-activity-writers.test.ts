@@ -205,6 +205,8 @@ describe("engine agent activity writers", () => {
       handoffToReview: vi.fn().mockResolvedValue(task),
       getSettings: vi.fn().mockResolvedValue({}),
       recordAgentActivity: vi.fn().mockResolvedValue({ seq: "1" }),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
     } as any;
     const manager = new SelfHealingManager(store, { rootDir: "/repo" });
 
@@ -425,6 +427,8 @@ pgDescribe("engine agent activity durable writer", () => {
       facade this production writer must use.
       */
       handoffToReview: vi.fn().mockResolvedValue({ ...task, column: "in-review" }),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
     }) as any;
     const manager = new SelfHealingManager(store, { rootDir: h.rootDir() });
 

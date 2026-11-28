@@ -371,6 +371,18 @@ export default defineConfig({
             "src/__tests__/review-lane-dispatch-sweep.test.ts",
             "src/__tests__/workflow-node-handlers.test.ts",
             "src/__tests__/workflow-policy-ownership-map.test.ts",
+            /*
+            FNXC:EngineGateAdmission 2026-11-28-15:15 (RUFU-919):
+            NOT admitted: `non-executor-run-audit-sink-health.test.ts`, the file whose six red cases started
+            this card. Measured on this branch: appended here it turns 6 of its 92 cases red and takes the lane
+            from 13.01 s to 19.79 s. The reds are the `reviewer.test.ts` shape above - `self-healing.ts` imports
+            `computePauseAccountingPatch`, `index.gate.ts` does not export it, and the terminal-park clear then
+            throws `... is not a function` and returns 0 - so admitting it means widening the reduced barrel.
+            The prevention the missing membership was meant to buy now sits in this same gate as
+            `check-merge-fixture-store-surface`, which enumerates this file's store handoffs and fails the PR
+            that drifts them. Full measurements, the marginal cost, and the admission checklist:
+            `docs/testing.md` -> Engine-core gate admission is measured per file, not inherited.
+            */
           ],
           // No per-file quarantine excludes needed here: engine-core's
           // membership is the explicit include allow-list above, so any

@@ -67,6 +67,8 @@ function harness(options: HarnessOptions = {}) {
     updateTask: vi.fn(async () => { throw new Error("the reclaim pass must never write a task row"); }),
     moveTask: vi.fn(async () => { throw new Error("the reclaim pass must never move a card"); }),
     recordRunAuditEvent: vi.fn(async (row: Record<string, unknown>) => { auditRows.push(row); }),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   };
 
   const manager = new SelfHealingManager(store as unknown as TaskStore, {
@@ -236,7 +238,10 @@ describe("reconcilePlanningLifecycleOrphanHolders — the reclaim", () => {
   });
 
   it("declines silently on a store without the advisory surface", async () => {
-    const store = { getSettings: async () => ({ globalPause: false, enginePaused: false }) };
+    const store = { getSettings: async () => ({ globalPause: false, enginePaused: false }),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
+    };
     const manager = new SelfHealingManager(store as unknown as TaskStore, {} as SelfHealingOptions);
 
     await expect(manager.reconcilePlanningLifecycleOrphanHolders()).resolves.toBe(0);

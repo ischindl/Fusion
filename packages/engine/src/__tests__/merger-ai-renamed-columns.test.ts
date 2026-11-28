@@ -110,6 +110,9 @@ function storeWith(current: Task, ir: WorkflowIr | undefined): TaskStore {
     getTaskWorkflowSelection: vi.fn(() => selection),
     getTaskWorkflowSelectionAsync: vi.fn(async () => selection),
     getWorkflowDefinition: vi.fn(async () => (ir ? { ir } : null)),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): the merge door reads the waiver receipts and the project id unguarded (merger-ai.ts assertMergeGateStillOpen), so a fake without them throws inside the merge (docs/testing.md).
+    getStaleReviewCallbackWaiverReceipts: vi.fn(async () => []),
+    getProjectId: vi.fn(() => "test-project"),
   } as unknown as TaskStore;
 }
 

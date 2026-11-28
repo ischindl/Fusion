@@ -96,6 +96,8 @@ function storeFor(task: Task) {
     withPlanningLifecycleLock: vi.fn(async (_id: string, callback: () => Promise<unknown>) => callback()),
     getTasksDir: vi.fn(() => ""),
     getRootDir: vi.fn(() => "stas299-project"),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   };
   return store as unknown as TaskStore & typeof store;
 }

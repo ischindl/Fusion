@@ -25,6 +25,8 @@ describe("FN-5741 reliability interactions: shadow handoff writes", () => {
       getSettings: vi.fn(async () => ({ mergeRequestContractShadowEnabled: false })),
       setCompletionHandoffAcceptedMarker: vi.fn(),
       upsertMergeRequestRecord: vi.fn(),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
     };
 
     const manager = new SelfHealingManager(store, { rootDir: "/repo" });
@@ -42,6 +44,8 @@ describe("FN-5741 reliability interactions: shadow handoff writes", () => {
       getSettings: vi.fn(async () => ({ mergeRequestContractShadowEnabled: true })),
       setCompletionHandoffAcceptedMarker: vi.fn(),
       upsertMergeRequestRecord: vi.fn(),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
     };
 
     const manager = new SelfHealingManager(store, { rootDir: "/repo" });
@@ -62,6 +66,8 @@ describe("FN-5741 reliability interactions: shadow handoff writes", () => {
       setCompletionHandoffAcceptedMarker: vi.fn(),
       upsertMergeRequestRecord: vi.fn(),
       transitionMergeRequestState: vi.fn(),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
     };
 
     const manager = new SelfHealingManager(store, { rootDir: "/repo" });

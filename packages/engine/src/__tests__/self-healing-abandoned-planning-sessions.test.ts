@@ -142,6 +142,9 @@ function harness(opts: HarnessOptions = {}) {
     ] as AgentLogEntry[]),
     recordRunAuditEvent: vi.fn(async (row: Record<string, unknown>) => { auditRows.push(row); }),
     withPlanningLifecycleLock: vi.fn(async (_id: string, callback: () => Promise<unknown>) => callback()),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
+    workflowSelectionEpoch: vi.fn(() => 0),
   } as unknown as TaskStore;
 
   resolveWorkflowIrForTaskMock.mockResolvedValue(ir);
@@ -565,6 +568,9 @@ describe("reconcileAbandonedPlanningSessions — the reclaim is consumable", () 
       on: () => undefined,
       off: () => undefined,
       withPlanningLifecycleLock: async (_id: string, cb: () => Promise<unknown>) => cb(),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
+      workflowSelectionEpoch: vi.fn(() => 0),
     } as unknown as TaskStore;
 
     resolveWorkflowIrForTaskMock.mockResolvedValue(HOLD_IR);

@@ -5,6 +5,8 @@ function makeStore(): any {
   return new Proxy({
     getSettings: vi.fn(async () => ({})),
     listTasks: vi.fn(async () => []),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   }, {
     get(target, property) {
       if (property in target) return target[property as keyof typeof target];

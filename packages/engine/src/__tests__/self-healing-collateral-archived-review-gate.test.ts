@@ -141,6 +141,8 @@ function harness(rows: Task[], options: { isTaskActive?: (taskId: string) => boo
     }),
     logEntry: vi.fn(async () => undefined),
     recordRunAuditEvent: vi.fn(async (event: Record<string, unknown>) => { auditEvents.push(event); }),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   };
   const manager = new SelfHealingManager(store as never, { rootDir: process.cwd(), isTaskActive: options.isTaskActive });
   managers.push(manager);

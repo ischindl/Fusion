@@ -41,6 +41,8 @@ function createStore(overlapWaits: (() => Promise<unknown[]>) | undefined): Task
   (emitter as any).recordRunAuditEvent = vi.fn().mockResolvedValue(undefined);
   // Declared intent: this double either has a pending overlap wait or explicitly has none.
   if (overlapWaits) (emitter as any).listTaskOverlapWaits = vi.fn(overlapWaits);
+  // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+  (emitter as any).workflowDefinitionEpoch = vi.fn(() => 0);
   return emitter;
 }
 

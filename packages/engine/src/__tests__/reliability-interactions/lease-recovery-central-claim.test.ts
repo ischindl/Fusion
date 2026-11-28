@@ -136,6 +136,8 @@ describe("reliability interactions: lease recovery central claim", () => {
       logEntry: vi.fn().mockResolvedValue(undefined),
       moveTask: vi.fn().mockResolvedValue(task),
       recordRunAuditEvent: vi.fn().mockResolvedValue(undefined),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
     } as unknown as TaskStore;
 
     vi.setSystemTime(new Date("2026-01-01T00:05:00.000Z"));

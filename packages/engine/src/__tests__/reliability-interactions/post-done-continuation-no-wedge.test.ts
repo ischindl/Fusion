@@ -154,6 +154,8 @@ function createStore(task: Task, settingsOverrides: Record<string, unknown> = {}
   );
   (emitter as any).updateSettings = vi.fn().mockResolvedValue(undefined);
   (emitter as any).emit = emitter.emit.bind(emitter);
+  // RUFU-919: `SelfHealingManager.batchWorkflowIrCache()` calls `store.workflowDefinitionEpoch()` unguarded.
+  (emitter as any).workflowDefinitionEpoch = vi.fn(() => 0);
 
   return emitter;
 }
@@ -211,6 +213,8 @@ function createSelfHealingStore(tasks: Task[], settingsOverrides: Record<string,
   (emitter as any).claimTaskVerificationRequest = vi.fn().mockResolvedValue(null);
   (emitter as any).finishTaskVerificationRequest = vi.fn().mockResolvedValue(undefined);
   (emitter as any).emit = emitter.emit.bind(emitter);
+  // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+  (emitter as any).workflowDefinitionEpoch = vi.fn(() => 0);
   return emitter;
 }
 

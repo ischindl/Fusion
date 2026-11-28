@@ -148,6 +148,17 @@ const PRETEST_CHECKS = [
   object literals at all.
   */
   "scripts/check-no-duplicate-test-object-keys.mjs",
+  /*
+  FNXC:MergeFixtureStoreSurface 2026-11-28-14:40 (RUFU-919):
+  Appends the merge-fixture store-surface guard to the canonical pretest chain, so `pnpm verify:fast` runs it
+  too. A hand-rolled fake handed to `runAiMerge`/`aiMergeTask`/`new SelfHealingManager` can answer none of
+  the reads those consumers now make, and every layer of the toolchain accepts it: `as unknown as TaskStore`
+  erases the hole from tsc, ESLint global-ignores these test directories, and the suite then reports a bare
+  assertion or a zero instead of the missing method. RUFU-914 paid 4 d 18 h of human time for that shape and a
+  later agent read the same silent abort as an external blocker, so it belongs in the blocking pretest chain -
+  the author who adds a fixture learns in ~1.8 s, at the command they were already running, not from CI.
+  */
+  "scripts/check-merge-fixture-store-surface.mjs",
 ];
 const STATIC_STEP_IDS = PRETEST_CHECKS.map((script) => `static-check:${script.slice("scripts/".length, -".mjs".length)}`);
 const PRETEST_VALIDATORS_START = "<!-- pretest-validators:start -->";

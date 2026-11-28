@@ -95,6 +95,8 @@ function storeFor(tasks: Task[]): TaskStore & EventEmitter {
     /* FN-9175 sink: the real createRunAuditor → emitBoundedRunAudit path writes here;
        without it createRunAuditor no-ops and audit assertions would be vacuous. */
     recordRunAuditEvent: vi.fn(async () => undefined),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   }) as unknown as TaskStore & EventEmitter;
 }
 
@@ -169,6 +171,8 @@ describe("FN-8492: reconcile orphaned pending step results", () => {
     Object.assign(store, {
       getTaskWorkflowSelectionAsync: vi.fn(async () => ({ workflowId: "builtin:coding", stepIds: ["code-review"] })),
       issueStaleReviewCallbackWaiver,
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
     });
     const manager = new SelfHealingManager(store, { rootDir: "/repo" });
 
@@ -239,6 +243,8 @@ describe("FN-8492: reconcile orphaned pending step results", () => {
       getSettings: vi.fn(async () => ({ globalPause: false, enginePaused: false, autoMerge: true } as Settings)),
       getTaskWorkflowSelectionAsync: vi.fn(async () => ({ workflowId: "builtin:coding", stepIds: ["code-review"] })),
       issueStaleReviewCallbackWaiver,
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
     });
     const manager = new SelfHealingManager(store, { rootDir: "/repo" });
 

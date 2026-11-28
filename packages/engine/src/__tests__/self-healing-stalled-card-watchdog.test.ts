@@ -62,6 +62,8 @@ function storeFor(tasks: Task[], workItems: Record<string, Array<{ state: string
     /* FN-9175 sink: the real createRunAuditor → emitBoundedRunAudit path writes here;
        without it createRunAuditor no-ops and audit assertions would be vacuous. */
     recordRunAuditEvent: vi.fn(async () => undefined),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   }) as unknown as TaskStore & EventEmitter;
 }
 

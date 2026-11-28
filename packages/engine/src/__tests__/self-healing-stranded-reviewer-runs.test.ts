@@ -61,6 +61,8 @@ function storeFor(options: { task?: ReturnType<typeof task> | null } = {}) {
     getTask: vi.fn().mockResolvedValue(options.task === undefined ? task() : options.task),
     logEntry: vi.fn().mockResolvedValue(undefined),
     recordRunAuditEvent: vi.fn().mockResolvedValue(undefined),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   });
   return store;
 }

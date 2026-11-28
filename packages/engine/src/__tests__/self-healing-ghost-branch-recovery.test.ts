@@ -46,6 +46,8 @@ function createStore(): TaskStore & EventEmitter {
   instead of relying on an absent reader.
   */
   (emitter as any).listTaskOverlapWaits = vi.fn().mockResolvedValue([]);
+  // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+  (emitter as any).workflowDefinitionEpoch = vi.fn(() => 0);
   return emitter;
 }
 

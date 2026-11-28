@@ -80,6 +80,8 @@ function storeWithTask(task: Task, settings: Partial<Settings> = {}) {
       return { moved: true, task: next };
     }),
     recordRunAuditEvent: vi.fn(async () => undefined),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   }) as unknown as TaskStore & EventEmitter;
   return { store, tasks, updateTask, updateTaskAtomic, moveTask };
 }
@@ -441,7 +443,10 @@ describe("SelfHealingManager.reconcileLandedReviewTask", () => {
       git(repo, "git merge --squash fusion/fn-9317");
       git(repo, "git commit -m 'external squash landing'");
 
-      const manager = new SelfHealingManager({} as TaskStore, { rootDir: repo }) as unknown as {
+      const manager = new SelfHealingManager({
+        // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+        workflowDefinitionEpoch: vi.fn(() => 0),
+      } as TaskStore, { rootDir: repo }) as unknown as {
         hasUnlandedTaskOwnedContent: (input: { branch: string; baseBranch: string; taskId: string }) => Promise<boolean>;
       };
       await expect(manager.hasUnlandedTaskOwnedContent({

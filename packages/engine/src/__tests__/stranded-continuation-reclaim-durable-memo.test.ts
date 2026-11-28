@@ -136,6 +136,8 @@ function harness(rows: WorkflowWorkItem[], options: HarnessOptions = {}) {
     recordRunAuditEvent: recordRunAuditEventMock,
     getRootDir: vi.fn(() => "/repo"),
     getTasksDir: vi.fn(() => ""),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   } as unknown as TaskStore;
   /* One `SelfHealingManager` instance stands for one engine process: its memos are process-local, so the
      restart the characterization claims has to be modelled as a NEW instance, not assumed per pass. */

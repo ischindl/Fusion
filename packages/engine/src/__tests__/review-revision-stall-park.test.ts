@@ -146,6 +146,8 @@ function createStore(tasks: Task | Task[], settings: Record<string, unknown> = {
   });
   (emitter as any).moveTask = vi.fn().mockResolvedValue(undefined);
   (emitter as any).enqueueMergeQueue = vi.fn().mockResolvedValue(undefined);
+  // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+  (emitter as any).workflowDefinitionEpoch = vi.fn(() => 0);
   return emitter;
 }
 
@@ -822,6 +824,8 @@ describe("bounded repair of an authored-revision card frozen by the earlier buil
       const store = createStore(task);
       const sink = vi.fn(() => new Promise<void>(() => undefined));
       (store as { recordRunAuditEvent?: unknown }).recordRunAuditEvent = sink;
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      (store as any).workflowDefinitionEpoch = vi.fn(() => 0);
       const manager = new SelfHealingManager(store, { rootDir: "/tmp/repo" });
 
       const pass = manager.reconcileReviewRevisionStallParks();

@@ -17,6 +17,8 @@ function makeStore(recordRunAuditEvent?: (event: unknown) => unknown) {
       })
       .mockResolvedValue({ movedCount: 0, restoredCount: 0, hasMore: false, outcomes: [] }),
     ...(recordRunAuditEvent ? { recordRunAuditEvent: vi.fn(recordRunAuditEvent) } : {}),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   };
 }
 

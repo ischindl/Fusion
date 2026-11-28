@@ -133,6 +133,21 @@ const EXPECTED_GATE_CHECKS = [
   compares positionally.
   */
   check("no-duplicate-test-object-keys"),
+  /*
+  FNXC:MergeFixtureStoreSurface 2026-11-28-14:40 (RUFU-919):
+  Appends the 25th validator, check-merge-fixture-store-surface, at the end of the blocking chain. It is the
+  deterministic half of a three-fix chain around one silent-failure class: RUFU-540 taught an already-passing
+  review gate to distrust a fixture-authored approval, RUFU-686 taught the scheduler to die inside its own
+  `catch` on a store method production had grown, and RUFU-914 paid a human 4 d 18 h of wall clock for the
+  same gap in the merge lane - because no machine can say "this fake answers every read the consumer needs"
+  and neither lint nor typecheck nor tsc --noEmit can see an `as unknown as TaskStore` hole. The guard reads
+  only the `runAiMerge`/`aiMergeTask`/`new SelfHealingManager` argument position, walks aliases through the
+  AST, and reports `file:line -> consumer requires <method>` per missing member. Membership is pinned on its
+  own below for the reason RUFU-257/265/266/324 pinned theirs: the deep-equal mirror above is updated by the
+  very reshuffle that would drop a validator. Measured in-chain cost: 1.5-2.0 s for 258 fixture files /
+  1314 handoffs, appended (never inserted) so the contiguous prefix keeps package.json's order.
+  */
+  check("merge-fixture-store-surface"),
 ];
 
 function createFixture() {
@@ -188,6 +203,26 @@ test("blocking gate chain enforces vitest collection hygiene", () => {
   assert.ok(
     checks.includes(check("vitest-collection-hygiene")),
     "scripts/check-vitest-collection-hygiene.mjs must stay in the contiguous blocking validator prefix of test:gate:static",
+  );
+});
+
+/*
+FNXC:MergeFixtureStoreSurface 2026-11-28-14:40 (RUFU-919):
+Third link in the chain that turns a silent fixture-store failure into a named one. RUFU-540 fixed the
+consequence (a review gate that trusted a fixture-authored approval), RUFU-686 fixed the symptom (a sweep
+that died inside its own `catch` on a store method production had grown), and this guard removes the cause:
+a hand-rolled fake handed to `runAiMerge`/`aiMergeTask`/`new SelfHealingManager` that answers none of the
+reads those consumers now make. RUFU-914 spent 4 d 18 h of human time on the gap, and a later agent
+misdiagnosed the same silent abort as an external blocker, so the class must fail loudly and locally.
+The membership pin exists because the guard's value is exactly inverse to its visibility: with zero
+violations today it prints one `ok` line, so the cheapest way to make a future chain reshuffle quiet is to
+drop it - and nothing else in lint, typecheck, build, or the gate reads those object literals.
+*/
+test("blocking gate chain enforces merge-fixture store surface coverage", () => {
+  const checks = readStaticGateChecks();
+  assert.ok(
+    checks.includes(check("merge-fixture-store-surface")),
+    "scripts/check-merge-fixture-store-surface.mjs must stay in the contiguous blocking validator prefix of test:gate:static",
   );
 });
 

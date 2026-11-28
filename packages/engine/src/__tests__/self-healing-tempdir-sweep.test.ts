@@ -102,6 +102,8 @@ function makeStore(settings: Record<string, unknown> = {}, getTask: () => Promis
     getTask: vi.fn(getTask),
     listTasks: vi.fn(async () => []),
     recordRunAuditEvent: vi.fn(async (event: any) => { audits.push(event); }),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   };
   return { store, audits };
 }

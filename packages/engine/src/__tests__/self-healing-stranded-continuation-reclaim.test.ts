@@ -104,6 +104,8 @@ function harness(
     logEntry: vi.fn(async (_id: string, message: string) => { logged.push(message); }),
     getRootDir: vi.fn(() => "/repo"),
     getTasksDir: vi.fn(() => ""),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   } as unknown as TaskStore;
   resolveTaskLifecycleColumnsMock.mockResolvedValue({ complete: "done" });
   return {

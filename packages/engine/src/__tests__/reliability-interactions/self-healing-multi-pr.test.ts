@@ -7,6 +7,8 @@ describe("FN-4967: self-healing multi-pr conflict reclaim", () => {
       listTasks: vi.fn().mockResolvedValue(tasks),
       getTask: vi.fn(),
       getSettings: vi.fn().mockResolvedValue({ globalPause: false, enginePaused: false }),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
     } as any;
     const manager = new SelfHealingManager(store, { rootDir: "/tmp" } as any);
     return { manager, store };

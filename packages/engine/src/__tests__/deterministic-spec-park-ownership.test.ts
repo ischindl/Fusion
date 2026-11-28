@@ -230,6 +230,8 @@ function harness(task: Task, options: HarnessOptions = {}) {
     getRootDir: () => REPO_DIR,
     getTasksDir: () => tasksDir,
     writePrompt: async (_id: string, content: string) => { writeFileSync(promptPath, content, "utf8"); },
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: () => 0,
   } as unknown as TaskStore;
 
   const writesOnDisk = () => readFileSync(promptPath, "utf8").length;

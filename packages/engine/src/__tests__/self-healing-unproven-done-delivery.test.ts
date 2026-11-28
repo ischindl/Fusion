@@ -96,6 +96,8 @@ function moverStore(initial: Task): MoverStore {
     }),
     emit: vi.fn(),
     on: vi.fn(),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   } as unknown as MoverStore;
   store.history = history;
   store.auditRows = auditRows;

@@ -197,6 +197,8 @@ function harness(opts: HarnessOptions = {}): Harness {
     */
     getRunAuditEventsAsync: vi.fn(async () => terminalAuditRows),
     withPlanningLifecycleLock: vi.fn(async (_id: string, callback: () => Promise<unknown>) => callback()),
+    // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+    workflowDefinitionEpoch: vi.fn(() => 0),
   } as unknown as TaskStore;
 
   resolveWorkflowIrForTaskMock.mockResolvedValue(ir);
@@ -929,6 +931,8 @@ describe("reconcileUnclaimedGraphWork - the cost of one pass is a pinned read bu
       transitionWorkflowWorkItem: vi.fn(async () => undefined),
       recordRunAuditEvent: vi.fn(async () => undefined),
       getTasksDir: vi.fn(() => "/nonexistent"),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
     } as unknown as TaskStore;
     return { rows, store, calls };
   }

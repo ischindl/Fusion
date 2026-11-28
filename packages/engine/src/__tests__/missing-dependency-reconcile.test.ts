@@ -71,7 +71,10 @@ describe("missing dependency reconciliation guards", () => {
 
   it("respects executor ownership before repairing residue", async () => {
     const dependent = task("FN-073", ["FN-9999"]);
-    const store = { listTasks: vi.fn().mockResolvedValue([dependent]), getTask: vi.fn(), updateTaskDependencies: vi.fn() };
+    const store = { listTasks: vi.fn().mockResolvedValue([dependent]), getTask: vi.fn(), updateTaskDependencies: vi.fn(),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
+    };
     const manager = new SelfHealingManager(store as any, {
       rootDir: "/repo",
       getExecutingTaskIds: () => new Set(["FN-073"]),
@@ -212,6 +215,8 @@ describe("missing dependency reconciliation deletion races", () => {
         ? Promise.reject(new Error("connection terminated unexpectedly"))
         : Promise.resolve(undefined)),
       logEntry: vi.fn().mockResolvedValue(undefined),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
     };
 
     await expect(createManager(store).reconcileMissingDependencies()).resolves.toBe(1);
