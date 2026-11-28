@@ -1,6 +1,12 @@
 import type { Settings } from "@fusion/core";
 import { activeSessionRegistry, executingTaskLock, reconcileSelfOwnedActiveSessionForRemoval, DEFAULT_SELF_OWNED_MIN_IDLE_MS, type LiveBindingProbe } from "../agents/active-session-registry.js";
-import { isPlanningLive } from "../agents/planning-liveness.js";
+/*
+FNXC:PlanningClaimLiveness 2026-11-28-06:39 (RUFU-616 Step 2):
+Worktree removal is a refusal lane: an unreadable planning-liveness read must keep the worktree. The
+behaviour is unchanged from `isPlanningLive`; the name now says which disposition of the ONE shared
+reading this is, so the capacity lane's opposite disposition cannot be copied here by accident.
+*/
+import { isPlanningClaimLiveRefusingUnreadable } from "../agents/planning-liveness.js";
 import { ActiveSessionWorktreeRemovalError, removeWorktree, RemovalReason, type WorktreeRemoveOutcome } from "./worktree-backend.js";
 
 export interface RemoveTaskResetWorktreeInput {
@@ -35,7 +41,7 @@ async function reconcileTaskResetRegistration(
   taskId: string,
   options: Pick<ReconcileTaskResetSessionRootInput, "liveOwnerProbe" | "now" | "wait" | "settleTooRecent">,
 ): Promise<void> {
-  const probe = options.liveOwnerProbe ?? ((_path: string, id: string) => executingTaskLock.has(id) || isPlanningLive(id));
+  const probe = options.liveOwnerProbe ?? ((_path: string, id: string) => executingTaskLock.has(id) || isPlanningClaimLiveRefusingUnreadable(id));
   const processActiveProbe = (id: string) => executingTaskLock.has(id);
   const reconcile = () => reconcileSelfOwnedActiveSessionForRemoval(
     activeSessionRegistry, path, taskId, probe, { processActiveProbe, now: options.now },
@@ -69,7 +75,7 @@ FNXC:TaskReset 2026-08-22-04:45:
 The reset fence proves only registrations it released. A surviving self-owned entry still needs the normal idle and liveness gates: treating it as dead would let Reset remove a live planner worktree.
 */
 export async function removeTaskResetWorktree(input: RemoveTaskResetWorktreeInput): Promise<WorktreeRemoveOutcome> {
-  const probe = input.liveOwnerProbe ?? ((_path: string, id: string) => executingTaskLock.has(id) || isPlanningLive(id));
+  const probe = input.liveOwnerProbe ?? ((_path: string, id: string) => executingTaskLock.has(id) || isPlanningClaimLiveRefusingUnreadable(id));
   const reconcileForRemoval = () => reconcileTaskResetRegistration(input.worktreePath, input.taskId, input);
   await reconcileForRemoval();
   const remove = input.remove ?? removeWorktree;

@@ -2555,8 +2555,32 @@ the card id.
 `sweep` is keyed on the **method** name (`recover-review-tasks-with-failed-pre-merge-steps`), not the
 maintenance-batch registration name (`reconcile-review-revival`), because the method name is the string a
 reader greps. It is a closed literal union (`SWEEP_FAILURE_SWEEPS`) rather than a free string, as is
-`stage` (`SWEEP_FAILURE_STAGES`: `candidate-repair`, `revive`, `no-verdict-recovery`); the metadata builder
-accepts neither field as a free string, so a call site cannot coin a code by typos.
+`stage` (`SWEEP_FAILURE_STAGES`: `candidate-repair`, `revive`, `no-verdict-recovery`, `continuation-repair`);
+the metadata builder accepts neither field as a free string, so a call site cannot coin a code by typos.
+
+A third member joined the family under RUFU-616: `reconcile-stranded-workflow-continuations`, the pass that
+is the only owner able to retire a `running` continuation whose lease nobody holds. Its addition came from
+a measured silence rather than a hypothesis — on the production board this project's
+`workflowWorkItem:reconcile-stranded-*` rows stop dead at 2026-11-25T10:56Z while 157 of its own aged rows
+stayed due and other projects went on emitting their reclaim rows — and every verdict row this pass writes
+sits at the END of the per-item `try`, so a pass that threw mid-loop lost the action and the evidence of
+the attempt together and answered the scheduler with `return 0`. The pass's stage is `continuation-repair`
+(one row per stranded continuation whose classifier, re-seed, deferral-episode write, or audit row threw);
+its pass-level row counts how many rows it had already charged. This member matters more than the other
+two because of what it guards: an unreadable planning claim is only half of RUFU-616, and a reclaim pass
+nobody can see is indistinguishable from a board with nothing to reclaim.
+
+The instrumented body is `reconcileStrandedContinuationsFrom`, and the registered sweep name is a one-line
+caller of it (RUFU-616 step 5). That indirection exists because a second entry point needed the same
+fences: `settleStrandedContinuationsForTask(taskId)` lets the boundary that just proved a session is dead —
+the stuck-session kill, which disposes a runtime and used to leave the card's `running` row behind — hand
+ONE card to this pass instead of growing a second reclaim with its own guards. The per-card entry issues no
+whole-board due query, so it cannot reach another card's row, and it keeps the store's due-gate, so a row
+the deferral ladder is legitimately hiding stays hidden. Nothing about the rows changed for it: the same
+`workflowWorkItem:reconcile-stranded-*` vocabulary, the same `sweep:pass-failure` /
+`sweep:candidate-failure` arms, because which boundary triggered a verdict is not a new fact about the
+row. One consequence for readers of the family's structural witness: it must read the method that holds
+the emits, not the delegator, or it certifies instrumentation it is not looking at.
 
 Error class, message, stack, filesystem paths, and SQL fragments never enter either row. The seam accepts
 the caught value as `unknown` and reads nothing from it — a structural claim, so it is proven behaviorally:

@@ -4,7 +4,7 @@ import {
   executingTaskLock as defaultExecutingTaskLock,
   type ActiveSessionRegistry,
 } from "./active-session-registry.js";
-import { planningLivenessRegistry } from "./planning-liveness.js";
+import { isPlanningClaimLiveRefusingUnreadable } from "./planning-liveness.js";
 
 export const PLANNING_CONTINUATION_DISPATCH_LEASE_OWNER_PREFIX = "planning-continuation-dispatch:";
 
@@ -48,6 +48,14 @@ backed by that same getter, but self-healing tests and integrations can construc
 the option while a registered planner is still live. Keeping both independently injectable makes
 that redundancy a defence-in-depth boundary rather than an accidental duplicate.
 
+FNXC:PlanningClaimLiveness 2026-11-28-06:39 (RUFU-616 Step 2):
+The planning legs here are the RECLAIM lane's view of the same question the capacity read asks, and the
+two now consume one reading with two named dispositions: this lane refuses on `unreadable` (recovering a
+live planner's row is the destructive action), while `concurrency.ts` releases on it (charging a slot for
+an unobservable liveness read is what saturated the cap). Boundedness is not restated here either — the
+owner's `getPlanningTaskIds` applies the exported `planningClaimIsLive` bound before it names a card, so
+a leaked handoff claim neither shields a dead work item from reclaim nor holds a capacity slot.
+
 FNXC:PlanningContinuationDispatch 2026-09-06-01:58:
 The planning lifecycle lock orders contenders, but ordering alone is not ownership: after the drain
 releases that lock, a late planner needs durable evidence that graph dispatch already won. A running
@@ -73,7 +81,7 @@ export function getTaskPlanningOrExecutionLivenessSignal(
     return "planning-processor";
   }
 
-  const isPlanningLive = deps.isPlanningLive ?? planningLivenessRegistry.isPlanningLive.bind(planningLivenessRegistry);
+  const isPlanningLive = deps.isPlanningLive ?? isPlanningClaimLiveRefusingUnreadable;
   if (isPlanningLive(taskId)) return "planning-probe";
   return undefined;
 }

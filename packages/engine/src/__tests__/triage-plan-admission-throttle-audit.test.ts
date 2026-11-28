@@ -544,6 +544,72 @@ describe("plan admission throttle run-audit (FN-8600)", () => {
     expect(recorded.filter((event) => event.type === "task:plan-admission-throttled")).toHaveLength(1);
   });
 
+  /*
+  FNXC:ConcurrencyAdmission 2026-11-28-10:05 (RUFU-616 Step 6):
+  The other half of "why did this card sit queued?" was unanswered: the row proved `claimed ==
+  maxConcurrent` but never named WHO held those slots or WHICH arm of the predicate holds them, so a
+  saturated `running-agent cap` was reported as "a number that matches nothing running" -- exactly the
+  reading that made RUFU-616's phantom holders invisible for six days. These cases pin that the
+  saturation is now attributable, that ids are capped where the other id lists are capped, and that an
+  unrelated card's rotation does NOT re-open the one-row-per-stall collapse FN-8600 exists for.
+  */
+  it("names the holders and the arms holding them on the row that reports the cap saturated", async () => {
+    const store = createStore([eligibleTodoTask("FN-8600")], recorded);
+    await pollWithExhaustedProjectCapacity(store);
+
+    const throttle = recorded.filter((event) => event.type === "task:plan-admission-throttled");
+    expect(throttle).toHaveLength(1);
+    // The in-progress fixture row is the sole holder, held by its WIP column membership.
+    expect(throttle[0].metadata).toMatchObject({
+      claimed: 1,
+      holderTaskIds: ["FN-RUNNING"],
+      holderReasons: { "wip-column-membership": 1 },
+    });
+  });
+
+  it("caps holder ids at five while still counting every holder's arm", async () => {
+    const sixHolders = ["FN-H1", "FN-H2", "FN-H3", "FN-H4", "FN-H5", "FN-H6"].map((id) => runningTask(id));
+    const events: RecordedEvent[] = [];
+    const store = createStore([eligibleTodoTask("FN-8600")], events, { maxConcurrent: 6 });
+    (store.listTasks as ReturnType<typeof vi.fn>).mockResolvedValue([
+      ...sixHolders,
+      eligibleTodoTask("FN-8600"),
+    ]);
+    const processor = new TriageProcessor(store, "/tmp/fn-8600-holder-cap", {});
+    (processor as unknown as { running: boolean }).running = true;
+    await (processor as unknown as { poll: () => Promise<void> }).poll.bind(processor)();
+    await settleDetachedWrites();
+
+    const throttle = events.filter((event) => event.type === "task:plan-admission-throttled");
+    expect(throttle).toHaveLength(1);
+    const metadata = throttle[0].metadata!;
+    expect(metadata.holderTaskIds).toHaveLength(5);
+    expect(metadata.holderTaskIds).toEqual(["FN-H1", "FN-H2", "FN-H3", "FN-H4", "FN-H5"]);
+    // The arm census covers all SIX holders, so the count answers what the capped id list cannot.
+    expect(metadata.holderReasons).toEqual({ "wip-column-membership": 6 });
+  });
+
+  it("keeps a sustained stall at one row while the holder set rotates beneath a steady claim", async () => {
+    const mirrors: RecordedMirror[] = [];
+    const store = createStore([eligibleTodoTask("FN-8600")], recorded, {}, undefined, mirrors);
+    const processor = new TriageProcessor(store, "/tmp/fn-8600-holder-rotation", {});
+    (processor as unknown as { running: boolean }).running = true;
+    const poll = (processor as unknown as { poll: () => Promise<void> }).poll.bind(processor);
+    await poll();
+    /*
+    The holder SWAPS (same count, different card) rather than joining, so `claimed` is unchanged and only
+    the two new fields differ. This is RUFU-442's measured trap: a bound whose key includes a quantity
+    that moves every cycle is not a bound, and holder identity moves while a stall holds steady.
+    */
+    (store.listTasks as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { ...runningTask("FN-ROTATED"), column: "in-progress" } as Task,
+      eligibleTodoTask("FN-8600"),
+    ]);
+    await poll();
+
+    expect(recorded.filter((event) => event.type === "task:plan-admission-throttled")).toHaveLength(1);
+  });
+
   it("stays silent when planning has capacity", async () => {
     /*
     FNXC:PlanAdmissionThrottle 2026-07-30-11:25 (PR #2562 review — coderabbit):

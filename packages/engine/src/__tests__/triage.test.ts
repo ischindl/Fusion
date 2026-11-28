@@ -3876,7 +3876,9 @@ describe("specified triage recovery", () => {
     });
 
     const processor = new TriageProcessor(store, rootDir);
+    // A finalize handoff in flight carries its acquisition stamp in production (`markFinalizing`).
     (processor as any).finalizing.add("FN-001");
+    (processor as any).finalizingSince.set("FN-001", Date.now());
 
     await (processor as any).handleStuckAbortRequeue(
       {
@@ -7909,6 +7911,14 @@ describe("evictStaleProcessing", () => {
     (processor as any).processingSince.set("FN-1312", Date.now());
     (processor as any).stuckAborted.add("FN-1312");
     (processor as any).finalizing.add("FN-1312");
+    (processor as any).finalizingSince.set("FN-1312", Date.now());
+    /*
+    FNXC:PlanningClaimLiveness 2026-11-28-06:39 (RUFU-616 Step 2):
+    The stuck-aborted marker is what keeps THIS card retained past the handoff bound: a kill that races
+    finalize disposes the handle finalize was streaming on, so `finalizing` is the only marker left and
+    the kill, not the wall clock, is the evidence that work is still moving (FN-1312). An un-raced
+    handoff of the same age is the phantom RUFU-616 measures and is released — the test below.
+    */
 
     vi.setSystemTime(new Date("2026-01-01T00:31:00.000Z"));
 
@@ -7916,6 +7926,49 @@ describe("evictStaleProcessing", () => {
 
     expect(evicted).toEqual(new Set());
     expect(processor.getProcessingTaskIds().has("FN-1312")).toBe(true);
+  });
+
+  /*
+  FNXC:PlanningClaimLiveness 2026-11-28-06:39 (RUFU-616 Step 2):
+  The test above encoded "a finalize handoff is retained for as long as the entry stands", and that
+  unboundedness is the phantom RUFU-616 measures: a process whose handoff died at 03:00 keeps refusing
+  eviction, reclaim, and every planning slot forever. The retained contract now has a horizon, and the
+  shape that genuinely needs unbounded retention — a finalize whose session abort is hanging — still has
+  it, because the untracked-after-abort ordering leaves the handle in `activeSessions` (the second case
+  below). This is the assertion the behavior change owns, not a weakened one: inside the bound the claim
+  is retained exactly as before, outside it the claim is what the measurement called a phantom.
+  */
+  it("releases a handoff claim that carries no session handle once it ages past the liveness bound", () => {
+    const store = createMockStore();
+    const processor = new TriageProcessor(store, "/tmp/root");
+
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+    (processor as any).processing.add("FN-1312-STALE-HANDOFF");
+    (processor as any).processingSince.set("FN-1312-STALE-HANDOFF", Date.now());
+    (processor as any).finalizing.add("FN-1312-STALE-HANDOFF");
+    (processor as any).finalizingSince.set("FN-1312-STALE-HANDOFF", Date.now());
+
+    vi.setSystemTime(new Date("2026-01-01T00:31:00.000Z"));
+
+    expect(processor.evictStaleProcessing()).toEqual(new Set(["FN-1312-STALE-HANDOFF"]));
+    expect(processor.getProcessingTaskIds().has("FN-1312-STALE-HANDOFF")).toBe(false);
+  });
+
+  it("keeps retaining a handoff whose session handle is still registered, past the bound", () => {
+    const store = createMockStore();
+    const processor = new TriageProcessor(store, "/tmp/root");
+
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+    (processor as any).processing.add("FN-1312-HUNG-ABORT");
+    (processor as any).processingSince.set("FN-1312-HUNG-ABORT", Date.now());
+    (processor as any).finalizing.add("FN-1312-HUNG-ABORT");
+    (processor as any).finalizingSince.set("FN-1312-HUNG-ABORT", Date.now());
+    (processor as any).activeSessions.set("FN-1312-HUNG-ABORT", { dispose: vi.fn() });
+
+    vi.setSystemTime(new Date("2026-01-01T06:00:00.000Z"));
+
+    expect(processor.evictStaleProcessing()).toEqual(new Set());
+    expect(processor.getProcessingTaskIds().has("FN-1312-HUNG-ABORT")).toBe(true);
   });
 
   /*
@@ -8036,7 +8089,9 @@ describe("evictStaleProcessing", () => {
     const store = createMockStore();
     const processor = new TriageProcessor(store, "/tmp/root");
 
+    // A handoff in flight is stamped at acquisition in production; the claim is not bare membership.
     (processor as any).finalizing.add("FN-finalizing");
+    (processor as any).finalizingSince.set("FN-finalizing", Date.now());
     (processor as any).activeSubagentSessions.set("FN-subagent", new Set([{ dispose: vi.fn() }]));
 
     const ids = processor.getProcessingTaskIds();

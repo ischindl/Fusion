@@ -61,7 +61,24 @@ export {
   rerouteFailedNoVerdictPreMergeGateToReview,
   verdictlessGateEpisodeResetMarker,
 } from "./merge/pre-merge-gate-reseed.js";
-export { planningLivenessRegistry, registerPlanningLivenessProbe, isPlanningLive } from "./agents/planning-liveness.js";
+/*
+FNXC:PlanningClaimLiveness 2026-11-28-06:39 (RUFU-616 Step 2):
+The bounded planning-claim proof is exported so every lane reads the SAME predicate for "is a planning
+claim live": the capacity read, the reclaim classifier, and triage's own ownership guard. The bound is
+exported with it because a consumer that restates the number has already forked the reading.
+*/
+export {
+  planningLivenessRegistry,
+  registerPlanningLivenessProbe,
+  isPlanningLive,
+  readPlanningClaimLiveness,
+  isPlanningClaimLive,
+  isPlanningClaimLiveRefusingUnreadable,
+  planningClaimIsLive,
+  PLANNING_CLAIM_LIVENESS_BOUND_MS,
+  type PlanningClaimEvidence,
+  type PlanningLivenessRead,
+} from "./agents/planning-liveness.js";
 export {
   getTaskPlanningOrExecutionLivenessSignal,
   isTaskPlanningOrExecutionLive,

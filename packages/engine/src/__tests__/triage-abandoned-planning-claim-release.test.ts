@@ -86,6 +86,7 @@ interface ProcessorState {
   activeSessions: Map<string, { dispose: () => void }>;
   activeSubagentSessions: Map<string, Set<unknown>>;
   finalizing: Set<string>;
+  finalizingSince: Map<string, number>;
   pauseAborted: Set<string>;
   stuckAborted: Set<string>;
   coordinatorAdmittedTaskIds: Set<string>;
@@ -337,7 +338,9 @@ describe("releaseAbandonedPlanningClaim (RUFU-470)", () => {
 
     it("a card whose finalize handoff is in flight is refused untouched", async () => {
       const h = harness();
+      // A handoff in flight carries its acquisition stamp in production (`markFinalizing`).
       stateOf(h.processor).finalizing.add(TASK_ID);
+      stateOf(h.processor).finalizingSince.set(TASK_ID, Date.now());
 
       await expect(h.processor.releaseAbandonedPlanningClaim(TASK_ID, { abortSettleBoundMs: ABORT_BOUND_MS }))
         .resolves.toEqual({ verdict: "retained-live", reason: "finalize-in-flight" });

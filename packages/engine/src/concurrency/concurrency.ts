@@ -2,9 +2,10 @@ import {
   compareTasksByQueueOrder,
   countRunningAgentTasks,
   enrichRunningAgentTaskShape,
-  isRunningAgentTask,
   isTaskExternallyBlocked,
   isWorktreeCapacityHolder,
+  runningAgentTaskHoldReasons,
+  type RunningAgentHoldReason,
   resolveMaxConcurrentSetting,
   prefetchWorkflowSelections,
   resolveWorkflowIrForTask,
@@ -14,7 +15,15 @@ import {
   type WorkflowIrResolverStore,
   type WorkflowSelectionCache,
 } from "@fusion/core";
-import { isPlanningLive } from "../agents/planning-liveness.js";
+/*
+FNXC:PlanningClaimLiveness 2026-11-28-06:39 (RUFU-616 Step 2):
+The capacity read takes the CAPACITY disposition of the shared planning-liveness reading, not the
+refusal-lane one. `isPlanningLive` fails live — correct where the question is "may I destroy this?" —
+but a charged `maxConcurrent` slot is not a refusal, it is a denial of service to every other card: a
+liveness read that could not be observed was previously indistinguishable from a live planner, and the
+measured shape was `claimed == maxConcurrent` with `processingCount: 0`.
+*/
+import { isPlanningClaimLive } from "../agents/planning-liveness.js";
 import { applyPlanningRecencyPartition, type PlanningRecencyPolicy } from "./planning-recency-partition.js";
 import { createLogger } from "../logger.js";
 /* RUFU-200: the worktree-capacity count answers the same checkout-emptiness question the lease
@@ -692,7 +701,7 @@ async function enrichedTopLevelAgentTasksFromStore(
   }
   const enriched = await Promise.all(tasks.map(async (task) => {
     const ir = await resolveWorkflowIrForTask(store, task.id, irCache, selectionCache);
-    return { ...enrichRunningAgentTaskShape(task, ir), planningIsLive: isPlanningLive(task.id) };
+    return { ...enrichRunningAgentTaskShape(task, ir), planningIsLive: isPlanningClaimLive(task.id) };
   }));
   /*
   FNXC:ExternalBlock 2026-10-19-20:28 (RUFU-374):
@@ -710,18 +719,66 @@ async function enrichedTopLevelAgentTasksFromStore(
   return enriched.map((task) => (provenEmpty.has(task.id) ? { ...task, checkoutProvenEmpty: true } : task));
 }
 
+/**
+ * One running-agent holder and the arm(s) of the predicate that hold it.
+ *
+ * FNXC:CapacityModel 2026-11-28-09:45 (RUFU-616 Step 6):
+ * The board could already answer HOW MANY slots were claimed but not WHO held them or WHY, so a
+ * saturated `running-agent cap` was reported as a number that matched nothing running. The arms come
+ * straight from `runningAgentTaskHoldReasons` -- the same ladder the count is a projection over -- so
+ * the reason a row names can never disagree with the count that admitted it. A holder can carry more
+ * than one arm; the projection that only wants ids drops the list.
+ */
+export interface AgentTaskHold {
+  taskId: string;
+  arms: readonly RunningAgentHoldReason[];
+}
+
+/** Holder ids plus their holding arms, derived in the SAME enrichment pass as the count. */
+export async function persistedTopLevelAgentTaskHoldsFromStore(
+  store: WorkflowIrResolverStore,
+  tasks: Task[],
+  caches?: CapacityEnrichmentCaches,
+  emptinessProof?: CapacityEmptinessProof,
+): Promise<AgentTaskHold[]> {
+  const enriched = await enrichedTopLevelAgentTasksFromStore(store, tasks, caches, emptinessProof);
+  const holds: AgentTaskHold[] = [];
+  for (const task of enriched) {
+    const arms = runningAgentTaskHoldReasons(task);
+    if (arms.length > 0) holds.push({ taskId: task.id, arms });
+  }
+  return holds;
+}
+
 export async function persistedTopLevelAgentTaskIdsFromStore(
   store: WorkflowIrResolverStore,
   tasks: Task[],
   caches?: CapacityEnrichmentCaches,
   emptinessProof?: CapacityEmptinessProof,
 ): Promise<string[]> {
-  const enriched = await enrichedTopLevelAgentTasksFromStore(store, tasks, caches, emptinessProof);
-  const ids: string[] = [];
-  for (const task of enriched) {
-    if (isRunningAgentTask(task)) ids.push(task.id);
+  /*
+  FNXC:CapacityModel 2026-11-28-09:45 (RUFU-616 Step 6): now the id PROJECTION of the holds derivation
+  rather than a second walk over the board. `isRunningAgentTask` was already a projection over
+  `runningAgentTaskHoldReasons` (RUFU-616 Step 3), so the two paths could not disagree in verdict -- but
+  they could disagree in READ COUNT, which is the thing this card's measurement says a saturated host
+  cannot afford. One enrichment pass, one classification, two shapes.
+  */
+  const holds = await persistedTopLevelAgentTaskHoldsFromStore(store, tasks, caches, emptinessProof);
+  return holds.map((hold) => hold.taskId);
+}
+
+/**
+ * The ids/counts-only arm census an audit row reports: how many holders each arm of the running-agent
+ * predicate is holding. A holder carrying two arms contributes to both, so the values can sum above the
+ * holder count -- that is the point, one card can be pinned by two independent reasons. The key space is
+ * the closed `RunningAgentHoldReason` enum, so the object is bounded by construction and needs no cap.
+ */
+export function countAgentHoldArms(holds: readonly AgentTaskHold[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const hold of holds) {
+    for (const arm of hold.arms) counts[arm] = (counts[arm] ?? 0) + 1;
   }
-  return ids;
+  return counts;
 }
 
 /** Trait-aware execution-worktree holders, including WIP tasks in the acquire/persist window. */

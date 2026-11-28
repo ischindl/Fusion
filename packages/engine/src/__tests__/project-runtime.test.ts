@@ -396,6 +396,53 @@ importantly, the two ways it must never break: it must still count genuinely liv
 never throw for an executor object that cannot answer the liveness question — `stop()`'s post-abort
 drain reads the same metric and re-throws anything raised inside `stop()`.
 */
+/*
+FNXC:StrandedContinuationReclaim 2026-11-28-09:30 (RUFU-616 Step 5):
+A stuck kill disposes a session and used to leave the `running` continuation it was holding, so the card
+kept reading as a live agent (census: one card killed 6/6 times, `running@plan` surviving each park the kill
+authored). The runtime's `onStuck` listener is the only seam holding both halves - the kill and the manager
+that can settle the row - so it delegates here. What this pins is that the hand-off reaches the sweep's
+per-card entry, and that the hand-off can never damage the kill: absent manager, rejecting settle, and a
+settle that throws synchronously (a store without the reader) all leave the caller whole. The settle is a
+cadence improvement on top of the maintenance pass, never a precondition of the kill.
+*/
+describe("InProcessRuntime stuck-kill continuation settle", () => {
+  function bareRuntime(): any {
+    return new InProcessRuntime({
+      projectId: "proj_stuck_settle",
+      workingDirectory: "worktree-relative",
+      isolationMode: "in-process",
+    } as any, {} as any);
+  }
+
+  it("hands the killed card to the sweep's per-card entry", () => {
+    const runtime = bareRuntime();
+    const settle = vi.fn(async () => 1);
+    runtime.selfHealingManager = { settleStrandedContinuationsForTask: settle };
+
+    runtime.settleStrandedClaimAfterStuckKill("FN-1216");
+
+    expect(settle).toHaveBeenCalledTimes(1);
+    expect(settle).toHaveBeenCalledWith("FN-1216");
+  });
+
+  it("survives an absent manager, a rejecting settle, and a synchronous throw", async () => {
+    const runtime = bareRuntime();
+    runtime.selfHealingManager = undefined;
+    expect(() => runtime.settleStrandedClaimAfterStuckKill("FN-1")).not.toThrow();
+
+    runtime.selfHealingManager = { settleStrandedContinuationsForTask: async () => { throw new Error("sink died"); } };
+    expect(() => runtime.settleStrandedClaimAfterStuckKill("FN-2")).not.toThrow();
+
+    runtime.selfHealingManager = { settleStrandedContinuationsForTask: () => { throw new Error("no reader"); } };
+    expect(() => runtime.settleStrandedClaimAfterStuckKill("FN-3")).not.toThrow();
+
+    // Let the swallowed rejection settle so an unhandled rejection cannot escape this test.
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+});
+
 describe("InProcessRuntime in-flight metric derivation", () => {
   const metricsConfig = {
     projectId: "proj_inflight",

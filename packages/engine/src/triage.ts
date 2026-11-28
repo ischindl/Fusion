@@ -273,6 +273,7 @@ import {
 import {
   PRIORITY_SPECIFY,
   computeTopLevelConcurrencyClaimedFromStore,
+  countAgentHoldArms,
   formatAdmissionCapacityQueuedReason,
   dropPreHeldExecutorSlot,
   projectAdmissionCoordinator,
@@ -304,7 +305,7 @@ import { attachAgentUsageTelemetry, emitAgentSessionStart } from "./agents/agent
 import { emitApprovalMail } from "./agents/approval-mail.js";
 import { activeSessionRegistry } from "./agents/active-session-registry.js";
 import { isPlanningResetHoldClearingUpdate, PlanningResetFence } from "./planning-reset-fence.js";
-import { registerPlanningLivenessProbe } from "./agents/planning-liveness.js";
+import { registerPlanningLivenessProbe, planningClaimIsLive, type PlanningClaimEvidence } from "./agents/planning-liveness.js";
 import { isPlanningContinuationDispatchClaim, type TaskLivenessSignal } from "./agents/planning-execution-liveness.js";
 import {
   resolveAgentInstructionParts,
@@ -1031,6 +1032,16 @@ export class TriageProcessor {
    * APPROVE). Finalizing tasks stay in getProcessingTaskIds and are not rediscovered.
    */
   private finalizing = new Set<string>();
+  /*
+  FNXC:PlanningClaimLiveness 2026-11-28-06:39 (RUFU-616 Step 2):
+  `finalizing` is the one planning claim that owns NO runtime handle — a Plan Review handoff is a queue of
+  column writes, not a session — so before this stamp existed nothing whatsoever bounded how long the
+  entry could own a card. `processing` already carries its own clock (`processingSince`) and
+  `activeSubagentSessions` carries real handles; this map makes the third arm obey the same rule: the
+  claim must state when it was taken so `planningClaimIsLive` can decide when it stopped being believed.
+  Written and cleared with `finalizing` at the two helpers below, exactly like the `processing` pair.
+  */
+  private finalizingSince = new Map<string, number>();
   /** Tasks aborted due to globalPause (to avoid reporting as errors). */
   private pauseAborted = new Set<string>();
   /** Tasks killed by the stuck task detector (to avoid reporting as errors). */
@@ -1862,7 +1873,17 @@ export class TriageProcessor {
    */
   getPlanningTaskIds(): Set<string> {
     const ids = new Set(this.processing);
-    for (const taskId of this.finalizing) ids.add(taskId);
+    /*
+    FNXC:PlanningClaimLiveness 2026-11-28-06:39 (RUFU-616 Step 2):
+    This set is the reclaim path's planning signal (`planning-execution-liveness.ts` asks it before an
+    expired continuation is re-queued), so a leaked `finalizing` entry did double damage: it pinned the
+    card's capacity slot AND shielded the card's dead work item from every reclaim sweep. It now reports
+    the SAME bounded proof the capacity read uses, which is the whole point of one shared reading — two
+    lanes disagreeing about "is this claim live" is how a card ends up both unrunnable and unreclaimable.
+    */
+    for (const taskId of this.finalizing) {
+      if (planningClaimIsLive(this.planningClaimEvidence(taskId))) ids.add(taskId);
+    }
     for (const taskId of this.activeSubagentSessions.keys()) {
       const sessions = this.activeSubagentSessions.get(taskId);
       if (sessions && sessions.size > 0) ids.add(taskId);
@@ -1903,10 +1924,56 @@ export class TriageProcessor {
 
   /** True when this processor still owns live work for `taskId` (main, subagent, or finalize). */
   private hasLivePlanningWork(taskId: string): boolean {
-    if (this.finalizing.has(taskId)) return true;
+    return planningClaimIsLive(this.planningClaimEvidence(taskId));
+  }
+
+  /*
+  FNXC:PlanningClaimLiveness 2026-11-28-06:39 (RUFU-616 Step 2):
+  The owner states its claim as EVIDENCE (a stamp plus what backs it) instead of as set membership, so
+  the bound lives in one exported predicate (`planningClaimIsLive`) that the capacity read and the
+  reclaim classifier consume too. A live runtime handle keeps protecting a session that streams past the
+  wall clock — the FN-1312 contract is untouched; only the handle-less handoff is bounded.
+  */
+  /** This processor's claim on `taskId`, stated as a proof of life rather than as membership. */
+  /**
+   * The ONE evidence set the bounded planning-claim proof reads, assembled from the containers that
+   * actually own the claim. Both ownership questions — {@link hasLivePlanningWork} for eviction and
+   * reset, and {@link getPlanningTaskIds} for the reclaim classifier — derive from this, so neither can
+   * answer a planning question with a different definition of "planner".
+   *
+   * A registered session handle counts as live only while the card is not stuck-aborted — the shipped
+   * `hasLivePlanningWork` reading, which RUFU-470's abandoned-turn authority sharpens further. What a
+   * stuck-aborted card DOES contribute is `killRacedHandoff`, the one handoff the bound never expires.
+   */
+  private planningClaimEvidence(taskId: string): PlanningClaimEvidence {
+    const finalizeInFlight = this.finalizing.has(taskId);
     const subagents = this.activeSubagentSessions.get(taskId);
-    if (subagents && subagents.size > 0) return true;
-    return this.activeSessions.has(taskId) && !this.stuckAborted.has(taskId);
+    return {
+      claimedSinceMs: finalizeInFlight
+        ? this.finalizingSince.get(taskId)
+        : this.processingSince.get(taskId),
+      hasLiveHandle: (subagents?.size ?? 0) > 0
+        || (this.activeSessions.has(taskId) && !this.stuckAborted.has(taskId)),
+      finalizeInFlight,
+      /*
+      A stuck kill that raced the handoff is the card's own evidence, not the clock's. FN-1312 fires on
+      this same 30-minute boundary and disposes the handle it was streaming on, so a raced handoff keeps
+      unbounded retention while an un-raced one ages into the phantom RUFU-616 measures.
+      */
+      killRacedHandoff: this.stuckAborted.has(taskId),
+    };
+  }
+
+  /** Take the finalize handoff claim, stamping its first acquisition. Idempotent across nested calls. */
+  private markFinalizing(taskId: string): void {
+    this.finalizing.add(taskId);
+    if (!this.finalizingSince.has(taskId)) this.finalizingSince.set(taskId, Date.now());
+  }
+
+  /** Release the finalize handoff claim and its clock together — a half-release re-creates the leak. */
+  private clearFinalizing(taskId: string): void {
+    this.finalizing.delete(taskId);
+    this.finalizingSince.delete(taskId);
   }
 
   /**
@@ -1954,7 +2021,7 @@ export class TriageProcessor {
       this.processingSince.delete(taskId);
       this.activeSessions.delete(taskId);
       this.stuckAborted.delete(taskId);
-      this.finalizing.delete(taskId);
+      this.clearFinalizing(taskId);
       /*
       FNXC:ConcurrencyAdmission 2026-07-26-14:20:
       Eviction must release EVERY admission-side claim the hung planner still holds, not just
@@ -2130,7 +2197,7 @@ export class TriageProcessor {
     this.processing.delete(taskId);
     this.processingSince.delete(taskId);
     this.activeSessions.delete(taskId);
-    this.finalizing.delete(taskId);
+    this.clearFinalizing(taskId);
     if (this.activeSubagentSessions.get(taskId)?.size === 0) this.activeSubagentSessions.delete(taskId);
     this.coordinatorAdmittedTaskIds.delete(taskId);
     if (dropPreHeldExecutorSlot(taskId)) this.options.semaphore?.release();
@@ -3279,11 +3346,22 @@ export class TriageProcessor {
         a payload with no reason field at all would read as "unknown".
         */
         const blockedBy = "running-agent cap";
+        /*
+        FNXC:ConcurrencyAdmission 2026-11-28-09:55 (RUFU-616 Step 6):
+        One read of the holder set for this stalled evaluation, and it now carries the ARMS as well as the
+        ids. Until now the row could say `claimed == maxConcurrent` but never WHO held those slots or WHY,
+        which is why a saturated cap read as "a number that matches nothing running"; the same gap made
+        RUFU-365's operator audit unanswerable. Both facts come from the one admission pass this evaluation
+        already opened (`holders` is derived in the same enrichment pass as `agentTaskIds`), so naming the
+        holders costs no extra board read on the lane that is already waiting for a slot.
+        */
+        const admissionFacts = await admissionPass.runningAgentTaskIds(allTasks, capacityEmptinessProof);
+        const holderTaskIds = admissionFacts.agentTaskIds;
         const capacityReason = formatAdmissionCapacityQueuedReason({
           gate: "maxConcurrent",
           limit: maxConcurrent,
           claimed,
-          holderTaskIds: (await admissionPass.runningAgentTaskIds(allTasks, capacityEmptinessProof)).agentTaskIds,
+          holderTaskIds,
         });
         planLog.log(
           `Plan throttled by ${blockedBy}: eligible=${triageTasks.length} [${eligibleIds.join(", ")}], ` +
@@ -3439,6 +3517,21 @@ export class TriageProcessor {
               eligibleTaskIds: eligibleIds,
               processingCount: this.processing.size,
               processingTaskIds: processingIds,
+              /*
+              FNXC:ConcurrencyAdmission 2026-11-28-09:55 (RUFU-616 Step 6):
+              Holder identity and arm counts, in the RUFU-372 vocabulary: ids capped at five, and a count
+              per holding arm of `runningAgentTaskHoldReasons` (a closed six-value enum, so the object is
+              bounded by construction and only nonzero arms are written). An ABSENT `holderReasons` key or
+              an empty one means the arm census could not be read, never that no arm holds.
+
+              The dedupe signature below is deliberately NOT widened to include either field. RUFU-442's
+              measured failure was a bound whose key changed every cycle: holders rotate as lanes cycle
+              while `claimed` holds steady, so folding holder identity into the wait identity would turn
+              one sustained stall into a row per rotation and destroy the collapse FN-8600 exists for.
+              The counts describe the FIRST sample of an ongoing wait.
+              */
+              holderTaskIds: holderTaskIds.slice(0, 5),
+              holderReasons: countAgentHoldArms(admissionFacts.holders),
             },
           })
             .then(async (result: unknown) => {
@@ -6607,8 +6700,13 @@ export class TriageProcessor {
     FNXC:TriageStuckKill 2026-07-18-21:05:
     Mark the card finalizing for the whole Plan Review → column handoff so stuck-kill
     eviction and poll rediscovery cannot start a concurrent planner (FN-1312).
+
+    FNXC:PlanningClaimLiveness 2026-11-28-06:39 (RUFU-616 Step 2):
+    Acquisition is where the claim's own clock starts. An owner that cannot say when it took the claim
+    cannot bound it later, and the bound is what stops a handoff that died mid-flight from owning the
+    card, its capacity slot, and its work item's reclaimability for the rest of the process lifetime.
     */
-    this.finalizing.add(task.id);
+    this.markFinalizing(task.id);
     /*
     FNXC:PlanningHandoffOutcome 2026-07-28-09:20 (U7 / R4 — workflow-owned lifecycle):
     Finalize has ~25 exit points and previously returned `void`, so no caller could
@@ -6631,7 +6729,7 @@ export class TriageProcessor {
       planner therefore cannot recreate approval evidence after a reseed.
       */
       const report: PlanningHandoffReport = { outcome: "parked" };
-      this.finalizing.add(task.id);
+      this.markFinalizing(task.id);
       try {
         /*
         FNXC:PlanningDependencyReseed 2026-08-04-00:54:
@@ -6651,7 +6749,7 @@ export class TriageProcessor {
         if (live.status === "needs-replan") return report;
         await this.finalizeApprovedTaskBody(live, writtenInput, settings, options, report);
       } finally {
-        this.finalizing.delete(task.id);
+        this.clearFinalizing(task.id);
       }
       return report;
     };
@@ -6672,7 +6770,7 @@ export class TriageProcessor {
         ? await this.store.withPlanningLifecycleLock(task.id, finalizeUnderLock, { holderLabel: "planning" })
         : await finalizeUnderLock();
     } finally {
-      this.finalizing.delete(task.id);
+      this.clearFinalizing(task.id);
     }
   }
 

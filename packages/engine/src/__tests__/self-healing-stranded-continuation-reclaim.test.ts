@@ -26,8 +26,10 @@ vi.mock("../util/run-audit.js", async (importOriginal) => ({
 }));
 
 import { SelfHealingManager, type SelfHealingOptions } from "../self-healing.js";
-import { evaluateStrandedContinuationReclaim } from "../workflows/stranded-continuation-reclaim.js";
-import { registerPlanningLivenessProbe } from "../agents/planning-liveness.js";
+import { evaluateStrandedContinuationReclaim, strandedHoldConditionKey, strandedReclaimEpisodeWrite } from "../workflows/stranded-continuation-reclaim.js";
+import { STRANDED_CONTINUATION_RECLAIM_METADATA_KEY } from "@fusion/core";
+import { PLANNING_CLAIM_LIVENESS_BOUND_MS, registerPlanningLivenessProbe } from "../agents/planning-liveness.js";
+import { TriageProcessor } from "../triage.js";
 
 /*
 FNXC:StrandedContinuationReclaim 2026-08-11-09:12:
@@ -316,6 +318,222 @@ describe("planning liveness protects a live plan continuation", () => {
     expect(store.logEntry).not.toHaveBeenCalled();
   });
 
+  /*
+  FNXC:PlanningClaimLiveness 2026-11-28-07:05 (RUFU-616 Step 4):
+  The provider this sweep is handed is triage's own `getPlanningTaskIds`, and before RUFU-616 that list
+  named any card carrying a `finalizing` entry — a name with no runtime handle and no clock behind it, so
+  the card shielded its own expired continuation from reclaim for the life of the process and the shield
+  was indistinguishable from a planner genuinely finishing its handoff. Both halves are asserted here
+  against a REAL processor rather than a hand-built set: inside the handoff bound the row waits, past the
+  bound the row is reclaimed. A fixture set could only ever restate whatever the test itself put in it.
+  */
+  describe("planning shield carried by a real triage handoff claim", () => {
+    function triageProcessor(): TriageProcessor {
+      const selection = { workflowId: "builtin:coding", stepIds: [] };
+      const store = {
+        on: vi.fn(), off: vi.fn(),
+        getTask: vi.fn(async () => undefined),
+        listTasks: vi.fn(async () => []),
+        getSettings: vi.fn(async () => ({})),
+        getTaskWorkflowSelection: vi.fn(() => selection),
+        getTaskWorkflowSelectionAsync: vi.fn(async () => selection),
+        getWorkflowDefinition: vi.fn(async () => ({ ir: { version: "v2", nodes: [], edges: [], columns: [] } })),
+        logEntry: vi.fn(async () => undefined),
+      } as unknown as TaskStore;
+      return new TriageProcessor(store, "/repo", {});
+    }
+
+    /** Take the handoff claim the way its owner does, then age it the way the clock would. */
+    function claimHandoff(processor: TriageProcessor, ageMs: number): void {
+      const internals = processor as unknown as {
+        markFinalizing: (taskId: string) => void;
+        finalizingSince: Map<string, number>;
+      };
+      internals.markFinalizing("FN-8932");
+      internals.finalizingSince.set("FN-8932", Date.now() - ageMs);
+    }
+
+    const strandedPlanningRow = () => [item({ nodeId: "plan", leaseOwner: "triage:FN-8932", leaseExpiresAt: null })];
+
+    it("leaves the row alone while the handoff is inside the liveness bound", async () => {
+      const processor = triageProcessor();
+      try {
+        claimHandoff(processor, 60_000);
+        const { manager, store } = harness(
+          strandedPlanningRow(), {}, {}, { getPlanningTaskIds: () => processor.getPlanningTaskIds() },
+        );
+
+        await expect(manager.reconcileStrandedWorkflowContinuations()).resolves.toBe(0);
+        expect(store.transitionWorkflowWorkItem).not.toHaveBeenCalled();
+      } finally {
+        processor.stop();
+      }
+    });
+
+    it("reclaims the row once a handle-less handoff ages past the bound", async () => {
+      const processor = triageProcessor();
+      try {
+        claimHandoff(processor, PLANNING_CLAIM_LIVENESS_BOUND_MS + 60_000);
+        const { manager, transitions } = harness(
+          strandedPlanningRow(), {}, {}, { getPlanningTaskIds: () => processor.getPlanningTaskIds() },
+        );
+
+        await expect(manager.reconcileStrandedWorkflowContinuations()).resolves.toBe(1);
+        expect(transitions).toEqual([expect.objectContaining({ state: "runnable" })]);
+      } finally {
+        processor.stop();
+      }
+    });
+  });
+
+  /*
+  FNXC:SweepFailureAudit 2026-11-28-07:05 (RUFU-616 Step 4):
+  This pass is the ONLY owner that can retire an expired `running` continuation, so when it dies inside
+  its own catch the phantom rows keep charging the running-agent cap with nothing challenging them — and
+  until RUFU-898's family existed, the abort printed one console line and returned `0`, which on every
+  board surface is what a healthy pass with nothing stranded also looks like. That is not a hypothesis
+  here: the production board shows this project's `workflowWorkItem:reconcile-stranded-*` rows stopping
+  dead at 2026-11-25T10:56Z while 157 aged rows stayed due and other projects kept emitting theirs.
+  */
+  it("records a pass-level abort instead of returning a silent zero", async () => {
+    recordRunAuditEventMock.mockClear();
+    const local = harness();
+    local.store.getSettings = vi.fn(async () => { throw new Error("settings read exploded"); });
+
+    await expect(local.manager.reconcileStrandedWorkflowContinuations()).resolves.toBe(0);
+
+    const rows = recordRunAuditEventMock.mock.calls
+      .map((call) => call[0] as Record<string, unknown>)
+      .filter((row) => row.mutationType === "sweep:pass-failure");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toEqual(expect.objectContaining({
+      target: "reconcile-stranded-workflow-continuations",
+      metadata: {
+        sweep: "reconcile-stranded-workflow-continuations",
+        outcome: "aborted",
+        candidateFailureCount: 0,
+      },
+    }));
+    // A pass spans every row, so naming one card would be a false claim about which one died.
+    expect("taskId" in rows[0]!).toBe(false);
+    // The console line keeps the message; the row must not carry it.
+    expect(JSON.stringify(rows[0])).not.toContain("settings read exploded");
+  });
+
+  /*
+  FNXC:SweepFailureAudit 2026-11-28-07:40 (RUFU-616 Step 4):
+  The row arm is a different state from the pass abort and must be reported separately: the pass is still
+  working and exactly one named card is not. Before this the per-row `catch` printed a line and wrote
+  nothing, because the verdict row for that row lives further down the SAME try.
+  */
+  it("records a per-continuation failure and still processes the rows after it", async () => {
+    recordRunAuditEventMock.mockClear();
+    const deadOne = item({ id: "wi-dead", taskId: "FN-1001", nodeId: "plan" });
+    const deadTwo = item({ id: "wi-ok", taskId: "FN-1002", nodeId: "plan" });
+    const { manager, transitions, store } = harness([deadOne, deadTwo]);
+    store.getTask = vi.fn(async (id: string) => {
+      if (id === "FN-1001") throw new Error("row read exploded");
+      return undefined;
+    }) as unknown as TaskStore["getTask"];
+
+    await manager.reconcileStrandedWorkflowContinuations();
+
+    // The healthy row was reached, so one throw cannot silence the whole due set.
+    expect(transitions.map((entry) => entry.id)).toEqual(["wi-ok"]);
+    const rows = recordRunAuditEventMock.mock.calls
+      .map((call) => call[0] as Record<string, unknown>)
+      .filter((row) => row.mutationType === "sweep:candidate-failure");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toEqual(expect.objectContaining({
+      // A candidate row names the card it could not repair; a pass row names the sweep and no card.
+      taskId: "FN-1001",
+      target: "FN-1001",
+      metadata: {
+        sweep: "reconcile-stranded-workflow-continuations",
+        stage: "continuation-repair",
+        taskId: "FN-1001",
+      },
+    }));
+    expect(JSON.stringify(rows[0])).not.toContain("row read exploded");
+  });
+
+  /*
+  FNXC:SelfHealingReadShape 2026-11-28-07:40 (RUFU-616 Step 4):
+  This pass is the only owner of an expired `running` row, and it lost that ownership by being the most
+  expensive pass in maintenance batch 1: measured 2026-11-28T07:1xZ, 426 due continuations for one project
+  at ~3 board reads each against `DEFAULT_POOL_MAX = 3`, with the operator's own monitor reporting
+  `pool_pressure=16626ms` in the same window. The bound asserted here is the fix: one task row per CARD
+  for the whole pass, and the same IR/selection caches handed to every lifecycle resolution, which is
+  what `resolveTaskLifecycleColumns`' own header requires of a caller.
+  */
+  it("reads the board once per card and shares its workflow caches across the pass", async () => {
+    const sameCard = [
+      item({ id: "wi-a", taskId: "FN-8932", nodeId: "plan" }),
+      item({ id: "wi-b", taskId: "FN-8932", nodeId: "parse" }),
+      item({ id: "wi-c", taskId: "FN-8932", nodeId: "plan-review" }),
+    ];
+    const { manager, store, transitions } = harness(sameCard);
+    resolveTaskLifecycleColumnsMock.mockClear();
+
+    await expect(manager.reconcileStrandedWorkflowContinuations()).resolves.toBe(3);
+
+    expect(transitions).toHaveLength(3);
+    expect(store.getTask).toHaveBeenCalledTimes(1);
+    // One call per row, and every one of them carries BOTH pass caches — the caller-owned maps that
+    // turn N selection/IR reads into one each. A missing 4th argument is the regression shape.
+    expect(resolveTaskLifecycleColumnsMock).toHaveBeenCalledTimes(3);
+    const caches = resolveTaskLifecycleColumnsMock.mock.calls.map((call) => [call[2], call[3]]);
+    for (const [irCache, selectionCache] of caches) {
+      expect(irCache).toBeInstanceOf(Map);
+      expect(selectionCache).toBeInstanceOf(Map);
+    }
+    expect(new Set(caches.map((entry) => entry[0]))).toHaveLength(1);
+    expect(new Set(caches.map((entry) => entry[1]))).toHaveLength(1);
+  });
+
+  it("computes a sibling row's rung off the row the episode write returned", async () => {
+    /*
+    The pass-scoped task cache is only honest if its one stale source is refreshed. The episode write is
+    that source: the durable deferral high-water a second row on the same card reads to pick its rung comes
+    off the CARD row, so a cache that kept the pre-write row would hand the sibling the old ladder and the
+    wedge would never widen — the churn RUFU-263 removed, put back by a read optimisation.
+
+    Two `held` rows on one card and one node share a wedge identity. The fake store answers the episode
+    write with a row whose durable rung is 2 h (what an earlier pass would have left); the sibling must
+    stamp the NEXT rung (6 h). Stamping 30 min would mean it read the pre-write row.
+    */
+    const heldRow = (id: string) => item({ id, state: "held", leaseOwner: null, leaseExpiresAt: null, blockedReason: null });
+    const rows = [heldRow("wi-a"), heldRow("wi-b")];
+    const { manager, transitions, store, task } = harness(rows);
+    const conditionKey = strandedHoldConditionKey(rows[0]!, null);
+    const twoHoursRow = {
+      ...task,
+      sourceMetadata: {
+        [STRANDED_CONTINUATION_RECLAIM_METADATA_KEY]: strandedReclaimEpisodeWrite({
+          existing: null,
+          nodeId: rows[0]!.nodeId,
+          conditionKey,
+          announced: true,
+          deferralWidthMs: 2 * 3_600_000,
+          now: Date.now(),
+        }),
+      },
+    } as unknown as Task;
+    store.updateTaskAtomic = vi.fn(async () => twoHoursRow) as unknown as TaskStore["updateTaskAtomic"];
+
+    await manager.reconcileStrandedWorkflowContinuations();
+
+    // Row A: an unclaimable hold is re-queued once and announces itself. Row B: the same condition is
+    // already known, so it is DEFERRED — and the width it picks proves which row it read.
+    expect(transitions.map((entry) => entry.id)).toEqual(["wi-a", "wi-b"]);
+    expect(transitions[0]!.state).toBe("runnable");
+    const second = new Date(String(transitions[1]!.patch.retryAfter)).getTime() - Date.now();
+    expect(second).toBeGreaterThan(5 * 3_600_000);
+    expect(second).toBeLessThan(7 * 3_600_000);
+    // One read of the wedge card for the whole pass: the cache was refreshed, not re-read.
+    expect(store.getTask).toHaveBeenCalledTimes(1);
+  });
+
   it("still re-queues and reports the dead lease once the planner is gone", async () => {
     const { manager, transitions, logged } = harness([
       item({ nodeId: "plan", leaseOwner: "triage:FN-8932", leaseExpiresAt: null }),
@@ -429,5 +647,61 @@ describe("reconcileMergeBoundaryEvidenceGaps", () => {
       column: "in-review",
       error: "Workflow graph terminal merge failure at node 'merge' (merge-boundary-unproven)",
     });
+  });
+});
+
+/*
+FNXC:StrandedContinuationReclaim 2026-11-28-09:20 (RUFU-616 Step 5):
+The stuck-session kill is the boundary that ORPHANS these claims: it disposes the session and leaves the
+`running` row behind, so every later dispatch re-reads the card as a live agent. The census measured one
+card killed 6/6 times with `running@plan` surviving each park the kill authored (RUFU-1216). The card's own
+Surface Enumeration demands that "whatever destroys the session must settle the item row in the same
+boundary". These tests pin the boundary entry point - same guard order, same compare-and-set, no second
+reclaim policy - and the two ways it must NOT overreach: another card's rows, and a row the deferral ladder
+has legitimately hidden.
+*/
+describe("settleStrandedContinuationsForTask (the stuck-kill boundary)", () => {
+  function killHarness(items: WorkflowWorkItem[]) {
+    const h = harness(items);
+    h.store.listWorkflowWorkItemsForTask = vi.fn(async (taskId: string) =>
+      items.filter((row) => row.taskId === taskId)) as unknown as TaskStore["listWorkflowWorkItemsForTask"];
+    return h;
+  }
+
+  it("settles the killed card's dead claim and never reaches another card's row", async () => {
+    recordRunAuditEventMock.mockClear();
+    const mine = item({ id: "wi-mine", taskId: "FN-8932" });
+    const theirs = item({ id: "wi-theirs", taskId: "FN-9999" });
+    const { manager, store, transitions } = killHarness([mine, theirs]);
+
+    await expect(manager.settleStrandedContinuationsForTask("FN-8932")).resolves.toBe(1);
+
+    expect(transitions.map((entry) => entry.id)).toEqual(["wi-mine"]);
+    // Scoped by card: the whole-board due query is not even issued.
+    expect(store.listDueWorkflowWorkItems).not.toHaveBeenCalled();
+    expect(store.listWorkflowWorkItemsForTask).toHaveBeenCalledWith("FN-8932");
+    expect(recordRunAuditEventMock).toHaveBeenCalledWith(expect.objectContaining({
+      type: "workflowWorkItem:reconcile-stranded-requeued",
+      metadata: expect.objectContaining({ taskId: "FN-8932", reason: "dead-lease" }),
+    }));
+  });
+
+  it("leaves a row the deferral ladder is still hiding alone", async () => {
+    const hidden = item({ id: "wi-hidden", retryAfter: new Date(Date.now() + 20 * 60_000).toISOString() });
+    const { manager, transitions } = killHarness([hidden]);
+
+    await expect(manager.settleStrandedContinuationsForTask("FN-8932")).resolves.toBe(0);
+
+    expect(transitions).toEqual([]);
+  });
+
+  it("settles nothing while the engine is paused, and nothing for an unknown card", async () => {
+    const { manager, store } = killHarness([item()]);
+    store.getSettings = vi.fn(async () => ({ globalPause: false, enginePaused: true } as Settings)) as unknown as TaskStore["getSettings"];
+    await expect(manager.settleStrandedContinuationsForTask("FN-8932")).resolves.toBe(0);
+
+    const idle = killHarness([item()]);
+    await expect(idle.manager.settleStrandedContinuationsForTask("FN-UNKNOWN")).resolves.toBe(0);
+    await expect(idle.manager.settleStrandedContinuationsForTask("")).resolves.toBe(0);
   });
 });

@@ -16526,8 +16526,61 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
    * @returns Count of rows actually re-queued or retired.
    */
   async reconcileStrandedWorkflowContinuations(): Promise<number> {
+    return this.reconcileStrandedContinuationsFrom(null);
+  }
+
+  /**
+   * Settle ONE card's stranded continuations, on the same authority and with the same fences as the
+   * maintenance pass, for a boundary that just PROVED a session is dead.
+   *
+   * FNXC:StrandedContinuationReclaim 2026-11-28-09:05 (RUFU-616 Step 5):
+   * The stuck detector terminates a session and leaves the claim it was holding -- the card's own Surface
+   * Enumeration names that boundary ("whatever destroys the session must settle the item row in the same
+   * boundary"), and the census measured the shape six times over on one card (RUFU-1216: killed 6/6 times,
+   * `running@plan` surviving every park the kill authored). Waiting for the next maintenance pass is not
+   * wrong, it is just slow, and a row that stays `running` while nothing runs it is the exact artifact this
+   * card exists to remove. This entry point deliberately adds NO policy: it re-enters the sweep's own
+   * evaluation, so the guard order (live session, planning liveness, pause, retirement, grace window,
+   * lease-active), the compare-and-set on `expectedState`, the deferral ladder and the durable episode are
+   * the same code the sweep runs. A kill is a trigger, never a second opinion, and this is why there is no
+   * new lane and no second reclaim.
+   *
+   * The due-gate is honoured: a row the ladder has hidden until later stays hidden, because the kill does
+   * not disprove the wedge that deferred it -- it only proves one more thing about the session.
+   */
+  async settleStrandedContinuationsForTask(taskId: string): Promise<number> {
+    if (!taskId) return 0;
+    const listForTask = (this.store as Partial<TaskStore>).listWorkflowWorkItemsForTask;
+    if (typeof listForTask !== "function") return 0;
+    const now = Date.now();
+    const rows = await listForTask
+      .call(this.store, taskId)
+      .then((items) => (items ?? []).filter((row) => {
+        if (row.taskId !== taskId) return false;
+        if (!ACTIVE_WORKFLOW_WORK_ITEM_STATES.includes(row.state)) return false;
+        const hiddenUntil = row.retryAfter ? Date.parse(row.retryAfter) : Number.NaN;
+        return !(Number.isFinite(hiddenUntil) && hiddenUntil > now);
+      }))
+      .catch(() => [] as WorkflowWorkItem[]);
+    if (rows.length === 0) return 0;
+    return this.reconcileStrandedContinuationsFrom(rows);
+  }
+
+  /**
+   * The reclaim pass itself. `scopedRows` null means "whatever the store's due-gate hands me" (the
+   * maintenance pass); an array means "evaluate exactly these rows" (one card, at a boundary that just
+   * proved a session died). Everything else -- pause gates, liveness reading, caches, verdicts, writes --
+   * is shared, which is the point of routing both callers through here.
+   */
+  private async reconcileStrandedContinuationsFrom(scopedRows: WorkflowWorkItem[] | null): Promise<number> {
+    /*
+    FNXC:SweepFailureAudit 2026-11-28-07:05 (RUFU-616 Step 4):
+    How many continuation rows threw before the pass finished. Declared OUTSIDE the try because the
+    pass-level row reports it -- a reader must be able to tell an abort that reclaimed 40 rows and died on
+    the 41st from one that died on the first, and the two are otherwise identical as a bare `return 0`.
+    */
+    let continuationFailures = 0;
     try {
-      if (typeof this.store.listDueWorkflowWorkItems !== "function") return 0;
       const settings = await this.store.getSettings();
       const enginePaused = settings.globalPause === true || settings.enginePaused === true;
       if (enginePaused) return 0;
@@ -16546,17 +16599,55 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       FN-299: a planner without a worktree has no execution-liveness signal, so classify the shared
       predicate's named signal into execution and planning ownership before evaluating recovery. These
       planning signals are process-local: after restart they disappear and an expired dead planner is
-      still recoverable. A stuck in-memory owner is bounded separately by `evictStaleProcessing` and
-      `STALE_PROCESSING_THRESHOLD_MS`, so this refusal cannot freeze a card indefinitely.
+      still recoverable.
+
+      FNXC:PlanningClaimLiveness 2026-11-28-07:35 (RUFU-616 Step 4 — the bound FN-299 asserted now exists):
+      This comment used to claim a stuck in-memory owner is "bounded separately by `evictStaleProcessing`
+      and `STALE_PROCESSING_THRESHOLD_MS`". That claim was false for the shape that matters: a
+      `finalizing` handoff entry whose `processing` entry had already been dropped is never visited by
+      `evictStaleProcessing`, which iterated `processingSince` only, so the shield it raised over this
+      row had no clock and the refusal genuinely could freeze a card for the life of the process.
+      RUFU-616 Step 2 made the claim true by construction — the planner's own `getPlanningTaskIds`
+      applies the exported `PLANNING_CLAIM_LIVENESS_BOUND_MS` before it names a card, so a handle-less
+      handoff stops answering `planning-processor` past that bound and a stuck kill is settled by the
+      kill's own evidence, not by the clock. A live session still answers at any age.
       */
       const liveness = (taskId: string) => getTaskPlanningOrExecutionLivenessSignal(taskId, {
         isTaskActive: this.options.isTaskActive,
         getPlanningTaskIds: this.options.getPlanningTaskIds,
       });
-      const due = await this.store.listDueWorkflowWorkItems({
-        now: nowIso,
-        states: [...ACTIVE_WORKFLOW_WORK_ITEM_STATES],
-      });
+      let due: WorkflowWorkItem[];
+      if (scopedRows) {
+        due = scopedRows;
+      } else {
+        if (typeof this.store.listDueWorkflowWorkItems !== "function") return 0;
+        due = await this.store.listDueWorkflowWorkItems({
+          now: nowIso,
+          states: [...ACTIVE_WORKFLOW_WORK_ITEM_STATES],
+        });
+      }
+      /*
+      FNXC:SelfHealingReadShape 2026-11-28-07:35 (RUFU-616 Step 4): this pass used to be the largest
+      single query fan-out in maintenance batch 1, and the fan-out is what made it unreachable. Measured
+      read-only on the production board at 2026-11-28T07:1xZ: 427 active continuations were due for one
+      project, of which 426 passed the store's own due-gate. Each row then cost one `getTask` plus a full
+      `resolveTaskLifecycleColumns` — selection read + IR read — so a single pass issued roughly 1 300
+      queries against `DEFAULT_POOL_MAX = 3`, and `resolveTaskLifecycleColumns`' own header documents the
+      opposite ("a self-healing pass over 400 cards … must read three IRs, not 400 — the caller allocates
+      one map per sweep"). The pass is also the ONLY owner able to retire an expired `running` row, so a
+      pass that dies under that pressure is how 155 aged rows went unreclaimed for three days while the
+      board kept reporting them as live agents. Three reads-per-row becomes one read per distinct card:
+      one batched selection prefetch, one IR map for the pass, and one task row per card. Verdicts are
+      unchanged; only the number of board reads is.
+      */
+      const irCache = new Map<string, WorkflowIr>();
+      const selectionCache = await this.newSelectionCache([...new Set(due.map((row) => row.taskId))]);
+      /*
+      One task row per card for the whole pass. The cache is invalidated at its only stale source — the
+      reclaim episode this loop writes — so a second row on the same card in the same pass still reads
+      the announce ledger and the deferral high-water as of its own write, never as of the scan.
+      */
+      const taskByCard = new Map<string, Task | undefined>();
       let repaired = 0;
       /* FNXC:StrandedContinuationReclaim 2026-09-22-14:21 (RUFU-263): holds whose wait is real are deferred on a ladder, counted separately from reclaims. */
       let deferredCount = 0;
@@ -16569,8 +16660,14 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           `getTask` must see soft-deleted rows because their continuations need retiring. A reader that hides them reports `task-missing`, which retires the
           row too — the same disposition, so the sweep stays correct either way.
           */
-          const task = await this.store.getTask(item.taskId);
-          const terminalColumns = await resolveTaskLifecycleColumns(this.store, item.taskId).catch(() => undefined);
+          let task: Task | undefined;
+          if (taskByCard.has(item.taskId)) {
+            task = taskByCard.get(item.taskId);
+          } else {
+            task = await this.store.getTask(item.taskId);
+            taskByCard.set(item.taskId, task);
+          }
+          const terminalColumns = await resolveTaskLifecycleColumns(this.store, item.taskId, irCache, selectionCache).catch(() => undefined);
           const doneColumn = terminalColumns?.complete ?? "done";
           const livenessSignal = liveness(item.taskId);
           /* One signature per (taskId, nodeId, state, blockedReason) condition, shared by the two noise memos. */
@@ -16714,7 +16811,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           }): Promise<void> => {
             if (!task) return;
             try {
-              await this.store.updateTaskAtomic(item.taskId, (live) => ({
+              const writtenRow = await this.store.updateTaskAtomic(item.taskId, (live) => ({
                 sourceMetadataPatch: { [STRANDED_CONTINUATION_RECLAIM_METADATA_KEY]: strandedReclaimEpisodeWrite({
                   existing: readStrandedReclaimEpisode(live?.sourceMetadata),
                   nodeId: item.nodeId,
@@ -16724,6 +16821,15 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
                   now,
                 }) },
               }));
+              /*
+              This write is the pass's only stale source for the card row it cached, so the cache is
+              REFRESHED from the row the store just wrote rather than dropped. Dropping would be correct
+              but self-defeating: the rows most likely to revisit a card in the same pass are exactly the
+              rows that write an episode, and `updateTaskAtomic` hands back the post-write row, so
+              freshness costs no extra read. A sink that answers with no row falls back to the re-read.
+              */
+              if (writtenRow) taskByCard.set(item.taskId, writtenRow);
+              else taskByCard.delete(item.taskId);
             } catch (episodeError) {
               log.warn(`reconcileStrandedWorkflowContinuations: episode write failed for ${item.taskId}/${item.nodeId}: ${episodeError instanceof Error ? episodeError.message : String(episodeError)}`);
             }
@@ -16993,6 +17099,21 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           );
         } catch (error) {
           log.warn(`reconcileStrandedWorkflowContinuations: failed for ${item.id}: ${error instanceof Error ? error.message : String(error)}`);
+          /*
+          FNXC:SweepFailureAudit 2026-11-28-07:05 (RUFU-616 Step 4):
+          One row's reclaim throwing wrote nothing before this: the verdict audit lives at the end of this
+          same try, so the failure erased both the action and the record that an action was attempted. The
+          loop keeps going to the next continuation exactly as before.
+          */
+          continuationFailures += 1;
+          await emitSweepFailureAudit({
+            sweep: "reconcile-stranded-workflow-continuations",
+            stage: "continuation-repair",
+            taskId: item.taskId,
+            error,
+            store: this.store,
+            memo: this.sweepFailureAuditMemo,
+          });
         }
       }
       if (repaired > 0 || deferredCount > 0 || revealedCount > 0) {
@@ -17008,6 +17129,20 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       return repaired;
     } catch (error) {
       log.warn(`reconcileStrandedWorkflowContinuations failed: ${error instanceof Error ? error.message : String(error)}`);
+      /*
+      FNXC:SweepFailureAudit 2026-11-28-07:05 (RUFU-616 Step 4):
+      The pass-level abort. A `return 0` here is byte-identical on the board to a healthy pass with nothing
+      stranded, and this pass is the ONLY owner that can retire an expired `running` continuation, so its
+      silence is what lets phantom rows saturate the running-agent cap unchallenged. The return value
+      stays `0` (the step runner consumes it) and no state is recorded that could poison a later pass.
+      */
+      await emitSweepFailureAudit({
+        sweep: "reconcile-stranded-workflow-continuations",
+        error,
+        candidateFailureCount: continuationFailures,
+        store: this.store,
+        memo: this.sweepFailureAuditMemo,
+      });
       return 0;
     }
   }

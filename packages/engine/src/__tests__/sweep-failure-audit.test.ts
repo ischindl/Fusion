@@ -319,6 +319,33 @@ describe("sweep failure audit — the two measured instances stay instrumented",
     expect(body).toContain("candidateFailureCount");
   });
 
+  it("keeps the stranded-continuation sweep observing its row arm and its pass-level abort", () => {
+    /*
+    FNXC:SweepFailureAudit 2026-11-28-07:05 (RUFU-616 Step 4):
+    The third member, added from a measured silence rather than a hypothesis: this project's
+    `workflowWorkItem:reconcile-stranded-*` rows stop at 2026-11-25T10:56Z while 157 aged continuations
+    stayed due and other projects kept emitting theirs. The pass is the sole owner of an expired
+    `running` row, so its blindness is the most expensive in the file.
+    */
+    /*
+    FNXC:SweepFailureAudit 2026-11-28-10:40 (RUFU-616 Step 5):
+    The witness follows the pass body to `reconcileStrandedContinuationsFrom`, which is where the two arms
+    actually live now that the stuck-kill boundary re-enters the same pass per card. Reading the old name
+    would have watched a one-line delegator and reported an instrumented sweep that instruments nothing,
+    so the delegation itself is asserted here too: the registered sweep name must still reach the body
+    that carries the emits, and both entries must share one instrumented body rather than grow a second.
+    */
+    const body = methodBody("async reconcileStrandedContinuationsFrom(");
+    const emits = body.match(/emitSweepFailureAudit\(/g) ?? [];
+    expect(emits.length).toBeGreaterThanOrEqual(2);
+    expect(body).toContain('sweep: "reconcile-stranded-workflow-continuations"');
+    expect(body).toContain('stage: "continuation-repair"');
+    expect(body).toContain("candidateFailureCount");
+    expect(methodBody("async reconcileStrandedWorkflowContinuations(")).toContain(
+      "this.reconcileStrandedContinuationsFrom(null)",
+    );
+  });
+
   it("keeps every emitted sweep name a member of the closed vocabulary", () => {
     /*
     Scoped to the CALL SITE, not to every `sweep:` in the file: `self-healing.ts` already carries an
@@ -328,11 +355,23 @@ describe("sweep failure audit — the two measured instances stay instrumented",
     const declared = new Set<string>(SWEEP_FAILURE_SWEEPS as readonly string[]);
     const emitted = [...selfHealingSource.matchAll(/emitSweepFailureAudit\(\{\s*\n?\s*sweep: "([a-z0-9-]+)"/g)]
       .map((match) => match[1]!);
-    // Both measured instances really do call through the family, from inside the class.
-    expect(new Set(emitted)).toEqual(new Set([
+    /*
+    FNXC:SweepFailureAudit 2026-11-28-07:05 (RUFU-616 Step 4):
+    This was `toEqual(new Set([the two measured sweeps]))`, an exhaustive census of a family whose own
+    header documents an extension path ("add the method name to SWEEP_FAILURE_SWEEPS and the arm to
+    SWEEP_FAILURE_STAGES and call the helpers from the catch"). A census that rejects the documented
+    extension is a trap: the cheapest way to satisfy it is to NOT instrument a sweep that just earned a
+    member. What the assertion actually defends is kept whole — both measured instances still call
+    through, and no call site may invent a name outside the declared vocabulary.
+    */
+    for (const measured of [
       "recover-review-tasks-with-failed-pre-merge-steps",
       "reconcile-abandoned-planning-sessions",
-    ]));
+      // RUFU-616's third member: the pass that reclaims expired continuations.
+      "reconcile-stranded-workflow-continuations",
+    ]) {
+      expect(emitted, measured).toContain(measured);
+    }
     for (const sweep of emitted) expect(declared.has(sweep), sweep).toBe(true);
   });
 });

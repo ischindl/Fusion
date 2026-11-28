@@ -1,8 +1,9 @@
 import type { Task, TaskStore, WorkflowIrResolverStore, WorkflowSelectionCache } from "@fusion/core";
 import {
-  persistedTopLevelAgentTaskIdsFromStore,
+  persistedTopLevelAgentTaskHoldsFromStore,
   type CapacityEmptinessProof,
   type CapacityEnrichmentCaches,
+  type AgentTaskHold,
 } from "./concurrency.js";
 
 /*
@@ -27,6 +28,16 @@ deliberately no module-level cache to outlive one.
 export interface CapacityAdmissionFacts {
   /** Task ids the agent-capability predicate currently counts as running. */
   agentTaskIds: string[];
+  /**
+   * The same holder set, with the arm(s) of the predicate that hold each one.
+   *
+   * FNXC:CapacityModel 2026-11-28-09:50 (RUFU-616 Step 6):
+   * Additive and derived in the SAME enrichment pass, because a lane that wants to say WHO holds a
+   * saturated cap must not have to re-read the board to find out -- that second read is how a repair
+   * becomes the outage on a three-connection pool. Ids and arms come from one classification, so the
+   * reason a holder names is the reason the count admitted it.
+   */
+  holders: AgentTaskHold[];
 }
 
 export interface CapacityAdmissionPass {
@@ -109,13 +120,17 @@ export async function openCapacityAdmissionPass(
   return {
     caches,
     store: cachedStore,
-    runningAgentTaskIds: async (rows, emptinessProof) => ({
-      agentTaskIds: await persistedTopLevelAgentTaskIdsFromStore(
+    runningAgentTaskIds: async (rows, emptinessProof) => {
+      const holds = await persistedTopLevelAgentTaskHoldsFromStore(
         cachedStore,
         rows,
         caches,
         emptinessProof,
-      ),
-    }),
+      );
+      return {
+        agentTaskIds: holds.map((hold) => hold.taskId),
+        holders: holds,
+      };
+    },
   };
 }

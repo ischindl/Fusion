@@ -14,7 +14,7 @@ counts as running), and a per-evaluation lifetime so a selection write between e
 import { describe, expect, it, vi } from "vitest";
 import type { Task, TaskStore, WorkflowIr } from "@fusion/core";
 
-import { persistedTopLevelAgentTaskIdsFromStore } from "../concurrency/concurrency.js";
+import { persistedTopLevelAgentTaskHoldsFromStore, persistedTopLevelAgentTaskIdsFromStore, countAgentHoldArms } from "../concurrency/concurrency.js";
 import { openCapacityAdmissionPass } from "../concurrency/capacity-admission-snapshot.js";
 
 const ir = {
@@ -90,6 +90,41 @@ describe("capacity admission snapshot", () => {
     const pass = await openCapacityAdmissionPass(store, tasks);
     const { agentTaskIds } = await pass.runningAgentTaskIds(tasks);
     expect(agentTaskIds).toEqual(baseline);
+  });
+
+  /*
+  FNXC:CapacityModel 2026-11-28-10:15 (RUFU-616 Step 6):
+  The pass now reports two shapes of one classification: the ids a lane counts, and the same ids with the
+  arm(s) that hold them. If those two ever disagreed, a throttle row would name a holder the cap does not
+  count, or count a slot nothing holds -- the exact "number that matches nothing running" reading RUFU-616
+  was filed against. The ids are a projection of the holds, so this asserts the seam cannot drift.
+  */
+  it("reports holder ids as the exact projection of the arm census, in one read", async () => {
+    const tasks = board();
+    const { store, singles } = fakeStore(tasks);
+    const pass = await openCapacityAdmissionPass(store, tasks);
+    const facts = await pass.runningAgentTaskIds(tasks);
+
+    expect(facts.holders.map((hold) => hold.taskId)).toEqual(facts.agentTaskIds);
+    // Every holder names at least one arm, and every arm is a value of the closed predicate enum.
+    for (const hold of facts.holders) {
+      expect(hold.arms.length).toBeGreaterThan(0);
+      expect(hold.arms.every((arm) => typeof arm === "string")).toBe(true);
+    }
+    expect(countAgentHoldArms(facts.holders)["wip-column-membership"]).toBe(facts.agentTaskIds.length);
+
+    // And it cost no extra read: the ids-only helper and the holds helper share the pass caches.
+    const before = singles.mock.calls.length;
+    await persistedTopLevelAgentTaskHoldsFromStore(pass.store, tasks, pass.caches);
+    expect(singles.mock.calls.length).toBe(before);
+  });
+
+  it("counts each arm a holder carries, so a two-arm card can sum above the holder count", () => {
+    expect(countAgentHoldArms([
+      { taskId: "A", arms: ["wip-column-membership"] },
+      { taskId: "B", arms: ["planning-live-probe", "wip-column-membership"] },
+    ])).toEqual({ "wip-column-membership": 2, "planning-live-probe": 1 });
+    expect(countAgentHoldArms([])).toEqual({});
   });
 
   it("prefills identity with one batch read and never touches the per-task reader", async () => {

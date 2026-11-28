@@ -55,6 +55,18 @@ it rather than re-list it.
 export const SWEEP_FAILURE_SWEEPS = [
   "recover-review-tasks-with-failed-pre-merge-steps",
   "reconcile-abandoned-planning-sessions",
+  /*
+  FNXC:SweepFailureAudit 2026-11-28-07:05 (RUFU-616 Step 4):
+  Added from a measured silence, not a hypothesis: on the production board the RunFusion project emitted
+  zero `workflowWorkItem:reconcile-stranded-*` rows after 2026-11-25T10:56Z while its 157 aged `running`
+  continuations stayed due, and other projects kept emitting theirs. Every verdict row this pass writes
+  sits at the END of the per-item try, and the pass-level catch answers with `return 0` plus one console
+  line — so a pass that died mid-loop looked, on every board surface, like a project with nothing stranded.
+  That is RUFU-898's defect in the one sweep whose job is to make phantom claims reclaimable, which makes
+  it the pass whose blindness costs the most: an unreadable claim classifier is worthless if nobody can
+  tell that the pass reading it never ran.
+  */
+  "reconcile-stranded-workflow-continuations",
 ] as const;
 
 /** Which pass aborted. Closed enum; the census test fails if an arm names a sweep that is not listed. */
@@ -69,6 +81,13 @@ export const SWEEP_FAILURE_STAGES = [
   "no-verdict-recovery",
   "revive",
   "candidate-repair",
+  /*
+  FNXC:SweepFailureAudit 2026-11-28-07:05 (RUFU-616 Step 4):
+  One continuation row's reclaim arm in `reconcileStrandedWorkflowContinuations` — classifier, re-seed,
+  deferral episode write, and its audit row all live inside that single try, so a throw anywhere in it
+  loses the verdict AND its evidence at once.
+  */
+  "continuation-repair",
 ] as const;
 
 /** Which arm of the pass threw. Closed enum per sweep. */

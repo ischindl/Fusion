@@ -2314,6 +2314,14 @@ export class InProcessRuntime
           this.triageProcessor?.markStuckAborted(event.taskId);
           this.executor?.markStuckAborted(event.taskId);
           runtimeLog.warn(`Task ${event.taskId} stuck (${event.reason}) — resuming in place`);
+          /*
+          FNXC:StrandedContinuationReclaim 2026-11-28-09:05 (RUFU-616 Step 5):
+          The kill destroys the session; until now it left the continuation that session was holding in
+          `running`, and every later dispatch re-read the card as a live agent. The census measured this on
+          one card six times over (RUFU-1216: killed 6/6 times, `running@plan` surviving every park the kill
+          itself authored).
+          */
+          this.settleStrandedClaimAfterStuckKill(event.taskId);
         },
       });
 
@@ -4524,6 +4532,35 @@ export class InProcessRuntime
    */
   setStuckTaskDetector(detector: StuckTaskDetector): void {
     this.stuckTaskDetector = detector;
+  }
+
+  /**
+   * Settle the continuation a stuck kill just orphaned, through the self-healing sweep's OWN authority.
+   *
+   * FNXC:StrandedContinuationReclaim 2026-11-28-09:05 (RUFU-616 Step 5):
+   * A stuck kill disposes a session and leaves the `running` claim it was holding. The runtime's `onStuck`
+   * listener is the only place that knows both halves -- the kill that happened and the manager that can
+   * settle the row -- so it hands the card id here. The settle is fire-and-forget and failure-swallowing
+   * by design: it is a cadence improvement on top of the maintenance pass, never a precondition of the
+   * kill, and a manager that is absent (runtime still starting) or rejecting must leave the kill intact.
+   * No new reclaim policy lives here: `settleStrandedContinuationsForTask` re-enters the sweep's existing
+   * guard order, compare-and-set and deferral ladder.
+   */
+  settleStrandedClaimAfterStuckKill(taskId: string): void {
+    const manager = this.selfHealingManager as Pick<SelfHealingManager, "settleStrandedContinuationsForTask"> | undefined;
+    if (!manager) return;
+    try {
+      void Promise.resolve(manager.settleStrandedContinuationsForTask(taskId)).catch((settleError) => {
+        runtimeLog.warn(
+          `Stranded-continuation settle after stuck kill of ${taskId} failed: ${settleError instanceof Error ? settleError.message : String(settleError)}`,
+        );
+      });
+    } catch (settleError) {
+      // A store without the reader answers synchronously; the kill must not inherit that failure.
+      runtimeLog.warn(
+        `Stranded-continuation settle after stuck kill of ${taskId} threw: ${settleError instanceof Error ? settleError.message : String(settleError)}`,
+      );
+    }
   }
 
   /**
