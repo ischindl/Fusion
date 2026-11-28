@@ -951,7 +951,19 @@ export async function createChatFusionToolset(options: ChatFusionToolsetOptions)
   }
 
   if (agentStore) {
-    tools.push(createListAgentsTool(agentStore));
+    /*
+    FNXC:ChatRosterApprovals 2026-11-28-02:51:
+    RUFU-247 made the roster tool's board handle optional so an engine lane without a TaskStore keeps
+    compiling, and that same optionality is what let this chat lane keep compiling while passing only the
+    agent store: `withAgentPendingApprovalCounts` then received `{ getAsyncLayer: () => null }` and
+    zero-filled every agent. A chat answer of `Pending Approvals: 0` for every teammate is a count the
+    lane never read, so an operator is told nobody is waiting while approvals really are pending. The
+    board is already in scope here (the `if (taskStore)` below uses it), so thread it through. A session
+    built without a board still passes `undefined` and keeps the pre-existing degraded answer — this
+    argument adds no new behavior for that case (pinned by
+    `src/__tests__/chat-list-agents-taskstore-wiring.test.ts`).
+    */
+    tools.push(createListAgentsTool(agentStore, taskStore));
     if (taskStore) {
       tools.push(createDelegateTaskTool(agentStore, taskStore, { rootDir }));
       tools.push(createTaskAssignTool(agentStore, taskStore));
