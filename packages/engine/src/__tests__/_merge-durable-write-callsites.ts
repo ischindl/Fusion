@@ -352,6 +352,17 @@ const STORE_METHOD_CLASSIFICATION: Record<string, Omit<SurfaceClassification, "m
   dismissAiMergeReviewFinding: { kind: "writer", reason: "persists or mutates TaskStore state" },
   logEntryOnce: { kind: "writer", reason: "persists or mutates TaskStore state" },
   mutateTaskRepositoryScope: { kind: "writer", reason: "persists or mutates TaskStore state" },
+  /*
+  FNXC:MergeReliability 2026-11-28-21:25 (RUFU-563 item 1):
+  `neutralizeOverlongRunAuditRunIds` arrived with RUFU-881 (`d4d786b5d8`) and was never classified, so
+  `assertInventoryRegenerationInputs` refused the rebuild and the whole ratchet was red AND inoperable on `main`
+  for five cases. It is a writer, not a lease/lock read like the three planning-lifecycle methods above: the
+  single statement at `packages/core/src/task-store/async/async-maintenance.ts` CTE-UPDATEs
+  `project.run_audit_events`, truncating `run_id` and writing the original length plus a `sha256` digest into
+  `metadata`. It is charged as a writer for the reason `pruneOperationalLogsAsync` is: it mutates durable rows
+  outside any task transaction, and the value it destroys (the original run id) is never recoverable afterwards.
+  */
+  neutralizeOverlongRunAuditRunIds: { kind: "writer", reason: "rewrites stored run-audit rows in place, truncating run_id and persisting its original length and digest in metadata" },
   normalizeWorkspaceTaskWorktreeMetadata: { kind: "writer", reason: "persists or mutates TaskStore state" },
   resetTaskPublication: { kind: "writer", reason: "persists or mutates TaskStore state" },
   seedWorkspaceCodeReviewContinuationIfIdle: { kind: "writer", reason: "persists or mutates TaskStore state" },
