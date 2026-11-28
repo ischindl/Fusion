@@ -158,6 +158,22 @@ describe("ChatManager.sendMessage — streamed reply persists byte-faithfully (R
     expect(persisted).toBe("healthy in-review");
   });
 
+  /*
+  FNXC:ChatPersistence 2026-11-27-22:40:
+  RUFU-1094 verdict on this case's persisted-row expectation: it was STALE, not a live loss bug. Written on
+  2026-09-13 it expected the two spans GLUED, because the boundary predicate then compared the `partial` OBJECT
+  IDENTITY (`partial !== lastTextPartial || index !== lastTextIndex`) and this fixture deliberately reuses one
+  partial object at one content index, so no boundary ever fired. FN-431 (250911cc78, reached `main` through the
+  #3620 merge 0ec8f63ce4 on 2026-09-16) deleted that identity test on purpose — a copied-snapshot provider
+  changes block identity on every delta and was re-handing the already-delivered prefix — and decides the
+  boundary from content instead: a `${kind}_start` that finds a populated ledger at its index names a
+  REPLACEMENT (the next message's block at a reused index), and `handOff` signals a boundary for it. The sink
+  that receives that signal, chat.ts's `onTextBlockBoundary`, is the only writer of block-separator whitespace,
+  so the persisted row now correctly carries "\n\n" between the two blocks; gluing them is the very regression
+  this suite exists to catch. The case's subject is untouched and still asserted: neither block may be sliced
+  ("notes" -> "otes") nor dropped, and the raw capture lane still receives exactly the two spans it was handed,
+  because the separator is the sink's insertion and never a capture delta.
+  */
   it("persists the intact reply byte-for-byte for the operator's leading-loss shape (no-state runtime)", async () => {
     const events = (capture: { handleAgentEvent(event: unknown): void }) => {
       const partial = { content: [{ type: "text", text: "LongerFirst" } as Block] };
@@ -174,8 +190,11 @@ describe("ChatManager.sendMessage — streamed reply persists byte-faithfully (R
     };
     const { persisted, liveLane } = await runTurn({ events, transcript: undefined });
     // The first block was genuinely streamed, so both are visible — but nothing may be deleted from either.
+    // `liveLane` joins only what `onText` handed out, so the two spans stay adjacent in that lane; the block
+    // separator belongs to the sink (`onTextBlockBoundary`), which is why the persisted row and the live
+    // broadcast agree on "\n\n" while this raw-capture projection does not.
     expect(liveLane).toBe("LongerFirstnotes/origin/using-39");
-    expect(persisted).toBe("LongerFirstnotes/origin/using-39");
+    expect(persisted).toBe("LongerFirst\n\nnotes/origin/using-39");
   });
 
   it("persists the intact reply when the transcript is present (join is faithful, not the deleting layer)", async () => {

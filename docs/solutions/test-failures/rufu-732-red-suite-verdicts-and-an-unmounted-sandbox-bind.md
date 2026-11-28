@@ -138,10 +138,18 @@ ever visible in a full-suite run, which is non-blocking on push to `main`.
   quarantines past their 14-day deletion clock: `AgentDetailView.core.test.tsx` and
   `TaskPlannerChatTab.virtualization.test.tsx` (58 days overdue) and `executor-prompt.test.ts` (30 days). The
   deletion ratchet says expired means deleted unless rescued. None of the three is one of these four suites.
-- Name-adjacent dashboard suites are red for their own unrelated reasons and were not touched:
-  `resolve-chat-manager-plugin-runner.test.ts` fails at collection on an unbuilt
-  `@fusion-plugin-examples/antigravity-runtime` entry in an unbootstrapped worktree, and
-  `chat-manager-stream-fidelity.test.ts` fails a RUFU-234 byte-fidelity expectation.
+- Name-adjacent dashboard suites were reported here as red for their own unrelated reasons and left untouched.
+  **That bullet no longer describes an unowned pair** - RUFU-1094 took both and gave each one standing-rule
+  verdict, recorded with its measured baseline in
+  [`rufu-1094-chat-manager-suite-verdicts.md`](rufu-1094-chat-manager-suite-verdicts.md):
+  `chat-manager-stream-fidelity.test.ts` was a **stale test** whose expected glued pair was superseded when
+  FN-431 (`250911cc78`, on `main` via merge `0ec8f63ce4`) replaced the seam's object-identity boundary test with
+  content-based replacement detection, so the block separator is now written; its assertion records the new truth
+  and the suite is 6 passed of 6. `resolve-chat-manager-plugin-runner.test.ts` **did not reproduce on `main`** -
+  collection reaches `runtime-provider-probes.ts` and its unbuilt `@fusion-plugin-examples/antigravity-runtime`
+  import only in a cold worktree, and it is 3 passed of 3 after `node scripts/ensure-test-artifacts.mjs`, which
+  stays RUFU-991's subject. Neither of them was item 3 of the report that started this: item 3 was the plain
+  `chat-manager` suite, whose verdict is in the table above.
 - Two more comments still describe the removed model-lane precedence and were outside this card's file scope:
   `packages/dashboard/src/routes/automation-step-execution.ts:241` lists the order without the
   selected-workflow lane at all, and `packages/engine/src/triage.ts:4449` still puts the project lane and the
