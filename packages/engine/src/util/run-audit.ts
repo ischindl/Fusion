@@ -1024,6 +1024,16 @@ export type DatabaseMutationType =
   | "merge:request-dequeued-shadow"
   | "mergeQueue:lease-target-unavailable"
   | "mergeQueue:enqueue-rejected"
+  /*
+  FNXC:MergeLandedRefVerdict 2026-11-28-05:10 (RUFU-1112):
+  One row per merge-pump pass that withheld a failure verdict from a card whose delivery is already
+  proven. Metadata is EXACTLY taskId, outcome, branchPresence, landedEvidence, column — ids and fixed
+  enums. The merge error sentence is deliberately NOT recorded here: it lives on the card's History
+  line, and a row that repeated git's wording would put the false-verdict text back where an operator
+  queries real failures. Deliberately outside the curated delivery-pipeline catalogue, documented as
+  prose in docs/run-audit.md.
+  */
+  | "merge:landed-ref-verdict-withheld"
   | "mergeQueue:stale-lease-on-column-exit"
   | "mergeQueue:auto-cleanup-stale-row"
   /*

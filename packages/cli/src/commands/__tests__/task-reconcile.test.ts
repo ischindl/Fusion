@@ -29,6 +29,10 @@ vi.mock("@fusion/engine", () => ({
   withWorkspaceMergeDispatchLease: vi.fn(),
   clearOwnedMergeStamp: vi.fn(),
   reconcileUnownedStaleMergeStamp: vi.fn(),
+  // FNXC:MergeLandedRefVerdict 2026-11-28-07:45 (RUFU-1112): `commands/task.ts` imports the landed-ref verdict and the branch resolvers it measures with; the engine barrel mock must name every import.
+  resolveIntegrationBranch: vi.fn(async () => "main"),
+  resolveProjectNamespace: vi.fn(() => null),
+  readLandedRefVanishedVerdict: vi.fn(),
 }));
 vi.mock("../../project-context.js", () => ({
   resolveProject: vi.fn(async () => ({ store: {}, projectPath: "/project" })),

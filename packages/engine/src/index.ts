@@ -542,6 +542,28 @@ export {
   COMMIT_EPOCH_FORMAT_FIELD,
 } from "./merge/commit-trailer-evidence.js";
 export type { CommitOwnershipRefusal } from "./merge/commit-trailer-evidence.js";
+/*
+FNXC:MergeLandedRefVerdict 2026-11-28-05:40 (RUFU-1112):
+ONE verdict for "the ref a failed merge read named is proven gone and the delivery is proven". It is
+exported because two surfaces must answer it identically: `drainMergeQueue`'s non-conflict arm (which
+must not write a false failure) and `fn task stale-verdict-census` (which must report the rows an
+earlier build already wrote). A second copy of that decision would let the census disagree with the
+writer and would tell the operator to clear a row the writer disagrees about.
+*/
+export {
+  MERGE_SOURCE_BRANCH_VANISHED,
+  MergeSourceBranchVanishedError,
+  resolveTaskBranchTip,
+  evaluateLandedRefVanished,
+  readLandedRefVanishedVerdict,
+  LANDED_REF_VANISHED_DELIVERED_EVIDENCE,
+} from "./merge/landed-ref-vanished-verdict.js";
+export type {
+  TaskBranchTipResolution,
+  LandedRefVanishedOutcome,
+  LandedRefVanishedFacts,
+  LandedRefVerdictRead,
+} from "./merge/landed-ref-vanished-verdict.js";
 export { withWorkspaceMergeDispatchLease, WorkspaceMergeDispatchBusyError } from "./merge/workspace-merge-dispatch-lease.js";
 // FNXC:Workspace 2026-06-21-23:40 (Phase C U1): per-repo workspace merge loop +
 // the extracted per-repo land primitive, exported for the CLI/dashboard merge doors.

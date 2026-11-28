@@ -77,6 +77,7 @@ import {
   getRequiredPostMergeEvidenceBlocker,
   collectLaneReferencedProviderIds,
   isProviderLaneReferenced,
+  resolveTaskMergeTarget,
 } from "@fusion/core";
 import { assemblePlannerOverseerRuntimeSnapshot } from "./overseer/planner-overseer-runtime-snapshot.js";
 import { activeSessionRegistry, executingTaskLock } from "./agents/active-session-registry.js";
@@ -84,6 +85,13 @@ import { isTaskExecutionLive } from "./merge/merge-execution-exclusion.js";
 import { isMergeActiveStatus } from "./merge/merge-active-status.js";
 import { captureMergeContentDescriptor } from "./merge/merge-content-capture.js";
 import { resolveIntegrationBranch } from "./merge/integration-branch.js";
+/*
+FNXC:MergeLandedRefVerdict 2026-11-28-05:10 (RUFU-1112): the one verdict for "this merge-lane failure
+arrived after the delivery had already superseded the ref it names", shared by the pump's writer and
+`fn task stale-verdict-census` so the two can never disagree about which rows are the false verdict.
+*/
+import { readLandedRefVanishedVerdict } from "./merge/landed-ref-vanished-verdict.js";
+import { resolveProjectNamespace } from "./merge/commit-trailer-evidence.js";
 import {
   MERGE_BODY_SENTINEL_ID,
   resolveMergeDrainBudgetMs,
@@ -6810,6 +6818,60 @@ export class ProjectEngine {
                     `Auto-merge transient retries exhausted (${ProjectEngine.MAX_AUTO_MERGE_TRANSIENT_RETRIES}/${ProjectEngine.MAX_AUTO_MERGE_TRANSIENT_RETRIES}); parking task as failed: ${errorMsg}`,
                     "MergeTransientRetryExhausted",
                   );
+                }
+                /*
+                FNXC:MergeLandedRefVerdict 2026-11-28-05:10 (RUFU-1112):
+                THIS IS THE WRITE THAT MADE A DELIVERED CARD READ AS FAILED. RUFU-535 was finalized to its
+                complete column at 14:18:34; a second merge pass then read the already-deleted task branch
+                by name at 14:29:15, and this arm wrote `status:"failed"` plus git's raw `Needed a single
+                revision` sentence onto the row — without moving it, so the card was `done` AND `failed`
+                for over two hours with no sweep owning that shape (reclaimSelfOwnedBranchConflicts reads
+                only hold/WIP/review lanes; reconcile-stale-acquisition-conflict refuses wrong-lane cards;
+                reconcileTerminalBranchConflictParks needs pausedReason=branch-conflict-unrecoverable).
+
+                The guard asks the one verdict the repo already owns, over three measured facts: the
+                tri-state branch probe (absent is a proof, unknown is a holder), `classifyOwnedLandedEvidence`
+                for STRUCTURAL attribution on the integration branch (no message matching, no fourth
+                parser, no `rev-parse` presence test), and the card's own workflow complete-role column.
+                Only all three together withhold the verdict, and each unreadable fact keeps this write
+                exactly as it is today — the guard exists to stop a false failure and must never become a
+                way to hide a real one (AC3). It writes no column and no status: a withheld verdict is not
+                a completion claim, it is the absence of a false one.
+                */
+                const landedRefVerdictRoot = cwd;
+                const landedRefVerdictDefaultBranch = await resolveIntegrationBranch(landedRefVerdictRoot, settingsOnErr as Settings).catch(() => null);
+                const landedRefVerdictBranch = landedRefVerdictDefaultBranch
+                  ? resolveTaskMergeTarget(taskOnErr ?? ({} as Task), { projectDefaultBranch: landedRefVerdictDefaultBranch }).branch
+                  : taskOnErr?.baseBranch?.trim() || "main";
+                const landedRefVerdict = await readLandedRefVanishedVerdict({
+                  task: taskOnErr,
+                  rootDir: landedRefVerdictRoot,
+                  integrationBranch: landedRefVerdictBranch,
+                  completeColumnId: completeColumnOnErr,
+                  projectNamespace: resolveProjectNamespace(store),
+                });
+                if (landedRefVerdict.outcome === "landed-ref-vanished") {
+                  await store.logEntry(
+                    taskId,
+                    `Auto-merge: the merge pass failed with: ${errorMsg} — that failure was NOT recorded, because the delivery is already proven on ${landedRefVerdictBranch} and this card's task branch is proven gone. No failure status was written and the card stays in ${taskOnErr?.column ?? "its current column"}.`,
+                    "MergeLandedRefVerdictWithheld",
+                  ).catch(() => undefined);
+                  void emitBoundedRunAudit(store, {
+                    taskId,
+                    agentId: "merger",
+                    runId: `merge-landed-ref-verdict:${taskId}`,
+                    domain: "database",
+                    mutationType: "merge:landed-ref-verdict-withheld",
+                    target: taskId,
+                    metadata: {
+                      taskId,
+                      outcome: "withheld" as const,
+                      branchPresence: landedRefVerdict.facts.branchPresence,
+                      landedEvidence: landedRefVerdict.facts.landedEvidence,
+                      column: landedRefVerdict.facts.taskColumn,
+                    },
+                  });
+                  continue;
                 }
                 await store.updateTask(taskId, {
                   status: "failed",

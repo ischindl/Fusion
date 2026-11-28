@@ -93,6 +93,44 @@ and from which surface?" is one query.
 
 The AI merge lane reports "nothing to land" through the git event `merge:ai-empty`, which fires from exactly two arms and now carries a closed `reason` enum so the two are distinguishable in the audit store: `branch-truly-empty` (zero commits ahead of the integration tip, with no durable review blockers — checked before any clean room is built) and `merge-agent-no-squash` (the branch WAS ahead, yet the merge agent produced no squash). Only the second arm can hide an unapplied contribution, so `runAiMerge`'s `outcome: "empty"` handler re-proves the empty premise with read-only git evidence before any finalize wording is written: a proven `ancestor`/`net-zero` contribution keeps the historical FN-8141 "work may have been reverted or lost" refusal verbatim, while a **contradicted** premise is recorded as a merge-lane malfunction under `task:empty-land-contradiction-detected` (table above) instead of accusing the work of being lost. Metadata stays ids/counts/fixed enums (`taskId`, `tipSha`, `reason`); branch content, diffs, and paths never enter the row.
 
+### The failure verdict a delivered card cannot carry (RUFU-1112)
+
+`merge:landed-ref-verdict-withheld` records the one moment the merge pump **refuses to write** a failure it
+is about to author. `drainMergeQueue`'s non-conflict arm used to turn any thrown error into
+`status:"failed"` plus an `error` sentence while leaving the card exactly where it stood. When a merge
+episode re-reads its own task branch after finalization deleted it — `git rev-parse --verify fusion/<id>`,
+`fatal: Needed a single revision` — that write landed on a card already sitting in its complete column, so
+the board claimed a delivered card had failed and no reader could undo it: `reclaimSelfOwnedBranchConflicts`
+builds candidates from hold/WIP/review lanes only, `reconcileStaleAcquisitionConflicts` refuses `wrong-lane`,
+and `reconcileTerminalBranchConflictParks` requires `pausedReason: "branch-conflict-unrecoverable"`.
+
+Before the row is written the pump asks the shared evaluator (`readLandedRefVanishedVerdict` in
+`packages/engine/src/merge/landed-ref-vanished-verdict.ts`) three **positive** questions — is the card in the
+role's complete column (`resolveTaskLifecycleColumns`, never a `"done"` literal), is its branch **proven
+absent** (the tri-state `probeBranchPresence`: a clean exit 1 is the only proof; exit 128, a timeout or a
+spawn failure is `unknown` and `unknown` is a holder), and is this card's contribution structurally attributed
+on the integration branch (`classifyOwnedLandedEvidence`: trailer, then task-ID subject prefix, then verified
+net-delta `patch-id`). Only `owned-commit` counts as delivery. `no-changes-finalized` is deliberately excluded:
+with a deleted branch that classification reports `branchExists:false, aheadCount:null`, which is the absence
+of a comparison, not a proof of arrival, and counting it would launder RUFU-045 (in `done`, branch absent,
+nothing on `main`) into a false all-clear. `proven-no-op` requires a measured `aheadCount === 0`, which a
+deleted branch cannot produce.
+
+Metadata is `taskId`, the fixed `outcome` `"verdict-withheld"`, `nodeId`, `workflowStepId` (both the graph node
+the run is pinned at, when a pin exists), `column`, `completeColumn`, the fixed `branchPresence`
+(`present`/`absent`/`unknown`), the fixed `landedEvidence`, and `integrationBranch`. Refusal prose, raw git
+output, findings, and paths never enter the row; the raw git output is precisely why the generic arm could
+verdict a delivered card at all, so `MergeSourceBranchVanishedError` carries none of it. The card's History
+line carries the same facts in operator prose. One row per withheld verdict — never zero and never two — and
+the only two dispositions this arm can produce are this row (withheld) or the unchanged failure write; there
+is no third state. `not-landed` and `unknown` reproduce today's write byte-for-byte, including
+`Auto-merge failed with a non-conflict error and stopped retrying: ...`.
+
+The event is deliberately **outside** the curated delivery-pipeline tables above — the same precedent as
+`task:merge-publish-before-finalize` and `task:planning-reseed-cycle` — and is documented here as prose and
+found by mutation type. Existing rows are not repaired by this change and no sweep adopts them; the operator
+finds them with `fn task stale-verdict-census` and clears them with Retry on the card.
+
 ### The integration-ref write window two processes shared (RUFU-1148)
 
 Merge single-flight used to be a fact of one process: `ProjectEngine.activeMergeTaskId` and the merge queue bound one pass per Node process, so a second daemon on the same shared board could sit inside its own merge pass on the same integration branch while the first advanced it. Two events make the durable claim that replaced that belief queryable, and both are **deliberately outside the curated delivery-pipeline table above** (`run-audit-catalogue.test.ts` locks that table table-for-table against `DELIVERY_PIPELINE_RUN_AUDIT_EVENTS`, and this pair is a merge-mechanics fact about a shared branch, not a delivery-stage verdict):

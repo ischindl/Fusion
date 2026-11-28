@@ -189,6 +189,10 @@ import {
 /* RUFU-451: the tri-state branch-presence leaf. Deliberately NOT `SelfHealingManager.probeRepoBranch` —
    an import of the recovery substrate from the merge lane is the edge this module must not gain. */
 import { probeBranchPresence } from "./branch-presence-probe.js";
+import {
+  MergeSourceBranchVanishedError,
+  resolveTaskBranchTip,
+} from "./landed-ref-vanished-verdict.js";
 import { persistWorkspaceRepoLandFailure, clearWorkspaceRepoLandFailure } from "./workspace-land-failure.js";
 import { ensureTenancyFenceRef, mergeDispatchFenceRef, publishWorkspaceIntegrationRef, WorkspaceFenceRefError, workspaceLandFenceRef } from "./workspace-fence-ref.js";
 import { isPushAfterMergeEnabled, explainPushAfterMergeDecision, resolvePublishRemote, PUBLISH_REMOTE_UNCONFIGURED, type PushAfterMergeDisabledReason, type PushAfterMergeLane } from "./push-after-merge-policy.js";
@@ -356,6 +360,16 @@ async function git(args: string[], cwd: string, opts: { timeout?: number } = {})
     maxBuffer: 16 * 1024 * 1024,
   });
   return stdout.trim();
+}
+
+/**
+ * The one task-branch tip read (bare ref name, argv-array `rev-parse --verify`). It is the read that
+ * produced RUFU-1112's measured `fatal: Needed a single revision`, so it is only ever reached through
+ * `resolveTaskBranchTip`, which asks tri-state presence first and never lets a proven-absent branch
+ * name reach it.
+ */
+async function readTaskBranchTipSha(repoRootDir: string, branch: string): Promise<string> {
+  return git(["rev-parse", "--verify", branch], repoRootDir);
 }
 
 async function gitOk(args: string[], cwd: string): Promise<boolean> {
@@ -527,7 +541,20 @@ async function recoverApprovedPreexistingAiMergeWorktree(
   throwIfAborted(signal, taskId);
   const task = await store.getTask(taskId).catch(() => undefined);
   const state = task?.aiMergeReviewReconciliation;
-  const sourceSha = await git(["rev-parse", "--verify", branch], repoRootDir);
+  /*
+  FNXC:MergeLandedRefVerdict 2026-11-28-04:40 (RUFU-1112):
+  This was the frame that threw RUFU-535's raw `Command failed: git rev-parse --verify fusion/rufu-535`
+  out of `landOneRepo` after finalization had deleted that branch, and it was the FIRST statement of the
+  recovery burst — ahead of the `state?.candidateSha` guard below, so it fired even with no reconciliation
+  state to recover. Recovery compares the live source head against the durable episode identity; with the
+  ref proven gone that comparison is unprovable, and the existing guard's own answer is "recover nothing".
+  `absent` therefore skips the read and returns null exactly as a mismatching source would. `unknown`
+  keeps today's refusal byte-for-byte by re-raising the error the read produced.
+  */
+  const sourceTip = await resolveTaskBranchTip(repoRootDir, branch, { readTip: readTaskBranchTipSha });
+  if (sourceTip.kind === "absent") return null;
+  if (sourceTip.kind !== "present") throw sourceTip.error ?? new Error(`Could not read the task branch tip for ${taskId}`);
+  const sourceSha = sourceTip.sha;
   const tipSha = await git(["rev-parse", "--verify", `refs/heads/${integrationBranch}`], repoRootDir);
   /*
   FNXC:AIMergeReviewReconciliation 2026-08-20-22:27:
@@ -4889,7 +4916,21 @@ async function mergeAndReview(input: {
 }): Promise<{ squashSha: string | null; priorReasons: string[] }> {
   const { mergeRoot, branch, integrationBranch, tipSha, taskTitle, includeTaskId, trailers, taskId, maxPasses, mergeAgent, reviewAgent, audit, log, setStatus, store, signal } = input;
   const current = await store.getTask(taskId);
-  const sourceSha = await git(["rev-parse", "--verify", branch], mergeRoot);
+  /*
+  FNXC:MergeLandedRefVerdict 2026-11-28-04:40 (RUFU-1112):
+  The episode-start source read. A proven-gone source ref is not a git command that failed: it is the
+  named condition where this lane must stop rather than verdict delivery, so it raises the typed
+  refusal (which the land loop deliberately does NOT catch-and-rebuild — an invalidated episode would
+  `continue` back into this same read forever, and this loop is `while (true)`). `unknown` re-raises
+  the read's own error, keeping today's refusal for a repository git cannot answer about.
+  */
+  const episodeSourceTip = await resolveTaskBranchTip(mergeRoot, branch, { readTip: readTaskBranchTipSha });
+  if (episodeSourceTip.kind !== "present") {
+    throw episodeSourceTip.kind === "absent"
+      ? new MergeSourceBranchVanishedError(taskId, branch, integrationBranch)
+      : episodeSourceTip.error ?? new Error(`Could not read the task branch tip for ${taskId}`);
+  }
+  const sourceSha = episodeSourceTip.sha;
   const sameState = (left: Task["aiMergeReviewReconciliation"], right: Task["aiMergeReviewReconciliation"]): boolean => JSON.stringify(left) === JSON.stringify(right);
   let persistedState = current?.aiMergeReviewReconciliation;
   const persistState = async (expected: Task["aiMergeReviewReconciliation"], next: NonNullable<Task["aiMergeReviewReconciliation"]>): Promise<void> => {
@@ -5034,7 +5075,18 @@ async function mergeAndReview(input: {
     if (!expectedState) return { kind: "invalidated" };
     const liveTask = await store.getTask(taskId);
     const liveBranch = liveTask?.branch ?? branch;
-    const liveSourceSha = await git(["rev-parse", "--verify", liveBranch], mergeRoot);
+    /*
+    FNXC:MergeLandedRefVerdict 2026-11-28-04:40 (RUFU-1112):
+    The RUFU-535 frame: this read ran after the card had already been finalized to `done` and its branch
+    deleted, and its raw git failure became the pump's `status:"failed"`. A source ref that is proven gone
+    is the largest possible source change, which the identity ladder already answers without throwing:
+    `invalidated`. The rebuild that answer triggers re-enters `mergeAndReview`, whose episode-start read
+    now raises the typed vanished-ref refusal, so the loop terminates instead of spinning.
+    */
+    const liveSourceTip = await resolveTaskBranchTip(mergeRoot, liveBranch, { readTip: readTaskBranchTipSha });
+    if (liveSourceTip.kind === "absent") return { kind: "invalidated" };
+    if (liveSourceTip.kind !== "present") throw liveSourceTip.error ?? new Error(`Could not read the task branch tip for ${taskId}`);
+    const liveSourceSha = liveSourceTip.sha;
     const liveTipSha = await git(["rev-parse", "--verify", `refs/heads/${integrationBranch}`], mergeRoot);
     /*
     FNXC:AIMergeTipAdvance 2026-11-21-16:15 (RUFU-1100): the one predicate, three causes, adjudicated

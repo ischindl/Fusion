@@ -810,6 +810,7 @@ Planning session limit: maximum **1000 planning sessions per hour**.
 ```bash
 fn task list
 fn task lock-census [--json]
+fn task stale-verdict-census [--json]
 fn task show FN-001
 fn task logs FN-001 --follow --limit 50 --type tool
 ```
@@ -852,6 +853,41 @@ Exit code is **1** when any row is `unapprovable` or `prompt-file-missing`, and 
 board holding only intentional duplicate parks stays green while one genuinely stuck card trips the
 tripwire. Cards in a terminal lane are excluded; if the project's lane vocabulary cannot be resolved the
 census fails **open** (nothing excluded, with a printed warning) rather than silently hiding a stuck card.
+
+#### Stale verdict census (`fn task stale-verdict-census`)
+
+A card whose merge re-reads its own task branch **after** finalization deleted it used to be written as a
+failed merge, and because the card had already moved into its complete column, no recovery sweep ever read
+that badge again (RUFU-1112; measured on `refs/heads/fusion/rufu-535` — gone from disk, commit `1276e7e9b8`
+present on `main`, `status:"failed"` still current). The writer is fixed at the source, but the rows the
+defect already wrote need a way to be found, and no board surface reads run-audit.
+
+`fn task stale-verdict-census` is **read-only**: its only store reads are `listTasks`, `getSettings` and
+`getRootDir`. It clears no `status`, moves no column, and writes no history line — a wiped row would read
+as delivered without its merge ever having been re-attempted, which is the same lie in the other direction.
+It answers through the **same** evaluator `drainMergeQueue` now consults (`readLandedRefVanishedVerdict`),
+so a card can never be forgivable at the writer and reportable at the census.
+
+```bash
+fn task stale-verdict-census              # one table row per card carrying status:"failed" with an error
+fn task stale-verdict-census --json       # one object per card, for scripts and CI pre-flight
+```
+
+Each row carries `id`, `verdict`, `column`, `completeColumn`, `branchPresence`, `landedEvidence`,
+`integrationBranch`, and a one-sentence `summary` naming the measured fact that decided it.
+
+| Verdict | Meaning | Recovery owner |
+|---|---|---|
+| `false-verdict` | delivery is structurally attributed on the integration branch, the card's branch is **proven gone**, and the card rests in its complete-role column, yet the row still reads failed | `operator` — Retry on that card (no sweep may reach a complete-lane failed row) |
+| `legitimate-failure` | the failure stands: the work is not attributed on the integration branch, or the branch is present, or the card does not rest in its complete column | the lane that owns the card |
+| `undecidable` | a measured fact could not be read (git unreadable, lane vocabulary unresolved) | `operator` — `unknown` is never resolved into a repair |
+
+Exit code is **1** when any row is `false-verdict`. Measured on this board on 2026-11-28: 9 candidate rows,
+**2 false verdicts** (RUFU-535, RUFU-551), 7 legitimate failures, 0 undecidable. One of those legitimate
+failures is the boundary made visible: a card in `done` with its branch absent and **nothing** attributed on
+`main` reports `no-changes-finalized` — with a deleted branch that classification means *no comparison was
+possible*, not *the work arrived* — so it is reported as a standing failure rather than forgiven. That card
+is the first case that would be laundered if delivery were ever inferred from a quiet git command.
 
 Every `fn task` subcommand that touches the board retries transient storage
 

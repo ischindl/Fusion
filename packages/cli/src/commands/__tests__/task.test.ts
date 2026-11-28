@@ -136,6 +136,10 @@ vi.mock("@fusion/engine", () => ({
   withWorkspaceMergeDispatchLease: vi.fn(async (_store: unknown, _taskId: string, body: (handle?: unknown) => unknown) => body(undefined)),
   clearOwnedMergeStamp: vi.fn().mockResolvedValue(false),
   reconcileUnownedStaleMergeStamp: vi.fn().mockResolvedValue(false),
+  // FNXC:MergeLandedRefVerdict 2026-11-28-07:45 (RUFU-1112): `commands/task.ts` imports the landed-ref verdict and the branch resolvers it measures with; the engine barrel mock must name every import.
+  resolveIntegrationBranch: vi.fn(async () => "main"),
+  resolveProjectNamespace: vi.fn(() => null),
+  readLandedRefVanishedVerdict: vi.fn(),
   // FNXC:CliTests 2026-07-12-07:10: task.ts imports isInReviewMissingWorktreeSessionStartFailure from @fusion/engine (FN-7798 in-review stale worktree guard); the hand-written engine mock must surface it.
   isInReviewMissingWorktreeSessionStartFailure: vi.fn(() => false),
   isFailedNoVerdictPreMergeReviewResult: vi.fn((result: { status?: string; verdict?: string; phase?: string; workflowStepId?: string }, required: ReadonlySet<string>) =>

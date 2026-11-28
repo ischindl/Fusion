@@ -124,7 +124,7 @@ async function loadCommandHandlers() {
   This line retired task archiving (only `fn goals archive` remains), and `commands/task.ts` exports neither handler,
   so keeping canonical's names would destructure `undefined` and re-add a dead dispatch. Ours + canonical's addition.
   */
-  const { runTaskCreate, runTaskList, runTaskLockCensus, runTaskMove, runTaskRename, runTaskMerge, runTaskReconcile, parseTaskReconcileArgs, runTaskUpdate, runTaskDeps, runTaskLog, runTaskLogs, runTaskShow, runTaskAttach, runTaskPause, runTaskUnpause, runTaskImportFromGitHub, runTaskImportFromGitLab, runTaskDuplicate, runTaskRefine, runTaskPlan, runTaskDelete, runTaskRetry, runTaskComment, runTaskComments, runTaskSteer, runTaskSetNode, runTaskClearNode } = await import("./commands/task.js");
+  const { runTaskCreate, runTaskList, runTaskLockCensus, runTaskStaleVerdictCensus, runTaskMove, runTaskRename, runTaskMerge, runTaskReconcile, parseTaskReconcileArgs, runTaskUpdate, runTaskDeps, runTaskLog, runTaskLogs, runTaskShow, runTaskAttach, runTaskPause, runTaskUnpause, runTaskImportFromGitHub, runTaskImportFromGitLab, runTaskDuplicate, runTaskRefine, runTaskPlan, runTaskDelete, runTaskRetry, runTaskComment, runTaskComments, runTaskSteer, runTaskSetNode, runTaskClearNode } = await import("./commands/task.js");
   const { runPrCreate, runPrShow, runPrList, runPrRespond, runPrApprove, runPrRetry, runPrMerge, runPrClose, runPrAutomerge, runPrAutomergeCleanup, runPrMergeability } = await import("./commands/pr.js");
   const { runSettingsShow, runSettingsSet } = await import("./commands/settings.js");
   const { runSettingsExport } = await import("./commands/settings-export.js");
@@ -175,6 +175,7 @@ async function loadCommandHandlers() {
     runTaskCreate,
     runTaskList,
     runTaskLockCensus,
+    runTaskStaleVerdictCensus,
     runTaskMove,
     runTaskRename,
     runTaskMerge,
@@ -345,6 +346,8 @@ Usage:
   fn task plan [description] [opts]    Create task via AI-guided planning (--resume <sessionId> continues a plan to create another task)
   fn task list                        List all tasks
   fn task lock-census [--json]        Report live cards whose spec lock can never be approved (exit 1 when one needs a named recovery)
+  fn task stale-verdict-census [--json]
+                                      Report cards whose merge-failure write contradicts a proven delivery (read-only; exit 1 when one is found)
   fn task show <id>                   Show task details, steps, log
   fn task logs <id> [--follow] [--limit <n>] [--type <type>]
                                       Show task agent execution logs
@@ -854,6 +857,7 @@ export async function main() {
     runTaskCreate,
     runTaskList,
     runTaskLockCensus,
+    runTaskStaleVerdictCensus,
     runTaskMove,
     runTaskRename,
     runTaskMerge,
@@ -1491,6 +1495,16 @@ export async function main() {
           */
           case "lock-census":
             await runTaskLockCensus({ json: args.includes("--json") }, projectName);
+            break;
+          /*
+          FNXC:MergeLandedRefVerdict 2026-11-28-05:55 (RUFU-1112):
+          Read-only census over the same verdict `drainMergeQueue` consults before it writes a merge
+          failure, so the two surfaces cannot disagree about which rows are false. It never clears one:
+          a `status`/`error` wipe would leave the card reading as delivered without its merge ever
+          having been re-attempted, which is the same lie in the other direction.
+          */
+          case "stale-verdict-census":
+            await runTaskStaleVerdictCensus({ json: args.includes("--json") }, projectName);
             break;
           case "list":
           case "ls":

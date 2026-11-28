@@ -77,6 +77,10 @@ vi.mock("@fusion/engine", () => ({
   // FNXC:TestInfrastructure 2026-08-20-03:16: Keep this engine barrel mock complete when task merge adds stamp-recovery dependencies.
   clearOwnedMergeStamp: vi.fn(),
   reconcileUnownedStaleMergeStamp: vi.fn(),
+  // FNXC:MergeLandedRefVerdict 2026-11-28-07:45 (RUFU-1112): `commands/task.ts` imports the landed-ref verdict and the branch resolvers it measures with; the engine barrel mock must name every import.
+  resolveIntegrationBranch: vi.fn(async () => "main"),
+  resolveProjectNamespace: vi.fn(() => null),
+  readLandedRefVanishedVerdict: vi.fn(),
   // FNXC:TestInfrastructure 2026-08-22-00:57: Keep the isolated engine barrel mock complete after exporting the workspace merge dispatch lease.
   withWorkspaceMergeDispatchLease: vi.fn(),
   // FNXC:TestInfrastructure 2026-07-13-10:25: extension.ts named-imports this from @fusion/engine.

@@ -9,13 +9,13 @@ but the merged body has no call site, so keeping them would be dead references. 
 (`admitTaskToWip`/`isFirstPlanningToWipAdmission`/`planTaskWorktreePath`) and `SelfHealingManager`, which both lines need.
 */
 import { TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, isOperatorClosureDisposition, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation } from "@fusion/core";
-import { isFailedNoVerdictPreMergeReviewResult, admitTaskToWip, isFirstPlanningToWipAdmission, isInReviewMissingWorktreeSessionStartFailure, planTaskWorktreePath, runAiMerge, landWorkspaceTask, withWorkspaceMergeDispatchLease, clearOwnedMergeStamp, reconcileUnownedStaleMergeStamp, SelfHealingManager, type PreMergeGateApprovalDetail } from "@fusion/engine";
+import { isFailedNoVerdictPreMergeReviewResult, admitTaskToWip, isFirstPlanningToWipAdmission, isInReviewMissingWorktreeSessionStartFailure, planTaskWorktreePath, runAiMerge, landWorkspaceTask, withWorkspaceMergeDispatchLease, clearOwnedMergeStamp, reconcileUnownedStaleMergeStamp, SelfHealingManager, resolveIntegrationBranch, resolveProjectNamespace, readLandedRefVanishedVerdict, type LandedRefVanishedOutcome, type LandedRefVerdictRead, type PreMergeGateApprovalDetail } from "@fusion/engine";
 /*
 FNXC:SpecLockGuard 2026-11-19-10:15 (RUFU-535): `fn task lock-census` reads through the SAME three core
 seams the approval funnel uses — the probe, the binding derivation, and the spec reader — so a census
 row can never disagree with the lock the next approval attempt will hit.
 */
-import { probeSpecLockReadiness, readTaskPlanPrompt, specLockBindings, mergeLaneDeclineState, mergeLaneDeclineRemedy, type SpecLockDisposition, type SpecLockRecoveryOwner, type Task } from "@fusion/core";
+import { probeSpecLockReadiness, readTaskPlanPrompt, specLockBindings, mergeLaneDeclineState, mergeLaneDeclineRemedy, resolveTaskMergeTarget, type SpecLockDisposition, type SpecLockRecoveryOwner, type Task } from "@fusion/core";
 import { createInterface } from "node:readline/promises";
 import type { PlanningQuestion, PlanningSummary } from "@fusion/core";
 import { createSession, createTaskFromPlanSession, ensureDurablePlanningSessionStore, getSession as getPlanningSession, submitResponse, validateSession, RateLimitError, SessionNotFoundError, InvalidSessionStateError } from "@fusion/dashboard/planning";
@@ -1126,6 +1126,193 @@ export async function runTaskLockCensus(options: { json?: boolean } = {}, projec
     }
     if (membership.laneVocabularyDegraded) {
       console.log("  WARNING: the terminal-lane vocabulary could not be resolved, so NO card was excluded — this list may include finished cards.");
+    }
+    await closeBoardContextAndExit(context, exitCode);
+  } catch (error) {
+    await closeProjectStore(context).catch(() => {});
+    throw error;
+  }
+}
+
+/* ── fn task stale-verdict-census ───────────────────────────────────────────────── */
+
+/*
+FNXC:MergeLandedRefVerdict 2026-11-28-05:50 (RUFU-1112):
+A read-only census of the failure writes the merge pump got wrong. RUFU-535 is the row this reports:
+a card finalized to its complete column, a second merge pass reading the already-deleted task branch,
+and the pump's generic arm writing `status:"failed"` plus git's raw "Needed a single revision"
+sentence onto it — no sweep owns a complete-lane `failed` row, so nothing repairs it and the card can
+only be hand-cleared. This census names exactly those rows so an operator can find them, and it is
+built on the SAME evaluator the pump's writer consults, so a census row can never disagree with the
+verdict the next merge pass would reach.
+
+It is READ-ONLY BY CONSTRUCTION: no `updateTask`, no `moveTask`, no `logEntry` appears anywhere below.
+The repair for a reported row is an operator's Retry on the card, not a silent wipe of `status`/`error`
+by a script — a cleared row that never re-ran the merge would be a false `done`, which is the same
+lie in the other direction.
+*/
+
+/** How the census labels the evaluator's three answers. */
+export type StaleVerdictLabel = "false-verdict" | "legitimate-failure" | "undecidable";
+
+/** The one mapping between the shared verdict and the census label, so the two cannot drift. */
+export const STALE_VERDICT_LABEL_BY_OUTCOME: Record<LandedRefVanishedOutcome, StaleVerdictLabel> = {
+  "landed-ref-vanished": "false-verdict",
+  "not-landed": "legitimate-failure",
+  unknown: "undecidable",
+};
+
+export interface StaleVerdictCensusRow {
+  id: string;
+  verdict: StaleVerdictLabel;
+  column: string | null;
+  completeColumn: string | null;
+  branchPresence: "present" | "absent" | "unknown";
+  landedEvidence: string;
+  integrationBranch: string;
+  summary: string;
+}
+
+export interface StaleVerdictCensusDeps {
+  /** The complete-role column of THIS card's own workflow, or null when that is unreadable. */
+  completeColumnFor: (task: Task) => Promise<string | null> | string | null;
+  /** The shared evaluator: the same call the pump's writer makes, with the same facts behind it. */
+  evaluate: (task: Task, completeColumnId: string | null) => Promise<LandedRefVerdictRead>;
+  /** The integration branch this card's merge would target, resolved the way the writer resolves it. */
+  integrationBranchFor: (task: Task) => string;
+}
+
+/** Rows an operator must act on. A legitimate failure and an undecidable one are reported, not actioned. */
+export function isStaleVerdictActionable(row: Pick<StaleVerdictCensusRow, "verdict">): boolean {
+  return row.verdict === "false-verdict";
+}
+
+/**
+ * The cards a failure write could have wronged: every card whose row carries a failure status together
+ * with an error. A `failed` row with no error was written by some other lane and is not this shape, and
+ * a row with an error but no failure status is not a verdict at all.
+ */
+export function selectStaleVerdictCandidates(tasks: readonly Task[]): Task[] {
+  return tasks.filter((task) => task.status === "failed" && typeof task.error === "string" && task.error.trim() !== "");
+}
+
+/** Plain-language reason a verdict stands or falls, derived from the measured facts and nothing else. */
+function staleVerdictSummary(
+  label: StaleVerdictLabel,
+  facts: LandedRefVerdictRead["facts"],
+  integrationBranch: string,
+): string {
+  if (label === "false-verdict") {
+    return `Delivery is structurally attributed on ${integrationBranch} and this card's task branch is proven gone, yet the row still reads status:"failed". No sweep owns a complete-lane failed row, so only an operator's Retry on this card clears it.`;
+  }
+  if (label === "legitimate-failure") {
+    if (facts.completeColumnId !== null && facts.taskColumn !== facts.completeColumnId) {
+      return `Failure stands: the card rests in ${facts.taskColumn ?? "no column"}, not in its complete column ${facts.completeColumnId}, so this is not a post-delivery read.`;
+    }
+    if (facts.branchPresence === "present") {
+      return `Failure stands: the task branch still exists, so nothing here is the vanished-ref shape.`;
+    }
+    return `Failure stands: the delivery is not structurally attributed on ${integrationBranch} (evidence: ${facts.landedEvidence}).`;
+  }
+  const missing: string[] = [];
+  if (facts.completeColumnId === null) missing.push("the complete-role column");
+  if (facts.taskColumn === null) missing.push("the card's column");
+  if (facts.branchPresence === "unknown") missing.push("branch presence");
+  if (facts.landedEvidence === "unreadable") missing.push("delivery attribution");
+  return `Cannot say whether this failure is false: ${missing.length > 0 ? `could not read ${missing.join(" or ")}` : "the facts do not settle it"}. The failure write stays.`;
+}
+
+/**
+ * Evaluate every candidate through the shared verdict. Deterministic id order, and unlike the spec-lock
+ * census this lists ALL candidates — an operator auditing the damage needs the count of cards whose
+ * failure was right, not only the ones that were wrong.
+ */
+export async function buildStaleVerdictCensusRows(
+  tasks: readonly Task[],
+  deps: StaleVerdictCensusDeps,
+): Promise<StaleVerdictCensusRow[]> {
+  const rows: StaleVerdictCensusRow[] = [];
+  for (const task of [...tasks].sort((left, right) => left.id.localeCompare(right.id))) {
+    const completeColumnId = await deps.completeColumnFor(task);
+    const integrationBranch = deps.integrationBranchFor(task);
+    const { outcome, facts } = await deps.evaluate(task, completeColumnId);
+    const verdict = STALE_VERDICT_LABEL_BY_OUTCOME[outcome];
+    rows.push({
+      id: task.id,
+      verdict,
+      column: facts.taskColumn,
+      completeColumn: facts.completeColumnId,
+      branchPresence: facts.branchPresence,
+      landedEvidence: facts.landedEvidence,
+      integrationBranch,
+      summary: staleVerdictSummary(verdict, facts, integrationBranch),
+    });
+  }
+  return rows;
+}
+
+const STALE_VERDICT_COLUMNS = ["id", "verdict", "column", "complete column", "branch presence", "landed evidence", "integration branch"] as const;
+
+/** Human-readable report lines, shared by the command and its test so neither re-formats the other. */
+export function formatStaleVerdictCensusRows(rows: readonly StaleVerdictCensusRow[], failedRowCount: number): string[] {
+  const lines: string[] = [""];
+  lines.push(`  ${failedRowCount} card(s) carry a failure status with an error.`);
+  if (rows.length === 0) {
+    lines.push("  None of them is the shape this census asks about.");
+    lines.push("");
+    return lines;
+  }
+  lines.push(`  ${STALE_VERDICT_COLUMNS.join(" | ")}`);
+  for (const row of rows) {
+    lines.push(`  ${[row.id, row.verdict, row.column ?? "-", row.completeColumn ?? "-", row.branchPresence, row.landedEvidence, row.integrationBranch].join(" | ")}`);
+  }
+  const actionable = rows.filter((row) => isStaleVerdictActionable(row)).length;
+  const legitimate = rows.filter((row) => row.verdict === "legitimate-failure").length;
+  const undecidable = rows.filter((row) => row.verdict === "undecidable").length;
+  lines.push("");
+  lines.push(`  ${actionable} false verdict(s) needing an operator; ${legitimate} legitimate failure(s); ${undecidable} undecidable.`);
+  for (const row of rows) {
+    lines.push(`    ${row.id}: ${row.summary}`);
+  }
+  lines.push("");
+  return lines;
+}
+
+/**
+ * `fn task stale-verdict-census [--json]` — read-only census of merge-failure writes that contradict a
+ * proven delivery. It reports and exits 1 on a finding; it never clears one. The clear is operator-only
+ * because the row's own merge would have to re-run for a status change to mean anything.
+ */
+export async function runTaskStaleVerdictCensus(options: { json?: boolean } = {}, projectName?: string): Promise<void> {
+  const json = options.json === true;
+  const context = await resolveBoardContext(projectName, "stale-verdict-census", "resolve project");
+  try {
+    const tasks = await retryBoardCall(context, "stale-verdict-census", "list tasks", () => context.store.listTasks());
+    const candidates = selectStaleVerdictCandidates(tasks as unknown as Task[]);
+    const rootDir = context.store.getRootDir?.() ?? context.projectPath;
+    const settings = await context.store.getSettings().catch(() => ({}) as Partial<Settings>);
+    const projectDefaultBranch = await resolveIntegrationBranch(rootDir, settings as Settings).catch(() => null);
+    const integrationBranchFor = (task: Task): string => projectDefaultBranch === null
+      ? (task.baseBranch?.trim() || "main")
+      : resolveTaskMergeTarget(task, { projectDefaultBranch }).branch;
+    const rows = await buildStaleVerdictCensusRows(candidates, {
+      completeColumnFor: async (task) => (await resolveTaskLifecycleColumns(context.store, task.id).catch(() => undefined))?.complete ?? null,
+      integrationBranchFor,
+      evaluate: (task, completeColumnId) => readLandedRefVanishedVerdict({
+        task,
+        rootDir,
+        integrationBranch: integrationBranchFor(task),
+        completeColumnId,
+        projectNamespace: resolveProjectNamespace(context.store),
+      }),
+    });
+    const exitCode = rows.some((row) => isStaleVerdictActionable(row)) ? 1 : 0;
+    if (json) {
+      console.log(JSON.stringify(rows, null, 2));
+      await closeBoardContextAndExit(context, exitCode);
+    }
+    for (const line of formatStaleVerdictCensusRows(rows, candidates.length)) {
+      console.log(line);
     }
     await closeBoardContextAndExit(context, exitCode);
   } catch (error) {

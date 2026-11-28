@@ -185,6 +185,16 @@ export default defineConfig({
       { find: /^@fusion\/core\/mcp-builtin-servers$/, replacement: resolve(__dirname, "../core/src/config/mcp-builtin-servers.ts") },
       // FNXC:LogSeverityMarkers 2026-11-19-02:47 (RUFU-666): log-sink.ts and engine logger.ts import the NUL-marker emission gate by subpath; alias to source (before the root alias) so CLI tests resolve it without built core dist.
       { find: /^@fusion\/core\/log-severity-markers$/, replacement: resolve(__dirname, "../core/src/process/log-severity-markers.ts") },
+      /*
+      FNXC:MergeLandedRefVerdict 2026-11-28-06:25 (RUFU-1112):
+      `fn task stale-verdict-census` consumes the landed-ref verdict from `@fusion/engine`, which is
+      aliased to SOURCE above, so every core subpath that barrel reaches must be aliased here too — an
+      unaliased subpath resolves against a `dist/` a source-checkout worktree has not built. Engine's
+      `execution/branch-attribution.ts` reaches `task-id-token`. Mirrors the same alias in
+      packages/engine/vitest.config.ts, and sits BEFORE the `@fusion/core` root alias for the same reason
+      the two above it do.
+      */
+      { find: /^@fusion\/core\/task-id-token$/, replacement: resolve(__dirname, "../core/src/tasks/task-id-token.ts") },
       { find: /^@fusion\/core$/, replacement: resolve(__dirname, "../core/src/index.ts") },
       { find: /^@fusion\/dashboard\/planning$/, replacement: resolve(__dirname, "../dashboard/src/planning.ts") },
       { find: /^@fusion\/dashboard$/, replacement: resolve(__dirname, "../dashboard/src/index.ts") },
