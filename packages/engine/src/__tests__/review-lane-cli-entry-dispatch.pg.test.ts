@@ -36,6 +36,7 @@ import {
 } from "../../../core/src/__test-utils__/pg-test-harness.js";
 import type { HeartbeatMonitor } from "../agent-heartbeat.js";
 import { ReviewDispatchSweep } from "../scheduling/review-dispatch-sweep.js";
+import { optionalStepRevisionLogOutcome, REVIEW_DISPATCH_BUDGET_KEY } from "../executor/optional-step-revision.js";
 import { DEFAULT_VOCAB, RENAMED_VOCAB, lifecycleIr, type Vocabulary } from "./_workflow-vocabulary-fixture.js";
 
 const pgTest = pgDescribe;
@@ -730,3 +731,171 @@ pgTest("a CLI-shaped move into the review lane gets reviewer work from one sweep
   });
 });
 
+
+/*
+FNXC:ReviewDispatchBudgetEpoch 2026-11-28-14:15 (RUFU-532 step 2):
+The real-DDL proof of the two claims a faked ledger cannot make: that an automatic epoch close actually
+satisfies `task_reviewer_runs_live_unique` enough for the SAME pass to re-dispatch (the whole point of the arm —
+"a reachable path back to `dispatch: true`"), and that the terminal refusal is bounded per card per window
+against a real `logEntryOnce`, not per 15 s tick.
+
+The card shape is the one RUFU-452 measured and RUFU-532 was filed on: in review, code review enabled, three
+`dispatch-failed:` attempts (the class that DOES spend the budget — `engine-lost:` and lane-declined are exempt),
+no verdict anywhere.
+*/
+pgTest("an exhausted verdict-less review budget gets exactly one automatic revival (PostgreSQL)", () => {
+  let h: PgTestHarness | undefined;
+
+  afterEach(async () => {
+    await h?.teardown();
+    h = undefined;
+  });
+
+  async function seedBoard(key: string): Promise<{ store: TaskStore; boardId: string }> {
+    h = await createTaskStoreForTest({ prefix: key, copyFromGolden: true, projectId: `proj-${key}` });
+    const store = h.store;
+    const created = await store.createWorkflowDefinition({
+      name: `RUFU-532 ${key}`,
+      kind: "workflow",
+      ir: lifecycleIr(DEFAULT_VOCAB, `custom:${key}`, { mergeOrchestration: true }),
+    } as never);
+    return { store, boardId: (created as { id: string }).id };
+  }
+
+  /** A card in its board's review lane with code review enabled (an empty enabled-list is the E1 opt-out). */
+  async function cardInReview(store: TaskStore, boardId: string): Promise<string> {
+    const task = await store.createTask({ description: "exhausted review budget probe" });
+    await store.writeTaskWorkflowSelection(task.id, boardId, [CODE_REVIEW_GROUP_ID]);
+    store.taskCache.delete(task.id);
+    await store.moveTask(task.id, DEFAULT_VOCAB.wip as never, { recoveryRehome: true });
+    store.taskCache.delete(task.id);
+    await store.moveTask(task.id, DEFAULT_VOCAB.review as never, { moveSource: "user" });
+    store.taskCache.delete(task.id);
+    return task.id;
+  }
+
+  /** Three spent attempts, each closed as the dispatch sweep itself closes one: a refusal that reached the start. */
+  async function spendAttempts(store: TaskStore, taskId: string, count: number): Promise<void> {
+    for (let round = 1; round <= count; round += 1) {
+      const opened = await openReviewerRunForTask(store, {
+        taskId,
+        boardId: "",
+        reviewerAgentId: REVIEWER_ID,
+        reworkRound: round,
+        at: new Date(Date.now() - round * 60_000).toISOString(),
+      });
+      expect(opened.created).toBe(true);
+      const completed = await completeReviewerRunForTask(store, {
+        taskId,
+        id: opened.id as string,
+        status: "failed",
+        at: new Date(Date.now() - round * 30_000).toISOString(),
+        failureReasons: ["dispatch-failed: reviewer agent unavailable"],
+      });
+      expect(completed).toBe(true);
+    }
+    store.taskCache.delete(taskId);
+  }
+
+  function budgetRows(taskId: string): Promise<Array<{ mutation_type: string; metadata: unknown }>> {
+    return h!.adminSql`
+      select mutation_type, metadata from project.run_audit_events
+      where task_id = ${taskId}
+        and mutation_type in ('task:review-dispatch-budget-revived', 'task:review-dispatch-budget-exhausted')`;
+  }
+
+  it("retires the epoch and dispatches reviewer work in the same pass", async () => {
+    const { store, boardId } = await seedBoard("budget_revive");
+    const taskId = await cardInReview(store, boardId);
+    await spendAttempts(store, taskId, 3);
+
+    const calls: Array<{ agentId: string; taskId?: string }> = [];
+    const sweep = new ReviewDispatchSweep({
+      store,
+      agentStore: fakeAgentStore([reviewer()]),
+      heartbeatMonitor: fakeHeartbeatMonitor(calls),
+      graceMs: 0,
+      maxDispatchesPerTick: 10,
+    });
+    const result = await sweep.tick(tickAfterEntry());
+
+    // The invariant the card's acceptance block demands: an automatically reachable path back to dispatch.
+    expect(result.dispatched).toEqual([taskId]);
+    expect(calls).toEqual([{ agentId: REVIEWER_ID, taskId }]);
+    // A revived card is counted once, in its post-revival bucket — never as both parked and dispatched.
+    expect(result.classes.parked).toBe(0);
+
+    const rows = await listReviewerRunsForTask(store, taskId);
+    const spent = rows.filter((row) => row.status === "failed");
+    expect(spent).toHaveLength(3);
+    // The retirement is durable and attributed to the engine's own revival, not to an operator.
+    for (const row of spent) {
+      expect(row.invalidatedAt).not.toBeNull();
+      expect(row.failureReasons?.some((reason) => reason.startsWith("review-budget-revival:"))).toBe(true);
+    }
+
+    const task = await store.getTask(taskId);
+    const revivalEntry = (task?.log ?? []).find((entry) => /attempt 1\/1/.test(entry.action ?? ""));
+    expect(revivalEntry?.action).toContain("Auto-reviving exhausted reviewer dispatch budget");
+    expect(revivalEntry?.outcome).toContain("Workflow revision key: review-dispatch-budget");
+
+    const audit = await budgetRows(taskId);
+    expect(audit.map((row) => row.mutation_type)).toEqual(["task:review-dispatch-budget-revived"]);
+    expect(audit[0]!.metadata).toMatchObject({ outcome: "revived", attempt: 1, limit: 1, retiredRunCount: 3, failureKind: "dispatch-failed" });
+    // The new attempt the pass opened is the live one, so the epoch close freed the unique live slot.
+    expect(rows.filter((row) => row.status === "running" && row.invalidatedAt === null)).toHaveLength(1);
+    expect(boardId).toBeTruthy();
+  });
+
+  it("refuses the second revival once, on the card and in the audit trail, and never again per tick", async () => {
+    const { store, boardId } = await seedBoard("budget_exhausted");
+    const taskId = await cardInReview(store, boardId);
+    // The episode's one automatic chance is already spent, in the exact shape the arm writes it.
+    await store.logEntry(
+      taskId,
+      `Auto-reviving exhausted reviewer dispatch budget for '${CODE_REVIEW_GROUP_ID}' (attempt 1/1)`,
+      optionalStepRevisionLogOutcome(
+        "Retired 3 verdict-less attempt(s); review is re-dispatchable.",
+        REVIEW_DISPATCH_BUDGET_KEY,
+      ),
+    );
+    store.taskCache.delete(taskId);
+    await spendAttempts(store, taskId, 3);
+
+    const calls: Array<{ agentId: string; taskId?: string }> = [];
+    const sweep = new ReviewDispatchSweep({
+      store,
+      agentStore: fakeAgentStore([reviewer()]),
+      heartbeatMonitor: fakeHeartbeatMonitor(calls),
+      graceMs: 0,
+      maxDispatchesPerTick: 10,
+    });
+    const pass1 = await sweep.tick(tickAfterEntry());
+
+    expect(pass1.dispatched).toEqual([]);
+    expect(calls).toEqual([]);
+    expect(pass1.classes.parked).toBe(1);
+
+    const task = await store.getTask(taskId);
+    const exhaustion = (task?.log ?? []).filter((entry) => (entry.action ?? "").includes("Reviewer dispatch budget exhausted"));
+    expect(exhaustion).toHaveLength(1);
+    // The refusal names both sanctioned exits, so the card can be closed without reading engine logs.
+    expect(exhaustion[0]!.action).toContain("Retry");
+    expect(exhaustion[0]!.action).toContain("bypass");
+
+    const rowsAfterFirstPass = await budgetRows(taskId);
+    expect(rowsAfterFirstPass.map((row) => row.mutation_type)).toEqual(["task:review-dispatch-budget-exhausted"]);
+
+    // The arm is reached again on every tick; the durable once-seam is what keeps the row bounded.
+    await sweep.tick(tickAfterEntry());
+    await sweep.tick(tickAfterEntry());
+    const rowsAfterThreePasses = await budgetRows(taskId);
+    expect(rowsAfterThreePasses).toHaveLength(1);
+    expect(rowsAfterThreePasses[0]!.metadata).toMatchObject({ outcome: "exhausted", attempt: 2, limit: 1, retiredRunCount: 0 });
+
+    // Nothing was retired on the refusal path, so the budget still reads as spent.
+    const rows = await listReviewerRunsForTask(store, taskId);
+    expect(rows.filter((row) => row.status === "failed" && row.invalidatedAt === null)).toHaveLength(3);
+    expect(boardId).toBeTruthy();
+  });
+});

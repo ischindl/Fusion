@@ -1,4 +1,5 @@
 import {
+  CODE_REVIEW_GROUP_ID,
   completeReviewerRunForTask,
   formatReviewCapabilityDeclineReason,
   hasWorkflowRoleCapability,
@@ -12,7 +13,8 @@ import {
   resolveLifecycleColumns,
   resolveWorkflowIrForTaskWithProvenance,
   isEngineLossReviewerRun,
-  isOperatorEpochClosedReviewerRun,
+  isEpochClosedReviewerRun,
+  REVIEWER_RUN_BUDGET_REVIVAL_REASON_PREFIX,
   reviewerRunLaneDeclineSignature,
   hasRecordedCodeReviewVerdict,
   isCodeReviewExcluded,
@@ -31,9 +33,21 @@ import type {
 import type { HeartbeatMonitor } from "../agent-heartbeat.js";
 import { createLogger } from "../logger.js";
 import {
+  countOptionalStepRevisionAttempts,
+  optionalStepRevisionLogOutcome,
+  REVIEW_DISPATCH_BUDGET_KEY,
+} from "../executor/optional-step-revision.js";
+import {
   clearReviewDispatchDeclineSignature,
   recordReviewDispatchDecline,
 } from "./review-dispatch-decline-audit.js";
+import {
+  recordReviewBudgetRevival,
+  reviewBudgetFailureKind,
+} from "./review-budget-revival-audit.js";
+
+/** Re-exported so the sweep, its tests, and the restart route share one literal for the budget's History key. */
+export { REVIEW_DISPATCH_BUDGET_KEY } from "../executor/optional-step-revision.js";
 
 /*
 FNXC:ReviewLaneDispatch 2026-09-09 (STAS-205):
@@ -214,6 +228,11 @@ export interface ReviewDispatchSweepOptions {
   startLatencyMs?: number;
   maxAttempts?: number;
   maxDispatchesPerTick?: number;
+  /**
+   * How many times the sweep may retire an exhausted verdict-less epoch on its own (RUFU-532 step 2).
+   * Default 1 — one automatic second chance per review episode; an operator Retry re-arms it.
+   */
+  maxBudgetRevivals?: number;
 }
 
 /**
@@ -250,8 +269,58 @@ function unfinishedAttempts(rows: ReviewerRunRow[]): number {
       && row.status !== "skipped"
       && !isEngineLossReviewerRun(row)
       && reviewerRunLaneDeclineSignature(row) === null
-      && !isOperatorEpochClosedReviewerRun(row),
+      && !isEpochClosedReviewerRun(row),
   ).length;
+}
+
+/*
+FNXC:ReviewDispatchBudgetEpoch 2026-11-28-13:58 (RUFU-532 step 2):
+An engine-authored park must not be a dead end (RUFU-380's norm, the one this card's acceptance block cites).
+Before this arm the ONLY code able to retire ledger rows was `dispatch()`'s supersession, which a
+budget-exhausted card can never satisfy — the park was structurally unescapable, and the card sat in the review
+lane with no reviewer, no record and no owner.
+
+The bound is ONE epoch close per review episode, counted from the card's own append-only History under
+`REVIEW_DISPATCH_BUDGET_KEY`, and it is deliberately read from a task the caller RE-READS:
+`findReviewLaneCandidates` lists with `excludeLog: true` (the `log` jsonb is 42.7% of live row bytes measured
+live, RUFU-201), so a bound derived from `candidate.task.log` would read zero attempts on every tick and hand out
+a fresh epoch 4 times a minute forever — which is not a bounded revival but the deletion of the budget.
+`decideReviewBudgetRevival` refuses an absent or log-less re-read for the same reason: an absent log is not an
+empty log.
+
+The operator's Retry re-arms the bound by appending a reset marker (`task-restart-stage.ts`), so the human exit
+and the automatic one stay distinguishable in the card's own history.
+*/
+export const DEFAULT_REVIEW_BUDGET_REVIVALS = 1;
+
+export type ReviewBudgetRevivalDecision =
+  | { action: "revive"; attempt: number; limit: number }
+  | { action: "refuse"; reason: "paused" | "task-unreadable" | "exhausted"; attempt: number; limit: number };
+
+/**
+ * The whole decision, over the re-read card and the revivals already spent. Pure, because the per-tick failure
+ * mode it exists to prevent is only assertable without I/O.
+ */
+export function decideReviewBudgetRevival(input: {
+  /** The re-read card, or null when the read failed. `{}` (a listed row with no `log`) is unreadable, not empty. */
+  freshTask: Pick<Task, "log"> | null | undefined;
+  /** `countOptionalStepRevisionAttempts(freshTask, REVIEW_DISPATCH_BUDGET_KEY, CODE_REVIEW_GROUP_ID)`. */
+  attempts: number;
+  maxRevivals: number;
+}): ReviewBudgetRevivalDecision {
+  const limit = Math.max(0, input.maxRevivals);
+  const attempt = input.attempts + 1;
+  // A re-read carrying no `log` array cannot answer the bound; refusing keeps the budget intact.
+  if (!input.freshTask || !Array.isArray(input.freshTask.log)) {
+    return { action: "refuse", reason: "task-unreadable", attempt: 1, limit };
+  }
+  // Both pause authorities mean "do not start reviewer work", so neither is a moment to grant more of it.
+  const pausable = input.freshTask as Pick<Task, "log" | "userPaused" | "paused">;
+  if (pausable.userPaused === true || pausable.paused === true) {
+    return { action: "refuse", reason: "paused", attempt, limit };
+  }
+  if (input.attempts >= limit) return { action: "refuse", reason: "exhausted", attempt, limit };
+  return { action: "revive", attempt, limit };
 }
 
 function isVerdictRecorded(row: ReviewerRunRow): boolean {
@@ -458,6 +527,12 @@ export class ReviewDispatchSweep {
   card's advisory lock four times a minute while the misconfiguration stands.
   */
   private readonly refusalAnnounced = new Map<string, string>();
+  /*
+  Fallback bound for the exhausted-budget History line when the store has no `logEntryOnce` seam (RUFU-382's
+  duck-typed pattern). Process-volatile on purpose: the durable bound is `logEntryOnce`'s window, and a store
+  without that seam gets one line per engine lifetime instead of one per 15 s tick.
+  */
+  private readonly budgetExhaustionAnnounced = new Set<string>();
 
   public constructor(private readonly options: ReviewDispatchSweepOptions) {
     const projectId = options.projectId ?? options.store.getProjectId?.() ?? null;
@@ -630,9 +705,9 @@ export class ReviewDispatchSweep {
         taskId: candidate.task.id,
         declined,
       });
-      const decision = classifyReviewCard({
+      const classify = (rowList: ReviewerRunRow[]) => classifyReviewCard({
         task: candidate.task,
-        rows,
+        rows: rowList,
         activeRun,
         reviewerFound: pool.length > 0,
         capabilityDeclinedForPool: pool.length > 0 && declined.size >= pool.length,
@@ -642,9 +717,27 @@ export class ReviewDispatchSweep {
         startLatencyMs: this.options.startLatencyMs ?? DEFAULT_REVIEW_START_LATENCY_MS,
         maxAttempts: this.options.maxAttempts ?? DEFAULT_REVIEW_MAX_ATTEMPTS,
       });
-      classes[decision.bucket] += 1;
-      this.logBucketChange(candidate.task.id, decision.bucket, rows);
-      if (decision.bucket === "capability-declined") {
+      const decision = classify(rows);
+      /*
+      FNXC:ReviewDispatchBudgetEpoch 2026-11-28-14:02 (RUFU-532 step 2):
+      The one automatic exit from a park the sweep authored itself. Reached ONLY on `parked`, and the pass
+      re-classifies from the post-close rows so the revived card is dispatched in THIS pass rather than on the
+      next tick — the same pass is where RUFU-380's norm says an engine-authored park stops being a dead end.
+      The class count and the log line are taken from the FINAL decision, so a revived card is never counted as
+      both parked and dispatched.
+      */
+      let effectiveRows = rows;
+      let effective = decision;
+      if (decision.bucket === "parked") {
+        const revived = await this.reviveExhaustedReviewBudget(candidate, rows);
+        if (revived) {
+          effectiveRows = revived;
+          effective = classify(effectiveRows);
+        }
+      }
+      classes[effective.bucket] += 1;
+      this.logBucketChange(candidate.task.id, effective.bucket, effectiveRows);
+      if (effective.bucket === "capability-declined") {
         await this.announceCapabilityDecline(
           candidate.task,
           pool.filter((lane) => declined.has(lane.id)),
@@ -655,10 +748,10 @@ export class ReviewDispatchSweep {
       }
 
       // A dispatch needs a reviewer that is genuinely free — never the one already holding a run.
-      if (!decision.dispatch || dispatches >= maxDispatches || !free) continue;
+      if (!effective.dispatch || dispatches >= maxDispatches || !free) continue;
       dispatches += 1;
       allocatedThisTick.add(free.id);
-      if (await this.dispatch(candidate, free, decision, now)) dispatched.push(candidate.task.id);
+      if (await this.dispatch(candidate, free, effective, now)) dispatched.push(candidate.task.id);
     }
     return { dispatched, classes };
   }
@@ -916,6 +1009,138 @@ export class ReviewDispatchSweep {
       return;
     }
     log.warn(`${this.projectTag}Closed review run ${runId} for ${taskId} as failed (${reason}, reviewer ${reviewerAgentId})`);
+  }
+
+  /*
+  FNXC:ReviewDispatchBudgetEpoch 2026-11-28-14:05 (RUFU-532 step 2):
+  Grant (or refuse) the one automatic epoch close for a card the sweep has exhausted on verdict-less attempts.
+
+  WHY THE CLOSE COMES BEFORE THE HISTORY LINE. The invalidation is the state change; the History entry is the
+  narration and the counter. If the close lands and the entry is refused, the card gets its review and the next
+  exhaustion may revive once more — a missing narration and at most one extra chance across a write failure. If
+  the order were reversed and the close threw, the card would sit at 1/1 spent with its epoch still open, which
+  is the terminal dead end this whole card exists to remove. The worse failure wins the second position.
+
+  WHY THE RE-READ. `candidate.task` was listed with `derive: false, excludeLog: true`, so its `log` is absent by
+  contract and the bound would read zero on every tick (see the FNXC on `DEFAULT_REVIEW_BUDGET_REVIVALS`).
+
+  Returns the post-close rows when the epoch actually closed — the caller re-classifies from them and dispatches
+  in the same pass — and null on every refusal, which changes nothing.
+  */
+  private async reviveExhaustedReviewBudget(
+    candidate: ReviewDispatchCandidate,
+    rows: ReviewerRunRow[],
+  ): Promise<ReviewerRunRow[] | null> {
+    const store = this.options.store;
+    const taskId = candidate.task.id;
+    const maxRevivals = this.options.maxBudgetRevivals ?? DEFAULT_REVIEW_BUDGET_REVIVALS;
+    const freshTask = await store.getTask(taskId).catch(() => null);
+    const attempts = freshTask?.log
+      ? countOptionalStepRevisionAttempts(freshTask, REVIEW_DISPATCH_BUDGET_KEY, CODE_REVIEW_GROUP_ID)
+      : 0;
+    const decided = decideReviewBudgetRevival({ freshTask, attempts, maxRevivals });
+    const failureKind = reviewBudgetFailureKind(rows);
+
+    if (decided.action === "refuse") {
+      if (decided.reason === "exhausted") {
+        await this.announceBudgetExhaustion(freshTask ?? candidate.task, decided, failureKind);
+      } else {
+        // A pause needs no new record (the classifier already buckets it), and an unreadable re-read must not
+        // spend a budget it cannot see. Both stay engine-log only.
+        log.debug(`${this.projectTag}review budget revival withheld for ${taskId}: ${decided.reason}`);
+      }
+      return null;
+    }
+
+    const reason = `${REVIEWER_RUN_BUDGET_REVIVAL_REASON_PREFIX} attempt ${decided.attempt}/${decided.limit}: `
+      + "verdict-less epoch retired by the review dispatcher; the gate still holds no verdict";
+    let retired = 0;
+    try {
+      retired = await invalidateReviewerRunsForTask(store, taskId, new Date().toISOString(), reason);
+    } catch (error) {
+      log.warn(`${this.projectTag}could not retire the exhausted reviewer epoch for ${taskId}: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    }
+    if (retired === 0) return null;
+
+    /*
+    The counter's own shape is a binding constraint: `countOptionalStepRevisionAttempts` reads the `attempt N/M`
+    form from `entry.action` and the key marker from the FIRST marker line of `entry.outcome`, so the two halves
+    go in the two separate arguments — both in one argument is unreadable and re-arms nothing.
+    */
+    await store.logEntry(
+      taskId,
+      `Auto-reviving exhausted reviewer dispatch budget for '${CODE_REVIEW_GROUP_ID}' (attempt ${decided.attempt}/${decided.limit})`,
+      optionalStepRevisionLogOutcome(
+        `Retired ${retired} verdict-less attempt(s) whose evidence the lane no longer holds; review is re-dispatchable.`,
+        REVIEW_DISPATCH_BUDGET_KEY,
+      ),
+    ).catch((error: unknown) => {
+      log.warn(`${this.projectTag}could not record the reviewer budget revival for ${taskId}: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    await recordReviewBudgetRevival({
+      host: store,
+      taskId,
+      projectId: this.projectId,
+      outcome: "revived",
+      attempt: decided.attempt,
+      limit: decided.limit,
+      failureKind,
+      retiredRunCount: retired,
+    });
+    log.log(`${this.projectTag}reviewer dispatch budget revived for ${taskId} (attempt ${decided.attempt}/${decided.limit}, ${retired} attempt(s) retired)`);
+    return await listReviewerRunsForTask(store, taskId).catch(() => null);
+  }
+
+  /**
+   * FNXC:ReviewDispatchBudgetEpoch 2026-11-28-14:06 (RUFU-532 step 2):
+   * The terminal refusal is the state an operator has to be able to find without reading engine logs, which is
+   * what the pre-fix card was not: `parked`, three spent attempts, no badge, no owner, for hours. One durable
+   * History line names both sanctioned exits — the dashboard Retry (which closes the epoch AND re-arms this
+   * bound) and the FN-7720 audited review bypass — and the run-audit row follows only when that line actually
+   * landed, so the arm that is reached on every 15 s tick cannot emit a row per tick.
+   *
+   * `task.stallReason` is deliberately NOT set: RUFU-559's stranded-runs row and the review-stall notification
+   * already own alerting, and a second alerting authority for one wait is how a board gets two notices per stall.
+   */
+  private async announceBudgetExhaustion(
+    task: Task,
+    decided: Extract<ReviewBudgetRevivalDecision, { action: "refuse" }>,
+    failureKind: string,
+  ): Promise<void> {
+    const action = `Reviewer dispatch budget exhausted for '${CODE_REVIEW_GROUP_ID}' `
+      + `(${decided.attempt - 1}/${decided.limit} automatic revivals spent): no reviewer is dispatched while the attempt ledger holds verdict-less attempts. `
+      + "Operator exits: Retry (retires the attempts and re-arms this budget) or the audited review bypass.";
+    let announced = false;
+    try {
+      if (this.options.store.logEntryOnce) {
+        announced = await this.options.store.logEntryOnce(task.id, {
+          action,
+          outcome: `refused (${failureKind})`,
+          dedupeKey: `review-dispatch-budget-exhausted:${task.id}`,
+          windowMs: ReviewDispatchSweep.REFUSAL_HISTORY_WINDOW_MS,
+        });
+      } else if (!this.budgetExhaustionAnnounced.has(task.id)) {
+        this.budgetExhaustionAnnounced.add(task.id);
+        await this.options.store.logEntry(task.id, action, `refused (${failureKind})`);
+        announced = true;
+      }
+    } catch (error) {
+      log.debug(`${this.projectTag}could not record the exhausted reviewer budget for ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    // The row proves the emission, so a deduplicated (unwritten) line emits no row: RUFU-382's marker rule.
+    if (!announced) return;
+    await recordReviewBudgetRevival({
+      host: this.options.store,
+      taskId: task.id,
+      projectId: this.projectId,
+      outcome: "exhausted",
+      attempt: decided.attempt,
+      limit: decided.limit,
+      failureKind: failureKind as "dispatch-failed" | "engine-lost" | "lane-declined" | "unknown",
+      retiredRunCount: 0,
+    });
   }
 
   /**

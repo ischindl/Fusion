@@ -2,11 +2,19 @@ import { describe, expect, it } from "vitest";
 import { CODE_REVIEW_GROUP_ID, IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON, REVIEWER_RUN_OPERATOR_EPOCH_REASON_PREFIX } from "@fusion/core";
 import type { AgentHeartbeatRun, ReviewerRunRow, Task, WorkflowStepResult } from "@fusion/core";
 import {
+  countOptionalStepRevisionAttempts,
+  optionalStepRevisionLogOutcome,
+  optionalStepRevisionResetOutcome,
+} from "../executor/optional-step-revision.js";
+import {
   classifyReviewCard,
+  decideReviewBudgetRevival,
+  DEFAULT_REVIEW_BUDGET_REVIVALS,
   DEFAULT_REVIEW_GRACE_MS,
   DEFAULT_REVIEW_MAX_ATTEMPTS,
   DEFAULT_REVIEW_START_LATENCY_MS,
   DEFAULT_REVIEW_TICK_MS,
+  REVIEW_DISPATCH_BUDGET_KEY,
   ReviewDispatchSweep,
 } from "../scheduling/review-dispatch-sweep.js";
 
@@ -564,5 +572,91 @@ describe("engine-authored stall park does not starve the reviewer lane (RUFU-380
     });
     expect(decided.bucket).toBe("verdict-recorded");
     expect(decided.dispatch).toBe(false);
+  });
+});
+
+/*
+FNXC:ReviewDispatchBudgetEpoch 2026-11-28-13:40 (RUFU-532):
+The bounded automatic revival is the half of this card that must be provable WITHOUT a database, because the
+failure it prevents is a per-tick one: an arm that re-derives its own bound from a listing that does not fetch
+`task.log` would grant a fresh epoch every 15 s forever and the anti-loop budget would be gone. Everything the
+arm decides is therefore a pure function over (the re-read task, the attempts already spent).
+*/
+describe("review dispatch budget revival bound", () => {
+  function revivalEntry(attempt: number, key = REVIEW_DISPATCH_BUDGET_KEY): NonNullable<Task["log"]>[number] {
+    return {
+      action: `Auto-reviving exhausted reviewer dispatch budget for 'code-review' (attempt ${attempt}/1)`,
+      outcome: optionalStepRevisionLogOutcome("Reviewer run epoch retired; the gate still holds no verdict.", key),
+    } as NonNullable<Task["log"]>[number];
+  }
+
+  it("grants the first revival to a parked card with no epoch spent", () => {
+    const decided = decideReviewBudgetRevival({ freshTask: { log: [] }, attempts: 0, maxRevivals: DEFAULT_REVIEW_BUDGET_REVIVALS });
+    expect(decided).toMatchObject({ action: "revive", attempt: 1, limit: 1 });
+  });
+
+  it("refuses the second revival: one epoch close per review episode is the whole bound", () => {
+    const decided = decideReviewBudgetRevival({
+      freshTask: { log: [revivalEntry(1)] },
+      attempts: countOptionalStepRevisionAttempts({ log: [revivalEntry(1)] }, REVIEW_DISPATCH_BUDGET_KEY, CODE_REVIEW_GROUP_ID),
+      maxRevivals: DEFAULT_REVIEW_BUDGET_REVIVALS,
+    });
+    expect(decided).toMatchObject({ action: "refuse", reason: "exhausted", attempt: 2, limit: 1 });
+  });
+
+  it("honours an explicit maxBudgetRevivals override without changing the default", () => {
+    expect(DEFAULT_REVIEW_BUDGET_REVIVALS).toBe(1);
+    const decided = decideReviewBudgetRevival({ freshTask: { log: [revivalEntry(1)] }, attempts: 1, maxRevivals: 2 });
+    expect(decided.action).toBe("revive");
+  });
+
+  /*
+  The bound is read from a RE-READ task, so an absent re-read is a refusal and never a zero. Deriving the
+  bound from the candidate row — which the sweep lists with `excludeLog: true` — is exactly the shape that
+  would read zero attempts forever.
+  */
+  for (const [label, freshTask] of [
+    ["missing (the read failed)", null],
+    ["a candidate row with no log field (excludeLog)", {}],
+  ] as const) {
+    it(`refuses when the re-read is ${label}`, () => {
+      const decided = decideReviewBudgetRevival({
+        freshTask: freshTask as never,
+        attempts: countOptionalStepRevisionAttempts((freshTask ?? { log: [] }) as never, REVIEW_DISPATCH_BUDGET_KEY, CODE_REVIEW_GROUP_ID),
+        maxRevivals: DEFAULT_REVIEW_BUDGET_REVIVALS,
+      });
+      expect(decided).toMatchObject({ action: "refuse", reason: "task-unreadable" });
+    });
+  }
+
+  it("never revives either pause authority", () => {
+    for (const paused of [{ userPaused: true }, { paused: true }] as const) {
+      const decided = decideReviewBudgetRevival({ freshTask: { log: [], ...paused }, attempts: 0, maxRevivals: 1 });
+      expect(decided).toMatchObject({ action: "refuse", reason: "paused" });
+    }
+  });
+
+  /*
+  RUFU-381 guard (design decision 3): the revival counter and the graph lane's step-revision counter must
+  never open or close each other's epoch. The keys are distinct and the reader matches keys exactly, so a
+  restart that re-arms the review budget leaves the `code-review` revision ledger untouched, and vice versa.
+  */
+  it("keeps the two revision ledgers unable to cross-talk through either marker", () => {
+    const codeReviewKey = CODE_REVIEW_GROUP_ID;
+    const graphAttempts = [1, 2, 3].map((n) => ({
+      action: `Revising optional pre-merge step 'Code Review' (attempt ${n}/3)`,
+      outcome: optionalStepRevisionLogOutcome("step: Code Review", codeReviewKey),
+    })) as unknown as NonNullable<Task["log"]>;
+    const before = countOptionalStepRevisionAttempts({ log: graphAttempts }, codeReviewKey, "Code Review");
+    expect(before).toBe(3);
+
+    const withReviewReset = [...graphAttempts, {
+      action: `Reviewer dispatch budget reset for 'code-review' by operator retry (3 attempt(s) retired)`,
+      outcome: optionalStepRevisionResetOutcome(REVIEW_DISPATCH_BUDGET_KEY),
+    } as unknown as NonNullable<Task["log"]>[number]];
+
+    expect(countOptionalStepRevisionAttempts({ log: withReviewReset }, codeReviewKey, "Code Review")).toBe(3);
+    expect(countOptionalStepRevisionAttempts({ log: withReviewReset }, REVIEW_DISPATCH_BUDGET_KEY, CODE_REVIEW_GROUP_ID)).toBe(0);
+    expect(countOptionalStepRevisionAttempts({ log: [...withReviewReset, revivalEntry(1)] }, REVIEW_DISPATCH_BUDGET_KEY, CODE_REVIEW_GROUP_ID)).toBe(1);
   });
 });

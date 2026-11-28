@@ -18,7 +18,7 @@ import {
   type Task,
   type TaskStore,
 } from "@fusion/core";
-import { isMergeActiveStatus, isStaleMergeActiveStatus, filterContinuationHoldLedgerGates, openContinuationHoldRerunEpisode, openVerdictlessGateRerunEpisode, optionalStepRevisionResetOutcome, resolveColumnResumeNode } from "@fusion/engine";
+import { isMergeActiveStatus, isStaleMergeActiveStatus, filterContinuationHoldLedgerGates, openContinuationHoldRerunEpisode, openVerdictlessGateRerunEpisode, optionalStepRevisionResetOutcome, REVIEW_DISPATCH_BUDGET_KEY, resolveColumnResumeNode } from "@fusion/engine";
 import { badRequest, conflict, notFound } from "../api-error.js";
 import { withOperatorPlanningLock } from "./task-planning-lock.js";
 
@@ -365,12 +365,24 @@ export async function restartTaskStage(deps: RestartTaskStageDeps): Promise<Rest
           new Date().toISOString(),
           epochReason,
         ).catch(() => 0);
-        if (retiredAttempts > 0) {
-          await store.logEntry(
-            taskId,
-            `Reviewer attempt budget reopened for '${CODE_REVIEW_GROUP_ID}' by operator retry (${retiredAttempts} attempt(s) retired as evidence of the discarded review)`,
-          ).catch(() => undefined);
-        }
+        /*
+        FNXC:ReviewDispatchBudgetEpoch 2026-11-28-14:08 (RUFU-532 step 2):
+        Retiring the attempts is only half of what the operator asked for. The sweep grants ONE automatic epoch
+        close per review episode, counted from this card's History under `REVIEW_DISPATCH_BUDGET_KEY`; without the
+        reset marker below, a card that had already used its automatic chance would come back from Retry with the
+        evidence gone and the automatic exit spent — dispatchable only because Retry itself closed the epoch, and
+        the next verdict-less wave would park it again with nothing left to re-arm.
+
+        The marker rides the OUTCOME argument of its own entry, alone: `resetIndexFor` reads only the FIRST reset
+        marker in an outcome and compares only that line, so a second marker concatenated into an entry already
+        carrying another key's marker is permanently unreadable — it lands, looks right on the card, re-arms
+        nothing. Written whether or not anything was retired: "retry" means the automatic budget is re-armed too.
+        */
+        await store.logEntry(
+          taskId,
+          `Reviewer dispatch budget reset for '${CODE_REVIEW_GROUP_ID}' by operator retry (${retiredAttempts} attempt(s) retired as evidence of the discarded review)`,
+          optionalStepRevisionResetOutcome(REVIEW_DISPATCH_BUDGET_KEY),
+        ).catch(() => undefined);
       }
       const updated = await store.getTask(taskId);
       if (!updated) throw notFound(`Task ${taskId} not found after retry`);

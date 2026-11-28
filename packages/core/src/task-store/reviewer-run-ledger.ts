@@ -53,6 +53,38 @@ export function isOperatorEpochClosedReviewerRun(row: {
     && (row.failureReasons ?? []).some((reason) => reason.startsWith(REVIEWER_RUN_OPERATOR_EPOCH_REASON_PREFIX));
 }
 
+/*
+FNXC:ReviewDispatchBudgetEpoch 2026-11-28-13:50 (RUFU-532):
+The second author of an epoch close: the dispatcher itself, granting its one bounded revival of an exhausted
+budget (RUFU-532 step 2). Kept a SEPARATE prefix from the operator's because the two facts are not
+interchangeable to an operator reading the card — one says "a human withdrew the evidence", the other says
+"the engine spent its single automatic second chance" — and the revival must be auditable as the engine's own
+action. A close is a close for the budget, which is why `isEpochClosedReviewerRun` accepts exactly these two
+prefixes and nothing else: inventing a third prefix must never buy a discount on `maxAttempts`.
+*/
+export const REVIEWER_RUN_BUDGET_REVIVAL_REASON_PREFIX = "review-budget-revival:";
+
+/** Whether an invalidated attempt was retired by the dispatcher's own bounded budget revival. */
+export function isBudgetRevivalReviewerRun(row: {
+  failureReasons?: string[] | null;
+  invalidatedAt?: string | null;
+}): boolean {
+  return row.invalidatedAt != null
+    && (row.failureReasons ?? []).some((reason) => reason.startsWith(REVIEWER_RUN_BUDGET_REVIVAL_REASON_PREFIX));
+}
+
+/**
+ * Whether an invalidated attempt belongs to an EPOCH the board has withdrawn, rather than to the epoch now open.
+ * This is the closed list of the two authors above; `dispatch()`'s unreasoned supersession is deliberately NOT
+ * in it, so the anti-loop budget keeps spending on every ordinary re-dispatch.
+ */
+export function isEpochClosedReviewerRun(row: {
+  failureReasons?: string[] | null;
+  invalidatedAt?: string | null;
+}): boolean {
+  return isOperatorEpochClosedReviewerRun(row) || isBudgetRevivalReviewerRun(row);
+}
+
 /** Whether a closed attempt was orphaned by the process rather than judged by a reviewer. */
 export function isEngineLossReviewerRun(row: { failureReasons?: string[] | null }): boolean {
   return (row.failureReasons ?? []).some((reason) => reason.startsWith(REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX));

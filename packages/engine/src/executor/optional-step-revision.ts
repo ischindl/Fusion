@@ -72,6 +72,20 @@ marker for the same revision key belong to the closed episode.
 */
 export const OPTIONAL_STEP_REVISION_RESET_MARKER = "Workflow revision ledger reset:";
 
+/*
+FNXC:ReviewDispatchBudgetEpoch 2026-11-28-13:52 (RUFU-532):
+The review dispatch attempt budget is accounted in the same append-only History the FN-1711 step-revision budget
+uses, under its OWN key. Two facts make the key the whole design: `countOptionalStepRevisionAttempts` matches keys
+exactly, so the graph lane's `code-review` ledger and this one cannot open or close each other's epoch (RUFU-381's
+polarity guard); and the counter reads `task.log`, which is what lets an operator's Retry re-arm the automatic
+revival by appending a reset marker instead of rewriting history.
+
+The key is deliberately NOT `optionalStepRevisionKey(nodeId, stepName)`-derived: a step-derived key would collide
+with the executor's own revision ledger for the same gate, and the two budgets have different owners, limits and
+meaning.
+*/
+export const REVIEW_DISPATCH_BUDGET_KEY = "review-dispatch-budget";
+
 export function optionalStepRevisionResetOutcome(key: string): string {
   return `${OPTIONAL_STEP_REVISION_RESET_MARKER} ${key}`;
 }

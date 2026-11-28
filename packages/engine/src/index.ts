@@ -276,6 +276,7 @@ export { TriageProcessor, type TriageProcessorOptions } from "./triage.js";
 export {
   optionalStepRevisionResetOutcome,
   OPTIONAL_STEP_REVISION_RESET_MARKER,
+  REVIEW_DISPATCH_BUDGET_KEY,
 } from "./executor/optional-step-revision.js";
 export { TaskExecutor, type TaskExecutorOptions } from "./executor.js";
 export {

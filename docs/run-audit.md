@@ -502,6 +502,55 @@ access can read is exactly the leakage rule this event honors. Like RUFU-279's `
 `runtime:heap-ceiling`, the event is declared in the engine's `DatabaseMutationType` but deliberately outside the
 curated delivery-pipeline catalogue table above, which `run-audit-catalogue.test.ts` locks table-for-table.
 
+## Review attempt-budget epoch decisions (RUFU-532)
+
+`task:review-dispatch-budget-revived` and `task:review-dispatch-budget-exhausted` record the two decisions
+`ReviewDispatchSweep` makes when a card's reviewer-attempt ledger (`project.task_reviewer_runs`) reaches
+`maxAttempts` while the card still holds no review verdict. Before RUFU-532 step 2 the exhausted state was the
+engine's own dead end: the only code able to retire ledger rows was `dispatch()`'s supersession, which a parked
+card can never satisfy, and the sole trace was a `log.warn` on a bucket-change edge — so a card sat in the review
+lane for hours with no reviewer, no badge, no owner and no evidence it had ever been refused.
+
+Both rows come from one recorder (`packages/engine/src/scheduling/review-budget-revival-audit.ts`) and one rule:
+**a row exists only where a card-level fact was written.**
+
+- `revived` follows an accepted epoch close. The rate is bounded by the state change itself — after the close the
+  card is no longer `parked`, so the arm is not reached again.
+- `exhausted` follows a `logEntryOnce` write that actually landed (RUFU-382's marker-proves-emission rule). The
+  arm is reached on every 15 s tick for a card that stays parked, so a row keyed on the refusal alone would be
+  one row per tick; a deduplicated (unwritten) History line emits no row.
+
+Metadata is ids/counts/fixed enums only: `outcome` (`revived`/`exhausted`), `attempt`, `limit`,
+`retiredRunCount`, and `failureKind` from the newest non-retired attempt's first reason prefix
+(`dispatch-failed`/`engine-lost`/`lane-declined`/`unknown`) as **attribution only** — the latter two classes are
+exempt from the budget (RUFU-559, RUFU-682), so their presence describes the card's history, not why it is
+parked. No reason prose, no reviewer text, no paths and no attempt ids enter the row. The recorder takes the
+awaited outcome seam for the reason `review-dispatch-decline-audit.ts` documents: since RUFU-453 an accepted void
+emit is not yet a durable row, and this record's whole value is being queryable after the fact.
+
+The card-side half is deliberately not run-audit: `logEntryOnce` writes the exhausted sentence on the card naming
+both sanctioned exits (Retry — which closes the epoch and re-arms the automatic bound — and the FN-7720 audited
+review bypass), because no board surface reads run-audit. `task.stallReason` is not set: RUFU-559's stranded-runs
+row and the review-stall notification already own alerting for a review-lane wait.
+
+```sql
+-- Which cards has the engine handed a second chance, and how many attempts did that retire?
+select task_id, min(timestamp) as first_revival, count(*)
+  from project.run_audit_events
+ where mutation_type = 'task:review-dispatch-budget-revived'
+ group by task_id order by min(timestamp) desc;
+
+-- Which cards are now waiting on an operator, and for how long?
+select task_id, timestamp, metadata->>'attempt' as attempt, metadata->>'failureKind' as failure_kind
+  from project.run_audit_events
+ where mutation_type = 'task:review-dispatch-budget-exhausted'
+ order by timestamp desc limit 50;
+```
+
+Like `task:review-verdict-recorded`, RUFU-279's `memory:*` trio and RUFU-462's `runtime:heap-ceiling`, both
+events are declared in the engine's `DatabaseMutationType` and deliberately sit outside the curated
+delivery-pipeline catalogue table above, which `run-audit-catalogue.test.ts` locks table-for-table.
+
 ## Review-lane decline attribution (RUFU-478)
 
 `task:review-dispatch-declined` records the one review-lane state an operator could previously read only in a

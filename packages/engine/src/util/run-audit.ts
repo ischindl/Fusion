@@ -845,6 +845,20 @@ export type DatabaseMutationType =
   */
   | "task:review-dispatch-declined"
   /*
+  FNXC:ReviewDispatchBudgetEpoch 2026-11-28-14:20 (RUFU-532 step 2):
+  The two decisions `ReviewDispatchSweep` makes when a card's reviewer-attempt ledger is spent while the card
+  still holds no verdict: the one bounded automatic epoch close (`-revived`) and the terminal refusal that follows
+  once it is spent (`-exhausted`). Before them the exhausted state left no durable trace but a `log.warn`, while
+  the park itself was unescapable — the only retire path was `dispatch()`'s supersession, unreachable from a
+  parked card.
+
+  Declared OUTSIDE the curated delivery-pipeline catalogue (the placement RUFU-478's `task:review-dispatch-declined`
+  immediately above also uses); documented as prose in `docs/run-audit.md`, because the catalogue's parity test
+  requires a docs TABLE row per catalogued event and these are review-lane diagnostics, not delivery telemetry.
+  */
+  | "task:review-dispatch-budget-revived"
+  | "task:review-dispatch-budget-exhausted"
+  /*
   FNXC:WorkflowStepTimeoutLane 2026-11-19-05:38 (RUFU-684):
   `task:workflow-step-timeout` is written once per PROMPT-MODE workflow-step session attempt that ran out
   of its per-attempt budget — the moment the engine disposes that session. Before it existed the class was
