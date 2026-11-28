@@ -674,32 +674,6 @@ export async function acquireTaskWorktree(opts: AcquireTaskWorktreeOptions): Pro
 
   /*
    * FNXC:WorktreePointerState 2026-11-19-08:30 (RUFU-1054):
-   * THE ACQUISITION LANE REPAIRS THE POINTER DURABLY, IT NO LONGER ONLY TOLERATES IT.
-   *
-   * `project.tasks.worktree` is a cache of where a checkout lives. Two executor seams already noticed a
-   * dead one — `prepare-graph-node-execution.ts` and `run-graph-custom-node.ts` both build
-   * `{ ...live, worktree: undefined, sessionFile: undefined }` for the duration of one dispatch and append
-   * a History line — and because neither ever wrote the row, the column stayed wrong forever: RUFU-243's
-   * card re-announced the same missing directory on every dispatch while the dashboard, the cleanup
-   * ledger, and every `hasWorktree` reader kept describing a path with nothing behind it. This is the one
-   * place that sees the pointer AND has git's answer, so this is where the durable clear belongs.
-   *
-   * Bounding rules, all three load-bearing:
-   * - The gate is `!existsSync(recorded)`, which is state B's own precondition (`stale-pointer` is only
-   *   ever the directory-absent shape). A pointer whose directory exists is never classified, so a warm
-   *   state-A dispatch of a healthy card pays ZERO extra `git worktree list --porcelain` — the read budget
-   *   this card was filed with, and the reason the facts collector is lazy rather than a resolved argument.
-   * - Only `stale-pointer` writes. `unclaimed-live-tree` is left to `reconcileTaskWorktreeMetadata`'s rebind
-   *   arm (two writers of one adopted path is how a repair becomes a race) and every `unknown` refusal —
-   *   `registry-unreadable` above all — repairs nothing. `consistent` and `unknown` reach the reservation
-   *   exactly as they did before this code existed.
-   * - The write is `{ worktree: null }` and nothing else: never `branch`, never `sessionFile`, never a
-   *   column move, never a counter. The arm at the non-pinned resume classification below is deliberately
-   *   NOT reused for this: it clears `branch` too, which strands a ref git still holds. `branch` says where
-   *   the work is; the pointer only says where a checkout is.
-   */
-  /*
-   * FNXC:WorktreePointerState 2026-11-19-08:30 (RUFU-1054):
    * THE ACQUISITION LANE REPAIRS THE POINTER DURABLY; IT NO LONGER ONLY TOLERATES IT.
    *
    * `project.tasks.worktree` is a cache of where a checkout lives. Two executor seams already noticed a dead
@@ -718,7 +692,8 @@ export async function acquireTaskWorktree(opts: AcquireTaskWorktreeOptions): Pro
    *   was filed with, and the reason the shared facts collector is lazy rather than a resolved argument.
    * - Only `stale-pointer` writes. `unclaimed-live-tree` is left to `reconcileTaskWorktreeMetadata`'s rebind
    *   arm (two writers of one adopted path is how a repair becomes a race) and every `unknown` refusal —
-   *   `registry-unreadable` above all — repairs nothing.
+   *   `registry-unreadable` above all — repairs nothing. A `consistent` verdict and every `unknown` refusal
+   *   reach the reservation exactly as they did before this code existed.
    * - The write is `{ worktree: null }` and nothing else: never `branch`, never `sessionFile`, never a
    *   counter, never a column move. The non-pinned resume arm below is deliberately NOT reused for this — it
    *   clears `branch` too, which strands a ref git still holds. `branch` says where the work is; the pointer
@@ -731,6 +706,12 @@ export async function acquireTaskWorktree(opts: AcquireTaskWorktreeOptions): Pro
    * write the live row refused. An un-persisted repair deliberately does NOT steer this dispatch either: a
    * lane that diverges from the row it read while another writer is still moving that row is how a metadata
    * repair becomes a race, so the card keeps behaving exactly as it did before this code existed.
+   *
+   * FNXC:WorktreePointerState 2026-11-28-03:20 (RUFU-1111):
+   * RUFU-1054 authored this explanation twice in one commit — two near-identical blocks stacked above the
+   * one function they document — so every future correction had to be written twice and the shorter copy
+   * would silently rot. Collapsed into this block, the superset; the single fact the deleted copy carried
+   * alone is now the closing sentence of rule two.
    */
   const reconcileStaleWorktreePointer = async (recorded: string | null): Promise<string | null> => {
     if (!recorded) return null;

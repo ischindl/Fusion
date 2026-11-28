@@ -1450,8 +1450,15 @@ export type DatabaseMutationType =
   { taskId, column, state, outcome, passCount }, where `state` is the classifier verdict that decided the
   pass and `outcome` is `repaired`. The dead path, the branch name, the tip sha and any error sentence are
   deliberately absent: this field's whole history is lanes that trusted a stored string about a path, so the
-  row that reports the repair must not carry one. Deliberately outside the curated delivery-pipeline
-  catalogue, documented as prose in `docs/run-audit.md`.
+  row that reports the repair must not carry one. This event and its `task:reconcile-worktree-pointer-no-action`
+  sibling are BOTH catalogued - listed in `DELIVERY_PIPELINE_RUN_AUDIT_EVENTS_LITERALS`, given a note in
+  `DELIVERY_PIPELINE_RUN_AUDIT_EVENT_NOTES`, and tabled one row each in `docs/run-audit.md` - beneath the
+  table-for-table lock-step of `run-audit-catalogue.test.ts`, so this comment may never claim an exclusion
+  that shipped gate has already disproved.
+
+  FNXC:WorktreePointerState 2026-11-28-03:15 (RUFU-1111):
+  This block's closing claim used to place the pair outside the curated catalogue, which RUFU-1054's own
+  catalogue step had already made untrue. Keep the wording above matching the table it names.
   */
   | "task:reconcile-worktree-pointer"
   /**
