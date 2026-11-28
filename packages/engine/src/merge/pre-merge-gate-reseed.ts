@@ -17,8 +17,9 @@ latest row failed with NO authored verdict is a plumbing death (crashed session,
 rewrite, FN-279 stripped approval), not a reviewer REVISE; the merge door still refuses it — this
 lane only guarantees it gets a fresh real run instead of terminalizing as a deadlock park. The
 earliest seedable gate in IR order wins, so a genuinely-missing gate keeps precedence over a later
-verdict-less one. Remaining guards (RUFU-391 widened exactly two of them): operator-held cards
-excluded, idle-only seeding (an active continuation never gets doubled), and the RUFU-276 bounded-rerun
+verdict-less one. Remaining guards (the `NoVerdictStallParkAdmission` change in `36a88363e2` +
+`65b0dec011` widened exactly two of them): operator-held cards excluded, idle-only seeding (an active
+continuation never gets doubled), and the RUFU-276 bounded-rerun
 budget. Content kind and workspace membership are NO LONGER guards here — see
 FNXC:NoVerdictWorkspaceSeed below for why this seed never needed them.
 A verdict-less target consumes a per-(task, gate) rerun budget counted from fixed-marker task-log

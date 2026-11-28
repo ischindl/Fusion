@@ -21,12 +21,21 @@ Three rules make this module worth its existence, and each one is a refusal of a
    OWN named cause (`ci-repository-unresolved`, a `skipped` + `notRunReason` row) and says plainly that the
    run was not searched for. It never claims "no run exists" — that sentence is a FALSE negative about
    someone else's repository — and it never writes `passed`, which would let the gate's approval semantics
-   (and RUFU-391's re-seed of verdict-less gates) operate on a review that never happened.
+   (and the verdict-less-gate re-seed of `NoVerdictStallParkAdmission`, delivered by `36a88363e2` +
+   `65b0dec011`) operate on a review that never happened.
 3. A CONFIGURED REPOSITORY IS NOT A PUBLISH PERMISSION. The slug tells the gate where to LOOK. Publishing
    stays with the configured publishing remotes; the canonical upstream stays a read-only evidence source
    and creating a pull request there is never a remedy for this refusal.
 
 Core owns the rule; the engine owns the reading of git configuration, because core never shells out.
+
+FNXC:CommitOwnership 2026-11-28-04:41 (RUFU-1115):
+The verdict-less-gate re-seed named in rule 2 belongs to the delivering commits `36a88363e2` +
+`65b0dec011` and to the invariant `NoVerdictStallParkAdmission` — not to a card. RUFU-394 measured that
+the card id an earlier revision of this comment printed was stamped 2h46m BEFORE that card's row existed,
+and that the card which eventually received the id specifies project-default workflow editing and owns
+none of this behavior. The commit pair is therefore the carrier for the rule cited above; `AGENTS.md`
+cites the same pair.
 */
 
 /** Project setting that names the CI-evidence repository. Declared on `ProjectSettings.postMergeCiRepo`. */

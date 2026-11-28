@@ -209,8 +209,9 @@ a verdict, and the row was rewritten to `skipped` with no verdict, no `bypassedB
 and no `remediationArchivedAt`. Every witness then refused it, each for its own good reason: the
 RUFU-217 re-run predicate requires `status === "failed"`, the FN-8492 sweep rewrites only `pending`,
 the FN-9243 / RUFU-276 seed lane requires a gate with ZERO rows, FN-295 requires an archive stamp,
-RUFU-391 requires an existing park, and RUFU-375's not-run honour requires an honest reason. The merge
-door still refused (`state: "not-approved"`, verified), so the card was blocked and ownerless at once.
+the `NoVerdictStallParkAdmission` change (`36a88363e2` + `65b0dec011`) requires an existing park, and
+RUFU-375's not-run honour requires an honest reason. The merge door still refused
+(`state: "not-approved"`, verified), so the card was blocked and ownerless at once.
 
 Each exclusion below names the lane that owns the row instead — this predicate is a LAST resort, and
 an exclusion list is the only shape that cannot steal another lane's row:
@@ -238,6 +239,15 @@ the carrier cannot resolve to approval where it matters — it only suppressed t
 verdict-less-ness. A waiver the deciding path cannot validate must not become permanent silence, and
 re-running the gate is the non-laundering resolution: it asks for a real verdict instead of merging
 unreviewed content.
+
+FNXC:CommitOwnership 2026-11-28-04:41 (RUFU-1115):
+The lane named in the census above as the one that "requires an existing park" is the invariant
+`NoVerdictStallParkAdmission`, owned by the delivering commits `36a88363e2` + `65b0dec011` — not by a
+card. RUFU-394 measured that the card id an earlier revision of this sentence printed was stamped 2h46m
+BEFORE that card's row existed, and the card which eventually received the id specifies project-default
+workflow editing and owns none of this behavior. The commits are that lane's carrier; every other lane
+name in the same sentence (`RUFU-217`, `FN-8492`, `FN-9243`/`RUFU-276`, `FN-295`, `RUFU-375`) is genuine
+and stays.
 */
 export function isVerdictLessSkippedOwedVerdictRow(
   result: Pick<

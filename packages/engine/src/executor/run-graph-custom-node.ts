@@ -743,8 +743,9 @@ export async function runGraphCustomNode(
 
     An unresolved repository is recorded as a `skipped` result carrying its OWN not-run cause, following the
     `repository-context-unresolved` guard above: never `passed` (that would hand approval semantics, and
-    RUFU-391's re-seed of verdict-less gates, to a review that never happened) and never a `REVISE`, which is
-    a verdict about the delivery. The row and the refusal text state that no run was searched for.
+    the verdict-less-gate re-seed of `NoVerdictStallParkAdmission` (`36a88363e2` + `65b0dec011`), to a
+    review that never happened) and never a `REVISE`, which is a verdict about the delivery. The row and
+    the refusal text state that no run was searched for.
 
     FNXC:PostMergeCiRepository 2026-10-11-02:20 (RUFU-375):
     The TRIGGER is the token in the text being dispatched, not the `requiresCiRepository` config flag. The flag
@@ -755,6 +756,14 @@ export async function runGraphCustomNode(
     GitHub CI, which is the fail-closed-on-the-wrong-question shape RUFU-430 forbids. Reading the token instead
     also closes the leak in the other direction: any node whose text carries the token gets it filled or
     refused, so a raw `{{ciRepo}}` can never reach a model.
+
+    FNXC:CommitOwnership 2026-11-28-04:41 (RUFU-1115):
+    The verdict-less-gate re-seed cited above is owned by the delivering commits `36a88363e2` +
+    `65b0dec011` and by the invariant `NoVerdictStallParkAdmission` — not by a card. RUFU-394 measured
+    that the card id an earlier revision of this comment printed was stamped 2h46m BEFORE that card's row
+    existed, and the card that eventually received the id specifies project-default workflow editing and
+    owns none of this behavior. The commit pair is the carrier for the rule cited here, as `AGENTS.md`
+    records.
     */
     if (prompt.includes(POST_MERGE_CI_REPOSITORY_PLACEHOLDER)) {
       const ciRepository = resolvePostMergeCiRepository(settings);
