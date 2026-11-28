@@ -126,6 +126,7 @@ import { extractAdvisorAssistantText } from "./overseer/overseer-advise-tool.js"
 import { createResolvedAgentSession } from "./agents/agent-session-helpers.js";
 import type { PrNodeGithubOps } from "./merge/pr-nodes.js";
 /* FNXC:PlannerOversight 2026-10-05-08:52 (merge origin/main): upstream deleted this import with its own containment call site, but this fork's FN-429 refusal handling still calls the helper at the stranded-recovery seam. Re-added deliberately; see the FN-9359 ∪ FN-429 union below. */
+/* FNXC:PlannerRecoveryResume 2026-11-18-01:40 (RUFU-563): a later sync from the same upstream met the paired deletion of upstream's pin-seed block and REFUSED it at the seam — read `FNXC:PlannerRecoveryResume` in `retryStep` before re-applying either half of that upstream change. This import is containment, not sync debris. */
 import { moveTaskToContainedBackwardTarget } from "./execution/lifecycle-move.js";
 /*
 FNXC:ExecutionReArm 2026-10-07-15:22 (RUFU-308 Step 3):
@@ -3002,6 +3003,53 @@ export class ProjectEngine {
           recovery. Every other refusal reason keeps FN-429 semantics: log one durable
           diagnostic per (taskId, stage, reason) and return false without consuming the
           attempt. A successful in-place resume falls through to the attempt-count emit.
+          */
+          /*
+          FNXC:PlannerRecoveryResume 2026-11-18-01:40 (RUFU-563 — deliberate refusal; do not re-port blind):
+          Upstream `8b4f2f7fac` rewrote this `status === "failed"` fence so that it ALSO seeds a runnable
+          continuation at the persisted pin (`task.workflowIrPinNodeId`, validated only against
+          `candidate.column === task.column`) via `store.seedWorkspaceCodeReviewContinuationIfIdle`, fenced on
+          `irHash` + `expectedWorkflowSelection` + `expectedTaskUpdatedAt`. The sync dropped that block. It
+          was re-measured at this HEAD against the shipped ladder and stays dropped. Full side-by-side with
+          its measurements: task document `decision` on RUFU-563.
+
+          WHY IT WAS REFUSED — three measured reasons, none a style preference:
+          1. It is not a new capability. The primitive is already ours and already has classified engine
+             callers (`merge/pre-merge-gate-reseed.ts` x2, `merge/workspace-review-reroute.ts`,
+             `merge/post-merge-gate-reseed.ts`, `merge/stale-content-review-reroute.ts`), each building the
+             same `computeWorkflowIrPin(ir, node.id).irHash` seed. The shape it looks like it fills — a
+             stranded workspace card whose review gate never ran — is owned by those lanes, and
+             `post-merge-gate-reseed.ts` refuses workspace cards on purpose: seeding a post-merge reviewer
+             onto a lane whose repos are already cleaned makes it re-acquire against a moved base and burn
+             the rerun budget (the SANE-507 loop). A fifth caller here competes with those owners for the ONE
+             active `kind:"task"` continuation rather than covering a new shape.
+          2. It cannot fire on the shape this seam exists for. Upstream gates the seed on
+             `status === "failed"`, while the stuck-session-disposal shape (RUFU-291) clears `status` before
+             anyone finds the card stranded — exactly what the re-arm block below was built to resume.
+          3. It drops both guards this fork has incidents for and upstream has none of: `hasStepWorkEvidence`
+             (re-entry requires measured work, not a persisted pointer) and the declared re-arm ceiling with
+             its terminal park (RUFU-1027 / RUFU-1028). Upstream resumes every pass with no evidence gate and
+             no budget.
+
+          The divergence is observable, not theoretical. `__tests__/planner-retry-step-contained-recovery.test.ts`
+          asserts that a card whose workflow declares no executable step owner stays a plain refusal with
+          `attemptExecutionRearm` never called; upstream's pin-based seed passes that same card and returns
+          `true`. That test is the ratchet: if it starts failing, this refusal was reversed and owes a fresh
+          argument, not a silent accept.
+
+          REOPEN ONLY IF one of these is observed: (a) a stranded card whose pin names a node that is neither
+          an executable step owner nor a pre-/post-merge or workspace/stale-content review gate, so no owner
+          above can reach it; (b) a WIP-lane `failed` card whose `workflowIrPinNodeId` is provably correct
+          while `resolveStepExecuteOwner` refuses, making graph-derived node authority the blocker rather than
+          the safety; (c) `hasStepWorkEvidence` shown to block a card with real unmerged work its probes
+          cannot see — the fix then is a wider evidence predicate inside the budget, not a bypass; (d) a
+          stranded card leased to a live durable agent that is not yet an in-process session needs recovery
+          here — the fix is an additive `hasFreshCheckoutLease`-style fence on the re-arm.
+
+          Cost of refusing, honoured: the `moveTaskToContainedBackwardTarget` import and its call site above
+          are load-bearing containment, not sync debris. Lifecycle containment has no other mover at this
+          seam, and upstream's zero references to it are a call-site deletion in a module that still exists in
+          their tree — an absence, not a design.
           */
           let resumedInPlace = false;
           if ("reason" in contained && contained.reason === "in-place-recovery"
