@@ -36,6 +36,15 @@ const TASK_ID = "RUFU-307";
 
 /** The incident, mid-word: `agent <U+521B><U+5EFA>uje proces` — the "-uje" ending survives the replacement. */
 const DIRTY = "agent \u521B\u5EFAuje proces";
+/*
+FNXC:AgentTextCharset 2026-11-27-22:28 (RUFU-1095):
+The measured RUFU-1093 History line carried these two Han code points in the task-log `outcome` field while
+the same call's `message` was guarded, so this fixture is the field that was missing a guard. Kept distinct
+from DIRTY so a green run proves the `outcome` path was exercised, not the `message` path re-labelled.
+Offenders stay `\uXXXX` escapes for the same reason as DIRTY: the repository gate refuses a raw non-Latin
+letter in a tracked file, and an escape still builds the real character at runtime.
+*/
+const DIRTY_OUTCOME = "agent \u5165\u53E3uje proces";
 /**
  * A legitimate Slovak sentence carrying the whole allowed diacritic set. It deliberately uses ONLY the 18
  * allowed lowercase and 18 allowed uppercase letters: an earlier draft of this fixture ended in `Ř`, which is
@@ -190,6 +199,105 @@ describe("RUFU-307 agent text charset guard (engine surfaces)", () => {
         const result = await build(store).execute("c", { message: CLEAN } as never);
         expect(logEntry).toHaveBeenCalledTimes(1);
         expect(result.isError).not.toBe(true);
+      });
+
+      /*
+      FNXC:AgentTextCharset 2026-11-27-22:28 (RUFU-1095):
+      RUFU-307's own Surface Enumeration mandated the task-log write under this guard, but only `message` was
+      wired, so the symptom reproduced on the field beside it: the same sentence was refused in `message` and
+      persisted in `outcome`. Every case below therefore drives the `outcome` field specifically, on BOTH
+      factories, and the positive controls keep the optional-field contract (omitted, empty, and clean values
+      reach `logEntry` byte-identically) from being repaired by accident.
+      */
+      it(`${label}: refuses a dirty outcome on a clean message and calls logEntry zero times`, async () => {
+        const logEntry = vi.fn(async () => {});
+        const store = { logEntry } as unknown as TaskStore;
+        const result = await build(store).execute("c", { message: CLEAN, outcome: DIRTY_OUTCOME } as never);
+        expectCharsetRefusal(result, ["U+5165", "U+53E3"]);
+        expect(text(result)).toMatch(/^ERROR: Agent text rejected: field "outcome"/);
+        // The rewrite lesson names code points, never the raw glyph it refuses.
+        expect(text(result)).not.toContain("\u5165");
+        expect(text(result)).not.toContain("\u53E3");
+        expect(result.isError).toBe(true);
+        expect(logEntry).not.toHaveBeenCalled();
+      });
+
+      it(`${label}: reports repeated outcome offenders as distinct code points, not one per occurrence`, async () => {
+        const logEntry = vi.fn(async () => {});
+        const store = { logEntry } as unknown as TaskStore;
+        const result = await build(store).execute("c", {
+          message: CLEAN,
+          outcome: "\u5165\u53E3\u5165\u53E3",
+        } as never);
+        // Dedupe is per code point; the sentence always carries the total it counted.
+        expect(text(result)).toContain("2 disallowed code point(s)");
+        expectCharsetRefusal(result, ["U+5165", "U+53E3"]);
+        expect(logEntry).not.toHaveBeenCalled();
+      });
+
+      it(`${label}: names message when both fields are dirty, keeping the declared field order`, async () => {
+        const logEntry = vi.fn(async () => {});
+        const store = { logEntry } as unknown as TaskStore;
+        const result = await build(store).execute("c", { message: DIRTY, outcome: DIRTY_OUTCOME } as never);
+        expect(text(result)).toMatch(/^ERROR: Agent text rejected: field "message"/);
+        expect(logEntry).not.toHaveBeenCalled();
+      });
+
+      it(`${label}: the write-target refusal still wins over a dirty outcome`, async () => {
+        const logEntry = vi.fn(async () => {});
+        const store = { logEntry } as unknown as TaskStore;
+        // A card id made only of whitespace is refused by target resolution; the charset check runs after it,
+        // so a caller never learns code points about a card it was not allowed to touch.
+        const result = await build(store).execute("c", {
+          message: CLEAN,
+          outcome: DIRTY_OUTCOME,
+          task_id: "   ",
+        } as never);
+        expect(result.details).toMatchObject({ writeTarget: "refused" });
+        expect(text(result)).not.toContain("Agent text rejected");
+        expect(logEntry).not.toHaveBeenCalled();
+      });
+
+      it(`${label}: a dirty outcome is answered as a tool result, never an exception escaping execute`, async () => {
+        const logEntry = vi.fn(async () => {});
+        const store = { logEntry } as unknown as TaskStore;
+        const outcome = await Promise.resolve(
+          build(store).execute("c", { message: CLEAN, outcome: DIRTY_OUTCOME } as never),
+        ).catch((error: unknown) => {
+          throw new Error(`refused to escape execute: ${error instanceof Error ? error.message : String(error)}`);
+        });
+        expect(outcome.isError).toBe(true);
+        expect(logEntry).not.toHaveBeenCalled();
+      });
+
+      it(`${label}: logs a clean Slovak outcome byte-identically`, async () => {
+        const logEntry = vi.fn(async () => {});
+        const store = { logEntry } as unknown as TaskStore;
+        const result = await build(store).execute("c", {
+          message: "Zapisujem priebeh.",
+          outcome: CLEAN,
+        } as never);
+        expect(logEntry).toHaveBeenCalledTimes(1);
+        // Positions 0-2 are the guarded fields; position 3 is this factory's own run-context tail, which the
+        // run-context variant passes even when the caller gave it none.
+        expect(logEntry.mock.calls[0]?.slice(0, 3)).toEqual([TASK_ID, "Zapisujem priebeh.", CLEAN]);
+        expect(result.isError).not.toBe(true);
+      });
+
+      it(`${label}: an omitted outcome still persists as undefined`, async () => {
+        const logEntry = vi.fn(async () => {});
+        const store = { logEntry } as unknown as TaskStore;
+        await build(store).execute("c", { message: "Poznamka bez vysledku." } as never);
+        expect(logEntry).toHaveBeenCalledTimes(1);
+        expect(logEntry.mock.calls[0]?.[2]).toBeUndefined();
+      });
+
+      it(`${label}: an empty-string outcome is not a charset violation and persists unchanged`, async () => {
+        const logEntry = vi.fn(async () => {});
+        const store = { logEntry } as unknown as TaskStore;
+        await build(store).execute("c", { message: "Poznamka.", outcome: "" } as never);
+        expect(logEntry).toHaveBeenCalledTimes(1);
+        expect(logEntry.mock.calls[0]?.slice(0, 3)).toEqual([TASK_ID, "Poznamka.", ""]);
       });
     }
   });

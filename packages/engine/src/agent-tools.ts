@@ -2441,9 +2441,22 @@ export function createTaskLogTool(store: TaskStore, taskId: string): ToolDefinit
       leak a code-point lesson about a card the caller was never allowed to touch) and before `logEntry`, so
       a refused entry persists nothing. Agent-authored text is the guarded class; engine-internal log lines
       are machinery and stay unguarded by design.
+
+      FNXC:AgentTextCharset 2026-11-27-22:28 (RUFU-1095): RUFU-307 wired the guard onto `message` only, so
+      one write carried two operator-visible fields and policed one of them — measured live 2026-11-18,
+      `outcome` reached the History line of RUFU-1093 carrying U+5165/U+53E3 while the identical string in
+      `message` on the same call was refused. The invariant is per-FIELD-of-one-write: both agent-authored
+      fields of a task-log entry go through this seam, in declared order, first refusal winning, so a
+      both-dirty call still answers with `message` and keeps the wording every existing pin asserts.
+      `outcome` is optional, and the seam's emptiness rule makes `undefined` and "" non-violations, so an
+      omitted result reaches `logEntry` byte-identically — never coerced or trimmed here. Refusal stays a
+      tool result (session survives, agent rewrites and retries) and never a card failure, pause or replan;
+      already-stored History lines are never rewritten, that repair is the operator's call.
       */
-      const charsetRefusal = agentTextRefusal("message", params.message);
-      if (charsetRefusal) return charsetRefusal;
+      for (const [field, value] of [["message", params.message], ["outcome", params.outcome]] as const) {
+        const refusal = agentTextRefusal(field, value);
+        if (refusal) return refusal;
+      }
 
       await store.logEntry(target.taskId, params.message, params.outcome);
 
@@ -2476,11 +2489,24 @@ export function createTaskLogToolWithContext(store: TaskStore, taskId: string, r
       // the run context still attributes the write to this session's run, which is the writer's identity.
       const target = resolveWriteTarget(taskId, params, { toolName: "fn_task_log", disposition: "honours" });
       if (!target.ok) return writeTargetErrorResult(target.refusal);
-      // FNXC:AgentTextCharset 2026-11-04-12:08 (RUFU-307): the mounted variant needs the same guard as its
-      // sibling — `shared-worker-tools.ts` puts THIS one in front of the executor, so guarding only the
-      // plain factory would leave the busiest writer of History lines unchecked.
-      const charsetRefusal = agentTextRefusal("message", params.message);
-      if (charsetRefusal) return charsetRefusal;
+      /*
+      FNXC:AgentTextCharset 2026-11-04-12:08 (RUFU-307): the mounted variant needs the same guard as its
+      sibling, so guarding only one factory would leave a lane of History writers unchecked.
+      (Corrected 2026-11-27, RUFU-1095: this note used to claim `shared-worker-tools.ts` mounts THIS variant.
+      It does not — `shared-worker-tools.ts` delegates to the plain `createTaskLogTool`, which
+      `executor/run-implementation.ts` and `execution/step-session-executor.ts` put in front of the executor
+      and step sessions. This factory is mounted by `agent-heartbeat.ts` for permanent-agent heartbeat runs.)
+
+      FNXC:AgentTextCharset 2026-11-27-22:28 (RUFU-1095): the heartbeat copy guards both agent-authored fields
+      of the entry exactly as the plain factory does — `outcome` renders in the same History line the operator
+      reads, so a guard on `message` alone left the heartbeat lane's result text unguarded. Same seam, same
+      sentence, same order (message first), refusal after target resolution and before `logEntry`; the refusal
+      is tool feedback, never a lifecycle failure, and stored lines are not rewritten.
+      */
+      for (const [field, value] of [["message", params.message], ["outcome", params.outcome]] as const) {
+        const refusal = agentTextRefusal(field, value);
+        if (refusal) return refusal;
+      }
 
       await store.logEntry(target.taskId, params.message, params.outcome, runContext);
 
