@@ -150,7 +150,15 @@ not "highest upstream number", and a number naming two migrations remains the on
  * `packages/core/src/__tests__/postgres/schema-applier.test.ts` was already STALE on main, asserting
  * "0096" against a ceiling of "0097" left behind by RUFU-433, which bumped the ceiling and updated
  * only `artifact-retraction.test.ts`. This commit moves it to "0098", which repairs that drift. */
-export const SCHEMA_BASELINE_VERSION = "0098";
+/* FNXC:PlanReviewReplanCap 2026-11-28-10:12 (RUFU-850 AC2): the ceiling follows the highest bundled file
+ * again (0099, the drop of `tasks.plan_review_replan_count`). Same rule as every note above — the
+ * stale-binary guard compares the DB's highest marker against Number(SCHEMA_BASELINE_VERSION), so a ceiling
+ * left at 0098 would make every boot read the database this binary just migrated as newer and log the
+ * warn-only stale-binary warning. Slot 0099 was free: no bundled file names it and no branch claims it,
+ * and slot numbers are never reused. Rollback note, because a DROP looks scarcer than it is: a build old
+ * enough to still select the column carries its own `postgres-health.ts` entry for it, so booting that
+ * older binary re-adds the column before its first read. */
+export const SCHEMA_BASELINE_VERSION = "0099";
 /** FNXC:SymbolLock 2026-07-20-10:00: upgrades need durable task declarations before admission resolves symbols. */
 export const TASK_DECLARED_SYMBOLS_VERSION = "0028";
 const INITIAL_SCHEMA_VERSION = "0000";
@@ -461,6 +469,18 @@ shape where the planner selects it (measured chosen at 0.25% project share, decl
 full truth, including the claim this index does NOT carry, is in the migration's own comment.
 */
 export const TASKS_LIST_READ_INDEX_VERSION = "0098";
+
+/*
+FNXC:PlanReviewReplanCap 2026-11-28-10:12 (RUFU-850 AC2):
+Drops `tasks.plan_review_replan_count` — a ceiling column that was persisted, serialized and reset but
+never incremented and never compared, so a card parked as "Plan Review replan cap exhausted" carried a
+badge of 0 while the live count it was supposedly bounded by read 9 or 10 (STAS-360 / STAS-357). The live
+budget is the revision-keyed ledger that `parkPlanReviewReplanCapExhausted` consumes. Explicit registration:
+an unwired `.sql` in `migrations/` silently never runs (`migration-wiring-integrity.test.ts`). The drop must
+land together with the removal of every reader, including BOTH explicit slim SELECT projections — a dropped
+column still named in a projection is a boot crash, not a cleanup.
+*/
+export const PLAN_REVIEW_REPLAN_COUNT_DROP_VERSION = "0099";
 
 export const FILE_SCOPE_LEASE_RELEASE_VERSION = "0089";
 
@@ -812,6 +832,8 @@ const GLOBAL_TASK_ID_CLAIM_MIGRATION_PATH = join(MIGRATIONS_DIR, "0096_rufu_320_
 const ARTIFACT_RETRACTION_MIGRATION_PATH = join(MIGRATIONS_DIR, "0097_rufu_433_artifact_retraction.sql");
 /* FNXC:TasksListReadIndex 2026-11-16-21:05 (RUFU-585): explicit registration; see TASKS_LIST_READ_INDEX_VERSION. */
 const TASKS_LIST_READ_INDEX_MIGRATION_PATH = join(MIGRATIONS_DIR, "0098_rufu_585_tasks_list_read_index.sql");
+/* FNXC:PlanReviewReplanCap 2026-11-28-10:12 (RUFU-850 AC2): explicit registration; see PLAN_REVIEW_REPLAN_COUNT_DROP_VERSION. */
+const PLAN_REVIEW_REPLAN_COUNT_DROP_MIGRATION_PATH = join(MIGRATIONS_DIR, "0099_rufu_850_drop_plan_review_replan_count.sql");
 
 /**
  * Ensure the migration bookkeeping table exists. Lives in the public schema so
@@ -979,6 +1001,7 @@ export async function applySchemaBaseline(
     const globalTaskIdClaimAlreadyApplied = applied.includes(GLOBAL_TASK_ID_CLAIM_VERSION);
     const artifactRetractionAlreadyApplied = applied.includes(ARTIFACT_RETRACTION_VERSION);
     const tasksListReadIndexAlreadyApplied = applied.includes(TASKS_LIST_READ_INDEX_VERSION);
+    const replanCapColumnDropAlreadyApplied = applied.includes(PLAN_REVIEW_REPLAN_COUNT_DROP_VERSION);
     assertBinaryNotOlderThanDatabase(applied);
     let schemaChanged = false;
 
@@ -2474,6 +2497,30 @@ export async function applySchemaBaseline(
       const migrationSql = await readFile(TASKS_LIST_READ_INDEX_MIGRATION_PATH, "utf8");
       await tx.execute(sql.raw(migrationSql));
       await tx.execute(sql`INSERT INTO public.${sql.identifier(MIGRATION_BOOKKEEPING_TABLE)} (version) VALUES (${TASKS_LIST_READ_INDEX_VERSION}) ON CONFLICT (version) DO NOTHING`);
+      schemaChanged = true;
+    }
+    /*
+    FNXC:PlanReviewReplanCap 2026-11-28-10:12 (RUFU-850 AC2):
+    Drift probe for the column drop, carrying the same two guards its 0095/0097/0098 neighbours carry: a
+    project whose relation does not exist reports the target state (`to_regclass IS NULL`) rather than
+    letting `ALTER TABLE ... DROP COLUMN` crash at analysis time with 42P01, and the probe — not the marker —
+    decides, so a database that recorded 0099 and still physically holds the column (a restored older
+    backup, or an older binary's `postgres-health.ts` self-heal re-adding it after a rollback) is repaired
+    instead of being trusted.
+    */
+    const replanCapColumnAlreadyDropped = ((await tx.execute(sql`
+      SELECT (
+        to_regclass('project.tasks') IS NULL
+        OR NOT EXISTS (
+          SELECT 1 FROM information_schema.columns
+           WHERE table_schema = 'project' AND table_name = 'tasks' AND column_name = 'plan_review_replan_count'
+        )
+      ) AS present
+    `)) as unknown as Array<{ present: boolean }>)[0]?.present === true;
+    if (!replanCapColumnDropAlreadyApplied || !replanCapColumnAlreadyDropped) {
+      const migrationSql = await readFile(PLAN_REVIEW_REPLAN_COUNT_DROP_MIGRATION_PATH, "utf8");
+      await tx.execute(sql.raw(migrationSql));
+      await tx.execute(sql`INSERT INTO public.${sql.identifier(MIGRATION_BOOKKEEPING_TABLE)} (version) VALUES (${PLAN_REVIEW_REPLAN_COUNT_DROP_VERSION}) ON CONFLICT (version) DO NOTHING`);
       schemaChanged = true;
     }
     return { applied: schemaChanged, pluginHooksRun: pluginHooks.length };

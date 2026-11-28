@@ -76,7 +76,6 @@ export interface TaskRow {
   executeRequeueLoopCount: number | null;
   executeRequeueLoopSignature: string | null;
   postReviewFixCount: number | null;
-  planReviewReplanCount: number | null;
   recoveryRetryCount: number | null;
   recoveryDisposition: string | null;
   sessionContentionHoldCount: number | null;
@@ -361,7 +360,6 @@ export const TASK_COLUMN_DESCRIPTORS: TaskColumnDescriptor[] = [
   defineTaskColumn("executeRequeueLoopCount", (task) => task.executeRequeueLoopCount ?? 0),
   defineTaskColumn("executeRequeueLoopSignature", (task) => task.executeRequeueLoopSignature ?? null),
   defineTaskColumn("postReviewFixCount", (task) => task.postReviewFixCount ?? 0),
-  defineTaskColumn("planReviewReplanCount", (task) => task.planReviewReplanCount ?? 0),
   defineTaskColumn("recoveryRetryCount", (task) => task.recoveryRetryCount ?? null),
   defineTaskColumn("recoveryDisposition", (task) => task.recoveryDisposition ?? null),
   defineTaskColumn("sessionContentionHoldCount", (task) => task.sessionContentionHoldCount ?? 0),

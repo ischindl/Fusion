@@ -178,10 +178,13 @@ export const EXPECTED_PROJECT_COLUMNS: ReadonlyArray<{ schema?: string; table: s
   // FNXC:WorkflowLifecycle 2026-07-12: FN-7863 execute self-requeue streak (merge port).
   { table: "tasks", column: "execute_requeue_loop_count", type: "integer" },
   { table: "tasks", column: "execute_requeue_loop_signature", type: "text" },
-  // FNXC:PlanReviewReplan 2026-07-13: bounded triage Plan Review REVISE replan counter.
-  // Additive column not present in the baseline snapshot, so existing embedded-PG
-  // databases must self-heal it via ALTER TABLE ADD COLUMN IF NOT EXISTS on boot.
-  { table: "tasks", column: "plan_review_replan_count", type: "integer" },
+  /*
+  FNXC:PlanReviewReplanCap 2026-11-28-10:12 (RUFU-850 AC2):
+  `plan_review_replan_count` is REMOVED from this self-heal list, and the removal is load-bearing, not
+  housekeeping: this table is how an older embedded-PG snapshot gets a missing column back, so leaving the
+  entry would have `ADD COLUMN IF NOT EXISTS` resurrect on the next boot the exact column migration 0099
+  dropped, and a resurrected column that no slim projection selects is a drift no reader can see.
+  */
   // FNXC:Lifecycle 2026-07-16-21:40: FN-8141 skip-bypass taint marker. Additive nullable
   // timestamp column absent from older embedded-PG snapshots, so it must self-heal via
   // ALTER TABLE ADD COLUMN IF NOT EXISTS on boot (CREATE TABLE IF NOT EXISTS never upgrades).

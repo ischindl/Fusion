@@ -153,7 +153,6 @@ export function buildResetTask(
     resumeLimboTipSha: undefined,
     resumeLimboStepSignature: undefined,
     postReviewFixCount: 0,
-    planReviewReplanCount: 0,
     recoveryRetryCount: undefined,
     sessionContentionHoldCount: 0,
     sessionContentionWaitReason: undefined,

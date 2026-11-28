@@ -127,7 +127,11 @@ describe("RUFU-585 page comparator and its index are one expression", () => {
     );
     expect(applier).toMatch(/applied\.includes\(TASKS_LIST_READ_INDEX_VERSION\)/);
     // The ceiling must move with the file, or every boot reads the database this binary just
-    // migrated as newer than the binary and logs the stale-binary warning.
-    expect(applier).toMatch(/export const SCHEMA_BASELINE_VERSION = "0098"/);
+    // migrated as newer than the binary and logs the stale-binary warning. Asserted as a FLOOR,
+    // not an equality: this file's contract is that 0098 is wired, and an exact ceiling here would
+    // be a second copy of the single equality `schema-applier.test.ts` owns — stale on every later
+    // migration (0099 proved it, RUFU-850).
+    const ceiling = /export const SCHEMA_BASELINE_VERSION = "(\d+)"/.exec(applier)?.[1];
+    expect(Number(ceiling)).toBeGreaterThanOrEqual(98);
   });
 });

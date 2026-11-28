@@ -2696,22 +2696,20 @@ export interface Task {
    *  Review defaults to unbounded recovery so ordinary REVISE feedback does not
    *  terminal-fail the task. */
   postReviewFixCount?: number;
-  /** LEGACY — persisted but NEVER WRITTEN. Do not read it as a live signal.
-   *
-   *  FNXC:PlanReviewReplan 2026-08-10-18:32:
-   *  This counted consecutive Plan Review REVISE replans for the out-of-graph triage gate
-   *  (`runPlanReviewBeforeExecution`), which U10/R4 deleted along with its `PLAN_REVIEW_GATE_REPLAN_CAP`
-   *  ceiling. The column survived the deletion; its writer did not. It is still serialized and still
-   *  cleared by the operator Retry reset (harmless, and dropping it would need a schema migration for
-   *  no behavioral gain), but it is permanently 0 and must not be used to decide anything.
-   *
-   *  The live owner is the graph: `requestPreMergeOptionalStepFix` budgets Plan Review replans off the
-   *  PERSISTED workflow-step results (`countPlanReviewRevisionAttempts`) rather than a task column, and
-   *  parks via `parkPlanReviewReplanCapExhausted` at either an explicit `planReviewMaxRevisions` /
-   *  node `maxRevisions` budget or, for the unbounded default, `PLAN_REVIEW_FEEDBACK_HISTORY_LIMIT`.
-   *  Distinct from `postReviewFixCount`, which is the aggregate observability counter for the same
-   *  graph remediation loop. */
-  planReviewReplanCount?: number;
+  /*
+  FNXC:PlanReviewReplanCap 2026-11-28-10:12 (RUFU-850 AC2):
+  `planReviewReplanCount` is DELETED from this type, and with it the column (migration 0099). It counted
+  consecutive Plan Review REVISE replans for the out-of-graph triage gate that U10/R4 deleted; the column
+  survived its writer, so it stayed permanently 0 while still being serialized and cleared by operator
+  Retry — a field that looks like a live safety ceiling and enforces nothing. A column a projection could
+  name again is a boot crash waiting for a stale build, which is why `legacy-tombstones.test.ts` now
+  ratchets the NAME, not just the old constant.
+
+  The live owner is the graph: `requestPreMergeOptionalStepFix` budgets Plan Review replans off the
+  PERSISTED workflow-step results (`countPlanReviewRevisionAttempts`) plus the revision-keyed log markers,
+  and parks through `parkPlanReviewReplanCapExhausted` — the only writer of
+  `awaitingApprovalReason: "plan-review-replan-cap"`. Distinct from `postReviewFixCount`, which is the
+  aggregate observability counter for the code-review remediation loop. */
   /** Number of bounded recovery retry attempts for transient executor/triage failures.
    *  Distinct from `mergeRetries` (merge-conflict-specific). Incremented by the
    *  recovery-policy module on each recoverable failure; cleared when work restarts

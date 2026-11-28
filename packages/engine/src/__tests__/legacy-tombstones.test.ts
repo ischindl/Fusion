@@ -112,6 +112,17 @@ const DELETED_SYMBOLS: Array<{ symbol: string; why: string }> = [
   proof-less authority over an operator hold.
   */
   { symbol: "plan-review-cap", why: "the ladder must not author the Plan Review cap hold; parkPlanReviewReplanCapExhausted parks it only after the ledger shows consumption" },
+  /*
+  FNXC:PlanReviewReplanCap 2026-11-28-10:12 (RUFU-850 AC2):
+  The dead ceiling column itself. Migration 0099 drops `tasks.plan_review_replan_count`; the field, both
+  explicit slim SELECT projections, the row type, the serializer, both reset paths, and the
+  `postgres-health.ts` self-heal entry are removed in the same commit. The NAME is ratcheted rather than
+  left to drift because a re-added field is not cosmetic here: a column no projection selects while a
+  stale build still selects it is a boot crash, and the last three months of this column's life prove a
+  persisted-but-unwritten counter reads as a live bound to everyone who sees it (STAS-360: badge 0 while
+  the live count read 9).
+  */
+  { symbol: "planReviewReplanCount", why: "persisted, serialized and reset but never incremented or compared; migration 0099 drops it and the graph's revision ledger owns the cap" },
   // In-session step reviewer (U10 pt2) — a second review authority inside the implementation session.
   { symbol: "createReviewStepTool", why: "review gates are graph nodes; an in-session reviewer duplicated Plan Review" },
   { symbol: "fn_review_step", why: "the deleted in-session review tool's name must not be re-injected" },

@@ -197,6 +197,11 @@ detail banner and notifications already key on. That is the live owner; look the
 
 Ratcheted by `packages/engine/src/__tests__/legacy-tombstones.test.ts`, which strips comments before
 searching, so this note survives while the constant must not.
+
+FNXC:PlanReviewReplanCap 2026-11-28-10:12 (RUFU-850 AC2): the companion column is now GONE, not merely
+dead — migration 0099 drops `tasks.plan_review_replan_count` and the `Task` field with it, so the
+half of this tombstone that had to be restated as "look at the graph instead" is no longer a lie a
+reader could be fooled by. Its name is ratcheted in the same test.
 */
 
 export function inlineTaskListFallback(

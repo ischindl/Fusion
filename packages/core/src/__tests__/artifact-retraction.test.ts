@@ -332,8 +332,11 @@ describe("artifact retraction wiring (no PostgreSQL backend required)", () => {
     The ceiling assertion tracks the ceiling, not this card. RUFU-585 added 0098
     (`idxTasksProjectLiveCreatedId`), which moved the ceiling off 0097; the 0097 basename and the
     three tombstone columns above are unchanged. This is the line the next ceiling bump edits.
+
+    FNXC:PlanReviewReplanCap 2026-11-28-10:12 (RUFU-850 AC2): bumped for 0099, the drop of
+    `tasks.plan_review_replan_count`. Nothing about 0097 above changes.
     */
-    expect(SCHEMA_BASELINE_VERSION).toBe("0098");
+    expect(SCHEMA_BASELINE_VERSION).toBe("0099");
   });
 
   it("maps every column the migration adds, in BOTH row mappers, so a tombstone can never read as live", () => {

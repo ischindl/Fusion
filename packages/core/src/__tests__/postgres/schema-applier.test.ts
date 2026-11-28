@@ -280,8 +280,11 @@ describe("schema-applier: immutable migration identities", () => {
     `artifact-retraction.test.ts` but left THIS single ceiling equality asserting "0096", so the two
     files disagreed on main before this card branched. The rule that makes it worth asserting is that a
     constant may carry exactly one ceiling equality and this file-level scan must agree with it.
+
+    FNXC:PlanReviewReplanCap 2026-11-28-10:12 (RUFU-850 AC2): bumped to 0099 with the ceiling, the
+    drop of `tasks.plan_review_replan_count`; the scan below is unchanged.
     */
-    expect(SCHEMA_BASELINE_VERSION).toBe("0098");
+    expect(SCHEMA_BASELINE_VERSION).toBe("0099");
 
       /*
       FNXC:MigrationRestack 2026-10-12-18:24: readiness keeps upstream's 0087 and the receipts keep 0086, so
