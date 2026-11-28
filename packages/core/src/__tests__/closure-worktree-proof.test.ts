@@ -1,0 +1,142 @@
+import { describe, expect, it } from "vitest";
+import {
+  classifyClosureLeg,
+  evaluateOutsideWorkflowClosureProof,
+  type ClosureLegObservation,
+} from "../merge/closure-worktree-proof.js";
+import { describeOutsideWorkflowClosureRefusal } from "../workflows/closure-disposition.js";
+import type { WorktreeContentClassification } from "../types/merge/worktree-content.js";
+
+/*
+FNXC:OutsideWorkflowClosure 2026-11-28-15:11 (RUFU-1144):
+A closure claims delivery happened elsewhere; this proof is what makes that claim cost something. The
+cases below are ordered the way the classifier measures: existence, ownership, HEAD, dirt. The two
+that matter most are the lies git tells — a leg that is not its own repository (RUFU-425, where a
+verification gate passed a suite it ran in an empty directory and an emptiness proof answered
+"empty" for a folder that held nothing) and the probe that did not answer (RUFU-476, where unknown
+must never collapse into absent).
+*/
+
+const OWN_PATH = "/repo/.fusion/worktrees/rufu-1144";
+
+const clean: WorktreeContentClassification = { state: "clean" };
+
+function leg(overrides: Partial<ClosureLegObservation> = {}): ClosureLegObservation {
+  return {
+    surface: "worktree",
+    path: OWN_PATH,
+    directoryPresent: true,
+    ownership: "own",
+    commitsAhead: 0,
+    content: clean,
+    ...overrides,
+  };
+}
+
+describe("classifyClosureLeg — the measurement ordering", () => {
+  it("proves empty from an owned, in-date, clean tree", () => {
+    expect(classifyClosureLeg(leg())).toBe("empty");
+  });
+
+  it("treats a card with no recorded checkout as nothing-to-prove, not as a refusal", () => {
+    expect(classifyClosureLeg({ surface: "worktree", path: null })).toBe("empty");
+    expect(classifyClosureLeg({ surface: "branch" })).toBe("empty");
+  });
+
+  it("refuses a directory that is gone, even though git would happily describe its parent", () => {
+    expect(classifyClosureLeg(leg({ directoryPresent: false }))).toBe("leg-absent");
+  });
+
+  it("refuses a leg that is not its own repository, whatever the later reads said", () => {
+    // The RUFU-425 shape: toplevel disagrees, so `commitsAhead: 0` and a clean tree are facts about
+    // the ENCLOSING repository. Ownership must gate them, not be checked alongside them.
+    expect(classifyClosureLeg(leg({ ownership: "foreign", commitsAhead: 0, content: clean }))).toBe("leg-not-own-repository");
+  });
+
+  it("refuses an ownership verdict it could not reach, rather than trusting the reads", () => {
+    expect(classifyClosureLeg(leg({ ownership: "unknown" }))).toBe("git-unreadable");
+    expect(classifyClosureLeg(leg({ ownership: undefined }))).toBe("git-unreadable");
+  });
+
+  it("names commits ahead of the integration branch as undelivered work", () => {
+    expect(classifyClosureLeg(leg({ commitsAhead: 3 }))).toBe("commits-ahead");
+  });
+
+  it("refuses an unprobed HEAD count instead of reading `undefined` as zero", () => {
+    expect(classifyClosureLeg(leg({ commitsAhead: null }))).toBe("git-unreadable");
+    expect(classifyClosureLeg(leg({ commitsAhead: undefined }))).toBe("git-unreadable");
+  });
+
+  it.each([
+    ["deliverable content", { state: "deliverable", modifiedCount: 1, untrackedCount: 0 } as WorktreeContentClassification, "dirty"],
+    ["an unclassifiable tree", { state: "unverifiable" } as WorktreeContentClassification, "git-unreadable"],
+    ["a tree the probe says is absent", { state: "absent" } as WorktreeContentClassification, "leg-absent"],
+    ["no content observation at all", null, "git-unreadable"],
+  ] as const)("refuses %s", (_label, content, expected) => {
+    expect(classifyClosureLeg(leg({ content: content as WorktreeContentClassification | null }))).toBe(expected);
+  });
+
+  it("accepts scratch-only and ignored-only trees as non-deliverable, matching the landing proof", () => {
+    expect(classifyClosureLeg(leg({ content: { state: "regenerable-ignored", scratchEntryCount: 40 } }))).toBe("empty");
+    expect(classifyClosureLeg(leg({ content: { state: "ignored-only", entryCount: 2 } }))).toBe("empty");
+  });
+});
+
+describe("evaluateOutsideWorkflowClosureProof — the aggregate verdict", () => {
+  it("passes a single-repo card and returns the verdicts it measured for the record", () => {
+    const result = evaluateOutsideWorkflowClosureProof({ legs: [leg()] });
+    expect(result).toEqual({ refuse: false, proof: [{ surface: "worktree", verdict: "empty" }] });
+  });
+
+  it("refuses the multi-repo workspace card whose second member is still ahead", () => {
+    const result = evaluateOutsideWorkflowClosureProof({
+      legs: [
+        leg(),
+        leg({ surface: "workspace-member", repo: "packages/api", commitsAhead: 2 }),
+        leg({ surface: "workspace-member", repo: "packages/web" }),
+      ],
+    });
+
+    expect(result.refuse).toBe(true);
+    if (result.refuse) {
+      expect(result.code).toBe("commits-ahead");
+      expect(result.decider).toEqual({ surface: "workspace-member", verdict: "commits-ahead", repo: "packages/api" });
+      // Every measured leg rides the record, including the green ones — the refusal must not erase
+      // the evidence that the rest of the card was clean.
+      expect(result.proof.map((entry) => entry.verdict)).toEqual(["empty", "commits-ahead", "empty"]);
+    }
+  });
+
+  it("names undelivered work over an unreadable sibling leg", () => {
+    // Precedence is about what the READER can act on: retrying a probe while a tree holds modified
+    // deliverable files would hide the work, which is the one thing a closure may never do.
+    const result = evaluateOutsideWorkflowClosureProof({
+      legs: [leg({ content: null }), leg({ content: { state: "deliverable", modifiedCount: 9, untrackedCount: 4 } })],
+    });
+
+    expect(result.refuse && result.code).toBe("checkout-dirty");
+  });
+
+  it("refuses outright when a workspace member cannot be resolved to a repository", () => {
+    const result = evaluateOutsideWorkflowClosureProof({ legs: [leg()], unresolvedMembers: [{ repo: "packages/ghost" }] });
+    expect(result.refuse && result.code).toBe("workspace-member-unknown");
+    expect(result.refuse && result.proof.at(-1)).toEqual({ surface: "workspace-member", verdict: "leg-absent", repo: "packages/ghost" });
+  });
+
+  it("passes a card that recorded no checkout at all", () => {
+    // A card that never entered a worktree has nothing here to deliver; the closure rests on the
+    // operator's authorization reference, which is what the record's own validation demands.
+    expect(evaluateOutsideWorkflowClosureProof({ legs: [] })).toEqual({ refuse: false, proof: [] });
+  });
+});
+
+describe("refusal sentences name a remedy that is not 'close it again'", () => {
+  it.each([
+    ["checkout-dirty", "Commit and land"],
+    ["commits-ahead", "Land it"],
+    ["leg-absent", "materialised"],
+    ["git-unreadable", "Retry"],
+  ] as const)("for %s", (code, fragment) => {
+    expect(describeOutsideWorkflowClosureRefusal(code, { taskId: "RUFU-1144" })).toContain(fragment);
+  });
+});

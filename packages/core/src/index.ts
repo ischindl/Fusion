@@ -1103,6 +1103,22 @@ export {
   type OutsideWorkflowClosureRefusalCode,
 } from "./workflows/closure-disposition.js";
 /*
+FNXC:OutsideWorkflowClosure 2026-11-28-15:11 (RUFU-1144):
+The checkout proof is exported for the store seam that runs its bounded git probe and for the tests
+that pin the refusal precedence. Pure over observations: no reader of this module may skip the
+ownership step and hand the classifier a `commitsAhead` measured at a leg that is not its own repo.
+*/
+export {
+  classifyClosureLeg,
+  evaluateOutsideWorkflowClosureProof,
+  type ClosureLegObservation,
+  type ClosureLegOwnership,
+  type ClosureProofInput,
+  type ClosureProofResult,
+  type ClosureProofSurface,
+  type ClosureUnresolvedMember,
+} from "./merge/closure-worktree-proof.js";
+/*
 FNXC:CompleteLaneBoundary 2026-11-08-13:36 (RUFU-349):
 The authoring rule and its sentence are exported so the runtime boundary can repeat the SAME advice an
 operator sees at save time. A refusal that names only the symptom ("not allowed here") sends the operator
