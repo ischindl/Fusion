@@ -1,7 +1,9 @@
 import { rm } from "node:fs/promises";
 import {
+  CODE_REVIEW_GROUP_ID,
   computeWorkflowIrPin,
   disposeTaskBeforeReset,
+  invalidateReviewerRunsForTask,
   isOperatorClosureDisposition,
   isVerdictLessFailedGateRow,
   OPERATOR_PLANNING_LIFECYCLE_LOCK_TIMEOUT_MS,
@@ -9,6 +11,7 @@ import {
   OPERATOR_CLOSURE_CLEAR_ACTION,
   planTaskColumnRestart,
   recordApprovalDestroyingRetryRefusal,
+  REVIEWER_RUN_OPERATOR_EPOCH_REASON_PREFIX,
   RESTART_STAGE_FENCE_REASON,
   resolveTaskSymbolsForTask,
   resolveWorkflowIrForTask,
@@ -339,6 +342,36 @@ export async function restartTaskStage(deps: RestartTaskStageDeps): Promise<Rest
         .catch(() => [] as string[]);
       await openContinuationHoldRerunEpisode(store, taskId, holdLedgerGateIds)
         .catch(() => undefined);
+      /*
+      FNXC:ReviewDispatchBudgetEpoch 2026-11-28-12:12 (RUFU-532):
+      This route already resets TWO budgets the same operator action spends (FN-1711 step revisions, RUFU-217
+      verdict-less re-runs) plus the RUFU-490 continuation hold — and left the third one standing. The reviewer-run
+      ledger in `project.task_reviewer_runs` is what `ReviewDispatchSweep.classifyReviewCard` counts against
+      `maxAttempts`, so discarding the `code-review` row removed the evidence that the gate is owed while the
+      attempts against it kept spending the budget: `parked`, zero gate rows, no dispatcher and no card-side record.
+      The reasoned invalidation below is what the sweep exempts (see `isOperatorEpochClosedReviewerRun`); an
+      unreasoned one would have been a no-op for the budget and is what `dispatch()` itself writes.
+
+      Scoped to a discarded gate that IS the code-review gate, not to every discarded gate: the ledger records
+      attempts at that one gate, so retiring attempts for another step would credit attempts nobody made.
+      Best-effort like its three siblings — a refused write leaves the old episode's attempts standing, the pre-fix
+      behavior rather than a new hazard.
+      */
+      if (plan.discardedWorkflowStepIds.includes(CODE_REVIEW_GROUP_ID)) {
+        const epochReason = `${REVIEWER_RUN_OPERATOR_EPOCH_REASON_PREFIX} review restart in ${task.column} (${plan.scope})`;
+        const retiredAttempts = await invalidateReviewerRunsForTask(
+          store,
+          taskId,
+          new Date().toISOString(),
+          epochReason,
+        ).catch(() => 0);
+        if (retiredAttempts > 0) {
+          await store.logEntry(
+            taskId,
+            `Reviewer attempt budget reopened for '${CODE_REVIEW_GROUP_ID}' by operator retry (${retiredAttempts} attempt(s) retired as evidence of the discarded review)`,
+          ).catch(() => undefined);
+        }
+      }
       const updated = await store.getTask(taskId);
       if (!updated) throw notFound(`Task ${taskId} not found after retry`);
       return updated;

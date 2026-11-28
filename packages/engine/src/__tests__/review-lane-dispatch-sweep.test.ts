@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CODE_REVIEW_GROUP_ID, IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON } from "@fusion/core";
+import { CODE_REVIEW_GROUP_ID, IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON, REVIEWER_RUN_OPERATOR_EPOCH_REASON_PREFIX } from "@fusion/core";
 import type { AgentHeartbeatRun, ReviewerRunRow, Task, WorkflowStepResult } from "@fusion/core";
 import {
   classifyReviewCard,
@@ -191,6 +191,42 @@ describe("review-lane dispatch sweep classification", () => {
       { ...finished("failed"), failureReasons: ["dispatch-failed: reviewer agent unavailable"] },
     ];
     const decision = decide(refused as never);
+    expect(decision.bucket).toBe("parked");
+  });
+
+  /*
+  FNXC:ReviewDispatchBudgetEpoch 2026-11-28-12:01 (RUFU-532):
+  An operator Retry that discards the `code-review` gate row deletes the evidence that the gate is owed, while the
+  ledger keeps counting the attempts that produced that evidence — the two records of the same budget then
+  disagree, and the card sits in review with zero gate rows and no dispatcher. An invalidation that names the
+  operator epoch closes the epoch: those attempts were made against an evidence set the board has since withdrawn.
+  Invalidation ALONE must not exempt anything, because `dispatch()` supersedes the prior attempt on every
+  re-dispatch — exempting all invalidated rows makes `maxAttempts` inert, which is RUFU-381's opposite polarity.
+  */
+  it("does not spend the attempt budget on attempts an operator epoch closed", () => {
+    const epochClosed = [
+      { ...finished("failed"), invalidatedAt: ENTERED_AT, failureReasons: [`${REVIEWER_RUN_OPERATOR_EPOCH_REASON_PREFIX} review restart from dashboard`] },
+      { ...finished("failed"), invalidatedAt: ENTERED_AT, failureReasons: [`${REVIEWER_RUN_OPERATOR_EPOCH_REASON_PREFIX} review restart from dashboard`] },
+      { ...finished("failed"), invalidatedAt: ENTERED_AT, failureReasons: [`${REVIEWER_RUN_OPERATOR_EPOCH_REASON_PREFIX} review restart from dashboard`] },
+    ];
+    const decision = decide(epochClosed as never);
+    expect(decision.bucket).not.toBe("parked");
+    expect(decision.dispatch).toBe(true);
+  });
+
+  it("still counts a superseded invalidation that carries no epoch reason", () => {
+    const superseded = [
+      { ...finished("failed"), invalidatedAt: ENTERED_AT, failureReasons: ["dispatch-failed: reviewer agent unavailable"] },
+      { ...finished("failed"), invalidatedAt: ENTERED_AT, failureReasons: ["dispatch-failed: reviewer agent unavailable"] },
+      { ...finished("failed"), invalidatedAt: ENTERED_AT, failureReasons: ["dispatch-failed: reviewer agent unavailable"] },
+    ];
+    const decision = decide(superseded as never);
+    expect(decision.bucket).toBe("parked");
+    expect(decision.dispatch).toBe(false);
+  });
+
+  it("still counts a bare invalidation with no reason text at all", () => {
+    const decision = decide([finished("failed"), finished("failed"), { ...finished("failed"), invalidatedAt: ENTERED_AT }]);
     expect(decision.bucket).toBe("parked");
   });
 

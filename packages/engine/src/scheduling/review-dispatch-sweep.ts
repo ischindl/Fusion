@@ -12,6 +12,7 @@ import {
   resolveLifecycleColumns,
   resolveWorkflowIrForTaskWithProvenance,
   isEngineLossReviewerRun,
+  isOperatorEpochClosedReviewerRun,
   reviewerRunLaneDeclineSignature,
   hasRecordedCodeReviewVerdict,
   isCodeReviewExcluded,
@@ -233,6 +234,14 @@ export interface ReviewDispatchSweepOptions {
  * (a) burn the card's budget on policy the reviewer never got to exercise, and (b) let the card land in `parked`
  * — "attempts spent" — when the true fact is "this lane cannot take this card", which is the mislabel this card
  * was filed against. Refusals are read as refusals by the binding-routing check below, not as attempts.
+ *
+ * FNXC:ReviewDispatchBudgetEpoch 2026-11-28-12:08 (RUFU-532):
+ * The third exemption is an operator epoch close: attempts made against an evidence set the board has since
+ * withdrawn. The dashboard Retry already deletes the `code-review` gate row, so without this the card keeps a
+ * budget spent on a review nobody can point to — zero gate rows, `parked`, no dispatcher, no owner. It is keyed on
+ * the reasoned invalidation the Retry writes, NOT on `invalidatedAt`: `dispatch()` supersedes the previous attempt
+ * on every re-dispatch, so exempting invalidation generally would make `maxAttempts` inert and re-open the
+ * unbounded-dispatch polarity RUFU-381 measured. Both guards are asserted in `review-lane-dispatch-sweep.test.ts`.
  */
 function unfinishedAttempts(rows: ReviewerRunRow[]): number {
   return rows.filter(
@@ -240,7 +249,8 @@ function unfinishedAttempts(rows: ReviewerRunRow[]): number {
       !isVerdictRecorded(row)
       && row.status !== "skipped"
       && !isEngineLossReviewerRun(row)
-      && reviewerRunLaneDeclineSignature(row) === null,
+      && reviewerRunLaneDeclineSignature(row) === null
+      && !isOperatorEpochClosedReviewerRun(row),
   ).length;
 }
 

@@ -26,6 +26,33 @@ so a refusal to even start a session never reads as engine loss.
 */
 export const REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX = "engine-lost:";
 
+/*
+FNXC:ReviewDispatchBudgetEpoch 2026-11-28-12:05 (RUFU-532):
+A supersession and an epoch close are two different facts, and the dispatch budget must see them apart.
+`invalidateReviewerRunsForTask` without a reason means "this attempt is evidence about an older tip, and a new
+attempt is opening now" — the sweep's own `supersedeFirst` path, which must keep spending the anti-loop budget or
+`maxAttempts` becomes inert (RUFU-381's opposite polarity: unbounded re-dispatch). A REASONED invalidation means
+"the board withdrew the evidence those attempts were made against" — the operator Retry that discards the
+`code-review` gate row. Counting those would leave the card holding a budget it can no longer show a reason for:
+zero gate rows and no dispatcher, which is the RUFU-452 silence.
+
+Owned here for the same reason as the `engine-lost:` prefix: the writer and the budget read live in different
+packages, and a drifted literal between them silently returns every epoch-closed card to `parked`.
+*/
+export const REVIEWER_RUN_OPERATOR_EPOCH_REASON_PREFIX = "operator-epoch-closed:";
+
+/**
+ * Whether an invalidated attempt was retired by an operator epoch close. BOTH facts are required: the marker alone
+ * cannot tell supersession from epoch close, and invalidation alone is the sweep's ordinary re-dispatch.
+ */
+export function isOperatorEpochClosedReviewerRun(row: {
+  failureReasons?: string[] | null;
+  invalidatedAt?: string | null;
+}): boolean {
+  return row.invalidatedAt != null
+    && (row.failureReasons ?? []).some((reason) => reason.startsWith(REVIEWER_RUN_OPERATOR_EPOCH_REASON_PREFIX));
+}
+
 /** Whether a closed attempt was orphaned by the process rather than judged by a reviewer. */
 export function isEngineLossReviewerRun(row: { failureReasons?: string[] | null }): boolean {
   return (row.failureReasons ?? []).some((reason) => reason.startsWith(REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX));
@@ -238,10 +265,11 @@ export async function invalidateReviewerRunsForTask(
   store: TaskStore,
   taskId: string,
   at: string,
+  reason?: string,
 ): Promise<number> {
   const { layer, projectId } = requireProjectId(store, "invalidateReviewerRunsForTask", taskId);
   return layer.transactionImmediate((tx: DbTransaction) =>
-    invalidateReviewerRunsInTransaction(tx, { projectId, taskId, at }),
+    invalidateReviewerRunsInTransaction(tx, { projectId, taskId, at, reason }),
   );
 }
 
@@ -261,18 +289,52 @@ function requireProjectId(store: TaskStore, fnName: string, taskId: string): { l
  * A newer commit makes prior attempts evidence about an older tip, not the current one.
  * Invalidation marks history rather than deleting it, so the rework round can advance and
  * the pre-existing attempts stay attributable.
+ *
+ * FNXC:ReviewDispatchBudgetEpoch 2026-11-28-12:05 (RUFU-532): a `reason` turns the marking into an epoch close
+ * that the budget can read, so it is written into the SAME `failure_reasons` column the two existing budget
+ * exemptions (`engine-lost:`, the lane-decline signature) are keyed on — a fourth parallel marker column would be
+ * a third authority nobody joins. The reasons are merged in JS rather than with a `jsonb` merge expression because
+ * `parseFailureReasons` deliberately tolerates unreadable text: casting that text in SQL would ERROR where the
+ * reader only gives up, and a budget marker must never be the thing that breaks the write.
  */
 export async function invalidateReviewerRunsInTransaction(
   tx: DbTransaction,
-  input: { projectId: string; taskId: string; at: string },
+  input: { projectId: string; taskId: string; at: string; reason?: string },
 ): Promise<number> {
-  const rows = await tx.execute(sql`
-    UPDATE project.task_reviewer_runs
-       SET invalidated_at = ${input.at}, updated_at = ${input.at}
+  if (!input.reason) {
+    const rows = await tx.execute(sql`
+      UPDATE project.task_reviewer_runs
+         SET invalidated_at = ${input.at}, updated_at = ${input.at}
+       WHERE project_id = ${input.projectId} AND task_id = ${input.taskId} AND invalidated_at IS NULL
+      RETURNING id
+    `) as unknown as Array<{ id: string }>;
+    return rows.length;
+  }
+
+  const open = await tx.execute(sql`
+    SELECT id, failure_reasons
+      FROM project.task_reviewer_runs
      WHERE project_id = ${input.projectId} AND task_id = ${input.taskId} AND invalidated_at IS NULL
-    RETURNING id
-  `) as unknown as Array<{ id: string }>;
-  return rows.length;
+  `) as unknown as Array<{ id: string; failure_reasons: unknown }>;
+
+  let closed = 0;
+  for (const row of open) {
+    const merged = mergeFailureReasons(row.failure_reasons, input.reason);
+    const updated = await tx.execute(sql`
+      UPDATE project.task_reviewer_runs
+         SET invalidated_at = ${input.at}, updated_at = ${input.at}, failure_reasons = ${JSON.stringify(merged)}
+       WHERE id = ${row.id} AND invalidated_at IS NULL
+      RETURNING id
+    `) as unknown as Array<{ id: string }>;
+    closed += updated.length;
+  }
+  return closed;
+}
+
+/** Existing readable reasons are preserved; unparseable text is replaced, since no reader could use it anyway. */
+function mergeFailureReasons(existing: unknown, reason: string): string[] {
+  const prior = parseFailureReasons(existing) ?? [];
+  return prior.includes(reason) ? prior : [...prior, reason];
 }
 
 /**
