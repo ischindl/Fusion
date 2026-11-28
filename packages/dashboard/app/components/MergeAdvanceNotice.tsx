@@ -56,7 +56,19 @@ export default function MergeAdvanceNotice({ projectId, apiBase = "/api" }: Merg
       return null;
     }
 
-    const disablePush = pushState === "pending" || pushStatus.canPush === false || pulling;
+    const behindOverride = forceWithLease && pushStatus.disabledReason === "behind";
+    /*
+    FNXC:MergeAdvanceNotice 2026-11-28-13:16 (RUFU-622):
+    The UI owns the local opt-in, the server owns the truth: the GET reports `canPush: false` while behind
+    because it cannot know an unsent checkbox, so the button is re-enabled only on the explicit local opt-in
+    AND only while `behind` is the reason. Keying the override on the reason rather than on `behindCount > 0`
+    is what keeps a Fusion merge lock un-overridable — a merge-locked payload can also carry behindCount > 0.
+    The blocked sentence is suppressed in exactly the state where it no longer describes the affordance,
+    because the chain otherwise falls through to an empty row beside an enabled button.
+    */
+    const behindRefusedLate = typeof pushState === "object" && pushState.outcome === "behind";
+    const disablePush = pushState === "pending" || (pushStatus.canPush === false && !behindOverride) || pulling;
+    const showBehindBlockedCopy = pushStatus.canPush === false && !behindOverride && !behindRefusedLate;
     const pushLabel = forceWithLease ? t("merge.pushForceWithLease", "Push (force-with-lease)") : t("merge.pushToOrigin", "Push to origin");
 
     return (
@@ -77,7 +89,7 @@ export default function MergeAdvanceNotice({ projectId, apiBase = "/api" }: Merg
               {pushState === "pending" ? t("merge.pushing", "Pushing…") : pushLabel}
             </button>
           )}
-          {!pushStatus.canPush && pushStatus.disabledReason ? (
+          {showBehindBlockedCopy && pushStatus.disabledReason ? (
             <span className="merge-advance-notice__push-error">
               {pushStatus.disabledReason === "no-remote"
                 ? t("merge.disabledNoRemote", "No `origin` remote configured.")
@@ -85,7 +97,9 @@ export default function MergeAdvanceNotice({ projectId, apiBase = "/api" }: Merg
                   ? t("merge.disabledNoUpstream", "Branch has no upstream on origin.")
                   : pushStatus.disabledReason === "merge-locked"
                     ? t("merge.disabledMergeLocked", "Push paused — a Fusion merge is in progress.")
-                    : null}
+                    : pushStatus.disabledReason === "behind"
+                      ? t("merge.disabledBehind", "Branch is behind origin by {{count}} commits as of the last fetch. Pull first - Push is blocked until then.", { count: pushStatus.behindCount })
+                      : null}
             </span>
           ) : null}
         </div>
@@ -99,6 +113,22 @@ export default function MergeAdvanceNotice({ projectId, apiBase = "/api" }: Merg
           <div className="merge-advance-notice__push-error" role="alert">
             <span>{pushState.error}</span>
             {pushState.stderr ? <pre>{pushState.stderr}</pre> : null}
+            <button type="button" className="btn btn-sm" onClick={clearPushError}>{t("actions.dismiss", "Dismiss")}</button>
+          </div>
+        ) : null}
+        {/*
+        FNXC:MergeAdvanceNotice 2026-11-28-13:16 (RUFU-622):
+        The late refusal. The GET can be stale: origin can gain a commit between this banner's last probe
+        and the click, and the POST then refuses with `outcome: "behind"` before any push ran. Rendering
+        nothing there would be the same dead click this card exists to remove, one layer down. The refusal
+        is translated here rather than echoed from `pushState.error` — for this outcome that string is the
+        literal word `behind` — and it names the banner's own Pull action plus a Dismiss, mirroring the
+        `rejected-other` branch so a refusal cannot outlive a successful pull.
+        */}
+        {behindRefusedLate ? (
+          <div className="merge-advance-notice__push-error" role="alert">
+            <span>{t("merge.pushRefusedBehind", "origin gained commits since this banner last looked. Pull first, then push again.")}</span>{" "}
+            <button type="button" className="btn btn-sm" onClick={() => { void pull(); }}>{t("merge.smartPull", "Smart Pull")}</button>{" "}
             <button type="button" className="btn btn-sm" onClick={clearPushError}>{t("actions.dismiss", "Dismiss")}</button>
           </div>
         ) : null}

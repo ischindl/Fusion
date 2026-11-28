@@ -32,6 +32,9 @@ function baseHookState(overrides: Record<string, unknown> = {}) {
     pushStatus: {
       integrationBranch: "trunk",
       aheadCount: 2,
+      // Stated, not implied: this fixture asserts an ENABLED push, and the behind gate now reads this
+      // quantity. A diverged case sets behindCount explicitly instead of leaning on this default.
+      behindCount: 0,
       remoteSha: "abcdef123456",
       canPush: true,
       disabledReason: undefined,
@@ -59,6 +62,87 @@ describe("MergeAdvanceNotice push affordance", () => {
     mocked.useMergeAdvanceNotice.mockReturnValue(baseHookState({ pushStatus: { integrationBranch: "trunk", aheadCount: 0, canPush: false, remoteSha: null } }));
     rerender(<MergeAdvanceNotice projectId="p1" />);
     expect(screen.queryByText(/Push trunk to origin/)).toBeNull();
+  });
+
+  it("offers an enabled push only when the branch is not behind, in both directions", () => {
+    mocked.useMergeAdvanceNotice.mockReturnValue(baseHookState({ pushStatus: { integrationBranch: "trunk", aheadCount: 2, behindCount: 0, canPush: true, remoteSha: "abcdef123456" } }));
+    const { rerender } = render(<MergeAdvanceNotice projectId="p1" />);
+    expect(screen.getByRole("button", { name: "Push to origin" })).toBeEnabled();
+
+    mocked.useMergeAdvanceNotice.mockReturnValue(baseHookState({ pushStatus: { integrationBranch: "trunk", aheadCount: 2, behindCount: 2, canPush: false, disabledReason: "behind", remoteSha: "abcdef123456" } }));
+    rerender(<MergeAdvanceNotice projectId="p1" />);
+    expect(screen.getByRole("button", { name: "Push to origin" })).toBeDisabled();
+  });
+
+  it("withholds the push and names the visible Pull remediation while behind", () => {
+    mocked.useMergeAdvanceNotice.mockReturnValue(baseHookState({ pushStatus: { integrationBranch: "trunk", aheadCount: 2, behindCount: 2, canPush: false, disabledReason: "behind", remoteSha: "abcdef123456" } }));
+    render(<MergeAdvanceNotice projectId="p1" />);
+    expect(screen.getByRole("button", { name: "Push to origin" })).toBeDisabled();
+    expect(screen.getByText(/behind origin by 2 commits as of the last fetch/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Pull" })).toBeEnabled();
+    expect(mocked.push).not.toHaveBeenCalled();
+  });
+
+  it("lets the explicit force-with-lease opt-in re-enable a behind push, leaving no orphaned sentence", () => {
+    mocked.useMergeAdvanceNotice.mockReturnValue(baseHookState({
+      forceWithLease: true,
+      pushStatus: { integrationBranch: "trunk", aheadCount: 2, behindCount: 2, canPush: false, disabledReason: "behind", remoteSha: "abcdef123456" },
+    }));
+    render(<MergeAdvanceNotice projectId="p1" />);
+    expect(screen.getByRole("button", { name: "Push (force-with-lease)" })).toBeEnabled();
+    expect(screen.queryByText(/as of the last fetch/)).toBeNull();
+  });
+
+  it("never lets force-with-lease talk the button out of a merge lock", () => {
+    mocked.useMergeAdvanceNotice.mockReturnValue(baseHookState({
+      forceWithLease: true,
+      pushStatus: { integrationBranch: "trunk", aheadCount: 2, behindCount: 2, canPush: false, disabledReason: "merge-locked", remoteSha: "abcdef123456" },
+    }));
+    render(<MergeAdvanceNotice projectId="p1" />);
+    expect(screen.getByRole("button", { name: "Push (force-with-lease)" })).toBeDisabled();
+    expect(screen.getByText("Push paused — a Fusion merge is in progress.")).toBeInTheDocument();
+  });
+
+  it("renders the late behind refusal with an actionable remediation instead of a dead click", () => {
+    mocked.useMergeAdvanceNotice.mockReturnValue(baseHookState({
+      pushStatus: { integrationBranch: "trunk", aheadCount: 2, behindCount: 0, canPush: true, remoteSha: "abcdef123456" },
+      pushState: { outcome: "behind", error: "behind" },
+    }));
+    render(<MergeAdvanceNotice projectId="p1" />);
+    const alert = screen.getByRole("alert");
+    expect(alert).toBeInTheDocument();
+    expect(alert).toHaveTextContent(/origin gained commits since this banner last looked/);
+    // `pushState.error` is the literal refusal word, never the operator's message.
+    expect(alert).not.toHaveTextContent(/^behind$/);
+    expect(screen.queryByText("behind")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Smart Pull" }));
+    expect(mocked.pull).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(mocked.clearPushError).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders exactly one behind sentence when the pre-gate and the late refusal coincide", () => {
+    mocked.useMergeAdvanceNotice.mockReturnValue(baseHookState({
+      pushStatus: { integrationBranch: "trunk", aheadCount: 2, behindCount: 2, canPush: false, disabledReason: "behind", remoteSha: "abcdef123456" },
+      pushState: { outcome: "behind", error: "behind" },
+    }));
+    render(<MergeAdvanceNotice projectId="p1" />);
+    // Both sentences are a "pull first" instruction; a state that shows both explains nothing twice.
+    expect(screen.getAllByText(/Pull first/)).toHaveLength(1);
+    expect(screen.getByText(/origin gained commits since this banner last looked/)).toBeInTheDocument();
+    expect(screen.queryByText(/as of the last fetch/)).toBeNull();
+  });
+
+  it("renders the behind copy inside the push block that already wraps on mobile", () => {
+    mocked.useMergeAdvanceNotice.mockReturnValue(baseHookState({ pushStatus: { integrationBranch: "trunk", aheadCount: 2, behindCount: 2, canPush: false, disabledReason: "behind", remoteSha: "abcdef123456" } }));
+    const { unmount } = render(<MergeAdvanceNotice projectId="p1" />);
+    expect(screen.getByText(/as of the last fetch/).closest(".merge-advance-notice__push")).not.toBeNull();
+    unmount();
+
+    mocked.useMergeAdvanceNotice.mockReturnValue(baseHookState({ pushState: { outcome: "behind", error: "behind" } }));
+    render(<MergeAdvanceNotice projectId="p1" />);
+    expect(screen.getByRole("alert").closest(".merge-advance-notice__push")).not.toBeNull();
   });
 
   it("push button interactions and force-with-lease styling", () => {

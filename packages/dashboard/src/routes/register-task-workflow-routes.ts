@@ -674,9 +674,15 @@ interface MergeAdvanceEventsResponse {
   events: MergeAdvanceEvent[];
 }
 
-type PushDisabledReason = "no-remote" | "no-upstream" | "not-ahead" | "merge-locked" | "not-a-git-repo";
+/*
+FNXC:MergeAdvanceNotice 2026-11-28-13:16 (RUFU-622):
+`canPush` is a promise that the offered push can succeed. `behindCount` — already computed by the same probe — is the one quantity that proves that promise false, and until RUFU-622 nothing read it, so the banner offered a push git was certain to refuse non-fast-forward.
+`behind` joins this CLOSED vocabulary instead of becoming a boolean flag: the same literal is the server's reason, the POST's outcome and the key the copy is chosen by, so the three cannot drift. The vocabulary's other half is the rendering contract — every value here needs a locale sentence and a component branch, because a refusal nobody can see is the same dead click this gate removes.
+The ladder (probe failures first, then the merge lock, then behind, then not-ahead) preserves every payload that existed before: only the diverged case changed. A merge lock outranks `behind` because the Advanced force-with-lease opt-in overrides `behind` and must never override a lock.
+*/
+export type PushDisabledReason = "no-remote" | "no-upstream" | "not-ahead" | "merge-locked" | "behind" | "not-a-git-repo";
 
-interface PushOriginStatus {
+export interface PushOriginStatus {
   integrationBranch: string;
   branchSource: "settings" | "origin-head" | "fallback";
   hasOriginRemote: boolean;
@@ -750,21 +756,40 @@ function parseGitErrorStderr(error: unknown): string {
   return String(error ?? "");
 }
 
-function parseDisabledOutcome(reason?: PushDisabledReason): "no-upstream" | "no-remote" | "merge-locked" | "not-ahead" | "failed" {
+/**
+ * Translates a pre-gate `disabledReason` into the POST `outcome` the client renders.
+ *
+ * FNXC:MergeAdvanceNotice 2026-11-28-13:16 (RUFU-622): every reason names itself, including the new
+ * `behind`. Collapsing it into the generic `failed` would send the refusal down the stderr branch of
+ * `MergeAdvanceNotice`, which has nothing to show — the operator would click, see nothing, and the
+ * pre-gate would have bought nothing. `not-a-git-repo` keeps falling through to `failed`; that silence
+ * predates this card and is its own (unrendered) class.
+ */
+function parseDisabledOutcome(reason?: PushDisabledReason): "no-upstream" | "no-remote" | "merge-locked" | "behind" | "not-ahead" | "failed" {
   if (!reason) return "failed";
-  if (reason === "no-upstream" || reason === "no-remote" || reason === "merge-locked" || reason === "not-ahead") {
+  // `behind` maps to itself, not to `failed`: the word is what the component translates, and the audit
+  // outcome is how an operator distinguishes "the pre-gate refused" from "a git command failed".
+  if (reason === "no-upstream" || reason === "no-remote" || reason === "merge-locked" || reason === "not-ahead" || reason === "behind") {
     return reason;
   }
   return "failed";
 }
 
-async function buildPushOriginStatus(input: {
+/**
+ * The ONE writer of `canPush`, behind both the read route and the mutating route, so a push can never be
+ * offered as enabled by a rule the push itself does not apply. Injected git/store deps make it the test
+ * seam for the whole gate; `forceWithLease` stays false on the GET because that probe cannot know about
+ * a checkbox it was never sent.
+ */
+export async function buildPushOriginStatus(input: {
   scopedStore: TaskStore;
   runGitCommand: (args: string[], cwd: string, timeoutMs: number) => Promise<string>;
   isGitRepo: (cwd: string) => Promise<boolean>;
   resolveIntegrationBranch: (rootDir: string, settings: unknown) => Promise<string>;
   resolveSelfHealingManager: (scopedStore: TaskStore) => { getActiveMergeTaskId: () => string | null } | undefined;
+  forceWithLease?: boolean;
 }): Promise<PushOriginStatus> {
+  const forceWithLease = input.forceWithLease === true;
   const rootDir = input.scopedStore.getRootDir();
   const settings = await input.scopedStore.getSettingsFast();
   const integrationBranch = await input.resolveIntegrationBranch(rootDir, settings);
@@ -806,8 +831,22 @@ async function buildPushOriginStatus(input: {
     input.runGitCommand(["rev-list", "--left-right", "--count", `refs/remotes/origin/${integrationBranch}...refs/heads/${integrationBranch}`], rootDir, 15_000),
   ]);
   const { behindCount, aheadCount } = parseRevListCounts(counts);
-  const canPush = aheadCount > 0 && !mergeActive;
-  const disabledReason = mergeActive ? "merge-locked" : aheadCount > 0 ? undefined : "not-ahead";
+  /*
+  FNXC:MergeAdvanceNotice 2026-11-28-13:16 (RUFU-622):
+  Being behind `origin` as of the last fetch means the remote cannot fast-forward, so publishing is withheld
+  before the doomed click. The explicit force-with-lease opt-in is the documented way past it (its own label
+  says to use it only when origin diverged on purpose) — a hard refusal would leave a checked-but-inert
+  checkbox, which is a dead affordance. `not-ahead` keeps its meaning when there is nothing to publish.
+  */
+  const behindBlocksPush = behindCount > 0 && !forceWithLease;
+  const canPush = aheadCount > 0 && !mergeActive && !behindBlocksPush;
+  const disabledReason: PushDisabledReason | undefined = mergeActive
+    ? "merge-locked"
+    : aheadCount > 0 && behindBlocksPush
+      ? "behind"
+      : aheadCount > 0
+        ? undefined
+        : "not-ahead";
 
   return {
     ...baseStatus,
@@ -1542,12 +1581,19 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
     const startedAt = Date.now();
     const { store: scopedStore } = await getProjectContext(req);
     const body = parsePushOriginBody(req.body);
+    /*
+    FNXC:MergeAdvanceNotice 2026-11-28-13:16 (RUFU-622):
+    The mutating surface re-probes with the caller's own opt-in, so the pre-gate below is the same rule the
+    GET reports rather than a second opinion about it. Without this pass-through a force-with-lease request
+    would be refused by a gate it had already declared it was overriding.
+    */
     const status = await buildPushOriginStatus({
       scopedStore,
       runGitCommand,
       isGitRepo,
       resolveIntegrationBranch,
       resolveSelfHealingManager: _resolveSelfHealingManager,
+      forceWithLease: body.forceWithLease,
     });
 
     const recordRunAuditEvent = (scopedStore as TaskStore & { recordRunAuditEvent?: (input: RunAuditEventInput) => Promise<void> }).recordRunAuditEvent;

@@ -108,6 +108,25 @@ describe("useMergeAdvanceNotice", () => {
     expect(second.result.current.pullState).toBe("idle");
   });
 
+  /*
+  FNXC:MergeAdvanceNotice 2026-11-28-13:16 (RUFU-622):
+  The hook half of the late-refusal contract: the pre-gate's own `behind` refusal must reach `pushState`
+  verbatim, because the component renders that outcome into an actionable alert. A hook that folded it into
+  `failed` would send it to the stderr branch, which has nothing to show for a refusal that ran no git.
+  */
+  it("surfaces a behind refusal from the pre-gate as pushState.outcome behind", async () => {
+    mocked.api.mockImplementationOnce(async () => eventPayload)
+      .mockImplementationOnce(async () => pushStatus)
+      .mockImplementationOnce(async () => ({ ok: false, outcome: "behind", integrationBranch: "trunk", aheadCount: 2, localSha: "localsha", remoteSha: "remotesha", forceWithLease: false }));
+
+    const { result } = renderHook(() => useMergeAdvanceNotice({ projectId: "p1" }));
+    await waitFor(() => expect(result.current.pushStatus).not.toBeNull());
+    await act(async () => { await result.current.push(); });
+
+    expect(result.current.pushState).toMatchObject({ outcome: "behind" });
+    expect(result.current.pullState).toBe("idle");
+  });
+
   it("maps degenerate failed ok outcome to failed", async () => {
     mocked.api.mockImplementationOnce(async () => eventPayload)
       .mockImplementationOnce(async () => pushStatus)

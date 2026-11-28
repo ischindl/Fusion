@@ -41,7 +41,14 @@ type SmartPullResponse =
   | { kind: "pull-restored"; toSha: string }
   | { kind: "stash-conflict"; toSha: string; stashSha: string; stashLabel: string; conflictedFiles: string[]; autostashOutcome: "conflict-needs-manual" | "failed" };
 
-type PushDisabledReason = "no-remote" | "no-upstream" | "not-ahead" | "merge-locked" | "not-a-git-repo";
+/*
+FNXC:MergeAdvanceNotice 2026-11-28-13:16 (RUFU-622):
+This mirrors the server's `PushDisabledReason` in `register-task-workflow-routes.ts` — THE authoritative
+side, which owns the ladder that decides it. The duplication is the drift risk: widen it in lockstep and
+add the matching locale copy plus a rendering branch in `MergeAdvanceNotice`, because a value that arrives
+here with no branch is a refusal the operator cannot see.
+*/
+type PushDisabledReason = "no-remote" | "no-upstream" | "not-ahead" | "merge-locked" | "behind" | "not-a-git-repo";
 
 export type PushOriginStatus = {
   integrationBranch: string;
@@ -59,7 +66,8 @@ export type PushOriginStatus = {
 
 type PushResponse = {
   ok: boolean;
-  outcome: "ok" | "rejected-non-ff" | "rejected-other" | "no-upstream" | "no-remote" | "merge-locked" | "not-ahead" | "sha-mismatch" | "failed";
+  /* `behind` is the pre-gate's own refusal, returned before any git push ran (stale-reading race). */
+  outcome: "ok" | "rejected-non-ff" | "rejected-other" | "no-upstream" | "no-remote" | "merge-locked" | "behind" | "not-ahead" | "sha-mismatch" | "failed";
   integrationBranch: string;
   aheadCount: number;
   localSha: string | null;

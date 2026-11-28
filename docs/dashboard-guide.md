@@ -1856,9 +1856,11 @@ How to react:
 - **Sync working tree** is shown only when there is at least one `pending` entry and HEAD is not already aligned with the integration tip; handled entries (`reachable`/`subsumed`/`orphaned`/`superseded`) can be dismissed from the panel.
 
 Push follow-up (when shown):
-- If the integration branch is ahead of `origin`, the banner can show push controls with ahead count
+- If the integration branch is ahead of `origin` and not behind it, the banner can show push controls with ahead count
+- A branch that is behind `origin` — cleanly behind, or ahead and behind at once — states the behind count and keeps **Push to origin** disabled until Smart Pull lands those commits: git would refuse the push as non-fast-forward, so the button is disabled instead of offered and refused. **Advanced → allow force-with-lease** is the deliberate override that re-enables it
 - Use **Push to origin** (or force-with-lease via **Advanced**) to publish the advanced branch tip
-- If push is rejected (`rejected-non-ff` / `sha-mismatch`), the banner offers a Smart Pull retry path
+- If `origin` gained commits after the banner last looked, the push is refused before any git command runs and the banner names what happened, with **Smart Pull** as the action
+- If push is rejected by git (`rejected-non-ff` / `sha-mismatch`), the banner offers a Smart Pull retry path
 
 Branch names are dynamic from merge/audit payloads; the banner is not hardcoded to `main`.
 
@@ -3526,8 +3528,13 @@ Reuse `packages/dashboard/app/utils/filePathLinkify.tsx` and `FileBrowserContext
 The merge-advance notice includes an explicit **Push to origin** action for the dynamically resolved integration branch.
 
 - The branch name is resolved from project settings, then `origin/HEAD`, then fallback; UI copy and API behavior must remain dynamic.
-- Push status probes compute ahead/behind counts and disable push when there is no `origin`, no upstream tracking ref, the branch is not ahead, or a Fusion merge lock is active.
+- Push status probes compute ahead/behind counts and disable push when there is no `origin`, no upstream tracking ref, the branch is not ahead, `behindCount` is greater than zero, or a Fusion merge lock is active.
+- Being behind `origin` is proof the push cannot fast-forward, so `disabledReason: "behind"` is reported by the same probe that already counted it; `canPush` is never a promise the same read knows will be broken. The refusal is offered to the operator, not discovered by git.
+- Reason precedence is fixed: a probe-failure reason (`not-a-git-repo`, `no-remote`, `no-upstream`) wins, then the merge lock (`merge-locked`), then `behind`, then `not-ahead`. `behind` is the one reason **Advanced → allow force-with-lease** overrides, because its remedy is the operation that destroys the branch's own commits; a merge lock is never overridable.
+- A push withheld by the behind gate is still recorded: `mutationType: "push:origin"` with `outcome: "behind"` and the read's real `aheadCount`/`behindCount`, and **zero** git commands run.
+- The pre-gate and the git refusal carry one contract. When `origin` moves after the banner's last fetch, the mutating route refuses with `outcome: "behind"` before composing argv and the notice renders an actionable late-refusal message with **Smart Pull** — never raw git stderr, and never the generic post-failure Smart Pull flow, which belongs to a genuine git `rejected-non-ff` / `sha-mismatch` refusal.
 - The mutating route performs a TOCTOU merge-lock recheck immediately before building push argv.
+<!-- FNXC:MergeAdvanceNotice 2026-11-28-13:16: RUFU-622 — the push pre-gate consulted only `aheadCount`, so a branch that had also fallen behind `origin` was offered **Push to origin** and then refused by git. The bullets above state the invariant the gate now enforces: the probe's own `behindCount` disables the affordance, the refusal is recorded as `outcome: "behind"` with zero git commands, and only the force-with-lease opt-in may cross it. -->
 - Standard push is `git push origin refs/heads/<branch>:refs/heads/<branch>` with no plain `--force` path.
 - Advanced mode enables opt-in `--force-with-lease=refs/heads/<branch>:<localSha>` only.
 - Non-fast-forward and lease-stale failures surface actionable messaging with Smart Pull.
