@@ -181,6 +181,117 @@ Zdroj veku je marker, nie nastavenie: `enginePaused` je bezčasový boolean a č
 nastavení zdvihne hociktorý writer, čiže vek odmeraný z neho by bol klamlavý read. Marker je zápis,
 ktorý freeze spôsobil, a teda jediný, kto vie aj to, či sme ho spôsobili my.
 
+### Implementácia freeze a poistky (RUFU-1187)
+
+<!--
+FNXC:DeployWindowFreeze 2026-11-28-07:21:
+Oba mechanizmy, ktoré táto príručka volala od 2026-11-23, sú napísané a odskúšané - proti stubu
+daemona, nie proti produkcii. Karta RUFU-1187 beží v worktree, ktorej sandbox nedovolí siahnuť na
+hostiteľské súbory: `cat /home/schindler/bin/fusion-deploy-debt-tick.sh` aj `ls /home` vracajú
+`Command targets a path outside the worktree boundary` (merané 2026-11-28T07:1xZ; aj nástroj `read`
+odmieta tou istou vetou). Deliverable preto nemôže byť prepis oboch skriptov - ten by vznikol od nuly
+a prišli by sme o ich vlastné guardy, staging, exit kódy a channel writer, teda o presne tie časti,
+ktoré sa meniť nesmú. Dodané sú dva vsuvné bloky s presne zadefinovaným miestom vloženia; ich
+správanie je overené 125 tvrdeniami proti stubu, ktorý obsluhuje jedine tie tri sejmy, čo freeze
+skutočne používa (`GET /api/settings`, `PUT /api/settings`, `POST /api/messages`), a každý verdikt sa
+odvodzuje zo `requests.jsonl` a zo stavu na disku, nikdy z výstupu skriptov.
+
+Prečo tie tri sejmy stačia a prečo test nemôže siahnuť na produkciu: `enginePaused` je projektový kľúč
+(DEFAULT_PROJECT_SETTINGS v settings-schema.ts) a v GLOBAL_SETTINGS_KEYS nie je, takže PUT
+/api/settings ho prijme a refusal na globálny kľúč nemôže nastat; `POST /api/messages` vyžaduje
+toId/toType/type/content (1-2000) a odpovedá 201; obe routy stoja za bearer tokenom, lebo EXEMPT_PATHS
+neexemptuje nič z nich. Token sa skúša z dvoch zdrojov v poradí, v akom ho píše `fn serve`
+(FUSION_DAEMON_TOKEN, potom `daemonToken` zo `~/.fusion/settings.json`), a do logu sa píše iba názov
+zdroja, nikdy hodnota.
+
+Dve pravidlá, ktoré inak vypadnú až pri prvom reálnom kole:
+
+1. **Freeze patrí až za skorý exit stráže.** `fusion-prod-redeploy-watchdog.timer` tickuje po 3
+   minútach (odmerané `OnUnitActiveSec=3min` v unit súbore 2026-11-28T07:1xZ) a väčšina kôl skončí
+   „prod už je na tipe“, teda skôr, než sa vôbec uvažuje o aktivácii. Freeze napísaný pred týmto skorým
+   exitom by zmrazil engine každé tri minúty aj vtedy, keď sa nenasadzuje. Kotva teda znie: hneď za
+   skorým exitom, tesne pred dvoma odbermi guardu - a vnútri merania guardu sa nemení ani znak.
+2. **Vek sa nedá osviežiť.** `FREEZE_SINCE` sa pri znovuobjavení markera neprepisuje, lebo by to
+   zničilo význam veku - tick by nikdy nedosiahol 45 minút a poistka by bola mŕtva. Dôsledok je
+   pripustený: aktivácia dlhšia ako 45 minút dostane skôr uvoľnené merge, čo je status quo pred
+   zmenou (stráž stále beží), nie zaseknuté zmrazenie. Preto hranica musí zostať nad najhorším
+   aktivačným oknom.
+
+Exspiračná vetva je fail-closed a má dve ramená navyše, ktoré protokol slovom „expiroval → zruší“
+nezahŕňal: keď `GET /api/settings` zlyhá, vyprší alebo vráti 503 `code: "engine-starting"`, tick
+**nič nezapíše** a marker ponechá (skúsi to ďalšie kolo); a keď `FREEZE_SINCE` nie je platný dátum,
+taktiež nič nepíše - ale mlčať by znamenalo mať zamrznutý engine, ktorý si nikto nevšimne, tak o tom
+raz napíše operátorovi a menom povie, že hodnotu nevie prečítať. Rameno „hodnota už je false“ marker
+zmaže bez správy, lebo zmrazenie už neprebieha. Bound je vždy tickov: `FREEZE_TTL_S` v markery je len
+záznam toho, čo si myslel autor freeze, tick rozhoduje podľa vlastnej hodnoty.
+
+Vlastníctvo má dvoch ownerov a dva tvary predpokladu, pretože nechtiac uvoľniť cudzie okno je ten
+nebezpečnejší smer. Wrapper odpustí len to, čo sám spísal: `freeze_owned` je príznak v pamäti, nastavený
+až po vlastnom potvrdenom zápise, vlastnom nezávislom read-backu a vlastnom zapísaní markera, a pred
+zmazaním si overí, že `FREEZE_WRITER`/`FREEZE_PID` v súbore stále menia tento proces - existencia
+markera sama spúšťač nie je. Tick naopak plní úlohu cudzieho upratovníka, preto má jeho predpoklad
+opačný tvar: prečitateľný a zastaraný marker **a** živá hodnota `true` spolu; nastavenie samo
+neautorizuje zápis žiadnym smerom a `FREEZE_PID` je pre tick len diagnostika, nikdy brána uvoľnenia.
+
+Opakované oznámenie viaže bočný súbor `notify-stamp` v adresári markera, nie marker sám - marker sa
+úspešným uvoľnením maže, a keby stamp niesol jeho obsah, ďalšie kolo by nevedelo, že operátor už bol
+upozornený. Kľúč stampu je `(FREEZE_SINCE, výsledok)`, čiže nové zmrazenie je nová epizóda a nové
+oznámenie; stamp nevznikne, ak sa nič neodoslalo.
+-->
+
+**Kontrakt markera.** `/home/schindler/fusion-watchdogs/deploy-freeze/state`, jeden kľúč na riadok,
+písaný atomicky (`<path>.tmp.$$` a potom `mv -f`), parsovaný `sed` a nikdy nie `source` - source by
+súbor spustil. Kľúče `FREEZE_SINCE`, `FREEZE_FOR`, `FREEZE_WRITER`, `FREEZE_PID`, `FREEZE_TTL_S`; tento
+formát je spoločný s RUFU-1204, čiže obe strany ho rozoberajú po kľúčoch a nikdy ho nespúšťajú.
+
+**Kde obe hranice žijú po uvoľnení.** Marker sa úspešným clear zámerne maže, a preto `FREEZE_SINCE` aj
+`FREEZE_FOR` sú čitateľné iba kým freeze trvá. Po uvoľnení existujú obe hranice aj namerané trvanie už
+iba v riadku watchdog-logu, ktorý wrapper napísal pri uvoľnení - a ak wrapper neodošiel ani po
+exspirácii, jediným záznamom je riadok ticku `freeze-expiry:`. RUFU-1204 píše `freeze:` riadok odpovede
+práve z tohto zdroja: po cleared teda z logu, nie z markera, ktorý už neexistuje.
+
+**Ako operátor spozná, že uvoľnenie prebehlo.** Tri tvary toho istého riadku sa líšia presne tým, čo sa
+stalo: `cleared <ISO>` znamená, že wrapper si uvoľnenie overil nezávislým GET; `cleared NONE - poistka
+ticku` znamená, že uvoľnenie sa nepodarilo overiť a marker ostáva ďalšiemu kolu ticku; a
+`already-unfrozen` znamená, že pri uvoľňovaní už bola živá hodnota `false` - niekto odpustil pred nami,
+čo je úspech a nie zlyhanie. Tickove ramená sa volajú `expired-already-unfrozen`,
+`freeze-expiry: expired freeze ... -> released` a `freeze-expiry: ... enginePaused is unreadable`.
+
+**Premenné, ktoré robia stub-test možný** - výchozy sú totožné s produkčnými, takže reálne kolo píše ten
+istý súbor, čo písal doteraz: `API` (adresa daemona), `DEPLOY_FREEZE_STATE` (marker), `FREEZE_TTL_S`
+(hranica poistky, 2700 s = 45 min), `DEPLOY_FREEZE_LOG` a `DEPLOY_FREEZE_TICK_LOG` (dôkazové riadky),
+`DEPLOY_FREEZE_NOTIFY_STAMP` (kľúč „práve jedna správa“), `DEPLOY_FREEZE_SETTINGS_FILE` a
+`DEPLOY_FREEZE_TOKEN_SOURCES` (kde sa hľadajú bearer kandidáti), `DEPLOY_FREEZE_PROJECT_QUERY` (ak
+daemon nie je naviazaný na jeden projekt, `?projectId=` sa posiela v query, nikdy nie v tele - telo sa
+ukladá ako projektové nastavenie), `DEPLOY_MAIN_REPO`, `DEPLOY_FREEZE_FOR` a `DFZ_TICK_EXPIRY_ONLY`.
+Testovacie kolo musí mať každú z nich namierenú na scratch: agentská session nesmie napísať nastavenie
+skutočného daemona na `:4040` (je jeho potomkom - reštart by ju zabil a `enginePaused` by reštart
+prežil) a tick nesmie napísať do skutočného channelu.
+
+**Prečo je channel izolovaný zástavou a nie presmerovaním cesty.** Zámer bol spraviť channel, jeho zámku
+a rotačný cieľ premenlivými. Ich literal ale žije v tej časti ticku, do ktorej táto session nevidí, a
+vymyslieť override pre neprečítaný kód by znamenalo meniť to, čo reálne kolo píše. Namiesto toho blok
+na konci poistky ukončí kolo (`DFZ_TICK_EXPIRY_ONLY=1`), teda ešte pred dlhovou polovicou - a tou
+jedinou časťou ticku, ktorá má právo napísať `TICK -> DEPLOYER - REQUEST`. Pod systemd timerom zástava
+nastavená nie je, takže produkčné kolo je presne to, čo bolo. Testovací komplet navyše po každom
+spustení porovná hash snímku channel-adresára (aktívny log, rotační súrodenci, `.lock`, `.tmp`)
+s baseline a na vlastnej kópii dokáže, že si zmeny všimne - meranie ide po kópii, nie po skutočnom
+adresári, ktorý je pre túto session nedostupný rovnako ako hostiteľské skripty. Channel je správny
+terč opatrnosti aj preto, že `.gitignore` obsahuje `.fusion/`, čiže `git status` append nevidí.
+
+**Kde bloky sú a kto ich vloží.** `docs/deploy/fusion-prod-redeploy-freeze-block.sh` (PART A =
+definície a exit trap, PART B = ten jeden riadok pred strážou) a
+`docs/deploy/fusion-deploy-debt-freeze-expiry-block.sh` (poistka, na úplný začiatok kola), komplet pod
+`docs/deploy/tests/`: `bash docs/deploy/tests/run-tests.sh` spustí 125 tvrdení proti stubu, ktorý viaže
+na 127.0.0.1 s systémom prideleným portom - `:4040` sa nebinduje, nezmrazuje ani sa naň nič nepripája.
+Nameraný výsledok je `docs/deploy/tests/harness-run-20261128T0750Z.log` (`PASS=125 FAIL=0`).
+Hostiteľské skripty patria operátorovi: agent nevidí do `/home/schindler/bin/`, preto inštaláciu vykoná
+operátor jedným vložením do každého skriptu. Kým sa tak stane, platí stav pred touto zmenou - deployer
+zmrazuje a uvoľňuje rukou a exspiráciu nikto nedrží. Dva existujúce tvary `freeze:` riadku (hore
+čiarkovaný, nižšie bodkovaný stredovým bodom) táto karta nesjednocuje; zjednotenie je rozhodnutie
+RUFU-1204. Watchdog-log má svoj vlastný rúrkový tvar, lebo je to iný artifact pre iného čitateľa.
+
+
 ### Čo freeze nerobí
 
 Neruší merge, ktorý už beží (scheduler: "in-flight agents continue"). Stráž merge in-flight preto
@@ -298,14 +409,23 @@ s `action: DEPLOY`. Jeho pravidlá sú podmnožinou pravidiel pre agentov, plus 
    odmietne obsah, ktorý preukázateľne na `main` je, a je splniteľný pomenovaním inej landed karty. Detektor
    preto počíta `git rev-list --count prod..main` a nikdy sa neptá na kartu.
 3. **Nenasadzuje.** Nestavia, nerobí merge, nereštartuje, nepublishuje, netlačí. To zostáva deployerovi.
-4. **Drží exspiráciu freeze.** Ak existuje marker `/home/schindler/fusion-watchdogs/deploy-freeze/state`
-   a jeho `FREEZE_SINCE` je starší ako 45 minút pri `enginePaused: true`, tick freeze zruší a nahlási to
-   operátorovi. Bez markeru sa nedotkne pause, ani keď ju vidí. Jediná výnimka z "tick nesiahne na produkciu":
-   tu nejde o nasadenie, ale o zrušenie stavu, ktorý sám o sebe nemá vlastníka.
+4. **Drží exspiráciu freeze.** Ak existuje marker `/home/schindler/fusion-watchdogs/deploy-freeze/state`,
+   jeho `FREEZE_SINCE` je starší ako 45 minút a `enginePaused` je stále `true`, tick freeze zruší, marker
+   zmaže a nahlási to operátorovi jednou správou. Tri ramená navyše, bez ktorých by poistka zlyhala
+   ticho: nedá sa prečítať nastavenie (chyba, timeout, 503 `engine-starting`) — tick nič nenapíše a marker
+   ponechá, lebo ďalšie kolo skúsi znova; `FREEZE_SINCE` nie je platný dátum — tick tiež nič nepíše, ale
+   raz povie operátorovi, že freeze nevie zaradiť; a hodnota už je `false` — marker zmizne bez správy,
+   lebo zmrazenie už neprebieha. Za tú istú epizódu správa prejde najviac raz - jej kľúč drží
+   `notify-stamp` v adresári markera, nie marker sám. Testovacie kolo zastaví práve tu, pred dlhovou
+   polovicou (`DFZ_TICK_EXPIRY_ONLY=1`), takže nikdy nenapíše REQUEST. Bez markeru sa
+   tick pause nedotkne, ani keď ju vidí. Jediná výnimka z "tick nesiahne na produkciu": tu nejde o
+   nasadenie, ale o zrušenie stavu, ktorý sám o sebe nemá vlastníka.
 
-Ani jeden z týchto dvoch mechanizmov (wrapper píše a ruší zmrazenie, tick drží exspiráciu) ešte
-nie je napísaný. Protokol platí od tohto zápisu a deployer ho plní rukou; automatizácia je na karte
-RUFU-1187.
+Oba mechanizmy tohto bodu sú napísané a odskúšané proti stubu daemona (RUFU-1187, sekcia
+"Implementácia freeze a poistky" vyššie). Hostiteľské skripty ale žijú mimo worktree, do ktorej
+agent vidí, takže posledným krokom je jedno vloženie, ktoré vykoná operátor. Kým sa nevykoná,
+platí naďalej rukou plnený režim: deployer zmrazí pred guardom a uvoľní na výstupe, a exspiráciu
+nikto nedrží — presne ten rizikový stav, ktorému má poistka zabrániť.
 
 Zámerne mlčí, keď je dlh len docový (`docs/`, `.changeset/`, `AGENTS.md`, `README*`, `CLAUDE.md`, `CONCEPTS.md`,
 `MOBILE.md`, `ROADMAP.md`, `CHANGELOG.md`) - reštart preruší bežiace lane a dokumentácia za to nestojí; záznamy

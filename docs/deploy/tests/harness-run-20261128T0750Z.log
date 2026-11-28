@@ -1,0 +1,166 @@
+
+=============== Test A: the refusal path freezes and releases, leaving no marker =============
+  PASS  channel witness (A): byte-identical
+  PASS  A: refusal path exits 0
+  PASS  A: exactly one PUT enginePaused true
+  PASS  A: exactly one PUT enginePaused false (the release)
+  PASS  A: the release came after the freeze (order read off the request log, not from stdout)
+  PASS  A: no marker left on disk
+  PASS  A: watchdog log carries written | cleared | trvanie | reason
+  PASS  A: the script still wrote its own refusal state
+
+=============== Test A-negative: the unmodified shape freezes nothing at all =================
+  PASS  channel witness (Aneg): byte-identical
+  PASS  A-negative: exits 0
+  PASS  A-negative: ZERO settings requests - this absence is the shipped defect the block removes
+
+=============== Test B: the DEPLOYED path freezes, releases and records a duration ==========
+  PASS  channel witness (B): byte-identical
+  PASS  B: DEPLOYED exits 0
+  PASS  B: one PUT true
+  PASS  B: one PUT false
+  PASS  B: no marker left
+  PASS  B: evidence line carries a measured duration
+  PASS  B: trvanie is a real number measured from FREEZE_SINCE
+  PASS  B: the DEPLOYED outcome survived
+
+=============== Test B-codes: the trap preserves every named exit code (5/6/7) ==============
+  PASS  channel witness (B-dirty): byte-identical
+  PASS  B-codes: dirty keeps exit 5
+  PASS  B-codes: dirty still released the freeze
+  PASS  B-codes: dirty left no marker
+  PASS  channel witness (B-build): byte-identical
+  PASS  B-codes: build keeps exit 6
+  PASS  B-codes: build still released the freeze
+  PASS  B-codes: build left no marker
+  PASS  channel witness (B-healthfail): byte-identical
+  PASS  B-codes: healthfail keeps exit 7
+  PASS  B-codes: healthfail still released the freeze
+  PASS  B-codes: healthfail left no marker
+
+=============== Test O1: a marker already standing is NOT our window =====================
+  PASS  channel witness (O1): byte-identical
+  PASS  O1: the run still exits on the script's own path (0)
+  PASS  O1: ZERO settings requests - no second freeze AND no release of somebody else's
+  PASS  O1: the log names freeze-skipped-existing-marker
+  PASS  O1: the foreign marker is byte-identical, not deleted
+  PASS  O1: nothing was activated behind the refusal
+
+=============== Test O2: a marker taken over mid-run is not deleted and not released =========
+  PASS  channel witness (O2): byte-identical
+  PASS  O2: the run exits on its own path
+  PASS  O2: this run did author its own freeze (PUT true happened)
+  PASS  O2: the release wrote NO enginePaused false - a foreign marker is not ours to release
+  PASS  O2: the trap refused by name
+  PASS  O2: the foreign marker survived the exit trap
+  PASS  O2: the surviving marker still names the foreign writer
+
+=============== Test E: the freeze could not be written => refuse, do not activate =========
+  PASS  channel witness (E): byte-identical
+  PASS  E: exit 0 on the script's own freeze-write-failed refusal path
+  PASS  E: the run refused instead of activating
+  PASS  E: no marker was created
+  PASS  E: the log names freeze-write-failed
+  PASS  E: NO enginePaused false anywhere - an unconfirmed freeze is not ours to release
+  PASS  E: nothing was deployed after the failed freeze
+
+=============== Test E2: PUT answered 200 but the read-back refuses => one undo PUT ========
+  PASS  channel witness (E2): byte-identical
+  PASS  E2: the run refused to activate
+  PASS  E2: the log names the unconfirmed read-back as the reason
+  PASS  E2: the undo was one PUT, not a retry storm
+  PASS  E2: nothing was deployed after the unconfirmed freeze
+  PASS  E2: exactly one undo PUT false (a maximum of one, not zero and not many)
+  PASS  E2: no marker
+
+=============== Test C: the tick releases an expired freeze (the insurance fires) ============
+  PASS  channel witness (C): byte-identical
+  PASS  C: tick exits 0
+  PASS  C: tick wrote enginePaused false
+  PASS  C: marker deleted
+  PASS  C: exactly ONE operator message
+  PASS  C: addressed to the dashboard user as agent-to-user
+  PASS  C: notify stamp holds the key that was reported
+  PASS  C: the message names the age, FREEZE_SINCE and FREEZE_FOR
+
+=============== Test D: WITHOUT A MARKER the tick touches nothing (the required negative) ===
+  PASS  channel witness (D): byte-identical
+  PASS  D: exits 0 with no marker present
+  PASS  D: NO PUT enginePaused at all - an operator's hand freeze survives
+  PASS  D: not even a settings read - no intervention without a marker
+  PASS  D: no notify stamp created
+  PASS  D: no log noise
+
+=============== Test F: an unexpired marker is left alone ====================================
+  PASS  channel witness (F): byte-identical
+  PASS  F: no PUT while the age is under the bound
+  PASS  F: marker intact
+  PASS  F: no message
+
+=============== Test G-i: settings unreadable (503 engine-starting) => fail-closed =========
+  PASS  channel witness (G1): byte-identical
+  PASS  G-i: nothing PUT while the live value is unreadable
+  PASS  G-i: marker kept
+  PASS  G-i: operator told once
+  PASS  G-i: stamp records the unreadable report
+
+=============== Test G-ii: FREEZE_SINCE that is not a date is named, not silenced =========
+  PASS  channel witness (G2): byte-identical
+  PASS  G-ii: no PUT for an unclassifiable age
+  PASS  G-ii: marker kept
+  PASS  G-ii: exactly one message
+  PASS  G-ii: the message names the value as an invalid date
+
+=============== Test G-iii: expired but the live value is already false ====================
+  PASS  channel witness (G3): byte-identical
+  PASS  G-iii: marker removed
+  PASS  G-iii: the run says expired-already-unfrozen
+  PASS  G-iii: NO message about a freeze that is not happening
+  PASS  G-iii: no PUT was needed
+
+=============== Test H: repetition sends no second message ===================================
+  PASS  channel witness (H): byte-identical
+  PASS  channel witness (H): byte-identical
+  PASS  H: the second run exits 0 although the marker is already gone
+  PASS  H: exactly one message across two runs
+  PASS  H: only one PUT false across two runs
+
+=============== Test H2: a failed release keeps the marker and stays at one message ========
+  PASS  channel witness (H2): byte-identical
+  PASS  H2: marker kept when the release cannot be verified (a later tick retries)
+  PASS  H2: one message after the first failed round
+  PASS  channel witness (H2): byte-identical
+  PASS  H2: the second failed round adds NO second message (the stamp, not the marker, decides)
+
+=============== Test T: a 401 walks the token ladder and names the source that worked ======
+  PASS  channel witness (T): byte-identical
+  PASS  T: the freeze ultimately succeeded
+  PASS  T: the log says which source authenticated
+  PASS  T: the bogus candidate was rejected once, named by source and not by value
+
+=============== Test I: the channel writer is fenced and the witness is sensitive =========
+  PASS  channel witness (I): byte-identical
+  PASS  I: the tick never reached its debt half - no TICK -> DEPLOYER - REQUEST could be filed
+  PASS  channel witness (I2): byte-identical
+  PASS  I: the wrapper run left the witnessed channel untouched too
+  PASS  I: no new channel record exists in the mirror
+  PASS  I: the pre-existing .lock and .tmp were left in place, not cleaned up
+  PASS  I-sensitivity: the witness notices an appended record on the active log
+  PASS  I-sensitivity: a rotation sibling is inside the witness
+  PASS  I-sensitivity: the pre-existing HANDOFF.md.tmp is inside the witness
+
+=============== Static checks over both delivered blocks ===================================
+  PASS  freeze block addresses exactly one endpoint, /api/settings - never projects/:id/pause
+  PASS  every tick call site addresses /api/settings or /api/messages - never a pause lever
+  PASS  the marker file is never sourced (parsed with sed only)
+  PASS  neither block calls systemctl, kill or pkill
+  PASS  every curl call in the freeze block carries --max-time
+  PASS  every curl call in the tick block carries --max-time
+  PASS  both blocks share the same defaults for API, DEPLOY_FREEZE_STATE and FREEZE_TTL_S
+  PASS  bash -n on the freeze block
+  PASS  bash -n on the tick block
+  PASS  bash -n on the wrapper model
+  PASS  bash -n on the tick model
+
+===============================================================================================
+RESULT  PASS=125  FAIL=0
