@@ -138,3 +138,28 @@ Priamy presun do `done` ti refusne complete-column gate-evidence guard (RUFU-406
 `plan-review` (passed, APPROVE_WITH_NOTES), `code-review` a `post-merge-verification`, ale
 `code-review` nemá ani jeden riadok — Retry teda karte vráti chýbajúci verdikt a až potom ide do
 terminálnej lane.
+
+## 5. Prečo existujúce checkpointy poistku nenahradia (merané v zdroji 2026-11-28T10:0xZ)
+
+Tri mechanizmy kryjú inú poruchu, než je zamrznutý engine:
+
+1. `engine_unbury()` (r. 464, volané na aktivačnej ceste z r. 703 a 771) rieši **mŕtvu unitku**:
+   `is-active != active` a `failed`/`start-limit-hit` + voľný claim → `reset-failed` + `start`.
+   Nastavenie nedotýka. Zamrznutý engine je pritom `active` a `/api/health` odpovie `ok`.
+2. Po-deploy dôkazová slučka (40 × 20 s, `exit 8` pri nepreukázanej pripravenosti) tvrdí len
+   `"status":"ok"` z `/api/health`. `enginePaused` v health payloade **nie je** – odpovedá ho
+   `GET /api/executor/stats` (`packages/dashboard/src/routes.ts:1400`, :1419). Dôkaz deployu je teda
+   nad zamrznutým enginom green by construction.
+3. Auto-unpause má len `globalPause` (`packages/engine/src/self-healing.ts:4105`), a aj tam nie pri
+   `globalPauseReason: "manual"`. `enginePaused` nikde automaticky na `false` nepísa:
+   čítajú ho (`scheduler.ts:2811`, `merge/group-merge-coordinator.ts`, `executor/run-implementation.ts:1556`
+   a :1572 a :3703, `executor/route-retryable-remediation.ts:44`), zapisujú ho len boot flagy
+   `--paused` (`cli/src/commands/serve.ts:556` a :736, `daemon.ts:699`, `desktop.ts:56`) a resume plochy
+   (`cli/src/commands/dashboard.ts:987` a :1009). Productná unitka flag nemá
+   (`ExecStart=… serve --port 4041 --host 0.0.0.0`).
+
+Navýše, a to je dôvod, preci marker nie je duplicita: kým je `enginePaused` true,
+`runStartupRecovery()` vôbec nebeží (`self-healing.ts:3618`). Freeze, ktorý prezil restart, teda
+nevypína len merge – vypína aj záchrany stranded kariet. Jediné, čo ho dnes nepriamo hlási, je
+`fusion-deploy-debt.timer`: prod ostane pozadu a tick podá REQUEST, ale to je hodiny po udalosti
+a nikto z neho nepíše `enginePaused false`.
