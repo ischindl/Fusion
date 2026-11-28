@@ -4864,7 +4864,24 @@
         "holdersEmpty": "沒有卡片被記錄為佔用槽位。",
         "holdersWithAge": "由 {{holders}} 佔用（最長 {{age}}）。",
         "holders": "由 {{holders}} 佔用。"
-      }
+      },
+      "badgePlanning": "等待進入規劃",
+      "badgeReview": "等待計畫審查",
+      "badgeApproval": "等待計畫核准",
+      "headlinePlanning": "等待規劃（{{waited}}）",
+      "headlinePlanningUnspecified": "等待規劃",
+      "descriptionSeedPrompt": "此卡片從未完成規劃，釋放掃描已將其排隊以進行規劃。尚無規劃者接手。",
+      "descriptionPlanReviewPending": "此卡片的計畫已寫好，其計畫審查步驟正在等待，但沒有審查代理領取。計畫本身並沒有拒絕這次跨越。",
+      "descriptionHumanApproval": "此卡片正在等待人工核准其計畫。沒有該決定，釋放掃描不得開始執行。",
+      "descriptionApprovalGate": "是核准關卡攔住了此卡片進入進行中，而不是槽位不足。它在等待人工決定。",
+      "descriptionNeedsReplan": "審查者將此計畫退回修改，卡片正在排隊等待規劃者重新規劃。尚無規劃者接手。",
+      "descriptionDuplicatePrompt": "規劃者將此卡片的計畫記錄為另一張卡片的重複項，在該問題解決之前跨越保持扣留。",
+      "descriptionPlanningStatus": "規劃在此卡片上留下了被釋放掃描視為尚未準備好執行的狀態。卡片自身的歷史會寫明是哪一個。",
+      "descriptionUnplanned": "釋放掃描發現此卡片尚未規劃，並請求規劃。在規劃完成之前跨越保持扣留。",
+      "descriptionArmUnrecorded": "規劃一側的關卡拒絕了此卡片進入進行中，但沒有記錄任何條件。請開啟卡片歷史檢視該關卡寫入的條目。",
+      "suggestedActionPlanning": "開啟卡片並開始規劃，或等待規劃者領取。無需釋放任何槽位即可推進。",
+      "suggestedActionReview": "開啟卡片歷史並重新執行計畫審查。這不是容量不足，因此無需釋放槽位。",
+      "suggestedActionApproval": "開啟卡片並核准或拒絕其計畫。沒有該決定無法開始執行。"
     },
     "plan-admission-throttled": {
       "badgeLabel": "Queued for planning",

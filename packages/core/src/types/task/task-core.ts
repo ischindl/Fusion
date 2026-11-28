@@ -1222,6 +1222,87 @@ export type TaskWipAdmissionStallCode =
   */
   | "reservation-gate-refused";
 
+/*
+FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+Which readiness probe refused, as opposed to `TaskWipAdmissionStallCode`, which names the SHAPE of the
+verdict and `TaskWipRefusalGate`, which names a reservation-seam door. This is the third axis and the one
+the sweep already computed and threw away: `hold-release.ts` builds its held reason as
+`awaiting-planning:${readiness.reason}` and `wipAdmissionParkCodeForHeldReason` collapsed that parameterised
+arm onto the bare code, so six operationally different waits (plan-review has no verdict, the plan needs
+your approval, a planner is running, the plan was rejected, the card is a duplicate redirect, the card is
+still only its seed) reached the card as one indistinguishable `awaiting-planning`.
+
+Membership is MEASURED, not designed: seven members are the literal `UnplannedAdmissionReason` values the
+readiness probe already returns plus the `"unplanned"` arm the probe's own type admits; the eighth,
+`"approval-gate"`, is the release-readiness approval probe (`isTaskBlockedOnApproval`: paused with
+`AWAITING_APPROVAL_PAUSE_REASON`, or `status: "awaiting-approval"`). It is deliberately NOT folded into
+`"human-plan-approval-pending"`: core's `isTaskBlockedOnApproval` and the per-card human-plan-approval
+requirement are documented as two separate predicates (see `task-merge.ts`'s FNXC:HumanPlanApproval note),
+so one token for both would merge two doors the operator opens differently.
+
+A closed union rather than the arm string, for the same reason `TASK_WIP_REFUSAL_GATES` is one: a stored
+value outside the vocabulary degrades the FIELD at read, while a free string would put words the dashboard
+has no copy for onto the card face. `wipAdmissionReadinessReasonFromHeldReason` validates on write and this
+file's guard degrades on read, so neither side can invent a token.
+*/
+export const TASK_WIP_ADMISSION_READINESS_REASONS = [
+  /** Plan Review is armed/enabled and its latest gate row is not satisfied. */
+  "plan-review-pending",
+  /** The plan waits on this operator's approval decision before execution admission. */
+  "human-plan-approval-pending",
+  /** A planner session is writing this card's plan right now. */
+  "planning-status",
+  /** The plan was rejected and waits to be replanned. */
+  "needs-replan",
+  /** The card's plan is only a duplicate redirect to its canonical card. */
+  "duplicate-prompt",
+  /** The card still holds only its original-request seed. */
+  "seed-prompt",
+  /** The readiness probe refused without classifying which of the six arms above binds. */
+  "unplanned",
+  /*
+  FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+  The other readiness gate in `CapacityHoldReadiness` (`kind: "awaiting-approval"`). Without this member the
+  approval arm would arrive with no arm at all and the card face would keep claiming a slot shortage for a
+  card an approval gate is holding - the false claim this task removes for the planning arm, reproduced one
+  gate over.
+  */
+  "approval-gate",
+] as const satisfies readonly string[];
+
+/** Which readiness probe refused. See `TASK_WIP_ADMISSION_READINESS_REASONS` for what each member means. */
+export type TaskWipAdmissionReadinessReason = (typeof TASK_WIP_ADMISSION_READINESS_REASONS)[number];
+
+/** Closed-vocabulary guard for a persisted readiness arm; an unknown stored value degrades the FIELD, not the episode. */
+export function isTaskWipAdmissionReadinessReason(value: unknown): value is TaskWipAdmissionReadinessReason {
+  return typeof value === "string"
+    && (TASK_WIP_ADMISSION_READINESS_REASONS as readonly string[]).includes(value);
+}
+
+/*
+FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+The two ways a crossing can be withheld, named once so the writer, the wire row, and the card face cannot three-way
+disagree about which one they are rendering. `capacity` means a slot, a release, or another card's occupancy is
+what binds and the operator's lever is the column; `readiness` means THIS card's own planning or approval posture
+is what binds and no amount of freed capacity would move it — the class RUFU-954's card sat in for 68 minutes
+while the board said it was waiting for a slot.
+
+The class is DERIVED from the episode's gate code (`wipAdmissionEpisodeIsReadiness`) rather than stored, so a row
+already on the board is classified correctly the moment this ships instead of waiting for a writer that may not
+come for another refresh floor. `wipAdmissionEpisodeIsReadiness` documents the two writer rules that make the
+label sufficient evidence.
+*/
+export const TASK_WIP_ADMISSION_REFUSAL_CLASSES = ["capacity", "readiness"] as const satisfies readonly string[];
+
+/** Whether a withheld crossing binds on capacity or on this card's own readiness. See the note above. */
+export type TaskWipAdmissionRefusalClass = (typeof TASK_WIP_ADMISSION_REFUSAL_CLASSES)[number];
+
+/** Closed-vocabulary guard for a refusal class; an unknown value degrades the FIELD, never the episode. */
+export function isTaskWipAdmissionRefusalClass(value: unknown): value is TaskWipAdmissionRefusalClass {
+  return typeof value === "string"
+    && (TASK_WIP_ADMISSION_REFUSAL_CLASSES as readonly string[]).includes(value);
+}
+
 /**
  * Durable withheld-crossing episode for one card (RUFU-393). Absent or `null` means "no withheld
  * hold->wip crossing is being waited on", which is the state a released, moved, or completed card must
@@ -1290,6 +1371,24 @@ export interface TaskWipAdmissionStallEpisode {
   it as one.
   */
   gate?: TaskWipRefusalGate;
+  /*
+  FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+  WHICH readiness probe refused, for the two readiness-class gates (`awaiting-planning`, `awaiting-approval`)
+  only. It exists because those two gates are the population this episode used to make unreadable: the sweep
+  measured the reason, wrote it into its held reason, and the code collapsed it, so the card's badge said
+  "planned and idle, waiting for a slot" for a card that was neither planned nor near a slot. Measured on
+  RUFU-954: five published refusals over 1 h 8 m against one capacity claim (1 of 21) that was never binding.
+
+  A PROPERTY and not identity, the RUFU-442 rule every other forensic field here follows: the readiness arm
+  can legitimately change while one wait continues (a seed gets planned, then Plan Review goes unverified),
+  and folding it into `signature` would restart `firstAt` on a card that has waited two days. The
+  ANNOUNCEMENT identity does carry it, deliberately, because an announcement keyed without it lets one arm's
+  announcer silence another's forever.
+
+  Absent means this observation was not a readiness refusal - a capacity park, a graph park, or a row written
+  before this field existed. Absent is NOT "no reason", and no surface may render it as one.
+  */
+  readinessReason?: TaskWipAdmissionReadinessReason;
   /**
    * How long the LONGEST-held occupant has been standing in the pool, in ms, measured from its own
    * column-entry instant (`columnMovedAt`, falling back to `updatedAt` only when that is absent).

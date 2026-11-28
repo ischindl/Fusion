@@ -1431,6 +1431,154 @@ describe("stallReason — the withheld hold→WIP crossing", () => {
       expect(calls.some((call) => call.key.startsWith("stall.wip-admission-throttled.descriptionGate"))).toBe(false);
     });
   });
+
+  /*
+  FNXC:WipAdmissionReadinessArm 2026-11-28-16:40 (RUFU-1110 code-review P0):
+  This describe is the second half of the reported symptom, and until now NOTHING on this surface pinned it.
+  Measured on RUFU-954: the card sat `todo` for over a day refused `awaiting-planning:plan-review-pending` while
+  this resolver captioned it "Waiting for a WIP slot" / "This card is planned and idle" — copy that pointed at a
+  capacity knob no one was refusing it over (its pool sat at 1 of 21). A green suite could restore that lie with
+  one edit, because the only assertions here exercised `serverStall("wip-admission-throttled")` with NO readiness
+  fields, i.e. the capacity path. These cases split the two gate classes on the chip, using this file's
+  (key, default) recording convention, and the strongest available shape: for a readiness row the slot and
+  capacity keys must be asked for NOT AT ALL, and for a capacity row the readiness keys must be.
+  */
+  describe("a readiness refusal names its plan, never a slot", () => {
+    it("renders plan-review copy for a plan-review-pending arm and asks no capacity key", () => {
+      const { t, calls } = makeT();
+      const stall = {
+        ...serverStall("wip-admission-throttled"),
+        waitedMs: 68 * 60_000,
+        readinessClass: "readiness",
+        readinessReason: "plan-review-pending",
+      } as never;
+
+      const result = resolveStallReason(subject({ column: "todo", stallReason: stall }), { t });
+
+      expect(result?.code).toBe("wip-admission-throttled");
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.badgeReview")).toBe(true);
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.descriptionPlanReviewPending")).toBe(true);
+      // The measured wait still reaches the readiness headline through the shared humanizer.
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.headlinePlanning")).toBe(true);
+      expect(result?.headline).toContain("1 h 8 m");
+      // The slot caption is not merely outweighed — it is never requested for a readiness refusal.
+      expect(calls.some((call) => call.key.startsWith("stall.wip-admission-throttled.facts."))).toBe(false);
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.badgeLabel")).toBe(false);
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.description")).toBe(false);
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.descriptionWithFacts")).toBe(false);
+      // The two false literals that misled the operator must not appear on the rendered face.
+      const face = `${result?.badgeLabel} ${result?.headline} ${result?.description}`;
+      expect(face).not.toMatch(/WIP slot/i);
+      expect(face.toLowerCase()).not.toContain("planned and idle");
+    });
+
+    it("renders neutral readiness copy (not slot copy) when the refusal recorded no arm", () => {
+      const { t, calls } = makeT();
+      const stall = { ...serverStall("wip-admission-throttled"), readinessClass: "readiness" } as never;
+
+      const result = resolveStallReason(subject({ column: "todo", stallReason: stall }), { t });
+
+      // The class is the discriminator: an armless readiness row still cannot receive slot copy.
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.badgePlanning")).toBe(true);
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.descriptionArmUnrecorded")).toBe(true);
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.headlinePlanningUnspecified")).toBe(true);
+      expect(calls.some((call) => call.key.startsWith("stall.wip-admission-throttled.facts."))).toBe(false);
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.badgeLabel")).toBe(false);
+      const face = `${result?.badgeLabel} ${result?.headline} ${result?.description}`;
+      expect(face).not.toMatch(/WIP slot/i);
+      expect(face.toLowerCase()).not.toContain("planned and idle");
+    });
+
+    it("renders approval copy for the two approval arms", () => {
+      const review = makeT();
+      resolveStallReason(
+        subject({
+          column: "todo",
+          stallReason: {
+            ...serverStall("wip-admission-throttled"),
+            readinessClass: "readiness",
+            readinessReason: "approval-gate",
+          } as never,
+        }),
+        { t: review.t },
+      );
+      expect(review.calls.some((call) => call.key === "stall.wip-admission-throttled.badgeApproval")).toBe(true);
+      expect(review.calls.some((call) => call.key === "stall.wip-admission-throttled.descriptionApprovalGate")).toBe(true);
+      expect(review.calls.some((call) => call.key.startsWith("stall.wip-admission-throttled.facts."))).toBe(false);
+
+      const human = makeT();
+      resolveStallReason(
+        subject({
+          column: "todo",
+          stallReason: {
+            ...serverStall("wip-admission-throttled"),
+            readinessClass: "readiness",
+            readinessReason: "human-plan-approval-pending",
+          } as never,
+        }),
+        { t: human.t },
+      );
+      expect(human.calls.some((call) => call.key === "stall.wip-admission-throttled.badgeApproval")).toBe(true);
+      expect(human.calls.some((call) => call.key === "stall.wip-admission-throttled.descriptionHumanApproval")).toBe(true);
+      expect(human.calls.some((call) => call.key.startsWith("stall.wip-admission-throttled.facts."))).toBe(false);
+    });
+
+    it("derives readiness from the card's own episode when the server row predates the field", () => {
+      const { t, calls } = makeT();
+      // An older stall row has no `readinessClass`/`readinessReason`; the stored episode does. Falling back to
+      // slot copy there would re-misdirect a card whose episode already says it is a readiness refusal.
+      const sourceMetadata = {
+        [WIP_ADMISSION_STALL_METADATA_KEY]: {
+          code: "awaiting-planning",
+          readinessReason: "plan-review-pending",
+          signature: "capacity|todo->in-progress",
+          nodeId: "plan-review",
+          fromColumn: "todo",
+          toColumn: "in-progress",
+          lastAt: ISO_T,
+          firstAt: ISO_T,
+          stallCount: 5,
+          poolId: "builtin:coding",
+          occupants: 1,
+          limit: 21,
+        },
+      } as never;
+
+      resolveStallReason(
+        subject({ column: "todo", sourceMetadata, stallReason: serverStall("wip-admission-throttled") }),
+        { t },
+      );
+
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.badgeReview")).toBe(true);
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.descriptionPlanReviewPending")).toBe(true);
+      // The pool sample on the episode (1 of 21) must NOT be quoted as a fill for a readiness refusal.
+      expect(calls.some((call) => call.key.startsWith("stall.wip-admission-throttled.facts."))).toBe(false);
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.badgeLabel")).toBe(false);
+    });
+
+    it("keeps the slot copy and the capacity facts for a capacity row that carries no readiness class", () => {
+      const { t, calls } = makeT();
+      const stall = {
+        ...serverStall("wip-admission-throttled"),
+        capacityPoolId: "in-progress",
+        capacityLimit: 2,
+        capacityOccupants: 2,
+        capacityHeldBy: ["FN-1"],
+      } as never;
+
+      const result = resolveStallReason(subject({ column: "todo", stallReason: stall }), { t });
+
+      // The other side of the discriminator: a capacity row keeps its slot badge and its planned-and-idle copy.
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.badgeLabel")).toBe(true);
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.facts.fill")).toBe(true);
+      expect(`${result?.badgeLabel}`).toMatch(/WIP slot/);
+      // And it asks none of the readiness keys — the classes never both speak for one card.
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.badgeReview")).toBe(false);
+      expect(calls.some((call) => call.key === "stall.wip-admission-throttled.badgePlanning")).toBe(false);
+      expect(calls.some((call) => call.key.startsWith("stall.wip-admission-throttled.description")))
+        .not.toBe(false);
+    });
+  });
 });
 
 /*

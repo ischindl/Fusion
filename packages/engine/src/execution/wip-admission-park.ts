@@ -36,15 +36,19 @@ import {
   clearWipAdmissionStallPatch,
   formatWipAdmissionStallWait,
   isWipRefusalGate,
+  isTaskWipAdmissionReadinessReason,
   readWipAdmissionStallEpisode,
   resolveWorkflowIrForTask,
+  WIP_ADMISSION_READINESS_STALL_SENTENCES,
   WIP_ADMISSION_STALL_METADATA_KEY,
   WIP_ADMISSION_STALL_REFRESH_FLOOR_MS,
+  wipAdmissionEpisodeIsReadiness,
   wipAdmissionParkSignature,
   wipAdmissionStallWrite,
   type Task,
   type TaskStore,
   type TaskWipAdmissionStallCode,
+  type TaskWipAdmissionReadinessReason,
   type TaskWipRefusalGate,
   type TaskWipAdmissionStallEpisode,
   type WorkflowIr,
@@ -53,6 +57,17 @@ import {
   type WorkflowWorkItemKind,
 } from "@fusion/core";
 import { executorLog } from "../logger.js";
+/*
+FNXC:UnclaimedWorkClaimantVerdict 2026-11-28-03:11 (RUFU-1110):
+Value import in THIS direction only, and it is cycle-safe: `unclaimed-graph-work-for-task.ts` imports
+nothing from `execution/` (its own module note says the release seam sits BELOW it in the import graph), and
+`execution/hold-release.ts` already imports that module at runtime. The claimant verdict is read here rather
+than passed in because BOTH authors of a WIP-admission park — the release sweep and the graph's own entry
+seam — must render the same sentence, and a caller-supplied string would give the two writers two opinions
+about what the claimant said.
+*/
+import { readEpisode as readUnclaimedWorkEpisode } from "../workflows/unclaimed-graph-work-for-task.js";
+import type { UnclaimedGraphWorkEpisode } from "../workflows/unclaimed-graph-work.js";
 /*
 FNXC:WipAdmissionHeldReason 2026-11-20-22:52 (RUFU-758):
 Type-only import, deliberately: `hold-release.ts` imports `publishWipAdmissionHold` from THIS module at
@@ -394,6 +409,15 @@ export interface WipAdmissionParkContext {
   shape the verdict took and the gate says which door actually shut.
   */
   gate?: TaskWipRefusalGate;
+  /*
+  FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+  Which readiness probe refused, forwarded from the refusal by the two readiness-class gates. It is asked of
+  the producer rather than parsed from the sweep's held reason because BOTH producers must be able to answer:
+  the hold/release sweep learns the arm from `capacityHoldReadiness`'s parameterised reason, while the
+  graph's suspended arm knows only the refusal literal `unplanned-for-execution` and so reports `null`, which
+  renders as the neutral copy rather than inventing a reason it never measured.
+  */
+  readinessReason?: TaskWipAdmissionReadinessReason | null;
 }
 
 /**
@@ -442,6 +466,15 @@ export async function recordWipAdmissionPark(
       ...(context.heldBy !== undefined ? { heldBy: context.heldBy } : {}),
       ...(context.oldestHolderAgeMs !== undefined ? { oldestHolderAgeMs: context.oldestHolderAgeMs } : {}),
       ...(context.gate !== undefined ? { gate: context.gate } : {}),
+      /*
+      FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+      A `null` from a producer means "this refusal is not a readiness refusal" and is withheld, not stored as
+      a null the reader must then explain. Core's writer is the single filter for what the record keeps; this
+      site only declines to assert an arm the producer could not name.
+      */
+      ...(context.readinessReason !== undefined && context.readinessReason !== null
+        ? { readinessReason: context.readinessReason }
+        : {}),
     },
     now,
   );
@@ -453,7 +486,7 @@ export async function recordWipAdmissionPark(
     });
     // History is the third surface (episode + audit row + card History), mirrored through the durable
     // once-seam so a sustained wait announces itself once per window rather than once per pass.
-    await announceWipAdmissionPark(store, task.id, episode);
+    await announceWipAdmissionPark(store, task, episode, now);
     return { accepted: true, auditRowWarranted: true, episode };
   } catch (err) {
     executorLog.warn(
@@ -474,7 +507,99 @@ export async function recordWipAdmissionPark(
  * planning mirror. A store without `logEntryOnce` keeps the `logEntry` fallback inside the same path, and
  * every failure is swallowed: an unwriteable History line must never turn a marker write into a failure.
  */
-async function announceWipAdmissionPark(store: TaskStore, taskId: string, episode: TaskWipAdmissionStallEpisode): Promise<void> {
+/*
+FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+This function used to RETURN for `awaiting-planning` and `awaiting-approval`, and the comment that justified
+the return was the false half: it claimed the planning-lane family (RUFU-273) and the approval path announce
+those cards. Measured on RUFU-954 both were silent for the whole 1 h 8 m the refusal was re-published —
+`sourceMetadata.planAdmissionStall` was absent for that entire window, because RUFU-273's sweep measures
+admission age from the row clock and three planning turns kept that clock fresh, so it never named the card
+while it was being refused. The suppression therefore left the card with no visible claimant at all, while
+these two gates are exactly the ones `wipAdmissionGateHasInLaneRemedy` refuses to treat as dispatch-deferring:
+"only the sweep can move this card, and nobody is told".
+
+The suppression is replaced by a class-specific line, not by the capacity line with its numbers stripped: a
+readiness card has no binding pool, so quoting `1 of 21 slots held` for it states the opposite of the refusal.
+The readiness line names the measured arm and what the unclaimed-graph-work pass last concluded about the
+card, because a card refused for readiness is a card with an ownership question, and the honest answer is
+either that pass's verdict or the statement that no verdict was recorded.
+*/
+async function announceWipAdmissionPark(
+  store: TaskStore,
+  task: Pick<Task, "id" | "sourceMetadata">,
+  episode: TaskWipAdmissionStallEpisode,
+  now: number = Date.now(),
+): Promise<void> {
+  const readinessClass = wipAdmissionGateIsReadinessClass(episode.code);
+  /*
+  FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+  The ANNOUNCEMENT identity carries the attribution (gate + arm); the EPISODE signature does not. The two
+  identities answer different questions and only one of them may churn: `wipAdmissionSignatureFrom` is the
+  capacity-boundary identity whose stability protects `firstAt`, the age of a wait that has not changed —
+  RUFU-442's bound-keyed-on-a-churning-field defect — and it is left completely untouched here. An
+  announcement identity that omits the attribution instead lets the FIRST arm to announce hold the dedupe key
+  for the whole wait, so a card that moves from `seed-prompt` to `plan-review-pending` to `approval-gate`
+  announces exactly once and every later, genuinely different condition is silenced by the first announcer.
+
+  Only readiness refusals grow the suffix, so a deploy of this change does not re-announce every card that is
+  honestly waiting on a slot: those keep the dedupe key they hold today.
+  */
+  const attribution = readinessClass
+    ? `:readiness:${episode.code}:${episode.readinessReason ?? "arm-unrecorded"}`
+    : "";
+  const seam = store as unknown as {
+    logEntryOnce?: (id: string, input: { action: string; outcome?: string; dedupeKey: string; windowMs: number }) => Promise<boolean>;
+    logEntry?: (id: string, action: string, outcome?: string) => Promise<unknown>;
+  };
+  /*
+  FNXC:WipAdmissionReadinessArm 2026-11-28-16:40 (RUFU-1110 code-review P0):
+  The `action` string is computed INSIDE this try, not before it. `wipAdmissionReadinessHistoryLine` dereferences
+  core's `WIP_ADMISSION_READINESS_STALL_SENTENCES` table, and a copy-lookup failure there (an unexported symbol in
+  a bundle lane, a malformed arm) must degrade to "no History line", never propagate. A throw escaping here lands
+  in `recordWipAdmissionPark`'s catch, which reports `{accepted:false, auditRowWarranted:false}` AFTER the marker
+  episode was already written — so the refusal is re-published every pass yet announces nothing, which is exactly
+  the silent-readiness-refusal defect this card removes. The episode write already committed before we got here,
+  so swallowing here is the honest degraded-History contract, not a lost write.
+  */
+  try {
+    const action = readinessClass
+      ? wipAdmissionReadinessHistoryLine(task, episode, now)
+      : wipAdmissionCapacityHistoryLine(episode);
+    if (typeof seam.logEntryOnce === "function") {
+      await seam.logEntryOnce(task.id, {
+        action,
+        dedupeKey: `wip-admission-park:${episode.signature}${attribution}`,
+        windowMs: WIP_ADMISSION_STALL_ANNOUNCE_WINDOW_MS,
+      });
+      return;
+    }
+    await seam.logEntry?.(task.id, action);
+  } catch {
+    // Degraded History only — the durable episode and its audit row are already committed.
+  }
+}
+
+/*
+FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+The class verdict has ONE owner — `wipAdmissionEpisodeIsReadiness` in `@fusion/core` — and this module calls it
+rather than keeping a second set, because two sets would be two opinions about which sentence family a refusal
+needs. The gate label is that helper's input and the rules that make it sufficient evidence (upward-only
+sharpening over `WIP_ADMISSION_GATE_SPECIFICITY`, and no occupancy stored under a non-count-owning code) are
+documented there.
+
+This is deliberately NOT `wipAdmissionGateHasInLaneRemedy`: that predicate answers "does this card still get an
+in-lane graph run", which is a dispatch question it owns alone, and it must not be edited from here. The two name
+the same two gates today and answer different questions, so a future readiness gate joins one list without
+touching the other.
+*/
+
+/** Whether a park gate's refusal is about readiness (a plan, an approval) rather than about a free slot. */
+export function wipAdmissionGateIsReadinessClass(code: TaskWipAdmissionStallCode): boolean {
+  return wipAdmissionEpisodeIsReadiness({ code }) === "readiness";
+}
+
+/** The capacity-class History line: the boundary, the verdict shape, the gate, and the pool sample. */
+function wipAdmissionCapacityHistoryLine(episode: TaskWipAdmissionStallEpisode): string {
   const occupancy = episode.limit === undefined
     ? ""
     : `, ${episode.occupants ?? "?"} of ${episode.limit} slots held`;
@@ -496,42 +621,77 @@ async function announceWipAdmissionPark(store: TaskStore, taskId: string, episod
   /*
   FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
   This line used to print `(gate: ${episode.code})`, which labelled the VERDICT SHAPE as though it were the
-  gate — the same conflation this card removes everywhere else, reproduced in the one sentence whose job is
-  to name the gate. The two axes are now printed apart and each is omitted when it has no value: `verdict`
-  is what the observing writer could conclude, `gate` is which door the reservation seam refused at. A gate
-  is said to be unreported rather than left out silently, because the three absence shapes (a graph park,
-  a column-capacity refusal, a row predating the field) are exactly what an operator must be able to tell
-  apart from a branch that ran and could not name itself, which reports `gate: unknown`.
+  gate — the same conflation this card removes everywhere else, reproduced in the one sentence whose job is to
+  name the gate. The two axes are now printed apart and each is omitted when it has no value: `verdict` is
+  what the observing writer could conclude, `gate` is which door the reservation seam refused at. A gate is
+  said to be unreported rather than left out silently, because the three absence shapes (a graph park, a
+  column-capacity refusal, a row predating the field) are exactly what an operator must be able to tell apart
+  from a branch that ran and could not name itself, which reports `gate: unknown`.
   */
   const gateClause = episode.gate === undefined
     ? ", gate not reported by this observer"
     : `, gate: ${episode.gate}`;
-  const action = `WIP admission withheld: refused at ${episode.fromColumn} to ${episode.toColumn} (verdict: ${episode.code}${gateClause}${occupancy}${holders}${oldestHold})`;
-  // The two deferring gates are ordinary resting states with their own announcers — a card waiting on the
-  // planner is reported by the planning-lane family (RUFU-273), a card waiting on approval by the approval
-  // path. Writing marker+audit for them stays valuable (age becomes diagnosable), but an hourly History
-  // line for every card doing normal work would train people to ignore the line that matters. They are
-  // deliberately NOT dispatch-deferring gates either (`wipAdmissionGateHasInLaneRemedy`), so the absence of
-  // a History line here never coincides with a hold nobody can see — a card parked on one of these two
-  // still gets its in-lane graph run, and past the escalation floor it carries its own chip.
-  if (episode.code === "awaiting-planning" || episode.code === "awaiting-approval") return;
-  const seam = store as unknown as {
-    logEntryOnce?: (id: string, input: { action: string; outcome?: string; dedupeKey: string; windowMs: number }) => Promise<boolean>;
-    logEntry?: (id: string, action: string, outcome?: string) => Promise<unknown>;
-  };
-  try {
-    if (typeof seam.logEntryOnce === "function") {
-      await seam.logEntryOnce(taskId, {
-        action,
-        dedupeKey: `wip-admission-park:${episode.signature}`,
-        windowMs: WIP_ADMISSION_STALL_ANNOUNCE_WINDOW_MS,
-      });
-      return;
-    }
-    await seam.logEntry?.(taskId, action);
-  } catch {
-    // Degraded History only — the durable episode and its audit row are already committed.
-  }
+  return `WIP admission withheld: refused at ${episode.fromColumn} to ${episode.toColumn} (verdict: ${episode.code}${gateClause}${occupancy}${holders}${oldestHold})`;
+}
+
+/*
+FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+The readiness-class History line. Its wording comes from core's `WIP_ADMISSION_READINESS_STALL_SENTENCES`,
+NOT from a second table authored here: the same conditions are already named on the wire by
+`TaskStallReason.readinessReason`, and copy written twice is two sentences that can disagree about one
+refusal — the defect class this card keeps finding.
+
+An episode whose arm is absent gets the unrecorded sentence, never the gate-level "the card is not planned
+yet": that sentence is true for `seed-prompt` and false for `plan-review-pending`, and an episode written
+before the arm existed cannot tell us which it was. Guessing would repeat the same error in the other
+direction.
+*/
+function wipAdmissionReadinessHistoryLine(
+  task: Pick<Task, "sourceMetadata">,
+  episode: TaskWipAdmissionStallEpisode,
+  now: number,
+): string {
+  const sentence = episode.readinessReason
+    ? WIP_ADMISSION_READINESS_STALL_SENTENCES[episode.readinessReason]
+    : `WIP admission withheld at ${episode.fromColumn}: the refusal carried no readiness arm, so which probe held this card is unrecorded`;
+  const waited = wipAdmissionWaitedClause(episode.firstAt, now, "held here for");
+  return `${sentence}${waited}; ${wipAdmissionReadinessClaimantClause(readUnclaimedWorkEpisode(task), now)}`;
+}
+
+/**
+ * How long a stamp has stood, phrased as a parenthesised clause; omitted entirely when the stamp cannot be
+ * read. The label is a parameter because the two callers measure different waits — this episode's own, and
+ * the claimant pass's first look at the card — and one wording for both would have the History line claim
+ * that the claimant had been watching since the refusal.
+ */
+function wipAdmissionWaitedClause(firstAt: string, now: number, label: string): string {
+  const stampedAt = Date.parse(firstAt);
+  if (!Number.isFinite(stampedAt)) return "";
+  return ` (${label} ${formatWipAdmissionStallWait(Math.max(0, now - stampedAt))})`;
+}
+
+/*
+FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+What the unclaimed-graph-work pass last concluded about this card, read key-level off the card's own record —
+the `taskCarriesUnclaimedPlanningWait` precedent in core — rather than re-classified here. The WIP-admission
+lane is not the claimant authority, and a second evaluator of ownership would be a second authority over one
+verdict the way `resolveResumePlacement` refuses to let placement have two.
+
+The two readings stay apart on purpose. An ABSENT episode is reported as "no verdict was recorded", which is
+what RUFU-954 measured (`unclaimedGraphWork = null`); it is NOT evidence that nobody will come, and this
+sentence must never claim that, because the pass runs on its own cadence and an untouched card is exactly as
+consistent with "a drain will take it" as with "nothing will". A PRESENT episode quotes that pass's own fixed
+code and its own counter instead of paraphrasing them, so the History line and the claimant's record cannot
+drift apart in wording.
+*/
+export function wipAdmissionReadinessClaimantClause(
+  episode: UnclaimedGraphWorkEpisode | null,
+  now: number,
+): string {
+  if (!episode) return "no claimant verdict about this card has been recorded";
+  const waited = wipAdmissionWaitedClause(episode.firstAt, now, "seen for");
+  const lastAction = episode.lastAction ? `, last action ${episode.lastAction}` : "";
+  return `the unclaimed-graph-work pass reported ${episode.code}${waited} across ${episode.redriveCount} redrive(s)${lastAction}`;
 }
 
 /**
@@ -596,6 +756,15 @@ export async function publishWipAdmissionHold(
   // The gate rides the held reason (`reservation-gate-refused:<gate>`), so it is parsed rather than trusted.
   const parsedGate = wipRefusalGateFromHeldReason(observation.heldReason);
   /*
+  FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+  The arm is parsed from the held reason exactly as the gate above is, because the held reason is the one
+  string the sweep already builds with the arm in it (`awaiting-planning:${readiness.reason}` at
+  `hold-release.ts:2455-2457`) and a second channel for the same fact is how the two would disagree. The
+  publish site therefore adds no parameter and changes no held-reason authorship; it reads the arm the sweep
+  has been writing all along.
+  */
+  const parsedReadinessReason = wipAdmissionReadinessReasonFromHeldReason(observation.heldReason);
+  /*
   FNXC:WipAdmissionSampleConsistency 2026-11-25-13:49 (RUFU-942):
   The measured triple is forwarded RAW, and only core's writer filters it. RUFU-1059 first filtered it here as
   well as at the store boundary, and the duplicate was load-bearing in the wrong direction: the two rules that
@@ -622,6 +791,7 @@ export async function publishWipAdmissionHold(
       ...(observation.limit !== undefined ? { limit: observation.limit } : {}),
       ...(observation.heldBy !== undefined ? { heldBy: observation.heldBy } : {}),
       ...(parsedGate !== undefined ? { gate: parsedGate } : {}),
+      ...(parsedReadinessReason !== null ? { readinessReason: parsedReadinessReason } : {}),
     },
     now,
   );
@@ -672,10 +842,16 @@ makes elsewhere:
   sweep keeps `move-rejected-or-no-slot` for the refusals that carry no code at all.
 
 Why the plan-premise family does NOT collapse onto `awaiting-planning`, recorded so nobody re-derives it:
-that collapse is a regression twice over. `announceWipAdmissionPark` returns BEFORE writing the History line
-for `awaiting-planning` and `awaiting-approval`, so the card would lose a surface it has today; and
-`awaiting-planning` ranks 2 against today's 3 while `wipAdmissionStallWrite` sharpens-only, so the ladder
-would discard the incoming code and change nothing anyway.
+that collapse is a regression twice over. `awaiting-planning` ranks 2 against today's 3 while
+`wipAdmissionStallWrite` sharpens-only, so the ladder would discard the incoming code and change nothing
+anyway; and the two gates carry different sentences, so collapsing them would report a card whose own plan
+contract failed as one that is merely awaiting a plan.
+
+FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110): this rationale originally led with a third
+reason - that `announceWipAdmissionPark` wrote no History line for `awaiting-planning`/`awaiting-approval` at
+all, so a collapse would strip a surface the card had. That premise is gone: the suppression was the defect
+this card removes (see `announceWipAdmissionPark`), and every park gate now gets a line. The two reasons above
+are the ones that still stand, and they are sufficient on their own.
 
 The doctrine this module was written under stays intact: an explicit table, never a prefix match, so an arm
 nobody has reasoned about defaults to NOT parking. The one prefix rule below remains only for the
@@ -727,12 +903,36 @@ An unparseable suffix degrades to "no gate", never to `"unknown"` — `unknown` 
 branch earns by running and failing to name itself, not a value a parse failure may claim.
 */
 const WIP_REFUSAL_ARM_PREFIX = "reservation-gate-refused:";
+/* FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110): the sweep's parameterised planning arm, spelled once so producer and parser cannot drift. */
+const WIP_READINESS_ARM_PREFIX = "awaiting-planning:";
 
 /** Parse the gate out of a `reservation-gate-refused:<gate>` held reason, or `undefined` when it carries none. */
 export function wipRefusalGateFromHeldReason(reason: string): TaskWipRefusalGate | undefined {
   if (!reason.startsWith(WIP_REFUSAL_ARM_PREFIX)) return undefined;
   const suffix = reason.slice(WIP_REFUSAL_ARM_PREFIX.length);
   return isWipRefusalGate(suffix) ? suffix : undefined;
+}
+
+/*
+FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+The readiness arm is the parameter that `wipAdmissionParkCodeForHeldReason` below throws away. The release
+sweep builds its held reason as `awaiting-planning:${readiness.reason}` and its approval arm as the bare
+`"awaiting-approval"` (`hold-release.ts:2455-2457`, an authorship this task must NOT change), so the arm is
+already on the wire as a suffix — it simply had no reader, which is how six operationally different waits
+reached the card face as one indistinguishable `awaiting-planning` while the sweep's own log line named the
+exact arm.
+
+The parse validates against core's closed union rather than trusting the suffix, on the same grounds
+`wipRefusalGateFromHeldReason` above does: a held reason is a string any future sweep arm can build, and a
+suffix outside the vocabulary yields `null` — "no arm recorded", rendered as the arm-unrecorded sentence —
+never a guessed token that no surface has copy for. `null` is also what a NON-readiness held reason returns,
+so one function answers both shapes without a second call site.
+*/
+export function wipAdmissionReadinessReasonFromHeldReason(reason: string): TaskWipAdmissionReadinessReason | null {
+  if (reason === "awaiting-approval") return "approval-gate";
+  if (!reason.startsWith(WIP_READINESS_ARM_PREFIX)) return null;
+  const suffix = reason.slice(WIP_READINESS_ARM_PREFIX.length);
+  return isTaskWipAdmissionReadinessReason(suffix) ? suffix : null;
 }
 
 /** Build the sweep's held reason for a named refusal gate. One spelling, so the parser above can trust it. */

@@ -654,10 +654,21 @@ episode can never disagree about what the counts mean. It is a pure predicate ov
 Omitting it here is invisible to typecheck and vitest (both resolve the package barrel) and fails only
 `pnpm build`, which is the trap the note above records.
 */
+/*
+FNXC:WipAdmissionReadinessArm 2026-11-28-04:42 (RUFU-1110):
+`wipAdmissionEpisodeIsReadiness` joins those two for the same reason and the same reason only: the refusal CLASS
+is one verdict with one owner, and the card face has to read it from that owner. Deriving it in core from the
+gate label is what makes a card parked before this shipped classify correctly on its next render, and a
+dashboard-local copy of the code test would put a second authority over the same label — the same reason
+`wipAdmissionCountsDisproveFullness` re-uses the writer's arithmetic instead of restating it. It is a pure
+predicate over a string it is handed — no gate, no store, no I/O — so nothing engine- or store-shaped crosses
+into the browser graph. Omitting it here is invisible to typecheck and vitest and fails only `pnpm build`.
+*/
 export {
   formatWipAdmissionStallWait,
   readWipAdmissionStallEpisode,
   wipAdmissionCountsDisproveFullness,
+  wipAdmissionEpisodeIsReadiness,
 } from "./tasks/wip-admission-park.js";
 
 export type { OverlapWaitPhase, OverlapWaitDecision, OverlapWaitFreshness, OverlapWaitLandedPath, OverlapWaitDeliverySnapshot, OverlapWaitDeliveryProof, OverlapWaitReceipt, TaskOverlapWait, OverlapWaitClaim, OverlapWaitExecutionIdentity } from "./types/task/task-overlap-wait.js";
@@ -680,6 +691,11 @@ import {
   WIP_ADMISSION_STALL_METADATA_KEY,
   TASK_WIP_REFUSAL_GATES,
   isWipRefusalGate,
+  TASK_WIP_ADMISSION_READINESS_REASONS,
+  isTaskWipAdmissionReadinessReason,
+  TASK_WIP_ADMISSION_REFUSAL_CLASSES,
+  isTaskWipAdmissionRefusalClass,
+  type TaskWipAdmissionRefusalClass,
   BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY,
   STRANDED_CONTINUATION_RECLAIM_METADATA_KEY,
   STALL_PARK_EPISODE_METADATA_KEY,
@@ -706,6 +722,11 @@ export {
   WIP_ADMISSION_STALL_METADATA_KEY,
   TASK_WIP_REFUSAL_GATES,
   isWipRefusalGate,
+  TASK_WIP_ADMISSION_READINESS_REASONS,
+  isTaskWipAdmissionReadinessReason,
+  TASK_WIP_ADMISSION_REFUSAL_CLASSES,
+  isTaskWipAdmissionRefusalClass,
+  type TaskWipAdmissionRefusalClass,
   BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY,
   STRANDED_CONTINUATION_RECLAIM_METADATA_KEY,
   STALL_PARK_EPISODE_METADATA_KEY,
@@ -725,6 +746,10 @@ export type { TaskPlanAdmissionStallCode, TaskPlanAdmissionStallEpisode } from "
 export type { TaskHoldReleaseStarvationCode, TaskHoldReleaseStarvationEpisode } from "./types/task/task-core.js";
 export type { TaskDeterministicSpecRejectionEpisode } from "./types/task/task-core.js";
 export type { TaskWipAdmissionStallCode, TaskWipAdmissionStallEpisode, TaskWipRefusalGate } from "./types/task/task-core.js";
+/* FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110): the readiness arm's own pair, in the barrels
+ * that enumerate `TaskWipRefusalGate` by name - the engine's publish site writes the arm, core's episode
+ * reader degrades it, and the dashboard renders copy keyed on it, so all three must resolve one vocabulary. */
+export type { TaskWipAdmissionReadinessReason } from "./types/task/task-core.js";
 /* FNXC:StallParkReleaseBound 2026-11-23-03:52 (RUFU-877): the stall-park release episode and its two
  * pure halves, in the barrels that enumerate their siblings by name — the engine's stall disposition
  * writes the episode, every guarded release arm reads it, and core's operator-reset patch nulls it, so

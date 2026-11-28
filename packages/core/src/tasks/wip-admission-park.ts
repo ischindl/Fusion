@@ -27,7 +27,10 @@ Why each rule below exists is measured on the card this task implements:
 import {
   WIP_ADMISSION_STALL_METADATA_KEY,
   isWipRefusalGate,
+  isTaskWipAdmissionReadinessReason,
+  type TaskWipAdmissionRefusalClass,
   type TaskWipRefusalGate,
+  type TaskWipAdmissionReadinessReason,
   type TaskWipAdmissionStallCode,
   type TaskWipAdmissionStallEpisode,
 } from "../types.js";
@@ -313,6 +316,57 @@ export interface WipAdmissionStallObservation {
   two-day-old `occupants` figure ended up decorating a refusal it had nothing to do with.
   */
   gate?: TaskWipRefusalGate;
+  /*
+  FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+  Which readiness probe refused, for the two readiness-class gates. Like `gate` it is NOT identity and it does
+  NOT spread: `shape` is rebuilt from each observation, so an observation that cannot name an arm drops the
+  arm a previous one named, and the newest measurement is the only claim the record carries.
+
+  The refresh floor bounds the arm's refresh exactly as it bounds the code's, and that is a deliberate cost:
+  an arm that changed mid-wait becomes durable, announced, and rendered at the next accepted write (at most
+  one floor later) rather than at the next pass, because forcing a write per arm change would put this
+  episode back on the per-pass cadence RUFU-393 was written to bound (measured there: ~3 writes per minute
+  per card for 2 d 19 h).
+  */
+  readinessReason?: TaskWipAdmissionReadinessReason;
+}
+
+/*
+FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+Which refusals are READINESS refusals (a plan, an approval, a premise) rather than capacity ones (a slot). The
+class picks the sentence family and the card's badge, and it is DERIVED here from the episode's own gate code
+rather than stored as a second field every writer would have to remember to declare.
+
+That derivation is sound because of two rules this file already enforces, and those rules are what make it so:
+`moreSpecificWipAdmissionGate` sharpens a refreshing episode UPWARD ONLY over `WIP_ADMISSION_GATE_SPECIFICITY`,
+where `awaiting-planning` and `awaiting-approval` rank 2 — BELOW `move-rejected-or-no-slot` (3) and the
+capacity-measured gates (4) — so a slot-bound refusal can never leave an episode labelled as readiness: it
+out-ranks that label and keeps its own. And `wipAdmissionCountsAreOwn` refuses to store any occupancy under a
+non-count-owning code, so an episode labelled readiness can never carry the `occupants`/`limit` its sentence must
+not quote. RUFU-958's upward sharpening is therefore the mechanism that makes the class readable from the label,
+not a reason it is unreadable.
+
+These are also exactly the two gates `wipAdmissionGateHasInLaneRemedy` (engine) refuses to treat as
+dispatch-deferring: a card refused for readiness is a card with an OPEN OWNERSHIP QUESTION. The two vocabularies
+stay separate on purpose — this set answers "which copy family does the refusal need", that one answers "may this
+card be dispatched", and neither becomes a second opinion about the other.
+*/
+const WIP_ADMISSION_READINESS_CLASS_CODES: ReadonlySet<TaskWipAdmissionStallCode> = new Set([
+  "awaiting-planning",
+  "awaiting-approval",
+]);
+
+/**
+ * Whether a refusal episode is a readiness refusal or a capacity one — the single owner of that verdict, read by
+ * the wire row's `readinessClass` and by the card face. Derived from the gate code under the two rules documented
+ * above rather than stored, so a row written before this class existed answers the question too: RUFU-954's
+ * already-parked episode becomes readable on the next render instead of waiting for a writer that may not come
+ * for another refresh floor.
+ */
+export function wipAdmissionEpisodeIsReadiness(
+  episode: Pick<TaskWipAdmissionStallEpisode, "code">,
+): TaskWipAdmissionRefusalClass {
+  return WIP_ADMISSION_READINESS_CLASS_CODES.has(episode.code) ? "readiness" : "capacity";
 }
 
 /** Upper bound on persisted holder ids. A pool's occupants can exceed any display budget, so the stored
@@ -381,12 +435,30 @@ export function readWipAdmissionStallEpisode(
   measurement out of a parse failure.
   */
   const gate = isWipRefusalGate(candidate.gate) ? candidate.gate : undefined;
-  const { heldBy: _rawHeldBy, oldestHolderAgeMs: _rawAge, gate: _rawGate, ...rest } = candidate;
+  /*
+  FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+  The readiness arm degrades as a FIELD beside `gate`, on the identical grounds: a stored value outside the
+  closed vocabulary means the writer predates it or the payload was hand-edited, and losing the arm name must
+  not silence the fact that the card is being refused. An unreadable arm reads back as absent, which every
+  surface renders as neutral copy - never as a guessed reason, because a rendered guess is how the card face
+  came to say "planned and idle" about a card whose Plan Review had never run.
+  */
+  const readinessReason = isTaskWipAdmissionReadinessReason(candidate.readinessReason)
+    ? candidate.readinessReason
+    : undefined;
+  const {
+    heldBy: _rawHeldBy,
+    oldestHolderAgeMs: _rawAge,
+    gate: _rawGate,
+    readinessReason: _rawReadiness,
+    ...rest
+  } = candidate;
   return {
     ...(rest as TaskWipAdmissionStallEpisode),
     ...(heldBy ? { heldBy } : {}),
     ...(oldestHolderAgeMs !== undefined ? { oldestHolderAgeMs } : {}),
     ...(gate !== undefined ? { gate } : {}),
+    ...(readinessReason !== undefined ? { readinessReason } : {}),
   };
 }
 
@@ -433,6 +505,15 @@ export function wipAdmissionStallWrite(
       ? { oldestHolderAgeMs: normalizeHolderAgeMs(observation.oldestHolderAgeMs) }
       : {}),
     ...(observation.gate !== undefined ? { gate: observation.gate } : {}),
+    /*
+    FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+    The readiness arm travels UNCONDITIONALLY on its own presence, deliberately NOT under the
+    `wipAdmissionCountsAreOwn` predicate that gates the pool counts. That predicate exists because a pool
+    sample is another gate's measurement; an arm is the SAME refusal's own report, produced by the readiness
+    probe that decided to refuse, so no ownership question arises. It is withheld only when the writer has no
+    arm to report (a capacity or graph observation), and then it is absent rather than inherited.
+    */
+    ...(observation.readinessReason !== undefined ? { readinessReason: observation.readinessReason } : {}),
   };
   const shape = {
     signature: observation.signature,

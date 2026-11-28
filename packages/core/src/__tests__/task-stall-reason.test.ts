@@ -32,8 +32,17 @@ import {
   */
   WIP_ADMISSION_GATE_REFUSED_STALL_REASON,
   WIP_ADMISSION_STALL_SENTENCES,
+  WIP_ADMISSION_READINESS_UNRECORDED_STALL_REASON,
+  type TaskWipAdmissionStallCode,
   type TaskStallReasonContext,
 } from "../tasks/task-stall-reason.js";
+/*
+FNXC:WipAdmissionReadinessArm 2026-11-28-05:22 (RUFU-1110):
+The class verdict is imported from `wip-admission-park.js`, the module that OWNS it, not from the derivation that
+merely consumes it — the same rule the escalation-floor note above states, because a re-export silently becoming
+`undefined` turns every fixture built on it into a lie that still passes.
+*/
+import { wipAdmissionEpisodeIsReadiness } from "../tasks/wip-admission-park.js";
 /*
 FNXC:CapacityAttribution 2026-11-24-17:24 (RUFU-1059 Step 5):
 The escalation floor is imported from the park module that OWNS it, not from the derivation module: that
@@ -1038,8 +1047,19 @@ describe("deriveTaskStallReason — withheld WIP admission crossing", () => {
     expect(stall).not.toHaveProperty("refusalGate");
   });
 
-  it.each(Object.entries(WIP_ADMISSION_STALL_SENTENCES))(
-    "episode code %s maps 1:1 onto its exported sentence",
+  /*
+  FNXC:WipAdmissionReadinessArm 2026-06-28-05:20 (RUFU-1110):
+  This sweep used to run over EVERY member of `WIP_ADMISSION_STALL_SENTENCES`, and that is the assertion this
+  change retires for two of them: for `awaiting-planning` and `awaiting-approval` the gate-level sentence claims
+  the card is simply not planned yet, which RUFU-954 measured as a lie (its plan was done and its Plan Review was
+  queued). The table itself stays — it still carries the capacity-class codes verbatim — so the sweep is now split
+  by class over the same table, and the readiness half is asserted against the readiness family instead. Splitting
+  rather than deleting keeps the 1:1 ratchet on every code whose sentence did not change.
+  */
+  it.each(Object.entries(WIP_ADMISSION_STALL_SENTENCES).filter(
+    ([code]) => wipAdmissionEpisodeIsReadiness({ code: code as TaskWipAdmissionStallCode }) === "capacity",
+  ))(
+    "capacity-class episode code %s maps 1:1 onto its exported sentence",
     async (code, sentence) => {
       const stall = await deriveTaskStallReason(
         wipLaneTask({ status: "queued", sourceMetadata: wipEpisode({ code }) }),
@@ -1047,6 +1067,26 @@ describe("deriveTaskStallReason — withheld WIP admission crossing", () => {
       );
       expect(stall?.code).toBe("wip-admission-throttled");
       expect(stall?.reason).toBe(sentence);
+      expect(stall?.readinessClass).toBe("capacity");
+    },
+  );
+
+  it.each(Object.entries(WIP_ADMISSION_STALL_SENTENCES).filter(
+    ([code]) => wipAdmissionEpisodeIsReadiness({ code: code as TaskWipAdmissionStallCode }) === "readiness",
+  ))(
+    "readiness-class episode code %s no longer resolves onto its gate-level sentence",
+    async (code, legacySentence) => {
+      const stall = await deriveTaskStallReason(
+        wipLaneTask({ status: "queued", sourceMetadata: wipEpisode({ code }) }),
+        ctx(),
+      );
+      expect(stall?.code).toBe("wip-admission-throttled");
+      // The arm-less readiness row says what is known (a readiness gate holds it, no arm recorded) and never
+      // quotes the occupancy numbers this class must not speak of.
+      expect(stall?.reason).toBe(WIP_ADMISSION_READINESS_UNRECORDED_STALL_REASON);
+      expect(stall?.reason).not.toBe(legacySentence);
+      expect(stall?.readinessClass).toBe("readiness");
+      expect(stall).not.toHaveProperty("readinessReason");
     },
   );
 

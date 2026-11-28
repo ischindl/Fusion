@@ -1936,6 +1936,7 @@ export {
   registry instead of re-typing it.
   */
   wipAdmissionCountsAreOwn,
+  wipAdmissionEpisodeIsReadiness,
   WIP_ADMISSION_GATE_SPECIFICITY,
   WIP_ADMISSION_STALL_CODES,
   formatWipAdmissionStallWait,
@@ -1987,6 +1988,18 @@ export {
   WIP_ADMISSION_AWAITING_APPROVAL_STALL_REASON,
   WIP_ADMISSION_PLAN_PREMISE_STALL_REASON,
   WIP_ADMISSION_GATE_REFUSED_STALL_REASON,
+  /*
+  FNXC:WipAdmissionReadinessArm 2026-11-28-16:40 (RUFU-1110 code-review P0):
+  The readiness arms' canonical sentences and their unrecorded-arm fallback, mirrored from `index.ts` into the
+  gate barrel. The engine's `wipAdmissionReadinessHistoryLine` renders its History line from this table, and the
+  engine-core merge-gate vitest project resolves `@fusion/core` to the bundle built from THIS barrel
+  (`scripts/build-engine-core-gate-bundle.mjs`). Omitting these two symbols here made that import `undefined` in
+  the gate lane, so `WIP_ADMISSION_READINESS_STALL_SENTENCES[arm]` threw — a latent silent readiness refusal
+  (the exact defect this card removes) that no curated gate test happened to cross. Parity with `index.ts` is the
+  contract; a new sentence exported there must be added here in the same change.
+  */
+  WIP_ADMISSION_READINESS_STALL_SENTENCES,
+  WIP_ADMISSION_READINESS_UNRECORDED_STALL_REASON,
 } from "./tasks/task-stall-reason.js";
 
 /*
@@ -2019,13 +2032,13 @@ export type { StrandedContinuationReclaimAnnouncement, StrandedContinuationRecla
 export type { TaskPlanAdmissionStallCode, TaskPlanAdmissionStallEpisode } from "./types.js";
 export type { TaskHoldReleaseStarvationCode, TaskHoldReleaseStarvationEpisode } from "./types.js";
 export type { TaskDeterministicSpecRejectionEpisode } from "./types.js";
-export type { TaskWipAdmissionStallCode, TaskWipAdmissionStallEpisode, TaskWipRefusalGate } from "./types.js";
+export type { TaskWipAdmissionStallCode, TaskWipAdmissionStallEpisode, TaskWipRefusalGate, TaskWipAdmissionReadinessReason } from "./types.js";
 /*
 FNXC:WipRefusalAttribution 2026-11-24-16:20 (RUFU-1059): the closed refusal-gate vocabulary in BOTH barrels.
 A persisted `gate` is read back by core and written by the engine, so a lane that cannot name the members cannot
 validate one, and an unvalidated gate id is a code the dashboard has no copy for.
 */
-export { TASK_WIP_REFUSAL_GATES, isWipRefusalGate } from "./types.js";
+export { TASK_WIP_REFUSAL_GATES, isWipRefusalGate, TASK_WIP_ADMISSION_READINESS_REASONS, isTaskWipAdmissionReadinessReason, TASK_WIP_ADMISSION_REFUSAL_CLASSES, isTaskWipAdmissionRefusalClass, type TaskWipAdmissionRefusalClass } from "./types.js";
 export type { TaskBranchConflictRecoveryEpisode } from "./types.js";
 export {
   getStalePausedReviewSignal,

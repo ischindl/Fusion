@@ -194,8 +194,18 @@ export async function classifyUnclaimedWorkForTask(
   });
 }
 
-/** The episode this pass already persisted for the card, if any. Key-level read, never synthesized. */
-export function readEpisode(task: Task): UnclaimedGraphWorkEpisode | null {
+/**
+ * The episode this pass already persisted for the card, if any. Key-level read, never synthesized.
+ *
+ * FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+ * The parameter widened from `Task` to the one field this reader touches. The WIP-admission announcer needs
+ * the claimant verdict to complete its History line and holds only the fields a refusal carries, not a row it
+ * fetched; a `Task`-typed parameter would have pushed it to either a store read on the announcement path or a
+ * cast, and both are worse than widening the signature. Behaviour is unchanged for every existing caller — a
+ * full `Task` satisfies the narrower type — and the read stays key-level with the same field validation, so
+ * there is still exactly ONE reader of this episode and no second interpretation of its shape.
+ */
+export function readEpisode(task: Pick<Task, "sourceMetadata">): UnclaimedGraphWorkEpisode | null {
   const source = task.sourceMetadata as Record<string, unknown> | null | undefined;
   const raw = source && typeof source === "object" ? source[UNCLAIMED_GRAPH_WORK_EPISODE_KEY] : undefined;
   if (!raw || typeof raw !== "object") return null;

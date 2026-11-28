@@ -9236,8 +9236,8 @@ export default interface Resources {
       },
       "merge-blocker": {
         "badgeLabel": "Merge blocked",
-        "declinedAction": "The merge lane declined gate {{gate}}: {{remedy}}",
-        "declinedActionUnnamed": "The merge lane declined this card: {{remedy}}",
+        "declinedAction": "The merge lane declined gate {{gate}} ({{code}}): {{remedy}}",
+        "declinedActionUnnamed": "The merge lane declined this card ({{code}}): {{remedy}}",
         "headline": "Merge is blocked",
         "suggestedAction": "Open the Review tab to resolve the merge blocker."
       },
@@ -9340,12 +9340,24 @@ export default interface Resources {
         "suggestedAction": "Review the stuck-state notice and take its suggested action, or let recovery retry."
       },
       "wip-admission-throttled": {
+        "badgeApproval": "Waiting on plan approval",
         "badgeLabel": "Waiting for a WIP slot",
         "badgeNeutral": "Waiting to enter work-in-progress",
+        "badgePlanning": "Waiting to enter planning",
+        "badgeReview": "Waiting on plan review",
         "description": "This card is planned and idle, but its crossing into work-in-progress keeps being refused, so it stays where it is until a slot or a release frees it.",
+        "descriptionApprovalGate": "An approval gate is withholding this card's crossing into work-in-progress, not a shortage of slots. It waits for a human decision.",
+        "descriptionArmUnrecorded": "A gate on the planning side refuses this card's crossing into work-in-progress, and it recorded no condition. Open the card's history for the entry that gate wrote.",
+        "descriptionDuplicatePrompt": "The planner recorded this card's plan as a duplicate of another card's, and the crossing stays withheld until that is resolved.",
         "descriptionGateHoldersEmpty": "The {{gate}} gate refused this card's crossing into work-in-progress, and no card is recorded as holding what it needs.",
         "descriptionGateHoldersUnrecorded": "The {{gate}} gate refused this card's crossing into work-in-progress, and reported no holder.",
         "descriptionGateWithHolders": "The {{gate}} gate refused this card's crossing into work-in-progress. Held by {{holders}}.",
+        "descriptionHumanApproval": "This card is waiting for a human to approve its plan. The release sweep is not allowed to start execution without that decision.",
+        "descriptionNeedsReplan": "A reviewer returned this plan for revision, and the card is queued for a planner to re-plan it. No planner has picked it up yet.",
+        "descriptionPlanReviewPending": "This card's plan is written and its Plan Review step is waiting, but no reviewing agent has claimed it. Nothing about the plan itself refuses the crossing.",
+        "descriptionPlanningStatus": "Planning left a status on this card that the release sweep treats as not ready to execute. The card's own history names which.",
+        "descriptionSeedPrompt": "This card never finished planning, and the release sweep has queued it to be planned. No planner has picked it up yet.",
+        "descriptionUnplanned": "The release sweep found this card not planned yet and asked for planning. The crossing stays withheld until planning finishes.",
         "descriptionWithFacts": "{{facts}} This card is planned and idle, so it stays where it is until a slot frees.",
         "facts": {
           "fill": "The {{pool}} limit of {{limit}} is full ({{used}} in use).",
@@ -9359,9 +9371,14 @@ export default interface Resources {
         "headline": "Waiting for a work-in-progress slot ({{waited}})",
         "headlineGate": "Waiting at the {{gate}} gate ({{waited}})",
         "headlineGateUnspecified": "Waiting at the {{gate}} gate",
+        "headlinePlanning": "Waiting on planning ({{waited}})",
+        "headlinePlanningUnspecified": "Waiting on planning",
         "headlineUnspecified": "Waiting for a work-in-progress slot",
         "suggestedAction": "Check what occupies the work-in-progress column and its limit, or move the card yourself.",
-        "suggestedActionGate": "Open this card's history: the entry the {{gate}} gate wrote there names what it is waiting for."
+        "suggestedActionApproval": "Open the card and approve or reject its plan. Execution cannot start without that decision.",
+        "suggestedActionGate": "Open this card's history: the entry the {{gate}} gate wrote there names what it is waiting for.",
+        "suggestedActionPlanning": "Open the card and start planning, or wait for a planner to claim it. No slot needs to free for this to move.",
+        "suggestedActionReview": "Open the card's history and re-run Plan Review. This is not a capacity shortage, so no slot needs to free."
       }
     },
     "stash": {
@@ -11144,6 +11161,7 @@ export default interface Resources {
       "startTaskTitle": "Create and start the task",
       "starting": "Starting…",
       "startingTask": "Starting task",
+      "statusBlockedBehind": "Blocked by {{taskId}}",
       "statusInProgress": "In progress",
       "statusMerging": "Merging…",
       "statusMergingFix": "Merging fixes…",

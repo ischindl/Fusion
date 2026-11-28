@@ -4864,7 +4864,24 @@
         "holdersEmpty": "Aucune carte n'est enregistrée comme occupant une place.",
         "holdersWithAge": "Occupé par {{holders}} (plus longue durée : {{age}}).",
         "holders": "Occupé par {{holders}}."
-      }
+      },
+      "badgePlanning": "En attente d'entrée en planification",
+      "badgeReview": "En attente de la revue du plan",
+      "badgeApproval": "En attente d'approbation du plan",
+      "headlinePlanning": "En attente de planification ({{waited}})",
+      "headlinePlanningUnspecified": "En attente de planification",
+      "descriptionSeedPrompt": "Cette fiche n'a jamais terminé sa planification et la file de libération l'a mise en attente pour être planifiée. Aucun planificateur ne l'a encore prise.",
+      "descriptionPlanReviewPending": "Le plan de cette fiche est écrit et son étape de revue du plan est en attente, mais aucun agent de revue ne l'a réclamée. Rien dans le plan lui-même ne refuse le passage.",
+      "descriptionHumanApproval": "Cette fiche attend qu'un humain approuve son plan. La file de libération ne peut pas démarrer l'exécution sans cette décision.",
+      "descriptionApprovalGate": "Une porte d'approbation retient le passage de cette fiche vers le travail en cours, et non un manque de places. Elle attend une décision humaine.",
+      "descriptionNeedsReplan": "Un relecteur a renvoyé ce plan pour révision et la fiche est en file pour qu'un planificateur la replanifie. Aucun planificateur ne l'a encore prise.",
+      "descriptionDuplicatePrompt": "Le planificateur a enregistré le plan de cette fiche comme un doublon d'une autre fiche, et le passage reste retenu jusqu'à résolution.",
+      "descriptionPlanningStatus": "La planification a laissé sur cette fiche un statut que la file de libération considère comme non prêt à exécuter. L'historique de la fiche dit lequel.",
+      "descriptionUnplanned": "La file de libération a trouvé cette fiche non planifiée et a demandé une planification. Le passage reste retenu jusqu'à la fin de la planification.",
+      "descriptionArmUnrecorded": "Une porte du côté planification refuse le passage de cette fiche vers le travail en cours et n'a enregistré aucune condition. Ouvrez l'historique de la fiche pour voir l'entrée écrite par cette porte.",
+      "suggestedActionPlanning": "Ouvrez la fiche et lancez la planification, ou attendez qu'un planificateur la prenne. Aucune place n'a besoin de se libérer pour que cela avance.",
+      "suggestedActionReview": "Ouvrez l'historique de la fiche et relancez la revue du plan. Ce n'est pas un manque de capacité, aucune place n'a besoin de se libérer.",
+      "suggestedActionApproval": "Ouvrez la fiche et approuvez ou rejetez son plan. L'exécution ne peut pas commencer sans cette décision."
     },
     "plan-admission-throttled": {
       "badgeLabel": "Queued for planning",

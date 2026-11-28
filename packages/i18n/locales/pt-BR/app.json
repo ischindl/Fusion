@@ -4864,7 +4864,24 @@
         "holdersEmpty": "Nenhum cartão está registrado como ocupante de uma vaga.",
         "holdersWithAge": "Ocupado por {{holders}} (mais tempo: {{age}}).",
         "holders": "Ocupado por {{holders}}."
-      }
+      },
+      "badgePlanning": "Aguardando entrada no planejamento",
+      "badgeReview": "Aguardando a revisão do plano",
+      "badgeApproval": "Aguardando aprovação do plano",
+      "headlinePlanning": "Aguardando o planejamento ({{waited}})",
+      "headlinePlanningUnspecified": "Aguardando o planejamento",
+      "descriptionSeedPrompt": "Este cartão nunca terminou o planejamento, e a fila de liberação o encaminhou para ser planejado. Nenhum planejador o assumiu ainda.",
+      "descriptionPlanReviewPending": "O plano deste cartão está escrito e a etapa de revisão do plano está pendente, mas nenhum agente de revisão o reclamou. Nada no próprio plano recusa a travessia.",
+      "descriptionHumanApproval": "Este cartão aguarda uma pessoa aprovar seu plano. A fila de liberação não pode iniciar a execução sem essa decisão.",
+      "descriptionApprovalGate": "Uma porta de aprovação está retendo a travessia deste cartão para o trabalho em andamento, e não a falta de vagas. Ele aguarda uma decisão humana.",
+      "descriptionNeedsReplan": "Um revisor devolveu este plano para revisão, e o cartão está na fila para um planejador replanejá-lo. Nenhum planejador o assumiu ainda.",
+      "descriptionDuplicatePrompt": "O planejador registrou o plano deste cartão como duplicata do de outro cartão, e a travessia fica retida até isso ser resolvido.",
+      "descriptionPlanningStatus": "O planejamento deixou neste cartão um status que a fila de liberação trata como não pronto para executar. O histórico do cartão diz qual.",
+      "descriptionUnplanned": "A fila de liberação achou este cartão sem planejamento e pediu planejamento. A travessia fica retida até o planejamento terminar.",
+      "descriptionArmUnrecorded": "Uma porta do lado do planejamento recusa a travessia deste cartão para o trabalho em andamento e não registrou nenhuma condição. Abra o histórico do cartão para ver o registro que essa porta escreveu.",
+      "suggestedActionPlanning": "Abra o cartão e inicie o planejamento, ou espere um planejador assumi-lo. Nenhuma vaga precisa ser liberada para isso avançar.",
+      "suggestedActionReview": "Abra o histórico do cartão e execute novamente a revisão do plano. Não é falta de capacidade, então nenhuma vaga precisa ser liberada.",
+      "suggestedActionApproval": "Abra o cartão e aprove ou rejeite o plano. A execução não pode começar sem essa decisão."
     },
     "plan-admission-throttled": {
       "badgeLabel": "Queued for planning",

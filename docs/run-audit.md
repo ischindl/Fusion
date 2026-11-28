@@ -623,6 +623,19 @@ how often the sweep or a dispatch runs, and one hour of per-minute passes produc
 signature: `stallCount` increments on every accepted refresh, and RUFU-442's measured failure was a bound whose
 key changed each cycle.
 
+**Two identities over one episode, and only one of them may churn (RUFU-1110).** The episode `signature` is the
+capacity-boundary identity (`wipAdmissionSignatureFrom`) and it deliberately names no gate and no arm, because it
+is what protects `firstAt` — the age of a wait that has not changed (RUFU-442's bound-keyed-on-a-churning-field
+defect). The card's History announcement has a second identity: `wip-admission-park:<signature>` for a capacity
+refusal, plus `:readiness:<gate>:<arm>` for a readiness one. Keying the announcement on the bare signature alone
+lets the first arm to announce hold the dedupe key for the whole wait, so a card that moves `seed-prompt` →
+`plan-review-pending` → `approval-gate` announces exactly once and every later, genuinely different condition is
+silenced by its first announcer; keying the *episode* on the arm instead would restart the wait's age on every arm
+change. The suffix is added for readiness refusals only, so a deploy does not re-announce every card honestly
+waiting on a slot — those keep the key they already hold. No new audit key, event, or metadata field joins this
+family: the readiness arm and its class reach the operator through the card's episode, its History line, and the
+`stallReason` wire row (`readinessReason`, `readinessClass`), never through `run_audit_events`.
+
 The sweep publishes its own arm verdicts onto the same episode (`publishWipAdmissionHold`), which is why the
 code list above carries more members than the graph seam alone can observe: `downstream-full` and
 `move-rejected-or-no-slot` are measured by `runHoldReleaseSweep` against the real pool and the in-transaction

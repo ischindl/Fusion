@@ -4864,7 +4864,24 @@
         "holdersEmpty": "Ninguna tarjeta está registrada como ocupante de un puesto.",
         "holdersWithAge": "Ocupado por {{holders}} (más tiempo: {{age}}).",
         "holders": "Ocupado por {{holders}}."
-      }
+      },
+      "badgePlanning": "Esperando para entrar en planificación",
+      "badgeReview": "Esperando la revisión del plan",
+      "badgeApproval": "Esperando la aprobación del plan",
+      "headlinePlanning": "Esperando la planificación ({{waited}})",
+      "headlinePlanningUnspecified": "Esperando la planificación",
+      "descriptionSeedPrompt": "Esta tarjeta nunca terminó la planificación y la cola de liberación la envió para ser planificada. Ningún planificador la ha tomado todavía.",
+      "descriptionPlanReviewPending": "El plan de esta tarjeta está escrito y su paso de revisión del plan está en espera, pero ningún agente de revisión lo ha reclamado. Nada del plan en sí rechaza el cruce.",
+      "descriptionHumanApproval": "Esta tarjeta espera que una persona apruebe su plan. La cola de liberación no puede iniciar la ejecución sin esa decisión.",
+      "descriptionApprovalGate": "Una puerta de aprobación está reteniendo el cruce de esta tarjeta hacia trabajo en curso, no la falta de huecos. Espera una decisión humana.",
+      "descriptionNeedsReplan": "Un revisor devolvió este plan para revisarlo y la tarjeta está en cola para que un planificador la re-planifique. Ningún planificador la ha tomado todavía.",
+      "descriptionDuplicatePrompt": "El planificador registró el plan de esta tarjeta como duplicado del de otra, y el cruce queda retenido hasta que eso se resuelva.",
+      "descriptionPlanningStatus": "La planificación dejó en esta tarjeta un estado que la cola de liberación considera no listo para ejecutar. El historial de la tarjeta dice cuál.",
+      "descriptionUnplanned": "La cola de liberación encontró esta tarjeta sin planificar y pidió planificación. El cruce queda retenido hasta que la planificación termine.",
+      "descriptionArmUnrecorded": "Una puerta del lado de la planificación rechaza el cruce de esta tarjeta hacia trabajo en curso y no registró ninguna condición. Abre el historial de la tarjeta para ver la entrada que escribió esa puerta.",
+      "suggestedActionPlanning": "Abre la tarjeta e inicia la planificación, o espera a que un planificador la tome. No hace falta liberar ningún hueco para que esto avance.",
+      "suggestedActionReview": "Abre el historial de la tarjeta y vuelve a ejecutar la revisión del plan. No es falta de capacidad, así que no hace falta liberar huecos.",
+      "suggestedActionApproval": "Abre la tarjeta y aprueba o rechaza su plan. La ejecución no puede comenzar sin esa decisión."
     },
     "plan-admission-throttled": {
       "badgeLabel": "Queued for planning",

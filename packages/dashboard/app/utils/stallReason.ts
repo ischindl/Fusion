@@ -13,7 +13,9 @@ import {
   PAUSE_REASON_LABELS,
   readWipAdmissionStallEpisode,
   wipAdmissionCountsDisproveFullness,
+  wipAdmissionEpisodeIsReadiness,
 } from "@fusion/core";
+import type { TaskWipAdmissionReadinessReason } from "@fusion/core";
 import { elapsedSinceMs } from "./dataFreshness";
 /*
 FNXC:ApprovalDestroyingRetry 2026-11-14-02:10 (RUFU-599 Step 7):
@@ -856,7 +858,59 @@ function wipAdmissionReason(
   recorded before this vocabulary existed — keeps the slot wording byte-for-byte, which is what makes the change
   safe to ship against the rows already on the board.
   */
-  const gate = server.refusalGate ?? importWipAdmissionFacts(subject)?.refusalGate;
+  /*
+  FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+  A readiness refusal is not a slot shortage, and the slot copy was a live misdirection. The measured card sat
+  at 1 of 21 occupants for 68 minutes while this surface told the operator "planned and idle, until a slot
+  frees" and "check what occupies the column" - advice that could not have moved the card, because what refused
+  it was its own planning posture, not its siblings.
+
+  The CLASS is the discriminator, not the arm: a readiness episode with no arm recorded still must not receive
+  slot copy, which is why the class is resolved by core's `wipAdmissionEpisodeIsReadiness` — the single owner of
+  that verdict — on both the wire row and this episode fallback, and never by a client-side guess over a sentence.
+  The class and the arm are two different questions: the class decides which copy family is legal at all, the arm
+  decides which sentence inside it, and an armless readiness refusal renders the neutral readiness sentence rather
+  than falling back to slot copy that would describe a pool this card is not standing in.
+
+  Like the gate branch below, this branch asks for the slot keys NEVER: the badge and description are `t()`
+  calls, so composing the slot copy and discarding it would leave two descriptions of one refusal on the card
+  face and both in the translation surface. Arm absent renders the neutral readiness sentence, which names the
+  class without inventing a condition - the same non-fabrication the holder set follows.
+  */
+  const facts = importWipAdmissionFacts(subject);
+  const readinessClass = server.readinessClass === "readiness" || facts?.readinessClass === "readiness";
+  if (readinessClass) {
+    const arm = server.readinessReason ?? facts?.readinessReason;
+    const approvalArm = arm === "human-plan-approval-pending" || arm === "approval-gate";
+    const badgeLabel = arm === "plan-review-pending"
+      ? t("stall.wip-admission-throttled.badgeReview", "Waiting on plan review")
+      : approvalArm
+        ? t("stall.wip-admission-throttled.badgeApproval", "Waiting on plan approval")
+        : t("stall.wip-admission-throttled.badgePlanning", "Waiting to enter planning");
+    return {
+      code: "wip-admission-throttled",
+      badgeLabel,
+      headline: waited
+        ? t("stall.wip-admission-throttled.headlinePlanning", "Waiting on planning ({{waited}})", { waited })
+        : t("stall.wip-admission-throttled.headlinePlanningUnspecified", "Waiting on planning"),
+      description: readinessDescription(arm, t),
+      suggestedAction: arm === "plan-review-pending"
+        ? t(
+          "stall.wip-admission-throttled.suggestedActionReview",
+          "Open the card's history and re-run Plan Review. This is not a capacity shortage, so no slot needs to free.",
+        )
+        : approvalArm
+          ? t(
+            "stall.wip-admission-throttled.suggestedActionApproval",
+            "Open the card and approve or reject its plan. Execution cannot start without that decision.",
+          )
+          : t(
+            "stall.wip-admission-throttled.suggestedActionPlanning",
+            "Open the card and start planning, or wait for a planner to claim it. No slot needs to free for this to move.",
+          ),
+    };
+  }
+  const gate = server.refusalGate ?? facts?.refusalGate;
   if (gate) {
     // Same three-way holder discipline `capacityGateFactsSentence` uses: unrecorded, genuinely empty, and named
     // are three answers, and collapsing the first two is the conflation RUFU-372 removed one field over.
@@ -903,15 +957,15 @@ function wipAdmissionReason(
   already — that conflation is what made a full pool and an unconsulted one read identically for 235 rows.
   */
   const badgeLabel = t("stall.wip-admission-throttled.badgeLabel", "Waiting for a WIP slot");
-  const facts = capacityGateFactsSentence(server, subject, t);
+  const capacityFacts = capacityGateFactsSentence(server, subject, t);
   return {
     code: "wip-admission-throttled",
     badgeLabel,
     headline: waited
       ? t("stall.wip-admission-throttled.headline", "Waiting for a work-in-progress slot ({{waited}})", { waited })
       : t("stall.wip-admission-throttled.headlineUnspecified", "Waiting for a work-in-progress slot"),
-    description: facts
-      ? t("stall.wip-admission-throttled.descriptionWithFacts", "{{facts}} This card is planned and idle, so it stays where it is until a slot frees.", { facts })
+    description: capacityFacts
+      ? t("stall.wip-admission-throttled.descriptionWithFacts", "{{facts}} This card is planned and idle, so it stays where it is until a slot frees.", { facts: capacityFacts })
       : t(
         "stall.wip-admission-throttled.description",
         "This card is planned and idle, but its crossing into work-in-progress keeps being refused, so it stays where it is until a slot or a release frees it.",
@@ -921,6 +975,70 @@ function wipAdmissionReason(
       "Check what occupies the work-in-progress column and its limit, or move the card yourself.",
     ),
   };
+}
+
+/*
+FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+One description per readiness arm, keyed over the closed arm vocabulary core stores, so the card face states the
+condition the refusing probe actually measured instead of the one guess ("not planned yet") that was wrong for
+six of the eight arms. Keyed rather than switch-cased so a new arm fails to compile here until it is given copy,
+and every case names the thing an operator can check.
+
+An arm that is ABSENT is not an arm that is unknown: it means the refusing lane recorded no reason, which is its
+own honest sentence (`descriptionArmUnrecorded`). Filling it with the `unplanned` sentence would be the same
+fabrication the previous rendering committed, just with a different guess.
+*/
+function readinessDescription(
+  arm: TaskWipAdmissionReadinessReason | null | undefined,
+  t: TFunction,
+): string {
+  switch (arm) {
+    case "plan-review-pending":
+      return t(
+        "stall.wip-admission-throttled.descriptionPlanReviewPending",
+        "Plan Review is queued for this card and has not produced a verdict yet, so its crossing into work-in-progress is withheld. This is not a capacity shortage.",
+      );
+    case "human-plan-approval-pending":
+      return t(
+        "stall.wip-admission-throttled.descriptionHumanApproval",
+        "This card's plan is waiting for a person to approve it, so nothing may execute it until that decision is recorded.",
+      );
+    case "approval-gate":
+      return t(
+        "stall.wip-admission-throttled.descriptionApprovalGate",
+        "An approval gate holds this card before work-in-progress, so its plan needs a decision rather than a free slot.",
+      );
+    case "needs-replan":
+      return t(
+        "stall.wip-admission-throttled.descriptionNeedsReplan",
+        "This card's plan was rejected and it is waiting to be re-planned, so its crossing is withheld until a new plan exists.",
+      );
+    case "duplicate-prompt":
+      return t(
+        "stall.wip-admission-throttled.descriptionDuplicatePrompt",
+        "This card was marked a duplicate of another card, so it is held out of work-in-progress until that verdict is withdrawn or the card is closed.",
+      );
+    case "seed-prompt":
+      return t(
+        "stall.wip-admission-throttled.descriptionSeedPrompt",
+        "This card has no usable specification yet, so a planner has to write one before it can enter work-in-progress.",
+      );
+    case "unplanned":
+      return t(
+        "stall.wip-admission-throttled.descriptionUnplanned",
+        "This card has not been planned yet, so a planner has to claim it before it can enter work-in-progress.",
+      );
+    case "planning-status":
+      return t(
+        "stall.wip-admission-throttled.descriptionPlanningStatus",
+        "This card is recorded as mid-planning, so its crossing waits for that planning turn to finish.",
+      );
+    default:
+      return t(
+        "stall.wip-admission-throttled.descriptionArmUnrecorded",
+        "A readiness gate is holding this card out of work-in-progress and recorded no reason for it, so open the card and check its plan and approvals.",
+      );
+  }
 }
 
 /*
@@ -937,12 +1055,21 @@ an empty array means a genuinely empty pool. This helper only renames; it never 
 */
 function importWipAdmissionFacts(
   subject: StallSubject | undefined,
-): Pick<TaskStallReason, "capacityPoolId" | "capacityOccupants" | "capacityLimit" | "capacityHeldBy" | "capacityOldestHolderAgeMs" | "refusalGate"> | undefined {
+): Pick<TaskStallReason, "capacityPoolId" | "capacityOccupants" | "capacityLimit" | "capacityHeldBy" | "capacityOldestHolderAgeMs" | "refusalGate" | "readinessClass" | "readinessReason"> | undefined {
   const episode = readWipAdmissionStallEpisode(subject?.sourceMetadata);
   if (!episode) return undefined;
   return {
     capacityPoolId: episode.poolId ?? null,
+    /*
+    FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+    The class is read through the one helper that owns the verdict (`wipAdmissionEpisodeIsReadiness`), so this
+    fallback and core's own derivation cannot disagree about which card is waiting on a plan and which on a slot.
+    It is a fallback for the same reason the capacity facts are one: a card face rendered from a row that predates
+    the wire field still has to tell the truth about an episode already on the board.
+    */
+    readinessClass: wipAdmissionEpisodeIsReadiness(episode),
     ...(episode.gate !== undefined ? { refusalGate: episode.gate } : {}),
+    ...(episode.readinessReason !== undefined ? { readinessReason: episode.readinessReason } : {}),
     ...(episode.occupants !== undefined ? { capacityOccupants: episode.occupants } : {}),
     ...(episode.limit !== undefined ? { capacityLimit: episode.limit } : {}),
     ...(episode.heldBy !== undefined ? { capacityHeldBy: episode.heldBy } : {}),

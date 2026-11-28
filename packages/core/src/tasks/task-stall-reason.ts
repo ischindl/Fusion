@@ -8,6 +8,8 @@ import {
   type TaskPlanAdmissionStallCode,
   type TaskPlanAdmissionStallEpisode,
   type TaskWipAdmissionStallCode,
+  type TaskWipAdmissionReadinessReason,
+  type TaskWipAdmissionRefusalClass,
   type TaskWipRefusalGate,
 } from "../types.js";
 /*
@@ -20,6 +22,7 @@ is keyed rather than switch-cased.
 */
 import {
   readWipAdmissionStallEpisode,
+  wipAdmissionEpisodeIsReadiness,
   wipAdmissionStallAgeMs,
   WIP_ADMISSION_STALL_ESCALATION_FLOOR_MS,
 } from "./wip-admission-park.js";
@@ -202,6 +205,35 @@ export interface TaskStallReason {
   vocabulary reserved for a branch that ran and could not name itself.
   */
   refusalGate?: TaskWipRefusalGate | null;
+  /*
+  FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+  WHICH readiness probe refused, on core's own `TaskWipAdmissionReadinessReason` vocabulary, for the two
+  readiness-class gates (`awaiting-planning`, `awaiting-approval`). Declared as a named field on the same
+  precedent as `capacityGate` and `refusalGate` above, because a rendered surface must not have to re-read
+  `sourceMetadata` to ask a question the authority already answered, and a free-text field would let every
+  surface invent its own wording for one measurement.
+
+  The three-way split this field is the key for is a COPY split, not a code split: `code` stays
+  `wip-admission-throttled` and no surface may invent a `wip-admission-unplanned` code, because the operator
+  problem is one condition (the card will not cross) whose remedy already differs by class. Absent means this
+  refusal was not a readiness refusal, and is rendered with the capacity-class copy it has always had; it is
+  NOT "no reason" and not "unknown reason", for the same reason `refusalGate` reserves `"unknown"` for a
+  branch that ran and could not name itself.
+  */
+  readinessReason?: TaskWipAdmissionReadinessReason | null;
+  /*
+  FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+  Which CLASS of withheld crossing the refusing writer declared: a slot/release shortage (`capacity`, the
+  operator's lever is the column) or this card's own planning-and-approval posture (`readiness`, where no amount
+  of freed capacity moves it). Rendered copy branches on THIS field and never on `code`: the single wire code
+  stays `wip-admission-throttled` for both, and the stored episode `code` is a label that can sharpen upward
+  across a wait (RUFU-958), so it cannot carry the distinction.
+
+  Absent means the row predates the field and renders exactly the copy it renders today. Absent is NOT `capacity`:
+  treating it as capacity would put the slot sentence back on every readiness card that has no arm recorded,
+  which is the misdirection this field exists to remove.
+  */
+  readinessClass?: TaskWipAdmissionRefusalClass | null;
   /*
   FNXC:MergeLaneDecline 2026-11-25-15:05 (RUFU-604 Step 5):
   WHICH REFUSAL produced this stall, when a merge lane authored one. Measured on RUFU-558/RUFU-760: the
@@ -460,6 +492,54 @@ export const WIP_ADMISSION_STALL_SENTENCES: Record<WipAdmissionEpisodeCode, stri
   "plan-premise-unmet": WIP_ADMISSION_PLAN_PREMISE_STALL_REASON,
   "reservation-gate-refused": WIP_ADMISSION_GATE_REFUSED_STALL_REASON,
 };
+
+/*
+FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+The readiness arms' canonical sentences. The gate-level `WIP_ADMISSION_AWAITING_PLANNING_STALL_REASON` above
+says "the card is not planned yet", which is true for two of the eight arms and FALSE for the other six: a
+card whose Plan Review has no verdict IS planned, and a card a planner is mid-session on is not "not planned".
+That sentence is what a consumer of `TaskStallReason.reason` reads, so the readiness refusal had to stop
+reporting one shape for eight conditions - the same conflation this file's own `capacityGate`/`refusalGate`
+split removed for capacity.
+
+This is a WIDENING OF THE READ and not a new code, on RUFU-604's grounds: `code` stays
+`wip-admission-throttled` and every capacity-class sentence stays byte-identical, so a surface that branches
+on code or on `reason` for a capacity refusal sees no change at all. An episode with no `readinessReason` - a
+row written before this field existed, or a capacity park - keeps the gate-level table verbatim, which is what
+makes the change safe against the rows already on the board.
+
+No sentence interpolates an id, a count, or a path, and none names a next actor: the next actor differs per
+surface (the card, the planner, the operator) and is authored where that surface knows it.
+*/
+export const WIP_ADMISSION_READINESS_STALL_SENTENCES: Record<TaskWipAdmissionReadinessReason, string> = {
+  "plan-review-pending":
+    "Waiting to enter work-in-progress: Plan Review has not reported a passing verdict for this plan, so release is withheld",
+  "human-plan-approval-pending":
+    "Waiting to enter work-in-progress: this plan waits on an operator approval decision, so release is withheld",
+  "planning-status":
+    "Waiting to enter work-in-progress: a planner session is still writing this card's plan, so release is withheld",
+  "needs-replan":
+    "Waiting to enter work-in-progress: this plan was rejected and waits to be replanned, so release is withheld",
+  "duplicate-prompt":
+    "Waiting to enter work-in-progress: this card's plan is only a duplicate redirect to its canonical card, so release is withheld",
+  "seed-prompt":
+    "Waiting to enter work-in-progress: this card still holds only its original request, so release is withheld",
+  unplanned:
+    "Waiting to enter work-in-progress: the readiness probe found this card unready for execution and did not classify which arm binds, so release is withheld",
+  "approval-gate":
+    "Waiting to enter work-in-progress: an approval gate holds this card, so release is withheld",
+};
+
+/*
+FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+The readiness sentence for a refusal that declared its CLASS but not its ARM - the graph's own suspended seam,
+and every row whose arm never arrived. It says what is true (a readiness posture, not a capacity shortage, is
+holding the crossing) and stops there. It exists because the alternative was the gate-level `awaiting-planning`
+sentence, which claims the card is not planned yet - a claim a card sitting in front of an unsatisfied Plan
+Review disproves, and the exact misdirection this task removes.
+*/
+export const WIP_ADMISSION_READINESS_UNRECORDED_STALL_REASON =
+  "Waiting to enter work-in-progress: a readiness gate holds this card and recorded no arm, so release is withheld";
 
 /** Code union of the persisted episode — the codes the row itself can carry (RUFU-273). */
 type PlanAdmissionEpisodeCode = TaskPlanAdmissionStallCode;
@@ -799,7 +879,29 @@ function deriveWipAdmissionStall(
 
   return {
     code: "wip-admission-throttled",
-    reason: WIP_ADMISSION_STALL_SENTENCES[episode.code],
+    /*
+    FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+    The readiness arm's own sentence when the episode carries one, otherwise the gate-level table verbatim.
+    The lookup is a WIDENING of the read, never a new code: an episode with no arm - a capacity park, a graph
+    park, or a row written before this field existed - resolves the identical string it resolves today, so
+    every capacity-class consumer is byte-unaffected. The card that made this necessary carried
+    `code: "awaiting-planning"` and a measured reason of `plan-review-pending`, and the only sentence it could
+    report claimed the card was simply not planned yet.
+    */
+    /*
+    FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+    The sentence is chosen by the CLASS, and only inside that class by the ARM. Keying on the arm alone would have
+    left every readiness refusal that carries no arm — including every row written before the arm existed, RUFU-954's
+    among them — on the gate-level sentence claiming the card is simply not planned yet, which is the sentence this
+    change exists to retire. Keying on the arm's absence instead of the class would have taken the occupancy
+    numbers off capacity refusals, which quote a pool the card is not standing in. The class itself comes from
+    `wipAdmissionEpisodeIsReadiness`, whose note states why the gate label is sufficient evidence for it.
+    */
+    reason: wipAdmissionEpisodeIsReadiness(episode) === "readiness"
+      ? (episode.readinessReason
+        ? WIP_ADMISSION_READINESS_STALL_SENTENCES[episode.readinessReason]
+        : WIP_ADMISSION_READINESS_UNRECORDED_STALL_REASON)
+      : WIP_ADMISSION_STALL_SENTENCES[episode.code],
     observedAt,
     waitedMs,
     /*
@@ -821,6 +923,26 @@ function deriveWipAdmissionStall(
     ...(episode.oldestHolderAgeMs !== undefined ? { capacityOldestHolderAgeMs: episode.oldestHolderAgeMs } : {}),
     // Which door shut, on the reservation seam's vocabulary. Absent stays absent, never "unknown".
     ...(episode.gate !== undefined ? { refusalGate: episode.gate } : {}),
+    /*
+    FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+    Which readiness probe refused, forwarded verbatim from the episode the refusing lane wrote. The derivation
+    adds no inference of its own here - it is the same thin-forwarding rule the module note above states for
+    the capacity facts, because an inference at the read seam would be a second authority over a fact only the
+    refusal knew. Absent stays absent and is never filled with `"unplanned"`, which is a real arm the probe
+    reports rather than a stand-in for "nobody measured".
+    */
+    ...(episode.readinessReason !== undefined ? { readinessReason: episode.readinessReason } : {}),
+    /*
+    FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+    The class is DERIVED here, from the gate label the refusing lane wrote, through the one helper that owns that
+    verdict (`wipAdmissionEpisodeIsReadiness`, which documents the two writer rules that make the label sufficient
+    evidence). Deriving rather than storing is what makes the fix reach the cards already parked: RUFU-954's row
+    carries `code: "awaiting-planning"` and no class field, and it becomes readable on the next render instead of
+    waiting for a writer that may not come for another refresh floor. A surface that invented `capacity` from an
+    absent class would strip the occupancy numbers off rows that genuinely bind on a pool, which is why the
+    derivation lives here and nowhere else.
+    */
+    readinessClass: wipAdmissionEpisodeIsReadiness(episode),
   };
 }
 

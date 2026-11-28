@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { Task } from "../types.js";
 import {
@@ -15,7 +16,12 @@ import {
   wipAdmissionStallWrite,
   type WipAdmissionStallObservation,
 } from "../tasks/wip-admission-park.js";
-import { WIP_ADMISSION_STALL_SENTENCES, deriveTaskStallReason, type TaskStallReasonContext } from "../tasks/task-stall-reason.js";
+import {
+  WIP_ADMISSION_READINESS_UNRECORDED_STALL_REASON,
+  WIP_ADMISSION_STALL_SENTENCES,
+  deriveTaskStallReason,
+  type TaskStallReasonContext,
+} from "../tasks/task-stall-reason.js";
 import { WIP_ADMISSION_STALL_METADATA_KEY, type TaskWipAdmissionStallCode } from "../types.js";
 
 /*
@@ -818,5 +824,188 @@ describe("the withheld reservation names its gate on the chip", () => {
       ctx(),
     );
     expect(stall).toBeUndefined();
+  });
+});
+
+/*
+FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+The readiness arm's own contract. It is a forensic PROPERTY, so the two halves that matter are that it
+survives the write/read round trip and that it never touches the wait's identity — the same rule
+`heldBy`/`oldestHolderAgeMs`/`gate` follow, and for the same measured reason: an identity containing a field
+that can legitimately change mid-wait restarts `firstAt`, which is RUFU-442's bound-with-a-changing-key
+defect reached from the other side. The invalid-value case is the other half of the deal: the closed union is
+only worth having if a stored value outside it degrades the FIELD rather than putting a token the dashboard
+has no copy for onto the card face.
+*/
+describe("wip admission readiness arm", () => {
+  it("round-trips the arm through the one writer and the one reader", () => {
+    const episode = wipAdmissionStallWrite(undefined, observation({
+      code: "awaiting-planning",
+      readinessReason: "plan-review-pending",
+    }), NOW)!;
+    expect(episode.readinessReason).toBe("plan-review-pending");
+    const read = readWipAdmissionStallEpisode({ [WIP_ADMISSION_STALL_METADATA_KEY]: episode });
+    expect(read?.readinessReason).toBe("plan-review-pending");
+  });
+
+  it("keeps the arm out of the wait's identity and off the age clock", () => {
+    const seed = wipAdmissionStallWrite(undefined, observation({
+      code: "awaiting-planning",
+      readinessReason: "seed-prompt",
+    }), NOW)!;
+    const next = wipAdmissionStallWrite(seed, observation({
+      code: "awaiting-planning",
+      readinessReason: "plan-review-pending",
+    }), NOW + 60_000);
+    // Same signature, so the refresh is in place: the age of a wait that has not changed is preserved.
+    expect(next).toBeUndefined();
+    const refreshed = wipAdmissionStallWrite(seed, observation({
+      code: "awaiting-planning",
+      readinessReason: "needs-replan",
+    }), NOW + WIP_ADMISSION_STALL_REFRESH_FLOOR_MS + 1)!;
+    expect(refreshed.signature).toBe(seed.signature);
+    expect(refreshed.firstAt).toBe(seed.firstAt);
+    expect(refreshed.readinessReason).toBe("needs-replan");
+  });
+
+  it("drops an arm the newest observation cannot support instead of inheriting one", () => {
+    const withArm = wipAdmissionStallWrite(undefined, observation({
+      code: "awaiting-planning",
+      readinessReason: "duplicate-prompt",
+    }), NOW)!;
+    const later = wipAdmissionStallWrite(withArm, observation({
+      code: "awaiting-planning",
+    }), NOW + WIP_ADMISSION_STALL_REFRESH_FLOOR_MS + 1)!;
+    // The same posture `gate` takes: a claim the current writer cannot hold must not ride in on an older one.
+    expect(later.readinessReason).toBeUndefined();
+  });
+
+  it("degrades a stored arm outside the vocabulary at the field, not at the episode", () => {
+    const episode = wipAdmissionStallWrite(undefined, observation({
+      code: "awaiting-planning",
+      readinessReason: "plan-review-pending",
+    }), NOW)!;
+    const corrupted = { ...episode, readinessReason: "plan-review-pending-but-wrong" };
+    const read = readWipAdmissionStallEpisode({ [WIP_ADMISSION_STALL_METADATA_KEY]: corrupted });
+    expect(read).not.toBeNull();
+    expect(read?.code).toBe("awaiting-planning");
+    expect(read?.readinessReason).toBeUndefined();
+  });
+
+  it("surfaces the arm as a named wire field with the arm's own sentence", async () => {
+    const episode = wipAdmissionStallWrite(undefined, observation({
+      code: "awaiting-planning",
+      readinessReason: "plan-review-pending",
+    }), NOW - 2 * HOUR)!;
+    const stall = await deriveTaskStallReason(
+      makeTask({ sourceMetadata: { [WIP_ADMISSION_STALL_METADATA_KEY]: episode } }),
+      ctx(),
+    );
+    expect(stall?.code).toBe("wip-admission-throttled");
+    expect(stall?.readinessReason).toBe("plan-review-pending");
+    // The gate-level sentence claims the card is not planned, which is false for a card whose plan exists
+    // and merely has no approving verdict yet.
+    expect(stall?.reason).toContain("Plan Review");
+    expect(stall?.reason).not.toBe(WIP_ADMISSION_STALL_SENTENCES["awaiting-planning"]);
+  });
+
+  /*
+  FNXC:WipAdmissionReadinessArm 2026-11-28-05:20 (RUFU-1110):
+  The arm-less readiness row is the case the fix must reach first, because it is the shape already on the board:
+  RUFU-954's episode carries `code: "awaiting-planning"` and no arm, and the only sentence the old derivation
+  could produce for it claimed the card was simply not planned yet — while its plan existed and its Plan Review
+  sat queued. An arm is a refinement, so its absence selects the neutral readiness sentence ("a readiness gate
+  holds this card and recorded no arm"), never the gate-level claim and never the capacity wording that would
+  quote a pool this card is not standing in.
+  */
+  it("renders an armless readiness row as a readiness refusal that names its own absence", async () => {
+    const episode = wipAdmissionStallWrite(undefined, observation({
+      code: "awaiting-planning",
+    }), NOW - 2 * HOUR)!;
+    const stall = await deriveTaskStallReason(
+      makeTask({ sourceMetadata: { [WIP_ADMISSION_STALL_METADATA_KEY]: episode } }),
+      ctx(),
+    );
+    expect(stall?.readinessReason).toBeUndefined();
+    expect(stall?.readinessClass).toBe("readiness");
+    expect(stall?.reason).toBe(WIP_ADMISSION_READINESS_UNRECORDED_STALL_REASON);
+    expect(stall?.reason).not.toBe(WIP_ADMISSION_STALL_SENTENCES["awaiting-planning"]);
+  });
+
+  it("adds no arm key to a capacity refusal, which is not a readiness refusal, and keeps its sentence", async () => {
+    const episode = wipAdmissionStallWrite(undefined, observation({
+      code: "column-capacity",
+      poolId: "builtin:coding",
+      occupants: 21,
+      limit: 21,
+    }), NOW - 2 * HOUR)!;
+    const stall = await deriveTaskStallReason(
+      makeTask({ sourceMetadata: { [WIP_ADMISSION_STALL_METADATA_KEY]: episode } }),
+      ctx(),
+    );
+    expect(stall?.reason).toBe(WIP_ADMISSION_STALL_SENTENCES["column-capacity"]);
+    expect(stall?.readinessClass).toBe("capacity");
+    expect("readinessReason" in (stall ?? {})).toBe(false);
+  });
+});
+
+/*
+FNXC:WipAdmissionReadinessArm 2026-11-28-16:40 (RUFU-1110 code-review P0):
+Barrel parity for the WIP-admission sentence exports — the same class as `gate-barrel-run-audit-parity.test.ts`, one
+module over. `index.gate.ts` is the barrel the `engine-core` merge-gate vitest project aliases `@fusion/core` to
+(`scripts/build-engine-core-gate-bundle.mjs`), and the engine's `wipAdmissionReadinessHistoryLine` renders its History
+line from `WIP_ADMISSION_READINESS_STALL_SENTENCES`, imported from `@fusion/core`. When RUFU-1110 added that table to
+`index.ts` only, the gate-bundle lane bound it to `undefined`, so `SENTENCES[arm]` threw — and because that throw
+sat OUTSIDE `announceWipAdmissionPark`'s try, it was swallowed upstream AFTER the episode had committed: a silent
+readiness refusal, the exact defect this card removes. The two barrels must agree on the sentence list, so the
+parity is asserted here rather than waiting for a curated gate file to happen to cross the branch.
+
+A code-construct guard, not a prose assertion: it compares the export lists the two barrels actually declare for
+the one module specifier the engine reads sentences from.
+*/
+describe("WIP-admission sentence exports are present in both core barrels", () => {
+  const STALL_MODULE = "./tasks/task-stall-reason.js";
+
+  function sentenceExports(url: URL): Set<string> {
+    // Strip comments first: an `export { … }` block may carry an FNXC note between its braces, and leaving it
+    // in makes the comma-split emit multi-line "names" that match no real symbol — the comparison must read
+    // only the identifiers the barrel actually re-exports.
+    const text = readFileSync(url, "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+    const names = new Set<string>();
+    const pattern = new RegExp(
+      `export\\s*\\{([^}]*)\\}\\s*from\\s*"${STALL_MODULE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`,
+      "g",
+    );
+    for (const match of text.matchAll(pattern)) {
+      for (const entry of (match[1] ?? "").split(",")) {
+        const name = entry.trim().replace(/^type\s+/, "").split(/\s+as\s+/)[0]?.trim() ?? "";
+        if (name.length > 0) names.add(name);
+      }
+    }
+    return names;
+  }
+
+  const fullUrl = new URL("../index.ts", import.meta.url);
+  const gateUrl = new URL("../index.gate.ts", import.meta.url);
+
+  it("scans something real and covers the symbols this card made load-bearing for the gate lane", () => {
+    const full = sentenceExports(fullUrl);
+    expect(full.size).toBeGreaterThan(0);
+    // The two symbols whose absence made the readiness announce path throw in the gate lane.
+    expect(full.has("WIP_ADMISSION_READINESS_STALL_SENTENCES")).toBe(true);
+    expect(full.has("WIP_ADMISSION_READINESS_UNRECORDED_STALL_REASON")).toBe(true);
+  });
+
+  it("mirrors every WIP_ADMISSION_ sentence the full barrel exports into the gate barrel", () => {
+    // The gate barrel deliberately narrows OTHER families (some PLAN_ and review-reason constants live only in
+    // the full barrel), so a blanket parity over the whole module would fail on legitimate narrowing. The
+    // WIP-admission sentence family is documented as mirrored in lock-step with index.ts - every sibling sentence
+    // is present in both - which is exactly the invariant RUFU-1110 broke and this guard keeps.
+    const full = [...sentenceExports(fullUrl)].filter((name) => name.startsWith("WIP_ADMISSION_"));
+    const gate = sentenceExports(gateUrl);
+    const missing = full.filter((name) => !gate.has(name));
+    expect(missing).toEqual([]);
+    // The scanned family is not empty, or a parse regression would silently pass with zero names.
+    expect(full.length).toBeGreaterThan(0);
   });
 });

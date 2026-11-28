@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Task, TaskStore, WorkflowIr } from "@fusion/core";
-import { WIP_ADMISSION_STALL_METADATA_KEY, WIP_ADMISSION_STALL_REFRESH_FLOOR_MS } from "@fusion/core";
+import { WIP_ADMISSION_STALL_METADATA_KEY, WIP_ADMISSION_STALL_ESCALATION_FLOOR_MS, WIP_ADMISSION_STALL_REFRESH_FLOOR_MS } from "@fusion/core";
+/* FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110): the loop below walks the closed vocabulary
+ * itself, so an arm added to core's union is covered the moment it exists rather than when someone remembers
+ * to extend a literal list. */
+import { TASK_WIP_ADMISSION_READINESS_REASONS, type TaskWipAdmissionStallEpisode } from "@fusion/core";
 import {
   WIP_ADMISSION_STALL_ANNOUNCE_WINDOW_MS,
   WIP_ADMISSION_SWEEP_NODE,
@@ -13,6 +17,8 @@ import {
   wipAdmissionParkCodeForHeldReason,
   wipAdmissionHoldHasNoCheapRecheck,
   wipAdmissionReleaseAttemptIsCooling,
+  wipAdmissionGateIsReadinessClass,
+  wipAdmissionReadinessReasonFromHeldReason,
   wipAdmissionSignatureFrom,
 } from "../wip-admission-park.js";
 
@@ -115,17 +121,202 @@ describe("recordWipAdmissionPark History mirror", () => {
     expect(typeof action).toBe("string");
   });
 
-  it("keeps the marker for a readiness gate but stays out of History", async () => {
+  /*
+  FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+  This case used to assert the opposite: that a readiness refusal writes the marker and stays OUT of History,
+  on the stated premise that the planning-lane family and the approval path announce those cards. RUFU-954
+  disproved the premise by measurement — five published refusals over 1 h 8 m, `planAdmissionStall` absent for
+  the whole window, and the card's only claim being a pool at 1 of 21 that was never binding. The case now
+  pins the replacement contract: the refusal is announced, in the language of its own class, with its arm
+  named.
+  */
+  it("announces a readiness gate in its own class language, not the capacity language", async () => {
     const { store, updateTask, logEntryOnce } = makeStore();
-    await recordWipAdmissionPark(store, card(), { ...seamContext, code: "awaiting-planning" }, T0);
+    await recordWipAdmissionPark(store, card(), { ...seamContext, code: "awaiting-planning", readinessReason: "plan-review-pending" }, T0);
     expect(updateTask).toHaveBeenCalledTimes(1);
-    expect(logEntryOnce).not.toHaveBeenCalled();
+    expect(logEntryOnce).toHaveBeenCalledTimes(1);
+    const [, input] = logEntryOnce.mock.calls[0] as unknown as [string, { action: string; dedupeKey: string }];
+    expect(input.action).toContain("Plan Review");
+    // The false claim this task removes: a readiness refusal must not borrow the capacity sentence's numbers.
+    expect(input.action).not.toMatch(/slots|holders|occupants/);
+    expect(input.dedupeKey).toContain("readiness:awaiting-planning:plan-review-pending");
   });
+
+  it("names an unrecorded arm as unrecorded rather than guessing one", async () => {
+    const { store, logEntryOnce } = makeStore();
+    await recordWipAdmissionPark(store, card(), { ...seamContext, code: "awaiting-planning" }, T0);
+    const [, input] = logEntryOnce.mock.calls[0] as unknown as [string, { action: string; dedupeKey: string }];
+    expect(input.action).toContain("no readiness arm");
+    // The gate-level sentence claims the card is not planned, which is false for six of the eight arms.
+    expect(input.action).not.toContain("not planned");
+    expect(input.dedupeKey).toContain("arm-unrecorded");
+  });
+
+  /*
+  FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+  A dedupe key that ignores the attribution lets the first arm to announce hold the key for the whole wait, so
+  every later and genuinely different condition is silenced. The episode signature must NOT change for this —
+  that identity protects `firstAt`, the age of a wait that has not changed (RUFU-442) — so the test asserts
+  both halves at once: the keys differ, the signature does not.
+
+  The arm change is applied at the next ACCEPTED episode write, which the refresh floor bounds to one per
+  floor, and that bound is deliberate rather than an oversight: announcing on every arm change would put this
+  episode back on the per-pass cadence RUFU-393 was written to end (measured there: ~3 writes per minute on
+  one card for 2 d 19 h). One arm may therefore hold the card's announced sentence for at most one floor.
+  */
+  it("re-announces a changed readiness arm at the next accepted write without restarting the wait's age", async () => {
+    const { store, logEntryOnce } = makeStore();
+    const first = await recordWipAdmissionPark(store, card(), { ...seamContext, code: "awaiting-planning", readinessReason: "seed-prompt" }, T0);
+    // Inside the floor the arm change is not yet durable, and the card keeps its one announcement.
+    await recordWipAdmissionPark(
+      store,
+      card({ [WIP_ADMISSION_STALL_METADATA_KEY]: first.episode }),
+      { ...seamContext, code: "awaiting-planning", readinessReason: "plan-review-pending" },
+      T0 + 60_000,
+    );
+    expect(logEntryOnce).toHaveBeenCalledTimes(1);
+    const refreshed = await recordWipAdmissionPark(
+      store,
+      card({ [WIP_ADMISSION_STALL_METADATA_KEY]: first.episode }),
+      { ...seamContext, code: "awaiting-planning", readinessReason: "plan-review-pending" },
+      T0 + WIP_ADMISSION_STALL_REFRESH_FLOOR_MS + 1,
+    );
+    expect(refreshed.episode?.firstAt).toBe(first.episode?.firstAt);
+    expect(logEntryOnce).toHaveBeenCalledTimes(2);
+    const keys = (logEntryOnce.mock.calls as unknown as Array<[string, { dedupeKey: string }]>)
+      .map(([, input]) => input.dedupeKey);
+    expect(new Set(keys).size).toBe(2);
+    const signatures = keys.map((key) => key.split(":readiness:")[0]);
+    expect(new Set(signatures).size).toBe(1);
+  });
+
+  it("keeps the capacity-class dedupe key unchanged so this change does not re-announce every waiting card", async () => {
+    const { store, logEntryOnce } = makeStore();
+    await recordWipAdmissionPark(store, card(), seamContext, T0);
+    const [, input] = logEntryOnce.mock.calls[0] as unknown as [string, { dedupeKey: string }];
+    expect(input.dedupeKey).toBe(`wip-admission-park:${wipAdmissionSignatureFrom(seamContext)}`);
+    expect(input.dedupeKey).not.toContain("readiness");
+  });
+
+  /*
+  FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+  The claimant half. A readiness refusal is an ownership question, and the two honest answers are the
+  unclaimed-graph-work pass's own verdict or the statement that none was recorded — never "nobody will come",
+  which is a claim no measurement here supports.
+  */
+  it("quotes the claimant pass's own verdict when the card carries one", async () => {
+    const { store, logEntryOnce } = makeStore();
+    const claimantEpisode = {
+      code: "due-unclaimed",
+      firstAt: new Date(T0 - 3 * 60 * 60_000).toISOString(),
+      signature: "due-unclaimed|todo|parse",
+      redriveCount: 2,
+      lastAction: "rearm",
+    };
+    await recordWipAdmissionPark(
+      store,
+      card({ unclaimedGraphWork: claimantEpisode }),
+      { ...seamContext, code: "awaiting-planning", readinessReason: "plan-review-pending" },
+      T0,
+    );
+    const [, input] = logEntryOnce.mock.calls[0] as unknown as [string, { action: string }];
+    expect(input.action).toContain("due-unclaimed");
+    expect(input.action).toContain("2 redrive(s)");
+    expect(input.action).toContain("last action rearm");
+  });
+
+  it("says no claimant verdict was recorded, and does not claim nobody will come", async () => {
+    const { store, logEntryOnce } = makeStore();
+    await recordWipAdmissionPark(store, card(), { ...seamContext, code: "awaiting-planning", readinessReason: "needs-replan" }, T0);
+    const [, input] = logEntryOnce.mock.calls[0] as unknown as [string, { action: string }];
+    expect(input.action).toContain("no claimant verdict about this card has been recorded");
+    expect(input.action.toLowerCase()).not.toMatch(/nobody|no one will|never be claimed/);
+  });
+
+  it("reports the approval gate as an approval hold, not as a plan that is missing", async () => {
+    const { store, logEntryOnce } = makeStore();
+    await recordWipAdmissionPark(store, card(), { ...seamContext, code: "awaiting-approval", readinessReason: "approval-gate" }, T0);
+    const [, input] = logEntryOnce.mock.calls[0] as unknown as [string, { action: string; dedupeKey: string }];
+    expect(input.action).toContain("approval gate");
+    expect(input.action).not.toContain("not planned");
+    expect(input.dedupeKey).toContain("readiness:awaiting-approval:approval-gate");
+  });
+
 
   it("swallows a History failure so telemetry cannot fail the marker", async () => {
     const { store } = makeStore({ logEntryOnce: vi.fn(async () => { throw new Error("log sink down"); }) } as unknown as Partial<TaskStore>);
     const result = await recordWipAdmissionPark(store, card(), seamContext, T0);
     expect(result.accepted).toBe(true);
+  });
+
+  /*
+  FNXC:WipAdmissionReadinessArm 2026-11-28-05:40 (RUFU-1110):
+  Symptom Verification, in the shape RUFU-954 was measured in rather than as one refusal: the sweep publishes a
+  readiness refusal, that refusal refreshes at the floor, and the planning-lane family never nominates the card
+  (`planAdmissionStall` absent for the whole window). Pre-fix that combination produced five episode writes and
+  ZERO operator-readable lines, because the readiness branch returned before the History mirror while its comment
+  claimed the other family covered it. So the assertion is about the EXISTENCE of a readable trace across a
+  multi-pass wait, not about the refusal being counted — the episode already counted it, and a count nobody can
+  read is the defect itself.
+  */
+  it("leaves a readable line across a multi-pass readiness refusal that no planning sweep named", async () => {
+    const { store, logEntryOnce } = makeStore();
+    const unplannedCard = card();
+    const first = await recordWipAdmissionPark(
+      store, unplannedCard, { ...seamContext, code: "awaiting-planning", readinessReason: "plan-review-pending" }, T0,
+    );
+    expect(first.accepted).toBe(true);
+    // The card carries no planning-lane episode: this is the half that made the wait invisible.
+    expect(unplannedCard.sourceMetadata?.planAdmissionStall).toBeUndefined();
+
+    // A second pass inside the floor repeats the refusal without repeating the record.
+    await recordWipAdmissionPark(
+      store, unplannedCard, { ...seamContext, code: "awaiting-planning", readinessReason: "plan-review-pending" }, T0 + 60_000,
+    );
+    const refreshed = await recordWipAdmissionPark(
+      store,
+      card({ [WIP_ADMISSION_STALL_METADATA_KEY]: first.episode }),
+      { ...seamContext, code: "awaiting-planning", readinessReason: "plan-review-pending" },
+      T0 + WIP_ADMISSION_STALL_REFRESH_FLOOR_MS + 1,
+    );
+
+    expect(Number(refreshed.episode?.stallCount)).toBeGreaterThan(1);
+    const lines = (logEntryOnce.mock.calls as unknown as Array<[string, { action: string }]>)
+      .map(([, input]) => input.action);
+    expect(lines.length).toBeGreaterThan(0);
+    // Every announcement speaks about the plan, and at least one names the gate that actually refused.
+    expect(lines.every((line) => /plan/i.test(line))).toBe(true);
+    expect(lines.some((line) => line.includes("Plan Review"))).toBe(true);
+  });
+
+  /*
+  FNXC:WipAdmissionReadinessArm 2026-11-28-05:40 (RUFU-1110):
+  The second half of the invariant: where a gate's remedy is graph work in the card's own column, a dispatch left
+  unclaimed longer than the wait's own escalation floor has to be READABLE, not merely logged. The claimant pass's
+  episode carries that age, so the test asserts the code, the age, and the redrive count all reach the History
+  line together — a line saying only "waiting on planning" would satisfy the first half of the invariant and
+  still leave the ownership question the card actually has unanswered.
+  */
+  it("makes an in-lane remedy left unclaimed past the escalation floor readable with its own age", async () => {
+    const { store, logEntryOnce } = makeStore();
+    await recordWipAdmissionPark(
+      store,
+      card({
+        unclaimedGraphWork: {
+          code: "due-unclaimed",
+          firstAt: new Date(T0 - (WIP_ADMISSION_STALL_ESCALATION_FLOOR_MS + 60_000)).toISOString(),
+          signature: "due-unclaimed|todo|plan-review",
+          redriveCount: 1,
+          lastAction: "rearm",
+        },
+      }),
+      { ...seamContext, code: "awaiting-planning", readinessReason: "plan-review-pending" },
+      T0,
+    );
+    const [, input] = logEntryOnce.mock.calls[0] as unknown as [string, { action: string }];
+    expect(input.action).toContain("due-unclaimed");
+    expect(input.action).toContain("seen for");
+    expect(input.action).toContain("1 redrive(s)");
   });
 });
 
@@ -368,5 +559,67 @@ describe("clearWipAdmissionPark", () => {
     const { store } = makeStore({ updateTask: vi.fn(async () => { throw new Error("store down"); }) } as unknown as Partial<TaskStore>);
     
     await expect(clearWipAdmissionPark(store, "RUFU-393")).resolves.toBeUndefined();
+  });
+});
+
+/*
+FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110):
+The held reason is the one string the release sweep already builds with the readiness arm inside it
+(`awaiting-planning:${readiness.reason}`), and the publish site parses it rather than carrying a second
+channel that could disagree. These cases pin the parse, because both failure directions are real: a parse that
+accepts any suffix puts a token no surface has copy for onto the card face, and a parse that drops the known
+arms puts the card back into the silence this task removes.
+*/
+describe("wipAdmissionReadinessReasonFromHeldReason", () => {
+  it("reads every arm the readiness probe can report", () => {
+    for (const arm of TASK_WIP_ADMISSION_READINESS_REASONS) {
+      if (arm === "approval-gate") continue;
+      expect(wipAdmissionReadinessReasonFromHeldReason(`awaiting-planning:${arm}`)).toBe(arm);
+    }
+  });
+
+  it("reads the release-readiness approval arm off the bare held reason", () => {
+    expect(wipAdmissionReadinessReasonFromHeldReason("awaiting-approval")).toBe("approval-gate");
+  });
+
+  it("degrades an arm outside the closed vocabulary to no arm, never to a guess", () => {
+    expect(wipAdmissionReadinessReasonFromHeldReason("awaiting-planning:definitely-not-an-arm")).toBeNull();
+    expect(wipAdmissionReadinessReasonFromHeldReason("awaiting-planning")).toBeNull();
+    expect(wipAdmissionReadinessReasonFromHeldReason("awaiting-planning:")).toBeNull();
+  });
+
+  it("reports no arm for a refusal that is not a readiness refusal", () => {
+    expect(wipAdmissionReadinessReasonFromHeldReason("downstream-full")).toBeNull();
+    expect(wipAdmissionReadinessReasonFromHeldReason("move-rejected-or-no-slot")).toBeNull();
+    expect(wipAdmissionReadinessReasonFromHeldReason("plan-premise-stale")).toBeNull();
+    expect(wipAdmissionReadinessReasonFromHeldReason("reservation-gate-refused:file-scope-lease")).toBeNull();
+  });
+
+  it("carries the arm from a published sweep verdict all the way onto the episode", async () => {
+    const { store, updateTask } = makeStore();
+    await publishWipAdmissionHold(
+      store,
+      card(),
+      { fromColumn: "todo", toColumn: "in-progress", heldReason: "awaiting-planning:plan-review-pending" },
+      T0,
+    );
+    const patch = updateTask.mock.calls[0][1] as { sourceMetadataPatch: Record<string, unknown> };
+    const episode = patch.sourceMetadataPatch[WIP_ADMISSION_STALL_METADATA_KEY] as TaskWipAdmissionStallEpisode;
+    expect(episode.code).toBe("awaiting-planning");
+    expect(episode.readinessReason).toBe("plan-review-pending");
+    // The sweep publishes no pool sample for a refusal it never measured against a pool.
+    expect(episode.occupants).toBeUndefined();
+  });
+
+  it("classifies exactly the two readiness gates as the readiness class", () => {
+    expect(wipAdmissionGateIsReadinessClass("awaiting-planning")).toBe(true);
+    expect(wipAdmissionGateIsReadinessClass("awaiting-approval")).toBe(true);
+    // Every other gate keeps the capacity sentence with its pool sample; readiness copy would drop numbers
+    // an operator genuinely needs in order to relieve the wait.
+    for (const code of ["scheduler-seam", "column-capacity", "downstream-full", "move-rejected-or-no-slot",
+      "no-downstream-capacity-column", "plan-premise-unmet", "reservation-gate-refused",
+      "capacity-rejection-without-facts"] as const) {
+      expect(wipAdmissionGateIsReadinessClass(code)).toBe(false);
+    }
   });
 });

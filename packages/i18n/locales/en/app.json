@@ -7978,7 +7978,24 @@
         "holdersEmpty": "No card is recorded as holding a slot.",
         "holdersWithAge": "Held by {{holders}} (longest {{age}}).",
         "holders": "Held by {{holders}}."
-      }
+      },
+      "badgePlanning": "Waiting to enter planning",
+      "badgeReview": "Waiting on plan review",
+      "badgeApproval": "Waiting on plan approval",
+      "headlinePlanning": "Waiting on planning ({{waited}})",
+      "headlinePlanningUnspecified": "Waiting on planning",
+      "descriptionSeedPrompt": "This card never finished planning, and the release sweep has queued it to be planned. No planner has picked it up yet.",
+      "descriptionPlanReviewPending": "This card's plan is written and its Plan Review step is waiting, but no reviewing agent has claimed it. Nothing about the plan itself refuses the crossing.",
+      "descriptionHumanApproval": "This card is waiting for a human to approve its plan. The release sweep is not allowed to start execution without that decision.",
+      "descriptionApprovalGate": "An approval gate is withholding this card's crossing into work-in-progress, not a shortage of slots. It waits for a human decision.",
+      "descriptionNeedsReplan": "A reviewer returned this plan for revision, and the card is queued for a planner to re-plan it. No planner has picked it up yet.",
+      "descriptionDuplicatePrompt": "The planner recorded this card's plan as a duplicate of another card's, and the crossing stays withheld until that is resolved.",
+      "descriptionPlanningStatus": "Planning left a status on this card that the release sweep treats as not ready to execute. The card's own history names which.",
+      "descriptionUnplanned": "The release sweep found this card not planned yet and asked for planning. The crossing stays withheld until planning finishes.",
+      "descriptionArmUnrecorded": "A gate on the planning side refuses this card's crossing into work-in-progress, and it recorded no condition. Open the card's history for the entry that gate wrote.",
+      "suggestedActionPlanning": "Open the card and start planning, or wait for a planner to claim it. No slot needs to free for this to move.",
+      "suggestedActionReview": "Open the card's history and re-run Plan Review. This is not a capacity shortage, so no slot needs to free.",
+      "suggestedActionApproval": "Open the card and approve or reject its plan. Execution cannot start without that decision."
     },
     "plan-admission-throttled": {
       "badgeLabel": "Queued for planning",

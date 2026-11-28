@@ -4864,7 +4864,24 @@
         "holdersEmpty": "슬롯을 점유하는 카드로 기록된 항목이 없습니다.",
         "holdersWithAge": "{{holders}} 점유 중(최장 {{age}}).",
         "holders": "{{holders}} 점유 중."
-      }
+      },
+      "badgePlanning": "계획 진입 대기 중",
+      "badgeReview": "계획 검토 대기 중",
+      "badgeApproval": "계획 승인 대기 중",
+      "headlinePlanning": "계획 대기 중 ({{waited}})",
+      "headlinePlanningUnspecified": "계획 대기 중",
+      "descriptionSeedPrompt": "이 카드는 계획을 끝내지 못했고 해제 스윕이 계획을 위해 대기열에 넣었습니다. 아직 어떤 계획 담당자도 가져가지 않았습니다.",
+      "descriptionPlanReviewPending": "이 카드의 계획은 작성되었고 계획 검토 단계가 대기 중이지만 검토 에이전트가 이를 가져가지 않았습니다. 계획 자체가 이전을 거부하는 것은 아닙니다.",
+      "descriptionHumanApproval": "이 카드는 사람이 계획을 승인하기를 기다리고 있습니다. 해제 스윕은 그 결정 없이 실행을 시작할 수 없습니다.",
+      "descriptionApprovalGate": "슬롯 부족이 아니라 승인 관문이 이 카드의 진행 작업 이전을 붙잡고 있습니다. 사람의 결정을 기다립니다.",
+      "descriptionNeedsReplan": "검토자가 이 계획을 수정으로 되돌렸고 계획 담당자가 재계획하기를 대기열에서 기다리고 있습니다. 아직 어떤 계획 담당자도 가져가지 않았습니다.",
+      "descriptionDuplicatePrompt": "계획 담당자가 이 카드의 계획을 다른 카드의 중복으로 기록했으며, 그것이 해소될 때까지 이전은 보류됩니다.",
+      "descriptionPlanningStatus": "계획이 이 카드에 실행 준비가 되지 않은 상태로 처리되는 상태를 남겼습니다. 카드 이력에 어떤 상태인지 적혀 있습니다.",
+      "descriptionUnplanned": "해제 스윕이 이 카드가 아직 계획되지 않았다고 판단해 계획을 요청했습니다. 계획이 끝날 때까지 이전은 보류됩니다.",
+      "descriptionArmUnrecorded": "계획 쪽의 관문이 이 카드의 진행 작업 이전을 거부했지만 어떤 조건도 기록하지 않았습니다. 그 관문이 남긴 항목은 카드 이력에서 볼 수 있습니다.",
+      "suggestedActionPlanning": "카드를 열고 계획을 시작하거나 계획 담당자가 가져가기를 기다리세요. 이 진료를 위해 슬롯이 비워질 필요는 없습니다.",
+      "suggestedActionReview": "카드 이력을 열고 계획 검토를 다시 실행하세요. 이는 용량 부족이 아니므로 슬롯이 비워질 필요가 없습니다.",
+      "suggestedActionApproval": "카드를 열고 계획을 승인하거나 거부하세요. 그 결정 없이는 실행을 시작할 수 없습니다."
     },
     "plan-admission-throttled": {
       "badgeLabel": "Queued for planning",
