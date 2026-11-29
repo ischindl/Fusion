@@ -74,6 +74,12 @@ import {
   requiredArtifactMissingValue,
   requiredArtifactReadFailedValue,
 } from "../execution/required-workflow-artifacts.js";
+/*
+ * FNXC:ReviewInputTypeSafety 2026-11-29-04:47 (RUFU-771): the shared allowlist decision plus its refusal.
+ * `review-metadata-refusal.ts` states why a malformed entry refuses the step rather than being filtered.
+ */
+import { evaluateReadonlyMcpAllowlist } from "./json-string-list.js";
+import { refuseMalformedReviewMetadata } from "./review-metadata-refusal.js";
 import { accumulateSessionTokenUsage } from "../execution/session-token-usage.js";
 import { createAssistantStreamCapture } from "../execution/assistant-text-capture.js";
 import { beginStepOutputCapture } from "./step-output-retention.js";
@@ -341,9 +347,24 @@ export async function executeWorkflowStep(
     }
     const requireExternalIntegrationEvidence =
       workflowStepMetadata.requireExternalIntegrationEvidence === true;
-    const readonlyMcpServerAllowlist = toolMode === "readonly"
-      ? [...new Set((workflowStepMetadata.readonlyMcpServers ?? []).map((name) => name.trim()).filter(Boolean))]
-      : [];
+    /*
+    FNXC:ReviewInputTypeSafety 2026-11-29-04:45 (RUFU-771):
+    A persisted `readonlyMcpServers` element that is not a string refuses this step instead of crashing the
+    dispatch. The refusal, its reasoning, and why it does not filter live in `review-metadata-refusal.ts`;
+    the returned outcome carries no verdict and no `reviewInputFingerprint`, so no approval can be minted
+    over review input that was never measured.
+    */
+    const readonlyMcpDecision = evaluateReadonlyMcpAllowlist(
+      workflowStepMetadata.readonlyMcpServers,
+      toolMode === "readonly",
+    );
+    const malformedMetadataRefusal = await refuseMalformedReviewMetadata(readonlyMcpDecision, {
+      stepName: workflowStep.name,
+      taskId: task.id,
+      log: (message) => deps.store.logEntry(task.id, message),
+    });
+    if (malformedMetadataRefusal) return malformedMetadataRefusal;
+    const readonlyMcpServerAllowlist = readonlyMcpDecision.allowlist;
     /*
      * FNXC:McpConfig 2026-09-01-06:06:
      * A read-only step may use MCP from explicitly named servers without coding-mode promotion,

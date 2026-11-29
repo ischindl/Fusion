@@ -40,6 +40,62 @@ export function parseTrimmedStringList(value: unknown): TrimmedStringListParse {
   return { items, rejectedCount };
 }
 
+/*
+FNXC:WorkflowMetadataInvalid 2026-11-29-04:41 (RUFU-771):
+A refusal has to survive two hand-offs before an operator sees it: the step outcome becomes the graph
+node value (`run-graph-custom-node.ts` publishes `failureValue` ahead of the verdict), and the graph
+routing lanes then decide whether to replan, retry, or hold. Prose cannot travel that far — a lane that
+matches on a sentence drifts the moment the sentence is reworded. So the malformed-metadata class gets
+the same typed-value treatment `required-workflow-artifacts.ts` gives a missing artifact: a prefix, a
+builder, a tolerant parser, and an is-helper, and the payload carries the refused COUNT as well as the
+field so the operator learns how many entries are unusable, not merely that something is wrong.
+
+The payload stays readable rather than JSON-encoded because the value is the operator-visible identity
+the changeset and docs name (`workflow-metadata-invalid:<field>`): a JSON payload would hide the field
+name inside braces in the Workflow tab step row. `:<count>` is appended, so the documented prefix+field
+identity remains a prefix of every produced value.
+*/
+export const WORKFLOW_METADATA_INVALID_PREFIX = "workflow-metadata-invalid:";
+
+/** The persisted workflow-step metadata field that carries the read-only reviewer's MCP allowlist. */
+export const READONLY_MCP_SERVERS_FIELD = "readonlyMcpServers";
+
+/** A parsed malformed-metadata failure value: which saved field, and how many entries it lost. */
+export type WorkflowMetadataInvalidSignal = { field: string; rejectedCount: number | null };
+
+/**
+ * Build the routing value for a persisted list that carried non-string elements.
+ *
+ * Deliberately total: this runs on the refusal path of a review dispatch, and a throw here would be the
+ * exact defect this module exists to close (an unreadable crash replacing a named refusal). A missing
+ * field name or a non-positive count is therefore normalised rather than rejected, and the smallest
+ * honest count is 1 — refusing while claiming nothing was lost would be a false statement.
+ */
+export function workflowMetadataInvalidValue(field: string, rejectedCount: number): string {
+  const normalizedField = typeof field === "string" ? field.trim() : "";
+  const count = Number.isFinite(rejectedCount) ? Math.floor(rejectedCount) : 0;
+  return `${WORKFLOW_METADATA_INVALID_PREFIX}${normalizedField || "unknown"}:${Math.max(1, count)}`;
+}
+
+/** Parse the routing value. Tolerant of the count-less payload the first changeset promised. */
+export function parseWorkflowMetadataInvalidValue(value: string | undefined): WorkflowMetadataInvalidSignal | null {
+  if (!value?.startsWith(WORKFLOW_METADATA_INVALID_PREFIX)) return null;
+  const payload = value.slice(WORKFLOW_METADATA_INVALID_PREFIX.length).trim();
+  if (!payload) return null;
+  const separator = payload.lastIndexOf(":");
+  if (separator > 0) {
+    const field = payload.slice(0, separator).trim();
+    const count = Number(payload.slice(separator + 1).trim());
+    if (field && Number.isInteger(count) && count > 0) return { field, rejectedCount: count };
+  }
+  return { field: payload, rejectedCount: null };
+}
+
+/** True when a graph value belongs to the malformed-persisted-metadata class (any field, any count). */
+export function isWorkflowMetadataInvalidValue(value: string | undefined): boolean {
+  return parseWorkflowMetadataInvalidValue(value) !== null;
+}
+
 export type ReadonlyMcpAllowlistDecision = {
   /** The allowlist to hand the reviewer, empty when the step is being refused. */
   allowlist: string[];
@@ -47,6 +103,14 @@ export type ReadonlyMcpAllowlistDecision = {
   rejectedCount: number;
   /** Set when the metadata is malformed: the step must refuse rather than run on a shrunk allowlist. */
   diagnostic?: string;
+  /*
+  FNXC:WorkflowMetadataInvalid 2026-11-29-04:41 (RUFU-771):
+  The refused field is returned STRUCTURED, not only inside `diagnostic`, because the caller has to build
+  a typed routing value. A caller that re-parsed prose to recover the field name would be reading its own
+  formatted sentence back, which is how a refusal sentence becomes an undocumented interface.
+  */
+  /** Which persisted field was malformed, so the caller can build the routing value without re-parsing prose. */
+  field?: string;
 };
 
 /**
@@ -64,8 +128,9 @@ export function evaluateReadonlyMcpAllowlist(
   return {
     allowlist: [],
     rejectedCount: parsed.rejectedCount,
+    field: READONLY_MCP_SERVERS_FIELD,
     diagnostic:
-      `workflow-step metadata field readonlyMcpServers carries ${parsed.rejectedCount} `
+      `workflow-step metadata field ${READONLY_MCP_SERVERS_FIELD} carries ${parsed.rejectedCount} `
       + "element(s) that are not strings; the read-only reviewer cannot run on an allowlist "
       + "that lost entries, so the step is refused until the metadata is repaired",
   };

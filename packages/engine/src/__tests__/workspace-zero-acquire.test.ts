@@ -56,4 +56,39 @@ describe("classifyWorkspaceZeroAcquire", () => {
     expect(classifyWorkspaceZeroAcquire(task(), { workspaceMode: true, noOpCompletion: true, noOpCompletionReason: "verified PREMISE STALE completion sentinel" }))
       .toEqual({ kind: "commit-free-eligible", reason: "verified PREMISE STALE completion sentinel" });
   });
+
+  /*
+  FNXC:ReviewInputTypeSafety 2026-11-29-07:15 (RUFU-771):
+  The acquired arm reads `repositoryScope.repositories` — persisted JSON — and used to call `.trim()` on
+  every element, so a single `null` made workspace acquisition throw. The decline arm it now takes was
+  already coded for a duplicate declaration, and it is the conservative one: a scope that lost entries
+  grants no commit-free acquisition, it simply leaves the card on its ordinary acquisition path.
+  Regression coverage only — the behavior itself is unchanged on `main`.
+  */
+  it("declines a commit-free classification for a scope whose elements are not all strings", () => {
+    const acquired = {
+      a: { worktreePath: "/a", branch: "fusion/fn-zero" },
+      b: { worktreePath: "/b", branch: "fusion/fn-zero" },
+    } as never;
+    const malformedScope = { state: "confirmed", repositories: ["a", null] } as never;
+
+    expect(classifyWorkspaceZeroAcquire(
+      task({
+        workspaceWorktrees: acquired,
+        repositoryScope: malformedScope,
+        noCommitsExpected: true,
+      }),
+      { workspaceMode: true, netZeroAtBaseRepositories: new Set(["a", "b"]) },
+    )).toEqual({ kind: "not-applicable" });
+
+    // The well-formed twin keeps the grant, so the decline is about the malformed entry and nothing else.
+    expect(classifyWorkspaceZeroAcquire(
+      task({
+        workspaceWorktrees: acquired,
+        repositoryScope: { state: "confirmed", repositories: ["a", "b"] } as never,
+        noCommitsExpected: true,
+      }),
+      { workspaceMode: true, netZeroAtBaseRepositories: new Set(["a", "b"]) },
+    )).toMatchObject({ kind: "commit-free-eligible" });
+  });
 });

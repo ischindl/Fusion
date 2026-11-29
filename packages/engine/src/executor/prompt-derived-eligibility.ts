@@ -4,6 +4,11 @@
  * Complements no-commit-eligibility.ts (getNoCommitEligibilityReason).
  */
 import type { Task } from "@fusion/core";
+/*
+ * FNXC:ReviewInputTypeSafety 2026-11-29-06:30 (RUFU-771): shared tolerant parser for persisted JSON
+ * string lists; see json-string-list.ts for why a `string[]` read off a task row cannot be trusted.
+ */
+import { parseTrimmedStringList } from "./json-string-list.js";
 
 export function parseReviewLevelFromPrompt(prompt: string): number {
   const reviewMatch = prompt.match(/##\s*Review Level[:\s]*(\d)/);
@@ -138,6 +143,25 @@ function getTaskTextForNoCommitEligibility(task: Task, promptContent: string): s
 }
 
 export function evaluatePromptDerivedNoCommitEligibility(task: Task, promptContent: string): { eligible: boolean; reason?: string } {
+  /*
+  FNXC:ReviewInputTypeSafety 2026-11-29-06:30 (RUFU-771):
+  `sourceMetadata.fileScope` is persisted JSON. The filter below kept the lane alive by dropping every
+  non-string element, which is the half of the defect that leaves no trace: a scope that loses entries
+  makes `declaredScope` SHORTER, and a shorter declared scope is what the source-free exemptions read as
+  "nothing here changes a tracked file". So a malformed list can never support a zero-commit verdict at
+  all — this returns not-eligible and names the field and the count, the same direction the workspace
+  acquisition arm already declines in.
+
+  A well-formed list takes none of this: `metadataScope` still feeds `declaredScope` untrimmed exactly as
+  before, so every existing eligibility verdict on valid metadata is byte-identical.
+  */
+  const malformedMetadataScopeCount = parseTrimmedStringList(task.sourceMetadata?.fileScope).rejectedCount;
+  if (malformedMetadataScopeCount > 0) {
+    return {
+      eligible: false,
+      reason: `task metadata field "sourceMetadata.fileScope" carries ${malformedMetadataScopeCount} element(s) that are not strings; a declared scope that lost entries cannot certify a zero-commit delivery`,
+    };
+  }
   const combined = getTaskTextForNoCommitEligibility(task, promptContent).toLowerCase();
   const promptScopeEntries = extractPromptListEntries(extractPromptSection(promptContent, "File Scope"));
   const metadataScope = Array.isArray(task.sourceMetadata?.fileScope)

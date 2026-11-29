@@ -114,4 +114,36 @@ describe("workflow-step readonly MCP policy", () => {
       readonlyMcpServerAllowlist: undefined,
     });
   });
+
+  /*
+   * FNXC:ReviewInputTypeSafety 2026-11-29-07:00 (RUFU-771):
+   * This is the graph-node twin of the built-in review refusal: `cfg` is persisted workflow JSON, so one
+   * non-string server name used to be filtered away and the reviewer ran on a SHORTER allowlist with no
+   * record anywhere. The node now refuses before a session exists and raises the typed value the graph
+   * routes into the malformed-metadata hold.
+   */
+  it("refuses a graph node whose declared allowlist carries a non-string entry", async () => {
+    const { executor } = makeExecutor();
+    const captured = captureSession();
+    const node: WorkflowIrNode = {
+      id: "readonly-mcp",
+      kind: "prompt",
+      config: { prompt: "Inspect the repository.", toolMode: "readonly", readonlyMcpServers: ["nav", null] },
+    };
+
+    const result = await (executor as any).runGraphCustomNode(node, task(), {}, undefined);
+
+    expect(captured).toHaveLength(0);
+    expect(result.outcome).toBe("failure");
+    expect(result.value).toBe("workflow-metadata-invalid:readonlyMcpServers:1");
+    expect(result.contextPatch["node:readonly-mcp:error"]).toContain("readonlyMcpServers");
+  });
+
+  it("still de-duplicates and trims a well-formed node allowlist exactly as before", async () => {
+    await expect(runGraphPrompt({ toolMode: "readonly", readonlyMcpServers: [" nav ", "nav", "fs"] })).resolves.toEqual({
+      tools: "readonly",
+      allowMcpToolsInReadonly: true,
+      readonlyMcpServerAllowlist: ["nav", "fs"],
+    });
+  });
 });

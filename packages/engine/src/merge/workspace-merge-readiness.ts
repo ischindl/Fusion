@@ -1,4 +1,9 @@
 import type { Task } from "@fusion/core";
+/*
+ * FNXC:ReviewInputTypeSafety 2026-11-29-06:20 (RUFU-771): the shared tolerant parser for a persisted
+ * JSON string list. One rule for the review allowlist, the zero-acquire scope, and this merge door.
+ */
+import { parseTrimmedStringList } from "../executor/json-string-list.js";
 
 /*
 FNXC:ZeroCommitWorkspaceDelivery 2026-11-02-20:45 (RUFU-451):
@@ -83,6 +88,27 @@ export function resolveWorkspaceMergeReadiness(
   }
 
   const entries = task.workspaceWorktrees ?? {};
+  /*
+  FNXC:ReviewInputTypeSafety 2026-11-29-06:20 (RUFU-771):
+  `repositoryScope.repositories` is persisted JSON, so an element can arrive as `null` despite the
+  declared `string[]` type, and the previous `scope.repositories.map((r) => r.trim())` raised a bare
+  `Cannot read properties of undefined (reading 'trim')` INSIDE the merge door — a workspace card then
+  failed at landing with an unattributable TypeError instead of the operator-repair refusal this module
+  already issues for a duplicate declaration.
+
+  The helper is consulted for its REJECTED COUNT only and the existing trim of the raw list stays below:
+  a well-formed scope must classify byte-identically, including the empty-declaration arm of the check
+  underneath, which reads a `""` entry that the helper itself would have dropped. Counting instead of
+  filtering is also the point — a declared obligation list that quietly lost a repository would land a
+  workspace while owing proof about a member nobody measured.
+  */
+  const declaredParse = parseTrimmedStringList(scope.repositories);
+  if (declaredParse.rejectedCount > 0) {
+    return {
+      kind: "blocked",
+      reason: `Workspace repository scope for ${task.id} carries ${declaredParse.rejectedCount} element(s) that are not strings in "repositoryScope.repositories"; operator repair is required`,
+    };
+  }
   const declaredRepositories = scope.repositories.map((repository) => repository.trim());
   if (declaredRepositories.some((repository) => !repository) || new Set(declaredRepositories).size !== declaredRepositories.length) {
     /*

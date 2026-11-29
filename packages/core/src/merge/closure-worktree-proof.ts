@@ -89,9 +89,18 @@ export function classifyClosureLeg(leg: ClosureLegObservation): ClosureLegVerdic
   if (!leg.content) return "git-unreadable";
   switch (leg.content.state) {
     case "clean":
-    // Regenerable build output and non-regenerable ignored content are both non-deliverable, matching
-    // `NOTHING_DELIVERABLE` in `merge/zero-commit-landing-proof.ts`. A closure that refused on scratch
-    // files would refuse cards whose trees hold nothing a human would call work.
+    // Fallthrough: regenerable build output and non-regenerable ignored content are both non-deliverable,
+    // matching `NOTHING_DELIVERABLE` in `merge/zero-commit-landing-proof.ts`. A closure that refused on
+    // scratch files would refuse cards whose trees hold nothing a human would call work.
+    //
+    /*
+    FNXC:LintGate 2026-11-29-07:35 (pre-existing repair made while clearing the lint gate for RUFU-771):
+    The word `Fallthrough:` is load-bearing, not stylistic. ESLint's `no-fallthrough` suppresses only a
+    comment matching its `commentPattern`, so this empty-case chain — an intentional one, all three states
+    return `"empty"` — was reported as an error whenever the explanatory comment did not begin with that
+    token. RUFU-1144 authored the comment as prose and left `pnpm lint` red on `main` (measured on
+    559933281f: the one lint error workspace-wide sits here, in a file no later task had touched).
+    */
     case "regenerable-ignored":
     case "ignored-only":
       return "empty";

@@ -21,6 +21,13 @@ import {
 import { isSessionContentionError } from "../errors/transient-error-patterns.js";
 import { errorTextWithThrowSite } from "./error-throw-site.js";
 import { isRequiredArtifactReadFailedValue, parseRequiredArtifactMissingValue } from "../execution/required-workflow-artifacts.js";
+/*
+ * FNXC:WorkflowMetadataInvalid 2026-11-29-05:52 (RUFU-771): the read-only lane of the malformed-metadata
+ * vocabulary. The graph executor only ASKS whether a node value belongs to the class (and passes it
+ * through unchanged); who repairs it is decided by the graph-failure owner, and the payload is parsed
+ * there, where the operator-facing sentence is written.
+ */
+import { isWorkflowMetadataInvalidValue } from "../executor/json-string-list.js";
 import { workflowStepMissingVerdictNotice } from "../executor/workflow-step-verdict.js";
 import { OverlapResumeSynchronizationError } from "../executor/overlap-resume-gate.js";
 
@@ -1887,6 +1894,15 @@ export class WorkflowGraphExecutor {
               */
               (verdictRequired && !effectiveVerdict && !notRunReason)
               || isRequiredArtifactReadFailedValue(verdictRaw)
+              /*
+              FNXC:WorkflowMetadataInvalid 2026-11-29-05:50 (RUFU-771):
+              A review lane refused because the PERSISTED METADATA it dispatches from is malformed is not
+              evidence that the plan is wrong. Checked HERE rather than inside
+              `isNonPlanDefectPlanReviewFailure` because that transient predicate also feeds merge and
+              admission classification, where a data-repair hold must not be mistaken for a provider
+              outage; the graph call site is the only consumer that decides replan vs hold.
+              */
+              || isWorkflowMetadataInvalidValue(verdictRaw)
               || isNonPlanDefectPlanReviewFailure({
                 verdict: effectiveVerdict,
                 errorMessage: stepOutput ?? stepNotes,
@@ -1913,13 +1929,25 @@ export class WorkflowGraphExecutor {
              * FNXC:DependencyBootstrap 2026-10-01-03:05:
              * FN-9438 configuration evidence is not a provider outage. Preserve its distinct value so
              * the graph-failure owner can hold for an operator command without consuming retry budget.
+             *
+             * FNXC:WorkflowMetadataInvalid 2026-11-29-05:50 (RUFU-771):
+             * The same reason applies to malformed persisted metadata, and it is why the named value is
+             * passed through UNCHANGED instead of being relabeled with the generic provider-failure hold.
+             * Collapsing it would cost two things at once: the operator would read "Plan Review provider
+             * failure" for a defect no provider can repair, and the `PLAN_REVIEW_PROVIDER_FAILURE_HOLD`
+             * arm downstream would spend its bounded retry budget re-dispatching the same malformed row
+             * until the budget exhausted. `shouldRequestPreMergeFix` below excludes every
+             * non-plan-defect failure, so the preserved value reaches the graph-failure owner as a hold
+             * and never enters the plan-replan loop.
              */
             const holdValue = isDependencyBootstrapConfigurationBlock({
               failureValue: verdictRaw,
               errorMessage: stepOutput ?? stepNotes,
             })
               ? DEPENDENCY_BOOTSTRAP_CONFIGURATION_REQUIRED_VALUE
-              : PLAN_REVIEW_PROVIDER_FAILURE_HOLD_VALUE;
+              : isWorkflowMetadataInvalidValue(verdictRaw) && verdictRaw
+                ? verdictRaw
+                : PLAN_REVIEW_PROVIDER_FAILURE_HOLD_VALUE;
             context[`node:${node.id}:outcome`] = "failure";
             context[`node:${node.id}:value`] = holdValue;
             return { outcome: "failure", value: holdValue };

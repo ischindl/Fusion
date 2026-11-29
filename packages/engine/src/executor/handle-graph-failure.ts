@@ -66,6 +66,12 @@ import {
   isOverlapWaitGraphFailure,
   isWorktreeBaseRefreshGraphFailure,
 } from "./graph-failure-pure.js";
+/*
+ * FNXC:WorkflowMetadataInvalid 2026-11-29-05:57 (RUFU-771): the tolerant parser for the malformed-metadata
+ * failure value. Parsed here (and not merely matched by prefix) so the History sentence can name the
+ * field and the refused count, which is the only actionable content this refusal has for an operator.
+ */
+import { parseWorkflowMetadataInvalidValue } from "./json-string-list.js";
 import {
   isBenignInReviewPauseAbort,
   isTransientResumeAfterRestartGraphFailure,
@@ -694,6 +700,33 @@ export async function handleGraphFailure(
          * configuration hold. Scheduling it like a provider outage only retries an impossible command.
          */
         const message = "Dependency bootstrap requires project configuration — task remains held until worktreeInitCommand or project runtime configuration is updated";
+        executorLog.warn(`${task.id}: ${message}`);
+        await deps.store.logEntry(task.id, message, undefined, deps.getRunContextFor(task.id));
+        await deps.persistTokenUsage(task.id);
+        return;
+      }
+      const metadataInvalidSignal = parseWorkflowMetadataInvalidValue(graphFailureValue(result));
+      if (metadataInvalidSignal) {
+        /*
+         * FNXC:WorkflowMetadataInvalid 2026-11-29-05:55 (RUFU-771):
+         * Persisted workflow metadata that carries a non-string element is an operator data-repair hold,
+         * modelled on the dependency-configuration arm above and deliberately NOT on the
+         * provider-failure arm below it. Malformed board data does not heal by retrying: burning
+         * `graphResumeRetryCount` and re-dispatching the same row would re-arrive at the identical
+         * refusal twice and then park the card with a message about a provider outage it never had.
+         * Routing it into plan-replan would be worse — a replan regenerates PROMPT.md, which is not the
+         * damaged artifact, so the card would re-refuse with its own name and field on every cycle until
+         * the planning-reseed ceiling stopped it. The repair owner is therefore named in the sentence:
+         * the workflow definition or this task's persisted step metadata, never the task prompt.
+         *
+         * The field and the refused count are both written to History because they are the whole
+         * actionable content of this refusal — which saved field, and how many entries in it are unusable.
+         */
+        const refusedCount = metadataInvalidSignal.rejectedCount;
+        const message = `Workflow metadata is malformed — field ${metadataInvalidSignal.field} carries `
+          + (refusedCount === null ? "one or more unusable" : `${refusedCount} unusable`)
+          + " element(s). Task remains held for operator repair of the workflow definition or this task's "
+          + "persisted step metadata; no replan and no retry budget is spent on this refusal";
         executorLog.warn(`${task.id}: ${message}`);
         await deps.store.logEntry(task.id, message, undefined, deps.getRunContextFor(task.id));
         await deps.persistTokenUsage(task.id);

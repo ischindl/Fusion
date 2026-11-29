@@ -39,6 +39,15 @@ import {
   type WorkflowStepOutcome,
 } from "./workflow-step-verdict.js";
 import { parseAwaitInputSentinel } from "./await-input-parse.js";
+/*
+ * FNXC:ReviewInputTypeSafety 2026-11-29-06:50 (RUFU-771): shared tolerant parser plus the typed
+ * malformed-metadata failure value this node raises for a non-string allowlist entry.
+ */
+import {
+  parseTrimmedStringList,
+  READONLY_MCP_SERVERS_FIELD,
+  workflowMetadataInvalidValue,
+} from "./json-string-list.js";
 // FNXC:ReviewLaneRecommendations 2026-08-26-07:34: a readonly review node holds no writer; projection is its only durable channel.
 import { parseWorkflowStepRecommendations, resolveMaxRecommendationsPerTask } from "./workflow-step-recommendations.js";
 import { buildAgentPersona } from "./agent-binding-pure.js";
@@ -970,9 +979,31 @@ export async function runGraphCustomNode(
     const stepThinkingLevel = typeof cfg.thinkingLevel === "string" && WORKFLOW_THINKING_LEVEL_SET.has(cfg.thinkingLevel)
       ? cfg.thinkingLevel as ThinkingLevel
       : undefined;
-    const readonlyMcpServers = Array.isArray(cfg.readonlyMcpServers)
-      ? [...new Set(cfg.readonlyMcpServers.filter((name): name is string => typeof name === "string").map((name) => name.trim()).filter(Boolean))]
-      : [];
+    /*
+     * FNXC:ReviewInputTypeSafety 2026-11-29-06:50 (RUFU-771):
+     * A graph node's config is persisted workflow JSON, so `readonlyMcpServers` can carry a non-string
+     * element. The filter here used to be the only thing standing between that row and a bare TypeError,
+     * and it survived by SILENTLY DROPPING the entry — which is the worse half of the defect, because the
+     * reviewer then ran on an allowlist that had lost servers and nothing recorded that it happened. The
+     * node now refuses with the same typed value the built-in review lane raises, so the card reaches the
+     * one malformed-metadata hold instead of producing a verdict nobody can explain.
+     *
+     * The refusal is gated on the allowlist being LIVE (`toolMode` not `coding`) for the same reason
+     * `executeWorkflowStep` gates it: in coding mode the field grants nothing, so refusing a coding node
+     * over an inert list would wedge a card that was never asking for those servers.
+     */
+    const readonlyMcpParse = parseTrimmedStringList(cfg.readonlyMcpServers);
+    if (readonlyMcpParse.rejectedCount > 0 && cfg.toolMode !== "coding") {
+      return {
+        outcome: "failure",
+        value: workflowMetadataInvalidValue(READONLY_MCP_SERVERS_FIELD, readonlyMcpParse.rejectedCount),
+        contextPatch: {
+          [`node:${node.id}:error`]: `Workflow node ${node.id} refused: metadata field ${READONLY_MCP_SERVERS_FIELD} carries ${readonlyMcpParse.rejectedCount} element(s) that are not strings; a read-only reviewer cannot run on an allowlist that lost entries`,
+        },
+      };
+    }
+    // De-duplicated exactly as the previous filter did, so a well-formed config compiles byte-identically.
+    const readonlyMcpServers = [...new Set(readonlyMcpParse.items)];
     const step: WorkflowStep = {
       id: `graph:${node.id}`,
       name: typeof cfg.name === "string" && cfg.name.trim() ? cfg.name : node.id,
