@@ -106,6 +106,7 @@ import {
 import { isBranchAuthoritativeForTask } from "./execution/branch-conflicts.js";
 import { hostname } from "node:os";
 import {
+  deriveRequiredPreMergeStepIds,
   assertNotWorkspaceTaskMerge,
   buildTaskLineageTrailer,
   evaluateNoCommitsNoOpFinalize,
@@ -6916,7 +6917,7 @@ export async function aiMergeTask(
     manual: options.manual === true,
     reviewColumns: mergeGate.reviewColumns.size > 0 ? mergeGate.reviewColumns : new Set(["in-review"]),
     /* FNXC:LegacyPreMergeGate 2026-08-23-08:32: Legacy tasks without a persisted optional-group selection predate graph gates. New planned tasks always persist an explicit list, including Review Level 0's []. */
-    requiredPreMergeStepIds: Array.isArray(task.enabledWorkflowSteps) ? mergeGate.requiredPreMergeStepIds : undefined,
+    requiredPreMergeStepIds: Array.isArray(task.enabledWorkflowSteps) ? deriveRequiredPreMergeStepIds(mergeGate) : undefined,
     mergeContent,
     staleReviewCallbackWaiver: {
       projectId: store.getProjectId() ?? "",

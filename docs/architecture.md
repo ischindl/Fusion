@@ -6,6 +6,49 @@ This document describes the actual architecture of Fusion as implemented in this
 
 ---
 
+## A gate row the card no longer requires cannot hold its merge (RUFU-1071)
+
+`workflow_step_results` is append-only, so a row outlives the gate that authored it. When a card's workflow
+selection changes — an optional Plan Review group deselected, a step removed — nothing retires the row, and
+the merge door's failed-row scan used to read every `failed`/`pending` `pre-merge` row the card carried. A
+card can therefore sit finished, approved, and unmergeable on evidence its own workflow no longer asks for
+(RUFU-1050: 6.5 hours of `AUTO_MERGE_RETRY_REJECTED` against an approved card). The invariant is now:
+**the merge door's row scans are scoped to the same resolved required-gate identity its approval side
+already used.** One derivation feeds both — `deriveRequiredPreMergeStepIds` over `resolvePreMergeGateForTask`
+— and it is applied at every door, not only the one that failed.
+
+Narrowing a scan is safe only where a consumer also forwards that identity, and that pairing is the contract
+for every caller of `getTaskMergeBlocker`: the second half of the rule is the gate-approval side, and that
+side only evaluates gates it was TOLD are required. A results-only caller that disowns a `supersededAt` row
+and asks no gate whether it approved will happily release a card whose required gate came back `failed`. A
+DISPOSAL consumer — one that moves the card to `done` or emits `merged` (executor finalize, merger, and the
+no-op review finalize lane) — therefore forwards the set. The no-op lane tolerates the never-ran answer on
+purpose, because a zero-commit card commonly reaches review with no `code-review` row at all: refusing "the
+gate never ran" there would strand every no-op card, so an unrun gate stays admissible while a gate that ran
+and failed does not.
+
+The empty set is the load-bearing detail. `not-workflow-aware` answers `undefined` (no identity, so the scan
+stays results-only), while a Fast-lane card and an explicit empty selection each answer a real but empty
+`Set`. Only a **non-empty** set may narrow a scan; an empty set is also what a legacy store, an active Fast
+lane, and an explicit `[]` all answer, and reading it as "no gates" would release a merge whose only gate is
+a prompt node. Membership in the IR is not the test either — a deselected optional-group node is still in
+the IR — the test is "is this gate required on this card?"
+
+The row itself has an owner: `reconcile-orphaned-pre-merge-gate-rows` stamps `supersededAt` on a row whose
+gate the identity no longer names, through `updateTaskAtomic`'s re-read with a row-set signature guard. It
+deletes nothing, moves no card, and refuses rather than acts on a weak identity, an empty required set, an
+unreadable lane vocabulary, a required gate's own row, an operator waiver (`bypassedBy`), or a remediation
+carrier (`remediationArchivedAt`). Its sibling `reconcile-review-lane-merge-queue-gap` covers the other way
+finished work goes unmerged: a card standing in a review lane with no `merge_queue` row and no live merge
+session was never asked, so it is enqueued — bounded by a 30-minute lane residency and three re-enqueues per
+review-lane residency, recorded in `sourceMetadata`, so a card whose door keeps refusing stops being
+re-enqueued instead of oscillating with it. The bound counts one residency, not one card's life: an episode
+stamped before the card entered the lane it now stands in describes a delivery attempt that already ended (a
+Code Review `REVISE` moved it back to WIP and it was re-handed-off later), so the budget restarts rather than
+refusing the card forever at a ceiling it exhausted in an earlier episode. Both emit the RUFU-318 repair/refusal pair (see `docs/run-audit.md` → Finished work
+that cannot be merged). Lifecycle containment holds: neither sweep moves a card, clears an operator pause,
+or burns a retry budget, and `self-healing.ts` carries only their registrations and two delegating methods.
+
 ## Structural approval mail
 
 Action gates emit a best-effort, idempotent system-mail item for each pending approval request. The item uses `mailKind: "approval"` and references its live `approvalRequestId`; `sendMessageOnce` keys it as `approval-mail:<approvalRequestId>`, so repeated deduped gate attempts do not spam the inbox and a mailbox failure cannot interrupt the safety pause.

@@ -12,7 +12,7 @@ import type {Task, MergeResult, MergeQueueEntry, MergeQueueAcquireOptions} from 
 import {assertNotWorkspaceTaskMerge} from "../types.js";
 import "../builtin-traits.js";
 import {getTaskMergeBlocker, isPreMergeStepsNotRunBlocker, PreMergeStepsNotRunError, resolveTaskMergeTarget} from "../merge/task-merge.js";
-import {resolvePreMergeGateForTask} from "../merge/required-pre-merge-steps.js";
+import {deriveRequiredPreMergeStepIds, resolvePreMergeGateForTask} from "../merge/required-pre-merge-steps.js";
 import {resolveTaskLifecycleColumns} from "../workflows/workflow-lifecycle-traits.js";
 import {__setTaskActivityLogLimitsForTesting} from "../task-store/comments.js";
 import {assertSafeGitBranchName, assertSafeAbsolutePath} from "../task-store/shell-safety.js";
@@ -553,7 +553,7 @@ export async function mergeTaskImpl(store: TaskStore, id: string): Promise<Merge
       }
       const mergeBlocker = getTaskMergeBlocker(task, {
         reviewColumns: mergeGate.reviewColumns.size > 0 ? mergeGate.reviewColumns : new Set(["in-review"]),
-        requiredPreMergeStepIds: mergeGate.requiredPreMergeStepIds,
+        requiredPreMergeStepIds: deriveRequiredPreMergeStepIds(mergeGate),
       });
       if (mergeBlocker) {
         /* FNXC:RequiredPreMergeSteps 2026-08-22-22:40: an unrun enabled gate is a deferral (typed), not a failure. */

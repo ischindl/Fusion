@@ -5565,6 +5565,67 @@ describe("SelfHealingManager", () => {
       managerWithRecovery.stop();
     });
 
+    /*
+    FNXC:OrphanGateRowScope 2026-11-29-06:10 (RUFU-1071, code-review P2):
+    This lane DISPOSAL-decides: it moves a card to `done` and emits `merged`. Since Step 1 made
+    `hasFailedPreMergeWorkflowStepRow` disown a `supersededAt` row, the only thing that still refuses a
+    failed REQUIRED gate is the identity-scoped approval arm, and that arm evaluates gates it was told are
+    required. Read results-only, the card below answered "no blocker" — a `failed` Code Review row retired by
+    `supersedePlanReviewResults` when dependencies changed materially — and would have been auto-finalized over
+    an unfulfilled gate. The companion assertion above (FN-6461) is the other half of this contract: a card
+    with NO `code-review` row at all stays finalizable, because zero-commit work is what this lane exists to
+    close and refusing the not-run answer would strand every one of them in review.
+    */
+    it("RUFU-1071: does not auto-finalize a no-op card whose required gate row is failed and superseded", async () => {
+      const managerWithRecovery = new SelfHealingManager(store, {
+        rootDir: "/tmp/test-project",
+      });
+      (store.getSettings as ReturnType<typeof vi.fn>).mockResolvedValue({
+        autoMerge: true,
+        globalPause: false,
+        enginePaused: false,
+      });
+      mockedExecSync.mockImplementation((command) => {
+        const cmd = String(command);
+        if (cmd.includes("rev-parse --verify fusion/rufu-1071-ng")) return "ok" as any;
+        if (cmd.includes("rev-parse --verify main")) return "ok" as any;
+        if (cmd.includes("rev-list --count main..fusion/rufu-1071-ng")) return "0\n" as any;
+        return "" as any;
+      });
+      (store.listTasks as ReturnType<typeof vi.fn>).mockResolvedValue([
+        {
+          id: "RUFU-1071-NG",
+          column: "in-review",
+          paused: false,
+          status: null,
+          worktree: "/tmp/test-project/.worktrees/rufu-1071-ng",
+          branch: "fusion/rufu-1071-ng",
+          noCommitsExpected: true,
+          enabledWorkflowSteps: ["code-review"],
+          steps: [{ name: "Preflight", status: "done" }],
+          workflowStepResults: [{
+            workflowStepId: "code-review",
+            workflowStepName: "Code Review",
+            phase: "pre-merge",
+            status: "failed",
+            verdict: "REVISE",
+            reviewKind: "code",
+            completedAt: "2026-11-16T17:19:40.000Z",
+            supersededAt: "2026-11-17T00:53:00.000Z",
+          }],
+          mergeDetails: undefined,
+          log: [],
+        },
+      ]);
+
+      const result = await managerWithRecovery.finalizeNoOpReviewTasks();
+
+      expect(result).toBe(0);
+      expect(store.moveTask).not.toHaveBeenCalledWith("RUFU-1071-NG", "done");
+
+      managerWithRecovery.stop();
+    });
+
     it("FN-6461: stranded todo recovery does not promote skipped-to-completion no-commits tasks", async () => {
       const recoverCompletedTask = vi.fn().mockResolvedValue(true);
       const managerWithRecovery = new SelfHealingManager(store, {

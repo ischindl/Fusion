@@ -496,7 +496,7 @@ export {
   resolveFastLaneRoute,
 } from "./workflows/workflow-fast-lane.js";
 export type { FastLaneRoute, FastLaneTask } from "./workflows/workflow-fast-lane.js";
-export { resolveRequiredPreMergeStepIds, resolvePreMergeGateForTask } from "./merge/required-pre-merge-steps.js";
+export { deriveRequiredPreMergeStepIds, resolveRequiredPreMergeStepIds, resolvePreMergeGateForTask } from "./merge/required-pre-merge-steps.js";
 export type { ResolvedPreMergeGate } from "./merge/required-pre-merge-steps.js";
 export { resolveStepReopenPolicy } from "./workflows/workflow-step-reopen-policy.js";
 /* FNXC:ReviewLaneRecommendations 2026-08-26-07:34: shared with the engine so a review-lane projection is screened by the same rule as the store boundary. */

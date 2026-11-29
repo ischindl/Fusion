@@ -52,6 +52,7 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve as resolveWorkspacePath } from "node:path";
 import {
+  deriveRequiredPreMergeStepIds,
   assertNotWorkspaceTaskMerge,
   buildTaskLineageTrailer,
   evaluateNoCommitsNoOpFinalize,
@@ -1365,7 +1366,7 @@ async function assertMergeGateStillOpen(
   const receipts = await ctx.store.getStaleReviewCallbackWaiverReceipts(task.id);
   const blocker = getTaskMergeBlocker(gateView, {
     reviewColumns: gate.reviewColumns.size ? gate.reviewColumns : new Set(["in-review"]),
-    requiredPreMergeStepIds: gate.requiredPreMergeStepIds,
+    requiredPreMergeStepIds: deriveRequiredPreMergeStepIds(gate),
     mergeContent,
     staleReviewCallbackWaiver: {
       projectId: ctx.store.getProjectId() ?? "",
@@ -2139,7 +2140,7 @@ export async function runAiMerge(
   const blocker = getTaskMergeBlocker(task, {
     manual: options.manual === true,
     reviewColumns: mergeGate.reviewColumns.size > 0 ? mergeGate.reviewColumns : new Set(["in-review"]),
-    requiredPreMergeStepIds: mergeGate.requiredPreMergeStepIds,
+    requiredPreMergeStepIds: deriveRequiredPreMergeStepIds(mergeGate),
     mergeContent,
     staleReviewCallbackWaiver: {
       projectId: store.getProjectId() ?? "",

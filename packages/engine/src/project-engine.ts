@@ -19,6 +19,7 @@ import type {
   TaskListReadField,
 } from "@fusion/core";
 import {
+  deriveRequiredPreMergeStepIds,
   computeWorkflowIrPin,
   resolveProjectColumnsForRoles,
   REVIEW_ROLES,
@@ -3913,7 +3914,7 @@ export class ProjectEngine {
     }
     const blocker = getTaskMergeBlocker(task, {
       reviewColumns: mergeGate.reviewColumns.size > 0 ? mergeGate.reviewColumns : new Set(["in-review"]),
-      requiredPreMergeStepIds: mergeGate.requiredPreMergeStepIds,
+      requiredPreMergeStepIds: deriveRequiredPreMergeStepIds(mergeGate),
       mergeContent,
       staleReviewCallbackWaiver,
     });

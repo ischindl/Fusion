@@ -135,6 +135,21 @@ const STORE_METHOD_CLASSIFICATION: Record<string, Omit<SurfaceClassification, "m
   cost the release lane cannot afford per candidate.
   */
   listActiveTaskContinuationTaskIds: { kind: "non-writer", reason: "reads which task ids own an active task-kind continuation, projected ids only, without mutation" },
+  /*
+  FNXC:WorkItemClaimLease 2026-11-29-04:14 (RUFU-1071):
+  RUFU-1222 added these three public TaskStore methods and left them unnamed here, which made
+  `deriveDurableWriterSurface().unclassified` non-empty — and that single assertion gates the WHOLE
+  inventory, because `assertInventoryRegenerationInputs` refuses to regenerate while any public method is
+  unnamed. A card that legitimately grows the reachability closure therefore cannot classify its own new
+  writes. Named per method by what each persists: the enumeration is a read, the two lease movements write
+  `workflow_work_items` rows guarded on `state = 'running'`. Naming the two movements writers minted five
+  call-site rows (`executor/work-item-claim-lease.ts` and `self-healing/expired-claim-reconciliation.ts` ARE
+  in the reachability closure), each classified `out-of-frontier`: the lease is armed only from
+  `executor/execute-workflow-graph.ts` and the retirement sweep only from `SelfHealingManager` startup
+  recovery and maintenance batches, so neither has a call edge from the merge entry points.
+  */
+  listLapsedWorkItemClaims: { kind: "non-writer", reason: "enumerates work-item claims whose lease lapsed, filtered read over the claim ledger without mutation" },
+  renewWorkItemClaimLeases: { kind: "writer", reason: "persists a lease-expiry push over the running work-item claims one holder renews" },
   mutateScript: { kind: "writer", reason: "persists script-catalog mutations with settings-version attribution" },
   publishTaskOverlapDeliveries: { kind: "writer", reason: "persists delivery snapshots on open overlap-wait episodes" },
   claimTaskVerificationRequest: { kind: "writer", reason: "persists or mutates TaskStore state" },
@@ -256,6 +271,7 @@ const STORE_METHOD_CLASSIFICATION: Record<string, Omit<SurfaceClassification, "m
   recordVerificationCachePass: { kind: "writer", reason: "persists or mutates TaskStore state" },
   recoverExpiredMergeQueueLeases: { kind: "writer", reason: "persists or mutates TaskStore state" },
   recoverStaleTransitionPending: { kind: "writer", reason: "persists or mutates TaskStore state" },
+  retireLapsedWorkItemClaim: { kind: "writer", reason: "retires one lapsed work-item claim under a compare-and-set on the exact lease it verified" },
   refreshTaskIdIntegrityReport: { kind: "writer", reason: "persists or mutates TaskStore state" },
   registerArtifact: { kind: "writer", reason: "persists or mutates TaskStore state" },
   /*

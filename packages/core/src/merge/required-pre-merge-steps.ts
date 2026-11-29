@@ -52,6 +52,32 @@ export function resolveRequiredPreMergeStepIds(
 
 export type PreMergeGateResolution = "not-workflow-aware" | "no-selection" | "read-failed" | "selection";
 
+/*
+FNXC:OrphanGateRowScope 2026-11-27-17:55 (RUFU-1071, Step 2):
+ONE honest answer to "which gates does this card require?" for a caller holding a `ResolvedPreMergeGate`.
+
+`resolvePreMergeGateForTask` fills `requiredPreMergeStepIds` with an EMPTY set when
+`resolution === "not-workflow-aware"` — a store with no selection readers (a legacy embedder, a test
+double), whose documented contract is result-only admission. Handing that empty set to a merge door
+states something the resolver never proved: it looks like an authoritative "this card requires no
+gate", and `getTaskMergeBlocker`'s row scans would honour it the moment a non-empty-set-only rule is
+dropped. `undefined` is the shape that means "no identity", so the door says exactly that.
+
+The helper deliberately does NOT collapse `read-failed` to `undefined`: a present-but-failing reader is
+already refused at every merge door by the `provenance === "default" && !selectionAbsent` guard above
+its call site, and a recovery lane that reads `read-failed` must keep seeing the gates the card may
+still run rather than a blank slate.
+
+Step 3's orphan-row owner (`engine/src/self-healing/reconcile-review-lane-delivery-gaps.ts`) consumes
+the SAME gate object and reads `resolution` off it rather than re-deriving authority, so the door and
+the retire owner cannot disagree about what is required — which is also what keeps the FN-7720 operator
+bypass and this sweep selecting the same gates.
+*/
+/** The required-gate identity a merge door may forward, or `undefined` when the resolution proves none. */
+export function deriveRequiredPreMergeStepIds(gate: ResolvedPreMergeGate): ReadonlySet<string> | undefined {
+  return gate.resolution === "not-workflow-aware" ? undefined : gate.requiredPreMergeStepIds;
+}
+
 export type ResolvedPreMergeGate = {
   reviewColumns: ReadonlySet<string>;
   requiredPreMergeStepIds: ReadonlySet<string>;

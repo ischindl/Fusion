@@ -7,6 +7,7 @@
  */
 import type { TaskStore } from "@fusion/core";
 import {
+  deriveRequiredPreMergeStepIds,
   allowsAutoMergeProcessing,
   getTaskMergeBlocker,
   isOpenWorkflowReviewFinding,
@@ -61,7 +62,7 @@ export async function finalizeAlreadyReviewedTask(
   const receipts = await deps.store.getStaleReviewCallbackWaiverReceipts(taskId);
   const blocker = getTaskMergeBlocker(latestTask, {
     reviewColumns: mergeGate.reviewColumns.size > 0 ? mergeGate.reviewColumns : new Set([resumeReviewLane ?? "in-review"]),
-    requiredPreMergeStepIds: mergeGate.requiredPreMergeStepIds,
+    requiredPreMergeStepIds: deriveRequiredPreMergeStepIds(mergeGate),
     mergeContent,
     staleReviewCallbackWaiver: {
       projectId: deps.store.getProjectId() ?? "",

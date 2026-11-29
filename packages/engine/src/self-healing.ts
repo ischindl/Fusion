@@ -65,7 +65,7 @@ import { PRE_MERGE_STEPS_NOT_RUN_BLOCKER, loadWorkspaceConfig, type TaskMoveLane
   /* FNXC:SelfHealing 2026-09-10-23:14 (merge origin/main 2026-09-10): upstream's stall-deadlock
      repetition logic calls these two in-review-stall helpers; the union import carries them. */
   getLatestFailedPreMergeStepProgressAt, resolveInReviewStallDeadlockThreshold,
-  detectDependencyCycle, detectSelfDefeatingDependency, /* FNXC:ZeroCommitWorkspaceDelivery 2026-09-30-20:43 (RUFU-451): the partial-land sweep builds and reads its own park sentence through ONE core fact, so a wording change can never silently orphan the waiver that lets a zero-commit card reach `done`. */ evaluateNoCommitsNoOpFinalize, hasZeroCommitDeliveryAuthorization, isWorkspacePartialLandParkError, WORKSPACE_PARTIAL_LAND_UNRECOVERABLE_PREFIX, WORKSPACE_PARTIAL_LAND_EVIDENCE_UNAVAILABLE_PREFIX, evaluateCompletedPromotionFailureProvenance, evaluateSkipBypassTaint, evaluatePreMergeAdmissionDecision, getInReviewStalledSignal, getInReviewStallReason, getPrimaryPrInfo, getStalePausedReviewSignal, getStalePausedTodoSignal, getTaskHardMergeBlocker, getPostMergeFinalizeBlocker, getRequiredPostMergeEvidenceBlocker, getRequiredPostMergeEvidenceDecision, planConfirmedMergeChecklistReconciliation, getTaskMergeBlocker, resolvePreMergeGateForTask,
+  detectDependencyCycle, detectSelfDefeatingDependency, /* FNXC:ZeroCommitWorkspaceDelivery 2026-09-30-20:43 (RUFU-451): the partial-land sweep builds and reads its own park sentence through ONE core fact, so a wording change can never silently orphan the waiver that lets a zero-commit card reach `done`. */ evaluateNoCommitsNoOpFinalize, hasZeroCommitDeliveryAuthorization, isWorkspacePartialLandParkError, WORKSPACE_PARTIAL_LAND_UNRECOVERABLE_PREFIX, WORKSPACE_PARTIAL_LAND_EVIDENCE_UNAVAILABLE_PREFIX, evaluateCompletedPromotionFailureProvenance, evaluateSkipBypassTaint, evaluatePreMergeAdmissionDecision, getInReviewStalledSignal, getInReviewStallReason, getPrimaryPrInfo, getStalePausedReviewSignal, getStalePausedTodoSignal, getTaskHardMergeBlocker, getPostMergeFinalizeBlocker, getRequiredPostMergeEvidenceBlocker, getRequiredPostMergeEvidenceDecision, planConfirmedMergeChecklistReconciliation, getTaskMergeBlocker, resolvePreMergeGateForTask, /* FNXC:OrphanGateRowScope 2026-11-29-05:55 (RUFU-1071, code-review P2): the no-op finalize lane tolerates the not-run answer on purpose, so it consumes the classifier rather than matching the sentence. */ isPreMergeStepsNotRunRefusal,
   /* FNXC:SelfHealing 2026-09-06-09:47 (merge origin/main dd808ed2c6): FN-295 collateral-archive restore helpers + stale-content predicate — the auto-merged sweep bodies call all three. */
   resolveCollateralArchivedReviewGate,
   COLLATERAL_ARCHIVED_REVIEW_GATE_DIAGNOSTIC,
@@ -271,6 +271,10 @@ import { createLogger, schedulerLog } from "./logger.js";
 import { registerLifecycleMoveLog } from "./execution/lifecycle-move-log.js";
 import { moveTaskToContainedBackwardTarget, type ContainedLifecycleMoveResult } from "./execution/lifecycle-move.js";
 import { emitBoundedRunAudit, emitBoundedRunAuditWithOutcome } from "./util/emit-bounded-run-audit.js";
+import {
+  reconcileOrphanedPreMergeGateRows,
+  reconcileReviewLaneMergeQueueGap,
+} from "./self-healing/reconcile-review-lane-delivery-gaps.js";
 import { runLongTermMemoryMaintenance, type LongTermMemoryMaintenanceResult } from "./memory/long-term-consolidation.js";
 /*
 FNXC:MemoryBudget 2026-11-23 (RUFU-965):
@@ -3778,6 +3782,15 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       */
       { name: "reconcile-orphaned-non-convergence-holds", fn: () => this.reconcileOrphanedNonConvergenceHolds().then(() => undefined) },
       /*
+      FNXC:ReviewLaneDeliveryGaps 2026-11-27-19:20 (RUFU-1071):
+      Boot + steady-state owner pair for a FINISHED card that cannot be merged. The orphan-row sweep is
+      registered FIRST because a card whose merge door is held by a gate it no longer requires also fails
+      the queue-gap sweep's admission — Face A is the precondition for Face B, not a sibling. Both bodies
+      live in `self-healing/reconcile-review-lane-delivery-gaps.ts`; this file only registers and delegates.
+      */
+      { name: "reconcile-orphaned-pre-merge-gate-rows", fn: () => this.reconcileOrphanedPreMergeGateRows().then(() => undefined) },
+      { name: "reconcile-review-lane-merge-queue-gap", fn: () => this.reconcileReviewLaneMergeQueueGap().then(() => undefined) },
+      /*
       FNXC:TerminalBranchConflictPark 2026-11-02-15:11 (RUFU-439):
       STEADY-STATE AND BOOT OWNER FOR PARKED TERMINAL ROWS. Terminal lanes are deliberately excluded
       from `reclaimSelfOwnedBranchConflicts` (its buckets are `hold` / `countsTowardWip` /
@@ -5473,6 +5486,10 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           // FNXC:ApprovalHoldMoveClear 2026-09-25-11:12 (RUFU-297 defect B): steady-state twin of the
           // startup registration above; same load-bearing ordering after the orphaned-pending sweep.
           { name: "reconcile-orphaned-non-convergence-holds", fn: () => this.reconcileOrphanedNonConvergenceHolds() },
+          // FNXC:ReviewLaneDeliveryGaps 2026-11-27-19:20 (RUFU-1071): steady-state twins of the two
+          // startup registrations above, in the same order — orphan-row retirement before queue-gap.
+          { name: "reconcile-orphaned-pre-merge-gate-rows", fn: () => this.reconcileOrphanedPreMergeGateRows() },
+          { name: "reconcile-review-lane-merge-queue-gap", fn: () => this.reconcileReviewLaneMergeQueueGap() },
           /*
           FNXC:TerminalBranchConflictPark 2026-11-02-15:11 (RUFU-439):
           Steady-state twin of the startup registration above. A park can be created and its premise can
@@ -12971,6 +12988,47 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   Metadata: { taskId, column, priorStatus, reasonCode, outcome } — ids/counts/fixed enums only,
   never hold prose or reviewer text.
   */
+  /*
+  FNXC:ReviewLaneDeliveryGaps 2026-11-27-19:20 (RUFU-1071):
+  TWO delegating methods and nothing more in this 26k-line file. The whole owner — candidacy, the refusal
+  ladder, the fenced clear, the audit pair and its History lines — lives in
+  `self-healing/reconcile-review-lane-delivery-gaps.ts`, where it can be read and tested without reaching
+  through this manager. Everything engine-only is injected at each call: the liveness triple, merge-lane
+  ownership, auto-merge consent, and the requeue seam (`requeueForAutoMerge ?? enqueueMerge`, the same
+  resolution `recoverCompletionHandoffLimbo` uses — an unwired requeue makes the sweep refuse rather than
+  enqueue a card nobody will drain). The deps literal is spelled out per method rather than factored into
+  a third helper because this file's diff for this card is contracted to two methods.
+  */
+  /** Retires pre-merge gate rows the card's own required identity no longer names. Returns cards repaired. */
+  async reconcileOrphanedPreMergeGateRows(): Promise<number> {
+    const settings = await this.store.getSettings();
+    return (await reconcileOrphanedPreMergeGateRows({
+      store: this.store,
+      settings,
+      isSessionLive: (taskId) => activeSessionRegistry.pathsForTask(taskId).some((path) => activeSessionRegistry.isPathActive(path))
+        || executingTaskLock.has(taskId)
+        || this.options.isTaskActive?.(taskId) === true,
+      isMergeLaneOwned: (taskId) => this.isMergeLaneOwned(taskId),
+      canRecoverMergeRequest: (task, resolvedSettings) => this.canRecoverMergeRequest(task, resolvedSettings),
+      requeueForAutoMerge: this.options.requeueForAutoMerge ?? this.options.enqueueMerge,
+    })).repaired;
+  }
+
+  /** Re-enqueues review-lane cards that have no `merge_queue` row. Returns cards repaired. */
+  async reconcileReviewLaneMergeQueueGap(): Promise<number> {
+    const settings = await this.store.getSettings();
+    return (await reconcileReviewLaneMergeQueueGap({
+      store: this.store,
+      settings,
+      isSessionLive: (taskId) => activeSessionRegistry.pathsForTask(taskId).some((path) => activeSessionRegistry.isPathActive(path))
+        || executingTaskLock.has(taskId)
+        || this.options.isTaskActive?.(taskId) === true,
+      isMergeLaneOwned: (taskId) => this.isMergeLaneOwned(taskId),
+      canRecoverMergeRequest: (task, resolvedSettings) => this.canRecoverMergeRequest(task, resolvedSettings),
+      requeueForAutoMerge: this.options.requeueForAutoMerge ?? this.options.enqueueMerge,
+    })).repaired;
+  }
+
   async reconcileOrphanedNonConvergenceHolds(): Promise<number> {
     try {
       const pageSize = 500;
@@ -18288,6 +18346,47 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       const noOpSelectionCache = await this.newSelectionCache([...noOpById.keys()]);
       const unresolvedNoOpCards: string[] = [];
       const noOpLanesByTask = new Map<string, ReadonlySet<string>>();
+      /*
+      FNXC:OrphanGateRowScope 2026-11-29-05:55 (RUFU-1071, code-review P2):
+      This sweep is a DISPOSAL consumer — it moves a card to `done` and emits `merged` — so it asks the merge
+      door the identity-scoped question the way every other disposal site does (RUFU-217's note in
+      `required-pre-merge-steps.ts` names exactly this split, and
+      `executor/finalize-already-reviewed-task.ts` already forwards the set). It matters now that Step 1 made
+      `hasFailedPreMergeWorkflowStepRow` disown a `supersededAt` row: the safety half of that rule is the
+      approval arm, and the approval arm only evaluates gates it was TOLD are required. Read results-only, a
+      card whose REQUIRED gate row is `failed` + `supersededAt` — reachable when dependencies change materially
+      through `supersedePlanReviewResults` (`packages/core/src/task-store/update-task-deps.ts`) — answered "no
+      blocker" and this sweep finalized it over an unfulfilled gate.
+
+      The identity is forwarded WITHOUT the strict not-run refusal, and that half is deliberate: a no-op card
+      that owes nothing to merge is the population this lane exists to close, and it commonly reaches review
+      with no `code-review` row at all because there were no commits to review. Refusing "gate never ran" here
+      would strand every zero-commit card in review — a delivery-policy change far outside this card — so the
+      not-run answer keeps counting as unblocked, exactly the admission my own queue-gap sweep states in
+      `reconcile-review-lane-delivery-gaps.ts`. What the identity therefore buys is precisely the hazard: a
+      gate that DID run and came back failed is now visible to a disposal decision, while an unrun gate reads
+      as it always did. A card whose identity is empty (the active fast lane) or unresolvable stores nothing and
+      keeps the prior results-only answer, so nothing is newly refused for lacking an identity.
+      */
+      const noOpFinalizeIsUnblocked = (
+        t: Task,
+        reviewColumns: ReadonlySet<string> | undefined,
+        requiredPreMergeStepIds: ReadonlySet<string> | undefined,
+      ): boolean => {
+        const blocker = getTaskMergeBlocker(t, {
+          reviewColumns: reviewColumns ?? new Set(["in-review"]),
+          requiredPreMergeStepIds,
+        });
+        return blocker === undefined || isPreMergeStepsNotRunRefusal(blocker);
+      };
+      /*
+      FNXC:OrphanGateRowScope 2026-11-29-05:55 (RUFU-1071, code-review P2):
+      One IR resolution per card serves both the review-lane set and the required-gate set the candidate
+      filter asks about; see `noOpFinalizeIsUnblocked` below for why the gate identity is forwarded and why
+      the not-run answer stays admissible. An empty identity (the active fast lane) or an unreadable IR
+      stores nothing, so such a card keeps the stricter results-only answer it always had.
+      */
+      const noOpRequiredGateByTask = new Map<string, ReadonlySet<string>>();
       for (const task of tasks) {
         const resolved = await resolveWorkflowIrForTaskWithProvenance(this.store, task.id, noOpIrCache, noOpSelectionCache)
           .catch(() => undefined);
@@ -18297,6 +18396,10 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         if (!resolved || resolved.source === "default") unresolvedNoOpCards.push(task.id);
         /* DELIBERATE-LITERAL — the unresolvable-workflow default, reviewed 2026-07-30-22:00. */
         noOpLanesByTask.set(task.id, own.length > 0 ? new Set(own) : new Set(["in-review"]));
+        if (resolved) {
+          const requiredGateIds = resolveRequiredPreMergeStepIds(resolved.ir, task.enabledWorkflowSteps, task);
+          if (requiredGateIds.size > 0) noOpRequiredGateByTask.set(task.id, requiredGateIds);
+        }
       }
       if (unresolvedNoOpCards.length > 0) {
         log.warn(
@@ -18324,7 +18427,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         t.status !== "awaiting-user-review" &&
         t.status !== "failed" &&
         /* Wired: unwired, this would decline every card the widened read now finds. */
-        getTaskMergeBlocker(t, { reviewColumns: noOpLanesByTask.get(t.id) ?? new Set(["in-review"]) }) === undefined,
+        noOpFinalizeIsUnblocked(t, noOpLanesByTask.get(t.id), noOpRequiredGateByTask.get(t.id)),
       );
 
       if (candidates.length === 0) return 0;

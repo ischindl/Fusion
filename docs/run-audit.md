@@ -1388,6 +1388,88 @@ SELECT metadata->>'code', count(*) FROM run_audit_events
 WHERE mutation_type = 'task:reconcile-orphaned-file-scope-hold-no-action' GROUP BY 1 ORDER BY 2 DESC;
 ```
 
+## Finished work that cannot be merged (RUFU-1071)
+
+A card whose implementation is finished and whose Code Review approved can still be unmergeable for two
+reasons that share one shape: the board says one thing and the merge door reads another. Both are now
+owned by `reconcile-review-lane-delivery-gaps.ts`, registered in startup recovery and maintenance batch 1,
+and each repair emits the RUFU-318 pair — a `-repaired` row when it acted, a `-no-action` row naming the
+refusal code when it did not. Like the memory and resume-placement families, these four events sit
+deliberately outside the curated delivery-pipeline catalogue and are documented here in prose.
+
+**Face A — a gate row the card no longer requires.** `hasFailedPreMergeWorkflowStepRow` now takes the same
+resolved required-gate identity the approval side already used, so a `failed` or `pending` row belonging to
+a gate the card's own workflow no longer requires no longer refuses the merge. `deriveRequiredPreMergeStepIds`
+is the single derivation that feeds it, and it keeps the two empties apart: `not-workflow-aware` answers
+`undefined` (no identity at all, so the scan stays results-only), while a Fast-lane card and an explicit
+empty selection answer a real but empty `Set`. An empty set is never read as "no gates" — reading it that
+way would release a merge whose only gate is a prompt node.
+
+`reconcile-orphaned-pre-merge-gate-rows` is the owner for the row itself. It stamps `supersededAt` and
+nothing else (`supersededReason` is replanning's closed `"dependency-change" | "respecify"` enum and is not
+widened), never deletes a row, and never moves the card. Its test is "is this gate required on this card?",
+not "is this node in the IR?" — an optional-group node the card deselected is still in the IR, which is
+exactly the RUFU-1050 shape the sweep retires.
+
+- `task:reconcile-orphaned-gate-row-repaired` — `{ taskId, column, retiredGateIds, retiredRowCount, outcome: "retired" }`.
+- `task:reconcile-orphaned-gate-row-no-action` — adds `code` from the closed vocabulary `no-orphan-row`,
+  `identity-unavailable`, `required-identity-empty`, `lane-vocabulary-unreadable`, `required-gate-row`,
+  `operator-waiver`, `remediation-carrier`, `signature-drift`, `operator-held`, `paused`, `live-session`,
+  plus `workflowStepId` when a specific row caused the refusal.
+
+`identity-unavailable` covers the three weak-identity shapes together — a store with no workflow-selection
+reader, a selection read that failed, and a degraded default provenance (the same condition the merge doors
+themselves refuse on) — because retiring evidence against an identity the sweep could not read is the
+failure this card exists to prevent. `required-identity-empty` is separate and deliberate: an empty required
+set is a proven identity that names no gate, and it is NOT a license to retire every row the card carries.
+`signature-drift` is the fenced re-read's abort: `updateTaskAtomic` re-derives the row-set signature from the
+live row and writes nothing when it disagrees with the observed one.
+
+**Face B — a review-lane card with no queue row.** A card moved into a review lane without the normal
+completion handoff has no `merge_queue` row and no live merge session, so no merge is ever attempted: the
+card is not refused, it is simply never asked. `reconcile-review-lane-merge-queue-gap` admits a card whose
+door answers either clear or the "enabled pre-merge workflow steps that never ran" refusal — the masked
+Face A shape — and enqueues it, then re-emits the auto-merge request.
+
+- `task:reconcile-review-lane-queue-gap-repaired` — `{ taskId, column, reEnqueueCount, mergeBlocker, outcome: "enqueued" }`,
+  where `mergeBlocker` is the fixed enum `none | gate-not-run | other` and never the blocker sentence.
+- `task:reconcile-review-lane-queue-gap-no-action` — adds `code` from `not-aged`, `merge-owned`,
+  `auto-merge-off`, `merge-request-not-recoverable`, `operator-held`, `awaiting-approval`, `paused`,
+  `status-held`, `live-session`, `blocker-not-admissible`, `enqueue-failed`, `requeue-not-accepted`,
+  `re-enqueue-exhausted`, plus `withheldAgeMs` when the lane residency was measurable.
+
+Two bounds are code-owned rather than configured, because a knob here would let the repair outrun the door
+it is waiting on. `REVIEW_LANE_DELIVERY_GAP_GRACE_MS` (30 min) is the minimum lane residency before a card
+is eligible, measured from `columnMovedAt` and falling back to `updatedAt` — a fallback that can only ever
+age a card *more* conservatively, since every writer bumps `updatedAt`. It is the neighbouring review-lane
+owners' floor, not `COMPLETION_HANDOFF_LIMBO_RECOVERY_GRACE_MS` (6 h), which is longer because that sweep
+*parks* a card and this pair never parks anything. `MAX_REVIEW_LANE_QUEUE_GAP_REENQUEUES` (3) caps the
+cadence in the card's own `sourceMetadata.reviewLaneQueueGapEpisode`, written as a key-level
+`sourceMetadataPatch` so no sibling key is orphaned and no schema field is added. The episode grows only
+when the requeue was actually accepted, so a rejected requeue cannot consume the budget; a card whose door
+keeps refusing after three re-enqueues stops being re-enqueued rather than oscillating with it forever.
+The bound counts ONE review-lane residency, not one card's life: an episode whose `lastAt` predates the
+card's `columnMovedAt` describes a delivery attempt that already ended (a Code Review `REVISE` moved the card
+back to WIP and it was re-handed-off later), reads as absent, and the budget restarts at 1. An unprovable
+lane-move stamp keeps the episode instead of losing the bound, and such a card is refused `not-aged` by the
+grace window anyway. The row's `reEnqueueCount` therefore counts the residency the sweep is acting in, which
+is what makes `re-enqueue-exhausted` mean "this stay in review has been asked three times" rather than
+"somewhere in this card's history a merge was asked three times".
+
+Both events emit through the FN-9175 bounded seam under the synthetic `self-healing` agent and a
+sweep-scoped run id, with ids/counts/fixed enums only — no blocker sentence, verdict text, review finding,
+or gate-row content ever enters a row. Each published record also writes one History line through
+`logEntryOnce` (fallback `logEntry`) deduped over core's `WEDGE_RENOTIFY_COOLDOWN_MS`, because no board
+surface can read run-audit and a withheld repair the operator cannot see is the defect this card removes.
+The emission claim is per-store (a `WeakMap`) with the window bucket inside the key, so central mode cannot
+let one project's remembered refusal swallow another project's identical one.
+
+Covered by `packages/engine/src/__tests__/reconcile-review-lane-delivery-gaps.test.ts`, which reproduces the
+RUFU-1050 row shape (an approved Code Review plus a `plan-review / failed / REVISE` row left behind when
+Plan Review left the card's selection) and asserts that shape retires while `no-orphan-row` and
+`required-identity-empty` are *not* what it reports, that required and waived rows survive byte-identical,
+and that absent or throwing audit and History sinks change neither the row state nor the card's column.
+
 ## Maintenance contract
 
 Adding a new catalogued run-audit event requires updating **both** the typed catalogue module (`packages/engine/src/run-audit/run-audit-catalogue.ts`) **and** this doc together — the parity test (`packages/engine/src/__tests__/run-audit-catalogue.test.ts`) fails if the documented event set and the catalogue module's set ever diverge, keeping the observability surface truthful as the real `DatabaseMutationType` union evolves. Removing an event likewise requires updating both in the same change.

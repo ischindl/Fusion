@@ -527,18 +527,50 @@ export function isPreMergeGateFailedBlocker(blocker: string | undefined | null):
     || parsePreMergeGateApprovalBlocker(blocker) !== undefined;
 }
 
-/**
- * Whether the card carries at least one FAILED pre-merge workflow-step row — the exact evidence the
- * results-only scan below turns into `PRE_MERGE_STEPS_FAILED_BLOCKER`. Recovery admissions key off
- * the gate-named refusal (which a `pending` row also produces once gate ids are forwarded) share
- * this conjunct so a still-running gate is never admitted by blocker text alone.
- */
+/*
+FNXC:OrphanGateRowScope 2026-11-27-16:55 (RUFU-1071):
+A step-result row is evidence only for a gate the card still requires. Measured on RUFU-1050: a card
+whose Plan Review gate was removed from it at 2026-11-17T00:53Z kept its `plan-review / status=failed /
+verdict=REVISE` row from 2026-11-16T17:19Z, Code Review APPROVEd at 03:45:46Z on commit bcf5352a52, and
+the merge stayed refused for 6.5 hours with `AUTO_MERGE_RETRY_REJECTED: Cannot merge RUFU-1050: task has
+failed pre-merge workflow steps`. `selectTaskWorkflowImpl` (`task-store/workflow-ops.ts`) rewrites
+`enabledWorkflowSteps` to the newly selected workflow's default-ON group ids and deletes the prior
+selection's materialized step definitions, but never touches `tasks.workflow_step_results`, so the row of
+a gate the card no longer runs outlives the gate — and no owner existed: FN-295 owns remediation-archived
+rows, FN-279 owns unproven approvals, RUFU-217 owns verdict-less rows, and none asks whether the gate is
+still required on the card.
+
+So the predicate takes the required-gate identity. Two rules keep that safe:
+
+1. ONLY a NON-EMPTY set narrows the scan. `undefined` AND an empty set both keep the historical
+   results-only answer, because an empty set is not a "no gates" signal anywhere in this design: it is
+   also what `resolvePreMergeGateForTask` returns for `resolution === "not-workflow-aware"`, what
+   `resolveRequiredPreMergeStepIds` returns for an active fast-lane route, and what a workflow whose
+   review gate is a plain prompt node rather than an `optional-group` resolves to (see the
+   `ReviewerWakeCandidacy` note in `engine/src/agents/wake-bind.ts`). Recovery and discovery callers —
+   the failed-step revival scan, FN-9243's reseed search, the verdict-less admission at
+   `self-healing.ts` — pass no set and keep discovering every row exactly as before. The same
+   `!set?.size || set.has(...)` guard is already the house style in `describeEngineStallParkBlocker`.
+
+2. A `supersededAt` row is not evidence. Every other consumer of the row shape already disowns it
+   (`task-follow-up.ts`, `review-verdict-state.ts`, `approval-destroying-retry.ts`, `no-op-completion-marker.ts`,
+   `planner/plan-approval.ts`, and `evaluateGateRelease`'s `row-superseded` refusal), so a row the
+   orphan-row owner retires with this stamp must stop refusing a results-only door too — otherwise the
+   retirement would be a stamp and not a repair. The safety half is structural, not a special case: for a
+   gate the card DOES require, `evaluatePreMergeAdmissionDecision` runs before both row scans, evaluates
+   that gate's latest row, never treats `failed` as an approving state, and a `supersededAt` row cannot
+   approve — so the card gets the gate-named blocker and never a green light.
+*/
 export function hasFailedPreMergeWorkflowStepRow(
   task: Pick<Task, "workflowStepResults">,
+  requiredPreMergeStepIds?: ReadonlySet<string>,
 ): boolean {
   return task.workflowStepResults?.some((result) => {
     const phase = result.phase || "pre-merge";
-    return phase === "pre-merge" && result.status === "failed";
+    if (phase !== "pre-merge") return false;
+    if (result.supersededAt) return false;
+    if (requiredPreMergeStepIds?.size && !requiredPreMergeStepIds.has(result.workflowStepId)) return false;
+    return result.status === "failed";
   }) ?? false;
 }
 
@@ -707,6 +739,18 @@ export function getTaskMergeBlocker(
     `inReviewStall`) now FORWARDS: RUFU-204's deadlock parked on a refusal sentence the door would
     never have written, so a card already proven blocked must be reasoned about with the door's own
     answer. Not-run deferrals surfacing there are suppressed in `getInReviewStallReason` itself.
+
+    FNXC:OrphanGateRowScope 2026-11-27-16:55 (RUFU-1071): this input now scopes the door's two ROW scans
+    (the `pending` scan and the `hasFailedPreMergeWorkflowStepRow` arm) as well as the approval arm, so a
+    row for a step the card no longer runs cannot refuse a merge. The contract on its shape is exact:
+    ONLY a NON-EMPTY set narrows anything. `undefined` and an EMPTY set both keep results-only discovery,
+    because an empty set is NOT a "no gates" answer — it is also what `resolvePreMergeGateForTask` yields
+    for `resolution === "not-workflow-aware"` (a store with no selection readers), what
+    `resolveRequiredPreMergeStepIds` yields for an active fast-lane route, and what a workflow whose review
+    gate is authored as a plain prompt node instead of an `optional-group` resolves to. Reading an empty
+    set as "this card requires no gate" would silently release a merge whose only gate is a prompt node.
+    `deriveRequiredPreMergeStepIds` is the door-side helper that turns "no identity" back into `undefined`
+    instead of an empty set; callers holding a `ResolvedPreMergeGate` should use it.
     */
     requiredPreMergeStepIds?: ReadonlySet<string>;
     mergeContent?: MergeContentDescriptor;
@@ -879,10 +923,21 @@ export function getTaskMergeBlocker(
 
   // Only pre-merge workflow step failures block merge.
   // Post-merge failures run after merge and do not block it.
+  //
+  /*
+  FNXC:OrphanGateRowScope 2026-11-27-16:55 (RUFU-1071):
+  Scoped to the required gate identity for the same reason as the failed arm below: a `pending` row left
+  behind by a gate the card no longer runs is not an incomplete step on this card. The identity rule is the
+  identical one — `undefined` or an EMPTY set keeps results-only discovery (see
+  `hasFailedPreMergeWorkflowStepRow` for why an empty set is never "no gates"), so a legacy embedder, a test
+  double, and every recovery scanner keep today's answer byte-for-byte.
+  */
   if (
     task.workflowStepResults?.some((result) => {
       const phase = result.phase || "pre-merge";
-      return phase === "pre-merge" && NON_TERMINAL_WORKFLOW_STATUSES.has(result.status);
+      if (phase !== "pre-merge" || !NON_TERMINAL_WORKFLOW_STATUSES.has(result.status)) return false;
+      return !options.requiredPreMergeStepIds?.size
+        || options.requiredPreMergeStepIds.has(result.workflowStepId);
     })
   ) {
     return "task has incomplete or failed pre-merge workflow steps";
@@ -901,8 +956,13 @@ export function getTaskMergeBlocker(
    * The scan moved into `hasFailedPreMergeWorkflowStepRow` unchanged; the recovery admissions that
    * pair a gate-named refusal with a failed-row conjunct now read the same predicate, so the door
    * and the sweeps can never disagree on what "has a failed pre-merge row" means.
+   *
+   * FNXC:OrphanGateRowScope 2026-11-27-16:55 (RUFU-1071):
+   * The scan now receives the gate identity, so a `failed` row whose step is outside the set the card
+   * requires no longer refuses. This is the door half of the RUFU-1050 fix; the row itself is retired in
+   * place by `reconcileOrphanedPreMergeGateRows` so results-only callers stop refusing it too.
    */
-  if (hasFailedPreMergeWorkflowStepRow(task)) {
+  if (hasFailedPreMergeWorkflowStepRow(task, options.requiredPreMergeStepIds)) {
     return PRE_MERGE_STEPS_FAILED_BLOCKER;
   }
 

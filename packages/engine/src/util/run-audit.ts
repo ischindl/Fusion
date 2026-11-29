@@ -1332,6 +1332,37 @@ export type DatabaseMutationType =
   */
   | "task:reconcile-orphaned-non-convergence-hold"
   /*
+  FNXC:OrphanGateRowRetirement 2026-11-27-19:05 (RUFU-1071):
+  `reconcile-orphaned-pre-merge-gate-rows` owns the review-lane card whose merge is refused by a
+  `failed`/`pending` pre-merge step-result row whose gate the card's own required identity no longer
+  names. `selectTaskWorkflowImpl` rewrites `enabledWorkflowSteps` and never touches
+  `workflow_step_results`, so a removed gate leaves its verdict behind forever and no existing lane
+  disowns it (FN-295 restores only `remediationArchivedAt` carriers, FN-279 rewrites only rows missing
+  `reviewInputFingerprint`, RUFU-217 re-seeds only gates inside the required identity). The repair
+  stamps `supersededAt`; it never deletes a row, never moves a card, and never touches a row whose gate
+  is still required. Metadata is `taskId`, `column`, `retiredGateIds` (gate ids, never row prose),
+  `retiredRowCount` and a fixed `outcome`; the `-no-action` sibling carries `workflowStepId` and the
+  fixed `code` from `ORPHAN_GATE_ROW_REFUSAL_CODES` instead. Reviewer findings, verdict text, blocker
+  sentences and error strings never enter either row.
+  */
+  | "task:reconcile-orphaned-gate-row-repaired"
+  | "task:reconcile-orphaned-gate-row-no-action"
+  /*
+  FNXC:ReviewLaneQueueGap 2026-11-27-19:05 (RUFU-1071):
+  `reconcile-review-lane-merge-queue-gap` owns the finished card that sits in a resolved review lane
+  with NO `merge_queue` row and no live merge session, so no merge is ever attempted. The existing
+  owner of that hole (`recover-completion-handoff-limbo`) cannot reach it: it requires a "Task marked
+  done by agent" History line that a manual move never authors, and it refuses on any merge blocker —
+  which is exactly what an orphaned gate row writes. The repair enqueues the queue row and re-emits
+  auto-merge; it moves no column and burns no retry budget, and the bound lives in the card's own
+  `sourceMetadata` episode. Metadata is `taskId`, `column`, `reEnqueueCount`, the fixed
+  `mergeBlocker` enum (`none`/`gate-not-run`/`other`) and a fixed `outcome`; the `-no-action` sibling
+  carries the fixed `code` from `REVIEW_LANE_QUEUE_GAP_REFUSAL_CODES` plus `withheldAgeMs` only when an
+  age was provable. Blocker sentences and error strings never enter either row.
+  */
+  | "task:reconcile-review-lane-queue-gap-repaired"
+  | "task:reconcile-review-lane-queue-gap-no-action"
+  /*
   FNXC:TerminalBranchConflictPark 2026-11-02-15:11 (RUFU-439):
   `reconcile-terminal-branch-conflict-parks` owns the terminal-lane card still wearing
   `paused=true` + `pausedReason=branch-conflict-unrecoverable` after the premise of that park died on

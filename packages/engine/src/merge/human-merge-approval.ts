@@ -21,6 +21,7 @@ imposed. Unreadable content or an unresolvable workflow selection is NOT — tho
 */
 
 import {
+  deriveRequiredPreMergeStepIds,
   describeHumanMergeContentSignature,
   describeHumanMergeTargetSignature,
   encodeHumanMergeCandidateToken,
@@ -205,7 +206,7 @@ export async function resolveHumanMergeDecisionPoint(
   const blocker = getTaskMergeBlocker(task, {
     manual: true,
     reviewColumns: gate.reviewColumns.size > 0 ? gate.reviewColumns : new Set(["in-review"]),
-    requiredPreMergeStepIds: gate.requiredPreMergeStepIds,
+    requiredPreMergeStepIds: deriveRequiredPreMergeStepIds(gate),
     mergeContent: content,
     skipHumanMergeApproval: true,
   });
