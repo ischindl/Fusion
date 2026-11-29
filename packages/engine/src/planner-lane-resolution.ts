@@ -83,8 +83,17 @@ export async function resolveDedicatedPlannerColumnsForTask(
   store: TaskStore,
   taskId: string,
   cache?: Map<string, WorkflowIr>,
+  /*
+  FNXC:WorkflowResolutionReadAmplification 2026-11-29-21:15 (RUFU-588):
+  THE HALF-THREADED HELPER, in its purest shape. Its sibling above takes both caches and threads them; this
+  one took only the IR cache, so the scheduler tick that already owns a per-tick selection cache could not
+  hand it over — and the cards reaching this line paid a fresh `task_workflow_selection` SELECT each, on the
+  hottest loop in the engine. The parameter is optional so a one-off caller keeps its old behaviour; a sweep
+  caller that owns a cache is now able to pass it.
+  */
+  selectionCache?: WorkflowSelectionCache,
 ): Promise<readonly string[] | undefined> {
-  const roles = await resolveTaskLifecycleColumns(store, taskId, cache).catch(() => undefined);
+  const roles = await resolveTaskLifecycleColumns(store, taskId, cache, selectionCache).catch(() => undefined);
   if (!roles?.intake) return undefined;
   /* Merged intake+hold: no DEDICATED planner column exists, and saying so is the
      correct answer, not a failure to resolve one. */

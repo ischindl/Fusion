@@ -6,7 +6,7 @@ import {
   resolveWorkflowIrForTask,
   workflowHasColumn,
 } from "@fusion/core";
-import type { WorkflowIr } from "@fusion/core";
+import type { WorkflowSelectionCache, WorkflowIr } from "@fusion/core";
 import { schedulerLog } from "../logger.js";
 import { moveTaskWithLifecycleReason } from "./lifecycle-move.js";
 
@@ -143,24 +143,43 @@ export async function resolvePlannerLanesForTaskAsync(
   store: TaskStore,
   taskId: string,
   cache?: Map<string, WorkflowIr>,
+  /*
+  FNXC:WorkflowResolutionReadAmplification 2026-11-29-22:15 (RUFU-588):
+  The same optional selection cache its siblings already take. Without it a sweep that owns a per-tick cache
+  still paid one `task_workflow_selection` SELECT per card here, and the cache above only bounds DEFINITION
+  reads — the two caches bound different tables, which is the whole lesson of this card.
+  */
+  selectionCache?: WorkflowSelectionCache,
 ): Promise<PlannerLanes> {
   try {
-    const ir = await resolveWorkflowIrForTask(store, taskId, cache);
-    const lifecycle = ir ? resolveLifecycleColumns(ir) : undefined;
-    if (!lifecycle) return LEGACY_PLANNER_LANES;
-    return {
-      /* Same individual hold/intake fallback as the sync twin — see the note there for why the
-         forward lanes deliberately do NOT fall back. */
-      hold: lifecycle.hold ?? lifecycle.intake ?? "todo",
-      intake: lifecycle.intake ?? lifecycle.hold ?? "triage",
-      wip: lifecycle.wip,
-      review: lifecycle.review,
-      complete: lifecycle.complete,
-      resolvedFromWorkflow: true,
-    };
+    const ir = await resolveWorkflowIrForTask(store, taskId, cache, selectionCache);
+    return plannerLanesFromIr(ir);
   } catch {
     return LEGACY_PLANNER_LANES;
   }
+}
+
+/*
+FNXC:WorkflowResolutionReadAmplification 2026-11-29-22:15 (RUFU-588):
+PULLED OUT OF THE ASYNC TWIN RATHER THAN DUPLICATED, because the fallbacks below are the contract and a
+second copy of a contract is how a sweep and a single-card caller start disagreeing about which column is
+the planner lane. A caller holding an IR it resolved from a BATCH PASS maps it here, so converting a loop
+from per-card awaits to one pass cannot change the answer a card gets — only how many reads produced it.
+`undefined` (an unresolvable workflow) takes the same legacy route the async twin's `catch` does.
+*/
+export function plannerLanesFromIr(ir: WorkflowIr | null | undefined): PlannerLanes {
+  const lifecycle = ir ? resolveLifecycleColumns(ir) : undefined;
+  if (!lifecycle) return LEGACY_PLANNER_LANES;
+  return {
+    /* Same individual hold/intake fallback as the sync twin — see the note there for why the
+       forward lanes deliberately do NOT fall back. */
+    hold: lifecycle.hold ?? lifecycle.intake ?? "todo",
+    intake: lifecycle.intake ?? lifecycle.hold ?? "triage",
+    wip: lifecycle.wip,
+    review: lifecycle.review,
+    complete: lifecycle.complete,
+    resolvedFromWorkflow: true,
+  };
 }
 
 /*

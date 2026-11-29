@@ -1,5 +1,5 @@
-import type { Task, TaskStore, WorkflowIr, WorkflowIrResolverStore } from "@fusion/core";
-import { compareTasksByQueueOrder, resolveTaskLifecycleColumns } from "@fusion/core";
+import type { Task, TaskStore, WorkflowIrResolverStore } from "@fusion/core";
+import { compareTasksByQueueOrder, createWorkflowResolutionPass } from "@fusion/core";
 import { createLogger, type Logger } from "../logger.js";
 
 /**
@@ -146,15 +146,28 @@ export function isRunnableAutoClaimCandidate(
     });
 }
 
-/** Resolve lifecycle roles for every task in one pass, sharing a single IR cache. */
+/**
+ * Resolve lifecycle roles for every task in ONE pass.
+ *
+ * FNXC:WorkflowResolutionReadAmplification 2026-11-29-20:20 (RUFU-588):
+ * This loop used to share one `irCache` across the batch and call `resolveTaskLifecycleColumns` per card.
+ * That looked bounded and was not: the IR cache is keyed by WORKFLOW, so it only ever bounded definition
+ * reads, while the per-card `task_workflow_selection` SELECT was issued every iteration — measured at 30
+ * SELECTs for 30 cards, on the snapshot rebuild that fires on a 30-second TTL *and* on every board
+ * fingerprint. Those suspended per-card frames were the retainer RUFU-588's heap snapshots named, each one
+ * pinning the batch of materialized cards it was iterating. The batch pass issues one selection read for
+ * the whole set and keeps the per-card answer identical, which is what the identity assertion in
+ * `auto-claim-snapshot-bounded-db-work.test.ts` holds it to.
+ */
 export async function resolveAutoClaimLifecycleRoles(
   taskStore: WorkflowIrResolverStore,
   tasks: readonly Task[],
 ): Promise<Map<string, AutoClaimLifecycleRoles>> {
-  const irCache = new Map<string, WorkflowIr>();
   const roles = new Map<string, AutoClaimLifecycleRoles>();
+  if (tasks.length === 0) return roles;
+  const pass = await createWorkflowResolutionPass(taskStore, tasks.map((task) => task.id));
   for (const task of tasks) {
-    const resolved = await resolveTaskLifecycleColumns(taskStore, task.id, irCache);
+    const resolved = await pass.lanesFor(task.id);
     if (resolved) {
       roles.set(task.id, { hold: resolved.hold, complete: resolved.complete });
     }

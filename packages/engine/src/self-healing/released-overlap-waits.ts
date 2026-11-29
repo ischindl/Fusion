@@ -3,8 +3,7 @@ import {
   isRecoverableOverlapWaitFailure,
   allowsAutoMergeProcessing,
   resolveEffectiveAutoMerge,
-  resolveTaskLifecycleColumns,
-  resolveWorkflowIrForTask,
+  createWorkflowResolutionPass,
   type LifecycleColumns,
   type Task,
   type TaskStore,
@@ -110,13 +109,28 @@ export async function reconcileReleasedOverlapWaits(
     }
   }
   // FNXC:ListTasksExcludeLog 2026-10-12-16:20 (RUFU-615 tranche 4): this scan never reads task log or markers (no non-logger `.log` token in the file), so `slim` must not pay for hydrating the whole board's log. See list-tasks-slim-excludes-log.test.ts.
-  for (const task of await store.listTasks({ includeArchived: false, slim: true, excludeLog: true })) {
-    if (task.deletedAt
-      || (!task.overlapBlockedBy && !task.blockedBy && !isRecoverableOverlapWaitFailure(task.error)
-        && !pendingEpisodeTaskIds.has(task.id))) continue;
+  /*
+  FNXC:WorkflowResolutionReadAmplification 2026-11-29-20:50 (RUFU-588):
+  THE SECOND DEMONSTRATION OF THE HALF-THREADED CACHE. This loop owned BOTH caches and used only one of
+  them: the lane resolution below passed `irCache` and left `selectionCache` behind, while the very next line
+  passed both. So every overlap-wait candidate paid a fresh `task_workflow_selection` SELECT for the lane
+  question, and the cache the sweep had already created for exactly that purpose answered nothing. The
+  candidate set is now collected first and resolved through ONE pass, which is what makes the bound a
+  property of the sweep rather than of how many cards happen to be waiting.
+  */
+  const boardTasks = await store.listTasks({ includeArchived: false, slim: true, excludeLog: true });
+  const candidates = boardTasks.filter((task) => !(task.deletedAt
+    || (!task.overlapBlockedBy && !task.blockedBy && !isRecoverableOverlapWaitFailure(task.error)
+      && !pendingEpisodeTaskIds.has(task.id))));
+  const resolutionPass = await createWorkflowResolutionPass(
+    store,
+    candidates.map((task) => task.id),
+    { irCache, selectionCache },
+  );
+  for (const task of candidates) {
     try {
-      const lanes = await resolveTaskLifecycleColumns(store, task.id, irCache);
-      const ir = await resolveWorkflowIrForTask(store, task.id, irCache, selectionCache).catch(() => undefined);
+      const lanes = await resolutionPass.lanesFor(task.id);
+      const ir = await resolutionPass.irFor(task.id);
       const resumeLaneIds = overlapWaitResumeLaneIds(lanes, ir);
       const result = await store.reconcileTaskOverlapWaits(task.id, {
         resumeIf: (current) => resumeLaneIds.has(current.column) && !isTaskLive(current)

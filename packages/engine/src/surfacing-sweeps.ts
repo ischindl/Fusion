@@ -37,6 +37,8 @@ import {
   columnsWithFlag,
   resolveReviewColumns,
   resolveWorkflowIrForTask,
+  prefetchWorkflowSelections,
+  type WorkflowSelectionCache,
   type Settings,
   type Task,
   type TaskStore,
@@ -121,6 +123,14 @@ export interface SurfacingRunnerDeps {
   activation: { engineActiveSinceMs?: number; engineActivationGraceMs?: number };
   cycleStartMs: number;
   irCache?: Map<string, WorkflowIr>;
+  /*
+  FNXC:WorkflowResolutionReadAmplification 2026-11-29-20:55 (RUFU-588):
+  The selection cache is a DIFFERENT bound from `irCache` and this family carried only the first. `irCache`
+  is keyed by workflow id, so it bounded definition reads while the per-card `task_workflow_selection` SELECT
+  still ran once per eligible card on every maintenance pass. Threading the second cache — and seeding it with
+  one plural read for the sweep — is what makes the sweep's read count a property of the sweep.
+  */
+  selectionCache?: WorkflowSelectionCache;
 }
 
 /**
@@ -152,11 +162,12 @@ async function resolveTaskThreshold(
   spec: SurfacingSpec,
   inheritedThresholdMs: number,
   irCache: Map<string, WorkflowIr>,
+  selectionCache: WorkflowSelectionCache,
 ): Promise<{ policy: ResolvedRecoveryPolicy; roleColumns: ReadonlySet<string> } | undefined> {
   let declared;
   let roleColumns: string[] = [];
   try {
-    const ir = await resolveWorkflowIrForTask(store, task.id, irCache);
+    const ir = await resolveWorkflowIrForTask(store, task.id, irCache, selectionCache);
     roleColumns = resolveRoleColumns(ir, spec.role);
     if (roleColumns.length > 0 && ir.version === "v2") {
       /*
@@ -215,14 +226,28 @@ function alreadySurfaced(task: Task, spec: SurfacingSpec, signal: SurfacingSigna
  */
 export async function runSurfacingSweep(spec: SurfacingSpec, deps: SurfacingRunnerDeps): Promise<number> {
   const irCache = deps.irCache ?? new Map<string, WorkflowIr>();
+  const selectionCache = deps.selectionCache ?? new Map();
   let surfaced = 0;
+
+  /*
+  ONE SELECTION READ FOR THE SWEEP. The candidate set is decided by predicates that need no workflow at all
+  (`deletedAt` + `spec.isEligible`), so it is computed first and the plural read is issued for exactly those
+  ids; each card's per-card resolution then answers from the cache instead of parking a frame on its own
+  SELECT. Definition reads stay lazy and per DISTINCT workflow, so an ineligible card still costs nothing.
+  */
+  const candidateIds = deps.tasks
+    .filter((task) => !task.deletedAt && spec.isEligible(task, deps.settings))
+    .map((task) => task.id);
+  if (candidateIds.length > 0) await prefetchWorkflowSelections(deps.store, candidateIds, selectionCache);
 
   for (const task of deps.tasks) {
     try {
       if (task.deletedAt) continue;
       if (!spec.isEligible(task, deps.settings)) continue;
 
-      const resolved = await resolveTaskThreshold(deps.store, task, spec, deps.inheritedThresholdMs, irCache);
+      const resolved = await resolveTaskThreshold(
+        deps.store, task, spec, deps.inheritedThresholdMs, irCache, selectionCache,
+      );
       if (!resolved) continue;
       const thresholdMs = resolved.policy.stalenessMs;
 

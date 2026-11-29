@@ -3,7 +3,7 @@ import { exec, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
   normalizeMergeIntegrationWorktreeMode,
-  resolveWorkflowIrForTask,
+  createWorkflowResolutionPass,
   columnsWithFlag,
 } from "@fusion/core";
 import type {
@@ -12,7 +12,6 @@ import type {
   ProjectSettings,
   Task,
   TaskStore,
-  WorkflowIr,
 } from "@fusion/core";
 import {
   activeSessionRegistry,
@@ -342,21 +341,30 @@ FNXC:WorkflowResolvedColumns 2026-07-30-13:10 (batch-engine tail):
 renamed complete lane meant a shipped task still counted as a live user, so the integration worktree
 could never be reused and the merge path took the slower rebuild every time.
 
-Resolved per CANDIDATE task (each may run its own workflow), one IR cache for the scan, and only for
-the tasks that actually share the worktree path — the common case resolves nothing at all.
+FNXC:WorkflowResolutionReadAmplification 2026-11-29-20:45 (RUFU-588):
+Resolved per candidate task (each may run its own workflow) and only for the tasks that actually share the
+worktree path — the common case resolves nothing at all. It used to resolve each candidate through its own
+`resolveWorkflowIrForTask` call with a locally-created `irCache`, which bounded definition reads but issued
+one `task_workflow_selection` SELECT per candidate. The candidate filter runs first (a cheap field compare),
+then ONE pass covers exactly that set, so the scan still resolves nothing when nothing shares the path. The
+complete-lane SET comes from `irFor` + `columnsWithFlag` rather than `lanesFor().complete` on purpose: a
+workflow may declare more than one complete-flagged column and membership, not the first, is the question
+here.
 */
-async function findOtherWorktreeUser(store: TaskStore, worktreePath: string, excludeTaskId: string): Promise<string | null> {
+export async function findOtherWorktreeUser(
+  store: TaskStore,
+  worktreePath: string,
+  excludeTaskId: string,
+): Promise<string | null> {
   // FNXC:ListTasksExcludeLog 2026-10-12-15:35 (RUFU-615 tranche 3): `slim: true` does not drop the log column while deriving, and this consumer never reads log markers -- see dependency-dispatch-gate.ts for the measured rationale.
   const tasks = await store.listTasks({ slim: true, includeArchived: false, excludeLog: true } as never);
-  const irCache = new Map<string, WorkflowIr>();
-  for (const task of tasks) {
-    if (task.id === excludeTaskId) continue;
-    if (task.worktree !== worktreePath) continue;
+  const candidates = tasks.filter((task) => task.id !== excludeTaskId && task.worktree === worktreePath);
+  if (candidates.length === 0) return null;
+  const pass = await createWorkflowResolutionPass(store, candidates.map((task) => task.id));
+  for (const task of candidates) {
     const completeColumns = new Set<string>(["done"]);
-    try {
-      const ir = await resolveWorkflowIrForTask(store, task.id, irCache);
-      if (ir) for (const id of columnsWithFlag(ir, "complete")) completeColumns.add(id);
-    } catch { /* degraded: legacy id only */ }
+    const ir = await pass.irFor(task.id);
+    if (ir) for (const id of columnsWithFlag(ir, "complete")) completeColumns.add(id);
     if (!completeColumns.has(task.column)) {
       return task.id;
     }

@@ -1033,7 +1033,16 @@ export {
   type WorkflowSelectionReadTally,
   type WorkflowDefinitionReadTally,
   type WorkflowSelection,
+  createWorkflowResolutionPass,
+  type WorkflowResolutionPass,
+  type WorkflowResolutionPassOptions,
 } from "./workflows/workflow-ir-resolver.js";
+/*
+FNXC:BoundedFanout 2026-11-29-19:45 (RUFU-588): A shared bounded fan-out helper. Exported explicitly (no
+wildcard flows here) so a caller in `@fusion/dashboard` cannot silently depend on a symbol this package
+never meant to publish.
+*/
+export { mapWithConcurrency } from "./workflows/map-with-concurrency.js";
 export {
   classifyLifecycleRole,
   classifyLifecycleDirection,

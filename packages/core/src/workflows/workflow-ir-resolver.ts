@@ -19,6 +19,18 @@ import { parseWorkflowIr, serializeWorkflowIr } from "./workflow-ir.js";
 import { applyPromptOverridesToIr } from "./workflow-prompt-overrides.js";
 import { registerHostRetentionSource } from "../retention-host-sources.js";
 import type { WorkflowIr } from "./workflow-ir-types.js";
+/*
+FNXC:WorkflowResolutionPass 2026-11-29-19:40 (RUFU-588):
+A cycle by arrangement, and it is safe for one specific reason, because "circular import" is otherwise a
+fair thing to reject here. `workflow-lifecycle-traits.ts` already imports `resolveWorkflowIrForTask`
+from this module; the batch pass below needs `resolveLifecycleColumns` from it. Both crossings reach a
+HOISTED `export function`, and neither module calls into the other while it is still evaluating: the
+pass touches the trait helper only when a caller awaits `lanesFor`, after both modules have loaded.
+Either load order therefore yields live bindings. What would break is a module-scope CONSTANT read
+across the edge, and there is none. Verified by the core suite and by the dashboard browser graph that
+imports this module (RUFU-492), not assumed.
+*/
+import { resolveLifecycleColumns, type LifecycleColumns } from "./workflow-lifecycle-traits.js";
 
 /*
 FNXC:WorkflowIrPin 2026-07-18-20:20:
@@ -1050,4 +1062,151 @@ export async function isTaskTerminalNodeIdAsync(
     // Fall through to the literal-id fallback below.
   }
   return nodeId === "end";
+}
+
+/*
+FNXC:WorkflowResolutionPass 2026-11-29-19:40 (RUFU-588):
+A MULTI-CARD PASS MUST COST A BOUNDED NUMBER OF READS, NOT ONE PER CARD.
+
+`resolveWorkflowIrForTask` takes its per-pass caches as OPTIONAL parameters and ~150 call sites pass
+none. The consequence was measured, not argued: two live heapsnapshots of the same production dashboard
+process (486 MB self at 1 minute of life, 2.4 GB self at 28 minutes, 31.7 M nodes), walked through the
+outgoing edges of every suspended Generator node, named the pending functions as
+`resolveWorkflowIrForTaskWithProvenance` 2 014, `resolveWorkflowIrForTask` 2 003, `queryWithCache` 1 963
+(with 1 963 `PostgresJsPreparedQuery`) and `getTaskWorkflowSelectionAsyncImpl` 1 611. Each of those
+~4 000 frames had closed over the batch of materialized tasks it was iterating (~26 cards each) together
+with those cards' `comments` / `steeringComments` arrays, so one sweep cost
+(pending frames) x (batch size) x (comments per card). That retainer chain is the operator's hourly
+OOM-killed dashboard.
+
+Two corollaries decide this function's shape:
+
+1. THE PARKED FRAME IS THE RETENTION UNIT, NOT THE QUERY. RUFU-577 cancelled in-flight work and the growth
+   continued; enlarging the pool would only move the overflow out of JS frames and into driver-queue
+   frames holding the same closures. So the fix deletes the awaits a pass creates — one batched selection
+   read plus one definition prefetch per DISTINCT workflow — instead of making them faster. For the
+   item-shaped awaits that genuinely remain, `mapWithConcurrency` bounds how many may park at once.
+
+2. AN IR CACHE AND A SELECTION CACHE BOUND DIFFERENT READS, and passing only the first is the residue
+   this card converts. `irCache` is keyed by workflow id, so it bounds DEFINITION reads: a board on three
+   workflows pays three of them with or without it. The per-card SELECT is `task_workflow_selection`,
+   bounded ONLY by a `selectionCache`. A helper that receives an `irCache` but no `selectionCache`
+   therefore re-creates the N+1 for every card its caller iterates — which is why the conversion list in
+   this card is mostly "thread the second cache", not "call a different function".
+
+LIFETIME IS THE OTHER HALF OF THE CONTRACT. The default caches are a plain `Map` pair created here and
+dropped when the caller drops the pass, so a second pass re-reads and a workflow an operator edited
+between passes is seen by the next one. That is the property `resolveWorkflowIrForTask` is documented on
+and the reason this module declined to cache for a year. Sharing across passes is permitted ONLY by
+passing in `EpochedWorkflowSelectionCache` / `EpochedWorkflowIrCache` (RUFU-584), which discard every
+entry the moment the store reports a selection or definition write. No module-level cache, no TTL, and no
+plain `Map` memo carried between passes: a plain `Map` kept across passes is a workflow edit that stops
+being visible, i.e. the same failure wearing a different hat.
+*/
+
+export interface WorkflowResolutionPassOptions {
+  /**
+   * Caches to build the pass on. Omit them and the pass owns a fresh `Map` pair that dies with it — the
+   * correct default for one sweep. Pass `EpochedWorkflowSelectionCache` / `EpochedWorkflowIrCache`
+   * instances to share across passes safely; anything longer-lived than one pass that is NOT epoch-bound
+   * is prohibited by the note above.
+   */
+  irCache?: Map<string, WorkflowIr>;
+  selectionCache?: WorkflowSelectionCache;
+}
+
+/**
+ * Resolve workflow identity for a SET of task ids: one batched selection read, one definition prefetch
+ * per distinct workflow, and per-card answers identical to resolving each card on its own.
+ *
+ * A card outside the requested set is not an error — it resolves through the ordinary per-card path and
+ * pays its own read. The batch is taken up front rather than discovered lazily precisely because the
+ * caller knows the set it is about to iterate, and that knowledge is the only thing that makes the reads
+ * bounded.
+ */
+export interface WorkflowResolutionPass {
+  /** The resolved IR for one card, or `undefined` when resolution itself failed. */
+  irFor(taskId: string): Promise<WorkflowIr | undefined>;
+  /** The resolved IR WITH provenance, for a caller that must tell "selected" from "guessed". */
+  provenanceFor(taskId: string): Promise<ResolvedWorkflowIr | undefined>;
+  /**
+   * The card's lifecycle columns — identical to `resolveTaskLifecycleColumns(store, taskId)`, memoized
+   * once per card per pass, and `undefined` exactly where that function is `undefined` (a column-less v1
+   * graph, or a resolution that threw). It never invents legacy literals.
+   */
+  lanesFor(taskId: string): Promise<LifecycleColumns | undefined>;
+  /** The caches the pass fills, so a caller can hand them to a helper that takes caches. */
+  readonly irCache: Map<string, WorkflowIr>;
+  readonly selectionCache: WorkflowSelectionCache;
+  /** Reads actually issued, counted at the store seam. Callers report these; cache size cannot. */
+  readonly selectionReads: WorkflowSelectionReadTally;
+  readonly definitionReads: WorkflowDefinitionReadTally;
+}
+
+export async function createWorkflowResolutionPass(
+  store: WorkflowIrResolverStore,
+  taskIds: readonly string[],
+  options: WorkflowResolutionPassOptions = {},
+): Promise<WorkflowResolutionPass> {
+  const irCache = options.irCache ?? new Map<string, WorkflowIr>();
+  const selectionCache = options.selectionCache ?? new Map<string, WorkflowSelection | undefined>();
+  const selectionReads: WorkflowSelectionReadTally = { batched: 0, singles: 0 };
+  const definitionReads: WorkflowDefinitionReadTally = { definitions: 0 };
+
+  Object.assign(selectionReads, await prefetchWorkflowSelections(store, taskIds, selectionCache));
+  // Fail-soft by construction: `prefetchWorkflowIrs` isolates one broken definition from the rest of the
+  // batch, so a malformed workflow degrades per card to the documented default instead of failing the pass.
+  await prefetchWorkflowIrs(store, taskIds, irCache, selectionCache, definitionReads);
+
+  const irMemo = new Map<string, WorkflowIr | undefined>();
+  const provenanceMemo = new Map<string, ResolvedWorkflowIr>();
+  const lanesMemo = new Map<string, LifecycleColumns | undefined>();
+
+  async function resolveCard(taskId: string): Promise<ResolvedWorkflowIr | undefined> {
+    const remembered = provenanceMemo.get(taskId);
+    if (remembered) return remembered;
+    if (irMemo.get(taskId) === undefined && irMemo.has(taskId)) return undefined;
+    try {
+      const resolved = await resolveWorkflowIrForTaskWithProvenance(
+        store, taskId, irCache, selectionCache, definitionReads,
+      );
+      irMemo.set(taskId, resolved.ir);
+      provenanceMemo.set(taskId, resolved);
+      return resolved;
+    } catch {
+      /*
+      A failed resolution is remembered too. Re-asking a store that just refused is the loop this pass
+      exists to delete, and every converted caller already had a `catch` that turned this exact case into
+      `undefined` — remembering keeps that answer stable across the pass instead of per attempt.
+      */
+      irMemo.set(taskId, undefined);
+      return undefined;
+    }
+  }
+
+  return {
+    irCache,
+    selectionCache,
+    selectionReads,
+    definitionReads,
+    async irFor(taskId) {
+      return (await resolveCard(taskId))?.ir;
+    },
+    async provenanceFor(taskId) {
+      return resolveCard(taskId);
+    },
+    async lanesFor(taskId) {
+      if (lanesMemo.has(taskId)) return lanesMemo.get(taskId);
+      /*
+      `resolveTaskLifecycleColumns` IS `resolveLifecycleColumns` over the resolved IR inside a try/catch
+      that answers `undefined`. Reaching for the SAME pure primitive is what makes the two answers unable
+      to drift; re-deriving a lane set here would be a second authority over the same question, which is
+      the defect pattern this module's own notes keep pointing at.
+      */
+      const resolved = await resolveCard(taskId);
+      const lanes = resolved ? resolveLifecycleColumns(resolved.ir) : undefined;
+      lanesMemo.set(taskId, lanes);
+      return lanes;
+    },
+  };
 }

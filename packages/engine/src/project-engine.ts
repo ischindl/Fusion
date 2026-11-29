@@ -25,6 +25,16 @@ import {
   REVIEW_ROLES,
   resolveWorkflowIrForTask,
   resolveWorkflowIrForTaskWithProvenance,
+  /*
+  FNXC:WorkflowResolutionReadAmplification 2026-11-29-21:25 (RUFU-588):
+  The batch-resolution entry point and the shared bounded fan-out, used by the merge-admission snapshot, the
+  auto-merge sweep, and the planner-overseer poll in this file.
+  */
+  createWorkflowResolutionPass,
+  prefetchWorkflowSelections,
+  mapWithConcurrency,
+  type WorkflowSelectionCache,
+  type WorkflowResolutionPass,
   resolveColumnFlags,
   type TraitFlags,
   allowsAutoMergeProcessing,
@@ -308,6 +318,16 @@ const execFileAsync = promisify(execFile);
  * FN-2910 for the observed overlap symptom.
  */
 const MERGE_HANDOFF_GRACE_MS = 300;
+
+/*
+FNXC:BoundedFanout 2026-11-29-21:25 (RUFU-588):
+How many merge-sweep candidates may be classified at once. The classification itself is dominated by reads,
+and the resolution those reads take is now batched, so this bound is not about protecting the database — it
+is about the JS side: every concurrently-classified candidate is a live frame holding that card, and the auto-
+merge sweep runs over the whole review lane. Eight is the number the neighbouring sweeps in this file already
+use, so the sweep's footprint does not become a second, larger opinion about the same question.
+*/
+const MERGE_SWEEP_CLASSIFICATION_CONCURRENCY = 8;
 
 /* FNXC:MergeAuthority 2026-08-23-20:05: sweep-wide batched reads for merge-sweep admission. */
 interface MergeSweepBatch {
@@ -1153,22 +1173,35 @@ export class ProjectEngine {
         if (this.shuttingDown || !this.started || this.coordinatorAdmittedMergeTaskIds.size > 0) return [];
         const store = this.runtime.getTaskStore();
         const queuedTaskIds = [...this.mergeQueue];
-        const tasks = await Promise.all(queuedTaskIds.map(async (taskId) => await store.getTask(taskId).catch(() => null)));
+        /*
+        FNXC:BoundedFanout 2026-11-29-21:05 (RUFU-588): the queue read is an item-shaped await, so it runs
+        through the shared bound instead of `Promise.all` over every queued id. The merge queue is bounded
+        today, which is exactly why the bound costs nothing here; what it buys is that a queue that grows
+        cannot turn this admission refresh — which runs on every project admission pass — into one parked
+        frame per queued card.
+        */
+        const tasks = await mapWithConcurrency(queuedTaskIds, 8, async (taskId) =>
+          await store.getTask(taskId).catch(() => null));
         /*
         FNXC:WorkflowLifecycleColumns 2026-08-01-19:10 (fleet: project-engine.ts merge lane):
-        THE MERGE LANE IS THE TASK'S OWN, resolved through core's `resolveTaskLifecycleColumns` — the
-        canonical helper, so no new abstraction here. Every guard in this file spelled it `in-review`, and
-        on a renamed board that means the merge machinery does not recognise its own queue: this snapshot
-        returned an EMPTY list for a queue full of review cards, so the coordinator saw nothing to admit.
+        THE MERGE LANE IS THE TASK'S OWN, resolved through core's canonical lane resolver — the canonical
+        helper, so no new abstraction here. Every guard in this file spelled it `in-review`, and on a renamed
+        board that means the merge machinery does not recognise its own queue: this snapshot returned an EMPTY
+        list for a queue full of review cards, so the coordinator saw nothing to admit.
 
-        Resolved per task rather than once, because a merge queue can hold cards from different workflows;
-        the shared `irCache` keeps that to one IR read per workflow, not per card.
+        FNXC:WorkflowResolutionReadAmplification 2026-11-29-21:05 (RUFU-588): resolved per task rather than
+        once, because a merge queue can hold cards from different workflows. It used to share only an `irCache`,
+        which bounds DEFINITION reads; the SELECT stayed one-per-card and each await parked a frame. One batch
+        pass now answers the whole queue from a single read.
         */
-        const irCache = new Map<string, WorkflowIr>();
+        const resolutionPass = await createWorkflowResolutionPass(
+          store,
+          tasks.flatMap((task) => (task ? [task.id] : [])),
+        );
         const lifecycleByTaskId = new Map<string, string>();
         for (const task of tasks) {
           if (!task) continue;
-          const lifecycle = await resolveTaskLifecycleColumns(store, task.id, irCache);
+          const lifecycle = await resolutionPass.lanesFor(task.id);
           lifecycleByTaskId.set(task.id, lifecycle?.review ?? "in-review");
         }
         return tasks.flatMap((task) => {
@@ -2631,9 +2664,17 @@ export class ProjectEngine {
     store: TaskStore,
     task: Pick<Task, "id" | "column">,
     irCache: Map<string, WorkflowIr>,
+    /*
+    FNXC:WorkflowResolutionReadAmplification 2026-11-29-21:10 (RUFU-588):
+    The OPTIONAL selection cache is what separates a threaded helper from a half-threaded one. This helper
+    took an `irCache` — keyed by WORKFLOW, so it bounds DEFINITION reads — and nothing else, so every card in
+    the overseer poll paid its own `task_workflow_selection` SELECT while the comment above claimed the added
+    work was "(distinct workflows) resolutions rather than (cards)". That claim is only true for BOTH caches.
+    */
+    selectionCache?: WorkflowSelectionCache,
   ): Promise<TraitFlags | undefined> {
     try {
-      const ir = await resolveWorkflowIrForTask(store, task.id, irCache);
+      const ir = await resolveWorkflowIrForTask(store, task.id, irCache, selectionCache);
       /* `WorkflowIr` is a union and the v1 arm declares no columns — a v1 graph has no lane
          vocabulary to read, so undefined (legacy ids) is the correct answer for it. */
       const columns = (ir as { columns?: Array<{ id: string }> }).columns;
@@ -4276,29 +4317,35 @@ export class ProjectEngine {
     }
   }
 
-  private async enqueueEligibleInReviewTasks(tasks: readonly Task[], settings: Pick<Settings, "autoMerge" | "maxAutoMergeRetries">): Promise<number> {
-    const maxAutoMergeRetries = resolveMaxAutoMergeRetries(settings);
+  private async enqueueEligibleInReviewTasks(tasks: readonly Task[], settings: Pick<Settings, "autoMerge" | "maxAutoMergeRetries">): Promise<number> {    const maxAutoMergeRetries = resolveMaxAutoMergeRetries(settings);
     const enforcePrRetryBackoff = (this.options.getMergeStrategy?.(settings as Settings) ?? "direct") === "pull-request";
     // FNXC:PostgresCutover 2026-07-10: allowInReviewMergeProcessing awaits the
     // async getBranchGroup read on the PG branch, so eligibility resolves per
     // task before the sync priority sort.
     /*
     FNXC:WorkflowLifecycleColumns 2026-07-30-21:40:
-    Resolve each unpaused card's review lane BEFORE the sync filter, sharing ONE IR cache across the
-    sweep per the caller-owned-cache contract on `resolveTaskLifecycleColumns` — a board spanning
-    three workflows must read three IRs, not one per card.
+    Resolve each unpaused card's review lane BEFORE the sync filter, sharing ONE cache set across the sweep
+    per the caller-owned-cache contract — a board spanning three workflows must read three IRs, not one per
+    card.
 
-    Resolution is restricted to cards that survive the `paused` check so a paused backlog cannot make
-    this sweep resolve an IR per card for nothing.
+    Resolution is restricted to cards that survive the `paused` check so a paused backlog cannot make this
+    sweep resolve an IR per card for nothing.
+
+    FNXC:WorkflowResolutionReadAmplification 2026-11-29-21:00 (RUFU-588):
+    This loop is the sweep that parks the auto-merge queue, and it used to `await` a per-card resolution
+    serially over every unpaused card. The shared IR cache bounded DEFINITION reads only, so each iteration
+    still suspended on its own `task_workflow_selection` SELECT — one parked frame per card, each pinning the
+    task list it was iterating, which is the retention shape the OOM heap named. One batch pass now covers the
+    set; the per-card lane answer is unchanged.
     */
-    const reviewLaneIrCache = new Map<string, WorkflowIr>();
     const unpaused = tasks.filter((t) => !t.paused);
+    const resolutionPass = await createWorkflowResolutionPass(
+      this.runtime.getTaskStore(),
+      unpaused.map((t) => t.id),
+    );
     const reviewLaneByTaskId = new Map<string, string | undefined>();
     for (const t of unpaused) {
-      reviewLaneByTaskId.set(
-        t.id,
-        (await resolveTaskLifecycleColumns(this.runtime.getTaskStore(), t.id, reviewLaneIrCache).catch(() => undefined))?.review,
-      );
+      reviewLaneByTaskId.set(t.id, (await resolutionPass.lanesFor(t.id))?.review);
     }
     const mergeBlockerByTaskId = new Map<string, string | undefined>();
     for (const task of unpaused) {
@@ -4329,8 +4376,10 @@ export class ProjectEngine {
     or leaves the sweep, so a genuine long hold does not re-log every 15s.
     */
     const sweepBatch = await this.loadMergeSweepBatch(candidates);
-    const admissions = await Promise.all(
-      candidates.map((t) => this.classifyMergeSweepCandidate(t, reviewLaneIrCache, sweepBatch)),
+    const admissions = await mapWithConcurrency(
+      candidates,
+      MERGE_SWEEP_CLASSIFICATION_CONCURRENCY,
+      (t) => this.classifyMergeSweepCandidate(t, resolutionPass.irCache, sweepBatch, {}, resolutionPass),
     );
     /* Prune the log de-duplicator to this sweep's candidates (review finding #11): a card that left
        review by ANY route — merged, rebounded, paused, replanned — drops its entry here, so the
@@ -4397,6 +4446,15 @@ export class ProjectEngine {
     irCache: Map<string, WorkflowIr>,
     batch?: MergeSweepBatch,
     opts: { ignoreOwnMergePipeline?: boolean } = {},
+    /*
+    FNXC:WorkflowResolutionReadAmplification 2026-11-29-21:20 (RUFU-588):
+    The merge sweep classifies every candidate through this method in one `Promise.all`, and the resolution
+    below carried only the IR cache — so the fan-out issued one `task_workflow_selection` SELECT per candidate
+    and parked a frame per card over the whole review lane. A caller that owns a batch pass hands it in here;
+    a one-off caller (the FN-3900 rescue on column entry) keeps the uncached path, where a single read for a
+    single card is the honest cost.
+    */
+    pass?: WorkflowResolutionPass,
   ): Promise<MergeSweepAdmission> {
     const store = this.runtime.getTaskStore();
 
@@ -4410,7 +4468,10 @@ export class ProjectEngine {
     let irTrust: "cards-own" | "effective-default" | "unresolved-selection" = "unresolved-selection";
     let ir: WorkflowIr | null = null;
     try {
-      const resolved = await resolveWorkflowIrForTaskWithProvenance(store, task.id, irCache);
+      const resolved = pass
+        ? await pass.provenanceFor(task.id)
+        : await resolveWorkflowIrForTaskWithProvenance(store, task.id, irCache);
+      if (!resolved) throw new Error("resolution-pass-miss");
       ir = resolved.ir;
       irTrust = resolved.source === "selection"
         ? "cards-own"
@@ -4641,6 +4702,15 @@ export class ProjectEngine {
       /* One IR cache for the whole sweep: (distinct workflows) resolutions, not (cards). */
       const overseerIrCache = new Map<string, WorkflowIr>();
       /*
+      FNXC:WorkflowResolutionReadAmplification 2026-11-29-21:10 (RUFU-588): the per-poll companion to the IR
+      cache above, seeded with ONE plural read for the cards this poll is about to walk. Per-poll on purpose,
+      for the same reason the IR cache is: a longer lifetime would serve a stale lane after a workflow edit.
+      */
+      const overseerSelectionCache: WorkflowSelectionCache = new Map();
+      if (inFlight.length > 0) {
+        await prefetchWorkflowSelections(store, inFlight.map((task) => task.id), overseerSelectionCache);
+      }
+      /*
       FNXC:PlannerOversight 2026-09-18-02:03:
       Hand the observation the SAME liveness predicate the retry handler below already gates on
       (`isTaskLiveForOverseerRetry`, FN-8471), resolved once per sweep. Without it a card whose
@@ -4683,7 +4753,7 @@ export class ProjectEngine {
           /* FNXC:WorkflowLifecycleColumns 2026-07-31-00:20: without this the stage is resolved from
              the legacy ids and every card on a renamed board classifies as null — see
              `resolveTaskColumnFlags`. The cache is per-poll so a workflow edit is picked up next tick. */
-          const columnFlags = await this.resolveTaskColumnFlags(store, task, overseerIrCache);
+          const columnFlags = await this.resolveTaskColumnFlags(store, task, overseerIrCache, overseerSelectionCache);
           await overseer.observeTask(task, level, { executorStuckAfterMs, columnFlags, isTaskLive: probeTaskLive });
 
           // FN-7512: one guarded, autonomous-only bounded recovery tick at the

@@ -816,6 +816,12 @@ export {
   completionSummaryNode,
   isCompletionSummaryNode,
 } from "./workflows/builtin-completion-summary-node.js";
+/*
+FNXC:GateBarrelResolutionPass 2026-11-29-20:31 (RUFU-588): the shared bounded fan-out lives in its own module,
+not in the resolver file, so it needs its own export line in this curated barrel. See the note in the
+resolver block above for why a missing value export here is a runtime TypeError and not a build failure.
+*/
+export { mapWithConcurrency } from "./workflows/map-with-concurrency.js";
 export {
   resolveWorkflowIrForTask,
   resolveWorkflowIrForTaskWithProvenance,
@@ -835,6 +841,20 @@ export {
   `@fusion/core`, and a type-only symbol would have been erased instead. The remaining symbols below complete
   the full barrel's resolver block so the two barrels keep the near-identity their header asks for.
   */
+  /*
+  FNXC:GateBarrelResolutionPass 2026-11-29-20:31 (RUFU-588):
+  Same trap the block above records, one function later. RUFU-588's batched resolution pass is reached at
+  RUNTIME by gate-lane modules (`merger.ts` resolves its worktree-conflict candidates through it, and
+  `merger-merge-lifecycle.test.ts` / `merger-landed-files-capture.test.ts` are in the `engine-core` include
+  list), so a value export missing here fails as `createWorkflowResolutionPass is not a function` inside 54
+  otherwise-unrelated merge-lifecycle tests. `mapWithConcurrency` rides alongside it for the same reason:
+  the bounded fan-out is reached from `project-engine.ts`'s merge-sweep classification, which the gate lane
+  executes. Both are VALUE exports — a type-only symbol would have been erased and the failure would have
+  arrived as a TypeError again rather than a compile error.
+  */
+  createWorkflowResolutionPass,
+  type WorkflowResolutionPass,
+  type WorkflowResolutionPassOptions,
   prefetchWorkflowSelections,
   prefetchWorkflowIrs,
   createCachedWorkflowIrReader,

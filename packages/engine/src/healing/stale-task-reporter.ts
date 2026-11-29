@@ -1,9 +1,8 @@
 import {
   getTaskAgeStalenessSignal,
   resolveProjectColumnsForRoles,
-  resolveTaskLifecycleColumns,
+  createWorkflowResolutionPass,
   REVIEW_ROLES,
-  type WorkflowIr,
   type Task,
   type TaskStore,
   type Settings,
@@ -81,8 +80,14 @@ export class StaleTaskReporter {
       listByColumns(reviewColumns),
     ]);
 
-    /* One IR cache for the sweep, per the caller-owned-cache contract. */
-    const staleIrCache = new Map<string, WorkflowIr>();
+    /* One resolution pass for the sweep, per the caller-owned-cache contract.
+    FNXC:WorkflowResolutionReadAmplification 2026-11-29-20:30 (RUFU-588): it held an `irCache` and resolved
+    per card, so the board paid one `task_workflow_selection` SELECT per stale-candidate card on every
+    scheduler tick, each one a suspended frame pinning the materialized batch it came from. */
+    const pass = await createWorkflowResolutionPass(
+      this.store,
+      [...inProgress, ...inReview].map((task) => task.id),
+    );
     let surfaced = 0;
     for (const task of [...inProgress, ...inReview]) {
       const updatedAtMs = Date.parse(task.updatedAt);
@@ -105,7 +110,7 @@ export class StaleTaskReporter {
         Resolved per task, because a board spans workflows and this is a per-card question — the flat
         project vocabulary above is correct for the READ and wrong for this.
         */
-        const lifecycle = await resolveTaskLifecycleColumns(this.store, task.id, staleIrCache);
+        const lifecycle = await pass.lanesFor(task.id);
         signal = getTaskAgeStalenessSignal(task, {
           now: cycleStartMs,
           thresholds,

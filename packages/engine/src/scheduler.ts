@@ -3775,7 +3775,7 @@ export class Scheduler {
               settings,
               promptPath,
               task,
-              plannerColumns: await resolveDedicatedPlannerColumnsForTask(this.store, task.id, wipIrCache),
+              plannerColumns: await resolveDedicatedPlannerColumnsForTask(this.store, task.id, wipIrCache, selectionCache),
             }));
             if (staleness.isStale) {
               schedulerLog.warn(`Task ${task.id} specification is stale — ${staleness.reason}`);

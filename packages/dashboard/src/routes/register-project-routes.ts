@@ -10,14 +10,13 @@ import {
   ProjectIdentityConflictError,
   readProjectIdentity,
   writeProjectIdentity,
-  resolveWorkflowIrForTask,
+  createWorkflowResolutionPass,
   columnsWithFlag,
-  resolveTaskLifecycleColumns,
   isTerminalColumnRole,
   resolveEffectiveConcurrency,
   emitBoundedRunAudit,
 } from "@fusion/core";
-import type { CentralCore as CentralCoreApi, WorkflowIr } from "@fusion/core";
+import type { CentralCore as CentralCoreApi } from "@fusion/core";
 import {
   DEFAULT_HYBRID_EXECUTOR_READY_WAIT_MS,
   resolveHybridExecutorReadiness,
@@ -1399,10 +1398,31 @@ export const registerProjectRoutes: ApiRouteRegistrar = (ctx) => {
         Resolved per card through one shared IR cache; a card whose workflow will not resolve keeps
         the legacy answer via `isTerminalColumnRole`'s own degraded mode.
         */
-        const activeIrCache = new Map<string, never>();
+        /*
+        FNXC:WorkflowResolutionReadAmplification 2026-11-29-22:30 (RUFU-588):
+        ONE PASS FOR BOTH LOOPS, because this is a HEALTH ENDPOINT — the route a supervisor or monitoring
+        poller hits repeatedly, and the two loops below each walked the entire project. Both shared an IR
+        cache and neither had a selection cache, so one refresh of the health view issued up to two
+        `task_workflow_selection` SELECTs per card and parked a suspended frame per card while it waited.
+        On the board the heap was sampled from, that is the single most-repeated per-card resolution on the
+        dashboard: a read whose cost scales with board size, on the route whose whole job is to answer fast.
+
+        The per-card ANSWERS are deliberately left inconsistent with each other, because they were already:
+        the active count asks its own workflow for its single `complete` lane and falls back to
+        `isTerminalColumnRole`, while the completed count asks for EVERY column carrying the complete flag
+        and falls back to the `done` literal. Reconciling those two is a behaviour change on a user-visible
+        number and belongs to its own card; converting a read shape is not the moment to quietly redefine
+        what "completed" means on a workflow that flags more than one column complete.
+        */
+        const resolutionPass = await createWorkflowResolutionPass(
+          projectStore,
+          tasks.map((task) => task.id),
+        );
         const terminalByTaskId = new Map<string, boolean>();
         for (const t of tasks) {
-          const lanes = await resolveTaskLifecycleColumns(projectStore, t.id, activeIrCache as never).catch(() => undefined);
+          // The pass memoises a failed resolution as `undefined`, which is exactly what the `catch` below
+          // used to produce, so the degraded route stays the legacy `isTerminalColumnRole` answer.
+          const lanes = await resolutionPass.lanesFor(t.id);
           terminalByTaskId.set(
             t.id,
             lanes === undefined
@@ -1429,16 +1449,18 @@ export const registerProjectRoutes: ApiRouteRegistrar = (ctx) => {
 
         Every Complete column counts as landed. Done remains the fallback when the IR cannot be read or resolves empty, as v1-upgraded workflows carry no traits.
         */
-        const healthIrCache = new Map<string, WorkflowIr>();
         let totalTasksCompleted = 0;
         for (const t of tasks) {
           let landed: Set<string>;
-          try {
-            const ir = await resolveWorkflowIrForTask(projectStore, t.id, healthIrCache);
+          // `undefined` here means the resolution FAILED (a card with no selection resolves through the
+          // project default and still answers with an IR), so it takes the same `done` fallback the `catch`
+          // branch above has always taken.
+          const ir = await resolutionPass.irFor(t.id);
+          if (!ir) {
+            landed = new Set(["done"]);
+          } else {
             const lanes = columnsWithFlag(ir, "complete");
             landed = new Set(lanes.length > 0 ? lanes : ["done"]);
-          } catch {
-            landed = new Set(["done"]);
           }
           if (landed.has(t.column)) totalTasksCompleted += 1;
         }

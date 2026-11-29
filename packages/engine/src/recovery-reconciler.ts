@@ -32,7 +32,7 @@ an oversight: wiring an unreachable guard now would be untestable code, and the
 safety test asserts the boundary rather than a guard count.
 */
 import {
-  resolveWorkflowIrForTask,
+  createWorkflowResolutionPass,
   type Task,
   type TaskStore,
   type WorkflowIr,
@@ -289,10 +289,14 @@ export function decideRecovery(
 /**
  * Walk a task snapshot and return every card warranting a recovery action.
  *
- * The IR is resolved PER TASK (a board spans workflows, each with its own
- * policy) but shared through `deps.irCache`, so a 400-card board across three
- * workflows reads three IRs. An unresolvable workflow is skipped rather than
- * guessed — a card whose policy cannot be read gets no engine-authored action.
+ * The IR is resolved PER TASK (a board spans workflows, each with its own policy) but shared through
+ * `deps.irCache`, so a 400-card board across three workflows reads three IRs. An unresolvable workflow is
+ * skipped rather than guessed — a card whose policy cannot be read gets no engine-authored action.
+ *
+ * FNXC:WorkflowResolutionReadAmplification 2026-11-29-20:35 (RUFU-588): the IR count above was never the
+ * problem; what the loop still cost was one `task_workflow_selection` SELECT PER CARD, because it shared
+ * the definition cache and nothing else. The batch pass bounds that read to one per pass while keeping the
+ * per-card IR answer, and therefore the per-card policy, identical.
  */
 export async function reconcileRecovery(
   store: TaskStore,
@@ -301,14 +305,16 @@ export async function reconcileRecovery(
 ): Promise<RecoveryDecision[]> {
   const irCache = deps.irCache ?? new Map<string, WorkflowIr>();
   const decisions: RecoveryDecision[] = [];
+  if (tasks.length === 0) return decisions;
+  const pass = await createWorkflowResolutionPass(
+    store,
+    tasks.map((task) => task.id),
+    { irCache },
+  );
 
   for (const task of tasks) {
-    let ir: WorkflowIr;
-    try {
-      ir = await resolveWorkflowIrForTask(store, task.id, irCache);
-    } catch {
-      continue; // unresolvable-workflow: skip, never guess
-    }
+    const ir = await pass.irFor(task.id);
+    if (!ir) continue; // unresolvable-workflow: skip, never guess
     const outcome = decideRecovery(task, ir, { ...deps, irCache });
     if ("decision" in outcome) decisions.push(outcome.decision);
   }

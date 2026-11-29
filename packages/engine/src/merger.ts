@@ -151,9 +151,9 @@ import {
   resolveCompleteColumn,
   resolveMergeOrchestrationColumn,
   resolveTaskLifecycleColumns,
+  createWorkflowResolutionPass,
   isFusionDeletableBranch,
   classifyTaskBranchOrigin,
-  type WorkflowIr,
   type OverlapWaitLandedPath,
 } from "@fusion/core";
 import { evaluateAutoMergeFactProviders } from "./merge/auto-merge-fact-providers.js";
@@ -4999,11 +4999,20 @@ export async function findWorktreeUser(
   handful, so the lane resolution never runs over the whole board. (The naive order — resolve, then filter —
   is what made the github-tracking reconciler scan proportional to task history; PR #2714 review.)
   */
-  const conflictIrCache = new Map<string, WorkflowIr>();
-  for (const t of tasks) {
-    if (t.id === excludeTaskId) continue;
-    if (t.worktree !== worktreePath) continue;
-    const lifecycle = await resolveTaskLifecycleColumns(store, t.id, conflictIrCache);
+  const conflictCandidates = tasks.filter((t) => t.id !== excludeTaskId && t.worktree === worktreePath);
+  /*
+  FNXC:WorkflowResolutionReadAmplification 2026-11-29-22:05 (RUFU-588):
+  The free path filter above still left one `task_workflow_selection` SELECT PER SURVIVING ROW, plus a parked
+  frame each. Tasks sharing one worktree is normally two or three rows — but a shared-branch group is exactly
+  the shape that makes it many, and this scan runs on every worktree removal. One batched pass costs a single
+  read regardless, and the answers per card are identical.
+  */
+  const resolutionPass = await createWorkflowResolutionPass(
+    store,
+    conflictCandidates.map((task) => task.id),
+  );
+  for (const t of conflictCandidates) {
+    const lifecycle = await resolutionPass.lanesFor(t.id);
     /* Resolved complete lane UNION the legacy id: the guard already accepted either, and a set
        states that once instead of two comparisons that must be kept in step. */
     const completeLanes = new Set<string>([lifecycle?.complete, ...LEGACY_COMPLETE_LANES].filter((c): c is string => c !== undefined));

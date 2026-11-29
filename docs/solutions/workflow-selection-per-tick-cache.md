@@ -8,6 +8,7 @@ applies_when:
   - "Looping a per-task store read inside a scheduler/engine pass that visits the same task multiple times"
   - "Seeing Drizzle buildQueryFromSourceParams dominate a CPU profile (~70%) or runaway pg_stat idx_scan counts on a selection/config table"
   - "Adding any caller-owned per-pass cache to a hot engine loop"
+  - "A dashboard or engine process grows its heap while latency stays fine, and the growth follows board size"
 component: scheduler
 tags:
   - performance
@@ -128,3 +129,67 @@ the `getWorkflowDefinition` call site. Do not derive it from distinct ids, cache
 attempts: those report nonexistent reads for built-ins, absent selections, and warm caches while hiding
 retryable fallback reads. Each read has one accounting mechanism only: a counting proxy or an
 observed-read tally, never both.
+
+## Batched resolution passes: the heap axis the query storm never had (RUFU-588)
+
+Everything above bounds **how many queries** a pass issues. RUFU-588 is the same resolver costing a
+dashboard process its heap, and no number of coalesced queries prevents that, because the retention unit
+is not the query — it is the **await**.
+
+A per-card `await` inside a loop over a whole board is a suspended frame. The card it is waiting on is its
+local, so the frame keeps a materialized board batch alive until the database answers, and its own
+continuation keeps the list that produced it alive. A health route that walks the board twice therefore
+parks roughly two frames per card, per refresh, and a poller refreshes faster than those complete. The
+route answered correctly and in reasonable time the whole time: the heap grew while the latency stayed
+fine, which is why a query-count reading of this resolver missed it.
+
+### The seam
+
+`createWorkflowResolutionPass(store, taskIds, options?)` in `@fusion/core` resolves an **explicit set of
+cards** through the batch readers first, then hands out answers synchronously:
+
+```ts
+const pass = createWorkflowResolutionPass(store, tasks.map((t) => t.id));
+for (const task of tasks) if (pass.lanesFor(task.id).countsTowardWip) active += 1;
+```
+
+- `irFor` / `provenanceFor` / `lanesFor` never await and never issue a read: a miss is `undefined`, which
+  is the same thing a missing or unparseable selection means to the singular resolver. So the pass answer
+  is not "absent work", it is "no verdict" — the caller leaves the card alone, as the failure path always
+  did.
+- `lanesFor` is `resolveLifecycleColumns` over the same IR, so batch and per-card callers cannot disagree
+  about a card's lanes. A pass that changed which lane a card is in would be an outage dressed as a
+  performance win.
+- A pass **does not** replace the singular resolver, which is correct for one card: a single card costs
+  one read either way, and batch plumbing buys nothing. A sweep that resolves only *some* of the cards it
+  walked can still use the same pass.
+- Caches default to plain `Map`s — pass lifetime. Sharing across passes goes through
+  `EpochedWorkflowSelectionCache` / `EpochedWorkflowIrCache`, never a fresh cache hoisted out of a loop,
+  which is an unbounded cache with a name that promises the opposite.
+- `mapWithConcurrency(items, limit, fn)` is the shared fan-out for what cannot be batched (a classify step
+  that runs git, parses, or arbitrates). It keeps a shared cursor rather than a per-worker range, so a
+  rejection strands no range, and it waits for started workers before rejecting. A fan-out with a cursor
+  bug reproduces the frame pile this replaced, which is why the helper is shared and tested rather than
+  written per sweep.
+
+### Why an IR cache is not coverage
+
+Every site this task converted already passed an `irCache`. That bounds `workflow_definitions` reads and
+**nothing else** — the per-card `task_workflow_selection` reads were untouched and uncounted. A cache
+threading test that injects only an IR cache therefore certifies a half-threaded call site.
+
+**Rule:** when a test or a caller threads caches, thread both, and assert the read shape by **counting at
+the store seam** (`{ singles, batched }` plus definition reads). A cache's size can never distinguish a
+batch from N singles — both leave the same entries behind.
+
+### Deliberate residue
+
+- `detectGridlock`, hold-release, list hydration, and the board-workflows route already batched; the
+  guards that pinned them (`scheduler-workflow-selection-read-once-per-tick`,
+  `self-healing-selection-read-shape`, `auto-claim-snapshot-bounded-db-work`) stay green and act as
+  exemplars.
+- Sites resolving **one** card (a tool handler, a move seam) stay singular. Converting them would add a
+  batch query and a promise to a path that needs neither.
+- Some loops must stay sequential for ordering (triage dispatch, auto-claim). Those got a batch pass and
+  kept their sequential decision loop — batching the reads and racing the decisions are separate changes,
+  and only the first is a read-shape fix.

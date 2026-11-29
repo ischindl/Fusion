@@ -14,7 +14,7 @@ import type { Task, TaskStore } from "@fusion/core";
 import type { CredentialInstanceRotator } from "../credential-instance-rotation.js";
 // FNXC:WorkflowLifecycleColumns 2026-07-30-11:00: `agentType` is an AGENT ROLE, not a column.
 // The planner lane is named `triage` and keeps that name; only the COLUMN was removed by U11.
-import { PLANNER_AGENT_ROLE, resolveTaskLifecycleColumns, type WorkflowIr } from "@fusion/core";
+import { PLANNER_AGENT_ROLE, createWorkflowResolutionPass } from "@fusion/core";
 import {
   resolveExecutorSessionModel,
   resolveMergerSessionModel,
@@ -246,32 +246,28 @@ export class UsageLimitPauser {
     planning-provider limit would pause cards that are nowhere near planning. Trait-derived
     intake/hold is the only answer that holds for a workflow this code has never seen.
 
-    One IR read per WORKFLOW, not per task: the cache is caller-owned (the U1 contract) and shared
-    across the whole fan-out, so a 400-card board spanning three workflows reads three IRs. A task
-    whose workflow cannot be resolved yields an empty set and is skipped rather than guessed into
-    the lane — conservative, because the cost of a wrong include is pausing work that was fine.
-    */
-    const irCache = new Map<string, WorkflowIr>();
-    const preImplementationByTask = new Map<string, ReadonlySet<string>>();
-    /*
-    FNXC:WorkflowLifecycleColumns 2026-07-31-22:20:
-    Resolved for EVERY agent type, because the executor and merger lanes need it and only the
-    pre-implementation lane is planner-only. Shares `irCache`, so this is still one IR read per WORKFLOW
-    across the whole fan-out — a task whose workflow cannot be resolved yields `undefined` and the callee
-    keeps the legacy literal for it.
+    One resolution pass for the whole fan-out, so a 400-card board spanning three workflows reads three IRs
+    and ONE selection read. A task whose workflow cannot be resolved yields an empty set and is skipped
+    rather than guessed into the lane — conservative, because the cost of a wrong include is pausing work
+    that was fine.
     */
     const activeLanesByTask = new Map<string, { wip?: string; review?: string } | undefined>();
+    const preImplementationByTask = new Map<string, ReadonlySet<string>>();
     /*
-    FNXC:WorkflowLifecycleColumns 2026-07-31-23:20 (PR #2672 review, greptile P2):
-    RESOLVE ONLY THE CANDIDATES. The first version resolved every task on the board before filtering, so a
-    rate limit on a 400-card board paid 400 resolutions to pause a handful — and terminal or paused cards,
-    which can never be affected, were resolved too. The cheap predicates run first now, so the resolution
-    cost tracks the number of plausible tasks rather than the size of the board.
+    FNXC:WorkflowResolutionReadAmplification 2026-11-29-20:40 (RUFU-588):
+    ONE PASS FOR BOTH FAN-OUTS. Both loops below used to call `resolveTaskLifecycleColumns` per card with a
+    shared `irCache` and no selection cache, so a rate limit on a 400-card board parked ~400 suspended frames
+    at once — each pinning the card it was resolving — and issued one `task_workflow_selection` SELECT per
+    card per fan-out. The heap RUFU-588 sampled showed exactly that shape: suspended resolution frames as the
+    dominant retainer of materialized board rows.
 
-    KNOWN AND UNCHANGED: concurrent misses on the same workflow can still both read, because `irCache` fills
-    after the await. That is a property this path shares with the planner-lane resolution above it, and
-    serialising to fix it would trade a bounded duplicate read for latency on the pause — which is the
-    operation an operator is waiting on. Named rather than silently accepted.
+    The honest trade: this replaces "resolve only the candidates" (which kept the READ count near the
+    candidate count) with one board-sized read. That is the right direction only because the read is now a
+    single batched query instead of a per-card one — a batch pass over a board is bounded by the board ONCE,
+    not once per card, and `laneCandidates` still bounds the per-card work that follows.
+
+    It also retires the duplicate-read note that used to sit here: with the reads batched up front there is
+    no per-card cache miss to lose a race on, so the concurrency caveat no longer describes this path.
     */
     /*
     DELIBERATE-LITERAL — a cheap SUPERSET prefilter, kept literal on purpose (#2672 review).
@@ -280,13 +276,37 @@ export class UsageLimitPauser {
     */
     const laneCandidates = tasks.filter((task) =>
       task.paused !== true && task.column !== "done");
+    /*
+    THE PREFILTER DECIDES THE READ SET, not the other way round. Building the pass over `tasks` would have
+    pre-read every card the board holds and made this superset prefilter — whose stated purpose is "avoid
+    resolving the whole board" — dead decoration. The planner branch below genuinely resolves every task (it
+    needs the intake lane of a paused card too), so only that role widens the read set.
+    */
+    const resolutionPass = await createWorkflowResolutionPass(
+      this.store,
+      agentType === PLANNER_AGENT_ROLE
+        ? tasks.map((task) => task.id)
+        : laneCandidates.map((task) => task.id),
+    );
+    /*
+    FNXC:WorkflowLifecycleColumns 2026-07-31-22:20:
+    Resolved for EVERY agent type, because the executor and merger lanes need it and only the
+    pre-implementation lane is planner-only. Shares the pass above, so this is still one IR read per WORKFLOW
+    across the whole fan-out — a task whose workflow cannot be resolved yields `undefined` and the callee
+    keeps the legacy literal for it.
+    */
+    /*
+    DELIBERATE-LITERAL — a cheap SUPERSET prefilter, kept literal on purpose (#2672 review).
+
+    Its only job is to avoid resolving the whole board. Keeping the Done literal is safe because a renamed board declares no Done id, so every plausible card is still resolved.
+    */
     await Promise.all(laneCandidates.map(async (task) => {
-      const columns = await resolveTaskLifecycleColumns(this.store, task.id, irCache).catch(() => undefined);
+      const columns = await resolutionPass.lanesFor(task.id);
       activeLanesByTask.set(task.id, columns ? { wip: columns.wip, review: columns.review } : undefined);
     }));
     if (agentType === PLANNER_AGENT_ROLE) {
       await Promise.all(tasks.map(async (task) => {
-        const columns = await resolveTaskLifecycleColumns(this.store, task.id, irCache).catch(() => undefined);
+        const columns = await resolutionPass.lanesFor(task.id);
         /*
         FNXC:WorkflowLifecycleColumns 2026-07-29-22:10 (PR #2572 review — greptile, 2nd):
         INTAKE ONLY. `hold` is not a synonym for "planning": a workflow may carry a hold trait on

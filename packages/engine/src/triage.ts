@@ -67,6 +67,7 @@ import {
   prefetchWorkflowSelections,
   type WorkflowSelectionCache,
   resolveWorkflowIrForTaskWithProvenance,
+  createWorkflowResolutionPass,
   resolveProjectColumnsForRoles,
   isWorkflowAgentNodeForRole,
   workflowHasColumn,
@@ -237,7 +238,7 @@ import type {
   AgentSession,
 } from "@earendil-works/pi-coding-agent";
 import { ModelFallbackExhaustedError, describeModel, formatModelMarkerDetails, promptWithFallback } from "./pi.js";
-import { hasAdvancedPastPlanning, isTaskStillInPlanningStage, resolvePlannerLanesForTaskAsync } from "./execution/replan-target.js";
+import { hasAdvancedPastPlanning, isTaskStillInPlanningStage, plannerLanesFromIr, resolvePlannerLanesForTaskAsync } from "./execution/replan-target.js";
 import {
   classifyPersistedPlanHandoff,
   classifyWorkflowPrincipalFenceFailure,
@@ -1556,8 +1557,16 @@ export class TriageProcessor {
       sits in a column its workflow does not declare, and `resolveTaskLifecycleColumns` answering
       honestly is safe now that the orphan case is explicit rather than resting on a resolver failing.
       */
-      const staleIrCache = new Map<string, WorkflowIr>();
       const stale: Task[] = [];
+      /*
+      FNXC:WorkflowResolutionReadAmplification 2026-11-29-22:10 (RUFU-588):
+      THE SAME HALF-THREADED CACHE, TWICE PER CARD. The cheap tests above still left this line reading a
+      `task_workflow_selection` SELECT twice per qualifying row — once for the lanes and once for the
+      triage-column check — because `staleIrCache` bounds DEFINITION reads only and there was no selection
+      cache to give. The prescreen is now its own loop and the resolution one batched pass, so the awaits
+      scale with the stale set ONCE instead of twice per row.
+      */
+      const prescreened: Task[] = [];
       for (const t of allTasks) {
         if (t.status !== "planning") continue;
         if (this.processing.has(t.id)) continue;
@@ -1565,11 +1574,22 @@ export class TriageProcessor {
         const touchedAt = Date.parse(t.updatedAt ?? t.columnMovedAt ?? "");
         if (!Number.isFinite(touchedAt)) continue;
         if (now - touchedAt < STALE_PLANNING_STATUS_GRACE_MS) continue;
-        const lanes = await resolvePlannerLanesForTaskAsync(this.store, t.id, staleIrCache);
-        const declaresTriage = workflowHasColumn(
-          (await resolveWorkflowIrForTask(this.store, t.id, staleIrCache)),
-          "triage",
-        );
+        prescreened.push(t);
+      }
+      const resolutionPass = await createWorkflowResolutionPass(
+        this.store,
+        prescreened.map((task) => task.id),
+      );
+      for (const t of prescreened) {
+        const resolvedIr = await resolutionPass.irFor(t.id);
+        const lanes = plannerLanesFromIr(resolvedIr);
+        /*
+        `irFor` answers `undefined` only when the resolution itself FAILED — the resolver otherwise degrades to
+        the project default, which is what HEAD handed this check. Declaring nothing is the honest answer in
+        that case: `isOrphanedLegacyTriageRow` then reads the stored column as not-declared-by-a-graph-I-cannot
+        -read and the card is left alone, instead of the whole sweep aborting on an unthrown error.
+        */
+        const declaresTriage = resolvedIr ? workflowHasColumn(resolvedIr, "triage") : false;
         const inPlannerLane = t.column === lanes.intake
           || t.column === lanes.hold
           || isOrphanedLegacyTriageRow(t.column, declaresTriage);
