@@ -8,7 +8,7 @@ turns those three deterministic dependency codes back into a tool result, so no 
 wording and none re-detects a cycle the store already detected.
 */
 
-import { DependencyCycleError } from "@fusion/core";
+import { DependencyCycleError, summarizeErrorForOperator } from "@fusion/core";
 
 /*
 FNXC:SharedStoreErrorShape 2026-09-23-06:00:
@@ -30,9 +30,140 @@ export const STEP_LIFECYCLE_GUIDANCE =
 export const STORE_RETRY_GUIDANCE =
   "The board recorded nothing. Retry the call; if it fails again, report the failure instead of assuming the change landed.";
 
-/* One line of failure text — a stack trace is noise to a model, not detail. */
+/*
+FNXC:StoreQueryFailureAttribution 2026-11-29-18:18 (RUFU-1189):
+`reason()` is the failure sentence for every tool that delegates to this file — 60 measured call sites across
+`packages/engine/src` (53), `packages/cli/src/extension.ts` (5) and the dashboard route layer (2) — and it used
+to be `error.message.split("\n")[0]`. That one line was two defects and one accidental guard, so all three had
+to move together.
+
+DROPPED CAUSE. Drizzle's `DrizzleQueryError` puts the statement in `message` and the reason the query failed
+(`permission denied for table tasks`, `duplicate key value violates unique constraint`, `connection terminated`)
+in `cause` — the fact `FNXC:ErrorCauseChain 2026-08-26-08:14` records in core. Reporting `message` alone showed
+an agent a screenful of column names and nothing it could act on. The sentence now comes from the published
+`summarizeErrorForOperator`, so the innermost cause leads and the statement survives only as that helper's
+`(while running: …)` context.
+
+BOUND VALUES NEVER APPEAR, FROM ANY RENDER PATH IN THIS FILE. That is the rule `describeStoreQueryFailure`
+already obeys by reading `query`/`cause.code` structurally and deliberately never reading `params`; `reason()`
+was the one path in the file that broke it. Both installed builds — `packages/core/node_modules/drizzle-orm/errors.cjs`:37
+and `packages/cli/node_modules/drizzle-orm/errors.js`:17 — put `params:` on its OWN line, so the first-line slice
+was hiding them BY ACCIDENT: routing the whole frame through the helper without stripping first NEWLY leaks them.
+A real-world frame also carries them on the SAME line as the statement
+(`packages/core/src/__tests__/postgres/startup-factory.test.ts`:296 is one), and that shape leaks even today.
+
+THE DECISION, stated because truncation cannot carry it: the parameter segment is stripped from the frame BEFORE
+the helper sees it, and no reliance is placed on a slice length. `truncateMiddle` returns a frame shorter than
+`contextLength` (160) WHOLE — parameters included — and for a longer frame keeps a 40-character tail sliced from
+the END of the frame, which is where the parameter list sits. So a strip applied after truncation may find no
+`params:` marker left to find, and a slice length is not a guarantee in either direction. Nothing is salvaged
+from prose that followed `params:`: the sentence a reader needs is the `cause`, which is the point of the change,
+and the statement itself stays available through the structured `describeStoreQueryFailure` attribution — which
+`storeErrorResult` keeps building from the ORIGINAL error, never from this redacted view, so `table`, `statement`
+and `sqlState` are never degraded by redaction.
+
+Two mechanical rules the implementation must keep, or the fix becomes a no-op that still passes its own
+parameter tests:
+- The redacted view is a real `Error`, never a plain `{ message, cause }`. `collectErrorChain` follows `cause`
+  only from a value satisfying `instanceof Error`, so a plain view truncates the chain to one frame: the cause
+  silently disappears, every parameter assertion still passes, and the card ships the bug it exists to remove.
+- `MACHINE_QUERY_FRAME` is the SAME predicate core keys the inversion on (`/^Failed query:/i`), so redaction can
+  only ever touch a frame the helper already treats as machine noise. Every non-Drizzle message keeps the text it
+  rendered before this change byte for byte, which is what keeps `DOMAIN_PHRASE`'s end-anchored refusal
+  classification and the pinned refusal sentences untouched.
+*/
+
+/** The machine-generated frame core inverts on. A frame this does not match is never rewritten. */
+const MACHINE_QUERY_FRAME = /^Failed query:/i;
+
+/**
+ * Drizzle's bound-parameter segment: from its `params:` marker to the END of the frame, in either placement.
+ * `\s*` swallows the newline both installed builds put before the marker, and `[\s\S]*$` runs to the end of the
+ * frame so a same-line placement loses its parameters too.
+ */
+const BOUND_PARAMETER_SEGMENT = /\s*params:[\s\S]*$/i;
+
+/** What `summarizeErrorForOperator` writes between the cause and the statement context it appends. */
+const OPERATOR_CONTEXT_MARKER = "(while running: ";
+
+/**
+ * The same bound `packages/core/src/process/error-message.ts` puts on its own chain walk, so every frame the
+ * helper can render is one this walker already redacted, and an over-deep or self-referential `cause` chain
+ * terminates here instead of throwing — a renderer that throws turns a store outage into an escaped exception.
+ */
+const MAX_REDACTION_DEPTH = 5;
+
+/** The frame's own text, for the two input classes whose text the helper prints verbatim. */
+function frameText(error: unknown): string | undefined {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  return undefined;
+}
+
+/** Does THIS frame carry the wrapper's machine noise, i.e. may it be rewritten at all? */
+function isMachineQueryFrame(error: unknown): boolean {
+  const text = frameText(error);
+  return text !== undefined && MACHINE_QUERY_FRAME.test(text);
+}
+
+/**
+ * Rebuild the error chain with every machine frame's bound parameters removed, before anything renders it.
+ *
+ * Frames that need no redaction are returned BY REFERENCE so nothing about them changes. A frame that does is
+ * rebuilt as a real `Error` carrying the redacted message, the original `name`, and a `cause` pointing at the
+ * recursively redacted next frame — see the FNXC block above for why a plain object is not acceptable here.
+ */
+function redactBoundParameters(error: unknown, depth = 0): unknown {
+  // Past the helper's own depth bound nothing is rendered, so nothing needs redacting either.
+  if (depth >= MAX_REDACTION_DEPTH) return error;
+
+  if (error instanceof Error) {
+    const redactedCause = redactBoundParameters(error.cause, depth + 1);
+    const message = isMachineQueryFrame(error) ? error.message.replace(BOUND_PARAMETER_SEGMENT, "") : error.message;
+    if (message === error.message && redactedCause === error.cause) return error;
+    const view = new Error(message);
+    view.name = error.name;
+    // Only mirror a cause the frame actually carried: `cause: undefined` and no cause are different chains.
+    if (error.cause !== undefined) view.cause = redactedCause;
+    return view;
+  }
+
+  if (typeof error === "string") {
+    return isMachineQueryFrame(error) ? error.replace(BOUND_PARAMETER_SEGMENT, "") : error;
+  }
+
+  /*
+   * A thrown non-`Error` object is printed by `getErrorMessage` as its JSON, so a `params` field or a
+   * machine-shaped `message` on one would reach the tool result verbatim — text `[object Object]` hid it
+   * before this change. Redact the FIELDS, not the rendering: the other fields the object carried survive.
+   */
+  if (error !== null && typeof error === "object") {
+    const record = error as Record<string, unknown>;
+    const messageIsMachineFrame = typeof record.message === "string" && MACHINE_QUERY_FRAME.test(record.message);
+    if (!("params" in record) && !messageIsMachineFrame) return error;
+    const { params: _omittedParams, ...rest } = record;
+    const view: Record<string, unknown> = { ...rest };
+    if (typeof view.message === "string") view.message = view.message.replace(BOUND_PARAMETER_SEGMENT, "");
+    return view;
+  }
+
+  return error;
+}
+
+/**
+ * One line of failure text — a stack trace is noise to a model, not detail — with the CAUSE leading.
+ *
+ * The two normalization branches preserve two different pinned behaviors and must not be collapsed into one:
+ * with no appended context the FIRST LINE is kept, which is what makes a multi-line plain error whose first
+ * line ends `does not exist` stay a refusal under `DOMAIN_PHRASE` instead of flipping class to an outage; with
+ * context the interior newlines collapse, so the statement this change exists to keep is never severed by a
+ * leftover first-line slice.
+ */
 function reason(error: unknown): string {
-  return (error instanceof Error ? error.message : String(error)).split("\n")[0];
+  const summary = summarizeErrorForOperator(redactBoundParameters(error));
+  return summary.includes(OPERATOR_CONTEXT_MARKER)
+    ? summary.replace(/\s+/g, " ").trim()
+    : summary.split("\n")[0];
 }
 
 /*

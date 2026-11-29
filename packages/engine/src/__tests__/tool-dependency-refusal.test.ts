@@ -12,6 +12,7 @@ import {
   STORE_RETRY_GUIDANCE,
   dependencyDomainRefusal,
   dependencyRefusalResult,
+  recordDependencyRefusal,
   storeWriteFailure,
 } from "../tool-store-errors.js";
 
@@ -112,6 +113,12 @@ describe("dependencyDomainRefusal - classification, for the triage arm as well a
     const composed = storeWriteFailure("dependencies", transient);
     expect(composed.details.code).toBe("STORE_UNAVAILABLE");
     expect(composed.content[0].text).toContain(STORE_RETRY_GUIDANCE);
+    /*
+    RUFU-1189: this frame's `cause` is a plain object carrying only a code, so the cause-first renderer makes
+    its headline a JSON object literal. The statement must survive as the appended context anyway, or a
+    headline change would silently erase the only text saying WHICH query failed.
+    */
+    expect(composed.content[0].text).toContain('update "project"."tasks" set dependencies = $1 where id = $2');
   });
 
   it("keeps storeWriteFailure's own refusal wording identical after the shared composer", () => {
@@ -119,6 +126,25 @@ describe("dependencyDomainRefusal - classification, for the triage arm as well a
     expect(composed.content[0].text).toBe("ERROR: dependency target RUFU-552-X refused by the task store: Task RUFU-552-X not found");
     expect(composed.details).toEqual({ code: "STORE_REFUSAL" });
     expect(composed.isError).toBe(true);
+  });
+
+  /*
+  RUFU-1189: `recordDependencyRefusal` writes a card's History line from `facts.summary`, and all three codes
+  fall back to `detail` - the rendered sentence - when the structured edge fields are absent. The line must
+  therefore be pinned for a real dependency code, or a change to the renderer would reach a card's History
+  unobserved. The expected line is composed here from the code's own fields, not retyped from the source.
+  */
+  it("writes a History line that no renderer change can reach, for a real dependency code", async () => {
+    const lines: string[] = [];
+    const facts = dependencyDomainRefusal(new DependencyCycleError("RUFU-552-A", ["RUFU-552-A", "RUFU-552-B", "RUFU-552-A"]));
+    expect(facts).not.toBeNull();
+
+    await recordDependencyRefusal(facts!, { taskId: "RUFU-552-A", log: async (_id, action) => lines.push(action) });
+
+    expect(lines).toEqual([
+      "Dependency write refused by the board's dependency rule - refused dependency for RUFU-552-A: "
+        + "RUFU-552-A -> RUFU-552-B -> RUFU-552-A.",
+    ]);
   });
 
   it("gives the planning lane a summary that names the refused edge without the store's framing", () => {
