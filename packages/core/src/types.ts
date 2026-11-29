@@ -708,6 +708,9 @@ import {
   WORKSPACE_TEARDOWN_STALL_METADATA_KEY,
   WORKSPACE_TEARDOWN_NOTICE_METADATA_KEY,
   PLANNER_OVERSIGHT_STEERING_METADATA_KEY,
+  WORKFLOW_DRIFT_PARK_CLEAR_METADATA_KEY,
+  MAX_WORKFLOW_DRIFT_PARK_CLEARS,
+  WORKFLOW_DRIFT_PARK_CLEAR_WINDOW_MS,
   WEDGE_RENOTIFY_COOLDOWN_MS,
 } from "./types/task/task-core.js";
 export {
@@ -739,6 +742,9 @@ export {
   WORKSPACE_TEARDOWN_STALL_METADATA_KEY,
   WORKSPACE_TEARDOWN_NOTICE_METADATA_KEY,
   PLANNER_OVERSIGHT_STEERING_METADATA_KEY,
+  WORKFLOW_DRIFT_PARK_CLEAR_METADATA_KEY,
+  MAX_WORKFLOW_DRIFT_PARK_CLEARS,
+  WORKFLOW_DRIFT_PARK_CLEAR_WINDOW_MS,
   WEDGE_RENOTIFY_COOLDOWN_MS,
 };
 export type { PlanPremiseRejectionEpisode } from "./types/task/task-core.js";
@@ -761,6 +767,15 @@ export type { TaskWipAdmissionReadinessReason } from "./types/task/task-core.js"
  * is exported by name from task-core, and a star export of a module that imports it would make the two
  * export sites ambiguous. */
 export type { StallParkReleaseEpisode } from "./types/task/task-core.js";
+/*
+FNXC:WorkflowDriftPark 2026-11-29-18:19 (RUFU-1252):
+The drift-park discharge register's episode type and its arithmetic, exported the way `stall-park-release-
+episode` and `workspace-teardown-episode` are: the engine's recovery sweep calls these, and an operator-
+facing surface may need to read the same register, so the counting has one spelling rather than one per
+lane. `WorkflowDriftPinClass` is re-declared in `tasks/workflow-drift-park.ts` and exported from there,
+not duplicated here.
+*/
+export type { WorkflowDriftParkClearEpisode } from "./types/task/task-core.js";
 export {
   STALL_PARK_NO_ATTEMPT_PARK_LIMIT,
   stallParkEpisodeSignature,

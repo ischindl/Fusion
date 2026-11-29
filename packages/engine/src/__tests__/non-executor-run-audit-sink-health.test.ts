@@ -34,7 +34,7 @@ import { aiMergeTask } from "../merger.js";
 import { recordBranchGroupPrSyncFailureAudit, runAiMerge } from "../merge/merger-ai.js";
 import { createMergeAbortedError } from "../merge/merge-write-fence.js";
 import { PluginRunner } from "../plugins/plugin-runner.js";
-import { getWorkflowExtensionRegistry, workflowExtensionRegistryId } from "@fusion/core";
+import { getWorkflowExtensionRegistry, workflowExtensionRegistryId, WORKFLOW_DRIFT_PARK_MESSAGE } from "@fusion/core";
 import { RUN_AUDIT_EMIT_TIMEOUT_MS } from "../util/emit-bounded-run-audit.js";
 import { filterResolvableAssignedTasks, resetWakeDeltaWithholdReportsForTests } from "../heartbeat-wake-signals.js";
 
@@ -343,6 +343,116 @@ describe("FN-9175 non-executor audit sink health", () => {
           column: "done",
           priorStatus: "failed",
           outcome: "stale-park-cleared",
+        });
+      }
+      manager.stop();
+    });
+
+    /*
+    FNXC:WorkflowDriftPark 2026-11-29-20:20 (RUFU-1252):
+    BEHAVIORAL SINK HEALTH FOR THE WORKFLOW DRIFT PARK SWEEP. Its repair is a lifecycle outcome — a card
+    the engine itself parked for a workflow-definition change, on a pin the run re-authored after the
+    clear, is undischargeable by its own named door — while its audit row is telemetry, so an absent,
+    throwing, rejecting, stalled, or late-settling sink may never change the clear, the History line, or
+    the returned count. The lifecycle half is asserted alongside it: the clear is IN PLACE, so `column`
+    stays `in-review` and no verdict, step, or checkout field moves whatever the sink does.
+
+    The workflow read is a two-node graph whose pinned `merge` node is absent, because this file pins the
+    AUDIT dependency and not graph semantics; the drifted/undrifted classification is pinned behaviorally
+    against two real IRs by self-healing-workflow-drift-park.test.ts.
+    */
+    it.each(hostileModes)("clears a workflow drift park with a %s audit sink", async (mode) => {
+      const sink = sinkFor(mode);
+      const ir = {
+        version: "v2",
+        name: "sink-health",
+        columns: [
+          { id: "in-progress", name: "WIP", traits: [{ trait: "wip" }] },
+          { id: "in-review", name: "Review", traits: [{ trait: "human-review" }] },
+          { id: "done", name: "Done", traits: [{ trait: "complete" }] },
+        ],
+        nodes: [
+          { id: "start", kind: "start", column: "in-progress" },
+          { id: "code-review", kind: "prompt", column: "in-review" },
+          { id: "end", kind: "end", column: "done" },
+        ],
+        edges: [
+          { from: "start", to: "code-review", condition: "success" },
+          { from: "code-review", to: "end", condition: "success" },
+        ],
+      };
+      const task: Record<string, unknown> = {
+        id: `RUFU1252-SINK-${mode.toUpperCase()}`,
+        title: "drift-parked card",
+        description: "",
+        column: "in-review",
+        status: "failed",
+        error: WORKFLOW_DRIFT_PARK_MESSAGE,
+        workflowIrPin: "b77735ca:127390",
+        workflowIrPinNodeId: "merge",
+        workflowIrPinColumnId: "",
+        branch: "fusion/rufu1252-sink",
+        worktree: "/tmp/fusion-rufu1252-sink",
+        paused: false,
+        userPaused: false,
+        autoMerge: true,
+        dependencies: [],
+        steps: [],
+        sourceMetadata: {},
+        updatedAt: "2026-11-01T00:00:00.000Z",
+      };
+      const store = {
+        ...sink.host,
+        getSettings: vi.fn(async () => ({ globalPause: false, enginePaused: false, autoMerge: true })),
+        listTasks: vi.fn(async () => [task]),
+        getTask: vi.fn(async () => ({ ...task })),
+        listWorkflowDefinitions: vi.fn(async () => []),
+        getTaskWorkflowSelectionAsync: vi.fn(async () => ({ workflowId: "custom-sink-wf", stepIds: [] })),
+        getWorkflowDefinition: vi.fn(async () => ({ id: "custom-sink-wf", ir })),
+        updateTaskAtomic: vi.fn(async (_id: string, updater: (current: Record<string, unknown>) => Record<string, unknown> | null) => {
+          const patch = await updater(task);
+          if (patch) {
+            const { sourceMetadataPatch, ...rest } = patch as { sourceMetadataPatch?: Record<string, unknown> };
+            Object.assign(task, rest);
+            if (sourceMetadataPatch) task.sourceMetadata = { ...(task.sourceMetadata as object), ...sourceMetadataPatch };
+          }
+          return task;
+        }),
+        logEntry: vi.fn(async () => undefined),
+        // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+        workflowDefinitionEpoch: vi.fn(() => 0),
+      };
+      const manager = new SelfHealingManager(store as never, { rootDir: "/tmp/rufu-1252" });
+
+      await expect(settleBounded(sink, () => manager.reconcileWorkflowDriftParks())).resolves.toBe(1);
+
+      // Identical disposition in every sink mode, and it is an IN-PLACE clear of a proven-stale pin.
+      expect(task.status).toBeNull();
+      expect(task.error).toBeNull();
+      expect(task.workflowIrPin).toBeNull();
+      expect(task.workflowIrPinNodeId).toBeNull();
+      expect(task.workflowIrPinColumnId).toBeNull();
+      expect(task.column).toBe("in-review");
+      expect(task.worktree).toBe("/tmp/fusion-rufu1252-sink");
+      expect(store.logEntry).toHaveBeenCalledOnce();
+      if (sink.recordRunAuditEvent) {
+        expect(sink.recordRunAuditEvent).toHaveBeenCalledOnce();
+        const event = sink.recordRunAuditEvent.mock.calls[0][0] as Record<string, unknown>;
+        expect(event).toMatchObject({
+          agentId: "self-healing",
+          taskId: task.id,
+          domain: "database",
+          mutationType: "task:reconcile-workflow-drift-park",
+          target: task.id,
+        });
+        expect(String(event.runId)).toContain("reconcile-workflow-drift-parks");
+        // The documented closed set exactly — no auditor envelope, no pin hash, no node id, no sentence.
+        expect(event.metadata).toEqual({
+          taskId: task.id,
+          column: "in-review",
+          pinClass: "stale",
+          outcome: "stale-pin-and-badge-cleared",
+          clearCount: 1,
         });
       }
       manager.stop();

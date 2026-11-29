@@ -52,6 +52,11 @@ import {
   evaluatePreMergeApprovals,
   findUnrunRequiredPreMergeStepIds,
   IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON,
+  /*
+  FNXC:WorkflowDriftPark 2026-11-29-20:40 (RUFU-1252): the drift-park class is recognised through the
+  producer's own contract module, never by re-spelling its sentence at the matcher.
+  */
+  isWorkflowDriftParkError,
   isPreMergeStepsNotRunRefusal,
   isWorkspaceTask,
   resolveWorkflowIrForTask,
@@ -152,15 +157,26 @@ export type UnrunPreMergeGateRerouteResult =
   | { rerouted: true; reason: "seeded" | "verdictless-seeded"; nodeId: string; workflowStepId: string }
   | { rerouted: false; reason: UnrunPreMergeGateRefusalReason; nodeId?: string; workflowStepId?: string };
 
-/** Only the engine-owned unrun-gate park may be automatically released. */
+/**
+ * Only the engine-owned unrun-gate park may be automatically released.
+ *
+ * FNXC:WorkflowDriftPark 2026-11-29-20:40 (RUFU-1252):
+ * The drift half of this disjunction used to be a hand-typed `startsWith("Workflow drift park:")` +
+ * `includes("Stale IR pin cleared")` pair — the matcher re-spelling the producer's sentence. The producer
+ * has one spelling now, imported from `@fusion/core`, so the two can no longer drift apart by an em dash or
+ * a reworded clause. The `!task.workflowIrPin` clause STAYS, and it is the clause this card made honest:
+ * the arm that authors the park now nulls the pin in the same write, so a drifted card actually arrives here
+ * pin-free instead of being refused on a field its own History line claims was cleared. Cards whose pin
+ * survives are a different case and belong to `reconcileWorkflowDriftParks()`, which re-derives the premise
+ * from a fresh graph read rather than guessing from a stored sentence.
+ */
 export function isRecoverableUnrunGatePark(task: Task): boolean {
   return task.status === "failed"
     && !task.userPaused && !task.deletedAt && task.autoMerge !== false
     && (!task.paused || task.pausedReason === IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON)
     && typeof task.error === "string"
     && (task.error.endsWith(PRE_MERGE_STEPS_NOT_RUN_BLOCKER)
-      || (!task.workflowIrPin && task.error.startsWith("Workflow drift park:")
-        && task.error.includes("Stale IR pin cleared")));
+      || (!task.workflowIrPin && isWorkflowDriftParkError(task.error)));
 }
 
 /*

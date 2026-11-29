@@ -410,6 +410,67 @@ commit whose `Fusion-Task-Id` trailer named them (the only commits mentioning tw
 ids' trailers), so no closure on these cards could have rested on a delivery claim even though a grep for
 the id strings would have looked productive.
 
+### The workflow drift park whose own sentence promised a clear that never landed (RUFU-1252)
+
+`task:reconcile-workflow-drift-park` is written once per accepted clear by `reconcileWorkflowDriftParks()`;
+its companion `task:reconcile-workflow-drift-park-no-action` records one card this pass examined and left
+parked, deduped per `(card, refusal code)`. Both sit outside the curated delivery-pipeline catalogue and
+are documented here in prose, the way the neighbouring diagnostic families are.
+
+The class the sweep discharges is the shape AGENTS.md forbids — a refusal whose named recovery owner reads
+a different fact than the producer writes. The badge's sentence ends `... Stale IR pin cleared; the node no
+longer exists in the current workflow.` while the arm that writes it nulled nothing. `detectDrift()` did
+clear the pin mid-run, and `validateNodeEntry()`'s `pinNodeEntry()` wrote it back on the next columned node
+in the SAME dispatch, so the clear was real and un-done inside one run. Both recovery consumers key on
+`workflowIrPin`, never on the prose, so the sentence advertised the one remedy the field contradicted.
+RUFU-1093 measured the result — `in-review`, `status: 'failed'`, an APPROVED `code-review` row, and a pin
+naming a `merge` node its workflow no longer had — and the population was 777 live cards carrying
+`merge`/`code-review` pins. `detectDrift()` re-fires on every entry, so Retry without a pin clear
+re-produces the badge.
+
+Neither pre-existing consumer could be widened into the owner. The unrun-gate arm additionally demands the
+blocker equal `PRE_MERGE_STEPS_NOT_RUN_BLOCKER`, while this card's blocker is the drift sentence with both
+gates approved; and the generic hold-column fallthrough in `fn task retry` discharges nothing, because
+`manual-retry-reset.ts` carries no `workflowIrPin` key at all.
+
+Refusals are a closed nine-code vocabulary — `paused`, `operator-closed`, `auto-merge-off`,
+`terminal-lane`, `live-session`, `workflow-unresolvable`, `premise-not-held`, `clear-budget-exhausted`,
+`race-lost` — and each is byte-identical for a given card, so one query answers "why is this card still
+parked". `race-lost` is the one code with no dedupe key, because that premise cannot survive a repeated
+check. `workflow-unresolvable` is the fail-closed arm and the one not to "simplify": the premise is resolved
+by `resolveWorkflowDriftGraph`, which mirrors the graph runner's own selection -> definition ->
+`parseWorkflowIr` chain instead of `resolveWorkflowIrForTask`, precisely because the latter degrades to the
+project default graph when a workflow cannot be read. The default graph has no custom workflow's `merge`
+node, so a degraded read would call a live pin stale and null live resume state.
+
+Metadata is a closed set, and deliberately a DIFFERENT closed set per event name, so a reader can tell the
+two apart from the row alone: the clear carries
+`{ taskId, column, pinClass, outcome, clearCount }` with `outcome` one of `stale-pin-and-badge-cleared` or
+`badge-cleared-pin-kept` (a pin the fresh graph still resolves is resume state, not drift: only the badge
+clears), while the refusal carries `{ taskId, column, code }` and NO `outcome` key at all. A refusal needs no
+outcome field — its event name is the refusal, and an `outcome: "withheld"` alongside a `code` would state
+the same fact twice and invite a reader to expect a complementary `"applied"` value that does not exist.
+`clearCount` is the register's value INCLUDING this clear, which is what makes "how many of the three has
+this card used?" answerable from the row. Emission is the FN-9175 bounded seam, so an absent, throwing,
+rejecting, hanging, or late-settling sink cannot alter, delay, or abort a clear — behaviorally covered for
+all five modes rather than inspected. The pin hash, the node id, the IR hash, the refusal sentence, and any
+error text are deliberately absent: the sentence is already on the card, and a decision read from prose is
+the defect being removed.
+
+What makes the clear safe is that it is re-proved per card against the live row and written through
+`updateTaskAtomic` fenced on the signature that admitted it, so a card re-parked, re-pinned, paused,
+operator-closed, or switched to human merge in the interval between the two phases keeps its bytes. The
+canonical liveness triple (`activeSessionRegistry` path, `executingTaskLock`, `isTaskActive`) is the same
+one FN-8492 uses.
+
+The per-card clear register — `MAX_WORKFLOW_DRIFT_PARK_CLEARS` inside `WORKFLOW_DRIFT_PARK_CLEAR_WINDOW_MS`,
+held at key level in `sourceMetadata` — is deliberately invisible to run-audit and deliberately NOT reset by
+operator Retry. The register bounds automatic clears; Retry clears the badge, which is the unit being
+bounded, so resetting per keystroke would make the bound one clear per press and restore the re-drift spin
+it exists to stop. That the register is not an audit fact is not an oversight: it is the same rule that
+keeps the refusal sentence off the rows, and the operator reads the episode from the card's History line,
+which the sweep also writes.
+
 ### Declined review remediation narration (RUFU-351)
 
 `task:review-remediation-declined` records the refusal to schedule a fix round for a failed pre-merge review gate. Before it existed the refusal was an `executorLog` line and nothing else, so a card could sit in review for days — holding its branch, worktree, and file-scope lease — while its History tab still read the reviewer's old `REVISE` sentence as though a round were coming. Metadata is the closed set `taskId`, `column`, `code`, `gate`, `scannedCount`; `code` is one of `operator-task-hold`, `checkout-unavailable`, `revision-budget-zero-or-invalid`, `revision-budget-exhausted`, `producer-refused`, `skipped-without-narration`, `recovery-threw`. `target` and `taskId` are the declined card, `agentId` is the synthetic `self-healing`, and `runId` is synthetic (`review-remediation-declined:<taskId>`) because no agent run refused anything — the sweep did. The decline sentence, reviewer findings, gate prose, and error text never enter the row; the sentence lives on the card's History line, which is the surface an operator actually reads. Emission is the FN-9175 bounded seam, and the card-log write is attempted first and fails soft: an unwritable History must not cost the operator the audit row, and must not abort the pass for the remaining candidates.

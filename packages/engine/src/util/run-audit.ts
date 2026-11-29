@@ -1380,6 +1380,27 @@ export type DatabaseMutationType =
   */
   | "task:reconcile-terminal-branch-conflict-park"
   /*
+  FNXC:WorkflowDriftPark 2026-11-29-18:19 (RUFU-1252):
+  `reconcileWorkflowDriftParks` owns the card the engine itself parked for a workflow-definition change.
+  The refusal claimed "Stale IR pin cleared" while `workflowIrPin` stayed on the row, so both recovery
+  consumers refused it and no lane could discharge the badge - the delivery block was the `failed`
+  marker, not any review verdict. This pair makes the named owner's decision queryable.
+
+  The `-park` row is written for an ACCEPTED clear only: `taskId`, `column`, the fixed `outcome`
+  (`stale-pin-and-badge-cleared` | `badge-cleared-pin-kept`), the fixed `pinClass`
+  (`absent` | `stale` | `live`) and the window `clearCount`. The `-no-action` companion is written once
+  per withheld candidate and carries `taskId`, `column`, the closed `code`, and `clearCount`.
+
+  Deliberately absent from both: the refusal sentence, the pin content hash, any node or column id, the
+  workflow id, and every piece of task prose. A node id would be the drift this card removes - the
+  premise is re-derived from a fresh graph read, and a row that recorded the prose instead of the
+  measurement could not tell a cleared premise from a guessed one. Deliberately outside the curated
+  delivery-pipeline catalogue, documented as prose in `docs/run-audit.md`, which
+  `run-audit-catalogue.test.ts` locks table-for-table.
+  */
+  | "task:reconcile-workflow-drift-park"
+  | "task:reconcile-workflow-drift-park-no-action"
+  /*
   FNXC:UnclaimedGraphWork 2026-11-17-01:05 (RUFU-1050):
   `reconcileUnclaimedGraphWork` owns the card whose graph row is claimable in principle and claimed by no
   one in fact. The row records WHICH shape was found and WHICH authority took the hand-off, because the

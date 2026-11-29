@@ -56,6 +56,7 @@ Stages that cannot satisfy all three must either (a) tighten predicate to requir
 | recoverApprovedTriageTasks | 6706 | triage planning specified stale | `APPROVED_TRIAGE_RECOVERY_GRACE_MS` | planning idle + valid PROMPT.md | recoverApprovedTriageTask callback | FORWARD | keep | n/a | n/a |
 | recoverStarvedRefinementTriageTasks | 6827 | refinement planning stale | `STARVED_REFINEMENT_RECOVERY_GRACE_MS` | no progress idle | requeue/annotation in triage | RECONCILE-ONLY | keep | n/a | n/a |
 | recoverOrphanedPlanningTasks | 6940 | planning-status tasks drifted | `APPROVED_TRIAGE_RECOVERY_GRACE_MS` | planning drift + inactive | clear planning status | RECONCILE-ONLY | keep | n/a | n/a |
+| reconcileWorkflowDriftParks | (see RUFU-1252) | `status:'failed'` + a `Workflow drift park:` badge | bounded per-card register (`MAX_WORKFLOW_DRIFT_PARK_CLEARS` in a `WORKFLOW_DRIFT_PARK_CLEAR_WINDOW_MS` window) | fresh `getTask` re-read + graph resolved through `resolveWorkflowDriftGraph` + canonical liveness triple + `updateTaskAtomic` fenced on the live signature | clear badge; null the pin only when the graph proves it unreachable; reset `mergeRetries` | RECONCILE-ONLY (in place) | keep | n/a - performs no column move, no pause, no status write beyond clearing its own refusal | n/a |
 
 ## Per-stage rationale
 ### FN-8924 — retain age-based interrupted-merge recovery
@@ -63,6 +64,28 @@ Stages that cannot satisfy all three must either (a) tighten predicate to requir
 - **Concrete counter-evidence:** the required replacement clock, `getLastMergerAgentActivityMs(taskId)`, reads entries written by the merger itself. The merge body's `log()` helper in `packages/engine/src/merge/merger-ai.ts` appends a task `logEntry` and a `"merger"` agent log together (lines 1317–1321; duplicated by the workspace helper at 1869–1873). These diagnostic writes are intentionally best-effort/unfenced, so an abandoned or superseded merge body can refresh both `updatedAt` and the proposed attributed clock. Merger-recency is therefore not an orphan-proof, task-scoped clock and cannot satisfy FN-8924's adoption bias.
 - The process-global active-merge-start clock is not an alternative: `measureActiveMergeSilenceMs()` falls back to `getActiveMergeStartedAtMs()` only for the owner path, where `isActiveMergeWedged()` first proves task identity. It has no task parameter and can belong to another merge. No durable cross-process merge-ownership claim or lease exists; the remaining pending/task-active/session/lock signals are in-process only, leaving the same cross-process blind spot that the retained age gate already has.
 - Consequently, the owner arm and all mutation-time recovery behavior remain unchanged. The proposed two-phase re-proof and routing-input divergence design is not adopted without a sound admission clock; changing sibling stale-status, deadlock, or dashboard Retry definitions would create unsupported divergent semantics. The regression test pins this contract: a fresh-`updatedAt`, unowned merge-active task is not recovered even if an older merger log would satisfy the rejected quiet-window proposal.
+
+### reconcileWorkflowDriftParks (RUFU-1252)
+- **Clears a badge; moves nothing.** The sweep writes `{ status: null, error: null }` plus - only when a
+  freshly resolved graph proves the stored pin unreachable - the three `workflowIrPin*` fields and
+  `mergeRetries: 0`. No `moveTask`, no `handoffTaskToReview`, no `paused` write, no lease release, so it
+  authorizes no backward move and needs none of the triple-proof machinery. It is listed here because the
+  audit's contract is that every sweep's disposition is stated, not because it relocates a card.
+- **Why it exists at all.** The drift park's sentence promised "Stale IR pin cleared" while the arm writing
+  the park never nulled `workflowIrPin`, and both recovery consumers key on that field. The producer is now
+  fixed, but the already-parked population could not be rescued by fixing the producer alone, and no named
+  lane could discharge the badge: the unrun-gate arm refuses a non-null pin, `detectDrift()`'s own clear is
+  re-written by `pinNodeEntry()` on the next columned node in the same run, and `manual-retry-reset.ts`
+  carries no pin key. This sweep is that named owner.
+- **Fail-closed on the pin, aggressive about the badge.** The pin is nulled only on a `stale` verdict from
+  core's `classifyWorkflowDriftPin` over a graph resolved by `resolveWorkflowDriftGraph` (the graph runner's
+  own selection -> definition -> parse chain). An unreadable graph refuses the whole pass
+  (`workflow-unresolvable`): `resolveWorkflowIrForTask` degrades to the project default graph, which does
+  not contain a custom workflow's nodes, and classifying on it would null a live pin. A `live` pin keeps its
+  fields and only the badge clears.
+- **Register survives operator Retry on purpose.** The bound counts automatic clears. Retry clears the badge,
+  which is the unit being bounded, so resetting the register per keystroke would make the bound one clear per
+  press and restore the spin the bound exists to stop.
 
 ### FN-217 removal
 

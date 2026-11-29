@@ -77,6 +77,9 @@ import {
   buildAutoPauseClearPatch,
   buildManualRetryResetPatch,
   buildManualRetryResetPatchIfCurrent,
+  isWorkflowDriftParkError,
+  resolveWorkflowDriftGraph,
+  workflowDriftRetryPinClear,
   buildStrandedGateRetryPatch,
   buildPlanningStrandedRetryPatch,
   describePlanningStrandedRetryAdmission,
@@ -4575,7 +4578,27 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
 
       const autoPauseClearPatch = buildAutoPauseClearPatch(task);
       const clearedDeadlockAutoPause = Object.keys(autoPauseClearPatch).length > 0;
-      const retryLogSuffix = clearedDeadlockAutoPause ? ", cleared deadlock auto-pause" : "";
+      /*
+      FNXC:WorkflowDriftPark 2026-11-29-22:15 (RUFU-1252):
+      The board's Retry button is the surface a human actually presses, so it is the one place the refusal's
+      promise must be true above all others. Clearing `status`/`error` and leaving the pin behind re-fires
+      `detectDrift()` on the next entry, which is the operator pressing the door and getting the same sentence
+      back. The verdict comes from core's `resolveWorkflowDriftGraph` - the graph runner's own selection ->
+      definition -> parse chain, shared with the recovery sweep and both CLI surfaces - and NOT from
+      `resolveWorkflowIrForTask`, which degrades to the project default graph and would call a custom
+      workflow's live pin stale. An unreadable graph yields `{}` and leaves the card to the sweep.
+      */
+      const driftRetryPinClear = workflowDriftRetryPinClear(
+        task,
+        isWorkflowDriftParkError(task.error)
+          ? await resolveWorkflowDriftGraph(scopedStore, req.params.id).catch(() => undefined)
+          : undefined,
+      );
+      const retryLogSuffix = clearedDeadlockAutoPause
+        ? ", cleared deadlock auto-pause"
+        : Object.keys(driftRetryPinClear).length > 0
+          ? ", cleared the stale workflow pin the drift park named"
+          : "";
       const applyRetryReset = async (patch: Parameters<typeof scopedStore.updateTask>[1]) => {
         let applied = false;
         const updated = await scopedStore.updateTaskAtomic(req.params.id, (live) => {
@@ -4685,6 +4708,7 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
             status: null,
             error: null,
             ...autoPauseClearPatch,
+            ...driftRetryPinClear,
             ...buildManualRetryResetPatch(),
           });
           await scopedStore.logEntry(
@@ -4702,6 +4726,7 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
           status: null,
           error: null,
           ...autoPauseClearPatch,
+          ...driftRetryPinClear,
           ...buildManualRetryResetPatch({ resetMergeRetries: true }),
         });
         await scopedStore.logEntry(req.params.id, `Retry requested from dashboard (in-review merge retry, mergeRetries reset${retryLogSuffix})`);

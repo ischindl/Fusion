@@ -24,11 +24,21 @@ under test (FN-5893 posture — the loop, not just the field clear):
       with the drift reason — not the misleading `failedNode: 'unknown'`
       terminal sink — without re-emitting the reconcile audit and while
       preserving worktree/branch/step progress.
+
+FNXC:WorkflowDriftPark 2026-11-29-18:19 (RUFU-1252):
+(e) proved the clear happens, but the clear was UNDONE inside the same run: the merger's next
+columned node entry re-authored the pin through `pinNodeEntry()`, and both recovery consumers read
+`workflowIrPin`. So the park arm now lands the clear itself, in the same write as its `error`/`status`,
+and the class sentence is imported from the core contract module rather than re-typed. Pinned here:
+  (h) a re-park on a row already carrying the drift class lands the PIN CLEAR ALONE — the fence still
+      refuses to rewrite another lane's badge, but it no longer leaves the field the sentence claims
+      cleared sitting on the row;
+  (i) a foreign refusal class plus a pin-free row gets no write at all.
 */
 import { describe, expect, it, vi } from "vitest";
 import "@fusion/core"; // registers built-in traits into the shared registry
 import type { TaskDetail, WorkflowIr } from "@fusion/core";
-import { computeWorkflowIrPin, hashWorkflowIr } from "@fusion/core";
+import { computeWorkflowIrPin, hashWorkflowIr, WORKFLOW_DRIFT_PARK_MESSAGE } from "@fusion/core";
 
 import "./executor-test-helpers.js";
 import { TaskExecutor } from "../executor.js";
@@ -351,6 +361,26 @@ describe("KTD-3 drift park self-correction (stuck-loop fix, PR #2342)", () => {
     expect(task.error).not.toContain("failed at node 'unknown'");
     expect(task.error).not.toContain("Workflow graph terminated with failure");
 
+    /*
+    FNXC:WorkflowDriftPark 2026-11-29-18:19 (RUFU-1252):
+    The park's own sentence claims "Stale IR pin cleared", so the row must be PIN-FREE by the time that
+    sentence lands. Before this the arm wrote only `error`/`status` while `pinNodeEntry()` had already
+    re-authored the pin in the same run, which made both recovery consumers (`isRecoverableUnrunGatePark`,
+    every retry surface) refuse forever on a card whose History said otherwise.
+    */
+    expect(task.workflowIrPin).toBeNull();
+    expect(task.workflowIrPinNodeId).toBeNull();
+    expect(task.workflowIrPinColumnId).toBeNull();
+    const pinClearingCall = store.updateTask.mock.calls.find(
+      (call) => (call[1] as { status?: unknown }).status === "failed",
+    );
+    expect(pinClearingCall).toBeDefined();
+    expect(pinClearingCall?.[1]).toMatchObject({
+      workflowIrPin: null,
+      workflowIrPinNodeId: null,
+      workflowIrPinColumnId: null,
+    });
+
     // Worktree/branch/step progress preserved for the requeue.
     expect(task.worktree).toBe("/tmp/fusion-fn-drift");
     expect(task.branch).toBe("fusion/fn-drift");
@@ -368,5 +398,109 @@ describe("KTD-3 drift park self-correction (stuck-loop fix, PR #2342)", () => {
         (call) => (call[0] as { mutationType?: string })?.mutationType === "task:reconcile-workflow-drift",
       ),
     ).toHaveLength(0);
+  });
+
+  /*
+  FNXC:WorkflowDriftPark 2026-11-29-18:19 (RUFU-1252):
+  The re-park half. The arm's `live.status == null && live.error == null` fence exists to keep this run
+  from overwriting ANOTHER lane's durable disposition, and that protection must stay. But when the error
+  that survives the fence is the SAME drift class and the row still carries a pin, refusing to write left
+  the card permanently undischargeable - the sentence repeats while the field every consumer reads is
+  non-null. The pin clear alone is therefore allowed through the fence; the badge is not touched.
+  */
+  it("(h) re-parks a card already carrying the drift class by clearing the surviving pin, without rewriting another lane's badge", async () => {
+    resetExecutorMocks();
+    const store = createMockStore();
+    const task = {
+      id: "FN-DRIFT-REPARK",
+      title: "Drift re-park",
+      description: "Second drift exit on a row already parked by the first",
+      column: "in-review",
+      dependencies: [],
+      steps: [],
+      currentStep: 0,
+      log: [],
+      branch: "fusion/fn-drift-repark",
+      baseBranch: "main",
+      worktree: "/tmp/fusion-fn-drift-repark",
+      status: "failed",
+      error: WORKFLOW_DRIFT_PARK_MESSAGE,
+      // The measured RUFU-1093 shape: the merger run re-pinned `merge`, and the column half is ''.
+      workflowIrPin: "b77735ca:127390",
+      workflowIrPinNodeId: "merge",
+      workflowIrPinColumnId: "",
+      paused: false,
+      userPaused: false,
+      createdAt: "2026-11-29T00:00:00.000Z",
+      updatedAt: "2026-11-29T00:00:00.000Z",
+    } as unknown as TaskDetail;
+    store.getTask.mockResolvedValue(task);
+    store.updateTask.mockImplementation(async (_id: string, patch: Partial<TaskDetail>) => Object.assign(task, patch));
+    store.recordRunAuditEvent = vi.fn().mockResolvedValue(undefined);
+    const executor = new TaskExecutor(store, "/tmp/test");
+
+    await (executor as any).handleGraphFailure(task, {
+      disposition: "failed",
+      outcome: "failure",
+      visitedNodeIds: [],
+      context: { [WORKFLOW_DRIFT_PARK_CONTEXT_KEY]: true },
+    });
+
+    // The pin that keeps re-firing the guard is gone, so the next run cannot drift on it again.
+    expect(task.workflowIrPin).toBeNull();
+    expect(task.workflowIrPinNodeId).toBeNull();
+    expect(task.workflowIrPinColumnId).toBeNull();
+    // The pre-existing badge is left exactly as the fence intends - no rewrite, no deepening.
+    expect(task.status).toBe("failed");
+    expect(task.error).toBe(WORKFLOW_DRIFT_PARK_MESSAGE);
+    // No patch writes status/error on this path, and none touches checkout progress.
+    for (const call of store.updateTask.mock.calls) {
+      const patch = (call[1] ?? {}) as Record<string, unknown>;
+      expect(patch).not.toHaveProperty("status");
+      expect(patch).not.toHaveProperty("error");
+      for (const key of ["worktree", "branch", "steps"] as const) {
+        expect(patch).not.toHaveProperty(key);
+      }
+    }
+  });
+
+  it("(i) leaves a foreign lane's badge AND a pin-free row completely alone", async () => {
+    resetExecutorMocks();
+    const store = createMockStore();
+    const task = {
+      id: "FN-DRIFT-FOREIGN",
+      title: "Drift under a foreign badge",
+      description: "Another lane owns this row's disposition",
+      column: "in-review",
+      dependencies: [],
+      steps: [],
+      currentStep: 0,
+      log: [],
+      branch: "fusion/fn-drift-foreign",
+      baseBranch: "main",
+      worktree: "/tmp/fusion-fn-drift-foreign",
+      status: "failed",
+      // A DIFFERENT refusal class: this arm must not write at all.
+      error: "task has enabled pre-merge workflow steps that never ran",
+      paused: false,
+      userPaused: false,
+      createdAt: "2026-11-29T00:00:00.000Z",
+      updatedAt: "2026-11-29T00:00:00.000Z",
+    } as unknown as TaskDetail;
+    store.getTask.mockResolvedValue(task);
+    store.updateTask.mockImplementation(async (_id: string, patch: Partial<TaskDetail>) => Object.assign(task, patch));
+    store.recordRunAuditEvent = vi.fn().mockResolvedValue(undefined);
+    const executor = new TaskExecutor(store, "/tmp/test");
+
+    await (executor as any).handleGraphFailure(task, {
+      disposition: "failed",
+      outcome: "failure",
+      visitedNodeIds: [],
+      context: { [WORKFLOW_DRIFT_PARK_CONTEXT_KEY]: true },
+    });
+
+    expect(store.updateTask).not.toHaveBeenCalled();
+    expect(task.status).toBe("failed");
+    expect(task.error).toBe("task has enabled pre-merge workflow steps that never ran");
   });
 });

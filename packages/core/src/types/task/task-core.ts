@@ -1646,6 +1646,58 @@ export interface StallParkReleaseEpisode {
   lastParkAt: string;
 }
 
+/*
+FNXC:WorkflowDriftPark 2026-11-29-18:19 (RUFU-1252):
+The per-card clear register for the drift-park recovery owner sweep, keyed here beside the other episode
+registers for the reason RUFU-246 / 273 / 393 / 395 / 877 each established: no new `tasks` column, and
+key-level writes through `sourceMetadataPatch` so every other provenance key survives.
+
+Why the register exists at all: a workflow author who saves a graph back and forth between two shapes
+re-creates the drift premise on every dispatch, so the card parks, is discharged, parks again, forever,
+and each cycle looks like a fresh recovery success while burning a real graph run. RUFU-395's
+branch-conflict episode is the precedent for bounding the PASS'S OWN WRITES rather than the card's
+lifecycle counters, and exhaustion routes to the operator instead of spinning.
+
+The unit is CLEARS, not parks: the pass's only write is a clear, and the count answers "how many times
+has this lane already discharged this card's badge in one window".
+
+Deliberately NOT in `buildManualRetryResetPatch`, unlike the branch-conflict and deterministic-spec
+registers. Those two are cleared on Retry because their owner re-reads the surviving count and would
+re-author the same park, which makes the Retry a no-op. That argument does not hold here: the card's
+`failed` badge is cleared by every Retry surface whatever this key says, so an operator Retry is fully
+effective with the register standing. Clearing it would hand the flip-flop its budget back one Retry at
+a time, which is the outcome the bound exists to prevent.
+*/
+export const WORKFLOW_DRIFT_PARK_CLEAR_METADATA_KEY = "workflowDriftParkClear" as const;
+
+/**
+ * How many automatic discharges one card may receive per window before the recovery owner refuses and
+ * names the operator door. Three: two clears already prove the premise keeps coming back, and the third
+ * is the last free attempt before a human has to look at the workflow definition.
+ */
+export const MAX_WORKFLOW_DRIFT_PARK_CLEARS = 3;
+
+/** The window the clear budget is counted over. A weekly workflow edit earns a fresh budget; an author
+ *  saving the same two graphs back and forth inside a day does not. */
+export const WORKFLOW_DRIFT_PARK_CLEAR_WINDOW_MS = 24 * 60 * 60 * 1_000;
+
+/**
+ * One card's drift-park discharge episode (RUFU-1252). Counts and ISO instants only — never the refusal
+ * sentence, never the pin hash, never a node id: all three stay on the card's History line, where an
+ * operator reads them. Absent, `null`, or malformed means "no clears recorded", which ADMITS; inventing
+ * a freeze from an unreadable register is the failure mode RUFU-343 / RUFU-386 / RUFU-504 fight.
+ */
+export interface WorkflowDriftParkClearEpisode {
+  /** Clears accepted inside the current window (1-based; the first clear writes 1). */
+  clearCount: number;
+  /** ISO instant of the first clear of this window. Age derives from this, never `updatedAt` (RUFU-350's lesson: naming a card bumps the shared row clock). */
+  firstAt: string;
+  /** ISO instant of the most recent accepted clear. Also the window anchor: an episode older than {@link WORKFLOW_DRIFT_PARK_CLEAR_WINDOW_MS} is expired. */
+  lastAt: string;
+  /** Which pin verdict the last accepted clear landed, so an operator can tell "a dead pin was cleared" from "only the stale badge was cleared". */
+  lastPinClass: "absent" | "stale" | "live";
+}
+
 /** One cross-project handoff pointer record (see the FNXC block above). */
 export interface TaskHandoffPointer {
   /** Registry id of the project the pointer references. */
@@ -1703,6 +1755,12 @@ export interface TaskSource {
    *   `in-review-stall-deadlock` park at the bound; the first release of a streak always happens, and
    *   operator Retry nulls the key. Written only by the stall disposition, in the same fenced statement
    *   that authors the park.
+   * - drift-park discharge register (RUFU-1252): `workflowDriftParkClear`
+   *   ({@link WorkflowDriftParkClearEpisode}, nullable) counts how many times the drift-park recovery
+   *   owner has cleared this card's badge inside one window, which is the sole bound on a workflow
+   *   definition whose author keeps re-creating the drift premise. Unlike the other registers it
+   *   deliberately SURVIVES operator Retry — the badge is what Retry clears, and handing the budget back
+   *   per Retry would restore the spin the bound exists to stop.
    * - workspace-teardown stall register (RUFU-537): `workspaceWorktreeTeardownStall`
    *   ({@link TaskWorkspaceTeardownStallRegister}, nullable) counts consecutive teardown passes over one
    *   named path of one named repository that measured the same refusal, ONE EPISODE PER REPOSITORY. It is

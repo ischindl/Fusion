@@ -3261,7 +3261,28 @@ export default function kbExtension(pi: ExtensionAPI) {
 
       const autoPauseClearPatch = buildAutoPauseClearPatch(task);
       const clearedDeadlockAutoPause = Object.keys(autoPauseClearPatch).length > 0;
-      const retryLogSuffix = clearedDeadlockAutoPause ? ", cleared deadlock auto-pause" : "";
+      /*
+      FNXC:WorkflowDriftPark 2026-11-29-21:10 (RUFU-1252):
+      The same stale-pin clear `fn task retry` now lands, through the same core authority, because these two
+      surfaces are the only retries an agent or a terminal reaches and both own just a TaskStore. A drifted
+      card cleared of its badge but not of its pin re-parks itself on the next dispatch, so the operator
+      presses the door the refusal names and gets the same sentence back; and a Retry that answers differently
+      on the two surfaces is the #2728 defect class this file's own header comments count. An unreadable graph
+      yields `{}` - fail-closed, leaving the card to the recovery sweep - and `retryIr` from
+      `resolveWorkflowIrForTask` is deliberately NOT the graph consulted, because its degradation to the
+      project default would call a custom workflow's live pin stale.
+      */
+      const driftRetryPinClear = fusionCore.workflowDriftRetryPinClear(
+        task,
+        fusionCore.isWorkflowDriftParkError(task.error)
+          ? await fusionCore.resolveWorkflowDriftGraph(store, params.id).catch(() => undefined)
+          : undefined,
+      );
+      const retryLogSuffix = clearedDeadlockAutoPause
+        ? ", cleared deadlock auto-pause"
+        : Object.keys(driftRetryPinClear).length > 0
+          ? ", cleared the stale workflow pin the drift park named"
+          : "";
       const applyRetryReset = async (patch: Parameters<typeof store.updateTask>[1]) => {
         if (typeof store.updateTaskAtomic !== "function") {
           return store.updateTask(params.id, patch);
@@ -3356,6 +3377,7 @@ export default function kbExtension(pi: ExtensionAPI) {
             status: null,
             error: null,
             ...autoPauseClearPatch,
+            ...driftRetryPinClear,
             ...buildManualRetryResetPatch(),
           });
           await store.logEntry(
@@ -3388,6 +3410,7 @@ export default function kbExtension(pi: ExtensionAPI) {
           status: null,
           error: null,
           ...autoPauseClearPatch,
+          ...driftRetryPinClear,
           ...buildManualRetryResetPatch({ resetMergeRetries: true }),
         });
         await store.logEntry(params.id, `Retry requested via Fusion extension (in-review merge retry, mergeRetries reset${retryLogSuffix})`);

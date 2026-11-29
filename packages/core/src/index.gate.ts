@@ -1523,6 +1523,32 @@ export {
   planTaskColumnRestart,
 } from "./tasks/task-column-restart.js";
 /*
+FNXC:WorkflowDriftPark 2026-11-29-18:19 (RUFU-1252):
+Mirrored from the main barrel on purpose: the gate lane builds `@fusion/core` from `index.gate.ts`, so an
+export that exists only in the main barrel resolves to `undefined` here (the U3 `classifyReviewLease`
+shape). The drift-park recovery owner runs in the engine's gate-covered lanes and must resolve its own
+refusal contract, not re-derive it from prose.
+*/
+export {
+  WORKFLOW_DRIFT_PARK_PREFIX,
+  WORKFLOW_DRIFT_STALE_PIN_CLAUSE,
+  WORKFLOW_DRIFT_PARK_MESSAGE,
+  isWorkflowDriftParkError,
+  workflowDriftPinFromRow,
+  classifyWorkflowDriftPin,
+  resolveWorkflowDriftGraph,
+  workflowDriftRetryPinClear,
+  type WorkflowDriftGraphStore,
+  type WorkflowDriftPinClass,
+  readWorkflowDriftParkClearEpisode,
+  workflowDriftParkClearBudgetExhausted,
+  buildWorkflowDriftParkClearPatch,
+  MAX_WORKFLOW_DRIFT_PARK_CLEARS,
+  WORKFLOW_DRIFT_PARK_CLEAR_METADATA_KEY,
+  WORKFLOW_DRIFT_PARK_CLEAR_WINDOW_MS,
+  type WorkflowDriftParkClearEpisode,
+} from "./tasks/workflow-drift-park.js";
+/*
 FNXC:ApprovalDestroyingRetry 2026-11-14-01:35 (RUFU-599 reproduction 4):
 Mirrored from the main barrel on purpose: the gate lane builds `@fusion/core` from `index.gate.ts`, so an
 export that exists only in the main barrel resolves to `undefined` there (the U3 `classifyReviewLease`

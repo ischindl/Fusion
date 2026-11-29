@@ -8,7 +8,7 @@ Import union for this line: ours adds `isFollowUpTask`, `resolveWorkflowIrForTas
 but the merged body has no call site, so keeping them would be dead references. Engine side keeps ours
 (`admitTaskToWip`/`isFirstPlanningToWipAdmission`/`planTaskWorktreePath`) and `SelfHealingManager`, which both lines need.
 */
-import { TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, isOperatorClosureDisposition, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation } from "@fusion/core";
+import { TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, isOperatorClosureDisposition, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation } from "@fusion/core";
 import { isFailedNoVerdictPreMergeReviewResult, admitTaskToWip, isFirstPlanningToWipAdmission, isInReviewMissingWorktreeSessionStartFailure, planTaskWorktreePath, runAiMerge, landWorkspaceTask, withWorkspaceMergeDispatchLease, clearOwnedMergeStamp, reconcileUnownedStaleMergeStamp, SelfHealingManager, resolveIntegrationBranch, resolveProjectNamespace, readLandedRefVanishedVerdict, type LandedRefVanishedOutcome, type LandedRefVerdictRead, type PreMergeGateApprovalDetail } from "@fusion/engine";
 /*
 FNXC:SpecLockGuard 2026-11-19-10:15 (RUFU-535): `fn task lock-census` reads through the SAME three core
@@ -2560,9 +2560,30 @@ export async function runTaskRetry(id: string, projectName?: string) {
     const retryIr = await resolveWorkflowIrForTask(context.store, id).catch(() => undefined);
     const resolvedReviewColumns = retryIr === undefined ? [] : resolveReviewColumns(retryIr);
     const retryReviewColumns = new Set(resolvedReviewColumns.length > 0 ? resolvedReviewColumns : ["in-review"]);
+    /*
+    FNXC:WorkflowDriftPark 2026-11-29-21:00 (RUFU-1252):
+    A drift-parked card that gets Retry's `status: null` / `error: null` and keeps its pin re-parks itself on
+    the next dispatch, so the operator presses the door the refusal named and the card answers with the same
+    sentence. Retry therefore clears the pin too - but ONLY on the strength of a graph resolved by
+    `resolveWorkflowDriftGraph`, the same authority the recovery sweep uses. `retryIr` directly above is NOT
+    that read: `resolveWorkflowIrForTask` deliberately degrades to the project default graph when a card's
+    own workflow cannot be read, and the default graph does not contain a custom workflow's nodes, so
+    classifying against it would null a live pin on an unreadable premise. `{}` for an unreadable graph is
+    the fail-closed answer: the recovery sweep still owns that card.
+    */
+    const driftRetryPinClear = workflowDriftRetryPinClear(
+      task,
+      isWorkflowDriftParkError(task.error)
+        ? await resolveWorkflowDriftGraph(context.store, id).catch(() => undefined)
+        : undefined,
+    );
     const autoPauseClearPatch = buildAutoPauseClearPatch(task);
     const clearedDeadlockAutoPause = Object.keys(autoPauseClearPatch).length > 0;
-    const retryLogSuffix = clearedDeadlockAutoPause ? ", cleared deadlock auto-pause" : "";
+    const retryLogSuffix = clearedDeadlockAutoPause
+      ? ", cleared deadlock auto-pause"
+      : Object.keys(driftRetryPinClear).length > 0
+        ? ", cleared the stale workflow pin the drift park named"
+        : "";
     const applyRetryReset = async (patch: Parameters<typeof context.store.updateTask>[1]) => {
       if (typeof context.store.updateTaskAtomic !== "function") {
         return context.store.updateTask(id, patch);
@@ -2832,6 +2853,7 @@ export async function runTaskRetry(id: string, projectName?: string) {
           status: null,
           error: null,
           ...autoPauseClearPatch,
+          ...driftRetryPinClear,
           ...buildManualRetryResetPatch({ resetMergeRetries: isDeadlockAutoPauseRecovery }),
         }));
         await retryBoardCall(context, id, "log entry", () => context.store.logEntry(
@@ -2851,6 +2873,7 @@ export async function runTaskRetry(id: string, projectName?: string) {
         status: null,
         error: null,
         ...autoPauseClearPatch,
+        ...driftRetryPinClear,
         ...buildManualRetryResetPatch({ resetMergeRetries: true }),
       }));
       await retryBoardCall(context, id, "log entry", () => context.store.logEntry(id, `Retry requested from CLI (in-review merge retry, mergeRetries reset${retryLogSuffix})`));

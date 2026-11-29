@@ -3139,6 +3139,56 @@ When a tracked task transitions into its workflow's Complete column, Fusion clos
 
 The GitHub tracking state listener now attaches to every registered project store (including projects registered after startup), and each store gets a one-time asynchronous startup reconciliation sweep. That sweep scans bounded done tasks with tracking enabled and closes any linked GitHub issue still open, so missed/momentary failures are caught up without blocking server boot. Its separate deleted-task pass never writes task activity: selected rows are read-only, and unchanged degraded diagnostics are emitted only once per store signature so idle sweeps remain quiet. Source-imported GitHub issues can also be auto-closed when `githubCloseSourceIssueOnDone === true`: `GitHubSourceIssueCloseService` listens for `task:moved` transitions into `done` and closes open `task.sourceIssue` links, while `GitHubTrackingReconciler.reconcileSourceIssues` performs a parallel startup sweep over done tasks with GitHub source metadata to close any source issues still open.
 
+#### Workflow drift-park stale pin invariant (RUFU-1252)
+
+A refusal that names its own remedy in its sentence must land that remedy in the same write, or the
+sentence becomes a second, false contract that every recovery consumer reads as satisfied. The
+`Workflow drift park:` badge is the measured case, and the invariant it now enforces has three arms.
+
+**Arm 1 — one name, owned by the producer.** The class lives in
+`packages/core/src/tasks/workflow-drift-park.ts`: `WORKFLOW_DRIFT_PARK_MESSAGE` (the sentence, moved
+byte-identical from the producer, punctuation included), `isWorkflowDriftParkError()` (the only
+matcher), `workflowDriftPinFromRow()`, `classifyWorkflowDriftPin()`, and the clear-register helpers.
+Before this, the class existed as two hand-typed spellings — the producer's sentence and a
+`startsWith("Workflow drift park:")` + `includes("Stale IR pin cleared")` pair in the merger's recovery
+arm — and a card that outlived the disagreement was invisible to lint, typecheck, build and the gate.
+Two repo-wide guards keep it from re-forking: the literal may appear as CODE (comments stripped) in
+exactly one non-test file, and the predicate's consumer set is an explicit allow-list rather than a
+negation.
+
+**Arm 2 — the sentence is true at write time.** The drift arm of `handle-graph-failure.ts` nulls
+`workflowIrPin`, `workflowIrPinNodeId` and `workflowIrPinColumnId` in the same `updateTask` that writes
+the badge, and re-parks clear a surviving pin without rewriting another lane's disposition. This was not
+cosmetic: `detectDrift()` already cleared the pin, but `validateNodeEntry()`'s `pinNodeEntry()` rewrote
+it on the next columned node entered in the same run, so the clear happened and was un-done inside one
+dispatch. Both consumers key on the field, never on the prose, so a lie in prose is a card that cannot
+be discharged.
+
+**Arm 3 — a named owner for the population that already exists.** `reconcileWorkflowDriftParks()`
+(startup recovery + steady-state task-recovery maintenance) is that owner, because fixing the producer
+cannot rescue the ~777 live cards already pinned to a node their workflow no longer has. It clears
+`status`/`error` in place; nulls the three pin fields and resets `mergeRetries` only when a freshly
+resolved graph proves the pin unreachable; and refuses everything else through a closed nine-code
+vocabulary, each refusal byte-identical and one deduped `task:reconcile-workflow-drift-park-no-action`
+row per `(card, code)`. It performs no column move, no pause, and no lease release.
+
+Three rules bind the arms together and are the parts a future editor is most likely to break:
+
+- **One graph-resolution authority.** `resolveWorkflowDriftGraph()` mirrors the graph runner's own
+  selection -> builtin/custom definition -> `parseWorkflowIr` chain, and is deliberately NOT
+  `resolveWorkflowIrForTask`. The latter degrades to the project DEFAULT graph when a card's workflow
+  cannot be read — correct behavior everywhere else, fatal here, because the default graph does not
+  contain a custom workflow's `merge` node and would classify a live pin `stale` on an unreadable
+  premise. Every one of the runner's four own refusals returns `undefined`, and every consumer refuses
+  rather than guessing. The sweep and both CLI retry surfaces call the same function, so they cannot
+  answer "is this pin reachable?" from two different graphs.
+- **A `live` pin is never nulled by an automatic lane.** A pin the current graph still resolves is
+  resume state, not drift. Only the badge clears for it.
+- **The per-card clear register survives operator Retry, on purpose.** The register bounds automatic
+  clears (`MAX_WORKFLOW_DRIFT_PARK_CLEARS` within `WORKFLOW_DRIFT_PARK_CLEAR_WINDOW_MS`). Retry clears
+  the badge, which is the unit being bounded; resetting the register per keystroke would make the bound
+  one clear per press and restore the re-drift spin it exists to stop.
+
 ### Worktree model
 - Each active task runs in an isolated, task-ID-named worktree under `.worktrees/<lowercased-task-id>`.
 - Executor creates branches like `fusion/{task-id}` (`executor.ts`).

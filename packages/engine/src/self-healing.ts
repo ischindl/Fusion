@@ -91,6 +91,24 @@ import { PRE_MERGE_STEPS_NOT_RUN_BLOCKER, loadWorkspaceConfig, type TaskMoveLane
    * row and a refusal can never disagree about what the reason was. */
   describeDefaultBranchLandingRefusal,
   DASHBOARD_USER_ID,
+  /*
+  FNXC:WorkflowDriftPark 2026-11-29-21:45 (RUFU-1252):
+  The drift-park refusal contract is imported, never restated. The producer's sentence, the class
+  predicate, the graph resolution, and the pin classifier all come from `@fusion/core`'s
+  `tasks/workflow-drift-park`, so the named owner and the retry surfaces cannot disagree about which card
+  this is - which is the whole defect this card removes. The graph arrives through
+  `resolveWorkflowDriftGraph` and NOT `resolveWorkflowIrForTask`: the latter degrades to the default graph
+  instead of reporting that the card's own workflow was unreadable, and a degraded graph would clear a pin
+  that is merely unreadable (AC5 violation).
+  */
+  resolveWorkflowDriftGraph,
+  isWorkflowDriftParkError,
+  classifyWorkflowDriftPin,
+  readWorkflowDriftParkClearEpisode,
+  workflowDriftParkClearBudgetExhausted,
+  buildWorkflowDriftParkClearPatch,
+  MAX_WORKFLOW_DRIFT_PARK_CLEARS,
+  isOperatorClosureDisposition,
   isTaskParkedAgainstRediscovery,
   isTaskLogWriteRefusal,
   hasNonTerminalSteps,
@@ -3805,6 +3823,16 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       `globalPause || enginePaused`), which is why the body carries no pause gate of its own.
       */
       { name: "reconcile-terminal-branch-conflict-parks", fn: () => this.reconcileTerminalBranchConflictParks().then(() => undefined) },
+      /*
+      FNXC:WorkflowDriftPark 2026-11-29-19:35 (RUFU-1252):
+      The drift park's named owner, registered at startup because the whole population this card exists
+      for was created by earlier builds and can never die on its own: the refusal re-fires from the
+      `workflowIrPin` the run itself re-authored, so an undispatched card stays `failed` across every
+      restart with no lane willing to touch it. Like the terminal-branch-conflict pass above it is
+      in-place-only — no `column`, no pause, no handoff — and it reads the workflow graph and the pause
+      shape, so it carries no ordering dependency inside this list.
+      */
+      { name: "reconcile-workflow-drift-parks", fn: () => this.reconcileWorkflowDriftParks().then(() => undefined) },
       /* RUFU-702: re-prove already-`done` delivery claims at startup too — a card finalized by an older
        * build on a branch-ref advance is the exact population this census exists for, and it must be named
        * the moment the engine comes up rather than on the first maintenance tick. */
@@ -5501,6 +5529,16 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           shape only; no ordering dependency inside this batch.
           */
           { name: "reconcile-terminal-branch-conflict-parks", fn: () => this.reconcileTerminalBranchConflictParks() },
+          /*
+          FNXC:WorkflowDriftPark 2026-11-29-19:35 (RUFU-1252):
+          Steady-state twin of the startup registration. A drift park is authored mid-dispatch, not at
+          boot, and its premise dies when somebody edits or re-selects the workflow — an event with no
+          hook and no restart attached to it. The boot pass alone would therefore hold a card whose
+          workflow was repaired hours ago until the next deploy. Same two contracts as the startup entry:
+          the premise is re-derived from a fresh graph read rather than from the stored sentence, and the
+          clear is in place, so no card is ever moved backward and no review verdict is touched.
+          */
+          { name: "reconcile-workflow-drift-parks", fn: () => this.reconcileWorkflowDriftParks() },
           /*
           FNXC:UnclaimedGraphWork 2026-11-17-01:05 (RUFU-1050):
           Steady-state twin of the startup registration. A row can become unclaimed entirely between
@@ -13387,6 +13425,284 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       log.error(`reconcileTerminalBranchConflictParks failed: ${error instanceof Error ? error.message : String(error)}`);
       return 0;
     }
+  }
+
+  /*
+  FNXC:WorkflowDriftPark 2026-11-29-19:35 (RUFU-1252): NAMED RECOVERY OWNER FOR THE DRIFT PARK.
+
+  WHY THIS SWEEP EXISTS. `Workflow drift park:` tells the reader "Stale IR pin cleared - requeue the
+  task", and for months that sentence was false in a way that made it undischargeable. `detectDrift()`
+  did clear the pin, but `validateNodeEntry`'s `pinNodeEntry()` re-authored it the moment any later node
+  with a column was entered in the SAME run - the merger's `merge` node on RUFU-1093, whose pin was
+  `b77735ca:127390` / node `merge` while its `code-review` row sat APPROVED. Both consumers of that
+  sentence key on `workflowIrPin`: `isRecoverableUnrunGatePark()` admits the class only under a null pin,
+  and no retry-patch builder nulls it. So the card refused every merge with `task is marked 'failed':
+  Workflow drift park: ...`, its own named door refused it, and the only exit left was a manual write to
+  `workflow_ir_pin` - which is precisely the AGENTS.md shape this repo forbids: a refusal whose recovery
+  owner consumes a different fact than the producer writes.
+
+  WHY A NEW OWNER AND NOT A WIDENED PREDICATE. The existing unrun-gate arm in
+  `recoverMergeableReviewTasks()` additionally requires `getTaskMergeBlocker()` to equal
+  `PRE_MERGE_STEPS_NOT_RUN_BLOCKER`. A card whose `plan-review` and `code-review` rows BOTH approved has
+  no unrun gate at all - its blocker is the blocking-status arm's `task is marked 'failed': <sentence>` -
+  so no relaxation of the pin clause could ever discharge the measured card. The class needed its own
+  owner, and this is it.
+
+  THE PREMISE IS RE-DERIVED, NEVER READ FROM PROSE. The pass resolves the workflow through the SAME
+  selection -> builtin/custom definition -> `parseWorkflowIr` chain `WorkflowGraphTaskRunRunner.run()`
+  will use on the next dispatch (and deliberately NOT `resolveWorkflowIrForTask`, which degrades to the
+  default graph instead of reporting a failure), then classifies the pin with the graph runner's own
+  `detectWorkflowDrift`. A pin whose node or column the current graph no longer knows is unreachable by
+  construction - no future traversal can enter it, so its only remaining effect is to re-fire the drift
+  guard forever - and is cleared together with the stale badge in one fenced `updateTaskAtomic`. A pin
+  the current graph still resolves is `live` and is left byte-identical (operator AC5); only the badge
+  goes. `resolveWorkflowIrForTaskWithProvenance` is not used here because a graph that degrades to the
+  default would answer "that node does not exist" about a card whose own workflow was merely
+  unreadable, and clearing a live pin on that evidence would be the AC5 violation this pass exists to
+  prevent.
+
+  LIFECYCLE CONTAINMENT: this pass writes `status`/`error` (and a proven-stale pin) IN PLACE or nothing.
+  No `column`, no `paused`, no backward move, no handoff, no verdict - the same containment
+  `reconcileTerminalBranchConflictParks()` observes for its own in-place clear.
+  */
+  /*
+  FNXC:WorkflowDriftPark 2026-11-29-20:55 (RUFU-1252):
+  The premise has ONE resolution authority - core's `resolveWorkflowDriftGraph`, the same call both CLI
+  retry surfaces make - so the sweep and a Retry can never answer "is this pin reachable?" from two
+  different graphs. Its four refusals are the graph runner's own four refusals, each returning `undefined`,
+  which this pass reports as `workflow-unresolvable`: a card the runner will not run a graph on is a card
+  whose pin cannot be called unreachable.
+  */
+  private async resolveWorkflowGraphForDrift(task: Task): Promise<WorkflowIr | undefined> {
+    return resolveWorkflowDriftGraph(this.store, task.id);
+  }
+
+  /** One deduped `-no-action` record per `(card, refusal code)`, the RUFU-356 memo shape: a sustained
+   *  refusal stays countable without becoming one row per maintenance pass. */
+  private async emitDriftParkNoAction(
+    task: Pick<Task, "id" | "column">,
+    code: string,
+  ): Promise<void> {
+    const key = `${task.id}:${code}`;
+    if (this.driftParkNoActionAudited.has(key)) return;
+    this.driftParkNoActionAudited.add(key);
+    await emitBoundedRunAudit(this.store, {
+      agentId: "self-healing",
+      runId: generateSyntheticRunId("reconcile-workflow-drift-parks", task.id),
+      taskId: task.id,
+      domain: "database",
+      mutationType: "task:reconcile-workflow-drift-park-no-action" as DatabaseMutationType,
+      target: task.id,
+      // ids / the lane / one fixed code. Never the refusal sentence, the pin hash, or a node id.
+      metadata: { taskId: task.id, column: task.column, code },
+    }, { log });
+  }
+
+  private driftParkNoActionAudited = new Set<string>();
+
+  /**
+   * The canonical liveness triple this repo already standardises (`isWorkspaceTaskLive`, the FN-8492
+   * triple, `sessionDead`): an active registered worktree path, the process-wide `executingTaskLock`, or
+   * an `isTaskActive` answer. A card answering live on ANY leg is running, and its run is exactly what
+   * can re-write the pin after a clear.
+   */
+  private driftParkLiveSessionHeld(task: Task): boolean {
+    const livePaths = activeSessionRegistry.pathsForTask(task.id).filter((path) => activeSessionRegistry.isPathActive(path));
+    return livePaths.length > 0
+      || executingTaskLock.has(task.id)
+      || this.options.isTaskActive?.(task.id) === true;
+  }
+
+  async reconcileWorkflowDriftParks(): Promise<number> {
+    try {
+      const settings = await this.store.getSettings();
+      if (settings.globalPause || settings.enginePaused) return 0;
+
+      /*
+      Lanes come from the role vocabulary, never a literal column id, so a renamed or custom board is
+      reached rather than missed. A complete-role lane is skipped: a card already terminal has no
+      delivery left for this pass to unblock, and clearing its badge would rewrite a settled row.
+      */
+      const terminalColumns = await resolveProjectColumnsForRoles(this.store, TERMINAL_ROLES);
+
+      /*
+      DISCOVERY AND MUTATION ARE SEPARATE PHASES, the `reconcileTerminalBranchConflictParks()` discipline
+      rather than the paged-mutate shape: the first pass after this ships clears every drifted card on the
+      board at once (RUFU-1093's own board measured 777 live cards pinned on a `merge` node), and
+      `updateTask` bumps `updatedAt` unconditionally - the column a paged read commonly orders by - so a
+      write mid-paging would shift the window and silently skip rows.
+      */
+      const pageSize = 500;
+      const candidateIds: string[] = [];
+      const seen = new Set<string>();
+      for (let offset = 0; ; ) {
+        const page = await this.store.listTasks({ slim: true, excludeLog: true, limit: pageSize, offset });
+        for (const task of page) {
+          if (seen.has(task.id)) continue;
+          seen.add(task.id);
+          // Page-cheap pre-filter of the badge shape; candidacy is re-derived from a fresh read.
+          if (task.status !== "failed") continue;
+          if (!isWorkflowDriftParkError(task.error)) continue;
+          candidateIds.push(task.id);
+        }
+        if (page.length < pageSize) break;
+        offset += page.length;
+      }
+      if (candidateIds.length === 0) return 0;
+
+      let cleared = 0;
+      for (const candidateId of candidateIds) {
+        const fresh = await this.store.getTask(candidateId);
+        if (!fresh) continue;
+        // Every refusal below leaves the row byte-identical, records at most one deduped `-no-action`
+        // row, and writes no History line: an automatic lane that cannot prove its premise says nothing.
+        if (fresh.userPaused === true || fresh.paused === true) {
+          await this.emitDriftParkNoAction(fresh, "paused");
+          continue;
+        }
+        if (isTaskParkedAgainstRediscovery(fresh) || isOperatorClosureDisposition(fresh)) {
+          await this.emitDriftParkNoAction(fresh, "operator-closed");
+          continue;
+        }
+        /*
+        The human-merge terminal contract (FN-5147) is a TWO-predicate fact, and the sweep reads both, the
+        way every other review-lane pass here does: `allowsAutoMergeProcessing` answers whether a lane may
+        process the card at all (a manual open PR, or project Off without the card's own opt-in), while
+        `resolveEffectiveAutoMerge` answers whether the card itself promised a human will merge it. Reading
+        only the first would let an automatic lane clear the badge of an `autoMerge: false` card - the exact
+        population FN-5147 declares terminal-until-merged.
+        */
+        if (!allowsAutoMergeProcessing(fresh, settings) || resolveEffectiveAutoMerge(fresh, settings) !== true) {
+          await this.emitDriftParkNoAction(fresh, "auto-merge-off");
+          continue;
+        }
+        if (terminalColumns.has(fresh.column)) {
+          await this.emitDriftParkNoAction(fresh, "terminal-lane");
+          continue;
+        }
+        /*
+        The canonical liveness triple. A graph run in flight is the ONE shape that can re-write the pin
+        after this pass clears it (`pinNodeEntry()` on its next columned node), so acting against one
+        would reproduce the exact lie this card removes.
+        */
+        if (this.driftParkLiveSessionHeld(fresh)) {
+          await this.emitDriftParkNoAction(fresh, "live-session");
+          continue;
+        }
+        /*
+        A WORKSPACE card is a candidate, not a refusal: unlike the branch-conflict sweep, whose premise
+        needs a git probe against a member repository, this premise is proven entirely from the store - a
+        workflow read and a pin classification - so the lane that cannot address the sub-repo is not a
+        reason to withhold.
+        */
+        const ir = await this.resolveWorkflowGraphForDrift(fresh);
+        if (!ir) {
+          await this.emitDriftParkNoAction(fresh, "workflow-unresolvable");
+          continue;
+        }
+        if (!isWorkflowDriftParkError(fresh.error) || fresh.status !== "failed") {
+          await this.emitDriftParkNoAction(fresh, "premise-not-held");
+          continue;
+        }
+        const pinClass = classifyWorkflowDriftPin(ir, fresh);
+        const clearEpisode = readWorkflowDriftParkClearEpisode(fresh.sourceMetadata);
+        if (workflowDriftParkClearBudgetExhausted(clearEpisode, Date.now())) {
+          /*
+          The operator door, named. Three clears inside the window means the resolved workflow keeps
+          re-creating the drift premise between dispatches, which is a workflow-definition problem and not
+          something an automatic lane may keep repairing; RUFU-485's lesson is that a bounded refusal with
+          no visible sentence is indistinguishable from a card nobody owns.
+          */
+          await this.emitDriftParkNoAction(fresh, "clear-budget-exhausted");
+          await this.logDriftParkSentence(fresh.id,
+            `[workflow-drift-park] Withheld: this card's badge has already been cleared ${MAX_WORKFLOW_DRIFT_PARK_CLEARS} times in the last day for the same drift refusal, so the workflow it resolves keeps re-creating the premise. Automatic repair stopped; edit or re-select the workflow definition, or Retry the card to have it re-resolve.`);
+          continue;
+        }
+
+        const nowIso = new Date().toISOString();
+        let clearedApplied = false;
+        /*
+        FENCED CLEAR. The mutation re-derives the whole candidate signature from the LIVE row - the class,
+        the badge, the pause shape, the operator fence, the auto-merge consent, and the pin fields as this
+        pass measured them - so a card that was re-parked, re-pinned, paused, or had its workflow
+        re-selected between the read and this transaction keeps its state and this pass says nothing.
+        */
+        await this.store.updateTaskAtomic(fresh.id, (live) => {
+          if (!isWorkflowDriftParkError(live.error) || live.status !== "failed") return null;
+          if (live.userPaused === true || live.paused === true) return null;
+          if (isTaskParkedAgainstRediscovery(live) || isOperatorClosureDisposition(live)) return null;
+          if (!allowsAutoMergeProcessing(live, settings) || resolveEffectiveAutoMerge(live, settings) !== true) return null;
+          if (classifyWorkflowDriftPin(ir, live) !== pinClass) return null;
+          const patch: Record<string, unknown> = { status: null, error: null };
+          if (pinClass === "stale") {
+            Object.assign(patch, {
+              workflowIrPin: null,
+              workflowIrPinNodeId: null,
+              workflowIrPinColumnId: null,
+              // The drift badge is not a merge failure, so it must not consume the merge budget.
+              mergeRetries: 0,
+            });
+          }
+          Object.assign(patch, buildWorkflowDriftParkClearPatch(clearEpisode, pinClass, nowIso));
+          clearedApplied = true;
+          return patch;
+        }).catch((error: unknown) => {
+          log.warn(`reconcileWorkflowDriftParks: clear failed for ${fresh.id}: ${error instanceof Error ? error.message : String(error)}`);
+          clearedApplied = false;
+        });
+        if (!clearedApplied) {
+          await this.emitDriftParkNoAction(fresh, "race-lost");
+          continue;
+        }
+
+        cleared += 1;
+        await this.logDriftParkSentence(fresh.id, pinClass === "stale"
+          ? `[workflow-drift-park] Cleared: the pinned workflow node no longer exists in the definition this card now resolves to, so the drift park could only ever re-fire itself. The stale pin and the failed badge were cleared together; the card's column, review verdicts, branch, and commits were left untouched.`
+          : `[workflow-drift-park] Cleared: the failed badge came from a drift park whose premise no longer holds against the workflow definition this card now resolves to. The badge was removed and the pin was left exactly as it was, because the current definition still reaches it; the card's column, review verdicts, branch, and commits were left untouched.`);
+        await emitBoundedRunAudit(this.store, {
+          agentId: "self-healing",
+          runId: generateSyntheticRunId("reconcile-workflow-drift-parks", fresh.id),
+          taskId: fresh.id,
+          domain: "database",
+          mutationType: "task:reconcile-workflow-drift-park" as DatabaseMutationType,
+          target: fresh.id,
+          /*
+          ids / the lane / fixed enums / one count. Never the refusal sentence, never the pin content hash,
+          never a node id - the sentence is on the card, and a hash or node id in a row would let a future
+          reader mistake a recorded measurement for the graph it came from.
+          */
+          metadata: {
+            taskId: fresh.id,
+            column: fresh.column,
+            pinClass,
+            outcome: pinClass === "stale" ? "stale-pin-and-badge-cleared" : "badge-cleared-pin-kept",
+            clearCount: (clearEpisode?.clearCount ?? 0) + 1,
+          },
+        }, { log });
+      }
+      if (cleared > 0) log.log(`Discharged ${cleared} workflow drift park(s) whose premise a freshly resolved workflow graph no longer supports`);
+      return cleared;
+    } catch (error) {
+      log.error(`reconcileWorkflowDriftParks failed: ${error instanceof Error ? error.message : String(error)}`);
+      return 0;
+    }
+  }
+
+  /** One card History sentence per published record. Run-audit has no board surface, so a repair that
+   *  exists only there reads as a card nobody acted on. Deduped per window through `logEntryOnce` with
+   *  the `logEntry` fallback the worktree-pointer seam already uses. */
+  private async logDriftParkSentence(taskId: string, sentence: string): Promise<void> {
+    const bucket = Math.floor(Date.now() / WEDGE_RENOTIFY_COOLDOWN_MS);
+    const dedupeKey = `workflow-drift-park:${taskId}:w${bucket}`;
+    if (typeof this.store.logEntryOnce === "function") {
+      await this.store.logEntryOnce(taskId, {
+        action: sentence,
+        dedupeKey,
+        windowMs: WEDGE_RENOTIFY_COOLDOWN_MS,
+      }).catch(() => undefined);
+      return;
+    }
+    await this.store.logEntry(taskId, sentence).catch(() => undefined);
   }
 
   /**

@@ -25,6 +25,8 @@ import {
   resolveWorkflowIrForTask,
   resolvePreMergeGateForTask,
   TransitionRejectionError,
+  WORKFLOW_DRIFT_PARK_MESSAGE,
+  isWorkflowDriftParkError,
 } from "@fusion/core";
 import {
   BRANCH_WRITE_PROVENANCE_FAILURE_VALUE,
@@ -454,11 +456,39 @@ export async function handleGraphFailure(
       design work, not a release line added here.
       */
       if (result.context?.[WORKFLOW_DRIFT_PARK_CONTEXT_KEY] === true) {
-        const driftMessage = "Workflow drift park: the workflow definition changed under this run (pinned node/column no longer in the current IR). Stale IR pin cleared — requeue the task to re-resolve the current workflow and continue.";
-        executorLog.warn(`${task.id}: ${driftMessage}`);
-        await deps.store.logEntry(task.id, driftMessage, undefined, deps.getRunContextFor(task.id));
+        /*
+        FNXC:WorkflowDriftPark 2026-11-29-18:19 (RUFU-1252):
+        The park's sentence ASSERTS "Stale IR pin cleared", and until now that claim was false at the
+        moment it was written: `detectDrift()` did clear the pin, but `validateNodeEntry`'s
+        `pinNodeEntry()` re-wrote it the moment any later node with a column was entered in the SAME run
+        (the merger's `merge` node on RUFU-1093). Both recovery consumers key on `workflowIrPin`, so the
+        card became permanently undischargeable while its History line promised the opposite. The fix is
+        honesty at the write, not a rewording: the sentence is imported from the core contract module
+        (one spelling for producer and matcher) and the three pin fields are nulled in the SAME
+        `updateTask` that writes `error`/`status`, so the row the sentence describes exists the instant
+        the sentence reaches the card.
+
+        The fence that protects another lane's disposition is NOT widened: a live row that already
+        carries some other lane's `status`/`error` still gets no status write from this arm. But when
+        that surviving error IS this same drift class and a pin field is still on the row, the pin clear
+        lands alone - a re-park repeating the sentence while leaving the pin in place is exactly the
+        undischargeable shape, and clearing the pin contradicts no other lane's verdict.
+        */
+        const runContext = deps.getRunContextFor(task.id);
+        executorLog.warn(`${task.id}: ${WORKFLOW_DRIFT_PARK_MESSAGE}`);
+        await deps.store.logEntry(task.id, WORKFLOW_DRIFT_PARK_MESSAGE, undefined, runContext);
+        const stalePinClear = { workflowIrPin: null, workflowIrPinNodeId: null, workflowIrPinColumnId: null } as const;
+        // Truthiness, not `!= null`: an empty-string column is the same fact as no column at all
+        // (`serialization.ts` reads it back as undefined), so it must not trigger a write of its own.
+        const rowStillCarriesPin = Boolean(live.workflowIrPin || live.workflowIrPinNodeId || live.workflowIrPinColumnId);
         if (live.status == null && live.error == null) {
-          await deps.store.updateTask(task.id, { error: driftMessage, status: "failed" }, deps.getRunContextFor(task.id));
+          await deps.store.updateTask(task.id, {
+            error: WORKFLOW_DRIFT_PARK_MESSAGE,
+            status: "failed",
+            ...stalePinClear,
+          }, runContext);
+        } else if (rowStillCarriesPin && isWorkflowDriftParkError(live.error)) {
+          await deps.store.updateTask(task.id, { ...stalePinClear }, runContext);
         }
         await deps.persistTokenUsage(task.id);
         return;

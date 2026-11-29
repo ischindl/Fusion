@@ -74,6 +74,9 @@ import {
   evaluatePreMergeAdmissionDecision,
   resolvePreMergeGateForTask,
   buildManualRetryResetPatch,
+  isWorkflowDriftParkError,
+  resolveWorkflowDriftGraph,
+  workflowDriftRetryPinClear,
   getRequiredPostMergeEvidenceDecision,
   getRequiredPostMergeEvidenceBlocker,
   collectLaneReferencedProviderIds,
@@ -1504,9 +1507,32 @@ export class ProjectEngine {
           || current.paused !== task.paused
           || current.userPaused !== task.userPaused) return null;
         outcome = "reset";
+        /*
+        FNXC:WorkflowDriftPark 2026-11-29-22:25 (RUFU-1252):
+        The chat tool's Retry reaches this write through `resetInReviewMergeRetry`, so it is the fifth surface
+        a drift-parked card can be retried from (dashboard route, `fn task retry`, `fn_task_retry`, chat tool,
+        plus the recovery sweep) and the only one that mutates inside `updateTaskAtomic`. It therefore classifies
+        the pin against `current` - the row the transaction just re-read - rather than the stale `task` the
+        caller handed in, and still asks core's `resolveWorkflowDriftGraph` for the graph, so no surface can
+        answer the pin question from the degraded default graph. Clearing `status`/`error` alone re-fires
+        `detectDrift()` on the next entry and the card re-parks itself with the sentence that promises the clear
+        it just received.
+        */
         return {
           status: null,
           error: null,
+          /*
+          The graph is read only for a card that actually carries the drift badge. `workflowDriftRetryPinClear`
+          would discard the answer for any other class anyway, and an unnecessary two-read lookup does not
+          belong inside an `updateTaskAtomic` transaction, whose window is the one place this engine is not
+          willing to add latency on someone else's behalf.
+          */
+          ...workflowDriftRetryPinClear(
+            current,
+            isWorkflowDriftParkError(current.error)
+              ? await resolveWorkflowDriftGraph(store, task.id).catch(() => undefined)
+              : undefined,
+          ),
           ...buildManualRetryResetPatch({ resetMergeRetries: true }),
         };
       });

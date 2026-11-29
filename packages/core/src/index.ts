@@ -1952,6 +1952,32 @@ export {
   planTaskColumnRestart,
 } from "./tasks/task-column-restart.js";
 /*
+FNXC:WorkflowDriftPark 2026-11-29-18:19 (RUFU-1252):
+The single owner-side home of the `Workflow drift park:` refusal class. Exported from BOTH barrels: the
+`engine-core` gate project resolves `@fusion/core` through `index.gate.ts`, so an export that exists only
+in the main barrel resolves to `undefined` there (the U3 `classifyReviewLease` shape), and the lanes that
+need this class - the merger's recovery arm and the self-healing sweep - both run under that gate build.
+*/
+export {
+  WORKFLOW_DRIFT_PARK_PREFIX,
+  WORKFLOW_DRIFT_STALE_PIN_CLAUSE,
+  WORKFLOW_DRIFT_PARK_MESSAGE,
+  isWorkflowDriftParkError,
+  workflowDriftPinFromRow,
+  classifyWorkflowDriftPin,
+  resolveWorkflowDriftGraph,
+  workflowDriftRetryPinClear,
+  type WorkflowDriftGraphStore,
+  type WorkflowDriftPinClass,
+  readWorkflowDriftParkClearEpisode,
+  workflowDriftParkClearBudgetExhausted,
+  buildWorkflowDriftParkClearPatch,
+  MAX_WORKFLOW_DRIFT_PARK_CLEARS,
+  WORKFLOW_DRIFT_PARK_CLEAR_METADATA_KEY,
+  WORKFLOW_DRIFT_PARK_CLEAR_WINDOW_MS,
+  type WorkflowDriftParkClearEpisode,
+} from "./tasks/workflow-drift-park.js";
+/*
 FNXC:ApprovalDestroyingRetry 2026-11-14-01:35 (RUFU-599 reproduction 4):
 Exported from both barrels: the gate lane builds `@fusion/core` from `index.gate.ts`, and an export that only
 exists in the main barrel resolves to `undefined` there (the U3 `classifyReviewLease` shape). The refusal is
