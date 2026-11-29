@@ -1952,7 +1952,16 @@ export {
   PLAN_RECOVERY_BACKOFF_STALL_REASON,
   PLAN_NO_ADMISSION_STALL_REASON,
   RECOVERABLE_WORK_STALL_REASON,
+  /*
+  FNXC:UnownedQueuedMarker 2026-11-26-19:48 (RUFU-892): mirrored in the GATE barrel too, for the reason
+  RUFU-547 states for any shared name. The badge authority and the engine's marker-clearing pass ask the
+  same question — "does this queued marker name who must clear it?" — and a gate slice that could not
+  import it would restate the receipt table and drift from the badge it is supposed to explain.
+  */
+  hasQueuedWaitReceipt,
+  isStallStatusOwnedByWriter,
 } from "./tasks/task-stall-reason.js";
+export type { QueuedReceiptFacts } from "./tasks/task-stall-reason.js";
 export type { TaskStallReason, TaskStallReasonCode, StallableTask, TaskStallReasonContext, PlanAdmissionStallObservation, HoldReleaseStarvationObservation } from "./tasks/task-stall-reason.js";
 export {
   readWipAdmissionStallEpisode,

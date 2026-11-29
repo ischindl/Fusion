@@ -1426,6 +1426,27 @@ export type DatabaseMutationType =
   /** Deduped companion row for a fence park this pass examined and deliberately left alone. Same metadata. */
   | "task:reconcile-planning-fence-park-no-action"
   /*
+  FNXC:UnownedQueuedMarker 2026-11-26-19:48 (RUFU-892):
+  `reconcileUnownedQueuedMarkers` owns the planning-lane card stranded on `status: "queued"` that names no
+  clearer. The marker is written by six scheduler sites and three dispatch gates; four of those sites stamp it
+  with neither `blockedBy` nor `overlapBlockedBy`, and the only code that clears that shape fires on the
+  BLOCKER'S movement — so a marker written with no blocker named has no clearing authority, and the reported
+  card carried one for 42 days with an approved spec behind it. Mirrored from `@fusion/core`'s
+  `RunAuditMutationType` (the mutation is authored in the engine lane, the pair is one contract).
+
+  Metadata is the same closed set for both rows: { taskId, column, code, outcome, ageMs, thresholdMs } —
+  `code` from `marker-cleared | not-aged | off-planning-lane | receipted | pending-overlap-wait |
+  dependency-waiting | workspace-card | executing | recovery-scheduled | triage-claimed | capacity-refused |
+  raced | age-unmeasurable`, `outcome` from `cleared | no-action`. The ownership codes after
+  `pending-overlap-wait` are what let one query answer "why is this card still queued": each names the lane
+  still holding it. `ageMs`/`thresholdMs` are measured before the pass's own write, never after (RUFU-350).
+  The refusal sentence, the branch, the worktree path, and any error text never enter the row — they belong to
+  the card's History line, which is the surface an operator can act on.
+  */
+  | "task:reconcile-unowned-queued-marker"
+  /** Deduped per (card, refusal reason) companion row for a candidate this pass deliberately left standing. Same metadata. */
+  | "task:reconcile-unowned-queued-marker-no-action"
+  /*
   FNXC:AcquisitionConflictRevalidation 2026-11-01-13:46 (RUFU-356):
   The stale-worktree-acquisition-conflict sweep re-derives a terminally failed card's conflict from
   LIVE git and releases it in place when the premise is provably gone. Metadata is a closed set of

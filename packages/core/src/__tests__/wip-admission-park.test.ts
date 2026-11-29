@@ -825,6 +825,72 @@ describe("the withheld reservation names its gate on the chip", () => {
     );
     expect(stall).toBeUndefined();
   });
+
+  /*
+  FNXC:UnownedQueuedMarker 2026-11-26-19:48 (RUFU-892): the no-regression pin for the arm RUFU-1059 landed.
+  RUFU-892 routed this guard through core's shared `isStallStatusOwnedByWriter`, whose DEFAULT clause says a
+  `queued` marker naming a receipt is owned by the lane that wrote the receipt. This arm must not take that
+  default, because the episode it reads and the `queued` marker come from the SAME refusing gate: the
+  file-scope lease dispatch gate authors `overlapBlockedBy` and `status:"queued"` in one
+  `transitionQueuedEpisode` write, so RUFU-353's population — 159 refusals named through its WIP episode —
+  would have gone silently blind again the moment the receipt clause was applied here. The arm therefore
+  passes `queuedAuthoredByEpisodeWriter`, and this case is what proves the argument is load-bearing rather
+  than decorative: the sharpest receipt this file can build still renders.
+  */
+  it("renders for a queued card whose overlap receipt the same refusal authored (RUFU-1059 preserved)", async () => {
+    const episode = wipAdmissionStallWrite(undefined, observation({
+      code: "reservation-gate-refused", gate: "file-scope-lease", heldBy: ["RUFU-405"],
+    }), NOW - 2 * HOUR)!;
+    const stall = await deriveTaskStallReason(
+      makeTask({
+        status: "queued",
+        // The receipt the file-scope lease gate authors with the marker. `blockedBy` stays out on purpose:
+        // a live dependency edge is named LIVE by the derivation and outranks this arm for its own reason,
+        // which would test the dependency family instead of the author-exemption argument.
+        overlapBlockedBy: "RUFU-405",
+        sourceMetadata: { [WIP_ADMISSION_STALL_METADATA_KEY]: episode },
+      }),
+      ctx(),
+    );
+    expect(stall?.code).toBe("wip-admission-throttled");
+    expect(stall?.refusalGate).toBe("file-scope-lease");
+  });
+
+  /*
+  The other half of the same claim: the exemption is about the marker's AUTHOR, not about the row being
+  receiptless. A card whose `queued` predates any live refusal keeps its existing behavior — below the
+  escalation floor it stays silent — so widening the predicate cannot turn the WIP arm into an idle-card chip.
+  */
+  it.each(["planning", "failed", "needs-replan"] as const)(
+    "still defers to a %s status through the shared predicate",
+    async (status) => {
+      const episode = wipAdmissionStallWrite(undefined, observation({
+        code: "reservation-gate-refused", gate: "file-scope-lease",
+      }), NOW - 2 * HOUR)!;
+      const stall = await deriveTaskStallReason(
+        makeTask({ status, blockedBy: "RUFU-405", sourceMetadata: { [WIP_ADMISSION_STALL_METADATA_KEY]: episode } }),
+        ctx(),
+      );
+      expect(stall).toBeUndefined();
+    },
+  );
+
+  /*
+  The deliverable end state of RUFU-892 Step 2, as a code-construct guard: this arm must not keep a bare
+  non-empty-status bail next to the shared predicate, or the two authorities can disagree about `queued`
+  and the disagreement is invisible until a card renders no badge. Names a code construct, never a comment.
+  */
+  it("routes its status guard through the shared predicate rather than a bare non-empty-status bail", async () => {
+    const fs = await import("node:fs/promises");
+    const source = await fs.readFile(new URL("../tasks/task-stall-reason.ts", import.meta.url), "utf8");
+    const body = source.slice(
+      source.indexOf("function deriveWipAdmissionStall("),
+      source.indexOf("function derivePlanningAdmissionStall("),
+    );
+    expect(body).toContain("isStallStatusOwnedByWriter");
+    expect(body).not.toMatch(/task\.status\.length > 0/);
+    expect(body.length).toBeGreaterThan(0);
+  });
 });
 
 /*

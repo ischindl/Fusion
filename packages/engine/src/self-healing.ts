@@ -104,6 +104,23 @@ import { PRE_MERGE_STEPS_NOT_RUN_BLOCKER, loadWorkspaceConfig, type TaskMoveLane
   classifyCommitFreeWorkspaceDelivery,
   isPlanningLifecycleSessionLive,
   PLANNING_LIFECYCLE_RELEASE_AGE_FLOOR_MS,
+  /*
+  FNXC:UnownedQueuedMarker 2026-11-26-19:48 (RUFU-892): the receipt predicate is imported, not restated. The
+  badge and this pass answer one question — does this `queued` marker name who must clear it? — and the
+  engine reaches `@fusion/core` through the gate barrel in the `engine-core` merge-gate project, so the
+  symbol had to be mirrored there (RUFU-547's rule) or this import would bind `undefined` in the gate lane
+  and the filter below would throw at every pass.
+  */
+  hasQueuedWaitReceipt,
+  isStallStatusOwnedByWriter,
+  /*
+  FNXC:UnownedQueuedMarker 2026-11-26-22:30 (RUFU-892): the two episode readers and the release sweep's own
+  refresh floor, imported rather than restated: this pass refuses a card another lane stamped, so it must ask
+  the SAME reader that lane writes through — a hand-rolled `sourceMetadata.wipAdmissionStall` poke would
+  disagree with the reader's structural validation on a malformed row and clear a capacity-refused card.
+  */
+  readWipAdmissionStallEpisode,
+  WIP_ADMISSION_STALL_REFRESH_FLOOR_MS,
   type PlanningLifecycleHolder,
   RUN_AUDIT_RUN_ID_PROBE_INTERVAL_MS,
   RUN_AUDIT_RUN_ID_PROBE_WINDOW_MS,
@@ -2269,6 +2286,52 @@ export function resolvePreMergeGateApprovalDetail(
   };
 }
 
+/**
+ * FNXC:UnownedQueuedMarker 2026-11-26-19:48 (RUFU-892):
+ * The closed refusal vocabulary of the receiptless-`queued` owner pass. A code names either what a probe
+ * said or what a candidate gate said, so ONE query answers "why is this card still carrying the marker" —
+ * RUFU-356's shape, adopted because a refusal with no name is indistinguishable from a sweep that never
+ * ran. Every arm writes this union and no arm invents a sibling: a code coined at a call site cannot be
+ * counted across passes, which is the failure RUFU-898 names for the sweep-failure family.
+ */
+export type UnownedQueuedMarkerSweepCode =
+  /** The clear was accepted — the only code that means the marker is gone. */
+  | "marker-cleared"
+  /** The card has not yet sat untouched past its own column's staleness threshold. */
+  | "not-aged"
+  /** Its own workflow names no planning lane for this column, so planning never owns the card. */
+  | "off-planning-lane"
+  /** `blockedBy` or `overlapBlockedBy` names a predecessor; the dependency/overlap family owns that wait. */
+  | "receipted"
+  /** A durable overlap-wait episode is still pending; only its resolution may clear the marker. */
+  | "pending-overlap-wait"
+  /** A declared dependency is still unmet; the dependency family owns that card and already names it LIVE. */
+  | "dependency-waiting"
+  /** A workspace card: its per-repo legs belong to the workspace lane, and this pass reads no leg. */
+  | "workspace-card"
+  /** The executor holds the card right now, so the marker is a live dispatch state, not an abandonment. */
+  | "executing"
+  /** `nextRecoveryAt` is in the future: the recovery lane has already scheduled the next attempt. */
+  | "recovery-scheduled"
+  /** Triage's own planning-admission episode is inside its ownership floor — a live claim on the row. */
+  | "triage-claimed"
+  /** A WIP-admission episode is inside its refresh floor: the release sweep owns this crossing. */
+  | "capacity-refused"
+  /** The live row stopped being a receiptless `queued` between the snapshot read and the fenced write. */
+  | "raced"
+  /** The card's clocks could not be parsed, so no age claim was made (RUFU-144 / RUFU-350's rule). */
+  | "age-unmeasurable";
+
+/*
+FNXC:UnownedQueuedMarker 2026-11-26-19:48 (RUFU-892):
+The card-History sentence for an accepted clear. It names what happened and what it does NOT do, because the
+operator's reasonable fear about a card whose status was cleared under them is that its work was thrown away
+— RUFU-538 is the exemplar, and it kept 12 of 13 completed steps, its branch and its worktree precisely
+because a marker clear writes nothing but the marker. Plain product language, no paths and no symbols.
+*/
+const UNOWNED_QUEUED_MARKER_HISTORY_SENTENCE =
+  "Cleared a stuck 'queued' marker that named no blocker: nothing on the board was ever expected to remove it, so the card is offered for scheduling again. Its steps, branch and workspace were left untouched.";
+
 export class SelfHealingManager extends SelfHealingGitEvidence {
   /*
   FNXC:ChatRestartAutoContinue 2026-09-17-21:05:
@@ -2482,6 +2545,15 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   the row exists to answer, and a card whose refusal changes owner must announce the new owner.
   */
   private inertMergeNodeNoActionAudited = new Set<string>();
+  /*
+  FNXC:UnownedQueuedMarker 2026-11-26-19:48 (RUFU-892):
+  `taskId:code` memo for `task:reconcile-unowned-queued-marker-no-action`, the shape RUFU-356 and RUFU-834
+  both hold. A card that stays receiptless-for-a-reason is reported once per refusal REASON, not once per
+  pass, while a card that starts refusing for a different reason still announces itself. The memo is
+  process-local and unbounded-by-design in the same way its two siblings are: the population it can name is
+  the set of cards carrying a `queued` marker, which is board-sized, not poll-sized.
+  */
+  private unownedQueuedMarkerNoActionAudited = new Set<string>();
   /*
   FNXC:PlanningLaneWorktreeIdentity 2026-11-18-18:25 (RUFU-893):
   One `-no-action` row plus one History line per `(card, refusal code)` for the planning-lane identity
@@ -3983,6 +4055,15 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       and writes no task field at all. The veto list lives in `reconcilePlanningLifecycleOrphanHolders`.
       */
       { name: "reconcile-planning-lifecycle-orphan-holders", fn: () => this.reconcilePlanningLifecycleOrphanHolders().then(() => undefined) },
+      /*
+      FNXC:UnownedQueuedMarker 2026-11-26-19:48 (RUFU-892):
+      A marker written without a receipt has waited an unbounded time by the time anyone notices, so the
+      repair is registered at startup as well as in maintenance — the same reason the planning-recovery
+      family above is. It shares `startupSurfacing()` with the planning-admission pass, so the two halves of
+      one class (the badge and the clear) read the SAME board snapshot rather than racing each other for a
+      second one.
+      */
+      { name: "reconcile-unowned-queued-markers", fn: () => this.reconcileUnownedQueuedMarkers(startupSurfacing()).then(() => undefined) },
       /*
       FNXC:ProgressOwningRecovery 2026-10-06-15:13:
       Run the detector after all specialized recovery owners have had one chance.
@@ -5581,6 +5662,19 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           // same reason as the sweep above — it belongs to task recovery, and batch 2 is the pass that is
           // skipped wholesale on global/engine pause, which is the right gate here.
           { name: "reconcile-planning-lifecycle-orphan-holders", fn: () => this.reconcilePlanningLifecycleOrphanHolders().then(() => undefined) },
+          /*
+          FNXC:UnownedQueuedMarker 2026-11-26-19:48 (RUFU-892):
+          BATCH 2 (`Task recovery`), and specifically NOT batch 1. Batch 1 is catalogued as housekeeping that
+          is safe to run while the board is paused; a pass that hands a card back to the dispatch pool is a
+          lifecycle writer and belongs with the planning-recovery family that already owns this lane
+          (`reconcile-principal-held-planning`, `reconcile-planning-fence-park`, RUFU-273, RUFU-470 — startup
+          list and batch 2, never batch 1). Batch 2 is additionally skipped wholesale on global/engine pause,
+          which is the correct gate for this write and the one the pass repeats internally through
+          `openSurfacingCycle`. Registered beside its naming twin and NOT merged with it: that pass is
+          detect-only naming written through one metadata key and performs no lifecycle write; this one
+          clears a status field. The partition is the same one RUFU-470 states for its own neighbour.
+          */
+          { name: "reconcile-unowned-queued-markers", fn: () => this.reconcileUnownedQueuedMarkers(maintenanceSurfacing()) },
           { name: "surface-db-corruption", fn: () => this.surfaceDbCorruption() },
           { name: "audit-no-commits-expected-candidates", fn: () => this.auditNoCommitsExpectedCandidates() },
         ];
@@ -21273,8 +21367,19 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
         operator's own statement says it must not be dispatched at all.
         */
         if (isTaskParkedAgainstRediscovery(task)) return false;
-        // A non-empty status is already a named state the board renders (awaiting-approval, failed, …).
-        if (typeof task.status === "string" && task.status !== "") return false;
+        /*
+        FNXC:UnownedQueuedMarker 2026-11-26-19:48 (RUFU-892):
+        This filter used to read the same one-line invariant as the badge's (`typeof task.status === "string"
+        && task.status !== ""`), and it dropped the reported card for exactly the reason the chip did: the
+        intake's exemplar carried `status: "queued"`, so the pass `return`ed false on it every sweep and the
+        class produced no History line, no audit row and no chip while the badge authority had nothing left
+        to say either. The filter now asks core's shared predicate rather than restating the rule, which is
+        what keeps the two authorities from disagreeing about whether a marker names its clearer — either
+        half of that disagreement is a card that shows a chip nobody repairs, or a repair that contradicts
+        a blank card face. The `blockedBy` guard below stays: a dependency edge is named LIVE by the
+        derivation and so outranks this family even when the marker carries no receipt of its own.
+        */
+        if (isStallStatusOwnedByWriter(task)) return false;
         // A live dependency edge is named LIVE by the derivation, so it is never an admission stall.
         if (typeof task.blockedBy === "string" && task.blockedBy.trim() !== "") return false;
         /*
@@ -22189,6 +22294,370 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       log.error(`Interrupted merge recovery failed: ${errorMessage}`);
       return 0;
     }
+  }
+
+  /*
+  FNXC:UnownedQueuedMarker 2026-11-26-19:48 (RUFU-892) — the clearing authority the class was missing.
+
+  THE GAP. `status: "queued"` is written by six scheduler sites and three executor dispatch gates. Three of
+  those gates hand back a receipt naming the predecessor (`dependency-dispatch-gate.ts:74` sets `blockedBy`;
+  `file-scope-lease-dispatch-gate.ts:228` sets `overlapBlockedBy`), and two scheduler sites write it into a
+  `transitionQueuedEpisode` call that names it too. Four scheduler sites stamp the bare pair
+  `{ status: "queued" }` with neither column (`scheduler.ts` mission-blocked, lease-recovery, and the two
+  concurrency-exhausted paths), and the ONLY code that clears that shape is `clearBlockedStatusOnly`, reached
+  from the dependency-unblock and overlap-resolution paths — i.e. the clear fires on the BLOCKER'S movement.
+  When no blocker was ever named there is nothing to move, so the marker has no clearing authority and no
+  claimant. That is the second half of the defect: RUFU-892's badge fix would have made a card SAY it was
+  stalled with nothing on the board able to unstick it.
+
+  WHY THIS PASS AND NOT A NEW STATUS CLASSIFIER. RUFU-700 owns teaching the lifecycle vocabulary which
+  parked statuses are terminal; its classifier has NOT landed (measured on c8d0aa90ac: no reference to it in
+  `packages/core/src` or `packages/engine/src`), so a card that grew its own status test would pre-empt it.
+  This pass therefore never enumerates statuses: it acts on exactly ONE value (`"queued"`) and delegates the
+  general question of "is this status owned" to core's `isStallStatusOwnedByWriter`, the same function the
+  badge reads. One question, one owner.
+
+  WHAT THE CLEAR IS. `status: null` through `updateTaskAtomic`, whose updater re-derives every admission
+  condition against the LIVE row, and which returns `{}` unless the status is `queued` or already null
+  (`clearBlockedStatusOnly`, scheduler.ts:1277). FN-8923's death — a completing blocker nulling the
+  `needs-replan` that was the card's only route back to planning — is therefore prevented by the helper's
+  construction, not by a second guess in this file. Nothing else is written: no `blockedBy`, no `overlapBlockedBy`,
+  no `error`, no `sourceMetadata`, no `column`. `moveTask` is not reached, so the graph's
+  `workflow-graph-node-column` write privilege is untouched; RUFU-538 kept 12 of 13 completed steps, its
+  branch and its worktree precisely because a marker clear is not a lane move.
+
+  WHY IT CANNOT CHEW A LIVE CLAIM (the anti-churn guarantee the intake demands). Three independent bounds,
+  none of them a status guess: (1) the age gate is `updatedAt`, the last-touch clock, read through the same
+  `planningAdmissionAgeMs` the neighbouring planning sweep uses — a card a live mechanism touched is young by
+  construction, so RUFU-364 (re-touched 8 h before this was measured, by `[unclaimed-graph-work]`) can never
+  qualify, let alone churn; (2) the receipt check refuses any marker whose row names a predecessor, so the
+  intake's other exemplar RUFU-413 (`overlapBlockedBy: RUFU-405`, a live WIP-admission episode naming 2 of 4
+  slots held) is refused with `receipted`, not cleared — which is why the predicate is consulted BEFORE the
+  overlap-wait read, exactly as the spec orders it; (3) a pending durable overlap-wait episode refuses the
+  clear absolutely. Past those, the clear merely re-offers the card to the dispatch pool: if the scheduler
+  refuses it again it re-stamps the marker with a receipt this time, and the next qualification is 48 h away.
+
+  WHAT THIS PASS MUST NOT TOUCH. `needs-replan` (inherited from `clearBlockedStatusOnly`, so FN-8923's class
+  stays refused), `paused`/`userPaused` and any park fenced against rediscovery (asked of
+  `isTaskParkedAgainstRediscovery`, not of the `paused` mirror — RUFU-648's rule that the fence is the source
+  of truth), a `complete`-role column (nothing here moves or terminates a card, and the planning-lane gate
+  excludes those columns by vocabulary), and a workspace member's per-repo legs — the clear is task-row-only
+  and reads no leg, so the lane-leg measurement invariant is not engaged and cannot be lied to.
+
+  COST. The shared surfacing snapshot (one board read, shared with the sibling planning sweep through
+  `startupSurfacing()` / `maintenanceSurfacing()`), then per candidate one IR resolution, one threshold read,
+  and at most one overlap-wait listing on the narrowed population only. Zero candidates means zero git, zero
+  IR, and zero audit rows, so a healthy board pays one snapshot and nothing else.
+  */
+  async reconcileUnownedQueuedMarkers(
+    cycle?: SurfacingCycle | null | Promise<SurfacingCycle | null>,
+  ): Promise<number> {
+    try {
+      const active = cycle !== undefined ? await cycle : await this.openSurfacingCycle();
+      // A paused engine returns no cycle: a paused board is not an unexplained silence to repair.
+      if (!active) return 0;
+      const { tasks, irCache, cycleStartMs } = active;
+
+      /*
+      Population gate, cheap and before any per-card work: the marker itself, the pause family, the operator
+      park fence, and RAW clock parseability only (RUFU-350's rule — membership is never age-driven, because
+      a threshold here would self-erase the moment this pass writes). Terminal-ness gets no guard: a merged
+      card carries a named status other than `queued`, and the planning-lane vocabulary below is what keeps a
+      null-status merged card out of the population.
+      */
+      const eligible = tasks.filter((task) => {
+        if (task.status !== "queued") return false;
+        if (task.paused === true || task.userPaused === true) return false;
+        if (isTaskParkedAgainstRediscovery(task)) return false;
+        return planningAdmissionAgeMs(task, cycleStartMs) !== undefined;
+      });
+      /*
+      Oldest first, then capped at the family's own candidate bound — the same discipline RUFU-273's pass
+      states for its per-pass cap. The population here is the set of cards carrying the marker, which is
+      board-sized (this board measured 187 `queued` rows), and the ordering means the longest-waiting card is
+      always examined while a card past the cap is simply re-examined next cycle instead of being dropped.
+      */
+      const candidates = eligible
+        .slice()
+        .sort((a, b) => (planningAdmissionAgeMs(b, cycleStartMs) ?? 0) - (planningAdmissionAgeMs(a, cycleStartMs) ?? 0))
+        .slice(0, PLANNING_ADMISSION_STALL_MAX_CANDIDATES);
+      if (candidates.length === 0) return 0;
+
+      const selectionCache = await this.newSelectionCache(candidates.map((task) => task.id));
+      let cleared = 0;
+      for (const task of candidates) {
+        try {
+          if (await this.clearOneUnownedQueuedMarker(task, { cycleStartMs, irCache, selectionCache, tasks })) cleared += 1;
+        } catch (error) {
+          // One card's failure must not end the pass; the next pass re-examines it under the same gates.
+          log.warn(`reconcileUnownedQueuedMarkers: refused ${task.id} on an error: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      if (cleared > 0) {
+        log.log(`Cleared ${cleared} planning-lane task(s) stranded on a queued marker that named no clearer, re-offering them to dispatch`);
+      }
+      return cleared;
+    } catch (error) {
+      log.error(`reconcileUnownedQueuedMarkers failed: ${error instanceof Error ? error.message : String(error)}`);
+      return 0;
+    }
+  }
+
+  /**
+   * One candidate card: re-derive its ownership claim against the live row and, when the marker provably
+   * names nobody, clear it in place. Returns true only when the marker was actually cleared.
+   *
+   * The order of the gates is the spec's, and two of the positions are load-bearing. The shared predicate is
+   * consulted BEFORE the overlap-wait read, so a card whose row already names a predecessor never costs a
+   * listing and is never cleared (RUFU-413's shape). The listing is consulted before any write, so a pending
+   * durable episode is an absolute refusal even when the row's own receipt columns are blank — the case the
+   * read path cannot see at all, and the reason the fact is a parameter of the predicate rather than part of
+   * the read-free stall context (RUFU-273: four hydration sites, none of which affords a per-row read).
+   */
+  private async clearOneUnownedQueuedMarker(
+    task: Task,
+    cycle: { cycleStartMs: number; irCache: Map<string, WorkflowIr>; selectionCache: WorkflowSelectionCache; tasks: Task[] },
+  ): Promise<boolean> {
+    const ir = await resolveWorkflowIrForTask(this.store, task.id, cycle.irCache, cycle.selectionCache);
+
+    // Age first, and against the CARD's own threshold: an IR read is the pass's expensive call.
+    const thresholdMs = resolvePlanningStallThresholdMs(ir, task.column);
+    const ageMs = planningAdmissionAgeMs(task, cycle.cycleStartMs);
+    if (ageMs === undefined) {
+      return this.emitUnownedQueuedMarkerAudit(task, "age-unmeasurable", { thresholdMs }, true);
+    }
+
+    /*
+    FNXC:UnownedQueuedMarker 2026-11-26-22:30 (RUFU-892):
+    The two episode vetoes sit BEFORE the age comparison, which is the one ordering deviation from the spec's
+    list, and it is deliberate. Each is bounded by the OWNING lane's own refresh cadence — 15 min for both —
+    not by this column's staleness threshold, and an operator may set `recovery.stalenessMs` below that
+    cadence. Ordered behind the age gate, a fresh triage stamp or a fresh capacity refusal would report
+    `not-aged` on such a column and the veto would be inert on exactly the population it exists to protect.
+    As ownership facts they outrank the row clock absolutely: a lane that stamped the card inside its own
+    floor is still holding it.
+    */
+    const claimed = this.unownedQueuedMarkerEpisodeClaim(task, cycle.cycleStartMs);
+    if (claimed) {
+      return this.emitUnownedQueuedMarkerAudit(task, claimed, { ageMs, thresholdMs }, true);
+    }
+
+    if (ageMs < thresholdMs) {
+      return this.emitUnownedQueuedMarkerAudit(task, "not-aged", { ageMs, thresholdMs }, true);
+    }
+
+    // Planning-lane membership from the CARD's own workflow, never from the legacy `todo` literal.
+    const planningLanes = resolvePlanningLanes(ir);
+    if (!planningLanes?.has(task.column)) {
+      return this.emitUnownedQueuedMarkerAudit(task, "off-planning-lane", { ageMs, thresholdMs }, true);
+    }
+
+    /*
+    The predicate BEFORE the listing: a marker whose row names a predecessor is owned by the family that wrote
+    the receipt, and this pass must not reach for a store read to argue with its own row. Passing the
+    predicate WITHOUT `queuedAuthoredByEpisodeWriter` is the deliberate difference from the WIP arm — this
+    pass is not the marker's author, so a receipt really does transfer ownership here.
+    */
+    if (hasQueuedWaitReceipt(task)) {
+      return this.emitUnownedQueuedMarkerAudit(task, "receipted", { ageMs, thresholdMs }, true);
+    }
+
+    /*
+    The third receipt, visible only to a store-reading caller: a durable overlap-wait episode that is still
+    PENDING owns the marker absolutely. The reader is duck-typed because an extension or structural test
+    store may not carry it; a refusal to list is treated as no episode, which is safe in the sharp direction —
+    a clear here only re-offers the card, and the overlap gate refuses it again with a receipt on the row.
+    */
+    const pendingOverlapWait = await this.hasPendingOverlapWaitEpisode(task.id);
+    if (pendingOverlapWait) {
+      return this.emitUnownedQueuedMarkerAudit(task, "pending-overlap-wait", { ageMs, thresholdMs }, true);
+    }
+    if (isStallStatusOwnedByWriter(task, { pendingOverlapWait })) {
+      return this.emitUnownedQueuedMarkerAudit(task, "receipted", { ageMs, thresholdMs }, true);
+    }
+
+    /*
+    FNXC:UnownedQueuedMarker 2026-11-26-22:30 (RUFU-892):
+    The remaining owners, asked in the order the spec states, each answering a code. All five are refusals to
+    reach for a card another lane already named, and all five are cheap enough to run before any write:
+
+    - an unmet declared dependency is the STANDING population this file already owns (`status === "queued"`
+      plus `dependencies`/`overlapBlockedBy`, line ~10662) and the shared verdict is the same helper that
+      pass uses, so the two authorities cannot disagree about whether the wait is real. The intake's own
+      exemplar RUFU-254 passes this gate honestly: its single dependency RUFU-255 is landed, so the helper
+      answers empty and the card is a genuine admission stall rather than a dependency wait wearing its
+      clothes — which is exactly the distinction the age gate alone cannot draw.
+    - a workspace card's delivery is per-repository and lane-gated; clearing its marker would re-offer a card
+      whose landing is owned elsewhere.
+    - an executing card's marker is a live dispatch state; the executor clears it when the run ends.
+    - a future `nextRecoveryAt` is a scheduled attempt — somebody is coming back for this card.
+
+    A card with an empty `dependencies` array (the overwhelming majority) costs an array-length check.
+    */
+    if (Array.isArray(task.dependencies) && task.dependencies.length > 0
+      && getUnmetSchedulingDependencies(task, cycle.tasks).length > 0) {
+      return this.emitUnownedQueuedMarkerAudit(task, "dependency-waiting", { ageMs, thresholdMs }, true);
+    }
+    if (isWorkspaceTask(task)) {
+      return this.emitUnownedQueuedMarkerAudit(task, "workspace-card", { ageMs, thresholdMs }, true);
+    }
+    if ((this.options.getExecutingTaskIds?.() ?? new Set<string>()).has(task.id)) {
+      return this.emitUnownedQueuedMarkerAudit(task, "executing", { ageMs, thresholdMs }, true);
+    }
+    if (!isRecoveryRetryDue(task, cycle.cycleStartMs)) {
+      return this.emitUnownedQueuedMarkerAudit(task, "recovery-scheduled", { ageMs, thresholdMs }, true);
+    }
+
+    /*
+    The fenced clear. Every admission condition is re-derived against the LIVE row, because the snapshot this
+    pass read is minutes old by construction: a card dispatched, paused, parked, or receipted since then is not
+    this pass's to clear. `clearBlockedStatusOnly` is the whole write — it returns `{}` for any status that is
+    not `queued` or null, which is FN-8923's protection inherited rather than restated.
+    */
+    let wrote = false;
+    const buildPatch = (live: Task): { status: null } | null => {
+      if (live.status !== "queued") return null;
+      if (live.paused === true || live.userPaused === true) return null;
+      if (isTaskParkedAgainstRediscovery(live)) return null;
+      if (hasQueuedWaitReceipt(live, { pendingOverlapWait })) return null;
+      return Object.keys(clearBlockedStatusOnly(live)).length > 0 ? { status: null } : null;
+    };
+
+    if (typeof this.store.updateTaskAtomic === "function") {
+      await this.store.updateTaskAtomic(task.id, (live) => {
+        const patch = buildPatch(live);
+        if (patch) wrote = true;
+        return patch;
+      });
+    } else {
+      // Compatibility for structural test/extension stores; production TaskStore is atomic.
+      const live = await this.store.getTask(task.id).catch(() => null);
+      const patch = live ? buildPatch(live) : null;
+      if (live && patch) {
+        await this.store.updateTask(task.id, patch);
+        wrote = true;
+      }
+    }
+
+    if (!wrote) {
+      /*
+      The live row no longer looks like the marker this pass was admitted for. `raced` is the honest reading and
+      claims nothing about why — the row moved, which is the whole fact. The marker stays exactly as it was.
+      */
+      return this.emitUnownedQueuedMarkerAudit(task, "raced", { ageMs, thresholdMs }, true);
+    }
+
+    /*
+    The record comes AFTER the accepted write, which is the shape RUFU-356 uses and the reason this family's
+    rows can be counted: `-cleared` exists only for a pass whose clear was accepted. (`updateTaskAtomic` takes
+    a `RunMutationContext` as its third argument, not an `afterCommit` hook — the spec's wording named a seam
+    this store does not offer, so the accepted-write flag carries the invariant instead.)
+    */
+    await this.emitUnownedQueuedMarkerAudit(task, "marker-cleared", { ageMs, thresholdMs }, false);
+    /*
+    One History sentence per card per re-announcement window, through the once-seam and never raw `logEntry`:
+    a raw append on a polled pass is a board-refresh broadcast for no new information (RUFU-297's reason the
+    once-seam is preferred), and run-audit has no board surface, so a clear recorded only there is invisible to
+    the person whose card just started moving again.
+    */
+    if (typeof this.store.logEntryOnce === "function") {
+      await this.store.logEntryOnce(task.id, {
+        action: UNOWNED_QUEUED_MARKER_HISTORY_SENTENCE,
+        outcome: "marker-cleared",
+        dedupeKey: `unowned-queued-marker:${task.id}:marker-cleared`,
+        windowMs: WEDGE_RENOTIFY_COOLDOWN_MS,
+      }).catch(() => undefined);
+    } else {
+      await this.store.logEntry(task.id, UNOWNED_QUEUED_MARKER_HISTORY_SENTENCE).catch(() => undefined);
+    }
+    return true;
+  }
+
+  /**
+   * FNXC:UnownedQueuedMarker 2026-11-26-22:30 (RUFU-892):
+   * Does a live lane hold this row through an episode it wrote itself? Two claims, each bounded by ITS OWN
+   * lane's refresh cadence rather than by this column's staleness threshold, because a cadence an operator
+   * cannot configure is the stronger fact: RUFU-350's rule is that a claim written by another lane may not be
+   * walked past by a pass that merely found the row old, and the release sweep's and triage's floors (15 min
+   * each) are how those lanes say "still mine". An unparseable `lastAt` is stale, never fresh — the pass may
+   * not invent freshness it cannot observe. A sweep-owned planning episode is NOT a claim here: RUFU-273's
+   * naming is a report, not a repair, and the marker it names is still the one nothing was going to clear.
+   */
+  private unownedQueuedMarkerEpisodeClaim(
+    task: Task,
+    now: number,
+  ): "triage-claimed" | "capacity-refused" | undefined {
+    const planning = readPlanAdmissionStallEpisode(task.sourceMetadata);
+    if (planning && !isSweepOwnedPlanningAdmissionEpisode(planning)) {
+      const stampedAt = Date.parse(planning.lastAt);
+      if (Number.isFinite(stampedAt) && now - stampedAt < PLANNING_ADMISSION_STALL_TRIAGE_OWNERSHIP_MS) {
+        return "triage-claimed";
+      }
+    }
+    const withheld = readWipAdmissionStallEpisode(task.sourceMetadata);
+    if (withheld) {
+      const stampedAt = Date.parse(withheld.lastAt);
+      if (Number.isFinite(stampedAt) && now - stampedAt < WIP_ADMISSION_STALL_REFRESH_FLOOR_MS) {
+        return "capacity-refused";
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * The third receipt, read where a row cannot show it. Absent reader or a failed listing answers false —
+   * the direction that keeps a store outage from silently parking the class forever, since a clear only
+   * re-offers the card to a gate that refuses it again with a receipt on the row.
+   */
+  private async hasPendingOverlapWaitEpisode(taskId: string): Promise<boolean> {
+    if (typeof this.store.listTaskOverlapWaits !== "function") return false;
+    try {
+      const pending = await this.store.listTaskOverlapWaits(taskId, { pendingOnly: true });
+      return Array.isArray(pending) && pending.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * One bounded row per (card, code), the cleared half once and the refusal half memoed per reason.
+   *
+   * Metadata is ids, counts and fixed enums only: the measured age the decision rested on and the threshold it
+   * was measured against, both REQUIRED on a refusal because each is the evidence the refusal was made from.
+   * Neither a branch name, a worktree path, nor the marker's proven sentence belongs here — a stored error
+   * string trusted as evidence is the defect this file's own family keeps re-measuring.
+   */
+  private async emitUnownedQueuedMarkerAudit(
+    task: Task,
+    code: UnownedQueuedMarkerSweepCode,
+    facts: { ageMs?: number; thresholdMs?: number },
+    isNoAction: boolean,
+  ): Promise<false> {
+    if (isNoAction) {
+      const key = `${task.id}:${code}`;
+      if (this.unownedQueuedMarkerNoActionAudited.has(key)) return false;
+      this.unownedQueuedMarkerNoActionAudited.add(key);
+    }
+    const metadata: Record<string, unknown> = {
+      taskId: task.id,
+      column: task.column,
+      code,
+      outcome: isNoAction ? "no-action" : "cleared",
+    };
+    if (facts.ageMs !== undefined) metadata.ageMs = facts.ageMs;
+    if (facts.thresholdMs !== undefined) metadata.thresholdMs = facts.thresholdMs;
+    await emitBoundedRunAudit(this.store, {
+      taskId: task.id,
+      agentId: "self-healing",
+      runId: generateSyntheticRunId("reconcile-unowned-queued-marker", task.id),
+      domain: "database",
+      mutationType: isNoAction
+        ? ("task:reconcile-unowned-queued-marker-no-action" as DatabaseMutationType)
+        : ("task:reconcile-unowned-queued-marker" as DatabaseMutationType),
+      target: task.id,
+      metadata,
+    }, { log });
+    return false;
   }
 
   /*

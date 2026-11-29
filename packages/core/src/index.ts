@@ -2468,7 +2468,16 @@ export {
   HOLD_RELEASE_STARVATION_ESCALATION_FLOOR_MS,
   HOLD_RELEASE_STARVATION_NAME_AFTER_DEFERRALS,
   HOLD_RELEASE_STARVED_STALL_REASON,
+  /*
+  FNXC:UnownedQueuedMarker 2026-11-26-19:48 (RUFU-892): the receipt predicate in BOTH barrels, which is
+  RUFU-547's rule for a shared name. The core badge authority and the engine's reconciliation pass must
+  answer "does this queued marker name who clears it?" identically, or the card gets a chip that the pass
+  then refuses to repair; a gate lane that could not import it would have to restate the receipt table.
+  */
+  hasQueuedWaitReceipt,
+  isStallStatusOwnedByWriter,
 } from "./tasks/task-stall-reason.js";
+export type { QueuedReceiptFacts } from "./tasks/task-stall-reason.js";
 export type { TaskStallReason, TaskStallReasonCode, StallableTask, TaskStallReasonContext, PlanAdmissionStallObservation, HoldReleaseStarvationObservation } from "./tasks/task-stall-reason.js";
 export {
   readWipAdmissionStallEpisode,

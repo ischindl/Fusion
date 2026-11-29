@@ -655,6 +655,48 @@ describe("reconcilePlanningAdmissionStalls — population and lane membership", 
     expect(h.audit).toHaveLength(0);
   });
 
+  /*
+  FNXC:UnownedQueuedMarker 2026-11-26-23:20 (RUFU-892) — Step 3's classification, in one test.
+  The population filter used to ask `task.status !== "queued"`, which made the marker an INVISIBLE admission
+  state: RUFU-254 sat on it for 42 days with no badge, no History line, and no audit row, because the filter
+  asserted the card was admitted while four scheduler sites were writing the marker precisely when admission
+  was REFUSED. The filter now delegates to core's `isStallStatusOwnedByWriter`, so the marker is classified by
+  what it names rather than by its own existence. Three cards, three different answers, and the pair that must
+  never be collapsed is the second and the third: a receipt and a receipt are not what a receipt and no receipt
+  are.
+  */
+  it("classifies the queued marker by the receipt it names, not by its own presence (RUFU-892)", async () => {
+    const receiptless = agedTask({ status: "queued" });
+    const dependencyReceipt = agedTask({ status: "queued", blockedBy: "RUFU-900" });
+    const overlapReceipt = agedTask({ status: "queued", overlapBlockedBy: "RUFU-901" });
+    const youngMarker = agedTask({ status: "queued", createdAt: FRESH_ISO, updatedAt: FRESH_ISO });
+    writeSpec(receiptless.id);
+    const h = harness([receiptless, dependencyReceipt, overlapReceipt, youngMarker], planningIr());
+
+    // Only the receiptless marker is an unexplained admission state, and only it is named.
+    expect(await h.manager.reconcilePlanningAdmissionStalls()).toBe(1);
+    expect(episodeWritten(h, receiptless.id)).toMatchObject({ code: "plan-no-admission" });
+    expect(h.updates.map((entry) => entry.taskId)).toEqual([receiptless.id]);
+    /*
+    The three refusals leave no row at all, which is the family's existing behaviour for a card the population
+    filter drops: the reason is already on the row (a receipt, a young clock), so this pass adds no claim.
+    */
+    expect(auditFor(h, dependencyReceipt.id)).toBeUndefined();
+    expect(auditFor(h, overlapReceipt.id)).toBeUndefined();
+    expect(auditFor(h, youngMarker.id)).toBeUndefined();
+
+    /*
+    And the operator sees the same classification the filter made: the receiptless marker now RENDERS while
+    the marker is still on the row — the contradiction this task exists to remove — while each receipted marker
+    stays quiet because the family named on the row is already telling the operator who holds the card.
+    */
+    const readCtx = (): TaskStallReasonContext => ({ now: Date.now(), planningColumns: new Set(["backlog", "hold-lane"]) });
+    expect(await deriveTaskStallReason({ ...receiptless, sourceMetadata: { [PLAN_ADMISSION_STALL_METADATA_KEY]: episodeWritten(h, receiptless.id)! } }, readCtx()))
+      .toMatchObject({ code: "plan-no-admission" });
+    expect(await deriveTaskStallReason({ ...dependencyReceipt, sourceMetadata: { [PLAN_ADMISSION_STALL_METADATA_KEY]: episodeOf({ ageMs: 60 * HOUR }) } }, readCtx())).toBeUndefined();
+    expect(await deriveTaskStallReason({ ...overlapReceipt, sourceMetadata: { [PLAN_ADMISSION_STALL_METADATA_KEY]: episodeOf({ ageMs: 60 * HOUR }) } }, readCtx())).toBeUndefined();
+  });
+
   it("resolves membership from intake/hold TRAITS, not a column name or a terminal vocabulary", async () => {
     const intake = agedTask();
     const heldWithPlanning = agedTask({ column: "hold-lane" });
@@ -877,7 +919,14 @@ describe("reconcilePlanningAdmissionStalls — retracting a claim that stopped b
   }
 
   it("retracts when the card was admitted, and clears ONLY its own key", async () => {
-    const task = agedTask({ status: "queued", sourceMetadata: { ...storedEpisode(), someOtherLaneKey: { keep: "me" } } });
+    /*
+    FNXC:UnownedQueuedMarker 2026-11-26-23:05 (RUFU-892):
+    This fixture said "admitted" with `status: "queued"`, which RUFU-892 proved is not what that marker means:
+    a bare `queued` names no claimant, so the card is still waiting for a planner and the episode is still
+    TRUE. Admission is now stated by the shape that actually carries it — a status a writer owns — so this
+    case keeps testing the retract half it was written for instead of accidentally testing the new rule.
+    */
+    const task = agedTask({ status: "planning", sourceMetadata: { ...storedEpisode(), someOtherLaneKey: { keep: "me" } } });
     const h = harness([task], planningIr());
 
     expect(await h.manager.reconcilePlanningAdmissionStalls()).toBe(1);
@@ -980,9 +1029,18 @@ describe("reconcilePlanningAdmissionStalls — retracting a claim that stopped b
   });
 
   it("costs zero writes on a healthy board, where no card carries an episode at all", async () => {
-    const admitted = agedTask({ status: "queued" });
+    /*
+    FNXC:UnownedQueuedMarker 2026-11-26-23:05 (RUFU-892):
+    "Healthy" now has two shapes, and the board carries both so the zero-write claim covers each. `admitted`
+    is a card a planner claimed (a status its writer owns); `receipted` is a card whose `queued` marker names
+    the predecessor it is waiting on, which is the marker's honest use and stays out of the population for
+    exactly that reason. A receiptless aged `queued` card would NOT belong here — RUFU-892 made it a card the
+    sweep must explain, which is the case the Step 3 classification block pins.
+    */
+    const admitted = agedTask({ status: "planning" });
+    const receipted = agedTask({ status: "queued", blockedBy: "RUFU-900" });
     const terminal = agedTask({ column: "done" });
-    const h = harness([admitted, terminal], planningIr());
+    const h = harness([admitted, receipted, terminal], planningIr());
 
     expect(await h.manager.reconcilePlanningAdmissionStalls()).toBe(0);
     expect(h.updates).toHaveLength(0);
@@ -1122,15 +1180,25 @@ describe("reconcilePlanningAdmissionStalls — the badge survives its own sweep 
     expect(auditFor(h, task.id)?.metadata).toMatchObject({ outcome: "triage-owned" });
     expect(episodeOnRow(task)?.signature).toBe("running-agent cap|2|2|3");
     /*
-    The read path is asserted, but honestly: while the scheduler transient `status: "queued"` sits on the row the
-    derivation deliberately renders NOTHING for the planning lane — a non-empty status belongs to whatever wrote
-    it, which is RUFU-273's precedence rule, not a defect. So this shape's survival guarantee is that triage's
-    episode is still there to render once the transient clears; the operator-visible sentence for a card in the
-    silent set is the case below, and core's own suite pins the status-bearing non-render.
+    FNXC:UnownedQueuedMarker 2026-11-26-23:05 (RUFU-892) — THE OLD ASSERTION HERE WAS THE DEFECT.
+    It asserted `deriveTaskStallReason(task) === undefined` while the row carried triage's stamp, and that
+    contradiction is what RUFU-892 exists to end: the card had a History line saying it was throttled and an
+    empty chip beside it. A `queued` marker that names no receipt no longer silences the badge, so the two
+    surfaces now agree at every instant of triage's poll window. The receipt is what silences it — asserted
+    below, so the fixture proves the RECEIPT is the boundary and not the mere presence of a status.
     */
-    expect(await deriveTaskStallReason(task, readCtx())).toBeUndefined();
-    expect(await deriveTaskStallReason({ ...task, status: "" }, readCtx()))
-      .toMatchObject({ code: "plan-admission-throttled" });
+    expect(await deriveTaskStallReason(task, readCtx())).toMatchObject({
+      code: "plan-admission-throttled",
+      reason: expect.stringContaining("planner capacity"),
+    });
+    // The receipt is the honest silencer: the same row naming its predecessor renders nothing again.
+    expect(await deriveTaskStallReason({ ...task, overlapBlockedBy: "RUFU-900" }, readCtx())).toBeUndefined();
+    /*
+    The shape this case was originally written against survives too: a card that picked up a status its WRITER
+    owns goes quiet by RUFU-273's precedence rule, which is what keeps triage's transient from being read as a
+    stall the moment a planner claims the card.
+    */
+    expect(await deriveTaskStallReason({ ...task, status: "planning" }, readCtx())).toBeUndefined();
   });
 
   it("leaves a live triage episode on a silently-aged card alone, and the badge still reads throttled", async () => {
@@ -1170,7 +1238,10 @@ describe("reconcilePlanningAdmissionStalls — the badge survives its own sweep 
     // beyond PLANNING_ADMISSION_STALL_TRIAGE_OWNERSHIP_MS, is stale history — triage stopped polling this
     // card — so the sweep retracts it exactly as it always did, and the row says so with its measurement.
     const task = agedTask({
+      // RUFU-892: a receiptless `queued` would now be a naming candidate, not an admitted card. The receipt
+      // states the ownership this fixture always meant, and keeps the retract path — the subject here — under test.
       status: "queued",
+      overlapBlockedBy: "RUFU-900",
       sourceMetadata: {
         [PLAN_ADMISSION_STALL_METADATA_KEY]: episodeOf({
           signature: "running-agent cap|2|2|3",
@@ -1261,7 +1332,10 @@ describe("reconcilePlanningAdmissionStalls — sibling provenance survives both 
     const premise = { code: "plan-premise-rejected", lastAt: FRESH_ISO };
     const named = agedTask({ sourceMetadata: { someOtherLaneKey: { keep: "me" } } });
     const retracted = agedTask({
+      // RUFU-892: `blockedBy` is the receipt that makes this card an admitted one, which is what this fixture
+      // always meant; without it the naming half would claim the card instead of the retract half releasing it.
       status: "queued",
+      blockedBy: "RUFU-900",
       sourceMetadata: {
         [PLAN_ADMISSION_STALL_METADATA_KEY]: sweepEpisodeOf({ firstAt: AGED_ISO, lastAt: AGED_ISO, ageMs: 60 * HOUR }),
         [PLAN_PREMISE_REJECTION_METADATA_KEY]: premise,

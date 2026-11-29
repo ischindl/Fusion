@@ -34,6 +34,14 @@ import {
   WIP_ADMISSION_STALL_SENTENCES,
   WIP_ADMISSION_READINESS_UNRECORDED_STALL_REASON,
   type TaskWipAdmissionStallCode,
+  /*
+  FNXC:UnownedQueuedMarker 2026-11-26-19:48 (RUFU-892):
+  The two receipt predicates are imported so the matrix below can assert the ONE question they answer, not
+  only where it is wired. The engine's marker-clearing pass shares them, and a drift between the pass and
+  the badge is a card that shows a chip nobody repairs.
+  */
+  hasQueuedWaitReceipt,
+  isStallStatusOwnedByWriter,
   type TaskStallReasonContext,
 } from "../tasks/task-stall-reason.js";
 /*
@@ -662,10 +670,18 @@ describe("deriveTaskStallReason — planning admission lane", () => {
     await expect(deriveTaskStallReason(planningTask(), planningCtx())).resolves.toBeUndefined();
   });
 
+  /*
+  FNXC:UnownedQueuedMarker 2026-11-26-19:48 (RUFU-892):
+  The silent set changed shape, and the old row for it was `["queued dispatch transient", { status: "queued" }]`
+  — i.e. a queued card was silent BECAUSE it was queued. That is the exact behavior this card removes: the
+  marker is only silent while a receipt names who must clear it, so the entry moves here in its receipted
+  forms and joins the naming set without one. A pause stays silent whatever the status says.
+  */
   it.each([
     ["engine pause", { paused: true }],
     ["operator pause", { userPaused: true }],
-    ["queued dispatch transient", { status: "queued" }],
+    ["queued marker receipted by blockedBy", { status: "queued", blockedBy: "RUFU-405" }],
+    ["queued marker receipted by overlapBlockedBy", { status: "queued", overlapBlockedBy: "RUFU-405" }],
     ["live planning status", { status: "planning" }],
   ])("%s is in the silent set", async (_label, overrides) => {
     await expect(
@@ -675,6 +691,37 @@ describe("deriveTaskStallReason — planning admission lane", () => {
       ),
     ).resolves.toBeUndefined();
   });
+
+  /*
+  FNXC:UnownedQueuedMarker 2026-11-26-19:48 (RUFU-892):
+  The status vocabulary this fix must NOT touch. Every one of these is written by a lane that really does
+  own the card's explanation, so the shared predicate returns "owned" for all of them and the planning arm
+  defers exactly as it always did. Enumerated rather than negated, because a predicate that defers by
+  default silently stops naming the day somebody adds a status.
+  */
+  it.each([
+    "planning",
+    "awaiting-approval",
+    "needs-replan",
+    "failed",
+    "in-progress",
+    "executing",
+    "merging",
+    "merging-pr",
+    "finalizing",
+    "blocked",
+    "queued-for-worktree",
+  ] as const)(
+    "a card pinned at %s still defers to the lane that pinned it",
+    async (status) => {
+      await expect(
+        deriveTaskStallReason(
+          planningTask({ status: status as Task["status"], sourceMetadata: episode({ code: "plan-no-admission" }) }),
+          planningCtx(),
+        ),
+      ).resolves.toBeUndefined();
+    },
+  );
 
   it("an empty status is treated as absent, not as a live status", async () => {
     const stall = await deriveTaskStallReason(
@@ -1160,5 +1207,167 @@ describe("deriveTaskStallReason — a WIP-admission gate claim is its own sample
 
     expect(stall?.reason).toBe(WIP_ADMISSION_DOWNSTREAM_FULL_STALL_REASON);
     expect(stall?.capacityOccupants).toBe(4);
+  });
+});
+
+/*
+FNXC:UnownedQueuedMarker 2026-11-26-19:48 (RUFU-892):
+The badge half of the receiptless-`queued` fix, asserted where the badge is decided. The reported defect is a
+planning-lane card whose `status` read `"queued"` for 42 days while it rendered NOTHING, kept its step
+progress and its branch, and was named by no planning-stall mechanism at all. The status guard read "any
+non-empty status defers", and both marker-clearing authorities (`unblockTaskIfDependenciesMet`,
+`clearTaskOverlapBlockedIfResolved`) require the BLOCKER to move, so a marker written by one of the four
+scheduler paths that attach no `blockedBy` had no owner in either half.
+
+The cases come in the three groups that make the change safe to land: the receiptless marker RENDERS the
+episode or backoff that already existed (nothing is invented); a RECEIPTED marker stays silent because the
+dependency/overlap family names that wait on its own terms (RUFU-273's argument, preserved not erased); and
+a `queued` marker with no evidence of a wait at all still renders NOTHING, so widening the guard cannot turn
+every dispatching card into a stall.
+*/
+describe("deriveTaskStallReason - a queued marker with no receipt is owned by nobody", () => {
+  it("renders the persisted episode for a receiptless queued marker (the 42-day silence is gone)", async () => {
+    const stall = await deriveTaskStallReason(
+      planningTask({ status: "queued", sourceMetadata: episode({ code: "plan-admission-throttled" }) }),
+      planningCtx(),
+    );
+    expect(stall?.code).toBe("plan-admission-throttled");
+  });
+
+  it("renders the scheduled recovery backoff for a receiptless queued marker", async () => {
+    const stall = await deriveTaskStallReason(
+      planningTask({ status: "queued", nextRecoveryAt: new Date(NOW + 600_000).toISOString() }),
+      planningCtx(),
+    );
+    expect(stall?.code).toBe("plan-recovery-backoff");
+  });
+
+  it("stays silent for a queued marker that names a dependency receipt", async () => {
+    await expect(
+      deriveTaskStallReason(
+        planningTask({ status: "queued", blockedBy: "RUFU-405", sourceMetadata: episode({ code: "plan-admission-throttled" }) }),
+        planningCtx(),
+      ),
+    ).resolves.toBeUndefined();
+  });
+
+  it("stays silent for a queued marker that names a file-scope overlap receipt", async () => {
+    // The shape the intake never measured and RUFU-413 actually has: no `blockedBy`, an `overlapBlockedBy`.
+    await expect(
+      deriveTaskStallReason(
+        planningTask({ status: "queued", overlapBlockedBy: "RUFU-405", sourceMetadata: episode({ code: "plan-admission-throttled" }) }),
+        planningCtx(),
+      ),
+    ).resolves.toBeUndefined();
+  });
+
+  it("renders nothing for a receiptless queued marker with no episode and no scheduled backoff", async () => {
+    // A fresh deferral is not yet a stall: the chip still requires the evidence RUFU-273 demands.
+    await expect(
+      deriveTaskStallReason(planningTask({ status: "queued" }), planningCtx()),
+    ).resolves.toBeUndefined();
+  });
+
+  it("keeps deferring to a pause even when the marker is receiptless", async () => {
+    await expect(
+      deriveTaskStallReason(
+        planningTask({ status: "queued", paused: true, sourceMetadata: episode({ code: "plan-admission-throttled" }) }),
+        planningCtx(),
+      ),
+    ).resolves.toBeUndefined();
+    await expect(
+      deriveTaskStallReason(
+        planningTask({ status: "queued", userPaused: true, sourceMetadata: episode({ code: "plan-admission-throttled" }) }),
+        planningCtx(),
+      ),
+    ).resolves.toBeUndefined();
+  });
+
+  it("never guesses a planning code onto a receiptless queued card outside its planning lane", async () => {
+    // The fixture's lane DOES carry a failed code review, so this card is not silent — it is owned by the
+    // review family. The invariant under test is narrower and is the one that matters here: widening the
+    // status guard must not leak a `plan-*` code onto a card whose own workflow cannot be planned at all.
+    const stall = await deriveTaskStallReason(
+      makeTask({ column: "in-review", status: "queued", sourceMetadata: episode({ code: "plan-admission-throttled" }) }),
+      planningCtx(),
+    );
+    expect(stall?.code).toBe("merge-blocker");
+    expect(stall?.code).not.toMatch(/^plan-/);
+  });
+
+  it("reads the receiptless marker without touching the card: progress, branch and worktree survive", async () => {
+    // RUFU-538's signature: 12 of 13 steps done, a branch, a worktree, and no badge. The fix reads; only
+    // the clearing pass writes, and this file holds no writer.
+    const stalled = makeTask({
+      column: "hold",
+      status: "queued",
+      progress: [{ name: "Preflight", steps: [], status: "done" }],
+      steps: Array.from({ length: 12 }, (_unused, index) => ({ name: `step-${index}`, status: "pending" })),
+      worktree: ".fusion/worktrees/rufu-538",
+      branch: "fusion/rufu-538",
+      sourceMetadata: episode({ code: "plan-admission-throttled" }),
+    });
+
+    const stall = await deriveTaskStallReason(stalled, planningCtx());
+
+    expect(stall?.code).toBe("plan-admission-throttled");
+    expect(stalled.progress).toHaveLength(1);
+    expect(stalled.worktree).toBe(".fusion/worktrees/rufu-538");
+    expect(stalled.branch).toBe("fusion/rufu-538");
+  });
+
+  /*
+  The predicate pinned directly, so the badge and the engine's clearing pass cannot drift apart on the one
+  question they share.
+  */
+  describe("hasQueuedWaitReceipt / isStallStatusOwnedByWriter", () => {
+    it("treats a blank or whitespace-only receipt as no receipt", () => {
+      expect(hasQueuedWaitReceipt({ blockedBy: undefined, overlapBlockedBy: undefined })).toBe(false);
+      expect(hasQueuedWaitReceipt({ blockedBy: "", overlapBlockedBy: "" })).toBe(false);
+      expect(hasQueuedWaitReceipt({ blockedBy: "   ", overlapBlockedBy: "" })).toBe(false);
+      expect(hasQueuedWaitReceipt({ blockedBy: "RUFU-405", overlapBlockedBy: undefined })).toBe(true);
+      expect(hasQueuedWaitReceipt({ blockedBy: undefined, overlapBlockedBy: "RUFU-405" })).toBe(true);
+    });
+
+    it("accepts a caller-supplied pending overlap-wait episode as the third receipt", () => {
+      const bare = { blockedBy: undefined, overlapBlockedBy: undefined };
+      expect(hasQueuedWaitReceipt(bare, { pendingOverlapWait: true })).toBe(true);
+      expect(hasQueuedWaitReceipt(bare, { pendingOverlapWait: false })).toBe(false);
+    });
+
+    it("reads an absent or empty status as unowned, matching the old empty-status fall-through", () => {
+      const receipted = { blockedBy: "RUFU-405", overlapBlockedBy: undefined };
+      expect(isStallStatusOwnedByWriter({ ...receipted, status: undefined })).toBe(false);
+      expect(isStallStatusOwnedByWriter({ ...receipted, status: "" as Task["status"] })).toBe(false);
+    });
+
+    it("reads every other status as owned, receipts or none", () => {
+      for (const status of ["planning", "failed", "needs-replan", "awaiting-approval"]) {
+        expect(isStallStatusOwnedByWriter({ blockedBy: undefined, overlapBlockedBy: undefined, status })).toBe(true);
+        expect(isStallStatusOwnedByWriter({ blockedBy: "RUFU-405", overlapBlockedBy: "RUFU-405", status })).toBe(true);
+      }
+    });
+
+    it("reads a receiptless queued marker as unowned and a receipted one as owned", () => {
+      expect(isStallStatusOwnedByWriter({ blockedBy: undefined, overlapBlockedBy: undefined, status: "queued" })).toBe(false);
+      expect(isStallStatusOwnedByWriter({ blockedBy: "RUFU-405", overlapBlockedBy: undefined, status: "queued" })).toBe(true);
+      expect(isStallStatusOwnedByWriter({ blockedBy: undefined, overlapBlockedBy: "RUFU-405", status: "queued" })).toBe(true);
+      expect(isStallStatusOwnedByWriter(
+        { blockedBy: undefined, overlapBlockedBy: undefined, status: "queued" },
+        { pendingOverlapWait: true },
+      )).toBe(true);
+    });
+
+    it("never reads queued as owned for the arm whose own episode authored it (RUFU-1059)", () => {
+      expect(isStallStatusOwnedByWriter(
+        { blockedBy: "RUFU-405", overlapBlockedBy: "RUFU-405", status: "queued" },
+        { queuedAuthoredByEpisodeWriter: true },
+      )).toBe(false);
+      // ...and it still defers for the statuses RUFU-1059 deliberately left alone.
+      expect(isStallStatusOwnedByWriter(
+        { blockedBy: "RUFU-405", overlapBlockedBy: "RUFU-405", status: "planning" },
+        { queuedAuthoredByEpisodeWriter: true },
+      )).toBe(true);
+    });
   });
 });

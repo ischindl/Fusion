@@ -157,6 +157,30 @@ export type RunAuditMutationType =
   | "task:planning-admission-stalled"
   | "task:planning-admission-stalled-no-action"
   /*
+  FNXC:UnownedQueuedMarker 2026-11-26-19:48 (RUFU-892):
+  One row per receiptless-`queued` marker this pass cleared, and one per card it examined and deliberately
+  left standing. The class had NO record at all before this: the reported card carried the marker for 42 days
+  while the badge authority deferred on it, so neither the chip nor the sweep ever named it, and "nobody
+  expected to clear it" was uncountable — the same ambiguity RUFU-297 removed for approval holds. The pair is
+  what makes the silence queryable in both directions: a pass that ran and found nothing must be
+  distinguishable from a pass that never ran.
+
+  Metadata is a CLOSED set of ids, counts and fixed enums — { taskId, column, code, outcome, ageMs,
+  thresholdMs } — where `code` is `marker-cleared | not-aged | off-planning-lane | receipted |
+  pending-overlap-wait | dependency-waiting | workspace-card | executing | recovery-scheduled |
+  triage-claimed | capacity-refused | raced | age-unmeasurable` and `outcome` is `cleared | no-action`.
+  The six ownership codes after `pending-overlap-wait` exist so one query answers "why is this card still
+  queued": each names the lane that holds it, and each is measured against the same shared verdict or reader
+  that lane writes through, so the two authorities cannot disagree. `ageMs` and
+  `thresholdMs` are REQUIRED on a refusal because together they are the evidence the refusal was made from,
+  and each is measured BEFORE this pass's own write (RUFU-350's rule: a post-write clock reports the row the
+  write just touched). The branch name, the worktree path, the marker's provenance, and any error text are
+  deliberately absent — a stored sentence trusted as evidence is the defect this family keeps re-measuring.
+  */
+  | "task:reconcile-unowned-queued-marker"
+  /** Deduped per (card, refusal reason) companion row for a candidate this pass deliberately left standing. Same metadata. */
+  | "task:reconcile-unowned-queued-marker-no-action"
+  /*
   FNXC:HoldReleaseArmedPriority 2026-11-21-05:45 (RUFU-807 Step 3):
   One row per pass that left an armed card unevaluated when the hold/release sweep hit its deadline. The
   release sweep already logged `budget-truncated unevaluated=700` on every pass for 14 hours, and that line

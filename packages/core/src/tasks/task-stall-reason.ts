@@ -277,6 +277,16 @@ export type StallableTask = Pick<
   | "workflowStepResults"
   | "repositoryScope"
   | "blockedBy"
+  /*
+  FNXC:UnownedQueuedMarker 2026-11-26-19:48 (RUFU-892):
+  The receipt half of the `queued` test needs the overlap marker as well as `blockedBy`, because the
+  file-scope lease gate authors `overlapBlockedBy` and leaves `blockedBy` alone
+  (`executor/file-scope-lease-dispatch-gate.ts`), while the dependency gate authors `blockedBy`. A Pick
+  that carried only the first would call a file-scope deferral receiptless and chip a card whose
+  predecessor is named on its own row. `overlapBlockedBy` is an already-hydrated persisted column
+  (`types/task/task-core.ts`), so widening the Pick costs no read on any of the four hydration paths.
+  */
+  | "overlapBlockedBy"
   | "dependencies"
   /*
   FNXC:PlanningAdmissionStall 2026-09-25-17:48 (RUFU-273):
@@ -821,6 +831,90 @@ export function clearHoldReleaseStarvationPatch(): Record<string, unknown> {
 }
 
 /*
+FNXC:UnownedQueuedMarker 2026-11-26-19:48 (RUFU-892):
+`status: "queued"` is a SCHEDULING RECEIPT, never a claim of ownership, and the two predicates below are
+the only place that distinction is decided. The status word is written by six scheduler sites and three
+executor dispatch gates; four of the scheduler sites (`scheduler.ts` mission-blocked, lease-recovery and
+the two concurrency-exhausted paths) stamp it with NO `blockedBy` and NO `overlapBlockedBy`, and the only
+code that clears a bare marker — `clearBlockedStatusOnly` — is reachable from the dependency and overlap
+unblock paths, which fire on the BLOCKER'S movement. A marker written without a receipt therefore has no
+clearing authority and no claimant at all, measured silent for 42 days on the intake's exemplar while its
+plan-review row was already `passed`.
+
+The old rule was `any non-empty status means another lane owns this card's explanation`, and it held for
+every status whose writer really does hold the card (`planning`, `awaiting-approval`, `needs-replan`,
+`failed`, the merge-pipeline statuses) while silently covering the one status a refusal writes about
+itself — which is how RUFU-353 carried 159 refusals across 2 d 20 h with a blank card face (RUFU-1059)
+and how the planning-lane half of the same class stayed invisible after RUFU-1059 fixed only the WIP arm.
+
+One predicate, two honest arms, because the arms genuinely ask different questions and the difference is
+now an ARGUMENT rather than two divergent literals:
+- the PLANNING arm asks "does a receipt name who must clear this marker?" — if it does, the dependency or
+  overlap family owns the card and already names its wait (RUFU-273's candidate comment says exactly
+  this), so the planning badge stays silent;
+- the EXECUTION arm passes `queuedAuthoredByEpisodeWriter`, because the episode it reads is written by the
+  same refusing gate that authors the marker, so for that arm a receipt never transfers ownership — the
+  landed RUFU-1059 exemption, preserved byte-for-byte in behavior and now expressed through this call.
+
+Deliberately NOT threaded into `TaskStallReasonContext`: `pendingOverlapWait` costs a store read, and the
+four hydration call sites in `task-store/reads.ts` are contractually read-free per row. The row's own
+`overlapBlockedBy` is the durable receipt a read path can afford, and it is written in the same statement
+as the marker; the extra fact is for the store-reading caller that is the reconciliation pass.
+*/
+
+/** A caller-supplied fact the persisted row cannot show. */
+export interface QueuedReceiptFacts {
+  /**
+   * A durable overlap-wait episode is still PENDING for this card — the answer of
+   * `store.listTaskOverlapWaits(id, { pendingOnly: true })`. Row-absent, so only a store-reading
+   * caller can supply it; omission is NOT a claim that no episode exists, which is why the
+   * read paths leave it out instead of passing `false`.
+   */
+  pendingOverlapWait?: boolean;
+}
+
+/**
+ * Whether a `queued` marker names who is expected to clear it.
+ *
+ * Three receipts, each produced by the lane that deferred the card: `blockedBy` (the dependency gate and
+ * the dependency unblock path), `overlapBlockedBy` (the file-scope lease gate), and a pending durable
+ * overlap-wait episode. A blank string is not a receipt — `queued — waiting for nothing` is exactly the
+ * marker that has no owner, so the test is on trimmed content, not on key presence.
+ */
+export function hasQueuedWaitReceipt(
+  task: Pick<Task, "blockedBy" | "overlapBlockedBy">,
+  facts: QueuedReceiptFacts = {},
+): boolean {
+  return Boolean(task.blockedBy?.trim())
+    || Boolean(task.overlapBlockedBy?.trim())
+    || facts.pendingOverlapWait === true;
+}
+
+/**
+ * Whether a non-empty `task.status` is its writer's claim that it owns this card's explanation.
+ *
+ * True means every stall arm must defer, exactly as the bare non-empty-status bail always did. The one
+ * behavior the shared predicate changes is `"queued"`: it stops being an ownership claim unless a receipt
+ * names a clearer, and it is never an ownership claim for the arm whose own episode wrote it.
+ */
+export function isStallStatusOwnedByWriter(
+  task: Pick<Task, "status" | "blockedBy" | "overlapBlockedBy">,
+  facts: QueuedReceiptFacts & {
+    /**
+     * True when the mechanism asking is the one that authors `"queued"` for the refusal it is about to
+     * report (the WIP-admission episode's own gate family, RUFU-1059). A receipt cannot transfer
+     * ownership of a marker the answerer itself wrote.
+     */
+    queuedAuthoredByEpisodeWriter?: boolean;
+  } = {},
+): boolean {
+  if (typeof task.status !== "string" || task.status.length === 0) return false;
+  if (task.status !== "queued") return true;
+  if (facts.queuedAuthoredByEpisodeWriter === true) return false;
+  return hasQueuedWaitReceipt(task, facts);
+}
+
+/*
 FNXC:WipAdmissionPark 2026-11-02-07:10 (RUFU-393):
 The execution-lane branch, deliberately THIN: unlike `derivePlanningAdmissionStall` it invents no
 inference of its own and reads exactly one persisted episode. The reason is the failure this task fixes.
@@ -833,8 +927,11 @@ with the observer, which is what RUFU-372 removed from the audit row.
 Guards, and why each is the same shape as the planning branch:
 - `paused`/`userPaused` defer to the pause family, which already owns that card's badge — two causes on
   one card is how a chip stops being actionable.
-- a non-empty `status` defers to whatever wrote it, including `"queued"`, which is a live scheduler
-  transient: chipping it would mark every card mid-dispatch abnormal (RUFU-273's argument, adopted).
+- a non-empty `status` defers to whatever wrote it, EXCEPT `"queued"`, which RUFU-1059 removed from that
+  rule because it is the status the refusing gate authors about its own refusal (see the block below and
+  `isStallStatusOwnedByWriter`, whose `queuedAuthoredByEpisodeWriter` argument carries that exemption).
+  RUFU-273's original bullet here said `"queued"` deferred like every other status; that was the sentence
+  this file's own code contradicted, so it now states the rule as shipped.
 - the ESCALATION floor, not the refresh floor, gates the badge. The first park is normal scheduling; a
   refusal still holding an hour later is not. RUFU-292's rule — a card in its lane's ordinary resting
   state is not a stall — is what keeps `todo` from becoming a permanent badge for every queued card.
@@ -872,7 +969,7 @@ function deriveWipAdmissionStall(
   line below by the escalation floor, which keeps any wait under an hour off the badge whatever its status,
   so this cannot chip a card that is mid-dispatch.
   */
-  if (typeof task.status === "string" && task.status.length > 0 && task.status !== "queued") return undefined;
+  if (isStallStatusOwnedByWriter(task, { queuedAuthoredByEpisodeWriter: true })) return undefined;
 
   const waitedMs = wipAdmissionStallAgeMs(episode, context.now ?? Date.now());
   if (waitedMs < WIP_ADMISSION_STALL_ESCALATION_FLOOR_MS) return undefined;
@@ -962,9 +1059,21 @@ Evidence precedence is deliberate and mirrors "the most specific proven answer w
    though no episode was written.
 
 The population guards are the definition of the silent set, not decoration: a paused or user-paused card
-is owned by the pause family (which writes its own badge), a non-empty `status` is owned by whatever
-wrote it — `"queued"` in particular is a live scheduler transient, so naming it would put a stall chip on
-every card that is being dispatched — and a card outside its workflow's planning lane has nothing to say.
+is owned by the pause family (which writes its own badge), a non-empty `status` is owned by whatever wrote
+it, and a card outside its workflow's planning lane has nothing to say.
+
+FNXC:UnownedQueuedMarker 2026-11-26-19:48 (RUFU-892):
+The `status` guard used to read "any non-empty status defers", and the sentence above named `"queued"` as
+the paradigm case — a live scheduler transient, so naming it would put a chip on every card being
+dispatched. That reasoning holds for `planning`, `executing` and `merging`, and it was wrong for `queued`:
+four scheduler paths stamp the marker with no `blockedBy` and no `overlapBlockedBy`, and the only clear for
+it (`clearBlockedStatusOnly`) fires on the BLOCKER'S movement, so a receiptless marker has no clearing
+authority and no claimant — measured silent 42 days on a card whose plan-review row had already `passed`.
+The guard now defers for every status EXCEPT a `queued` marker that names no receipt, via
+`isStallStatusOwnedByWriter`, and that cannot chip a card mid-dispatch for two independent reasons: a card
+actually running carries `in-progress`, not `queued`; and this arm renders only when an admission episode
+or a scheduled `nextRecoveryAt` already exists, so a freshly-queued card with no episode still renders
+nothing. RUFU-1059 landed the same argument for the WIP arm on 2026-11-19; this is the planning half.
 */
 function derivePlanningAdmissionStall(
   task: StallableTask,
@@ -974,7 +1083,7 @@ function derivePlanningAdmissionStall(
   const planningColumns = context.planningColumns;
   if (!planningColumns?.size || !planningColumns.has(task.column)) return undefined;
   if (task.paused === true || task.userPaused === true) return undefined;
-  if (typeof task.status === "string" && task.status.length > 0) return undefined;
+  if (isStallStatusOwnedByWriter(task)) return undefined;
 
   const metadata = task.sourceMetadata;
   /*
