@@ -155,6 +155,87 @@ describe("reconcileStrandedReviewerRuns closes attempts whose session is provabl
     );
   });
 
+  /*
+  FNXC:ReviewDispatchClaimAttribution 2026-11-29-22:22 (review-claim-attribution):
+  The class that killed the lane. Measured 2026-11-29: 5 071 rows table-wide carried `claim_run_id IS NULL`
+  — every row the dispatch sweep had ever written, because its entry point could not pass a claim — and 10 of
+  them held every live slot in RunFusion with an EXPIRED lease and no session behind them. Attribution is what
+  makes a row ANSWERABLE; it was never allowed to become what makes a row REAPABLE, because a sweep that only
+  reaps attributable rows reaps nothing while the writer cannot attribute. These three cases are that rule, in
+  each shape the measured host actually had.
+  */
+  it("reaps an unattributed row whose lease has expired — claim_run_id is not a precondition", async () => {
+    scanMock.mockResolvedValue([strandedRun({
+      claimRunId: null,
+      leaseOwner: "reviewer-1",
+      leaseExpiresAt: new Date(Date.now() - 60_000).toISOString(),
+    })] as never);
+    const store = storeFor();
+
+    await expect(new SelfHealingManager(store, { rootDir: "/repo" }).reconcileStrandedReviewerRuns()).resolves.toBe(1);
+
+    expect(completeMock).toHaveBeenCalledWith(
+      store,
+      expect.objectContaining({
+        taskId: "SANE-1",
+        status: "failed",
+        failureReasons: [expect.stringMatching(/^engine-lost:/)],
+      }),
+    );
+    // The audit row keeps the absence visible rather than inventing an owner for the reap it just performed.
+    expect(store.recordRunAuditEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        metadata: expect.objectContaining({ outcome: "closed", claimRunId: null, leaseUnattributed: false }),
+      }),
+    );
+  });
+
+  it("reaps a live-slot row with no lease window armed at all (the RUFU-588 shape)", async () => {
+    scanMock.mockResolvedValue([strandedRun({ claimRunId: null, leaseExpiresAt: null })] as never);
+    const store = storeFor();
+
+    await expect(new SelfHealingManager(store, { rootDir: "/repo" }).reconcileStrandedReviewerRuns()).resolves.toBe(1);
+
+    expect(store.recordRunAuditEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        metadata: expect.objectContaining({ outcome: "closed", leaseUnattributed: true, leaseStalenessMs: null }),
+      }),
+    );
+  });
+
+  it("never lets an unreadable lease stand in for a defence", async () => {
+    scanMock.mockResolvedValue([strandedRun({ claimRunId: null, leaseExpiresAt: "v zamestani" })] as never);
+    const store = storeFor();
+
+    await expect(new SelfHealingManager(store, { rootDir: "/repo" }).reconcileStrandedReviewerRuns()).resolves.toBe(1);
+  });
+
+  /*
+  FNXC:ReviewDispatchClaimAttribution 2026-11-29-22:22 (review-claim-attribution):
+  RUFU-1222's cross-instance protection, previously unasserted anywhere: a lease ahead of the clock names a
+  holder this process cannot observe, so the row survives the pass and says so. Asserted for BOTH attribution
+  shapes, because the change above removes attribution from the decision — the protected case must be exactly
+  as protected as it was, or widening the reap would have quietly widened it past a live peer's review.
+  */
+  for (const claimRunId of [null, "run-peer-7"]) {
+    it(`holds a row whose lease is still ahead of the clock (claimRunId: ${claimRunId ?? "null"})`, async () => {
+      scanMock.mockResolvedValue([strandedRun({
+        claimRunId,
+        leaseExpiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+      })] as never);
+      const store = storeFor();
+
+      await expect(new SelfHealingManager(store, { rootDir: "/repo" }).reconcileStrandedReviewerRuns()).resolves.toBe(0);
+
+      expect(completeMock).not.toHaveBeenCalled();
+      expect(store.recordRunAuditEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          metadata: expect.objectContaining({ outcome: "lease-defended", claimRunId }),
+        }),
+      );
+    });
+  }
+
   it("is registered in startup recovery and maintenance batch 2, next to FN-8492's sweep", () => {
     const source = readFileSync("src/self-healing.ts", "utf8");
     const startup = source.slice(source.indexOf("async runStartupRecovery"), source.indexOf("  stop(): void"));

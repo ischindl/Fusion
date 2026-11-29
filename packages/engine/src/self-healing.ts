@@ -281,6 +281,8 @@ import type { WorkspaceLandIntent } from "@fusion/core";
 import { prefetchWorkflowSelections, type WorkflowSelectionCache,
   completeReviewerRunForTask,
   listStrandedLiveReviewerRuns,
+  isReviewerRunLeaseDefended,
+  REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX,
   type ReviewerRunRow,
 } from "@fusion/core";
 import { AUTO_MERGE_RETRY_REJECTED_PREFIX, classifyStaleContentPark, type StaleContentParkShape } from "./merge/stale-content-park.js";
@@ -18179,9 +18181,13 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     one-way guard (still-running, still-live) is the race protection: a verdict landing between this read and
     this write wins, and this pass records `already-settled`.
 
-  The close reason carries `engine-lost:`, the shared prefix `isEngineLossReviewerRun` exempts from the dispatch
-  budget. Without that exemption this sweep would be worse than doing nothing: it would convert "stranded" into
-  "3 attempts spent, parked forever", because an attempt the engine orphaned was never an attempted review.
+  The close reason carries `REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX` (`engine-lost:`), the shared prefix
+  `isEngineLossReviewerRun` exempts from the dispatch budget. Without that exemption this sweep would be worse
+  than doing nothing: it would convert "stranded" into "3 attempts spent, parked forever", because an attempt the
+  engine orphaned was never an attempted review. This sweep is no longer the only writer of that class — the
+  dispatch sweep closes a wake that returned no session for the card the moment the wake settles (see
+  `containUndispatchedReviewAttempt`), so this pass is the backstop for attempts whose dispatch process is gone
+  rather than the only path that ever closes one.
   Never touches a `userPaused` card, a card whose row disappeared, or a row whose clock is unparseable, and
   performs no lifecycle move — unblocking the card is the graph's job, not this sweep's.
   */
@@ -18219,7 +18225,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           outcome = "unparseable-start";
         } else if (isSessionLive(task.id)) {
           outcome = "live-session";
-        } else if (Date.parse(run.leaseExpiresAt ?? "") > Date.now()) {
+        } else if (isReviewerRunLeaseDefended(run, Date.now())) {
           /*
           FNXC:WorkItemClaimLease 2026-11-26-10:55 (RUFU-1222):
           The durable leg of the same question. `isSessionLive` is in-process truth and cannot see a review
@@ -18227,8 +18233,21 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           process that wrote it. A row whose lease is still ahead of the clock is defended by a holder this
           process cannot observe, so it is left alone and REPORTED — the reverse order (close on the age
           floor, then discover a live peer) is how a reap destroys another instance's in-flight review.
-          Rows predating migration 0100 carry no lease and fall through to the pre-existing proof-of-death
-          path unchanged, so attribution is never a precondition for repairing a stranded attempt.
+
+          FNXC:ReviewDispatchClaimAttribution 2026-11-29-22:22 (review-claim-attribution):
+          The defended test is now the named predicate, and what it may NOT read is spelled out with it:
+          `claim_run_id` decides nothing here. A row with no claim, no lease, or an unreadable lease defends
+          nothing and falls through to the proof-of-death close below — the same proofs as every other row.
+          Reading attribution as a precondition is what made the zombie class permanent instead of slow: 5 071
+          rows table-wide carried `claim_run_id IS NULL` (10 of them holding every live slot in RunFusion on
+          2026-11-29), because until this change the only production writer of these rows had no way to pass a
+          claim id. A sweep that reaps only attributable rows was therefore a sweep that reaped nothing.
+
+          What stays protected, unchanged: a row with ANY leg of the in-process liveness triple live (checked
+          above this arm), a row whose lease is genuinely in the future, a row whose verdict landed first (the
+          one-way guard in `completeReviewerRunForTask`), an operator hold, and every row ever written — this
+          pass terminalises, it never DELETEs, because `listReviewerRunsForTask` derives the dispatch budget
+          from that history and deleting rows would hand the card back a budget it already spent.
           */
           outcome = "lease-defended";
         } else {
@@ -18238,7 +18257,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
               id: run.id,
               status: "failed",
               at: new Date().toISOString(),
-              failureReasons: ["engine-lost: no live session behind the attempt at reconcile"],
+              failureReasons: [`${REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX} no live session behind the attempt at reconcile`],
             });
             if (!transitioned) outcome = "already-settled";
           } catch (error) {

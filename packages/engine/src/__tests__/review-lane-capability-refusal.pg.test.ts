@@ -58,11 +58,26 @@ function fakeAgentStore(lanes: Agent[]): AgentStore {
 /**
  * The dispatch boundary is deliberately inert: what is under test is whether the sweep ASKS for a session, which is
  * observable in the durable attempt row it opens before the wake and in the calls it made.
+ *
+ * FNXC:ReviewDispatchClaimAttribution 2026-11-29-22:22 (review-claim-attribution):
+ * "Inert" cannot mean "resolves with nothing" any more. A wake that returns no run is now a named failure shape —
+ * the sweep closes the attempt it just opened, because nothing was ever running behind it — so an inert monitor
+ * that a test expects to leave the attempt `running` has to answer with the run a real review wake answers with:
+ * one bound to the card it was dispatched for, via the `contextSnapshot.taskId` `executeHeartbeat` stamps on
+ * `startRun`. Without the binding, `expect(attemptRow.status).toBe("running")` below races the containment close.
  */
 function fakeHeartbeatMonitor(calls: string[]): HeartbeatMonitor {
   return {
-    executeHeartbeat: async (input: { taskId?: string }) => {
+    executeHeartbeat: async (input: { agentId?: string; taskId?: string }) => {
       if (input.taskId) calls.push(input.taskId);
+      return {
+        id: `run-fake-${calls.length}`,
+        agentId: input.agentId ?? "",
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+        status: "completed",
+        contextSnapshot: { taskId: input.taskId },
+      } as unknown as AgentHeartbeatRun;
     },
   } as unknown as HeartbeatMonitor;
 }

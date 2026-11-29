@@ -15,6 +15,7 @@ import {
   isEngineLossReviewerRun,
   isEpochClosedReviewerRun,
   REVIEWER_RUN_BUDGET_REVIVAL_REASON_PREFIX,
+  REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX,
   reviewerRunLaneDeclineSignature,
   hasRecordedCodeReviewVerdict,
   isCodeReviewExcluded,
@@ -503,6 +504,42 @@ export function resolveReviewSlot(input: {
   return { chosen, free, activeRun: free && !onThisCard ? null : busyRun };
 }
 
+/*
+FNXC:ReviewDispatchClaimAttribution 2026-11-29-22:22 (review-claim-attribution):
+The identity the dispatcher owns. `claim_run_id` was added by RUFU-1222 for "the run that opened the attempt",
+but a review dispatch has no run row of its own: the heartbeat run is created INSIDE `executeHeartbeat`, which
+the ledger row must already exist before. So the claim is named by the dispatch event itself, deterministically
+from the same three values that key the attempt — the card, its rework round, and the open instant — which makes
+the id reproducible from the row alone (no second place to look it up) and unique per attempt (no collision
+between two rounds of one card).
+
+The same string is stamped onto the wake it authorises (`contextSnapshot.reviewDispatchClaimRunId`), so the
+attribution is a join rather than an assertion: `agent_runs` cannot carry a new column for this, and a claim id
+that nothing else ever repeated could not be checked against the session it was supposed to describe.
+*/
+export function reviewDispatchClaimRunId(taskId: string, reworkRound: number, at: string): string {
+  return `review-dispatch:${taskId}:r${reworkRound}:${at}`;
+}
+
+/*
+FNXC:ReviewDispatchClaimAttribution 2026-11-29-22:22 (review-claim-attribution):
+Did the wake the sweep fired actually put a session behind this card? A review session binds the card in one of
+two places, and both are checked because the run row is written before the binding is resolved:
+- `run.taskId`, the field the routing layer and the dashboard read;
+- `run.contextSnapshot.taskId`, which `executeHeartbeat` stamps from the resolved task on `startRun` and again
+  when inbox selection resolves the task later — the field the wake's own capability gate compares against.
+Anything else — no run, a run for another card, a run bound to no card — is proof that no reviewer session ever
+started for this attempt. Owned as a pure predicate so the dispatch sweep, its tests, and any later consumer ask
+the same question rather than each inventing a shape test on a nullable object.
+*/
+export function reviewerWakeStartedSessionFor(
+  run: AgentHeartbeatRun | null | undefined,
+  taskId: string,
+): boolean {
+  if (!run) return false;
+  return run.taskId === taskId || run.contextSnapshot?.taskId === taskId;
+}
+
 export class ReviewDispatchSweep {
   private timer?: NodeJS.Timeout;
   /** How far apart two History refusals for one unchanged episode may be. */
@@ -929,6 +966,7 @@ export class ReviewDispatchSweep {
   ): Promise<boolean> {
     const task = candidate.task;
     const at = now.toISOString();
+    const claimRunId = reviewDispatchClaimRunId(task.id, decision.nextRound, at);
     if (decision.supersedeFirst) {
       await invalidateReviewerRunsForTask(this.options.store, task.id, at);
     }
@@ -939,6 +977,12 @@ export class ReviewDispatchSweep {
       reviewerAgentId: reviewer.id,
       reworkRound: decision.nextRound,
       at,
+      /*
+      FNXC:ReviewDispatchClaimAttribution 2026-11-29-22:22 (review-claim-attribution):
+      The attempt row is now attributable to the dispatch that authored it. See `reviewDispatchClaimRunId` for
+      why the identity is the sweep's own and why the same token is stamped onto the wake.
+      */
+      claimRunId,
     });
     // `created: false` means another tick or process won the race — the card is dispatched already.
     if (!opened.created || !opened.id) return false;
@@ -951,6 +995,14 @@ export class ReviewDispatchSweep {
         taskId: task.id,
         triggerDetail: "review-lane dispatch sweep",
         /*
+        FNXC:ReviewDispatchClaimAttribution 2026-11-29-22:22 (review-claim-attribution):
+        One token, two rows. `agent_runs` cannot gain a column for a reviewer attempt, so the claim id travels in
+        the wake's own persisted `contextSnapshot`: the attempt row names the claim, the run row that satisfies it
+        carries the same string, and "did the session behind this attempt ever exist?" becomes a lookup instead of
+        a guess. The heartbeat forwards `contextSnapshot` into `runContextSnapshot` and writes it with the run.
+        */
+        contextSnapshot: { reviewDispatchClaimRunId: claimRunId },
+        /*
         FNXC:LaneCapabilityWake 2026-10-22-15:45 (RUFU-766):
         The wake's purpose travels as data, never as a `triggerDetail` string match downstream: it selects which
         capability bar scores this card, not which card is bound. Without it the wake gate re-ran the
@@ -958,6 +1010,15 @@ export class ReviewDispatchSweep {
         */
         wakePurpose: "review",
       })
+      /*
+      FNXC:ReviewDispatchClaimAttribution 2026-11-29-22:22 (review-claim-attribution):
+      The `then` arm comes FIRST because settling and rejecting are two different failures and the row must be
+      closed for both. Before it, containment lived only in the `catch`: a wake that RESOLVED without ever
+      starting a session left its attempt `running` forever, which is the state that killed the lane (see
+      `containUndispatchedReviewAttempt`). The rejection arm below keeps its own `dispatch-failed:` reason and its
+      own budget meaning, unchanged.
+      */
+      .then((wake) => this.containUndispatchedReviewAttempt(task.id, opened.id!, reviewer.id, wake))
       .catch((error: unknown) => {
         this.closeUnfinishedRun(
           task.id,
@@ -980,6 +1041,60 @@ export class ReviewDispatchSweep {
         });
       });
     return true;
+  }
+
+  /*
+  FNXC:ReviewDispatchClaimAttribution 2026-11-29-22:22 (review-claim-attribution):
+  An open attempt row is a CLAIM that a reviewer session is running behind it. The wake can settle without ever
+  having opened one, and that path does not reject: it returns nothing, or a run that belongs to no card, or a
+  run bound to a DIFFERENT card (the recovery-completion arm hands back the run that proves the agent is alive,
+  which is another card's run). Containment lived only in the `.catch`, so each of those left the row `running`.
+
+  Measured on RunFusion 2026-11-29: five attempts opened at 20:55-21:03Z were still `running` with an expired
+  lease 30 minutes later, none had an `agent_task_sessions` row, none had a session-creation audit row, and
+  three of RUFU-588's four attempts opened inside five minutes with no lease window armed at all. The review
+  lane produced zero approvals that day because the live-slot index was held by attempts with no session behind
+  them, and every re-dispatch spent another unit of `maxAttempts` on a review nobody was asked to perform.
+
+  The proof is the identity the wake hands back — see `reviewerWakeStartedSessionFor`. The rule is deliberately
+  about IDENTITY and not about completion: a wake that returns a run bound to this card opened a session for it,
+  even if that session then skipped the work (the budget and pause arms return their own run, already bound), so
+  this pass leaves the row to `reconcile-stranded-reviewer-runs`, which owns the proof of death. Closing an
+  attempt whose session ran is a different decision from the one below, and the one this card was filed for is
+  the attempt that was never answered at all.
+
+  Doing it here rather than waiting for that sweep is what makes the fix worth anything: its floor is
+  `REVIEWER_RUN_LIVENESS_FLOOR_MS` and the lease is armed to the same length, so a session-less attempt costs the
+  card up to half an hour of lane plus two budget-spending `stalled-attempt` re-dispatches before anyone notices.
+
+  Swallows its own errors like the sibling close does: this handler sits on a promise with no upstream handler,
+  and a failed close leaves a row the stalled-attempt path supersedes on a later tick.
+  */
+  private async containUndispatchedReviewAttempt(
+    taskId: string,
+    runId: string,
+    reviewerAgentId: string,
+    wake: AgentHeartbeatRun | null | undefined,
+  ): Promise<void> {
+    if (reviewerWakeStartedSessionFor(wake, taskId)) return;
+    const boundTo = wake?.taskId ?? wake?.contextSnapshot?.taskId ?? null;
+    const detail = wake
+      ? `run ${wake.id} is bound to ${boundTo ?? "no card"}`
+      : "the wake returned no run";
+    try {
+      await this.closeUnfinishedRun(
+        taskId,
+        runId,
+        reviewerAgentId,
+        `${REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX} no reviewer session started behind the attempt (${detail})`,
+      );
+    } catch (closeError) {
+      log.error(
+        `Review run ${runId} for ${taskId} could not be closed after a session-less wake: ${
+          closeError instanceof Error ? closeError.message : String(closeError)
+        }`,
+      );
+    }
   }
 
   /**

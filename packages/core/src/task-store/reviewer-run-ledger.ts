@@ -90,6 +90,37 @@ export function isEngineLossReviewerRun(row: { failureReasons?: string[] | null 
   return (row.failureReasons ?? []).some((reason) => reason.startsWith(REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX));
 }
 
+/*
+FNXC:ReviewDispatchClaimAttribution 2026-11-29-22:22 (review-claim-attribution):
+Whether an open attempt's own lease window still defends it, which is the ONLY question RUFU-1222's lease
+column is allowed to answer: `claim_run_id` is deliberately NOT read here. Attributing a row and defending a
+row are different facts, and conflating them is what made the zombie class permanent instead of slow — the
+reap became the one operation that could see a row's attribution, so a row written by a caller that had no
+run id (which, until the change above, was every row the dispatch sweep wrote) could never be reaped by the
+sweep whose whole job is reaping it. Measured 2026-11-29: 10 rows held the entire RunFusion review lane with
+expired leases, zero sessions, and no claim, and the lane approved nothing all day.
+
+Three shapes, one rule — a window that cannot state a future deadline defends nothing:
+- `leaseExpiresAt == null` → not defended. Covers both a pre-0100 row and a row whose caller opted out of a
+  window; an absent deadline is an absence of a claim, never a claim of liveness.
+- unparseable → not defended, and that is reported rather than trusted: a lease the reader cannot read is
+  evidence of nothing, and defaulting it to "defended" would make a malformed value a permanent shield.
+- in the future → defended, by a holder this process may not be able to observe. That is the cross-instance
+  protection RUFU-1222 added, and it stays byte-for-byte.
+
+Owned HERE rather than inlined in the sweeper for the reason this module already states for the `engine-lost:`
+prefix: the writer, the reap, and the budget read live in different packages, and a drifted predicate between
+them silently returns every parked card to the lane.
+*/
+export function isReviewerRunLeaseDefended(
+  row: { leaseExpiresAt?: string | null },
+  nowMs: number,
+): boolean {
+  if (row.leaseExpiresAt == null) return false;
+  const expiresAt = Date.parse(row.leaseExpiresAt);
+  return Number.isFinite(expiresAt) && expiresAt > nowMs;
+}
+
 export interface ReviewerRunRow {
   id: string;
   taskId: string;
@@ -236,6 +267,19 @@ export async function completeReviewerRunInTransaction(
   return rows.length > 0;
 }
 
+/*
+FNXC:ReviewDispatchClaimAttribution 2026-11-29-22:22 (review-claim-attribution):
+The store-level entry point re-declared a NARROWER field list than the writer it forwards to. RUFU-1222 added
+`claim_run_id` / `lease_owner` / `lease_expires_at` to `OpenReviewerRunInput` and to the INSERT, but left this
+signature listing five fields, so the only production caller — `review-dispatch-sweep.ts`'s `dispatch()` —
+physically could not attribute the row it opened. Every row it wrote carried `claim_run_id IS NULL` (5 071
+rows table-wide measured 2026-11-29), which is the shape no consumer can answer a question about.
+
+The entry point now takes `Omit<OpenReviewerRunInput, "projectId">` rather than a second hand-written list:
+the writer's shape IS the contract, and re-typing a subset of it is how a column that exists for attribution
+ends up unreachable from the lane that needs it. `projectId` stays excluded because the bound data layer, not
+the caller, owns it.
+*/
 /**
  * Store-level entry point for callers outside task-store (the dispatch sweep), which have a
  * TaskStore rather than a transaction. `asyncLayer` is the same accessor the move path uses,
@@ -243,7 +287,7 @@ export async function completeReviewerRunInTransaction(
  */
 export async function openReviewerRunForTask(
   store: TaskStore,
-  input: { taskId: string; boardId: string; reviewerAgentId: string; reworkRound: number; at: string },
+  input: Omit<OpenReviewerRunInput, "projectId">,
 ): Promise<{ created: boolean; id: string | null }> {
   const projectId = requireProjectId(store, "openReviewerRunForTask", input.taskId);
   return projectId.layer.transactionImmediate((tx: DbTransaction) =>

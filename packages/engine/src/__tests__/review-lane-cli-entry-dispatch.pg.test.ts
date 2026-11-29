@@ -60,6 +60,22 @@ function fakeHeartbeatMonitor(calls: Array<{ agentId: string; taskId?: string }>
   return {
     executeHeartbeat: async (input: { agentId: string; taskId?: string }) => {
       calls.push({ agentId: input.agentId, taskId: input.taskId });
+      /*
+      FNXC:ReviewDispatchClaimAttribution 2026-11-29-22:22 (review-claim-attribution):
+      This fake used to resolve `undefined`, which was only ever a convenient way of asserting "the sweep CALLED
+      the monitor". A wake that resolves with nothing is now a real, named failure shape — the attempt row gets
+      closed as engine loss, because nothing was ever running behind it — so the fixture has to state the intent
+      it always had: a reviewer session ran FOR THIS CARD. `contextSnapshot.taskId` is the field
+      `executeHeartbeat` stamps on `startRun`, which is what the sweep reads to prove the binding.
+      */
+      return {
+        id: `run-fake-${calls.length}`,
+        agentId: input.agentId,
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+        status: "completed",
+        contextSnapshot: { taskId: input.taskId },
+      } as unknown as AgentHeartbeatRun;
     },
   } as unknown as HeartbeatMonitor;
 }

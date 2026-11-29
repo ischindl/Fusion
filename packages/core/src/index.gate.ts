@@ -1220,6 +1220,7 @@ export {
   invalidateReviewerRunsForTask,
   listStrandedLiveReviewerRuns,
   isEngineLossReviewerRun,
+  isReviewerRunLeaseDefended,
   REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX,
   isOperatorEpochClosedReviewerRun,
   REVIEWER_RUN_OPERATOR_EPOCH_REASON_PREFIX,
