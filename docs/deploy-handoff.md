@@ -55,22 +55,114 @@ Záznam je `##` blok. ID je `D-` a číslo (max nájdené + 1).
 - body: <volitelne, najviac 5 riadkov>
 ```
 
-Odpoveď má rovnaké ID s príponou `R` a povinne obsahuje blok `measured:`; bez neho nie je odpoveďou.
-Pokial išlo o DEPLOY, odpoveď nesie aj riadok `freeze:` s oboma hranicami zmrazenia (pozri sekciu
-o freeze okna) - bez neho nie je odpoveďou ani DEPLOY, lebo zamrznutý engine bez vlastníka vyzerá
-z produkcie rovnako ako engine, ktorý práve nič nedelá.
+Odpoveď má rovnaké ID s príponou `R` a dve povinné polia, ktoré doteraz nevyrábal nijaký writer:
+riadok `freeze:` s oboma hranicami zmrazenia a blok `measured:` so šiestimi číslami. Bez nich nie je
+odpoveďou ani `DEPLOYED`, lebo zamrznutý engine bez vlastníka vyzerá z produkcie rovnako ako engine,
+ktorý práve nič nedelá – a presne touto zámenou sa stratili záznamy `D-0014K2` a `D-0019V`.
 
-```
-## D-0007R - 2026-11-23T10:31:00Z - DEPLOYER -> CEO - DEPLOYED
-- freeze: written <ISO>, cleared <ISO>, duration <s>, via PUT /api/settings enginePaused, cleared: NONE - poistka ticku
+```text
+## D-0007R - 2026-11-29T16:20:00Z - DEPLOYER -> CEO - DEPLOYED
+- state: CLOSED
+- action: DEPLOY
+- target: <40-znakovy sha>
+- freeze: written=2026-11-29T15:58:03Z cleared=2026-11-29T16:18:41Z duration=1238 age=- stale=no via=enginePaused-settings
 - measured:
-  - prod HEAD: <sha> (zhoda s targetom: ANO/NE)
-  - build: packages/cli/dist/bin.js mtime <ISO>, engine MainPID <pid> start <ISO>
-  - board: :4040 pid <pid>, etime <...>, /api/health <status ok>, engine available <true/false>, version <...>
-  - gate: merge-in-flight <pocet>, tracked dirt <pocet>, volne GB <pocet>
+  - prod HEAD: 239e9a431bfd690455d983e3c0bbb320a14a6095 (zhoda s targetom: 239e9a431bfd690455d983e3c0bbb320a14a6095)
+  - build: packages/cli/dist/bin.js 9123456 bajtov, mtime 2026-11-29T15:57:10Z
+  - engine: MainPID 536126 start 2026-11-29T11:41:02Z
+  - board: :4040 pid 412993, etime 04:38:12, /api/health status ok, engine available true
+  - oproti procesu: STALE o 15118 s (build mtima 2026-11-29T15:57:10Z je novsi ako start procesu 2026-11-29T11:41:02Z)
+  - cas merania: 2026-11-29T16:19:55Z
 - script: <kde a ako sa deploy pustil, exit code>
 - notes: <co sa líšilo od očakávania>
 ```
+
+Tieto dve polia nevyrába dobrá vôľa writerov, vyrába ich vsuvný blok
+`docs/deploy/fusion-handoff-reply-fields-block.sh` a kontroluje ich
+`node scripts/check-deploy-handoff-replies.mjs` (bez argumentov meria celý produkčný kanál,
+jedným alebo viacerými argumentmi sa dajú merať konkrétne súbory či adresár, `--since <ISO>` zúži
+obdobie, `--board-port <port>` merí dosku
+na inom portu a `--json` dáva strojom čitateľné výstupy; ukončenie je 0 bez chýb, 1 pri chybe a 2 pri
+prázdnom výbere, takže „neskontrolloval som nič“ nikdy nevyzerá ako zelená). Okrem `--board-port` platí
+navždy tvrdé `:4040` – parameter existuje len preto, aby ho testovacie púzdro mohlo nahradiť vlastným
+portom bez toho, aby siahalo na produkčnú dosku.
+
+Epocha pravidla je `2026-11-29T16:04:14Z` – hodnota
+`ANSWER_FORMAT_EPOCH` v `scripts/lib/deploy-handoff-record.mjs`, teda jediný zdroj, ktorý ju drží.
+Záznam napisaný pred ňou je história: checker ho spočíta ako `legacy` a nikdy z neho nespraví chybu,
+lebo append-only kanál sa nedá opravovať spätne a trvale červená kontrola je slepá kontrola.
+
+Trvale červená ale nesmie byť ani to, že checker niečo nevie prečítať. Záznam, ktorého hlavička
+obsahuje nejmenovaný smer (`headerUnparseable`) alebo ktorý nemá plný inštant (`undated`), sa preto
+nemôže tváriť ako história len preto, že je nečitateľný: jeho vek sa skúsi doložiť najprv vlastným
+telesh (akýkoľvek plný inštant vnútri záznamu) a potom pravidlom „len pridávať na koniec“ – ak je v
+tom istom súbore za ním záznam datovaný pred epochou, skorší záznam musí byť starší tiež. Takých
+záznamov je počet `legacyByOrder`. Záznam, ktorého vek nie je doložiteľný nijako, sa hlási ako chyba,
+lebo presne na konci append-only logu sedí to nové, čo má kontrola chytiť. A veta
+`OK, but nothing was judged` znamená presne to, čo hovorí: po epoche zatiaľ nevznikla nijaká odpoveď,
+takže zelená nič nevypovedá o writeroch – prvá odpoveď napísaná týmto blokom z nej urobí úsudok.
+
+Obe skutočnosti viaže test `scripts/__tests__/deploy-handoff-replies.test.mjs`: každé kľúčové slovo
+gramatiky niže musí byť v tejto príručke doslova a každá konkrétna ukážka, ktorú príručka tlačí,
+musí projť vlastným parserom – inak test zlyhá.
+
+### Gramatika odpovede: `freeze:` a `measured:` (RUFU-1204)
+
+`freeze:` riadok je šestica kľúčov v tomto poradí a žiadny ďalší kľúč nie je povolený:
+
+```text
+- freeze: written=<ISO|ABSENT:code> cleared=<ISO|NONE|already-unfrozen|ABSENT:code> duration=<sekundy|-> age=<sekundy|-|NA> stale=<yes|no> via=<enginePaused-settings|expiry-tick|ABSENT:code>
+```
+
+Pravidlá, ktoré za tým stoja a ktoré checker skutočne kontroluje:
+
+- **Hranica, ktorú writer nemohol pozorovať, sa menuje, nedopĺňa sa odhadom.** `written` a `cleared`
+  prijímajú len ISO inštant alebo `ABSENT:<code>`. Kódy sú uzavretá množina:
+  `marker-missing`, `marker-unreadable`, `marker-field-missing`, `cleared-before-reply`,
+  `not-this-writer` menuujú marker; `record-not-found`, `claim-epoch-missing`, `claim-expired` menujú
+  odmietnutie samotného writera (Request v kanale nie je, nemá claim epochu, alebo je claim starší
+  ako `DHT_RECORD_TTL_S`). Nový kód musí vzniknúť tu a v `FREEZE_ABSENCE_CODES`, nie pri písaní
+  odpovede.
+- **`cleared=NONE` a `cleared=ABSENT:cleared-before-reply` sú dva rôzne pozorovania.** Prvé hovorí
+  „pri pohľade na marker bol engine stále zamrznutý“, druhé „marker už neexistoval a nijaké dôkazy
+  nemenujú túto odpoveď“ – teda nejde o zamrznutý engine, ale o zavreté okno, ktoré odpisujeme oneskorene.
+  `already-unfrozen` je tretie: uvoľnenie už nastalo skôr, než sme ho stihli zavolať.
+- **Otvorené okno má `duration=-` a nesie `age`.** Uzavreté s dvoma inštantmi má `duration`
+  = rozdiel hraníc (checker overí, že sedí) a `age=-`. `age=NA` je čestné „vek som neodmeral“ a
+  nesmie sa snúbiť s `stale=no`, lebo `stale=no` je práve to tvrdenie, ktoré bez veku nemožno urobiť.
+- **`stale` je hlasovanie o poistke, nie o pocitoch.** Pri otvorenom okne musí sedieť voči
+  `FREEZE_TTL_S` (2700 s, poistka RUFU-1187): vek nad_bound musí niesť `stale=yes`.
+- **`via` hovorí mechanizmus, nie cestu.** `enginePaused-settings` pre páko, ktoré zmrazilo
+  nastavenie, `expiry-tick` pre poistku, ktorá okno ukončila sama.
+
+Poradie zdrojov hraníc je dané a writer ho nesmie zamieňať: **S1** vlastné inštanty tohto writeru
+(zapísané v tom istom procese, čo freeze robil), **S2** dôkazový riadok vlastníka freeze
+(`freeze: written ... | cleared ...` wrappera alebo `freeze-expiry:` riadok ticku – jediný zdroj,
+ktorý prežije uvoľnenie a vie dosadiť obe hranice), **S3** živý marker (ten dokáže len „stále
+otvorené“, preto nikdy nemôže vyniesť cleared inštant), **S4** pomenovaná absencia. Nie je to
+rebríček spoľahlivosti, ale rozdiel v type dôkazu: S3 pozeral do súboru, S2 čítal cudzie meranie.
+
+Ak S1 až S3 nepriniesli nijakú hranicu, odpoveď nesie povinný sprievodný riadok, ktorý menuje
+každý zdroj a čo odmietol – aby sa „nevidel som to“ nedalo zamieňať s „stalo sa to“:
+
+```text
+- freeze-absence-evidence: S1=<cesta>:<dovod> S2=<zdroj>:<dovod> S3=<cesta>:<dovod>
+```
+
+Dôvody, ktoré sa v tom riadku objavujú, majú tiež uzatvorenú množinu, aby z nich čitateľ rozlíšil
+neurčitý a konkrétny neúspech: `answered` (zdroj odpovedal, hranicu si zobral iný zdroj),
+`unreadable-or-missing`, `field-FREEZE_SINCE-missing`, `field-FREEZE_WRITER-missing`,
+`foreign-writer=<meno>` a `foreign-target` – posledné dva menujú marker, ktorý síce existuje, ale
+nexkládá sa na túto odpoveď, a preto majú kód `not-this-writer`, nie `marker-missing`.
+
+`measured:` blok má šesť čísel a každé buď nameranú hodnotu, alebo `ABSENT:<dovod>`:
+`prod HEAD:` (plných 40 hex znakov, nie 12-znakový skratkový tvar zaimprovizovaný v `D-0014K2R`),
+`build:` (cesta k artefaktu plus jeho `mtime`), `engine:` (`MainPID` a štart procesu),
+`board:` (listener na `:4040`, jeho pid a health sejma – health môže stáť v tom istom riadku alebo
+v samostatnom `health:` riadku, oboje je platné), `oproti procesu:` (verdikt `čerstvy` alebo
+`STALE o <sekundy> s`, teda či nasadený build predchádza štartu procesu alebo nie) a
+`cas merania:` (kedy presne sa meralo). Číslo, ktoré sa nenašlo, má meno a dôvod; prázdne pole ani
+„neviem“ nie sú hodnota.
 
 ## Pravidlá zápisu (záväzné pre obe strany)
 
@@ -300,15 +392,36 @@ naposledy prijatý merge" - monotónny úkon s konečnou dobou, nie pretekaná p
 
 ### Povinný dôkaz o freeze v odpovedi
 
-Odpoveď `DEPLOYED` aj `REFUSED` nesie obe hranice zmrazenia, inak sa zmrazenie bez uvoľnenia nedá
-odlíšiť od normálneho stavu:
+Odpoveď `DEPLOYED` aj `REFUSED` nesie obe hranice zmrazenia v gramatike vyššie („Gramatika odpovede“),
+inak sa zmrazenie bez uvoľnenia nedá odlíšiť od normálneho stavu:
 
 ```text
-- freeze: written <ISO z date -u> · cleared <ISO> · trvanie <sekundy> · cestou: PUT /api/settings enginePaused
+- freeze: written=2026-11-23T15:47:50Z cleared=2026-11-23T16:05:12Z duration=1042 age=- stale=no via=enginePaused-settings
 ```
 
-Ak clear nenastal, odpoveď to povie menom (`cleared: NONE - poistka ticku`), pretože ticho o nezrušenom
-freeze je tá istá chyba ako ticho o nezrušenom parku.
+Ak clear nenastal, odpoveď to povie menom (`cleared=NONE` a `age` nad poistkou), pretože ticho o
+nezrušenom freeze je tá istá chyba ako ticho o nezrušenom parku. Ak hranicu nikto neodmeral,
+menuje ju (`written=ABSENT:marker-missing`) a pridá riadok `freeze-absence-evidence:` so všetkými
+zdrojmi, ktoré skúšal. Improvizovaný tvar z `D-0019V` – `written=... · cleared=... · duration=...s ·
+couz: ...` oddelený stredníkmi a bez `age`/`stale` – platný nie je; checker ho odmietne a je to
+zámer: oddelovač, ktorého sa chytí človek, sa nechytí nástroj, a práve nástroj má túto záväznosť
+udržať.
+
+Kto to píše: blok `docs/deploy/fusion-handoff-reply-fields-block.sh` sa **zdrojuje v session, ktorá
+odpoveď skladá**. Merané 2026-11-29T16:2xZ odpovede žiadny hostiteľský skript nepíše - jediný
+channel-write v `~/bin` je `NEEDS-AGENT` záznam wrapperu (stav `OPEN-AGENT`, teda nie odpoveď) a
+`handoff-deploy.sh`, ktorý wrapper na r. 552 menuje, na disku nie je. Autormi `D-…R` sú deployer
+session, takže blok je knižnica a kotvy na hostiteľské skripty drží
+`docs/deploy/INSTALL-RUFU-1204.md`. Blok drží jednu autoritu pre channel zámok aj pre skladanie
+oboch polí, takže writer, ktorý by si ich skladal sám, sa dopúšta druhej kópie pravidla, nie úspory.
+
+Ak blok odpovedať odmietne - `dhr_refuse` je `record-not-found`, `claim-epoch-missing` alebo
+`claim-expired` (claim starší ako `DHT_RECORD_TTL_S`, default 86400 s) - odpoveď sa neskladá s
+vymyslenými číslami. Writer buď neodpovie vôbec a napíše `NEEDS-AGENT`, alebo odpovie s menovitou
+absenciou oboch hraníc aj všetkých šiestich figúr (`written=ABSENT:claim-expired
+cleared=ABSENT:claim-expired duration=- age=- stale=no` a každá figúra `measured:` na tom istom kóde),
+lebo zanedbaná figúra je ticho a ticho nie je odmietnutie. Claim starší ako 24 h je takmer vždy
+znamenie, že Request patrí inej lane: odpovedať naň znamená prevziať cudziu prácu.
 
 ## Po deploye: overovacia výbava (bez nej nie je DEPLOYED)
 
