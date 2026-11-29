@@ -210,6 +210,13 @@ describe("withheld never-ran gate repair — paired -no-action signal", () => {
       // RUFU-851: the restored FN-9442 landed-card refusal is part of this closed vocabulary. Listed or
       // the census fails — the same rule RUFU-490's refusal had to satisfy.
       "already-landed",
+      /*
+      FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
+      The merge lane's two new bounds are part of the closed vocabulary: a live reviewer attempt holds the
+      slot, or the per-card rolling budget is spent and the card is parked. Listed or the census fails.
+      */
+      "reviewer-attempt-live",
+      "reroute-budget-parked",
       "workflow-selection-changed",
       "park-signature-drift",
     ]));

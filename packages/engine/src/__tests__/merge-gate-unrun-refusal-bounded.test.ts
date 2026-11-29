@@ -34,6 +34,15 @@ const REFUSAL_REASONS = [
   "no-review-route",
   "not-singular",
   "operator-held",
+  /*
+  FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
+  The merge lane's two new bounds must ride the same emission guard, because the guard is one site for the
+  whole refusal vocabulary. `reroute-budget-parked` is the load-bearing one: it is restated on every merge
+  pass while the park stands, so an unbounded emit would recreate RUFU-655's flood from the fix that was
+  meant to end a different flood.
+  */
+  "reviewer-attempt-live",
+  "reroute-budget-parked",
   "workflow-selection-changed",
 ] as const;
 

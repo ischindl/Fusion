@@ -966,6 +966,52 @@ the step path, so a shared counter would be zeroed by an operation that proves n
 export const MERGE_REARM_EPISODE_METADATA_KEY = "mergeRearmEpisode" as const;
 
 /*
+FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
+The register for one card's merge-lane pre-merge-gate re-route cadence. Declared in core, beside every
+other episode key this file owns, for the single reason RUFU-1050 / RUFU-834 / RUFU-537 each state: the
+operator's Retry must be able to clear it. `buildManualRetryResetPatch` is shared by every retry surface
+and core cannot import the engine, so an engine-side key is a key the shared reset cannot name — which is
+how a park stops having a door (the RUFU-395 rule, now measured six times).
+
+It is a SIBLING of `mergeRearmEpisode`, not a merge into it: that ladder counts *merge deliveries* that
+achieved nothing for one merge-frontier episode, this one counts *review-gate re-seeds* the merge door
+granted inside one rolling window. Folding them would let a card's merge retries spend the budget that
+bounds reviewer dispatch, and the two numbers answer different operator questions.
+
+Why a durable register rather than the run-audit rows the same lane already writes: an accepted audit
+emit is not a durable row (RUFU-453 buffers it below the emit seam), and the FN-9175 line of work removed
+telemetry-as-lifecycle from this repo. The register is written by the seed lane in the same statement
+family as the seed it describes.
+*/
+export const MERGE_GATE_REROUTE_EPISODE_METADATA_KEY = "mergeGateRerouteEpisode" as const;
+
+/**
+ * One card's re-route cadence inside one rolling window (RUFU-588). Absent, `null`, or malformed means
+ * "no facts" and every reader treats it as an unspent budget — under-arming reproduces the pre-fix
+ * behavior (re-seed forever), over-arming invents a new freeze, and RUFU-343 / RUFU-386 / RUFU-504 are
+ * all fights against the second one.
+ */
+export interface MergeGateRerouteEpisode {
+  /**
+   * ISO instant of the FIRST accepted re-route of the current window. The window rolls off this stamp:
+   * a re-route later than `windowStartedAt + MERGE_GATE_REROUTE_WINDOW_MS` opens a new window at 1.
+   * Derived from this field and never `task.updatedAt` (RUFU-350's lesson: naming a card bumps the
+   * shared row clock).
+   */
+  windowStartedAt: string;
+  /**
+   * Accepted re-seeds of a required pre-merge gate inside the current window, 1-based. A withheld
+   * re-route writes nothing, so this counts seeds that actually installed a continuation — the exact
+   * unit the bound is about (each one costs a real reviewer dispatch).
+   */
+  rerouteCount: number;
+  /** Gate the most recent accepted re-route named. Evidence for the reader, never a decision input. */
+  lastGateId: string;
+  /** ISO instant of the most recent accepted re-route. */
+  lastRerouteAt: string;
+}
+
+/*
 FNXC:WorkspaceTeardownPath 2026-11-27-19:05 (RUFU-537):
 The register for a workspace worktree this sweep cannot tear down. The bound it carries used to live in
 `orphanWorktreeRemovalFailures`, a `Map` on the `SelfHealingManager` instance, so an engine restart reset

@@ -705,6 +705,7 @@ import {
   EXECUTION_REARM_EPISODE_METADATA_KEY,
   UNCLAIMED_GRAPH_WORK_EPISODE_METADATA_KEY,
   MERGE_REARM_EPISODE_METADATA_KEY,
+  MERGE_GATE_REROUTE_EPISODE_METADATA_KEY,
   WORKSPACE_TEARDOWN_STALL_METADATA_KEY,
   WORKSPACE_TEARDOWN_NOTICE_METADATA_KEY,
   PLANNER_OVERSIGHT_STEERING_METADATA_KEY,
@@ -739,6 +740,7 @@ export {
   EXECUTION_REARM_EPISODE_METADATA_KEY,
   UNCLAIMED_GRAPH_WORK_EPISODE_METADATA_KEY,
   MERGE_REARM_EPISODE_METADATA_KEY,
+  MERGE_GATE_REROUTE_EPISODE_METADATA_KEY,
   WORKSPACE_TEARDOWN_STALL_METADATA_KEY,
   WORKSPACE_TEARDOWN_NOTICE_METADATA_KEY,
   PLANNER_OVERSIGHT_STEERING_METADATA_KEY,
@@ -803,6 +805,12 @@ export {
   computeWorkspaceTeardownNotice,
 } from "./tasks/workspace-teardown-episode.js";
 export type { TaskBranchConflictRecoveryEpisode } from "./types/task/task-core.js";
+/*
+FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
+The merge-gate re-route register record: the engine lane owns the arithmetic, core owns the operator Retry
+key-clear, and both must resolve one declaration.
+*/
+export type { MergeGateRerouteEpisode } from "./types/task/task-core.js";
 export type { StrandedContinuationReclaimEpisode, StrandedContinuationReclaimAnnouncement } from "./types/task/task-core.js";
 export type { TaskUnclaimedGraphWorkEpisode } from "./types/task/task-core.js";
 /*

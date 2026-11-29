@@ -69,6 +69,24 @@ import {
 } from "@fusion/core";
 /* FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6): the one occupancy-window bag every claim read receives, so this seed lane cannot grow a private opinion about a lease. */
 import { workItemClaimOccupancyWindows } from "../workflows/claim-liveness.js";
+/*
+FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
+The per-card bound for THIS lane: the live reviewer-attempt predicate, the rolling re-route budget, and the
+park that replaces the silent loop. Kept in its own module so this file's seedable-class logic stays readable
+and the bound's arithmetic is unit-testable without a store.
+*/
+import {
+  MERGE_GATE_REROUTE_BUDGET_PAUSE_REASON,
+  MERGE_GATE_REROUTE_WINDOW_MS,
+  evaluateMergeGateRerouteBudget,
+  isLiveReviewerAttempt,
+  parkMergeGateRerouteBudget,
+  readLiveReviewerAttempt,
+  readMergeGateRerouteEpisode,
+  recordMergeGateRerouteSeed,
+  type LiveReviewerAttemptReader,
+} from "./pre-merge-gate-reroute-bound.js";
+export { MERGE_GATE_REROUTE_BUDGET_PAUSE_REASON, MERGE_GATE_REROUTE_WINDOW_MS } from "./pre-merge-gate-reroute-bound.js";
 import { AUTO_MERGE_RETRY_REJECTED_PREFIX } from "./stale-content-park.js";
 
 /**
@@ -129,6 +147,23 @@ export type UnrunPreMergeGateRerouteReason =
   | "not-singular"
   | "operator-held"
   /*
+  FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
+  A live reviewer attempt already owns this card's single live review slot
+  (`status = 'running' AND invalidated_at IS NULL AND completed_at IS NULL` in `project.task_reviewer_runs`),
+  so a re-seed can only add a doomed dispatch. Measured 2026-11-29: RUFU-588 opened four reviewer attempt rows
+  in five minutes (21:11:06, 21:13:40, 21:15:57Z) while the merge door re-seeded the same gate between them.
+  A refusal that writes nothing and charges nothing — an in-flight review must stay free forever.
+  */
+  | "reviewer-attempt-live"
+  /*
+  FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
+  The per-card rolling budget for accepted re-routes is spent, so the card is parked under
+  `MERGE_GATE_REROUTE_BUDGET_PAUSE_REASON` instead of being re-seeded again. Distinct from
+  `operator-held` on purpose: an engine-authored park that reports itself as an operator hold sends the
+  operator to the wrong door (RUFU-393's `plan-admission-throttled` lesson, one knob over).
+  */
+  | "reroute-budget-parked"
+  /*
   FNXC:AlreadyLandedSeedRefusal 2026-11-23-02:55 (RUFU-851):
   FN-9442 (`7f111ff3fe`) landed this reason together with the tests that pin it; the merge `4d7efff3bb`
   ("merge: origin/main 59524b0457 (WIP, gates red - do not deploy)") resolved this PRODUCT file to its
@@ -156,6 +191,14 @@ export type UnrunPreMergeGateRefusalReason = Exclude<UnrunPreMergeGateRerouteRea
 export type UnrunPreMergeGateRerouteResult =
   | { rerouted: true; reason: "seeded" | "verdictless-seeded"; nodeId: string; workflowStepId: string }
   | { rerouted: false; reason: UnrunPreMergeGateRefusalReason; nodeId?: string; workflowStepId?: string };
+
+/*
+FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
+The bound's own two refusals join `UnrunPreMergeGateRefusalReason` through the `Exclude` above, and both must
+therefore be named in the `-no-action` refusal census
+(`UNRUN_GATE_PARK_REFUSAL_REASONS` in `notification/unrun-gate-park-notice.ts`) in the same change — RUFU-318's
+census is what makes "a new guard cannot enter the row uncounted" true rather than hoped.
+*/
 
 /**
  * Only the engine-owned unrun-gate park may be automatically released.
@@ -324,6 +367,31 @@ const CONTINUATION_HOLD_HOLDER_SEGMENT = / holder '([^']*)'/;
 async function readGateLogLedger(store: TaskStore, taskId: string): Promise<TaskLogEntry[]> {
   const live = await store.getTask(taskId);
   return Array.isArray(live?.log) ? live.log : [];
+}
+
+/*
+FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
+The re-route budget lives in `sourceMetadata`, so it is read from the same DURABLE row RUFU-452 insists the two
+log ledgers use — not from the `task` projection the caller handed us. It is one further indexed read on a path
+that only runs when a gate is genuinely seedable (the verdictless and hold ledgers stay on their own memoised
+read), and it is un-caught for RUFU-452's own reason: a rejected read must not be mistaken for a fresh budget.
+*/
+type GateRowReader = () => Promise<Task | null | undefined>;
+function createGateRowReader(store: TaskStore, taskId: string): GateRowReader {
+  let pending: Promise<Task | null | undefined> | undefined;
+  return () => (pending ??= store.getTask(taskId).then((row) => row ?? undefined));
+}
+
+/**
+ * The same single durable row, projected as the marker ledger the two log budgets tally. Derived rather than a
+ * second `createGateLogReader`: two memoised readers over one row is two queries, and RUFU-452's cost note
+ * promises one per seedable-gate evaluation.
+ */
+function gateLogReaderFrom(readRow: GateRowReader): GateLogReader {
+  return async () => {
+    const row = await readRow();
+    return Array.isArray(row?.log) ? row.log : [];
+  };
 }
 
 /** A reader memoised per pass: the verdictless budget and the hold ledger tally ONE durable read. */
@@ -681,10 +749,28 @@ export async function rerouteUnrunPreMergeGateToReview(
     mergeContent: MergeContentDescriptor;
     allowDeadlockPark?: boolean;
     expectedWorkflowSelection?: { workflowId: string; stepIds: string[] } | null;
+    /*
+    FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
+    Test/alternate-store seam for the live-attempt guard. The default reads the reviewer run ledger itself;
+    `undefined` from a reader means "the ledger could not be read" and leaves the guard inert for the pass
+    (the rolling budget stays the bound), which is the honest third state — see `LiveReviewerAttemptReader`.
+    */
+    liveReviewerAttempt?: LiveReviewerAttemptReader;
   },
 ): Promise<UnrunPreMergeGateRerouteResult> {
   const { mergeContent, requiredPreMergeStepIds, expectedWorkflowSelection } = options;
   if (mergeContent.kind !== "singular" || task.workspaceWorktrees !== undefined) return { rerouted: false, reason: "not-singular" };
+  /*
+  FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
+  This lane's OWN park is not an operator hold, and it is checked before the hold guard so the refusal the
+  caller records names the state that is actually true. While it stands the lane seeds nothing: no re-seed, no
+  reviewer dispatch, no merge — and the card keeps refusing at the door because the missing gate row is
+  untouched. An operator Retry clears the pause and the register together (`buildAutoPauseClearPatch` +
+  `buildManualRetryResetPatch`).
+  */
+  if (task.paused === true && task.pausedReason === MERGE_GATE_REROUTE_BUDGET_PAUSE_REASON) {
+    return { rerouted: false, reason: "reroute-budget-parked" };
+  }
   const deadlockParkAdmissible =
     options.allowDeadlockPark === true
     && task.paused === true
@@ -721,10 +807,29 @@ export async function rerouteUnrunPreMergeGateToReview(
   if (!node) return { rerouted: false, reason: "no-review-route" };
 
   const targetClass = seedable.get(node.id)!;
-  // One memoised durable read serves every ledger this pass tallies: RUFU-452's verdictless budget
-  // and, on the blocked arm only, the RUFU-490 continuation-hold ledger.
-  const readLog = createGateLogReader(store, task.id);
+  /*
+  FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
+  ONE memoised durable row read now serves all three registers this pass may tally: RUFU-452's verdictless
+  budget, RUFU-490's continuation-hold ledger (both via the log projection), and this lane's own re-route
+  register in `sourceMetadata`. Before this card the pass performed zero durable reads on the `missing`-class
+  happy path and one on the verdictless path; it now performs exactly one, never one-per-ledger.
+  */
+  const readRow = createGateRowReader(store, task.id);
+  const readLog = gateLogReaderFrom(readRow);
   const now = Date.now();
+  /*
+  FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
+  GUARD — a live reviewer attempt owns the slot. Asked before any budget is consulted, because an in-flight
+  review is not a loop: it writes nothing, charges nothing, and parks nothing. The ledger's live slot is one
+  unfinished row per card (partial unique index `task_reviewer_runs_live_unique`), so a live row is proof that
+  opening another would be impossible anyway — what withholding the seed saves is the doomed continuation, the
+  dispatch attempt, and the merge-cycle cost of each. Measured 2026-11-29: RUFU-588 opened reviewer attempts at
+  21:11:06, 21:13:40 and 21:15:57Z with a re-route row between each pair.
+  */
+  const liveAttempt = await (options.liveReviewerAttempt ?? ((taskId: string) => readLiveReviewerAttempt(store, taskId)))(task.id);
+  if (isLiveReviewerAttempt(liveAttempt)) {
+    return { rerouted: false, reason: "reviewer-attempt-live", nodeId: node.id, workflowStepId: node.id };
+  }
   const rerunAttempts = targetClass === "verdictless"
     ? await countVerdictlessGateRerunAttempts(store, task, node.id, readLog)
     : 0;
@@ -761,6 +866,26 @@ export async function rerouteUnrunPreMergeGateToReview(
   */
   if (holder && holdLedger && continuationHoldHolderAlreadyStruck(holder, holdLedger)) {
     return { rerouted: false, reason: "active-continuation", nodeId: node.id, workflowStepId: node.id };
+  }
+  /*
+  FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
+  GUARD — the rolling per-card re-route budget, asked at the moment the lane is about to install a continuation
+  (that install IS the loop step). Read from the DURABLE row through the same single reader (RUFU-452's posture:
+  the projection is not evidence), un-caught, so an unreadable register costs this pass a seed rather than buying
+  an unbudgeted one. Spent budget → the park, authored once under a fence, then the refusal. No column move, no
+  status write, no `moveTask`: the card stays in the lane it stands in and keeps refusing at the merge door.
+  */
+  const rerouteBudget = evaluateMergeGateRerouteBudget(readMergeGateRerouteEpisode(await readRow()), now);
+  if (rerouteBudget.spent) {
+    await parkMergeGateRerouteBudget({
+      store,
+      task,
+      gateId: node.id,
+      rerouteCount: rerouteBudget.countInWindow,
+      windowMinutes: Math.round(MERGE_GATE_REROUTE_WINDOW_MS / 60_000),
+      now,
+    });
+    return { rerouted: false, reason: "reroute-budget-parked", nodeId: node.id, workflowStepId: node.id };
   }
   const result = await store.seedWorkspaceCodeReviewContinuationIfIdle({
     taskId: task.id,
@@ -808,8 +933,16 @@ export async function rerouteUnrunPreMergeGateToReview(
       `${verdictlessGateRerunLogMarker(node.id)} verdict-less failure, re-seeded in place for a fresh run`
         + ` (rerun ${rerunAttempts + 1} of ${MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS})`,
     );
+    await recordMergeGateRerouteSeed(store, task.id, node.id, now);
     return { rerouted: true, reason: "verdictless-seeded", nodeId: node.id, workflowStepId: node.id };
   }
+  /*
+  FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
+  The `missing` class is the shape RUFU-588 looped on: FN-9243 shipped it deliberately unbudgeted, and an
+  unbudgeted idle-only seed is not a bound. The charge lands only after the seed landed, so a refused seed never
+  spends the budget — and this is the write that gives the class a stopping condition.
+  */
+  await recordMergeGateRerouteSeed(store, task.id, node.id, now);
   return { rerouted: true, reason: "seeded", nodeId: node.id, workflowStepId: node.id };
 }
 

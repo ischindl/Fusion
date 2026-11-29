@@ -65,6 +65,16 @@ export const UNRUN_GATE_PARK_REFUSAL_REASONS = [
   // seed lane's refusal union — an unlisted guard would enter the `-no-action` row uncounted, which is
   // exactly what this census exists to make impossible.
   "already-landed",
+  /*
+  FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
+  The two bounds the merge lane now carries. Both can reach the `-no-action` row through the self-healing
+  park-repair arm (which forwards the seed lane's refusal verbatim), so both are listed here in the same
+  commit that widened the union — the same rule RUFU-490 and RUFU-851 satisfied.
+  - `reviewer-attempt-live`: a live reviewer attempt owns the card's single live review slot.
+  - `reroute-budget-parked`: the per-card rolling re-route budget is spent and the card is parked.
+  */
+  "reviewer-attempt-live",
+  "reroute-budget-parked",
   "workflow-selection-changed",
   "park-signature-drift",
 ] as const satisfies readonly UnrunGateParkRefusalReason[];

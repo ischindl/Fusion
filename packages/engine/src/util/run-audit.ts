@@ -1558,6 +1558,19 @@ export type DatabaseMutationType =
   */
   | "task:merge-rearmed"
   | "task:merge-rearm-exhausted"
+  /*
+  FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
+  The merge lane re-routed one card's review gate 21 times in a day (four reviewer attempt rows in five
+  minutes on RUFU-588) because the re-seed it performs had no per-card bound. This row is the pass that spent
+  the bound and parked the card, so the stop is queryable rather than inferred from the absence of further
+  re-route rows. Deliberately OUTSIDE the curated delivery-pipeline catalogue, exactly like
+  `task:deterministic-spec-rejection-parked` — a loop-stop diagnostic, not a delivery stage — so
+  `docs/run-audit.md` documents it in prose and `run-audit-catalogue.test.ts`'s table-for-table lock stays green.
+  Metadata is ids/counts/fixed enums only: { taskId, workflowStepId, rerouteCount, windowMinutes,
+  outcome: "parked" }. The blocker sentence, the gate's output, any verdict, and any path never enter it —
+  those live on the card's History line, which is where an operator reads them.
+  */
+  | "task:merge-gate-reroute-budget-parked"
   | "task:reconcile-inert-merge-node"
   /** Deduped per (card, code) companion row for a candidate the sweep examined and left alone. Same metadata. */
   | "task:reconcile-inert-merge-node-no-action"

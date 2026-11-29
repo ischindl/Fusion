@@ -1,4 +1,4 @@
-import { BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, EXECUTION_REARM_EPISODE_METADATA_KEY, HOLD_RELEASE_STARVATION_METADATA_KEY, MERGE_REARM_EPISODE_METADATA_KEY, PLAN_ADMISSION_STALL_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, STALL_PARK_EPISODE_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, UNCLAIMED_GRAPH_WORK_EPISODE_METADATA_KEY, WORKSPACE_TEARDOWN_NOTICE_METADATA_KEY, WORKSPACE_TEARDOWN_STALL_METADATA_KEY, type Task } from "../types.js";
+import { BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, MERGE_GATE_REROUTE_EPISODE_METADATA_KEY, EXECUTION_REARM_EPISODE_METADATA_KEY, HOLD_RELEASE_STARVATION_METADATA_KEY, MERGE_REARM_EPISODE_METADATA_KEY, PLAN_ADMISSION_STALL_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, STALL_PARK_EPISODE_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, UNCLAIMED_GRAPH_WORK_EPISODE_METADATA_KEY, WORKSPACE_TEARDOWN_NOTICE_METADATA_KEY, WORKSPACE_TEARDOWN_STALL_METADATA_KEY, type Task } from "../types.js";
 import { isOperatorClosureDisposition } from "./task-external-block.js";
 import type { TaskStore } from "../store.js";
 
@@ -36,6 +36,26 @@ Safe by the argument the three existing entries already rest on: this is an engi
 operator hold, so `userPaused === true` is checked FIRST and an explicit operator pause is never lifted here.
 */
 export const STUCK_LOOP_EXHAUSTED_PAUSE_REASON = "stuck-loop-exhausted-manual-intervention-required";
+
+/*
+FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
+The pause reason the merge-lane re-route bound writes once a card's per-window re-route budget is spent
+(`parkMergeGateRerouteBudget` in `packages/engine/src/merge/pre-merge-gate-reroute-bound.ts`, which imports
+this constant so the literal has exactly one spelling across the two packages).
+
+Measured 2026-11-29 on RunFusion: card RUFU-588 sat `in-review` with `status: null` and no error while
+`task:merge-unrun-pre-merge-gate-rerouted` + `task:column-transition` fired 21 times that day and four
+reviewer attempt rows opened in five minutes (21:11:06, 21:13:40, 21:15:57Z) — the merge door re-seeding a
+required gate that had no result row, the reviewer dispatch consuming the seed, and no verdict ever landing
+to give the re-seed a stopping condition. The park is what replaces that loop.
+
+It joins the Retry allow-list because the operator's existing button is the park's remedy. Safe by the same
+argument the three entries below rest on: this is an engine-authored disposition, not an operator hold, so
+`userPaused === true` is checked FIRST and an explicit operator pause is never lifted here. The register the
+park reads is nulled in the same statement by `buildManualRetryResetPatch`, so one Retry buys a full budget
+again instead of re-parking on a surviving count (the RUFU-395 rule).
+*/
+export const MERGE_GATE_REROUTE_BUDGET_PAUSE_REASON = "merge-gate-reroute-budget-exhausted";
 
 export const MANUAL_RETRY_RESET_COUNTER_KEYS = [
   "stuckKillCount",
@@ -102,6 +122,13 @@ export function buildAutoPauseClearPatch(
       an unrelated reason, and any explicit user pause, still returns `{}`.
       */
       || task.pausedReason === STUCK_LOOP_EXHAUSTED_PAUSE_REASON
+      /*
+      FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
+      The merge-gate re-route park joins the allow-list. Without this entry the Retry clears every counter it
+      already clears and leaves `paused: true` with this reason standing, so the card reports a successful
+      retry while the engine still refuses to re-route its review gate — the RUFU-562 shape, one lane over.
+      */
+      || task.pausedReason === MERGE_GATE_REROUTE_BUDGET_PAUSE_REASON
     )
   ) {
     return {
@@ -281,6 +308,16 @@ export function buildManualRetryResetPatch(options?: { resetMergeRetries?: boole
       */
       [WORKSPACE_TEARDOWN_STALL_METADATA_KEY]: null,
       [WORKSPACE_TEARDOWN_NOTICE_METADATA_KEY]: null,
+      /*
+      FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
+      And to the merge-gate re-route register, the next key in this one statement. The bound refuses the next
+      re-seed while `rerouteCount` sits at its ceiling inside the window, so a Retry that cleared the pause and
+      left the register standing would be a no-op: the next merge pass would recompute the same spent count and
+      re-park the card the operator just released. Another instance of the RUFU-395 rule — if a park reads a
+      number, Retry must reset that number or the park has no door. The window rolling off is the automatic half
+      of this release; Retry is the immediate half.
+      */
+      [MERGE_GATE_REROUTE_EPISODE_METADATA_KEY]: null,
     },
     nextRecoveryAt: null as unknown as Task["nextRecoveryAt"],
     sessionContentionWaitReason: null as unknown as Task["sessionContentionWaitReason"],

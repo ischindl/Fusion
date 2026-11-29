@@ -303,7 +303,7 @@ describe("recordContinuationHoldRefusal noise discipline", () => {
 });
 
 describe("unrun-gate lane continuation-hold budget", () => {
-  it("costs nothing when the holder is legitimately held, and reads no durable log to learn it", async () => {
+  it("costs nothing when the holder is legitimately held, and consults no hold ledger to learn it", async () => {
     const { store: storeFake, log } = store({ seeded: false, items: [holder({ updatedAt: iso(-40_000) })] });
     await expect(rerouteUnrunPreMergeGateToReview(storeFake, subject(), {
       requiredPreMergeStepIds: required, mergeContent: singular,
@@ -311,7 +311,16 @@ describe("unrun-gate lane continuation-hold budget", () => {
     // The seed is still attempted every pass, exactly as before this ledger existed.
     expect(storeFake.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledTimes(1);
     expect(log).toHaveLength(0);
-    expect(storeFake.getTask).not.toHaveBeenCalled();
+    /*
+    FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
+    This assertion used to be `not.toHaveBeenCalled()`: the `missing` class consulted no durable row at all.
+    RUFU-588 added a third register to the same pass — the rolling re-route budget that bounds the seed which
+    opened four reviewer attempts in five minutes on RUFU-588 — so the row IS read now. What the original claim
+    still means, and what is asserted here, is that the pass reads it ONCE for all three registers rather than
+    once per ledger (RUFU-452's "one indexed durable read per seedable-gate evaluation"), and that an OWNED
+    holder is still refused without consulting the hold ledger's lines — which the empty `log` above proves.
+    */
+    expect(storeFake.getTask).toHaveBeenCalledTimes(1);
   });
 
   it("writes one line for an abandoned holder and stops re-attempting the write while it stands", async () => {

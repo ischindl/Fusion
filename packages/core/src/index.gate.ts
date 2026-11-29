@@ -1515,6 +1515,7 @@ export {
   BRANCH_CONFLICT_RECOVERY_EXHAUSTED_PAUSE_REASON,
   IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON,
   MANUAL_RETRY_RESET_COUNTER_KEYS,
+  MERGE_GATE_REROUTE_BUDGET_PAUSE_REASON,
   STUCK_LOOP_EXHAUSTED_PAUSE_REASON,
   buildAutoPauseClearPatch,
   buildManualRetryResetPatch,
@@ -2103,7 +2104,7 @@ extra sharp edge: the engine writes the key and the CORE operator-reset patch cl
 only from the full barrel would have the gate lane persist `undefined` as a literal property name while
 `buildManualRetryResetPatch` nulls the real one — an operator Retry that silently never lifts the bound.
 */
-export { PLAN_ADMISSION_STALL_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, WIP_ADMISSION_STALL_METADATA_KEY, BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, STALL_PARK_EPISODE_METADATA_KEY, /* FNXC:HoldReleaseArmedPriority 2026-11-21-05:32 (RUFU-807 Step 3): in BOTH barrels for the reason RUFU-547 states above - the engine writes this key and core's operator-reset patch clears it, so a gate lane that could not name it would persist `undefined` as a literal property while buildManualRetryResetPatch nulled the real one. */ HOLD_RELEASE_STARVATION_METADATA_KEY } from "./types.js";
+export { PLAN_ADMISSION_STALL_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, WIP_ADMISSION_STALL_METADATA_KEY, BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, STALL_PARK_EPISODE_METADATA_KEY, /* FNXC:HoldReleaseArmedPriority 2026-11-21-05:32 (RUFU-807 Step 3): in BOTH barrels for the reason RUFU-547 states above - the engine writes this key and core's operator-reset patch clears it, so a gate lane that could not name it would persist `undefined` as a literal property while buildManualRetryResetPatch nulled the real one. */ HOLD_RELEASE_STARVATION_METADATA_KEY, MERGE_GATE_REROUTE_EPISODE_METADATA_KEY } from "./types.js";
 export type { StrandedContinuationReclaimAnnouncement, StrandedContinuationReclaimEpisode } from "./types.js";
 export type { TaskPlanAdmissionStallCode, TaskPlanAdmissionStallEpisode } from "./types.js";
 export type { TaskHoldReleaseStarvationCode, TaskHoldReleaseStarvationEpisode } from "./types.js";

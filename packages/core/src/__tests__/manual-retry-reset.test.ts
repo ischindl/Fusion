@@ -317,8 +317,15 @@ describe("buildManualRetryResetPatch", () => {
     owner is the capacity gate and an operator cannot lift it, both keys here have the operator as their only
     possible owner.
     */
-    expect(buildManualRetryResetPatch().sourceMetadataPatch).toEqual({ planPremiseRejection: null, planAdmissionStall: null, deterministicSpecRejection: null, branchConflictRecoveryEpisode: null, strandedContinuationReclaim: null, executionRearmEpisode: null, unclaimedGraphWork: null, holdReleaseStarvation: null, mergeRearmEpisode: null, stallParkEpisode: null, workspaceWorktreeTeardownStall: null, workspaceTeardownNotice: null });
-    expect(buildManualRetryResetPatch({ resetMergeRetries: true }).sourceMetadataPatch).toEqual({ planPremiseRejection: null, planAdmissionStall: null, deterministicSpecRejection: null, branchConflictRecoveryEpisode: null, strandedContinuationReclaim: null, executionRearmEpisode: null, unclaimedGraphWork: null, holdReleaseStarvation: null, mergeRearmEpisode: null, stallParkEpisode: null, workspaceWorktreeTeardownStall: null, workspaceTeardownNotice: null });
+    /*
+    FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
+    `mergeGateRerouteEpisode` joins this exact-key census because the merge lane's re-route park reads it: a
+    Retry that lifted the pause and left `rerouteCount` at its ceiling would re-park the card on the very next
+    merge pass (the RUFU-395 door rule). Its release owner is the operator, not a capacity gate, so it belongs
+    in this list rather than beside `wipAdmissionStall`.
+    */
+    expect(buildManualRetryResetPatch().sourceMetadataPatch).toEqual({ planPremiseRejection: null, planAdmissionStall: null, deterministicSpecRejection: null, branchConflictRecoveryEpisode: null, strandedContinuationReclaim: null, executionRearmEpisode: null, unclaimedGraphWork: null, holdReleaseStarvation: null, mergeRearmEpisode: null, stallParkEpisode: null, workspaceWorktreeTeardownStall: null, workspaceTeardownNotice: null, mergeGateRerouteEpisode: null });
+    expect(buildManualRetryResetPatch({ resetMergeRetries: true }).sourceMetadataPatch).toEqual({ planPremiseRejection: null, planAdmissionStall: null, deterministicSpecRejection: null, branchConflictRecoveryEpisode: null, strandedContinuationReclaim: null, executionRearmEpisode: null, unclaimedGraphWork: null, holdReleaseStarvation: null, mergeRearmEpisode: null, stallParkEpisode: null, workspaceWorktreeTeardownStall: null, workspaceTeardownNotice: null, mergeGateRerouteEpisode: null });
     expect(buildManualRetryResetPatch()).not.toHaveProperty("sourceMetadata");
   });
 
