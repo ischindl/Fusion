@@ -776,9 +776,23 @@ card with a failed post-merge row could never move it - and would be wrong.
 -->
 When a confirmed landing is durable but an enabled required post-merge gate is still owed, recovery resumes that authored graph node in the existing review lane through the normal continuation fence, including when `autoMerge:false`. This is not an approval or a second merge, and what is resumable is decided per arm:
 
-- **No durable result at all** — any recovery lane may re-seed the gate, bounded by the per-(task, gate) budget of three attempts.
-- **A rejected report** (`failed`, e.g. a `REVISE`) — becomes resumable again on the capped 15/30/60-minute-then-hourly revisit schedule, so hosted evidence that lands after the early retries is never stranded by a total attempt cap.
-- **An explicit operator Retry overrides that schedule** and asks for the recheck immediately, through the same seam, the same fence, and the same named-refusal taxonomy. It overrides the wait and nothing else: `manualRetry` is honoured only on the rejected arm, every other guard inside the seam still refuses, and the rejected history it re-runs over is kept in the row.
+- **No durable result at all** — any recovery lane may re-seed the gate, bounded by the per-(task, gate) budget of three attempts, counted as the larger of two independent authorities (see the clamp note below).
+- **A rejected report** (`failed`, e.g. a `REVISE`) — becomes resumable again on the capped 15/30/60-minute-then-hourly revisit schedule. The revisit ladder itself is never shortened, and a recheck the gate answered costs nothing against the budget: the charge is a dispatch the gate never reported on, so hosted evidence that lands after the early retries is still never stranded by an attempt cap.
+- **An explicit operator Retry overrides that schedule** and asks for the recheck immediately, through the same seam, the same fence, and the same named-refusal taxonomy. It overrides the wait and the budget clamp and nothing else: `manualRetry` is honoured only on the rejected arm, every other guard inside the seam still refuses, and the rejected history it re-runs over is kept in the row.
+
+<!--
+FNXC:PostMergeRecovery 2026-11-29-04:30 (RUFU-610):
+The budget used to count one authority (durable `[post-merge gate reseed]` task-log markers) and the
+rejected-evidence arm was exempt from it outright. Twelve landed cards then dispatched that arm 10-12 times
+each, roughly hourly, forever: every dispatch closed its continuation row without ever producing a gate
+report, and a marker-only count could not see them because the log window rotates and the arm wrote no
+counted line. The clamp now reads `max(counted markers, unreported dispatches)` on both arms, where an
+unreported dispatch is a `workflow_work_items` row this seam created for this gate that died terminally and
+was never followed by a report. A `failed` row is not by itself a death - a required post-merge `REVISE`
+closes the identical row shape - so the charge is anchored on the gate's last report instant, which is what
+keeps a card whose rechecks keep answering at a permanent zero.
+-->
+**What the three attempts count.** Two authorities feed one ceiling, and neither may be dropped: the counted log markers are the only signal a card seeded by a pre-sync build carries, and the durable continuation rows are the only signal that survives a rotated or pruned activity log. Reading the same population once per pass means admission and creation can never disagree about how many dispatches exist. `manualRetry` bypasses this ceiling (and only this ceiling); a rejected durable read refuses rather than counting zero, because zero on an unreadable ledger is the unbounded loop back again.
 
 A `pending`, `skipped` (including skipped evidence retained with remediation-archive or bypass provenance), waived, or duplicate row is **not** re-driven and keeps its existing owner; re-seeding one would overwrite a real verdict, so only a new approved result clears that state. Human and engine pauses, active sessions, execution ownership, checkout leases, deleted tasks, malformed workflow resolution, and absent merge proof still block recovery, and a refusal names which of them applies. Manual reconciliation reports whether it resumed the node, remains blocked, or is already complete; it never reports completion until the task is in its resolved complete lane with approved required evidence. The dashboard **Retry** button reaches the same seam for an already-landed card (`packages/dashboard/src/routes/task-post-merge-redrive.ts`): it answers 200 when the verification was re-driven, or 409 naming the seam's reason code with the remedy for it, and a landed card never falls through to the destructive stage restart, because a card whose landing proof is durable has no stage left to discard (RUFU-556).
 
@@ -838,8 +852,11 @@ The OneDev/GitLab reporter named as follow-up work in the original RUFU-430 rule
 | surface | what it writes | bound |
 |---|---|---|
 | auto-merge finalization | one `task:auto-merge-finalize-post-merge-gate-unreachable` row + one mailbox notice (`system:unrun-post-merge-gate:<task>:<gate>:<refusal>:<bucket>`) + the deferred sentence on the card | one per (card, gate, refusal, 6 h cooldown bucket), across restarts |
+| the merge pump and the post-merge evidence holds (RUFU-610) | the *same* shared notice and the same `[post-merge gate unreachable: <refusal>]` marker on the blocker it returns, plus the refusal named in the lane's own log line | the same key as the row above, so a pump poll and a recovery pass agreeing on one card is one announcement, not two |
 | the merge-retry router | the refusal is *deferred*, not parked: a History line plus one `task:merge-unrun-gate-retry-deferred` row (`outcome: post-merge-gate-unreachable`) | per merge-failure pass; no `status`, no `error`, no `mergeRetries` spent |
 | self-healing's withheld repair | `task:merge-unrun-gate-park-no-action` + a `[unrun-gate-park-withheld]` History line + one notice (`system:unrun-gate-park-withheld:…`) | one per 6 h bucket |
+
+Surfacing is mandatory wherever a lane *dispatches*: a lane that discards the seam's result converts a bounded recovery into a silent steady state, which is how the twelve cards above sat for weeks with the merge door refusing them and nothing telling anyone. No surfacing lane moves, pauses, fails, or completes a card, and a pass that seeded a dispatch or hit a transient refusal keeps the exact unsuffixed blocker sentence it shipped with.
 
 The router leg is the part RUFU-408 added: RUFU-370 wrote the `[post-merge gate unreachable: <refusal>]` marker so the retry seam could tell "try again later" from "this seam can never produce the evidence", and nothing downstream ever read it — so SANE-452, merge **confirmed and landed**, was terminally parked `in-review` / `status: "failed"` with `AUTO_MERGE_RETRY_REJECTED:` every ~28 s. That park is self-defeating: the recovery lanes that could free the card admit only `status != failed`, so parking it removed every route to its own repair. It now keeps the card review-lane and status-null, where the review-stall/wedge authority still counts it as a stalled wait and an operator bypass can act on it. `packages/engine/src/__tests__/reliability-interactions/merge-retry-rejection-parks-task.test.ts` pins the deferral on both rejection surfaces and the unchanged park for every other refusal.
 

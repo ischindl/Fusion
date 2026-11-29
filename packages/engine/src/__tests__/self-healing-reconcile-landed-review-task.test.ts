@@ -915,4 +915,50 @@ describe("reconcileLandedReviewTask durable refusal marker", () => {
     expect(lines[0]!).toContain(landedReviewReconcileLogMarker("post-merge-resume-rerun-budget-exhausted"));
     expect(lines[0]!).toContain("post-merge-verification");
   });
+
+  /*
+  FNXC:TerminalReseedSurface 2026-11-29-04:05 (RUFU-610 step 5, paired contract c/e):
+  RUFU-611's escape hatch has to survive the new charge. An operator who asks for a recheck gets one even once
+  the durable dispatch rows have spent the budget — every OTHER guard inside the seam still refuses, only the
+  budget yields — and the `attempt` this lane reports is the charge plus this dispatch, so the number an
+  operator reads names the debt the card actually owes rather than the count of log lines that happen to have
+  survived the activity log's 1,000-entry window.
+  */
+  it("lets an operator recheck past the dispatch-row charge and reports the real attempt", async () => {
+    const task = baseTask({
+      id: "RUFU-610-OPERATOR-RECHECK",
+      autoMerge: true,
+      mergeDetails: { mergeConfirmed: true },
+      enabledWorkflowSteps: ["post-merge-verification"],
+      workflowStepResults: [{
+        workflowStepId: "post-merge-verification",
+        workflowStepName: "Post-merge verification",
+        status: "failed",
+        verdict: "REVISE",
+        completedAt: new Date(Date.now() - 20 * 60_000).toISOString(),
+      }],
+    });
+    const { store } = storeWithTask(task);
+    const doomed = Array.from({ length: 5 }, (_unused, index) => ({
+      kind: "task" as const,
+      nodeId: "post-merge-verification",
+      state: "failed" as const,
+      lastError: "workflow-continuation-failed",
+      runId: `RUFU-610-OPERATOR-RECHECK:post-merge-gate-reseed:post-merge-verification:${index}`,
+      createdAt: new Date(Date.now() - (10 - index) * 60_000).toISOString(),
+    }));
+    const seed = vi.fn(async () => ({ seeded: true, workItemId: "post-merge" }));
+    Object.assign(store, {
+      getTaskWorkflowSelection: vi.fn(() => ({ workflowId: "builtin:coding", stepIds: ["post-merge-verification"] })),
+      getTaskWorkflowSelectionAsync: vi.fn(async () => ({ workflowId: "builtin:coding", stepIds: ["post-merge-verification"] })),
+      listWorkflowWorkItemsForTask: vi.fn(async () => doomed),
+      seedWorkspaceCodeReviewContinuationIfIdle: seed,
+    });
+    const manager = managerWithStubs(store);
+
+    await expect(manager.reconcileLandedReviewTask(task.id, { source: "self-healing", requireAutoMergeEligible: true }))
+      // Seeded, with the attempt counted from the five unreported dispatches, not from zero.
+      .resolves.toEqual({ outcome: "resumed", gateId: "post-merge-verification", attempt: 6 });
+    expect(seed).toHaveBeenCalledTimes(1);
+  });
 });

@@ -30,12 +30,17 @@ where the two lineages still disagree. Read this before resolving a conflict in 
   options-and-reason shape (items 1, 2's legacy clear, 3, 4, 7, 9), we adopted it verbatim and kept the
   shape. Where upstream added a *second authority* for a budget our lane already bounds (items 5, 6's
   classification half, 10, 11), ours stays unless the guard proves our bound does not cover the case.
-- **Two arms, two budgets, no shared counter.** The MISSING-gate arm is bounded by the fork's durable
-  per-`(task, gate)` attempt budget; the REJECTED-EVIDENCE arm is bounded by upstream's rate schedule.
-  The rejected arm deliberately does not write the marker the budget counts
-  (`post-merge-gate-reseed.ts`, the `FNXC:PostMergeRecovery 2026-10-05-09:31` note above the two
-  sentences). Never "unify" these counters: merging them is what strands CI evidence that lands after
-  the early retries.
+- **Two arms, one clamp, two marker sentences.** As of RUFU-610 both arms are bounded by the SAME durable
+  per-`(task, gate)` clamp, whose charge is `max(counted resume markers, seam dispatches that produced no gate
+  report)`. What stays deliberately unshared is the SENTENCE each arm writes: the MISSING arm writes the
+  counted marker (`postMergeGateReseedLogMarker`), the REJECTED-EVIDENCE arm writes operator prose that is
+  deliberately not an attempt (`post-merge-gate-reseed.ts`, the `FNXC:PostMergeRecovery 2026-10-05-09:31` note
+  above the two sentences). Never "unify" those two sentences: making the rejected arm's sentence countable is
+  what strands CI evidence that lands after the early retries, because a card waiting on slow hosted CI would
+  be capped at three rechecks in total. The arm exemption this file previously recorded (`!recheckRejected
+  Evidence &&` skipping the clamp) is gone, and the reason it was safe to remove is that the charge is
+  report-anchored: a dispatch the gate reported on is never charged, so the rejected arm's schedule still
+  governs WHEN a recheck runs while the clamp now bounds how many may run without producing evidence.
 - **Rule on the measured tree, not on the inventory text.** Six of the twelve rows the operator
   measured on 2026-10-05 describe code that has since landed here (1, 3, 4, 7, 9) or that upstream
   itself deleted (2). A conflict-resolver who applies the original wording re-adds deleted code or

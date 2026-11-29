@@ -359,7 +359,7 @@ import {
   reconcileCompleteLaneGateEvidence as reconcileCompleteLaneGateEvidenceFindings,
 } from "./notification/complete-lane-evidence-detection.js";
 import { createCompleteLaneEvidenceNoticeSender } from "./notification/complete-lane-evidence-notice.js";
-import { finalizeProvenAutoMergeTask, validateWorkflowDoneMergeProof } from "./merge/auto-merge-finalization.js";
+import { finalizeProvenAutoMergeTask, validateWorkflowDoneMergeProof, notifyUnreachablePostMergeGate } from "./merge/auto-merge-finalization.js";
 import { noteFinalizationPass } from "./merge/finalization-refusal-notice.js";
 import { diagnosticSignature, logDiagnosticOnce } from "./util/durable-diagnostic-log.js";
 import { createRepeatSuppressedLog } from "./util/repeat-suppressed-log.js";
@@ -386,6 +386,8 @@ import {
 } from "./merge/pre-merge-gate-reseed.js";
 import {
   type PostMergeGateReseedReason,
+  type PostMergeGateReseedResult,
+  isTerminalPostMergeReseedRefusal,
 } from "./merge/post-merge-gate-reseed.js";
 import { resolvePostMergeEvidenceContract } from "./merge/post-merge-evidence-contract.js";
 /*
@@ -5700,6 +5702,49 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
    *
    * @returns Number of tasks recovered
    */
+  /**
+   * Route a post-merge re-seed result at a recovery lane's evidence hold.
+   *
+   * FNXC:TerminalReseedSurface 2026-11-29-04:05 (RUFU-610 step 4):
+   * The recovery passes used to drop this result on the floor. Once step 2 made the re-seed clamp bind on the
+   * doomed class in every lane, a terminal refusal became a fact that is true everywhere, and a lane that
+   * cannot report it converts a bounded recovery into a new silent steady state: the card keeps its review
+   * hold, its worktree, and its file-scope lease while its own recovery pass dispatches attempts that the
+   * seam has already refused. So all three holds route through here and raise the SAME idempotent notice the
+   * finalizer raises (`notifyUnreachablePostMergeGate`, keyed per card + gate + refusal + cooldown bucket),
+   * never a lane-local notice of their own — two notice surfaces for one unreachable gate is how the same
+   * card ends up announced differently depending on which sweep reached it first.
+   *
+   * What this deliberately does NOT do: move a card, pause it, fail it, or claim completion. A terminal
+   * re-seed refusal is not a lifecycle event. The review-lane stall authority stays what keeps the card
+   * countable as a stalled wait, and the operator's doors stay the audited gate bypass or a workflow whose
+   * post-merge node can run. The return value is the refusal (terminal or not) purely so the caller's
+   * existing lane log line can name it; `undefined` means the seam seeded a dispatch and there is nothing to
+   * report.
+   */
+  private async surfacePostMergeReseedRefusal(
+    taskId: string,
+    result: PostMergeGateReseedResult,
+    evidenceBlocker: string,
+  ): Promise<PostMergeGateReseedReason | undefined> {
+    // A seeded pass carries `reason: "seeded"` too, so the outcome must decide first. Naming a successful
+    // dispatch as a refusal on the card would be the same class of defect as a refusal nobody was told about.
+    if (result.outcome === "seeded") return undefined;
+    const refusal = result.reason;
+    if (!refusal) return undefined;
+    if (isTerminalPostMergeReseedRefusal(refusal)) {
+      await notifyUnreachablePostMergeGate({
+        store: this.store,
+        messageStore: this.options.messageStore,
+        taskId,
+        gateId: result.workflowStepId,
+        refusal,
+        evidenceBlocker,
+      });
+    }
+    return refusal;
+  }
+
   async recoverCompletedTasks(): Promise<number> {
     const recoverFn = this.options.recoverCompletedTask;
     if (!recoverFn) return 0;
@@ -5811,10 +5856,14 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           const producerSurface = await resolvePostMergeProducerSurface(this.store, task);
           const evidenceBlocker = await getRequiredPostMergeEvidenceBlocker(this.store, task, contract, producerSurface);
           if (evidenceBlocker) {
+            let reseedRefusal: PostMergeGateReseedReason | undefined;
             if ((await getRequiredPostMergeEvidenceDecision(this.store, task, contract, producerSurface)).outcome === "resumable") {
-              await resumeMissingPostMergeGate(this.store, task, { source: "self-healing", contract, producerSurface });
+              reseedRefusal = await this.surfacePostMergeReseedRefusal(task.id,
+                await resumeMissingPostMergeGate(this.store, task, { source: "self-healing", contract, producerSurface }),
+                evidenceBlocker);
             }
-            log.debug(`${task.id} remains blocked pending post-merge evidence: ${evidenceBlocker}`);
+            log.debug(`${task.id} remains blocked pending post-merge evidence: ${evidenceBlocker}`
+              + (reseedRefusal ? ` (post-merge re-seed refused: ${reseedRefusal})` : ""));
             continue;
           }
         }
@@ -5957,10 +6006,14 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           const producerSurface = await resolvePostMergeProducerSurface(this.store, task);
           const evidenceBlocker = await getRequiredPostMergeEvidenceBlocker(this.store, task, contract, producerSurface);
           if (evidenceBlocker) {
+            let reseedRefusal: PostMergeGateReseedReason | undefined;
             if ((await getRequiredPostMergeEvidenceDecision(this.store, task, contract, producerSurface)).outcome === "resumable") {
-              await resumeMissingPostMergeGate(this.store, task, { source: "self-healing", contract, producerSurface });
+              reseedRefusal = await this.surfacePostMergeReseedRefusal(task.id,
+                await resumeMissingPostMergeGate(this.store, task, { source: "self-healing", contract, producerSurface }),
+                evidenceBlocker);
             }
-            log.debug(`${task.id} remains blocked pending post-merge evidence: ${evidenceBlocker}`);
+            log.debug(`${task.id} remains blocked pending post-merge evidence: ${evidenceBlocker}`
+              + (reseedRefusal ? ` (post-merge re-seed refused: ${reseedRefusal})` : ""));
             continue;
           }
         }
@@ -6344,10 +6397,14 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
               const liveProducerSurface = await resolvePostMergeProducerSurface(this.store, live);
               const evidenceBlocker = await getRequiredPostMergeEvidenceBlocker(this.store, live, liveContract, liveProducerSurface);
               if (evidenceBlocker) {
+                let reseedRefusal: PostMergeGateReseedReason | undefined;
                 if ((await getRequiredPostMergeEvidenceDecision(this.store, live, liveContract, liveProducerSurface)).outcome === "resumable") {
-                  await resumeMissingPostMergeGate(this.store, live, { source: "self-healing", contract: liveContract, producerSurface: liveProducerSurface });
+                  reseedRefusal = await this.surfacePostMergeReseedRefusal(live.id,
+                    await resumeMissingPostMergeGate(this.store, live, { source: "self-healing", contract: liveContract, producerSurface: liveProducerSurface }),
+                    evidenceBlocker);
                 }
-                log.debug(`${live.id} remains blocked pending post-merge evidence: ${evidenceBlocker}`);
+                log.debug(`${live.id} remains blocked pending post-merge evidence: ${evidenceBlocker}`
+                  + (reseedRefusal ? ` (post-merge re-seed refused: ${reseedRefusal})` : ""));
                 continue;
               }
             }

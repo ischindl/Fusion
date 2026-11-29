@@ -92,6 +92,7 @@ export function classifyClosureLeg(leg: ClosureLegObservation): ClosureLegVerdic
     // Fallthrough: regenerable build output and non-regenerable ignored content are both non-deliverable,
     // matching `NOTHING_DELIVERABLE` in `merge/zero-commit-landing-proof.ts`. A closure that refused on
     // scratch files would refuse cards whose trees hold nothing a human would call work.
+    // The next two cases are reached by intentional fallthrough, not by an omitted return.
     //
     /*
     FNXC:LintGate 2026-11-29-07:35 (pre-existing repair made while clearing the lint gate for RUFU-771):

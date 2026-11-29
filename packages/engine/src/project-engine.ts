@@ -99,7 +99,7 @@ import {
 } from "./merge/merge-drain-wait.js";
 import { shouldEmitUnrunPreMergeGateNotice } from "./merge/finalization-refusal-notice.js";
 import { recoverConfirmedMergePush } from "./merge/recover-confirmed-merge-push.js";
-import { resumeMissingPostMergeGate, isPostMergeGateRecoveryDue } from "./merge/post-merge-gate-reseed.js";
+import { resumeMissingPostMergeGate, isPostMergeGateRecoveryDue, isTerminalPostMergeReseedRefusal } from "./merge/post-merge-gate-reseed.js";
 import { resolvePostMergeEvidenceContract } from "./merge/post-merge-evidence-contract.js";
 /*
 FNXC:PostMergeProducerSurface 2026-11-02-18:16 (RUFU-450): resolved once per merge-pump pass beside the
@@ -237,7 +237,7 @@ import { ResearchRunDispatcher } from "./research/research-dispatcher.js";
 import { ResearchStepRunner } from "./research/research-step-runner.js";
 import { ResearchProviderRegistry } from "./research/provider-registry.js";
 import { createRunAuditor, generateSyntheticRunId } from "./util/run-audit.js";
-import { finalizeProvenAutoMergeTask } from "./merge/auto-merge-finalization.js";
+import { finalizeProvenAutoMergeTask, notifyUnreachablePostMergeGate, unreachablePostMergeGateReason } from "./merge/auto-merge-finalization.js";
 import { noteFinalizationPass } from "./merge/finalization-refusal-notice.js";
 import { diagnosticSignature, logDiagnosticOnce } from "./util/durable-diagnostic-log.js";
 import { isTransientError } from "./errors/transient-error-detector.js";
@@ -3839,8 +3839,45 @@ export class ProjectEngine {
       if (!await this.isMergePending(task.id)) await recoverConfirmedMergePush(store, task, settings);
       const decision = await getRequiredPostMergeEvidenceDecision(store, task, evidenceContract, producerSurface);
       if (decision.outcome !== "blocked") return undefined;
+      /*
+      FNXC:TerminalReseedSurface 2026-11-29-04:05 (RUFU-610 step 4):
+      The pump used to discard the seam's return value. With the re-seed clamp now charging dispatches that
+      never produced a report, a terminal refusal becomes reachable from this lane too, and a lane that
+      cannot report it recreates the silent steady state RUFU-370 fixed for one lane: the card keeps its
+      review hold, its worktree, and its file-scope lease while the pump that runs every tick keeps
+      dispatching attempts the seam has already refused. So the terminal arm raises the SHARED idempotent
+      operator notice the finalizer raises (keyed per card + gate + refusal + cooldown bucket) and returns the
+      blocker sentence with the machine-readable terminal marker appended.
+
+      Two boundaries this respects. The lane still performs no lifecycle move: the card stays in its review
+      lane, nothing is paused, failed, or completed, and the merge blocker keeps standing so auto-merge
+      defers rather than force-merging with the gate unanswered — which is what keeps this card off the
+      publish-target candidate list exactly as before, only now with the reason visible. And only a TERMINAL
+      refusal gets the marker: a seeded pass, or any transient refusal (an active continuation, a live
+      checkout lease, a lease-renew race) keeps the plain unsuffixed blocker sentence, so the transient defer
+      path stays byte-identical to what it was. `terminalBlocker` is hoisted above the stale-merge-activity
+      clear below rather than returned early, so the housekeeping that clears a stale merge-active status while
+      the gate stays unapproved is unchanged.
+      */
+      let terminalBlocker: string | undefined;
       if (isPostMergeGateRecoveryDue(task, decision) && !await this.isMergePending(task.id)) {
-        await resumeMissingPostMergeGate(store, task, { source: "auto-merge", contract: evidenceContract, producerSurface });
+        const reseed = await resumeMissingPostMergeGate(store, task, { source: "auto-merge", contract: evidenceContract, producerSurface });
+        if (isTerminalPostMergeReseedRefusal(reseed.reason)) {
+          const evidenceBlocker = await getRequiredPostMergeEvidenceBlocker(store, task, evidenceContract, producerSurface)
+            ?? `required post-merge evidence gate '${decision.gateId}' is not approved`;
+          await notifyUnreachablePostMergeGate({
+            store,
+            messageStore: this.getMessageStore(),
+            taskId: task.id,
+            gateId: reseed.workflowStepId ?? decision.gateId,
+            refusal: reseed.reason,
+            evidenceBlocker,
+          });
+          terminalBlocker = unreachablePostMergeGateReason(evidenceBlocker, reseed.reason);
+          await store.logEntry(task.id,
+            `[post-merge] The merge pump cannot re-seed '${reseed.workflowStepId ?? decision.gateId}' ` 
+            + `(${reseed.reason}); the card stays in review pending a human decision.`);
+        }
       }
       if (!task.paused && !task.userPaused && !task.deletedAt && task.autoMerge !== false
         && !settings.globalPause && !settings.enginePaused && isMergeActiveStatus(task.status)
@@ -3858,7 +3895,8 @@ export class ProjectEngine {
         if (cleared) await store.logEntry(task.id,
           `[post-merge] Landing is complete; cleared stale merge activity while '${decision.gateId}' remains ${decision.reason}. Verification evidence is unchanged.`);
       }
-      return await getRequiredPostMergeEvidenceBlocker(store, task, evidenceContract, producerSurface)
+      return terminalBlocker
+        ?? await getRequiredPostMergeEvidenceBlocker(store, task, evidenceContract, producerSurface)
         ?? `required post-merge evidence gate '${decision.gateId}' is not approved`;
     }
     const injected = this.options.getTaskMergeBlocker?.(task);

@@ -118,7 +118,13 @@ export interface PostMergeGateReseedResult {
   reason: PostMergeGateReseedReason;
   /** The gate this pass targeted, when the gate itself was identifiable. */
   workflowStepId?: string;
-  /** Seeds already recorded for this (task, gate) BEFORE this attempt; 0 when unmeasured. */
+  /**
+   * What this pass CHARGED against the per-(task, gate) budget before dispatching: the larger of the seam's
+   * own durable resume markers and its durable dispatches that never produced a report. It is a charge, not a
+   * seed count — a card whose markers were pruned still reports its real debt, and a reporting recheck
+   * contributes nothing to it either way. `0` when nothing is charged; absent when the pass never got far
+   * enough to measure.
+   */
   priorAttemptCount?: number;
 }
 
@@ -204,6 +210,16 @@ markers can earn one further re-seed. That is bounded degradation of a ceiling, 
 this read replaces. `store.getTask` is safe off-lock here: it takes the non-reentrant per-task advisory
 lock and no stack that reaches this seam holds it — `withTaskLock` call sites are triage, agent-tools and
 `moves.ts`, none of which call `resumeMissingPostMergeGate`.
+
+FNXC:PostMergeRecovery 2026-11-29-04:05 (RUFU-610): this counter is now ONE OF TWO authorities, not the only
+one. The clamp takes `max(markerCount, unreportedDispatchCount)` over the durable continuation rows (see
+`countUnreportedReseedDispatches`), so neither signal alone can silently reset the budget. Markers remain an
+authority because they are this seam's own receipt for the missing arm and the only trace a card seeded by a
+pre-sync build carries; the durable rows are the authority that survives the 1,000-entry window described
+above, which is exactly the churn in which a marker-only ceiling resets itself while the card keeps
+dispatching. Keeping both is also what preserves the shipped `[0, 1, 2, 3]` missing-arm growth and every
+marker-only fixture — replacing this counter with the row count would have silently loosened the missing arm
+for any card whose seed was suppressed before its row closed.
 */
 async function countReseedAttempts(store: TaskStore, task: Task, gateId: string): Promise<number> {
   // No `.catch`: a rejected read must not be mistaken for "no attempts" — see the FNXC note above.
@@ -252,6 +268,118 @@ function hasLegacyRecoveryFailure(task: Pick<Task, "status" | "error">): boolean
 
 /** Element type of the work-item read, derived the same way `RequiredPostMergeEvidenceDecision` is above. */
 type GateWorkItem = Awaited<ReturnType<TaskStore["listWorkflowWorkItemsForTask"]>>[number];
+
+/*
+FNXC:PostMergeRecovery 2026-11-29-03:53 (RUFU-610):
+The re-seed budget was bounded by ONE authority — the durable task-log markers `countReseedAttempts` counts —
+and that authority is blind to the only genuinely unbounded failure mode this lane has: a dispatch that dies
+without ever answering. Each such death leaves a terminal `workflow_work_items` row, a terminal row is not
+"active", so the idle-seed fence always admits the next one, and because the revisit ladder reads the GATE's
+report time (which a dead run does not move), the rejected-evidence arm stays due on every later pass. Nothing
+anywhere counted it, so a card multiplied rows, held a review-lane slot, and never notified.
+
+A terminal dead continuation row is NOT proof of a burned attempt, and that is the trap this section exists to
+avoid. `workflow-graph-executor.ts` maps a required post-merge REVISE to `{ outcome: "failure", value:
+"REVISE" }`, `workflow-graph-task-runner.ts` turns any non-success outcome into disposition `failed`, and
+`closeContinuation("failed")` in `execute-workflow-graph.ts` writes `lastError: "workflow-continuation-failed"`
+— the byte-identical row a genuine death leaves. Measured on RUFU-286 before this change: 49 seam dispatches,
+49 of them followed by a real gate report, gate `completedAt` advancing on the ~75-minute ladder cadence. A
+predicate keyed on `state` alone would have charged all 49 and stranded that card at three, which is precisely
+the harm the rejected-evidence arm exists to prevent.
+
+So the durable fact is the REPORT, not the row, and the charge is named accordingly: an **unreported
+dispatch** is a row this seam itself created (proven by the run-id prefix below), that reached a terminal
+death state, and after which the gate produced no report. The `attempt` column is not that fact and must never
+become it — the seed writes no `attempt`, `closeContinuation` patches none, and the column is a generic
+transition shared by every node and every work-item kind.
+
+The evidence instant is a maximum over every report timestamp the gate can offer, so each arm of it can only
+RAISE the instant and therefore only REDUCE the charge. That bias is deliberate and asymmetric in cost: an
+under-charged card gets one more dispatch on a lane that was going to run one anyway; an over-charged card is
+a landed deliverable stranded in review with a human being told its evidence is unreachable.
+*/
+
+/**
+ * The seam's own run-id provenance for one `(task, gate)`.
+ *
+ * Declared once and consumed by BOTH the seed site and the charge, because a budget that recognises its own
+ * dispatches by a string copy drifts the moment either copy is edited: admission would silently stop charging
+ * for rows creation still writes, which is the exact no-op this card was filed against.
+ */
+export function postMergeGateReseedRunIdPrefix(taskId: string, gateId: string): string {
+  return `${taskId}:post-merge-gate-reseed:${gateId}:`;
+}
+
+/**
+ * The `lastError` values that mean "this dispatch died without answering" rather than "this dispatch answered
+ * negatively". `workflow-continuation-failed` is ambiguous on its own (a required REVISE writes it, see the
+ * FNXC block above) and is made unambiguous by the report test below; `workflow-continuation-dispatch-failed`
+ * is the dispatcher's own throw arm. Everything else is excluded by name, not by negation.
+ */
+export const POST_MERGE_DISPATCH_DEATH_LAST_ERRORS = [
+  "workflow-continuation-failed",
+  "workflow-continuation-dispatch-failed",
+] as const;
+
+/**
+ * The latest instant at which this gate produced a report, or `0` when the gate holds no row at all.
+ *
+ * Three surfaces can carry a report and all three are folded with `max`: the current row's terminal
+ * `completedAt`; its `startedAt` while it is still `pending` (a leased attempt is proof the gate is alive,
+ * even before it answers); and every `priorAttempts[].completedAt`, which is what keeps a card bounded across
+ * the many rechecks that each roll the current row forward. An absent row is `0`, which is honest for the
+ * missing arm: it has no report to miss.
+ */
+export function postMergeGateEvidenceInstantMs(
+  results: WorkflowStepResult[] | undefined,
+  gateId: string,
+): number {
+  const row = results?.find((entry) => entry.workflowStepId === gateId);
+  if (!row) return 0;
+  const instants = [Date.parse(row.completedAt ?? "")];
+  if (row.status === "pending") instants.push(Date.parse(row.startedAt ?? ""));
+  for (const prior of row.priorAttempts ?? []) instants.push(Date.parse(prior.completedAt ?? ""));
+  return instants.reduce((latest, candidate) =>
+    Number.isFinite(candidate) && candidate > latest ? candidate : latest, 0);
+}
+
+/**
+ * Count the seam's own dispatches that died without the gate ever answering.
+ *
+ * Pure and read-only: no I/O, no store method, no mutation. Every excluded shape is named rather than
+ * inferred, because a charge built on `not succeeded` would bill cancellations, reclaims, and other nodes'
+ * rows to this gate's budget.
+ *
+ * Never charged:
+ *  - active rows (`runnable`/`running`/`held`/`retrying`) — work still in flight;
+ *  - `succeeded` / `cancelled` / `exhausted` — each is an answer or a deliberate stop, not a death;
+ *  - a `failed` row whose `lastError` is null, or outside `POST_MERGE_DISPATCH_DEATH_LAST_ERRORS`. Notably
+ *    `workflow-graph-node-failed` is the direct-principal close path, a different family from a continuation
+ *    death, and `stale-running-continuation-reclaimed` is this seam's own retirement of an abandoned row,
+ *    already documented at `STALE_CONTINUATION_RECLAIM_LOG_MARKER` as "a reclaim is not an attempt";
+ *  - any row outside this seam's run-id prefix, including the graph's derived `<taskId>:<workflowId>:<node
+ *    instance>` family and the `stale-content-review-reroute` / `:resume` families — those are dispatches
+ *    this budget does not own;
+ *  - any row created at or before `evidenceAtMs`, because that dispatch produced the report the ladder is
+ *    now waiting on. This last clause is what makes the charge self-clearing: one fresh report retires the
+ *    whole accumulated charge, so late hosted-CI evidence cannot be starved by earlier deaths.
+ */
+export function countUnreportedReseedDispatches(
+  items: GateWorkItem[],
+  taskId: string,
+  gateId: string,
+  evidenceAtMs: number,
+): number {
+  const provenance = postMergeGateReseedRunIdPrefix(taskId, gateId);
+  return items.filter((item) =>
+    item.kind === "task"
+    && item.nodeId === gateId
+    && item.state === "failed"
+    && (POST_MERGE_DISPATCH_DEATH_LAST_ERRORS as readonly (string | null)[]).includes(item.lastError)
+    && item.runId.startsWith(provenance)
+    // An unparseable `createdAt` is NaN, and NaN > x is false: an unreadable row is uncharged, not charged.
+    && Date.parse(item.createdAt) > evidenceAtMs).length;
+}
 
 /**
  * Floor below which a `running` gate continuation with no live lease is treated as abandoned work.
@@ -496,12 +624,23 @@ async function runPostMergeGateResume(
   const decision = await getRequiredPostMergeEvidenceDecision(store, task, options.contract, options.producerSurface);
   const manualRetry = options.manualRetry === true && decision.outcome === "blocked" && decision.reason === "failed";
   /*
-  FNXC:PostMergeRecovery 2026-10-05-09:31:
-  Two arms reach a seed and each is bounded by the mechanism its own requirement names. The MISSING arm
-  (`decision.outcome === "resumable"`, i.e. this board really owes the gate and no row exists) is bounded by
-  the durable per-(task, gate) budget below. The REJECTED-EVIDENCE arm (`blocked`/`failed` whose revisit is
-  due, or an explicit Retry) is bounded by upstream's 15/30/60-then-hourly schedule INSTEAD of that budget,
-  because hosted CI can land after the early retries and a total cap would strand its evidence permanently.
+  FNXC:PostMergeRecovery 2026-10-05-09:31 (revised by RUFU-610 2026-11-29-04:05):
+  Two arms reach a seed. What changed is WHICH mechanism bounds which arm: the two authorities are now the
+  SAME clamp, applied to both arms, and the two ladder questions stay separate.
+    - `isPostMergeGateRecoveryDue` (below) still governs WHEN a recheck may be dispatched at all: the MISSING
+      arm is owed whenever the board really owes the gate, the REJECTED-EVIDENCE arm only on upstream's
+      15/30/60-then-hourly ladder. That schedule is unchanged and remains the cadence authority.
+    - The per-(task, gate) budget below now governs HOW MANY dispatches may go out without producing
+      evidence, on either arm. It previously exempted the rejected arm outright, on the reasoning that a
+      total cap would strand hosted-CI evidence landing after the early retries. That reasoning was right
+      about the risk and wrong about the exposure: the bound that strands evidence is one that counts
+      dispatches which ANSWERED, and the charge below counts only dispatches that never answered. A card
+      whose gate keeps reporting a rejection accumulates no charge and keeps its hourly recheck forever,
+      exactly as before; a card whose dispatches keep dying silently now converges on the terminal handoff
+      instead of multiplying rows forever.
+  Measured before the change (Step 0 reading of the five reported cards still on this board): 205 dispatches,
+  200 of them answered. The exemption therefore left the one genuinely unbounded mode — a dispatch producing
+  no report — counted by nobody, while the mode it was protecting was already bounded by its own ladder.
   Anything else — an approval, a pending row, a duplicate, a requirement this board cannot report
   (RUFU-429 delivery shape, RUFU-430 no-reporter) — is refused without touching the graph, and seeding over
   it would overwrite a real verdict.
@@ -533,8 +672,43 @@ async function runPostMergeGateResume(
   const gateId = decision.gateId;
   const recheckRejectedEvidence = decision.outcome === "blocked";
 
-  const priorAttemptCount = await countReseedAttempts(store, task, gateId);
-  if (!recheckRejectedEvidence && priorAttemptCount >= MAX_POST_MERGE_GATE_RESEED_ATTEMPTS) {
+  /*
+  FNXC:PostMergeRecovery 2026-11-29-04:05 (RUFU-610):
+  The charge's durable rows are read ONCE here and the same array is handed to the seed site below, so
+  admission and creation consult one population rather than two reads that a concurrent insert could make
+  disagree. It sits after every lifecycle guard (pause, workspace, lease, liveness, store capability, the
+  legacy-park clear, the per-gate admission above) and before the clamp it feeds, so a pass that was going
+  to refuse for a cheaper reason never pays for the read.
+  */
+  const items = await store.listWorkflowWorkItemsForTask(task.id);
+  const markerCount = await countReseedAttempts(store, task, gateId);
+  /*
+  The report instant comes from the SAME `task.workflowStepResults` projection `isPostMergeGateRecoveryDue`
+  just read to admit this pass, never from a second store read. That is what keeps the charge and the ladder
+  from disagreeing about which evidence exists: the arm that can be admitted automatically is admitted only
+  from that row, so if the ladder believed a report existed, the charge cannot bill the dispatch that
+  produced it. An absent row yields instant 0, which is honest for the missing arm — it has no report to miss.
+  */
+  const evidenceAtMs = postMergeGateEvidenceInstantMs(task.workflowStepResults, gateId);
+  const unreportedDispatchCount = countUnreportedReseedDispatches(items, task.id, gateId, evidenceAtMs);
+  /*
+  Two authorities, one clamp, and the LARGER wins. The markers stay an authority rather than being replaced:
+  they are the seam's own receipt for the missing arm and the only signal a card seeded by a pre-sync build
+  carries, and the shipped `[0, 1, 2, 3]` growth behavior depends on them. The durable rows are the authority
+  that survives a rotated or pruned activity log (which keeps only its most recent 1,000 entries), which is
+  exactly the window in which a marker-only bound silently resets.
+  */
+  const priorAttemptCount = Math.max(markerCount, unreportedDispatchCount);
+  /*
+  The operator escape stays explicit and asymmetric: an automatic lane stops at the bound, a human lane does
+  not. RUFU-611's `fn task reconcile` contract is that a human asking for a retry gets a recheck, not a
+  refusal, and `manualRetry` is set only by that lane (and only on the rejected arm), so the missing arm's
+  behavior is unchanged. The asymmetry is deliberate: the bound exists to stop a machine from spending model
+  budget on a dispatch that has died N times identically, which is not a reason to overrule a person.
+  This bypasses the BUDGET only — every other admission guard above it (operator hold, workspace shape, an
+  active continuation, a live lease, a gate that is not selected) still refuses a manual retry.
+  */
+  if (priorAttemptCount >= MAX_POST_MERGE_GATE_RESEED_ATTEMPTS && !manualRetry) {
     return { outcome: "not-seeded", reason: "rerun-budget-exhausted", workflowStepId: gateId, priorAttemptCount };
   }
 
@@ -547,7 +721,7 @@ async function runPostMergeGateResume(
   const node = ir.version === "v2" ? ir.nodes.find((candidate) => candidate.id === gateId) : undefined;
   if (!node) return { outcome: "not-seeded", reason: "no-post-merge-node", workflowStepId: gateId };
 
-  const items = await store.listWorkflowWorkItemsForTask(task.id);
+  /* The charge's work-item population was read above and is reused here — one read, one authority. */
   /*
   FNXC:PostMergeEvidenceContract 2026-10-01-08:00 (RUFU-457):
   This lane seeds the NODE id, never prompt text — the reviewer's instructions are materialised when the node
@@ -602,7 +776,8 @@ async function runPostMergeGateResume(
     nodeId: node.id,
     kind: "task",
     state: "runnable",
-    runId: `${task.id}:post-merge-gate-reseed:${node.id}:${items.length}`,
+    // Built from the exported provenance helper, never a copy of it — see `postMergeGateReseedRunIdPrefix`.
+    runId: `${postMergeGateReseedRunIdPrefix(task.id, node.id)}${items.length}`,
     stableWorkflowRunId: `${task.id}:${ir.name}`,
     continuationSequence: items.length,
     sourceColumn: task.column,
@@ -636,11 +811,21 @@ async function runPostMergeGateResume(
   }
 
   /*
-  FNXC:PostMergeRecovery 2026-10-05-09:31 (upstream's two sentences, one durable write):
-  Each arm names what it actually did, because the sentence is what an operator reads and what the budget
-  matches. The missing arm keeps the counted marker and its attempt ordinal — upstream's own sentence is
-  exactly this marker's prefix, so a card seeded by either build stays countable. The rejected-evidence arm
-  deliberately does NOT write the counted marker: FN-9502's schedule, not the seed budget, bounds it.
+  FNXC:PostMergeRecovery 2026-10-05-09:31 (division of labor restated by RUFU-610 2026-11-29-04:05):
+  Each arm names what it actually did, because the sentence is what an operator reads. What neither sentence
+  is any more: the whole of the bound.
+    - The missing arm's counted marker (plus its attempt ordinal) remains that arm's own receipt and stays
+      counted — it is the one signal a card seeded by a pre-sync build carries, and `countReseedAttempts`
+      still matches it alongside the legacy sentence.
+    - The rejected-evidence arm's sentence stays operator-facing prose and is DELIBERATELY NOT an attempt.
+      Making it countable would cap a card waiting on slow hosted CI at three rechecks in total, which is the
+      stranding this file's own history records as a defect; it also sits on an inventory-fingerprinted
+      `logEntry` call site, so editing either sentence forces a durable-write fixture regeneration plus a
+      human lifecycle classification. Neither sentence was edited by RUFU-610 and a test pins both verbatim.
+    - The durable continuation rows are the authority that bounds dispatches-without-evidence on BOTH arms
+      (`countUnreportedReseedDispatches`), which is what makes the bound survive a rotated or pruned activity
+      log — the 1,000-entry window in which a marker-only ceiling silently resets itself while the card keeps
+      dispatching.
   */
   await fence.write("log", () => store.logEntry(
     task.id,
