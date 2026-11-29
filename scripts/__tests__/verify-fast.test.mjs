@@ -159,6 +159,14 @@ const PRETEST_CHECKS = [
   the author who adds a fixture learns in ~1.8 s, at the command they were already running, not from CI.
   */
   "scripts/check-merge-fixture-store-surface.mjs",
+  /*
+  FNXC:BearerTokenSink 2026-11-23-11:15 (RUFU-687):
+  Appends the bearer-token sink ratchet to the canonical pretest chain, so verify:fast runs it too. The
+  credential that authenticates every dashboard route was measured in cleartext 175 times in one `/tmp`
+  watchdog log and one occurrence authenticated an operator-only route, and no other required check can
+  see a credential reaching a log statement: lint, typecheck, build and tests all stay green while it does.
+  */
+  "scripts/check-bearer-token-sink.mjs",
 ];
 const STATIC_STEP_IDS = PRETEST_CHECKS.map((script) => `static-check:${script.slice("scripts/".length, -".mjs".length)}`);
 const PRETEST_VALIDATORS_START = "<!-- pretest-validators:start -->";

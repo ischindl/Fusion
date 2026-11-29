@@ -40,8 +40,58 @@ Threat-model baseline:
 - Secret values must never be logged in audit metadata, structured logs, or API responses. A policy-allowed `fn_secret_get` read intentionally delivers plaintext into the agent's model-visible transcript; that session/agent log is persisted and executor memory capture can record its `tool_result`, so operators should use `prompt` or `deny` when that exposure is unsuitable.
 - MCP server settings store only secret references for sensitive env/header/token fields; imports surface plaintext as secret-creation descriptors instead of persisting it in settings.
 - MCP server secret references are materialized only at session/probe creation time for MCP-capable AI lanes and `POST /api/mcp/validate`; responses and structured logs include status/count metadata only, never resolved env/header values.
+- The dashboard/daemon bearer token follows the same rule on the **output** side: it may be printed raw only at an interactive terminal, and server-side request logs stay query-free because `?fn_token=` is an authentication channel. See [Dashboard bearer token](#dashboard-bearer-token-daemontoken).
 
 See also: [Storage](./storage.md), [Multi-project](./multi-project.md), [Architecture](./architecture.md), [Settings reference](./settings-reference.md), and [MCP](./mcp.md) for MCP-specific secret-reference workflows.
+
+## Dashboard bearer token (`daemonToken`)
+
+One non-expiring global credential — the `fn_<32 hex>` value stored as `daemonToken` in the user's global
+settings (`$FUSION_DAEMON_TOKEN` / `--token` override it) — authenticates every dashboard route, including
+the privileged `POST /api/tasks/:id/bypass-review` operator waiver. That makes it an operator credential in
+the strongest sense: anyone who can read it can approve their own merges.
+
+**The sink rule: raw only at an interactive terminal.** Every producer that can print the credential routes
+through the one helper (`secretForDisplay` / `launchUrl` in `packages/cli/src/commands/startup-secret.ts`):
+at a TTY it prints the value, because that is where the operator can act on it; when stdout is a pipe, a
+watchdog append, or a service-manager log it prints `****<last4>` plus a retrieval pointer. Retrieval stays
+available on purpose — `fn daemon --token-only` prints the stored value for explicit operator copy/paste, and
+that is what makes masking everywhere else safe. `scripts/check-bearer-token-sink.mjs` blocks any new call
+site that interpolates the credential into printed or logged text (see [Testing](./testing.md)).
+
+**Server-side request logging stays query-free.** `?fn_token=` / `?token=` is an official authentication
+channel (`TOKEN_QUERY_PARAM` in `packages/dashboard/src/auth-middleware.ts`) used by EventSource, WebSocket
+handshakes and attachment/media loads, so a log line carrying a request URL carries a working credential.
+Request logging therefore logs the route (`req.path`, optionally prefixed by `req.baseUrl`), never
+`req.originalUrl`. The shared loggers additionally scrub the token format and the
+`?fn_token=` / `token=` / `Authorization: Bearer` forms from both the message and the variadic context they
+are handed (`redactBearerTokenMaterial` / `redactBearerTokenArgs` in `packages/core/src/secrets/redact-bearer-token.ts`).
+
+**Rotation: `fn daemon --rotate-token`.**
+
+```bash
+fn daemon --rotate-token    # mints a new token, prints it, exits without starting a server
+fn daemon --token-only      # read the current value back out
+```
+
+- **Restart is part of rotation.** An already-running server resolved the old value at boot
+  (`resolveDashboardAuthToken` runs once), so rotating without restarting does not revoke the old token.
+  Clients and browsers must re-open with the new launch URL.
+- **Cross-machine blast radius.** A machine's token is also stored as `apiKey` on every hub node record
+  registered from it (`fn node connect … --api-key`, `central.nodes.apiKey`) and replayed as
+  `Authorization: Bearer <node.apiKey>` by the hub-to-node proxy, mesh-state, project, settings-sync,
+  secrets-sync and directory-browse routes. After you rotate a machine's credential, hub traffic to *that
+  machine* returns `401` until the new key is re-supplied with `fn node connect` / `fn node update`.
+  Managed Docker nodes carry their own generated `FUSION_API_KEY` and are unaffected by rotating the
+  hub's own token. Rotating on the hub does **not** rewrite any stored per-node key — the rotation writes
+  only the local global setting.
+
+**Recorded decision on the value leaked in October 2026.** A production watchdog log held 175 occurrences of
+the token in cleartext since 2026-10-06, and one extracted value authenticated
+`POST /api/tasks/:id/bypass-review` with HTTP 200. **Rotate.** Masking the banner does not un-leak bytes
+already written to disk, and the exposure is a live operator credential, not a redacted placeholder. The
+rotation itself is an operator action — this repository ships the command and the guard, and does not replace
+a running operator's credential on their behalf.
 
 ## Architecture
 

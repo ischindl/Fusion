@@ -1126,6 +1126,7 @@ describe("bin command routing and fallbacks", () => {
       host: "127.0.0.1",
       token: daemonToken,
       tokenOnly: true,
+      rotateToken: false,
       noAutoRegister: false,
     });
   });
@@ -1140,6 +1141,7 @@ describe("bin command routing and fallbacks", () => {
       host: undefined,
       token: undefined,
       tokenOnly: false,
+      rotateToken: false,
       noAutoRegister: false,
     });
   });

@@ -590,6 +590,19 @@ vi.mock("@fusion/core", async (importOriginal) => {
         mocks.globalSettingsData.daemonToken = token;
         return Promise.resolve(token);
       }),
+      /*
+      FNXC:BearerTokenRotation 2026-11-23-09:05 (RUFU-687):
+      The fixture now carries `rotateToken()` because `fn daemon --rotate-token` is its first production
+      caller. It mints a fresh value (the real `DaemonTokenManager.rotateToken` is idempotent and always
+      writes a new one) rather than returning a constant, so a test can prove the rotated value differs
+      from the value that was leaked.
+      */
+      rotateToken: vi.fn().mockImplementation(function () {
+        const hex = Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+        const token = `fn_${hex}`;
+        mocks.globalSettingsData.daemonToken = token;
+        return Promise.resolve(token);
+      }),
     };
   }),
   getTaskMergeBlocker: vi.fn().mockReturnValue(null),
@@ -1357,5 +1370,133 @@ describe("runDaemon --token-only mode", () => {
 
     // Should exit with code 0
     expect(processExitSpy).toHaveBeenCalledWith(0);
+  });
+});
+
+/*
+FNXC:BearerTokenRotation 2026-11-23-09:05 (RUFU-687):
+`fn daemon --rotate-token` is the executable half of the decision recorded in docs/secrets.md: the
+leaked global bearer credential sat in a `/tmp` watchdog log since 2026-10-06 and a live replay
+succeeded, so masking the banner is not enough — the value has to be replaceable. These cases pin the
+four properties that make the flag safe to publish: it persists through the settings store, it mints
+rather than throwing when nothing is stored, it never prints raw on a non-terminal stream, and it
+exits without starting a server (a server that boots after rotation would advertise the old token).
+*/
+describe("runDaemon --rotate-token mode", () => {
+  let logSpy: ReturnType<typeof vi.spyOn>;
+  let errorSpy: ReturnType<typeof vi.spyOn>;
+  let processExitSpy: ReturnType<typeof vi.spyOn>;
+  let cwdSpy: ReturnType<typeof vi.spyOn>;
+  let isTTYDescriptor: PropertyDescriptor | undefined;
+
+  const captureIsTTY = () => {
+    isTTYDescriptor = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+  };
+  const forceIsTTY = (value: boolean | undefined) => {
+    Object.defineProperty(process.stdout, "isTTY", { value, configurable: true, writable: true });
+  };
+  const restoreIsTTY = () => {
+    if (isTTYDescriptor) Object.defineProperty(process.stdout, "isTTY", isTTYDescriptor);
+    else delete (process.stdout as { isTTY?: boolean }).isTTY;
+  };
+
+  const printedLines = () => logSpy.mock.calls.map((call) => String(call[0] ?? ""));
+
+  /*
+  The rotation banner prints the value inside a labelled line (`  New token: <value>`), so the raw
+  branch is proven by the value appearing whole in a line that names it, not by a bare-value line —
+  which is what `--token-only` prints and what a masked banner must never print.
+  */
+  const extractPrintedToken = (lines: string[]): string | undefined => {
+    for (const line of lines) {
+      const match = line.match(/(fn_[a-f0-9]{32})/);
+      if (match) return match[1];
+    }
+    return undefined;
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.reset();
+    captureIsTTY();
+
+    logSpy = vi.spyOn(console, "log").mockImplementation(function () {});
+    errorSpy = vi.spyOn(console, "error").mockImplementation(function () {});
+    cwdSpy = vi.spyOn(process, "cwd").mockReturnValue("/repo");
+    processExitSpy = vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
+      throw new Error(`process.exit:${code ?? 0}`);
+    }) as typeof process.exit);
+  });
+
+  afterEach(() => {
+    logSpy.mockRestore();
+    errorSpy.mockRestore();
+    processExitSpy.mockRestore();
+    cwdSpy.mockRestore();
+    restoreIsTTY();
+  });
+
+  it("persists a new token through the settings store, prints it raw only at a TTY, and exits", async () => {
+    const leaked = "fn_aaaabbbbccccddddeeeeffff00001111";
+    mocks.globalSettingsData.daemonToken = leaked;
+    forceIsTTY(true);
+
+    await expect(runDaemon({ rotateToken: true })).rejects.toThrow("process.exit:0");
+
+    const lines = printedLines();
+    const newToken = extractPrintedToken(lines);
+    // The new value is a fresh token, not the leaked one, and it is what the store now holds.
+    expect(newToken).toBeDefined();
+    expect(newToken).not.toBe(leaked);
+    expect(mocks.globalSettingsData.daemonToken).toBe(newToken);
+    expect(processExitSpy).toHaveBeenCalledWith(0);
+  });
+
+  it("masks the new token and points at retrieval when stdout is not a terminal", async () => {
+    const leaked = "fn_aaaabbbbccccddddeeeeffff00001111";
+    mocks.globalSettingsData.daemonToken = leaked;
+    forceIsTTY(false);
+
+    await expect(runDaemon({ rotateToken: true })).rejects.toThrow("process.exit:0");
+
+    const output = printedLines().join("\n");
+    const persisted = mocks.globalSettingsData.daemonToken as string;
+    expect(persisted).toMatch(/^fn_[a-f0-9]{32}$/);
+    expect(persisted).not.toBe(leaked);
+    // The whole point of the flag: the replacement value must not reach a redirected stream.
+    expect(output).not.toContain(persisted);
+    expect(output).not.toContain(leaked);
+    expect(output).toContain(persisted.slice(-4));
+    expect(output).toContain("fn daemon --token-only");
+    // And it still names the restart requirement, since rotation alone does not revoke a live token.
+    expect(output).toContain("OLD token");
+  });
+
+  it("mints a token when none is stored instead of throwing", async () => {
+    mocks.globalSettingsData = {};
+    forceIsTTY(false);
+
+    await expect(runDaemon({ rotateToken: true })).rejects.toThrow("process.exit:0");
+
+    const persisted = mocks.globalSettingsData.daemonToken as string;
+    expect(persisted).toMatch(/^fn_[a-f0-9]{32}$/);
+    expect(printedLines().join("\n")).not.toContain(persisted);
+  });
+
+  it("returns the new value from --token-only afterwards and never starts a server", async () => {
+    forceIsTTY(false);
+
+    await expect(runDaemon({ rotateToken: true })).rejects.toThrow("process.exit:0");
+    const persisted = mocks.globalSettingsData.daemonToken as string;
+    expect(persisted).toMatch(/^fn_[a-f0-9]{32}$/);
+
+    // No server, no listen: the rotation branch exits before any startup work.
+    expect(mocks.createServerMock).not.toHaveBeenCalled();
+    expect(mocks.listenCalls.length).toBe(0);
+
+    // Retrieval reads back exactly what rotation persisted.
+    logSpy.mockClear();
+    await expect(runDaemon({ tokenOnly: true })).rejects.toThrow("process.exit:0");
+    expect(logSpy).toHaveBeenCalledWith(persisted);
   });
 });

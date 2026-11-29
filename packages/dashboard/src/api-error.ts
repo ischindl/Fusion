@@ -116,9 +116,27 @@ export function sendErrorResponse(
     const errorLinks = chain.filter((link): link is Error => link instanceof Error);
     const originError = errorLinks.length > 0 ? errorLinks[errorLinks.length - 1] : undefined;
     const causeLinks = chain.slice(1);
+    /*
+    FNXC:BearerTokenSink 2026-11-23-10:40 (RUFU-687):
+    This line used to log `request?.originalUrl ?? request?.path`, and `originalUrl` carries the query
+    string. `?fn_token=` is an OFFICIAL authentication channel (`TOKEN_QUERY_PARAM` in
+    `auth-middleware.ts`, used by EventSource, WS handshakes and attachment/artifact-media loads because
+    those are headerless requests), so every 500 on such a request wrote a working operator credential
+    into stdout -- the highest-volume credential sink in the repository, and unconditional: unlike the
+    planning-route middleware there is no debug flag that turns it off. Production measured 175
+    `token=<value>` occurrences in one `/tmp` watchdog log, one of which authenticated
+    `POST /api/tasks/:id/bypass-review` with HTTP 200.
+
+    The logged route is therefore rebuilt from `req.path` (Express excludes the query string) prefixed by
+    `req.baseUrl` so a 500 stays traceable to its mount point. A query string never enters a log context,
+    which is why the fix is not "strip the query off `originalUrl`": `scripts/check-bearer-token-sink.mjs`
+    rule R3 refuses `originalUrl` inside a logging region at any depth, so the producer has to stop
+    naming it.
+    */
+    const loggedPath = request ? `${request.baseUrl ?? ""}${request.path ?? ""}` : undefined;
     logger.error("Request failed", {
       method: request?.method,
-      path: request?.originalUrl ?? request?.path,
+      path: loggedPath,
       statusCode,
       message,
       stack: originError?.stack,

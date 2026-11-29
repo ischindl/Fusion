@@ -180,14 +180,48 @@ export function resolveDevTunnelAuth({
   return token ? { kind: "token", token } : { kind: "token-pending" };
 }
 
-export function formatDevTunnelBanner({ url, port, auth }) {
+/*
+FNXC:BearerTokenSink 2026-11-23-10:40 (RUFU-687):
+This banner used to print the raw bearer credential and a working `?token=` link unconditionally, so a
+`pnpm dev --tunnel` run under a watchdog or with stdout appended to a file wrote a live operator
+credential into that file. Measured in production: 175 `token=<value>` occurrences in one `/tmp`
+watchdog log, one of which authenticated `POST /api/tasks/:id/bypass-review` with HTTP 200.
+
+The rule is about the SINK, not the field: raw only at an interactive terminal. A tunnel recipient handed
+a link that cannot open it is the failure this banner exists to avoid, so the terminal keeps the raw
+token and the ready-to-open link; a redirected stream gets the mask plus the retrieval command.
+
+The rendering deliberately mirrors `maskSecret`/`maySurfaceSecret` in
+`packages/cli/src/commands/startup-secret.ts` rather than importing it: this is a plain `.mjs` script run
+by `node scripts/dev-with-memory.mjs` before any TypeScript build exists, so it cannot import the
+`.js`-suffixed ESM helper. Keep the two renderings (`****` + last 4) in sync by hand.
+*/
+
+/** Masked rendering, mirroring `maskSecret` in `packages/cli/src/commands/startup-secret.ts`. */
+function maskSecretForBanner(token) {
+  if (!token) return "none";
+  if (token.length < 4) return "****";
+  return `****${token.slice(-4)}`;
+}
+
+/** True when a secret may be printed raw: an interactive terminal only (mirrors `maySurfaceSecret`). */
+function maySurfaceSecret(isTTY) {
+  return isTTY === true;
+}
+
+export function formatDevTunnelBanner({ url, port, auth, isTTY = process.stdout.isTTY }) {
   const lines = [`  ┌ dev server tunnel`, `  │ ${url}  →  http://localhost:${port}`];
 
   switch (auth?.kind) {
     case "token":
-      lines.push(`  │ token: ${auth.token}`);
-      lines.push(`  │ ready-to-open: ${url}/?token=${encodeURIComponent(auth.token)}`);
-      lines.push(`  └ that link carries the token — share it only with whoever should have access`);
+      if (maySurfaceSecret(isTTY)) {
+        lines.push(`  │ token: ${auth.token}`);
+        lines.push(`  │ ready-to-open: ${url}/?token=${encodeURIComponent(auth.token)}`);
+        lines.push(`  └ that link carries the token — share it only with whoever should have access`);
+      } else {
+        lines.push(`  │ token: ${maskSecretForBanner(auth.token)} (hidden because stdout is not a terminal)`);
+        lines.push(`  └ run \`fn daemon --token-only\` in a terminal to retrieve the value`);
+      }
       break;
     case "token-pending":
       lines.push(`  └ append the ?token=… from the dashboard's own startup banner to open it`);
@@ -202,8 +236,8 @@ export function formatDevTunnelBanner({ url, port, auth }) {
   return lines;
 }
 
-function printDevTunnelBanner({ url, port, auth, log }) {
+function printDevTunnelBanner({ url, port, auth, log, isTTY = process.stdout.isTTY }) {
   log.log?.("");
-  for (const line of formatDevTunnelBanner({ url, port, auth })) log.log?.(line);
+  for (const line of formatDevTunnelBanner({ url, port, auth, isTTY })) log.log?.(line);
   log.log?.("");
 }

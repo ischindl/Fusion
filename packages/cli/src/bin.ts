@@ -333,8 +333,11 @@ Usage:
   fn serve [--port <port>] [--host <host>] [--paused] [--daemon] [--no-auth] [--project <id|name>] [--no-auto-register]
                                       Start Fusion as a headless node (API + engine, no UI)
                                       Auto-registers cwd project on first run (use --no-auto-register to disable)
-  fn daemon [--port <port>] [--host <host>] [--token <token>] [--paused] [--token-only] [--project <id|name>] [--no-auto-register]
+  fn daemon [--port <port>] [--host <host>] [--token <token>] [--paused] [--token-only] [--rotate-token] [--project <id|name>] [--no-auto-register]
                                       Start Fusion daemon (API + engine, auth required)
+                                      --token-only prints the stored bearer token and exits
+                                      --rotate-token replaces the bearer token, prints the new one, and exits
+                                      (an already-running server keeps accepting the old token until restarted)
   fn desktop                          Launch the installed Fusion desktop app (Electron)
   fn desktop --dev                    Launch source-checkout desktop with hot-reload (connects to Vite dev server)
   fn desktop --paused                 Launch with automation paused
@@ -1123,9 +1126,18 @@ export async function main() {
         const tokenIdx = args.indexOf("--token");
         const token = tokenIdx !== -1 && tokenIdx + 1 < args.length ? args[tokenIdx + 1] : undefined;
         const tokenOnly = args.includes("--token-only");
+        /*
+        FNXC:BearerTokenRotation 2026-11-23-09:05 (RUFU-687):
+        `--rotate-token` replaces the leaked global bearer credential with a fresh one. The flag exists
+        because the shipped rotation advice was hand-editing `~/.fusion/settings.json`, and the code
+        already had a `DaemonTokenManager.rotateToken()` with no caller at all. Parsing sits beside
+        `--token-only` because the two are the retrieval/rotation pair: one reads the credential, the
+        other replaces it, and neither starts a server.
+        */
+        const rotateToken = args.includes("--rotate-token");
         const project = getFlagValue(args, "--project");
         const noAutoRegister = args.includes("--no-auto-register");
-        await runDaemon({ port, paused, interactive, host, token, tokenOnly, project, noAutoRegister, portIntent: daemonPortIntent, allowMultipleEngines: args.includes("--allow-multiple-engines") });
+        await runDaemon({ port, paused, interactive, host, token, tokenOnly, rotateToken, project, noAutoRegister, portIntent: daemonPortIntent, allowMultipleEngines: args.includes("--allow-multiple-engines") });
         break;
       }
 

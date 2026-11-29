@@ -42,6 +42,12 @@ import {
   LandedValidationEvidenceProvider,
 } from "@fusion/engine";
 import { setHostTaskStore, clearHostTaskStores } from "../extension.js";
+/*
+FNXC:BearerTokenRotation 2026-11-23-09:05 (RUFU-687):
+The rotation print reuses the ONE sink rule the startup banners already use rather than forking a
+second masker, so "raw only at an interactive terminal" has a single definition across the CLI.
+*/
+import { maySurfaceSecret, secretForDisplay } from "./startup-secret.js";
 import {
   DefaultPackageManager,
   SettingsManager,
@@ -212,6 +218,15 @@ export interface DaemonOptions {
   /** Just print/generate token without starting server */
   tokenOnly?: boolean;
   /*
+  FNXC:BearerTokenRotation 2026-11-23-09:05 (RUFU-687):
+  Replaces the stored global bearer credential with a freshly minted one, prints it under the same
+  sink rule the startup banners use, and exits without starting a server. Required because the
+  credential that authenticates every dashboard route sat in a `/tmp` watchdog log for days and
+  masking the banner does not un-leak bytes already written: rotation is the only real remedy, and
+  until now the shipped advice was hand-editing `~/.fusion/settings.json`.
+  */
+  rotateToken?: boolean;
+  /*
   FNXC:DatabaseEngineClaim 2026-11-24-11:13 (RUFU-1166):
   Operator opt-out from the single-engine-per-database claim (`--allow-multiple-engines`), mirrored by
   `FUSION_ALLOW_MULTIPLE_ENGINES=1`. Taking it records `engine:database-claim-waived`, because the waiver has
@@ -243,6 +258,49 @@ export async function runDaemon(opts: DaemonOptions = {}) {
   //
   // Token-only mode: just generate/print token and exit
   //
+  /*
+  FNXC:BearerTokenRotation 2026-11-23-09:05 (RUFU-687):
+  Rotation runs BEFORE any server startup, exactly like `--token-only`, because its whole purpose is
+  to retire a credential that a log file already carries: a running server would re-read nothing and
+  the operator would reasonably believe the old value had stopped working. It is also the first caller
+  of `DaemonTokenManager.rotateToken()`, which existed with no caller at all while `docs/cli-reference.md`
+  told operators to hand-edit `~/.fusion/settings.json` instead.
+
+  Two properties make this safe to expose as one flag:
+  1. It mints rather than throwing when nothing is stored, so rotation works on a fresh install.
+  2. The new value is printed under the shared sink rule (`secretForDisplay`): raw at an interactive
+     terminal, masked plus a retrieval pointer when stdout is a pipe or a log file. Printing it raw
+     here would reproduce the very defect being repaired — the value would land in the same kind of
+     redirected stream the 175-occurrence `/tmp` log was.
+
+  It does NOT revoke the leaked value on a live server: `resolveDashboardAuthToken` resolves once at
+  boot, so an already-running dashboard keeps accepting the old token until it is restarted. That
+  caveat is in the printed guidance, the flag help, and `docs/secrets.md` for the same reason.
+  */
+  if (opts.rotateToken) {
+    const globalDir = resolveGlobalDir();
+    const settingsStore = new GlobalSettingsStore(globalDir);
+    const tokenManager = new DaemonTokenManager(settingsStore);
+
+    try {
+      const rotated = await tokenManager.rotateToken();
+      console.log(`  Token rotated.`);
+      console.log(`  New token: ${secretForDisplay(rotated)}`);
+      console.log();
+      console.log(`  A dashboard or daemon already running keeps accepting the OLD token until it is restarted.`);
+      console.log(`  Reopen browsers and clients with the new launch URL, and re-supply this machine's key on`);
+      console.log(`  any hub that registered it (fn node connect <name> … --api-key).`);
+      if (!maySurfaceSecret()) {
+        console.log(`  Run "fn daemon --token-only" in a terminal to retrieve the value.`);
+      }
+    } catch (err) {
+      console.error(`Error rotating daemon token: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
+    process.exit(0);
+    return;
+  }
+
   if (opts.tokenOnly) {
     const globalDir = resolveGlobalDir();
     const settingsStore = new GlobalSettingsStore(globalDir);

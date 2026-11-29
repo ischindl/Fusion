@@ -172,6 +172,13 @@ export {
 } from "./plugins/plugin-skill-paths.js";
 export type { PluginSkillBodyPath } from "./plugins/plugin-skill-paths.js";
 export { redactSecrets } from "./secrets/redact-secrets.js";
+/*
+FNXC:BearerTokenSink 2026-11-23-11:10 (RUFU-687):
+Exported from every core surface, including `index.gate.ts`. The gate build resolves through
+`index.gate.ts`, so an export added only to `index.ts` fails the merge gate rather than the dev build.
+See secrets/redact-bearer-token.ts for why this scrub is narrower than `redactSecrets`.
+*/
+export { redactBearerTokenArgs, redactBearerTokenMaterial } from "./secrets/redact-bearer-token.js";
 export {
   evaluatePromptCondition,
   evaluatePromptConditionDetailed,

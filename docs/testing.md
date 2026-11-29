@@ -6,7 +6,7 @@ This guide consolidates the detailed testing guidance moved from `AGENTS.md`.
 
 ## The merge gate
 
-CI blocks PRs on exactly four checks (`.github/workflows/pr-checks.yml`): **Lint, Typecheck, Build, Gate**. The Gate job runs the boot smoke (`scripts/boot-smoke.mjs`: independent CLI `--help` and real `fn init` preflights run concurrently, the latter proving a durable `.fusion/project.json` marker, then a real `fn serve` answers `GET /api/health`, all against one isolated home) and `pnpm test:gate`: 23 static policy validators, 24 curated `engine-core` files, two PostgreSQL canaries, six core unit files, then the CI-shape test.
+CI blocks PRs on exactly four checks (`.github/workflows/pr-checks.yml`): **Lint, Typecheck, Build, Gate**. The Gate job runs the boot smoke (`scripts/boot-smoke.mjs`: independent CLI `--help` and real `fn init` preflights run concurrently, the latter proving a durable `.fusion/project.json` marker, then a real `fn serve` answers `GET /api/health`, all against one isolated home) and `pnpm test:gate`: 27 static policy validators, 24 curated `engine-core` files, two PostgreSQL canaries, six core unit files, then the CI-shape test.
 
 Set `BOOT_SMOKE_TIMINGS=1` when invoking `pnpm smoke:boot` to print per-attempt help, init, health, and SIGTERM phase timings for diagnosis; the flag is off by default so normal gate output stays concise. Everything else — the 4-way shards, the engine slow tier, the dashboard inventory guard — runs NON-BLOCKING in `.github/workflows/full-suite.yml` on push to main.
 
@@ -224,7 +224,24 @@ FNXC:TestInfrastructure 2026-10-31-22:53 (RUFU-330 merge): RUFU-330 restored thi
 - `check-no-duplicate-test-object-keys`
 <!-- FNXC:MergeFixtureStoreSurface 2026-11-28-14:40 (RUFU-919): appends the merge-fixture store-surface guard. A hand-rolled fake store handed to `runAiMerge`, `aiMergeTask`, or `new SelfHealingManager` can answer none of the reads those consumers now make, and every layer of the toolchain accepts the hole: `as unknown as TaskStore` erases it from `tsc --noEmit`, ESLint global-ignores these test directories, lint and build never read the literals, and the suite then reports a bare assertion, a `0`, or a swallowed mutation inside the sweep's own `catch` - never the missing method. RUFU-914 paid 4 d 18 h of human time for exactly that shape (a fixture factory frozen before the merge door gained `getStaleReviewCallbackWaiverReceipts`/`getProjectId`), and a later agent misdiagnosed the same silent abort as an external blocker and froze its own card. The guard reads only those three entry points' argument position, walks aliases through the AST, and prints `file:line -> consumer requires <method>`. It prints its own wall clock for the same reason the entry above does: measured 1.5-2.0 s over 258 fixture files and 1314 handoffs, so a cost regression is visible in the gate log. It cannot see a member supplied by a runtime `Object.assign`, a mixin, a Proxy, or a store assembled across module boundaries; those handoffs are reported as suspects and fail the run rather than being guessed safe. -->
 - `check-merge-fixture-store-surface`
+<!-- FNXC:BearerTokenSink 2026-11-23-11:15 (RUFU-687): appends the bearer-token sink ratchet, the 23rd validator of the canonical pretest chain and the 27th of `test:gate:static`. -->
+- `check-bearer-token-sink`
 <!-- pretest-validators:end -->
+
+`scripts/check-bearer-token-sink.mjs` is the blocking structural guard for the global dashboard bearer credential. It reads
+tracked production sources (`packages/*/src`, `scripts/`, excluding tests and the `packages/dashboard/app`
+browser transport) and reports three structural rules: **R1** raw credential material inside a log sink's call
+region (a credential-named identifier, an `auth.token` property access, or a hard-coded `?token=` / `?fn_token=`
+value), **R2** a hand-built token-bearing query string outside the two producers allowed to assemble one, and
+**R3** `originalUrl` or an HTTP request `.url` inside a log sink's call region. The rule is about the **sink**, not
+the field: a secret may be printed raw only at an interactive terminal. A value that reaches the sink through a
+sanctioned redaction call (`secretForDisplay`, `launchUrl`, `maskToken`, `maskApiKey`, `maskSecret`,
+`redactBearerTokenMaterial`, `redactBearerTokenArgs`) is compliant and is **not** an allowlist entry; the allowlist
+is three line-anchored, reasoned entries, and R3 is exempt from it by construction because a credential reaching a
+log has never had a legitimate reason. The guard deliberately does **not** lint hand-written masking regexes: that
+duplication is already the defect, and the shared helper in `@fusion/core` is the one implementation. When a
+credential has already reached a file, masking the banner does not un-leak the bytes -- rotate it with
+`fn daemon --rotate-token`.
 
 `check-runtime-skill-loader-drift` enforces the Claude/Grok runtime skill loaders' clean rename-diff, and
 `check-changeset-migration-references` fails a changeset that names a migration filename (`0088_example_name`)

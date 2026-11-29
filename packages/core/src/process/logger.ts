@@ -15,6 +15,7 @@
  */
 
 import { shouldEmitLogLevelMarkers } from "./log-severity-markers.js";
+import { redactBearerTokenArgs, redactBearerTokenMaterial } from "../secrets/redact-bearer-token.js";
 
 export interface Logger {
   log(message: string, ...args: unknown[]): void;
@@ -41,6 +42,27 @@ write-side gate; the mirror lives in packages/engine/src/logger.ts (same shape b
 function withSeverityMarker(level: "info" | "warn" | "error", payload: string): string {
   if (!shouldEmitLogLevelMarkers()) return payload;
   return `${LOG_LEVEL_MARKER_PREFIX}${level}${LOG_LEVEL_MARKER_SUFFIX}${payload}`;
+}
+
+/*
+FNXC:BearerTokenSink 2026-11-23-09:44 (RUFU-687):
+The dashboard bearer credential was measured 175 times inside a production log file that a watchdog had
+appended stdout to, and the extracted value authenticated `POST /api/tasks/:id/bypass-review` with HTTP
+200. Producer-side fixes close the known emitters; this is the runtime last line, so a producer that
+slips still cannot write the credential to a stream. BOTH halves of a log call are scrubbed: the
+message AND the variadic context, because the credential's real transport is the context object —
+`packages/dashboard/src/runtime-logger.ts` calls `log.error(message, context)`, so the whole
+`{ method, path, statusCode, stack, cause }` record arrives as `args[0]` and a message-only scrub leaves
+the reported leak untouched. Scrubbing is credential-specific (see `secrets/redact-bearer-token.ts`):
+scrubbing generic long hex would silently erase git SHAs from every log line. Like every other posture
+in this file, the boundary must never throw: on any failure the original text and arguments are emitted.
+*/
+function scrubForSink(message: string, args: unknown[]): [string, unknown[]] {
+  try {
+    return [redactBearerTokenMaterial(message), redactBearerTokenArgs(args)];
+  } catch {
+    return [message, args];
+  }
 }
 
 /*
@@ -96,17 +118,21 @@ export function createLogger(prefix: string): Logger {
   const tag = `[${prefix}]`;
   return {
     log(message: string, ...args: unknown[]) {
-      console.error(withSeverityMarker("info", `${tag} ${message}`), ...args);
+      const [safe, safeArgs] = scrubForSink(message, args);
+      console.error(withSeverityMarker("info", `${tag} ${safe}`), ...safeArgs);
     },
     debug(message: string, ...args: unknown[]) {
       if (!isDebugEnabled(prefix)) return;
-      console.error(withSeverityMarker("info", `${tag} ${message}`), ...args);
+      const [safe, safeArgs] = scrubForSink(message, args);
+      console.error(withSeverityMarker("info", `${tag} ${safe}`), ...safeArgs);
     },
     warn(message: string, ...args: unknown[]) {
-      console.warn(withSeverityMarker("warn", `${tag} ${message}`), ...args);
+      const [safe, safeArgs] = scrubForSink(message, args);
+      console.warn(withSeverityMarker("warn", `${tag} ${safe}`), ...safeArgs);
     },
     error(message: string, ...args: unknown[]) {
-      console.error(withSeverityMarker("error", `${tag} ${message}`), ...args);
+      const [safe, safeArgs] = scrubForSink(message, args);
+      console.error(withSeverityMarker("error", `${tag} ${safe}`), ...safeArgs);
     },
   };
 }

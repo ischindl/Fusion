@@ -509,10 +509,41 @@ describe("development source restart watcher", () => {
 
     it("prints an openable URL for the token case and a warning only where it is true", () => {
       const url = "https://neat-fox-tree.trycloudflare.com";
-      const tokenLines = formatDevTunnelBanner({ url, port: 4040, auth: { kind: "token", token: "fn_abc" } }).join("\n");
+      /*
+      FNXC:BearerTokenSink 2026-11-23-10:40 (RUFU-687):
+      The raw branch is still covered, just no longer the default: it is now conditional on an interactive
+      terminal, because a tunnel banner under a watchdog wrote a live operator credential into a `/tmp`
+      log (175 occurrences, one replayed successfully against `bypass-review`). `isTTY: true` is passed
+      explicitly so the assertion says which sink it is describing.
+      */
+      const tokenLines = formatDevTunnelBanner({
+        url,
+        port: 4040,
+        auth: { kind: "token", token: "fn_abc" },
+        isTTY: true,
+      }).join("\n");
       expect(tokenLines).toContain("token: fn_abc");
       expect(tokenLines).toContain(`${url}/?token=fn_abc`);
       expect(tokenLines).not.toContain("unauthenticated");
+
+      /*
+      FNXC:BearerTokenSink 2026-11-23-10:40 (RUFU-687):
+      The redirected-stream branch: masked identity only, the retrieval command, and no working link. A
+      banner that leaks nothing but also tells the operator nothing would be a regression, so the last-4
+      and the `fn daemon --token-only` pointer are both asserted.
+      */
+      const pipedLines = formatDevTunnelBanner({
+        url,
+        port: 4040,
+        auth: { kind: "token", token: "fn_abcdef9876" },
+        isTTY: false,
+      }).join("\n");
+      expect(pipedLines).not.toContain("fn_abcdef9876");
+      expect(pipedLines).not.toContain(`${url}/?token=`);
+      expect(pipedLines).toContain("****9876");
+      expect(pipedLines).toContain("fn daemon --token-only");
+      // The tunnel URL itself is not a credential and stays readable either way.
+      expect(pipedLines).toContain(url);
 
       expect(formatDevTunnelBanner({ url, port: 5173, auth: { kind: "foreign" } }).join("\n"))
         .toContain("Fusion adds no auth");

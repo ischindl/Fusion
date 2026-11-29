@@ -148,6 +148,18 @@ const EXPECTED_GATE_CHECKS = [
   1314 handoffs, appended (never inserted) so the contiguous prefix keeps package.json's order.
   */
   check("merge-fixture-store-surface"),
+  /*
+  FNXC:BearerTokenSink 2026-11-23-11:15 (RUFU-687):
+  Appends the 27th validator, check-bearer-token-sink, at the end of the blocking chain (the 24th when this
+  validator landed; main had since appended vitest-collection-hygiene, no-duplicate-test-object-keys and
+  merge-fixture-store-surface). The credential
+  that authenticates every dashboard route was measured in cleartext 175 times in one `/tmp` watchdog log
+  and one occurrence authenticated an operator-only route with HTTP 200; nothing else in the required set
+  can see that shape, because lint, typecheck, build and every test lane stay green while a log statement
+  carries a credential. Membership is pinned on its own below, for the same reason every other validator's
+  is: this mirror list is updated by the very reshuffle that would drop a validator.
+  */
+  check("bearer-token-sink"),
 ];
 
 function createFixture() {
@@ -283,6 +295,21 @@ test("blocking gate chain enforces serialized-prompt volatility scanning", () =>
   assert.ok(
     checks.includes(check("prompt-volatility")),
     "scripts/check-prompt-volatility.mjs must stay in the contiguous blocking validator prefix of test:gate:static",
+  );
+});
+
+/*
+FNXC:BearerTokenSink 2026-11-23-11:15 (RUFU-687):
+The same membership pin as the validators above. A credential that reaches a log file is invisible to
+every other gate and is only noticed when someone reads the file, so a bearer-token guard that silently
+left the blocking chain would be decoration -- and the remedy for an already-leaked credential is
+rotation, not masking, which is the fact this guard's failure message has to keep pointing at.
+*/
+test("blocking gate chain enforces the bearer-token sink rule", () => {
+  const checks = readStaticGateChecks();
+  assert.ok(
+    checks.includes(check("bearer-token-sink")),
+    "scripts/check-bearer-token-sink.mjs must stay in the contiguous blocking validator prefix of test:gate:static",
   );
 });
 

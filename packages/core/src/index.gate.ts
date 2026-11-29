@@ -118,6 +118,12 @@ export type {
 export { readEmbeddedClusterTarget } from "./postgres/embedded-coordinates.js";
 export type { EmbeddedClusterTarget } from "./postgres/embedded-coordinates.js";
 export { redactSecrets } from "./secrets/redact-secrets.js";
+/*
+FNXC:BearerTokenSink 2026-11-23-11:10 (RUFU-687):
+The gate build resolves through `index.gate.ts`, so this line is not a copy of the one in `index.ts` --
+omitting it breaks the merge gate and not the dev build. See secrets/redact-bearer-token.ts.
+*/
+export { redactBearerTokenArgs, redactBearerTokenMaterial } from "./secrets/redact-bearer-token.js";
 export {
   evaluatePromptCondition,
   evaluatePromptConditionDetailed,

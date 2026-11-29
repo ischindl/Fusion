@@ -1,7 +1,7 @@
 import { createLogger } from "@fusion/core";
 
 const severityAuditLog = createLogger("dashboard-server");
-import express, { type Router } from "express";
+import express, { type RequestHandler, type Router } from "express";
 import { randomUUID } from "node:crypto";
 import { join, dirname } from "node:path";
 import { existsSync, readFileSync, statSync } from "node:fs";
@@ -1322,6 +1322,28 @@ export function resolveChatManagerPluginRunner(
   return (engineRunner as ServerOptions["pluginRunner"] | undefined) ?? options?.pluginRunner;
 }
 
+/*
+FNXC:BearerTokenSink 2026-11-23-10:40 (RUFU-687):
+The `FUSION_DEBUG_PLANNING_ROUTES=1` diagnostics middleware, extracted so its log context is testable at
+the producer without booting a server. It used to log `originalUrl: req.originalUrl`, and `?fn_token=` is
+an official authentication channel (`TOKEN_QUERY_PARAM` in `auth-middleware.ts`, used by EventSource and WS
+handshakes that cannot set a header), so the opt-in diagnostic wrote a live operator credential into every
+sink for exactly the requests that authenticate by query string. It logs `req.path`, the same route with no
+query string, so the diagnostic keeps its value. `scripts/check-bearer-token-sink.mjs` rule R3 refuses
+`originalUrl` inside any logging region, so this producer must keep not naming it -- including never
+re-adding it as "sanitized" output.
+*/
+export function createPlanningRouteDiagnosticsMiddleware(logger: RuntimeLogger): RequestHandler {
+  return (req, _res, next) => {
+    logger.info("request", {
+      method: req.method,
+      path: req.path,
+      contentType: req.headers["content-type"],
+    });
+    next();
+  };
+}
+
 export function createServer(store: TaskStore, options?: ServerOptions): ReturnType<typeof express> {
   // Register the universal post-create hook so every task-creation path
   // (HTTP routes, CLI, pi extension, mission triage, etc.) triggers
@@ -2167,16 +2189,7 @@ export function createServer(store: TaskStore, options?: ServerOptions): ReturnT
 
   // Planning route diagnostics for production/runtime debugging. Disabled by default.
   if (process.env.FUSION_DEBUG_PLANNING_ROUTES === "1") {
-    const planningLogger = runtimeLogger.child("planning");
-    app.use("/api/planning", (req, _res, next) => {
-      planningLogger.info("request", {
-        method: req.method,
-        path: req.path,
-        originalUrl: req.originalUrl,
-        contentType: req.headers["content-type"],
-      });
-      next();
-    });
+    app.use("/api/planning", createPlanningRouteDiagnosticsMiddleware(runtimeLogger.child("planning")));
   }
 
   // Create AiSessionStore for background task persistence

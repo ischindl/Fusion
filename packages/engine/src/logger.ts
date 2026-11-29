@@ -16,6 +16,7 @@
  * engine log output in the future.
  */
 
+import { redactBearerTokenArgs, redactBearerTokenMaterial } from "@fusion/core";
 import { shouldEmitLogLevelMarkers } from "@fusion/core/log-severity-markers";
 
 export interface Logger {
@@ -43,6 +44,26 @@ grep/pipes/JSON consumers (false "board is empty" deductions, RUFU-666).
 function withSeverityMarker(level: "info" | "warn" | "error", payload: string): string {
   if (!shouldEmitLogLevelMarkers()) return payload;
   return `${LOG_LEVEL_MARKER_PREFIX}${level}${LOG_LEVEL_MARKER_SUFFIX}${payload}`;
+}
+
+/*
+FNXC:BearerTokenSink 2026-11-23-09:44 (RUFU-687):
+Mirror of the core logger's last line — both producers keep the same shape. The dashboard bearer
+credential was measured 175 times in a production log a watchdog had appended to, and one extracted
+value authenticated `POST /api/tasks/:id/bypass-review` with HTTP 200. Message AND variadic context are
+scrubbed: engine lanes log structured context (`log.error(sentence, { path, stack, cause })`), and the
+query token parameter is an official authentication channel, so a credential reaches a stream through the
+context object even when the message is clean. The scrub is credential-specific on purpose
+(`redactBearerTokenMaterial` in @fusion/core) — scrubbing generic long hex/base64 would erase git SHAs
+from every line. It must never throw: a scrub failure emits the original line, matching this file's
+existing posture that diagnostics cannot fail the lane they describe.
+*/
+function scrubForSink(message: string, args: unknown[]): [string, unknown[]] {
+  try {
+    return [redactBearerTokenMaterial(message), redactBearerTokenArgs(args)];
+  } catch {
+    return [message, args];
+  }
 }
 
 /*
@@ -86,17 +107,21 @@ export function createLogger(prefix: string): Logger {
   const tag = `[${prefix}]`;
   return {
     log(message: string, ...args: unknown[]) {
-      console.error(withSeverityMarker("info", `${tag} ${message}`), ...args);
+      const [safe, safeArgs] = scrubForSink(message, args);
+      console.error(withSeverityMarker("info", `${tag} ${safe}`), ...safeArgs);
     },
     debug(message: string, ...args: unknown[]) {
       if (!isDebugEnabled(prefix)) return;
-      console.error(withSeverityMarker("info", `${tag} ${message}`), ...args);
+      const [safe, safeArgs] = scrubForSink(message, args);
+      console.error(withSeverityMarker("info", `${tag} ${safe}`), ...safeArgs);
     },
     warn(message: string, ...args: unknown[]) {
-      console.warn(withSeverityMarker("warn", `${tag} ${message}`), ...args);
+      const [safe, safeArgs] = scrubForSink(message, args);
+      console.warn(withSeverityMarker("warn", `${tag} ${safe}`), ...safeArgs);
     },
     error(message: string, ...args: unknown[]) {
-      console.error(withSeverityMarker("error", `${tag} ${message}`), ...args);
+      const [safe, safeArgs] = scrubForSink(message, args);
+      console.error(withSeverityMarker("error", `${tag} ${safe}`), ...safeArgs);
     },
   };
 }

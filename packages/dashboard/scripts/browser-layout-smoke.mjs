@@ -1608,7 +1608,11 @@ async function startFixtureServer() {
       activeStandardBoardScenario = parseStandardBoardSmokeScenario(requestUrl);
     }
     const scenario = activeStandardBoardScenario;
-    if (scenario && process.env.FUSION_BROWSER_SMOKE_STANDARD_BOARD_ONLY === "1") log(`production App request: ${req.url}`);
+    // FNXC:BearerTokenSink 2026-11-23-11:40 (RUFU-687): logs the query-free pathname, not `req.url` --
+    // scripts/check-bearer-token-sink.mjs rule R3 refuses any request URL inside a log sink, with no
+    // exemptions, because `?fn_token=` is an official authentication channel. Same diagnostic value here:
+    // the scenario is parsed from this same URL object one line above.
+    if (scenario && process.env.FUSION_BROWSER_SMOKE_STANDARD_BOARD_ONLY === "1") log(`production App request: ${requestUrl.pathname}`);
     if (scenario && req.url?.startsWith("/api/")) {
       handleStandardBoardSmokeApi(req, res, scenario);
       return;

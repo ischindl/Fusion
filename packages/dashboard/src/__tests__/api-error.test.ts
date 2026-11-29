@@ -1,6 +1,7 @@
 // @vitest-environment node
 
 import type { NextFunction, Request, Response } from "express";
+import { inspect } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
@@ -14,7 +15,7 @@ import {
   sendErrorResponse,
   unauthorized,
 } from "../api-error.js";
-import { resetRuntimeLogSink, setRuntimeLogSink } from "../runtime-logger.js";
+import { resetRuntimeLogSink, setRuntimeLogSink, createRuntimeLogger } from "../runtime-logger.js";
 
 const runtimeLogEvents: Array<{
   level: string;
@@ -117,17 +118,93 @@ describe("sendErrorResponse", () => {
 
     sendErrorResponse(res, 500, "Internal issue");
 
+    /*
+    FNXC:BearerTokenSink 2026-11-23-10:40 (RUFU-687):
+    Restated, not weakened. This expectation used to read `path: "/api/test?x=1"`, i.e. it pinned the
+    boundary to `originalUrl`, and `?fn_token=` is an official authentication channel, so that shape put
+    live operator credentials into the 5xx log (175 occurrences in one production `/tmp` watchdog log).
+    The boundary now logs the query-free route, which is what this asserts. The mock request keeps its
+    `originalUrl` so the assertion proves the query string was dropped rather than never supplied.
+    */
     expect(runtimeLogEvents).toContainEqual({
       level: "error",
       scope: "api:error",
       message: "Request failed",
       context: {
         method: "GET",
-        path: "/api/test?x=1",
+        path: "/api/test",
         statusCode: 500,
         message: "Internal issue",
       },
     });
+  });
+
+  /*
+  FNXC:BearerTokenSink 2026-11-23-10:40 (RUFU-687):
+  The symptom this task exists for, at the highest-volume producer: a 500 on a request authenticated by
+  `?fn_token=`. The emitted context must name the route (with its mount prefix, so the 500 is still
+  traceable) and carry no trace of the credential -- not the value, not the parameter name.
+  */
+  it("logs the query-free route when the request authenticated through the token query parameter", () => {
+    const credential = "fn_aaaabbbbccccddddeeeeffff00001111";
+    const { res } = createMockResponse(undefined, {
+      baseUrl: "/api",
+      path: "/tasks/FN-1/attachments",
+      originalUrl: `/api/tasks/FN-1/attachments?fn_token=${credential}`,
+    });
+
+    sendErrorResponse(res, 500, "Internal issue");
+
+    expect(runtimeLogEvents).toHaveLength(1);
+    const context = runtimeLogEvents[0]!.context!;
+    expect(context.path).toBe("/api/tasks/FN-1/attachments");
+    expect(JSON.stringify(context)).not.toContain(credential);
+    expect(JSON.stringify(context)).not.toContain("fn_token=");
+  });
+
+  /*
+  FNXC:BearerTokenSink 2026-11-23-09:58 (RUFU-687):
+  The whole chain the watchdog actually writes through, not just the boundary's payload. With the DEFAULT
+  runtime log sink -- the one a served dashboard uses when nothing injects a test sink -- an `api:error`
+  record travels as `log.error(message, context)` into `@fusion/core`'s `createLogger` and out to
+  `console.error`, which is the stream a service manager appends to a file. The assertion reads the
+  serialized ARGUMENT because that is where the request context travels: a message-only scrub leaves this
+  transport untouched, and `?fn_token=` is an official authentication channel.
+  */
+  it("scrubs a credential from the stream the default runtime log sink writes to", () => {
+    const credential = "fn_aaaabbbbccccddddeeeeffff00001111";
+
+    resetRuntimeLogSink();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    let emitted = "";
+    try {
+      createRuntimeLogger("api:error").error("Request failed", {
+        method: "GET",
+        path: `/api/tasks/FN-1/attachments?fn_token=${credential}`,
+        statusCode: 500,
+      });
+      // Read the captured stream BEFORE restoring: mockRestore() clears the recorded calls.
+      emitted = errorSpy.mock.calls
+        .map((call) => call.map((entry) => inspect(entry)).join(" "))
+        .join("\n");
+    } finally {
+      errorSpy.mockRestore();
+    }
+
+    expect(emitted).toContain("api:error");
+    // The route stays diagnosable; the credential does not survive the boundary.
+    expect(emitted).toContain("/api/tasks/FN-1/attachments");
+    expect(emitted).not.toContain(credential);
+  });
+
+  it("logs nothing credential-bearing when the response carries no request at all", () => {
+    // `res.req` is optional at this boundary; the log line must survive without inventing a path.
+    const { res } = createMockResponse({ req: undefined } as unknown as Partial<Response>);
+
+    expect(() => sendErrorResponse(res, 500, "Internal issue")).not.toThrow();
+
+    expect(runtimeLogEvents).toHaveLength(1);
+    expect(runtimeLogEvents[0]!.context!.path).toBeUndefined();
   });
 
   it("does not log 4xx errors", () => {

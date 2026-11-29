@@ -418,7 +418,10 @@ This affects display only. `--token <value>` still sets a known token, `$FUSION_
 `$FUSION_DAEMON_TOKEN` still supply one, and `fn daemon --token-only` still prints the daemon's
 token on demand — so masking the banner cannot lock you out of your own UI. If you ran a
 non-interactive `fn serve`/`fn dashboard` before this rule, treat the token in that log as exposed
-and rotate it (restart with `--token`, or set a new `$FUSION_DASHBOARD_TOKEN`).
+and rotate it: `fn daemon --rotate-token` mints a fresh credential and prints it, then restart the
+server, because a running process keeps accepting the value it resolved at boot. See
+[Secrets → Dashboard bearer token](./secrets.md#dashboard-bearer-token-daemontoken) for the full
+lifecycle and the cross-machine effect on stored node keys.
 
 #### Build freshness at boot
 
@@ -590,7 +593,24 @@ fn dashboard
 
 To revoke/reset access, choose the behavior you want:
 - **Temporary override:** set `--token` / env var for the current run.
-- **Persistent reset:** clear `daemonToken` from `~/.fusion/settings.json` (or rotate it via `fn daemon --token-only`/token rotation workflow), then restart dashboard.
+- **Persistent reset:** `fn daemon --rotate-token` replaces the stored credential with a freshly minted
+  one and prints it (masked when stdout is not a terminal), then restart the server. Do not hand-edit the
+  settings file — the command exists precisely so rotation is one step instead of an edit-and-pray.
+
+<!--
+FNXC:BearerTokenRotation 2026-11-29-07:33 (RUFU-687):
+The rotation advice used to read "clear daemonToken from ~/.fusion/settings.json (or rotate it via the
+token rotation workflow)" while the only rotation routine in the codebase, DaemonTokenManager.rotateToken(),
+had no caller at all. A measured production exposure (175 cleartext occurrences of the working credential in
+one watchdog log, one of which authenticated a privileged waiver route with HTTP 200) therefore had no
+executable remedy. `fn daemon --rotate-token` is that caller; restart is part of the remedy because
+resolveDashboardAuthToken reads the credential once at boot, and the hub-side effect on stored node api-key
+registrations is documented in docs/secrets.md rather than repeated here.
+-->
+
+Read the current value back at any time with `fn daemon --token-only`; see
+[Secrets → Dashboard bearer token](./secrets.md#dashboard-bearer-token-daemontoken) for the sink rule
+(raw only at an interactive terminal) and the restart and node-registration consequences of rotating.
 - **Client logout:** clear `fn.authToken` in browser localStorage so clients must re-authenticate with the current server token.
 
 ### Optional provider: Factory AI via Droid CLI
@@ -654,7 +674,7 @@ For programmatic consumers, these endpoints map to the engine tunnel manager con
 Start Fusion daemon (API server + AI engine, always requires bearer token authentication).
 
 ```bash
-fn daemon [--port <port>] [--host <host>] [--token <token>] [--paused] [--interactive] [--token-only]
+fn daemon [--port <port>] [--host <host>] [--token <token>] [--paused] [--interactive] [--token-only] [--rotate-token]
 ```
 
 | Option | Description |
@@ -664,6 +684,7 @@ fn daemon [--port <port>] [--host <host>] [--token <token>] [--paused] [--intera
 | `--token` | Set a specific daemon token. If not provided, a random token is generated and printed. |
 | `--paused` | Start with engine paused (automation disabled). |
 | `--token-only` | Only generate/show the token without starting the server. |
+| `--rotate-token` | Replace the stored bearer token with a freshly minted one, print it, and exit without starting a server. Rotate **and restart**: a running server keeps accepting the value it resolved at boot. See [Secrets → Dashboard bearer token](./secrets.md#dashboard-bearer-token-daemontoken). |
 | `--interactive` | Interactive port selection. |
 
 #### Build freshness at boot

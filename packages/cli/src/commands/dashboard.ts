@@ -3612,9 +3612,16 @@ let dashboardListener: import("node:http").Server | null = null;
     const displayHost =
       selectedHost === "0.0.0.0" || selectedHost === "::" ? selectedHost : "localhost";
     const baseUrl = `http://${displayHost}:${actualPort}`;
-    const tokenizedUrl = dashboardAuthToken
-      ? `${baseUrl}/?token=${encodeURIComponent(dashboardAuthToken)}`
-      : baseUrl;
+    /*
+    FNXC:BearerTokenSink 2026-11-23-10:40 (RUFU-687):
+    The launch link used to be hand-built here by appending an encoded token query parameter to the base
+    URL, which duplicated the sink rule in a second place: a token-bearing query is a working credential,
+    so constructing one outside the sanctioned helper is exactly the shape that put 175 live credentials
+    into a `/tmp` watchdog log. It now goes through `launchUrl`, so this site is raw only because `isTTY`
+    is true here (the value feeds the interactive TUI system panel), and the guard in
+    `scripts/check-bearer-token-sink.mjs` needs no exception for it.
+    */
+    const tokenizedUrl = launchUrl(baseUrl, dashboardAuthToken, isTTY);
 
     const updateMessage = formatUpdateMessage(await startupUpdateStatusPromise);
 
