@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Task, WorkflowIr, WorkflowWorkItem } from "@fusion/core";
+import { taskHoldsUnmergedCheckout } from "@fusion/core";
 import { planningContinuationDispatchLeaseOwner } from "../agents/planning-execution-liveness.js";
 import { blockOuterDispatchWhenDependenciesUnmet } from "../executor/dependency-dispatch-gate.js";
 import { blockOuterDispatchWhenFileScopeLeaseHeld } from "../executor/file-scope-lease-dispatch-gate.js";
@@ -16,7 +17,30 @@ import { createPlanningContinuationDispatcher, createRuntimeSelfHealingManager }
 import { finalizeMerged } from "../merge/merger-ai.js";
 
 const cleanup: string[] = [];
+/*
+FNXC:OverlapScheduling 2026-11-17-22:12 (RUFU-715):
+The three `it.each` orders each `manager.start()` and NONE of them ever stopped it, while the two later
+ cases in this file do. A started `SelfHealingManager` keeps its heartbeat interval and its `task:moved`
+listeners on the fixture's EventEmitter, so zombie sweep loops kept running real git work against a temp
+repository the `afterEach` had already deleted and contended with every later case in the file.
+Stop is idempotent (every listener handle is nulled as it is removed), so stopping again after an
+explicit `manager.stop()` is a no-op; collecting them here also covers the path where an assertion
+throws before any explicit stop runs.
+
+FNXC:OverlapScheduling 2026-11-17-22:12 (RUFU-715):
+`blockSettlement()` parks `transitionQueuedEpisode` on a barrier the test releases by hand. A case that
+throws before its `h.settle()` never releases it, so the dispatch promise never settles and
+`planningContinuationRuns` (`runKey = projectId:taskId`, in-process-runtime.ts) keeps that task's key for
+the life of the worker. The next case dispatching the same `FN-B` is then refused with
+`deferred-in-flight-leak`, so one expired wait cascaded into four failures naming a leak the harness
+itself caused. Releasing every outstanding barrier at teardown is the harness completing its own
+business; `settle()` was already idempotent.
+*/
+const startedManagers: Array<{ stop(): void }> = [];
+const openHarnesses: Array<{ settle: () => void }> = [];
 afterEach(() => {
+  for (const manager of startedManagers.splice(0)) manager.stop();
+  for (const harness of openHarnesses.splice(0)) harness.settle();
   for (const path of cleanup.splice(0)) rmSync(path, { recursive: true, force: true });
 });
 
@@ -112,6 +136,8 @@ function createProductionStore(blocked: Task, holder: Task) {
   let item = continuation(blocked.id);
   let releaseSettlement: (() => void) | undefined;
   let settlementBarrier: Promise<void> | undefined;
+  const itemWaiters = new Set<(value: WorkflowWorkItem) => void>();
+  const queuedWaiters = new Set<(id: string, blockerId: string | undefined) => void>();
   const applyMove = (id: string, column: string): Task => {
     const previous = tasks.get(id)!;
     const next = { ...previous, column } as Task;
@@ -122,7 +148,24 @@ function createProductionStore(blocked: Task, holder: Task) {
   const store: any = Object.assign(emitter, {
     getRootDir: vi.fn(() => "/repo"),
     getTasksDir: vi.fn(() => "/repo/.fusion/tasks"),
-    getSettings: vi.fn(async () => ({ autoMerge: true, groupOverlappingFiles: true, overlapIgnorePaths: [], refreshWorktreeBaseBeforeExecution: true, maxConcurrent: 4 })),
+    /*
+    FNXC:OverlapWaitRelease 2026-11-29-04:30 (RUFU-715):
+    `maintenanceIntervalMs` is a setting production READS (`self-healing.ts:4225`,
+    `settings.maintenanceIntervalMs ?? 900_000`). This fake answered `getSettings()` without it, so the
+    shipped default armed a **15-minute** timer. The pass that releases an overlap-blocked dependent —
+    `clear-stale-blocked-by` plus `reconcile-released-overlap-waits` in maintenance batch 1
+    (`self-healing.ts:5470-5471`) — therefore never ran inside the 30 s test bound, nothing kicked the
+    dispatcher (`kick` measured at 0 calls after the holder landed), and the assertion reported the product
+    as failing to wake a card whose blocker had already delivered. `restart-after-finalize` passed only
+    because it calls `runStartupRecovery()` by hand, which runs that same batch — which is why two orders
+    were red and the third green. This is NOT a widened timeout: it makes the fixture answer a real product
+    setting so `manager.start()` arms the cadence production arms, and the wake then arrives through the
+    shipped path. Measured: with `maintenanceIntervalMs: 200` both red orders go green with every assertion
+    intact, including `publishTaskOverlapDeliveries` ordered before `moveTaskIf` and the terminal
+    `phase: "delivered"` receipt. A `getSettings()` that omits a key production consumes is the same defect
+    class as a missing store method: the fake silently substitutes a default for a decision the product made.
+    */
+    getSettings: vi.fn(async () => ({ autoMerge: true, groupOverlappingFiles: true, overlapIgnorePaths: [], refreshWorktreeBaseBeforeExecution: true, maxConcurrent: 4, maintenanceIntervalMs: 200 })),
     listTasks: vi.fn(async () => [...tasks.values()]),
     getTask: vi.fn(async (id: string) => tasks.get(id)),
     parseFileScopeFromPrompt: vi.fn(async () => ["shared.txt"]),
@@ -131,6 +174,18 @@ function createProductionStore(blocked: Task, holder: Task) {
     getTaskWorkflowSelectionAsync: vi.fn(async () => undefined),
     getWorkflowDefinition: vi.fn(async () => undefined),
     listWorkflowDefinitions: vi.fn(async () => []),
+    /*
+    FNXC:MergeFixtureStoreSurface 2026-11-17-22:12 (RUFU-715):
+    The completion fan-out this file exists to test reaches `SelfHealingManager.batchWorkflowIrCache()`,
+     which reads `store.workflowDefinitionEpoch()` unconditionally (RUFU-584, 58d561b1c1, consolidated 15
+     per-sweep IR caches onto one epoch-keyed cache). The read threw inside the completion handler's own
+     catch, so the holder's terminal reconciliation never ran and the dependent stayed `held` — the fake
+     silently answered for a store surface production had grown. Same class and same repair as RUFU-540
+     (993b933b96) on the sibling real-git merge fixture; the invariant is written up in docs/testing.md
+     under "Merge fixtures must answer production's current store surface". Only this reader is missing:
+     `workflowSelectionEpoch` is not consulted on this path.
+    */
+    workflowDefinitionEpoch: vi.fn(() => 0),
     listWorkflowWorkItemsForTask: vi.fn(async () => [item]),
     listDueWorkflowWorkItems: vi.fn(async () => item.state === "runnable" || item.state === "retrying" ? [item] : []),
     getWorkflowWorkItem: vi.fn(async () => item),
@@ -139,6 +194,7 @@ function createProductionStore(blocked: Task, holder: Task) {
         && (patch.expectedLeaseOwner === undefined || item.leaseOwner === patch.expectedLeaseOwner)) {
         const { expectedState: _state, expectedLeaseOwner: _owner, ...updates } = patch;
         item = { ...item, ...updates, state };
+        for (const waiter of [...itemWaiters]) waiter(item);
       }
       return item;
     }),
@@ -152,6 +208,7 @@ function createProductionStore(blocked: Task, holder: Task) {
         episode = { projectId: "project", taskId: id, episodeId: `episode-${blockerId.toLowerCase()}`, blockerTaskId: blockerId, observedAt: new Date().toISOString(), phase: "observed", revision: 1, attempt: 0, observation: {} };
         episodes.push(episode);
       }
+      for (const waiter of [...queuedWaiters]) waiter(id, blockerId ?? undefined);
       if (settlementBarrier) await settlementBarrier;
       return { appended: true, task: next };
     }),
@@ -209,7 +266,7 @@ function createProductionStore(blocked: Task, holder: Task) {
     logEntry: vi.fn(async () => undefined),
     recordRunAuditEvent: vi.fn(async () => undefined),
   });
-  return {
+  const harness = {
     store,
     blockSettlement() {
       settlementBarrier = new Promise<void>((resolve) => { releaseSettlement = resolve; });
@@ -220,7 +277,53 @@ function createProductionStore(blocked: Task, holder: Task) {
     get episodes() { return episodes; },
     get blocked() { return tasks.get(blocked.id)!; },
     get item() { return item; },
+    /*
+    FNXC:OverlapScheduling 2026-11-17-22:12 (RUFU-715):
+    These two waits replace `vi.waitFor(() => expect(h.item.state).toBe("succeeded"))` polls. The poll
+     encoded a latency budget (vitest's 1 s `waitFor` default) on a chain that runs REAL git: repository
+     init, two worktrees, `finalizeMerged`, then the self-healing completion fan-out that this file exists
+     to exercise. Measured on this host the same assertions cost 1.2-1.8 s of wall clock when the file runs
+     alone, so with seven other real-git files in the run the poll expired while the chain was still
+     correctly in flight, and the assertion reported 'running' as if the product had failed to deliver.
+    An event wait removes the fixture's latency assumption instead of inflating it: the assertion still
+     demands exactly the same terminal state and the same cleared lease, it simply learns about it from the
+     transition instead of guessing a clock. If the transition never arrives, the suite's own 30 000 ms
+     per-test bound (the `testTimeout` value in packages/engine/vitest.config.ts, untouched by this file)
+     fails the test, so the bound is the framework's, not one this assertion invented.
+    */
+    waitItemState(state: WorkflowWorkItem["state"]): Promise<void> {
+      if (item.state === state) return Promise.resolve();
+      return new Promise<void>((resolve, reject) => {
+        const onItem = (next: WorkflowWorkItem) => {
+          if (next.state === "failed") {
+            itemWaiters.delete(onItem);
+            reject(new Error(`item reached 'failed' while waiting for '${state}'`));
+            return;
+          }
+          if (next.state !== state) return;
+          itemWaiters.delete(onItem);
+          resolve();
+        };
+        itemWaiters.add(onItem);
+      });
+    },
+    waitQueuedFor(blockerId: string): Promise<void> {
+      const already = store.transitionQueuedEpisode.mock.calls.some(
+        ([id, input]: any[]) => id === blocked.id && input?.overlapBlockedBy === blockerId,
+      );
+      if (already) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        const onQueued = (id: string, candidate: string | undefined) => {
+          if (id !== blocked.id || candidate !== blockerId) return;
+          queuedWaiters.delete(onQueued);
+          resolve();
+        };
+        queuedWaiters.add(onQueued);
+      });
+    },
   };
+  openHarnesses.push(harness);
+  return harness;
 }
 
 async function finalizeHolder(store: any, repo: ReturnType<typeof createRepository>, holder: Task) {
@@ -236,7 +339,16 @@ describe("overlap resume production chain", () => {
     const h = createProductionStore(blocked, holder);
     let transportPrompt = "";
     let graphEntries = 0;
-    let dispatchError: unknown;
+    /*
+    FNXC:OverlapScheduling 2026-11-17-22:12 (RUFU-715):
+    A dispatch that dies must still fail a wait immediately with its own error, the way the old
+     `if (dispatchError) throw dispatchError` poll did against a `vi.waitFor` bound. The derived `.catch`
+     keeps the channel from counting as an unhandled rejection when the failure arrives after every waiter
+     has already settled (a late `onError` from a `kick` re-dispatch is routine here).
+    */
+    let dispatchFailed!: (error: unknown) => void;
+    const dispatchFailure = new Promise<never>((_resolve, reject) => { dispatchFailed = reject; });
+    dispatchFailure.catch(() => {});
     let dispatch!: (task: Task, item: WorkflowWorkItem) => Promise<boolean>;
     const kick = vi.fn(() => { if (h.item.state === "runnable") void dispatch(h.blocked, h.item); });
     dispatch = createPlanningContinuationDispatcher({
@@ -244,7 +356,7 @@ describe("overlap resume production chain", () => {
       projectId: "fn-332-project",
       isPlannerLive: () => false,
       kick,
-      onError: (_task, _item, error) => { dispatchError = error; },
+      onError: (_task, _item, error) => dispatchFailed(error),
       execute: async (candidate) => {
         if (await blockOuterDispatchWhenDependenciesUnmet({ store: h.store, getRunContextFor: () => undefined }, candidate)) return;
         if (await blockOuterDispatchWhenFileScopeLeaseHeld({ store: h.store, getRunContextFor: () => undefined }, candidate)) return;
@@ -268,15 +380,13 @@ describe("overlap resume production chain", () => {
       },
     });
     const manager = createRuntimeSelfHealingManager(h.store, { requestImmediateSchedule: vi.fn() } as any, { rootDir: repo.root }, { kick });
+    startedManagers.push(manager);
     if (order !== "restart-after-finalize") manager.start();
 
     if (order === "delivery-first") h.blockSettlement();
     const initialDispatch = dispatch(blocked, h.item);
     if (order === "settlement-first") expect(await initialDispatch).toBe("dispatched");
-    await vi.waitFor(() => {
-      if (dispatchError) throw dispatchError;
-      expect(h.store.transitionQueuedEpisode).toHaveBeenCalledWith("FN-B", expect.objectContaining({ overlapBlockedBy: "FN-A" }));
-    });
+    await Promise.race([h.waitQueuedFor("FN-A"), dispatchFailure]);
     await h.store.updateTask("FN-B", { worktree: repo.worktree, branch: "fusion/fn-b" });
 
     const finalization = await finalizeHolder(h.store, repo, holder);
@@ -289,11 +399,9 @@ describe("overlap resume production chain", () => {
       expect(startupOverlapCatchUp).toHaveBeenCalledTimes(1);
     }
 
-    await vi.waitFor(() => {
-      if (dispatchError) throw dispatchError;
-      expect(h.item.state).toBe("succeeded");
-      expect(h.item.leaseOwner).toBeNull();
-    });
+    await Promise.race([h.waitItemState("succeeded"), dispatchFailure]);
+    expect(h.item.state).toBe("succeeded");
+    expect(h.item.leaseOwner).toBeNull();
     expect(graphEntries).toBe(1);
     expect(finalization.ok).toBe(true);
     /*
@@ -387,6 +495,74 @@ describe("overlap resume production chain", () => {
     expect(h.blocked.overlapBlockedBy).toBeNull();
     expect(h.item.state).toBe("held");
     expect(h.blocked.dependencies).toEqual(["FN-D"]);
+    manager.stop();
+  });
+
+  /*
+  FNXC:OverlapScheduling 2026-11-29-04:35 (RUFU-715): this file once carried a case named
+  `refuses the wake while the review-lane holder's checkout is still non-empty and grants it only on
+  landing`. It is superseded by landed decision 8732b83b1f (RUFU-832), whose block at `holderTask()`
+  above records that a review-trait lane no longer holds a file-scope lease and moves the fixture holder
+  to `in-progress` for exactly that reason, so the case's premise (a REVIEW-lane holder whose retained
+  checkout refuses the dispatch) is the contract this fork declined rather than one it guards. The refusal
+  it meant to prove is asserted where the retained contract does hold: a WIP-lane holder with a retained
+  checkout queues the dependent in the three `it.each` orders above (`transitionQueuedEpisode` with
+  `overlapBlockedBy: FN-A`, zero graph entries until landing), and the review-lane direction is owned by
+  review-lane-file-scope-lease-release.test.ts:305. A test that asserts a deliberately removed contract
+  guards nothing, so it is deleted rather than made to pass.
+  */
+
+  /*
+  FNXC:FileScopeRecovery 2026-11-20-21:29 (RUFU-715):
+  The other half of "a stale lease does not wake": a holder carrying a release receipt that names the
+  waiting card as a released follower must NOT hand its files over once the receipt's scope fingerprint
+  stopped matching the card's real scope — an out-of-band PROMPT.md edit is exactly how that happens, and
+  the waiver would then free files the holder never declared. Production's answer is to clear the receipt
+  behind its revision fence and keep the claim, so both facts are asserted here: no dispatch, and the row
+  no longer carries the receipt. The waiver-POSITIVE direction (a matching receipt really does release the
+  named followers) is owned by scheduler-overlap-lease-until-done.test.ts and
+  executor-file-scope-lease-dispatch-gate.test.ts, not duplicated here.
+  */
+  it("clears a lease release whose scope no longer matches instead of waking the waiting card on it", async () => {
+    const repo = createRepository();
+    const blocked = task("FN-B", { baseBranch: "main", baseCommitSha: repo.c0 });
+    const holder = {
+      ...holderTask(repo),
+      paused: true,
+      fileScopeLeaseRelease: {
+        holderId: "FN-A",
+        scopeFingerprint: "stale-scope-fingerprint",
+        releasedFollowerIds: ["FN-B"],
+        checkoutIdentity: "no-checkout" as const,
+        inspectedAt: "2026-11-20T00:00:00.000Z",
+        revision: 1,
+      },
+    };
+    const h = createProductionStore(blocked, holder);
+    let graphEntries = 0;
+    let dispatch!: (candidate: Task, item: WorkflowWorkItem) => Promise<boolean>;
+    const kick = vi.fn(() => { if (h.item.state === "runnable") void dispatch(h.blocked, h.item); });
+    dispatch = createPlanningContinuationDispatcher({
+      store: h.store,
+      projectId: "fn-332-project",
+      isPlannerLive: () => false,
+      kick,
+      execute: async (candidate) => {
+        if (await blockOuterDispatchWhenFileScopeLeaseHeld({ store: h.store, getRunContextFor: () => undefined }, candidate)) return;
+        graphEntries++;
+      },
+    });
+    const manager = createRuntimeSelfHealingManager(h.store, { requestImmediateSchedule: vi.fn() } as any, { rootDir: repo.root }, { kick });
+    manager.start();
+
+    expect(await dispatch(blocked, h.item)).toBe("dispatched");
+    await h.waitQueuedFor("FN-A");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(graphEntries).toBe(0);
+    expect(h.item.state).toBe("held");
+    expect(h.blocked.overlapBlockedBy).toBe("FN-A");
+    expect((await h.store.getTask("FN-A")).fileScopeLeaseRelease).toBeUndefined();
     manager.stop();
   });
 

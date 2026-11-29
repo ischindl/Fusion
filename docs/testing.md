@@ -298,6 +298,39 @@ Agents running verification through `fn_run_verification` are bounded by default
 
 A directory path is not a wider version of the file list. `vitest run src/__tests__/reliability-interactions` collects `*.pg.test.ts` files and shared helpers that the per-file invocations do not, and the suite's own isolation guard then fails most of what it collects: measured on `main` at `f63c88612d`, that single command reported `76 failed | 565 passed` over 112 files, headed by `Tests must operate inside a temp directory. Use tempWorkspace() or useIsolatedCwd()`, while every file in the same directory is green when run by name. Compare any red set against the same command on the baseline tree before treating it as caused by your change.
 
+## Bounded run evidence lives outside every working tree
+
+<!-- FNXC:VerificationEvidencePlacement 2026-11-29-04:30: RUFU-715 was refused at its approval gate repeatedly
+for one root cause that no number of green results could offset: verification logs written inside the checkout
+under review. The rule and both failure directions are recorded from that card's own refusals. -->
+
+A verification run that is worth keeping a number from produces bytes: a dot-output tail, a per-file tally, a
+failure list. Where those bytes land is a hard constraint, not a preference, because two independent mechanisms
+punish putting them in a working tree:
+
+- **At the tree root or any tracked directory** an untracked file is listed by the review-checkout probe itself
+  (`packages/engine/src/worktree/review-checkout-clean.ts` runs `git status --porcelain=v1 -z
+  --untracked-files=all`), and non-empty output becomes a `REVISE` with a critical `review-checkout-not-committed`
+  finding at the execute-step seam - **whatever the diff says and however green the suite is.** A run log is
+  uncommitted content by definition, so a log written there refuses its own card.
+- **Under an ignored path** (`.fusion/`, `.worktrees/` - see `.gitignore`) the file disappears from that probe,
+  which is not the same as being outside. Worktree teardown and the reclaim sweeps treat ignored content as
+  somebody's work-in-progress and refuse to discard it (`WorktreeContentPreservationError` from
+  `packages/engine/src/worktree/worktree-backend.ts`), so the scratch survives the merge, is re-scanned by every
+  later sweep, and is indistinguishable from a card that genuinely left files behind.
+
+Both halves cost RUFU-715 real cycles: an earlier pass parked a scratch directory at the review-checkout root and
+was refused for it repeatedly, and the directory then blocked its own cleanup.
+
+**The rule:** a bounded run record belongs in a task document (`fn_task_document_write`) or at a path outside
+every working tree. It never belongs in the checkout under review, it never becomes a committed file, and a
+number quoted in a card, article, or summary points at one of those two homes. Deleting the scratch afterwards is
+not a substitute for placing it correctly - between the write and the delete the card was unapprovable, and a
+reclaim sweep can hold the tree anyway.
+
+**Invariant:** *evidence about a checkout must not be content of that checkout.* The same discipline that keeps a
+built artifact out of version control keeps a verification transcript out of one.
+
 ## Dynamic-list verification
 
 <!-- FNXC:DynamicListTesting 2026-09-07-17:16: FN-311 makes automatic pagination and bounded rendering one cross-surface contract. Tests must cover the production host, not only the primitive: stable cursor continuation, stale-response fencing, intersection and scroll fallback, variable-height remeasurement, prepend anchoring, unmount cleanup, and a bounded DOM under at least 10,000 logical rows. -->
@@ -384,6 +417,10 @@ A required read may be waived only by a named `EXEMPTIONS` entry carrying the **
 **The stated blind spot, so nobody has to rediscover it:** seam classification reads store calls inside the *named enclosing functions* on the merge and sweep paths. A read production adds in a **different function** on the same path is outside the seam and needs a new entry in the validator; the guard will not volunteer it. The second limit runs the other way and is deliberate: an open factory shape (`{ ...BASE, ...overrides }`) is answered by unioning the call site's own argument keys, which over-approximates a file whose cases differ per call — one case supplying a read excuses the file.
 
 Cost, measured on this branch: **~2.5 s standalone**, and the blocking static chain runs **7.57 s with the guard against 7.66 s without it** — the entry adds wall-clock nothing because the chain fans validators out concurrently. `pnpm test:gate` stays green at a 44 s wall clock with the guard in the chain. Run it alone with `pnpm check:merge-fixture-store-surface`; `--report` prints the same findings with exit 0, which is how a repair pass gets a machine-readable census without redening a tree mid-repair.
+
+<!-- FNXC:MergeFixtureStoreSurface 2026-11-17-22:26: RUFU-715 closed the same drift in a third fixture and found two further fixture defects stacked underneath it, which is how a four-case cluster reads as five. Repositioned as a fourth note when RUFU-919 landed the mechanical guard in this section. -->
+
+A fourth note: once the missing read is repaired, expect the fixture's own unfinished business to surface behind it. RUFU-715 found a started-but-never-stopped `SelfHealingManager`, and a settlement barrier that a throwing assertion left parked so `planningContinuationRuns` kept the task's run key and every later case was refused `deferred-in-flight-leak`. Both multiplied one expired wait into a cluster, and both made the file pass alone while failing in a multi-file run. See [the recorded attribution](solutions/test-failures/scheduler-overlap-red-cluster-rufu-715.md).
 
 ## Fresh-worktree dist bootstrap
 

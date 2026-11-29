@@ -24,17 +24,57 @@ import { OVERLAP_DELIVERY_UNAVAILABLE_ERROR } from "@fusion/core";
 const context = `${OVERLAP_RESUME_CONTEXT_MARKER}\nDuring this task's wait, FN-A delivered changes.\n- src/shared.ts`;
 const task = { id: "FN-B", title: "Waiting task", description: "Implement", prompt: "## Mission\nImplement.\n\n## File Scope\n- `src/shared.ts`\n\n## Steps\n\n### Step 0: Work\nDo it.", steps: [{ name: "Work", status: "pending" }], currentStep: 0, dependencies: [], attachments: [], steeringComments: [] } as any;
 
+/*
+FNXC:OverlapWaitSynchronization 2026-11-20-21:29 (RUFU-715):
+The four assembly sites were pinned for the briefing BODY only, so a site could drop its section
+HEADING and every test here stayed green — and the heading is the half the model navigates by. The
+heartbeat site already pins it (`agent-heartbeat-overlap-wait.test.ts` asserts the string and asserts
+its absence for a task with no released holder); RUFU-715's attribution pass found nothing doing the
+same at the executor's own assembly sites, which are the ones a step session and a context-limit
+reduced prompt actually ship. So each site is now pinned for both halves: the framing its own code
+produces, and the refusal when no delivery is in hand.
+Two of the seven emission sites assemble the section inside a workflow node instead of a shared builder
+(`run-graph-custom-node.ts`, `run-cli-agent-node.ts`), and both are now pinned on the prompt their own node
+hands to the transport, which these two cases already capture. A third node site (`run-implementation.ts`,
+the resumed-session prompt) sits behind a live session harness that no seam in this file reaches without a
+real runtime; it is named rather than silently counted, and the recorded attribution says why.
+The reduced prompt has no markdown heading by design — it carries the explicit
+`must be preserved in reduced prompts` sentence instead, because that prompt is the shape that survives
+a context overflow — so asserting `## Overlap wait synchronization` there would demand a string
+production deliberately does not emit. Each site is pinned against what its owner writes.
+*/
+const OVERLAP_SECTION_HEADING = "## Overlap wait synchronization";
+const REDUCED_PRESERVATION_SENTENCE = "OVERLAP WAIT SYNCHRONIZATION (must be preserved in reduced prompts):";
+
 describe("overlap resume execution entry points", () => {
   it("injects the same factual context in normal, step, reduced, and Fast prompts", () => {
-    expect(buildExecutionPrompt(task, "/repo", undefined, "/repo/wt", undefined, undefined, null, { overlapResumeContext: context })).toContain(context);
-    expect(buildStepPrompt(task, 0, "/repo", undefined, "/repo/wt", context)).toContain(context);
-    expect(buildReducedStepPrompt(task, 0, "/repo", context)).toContain(context);
-    expect(buildFastLanePrompt({ ...task, executionMode: "fast" }, "/repo", undefined, "/repo/wt", context)).toContain(context);
+    const execution = buildExecutionPrompt(task, "/repo", undefined, "/repo/wt", undefined, undefined, null, { overlapResumeContext: context });
+    const step = buildStepPrompt(task, 0, "/repo", undefined, "/repo/wt", context);
+    const reduced = buildReducedStepPrompt(task, 0, "/repo", context);
+    const fast = buildFastLanePrompt({ ...task, executionMode: "fast" }, "/repo", undefined, "/repo/wt", context);
+    for (const prompt of [execution, step, fast]) {
+      expect(prompt).toContain(context);
+      expect(prompt).toContain(OVERLAP_SECTION_HEADING);
+    }
+    expect(reduced).toContain(context);
+    expect(reduced).toContain(REDUCED_PRESERVATION_SENTENCE);
+    // The framing is not enough on its own: the holder lines the briefing carries must survive too,
+    // because they are the only part of the section that names which card released the files.
+    expect(step).toContain("- src/shared.ts");
   });
 
   it("omits empty synchronization sections for tasks without an episode", () => {
-    expect(buildExecutionPrompt(task)).not.toContain(OVERLAP_RESUME_CONTEXT_MARKER);
-    expect(buildStepPrompt(task, 0)).not.toContain(OVERLAP_RESUME_CONTEXT_MARKER);
+    const prompts = [
+      buildExecutionPrompt(task),
+      buildStepPrompt(task, 0),
+      buildReducedStepPrompt(task, 0, "/repo"),
+      buildFastLanePrompt({ ...task, executionMode: "fast" }, "/repo", undefined, "/repo/wt"),
+    ];
+    for (const prompt of prompts) {
+      expect(prompt).not.toContain(OVERLAP_RESUME_CONTEXT_MARKER);
+      expect(prompt).not.toContain("Overlap wait synchronization");
+      expect(prompt).not.toContain(REDUCED_PRESERVATION_SENTENCE);
+    }
   });
 
   it("reads only ready receipts and deduplicates repeated context", async () => {
@@ -86,6 +126,9 @@ describe("overlap resume execution entry points", () => {
 
     expect(result.outcome).toBe("success");
     expect(executeWorkflowStep.mock.calls[0]?.[1]?.prompt).toContain(context);
+    /* Both halves again: this node appends its own heading instead of reusing a builder, so the framing
+    is the half a dropped append would remove while the body assertion stayed green. */
+    expect(executeWorkflowStep.mock.calls[0]?.[1]?.prompt).toContain(OVERLAP_SECTION_HEADING);
     expect(completeTaskOverlapWait).toHaveBeenCalledWith(expect.objectContaining({ episodeId: "episode-custom", phase: "delivered" }));
   });
 
@@ -110,7 +153,10 @@ describe("overlap resume execution entry points", () => {
     await expect(runCliAgentNode(deps, node, live, cfg)).rejects.toThrow("launch failed");
     expect(completeTaskOverlapWait).not.toHaveBeenCalled();
     await expect(runCliAgentNode(deps, node, live, cfg)).resolves.toMatchObject({ outcome: "success" });
+    /* The heading is assembled inside the node rather than by a shared builder, so without this line the
+    CLI lane could ship a briefing with no section for the model to navigate by. */
     expect(launchCliTaskSessionMock.mock.calls[1]?.[0]?.prompt).toContain(context);
+    expect(launchCliTaskSessionMock.mock.calls[1]?.[0]?.prompt).toContain(OVERLAP_SECTION_HEADING);
     expect(completeTaskOverlapWait).toHaveBeenCalledWith(expect.objectContaining({ episodeId: "episode-cli", phase: "delivered" }));
   });
 
