@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as fusionCore from "@fusion/core";
 import type { Task, TaskStore } from "@fusion/core";
 import { createMockApi, registerExtension, requireTool, type ToolResult } from "./pg-extension-harness.js";
 import { __setCachedStoreForTesting, closeCachedStores } from "../extension.js";
@@ -22,6 +23,30 @@ import { __setCachedStoreForTesting, closeCachedStores } from "../extension.js";
 const DIRTY = "agent \u521B\u5EFAuje proces";
 /** Legitimate Slovak, built only from the 18 allowed lowercase and 18 allowed uppercase letters. */
 const CLEAN = "Agent vytv\u00E1ra proces na karte: \u00E4\u010D\u013E\u00E9\u00ED\u013A\u013E\u00F4\u0155\u0164\u00FD\u017E \u00C4\u010C\u013D\u00D4";
+/*
+FNXC:AgentTextCharset 2026-11-26-20:17 (RUFU-911):
+Acceptance must be payload-charset-independent, and this lane is where the operator's own report came from. A
+positive control written in ONE alphabet proves nothing about the other, so every guarded tool here is driven
+over BOTH fixtures: a printable-ASCII-only payload (the class the report used, because its failure was proved
+charset-independent) and the full-diacritics payload. Each positive leg asserts that no charset refusal came
+back AND that the payload reached the store byte-equal, so "the gate stayed out of the way" cannot be satisfied
+by a write that silently dropped or rewrote the caller's wording.
+
+The reported `TypeError: fusionCore.findDisallowedAgentTextChars is not a function` is not a defect in the
+current tree: the export and its call site landed in the same commit (RUFU-307), so the only process that can
+raise it hosts a `@fusion/core` copy older than that commit. Because `extension.ts` reaches the guard as a
+NAMESPACE PROPERTY (`fusionCore.findDisallowedAgentTextChars`) rather than a static import binding, a stale
+core copy resolves that property to `undefined` and the failure surfaces as a crash escaping `execute` instead
+of a named assertion. The namespace pin below is the consumer-side guard for that whole class.
+*/
+/** A printable-ASCII-only acceptance payload: no diacritics, no em dash, no arrow, no tab. */
+const PLAIN_ASCII = "Agent creates a process on the card and logs what it verified.";
+
+/** The acceptance matrix: the same tool must accept both alphabets identically. */
+const PAYLOADS = [
+  ["plain ASCII", PLAIN_ASCII],
+  ["full Slovak diacritics", CLEAN],
+] as const;
 
 function createdTask(overrides: Record<string, unknown> = {}): Task {
   return {
@@ -143,21 +168,24 @@ describe("pi extension agent text charset guard (RUFU-307)", () => {
       expect(createTask).not.toHaveBeenCalled();
     });
 
-    it("creates the card when title and description carry full Slovak diacritics", async () => {
-      const { store, createTask } = fakeStore();
-      const result = await runTool("fn_task_create", store, {
-        title: "Prida\u0165 kontrolu znakov",
-        description: CLEAN,
-      });
+    for (const [label, payload] of PAYLOADS) {
+      it(`creates the card from a ${label} title and description`, async () => {
+        const { store, createTask } = fakeStore();
+        const result = await runTool("fn_task_create", store, {
+          title: payload,
+          description: payload,
+        });
 
-      // The card was created and nothing in this lane refused the caller's alphabet. `isError` is not
-      // asserted: the injected store does not emulate the post-create reporting pipeline, and a plain
-      // English control fails there identically, so asserting it would pin harness internals rather than
-      // the guard. The engine's own createAgentTask case proves the clean pass reaches `createTask`.
-      expect(createTask).toHaveBeenCalledTimes(1);
-      expect(textOf(result)).not.toContain("disallowed code point");
-      expect(result.details).not.toMatchObject({ code: "AGENT_TEXT_CHARSET" });
-    });
+        // The card was created and nothing in this lane refused the caller's alphabet. `isError` is not
+        // asserted: the injected store does not emulate the post-create reporting pipeline, and a plain
+        // English control fails there identically, so asserting it would pin harness internals rather than
+        // the guard. The engine's own createAgentTask case proves the clean pass reaches `createTask`.
+        expect(createTask).toHaveBeenCalledTimes(1);
+        expect(createTask.mock.calls[0][0]).toMatchObject({ title: payload, description: payload });
+        expect(textOf(result)).not.toContain("disallowed code point");
+        expect(result.details).not.toMatchObject({ code: "AGENT_TEXT_CHARSET" });
+      });
+    }
   });
 
   describe("fn_task_update", () => {
@@ -199,16 +227,26 @@ describe("pi extension agent text charset guard (RUFU-307)", () => {
       expect(updateTask).not.toHaveBeenCalled();
     });
 
-    it("renames the card with a clean Slovak title", async () => {
-      const { store, updateTask } = fakeStore();
-      const result = await runTool("fn_task_update", store, {
-        id: "RUFU-307",
-        title: "Platn\u00FD n\u00E1zev karty",
-      });
+    for (const [label, payload] of PAYLOADS) {
+      it(`renames the card with a ${label} title and hands those exact bytes to updateTask`, async () => {
+        const { store, updateTask } = fakeStore();
+        const result = await runTool("fn_task_update", store, {
+          id: "RUFU-307",
+          title: payload,
+        });
 
-      expect(updateTask).toHaveBeenCalledTimes(1);
-      expect(result.isError).not.toBe(true);
-    });
+        // The ASCII leg is the payload class the operator's report actually used: its failure was proved
+        // charset-independent, so a plain unaccented title renaming the card is the regression pin proving the
+        // guard was not what broke that write. This harness does answer isError for update, so it stays.
+        expect(result.isError).not.toBe(true);
+        expect(result.details).not.toMatchObject({ code: "AGENT_TEXT_CHARSET" });
+        expect(textOf(result)).not.toContain("disallowed code point");
+        expect(updateTask).toHaveBeenCalledTimes(1);
+        // The tool trims the title before storing it; both fixtures are already trimmed, so the stored value
+        // must still equal the caller's payload byte for byte, not merely survive in some rewritten shape.
+        expect((updateTask.mock.calls[0][1] as { title: string }).title).toBe(payload);
+      });
+    }
   });
 
   describe("fn_delegate_task", () => {
@@ -221,6 +259,60 @@ describe("pi extension agent text charset guard (RUFU-307)", () => {
       expect(text).toContain("U+521B");
       expect(result.isError).toBe(true);
       expect(createTask).not.toHaveBeenCalled();
+    });
+
+    /*
+    FNXC:AgentTextCharset 2026-11-26-20:17 (RUFU-911):
+    This tool had no positive control at all before this card, which is the gap the operator's report fell
+    into: every leg refused, so nothing pinned that an honest payload passes.
+
+    What this lane CAN answer is how far the call got. `fn_delegate_task` guards `description` FIRST and then
+    opens the agent store, which needs the project PostgreSQL AsyncDataLayer that this in-memory lane
+    deliberately does not fake; the tool reports that stage as its own tool result (`isError` with an
+    `AsyncDataLayer` sentence). Reaching that stage on BOTH payloads therefore proves the charset guard let the
+    caller's alphabet through, while the case above proves the same call with a foreign-script payload stops
+    at the guard instead. The create side effect is asserted byte-equal where the harness can see it: the
+    engine lane's `fn_delegate_task` positive leg captures `createTask`'s argument, and the update leg above
+    captures `updateTask`'s. Faking an AsyncDataLayer deep enough to let `AgentStore.init()` provision its
+    built-in agents would be a mock-the-world shell, and a `createTask` call bought that way would prove
+    nothing about the guard.
+    */
+    for (const [label, payload] of PAYLOADS) {
+      it(`accepts a ${label} delegation description: the guard let the call through to the next stage`, async () => {
+        const { store } = fakeStore();
+        const result = await runTool("fn_delegate_task", store, { agent_id: "agent-x", description: payload });
+        const text = textOf(result);
+
+        expect(text).not.toContain("disallowed code point");
+        expect(text).not.toContain("Agent text rejected");
+        expect(result.details).not.toMatchObject({ code: "AGENT_TEXT_CHARSET", field: "description" });
+        // The positive witness: the refusal this tool can give for the caller's OWN text is absent, and the
+        // answer instead names the downstream stage the call advanced to.
+        expect(result.details?.error).toMatch(/AsyncDataLayer/);
+      });
+    }
+  });
+
+  /*
+  FNXC:AgentTextCharset 2026-11-26-20:17 (RUFU-911):
+  The consumer-side pin for the reported crash class. `extension.ts` imports core as a namespace and reads the
+  guard as a property (`fusionCore.findDisallowedAgentTextChars`), so a host process running a `@fusion/core`
+  copy older than RUFU-307 — the commit that added the export and its call site together — resolves that
+  property to `undefined` and the operator sees `TypeError: ... is not a function` raised mid-tool. That is an
+  artifact-skew reading of the module, not a defect in the current tree, and the retest on the current era
+  proved the write path works. This assertion names the same predicate as an expectation instead: if a shipped
+  core bundle ever loses one of these members, the failure is `expected "function"` here rather than a crash
+  escaping `execute`. It asserts a runtime construct the extension really dereferences, never a comment or a
+  source sentence. The engine lane needs no twin because it imports the symbol statically, where a missing
+  export is a build failure.
+  */
+  describe("@fusion/core namespace members the charset guard dereferences", () => {
+    it("resolves every member extension.ts reads off the namespace as a callable", () => {
+      expect(typeof fusionCore.findDisallowedAgentTextChars).toBe("function");
+      expect(typeof fusionCore.formatAgentTextRejection).toBe("function");
+      expect(typeof fusionCore.AgentTextCharsetError).toBe("function");
+      // The error is a real constructor: the typed catches are `instanceof` checks, not name comparisons.
+      expect(new fusionCore.AgentTextCharsetError("title", [])).toBeInstanceOf(Error);
     });
   });
 });

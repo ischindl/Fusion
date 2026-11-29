@@ -52,6 +52,34 @@ const DIRTY_OUTCOME = "agent \u5165\u53E3uje proces";
  * wrong, not the guard — and it is exactly the failure mode operator requirement 2 exists to catch.
  */
 const CLEAN = "Agent vytvára proces na karte: äčľéíĺľňôŕŤýž ÄČĽÔ";
+/*
+FNXC:AgentTextCharset 2026-11-26-20:17 (RUFU-911):
+Acceptance is charset-independent, and a positive control written in ONE alphabet cannot prove that. Before
+this change every positive leg in this file ran through `CLEAN` (accented Slovak) alone, so nothing pinned
+that the guard says yes to plain unaccented text, and three guarded surfaces had no positive control at all:
+engine `fn_delegate_task`, the published extension's `fn_delegate_task`, and the planner lane's
+`fn_task_create`. A change that made the guard refuse honest English would then have been discovered by an
+agent hitting it in production, not by a test.
+
+Every guarded surface below therefore drives its real `execute` over BOTH fixtures in PAYLOADS, and each
+positive leg asserts three halves, not one: (a) no charset refusal, (b) the store/transport/file side effect
+actually happened, (c) the value the fake received is byte-equal to the payload the caller sent, so "the gate
+did not refuse" can never be satisfied by a call that silently dropped or rewrote the payload. Where the
+harness genuinely cannot answer a half (the `fn_task_done` completion verdict), the leg says so instead of
+appeasing the fake.
+*/
+/** A printable-ASCII-only acceptance fixture: no diacritics, no em dash, no arrow, no tab. */
+const PLAIN_ASCII = "Agent creates a process on the card and logs what it verified.";
+
+/**
+ * The acceptance matrix: one surface, both alphabets, identical expected outcome. The trailing two members
+ * are the `fn_send_message` report `title`/`heading` counterparts, so the ASCII leg carries no diacritic
+ * anywhere and the diacritics leg keeps the report envelope accented exactly as it was before the matrix.
+ */
+const PAYLOADS = [
+  ["plain ASCII", PLAIN_ASCII, "Report", "Findings"],
+  ["full Slovak diacritics", CLEAN, "Správa", "Nález"],
+] as const;
 
 function text(result: { content?: Array<{ type: string; text?: string }> }): string {
   const first = result?.content?.[0];
@@ -66,6 +94,18 @@ function expectCharsetRefusal(result: unknown, expected: string[] = ["U+521B", "
   // The raw glyph never re-appears in the text an operator or agent has to read.
   expect(message).not.toContain("\u521B");
   expect(message).not.toContain("\u5361");
+}
+
+/**
+ * The shared first half of every positive leg: the charset guard is not what answered. Each leg adds its own
+ * side-effect and byte-equality assertions, because "no refusal text" alone is also true of a call that
+ * never reached the store.
+ */
+function expectNoCharsetRefusal(result: { content?: Array<{ type: string; text?: string }>; details?: Record<string, unknown> }): void {
+  const message = text(result);
+  expect(message).not.toContain("disallowed code point");
+  expect(message).not.toContain("Agent text rejected");
+  expect(result.details?.code).not.toBe("AGENT_TEXT_CHARSET");
 }
 
 // ── create lanes ────────────────────────────────────────────────────────────
@@ -123,12 +163,15 @@ describe("RUFU-307 agent text charset guard (engine surfaces)", () => {
       expect(createTask).not.toHaveBeenCalled();
     });
 
-    it("creates normally when title and description carry full Slovak diacritics", async () => {
-      const { store, createTask } = createCapableStore();
-      const { task } = await createAgentTask(store, { title: "Oprava diacritiky", description: CLEAN });
-      expect(createTask).toHaveBeenCalledTimes(1);
-      expect(task.id).toBe("RUFU-308");
-    });
+    for (const [label, payload] of PAYLOADS) {
+      it(`creates normally when title and description are ${label}, and hands the payload to createTask unchanged`, async () => {
+        const { store, createTask } = createCapableStore();
+        const { task } = await createAgentTask(store, { title: payload, description: payload });
+        expect(createTask).toHaveBeenCalledTimes(1);
+        expect(createTask.mock.calls[0][0]).toMatchObject({ title: payload, description: payload });
+        expect(task.id).toBe("RUFU-308");
+      });
+    }
 
     it("engine fn_task_create returns ERROR text naming the code points, session still alive", async () => {
       const { store, createTask } = createCapableStore();
@@ -139,15 +182,19 @@ describe("RUFU-307 agent text charset guard (engine surfaces)", () => {
       expect(createTask).not.toHaveBeenCalled();
     });
 
-    it("engine fn_task_create accepts clean Slovak text", async () => {
-      const { store, createTask } = createCapableStore();
-      const result = await createTaskCreateTool(store).execute("c2", {
-        title: "Prida\u0165 kontrolu znakov",
-        description: CLEAN,
-      } as never);
-      expect(createTask).toHaveBeenCalledTimes(1);
-      expect(result.isError).not.toBe(true);
-    });
+    for (const [label, payload] of PAYLOADS) {
+      it(`engine fn_task_create accepts a ${label} title and description and creates the card with them`, async () => {
+        const { store, createTask } = createCapableStore();
+        const result = await createTaskCreateTool(store).execute("c2", {
+          title: payload,
+          description: payload,
+        } as never);
+        expectNoCharsetRefusal(result);
+        expect(createTask).toHaveBeenCalledTimes(1);
+        expect(createTask.mock.calls[0][0]).toMatchObject({ title: payload, description: payload });
+        expect(result.isError).not.toBe(true);
+      });
+    }
 
     it("engine fn_delegate_task refuses a dirty description with no task created", async () => {
       const { store, createTask } = createCapableStore();
@@ -164,6 +211,25 @@ describe("RUFU-307 agent text charset guard (engine surfaces)", () => {
       expect(createTask).not.toHaveBeenCalled();
     });
 
+    for (const [label, payload] of PAYLOADS) {
+      it(`engine fn_delegate_task accepts a ${label} description and creates the delegated card from those bytes`, async () => {
+        const { store, createTask } = createCapableStore();
+        const agentStore = {
+          getAgent: vi.fn(async () => ({ id: "agent-x", name: "X", role: "executor", state: "idle" })),
+          listAgents: vi.fn(async () => []),
+        };
+        const result = await createDelegateTaskTool(agentStore as never, store).execute("c3", {
+          agent_id: "agent-x",
+          description: payload,
+        } as never);
+        expectNoCharsetRefusal(result);
+        // `isError` is deliberately not asserted: this harness stops emulating the delegation pipeline once
+        // the card exists, so the answerable promise is that creation happened with the caller's own bytes.
+        expect(createTask).toHaveBeenCalledTimes(1);
+        expect(createTask.mock.calls[0][0]).toMatchObject({ description: payload });
+      });
+    }
+
     it("triage's own fn_task_create refuses typed findings instead of reporting a store outage", async () => {
       const { store, createTask } = createCapableStore();
       const processor = new TriageProcessor(store, "/tmp/rufu-307");
@@ -178,6 +244,23 @@ describe("RUFU-307 agent text charset guard (engine surfaces)", () => {
       expect(text(result)).not.toMatch(/outage|unavailable|retry later/i);
       expect(createTask).not.toHaveBeenCalled();
     });
+
+    for (const [label, payload] of PAYLOADS) {
+      it(`triage's own fn_task_create accepts a ${label} description and creates the card from those bytes`, async () => {
+        const { store, createTask } = createCapableStore();
+        const processor = new TriageProcessor(store, "/tmp/rufu-307");
+        const tools = (processor as unknown as {
+          createTriageTools(options: { parentTaskId: string }): Array<{ name: string; execute: (...args: any[]) => Promise<any> }>;
+        }).createTriageTools({ parentTaskId: TASK_ID });
+        const create = tools.find((tool) => tool.name === "fn_task_create")!;
+
+        const result = await create.execute("c", { title: payload, description: payload });
+        // The planner lane must be shown ACCEPTING the operator's language, not only refusing a bad one.
+        expectNoCharsetRefusal(result);
+        expect(createTask).toHaveBeenCalledTimes(1);
+        expect(createTask.mock.calls[0][0]).toMatchObject({ title: payload, description: payload });
+      });
+    }
   });
 
   describe("fn_task_log (both factories)", () => {
@@ -193,13 +276,18 @@ describe("RUFU-307 agent text charset guard (engine surfaces)", () => {
         expect(logEntry).not.toHaveBeenCalled();
       });
 
-      it(`${label}: logs a clean Slovak message`, async () => {
-        const logEntry = vi.fn(async () => {});
-        const store = { logEntry } as unknown as TaskStore;
-        const result = await build(store).execute("c", { message: CLEAN } as never);
-        expect(logEntry).toHaveBeenCalledTimes(1);
-        expect(result.isError).not.toBe(true);
-      });
+      for (const [payloadLabel, payload] of PAYLOADS) {
+        it(`${label} + ${payloadLabel}: logs the message and hands the exact bytes to logEntry`, async () => {
+          const logEntry = vi.fn(async () => {});
+          const store = { logEntry } as unknown as TaskStore;
+          const result = await build(store).execute("c", { message: payload } as never);
+          expectNoCharsetRefusal(result);
+          expect(logEntry).toHaveBeenCalledTimes(1);
+          // logEntry(taskId, message, outcome): argument 1 is the caller's own sentence.
+          expect(logEntry.mock.calls[0][1]).toBe(payload);
+          expect(result.isError).not.toBe(true);
+        });
+      }
 
       /*
       FNXC:AgentTextCharset 2026-11-27-22:28 (RUFU-1095):
@@ -367,18 +455,25 @@ describe("RUFU-307 agent text charset guard (engine surfaces)", () => {
       expect(sendMessage).not.toHaveBeenCalled();
     });
 
-    it("sends clean Slovak mail and report bodies", async () => {
-      const { messageStore, sendMessage } = harness();
-      const tool = createSendMessageTool(messageStore as never, "agent-a", {} as never);
-      const result = await tool.execute("c", {
-        to_id: "agent-b",
-        content: CLEAN,
-        mail_kind: "report",
-        report: { title: "Správa", sections: [{ heading: "Nález", body: "Karta je v poriadku." }] },
-      } as never);
-      expect(sendMessage).toHaveBeenCalledTimes(1);
-      expect(result.isError).not.toBe(true);
-    });
+    for (const [label, payload, reportTitle, reportHeading] of PAYLOADS) {
+      it(`sends a ${label} mail body and a ${label} report section, byte-identical into sendMessage`, async () => {
+        const { messageStore, sendMessage } = harness();
+        const tool = createSendMessageTool(messageStore as never, "agent-a", {} as never);
+        const report = { title: reportTitle, sections: [{ heading: reportHeading, body: payload }] };
+        const result = await tool.execute("c", {
+          to_id: "agent-b",
+          content: payload,
+          mail_kind: "report",
+          report,
+        } as never);
+        expectNoCharsetRefusal(result);
+        expect(sendMessage).toHaveBeenCalledTimes(1);
+        const sent = sendMessage.mock.calls[0][0] as { content: string; metadata: { report: typeof report } };
+        expect(sent.content).toBe(payload);
+        expect(sent.metadata.report.sections[0].body).toBe(payload);
+        expect(result.isError).not.toBe(true);
+      });
+    }
   });
 
   describe("fn_post_room_message", () => {
@@ -402,15 +497,20 @@ describe("RUFU-307 agent text charset guard (engine surfaces)", () => {
       expect(chatStore.listRoomMembers).not.toHaveBeenCalled();
     });
 
-    it("posts clean Slovak text to a room", async () => {
-      const { chatStore, addRoomMessage } = harness();
-      const result = await createPostRoomMessageTool(chatStore as never, "agent-a").execute("c", {
-        roomId: "room-1",
-        content: CLEAN,
-      } as never);
-      expect(addRoomMessage).toHaveBeenCalledTimes(1);
-      expect(result.isError).not.toBe(true);
-    });
+    for (const [label, payload] of PAYLOADS) {
+      it(`posts a ${label} room message with the exact bytes handed to addRoomMessage`, async () => {
+        const { chatStore, addRoomMessage } = harness();
+        const result = await createPostRoomMessageTool(chatStore as never, "agent-a").execute("c", {
+          roomId: "room-1",
+          content: payload,
+        } as never);
+        expectNoCharsetRefusal(result);
+        expect(addRoomMessage).toHaveBeenCalledTimes(1);
+        // addRoomMessage(roomId, message): argument 1 carries the posted content.
+        expect((addRoomMessage.mock.calls[0][1] as { content: string }).content).toBe(payload);
+        expect(result.isError).not.toBe(true);
+      });
+    }
   });
 
   describe("fn_memory_append (both scopes)", () => {
@@ -433,18 +533,21 @@ describe("RUFU-307 agent text charset guard (engine surfaces)", () => {
         expect(existsSync(join(root, ".fusion"))).toBe(false);
       });
 
-      it(`${scope} scope: appends clean Slovak prose`, async () => {
-        const root = await tempRoot();
-        const options = scope === "agent" ? { agentMemory: { agentId: "agent-1", agentName: "A" } } : undefined;
-        const result = await createMemoryAppendTool(root, undefined, options).execute("c", {
-          scope,
-          layer: "long-term",
-          content: CLEAN,
-        } as never);
-        expect(result.isError).not.toBe(true);
-        const written = await readFile(join(root, ".fusion", scope === "agent" ? "agent-memory" : "memory", scope === "agent" ? "agent-1" : "", "MEMORY.md"), "utf-8");
-        expect(written).toContain(CLEAN);
-      });
+      for (const [payloadLabel, payload] of PAYLOADS) {
+        it(`${scope} scope: appends ${payloadLabel} prose and writes those exact bytes to the memory file`, async () => {
+          const root = await tempRoot();
+          const options = scope === "agent" ? { agentMemory: { agentId: "agent-1", agentName: "A" } } : undefined;
+          const result = await createMemoryAppendTool(root, undefined, options).execute("c", {
+            scope,
+            layer: "long-term",
+            content: payload,
+          } as never);
+          expectNoCharsetRefusal(result);
+          expect(result.isError).not.toBe(true);
+          const written = await readFile(join(root, ".fusion", scope === "agent" ? "agent-memory" : "memory", scope === "agent" ? "agent-1" : "", "MEMORY.md"), "utf-8");
+          expect(written).toContain(payload);
+        });
+      }
     }
   });
 
@@ -461,17 +564,37 @@ describe("RUFU-307 agent text charset guard (engine surfaces)", () => {
       });
     }
 
-    it("registers an artifact whose title and inline content are clean Slovak", async () => {
-      const registerArtifact = vi.fn(async (input: Record<string, unknown>) => ({ id: "ART-1", ...input }));
-      const store = { registerArtifact } as unknown as TaskStore;
-      const result = await createArtifactRegisterTool(store, "agent-a").execute("c", {
-        type: "document",
-        title: "V\u00FDsledok kontroly",
-        content: CLEAN,
-      } as never);
-      expect(registerArtifact).toHaveBeenCalledTimes(1);
-      expect(result.isError).not.toBe(true);
-    });
+    for (const [label, payload] of PAYLOADS) {
+      it(`registers an artifact whose ${label} title and inline content reach the store unchanged`, async () => {
+        const registerArtifact = vi.fn(async (input: Record<string, unknown>) => ({ id: "ART-1", ...input }));
+        const store = { registerArtifact } as unknown as TaskStore;
+        const result = await createArtifactRegisterTool(store, "agent-a").execute("c", {
+          type: "document",
+          title: payload,
+          content: payload,
+        } as never);
+        expectNoCharsetRefusal(result);
+        expect(registerArtifact).toHaveBeenCalledTimes(1);
+        expect(registerArtifact.mock.calls[0][0]).toMatchObject({ title: payload, content: payload });
+        expect(result.isError).not.toBe(true);
+      });
+    }
+
+    for (const [label, payload] of PAYLOADS) {
+      it(`registers an artifact whose ${label} description reaches the store unchanged`, async () => {
+        const registerArtifact = vi.fn(async (input: Record<string, unknown>) => ({ id: "ART-1", ...input }));
+        const store = { registerArtifact } as unknown as TaskStore;
+        const result = await createArtifactRegisterTool(store, "agent-a").execute("c", {
+          type: "document",
+          title: payload,
+          description: payload,
+        } as never);
+        expectNoCharsetRefusal(result);
+        expect(registerArtifact).toHaveBeenCalledTimes(1);
+        expect(registerArtifact.mock.calls[0][0]).toMatchObject({ description: payload });
+        expect(result.isError).not.toBe(true);
+      });
+    }
   });
 
   describe("fn_task_update — BOTH implementations", () => {
@@ -568,18 +691,34 @@ describe("RUFU-307 agent text charset guard (engine surfaces)", () => {
         expect(updateTask).not.toHaveBeenCalled();
       });
 
-      it(`${lane.name}: renames and records a clean Slovak step summary`, async () => {
+      it(`${lane.name}: reports no charset violation for an ABSENT optional title`, async () => {
         const { fake, updateTask, updateStep } = store();
-        const result = await lane.tool(fake).execute("c", {
-          title: "Platn\u00FD n\u00E1zev karty",
-          step: 1,
-          status: "done",
-          summary: CLEAN,
-        } as never);
-        expect(updateTask).toHaveBeenCalledTimes(1);
+        // `title` is optional; its absence is not a charset violation. Only a step write rides this call.
+        const result = await lane.tool(fake).execute("c", { step: 1, status: "done", summary: PLAIN_ASCII } as never);
+        expectNoCharsetRefusal(result);
+        expect(text(result)).not.toContain('field "title"');
         expect(updateStep).toHaveBeenCalledTimes(1);
-        expect(text(result)).not.toContain("disallowed code point");
+        expect(updateTask).not.toHaveBeenCalled();
       });
+
+      for (const [payloadLabel, payload] of PAYLOADS) {
+        it(`${lane.name} + ${payloadLabel}: renames and records the step summary, persisting the caller's exact bytes`, async () => {
+          const { fake, updateTask, updateStep } = store();
+          const result = await lane.tool(fake).execute("c", {
+            title: payload,
+            step: 1,
+            status: "done",
+            summary: payload,
+          } as never);
+          expectNoCharsetRefusal(result);
+          expect(updateTask).toHaveBeenCalledTimes(1);
+          // The tool trims the title before writing it; both fixtures are already trimmed, so the stored
+          // value must still be byte-equal to what the caller sent.
+          expect((updateTask.mock.calls[0][1] as { title: string }).title).toBe(payload);
+          expect(updateStep).toHaveBeenCalledTimes(1);
+          expect((updateStep.mock.calls[0][3] as { summary: string }).summary).toBe(payload);
+        });
+      }
     }
   });
 
@@ -629,13 +768,18 @@ describe("RUFU-307 agent text charset guard (engine surfaces)", () => {
       expect(onDone).not.toHaveBeenCalled();
     });
 
-    it("completes with a clean Slovak summary", async () => {
-      const { onDone, tool } = doneHarness();
-      const result = await tool.execute("c", { summary: CLEAN } as never);
-      // The completion path ran to its own verdict; the charset guard is not what answered.
-      expect(text(result)).not.toContain("disallowed code point");
-      expect(onDone.mock.calls.length + (result.isError ? 1 : 0)).toBeGreaterThan(0);
-    });
+    for (const [label, payload] of PAYLOADS) {
+      it(`completes with a ${label} summary — the charset guard is not what answered`, async () => {
+        const { onDone, tool } = doneHarness();
+        const result = await tool.execute("c", { summary: payload } as never);
+        // This harness cannot follow the completion write through to the store, so the honest assertion is
+        // that the guard let the call through and the completion path reached its own verdict. Asserting
+        // `isError` here would pin harness internals rather than the guard (see the file's own caveat).
+        expect(text(result)).not.toContain("disallowed code point");
+        expect(text(result)).not.toContain("Agent text rejected");
+        expect(onDone.mock.calls.length + (result.isError ? 1 : 0)).toBeGreaterThan(0);
+      });
+    }
   });
 
   describe("fn_task_prompt_write — saves with warning instead of refusing", () => {
@@ -682,14 +826,28 @@ describe("RUFU-307 agent text charset guard (engine surfaces)", () => {
       expect(JSON.stringify(event.metadata)).not.toContain("\u521B");
     });
 
-    it("leaves a clean plan's response byte-identical and writes no audit row", async () => {
-      const cleanPlan = "# Plan\n\nKrok: agent vytv\u00E1ra proces.\n";
-      const { store, updateTask, recordRunAuditEvent } = promptStore(cleanPlan);
-      const result = await createTaskPromptWriteTool(store, TASK_ID).execute("c", { content: cleanPlan } as never);
+    /*
+    FNXC:AgentTextCharset 2026-11-26-20:17 (RUFU-911):
+    This is the one guarded surface that must never refuse: a refused PROMPT.md write dead-locks the card
+    lifecycle, so the promise is "plan authoring is never blocked". The promise has to hold for a plan written
+    in plain ASCII as much as for one carrying Slovak diacritics, so both shapes run the same three asserts:
+    the response is byte-equal to the bare success sentence (no WARNING), the write happened, and zero audit
+    rows were recorded — an audit row is what a violation costs this lane, so zero rows proves the findings
+    read found nothing to warn about.
+    */
+    for (const [label, cleanPlan] of [
+      ["plan mixing ASCII and one accented word", "# Plan\n\nKrok: agent vytv\u00E1ra proces.\n"],
+      ["ASCII-only plan", "# Plan\n\nStep: the agent creates a process and verifies it.\n"],
+    ] as const) {
+      it(`leaves a ${label}'s response byte-identical and writes no audit row`, async () => {
+        const { store, updateTask, recordRunAuditEvent } = promptStore(cleanPlan);
+        const result = await createTaskPromptWriteTool(store, TASK_ID).execute("c", { content: cleanPlan } as never);
 
-      expect(updateTask).toHaveBeenCalledTimes(1);
-      expect(text(result)).toBe(`Updated PROMPT.md for ${TASK_ID}.`);
-      expect(recordRunAuditEvent).not.toHaveBeenCalled();
-    });
+        expect(updateTask).toHaveBeenCalledTimes(1);
+        expect(text(result)).toBe(`Updated PROMPT.md for ${TASK_ID}.`);
+        expect(text(result)).not.toContain("WARNING");
+        expect(recordRunAuditEvent).not.toHaveBeenCalled();
+      });
+    }
   });
 });
