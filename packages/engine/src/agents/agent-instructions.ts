@@ -114,6 +114,38 @@ function keepNewestChars(value: string, maxChars: number): string {
  * That is the same order as the file read + `.trim()` already paid upstream, and the append tool
  * parses these files on every write via `countMemoryEntries`. The within-budget path never parses.
  *
+ * FNXC:CappedMemoryParseWork 2026-11-29-05:21 (RUFU-1143):
+ * Requirement change: this paragraph is the canonical statement of what the clamp costs, because two
+ * comments in `formatMemorySection` described that cost from outside and got it wrong - both asserted
+ * that the #3620 bound `workspaceTrimmed` used to provide had survived the hoist untouched, and one of
+ * them asserted that the clamp held the parse inside the prompt's own budget. The guard below is a
+ * LENGTH guard on the INPUT, so the parse and the render have different bounds, and only the render's
+ * bound is `maxLength`:
+ * - rendered output: at most `maxLength` characters, always;
+ * - parse input: the WHOLE trimmed source whenever that source exceeds `maxLength`, and ZERO parses
+ *   at or under it - the exact-budget / budget+1 pair in `agent-memory-parse-work.test.ts` pins both
+ *   sides, so the guard cannot silently stop working;
+ * - the capped chat branch paid ZERO parses here before RUFU-824 hoisted this clamp above branch
+ *   selection, and pays one per oversized source after it;
+ * - per chat turn the count is doubled: `resolveAgentInstructionPartsWithRatings` builds the memory
+ *   section twice per call when the caller passes an agent store (both production chat call sites
+ *   do; the count is one build without a store). Measured, not inferred;
+ * - `buildMemoryHeadingIndex` runs its OWN cheaper heading scan over this clamp's bounded output.
+ *   Conflating that scan with the parse above is what produced the false sentence.
+ *
+ * The price is ACCEPTED, as a decision with figures rather than a property of the codebase. Measured
+ * here (min of 3 repeats): 0.4 ms per parse on a 68K-char file, 32.9 ms on the 7.23 MB / 15,986-section
+ * shape, 2.11-2.20x time at 2x input. Reasons, strongest first: it is a constant factor (~3x) on the
+ * whole-file read + `.trim()` the same call already performs, and that pre-existing read measured
+ * 2.0-3.06x, so this parse is not the fastest-growing term in the path; every engine lane has paid it
+ * since RUFU-443, so the hoist moved chat to parity instead of to something new; and the population
+ * that pays it shrinks as RUFU-279 / RUFU-665 converge long-term memory under the write-time budget.
+ * Both bounded readings cost more than they save: a head slice re-inverts the recency RUFU-824 exists
+ * to remove, and a raw `"## "` scan re-derives heading parsing plus reaches into `parseMemoryFile`,
+ * which is RUFU-279's consolidation-owned module. The acknowledged weakness: an oversized source stays
+ * legal indefinitely, because `fn_memory_append` must never refuse a write. Reopen this decision if
+ * added work reaches 200 ms per chat turn or growth exceeds ~2.5x at 2x input.
+ *
  * Deliberately NOT changed here (forbidden dispositions of RUFU-443): `MAX_MEMORY_LENGTH` is not
  * raised (`FNXC:ChatContextBudget 2026-08-20-11:56` records why 50,000 chars ≈ 14K tokens is the
  * chat-window-safe number), `fn_memory_append` does not refuse writes, and no memory file on disk is
@@ -451,12 +483,35 @@ async function formatMemorySection(
   newest-keeping primitive plus its own omission notice — filed as separate follow-up work rather than
   folded into this card.
 
-  Cost: the capped path now pays one `parseMemoryFile` per oversized source (82 ms measured on the
-  largest production file, 6.9 MB / 15,986 sections), and `resolveAgentInstructionPartsWithRatings`
-  builds this section twice per chat turn. Bounded: the same input already pays a whole-file read plus
-  `.trim()`, the within-budget path never parses, and `buildMemoryHeadingIndex` still parses at most
-  MAX_MEMORY_LENGTH chars — the #3620 bound that `workspaceTrimmed` existed to enforce is preserved by
-  construction, since a clamp result is ≤ MAX_MEMORY_LENGTH characters by definition.
+  Cost: the capped path pays one `parseMemoryFile` per oversized source, and that parse runs over the
+  WHOLE trimmed source, never over a budget-sized slice: the clamp's first guard is a length guard on
+  its INPUT, so nothing above MAX_MEMORY_LENGTH characters is skipped and nothing at or under it parses
+  at all. What the clamp bounds is its OUTPUT (≤ MAX_MEMORY_LENGTH characters), and that output is what
+  feeds `buildMemoryHeadingIndex`, so the #3620 bound survives for the index's own heading scan and for
+  the rendered size — it never described the clamp's parse. `agent-memory-parse-work.test.ts` measures
+  the counts and the parsed lengths as behavior; the numbers and the decision are in the block below.
+
+  FNXC:CappedMemoryParseWork 2026-11-29-05:21 (RUFU-1143):
+  Requirement change, replacing the clause this paragraph used to end with - the one asserting that the
+  #3620 bound `workspaceTrimmed` used to provide had survived the hoist untouched. Read as a claim about
+  work volume, that clause was false. Two independent pre-merge reviews of RUFU-824 measured it and
+  filed it as a non-blocking note under an APPROVE verdict, so no REVISE could reach it and this card is
+  the correction. The four facts, stated identically in the clamp's own JSDoc and in the #3620 block
+  below:
+  the render is at most MAX_MEMORY_LENGTH chars; the clamp parses the whole trimmed source when that
+  source exceeds the budget and never parses within it; this branch paid ZERO parses before the hoist
+  above (the clamp calls sat below this branch's `return`) and pays one per oversized source after it;
+  and `resolveAgentInstructionPartsWithRatings` builds this section twice per call when the caller
+  passes an agent store — both production chat call sites do, and the count is one without one — so one
+  oversized source costs TWO parses per chat turn.
+  Decision: ACCEPTED, with figures. Measured here (min of 3 repeats): 0.4 ms per parse at the 68K-char
+  production shape, 32.9 ms at 7.23 MB / 15,986 sections, 2.11-2.20x at 2x input — about 3x the
+  whole-file read plus `.trim()` this turn already performs inside both builds, which measured
+  2.0-3.06x, so this is a constant factor on work the turn already does and not a new asymptotic pass.
+  It also puts the chat lane at parity with the engine lanes, which have paid this parse since RUFU-443.
+  Rejected alternatives: head-slicing the index input would re-invert the recency this note exists to
+  fix, and a raw `"## "` offset scan would re-derive heading parsing and edit RUFU-279's consolidation
+  module. Revisit when added work per chat turn reaches 200 ms or growth exceeds ~2.5x at 2x input.
   */
   const inlineClamp = clampMemoryKeepingNewest(memory.trim(), MAX_MEMORY_LENGTH);
   const workspaceClamp = clampMemoryKeepingNewest(workspaceMemory.trim(), MAX_MEMORY_LENGTH);
@@ -489,9 +544,9 @@ async function formatMemorySection(
         FNXC:ChatContextBudget 2026-09-16-15:45 (#3620 review — coderabbit):
         The index parses its input in full before the output byte clamp, so feeding the raw
         workspace file let an 800K-char MEMORY.md grow heading parsing and allocation with the
-        whole file on every bounded-context prompt. The clamp output bounds the parse to the same
-        budget the prompt respects (≤ MAX_MEMORY_LENGTH chars, exactly as `workspaceTrimmed` did);
-        the full file stays reachable through the memory tools.
+        whole file on every bounded-context prompt. The index therefore parses at most what the clamp
+        emits (≤ MAX_MEMORY_LENGTH chars, exactly as `workspaceTrimmed` did), and the full file stays
+        reachable through the memory tools.
 
         FNXC:MemoryInlineClamp 2026-11-21-06:49 (RUFU-824): the input is now the NEWEST-kept window
         rather than the head slice, so the enumerated headings are recent. Which branch renders, the
@@ -499,6 +554,20 @@ async function formatMemorySection(
         all unchanged — see the hoisted-clamp note above for the two-layer contract and its costs.
         The branch's own "exceeds this session's …-char context budget" sentence stays the only
         notice here: this branch renders no clamp notice.
+
+        FNXC:CappedMemoryParseWork 2026-11-29-05:21 (RUFU-1143):
+        Scope of the sentence above, narrowed because it had been read as more than it is: it bounds
+        THIS call's input and nothing else. This branch also pays the clamp's own `parseMemoryFile`,
+        whose input is the WHOLE trimmed source whenever that source exceeds MAX_MEMORY_LENGTH (never
+        at or under it), and which this branch did not pay at all before the hoist — until RUFU-824 the
+        two clamp calls sat below this branch's `return`, so a capped prompt parsed zero times.
+        Measured and ACCEPTED cost: 0.4 ms per parse at the 68K-char production shape, 32.9 ms at
+        7.23 MB / 15,986 sections, 2.11-2.20x at 2x input, and TWICE per chat turn because
+        `resolveAgentInstructionPartsWithRatings` builds this section twice per call when an agent
+        store is passed (both production chat call sites pass one). The rendered size stays
+        ≤ MAX_MEMORY_LENGTH and the index's own heading scan stays bounded by it; only the work volume
+        grew. The clamp's own JSDoc carries the reasons, the rejected alternatives and the revisit
+        ceiling, and `agent-memory-parse-work.test.ts` measures both counts as behavior.
         */
         lines.push(
           buildMemoryHeadingIndex({
