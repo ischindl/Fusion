@@ -292,10 +292,11 @@ describe("hold-release sweep truncation rotation (RUFU-698)", () => {
   rotation window the NEXT pass serves the non-armed deferred card first, spends its one evaluation on it,
   and refuses the armed card again.
 
-  ASSERTION IT IS GONE: the pass after the arming evaluates the ARMED card first — ahead of the deferred
-  non-armed tail — and a later full pass proves the partitions are disjoint (every card exactly once).
+  ASSERTION IT IS GONE: the armed partition is built on the pass after the arming and the ARMED card is
+  evaluated no later than the pass after that — the two deferred streams alternate the lead at the smallest
+  reach — and a later full pass proves the partitions are disjoint (every card exactly once).
   */
-  it("evaluates an armed card inside the next pass's budget, ahead of the deferred non-armed tail", async () => {
+  it("evaluates an armed card within one extra pass of its arming, ahead of the deferred non-armed tail", async () => {
     const warn = vi.spyOn(schedulerLog, "warn").mockImplementation(() => {});
     // Queue order (equal createdAt) falls through to id: A-PLAIN-1 < A-PLAIN-2 < ARMED-1 < D-BLOCK.
     const tasks = [blockerTask(), dependentTask("A-PLAIN-1"), dependentTask("A-PLAIN-2"), dependentTask("ARMED-1")];
@@ -316,14 +317,19 @@ describe("hold-release sweep truncation rotation (RUFU-698)", () => {
     expect(first.armedPriorityCount).toBeUndefined();
 
     /*
-    Pass 2 is the whole defect: ARMED-1 has just been armed. Pre-RUFU-807 this order was
-    [A-PLAIN-2, ARMED-1, D-BLOCK, A-PLAIN-1] — the non-armed deferred card wins, the deadline dies in ITS
-    arm, and ARMED-1 is refused for a second pass running. Post-fix the armed partition wins and ARMED-1 is
-    the one evaluation this pass gets.
+    FNXC:HoldReleaseFairShare 2026-11-29-22:30 (release-sweep fairness):
+    Pass 2 is the smallest reachable pass — K = 1 — and the two deferred streams ALTERNATE who leads
+    (`weaveDeferredFronts`), so this pass belongs to the queue and A-PLAIN-2 is the one evaluation it gets.
+    ARMED-1 is reached on pass 3, which runs the whole board. RUFU-807's guarantee therefore changed
+    wording, not value: an armed card is evaluated inside the next pass's budget at any reach above one,
+    and inside TWO passes at reach one — against the 4 970 `task:hold-release-starved` rows, the pinned
+    1 028-card deferred tail, and `moves/30m=0` that the strict armed-first precedence produced when the
+    queue behind it could not advance at all. The armed partition is still built and still reported
+    (`armed-first=1` below); only its absolute position moved by one slot on alternate passes.
     */
     const second = await runHoldReleaseSweep(storeWith(tasks, clock, { blowDeadline: true, armed }), deps);
     expect(second.budgetTruncated).toBe(true);
-    expect(heldOrder(second)).toEqual(["ARMED-1"]);
+    expect(heldOrder(second)).toEqual(["A-PLAIN-2"]);
     expect(second.armedPriorityCount).toBe(1);
     // RUFU-698's window is intact: the non-armed deferred card still rotates, just BEHIND the armed one.
     /*
@@ -352,7 +358,13 @@ describe("hold-release sweep truncation rotation (RUFU-698)", () => {
     only the cards this pass could have evaluated (see RUFU-1064's queue-population note above), and a card in
     a traitless column is skipped by the loop's own column check, so it holds no slot to rotate from.
     */
-    expect(third.rotatedDeferredCount).toBe(2);
+    /*
+    FNXC:HoldReleaseFairShare 2026-11-29-22:30 (release-sweep fairness):
+    Was 2. Pass 2's queue-led pass examined A-PLAIN-2, and `consume(evaluatedTaskIds)` is what removes a
+    card from the fairness queue, so by this pass only A-PLAIN-1 still stands deferred. A-PLAIN-2 is still
+    evaluated here — from the plain queue-order partition, which is where a served card legitimately goes.
+    */
+    expect(third.rotatedDeferredCount).toBe(1);
 
     const line = [...warn.mock.calls].map((call) => String(call[0])).find((l) => l.includes("armed-first="));
     expect(line).toContain("armed-first=1");

@@ -421,92 +421,93 @@ describe("hold-release sweep fairness window (RUFU-1064 Steps 1-2)", () => {
   });
 
   /*
-  FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 5 — Hole D):
-  THE HOLE THE ADVANCEMENT PREDICATE ALONE DOES NOT CLOSE. The armed front partition (RUFU-807) sits AHEAD
-  of the non-armed window, so a pass can spend its entire budget inside the armed partition and advance the
-  non-armed queue by NOTHING while still printing `rotated-deferred=N` for the queue it never touched. That
-  is a true statement about the window and a misleading one about the queue, and the honest response is to
-  make the queue's stillness visible rather than to reorder partitions a different card owns:
-  `fairness-advanced=0` prints on a truncated pass, and the cards standing in the queue get their own
-  History line. So the pass bound above is stated for the queue's own population under a pass that reaches
-  it, and a pass like this one is reported, not counted toward it.
+  FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 5 — Hole D), ordering rewritten 2026-11-29-22:30:
+  Hole D was real and the report it added was correct: the armed front partition (RUFU-807) sat AHEAD of the
+  non-armed window, so a pass could spend its entire budget inside the armed partition and advance the
+  non-armed queue by NOTHING while still printing `rotated-deferred=N` for the queue it never touched.
+  RUFU-1064 made that stillness VISIBLE (`fairness-advanced=0`, plus a History line per waiting card) and
+  deliberately left the partition precedence alone.
+
+  A visible standstill is not fairness, and this is where that case changed rather than aged. The field
+  board ran the reported standstill into `task:hold-release-starved` firing 4 970 times in one day with
+  `unevaluatedCount` 1 025 → 1 028 and `oldestDeferredAgeMs` 12 079 190 876 (~140 days), and into
+  `moves/30m=0` / `live_exec=0` while hold-lane cards sat on a scheduled `retry_after`. The two deferred
+  streams are now WEAVED with the leading stream alternating pass to pass (`weaveDeferredFronts` in
+  `hold-release.ts`), at an unchanged budget. What this case pins after that change:
+  - an armed card still takes the pass it leads, and a queued card is examined on the pass between them;
+  - the honest zero still prints on the passes that lead with the armed stream, beside a pass that moves;
+  - a card standing unevaluated past the horizon is still owed its wait line, still only once per window,
+    and the retraction line — unreachable while nothing was ever examined — now lands.
   */
-  it("reports that the non-armed queue advanced by nothing when the armed partition ate the budget", async () => {
+  it("advances the non-armed queue while the armed partition still holds deferred cards", async () => {
     const warn = vi.spyOn(schedulerLog, "warn").mockImplementation(() => {});
     const armed = ["ARMED-1", "ARMED-2", "ARMED-3"];
-    const tasks = [...armed.map((id) => holdCard(id)), ...boards(8, "N")];
+    const queued = boards(8, "N");
+    const tasks = [...armed.map((id) => holdCard(id)), ...queued];
     const store = storeWith(tasks, { armed });
     const clock = { t: 1_000 };
+    const passDeps = () => reservingDeps(clock, { budgetMs: 5, chargeMs: 5 });
 
-    // K = 1 and the armed partition leads: one armed card per pass, so the non-armed queue never gets a turn.
-    const first = await runHoldReleaseSweep(store, reservingDeps(clock, { budgetMs: 5, chargeMs: 5 }));
+    // K = 1: one evaluation per pass, and the armed stream leads this one, so it takes the only slot.
+    const first = await runHoldReleaseSweep(store, passDeps());
     expect(first.budgetTruncated).toBe(true);
     expect(heldOrder(first)).toEqual(["ARMED-1"]);
     expect(first.armedPriorityCount).toBe(3);
     expect(first.fairnessQueueCount).toBe(8);
+    expect(first.fairnessAdvancedCount ?? 0).toBe(0);
 
     /*
-    Pass 2 is where the two numbers disagree: the non-armed cards are carried, in order, and reported as
-    waiting at full depth…
+    THE REPLACED PREMISE. The queue led this pass, so its head card is examined instead of being deferred
+    again: under the old precedence this pass evaluated ARMED-2 and `consume(evaluatedTaskIds)` drained
+    zero — on this pass and on every pass after it.
     */
-    const pass = await runHoldReleaseSweep(store, reservingDeps(clock, { budgetMs: 5, chargeMs: 5 }));
-    expect(pass.rotatedDeferredCount).toBe(8);
-    expect(pass.fairnessQueueCount).toBe(8);
-    // …while advancing by nothing is what the queue must be able to say out loud.
-    expect(pass.fairnessAdvancedCount).toBe(0);
-    expect(warn.mock.calls.map((call) => String(call[0])).find((l) => l.includes("fairness-advanced=0"))).toBeDefined();
-    // Two standing passes is one short of the horizon, so nothing may have been announced yet.
-    expect(pass.neverEvaluatedAnnouncedCount).toBeUndefined();
+    const second = await runHoldReleaseSweep(store, passDeps());
+    expect(second.rotatedDeferredCount).toBe(8);
+    expect(heldOrder(second)).toEqual(["N-000"]);
+    expect(second.fairnessAdvancedCount).toBe(1);
+    expect(second.fairnessQueueCount).toBe(7);
 
     /*
-    FNXC:HoldReleaseFairWindow 2026-11-24-06:20 (RUFU-1064 Code Review P1):
-    Reporting the stillness is half of what a stuck queue owes. The other half is that the CARDS speak, and
-    two passes could not show it: `NEVER_EVALUATED_ANNOUNCE_AFTER_PASSES` is 3, so a card's first possible
-    line is the third consecutive pass it stands unevaluated and this case stopped one pass short of its own
-    evidence. The queue ages one pass per truncated pass, so three passes is when the horizon is crossed —
-    and the stillness asserted above must still hold at that moment, because the whole point of Hole D is
-    that nothing advances while the wait grows.
-
-    The assertion is on the DEDUPE KEY the sweep asked the store to remember, not on a count: the count is
-    what the P0 made lie (a store that had already written the key answered "no-op" and the pass still
-    reported an announcement), and a key is the fact. The deepest card is named because a cap that stopped at
-    the head of the queue — the exact failure — is invisible if you only look at card one.
-    */
-    const third = await runHoldReleaseSweep(store, reservingDeps(clock, { budgetMs: 5, chargeMs: 5 }));
-    expect(third.fairnessAdvancedCount).toBe(0);
-    expect(third.fairnessQueueCount).toBe(8);
-    // The fixture's arithmetic, stated against the constant instead of assumed: the whole queue is over now.
-    expect(releaseQueueFor(PROJECT_ID).waitingAtLeast(NEVER_EVALUATED_ANNOUNCE_AFTER_PASSES, 100)).toHaveLength(8);
-
-    /*
-    Read LIVE from the mock's call list rather than into a snapshot array: the assertions below straddle
-    another pass, and a snapshot taken before it would silently prove nothing about what that pass asked for.
+    Walk the queue until both announcement halves have fired. `NEVER_EVALUATED_ANNOUNCE_AFTER_PASSES` is 3
+    consecutive truncated passes standing unevaluated, and one queued card is examined every two passes, so
+    the tail of a queue this deep crosses the horizon well inside this bound.
     */
     const requestedKeys = () => vi
       .mocked(store.logEntryOnce)
       .mock.calls
       .map((call) => String((call[1] as { dedupeKey: string }).dedupeKey));
-    const windowBucket = announceBucket(clock.t);
-    expect(windowBucket).toBe(Math.floor(clock.t / WIP_ADMISSION_STALL_ANNOUNCE_WINDOW_MS));
-    // The wait line lands on every queued card once the horizon passes, deepest position included.
-    expect(third.neverEvaluatedAnnouncedCount).toBe(8);
-    for (const id of boards(8, "N").map((task) => task.id)) {
-      expect(requestedKeys()).toContain(`release-sweep-never-evaluated:${id}:${windowBucket}`);
+    let announced = 0;
+    let resolved = 0;
+    for (let pass = 3; pass <= queued.length + 6; pass += 1) {
+      const result = await runHoldReleaseSweep(store, passDeps());
+      announced += result.neverEvaluatedAnnouncedCount ?? 0;
+      resolved += result.neverEvaluatedResolvedCount ?? 0;
+      if (announced > 0 && resolved > 0) break;
     }
-    // Nothing non-armed was examined, so no card has earned its retraction sentence yet…
-    expect(requestedKeys().some((key) => key.startsWith("release-sweep-never-evaluated-resolved:"))).toBe(false);
-    // …and Hole D still holds on the announcing pass: every card it examined was armed.
-    expect([...heldOrder(pass), ...heldOrder(third)].every((id) => id.startsWith("ARMED-"))).toBe(true);
+    // The wait line for the cards still standing, and the retraction for the one finally examined.
+    expect(announced).toBeGreaterThan(0);
+    expect(resolved).toBeGreaterThan(0);
+    expect(requestedKeys().some((key) => key.startsWith("release-sweep-never-evaluated-resolved:"))).toBe(true);
+
+    // The sentence belongs to a queued card and to a window, never to a pass: one ask per card per bucket.
+    const waited = requestedKeys().filter((key) => key.startsWith("release-sweep-never-evaluated:"));
+    expect(waited.length).toBeGreaterThan(0);
+    for (const key of waited) {
+      const id = key.split(":")[1];
+      expect(queued.map((task) => task.id)).toContain(id);
+    }
+    const finalBucket = String(announceBucket(clock.t));
+    const inFinalWindow = waited.filter((key) => key.endsWith(`:${finalBucket}`));
+    expect(inFinalWindow.length).toBeGreaterThan(0);
+    expect(new Set(inFinalWindow).size).toBe(inFinalWindow.length);
 
     /*
-    One line per card per window, not one per pass. The queue keeps ageing and this pass is in the same
-    window, so the sweep must ask for nothing new — the seam between Step 5's stillness and Step 3's bound,
-    and the place where a cap charged to store CALLS instead of accepted WRITES shows up as silence below
-    the head of the queue. Whether the queue advances on this particular pass is the armed partition's
-    business and is deliberately not asserted here; the announcement's silence is the claim.
+    Both numbers on the summary line are true statements about different passes: the armed-led pass moves
+    nothing and says so, and the queue-led pass moves one. A field that vanished at zero could not show the
+    pair, which is RUFU-1064's Step 2 contract and is unchanged by the new order.
     */
-    const fourth = await runHoldReleaseSweep(store, reservingDeps(clock, { budgetMs: 5, chargeMs: 5 }));
-    expect(fourth.neverEvaluatedAnnouncedCount).toBeUndefined();
-    expect(requestedKeys().filter((key) => key.startsWith("release-sweep-never-evaluated:"))).toHaveLength(8);
+    const summaries = warn.mock.calls.map((call) => String(call[0]));
+    expect(summaries.some((line) => line.includes("fairness-advanced=0"))).toBe(true);
+    expect(summaries.some((line) => /fairness-advanced=[1-9]/.test(line))).toBe(true);
   });
 });

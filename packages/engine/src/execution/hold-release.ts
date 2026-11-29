@@ -1729,6 +1729,24 @@ function collectStarvationDeficits(tasks: readonly Task[]): Map<string, number> 
 }
 /** RUFU-807: the armed partition's own previous-pass tail, kept separate from the non-armed one. */
 const armedDeferredTailsByProject = new Map<string, string[]>();
+/*
+FNXC:HoldReleaseFairShare 2026-11-29-22:30 (release-sweep fairness):
+Which of the two deferred streams leads the NEXT pass's order, flipped once per pass that builds an order.
+The weave alone is not enough: with the armed stream always first, a pass whose reach is ONE candidate
+(RUFU-1207 measured `heldCandidates=3` in a 211 s pass, and seconds-cost `slot` legs make 1 reachable)
+spends that single slot on an armed card on every pass and the fairness queue still advances by nothing.
+Alternating the lead is the per-pass cursor `docs/architecture.md` § The advancing-window invariant asks
+for: each pass starts one stream earlier, so no subset of the deferred population can be pinned at any
+budget, and the armed stream still leads half the passes and never loses more than one position per pass.
+*/
+const armedLeadsNextPassByProject = new Map<string, boolean>();
+
+/** Read this project's next-pass leader and flip it. Call exactly once per pass that builds an order. */
+function takeDeferredLead(projectKey: string): boolean {
+  const armedLeads = armedLeadsNextPassByProject.get(projectKey) !== false;
+  armedLeadsNextPassByProject.set(projectKey, !armedLeads);
+  return armedLeads;
+}
 const syntheticSweepProjects = new WeakMap<object, string>();
 let syntheticSweepProjectCounter = 0;
 
@@ -1779,6 +1797,63 @@ function rotateDeferredToFront(
   return { tasks: [...front, ...rest], rotatedCount: front.length };
 }
 
+/*
+FNXC:HoldReleaseFairShare 2026-11-29-22:30 (release-sweep fairness):
+The two deferred front streams SHARE each pass's reach instead of one sitting strictly ahead of the other.
+
+Requirement: every card a pass defers must be reached by a later pass at the SAME budget. Docs
+`Architecture → The advancing-window invariant` states the rule this enforces: a pending set that is only
+re-derived from a static order "is exactly as fair as the comparator", and the fairness queue must ADVANCE
+on every truncated pass.
+
+Measured defect (RunFusion proj_9326d74a133b421a, one day): `task:hold-release-starved` fired 4 970 times
+with `unevaluatedCount` pinned at 1 025 → 1 028 and `oldestDeferredAgeMs` 12 079 190 876 (~140 days), while
+the board reported `moves/30m=0`, `live_exec=0` and cards sitting in a hold lane with a scheduled
+`retry_after` (RUFU-1067: stallCount 1 → 2 between 16:56Z and 18:00Z, unevaluatedCount 1 025 → 1 028).
+
+The mechanism was the partition PRECEDENCE, not the budget. `[...armedFront, ...nonArmed.front, ...rest]`
+put up to `MAX_ARMED_PRIORITY_IDS` armed cards ahead of the fairness queue's head window, and one pass
+reaches only a handful of candidates (`slot` legs cost seconds; RUFU-1207 measured `heldCandidates=3` in a
+211 s pass). So while any armed population was larger than one pass's reach:
+- the pass evaluated nothing from the queue, `queue.consume(evaluatedTaskIds)` drained zero, and the queue's
+  head window was re-derived IDENTICAL every pass — the deep entries never rose into it, so the same cards
+  were deferred on every pass forever. `docs/architecture.md` already named this shape and shipped it as a
+  REPORTED condition (`fairness-advanced=0` prints "under an armed front that eats the whole budget");
+  reporting a permanent standstill is not fairness, and `moves/30m=0` is what the standstill costs.
+- the armed cards that WERE reached kept the head only while their deficit stood, so an armed card ranked
+  behind ~1 000 equally-starved cards waited a full drain cycle (hours) for one evaluation.
+
+Weaving one position from each stream in turn, with the leading stream alternating pass to pass, fixes it
+without touching the bound: a truncated pass now consumes at least one queued card whenever the queue is
+non-empty, so the window advances every pass or two and no subset of the deferred population can be pinned
+— at any reach, including the one-candidate pass. The guarantees that stay are the documented ones: an
+armed card never waits behind more than ONE merely-waiting card (RUFU-807's bounded version of "never behind
+an unbounded tail"), the armed stream still draws a guaranteed share of every pass it leads, and armed
+cards keep their deficit-first internal order. Nothing here enlarges `SWEEP_BUDGET_MS`, adds a poll, or
+moves a card: the hold/release sweep remains the sole `hold → wip` mover (KTD-2) and this function changes
+ORDER only.
+*/
+/** Alternate the two deferred front streams, keeping each stream's internal order and its surplus tail. */
+function weaveDeferredFronts(
+  armedStream: readonly Task[],
+  nonArmedStream: readonly Task[],
+  armedLeads: boolean,
+): Task[] {
+  if (nonArmedStream.length === 0) return [...armedStream];
+  if (armedStream.length === 0) return [...nonArmedStream];
+  const merged: Task[] = [];
+  let armedIndex = 0;
+  let nonArmedIndex = 0;
+  let takeArmed = armedLeads;
+  while (armedIndex < armedStream.length || nonArmedIndex < nonArmedStream.length) {
+    // Alternate, starting with this pass's leader, so neither stream can sit behind more than ONE card of the other.
+    if (takeArmed && armedIndex < armedStream.length) merged.push(armedStream[armedIndex++]!);
+    else if (!takeArmed && nonArmedIndex < nonArmedStream.length) merged.push(nonArmedStream[nonArmedIndex++]!);
+    else takeArmed = !takeArmed;
+  }
+  return merged;
+}
+
 /** What the sweep needs out of the ordering: the order itself plus the two counts it prints. */
 interface HoldReleaseEvaluationOrder {
   readonly tasks: Task[];
@@ -1800,6 +1875,11 @@ mostly FREE — the sweep was the gate, and the armed card was always in the tru
   3. every remaining card in plain queue order — where armed cards past the cap land, so the cap bounds
      the guaranteed-in-budget front and never drops a card.
 
+  Partitions 1 and 2 are WEAVED one slot apiece rather than concatenated, starting with `armedLeads`; see
+  `weaveDeferredFronts` for the measured starvation the strict armed-first precedence produced. RUFU-807's
+  guarantee survives as a bound rather than a position: an armed card is never behind more than one
+  merely-waiting card.
+
 Disjointness is structural: partition 3 is `queueOrdered` minus the ids placed in 1 and 2, so no card can
 appear twice however the two deferred tails overlap. RUFU-698's ONE-PASS-BOUNDED rule still holds — the
 tail maps always hold the PREVIOUS pass's tail, never this pass's own, and the armed partition rotates
@@ -1812,6 +1892,7 @@ function orderTasksForReleaseEvaluation(
   armedDeferredIds: readonly string[] | undefined,
   nonArmedDeferredIds: readonly string[] | undefined,
   starvationDeficits: ReadonlyMap<string, number> = new Map(),
+  armedLeads = true,
 ): HoldReleaseEvaluationOrder {
   if (armedIds.size === 0) {
     const rotation = rotateDeferredToFront(queueOrdered as Task[], nonArmedDeferredIds);
@@ -1857,7 +1938,13 @@ function orderTasksForReleaseEvaluation(
     ...nonArmed.front.map((task) => task.id),
   ]);
   return {
-    tasks: [...armedFront, ...nonArmed.front, ...queueOrdered.filter((task) => !placed.has(task.id))],
+    /*
+    FNXC:HoldReleaseFairShare 2026-11-29-22:30 (release-sweep fairness):
+    The two front streams are WEAVED, not concatenated — see `weaveDeferredFronts` for the measured 4 970-row
+    starvation the strict precedence produced. `armedCount` and `rotatedDeferredCount` keep their meanings
+    (the size of each stream placed at the front), only their positions interleave.
+    */
+    tasks: [...weaveDeferredFronts(armedFront, nonArmed.front, armedLeads), ...queueOrdered.filter((task) => !placed.has(task.id))],
     armedCount: armedFront.length,
     rotatedDeferredCount: nonArmed.front.length,
   };
@@ -1953,6 +2040,7 @@ export function resetHoldReleaseInstrumentation(): void {
   here survives a restart, and no History line this queue feeds may claim a wait the process observed.
   */
   armedDeferredTailsByProject.clear();
+  armedLeadsNextPassByProject.clear();
   resetReleaseQueues();
 }
 
@@ -2341,6 +2429,8 @@ export async function runHoldReleaseSweep(
         armedDeferredTailsByProject.get(projectKey),
         queue.window(MAX_ROTATED_DEFERRED_IDS),
         starvationDeficits,
+        // One read per pass: this pass's leader is next pass's trailer.
+        takeDeferredLead(projectKey),
       );
     });
     /*
