@@ -168,6 +168,38 @@ describe("createRunAuditSinkWriter", () => {
     await writer.stop({ timeoutMs: 1 });
   });
 
+  /*
+  FNXC:RunAuditSink 2026-11-23-14:20 (RUFU-1093):
+  The RUFU-1093 characterization: a one-shot `fn task comment`/`fn task steer` process emits its
+  `task:comment-delivery` row, prints its result, and exits inside the 25 ms coalescing window, so the
+  writer's shutdown (`stop()`) is the only thing standing between that accepted row and the database.
+  Before the fix `stop()` cleared the flush timer and handed the still-queued row straight to the spill
+  path with reason `shutdown-drain`, never asking the healthy database for it. That is the row the
+  operator saw counted as `spilled=0` (the summary line is printed mid-flight inside `submit()`), then
+  lost. This case pins the first permitted disposition: a shutdown that holds rows against a write that
+  would succeed must WRITE them, not spill them.
+  */
+  it("writes still-queued rows at shutdown when the write succeeds, rather than spilling them unread", async () => {
+    const { sink, appended } = fakeDeadLetter();
+    const { write, calls } = controllableWrite();
+    // A window wide enough that the coalescing flush can never fire before the shutdown reaches the queue.
+    const writer = createRunAuditSinkWriter({
+      write,
+      deadLetter: sink,
+      env: { ...FAST_ENV, FUSION_RUN_AUDIT_SINK_FLUSH_WINDOW_MS: "10000" },
+    });
+
+    writer.submit(row("task:exit-drain"));
+    await writer.stop({ timeoutMs: 200 });
+
+    expect(calls).toHaveLength(1);
+    const stats = writer.stats();
+    expect(stats.written).toBe(1);
+    expect(stats.spilledToDeadLetter).toBe(0);
+    expect(stats.deadLetterSuppressed).toBe(0);
+    expect(appended).toHaveLength(0);
+  });
+
   it("spills what a shutdown drain could not write", async () => {
     const { sink, appended } = fakeDeadLetter();
     const { write } = controllableWrite({ hang: true });
@@ -187,6 +219,148 @@ describe("createRunAuditSinkWriter", () => {
     // A stopped writer stops accepting, so the caller keeps its own bounded-write behavior.
     expect(writer.submit(row("task:after-stop")).accepted).toBe(false);
   });
+
+  /*
+  FNXC:RunAuditSink 2026-11-23-14:20 (RUFU-1093):
+  The dispositions Step 2 must cover, each naming a state the pre-fix shutdown could not reach. Together
+  with the success case above they hold the invariant: written + spilledToDeadLetter + deadLetterSuppressed
+  explain every accepted row at exit, for a healthy write, a refused write, a hung write, a process with no
+  dead-letter sink at all, and a batch already mid-write when the shutdown arrives. "submit after stop()
+  returns accepted:false" is the unchanged terminal boundary the intake requires to stay exactly where it
+  was, re-asserted here for the two arms that actually reach the write.
+  */
+  it("spills rows a shutdown write refused, names the reason, and still refuses submit after stop", async () => {
+    const { sink, appended } = fakeDeadLetter();
+    const write = vi.fn(async () => {
+      throw new Error("deadlocked on a locked table");
+    });
+    const writer = createRunAuditSinkWriter({
+      write,
+      deadLetter: sink,
+      env: { ...FAST_ENV, FUSION_RUN_AUDIT_SINK_FLUSH_WINDOW_MS: "10000" },
+    });
+
+    writer.submit(row("task:rufu1093-refused"));
+    await writer.stop({ timeoutMs: 200 });
+
+    expect(writer.stats().written).toBe(0);
+    expect(writer.stats().spilledToDeadLetter).toBe(1);
+    expect(appended[0]!.reason).toBe("shutdown-drain");
+    expect(writer.submit(row("task:rufu1093-after")).accepted).toBe(false);
+  });
+
+  it("abandons a hung shutdown write at the bound, counts it timedOut once, and credits a late landing without double-writing", async () => {
+    const { sink, appended } = fakeDeadLetter();
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const write = vi.fn(async () => {
+      await gate;
+    });
+    const writer = createRunAuditSinkWriter({
+      write,
+      deadLetter: sink,
+      env: { ...FAST_ENV, FUSION_RUN_AUDIT_SINK_FLUSH_WINDOW_MS: "10000" },
+    });
+
+    writer.submit(row("task:rufu1093-hanglate"));
+    const startedAt = Date.now();
+    await writer.stop({ timeoutMs: 50 });
+    expect(Date.now() - startedAt).toBeLessThan(500);
+
+    expect(writer.stats().written).toBe(0);
+    expect(writer.stats().timedOut).toBe(1);
+    expect(writer.stats().spilledToDeadLetter).toBe(1);
+    expect(writer.stats().lateRecorded).toBe(0);
+    expect(writer.submit(row("task:rufu1093-after")).accepted).toBe(false);
+
+    // The abandoned insert lands after the process already spilled the row. ON CONFLICT DO NOTHING makes
+    // it a no-op, so it is credited lateRecorded, never counted written again.
+    release();
+    for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    expect(writer.stats().lateRecorded).toBe(1);
+    expect(writer.stats().written).toBe(0);
+    expect(appended[0]!.reason).toBe("shutdown-drain");
+  });
+
+  it("writes at shutdown even with no dead-letter sink, so a healthy write needs no spill target", async () => {
+    const write = vi.fn(async () => {});
+    const writer = createRunAuditSinkWriter({
+      write,
+      env: { ...FAST_ENV, FUSION_RUN_AUDIT_SINK_FLUSH_WINDOW_MS: "10000" },
+    });
+
+    writer.submit(row("task:rufu1093-nosink-ok"));
+    await writer.stop({ timeoutMs: 200 });
+
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(writer.stats().written).toBe(1);
+    expect(writer.stats().spilledToDeadLetter).toBe(0);
+    expect(writer.stats().deadLetterSuppressed).toBe(0);
+  });
+
+  it("reports a shutdown loss as suppressed when there is no dead-letter sink to write it to", async () => {
+    const write = vi.fn(async () => {
+      throw new Error("no sink, no server");
+    });
+    const writer = createRunAuditSinkWriter({
+      write,
+      env: { ...FAST_ENV, FUSION_RUN_AUDIT_SINK_FLUSH_WINDOW_MS: "10000" },
+    });
+
+    writer.submit(row("task:rufu1093-nosink-refused"));
+    await writer.stop({ timeoutMs: 200 });
+
+    // The row is refused and there is nowhere to spill it. deadLetterSuppressed is the honest account of
+    // that, and the only reason the exit line has to name a disposition at all.
+    expect(writer.stats().written).toBe(0);
+    expect(writer.stats().spilledToDeadLetter).toBe(0);
+    expect(writer.stats().deadLetterSuppressed).toBe(1);
+  });
+
+  it("spills a batch already mid-write when the shutdown abandons it, without issuing a second insert", async () => {
+    const { sink, appended } = fakeDeadLetter();
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const write = vi.fn(async () => {
+      await gate;
+    });
+    // batchMax=1 makes a single submit start a drain immediately, so the batch is spliced and mid-write by
+    // the time the shutdown arrives, the in-flight hole the pre-fix stop() handed to nobody.
+    const writer = createRunAuditSinkWriter({
+      write,
+      deadLetter: sink,
+      env: {
+        ...FAST_ENV,
+        FUSION_RUN_AUDIT_SINK_FLUSH_WINDOW_MS: "10000",
+        FUSION_RUN_AUDIT_SINK_BATCH_MAX: "1",
+      },
+    });
+
+    writer.submit(row("task:rufu1093-inflight"));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(write).toHaveBeenCalledTimes(1);
+
+    const startedAt = Date.now();
+    await writer.stop({ timeoutMs: 40 });
+    expect(Date.now() - startedAt).toBeLessThan(500);
+
+    expect(writer.stats().written).toBe(0);
+    expect(writer.stats().spilledToDeadLetter).toBe(1);
+    expect(appended[0]!.reason).toBe("shutdown-drain");
+
+    // Releasing the abandoned write must NOT re-insert: still exactly one call. It lands, so it is
+    // credited lateRecorded, never written again.
+    release();
+    for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(writer.stats().lateRecorded).toBe(1);
+    expect(writer.stats().written).toBe(0);
+  });
+
 
   it("contains a write that throws synchronously without surfacing anything to the submitter", async () => {
     const { sink, appended } = fakeDeadLetter();
@@ -272,6 +446,94 @@ describe("createRunAuditSinkWriter", () => {
       spilledToDeadLetter: 0,
       deadLetterSuppressed: 0,
     });
+  });
+
+  /*
+  FNXC:RunAuditSink 2026-11-23-14:20 (RUFU-1093):
+  The exit accounting line. RUFU-513's operator saw `spilled=0` from the mid-flight summary and concluded a
+  clean run; the row was actually being spilled after that line printed. These cases pin that the process
+  now names its terminal disposition AFTER shutdown decided it, that a lossy exit is marked distinct from
+  a clean one, that the line fires at most once, and that it is NOT gated by the summary throttle (that
+  throttle is exactly what let a one-shot process exit silent).
+  */
+  it("prints a clean exit line naming written=1 and no spill after stop", async () => {
+    const warnings: string[] = [];
+    const { write } = controllableWrite();
+    const writer = createRunAuditSinkWriter({
+      write,
+      env: { ...FAST_ENV, FUSION_RUN_AUDIT_SINK_FLUSH_WINDOW_MS: "10000" },
+      log: { warn: (message) => warnings.push(message) },
+    });
+
+    writer.submit(row("task:rufu1093-exit-clean"));
+    await writer.stop({ timeoutMs: 200 });
+
+    const exit = warnings.find((line) => line.includes("[run-audit] sink exit"));
+    expect(exit).toBeDefined();
+    expect(exit).toContain("written=1");
+    expect(exit).toContain("spilled=0");
+    expect(exit).toContain("suppressed=0");
+    expect(exit).toContain("status=clean");
+    expect(exit).toContain("reason=close");
+  });
+
+  it("marks the exit line LOSSY when the shutdown spilled or suppressed rows", async () => {
+    const warnings: string[] = [];
+    const { sink } = fakeDeadLetter();
+    const { write } = controllableWrite({ hang: true });
+    const writer = createRunAuditSinkWriter({
+      write,
+      deadLetter: sink,
+      env: { ...FAST_ENV, FUSION_RUN_AUDIT_SINK_FLUSH_WINDOW_MS: "10000" },
+      log: { warn: (message) => warnings.push(message) },
+    });
+
+    writer.submit(row("task:rufu1093-exit-lossy"));
+    await writer.stop({ timeoutMs: 30 });
+
+    const exit = warnings.find((line) => line.includes("[run-audit] sink exit"));
+    expect(exit).toBeDefined();
+    expect(exit).toContain("spilled=1");
+    expect(exit).toContain("status=LOSSY");
+  });
+
+  it("prints the exit line at most once, even when both shutdown paths report", async () => {
+    const warnings: string[] = [];
+    const { write } = controllableWrite();
+    const writer = createRunAuditSinkWriter({
+      write,
+      env: { ...FAST_ENV, FUSION_RUN_AUDIT_SINK_FLUSH_WINDOW_MS: "10000" },
+      log: { warn: (message) => warnings.push(message) },
+    });
+
+    writer.submit(row("task:rufu1093-exit-once"));
+    await writer.stop({ timeoutMs: 200 });
+    // sink-host's abandonment fallback reports after a close that already reported; once-per-lifetime wins.
+    writer.reportExit("shutdown-deadline");
+
+    expect(warnings.filter((line) => line.includes("[run-audit] sink exit"))).toHaveLength(1);
+  });
+
+  it("prints the exit line even inside the summary throttle window, so a one-shot process cannot exit silent", async () => {
+    const warnings: string[] = [];
+    // A frozen clock keeps the throttle shut: the periodic summary fires once and then stays suppressed.
+    let clock = 1_000_000;
+    const { write } = controllableWrite();
+    const writer = createRunAuditSinkWriter({
+      write,
+      env: { ...FAST_ENV, FUSION_RUN_AUDIT_SINK_FLUSH_WINDOW_MS: "10000" },
+      now: () => clock,
+      log: { warn: (message) => warnings.push(message) },
+    });
+
+    for (let index = 0; index < 3; index += 1) writer.submit(row(`task:rufu1093-exit-throttle-${index}`));
+    await writer.stop({ timeoutMs: 200 });
+
+    // The exit line is not the throttled summary; it bypasses logThrottled by calling the sink directly.
+    const summaries = warnings.filter((line) => line.includes("[run-audit] sink accepted=")).length;
+    const exit = warnings.filter((line) => line.includes("[run-audit] sink exit")).length;
+    expect(summaries).toBeLessThanOrEqual(1);
+    expect(exit).toBe(1);
   });
 });
 

@@ -268,7 +268,7 @@ vi.mock("../../project-context.js", () => {
 });
 
 import { createInterface } from "node:readline/promises";
-import { TaskStore, CentralCore, extractIntentSignature, findNearDuplicates, MAX_TASK_MESSAGE_LENGTH, runDeterministicDuplicateGuard, reconcileDeterministicDuplicate } from "@fusion/core";
+import { TaskStore, CentralCore, extractIntentSignature, findNearDuplicates, MAX_TASK_MESSAGE_LENGTH, runDeterministicDuplicateGuard, reconcileDeterministicDuplicate, createRunAuditSinkWriter } from "@fusion/core";
 import { watchFile, unwatchFile, statSync, existsSync, readFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1761,6 +1761,95 @@ describe("project-aware task command behavior", () => {
     expect(getTask).toHaveBeenCalledWith("FN-123");
     expect(addSteeringComment).toHaveBeenCalled();
   });
+
+  /*
+  FNXC:RunAuditSink 2026-11-23-14:20 (RUFU-1093):
+  The end-to-end shape RUFU-513 lost. `fn task comment` / `fn task steer` open a store, emit their
+  `task:comment-delivery` audit row through the buffered seam INSIDE the command body, then close the
+  store in `withBoardWrite`'s finally. Before the fix the row was still in the 25 ms coalescing window when
+  close ran, so `stop()` spilled it unread and the only line the operator saw was the mid-flight
+  `spilled=0` snapshot. These cases drive the real command body against a store whose `close()` stops a
+  real sink writer, and assert the row is WRITTEN (not spilled) and the exit names a clean disposition.
+  The writer reaches its own log, so nothing depends on a console capture.
+  */
+  function makeSinkBackedStore(
+    warnings: string[],
+    writtenRows: { mutationType: string }[],
+    storeExtras: Record<string, unknown>,
+  ): TaskStore {
+    const writer = createRunAuditSinkWriter({
+      write: async (rows) => {
+        writtenRows.push(...rows);
+      },
+      // A wide coalescing window keeps the row queued until close, reproducing the one-shot-exit race.
+      env: { FUSION_RUN_AUDIT_SINK_FLUSH_WINDOW_MS: "10000" },
+      log: { warn: (message) => warnings.push(message) },
+    });
+    return {
+      ...storeExtras,
+      // The seam the real store exposes: a synchronous accept into the drain, answered from the writer.
+      recordRunAuditEventBuffered: (input: unknown) => writer.submit(input as never),
+      // closeProjectStore (mocked) calls store.close(); this is the drain-before-exit boundary.
+      close: async () => {
+        await writer.stop({ timeoutMs: 2_000 });
+      },
+    } as unknown as TaskStore;
+  }
+
+  it("runTaskComment writes its comment-delivery row through the sink and names a clean disposition at close", async () => {
+    const warnings: string[] = [];
+    const writtenRows: { mutationType: string }[] = [];
+    const store = makeSinkBackedStore(warnings, writtenRows, {
+      addTaskComment: vi.fn().mockResolvedValue({ author: "user", message: "hello" }),
+      getTask: vi.fn().mockResolvedValue(makeTask({ id: "FN-123", comments: [] })),
+    });
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store,
+    });
+
+    await runTaskComment("FN-123", "hello", "user", "demo-project");
+
+    // The delivered comment row reached the database, not the dead letter.
+    expect(writtenRows.some((r) => r.mutationType.startsWith("task:comment-delivery"))).toBe(true);
+    const exit = warnings.find((line) => line.includes("[run-audit] sink exit"));
+    expect(exit).toBeDefined();
+    expect(exit).toMatch(/ written=[1-9]/);
+    expect(exit).toContain("spilled=0");
+    expect(exit).toContain("suppressed=0");
+    expect(exit).toContain("status=clean");
+    expect(exit).toContain("reason=close");
+  });
+
+  it("runTaskSteer writes its comment-delivery row through the sink and names a clean disposition at close", async () => {
+    const warnings: string[] = [];
+    const writtenRows: { mutationType: string }[] = [];
+    const store = makeSinkBackedStore(warnings, writtenRows, {
+      addSteeringComment: vi.fn().mockResolvedValue(makeTask({ id: "FN-123" })),
+      getTask: vi.fn().mockResolvedValue(makeTask({ id: "FN-123", steeringComments: [] })),
+    });
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store,
+    });
+
+    await runTaskSteer("FN-123", "steer now", "demo-project");
+
+    expect(writtenRows.some((r) => r.mutationType.startsWith("task:comment-delivery"))).toBe(true);
+    const exit = warnings.find((line) => line.includes("[run-audit] sink exit"));
+    expect(exit).toBeDefined();
+    expect(exit).toMatch(/ written=[1-9]/);
+    expect(exit).toContain("spilled=0");
+    expect(exit).toContain("status=clean");
+    expect(exit).toContain("reason=close");
+  });
+
 
   it("runTaskUpdate, runTaskLog, runTaskMerge, runTaskDuplicate, and runTaskRefine use resolved project context", async () => {
     const updateStep = vi.fn().mockResolvedValue({ ...makeTask({ id: "FN-123" }), steps: [{ name: "Step 1", status: "done" }] });

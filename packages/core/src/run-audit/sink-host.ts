@@ -157,6 +157,16 @@ export async function replayRunAuditSinkDeadLetter(
   });
 }
 
+/*
+Test-only installer. The sink registry is a WeakMap keyed by the store instance and there is no other way
+for a test to drive `drainRunAuditSinkForClose` with a controllable writer (the production path builds a
+real one over a durable async backend). Registered against a fresh store object per case, so no teardown
+is needed; it never participates in a production code path.
+*/
+export function __setRunAuditSinkWriterForTests(store: object, writer: RunAuditSinkWriter): void {
+  writers.set(store, writer);
+}
+
 /**
  * Shutdown hook: drain a bounded amount, then spill whatever is left.
  *
@@ -173,9 +183,25 @@ export async function drainRunAuditSinkForClose(
     const timer = setTimeout(resolve, RUN_AUDIT_SINK_SHUTDOWN_DRAIN_MS + 500);
     timer.unref?.();
   });
+  // RUFU-1093: on the normal close the writer prints its own exit line from `stop()`. If the outer
+  // deadline wins a stop() that never settled, `stop()` never reached its line, so the caller names the
+  // disposition here. The writer's line is once-per-lifetime, so the two can never both print.
+  let stopSettled = false;
   try {
-    await Promise.race([writer.stop({ timeoutMs: RUN_AUDIT_SINK_SHUTDOWN_DRAIN_MS }), deadline]);
+    const stopping = writer
+      .stop({ timeoutMs: RUN_AUDIT_SINK_SHUTDOWN_DRAIN_MS })
+      .then(() => {
+        stopSettled = true;
+      });
+    await Promise.race([stopping, deadline]);
   } catch {
     // Shutdown never fails because telemetry could not be flushed.
+  }
+  if (!stopSettled) {
+    try {
+      writer.reportExit?.("shutdown-deadline");
+    } catch {
+      // Even naming a loss cannot be allowed to fail a close.
+    }
   }
 }
