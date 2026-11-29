@@ -59,6 +59,8 @@ import {
   type TaskStore,
   type WorkflowStepResult,
 } from "@fusion/core";
+/* FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6): the one occupancy-window bag every claim read receives, so this seed lane cannot grow a private opinion about a lease. */
+import { workItemClaimOccupancyWindows } from "../workflows/claim-liveness.js";
 import { activeSessionRegistry, executingTaskLock } from "../agents/active-session-registry.js";
 // FN-9175: engine-lane emitters use the engine seam, which absorbs an absent, throwing, or hanging sink.
 import { emitBoundedRunAudit } from "../util/emit-bounded-run-audit.js";
@@ -608,7 +610,11 @@ async function runPostMergeGateResume(
     irHash: computeWorkflowIrPin(ir, node.id).irHash,
     expectedWorkflowSelection: selection ?? null,
     expectedTaskUpdatedAt: task.updatedAt,
-  }));
+    // FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6): lease-aware idleness, inside
+    // the same write fence as the seed itself. The stale-`running` reclaim above asks its own question of
+    // an in-process session; this option asks the durable one, so a lease nobody is defending stops
+    // refusing the reseed instead of pinning the card behind it.
+  }, { claimLiveness: workItemClaimOccupancyWindows() }));
   if (!seeded) {
     // A suppressed fenced write means this lane no longer owns the card: nothing was seeded.
     return { outcome: "not-seeded", reason: "finalize-blocked", workflowStepId: gateId };

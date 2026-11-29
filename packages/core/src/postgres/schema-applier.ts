@@ -150,15 +150,22 @@ not "highest upstream number", and a number naming two migrations remains the on
  * `packages/core/src/__tests__/postgres/schema-applier.test.ts` was already STALE on main, asserting
  * "0096" against a ceiling of "0097" left behind by RUFU-433, which bumped the ceiling and updated
  * only `artifact-retraction.test.ts`. This commit moves it to "0098", which repairs that drift. */
-/* FNXC:PlanReviewReplanCap 2026-11-28-10:12 (RUFU-850 AC2): the ceiling follows the highest bundled file
- * again (0099, the drop of `tasks.plan_review_replan_count`). Same rule as every note above — the
- * stale-binary guard compares the DB's highest marker against Number(SCHEMA_BASELINE_VERSION), so a ceiling
- * left at 0098 would make every boot read the database this binary just migrated as newer and log the
- * warn-only stale-binary warning. Slot 0099 was free: no bundled file names it and no branch claims it,
- * and slot numbers are never reused. Rollback note, because a DROP looks scarcer than it is: a build old
- * enough to still select the column carries its own `postgres-health.ts` entry for it, so booting that
- * older binary re-adds the column before its first read. */
-export const SCHEMA_BASELINE_VERSION = "0099";
+/* FNXC:PlanReviewReplanCap 2026-11-28-10:12 (RUFU-850 AC2): the ceiling followed the highest bundled file
+ * (0099, the drop of `tasks.plan_review_replan_count`). Slot 0099 was free then: no bundled file named it and
+ * no branch claimed it, and slot numbers are never reused. Rollback note, because a DROP looks scarcer than it
+ * is: a build old enough to still select the column carries its own `postgres-health.ts` entry for it, so
+ * booting that older binary re-adds the column before its first read. */
+/* FNXC:WorkItemClaimLease 2026-11-26-11:35 (RUFU-1222): the ceiling follows the highest bundled file
+ * again (0100, the `task_reviewer_runs` attribution columns). Same rule as every note above, and one
+ * difference worth recording: RUFU-1222 authored this as 0099 on its own branch while RUFU-850 took that slot
+ * on `main` first. Two migrations behind one marker is worse than a stale ceiling - recording either one
+ * makes the other read as already applied and it silently never runs, which is the hazard
+ * `migration-wiring-integrity.test.ts` exists to catch. The later arrival therefore moves to the next free
+ * slot, and slot numbers are never reused. A ceiling left at 0099 would instead make every boot read the
+ * database this binary just migrated as newer and log the warn-only stale-binary warning. The two
+ * ceiling-equality assertions (postgres/schema-applier.test.ts, artifact-retraction.test.ts) move with it in
+ * this same change; rufu-585-list-page-plan.test.ts asserts a floor instead (RUFU-850). */
+export const SCHEMA_BASELINE_VERSION = "0100";
 /** FNXC:SymbolLock 2026-07-20-10:00: upgrades need durable task declarations before admission resolves symbols. */
 export const TASK_DECLARED_SYMBOLS_VERSION = "0028";
 const INITIAL_SCHEMA_VERSION = "0000";
@@ -481,6 +488,18 @@ land together with the removal of every reader, including BOTH explicit slim SEL
 column still named in a projection is a boot crash, not a cleanup.
 */
 export const PLAN_REVIEW_REPLAN_COUNT_DROP_VERSION = "0099";
+
+/*
+FNXC:WorkItemClaimLease 2026-11-26-10:45 (RUFU-1222):
+`task_reviewer_runs` carried no owner, no lease, and no claiming run id, which is why 15 `running` attempts
+older than six hours were unattributable: the reconciliation lane could apply an age floor and an
+in-process liveness triple, but could not name who was supposed to be behind the row, so it could neither
+close it on a proof nor hand it to an owner. Three nullable TEXT columns (the table's own time vocabulary)
+plus the reap's partial index. Explicit registration: an unwired `.sql` in `migrations/` silently never
+runs (`migration-wiring-integrity.test.ts`). Additive and pre-migration-safe: existing rows read as
+unattributed and are classified by the same proofs as before — nothing is invalidated by this DDL.
+*/
+export const REVIEWER_RUN_ATTRIBUTION_VERSION = "0100";
 
 export const FILE_SCOPE_LEASE_RELEASE_VERSION = "0089";
 
@@ -834,6 +853,8 @@ const ARTIFACT_RETRACTION_MIGRATION_PATH = join(MIGRATIONS_DIR, "0097_rufu_433_a
 const TASKS_LIST_READ_INDEX_MIGRATION_PATH = join(MIGRATIONS_DIR, "0098_rufu_585_tasks_list_read_index.sql");
 /* FNXC:PlanReviewReplanCap 2026-11-28-10:12 (RUFU-850 AC2): explicit registration; see PLAN_REVIEW_REPLAN_COUNT_DROP_VERSION. */
 const PLAN_REVIEW_REPLAN_COUNT_DROP_MIGRATION_PATH = join(MIGRATIONS_DIR, "0099_rufu_850_drop_plan_review_replan_count.sql");
+/* FNXC:WorkItemClaimLease 2026-11-26-10:45 (RUFU-1222): explicit registration; see REVIEWER_RUN_ATTRIBUTION_VERSION. */
+const REVIEWER_RUN_ATTRIBUTION_MIGRATION_PATH = join(MIGRATIONS_DIR, "0100_rufu_1222_reviewer_run_attribution.sql");
 
 /**
  * Ensure the migration bookkeeping table exists. Lives in the public schema so
@@ -1002,6 +1023,7 @@ export async function applySchemaBaseline(
     const artifactRetractionAlreadyApplied = applied.includes(ARTIFACT_RETRACTION_VERSION);
     const tasksListReadIndexAlreadyApplied = applied.includes(TASKS_LIST_READ_INDEX_VERSION);
     const replanCapColumnDropAlreadyApplied = applied.includes(PLAN_REVIEW_REPLAN_COUNT_DROP_VERSION);
+    const reviewerRunAttributionAlreadyApplied = applied.includes(REVIEWER_RUN_ATTRIBUTION_VERSION);
     assertBinaryNotOlderThanDatabase(applied);
     let schemaChanged = false;
 
@@ -2521,6 +2543,39 @@ export async function applySchemaBaseline(
       const migrationSql = await readFile(PLAN_REVIEW_REPLAN_COUNT_DROP_MIGRATION_PATH, "utf8");
       await tx.execute(sql.raw(migrationSql));
       await tx.execute(sql`INSERT INTO public.${sql.identifier(MIGRATION_BOOKKEEPING_TABLE)} (version) VALUES (${PLAN_REVIEW_REPLAN_COUNT_DROP_VERSION}) ON CONFLICT (version) DO NOTHING`);
+      schemaChanged = true;
+    }
+    /*
+    FNXC:WorkItemClaimLease 2026-11-26-10:45 (RUFU-1222):
+    Three nullable attribution columns on `project.task_reviewer_runs`. The probe carries the absent-relation
+    invariant the 0095/0097 neighbours pin — a database with no `project.task_reviewer_runs` answers
+    "nothing to drift" rather than handing `ALTER TABLE` a 42P01 inside `applySchemaBaseline`, which is a
+    project that cannot boot — and probes all THREE columns because a crash between the ALTERs is a real
+    shape and a marker written over a half-applied relation must not silence the re-apply.
+    */
+    const reviewerRunAttributionExists = ((await tx.execute(sql`
+      SELECT (
+        to_regclass('project.task_reviewer_runs') IS NULL
+        OR (
+          EXISTS (
+            SELECT 1 FROM information_schema.columns
+             WHERE table_schema = 'project' AND table_name = 'task_reviewer_runs' AND column_name = 'claim_run_id'
+          )
+          AND EXISTS (
+            SELECT 1 FROM information_schema.columns
+             WHERE table_schema = 'project' AND table_name = 'task_reviewer_runs' AND column_name = 'lease_owner'
+          )
+          AND EXISTS (
+            SELECT 1 FROM information_schema.columns
+             WHERE table_schema = 'project' AND table_name = 'task_reviewer_runs' AND column_name = 'lease_expires_at'
+          )
+        )
+      ) AS present
+    `)) as unknown as Array<{ present: boolean }>)[0]?.present === true;
+    if (!reviewerRunAttributionAlreadyApplied || !reviewerRunAttributionExists) {
+      const migrationSql = await readFile(REVIEWER_RUN_ATTRIBUTION_MIGRATION_PATH, "utf8");
+      await tx.execute(sql.raw(migrationSql));
+      await tx.execute(sql`INSERT INTO public.${sql.identifier(MIGRATION_BOOKKEEPING_TABLE)} (version) VALUES (${REVIEWER_RUN_ATTRIBUTION_VERSION}) ON CONFLICT (version) DO NOTHING`);
       schemaChanged = true;
     }
     return { applied: schemaChanged, pluginHooksRun: pluginHooks.length };

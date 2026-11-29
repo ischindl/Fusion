@@ -16,7 +16,7 @@ import { evaluateSpecDrift, hasPriorLockDivergence, type DriftReport } from "./p
 import * as schema from "./postgres/schema/index.js";
 import { type FSWatcher } from "node:fs";
 import { readFile } from "node:fs/promises";
-import type { Task, TaskDetail, TaskCreateInput, TaskAttachment, AgentLogEntry, AgentLogDetailSpill, BoardConfig, Column, ColumnId, CheckoutClaimPrecondition, MergeResult, Settings, GlobalSettings, ProjectSettings, ActivityLogEntry, ActivityEventType, TaskDocument, TaskDocumentRevision, TaskDocumentCreateInput, TaskDocumentWithTask, Artifact, ArtifactCreateInput, ArtifactType, ArtifactWithTask, InboxTask, TaskLogEntry, RunMutationContext, RunAuditEvent, RunAuditEventInput, RunAuditEventFilter, ArchivedTaskEntry, ArchiveAgentLogMode, WorkflowStepTemplate, Agent, AutostashOrphanRecord, TaskCommitAssociation, CommitAssociationDiffBackfillReport, GithubIssueAction, MergeQueueEntry, MergeQueueEnqueueOptions, MergeQueueAcquireOptions, MergeQueueReleaseOutcome, HandoffToReviewOptions, GoalCitation, GoalCitationFilter, GoalCitationInput, GoalCitationSurface, BranchGroup, BranchGroupCreateInput, BranchGroupUpdate, TaskBranchAssignmentMode, MergeRequestRecord, MergeRequestState, MergeRequestWorkflowProjectionOptions, CompletionHandoffMarker, WorkflowWorkItem, WorkflowWorkItemDueFilter, WorkflowWorkItemKind, WorkflowWorkItemState, WorkflowWorkItemTransitionPatch, WorkflowWorkItemUpsertInput, PrEntity, PrEntityCreateInput, PrEntityUpdate, PrThreadState, PrThreadOutcome, PluginActivation, PluginActivationInput, TaskStep } from "./types.js";
+import type { Task, TaskDetail, TaskCreateInput, TaskAttachment, AgentLogEntry, AgentLogDetailSpill, BoardConfig, Column, ColumnId, CheckoutClaimPrecondition, MergeResult, Settings, GlobalSettings, ProjectSettings, ActivityLogEntry, ActivityEventType, TaskDocument, TaskDocumentRevision, TaskDocumentCreateInput, TaskDocumentWithTask, Artifact, ArtifactCreateInput, ArtifactType, ArtifactWithTask, InboxTask, TaskLogEntry, RunMutationContext, RunAuditEvent, RunAuditEventInput, RunAuditEventFilter, ArchivedTaskEntry, ArchiveAgentLogMode, WorkflowStepTemplate, Agent, AutostashOrphanRecord, TaskCommitAssociation, CommitAssociationDiffBackfillReport, GithubIssueAction, MergeQueueEntry, MergeQueueEnqueueOptions, MergeQueueAcquireOptions, MergeQueueReleaseOutcome, HandoffToReviewOptions, GoalCitation, GoalCitationFilter, GoalCitationInput, GoalCitationSurface, BranchGroup, BranchGroupCreateInput, BranchGroupUpdate, TaskBranchAssignmentMode, MergeRequestRecord, MergeRequestState, MergeRequestWorkflowProjectionOptions, CompletionHandoffMarker, WorkflowWorkItem, WorkflowWorkItemDueFilter, WorkflowWorkItemKind, WorkflowWorkItemState, WorkflowWorkItemTransitionPatch, WorkflowWorkItemUpsertInput, WorkItemClaimOccupancyReadOptions, PrEntity, PrEntityCreateInput, PrEntityUpdate, PrThreadState, PrThreadOutcome, PluginActivation, PluginActivationInput, TaskStep } from "./types.js";
 import {
   fileScopeLeaseBlocksCandidate,
   isSharedBarrelOnlyMatch,
@@ -210,7 +210,9 @@ import { acquireWorkspaceLeaseAsync, inspectWorkspaceLeasesAsync, listPendingWor
 import type { WorkspaceLeaseHandle, WorkspaceLeaseKind, WorkspaceLeaseOwner } from "./tasks/workspace-lease-types.js";
 import { queryRunAuditEvents } from "./task-store/async/async-audit.js";
 import { isValidMergeRequestTransitionImpl, releaseMergeQueueLeaseImpl, collectMergeDetailsImpl, applyPrMergedTransitionImpl } from "./task-store/merge-queue-ops-2.js";
-import { upsertWorkflowWorkItemImpl, replaceActiveTaskWorkflowContinuationImpl, seedStrandedPlanReviewContinuationImpl, seedWorkspaceCodeReviewContinuationIfIdleImpl, transitionWorkflowWorkItemImpl, acquireWorkflowWorkItemLeaseImpl } from "./task-store/workflow-workitems-ops-2.js";
+import { upsertWorkflowWorkItemImpl, replaceActiveTaskWorkflowContinuationImpl, seedStrandedPlanReviewContinuationImpl, seedWorkspaceCodeReviewContinuationIfIdleImpl, transitionWorkflowWorkItemImpl, acquireWorkflowWorkItemLeaseImpl, renewWorkItemClaimLeasesImpl, listLapsedWorkItemClaimsImpl, retireLapsedWorkItemClaimImpl } from "./task-store/workflow-workitems-ops-2.js";
+/* FNXC:WorkItemClaimLease 2026-11-26-09:31 (RUFU-1222): candidate-filter shape for the lapsed-claim scan. */
+import type { WorkItemClaimLapsedFilter } from "./task-store/async/async-workflow-workitems.js";
 import { getSettingsImpl, getSettingsFastImpl, getSettingsByScopeImpl, getSettingsByScopeFastImpl, resolveTaskIdMintingImpl } from "./task-store/settings-ops-2.js";
 import { runPluginColumnTransitionHooksImpl, checkAndRecordUnplannedExecutionBlockImpl, logEntryImpl, logEntryOnceImpl, transitionQueuedEpisodeImpl, type QueuedEpisodeTransition } from "./task-store/audit-ops.js";
 import { reconcileTaskOverlapWaitsImpl, type OverlapWaitReconciliationOptions } from "./task-store/overlap-wait-reconciliation.js";
@@ -3831,10 +3833,11 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
       expectedWorkflowSelection?: { workflowId: string; stepIds: string[] } | null;
       expectedTaskUpdatedAt?: string;
     },
-  ): Promise<{ seeded: boolean; reason?: "active-continuation" | "workflow-selection-changed" | "task-state-changed"; workItemId?: string }> {
-    return seedWorkspaceCodeReviewContinuationIfIdleImpl(this, input);
+    options: WorkItemClaimOccupancyReadOptions = {},
+  ): Promise<{ seeded: boolean; reason?: "active-continuation" | "workflow-selection-changed" | "task-state-changed"; workItemId?: string; retiredUnclaimedCount?: number }> {
+    return seedWorkspaceCodeReviewContinuationIfIdleImpl(this, input, options);
   }
-  async seedStrandedPlanReviewContinuation(input: WorkflowWorkItemUpsertInput & { kind: "task" }, options: { retirePredecessorId?: string } = {}): Promise<{ seeded: boolean; reason?: "active-continuation" | "plan-review-passed"; workItemId?: string }> {
+  async seedStrandedPlanReviewContinuation(input: WorkflowWorkItemUpsertInput & { kind: "task" }, options: { retirePredecessorId?: string } & WorkItemClaimOccupancyReadOptions = {}): Promise<{ seeded: boolean; reason?: "active-continuation" | "plan-review-passed"; workItemId?: string; retiredUnclaimedCount?: number }> {
     return seedStrandedPlanReviewContinuationImpl(this, input, options);
   }
   async transitionWorkflowWorkItem( id: string, state: WorkflowWorkItemState, patch: WorkflowWorkItemTransitionPatch = {}, tx?: import("./postgres/data-layer.js").DbTransaction, ): Promise<WorkflowWorkItem> {
@@ -3868,9 +3871,13 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
    * question the hold/release sweep needs to put armed cards inside its budget. Deliberately NOT a
    * narrower `listWorkflowWorkItemsForTasks`: this returns no rows at all, because row hydration is the
    * cost the sweep cannot afford per candidate. See the impl for the predicate and the empty-set degrade.
+   *
+   * FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6): `claimLiveness` is opt-in and
+   * additive — absent, armed membership stays exactly the ACTIVE-vocabulary answer of today; present, a
+   * `running` row whose lease provably cannot be defending it no longer arms its card.
    */
-  async listActiveTaskContinuationTaskIds(taskIds: readonly string[]): Promise<Set<string>> {
-    return listActiveTaskContinuationTaskIdsImpl(this, taskIds);
+  async listActiveTaskContinuationTaskIds(taskIds: readonly string[], options: WorkItemClaimOccupancyReadOptions = {}): Promise<Set<string>> {
+    return listActiveTaskContinuationTaskIdsImpl(this, taskIds, options);
   }
 
   /**
@@ -3887,6 +3894,24 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
   }
   async acquireWorkflowWorkItemLease( id: string, leaseOwner: string, opts: { leaseDurationMs: number; now?: string }, ): Promise<WorkflowWorkItem | null> {
     return acquireWorkflowWorkItemLeaseImpl(this, id, leaseOwner, opts);
+  }
+  /*
+  FNXC:WorkItemClaimLease 2026-11-26-09:31 (RUFU-1222):
+  The three halves of the claim-lease contract, on the one authority that owns the table: a live holder
+  EXTENDS (`renewWorkItemClaimLeases`), the reconciliation enumerates what can no longer be defended
+  (`listLapsedWorkItemClaims`), and a verified verdict RETIRES a claim under a compare-and-set on the
+  exact lease it verified (`retireLapsedWorkItemClaim`). All three are guarded on `state = 'running'`, so
+  renewal cannot resurrect a retired claim and retirement cannot stomp a renewed one — whichever lane
+  wrote first, the other writes nothing.
+  */
+  async renewWorkItemClaimLeases( taskId: string, leaseOwner: string, opts: { leaseDurationMs: number; now?: string }, ): Promise<{ renewed: number; leaseExpiresAt: string }> {
+    return renewWorkItemClaimLeasesImpl(this, { taskId, leaseOwner, leaseDurationMs: opts.leaseDurationMs, now: opts.now });
+  }
+  async listLapsedWorkItemClaims( filter: WorkItemClaimLapsedFilter = {} ): Promise<WorkflowWorkItem[]> {
+    return listLapsedWorkItemClaimsImpl(this, filter);
+  }
+  async retireLapsedWorkItemClaim( input: { itemId: string; expectedLeaseOwner: string | null; expectedLeaseExpiresAt: string | null; lastError: string; at?: string }, ): Promise<WorkflowWorkItem | null> {
+    return retireLapsedWorkItemClaimImpl(this, input);
   }
   async setCompletionHandoffAcceptedMarker( taskId: string, opts: { source: string; acceptedAt?: string }, ): Promise<CompletionHandoffMarker> {
     return setCompletionHandoffAcceptedMarkerImpl(this, taskId, opts);

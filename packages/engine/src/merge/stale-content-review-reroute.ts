@@ -18,6 +18,8 @@ import {
   type TaskStore,
   type WorkflowIrNode,
 } from "@fusion/core";
+/* FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6): the one occupancy-window bag every claim read receives, so this seed lane cannot grow a private opinion about a lease. */
+import { workItemClaimOccupancyWindows } from "../workflows/claim-liveness.js";
 /*
 FNXC:StaleContentParkRecovery 2026-10-09-21:02 (RUFU-343):
 An earlier note here claimed importing the canonical engine-park predicate would be "a real
@@ -115,7 +117,9 @@ export async function rerouteSingularStaleContentToReview(
     sourceColumn: task.column,
     targetColumn: node.column ?? task.column,
     irHash: computeWorkflowIrPin(ir, node.id).irHash,
-  });
+    // FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6): lease-aware idleness — a
+    // proven-dead lease stops refusing this reroute and is retired by the seed in its own transaction.
+  }, { claimLiveness: workItemClaimOccupancyWindows() });
   return result.seeded
     ? { rerouted: true, reason: "seeded", nodeId: node.id, workflowStepId: node.id }
     : { rerouted: false, reason: "active-continuation", nodeId: node.id, workflowStepId: node.id };

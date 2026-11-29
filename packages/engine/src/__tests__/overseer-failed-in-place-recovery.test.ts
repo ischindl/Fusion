@@ -1,3 +1,4 @@
+import { leaseAwareClaimOccupancy } from "./claim-occupancy-test-helpers.js";
 import { describe, expect, it, vi } from "vitest";
 import type { Task } from "@fusion/core";
 import { ProjectEngine } from "../project-engine.js";
@@ -83,7 +84,7 @@ describe("overseer contained failed execution recovery", () => {
       expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(expect.objectContaining({
         taskId: task.id, nodeId: "steps", sourceColumn: column, targetColumn: column,
         expectedTaskUpdatedAt: "before", state: "runnable",
-      }));
+      }), leaseAwareClaimOccupancy);
       expect(await handlers.retryStep(original, {
         watchedStage: "executor", reason: "failed", attemptCount: 0, attemptLimit: 3, sourceLinks: [],
       })).toBe(false);

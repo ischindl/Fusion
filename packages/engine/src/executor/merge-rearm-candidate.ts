@@ -32,6 +32,8 @@ import {
   type WorkflowWorkItem,
 } from "@fusion/core";
 import { FILE_SCOPE_HOLD_REASON_PREFIX } from "../workflows/stranded-continuation-reclaim.js";
+/* FNXC:WorkItemClaimLease 2026-11-26-09:31 (RUFU-1222): a `running` row defends itself only through a renewed lease. */
+import { classifyWorkItemClaimLiveness } from "../workflows/claim-liveness.js";
 
 /**
  * The node classes that are NOT this seam's because another named owner already re-drives them. A
@@ -93,8 +95,19 @@ export type CandidateReason =
   | "not-review-lane"
   /** An ACTIVE continuation already owns the card; whoever armed it owns its re-entry. */
   | "active-work-exists"
-  /** A `running` row exists, or a caller-proven live session owns the card. */
+  /** A `running` row whose LEASE is still defending it, or a caller-proven live session, owns the card. */
   | "live-session"
+  /*
+  FNXC:WorkItemClaimLease 2026-11-26-09:31 (RUFU-1222):
+  The half of `live-session` that was invisible, and the reason the fleet could not be answered from the
+  ledger: a `running` row whose `lease_expires_at` had already passed (119 of 150 such rows measured
+  2026-11-25 18:58Z, worst 70 days past) held this seam exactly as firmly as a defended claim while no
+  process could possibly be holding it. Kept DISTINGUISHED from `live-session` because the remedy differs
+  in kind: a live claim is waited out, a lapsed claim is resolved by `reconcile-expired-work-item-claims`,
+  which verifies it against reality and answers with one of three verdicts. Collapsing the two would make
+  the standing wedge indistinguishable from ordinary in-flight work — which is the defect.
+  */
+  | "stale-claim"
   /** No `failed` row exists at all — there is nothing here to re-enter. */
   | "no-failed-merge-item"
   /** The newest failed row sits on a gate or the step frontier; another seam owns it. */
@@ -124,6 +137,8 @@ export function resolveInertMergeReentryCandidate(input: {
   workItems: readonly WorkflowWorkItem[];
   irMergeNodeIds: ReadonlySet<string>;
   reviewColumns: ReadonlySet<string>;
+  /** Epoch ms for the lease verdict; defaults to `Date.now()` and is injected by every production caller. */
+  nowMs?: number;
 }): InertMergeCandidate {
   const none = (reason: CandidateReason): InertMergeCandidate => ({ eligible: false, failedRow: null, mergeNodeId: null, reason });
 
@@ -131,7 +146,7 @@ export function resolveInertMergeReentryCandidate(input: {
 
   const taskRows = input.workItems.filter((row) => row.kind === "task");
   const active = taskRows.filter((row) => (ACTIVE_WORKFLOW_WORK_ITEM_STATES as readonly string[]).includes(row.state));
-  if (active.length > 0) return none(activeHoldReason(active));
+  if (active.length > 0) return none(activeHoldReason(active, input.nowMs));
 
   // Newest wins: a card may legitimately hold several historical failed rows after earlier attempts, and
   // only the most recent says where its graph stopped. Multiple candidates therefore still yield ONE
@@ -152,9 +167,20 @@ export function resolveInertMergeReentryCandidate(input: {
  * Name the owner of an ACTIVE row instead of reporting a bare "something is active". Each branch maps to
  * a seam that already releases this exact reason string, which is what makes the refusal a hand-off
  * rather than a dead end — this seam never hides a row from its due-gated releaser.
+ *
+ * FNXC:WorkItemClaimLease 2026-11-26-09:31 (RUFU-1222):
+ * `running` is tested through the shared claim classifier, never as a bare state read. A defended claim is
+ * a live session; an expired or never-issued one is `stale-claim`, whose named owner is the reconciliation
+ * sweep. Ordering is deliberate: a defended claim wins over any hold reason on sibling rows, because the
+ * card is genuinely in flight.
  */
-function activeHoldReason(active: readonly WorkflowWorkItem[]): CandidateReason {
-  if (active.some((row) => row.state === "running")) return "live-session";
+function activeHoldReason(active: readonly WorkflowWorkItem[], nowMs?: number): CandidateReason {
+  const running = active.filter((row) => row.state === "running");
+  if (running.length > 0) {
+    return running.every((row) => classifyWorkItemClaimLiveness(row, { now: nowMs }) !== "live")
+      ? "stale-claim"
+      : "live-session";
+  }
   const reasons = active.map((row) => (row.blockedReason ?? "").trim()).filter(Boolean);
   if (reasons.some((reason) => reason.startsWith(HUMAN_MERGE_APPROVAL_HOLD_MARKER))) return "human-merge-hold";
   if (reasons.some((reason) => reason.startsWith(FILE_SCOPE_HOLD_REASON_PREFIX))) return "lease-held-by-other";

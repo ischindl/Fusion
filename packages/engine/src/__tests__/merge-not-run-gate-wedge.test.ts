@@ -1,3 +1,4 @@
+import { leaseAwareClaimOccupancy } from "./claim-occupancy-test-helpers.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import {
@@ -298,7 +299,7 @@ describe("not-run gate retry-rejection wedge (RUFU-225 shape)", () => {
 
     expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(expect.objectContaining({
       taskId: task.id, nodeId: "code-review", state: "runnable", sourceColumn: "in-review",
-    }));
+    }), leaseAwareClaimOccupancy);
     expect(task.status).toBeNull();
     expect(task.error).toBeNull();
     expect(task.mergeRetries).toBe(0);
@@ -339,7 +340,7 @@ describe("not-run gate retry-rejection wedge (RUFU-225 shape)", () => {
     // Exhaustion of the MERGE retry budget does not exhaust the repair's own budget.
     expect(exhausted.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(expect.objectContaining({
       taskId: "RUFU-225FIX", nodeId: "code-review",
-    }));
+    }), leaseAwareClaimOccupancy);
   });
 
   it("names the wedge so the operator is alerted rather than silently withheld", () => {

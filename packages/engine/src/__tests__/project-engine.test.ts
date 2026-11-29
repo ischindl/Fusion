@@ -1,3 +1,4 @@
+import { leaseAwareClaimOccupancy } from "./claim-occupancy-test-helpers.js";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fusionCore from "@fusion/core";
 import { listRecall, type RecallCaptureWriterWithTestDrain, type Task } from "@fusion/core";
@@ -2067,7 +2068,7 @@ describe("ProjectEngine workspace merge dispatch hardening (Phase C review)", ()
       taskId: "FN-WSH",
       nodeId: "code-review",
       kind: "task",
-    }));
+    }), leaseAwareClaimOccupancy);
     expect(mockStore.store.updateTask).toHaveBeenCalledWith("FN-WSH", {
       status: "workspace-review-required",
       error: null,

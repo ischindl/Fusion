@@ -336,7 +336,7 @@ describe("artifact retraction wiring (no PostgreSQL backend required)", () => {
     FNXC:PlanReviewReplanCap 2026-11-28-10:12 (RUFU-850 AC2): bumped for 0099, the drop of
     `tasks.plan_review_replan_count`. Nothing about 0097 above changes.
     */
-    expect(SCHEMA_BASELINE_VERSION).toBe("0099");
+    expect(SCHEMA_BASELINE_VERSION).toBe("0100");
   });
 
   it("maps every column the migration adds, in BOTH row mappers, so a tombstone can never read as live", () => {

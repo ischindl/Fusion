@@ -105,6 +105,15 @@ export interface ReviewerRunRow {
    */
   invalidatedAt: string | null;
   /**
+   * FNXC:WorkItemClaimLease 2026-11-26-10:50 (RUFU-1222): WHO opened the attempt and until WHEN it is
+   * defended. `null` on every row written before migration 0100 — those rows are UNATTRIBUTED, which the
+   * reconciliation lane classifies by the same proofs as before rather than invalidating. Optional so row
+   * fixtures written before this field existed stay comparable.
+   */
+  claimRunId?: string | null;
+  leaseOwner?: string | null;
+  leaseExpiresAt?: string | null;
+  /**
    * Why a terminal attempt ended, when it recorded one. Optional and `undefined` (not `[]`) when the row
    * carries none, so the row shape stays comparable against fixtures written before this field existed.
    *
@@ -132,6 +141,16 @@ export interface OpenReviewerRunInput {
   reworkRound: number;
   /** ISO-8601 review start time; recorded even if the attempt never finishes. */
   at: string;
+  /**
+   * FNXC:WorkItemClaimLease 2026-11-26-10:50 (RUFU-1222): the claiming run, when the caller has one. This
+   * is the minimum attribution the ledger was missing: without it a `running` row cannot be connected to
+   * any session, and a lane that cannot attribute a run can only wait for it forever.
+   */
+  claimRunId?: string | null;
+  /** Defaults to `reviewerAgentId` (the lane the review was routed to) when the caller names no holder. */
+  leaseOwner?: string | null;
+  /** Defaults to `at + REVIEWER_RUN_CLAIM_LEASE_MS`. */
+  leaseExpiresAt?: string | null;
 }
 
 /**
@@ -147,12 +166,23 @@ export async function openReviewerRunInTransaction(
   input: OpenReviewerRunInput,
 ): Promise<{ created: boolean; id: string | null }> {
   const id = `revrun_${input.taskId}_r${input.reworkRound}_${input.at}`;
+  /*
+  FNXC:WorkItemClaimLease 2026-11-26-10:50 (RUFU-1222): every claim writes its owner AND its expiry, at
+  the moment it is authored. Both default rather than staying NULL, because the failure this removes was
+  precisely an open attempt with nothing on it to ask about: an attempt with no named holder and no
+  defended window reads to every consumer as "someone is reviewing" forever.
+  */
+  const leaseOwner = input.leaseOwner ?? input.reviewerAgentId;
+  const leaseExpiresAt = input.leaseExpiresAt
+    ?? new Date(Date.parse(input.at) + REVIEWER_RUN_CLAIM_LEASE_MS).toISOString();
   const rows = await tx.execute(sql`
     INSERT INTO project.task_reviewer_runs
-      (project_id, id, task_id, board_id, status, rework_round, reviewer_agent_id, started_at, created_at, updated_at)
+      (project_id, id, task_id, board_id, status, rework_round, reviewer_agent_id, started_at, created_at, updated_at,
+       claim_run_id, lease_owner, lease_expires_at)
     VALUES
       (${input.projectId}, ${id}, ${input.taskId}, ${input.boardId}, 'running', ${input.reworkRound},
-       ${input.reviewerAgentId}, ${input.at}, ${input.at}, ${input.at})
+       ${input.reviewerAgentId}, ${input.at}, ${input.at}, ${input.at},
+       ${input.claimRunId ?? null}, ${leaseOwner}, ${leaseExpiresAt})
     ON CONFLICT (project_id, task_id) WHERE invalidated_at IS NULL AND completed_at IS NULL DO NOTHING
     RETURNING id
   `) as unknown as Array<{ id: string }>;
@@ -182,10 +212,17 @@ export async function completeReviewerRunInTransaction(
   invalidated attempt — rewriting review history from a straggling callback. `false` means the row
   had already left the running state; callers treat it as an already-settled attempt, not an error.
   */
+  /*
+  FNXC:WorkItemClaimLease 2026-11-26-10:50 (RUFU-1222): a settled attempt defends nothing, so its lease
+  window is DROPPED by the same statement that settles it, while lease_owner and claim_run_id stay — who
+  performed the attempt is history the ledger keeps, and what must stop asserting liveness is the window.
+  (The prose lives outside the sql template because a backtick inside it would close the template.)
+  */
   const rows = await tx.execute(sql`
     UPDATE project.task_reviewer_runs
        SET status = ${input.status},
            completed_at = ${input.at},
+           lease_expires_at = NULL,
            updated_at = ${input.at},
            summary = COALESCE(${input.summary ?? null}, summary),
            failure_reasons = COALESCE(${input.failureReasons ? JSON.stringify(input.failureReasons) : null}, failure_reasons)
@@ -333,10 +370,13 @@ export async function invalidateReviewerRunsInTransaction(
   tx: DbTransaction,
   input: { projectId: string; taskId: string; at: string; reason?: string },
 ): Promise<number> {
+  /* FNXC:WorkItemClaimLease 2026-11-26-10:50 (RUFU-1222): supersession ends the defended window too —
+     an invalidated attempt keeps its attribution as history and stops asserting that anyone is in it.
+     Both write paths below (the no-reason bulk UPDATE and the per-row reason merge) clear the lease. */
   if (!input.reason) {
     const rows = await tx.execute(sql`
       UPDATE project.task_reviewer_runs
-         SET invalidated_at = ${input.at}, updated_at = ${input.at}
+         SET invalidated_at = ${input.at}, lease_expires_at = NULL, updated_at = ${input.at}
        WHERE project_id = ${input.projectId} AND task_id = ${input.taskId} AND invalidated_at IS NULL
       RETURNING id
     `) as unknown as Array<{ id: string }>;
@@ -354,7 +394,7 @@ export async function invalidateReviewerRunsInTransaction(
     const merged = mergeFailureReasons(row.failure_reasons, input.reason);
     const updated = await tx.execute(sql`
       UPDATE project.task_reviewer_runs
-         SET invalidated_at = ${input.at}, updated_at = ${input.at}, failure_reasons = ${JSON.stringify(merged)}
+         SET invalidated_at = ${input.at}, lease_expires_at = NULL, updated_at = ${input.at}, failure_reasons = ${JSON.stringify(merged)}
        WHERE id = ${row.id} AND invalidated_at IS NULL
       RETURNING id
     `) as unknown as Array<{ id: string }>;
@@ -378,7 +418,8 @@ export async function findLiveReviewerRun(
   input: { projectId: string; taskId: string },
 ): Promise<ReviewerRunRow | null> {
   const rows = await tx.execute(sql`
-    SELECT id, task_id, reviewer_agent_id, status, rework_round, started_at, completed_at, invalidated_at, failure_reasons
+    SELECT id, task_id, reviewer_agent_id, status, rework_round, started_at, completed_at, invalidated_at, failure_reasons,
+           claim_run_id, lease_owner, lease_expires_at
       FROM project.task_reviewer_runs
      WHERE project_id = ${input.projectId} AND task_id = ${input.taskId}
        AND invalidated_at IS NULL AND completed_at IS NULL
@@ -398,7 +439,8 @@ export async function listReviewerRuns(
   input: { projectId: string; taskId: string },
 ): Promise<ReviewerRunRow[]> {
   const rows = await tx.execute(sql`
-    SELECT id, task_id, reviewer_agent_id, status, rework_round, started_at, completed_at, invalidated_at, failure_reasons
+    SELECT id, task_id, reviewer_agent_id, status, rework_round, started_at, completed_at, invalidated_at, failure_reasons,
+           claim_run_id, lease_owner, lease_expires_at
       FROM project.task_reviewer_runs
      WHERE project_id = ${input.projectId} AND task_id = ${input.taskId}
      ORDER BY started_at, id
@@ -422,6 +464,22 @@ query never asserts death). It returns candidates, never closes anything.
 */
 export const REVIEWER_RUN_LIVENESS_FLOOR_MS = 30 * 60 * 1000;
 
+/*
+FNXC:WorkItemClaimLease 2026-11-26-10:50 (RUFU-1222):
+The attempt row's own claim lease, armed at open. It MIRRORS the liveness floor rather than inventing a
+second cadence, because the two must never disagree: a row whose lease is armed to anything SHORTER than
+the floor would be reaped by its own scan while the floor still calls it young, and one armed LONGER would
+carry an unexpired lease into a reap that already proved the holder dead. Importing the floor is what
+keeps them one fact.
+
+This lease is attribution plus the reap's floor made durable on the row; it is NOT a second authority to
+kill a live attempt. A review attempt has no independent heartbeat to renew from, so expiry alone closes
+nothing — the closer remains the proof of death (the caller's in-process liveness triple). What the column
+buys is that an attempt left behind by a dead process can be ANSWERED: `reconcile-stranded-reviewer-runs`
+reads it, names it, and refuses to close a row whose lease is still ahead of the clock.
+*/
+export const REVIEWER_RUN_CLAIM_LEASE_MS = REVIEWER_RUN_LIVENESS_FLOOR_MS;
+
 /**
  * Attempts that are still occupying a card's live slot after the liveness floor has passed.
  * `started_at` is TEXT ISO-8601, so the cutoff is compared as text like every other time window here.
@@ -443,7 +501,8 @@ export async function listStrandedLiveReviewerRunsInTransaction(
   input: { projectId: string; cutoff: string; limit: number },
 ): Promise<ReviewerRunRow[]> {
   const rows = await tx.execute(sql`
-    SELECT id, task_id, reviewer_agent_id, status, rework_round, started_at, completed_at, invalidated_at, failure_reasons
+    SELECT id, task_id, reviewer_agent_id, status, rework_round, started_at, completed_at, invalidated_at, failure_reasons,
+           claim_run_id, lease_owner, lease_expires_at
       FROM project.task_reviewer_runs
      WHERE project_id = ${input.projectId}
        AND status = 'running'
@@ -467,6 +526,9 @@ function reviewerRunRow(row: Record<string, unknown> | undefined): ReviewerRunRo
     startedAt: String(row.started_at),
     completedAt: row.completed_at == null ? null : String(row.completed_at),
     invalidatedAt: row.invalidated_at == null ? null : String(row.invalidated_at),
+    claimRunId: row.claim_run_id == null ? null : String(row.claim_run_id),
+    leaseOwner: row.lease_owner == null ? null : String(row.lease_owner),
+    leaseExpiresAt: row.lease_expires_at == null ? null : String(row.lease_expires_at),
     failureReasons: parseFailureReasons(row.failure_reasons),
   };
 }

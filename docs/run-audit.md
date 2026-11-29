@@ -1376,7 +1376,7 @@ Adding a new catalogued run-audit event requires updating **both** the typed cat
 
 ### Core barrel parity
 
-`@fusion/core` has two barrels: `packages/core/src/index.ts` (the package barrel) and `packages/core/src/index.gate.ts`, which the `engine-core` merge-gate vitest project aliases `@fusion/core` to and bundles into one file per run (FN-7667, to keep gate forks from transforming the whole graph). The gate barrel deliberately re-exports everything except a named list of modules the curated gate files never touch. That makes an unmirrored export a silent failure, not a build error: a module-scope import of a missing symbol binds `undefined` **inside `engine-core` only**, so a call site throws there and stays green everywhere else — including `pnpm typecheck`, `pnpm build`, and every other vitest project. Measured on RUFU-453: the drain hand-off `submitRunAuditToSinkWriter` was added to the package barrel only, the engine seam's synchronous hand-off threw, best-effort callers swallowed it, and 55 audits in `merger-merge-lifecycle.test.ts` vanished as `recordRunAuditEvent` called 0 times with no error naming the cause. Two defenses are in place: the seam treats an unresolvable hand-off helper as "write the row directly", so a barrel gap cannot silence telemetry, and `packages/core/src/__tests__/gate-barrel-run-audit-parity.test.ts` compares the two barrels' `run-audit/*` export lists directly. Mirror ordinary run-audit barrel additions into the gate barrel; if a module genuinely stays out of the gate closure, say why where the exclusion is recorded.
+`@fusion/core` has two barrels: `packages/core/src/index.ts` (the package barrel) and `packages/core/src/index.gate.ts`, which the `engine-core` merge-gate vitest project aliases `@fusion/core` to and bundles into one file per run (FN-7667, to keep gate forks from transforming the whole graph). The gate barrel deliberately re-exports everything except a named list of modules the curated gate files never touch. That makes an unmirrored export a silent failure, not a build error: a module-scope import of a missing symbol binds `undefined` **inside `engine-core` only**, so a call site throws there and stays green everywhere else — including `pnpm typecheck`, `pnpm build`, and every other vitest project. Measured on RUFU-453: the drain hand-off `submitRunAuditToSinkWriter` was added to the package barrel only, the engine seam's synchronous hand-off threw, best-effort callers swallowed it, and 55 audits in `merger-merge-lifecycle.test.ts` vanished as `recordRunAuditEvent` called 0 times with no error naming the cause. Two defenses are in place: the seam treats an unresolvable hand-off helper as "write the row directly", so a barrel gap cannot silence telemetry, and `packages/core/src/__tests__/gate-barrel-run-audit-parity.test.ts` compares the two barrels' export lists directly for a **registry of module families** — `./run-audit/*` since RUFU-453, plus `./task-store/work-item-claim-liveness.js` since RUFU-1222, the second time this exact gap reached review with `tsc`, lint, build and every scoped suite green. A module joins that registry when engine gate-lane production code imports its exports by name. It stays family-scoped rather than whole-barrel on purpose: measured 2026-11-28T11:19Z through the guard's own scan, `index.ts` re-exports 426 module specifiers over 4,276 names against the gate barrel's 337 over 3,384, so 92 specifiers and 948 names are legitimately absent because those modules sit outside the curated gate closure — a general assertion would be red on arrival with hundreds of entries and would get switched off. Mirror ordinary additions to a registered family into the gate barrel; if a module genuinely stays out of the gate closure, say why where the exclusion is recorded.
 
 ### Emit-seam policy
 
@@ -2892,8 +2892,10 @@ withheld row is the refusal verdict from the closed `MergeRarmVerdict` vocabular
 `packages/engine/src/executor/merge-rearm.ts` — `not-review-lane`, `active-work-exists`, `live-session`,
 `no-failed-merge-item`, `failure-belongs-to-gate`, `gate-not-approved`, `merge-blocker-present`,
 `human-merge-hold`, `auto-merge-withheld`, `already-landed`, `no-own-work`, `lease-held-by-other`,
-`workspace-owned-elsewhere`, `suppressed-paused`, `too-young`, `sentinel-already-parked` (and `eligible`,
-which appears only on the granting row) — so one query answers "why is this card still inert" instead of
+`workspace-owned-elsewhere`, `suppressed-paused`, `too-young`, `sentinel-already-parked`, and — since
+RUFU-1222 — `stale-claim` (and `eligible`, which appears only on the granting row). `stale-claim` is the
+half of `live-session` that used to be invisible: a `running` row whose lease expired without renewal,
+whose owner is `reconcile-expired-work-item-claims` below and not this sweep — so one query answers "why is this card still inert" instead of
 requiring the engine log. The `-no-action` row is memoised per `(card, code)` on the manager the way RUFU-356
 memoises its own: a sustained refusal stays countable without re-announcing every pass, while a card that
 starts refusing for a NEW reason still announces itself. A lost race is neither — it emits no row, because
@@ -2932,3 +2934,85 @@ WHERE mutation_type IN ('task:reconcile-inert-merge-node', 'task:reconcile-inert
 GROUP BY 1, 2
 ORDER BY 3 DESC;
 ```
+
+### The claim nobody was renewing (RUFU-1222)
+
+`workflow_work_items` recorded WHO held a claim and UNTIL WHEN, and nothing read the second half. Measured
+2026-11-25 18:58Z: of 150 `state='running'` rows, **119 carried a `lease_expires_at` that had already
+passed** (worst 70 days), while the 4 claims held by live executor sessions carried **no expiry at all**.
+Every recovery lane asks a liveness question and refuses on any positive leg — the auto-merge sweep
+(`Auto-merge sweep holding RUFU-981: live-session (graph owns the merge decision)`), the review dispatch
+reap (`withheld reason=live-in-process-session`), FN-8492's orphaned-pending pass — so 119 false claims
+smothered the 4 real ones and the fleet recorded `moves/30m=0` that no ledger query could explain.
+
+`reconcile-expired-work-item-claims` (`packages/engine/src/self-healing/expired-claim-reconciliation.ts`,
+registered in startup recovery AND maintenance batch 1) owns the answer. The lease selects WHO gets
+verified; the verdict comes from reality — `inspectLaneLegLocal` for the leg (RUFU-425), `createUnmergedCommit-
+Probe` for delivery, and the recorded `workflowStepResults` row for a verdict. Verification never reads the
+table it is deciding, which is what would make this loop circular. Exactly three dispositions exist:
+
+- **proven nothing left behind** → the claim is retired by compare-and-set on the exact lease that was
+  verified, landing `failed` with the deciding proof in `last_error`;
+- **undelivered work proven to exist** → retired the same way, and `failed` is precisely the state the
+  owning lane's releaser consumes (`execution-rearm` RUFU-308, `merge-rearm` RUFU-834, the review re-seed
+  seams each refuse a `running` row), so retiring IS the hand-off and no lane state is invented;
+- **not provable** → a named park (`externalBlock.code = WORK_ITEM_CLAIM_PROOF_UNAVAILABLE`) plus one
+  Mailbox notice per card per window. Silence was the defect.
+
+One row per resolution: `task:work-item-claim-reconciled`. Metadata is ids/counts/fixed enums only —
+`{ taskId, workItemId, nodeId, leaseOutcome, leaseStalenessMs, proof, outcome, source }`. `proof` comes from
+the closed set `delivery-contained | gate-verdict-recorded | lane-leg-clean | unmerged-branch-work |
+proof-unavailable`; `outcome` from `retired-clean | retired-requeued | parked | already-parked |
+live-session | lease-renewed | already-settled | candidate-gate | measurement-failed`; `leaseOutcome` is the
+classifier's `live | lapsed | unattributed` (or `unattributed` for a claim that never carried an expiry,
+whose `leaseStalenessMs` is then `null` — never a zero). The refusal sentence lives on the card's History
+line and the Mailbox notice; no leg path, branch name, or git output enters the row. Like RUFU-834's four
+rows it is deliberately outside the curated delivery-pipeline catalogue that
+`run-audit-catalogue.test.ts` locks table-for-table, and it goes through the FN-9175 bounded seam.
+
+Forbidden by construction, and where each lives: no pid appears anywhere in the module (pid reuse would be
+a false death); `unknown` is never `absent` — `borrowed-toplevel`, `unmeasurable`, a `null` probe, and an
+unreadable verdict all park; a git fact is never even TAKEN at a leg that is not the card's own checkout;
+and a named branch whose probe could not run is never read as zero commits, so delivered work is never
+re-dispatched and undelivered work is never closed.
+
+```sql
+-- Was the fleet's stall the false-claim kind, and what decided each claim?
+SELECT metadata->>'proof', metadata->>'outcome', count(*), max(created_at)
+FROM run_audit_events
+WHERE mutation_type = 'task:work-item-claim-reconciled'
+GROUP BY 1, 2 ORDER BY 3 DESC;
+```
+
+`task_reviewer_runs` carried the same disease with no attribution at all — no owner, no lease, no claiming
+run id — which is why 15 `running` attempts older than six hours could not be answered. Migration 0100 adds
+`claim_run_id`, `lease_owner`, and `lease_expires_at` (TEXT, like this table's other time columns);
+`openReviewerRun` arms them, and completion or supersession DROPS the window while keeping the attribution.
+`reconcile-stranded-reviewer-runs` gained the durable leg: a row whose lease is still ahead of the clock is
+reported `lease-defended` and left alone, because the in-process triple cannot see a review owned by
+another engine instance. Its existing row grew `leaseOwner`, `claimRunId`, `leaseStalenessMs`, and
+`leaseUnattributed` (ids, one age, one boolean) and the `outcome` vocabulary gained `lease-defended`. Rows
+written before the migration read as unattributed and are classified by the same proof of death as before —
+the DDL invalidates nothing.
+
+**The same row, read at the other moment (clause 6, 2026-11-28).** The pair above records what a dead claim
+WAS decided to be; it is written by a sweep, and a sweep runs on a cadence. The measurement that motivated
+the addendum is from the rows around it, re-read 2026-11-28T07:23Z against the live board: **135 `running`
+claims whose lease had already lapsed and 28 more with no expiry whose row clock was older than the
+90-minute floor, against 2 live claims and 6 fresh claims with no expiry written** — 121 of those dead
+claims sitting on cards still in `todo`. The declination side is `task:reconcile-unclaimed-graph-work-no-action`
+(541 rows of `withheld / owned-elsewhere / owner=hold-release-sweep` in two days) and
+`task:hold-release-starved` (`unevaluatedCount` 372 today, 999 yesterday), with
+`scheduler:pass-stalled` reporting `inFlightMs` 606000 against the 600000 guard. The armed partition of a
+release pass is ordered before any of that is decided, so a dead claim cost an admission slot long before
+any sweep could name it dead.
+
+Clause 6 adds **no event and no metadata key**: it arms the claim read with the same lease decision, so the
+rows above keep meaning the same thing, and the `task:hold-release-starved` / `task:planning-window-outcome`
+rows are what a falling `unevaluatedCount` would show up in. Two honesty bounds on this paragraph, both
+measured rather than assumed. `dispatchedCount` is 0 on every day of the retained window, and today's
+`task:planning-window-outcome` rows are `pausedSkipCount`-dominant (89 of 90 passes) with
+`claimRefusedCount` = 0 (it was 543 on 2026-11-23) — so this change is NOT credited with throughput relief
+on this board, and the sentence "the fleet dispatched nothing because of dead claims" is unsupported by the
+rows. And `task:work-item-claim-reconciled` has **zero** rows here: the reconciliation half of this card has
+never been deployed, so the sweep-side numbers above stay the pre-change picture until a merge.

@@ -11,11 +11,52 @@ import { emitBoundedRunAudit } from "../run-audit/emit-bounded-run-audit.js";
 import {TaskStore} from "../store.js";
 import * as schema from "../postgres/schema/index.js";
 import {and, eq, inArray, isNull, like, lt, or} from "drizzle-orm";
-import type {WorkflowWorkItem, WorkflowWorkItemState, WorkflowWorkItemTransitionPatch, WorkflowWorkItemUpsertInput} from "../types.js";
+// FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6): the occupancy-read option threading
+// for the two conditional seeds; the decision itself lives in `task-store/work-item-claim-liveness.ts`.
+import type {WorkflowWorkItem, WorkflowWorkItemState, WorkflowWorkItemTransitionPatch, WorkflowWorkItemUpsertInput, WorkItemClaimOccupancyReadOptions} from "../types.js";
 import "../builtin-traits.js";
 import {__setTaskActivityLogLimitsForTesting} from "../task-store/comments.js";
 import {replaceActiveTaskWorkflowContinuation as replaceActiveTaskWorkflowContinuationAsync, seedStrandedPlanReviewContinuation as seedStrandedPlanReviewContinuationAsync, seedWorkspaceCodeReviewContinuationIfIdle as seedWorkspaceCodeReviewContinuationIfIdleAsync, upsertWorkflowWorkItem as upsertWorkflowWorkItemAsync, transitionWorkflowWorkItem as transitionWorkflowWorkItemAsync, getWorkflowWorkItem as getWorkflowWorkItemAsync, withTaskWorkflowSerialization} from "../task-store/async/async-workflow-workitems.js";
 import { projectScopeFor, type DbTransaction } from "../postgres/data-layer.js";
+/*
+FNXC:WorkItemClaimLease 2026-11-26-09:31 (RUFU-1222):
+Claim-lease renewal, lapsed-claim enumeration, and the CAS retirement are store seams (see the FNXC note
+in `async-workflow-workitems.ts`). They are exposed here so the TaskStore facade and the engine's
+recovery lanes share one lease authority instead of each hand-rolling an UPDATE on `lease_expires_at`.
+*/
+import {
+  renewWorkItemClaimLeases as renewWorkItemClaimLeasesAsync,
+  listLapsedWorkItemClaims as listLapsedWorkItemClaimsAsync,
+  retireLapsedWorkItemClaim as retireLapsedWorkItemClaimAsync,
+  type WorkItemClaimLapsedFilter,
+} from "../task-store/async/async-workflow-workitems.js";
+
+export async function renewWorkItemClaimLeasesImpl(
+  store: TaskStore,
+  input: { taskId: string; leaseOwner: string; leaseDurationMs: number; now?: string },
+): Promise<{ renewed: number; leaseExpiresAt: string }> {
+  return renewWorkItemClaimLeasesAsync(store.asyncLayer!, input);
+}
+
+export async function listLapsedWorkItemClaimsImpl(
+  store: TaskStore,
+  filter: WorkItemClaimLapsedFilter = {},
+): Promise<WorkflowWorkItem[]> {
+  return listLapsedWorkItemClaimsAsync(store.asyncLayer!, filter);
+}
+
+export async function retireLapsedWorkItemClaimImpl(
+  store: TaskStore,
+  input: {
+    itemId: string;
+    expectedLeaseOwner: string | null;
+    expectedLeaseExpiresAt: string | null;
+    lastError: string;
+    at?: string;
+  },
+): Promise<WorkflowWorkItem | null> {
+  return retireLapsedWorkItemClaimAsync(store.asyncLayer!, input);
+}
 
 export async function upsertWorkflowWorkItemImpl(store: TaskStore, input: WorkflowWorkItemUpsertInput, tx?: DbTransaction): Promise<WorkflowWorkItem> {
     return upsertWorkflowWorkItemAsync(store.asyncLayer!, input, tx);
@@ -35,11 +76,12 @@ export async function seedWorkspaceCodeReviewContinuationIfIdleImpl(
     expectedWorkflowSelection?: { workflowId: string; stepIds: string[] } | null;
     expectedTaskUpdatedAt?: string;
   },
-): Promise<{ seeded: boolean; reason?: "active-continuation" | "workflow-selection-changed" | "task-state-changed"; workItemId?: string }> {
-  return seedWorkspaceCodeReviewContinuationIfIdleAsync(store.asyncLayer!, input);
+  options: WorkItemClaimOccupancyReadOptions = {},
+): Promise<{ seeded: boolean; reason?: "active-continuation" | "workflow-selection-changed" | "task-state-changed"; workItemId?: string; retiredUnclaimedCount?: number }> {
+  return seedWorkspaceCodeReviewContinuationIfIdleAsync(store.asyncLayer!, input, options);
 }
 
-export async function seedStrandedPlanReviewContinuationImpl(store: TaskStore, input: WorkflowWorkItemUpsertInput & { kind: "task" }, options: { retirePredecessorId?: string } = {}): Promise<{ seeded: boolean; reason?: "active-continuation" | "plan-review-passed"; workItemId?: string }> {
+export async function seedStrandedPlanReviewContinuationImpl(store: TaskStore, input: WorkflowWorkItemUpsertInput & { kind: "task" }, options: { retirePredecessorId?: string } & WorkItemClaimOccupancyReadOptions = {}): Promise<{ seeded: boolean; reason?: "active-continuation" | "plan-review-passed"; workItemId?: string; retiredUnclaimedCount?: number }> {
   /*
   FNXC:SqliteDualPathCleanup 2026-07-26-14:07:
   Stranded plan-review continuation seed is PostgreSQL-only (withTaskWorkflowSerialization). The SQLite transactionImmediate fallback is deleted.

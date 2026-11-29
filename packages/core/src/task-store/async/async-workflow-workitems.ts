@@ -42,6 +42,10 @@ import type {
 } from "../../types.js";
 import type { WorkflowWorkItemRow } from "../row-types.js";
 import { isPlanReviewSatisfied } from "../../planner/plan-approval.js";
+// FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6): the one claim-lapse decision an
+// occupancy read may consult. Windows arrive as parameters; core holds no lease policy.
+import type { WorkItemClaimLapseWindows, WorkItemClaimOccupancyReadOptions } from "../../types.js";
+import { isWorkItemClaimProvenNonLive, workItemClaimReadExclusionError } from "../work-item-claim-liveness.js";
 
 /**
  * FNXC:TaskStoreWorkflowWorkItems 2026-06-24-08:35:
@@ -405,6 +409,94 @@ export async function replaceActiveTaskWorkflowContinuation(
  * seed still mutates nothing — the checks run before the retirement.
  */
 /*
+FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6):
+The shared idle-check partition used by both conditional seeds. An ACTIVE-state row is one of three things:
+
+  - the caller's own named predecessor, which the handoff retires explicitly (`retirePredecessorId`);
+  - a `kind:'task'` claim whose lease provably cannot be defending it (`isWorkItemClaimProvenNonLive`),
+    which stops being a reason to refuse the install and is disposed of below, in THIS transaction;
+  - anything else, which still blocks the seed exactly as it did before this option existed.
+
+Why retirement is part of the exclusion and not optional: `idx_workflow_work_items_one_active_task_continuation`
+permits ONE active `kind:'task'` row per task, so installing a successor beside a still-`running` row would
+raise against the index rather than seed. Refusing on that is today's behaviour; excluding the dead row and
+leaving it `running` would turn an admission fix into a hard write failure. The retirement therefore reuses
+the decision class the file already owns — `transitionWorkflowWorkItem` inside the same task advisory lock,
+exactly as the `retirePredecessorId` block does — and goes to `failed`, never deletion: a lane that blocks on
+a missing result is satisfied by a delete, and `failed` keeps the merge door shut while leaving the row
+re-driveable by the lane that owns a failed claim.
+
+`failed` and not `succeeded`: this read proves the holder stopped defending the claim, nothing more. It is
+not a delivery verdict, and the `last_error` token says so (`claim-read-unclaimed:<read>`, distinct from the
+reconciler's `claim-reconciled:<proof>`, which names a verdict verified against reality).
+
+`kind` is part of the gate on purpose. A `kind:'merge'` row is not what the unique index partitions and the
+merge lane reads merge-row state directly, so a non-task row keeps blocking the seed: an exclusion that
+would have to disposition a row this seam has no authority over is a reason to refuse, not to widen.
+*/
+export const CLAIM_READ_SEED_STRANDED_PLAN_REVIEW = "seed-stranded-plan-review";
+export const CLAIM_READ_SEED_WORKSPACE_REVIEW = "seed-workspace-review-continuation";
+
+/** The narrow active-row projection both seeds read; enough to decide liveness and to retire the row. */
+interface ActiveClaimRow {
+  id: string;
+  kind: string;
+  state: string;
+  leaseOwner: string | null;
+  leaseExpiresAt: string | null;
+  updatedAt: string | null;
+  createdAt: string | null;
+}
+
+interface UnclaimedClaimRow {
+  id: string;
+  readId: string;
+}
+
+/** Exported for the locally-runnable partition guard (`__tests__/work-item-claim-occupancy-read.test.ts`):
+ * the seeds themselves are PostgreSQL-only, but which rows they refuse on must be provable without a DB. */
+export function partitionUnclaimedContinuations(
+  rows: readonly ActiveClaimRow[],
+  windows: WorkItemClaimLapseWindows | undefined,
+  readId: string,
+  namedPredecessorId?: string,
+): { blocking: Array<{ id: string }>; unclaimed: UnclaimedClaimRow[] } {
+  const blocking: Array<{ id: string }> = [];
+  const unclaimed: UnclaimedClaimRow[] = [];
+  for (const row of rows) {
+    if (namedPredecessorId && row.id === namedPredecessorId) continue;
+    if (row.kind === "task" && isWorkItemClaimProvenNonLive(row, windows)) {
+      unclaimed.push({ id: row.id, readId });
+      continue;
+    }
+    blocking.push({ id: row.id });
+  }
+  return { blocking, unclaimed };
+}
+
+/**
+ * Dispose of the rows the idle check excluded, inside the seed's own transaction and under the task
+ * advisory lock the seed already holds. Runs AFTER every bail check — a bailed seed must still mutate
+ * nothing, the same ordering `retirePredecessorId` was moved to for exactly that reason.
+ */
+async function retireUnclaimedContinuations(
+  layer: AsyncDataLayer,
+  tx: DbTransaction,
+  rows: readonly UnclaimedClaimRow[],
+): Promise<number> {
+  let retired = 0;
+  for (const row of rows) {
+    await transitionWorkflowWorkItem(layer, row.id, "failed", {
+      leaseOwner: null,
+      leaseExpiresAt: null,
+      lastError: workItemClaimReadExclusionError(row.readId),
+    }, tx);
+    retired += 1;
+  }
+  return retired;
+}
+
+/*
 FNXC:WorkspaceReviewReroute 2026-08-21-19:52:
 Workspace merge evidence can become stale after a completed review. The recovery owner must claim
 an idle graph atomically, rather than replacing a live continuation or relying on a later sweep.
@@ -416,7 +508,8 @@ export async function seedWorkspaceCodeReviewContinuationIfIdle(
     expectedWorkflowSelection?: { workflowId: string; stepIds: string[] } | null;
     expectedTaskUpdatedAt?: string;
   },
-): Promise<{ seeded: boolean; reason?: "active-continuation" | "workflow-selection-changed" | "task-state-changed"; workItemId?: string }> {
+  options: WorkItemClaimOccupancyReadOptions = {},
+): Promise<{ seeded: boolean; reason?: "active-continuation" | "workflow-selection-changed" | "task-state-changed"; workItemId?: string; retiredUnclaimedCount?: number }> {
   return layer.transactionImmediate(async (tx) => withTaskWorkflowSerialization(tx, layer.projectId, input.taskId, async () => {
     /*
     FNXC:PreMergeGateRecovery 2026-09-22-02:03:
@@ -460,22 +553,32 @@ export async function seedWorkspaceCodeReviewContinuationIfIdle(
       )).limit(1);
       if (!task || task.updatedAt !== input.expectedTaskUpdatedAt) return { seeded: false, reason: "task-state-changed" as const };
     }
-    const active = await tx.select({ id: schema.project.workflowWorkItems.id }).from(schema.project.workflowWorkItems).where(and(
+    const active = await tx.select({
+      id: schema.project.workflowWorkItems.id,
+      kind: schema.project.workflowWorkItems.kind,
+      state: schema.project.workflowWorkItems.state,
+      leaseOwner: schema.project.workflowWorkItems.leaseOwner,
+      leaseExpiresAt: schema.project.workflowWorkItems.leaseExpiresAt,
+      updatedAt: schema.project.workflowWorkItems.updatedAt,
+      createdAt: schema.project.workflowWorkItems.createdAt,
+    }).from(schema.project.workflowWorkItems).where(and(
       projectScopeFor(schema.project.workflowWorkItems.projectId, layer.projectId),
       eq(schema.project.workflowWorkItems.taskId, input.taskId),
       inArray(schema.project.workflowWorkItems.state, [...ACTIVE_WORKFLOW_WORK_ITEM_STATES]),
     ));
-    if (active.length > 0) return { seeded: false, reason: "active-continuation" as const };
+    const { blocking, unclaimed } = partitionUnclaimedContinuations(active, options.claimLiveness, CLAIM_READ_SEED_WORKSPACE_REVIEW);
+    if (blocking.length > 0) return { seeded: false, reason: "active-continuation" as const };
+    const retiredUnclaimedCount = await retireUnclaimedContinuations(layer, tx, unclaimed);
     const item = await upsertWorkflowWorkItem(layer, input, tx);
-    return { seeded: true, workItemId: item.id };
+    return { seeded: true, workItemId: item.id, retiredUnclaimedCount };
   }));
 }
 
 export async function seedStrandedPlanReviewContinuation(
   layer: AsyncDataLayer,
   input: WorkflowWorkItemUpsertInput & { kind: "task" },
-  options: { retirePredecessorId?: string } = {},
-): Promise<{ seeded: boolean; reason?: "active-continuation" | "plan-review-passed"; workItemId?: string }> {
+  options: { retirePredecessorId?: string } & WorkItemClaimOccupancyReadOptions = {},
+): Promise<{ seeded: boolean; reason?: "active-continuation" | "plan-review-passed"; workItemId?: string; retiredUnclaimedCount?: number }> {
   return layer.transactionImmediate(async (tx) => withTaskWorkflowSerialization(tx, layer.projectId, input.taskId, async () => {
     /*
     FNXC:PlanningHandoffAtomicity 2026-08-13-03:49:
@@ -501,14 +604,25 @@ export async function seedStrandedPlanReviewContinuation(
     // FN-8592's all-kinds idle check is project-partitioned as well as task
     // partitioned. Task ids can collide across embedded-PG projects, so a
     // different project's continuation or review result must not block repair.
-    const active = await tx.select({ id: schema.project.workflowWorkItems.id }).from(schema.project.workflowWorkItems).where(and(
+    const active = await tx.select({
+      id: schema.project.workflowWorkItems.id,
+      kind: schema.project.workflowWorkItems.kind,
+      state: schema.project.workflowWorkItems.state,
+      leaseOwner: schema.project.workflowWorkItems.leaseOwner,
+      leaseExpiresAt: schema.project.workflowWorkItems.leaseExpiresAt,
+      updatedAt: schema.project.workflowWorkItems.updatedAt,
+      createdAt: schema.project.workflowWorkItems.createdAt,
+    }).from(schema.project.workflowWorkItems).where(and(
       projectScopeFor(schema.project.workflowWorkItems.projectId, layer.projectId),
       eq(schema.project.workflowWorkItems.taskId, input.taskId),
       inArray(schema.project.workflowWorkItems.state, [...ACTIVE_WORKFLOW_WORK_ITEM_STATES]),
     ));
-    const blocking = options.retirePredecessorId
-      ? active.filter((row) => row.id !== options.retirePredecessorId)
-      : active;
+    const { blocking, unclaimed } = partitionUnclaimedContinuations(
+      active,
+      options.claimLiveness,
+      CLAIM_READ_SEED_STRANDED_PLAN_REVIEW,
+      options.retirePredecessorId,
+    );
     if (blocking.length > 0) return { seeded: false, reason: "active-continuation" as const };
     const taskRows = await tx.select({ workflowStepResults: schema.project.tasks.workflowStepResults }).from(schema.project.tasks).where(and(
       projectScopeFor(schema.project.tasks.projectId, layer.projectId),
@@ -527,8 +641,9 @@ export async function seedStrandedPlanReviewContinuation(
         await transitionWorkflowWorkItem(layer, pred.id, "succeeded", { leaseOwner: null, leaseExpiresAt: null, lastError: null }, tx);
       }
     }
+    const retiredUnclaimedCount = await retireUnclaimedContinuations(layer, tx, unclaimed);
     const item = await upsertWorkflowWorkItem(layer, input, tx);
-    return { seeded: true, workItemId: item.id };
+    return { seeded: true, workItemId: item.id, retiredUnclaimedCount };
   }));
 }
 
@@ -764,6 +879,188 @@ export async function listDueWorkflowWorkItems(
     ? await query.limit(filter.limit)
     : await query;
   return (rows as Array<{ item: WorkflowWorkItemRow }>).map((row) => rowToWorkflowWorkItem(row.item));
+}
+
+/*
+FNXC:WorkItemClaimLease 2026-11-26-09:31 (RUFU-1222):
+`workflow_work_items` already stored WHO holds a `running` claim and UNTIL WHEN, and nothing read the
+second column. Measured 2026-11-25 18:58Z: 119 of 150 `state='running'` rows carried an expiry that was
+already past (worst 70 days) while the row still asserted liveness to every recovery lane, and the four
+claims held by LIVE executor sessions carried `lease_expires_at = NULL` — the one shape where a dead
+claim and a live claim are literally indistinguishable once the in-process `executingTaskLock` dies with
+its process.
+
+A lease means something only while a live holder renews it, so renewal is a STORE seam rather than a
+caller habit. The holder names itself the way it claimed (`lease_owner`) and extends every `running`
+claim it owns on one card. Per-(card, owner) is the right unit and not an simplification: a graph run
+replaces its own continuation row through `replaceActiveTaskWorkflowContinuation` (the durable principal
+fence retires the row the run resumed), so a timer keyed on an item id would keep renewing a row that no
+longer exists while the run's actual claim lapsed.
+
+Two predicates make the write safe against the lane that reads it:
+- `lease_owner = ?` — a holder extends only its own claim, never one another process already took over.
+- `state = 'running'` — once any lane retires the row (reclaim, the RUFU-1222 reconciliation, a terminal
+  graph disposition), a straggling timer writes nothing. Renewal keeps a LIVE claim alive; it can never
+  resurrect a retired one. That ordering is what lets a sweep act on an expired lease without racing a
+  zombie back into existence.
+*/
+export async function renewWorkItemClaimLeases(
+  layer: AsyncDataLayer,
+  input: { taskId: string; leaseOwner: string; leaseDurationMs: number; now?: string },
+): Promise<{ renewed: number; leaseExpiresAt: string }> {
+  if (!input.leaseOwner) {
+    throw new Error(`renewWorkItemClaimLeases requires a leaseOwner (task ${input.taskId})`);
+  }
+  if (!(input.leaseDurationMs > 0)) {
+    throw new Error(`renewWorkItemClaimLeases leaseDurationMs must be > 0 (received ${input.leaseDurationMs})`);
+  }
+  const now = input.now ?? new Date().toISOString();
+  if (!Number.isFinite(Date.parse(now))) {
+    throw new Error(`renewWorkItemClaimLeases requires a parseable now (received ${now})`);
+  }
+  const leaseExpiresAt = new Date(Date.parse(now) + input.leaseDurationMs).toISOString();
+  return layer.transactionImmediate(async (tx) =>
+    withTaskWorkflowSerialization(tx, layer.projectId, input.taskId, async () => {
+      const rows = await tx
+        .update(schema.project.workflowWorkItems)
+        .set({ leaseExpiresAt, updatedAt: now })
+        .where(and(
+          projectScopeFor(schema.project.workflowWorkItems.projectId, layer.projectId),
+          eq(schema.project.workflowWorkItems.taskId, input.taskId),
+          eq(schema.project.workflowWorkItems.leaseOwner, input.leaseOwner),
+          eq(schema.project.workflowWorkItems.state, "running"),
+        ))
+        .returning({ id: schema.project.workflowWorkItems.id });
+      return { renewed: rows.length, leaseExpiresAt };
+    }),
+  );
+}
+
+/*
+FNXC:WorkItemClaimLease 2026-11-26-09:31 (RUFU-1222):
+The CANDIDATE query for the reconciliation sweep: `running` claims whose lease cannot be defending them.
+This is deliberately a candidate scan and not a verdict — it selects WHICH claims get verified against
+reality, and never resolves one. Two shapes are lapsed for two different reasons:
+
+1. An expiry in the past, once a grace window on top of it has also passed. The grace is not politeness:
+   a renewal that was already in flight when the sweep read the row must not lose to the sweep, and the
+   sweep's own write is separately CAS-guarded on the expiry it read, so the grace keeps the two from
+   disagreeing about a row neither has decided.
+2. NO expiry at all (`lease_expires_at IS NULL`) — the pre-fix executor shape, and the shape the card
+   measured as "where the lease is most needed, it is never written". A NULL expiry is not evidence of
+   death, so it is only a candidate after the row's OWN clock (`updated_at`, never the shared task clock
+   any writer bumps) ages past a floor wide enough to outlast any legitimate claim. Every claim this
+   build writes carries an expiry, so this branch retires legacy rows and nothing else.
+
+An unparseable expiry is NOT a candidate. `lease_expires_at <= bound` over text would answer that question
+with a collation comparison and call a corrupt timestamp ancient, which is the RUFU-476 direction this
+family refuses: absence of evidence is never proof of absence.
+*/
+export interface WorkItemClaimLapsedFilter {
+  /** ISO instant the sweep is running at. Injectable so a test owns the clock. */
+  now?: string;
+  /** Slack added AFTER `lease_expires_at` before a claim becomes a candidate (default 0). */
+  graceMs?: number;
+  /** Age of the row's own clock required for a claim that never carried an expiry (default 0). */
+  unattributedFloorMs?: number;
+  kinds?: readonly string[];
+  limit?: number;
+}
+
+export async function listLapsedWorkItemClaims(
+  layer: AsyncDataLayer,
+  filter: WorkItemClaimLapsedFilter = {},
+): Promise<WorkflowWorkItem[]> {
+  const now = filter.now ?? new Date().toISOString();
+  const nowMs = Date.parse(now);
+  if (!Number.isFinite(nowMs)) {
+    throw new Error(`listLapsedWorkItemClaims requires a parseable now (received ${now})`);
+  }
+  const expiredBefore = new Date(nowMs - Math.max(0, filter.graceMs ?? 0)).toISOString();
+  const unattributedBefore = new Date(nowMs - Math.max(0, filter.unattributedFloorMs ?? 0)).toISOString();
+  const conditions = [
+    projectScopeFor(schema.project.workflowWorkItems.projectId, layer.projectId),
+    eq(schema.project.workflowWorkItems.state, "running"),
+    or(
+      and(
+        sql`${schema.project.workflowWorkItems.leaseExpiresAt} IS NOT NULL`,
+        lte(schema.project.workflowWorkItems.leaseExpiresAt, expiredBefore),
+      ),
+      and(
+        isNull(schema.project.workflowWorkItems.leaseExpiresAt),
+        lte(schema.project.workflowWorkItems.updatedAt, unattributedBefore),
+      ),
+    ),
+  ];
+  if (filter.kinds && filter.kinds.length > 0) {
+    conditions.push(inArray(schema.project.workflowWorkItems.kind, filter.kinds as string[]));
+  }
+  const query = layer.db
+    .select()
+    .from(schema.project.workflowWorkItems)
+    .where(and(...conditions))
+    .orderBy(asc(schema.project.workflowWorkItems.createdAt));
+  const rows = (filter.limit ? await query.limit(filter.limit) : await query) as WorkflowWorkItemRow[];
+  return rows.map(rowToWorkflowWorkItem);
+}
+
+/*
+FNXC:WorkItemClaimLease 2026-11-26-09:31 (RUFU-1222):
+Retire ONE lapsed claim, compare-and-set on exactly what the verifying pass read. The guard is the whole
+contract: `state = 'running'` plus both lease columns matching means the row nobody has renewed, claimed,
+or retired since the verification ran is still the row that was verified, and the transition is the
+sweep's to make. Any drift returns `null` — a renewed lease, a different owner, or a row another lane
+already dispositioned — and the caller must NOT retry harder: someone else answered this claim.
+
+The row goes to `failed` with the deciding proof in `last_error`, never to deletion, for the reason
+FN-8492 established for the neighbouring table: a lane that blocks on a missing/failed result is satisfied
+by a delete, so removing evidence silently opens a door. `failed` keeps the door shut and leaves the card
+legitimately re-driveable by the lane that owns a failed row.
+*/
+export async function retireLapsedWorkItemClaim(
+  layer: AsyncDataLayer,
+  input: {
+    itemId: string;
+    expectedLeaseOwner: string | null;
+    expectedLeaseExpiresAt: string | null;
+    lastError: string;
+    at?: string;
+  },
+): Promise<WorkflowWorkItem | null> {
+  const at = input.at ?? new Date().toISOString();
+  return layer.transactionImmediate(async (tx) => {
+    const ownerRows = await tx
+      .select({ taskId: schema.project.workflowWorkItems.taskId })
+      .from(schema.project.workflowWorkItems)
+      .where(and(
+        eq(schema.project.workflowWorkItems.id, input.itemId),
+        projectScopeFor(schema.project.workflowWorkItems.projectId, layer.projectId),
+      ))
+      .limit(1);
+    const taskId = ownerRows[0]?.taskId;
+    if (!taskId) return null;
+    return withTaskWorkflowSerialization(tx, layer.projectId, taskId, async () => {
+      const updated = await tx
+        .update(schema.project.workflowWorkItems)
+        .set({
+          state: "failed",
+          leaseOwner: null,
+          leaseExpiresAt: null,
+          lastError: input.lastError,
+          updatedAt: at,
+        })
+        .where(and(
+          eq(schema.project.workflowWorkItems.id, input.itemId),
+          projectScopeFor(schema.project.workflowWorkItems.projectId, layer.projectId),
+          eq(schema.project.workflowWorkItems.state, "running"),
+          sql`${schema.project.workflowWorkItems.leaseOwner} IS NOT DISTINCT FROM ${input.expectedLeaseOwner}`,
+          sql`${schema.project.workflowWorkItems.leaseExpiresAt} IS NOT DISTINCT FROM ${input.expectedLeaseExpiresAt}`,
+        ))
+        .returning();
+      const row = updated[0] as WorkflowWorkItemRow | undefined;
+      return row ? rowToWorkflowWorkItem(row) : null;
+    });
+  });
 }
 
 // ── Completion handoff markers ───────────────────────────────────────

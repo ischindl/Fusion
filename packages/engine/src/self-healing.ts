@@ -396,6 +396,13 @@ is distinguishable from a healthy pass that found no work without opening the da
 */
 import { emitSweepFailureAudit } from "./self-healing/sweep-failure-audit.js";
 import { activeSessionRegistry, executingTaskLock } from "./agents/active-session-registry.js";
+/* FNXC:WorkItemClaimLease 2026-11-26-10:05 (RUFU-1222): the lane that answers an un-renewed claim, and
+the ONE classifier every liveness question about a claim row now asks. */
+import { isWorkItemClaimLive } from "./workflows/claim-liveness.js";
+import {
+  reconcileExpiredWorkItemClaims,
+  type ExpiredClaimSweepResult,
+} from "./self-healing/expired-claim-reconciliation.js";
 /* RUFU-834: the inert-merge-node sweep delegates every decision to the merge re-arm seam, so the lane
  * vocabulary, the ownership discrimination, and the budget live in exactly one place. */
 import { attemptMergeRearm, type MergeRarmDeps, type MergeRarmVerdict } from "./executor/merge-rearm.js";
@@ -3656,6 +3663,20 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       // of those steps would silently classify it as "not my case" and leave it stranded.
       { name: "reconcile-undeclared-task-columns", fn: () => this.reconcileUndeclaredTaskColumns().then(() => undefined) },
       /*
+      FNXC:WorkItemClaimLease 2026-11-26-10:05 (RUFU-1222):
+      Runs immediately after the vocabulary-settling steps (adoption, archive drain, column re-home) and
+      BEFORE every recovery step below, because each of those asks a liveness question
+      about a card and refuses on a positive leg — `recoverMergeableReviewTasks`, the failed-pre-merge-step
+      pass, the merge-deadlock recovery. A card smothered by a claim nobody renews reads to each of them as
+      "a running row or live session still owns the card", so a restart that did not resolve claims first
+      would spend the entire startup pass refusing work that this one sweep could have made reachable.
+      The card's History line and the Mailbox notice are written by the sweep itself, not by this wiring.
+      */
+      { name: "reconcile-expired-work-item-claims", fn: async () => {
+        const result = await this.reconcileExpiredWorkItemClaimsForMaintenance();
+        return result.resolved + result.parked;
+      } },
+      /*
       FNXC:AcquisitionConflictRevalidation 2026-11-01-13:44 (RUFU-356):
       Runs immediately after the column re-home because this sweep's candidate gate IS a column
       predicate: a card parked in a column its own workflow no longer declares would read as
@@ -5092,6 +5113,29 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
               );
             }
             return result.findings.length;
+          },
+        },
+        /*
+        FNXC:WorkItemClaimLease 2026-11-26-10:05 (RUFU-1222):
+        Churn-gated like the per-candidate git-worktree passes around it: one sweep costs up to four git
+        subprocesses per candidate (the delivery probe's containment / cherry / patch-id tiers), which
+        belongs on the churn clock and not on every maintenance tick. The gate is a cadence, never a
+        correctness dependency — the startup registration runs on every restart, and a claim whose holder
+        died stays PARKED (never closed) between passes, so the bound costs an operator's patience rather
+        than work.
+        */
+        {
+          name: "reconcile-expired-work-item-claims",
+          fn: async () => {
+            if (maintenancePaused || !gitWorktreeChurnDue) return 0;
+            const result = await this.reconcileExpiredWorkItemClaimsForMaintenance();
+            if (result.resolved > 0 || result.parked > 0) {
+              log.log(
+                `Maintenance batch 1 step "reconcile-expired-work-item-claims" candidates=${result.candidates} `
+                + `retired=${result.resolved} parked=${result.parked}`,
+              );
+            }
+            return result.resolved + result.parked;
           },
         },
         /*
@@ -8324,10 +8368,16 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
 
     try {
       const items = await this.store.listWorkflowWorkItemsForTask(task.id);
-      const now = Date.now();
+      /*
+      FNXC:WorkItemClaimLease 2026-11-26-11:12 (RUFU-1222): this predicate asked the same question the
+      shared classifier answers, and answered it with its own copy of the lease arithmetic — including
+      "no expiry means live", which is the exact pre-fix executor shape this card exists to retire. A
+      claim that stopped being renewed must stop defending a worktree, and a claim with no expiry at all
+      is now defended only by its own freshness (the classifier's floor), not forever.
+      */
       if (items.some((item) => item.state === "running"
         && item.leaseOwner === `executor:${task.id}`
-        && (!item.leaseExpiresAt || Date.parse(item.leaseExpiresAt) > now))) {
+        && isWorkItemClaimLive(item))) {
         return "workflow-lease";
       }
     } catch (error) {
@@ -12596,6 +12646,38 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     } catch (error) {
       log.warn(`reconcile-vanished-task-dirs failed: ${error instanceof Error ? error.message : String(error)}`);
       return { scanned: 0, candidates: 0, probed: 0, findings: [], alerted: 0, suppressed: 0 };
+    }
+  }
+
+  /*
+  FNXC:WorkItemClaimLease 2026-11-26-10:05 (RUFU-1222):
+  Thin wrapper over `self-healing/expired-claim-reconciliation.ts`, in the `detectVanishedTaskDirsFor-
+  Maintenance` shape: it resolves THIS project's integration base so the delivery probe measures
+  "unmerged relative to where this project lands" rather than a hardcoded `main`; it supplies the
+  in-process liveness truth a durable row can never carry (the registry paths this task's session holds,
+  the executing lock, `isTaskActive` — the canonical triple), and it swallows its own failures because a
+  sweep that reports must not be able to fail the maintenance batch around it.
+  */
+  async reconcileExpiredWorkItemClaimsForMaintenance(): Promise<ExpiredClaimSweepResult> {
+    const none: ExpiredClaimSweepResult = { candidates: 0, resolved: 0, parked: 0, outcomes: [] };
+    try {
+      const settings = await this.store.getSettings();
+      const base = await resolveIntegrationBranch(this.options.rootDir, settings).catch(() => "main");
+      return await reconcileExpiredWorkItemClaims({
+        store: this.store,
+        rootDir: this.options.rootDir,
+        baseBranch: base,
+        messageStore: this.options.messageStore,
+        log: { warn: (line) => log.warn(line) },
+        isTaskExecutionLive: (taskId) => activeSessionRegistry
+          .pathsForTask(taskId)
+          .some((path) => activeSessionRegistry.isPathActive(path))
+          || executingTaskLock.has(taskId)
+          || this.options.isTaskActive?.(taskId) === true,
+      });
+    } catch (error) {
+      log.warn(`reconcile-expired-work-item-claims failed: ${error instanceof Error ? error.message : String(error)}`);
+      return none;
     }
   }
 
@@ -17612,6 +17694,18 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           outcome = "unparseable-start";
         } else if (isSessionLive(task.id)) {
           outcome = "live-session";
+        } else if (Date.parse(run.leaseExpiresAt ?? "") > Date.now()) {
+          /*
+          FNXC:WorkItemClaimLease 2026-11-26-10:55 (RUFU-1222):
+          The durable leg of the same question. `isSessionLive` is in-process truth and cannot see a review
+          owned by ANOTHER engine instance; the attempt row's own lease is the only fact that outlives the
+          process that wrote it. A row whose lease is still ahead of the clock is defended by a holder this
+          process cannot observe, so it is left alone and REPORTED — the reverse order (close on the age
+          floor, then discover a live peer) is how a reap destroys another instance's in-flight review.
+          Rows predating migration 0100 carry no lease and fall through to the pre-existing proof-of-death
+          path unchanged, so attribution is never a precondition for repairing a stranded attempt.
+          */
+          outcome = "lease-defended";
         } else {
           try {
             transitioned = await completeReviewerRunForTask(this.store, {
@@ -17640,6 +17734,19 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
             reviewerRunId: run.id,
             reworkRound: run.reworkRound,
             stalenessMs: Number.isFinite(stalenessMs) ? stalenessMs : null,
+            /*
+            FNXC:WorkItemClaimLease 2026-11-26-10:55 (RUFU-1222): the attribution itself, ids and one age
+            only. Before migration 0100 this row could not answer "who was supposed to be reviewing", which
+            is why fifteen attempts sat `running` past six hours with no lane able to name an owner; now the
+            holder, the claiming run, and how far past its defended window the attempt is all ride the row.
+            A pre-0100 row reports `leaseUnattributed: true` rather than a fake zero.
+            */
+            leaseOwner: run.leaseOwner ?? null,
+            claimRunId: run.claimRunId ?? null,
+            leaseStalenessMs: Number.isFinite(Date.parse(run.leaseExpiresAt ?? ""))
+              ? Math.max(0, Date.now() - Date.parse(run.leaseExpiresAt as string))
+              : null,
+            leaseUnattributed: run.leaseExpiresAt == null,
             outcome,
             source: "self-healing",
           },

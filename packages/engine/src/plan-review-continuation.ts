@@ -5,11 +5,16 @@ import {
   isPlanReviewSatisfied,
   isUnplannedSeedPrompt,
   isFastExecutionMode,
+  isWorkItemClaimProvenNonLive,
   type Task,
   type TaskStore,
   type WorkflowIr,
   type WorkflowWorkItem,
 } from "@fusion/core";
+// FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6): one claim-lapse decision, consumed
+// here as a row predicate over rows this pre-check already hydrated — the same decision the store's seed
+// transaction makes in SQL, never a second opinion about the same row.
+import { workItemClaimOccupancyWindows } from "./workflows/claim-liveness.js";
 import { resolvePreReleasePlanReviewNode } from "./execution/hold-release.js";
 import {
   classifyPersistedPlanHandoff,
@@ -108,7 +113,22 @@ export async function seedPreReleasePlanReviewContinuation(
   install inside the store operation; any OTHER active row still blocks the seed.
   */
   const active = items.filter((item) =>
-    ACTIVE_WORKFLOW_WORK_ITEM_STATES.includes(item.state) && item.id !== options.retirePredecessorId);
+    ACTIVE_WORKFLOW_WORK_ITEM_STATES.includes(item.state)
+    && item.id !== options.retirePredecessorId
+    /*
+    FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6):
+    This pre-check is ADVISORY, which is exactly why it has to resolve the claim itself. It returns
+    `{ seeded: false, reason: "active-continuation" }` and never reaches the store, so a card whose only
+    active `kind:'task'` row carries a dead lease was refused here before any in-transaction check could
+    disagree — the lease stayed a fact no read consulted, which is the whole defect clause 6 names. The
+    rows are already hydrated at this point, so this is the row-predicate consumption of the SAME decision
+    the store's SQL makes; the two cannot hold different opinions (RUFU-466).
+
+    Excluding a proven-dead row here does not install anything by itself: it only lets the call proceed to
+    the conditional seed, which re-asks the question in its own transaction and disposes of the row there,
+    under the task advisory lock. A live lease still blocks the seed exactly as it did.
+    */
+    && !isWorkItemClaimProvenNonLive(item, workItemClaimOccupancyWindows()));
   if (active.length > 0) return { seeded: false, reason: "active-continuation" };
   // FNXC:StrandedHoldContinuation 2026-07-26-16:10:
   // A terminal predecessor is still part of this task's durable run history.
@@ -137,9 +157,12 @@ export async function seedPreReleasePlanReviewContinuation(
   transaction under the task lock for the handoff to be ordering-proof.
   */
   if (options.retirePredecessorId) {
-    return store.seedStrandedPlanReviewContinuation(input, { retirePredecessorId: options.retirePredecessorId });
+    return store.seedStrandedPlanReviewContinuation(input, {
+      retirePredecessorId: options.retirePredecessorId,
+      claimLiveness: workItemClaimOccupancyWindows(),
+    });
   }
-  if (options.atomic) return store.seedStrandedPlanReviewContinuation(input);
+  if (options.atomic) return store.seedStrandedPlanReviewContinuation(input, { claimLiveness: workItemClaimOccupancyWindows() });
   const item = await store.replaceActiveTaskWorkflowContinuation(input);
   return { seeded: true, workItemId: item.id };
 }

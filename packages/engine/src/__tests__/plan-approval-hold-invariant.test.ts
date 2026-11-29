@@ -67,6 +67,7 @@ ADDED IN REVIEW ROUND 1 (PR #2491), because correctly HOLDING a card is not free
      PostgreSQL in `packages/core/src/__tests__/workflow-work-item-cas.test.ts`.
                                                                 [describe #5]
 */
+import { claimOccupancyWindows, leaseAwareClaimOccupancy } from "./claim-occupancy-test-helpers.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import type { Task, TaskStore, WorkflowIr, WorkflowWorkItem } from "@fusion/core";
@@ -326,7 +327,7 @@ describe("#2b the handoff seeder does not bail on its own named predecessor", ()
     expect(result.seeded).toBe(true);
     expect(store.seedStrandedPlanReviewContinuation).toHaveBeenCalledWith(
       expect.objectContaining({ taskId: "FN-1", nodeId: PLAN_REVIEW_GROUP_ID }),
-      { retirePredecessorId: "wi-plan" },
+      { retirePredecessorId: "wi-plan", claimLiveness: claimOccupancyWindows },
     );
     expect(store.replaceActiveTaskWorkflowContinuation).not.toHaveBeenCalled();
   });
@@ -504,7 +505,7 @@ describe("#2b approved-plan handoff resumes only canonical graph work", () => {
     expect(store.seedStrandedPlanReviewContinuation).toHaveBeenCalledWith(expect.objectContaining({
       continuationSequence: 1,
       runId: expect.stringContaining(":1"),
-    }));
+    }), leaseAwareClaimOccupancy);
   });
 });
 

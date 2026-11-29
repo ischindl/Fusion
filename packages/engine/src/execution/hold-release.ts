@@ -55,6 +55,7 @@ import {
   isFastExecutionMode,
   PLAN_PREMISE_REJECTION_METADATA_KEY,
   isWorkflowOptionalGroupEnabled,
+  isWorkItemClaimProvenNonLive,
   resolveEffectiveAutoMerge,
   isTaskBlockedOnApproval,
   isPlanReviewSatisfied,
@@ -86,6 +87,12 @@ import {
   type WorkflowDefinitionReadTally,
   type WorkflowIrResolverStore,
 } from "@fusion/core";
+/* FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6): the claim-lapse decision and the
+one window bag its occupancy reads receive. THIS file authors two of the six census reads — the armed
+partition (1) and the Plan Review capacity-boundary exemption (6) — and passes the same bag to the
+conditional seeds; the census lives in `workflows/claim-liveness.ts`, which is the only place that count
+is stated. One question, one row, one opinion. */
+import { workItemClaimOccupancyWindows } from "../workflows/claim-liveness.js";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { schedulerLog } from "../logger.js";
@@ -794,7 +801,22 @@ async function evaluateUnplannedForExecutionInner(store: TaskStore, task: Task, 
   if ((!isFastExecutionMode(task) || humanApprovalArmed) && preReleaseReview && enabled && appliesToColumn && !satisfied) {
     if (typeof store.listWorkflowWorkItemsForTask !== "function") return { unplanned: true, reason: "plan-review-pending", readyAtCapacityBoundary, planReview };
     const active = (await listWorkItemsObs(pass, store, task.id) ?? []).filter((item) => ACTIVE_WORKFLOW_WORK_ITEM_STATES.includes(item.state));
-    readyAtCapacityBoundary = active.some((item) => item.waitReason === "capacity" && item.sourceColumn === task.column);
+    /*
+    FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6):
+    This is claim read 6 of the census in `workflows/claim-liveness.ts`, and its polarity is the OPPOSITE of
+    reads 1-5: a matching row GRANTS a release rather than occupying a seat. That is exactly why it must
+    consume the same decision —
+    a dead-lease row here does not merely mis-order a queue, it releases a card whose Plan Review was never
+    satisfied, on the strength of a claim nobody is defending.
+
+    The exclusion is the same narrow one: an ACTIVE-state row stops counting for this exemption only when
+    the shared predicate PROVES its claim cannot be defending it. A `held` capacity-waiting row — the
+    ordinary shape, since only a `running` row can hold a live lease — is untouched by the predicate, so
+    every release this gate grants today is still granted.
+    */
+    const claimLiveness = workItemClaimOccupancyWindows();
+    readyAtCapacityBoundary = active.some((item) => item.waitReason === "capacity" && item.sourceColumn === task.column
+      && !isWorkItemClaimProvenNonLive(item, claimLiveness));
     if (!readyAtCapacityBoundary) return { unplanned: true, reason: "plan-review-pending", readyAtCapacityBoundary, planReview };
   }
   /*
@@ -1864,7 +1886,23 @@ async function readArmedContinuationTaskIds(
   const read = (store as Partial<TaskStore>).listActiveTaskContinuationTaskIds;
   if (typeof read !== "function") return new Set();
   try {
-    return await read.call(store, candidateIds);
+    /*
+    FNXC:WorkItemClaimReadLiveness 2026-11-28-07:23 (RUFU-1222 clause 6):
+    The armed partition is evaluated under `MAX_ARMED_PRIORITY_IDS = 200`, so an over-inclusive answer *is*
+    the mechanism that starves the pass: measured 2026-11-28T07:23Z, 135 lapsed-lease plus 28 unattributed
+    `running` rows held seats in that partition against 2 live claims, `task:hold-release-starved` reported
+    `unevaluatedCount` 372 today and 999 on 2026-11-27, and `scheduler:pass-stalled` reported `inFlightMs`
+    606000 against its 600000 guard. The lease is resolved at this read instead of waiting for a sweep that
+    cannot reach the card. `claimLiveness` is opt-in and additive: a live lease still arms, a proven-dead
+    one does not, and a store whose read predates the option is called with the same single argument as
+    before, which is the fail-open path this function already has for a missing reader.
+
+    The relief this buys is ordering and occupancy, NOT dispatch throughput: today's
+    `task:planning-window-outcome` rows are `pausedSkipCount`-dominant (89 of 90 passes) with
+    `claimRefusedCount` = 0, so nothing here may be quoted as the reason a board dispatched nothing. See
+    `docs/run-audit.md` -> The same row, read at the other moment.
+    */
+    return await read.call(store, candidateIds, { claimLiveness: workItemClaimOccupancyWindows() });
   } catch {
     schedulerLog.warn("Hold-release armed read failed; falling back to plain queue order (RUFU-807)");
     return new Set();

@@ -43,6 +43,8 @@ import {
   isWorkflowStepNotRun,
 } from "@fusion/core";
 import { resolveWorkflowGateActivityClaim } from "./workflow-gate-activity.js";
+/* FNXC:WorkItemClaimLease 2026-11-26-09:31 (RUFU-1222): the run's claim is defended by a renewable lease, not by the row's state. */
+import { armWorkItemClaimLease, freshWorkItemClaimExpiry, type WorkItemClaimLeaseHandle } from "./work-item-claim-lease.js";
 import type { ImplementationExit } from "./implementation-exit.js";
 import type { WorkflowGraphTaskRunResult } from "../workflows/workflow-graph-task-runner.js";
 import { WorkflowGraphTaskRunner } from "../workflows/workflow-graph-task-runner.js";
@@ -793,6 +795,15 @@ export async function executeWorkflowGraph(
     if (hadPreHeldExecutorSlot) {
       deps.outerConcurrencyClaims.add(task.id);
     }
+    /*
+    FNXC:WorkItemClaimLease 2026-11-26-09:31 (RUFU-1222):
+    Hoisted above the run's `try` so its `finally` can always stop the renewal. This run writes
+    `lease_owner = executor:<card>` in two places (the continuation transition below and the durable
+    principal fence in `workflow-principal-before-node.ts`), and both rows must be defended by the SAME
+    timer or the fence lapses while the graph is mid-session. Declared here and armed where the claim is
+    taken, because a run that never reaches a claim has nothing to defend.
+    */
+    let workItemClaimLease: WorkItemClaimLeaseHandle | undefined;
     try {
       let settings: Settings;
       try {
@@ -1364,9 +1375,50 @@ export async function executeWorkflowGraph(
         if (continuation && continuation.state !== "running") {
           continuation = await deps.store.transitionWorkflowWorkItem(continuation.id, "running", {
             leaseOwner: `executor:${task.id}`,
-            leaseExpiresAt: null,
+            /*
+            FNXC:WorkItemClaimLease 2026-11-26-09:31 (RUFU-1222):
+            The claim now carries the expiry its own holder will defend. Writing `null` here was the
+            second half of the measured defect: the four claims held by LIVE executor sessions on
+            2026-11-25 read `lease_owner = executor:<card>` with `lease_expires_at = NULL`, which made a
+            dead executor claim permanently indistinguishable from a live one — the only thing that could
+            tell them apart (`executingTaskLock`) is in-process memory and dies with its process.
+            */
+            leaseExpiresAt: freshWorkItemClaimExpiry(),
             lastError: null,
           });
+        }
+        /*
+        FNXC:WorkItemClaimLease 2026-11-26-09:31 (RUFU-1222):
+        Arm-time renewal: the run owns this claim now, so it defends it now — including a claim it RESUMED
+        (already `running`), whose expiry was written by the process that died. Armed only when a store
+        seam exists, matching this file's existing additive-store guards so a store predating the method
+        keeps the pre-existing (worse) behaviour instead of failing the run.
+        */
+        if (continuation && typeof (deps.store as { renewWorkItemClaimLeases?: unknown }).renewWorkItemClaimLeases === "function") {
+          workItemClaimLease = armWorkItemClaimLease(
+            { store: deps.store },
+            {
+              taskId: task.id,
+              leaseOwner: `executor:${task.id}`,
+              /* The resumed row keeps the owner string its claimer wrote (the drain's claim, or a
+               * `planning-continuation-dispatch:*` left by a triage turn whose renewer died with its
+               * process). This run holds that row now, so it renews under that string too. */
+              inheritedLeaseOwners: [continuation.leaseOwner ?? ""],
+              onEvent: (event) => {
+                if (event.kind === "error") {
+                  executorLog.warn(
+                    `[workflow-graph] ${task.id}: claim lease renewal failed (${event.error}); `
+                    + "the claim will lapse and the reconciliation lane will verify it",
+                  );
+                } else if (event.kind === "lost") {
+                  executorLog.debug(
+                    `[workflow-graph] ${task.id}: claim lease extended nothing — the row left \`running\` `
+                    + "or was retired by another lane; this run no longer defends it",
+                  );
+                }
+              },
+            },
+          );
         }
         /*
          * FNXC:WorkflowAgentRouting 2026-08-07-07:45:
@@ -1867,6 +1919,19 @@ export async function executeWorkflowGraph(
       }
       return;
     } finally {
+      /*
+      FNXC:WorkItemClaimLease 2026-11-26-09:31 (RUFU-1222):
+      Stop defending first. A renewal loop that outlived its run would reintroduce the exact defect this
+      card removes — a claim defended forever by a process that no longer has the work — so it stops
+      before any of the per-run bookkeeping below. Clearing nothing else is deliberate: where the run owns
+      its outcome it already wrote `leaseOwner: null` beside the terminal state, and where it does not
+      (a suspend, a crash between two dispositions) the lease is left to lapse on its own clock so the
+      reconciliation lane can verify the claim with real proofs.
+      */
+      if (workItemClaimLease) {
+        await workItemClaimLease.stop().catch(() => undefined);
+        workItemClaimLease = undefined;
+      }
       // FNXC:WorkflowGraph 2026-06-20-23:35:
       // Terminate child agents spawned by this graph run's coding-mode skill steps.
       // U8 registered fn_spawn_agent for coding-mode steps, but the graph path

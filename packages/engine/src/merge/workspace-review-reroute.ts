@@ -5,6 +5,8 @@ import {
   type TaskStore,
   type WorkflowIrNode,
 } from "@fusion/core";
+/* FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6): the one occupancy-window bag every claim read receives, so this seed lane cannot grow a private opinion about a lease. */
+import { workItemClaimOccupancyWindows } from "../workflows/claim-liveness.js";
 import {
   classifyContinuationHolderOwnership,
   MAX_CONTINUATION_HOLD_GATE_RERUN_ATTEMPTS,
@@ -73,6 +75,12 @@ export async function rerouteWorkspaceReviewToCodeReview(
     return { rerouted: false, reason: "active-continuation" };
   }
 
+  /*
+  FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6):
+  Lease-aware idleness is a CALLER option, so every recovery owner that asks this seed to install review
+  work names it. A proven-dead lease stops refusing this reroute forever; the seed disposes of the excluded
+  row inside its own transaction. A live lease still refuses exactly as it did before this option existed.
+  */
   const result = await store.seedWorkspaceCodeReviewContinuationIfIdle({
     taskId: task.id,
     nodeId: node.id,
@@ -84,7 +92,7 @@ export async function rerouteWorkspaceReviewToCodeReview(
     sourceColumn: task.column,
     targetColumn: node.column ?? task.column,
     irHash: computeWorkflowIrPin(ir, node.id).irHash,
-  });
+  }, { claimLiveness: workItemClaimOccupancyWindows() });
   if (result.seeded) return { rerouted: true, reason: "seeded" };
   if (holder && holdLedger) {
     await recordContinuationHoldRefusal(store, task, node.id, holder, holdLedger, now);

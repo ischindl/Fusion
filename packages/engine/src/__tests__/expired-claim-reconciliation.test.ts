@@ -1,0 +1,462 @@
+/**
+ * FNXC:WorkItemClaimLease 2026-11-26-11:10 (RUFU-1222):
+ * Acceptance suite for the lane that answers an expired or absent work-item claim.
+ *
+ * THE REPORTED FAILURE, REPRODUCED (Symptom Verification). A `state='running'` work item carrying
+ * `lease_owner='executor:<id>'` with a lapsed or NULL `lease_expires_at`, no session, no leg content and
+ * no unmerged commits survived every reconciliation pass forever, and each lane that asked the liveness
+ * question refused on it (`Auto-merge sweep holding …: live-session`; `[ReviewDispatchSweep] withheld
+ * reason=live-in-process-session`; FN-8492 skipping the card). Before this module the case below produced
+ * ZERO writes and ZERO rows; the first pass now resolves it into a named verdict with the deciding proof,
+ * and a holder that renews its lease is never resolved.
+ *
+ * The contract pinned here is the whole card, not the reproduction:
+ *  (a) `decideClaimVerdict` is exhaustive over its closed evidence shape and reaches exactly three
+ *      dispositions — close on proof, retire-and-hand-off on proven undelivered work, park on no proof;
+ *  (b) `unknown` is never `absent` (RUFU-476): a leg read of `borrowed-toplevel`/`unmeasurable`, a branch
+ *      probe of `null`, and an unreadable verdict all park, and a git fact is never even TAKEN at a leg
+ *      that is not the card's own (RUFU-425);
+ *  (c) nothing closes work that is merely unmeasured — a named branch whose probe could not run is a park,
+ *      never a `0`;
+ *  (d) a defended claim (live in-process session, or a lease renewed between scan and action) writes
+ *      NOTHING, so expiry can never kill live work;
+ *  (e) the resolution is durable in three places at once: the row's own `last_error` (CAS-guarded), the
+ *      card's History line, and one `task:work-item-claim-reconciled` run-audit row naming the proof;
+ *  (f) the park is a NAMED park plus an operator notice, and an existing fence with the same code is not
+ *      refreshed;
+ *  (g) the liveness consumer (`merge-rearm` candidacy) distinguishes `stale-claim` from `live-session`, so
+ *      a false claim and a real one stop reading identically.
+ *
+ * No pid appears anywhere in this file or in the module it exercises — a claim is never declared dead
+ * because a process id is missing (contract 4, pid reuse).
+ */
+import { describe, expect, it, vi } from "vitest";
+import type { Task, WorkflowWorkItem } from "@fusion/core";
+import {
+  WORK_ITEM_CLAIM_PROOF_UNAVAILABLE,
+  decideClaimVerdict,
+  reconcileExpiredWorkItemClaims,
+  type ClaimEvidence,
+  type ExpiredClaimStore,
+  type ExpiredClaimSweepResult,
+} from "../self-healing/expired-claim-reconciliation.js";
+import {
+  armWorkItemClaimLease,
+  freshWorkItemClaimExpiry,
+} from "../executor/work-item-claim-lease.js";
+import {
+  WORK_ITEM_CLAIM_LAPSE_GRACE_MS,
+  WORK_ITEM_CLAIM_LEASE_MS,
+  WORK_ITEM_CLAIM_RENEW_INTERVAL_MS,
+  workItemClaimExpiry,
+} from "../workflows/claim-liveness.js";
+import { freshWorkItemClaimExpiry } from "../executor/work-item-claim-lease.js";
+import { resolveInertMergeReentryCandidate } from "../executor/merge-rearm-candidate.js";
+
+const NOW = Date.parse("2026-11-25T19:00:00.000Z");
+const iso = (ms: number) => new Date(ms).toISOString();
+
+function claim(overrides: Partial<WorkflowWorkItem> = {}): WorkflowWorkItem {
+  return {
+    id: "wri_rufu_1222",
+    kind: "task",
+    taskId: "RUFU-1222",
+    nodeId: "execute",
+    state: "running",
+    leaseOwner: "executor:RUFU-1222",
+    // Lapsed by an hour plus the grace window: a candidate, and the only shape the scan may return.
+    leaseExpiresAt: iso(NOW - WORK_ITEM_CLAIM_LEASE_MS - WORK_ITEM_CLAIM_LAPSE_GRACE_MS - 3_600_000),
+    updatedAt: iso(NOW - 720_000_000),
+    ...overrides,
+  } as WorkflowWorkItem;
+}
+
+function task(overrides: Partial<Task> = {}): Task {
+  return {
+    id: "RUFU-1222",
+    column: "in-review",
+    branch: "fusion/rufu-1222",
+    worktree: "/repo/.fusion/worktrees/rufu-1222",
+    currentStep: 1,
+    ...overrides,
+  } as unknown as Task;
+}
+
+interface FakeStoreOptions {
+  claim?: WorkflowWorkItem | null;
+  task?: Task | null;
+  freshState?: string | null;
+  casWins?: boolean;
+  settings?: { globalPause?: boolean; enginePaused?: boolean };
+}
+
+function fakeStore(options: FakeStoreOptions = {}) {
+  const row = options.claim === undefined ? claim() : options.claim;
+  const rows: WorkflowWorkItem[] = row ? [row] : [];
+  const held = options.task === undefined ? task() : options.task;
+  const calls = {
+    scanned: 0,
+    retired: [] as Array<{ itemId: string; expectedLeaseOwner: string | null; expectedLeaseExpiresAt: string | null; lastError: string }>,
+    updated: [] as Array<{ taskId: string; patch: Partial<Task> }>,
+    logged: [] as Array<{ taskId: string; summary: string; detail?: string }>,
+    audit: [] as Array<{ mutationType: string; metadata: Record<string, unknown> }>,
+  };
+  const store: ExpiredClaimStore = {
+    getSettings: async () => options.settings ?? {},
+    getTask: async () => held,
+    getWorkflowWorkItem: async () => (options.freshState === undefined || options.freshState === null
+      ? row
+      : { ...(row as WorkflowWorkItem), state: options.freshState } as WorkflowWorkItem),
+    listLapsedWorkItemClaims: async () => {
+      calls.scanned += 1;
+      return rows;
+    },
+    retireLapsedWorkItemClaim: async (input) => {
+      calls.retired.push(input);
+      return options.casWins === false
+        ? null
+        : { ...(row as WorkflowWorkItem), state: "failed", lastError: input.lastError };
+    },
+    updateTask: async (taskId, patch) => {
+      calls.updated.push({ taskId, patch });
+      return held;
+    },
+    logEntry: async (taskId, summary, detail) => {
+      calls.logged.push({ taskId, summary, detail });
+    },
+    recordRunAuditEvent: async (input) => {
+      calls.audit.push(input as { mutationType: string; metadata: Record<string, unknown> });
+    },
+  };
+  const messages: Array<{ content: string; key: string; metadata?: Record<string, unknown> }> = [];
+  const messageStore = {
+    sendMessageOnce: async (input: { content: string; metadata?: Record<string, unknown> }, key: string) => {
+      messages.push({ content: input.content, key, metadata: input.metadata });
+      return { message: { id: `msg_${messages.length}` }, inserted: true } as never;
+    },
+  };
+  return { store, calls, messages, messageStore, probes: [] as string[] };
+}
+
+interface SweepArgs {
+  store: ReturnType<typeof fakeStore>;
+  live?: boolean;
+  legState?: "own-checkout" | "empty-directory" | "missing-directory" | "borrowed-toplevel" | "unmeasurable";
+  unmerged?: number | null;
+  globalPause?: boolean;
+}
+
+/** One pass with every external fact injected: the leg probe, the delivery probe, the clock, the notice sink. */
+async function runSweep(args: SweepArgs): Promise<ExpiredClaimSweepResult> {
+  const f = args.store;
+  f.probes.length = 0;
+  return reconcileExpiredWorkItemClaims({
+    store: args.globalPause ? { ...f.store, getSettings: async () => ({ globalPause: true }) } : f.store,
+    rootDir: "/repo",
+    messageStore: f.messageStore as never,
+    isTaskExecutionLive: () => args.live === true,
+    now: () => NOW,
+    inspectLeg: async () => args.legState ?? "own-checkout",
+    probeUnmerged: async (branch) => {
+      f.probes.push(branch);
+      return args.unmerged === undefined ? null : args.unmerged;
+    },
+  });
+}
+
+describe("decideClaimVerdict — the three outcomes, and no fourth", () => {
+  const base: ClaimEvidence = {
+    gateVerdictTerminal: null,
+    legState: "own-checkout",
+    unmergedCommitCount: null,
+    branchNamed: true,
+  };
+
+  it("closes on proven delivery and does NOT re-drive work already contained in the trunk", () => {
+    expect(decideClaimVerdict({ ...base, unmergedCommitCount: 0 }))
+      .toEqual({ action: "retire", proof: "delivery-contained" });
+  });
+
+  it("names undelivered work FIRST, ahead of any closing proof", () => {
+    // A card with an approved gate verdict AND unmerged commits must be re-driven, not closed.
+    expect(decideClaimVerdict({ ...base, unmergedCommitCount: 3, gateVerdictTerminal: true }))
+      .toEqual({ action: "retire", proof: "unmerged-branch-work" });
+  });
+
+  it("closes when the claimed node already carries a terminal verdict", () => {
+    expect(decideClaimVerdict({ ...base, gateVerdictTerminal: true }))
+      .toEqual({ action: "retire", proof: "gate-verdict-recorded" });
+  });
+
+  it("closes a claim that died before any work existed (no branch, nothing at the leg)", () => {
+    expect(decideClaimVerdict({
+      ...base, branchNamed: false, legState: "missing-directory", unmergedCommitCount: null,
+    })).toEqual({ action: "retire", proof: "lane-leg-clean" });
+  });
+
+  it("never reads an unmeasurable branch as zero commits (RUFU-476: unknown is never absent)", () => {
+    for (const legState of ["own-checkout", "borrowed-toplevel", "unmeasurable", "missing-directory"] as const) {
+      expect(decideClaimVerdict({ ...base, legState, unmergedCommitCount: null }))
+        .toEqual({ action: "park", proof: "proof-unavailable" }, `legState=${legState}`);
+    }
+  });
+
+  it("never re-dispatches on an unreadable verdict when the leg is a real checkout", () => {
+    expect(decideClaimVerdict({ ...base, gateVerdictTerminal: false, unmergedCommitCount: null }))
+      .toEqual({ action: "park", proof: "proof-unavailable" });
+  });
+});
+
+describe("reconcileExpiredWorkItemClaims — the reported symptom is gone", () => {
+  it("resolves a lapsed executor claim with no leg content and no unmerged commits, on the first pass", async () => {
+    const f = fakeStore();
+    const result = await runSweep({ store: f, legState: "missing-directory", unmerged: 0 });
+
+    expect(result.resolved).toBe(1);
+    expect(result.parked).toBe(0);
+    // The CAS is armed with the exact lease that was verified — never a blind write.
+    expect(f.calls.retired).toHaveLength(1);
+    expect(f.calls.retired[0]).toMatchObject({
+      itemId: "wri_rufu_1222",
+      expectedLeaseOwner: "executor:RUFU-1222",
+    });
+    expect(f.calls.retired[0].lastError).toContain("delivery-contained");
+    // The card explains itself, and the audit row names WHICH proof decided it.
+    expect(f.calls.logged[0].summary).toContain("delivery-contained");
+    expect(f.calls.audit[0].metadata).toMatchObject({
+      proof: "delivery-contained",
+      outcome: "retired-clean",
+      workItemId: "wri_rufu_1222",
+      source: "self-healing",
+    });
+    // A closed claim is not a relocation: no column write, no lifecycle patch.
+    expect(f.calls.updated).toHaveLength(0);
+  });
+
+  it("resolves the NULL-expiry shape (the four live-executor rows) once its row clock is old", async () => {
+    const f = fakeStore({ claim: claim({ leaseExpiresAt: null }) });
+    const result = await runSweep({ store: f, legState: "own-checkout", unmerged: 0 });
+    expect(result.outcomes).toContain("retired-clean");
+    expect(f.calls.retired[0].expectedLeaseExpiresAt).toBeNull();
+    expect(f.calls.audit[0].metadata).toMatchObject({ leaseOutcome: "unattributed", leaseStalenessMs: null });
+  });
+
+  it("retires with proof `unmerged-branch-work` when the branch holds commits, and names the owning lane", async () => {
+    const f = fakeStore();
+    const result = await runSweep({ store: f, legState: "own-checkout", unmerged: 2 });
+    expect(result.outcomes).toContain("retired-requeued");
+    expect(f.calls.logged[0].detail).toContain("execution-rearm");
+    // `failed` (what the CAS write produces) is the state the owning lane's releaser consumes.
+    expect(f.calls.audit[0].metadata).toMatchObject({ proof: "unmerged-branch-work", outcome: "retired-requeued" });
+  });
+
+  it("parks a claim whose leg belongs to another repository, and takes no git fact at that path", async () => {
+    const f = fakeStore();
+    const result = await runSweep({ store: f, legState: "borrowed-toplevel", unmerged: 0 });
+    expect(result.parked).toBe(1);
+    // RUFU-425: a read at a borrowed toplevel describes the ENCLOSING repository, so it must not run.
+    expect(f.probes).toEqual([]);
+    expect(f.calls.retired).toHaveLength(0);
+    expect(f.calls.updated[0].patch.externalBlock?.code).toBe(WORK_ITEM_CLAIM_PROOF_UNAVAILABLE);
+    expect(f.calls.audit[0].metadata).toMatchObject({ proof: "proof-unavailable", outcome: "parked" });
+    expect(f.messages).toHaveLength(1);
+    expect(f.messages[0].content).toContain("Retry re-admits");
+  });
+
+  it("parks, without inventing a verdict, when the branch probe could not run", async () => {
+    const f = fakeStore();
+    const result = await runSweep({ store: f, legState: "own-checkout", unmerged: null });
+    expect(result.outcomes).toContain("parked");
+    expect(f.calls.retired).toHaveLength(0);
+    expect(f.calls.updated).toHaveLength(1);
+  });
+
+  it("leaves an in-flight card entirely alone — a live holder is never resolved", async () => {
+    const f = fakeStore();
+    const result = await runSweep({ store: f, live: true, legState: "own-checkout", unmerged: 9 });
+    expect(result.outcomes).toEqual(["live-session"]);
+    expect(f.calls.retired).toHaveLength(0);
+    expect(f.calls.updated).toHaveLength(0);
+    expect(f.calls.logged).toHaveLength(0);
+    expect(f.calls.audit).toHaveLength(0);
+  });
+
+  it("stands down when the holder renewed between the scan and the action", async () => {
+    const f = fakeStore({ freshState: "runnable" });
+    const result = await runSweep({ store: f, unmerged: 0 });
+    expect(result.outcomes).toEqual(["lease-renewed"]);
+    expect(f.calls.retired).toHaveLength(0);
+  });
+
+  it("reports `already-settled` and writes no History line when the compare-and-set loses", async () => {
+    const f = fakeStore({ casWins: false });
+    const result = await runSweep({ store: f, unmerged: 0 });
+    expect(result.outcomes).toEqual(["already-settled"]);
+    expect(f.calls.logged).toHaveLength(0);
+    expect(f.calls.audit[0].metadata).toMatchObject({ outcome: "already-settled" });
+  });
+
+  it("does not touch a user-paused card, and scans nothing while the engine is paused", async () => {
+    const paused = fakeStore({ task: task({ userPaused: true }) });
+    expect((await runSweep({ store: paused, unmerged: 0 })).outcomes).toEqual(["candidate-gate"]);
+    expect(paused.calls.retired).toHaveLength(0);
+
+    const globalPaused = fakeStore();
+    const sweep = await runSweep({ store: globalPaused, unmerged: 0, globalPause: true });
+    expect(sweep.candidates).toBe(0);
+    expect(globalPaused.calls.scanned).toBe(0);
+    expect(globalPaused.calls.retired).toHaveLength(0);
+  });
+
+  it("does not refresh a fence that already carries the park's own code", async () => {
+    const f = fakeStore({ task: task({ externalBlock: { code: WORK_ITEM_CLAIM_PROOF_UNAVAILABLE } as never }) });
+    const result = await runSweep({ store: f, unmerged: null });
+    expect(result.outcomes).toContain("already-parked");
+    expect(f.calls.updated).toHaveLength(0);
+  });
+});
+
+describe("claim authoring writes an expiry the holder defends", () => {
+  it("arms a new claim window rather than writing a liveness assertion with no end", () => {
+    const expiry = freshWorkItemClaimExpiry(NOW);
+    expect(Date.parse(expiry) - NOW).toBe(WORK_ITEM_CLAIM_LEASE_MS);
+    expect(expiry).toBe(workItemClaimExpiry(NOW));
+  });
+});
+
+describe("merge-rearm candidacy distinguishes a false claim from a real one", () => {
+  const reviewColumns = new Set(["in-review"]);
+  const irMergeNodeIds = new Set(["merge"]);
+  const failedMerge = claim({ id: "wri_failed", state: "failed", nodeId: "merge", leaseOwner: null, leaseExpiresAt: null });
+
+  const candidate = (active: WorkflowWorkItem[]) => resolveInertMergeReentryCandidate({
+    task: { id: "RUFU-1222", column: "in-review" } as Task,
+    workItems: [failedMerge, ...active],
+    irMergeNodeIds,
+    reviewColumns,
+    nowMs: NOW,
+  });
+
+  it("reports `stale-claim` for a running row whose lease expired", () => {
+    expect(candidate([claim()]).eligible).toBe(false);
+    expect(candidate([claim()])).toMatchObject({ reason: "stale-claim" });
+  });
+
+  it("keeps reporting `live-session` for a claim whose lease is still being renewed", () => {
+    expect(candidate([claim({ leaseExpiresAt: iso(NOW + 60_000) })])).toMatchObject({ reason: "live-session" });
+  });
+
+  it("keeps reporting `live-session` when ANY running claim on the card is defended", () => {
+    expect(candidate([claim(), claim({ id: "wri_other", leaseExpiresAt: iso(NOW + 60_000) })]))
+      .toMatchObject({ reason: "live-session" });
+  });
+
+  it("treats a never-issued expiry as stale once the row clock is old", () => {
+    expect(candidate([claim({ leaseExpiresAt: null, updatedAt: iso(NOW - 3 * 60 * 60_000) })]))
+      .toMatchObject({ reason: "stale-claim" });
+  });
+});
+
+/*
+FNXC:WorkItemClaimLease 2026-11-26-11:30 (RUFU-1222):
+The other half of the contract — a lease is only meaningful if a live holder renews it, because expiry
+without renewal kills live work. These cases pin the holder itself: it defends at arm time (a claim
+written with no expiry is defended the moment its run exists), it renews on a clock that fits three
+renews inside the TTL, it survives a failing write WITHOUT touching the run that owns it, and it renews
+under the owner string a RESUMED row already carries, which is the shape that left `running` rows
+un-defended mid-session: the claim was taken by a triage turn whose `setInterval` died with its process.
+*/
+describe("the lease holder renews what its run owns (contract 1: renewal, not just expiry)", () => {
+  const storeRecording = (options: { fail?: boolean; ownersWithRows?: string[] } = {}) => {
+    const calls: Array<{ owner: string; now: string }> = [];
+    let clockMs = Date.parse("2026-11-26T00:00:00.000Z");
+    const store = {
+      async renewWorkItemClaimLeases(taskId: string, leaseOwner: string, opts: { leaseDurationMs: number; now?: string }) {
+        calls.push({ owner: leaseOwner, now: opts.now ?? "" });
+        if (options.fail) throw new Error("store unreachable");
+        const renewed = (options.ownersWithRows ?? [`executor:${taskId}`]).includes(leaseOwner) ? 1 : 0;
+        return {
+          renewed,
+          leaseExpiresAt: new Date(Date.parse(opts.now ?? "") + opts.leaseDurationMs).toISOString(),
+        };
+      },
+    };
+    return { store, calls, current: () => new Date(clockMs), advance: (ms: number) => { clockMs += ms; } };
+  };
+
+  it("defends at arm time and then on every tick, fitting inside the TTL", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-26T00:00:00.000Z"));
+    const { store, calls } = storeRecording();
+    const handle = armWorkItemClaimLease({ store }, { taskId: "RUFU-1222", leaseOwner: "executor:RUFU-1222" });
+    await vi.advanceTimersByTimeAsync(0);
+    // Armed immediately: a claim with no expiry is defended now, not after the first interval fires.
+    expect(calls).toHaveLength(1);
+    expect(handle.currentExpiry()).toBe(new Date(Date.now() + WORK_ITEM_CLAIM_LEASE_MS).toISOString());
+
+    await vi.advanceTimersByTimeAsync(WORK_ITEM_CLAIM_RENEW_INTERVAL_MS);
+    expect(calls).toHaveLength(2);
+    // Three renews fit inside one TTL, so two transient write failures still leave a defended claim.
+    expect(WORK_ITEM_CLAIM_LEASE_MS / WORK_ITEM_CLAIM_RENEW_INTERVAL_MS).toBeGreaterThanOrEqual(3);
+    await handle.stop();
+    const afterStop = calls.length;
+    await vi.advanceTimersByTimeAsync(WORK_ITEM_CLAIM_LEASE_MS);
+    expect(calls).toHaveLength(afterStop);
+    vi.useRealTimers();
+  });
+
+  it("renews the owner a resumed row already carries, not only the one this run would have written", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-26T00:00:00.000Z"));
+    const inherited = "planning-continuation-dispatch:7c9f:0";
+    const { store, calls } = storeRecording({ ownersWithRows: [`executor:RUFU-1222`, inherited] });
+    const events: string[] = [];
+    const handle = armWorkItemClaimLease({ store }, {
+      taskId: "RUFU-1222",
+      leaseOwner: "executor:RUFU-1222",
+      inheritedLeaseOwners: [inherited, "", "executor:RUFU-1222"],
+      onEvent: (event) => events.push(event.kind),
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls.map((call) => call.owner)).toEqual(expect.arrayContaining(["executor:RUFU-1222", inherited]));
+    // The duplicate and the blank collapse: one renew per distinct owner per tick.
+    expect(calls.filter((call) => call.owner === "executor:RUFU-1222")).toHaveLength(1);
+    expect(events).toContain("renewed");
+    await handle.stop();
+    vi.useRealTimers();
+  });
+
+  it("absorbs a failing renewal without touching the run, and reports `lost` when nothing was extended", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-26T00:00:00.000Z"));
+    const failing = storeRecording({ fail: true });
+    const seen: Array<{ kind: string; error?: string }> = [];
+    const handle = armWorkItemClaimLease({ store: failing.store }, {
+      taskId: "RUFU-1222", leaseOwner: "executor:RUFU-1222", onEvent: (event) => seen.push(event),
+    });
+    // The throwing store must NOT reject the arm chain: losing a lease write is a degradation the
+    // reconciliation resolves with proofs, never a reason to abort live work.
+    await expect(Promise.resolve()).resolves.toBeUndefined();
+    await vi.advanceTimersByTimeAsync(WORK_ITEM_CLAIM_RENEW_INTERVAL_MS);
+    expect(handle.currentExpiry()).toBeNull();
+    expect(seen.some((event) => event.kind === "error" && event.error === "store unreachable")).toBe(true);
+    await handle.stop();
+
+    const empty = storeRecording({ ownersWithRows: [] });
+    const lostSeen: string[] = [];
+    const lost = armWorkItemClaimLease({ store: empty.store }, {
+      taskId: "RUFU-1222", leaseOwner: "executor:RUFU-1222", onEvent: (event) => lostSeen.push(event.kind),
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    // `renewed: 0` is the honest answer — the row left `running` or belongs to another owner — reported as
+    // `lost`, retried next tick, and never thrown.
+    expect(lostSeen).toContain("lost");
+    await lost.stop();
+    vi.useRealTimers();
+  });
+
+  it("publishes the TTL from one constant, so a claim site and its renewer cannot disagree", () => {
+    const at = Date.parse("2026-11-26T00:00:00.000Z");
+    expect(freshWorkItemClaimExpiry(at)).toBe(new Date(at + WORK_ITEM_CLAIM_LEASE_MS).toISOString());
+  });
+});

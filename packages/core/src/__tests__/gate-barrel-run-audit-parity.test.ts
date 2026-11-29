@@ -12,44 +12,94 @@ threw, and best-effort callers swallowed it — 55 assertions in `merger-merge-l
 gate file happens to reach the symbol, so the parity is checked here instead of by the next unlucky task.
 
 This is a code-construct guard, not a prose assertion: it compares the export lists the two barrels actually declare.
+
+FNXC:WorkItemClaimReadLiveness 2026-11-28-09:58 (RUFU-1222 clause 6, code-review P0):
+The guard above was scoped to `./run-audit/*` specifiers, so it could not see the gap RUFU-1222 actually hit:
+`workItemClaimOccupancyKeepSql` / `isWorkItemClaimProvenNonLive` were added to `index.ts` only, while
+`execution/hold-release.ts` and `execution/wip-admission-park.ts` import that decision from `@fusion/core` by name,
+`hold-release.ts` is reached from `scheduler.ts`, and `hold-release.test.ts` sits in the curated `engine-core`
+`include` list this alias exists to serve. `tsc`, lint, build and every scoped suite stayed green: the named import
+simply binds to `undefined` under the alias, and the predicate is only called on paths a given gate file may never
+take — the RUFU-453 shape again, one family later. The family list below is therefore a registry: a new module
+whose exports engine gate-lane production code imports by name joins it here.
+
+It stays family-scoped deliberately, and the measurement is the reason. A whole-barrel parity assertion is not
+implementable on this tree. Measured 2026-11-28T11:19Z through this file's own scan: `index.ts` re-exports 426
+module specifiers over 4,276 names, `index.gate.ts` carries 337 over 3,384 — 92 specifiers and 948 names the gate
+barrel does not carry. That is legitimate in the overwhelming majority, because most of those modules sit outside
+the curated gate closure. A general assertion would therefore be red on arrival with hundreds of entries and would
+get switched off, which is worse than a narrow guard that actually runs. A module joins this registry when engine
+gate-lane production code imports its exports by name.
 */
 
 const FULL_BARREL = { url: new URL("../index.ts", import.meta.url), name: "src/index.ts" } as const;
 const GATE_BARREL = { url: new URL("../index.gate.ts", import.meta.url), name: "src/index.gate.ts" } as const;
 
-/** Exported symbol names per run-audit module specifier, read from a barrel's own `export { … } from` statements. */
-function runAuditExports(barrel: { url: URL; name: string }): Map<string, Set<string>> {
+/** Every `export [type] { … } from "./…"` declaration in a barrel, whatever its specifier. */
+const EXPORT_FROM = /export\s+(?:type\s+)?\{([^}]*)\}\s*from\s*"(\.[^"]+)"/g;
+/** Every `export * [as ns] from "./…"` — a wildcard would make a name-by-name scan silently incomplete. */
+const EXPORT_WILDCARD_FROM = /export\s+\*\s*(?:as\s+\w+\s+)?from\s*"(\.[^"]+)"/g;
+
+/**
+ * A barrel-parity family: the module specifiers it owns, plus symbols that prove a barrel carrying the family was
+ * really scanned — an empty scan would otherwise satisfy every parity assertion vacuously.
+ */
+interface BarrelParityFamily {
+  label: string;
+  /** Matched against the whole specifier, never interpolated into another pattern: an embedded `^` would then
+   * never match, which is how the first draft of this generalization silently scanned nothing. */
+  matches: (specifier: string) => boolean;
+  witnesses: string[];
+}
+
+const BARREL_PARITY_FAMILIES: BarrelParityFamily[] = [
+  {
+    label: "run-audit",
+    matches: (specifier) => specifier.startsWith("./run-audit/"),
+    witnesses: ["emitBoundedRunAudit", "submitRunAuditToSinkWriter"],
+  },
+  {
+    label: "claim-liveness",
+    matches: (specifier) => specifier === "./task-store/work-item-claim-liveness.js",
+    witnesses: ["isWorkItemClaimProvenNonLive", "workItemClaimOccupancyKeepSql"],
+  },
+];
+
+/** Exported symbol names per module specifier of one family, read from a barrel's own export declarations. */
+function familyExports(barrel: { url: URL; name: string }, family: BarrelParityFamily): Map<string, Set<string>> {
   const text = readFileSync(barrel.url, "utf8");
   const byModule = new Map<string, Set<string>>();
-  const pattern = /export\s*\{([^}]*)\}\s*from\s*"(\.\/run-audit\/[^"]+)"/g;
-  for (const match of text.matchAll(pattern)) {
+  for (const match of text.matchAll(EXPORT_FROM)) {
+    const specifier = match[2] ?? "";
+    if (!family.matches(specifier)) continue;
     const names = (match[1] ?? "")
       .split(",")
       .map((entry) => entry.trim().replace(/^type\s+/, "").split(/\s+as\s+/)[0]?.trim() ?? "")
       .filter((name) => name.length > 0);
-    const specifier = match[2] ?? "";
     const existing = byModule.get(specifier) ?? new Set<string>();
     for (const name of names) existing.add(name);
     byModule.set(specifier, existing);
   }
-  // A wildcard re-export would make this scan silently incomplete, which is worse than no scan at all.
-  expect([...text.matchAll(/export\s*\*\s*from\s*"\.\/run-audit\//g)]).toEqual([]);
+  // A wildcard re-export inside a family would make this scan silently incomplete: refuse instead of under-report.
+  const wildcards = [...text.matchAll(EXPORT_WILDCARD_FROM)].map((match) => match[2] ?? "").filter(family.matches);
+  expect(wildcards, `${barrel.name} wildcard-re-exports a ${family.label} module, which the scan cannot enumerate`).toEqual([]);
   return byModule;
 }
 
-describe("run-audit exports are present in both core barrels", () => {
-  const full = runAuditExports(FULL_BARREL);
-  const gate = runAuditExports(GATE_BARREL);
+describe.each(BARREL_PARITY_FAMILIES)("$label exports are present in both core barrels", (family) => {
+  const full = familyExports(FULL_BARREL, family);
+  const gate = familyExports(GATE_BARREL, family);
 
-  it("scans something real (a barrel with no run-audit exports proves nothing)", () => {
+  it("scans something real (a barrel with no exports for the family proves nothing)", () => {
     expect(full.size).toBeGreaterThan(0);
     const fullNames = [...full.values()].flatMap((set) => [...set]);
-    expect(fullNames).toContain("emitBoundedRunAudit");
-    // The symbol whose absence caused the silent 55-failure gate run.
-    expect(fullNames).toContain("submitRunAuditToSinkWriter");
+    for (const witness of family.witnesses) {
+      // Each witness is a symbol whose absence caused a green-build/red-gate run that named no cause.
+      expect(fullNames).toContain(witness);
+    }
   });
 
-  it("mirrors every run-audit symbol the full barrel exports", () => {
+  it("mirrors every symbol the full barrel exports", () => {
     for (const [specifier, names] of full) {
       if (!gate.has(specifier)) {
         expect(

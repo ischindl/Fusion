@@ -168,6 +168,39 @@ export interface WorkflowWorkItemDueFilter {
   states?: WorkflowWorkItemState[];
 }
 
+/*
+FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6):
+The windows an OCCUPANCY read needs to decide whether a `running` claim can still be defending itself.
+They are a parameter and never a constant in core: the engine's `workflows/claim-liveness.ts` owns the
+numbers, and core stays policy-free so the SQL fragment, the row predicate, and that classifier cannot
+hold three different opinions about one row.
+
+`WORK_ITEM_CLAIM_UNATTRIBUTED_FLOOR_MS` (90 min) and `WORK_ITEM_CLAIM_LAPSE_GRACE_MS` (5 min) are the
+current engine values; the type deliberately does not restate them.
+*/
+export interface WorkItemClaimLapseWindows {
+  /** ISO instant this read is evaluating at. A non-parseable value disables filtering (fail-open). */
+  now: string;
+  /** Slack after `leaseExpiresAt` before a lapsed lease stops defending, so a renewal already in flight
+   * cannot lose the race to the read that is evaluating it. */
+  lapseGraceMs: number;
+  /** Age of the row's OWN clock required before a claim that never carried an expiry stops defending. */
+  unattributedFloorMs: number;
+}
+
+/**
+ * Opt-in lease-awareness for a claim read. Absent = today's behaviour (every ACTIVE-state row occupies),
+ * which is why no consumer became lease-aware by accident.
+ *
+ * This type is an occupancy knob and nothing else: it never widens `ACTIVE_WORKFLOW_WORK_ITEM_STATES`,
+ * never enters a due-poll filter (`WorkflowWorkItemDueFilter` keeps its own opposite polarity), and never
+ * enters the feeds of the two consumers that exist to SEE dead rows
+ * (`reconcileExpiredWorkItemClaims`, `evaluateUnclaimedGraphWork`).
+ */
+export interface WorkItemClaimOccupancyReadOptions {
+  claimLiveness?: WorkItemClaimLapseWindows;
+}
+
 export interface MergeRequestWorkflowProjectionOptions {
   runId?: string;
   nodeId?: string;

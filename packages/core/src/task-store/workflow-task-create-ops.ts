@@ -17,7 +17,8 @@ import {TASK_BRANCH_CONTEXT_METADATA_KEY} from "../store.js";
 import {randomUUID} from "node:crypto";
 import {and, eq, inArray, isNull} from "drizzle-orm";
 import {filterArchived as filterArchivedAsync} from "../async-stores/async-archive-db.js";
-import type {Task, TaskCreateInput, Column, ColumnId, TaskDocumentWithTask, RunMutationContext, TaskCommitAssociation, GoalCitation, GoalCitationInput, TaskBranchAssignmentMode, WorkflowWorkItem, WorkflowWorkItemDueFilter, WorkflowWorkItemKind} from "../types.js";
+import type {Task, TaskCreateInput, Column, ColumnId, TaskDocumentWithTask, RunMutationContext, TaskCommitAssociation, GoalCitation, GoalCitationInput, TaskBranchAssignmentMode, WorkflowWorkItem, WorkflowWorkItemDueFilter, WorkflowWorkItemKind, WorkItemClaimOccupancyReadOptions} from "../types.js";
+import { workItemClaimOccupancyKeepSql } from "./work-item-claim-liveness.js";
 /* RUFU-320: minting-prefix resolution moved to store.resolveTaskIdMinting (task-prefix.ts). */
 import {ACTIVE_WORKFLOW_WORK_ITEM_STATES, COLUMNS} from "../types.js";
 import {parseWorkflowIr, serializeWorkflowIr} from "../workflows/workflow-ir.js";
@@ -532,15 +533,44 @@ is armed, or the sweep prioritises a card the seeder would consider idle. Merge-
 No async backend means no work-item table to consult, which is answered with an EMPTY set rather than a
 throw: this read only ever re-orders an evaluation that is about to happen anyway, and a store shape that
 cannot answer the question must degrade to today's ordering, not fail the sweep.
+
+FNXC:WorkItemClaimReadLiveness 2026-11-28-07:23 (RUFU-1222 clause 6):
+Armed membership is the FRONT partition of a budget-limited release pass, so a claim that cannot be
+defending itself does more damage here than anywhere else: measured again 2026-11-28T07:23Z against the
+live board, 135 lapsed-lease plus 28 unattributed `running` rows sat in a partition bounded at
+`MAX_ARMED_PRIORITY_IDS = 200` while `task:hold-release-starved` reported `unevaluatedCount` 372 today and
+999 on 2026-11-27, and `scheduler:pass-stalled` reported `inFlightMs` 606000 against its 600000 guard. The
+predicate is therefore OPT-IN (`claimLiveness`) and additive to the WHERE: a live lease still arms, a
+proven-dead one does not, and the projection stays `task_id` alone — no row hydration, no per-row round
+trip, which is the whole reason this read exists instead of `listWorkflowWorkItemsForTasks` (RUFU-871's
+788 MB / 60 s).
+
+What this predicate does NOT claim, because the rows do not show it: `dispatchedCount` is 0 on every day of
+the retained planning-window window, but today's `task:planning-window-outcome` rows are
+`pausedSkipCount`-dominant (89 of 90 passes) with `claimRefusedCount` = 0 (that counter was 543 on
+2026-11-23), so the zero is not attributable to claim hoisting on this board and this change must not be
+sold as throughput relief. The cost it removes is the ordering and occupancy one, measured per pass in
+`unevaluatedCount`. See `docs/run-audit.md` -> The same row, read at the other moment.
+
+The same windows must reach the seeders in the same change: this read's contract is that it and the
+seeders ask "is this card busy" with ONE closed vocabulary, and widening only one side would either
+prioritise a card the seeder considers idle or leave the card refused at the store's own check anyway.
 */
 export async function listActiveTaskContinuationTaskIdsImpl(
   store: TaskStore,
   taskIds: readonly string[],
+  options: WorkItemClaimOccupancyReadOptions = {},
 ): Promise<Set<string>> {
   if (taskIds.length === 0) return new Set();
   const layer = store.asyncLayer;
   if (!layer) return new Set();
   const scope = projectScopeFor(schema.project.workflowWorkItems.projectId, layer.projectId);
+  const keepLiveClaims = workItemClaimOccupancyKeepSql({
+    state: schema.project.workflowWorkItems.state,
+    leaseExpiresAt: schema.project.workflowWorkItems.leaseExpiresAt,
+    updatedAt: schema.project.workflowWorkItems.updatedAt,
+    createdAt: schema.project.workflowWorkItems.createdAt,
+  }, options.claimLiveness);
   const rows = await layer.db
     .select({ taskId: schema.project.workflowWorkItems.taskId })
     .from(schema.project.workflowWorkItems)
@@ -549,6 +579,7 @@ export async function listActiveTaskContinuationTaskIdsImpl(
       inArray(schema.project.workflowWorkItems.taskId, [...taskIds]),
       eq(schema.project.workflowWorkItems.kind, "task" satisfies WorkflowWorkItemKind),
       inArray(schema.project.workflowWorkItems.state, [...ACTIVE_WORKFLOW_WORK_ITEM_STATES]),
+      ...(keepLiveClaims ? [keepLiveClaims] : []),
     ));
   return new Set(rows.map((row) => row.taskId));
 }

@@ -62,6 +62,8 @@ import {
   type TaskStore,
   type WorkflowWorkItem,
 } from "@fusion/core";
+/* FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6): the one occupancy-window bag every claim read receives, so this seed lane cannot grow a private opinion about a lease. */
+import { workItemClaimOccupancyWindows } from "../workflows/claim-liveness.js";
 import { AUTO_MERGE_RETRY_REJECTED_PREFIX } from "./stale-content-park.js";
 
 /**
@@ -756,7 +758,9 @@ export async function rerouteUnrunPreMergeGateToReview(
     targetColumn: clampReviewGateEntry(ir, node, task.column).toColumn ?? task.column,
     irHash: computeWorkflowIrPin(ir, node.id).irHash,
     expectedWorkflowSelection,
-  });
+    // FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6): lease-aware idleness — a
+    // proven-dead lease stops refusing this reseed and is retired by the seed in its own transaction.
+  }, { claimLiveness: workItemClaimOccupancyWindows() });
   /*
   FNXC:PreMergeGateRecovery 2026-09-22-10:10 (#sync-0922 merge resolution, upstream FN-9353):
   Upstream fences this seed to the workflow selection that named the missing gate; a changed
@@ -942,7 +946,9 @@ async function seedPreMergeReviewIfIdle<Reason extends "no-unrun-gate" | "no-fai
     targetColumn: node.column ?? task.column,
     irHash: computeWorkflowIrPin(ir, node.id).irHash,
     expectedWorkflowSelection,
-  });
+    // FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6): lease-aware idleness — same
+    // option as the unrun lane above, so no reseed lane is refused by a claim nobody is defending.
+  }, { claimLiveness: workItemClaimOccupancyWindows() });
   if (result.seeded) {
     // Durable budget marker, written only AFTER the seed landed, exactly as the unrun lane does.
     await store.logEntry(

@@ -1360,6 +1360,21 @@ export type DatabaseMutationType =
   */
   | "task:reconcile-unclaimed-graph-work"
   /*
+  FNXC:WorkItemClaimLease 2026-11-26-10:20 (RUFU-1222):
+  `reconcile-expired-work-item-claims` owns the claim whose lease stopped being renewed. The row answers
+  the two questions nothing else could: how long the lease had already been expired when the pass looked
+  (`leaseStalenessMs`, `null` for a claim that never carried an expiry), and WHICH proof dispositioned it
+  (`proof` from the closed set `delivery-contained | gate-verdict-recorded | lane-leg-clean |
+  unmerged-branch-work | proof-unavailable`) with the action taken (`outcome` from `retired-clean |
+  retired-requeued | parked | already-parked | live-session | lease-renewed | already-settled |
+  candidate-gate | measurement-failed`). Metadata is ids/counts/fixed enums only (`taskId`, `workItemId`,
+  `nodeId`, `leaseOutcome`, `leaseStalenessMs`, `proof`, `outcome`, `source`); the refusal sentence lives
+  on the card's History line and the Mailbox notice, and no leg path, branch name, or git output enters
+  the row. Deliberately outside the curated delivery-pipeline catalogue and documented as prose in
+  `docs/run-audit.md`, which `run-audit-catalogue.test.ts` locks table-for-table.
+  */
+  | "task:work-item-claim-reconciled"
+  /*
   FNXC:UnclaimedGraphWork 2026-11-17-02:47 (RUFU-1050 code-review remediation, P1-2):
   The withheld half of the pair above. `task:reconcile-unclaimed-graph-work` is written only for a verdict
   the pass was allowed to ACT on, so the cards this sweep exists to explain — the 136 that every authority

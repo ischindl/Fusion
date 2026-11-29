@@ -148,17 +148,38 @@ describe("RUFU-834 Step 1: candidacy over work-item state and node id (no writes
 
   it.each([
     ["runnable", "the due-poll drains it itself", "active-work-exists"],
-    // A `running` row is a live claim, which is a stronger statement than "someone owns it".
-    ["running", "a live claim owns it", "live-session"],
+    /* FNXC:WorkItemClaimLease 2026-11-26-11:45 (RUFU-1222): a `running` row is a live claim only while its
+     * lease defends it — the lease is what carries that assertion now, so the fixture states it instead of
+     * resting on the row's shape. The lapsed shape is asserted in its own case below. */
+    ["running", "a live claim whose lease is being renewed", "live-session"],
     ["held", "a gate or hold releaser owns it", "active-work-exists"],
     ["retrying", "the due-poll drains it when its rung expires", "active-work-exists"],
   ] as const)("refuses while another owner holds the row (%s)", (state, _owner, expected) => {
     expect(resolveInertMergeReentryCandidate({
       task: inertTask(),
-      workItems: [item({ state })],
+      // `live-session` needs a DEFENDED lease (RUFU-1222); the other states are decided by state alone.
+      workItems: [state === "running"
+        ? item({ state, leaseOwner: "executor:RUFU-834", leaseExpiresAt: new Date(NOW + 60_000).toISOString() })
+        : item({ state })],
       irMergeNodeIds: MERGE_NODE_IDS,
       reviewColumns: REVIEW_COLUMNS,
+      nowMs: NOW,
     }).reason).toBe(expected);
+  });
+
+  it("names a lapsed running row as a stale claim, which is the reconciliation sweep's to resolve", () => {
+    const lapsed = item({
+      state: "running",
+      leaseOwner: "executor:RUFU-834",
+      leaseExpiresAt: new Date(NOW - 2 * 60 * 60_000).toISOString(),
+    });
+    expect(resolveInertMergeReentryCandidate({
+      task: inertTask(),
+      workItems: [lapsed],
+      irMergeNodeIds: MERGE_NODE_IDS,
+      reviewColumns: REVIEW_COLUMNS,
+      nowMs: NOW,
+    }).reason).toBe("stale-claim");
   });
 
   it("names the owner of an active held row instead of reporting a bare 'something is active'", () => {
@@ -264,7 +285,23 @@ describe("RUFU-834 Step 1: the admission classifier names a reason for every ref
 
   it("refuses a card whose live session still owns it", () => {
     expect(classify(inertTask(), { hasLiveExecutionSurface: true }).verdict).toBe("live-session");
-    expect(classify(inertTask(), { workItems: [item({ state: "running" })] }).verdict).toBe("live-session");
+    // A defended lease is the durable half of the same assertion (RUFU-1222).
+    expect(classify(inertTask(), {
+      workItems: [item({
+        state: "running",
+        leaseOwner: "executor:RUFU-834",
+        leaseExpiresAt: new Date(NOW + 60_000).toISOString(),
+      })],
+    }).verdict).toBe("live-session");
+    // A lease nobody renewed since well before the floor is NOT a live session: that is the shape that
+    // smothered the fleet, and merge re-entry declines to answer for it.
+    expect(classify(inertTask(), {
+      workItems: [item({
+        state: "running",
+        leaseOwner: "executor:RUFU-834",
+        leaseExpiresAt: new Date(NOW - 2 * 60 * 60_000).toISOString(),
+      })],
+    }).verdict).toBe("stale-claim");
   });
 
   it("refuses when the merge door is closed, quoting the door rather than inventing a reason", () => {

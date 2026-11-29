@@ -4,6 +4,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { leaseAwareClaimOccupancy } from "./claim-occupancy-test-helpers.js";
 import {
   buildPreMergeGateApprovalBlocker,
   getBuiltinWorkflow,
@@ -229,7 +230,7 @@ describe("RUFU-217 verdict-less pre-merge gate re-run", () => {
     expect(seed).toHaveBeenCalledTimes(1);
     expect(seed).toHaveBeenCalledWith(expect.objectContaining({
       taskId: "RUFU-217B", nodeId: "plan-review", state: "runnable", sourceColumn: "in-review",
-    }));
+    }), leaseAwareClaimOccupancy);
     expect(live.status).toBeNull();
     expect(live.error).toBeNull();
     expect(live.paused).toBe(false);

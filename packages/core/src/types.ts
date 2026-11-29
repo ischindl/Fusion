@@ -127,6 +127,9 @@ export {
   normalizeColumnId,
 };
 export type { ThinkingLevel, Column, ColumnId };
+/* FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6): the occupancy-read option types
+the engine's claim reads consume. Direct re-export so the read path imports them from `@fusion/core`. */
+export type { WorkItemClaimLapseWindows, WorkItemClaimOccupancyReadOptions } from "./types/merge/merge-queue.js";
 export type {
   PatchnodeEntryKind,
   PatchnodeEntry,

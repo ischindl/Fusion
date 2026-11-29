@@ -17,6 +17,7 @@ where the `columnMovedAt` stamp is not comparable (G).
 Pre-fix RED was observed first on exactly A1/A2/A3/G (the terminalizing write / terminal reducer
 patch); see the RUFU-237 commit bodies for the recorded output.
 */
+import { leaseAwareClaimOccupancy } from "./claim-occupancy-test-helpers.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getBuiltinWorkflow, type Task, type TaskDetail, type WorkflowIr } from "@fusion/core";
 import "./executor-test-helpers.js";
@@ -422,7 +423,7 @@ describe("RUFU-237: the generic graph-failure sink honors a completed handoff al
     expect(seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(expect.objectContaining({
       taskId: live.id,
       nodeId: "code-review",
-    }));
+    }), leaseAwareClaimOccupancy);
     expect(store.recordRunAuditEvent).not.toHaveBeenCalledWith(expect.objectContaining({ mutationType: HONORED }));
   });
 

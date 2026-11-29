@@ -4055,3 +4055,80 @@ Corollary for anyone adding a delivery writer or a reader: if a shape can be wri
 `packages/core/src/__tests__/overlap-delivery-settlement.test.ts`, and the gate-level consequence belongs in
 `packages/engine/src/__tests__/overlap-resume-delivery-authority.test.ts`. A face proven only on the repro that
 was reported is how this class came back before.
+
+## Un-renewed claim resolution invariant (RUFU-1222)
+
+A durable claim is a **liveness assertion with a duty attached**: whoever writes `lease_owner` owes a
+renewal, and whoever reads it owes an answer once the renewal stops. The invariant is that a claim whose
+lease is no longer being renewed must resolve to a VERIFIED VERDICT — never to silence, and never to a
+verdict taken from the claim table itself. Measured 2026-11-25 18:58Z: 119 of 150 `state='running'`
+workflow work items carried an already-past `lease_expires_at` (worst 70 days) while the 4 claims held by
+live sessions carried none, and because every recovery lane refuses on ANY positive liveness leg, the
+false claims smothered the real ones and the fleet recorded `moves/30m=0`.
+
+Six rules keep the answer honest:
+
+- **Expiry is a candidate, never a verdict.** Expiry proves only that nobody renewed, and renewing is what
+  a live holder does. `listLapsedWorkItemClaims` selects WHO gets verified; the verdict comes from the leg
+  on disk, the branch's delivery status against the trunk, and the recorded step result. A sweep that read
+  its own table for the answer would be a loop, not a check.
+- **The lease question is answered at the claim read, not only at the sweep (RUFU-1222 clause 6).** The
+  verification above decides WHAT a dead claim was; it cannot decide what a dead claim still COSTS, because
+  it runs on a cadence and the read runs on every admission pass. So the same decision is consumed at the
+  read: `workItemClaimOccupancyKeepSql` (the SQL form, in the armed read's `WHERE`) and
+  `isWorkItemClaimProvenNonLive` (the row form, consumed in-transaction by both conditional seeders) answer
+  one question - "is this row proven NOT to be defending itself" - and that is OCCUPANCY polarity, not due
+  polarity: an unprovable row keeps occupying, a `NULL` row clock keeps occupying, and a `NULL` never matches
+  by accident. Fail-open is therefore not invertible into fail-closed. Consequences:
+  - A dead claim stops arming its card in `listActiveTaskContinuationTaskIdsImpl`, so the armed partition of
+    `readyAtCapacityBoundary` no longer spends the pass's budget ordering cards that cannot move, and a
+    `downstream-full` refusal is no longer exempted from its own deferral by `wipAdmissionInLaneWork` reading
+    a dead claim as lane work.
+  - A dead claim no longer refuses an `active-continuation` idle check, and the seeder that learned it was
+    dead dispositiones that row inside its own transaction (a status transition carrying the read id, never a
+    delete), so the successor insert still satisfies `idx_workflow_work_items_one_active_task_continuation`.
+  - The filter is OPT-IN per call site, and the feed that must SEE a dead row to report it is deliberately
+    un-armed: `evaluateUnclaimedGraphWork` and `reconcileExpiredWorkItemClaims` keep receiving every row, so
+    the "nobody owns this dead claim" declination (measured 541 rows in two days) stays audible. Pushing the
+    predicate in there would silence the very recovery that names this defect.
+  - The store holds no lease policy: `WorkItemClaimLapseWindows` arrives from the caller, and the engine
+    passes the reconciliation pair through `workItemClaimOccupancyWindows()` rather than restating it. No
+    budget, cadence, ceiling, or the 600 s pass guard moves - a wider budget would only let the fleet buy
+    more ordering of cards that cannot move.
+  - The decision is exported from **both** `@fusion/core` barrels: `index.ts` and `index.gate.ts`, which is the
+    file the `engine-core` merge-gate vitest project aliases `@fusion/core` to. `hold-release.ts` and
+    `wip-admission-park.ts` import the predicate by name inside that alias's production closure
+    (`scheduler.ts` -> `hold-release.ts`; `hold-release.test.ts` is a curated gate file), so an unmirrored
+    export binds `undefined` in the gate lane alone - invisible to `tsc`, lint, build, and every scoped suite,
+    because the module's own functions are already in the bundle unexported. That is the RUFU-453 / RUFU-204 /
+    RUFU-871 class, and it is what code review caught on this card; `gate-barrel-run-audit-parity.test.ts`
+    carries `claim-liveness` as a registered family so the next omission fails a test instead of a build.
+- **Renewal is armed at authoring and carried by the holder.** Every claim site writes an expiry
+  (`freshWorkItemClaimExpiry`) instead of `null`, and the executor run arms one renewal loop per card that
+  renews every `running` claim it owns — under its own `executor:<card>` string AND under the owner string a
+  resumed row already carries, because a run that resumes onto a `planning-continuation-dispatch:*` claim
+  holds that row and would otherwise defend nothing on it. Renewal is a **repair**, not a
+  gate: a failed renew must never abort the session whose work is already progressing. Planning renews
+  through its own CAS (`expectedLeaseOwner`), and an attempt row with no independent heartbeat is armed to
+  the reap's own floor rather than pretending to a renewal it cannot perform.
+- **The three dispositions are closed, and the third is a park.** Proven nothing left behind closes the
+  claim; undelivered work proven to exist retires it into the state the owning lane consumes; not provable
+  is a named park plus an operator notice. A fourth disposition — leaving the row alone and saying nothing —
+  is the defect this section exists to make impossible.
+- **Retiring is the hand-off.** A retired claim goes to `failed` with the deciding proof in `last_error`,
+  never to deletion (FN-8492's doctrine: a lane that blocks on a missing result is opened by a delete).
+  `execution-rearm`, `merge-rearm`, and the review re-seed seams each refuse a `running` row and consume a
+  `failed` one, so no lane state is invented and no dispatch happens here.
+- **`unknown` is never `absent`, and a leg is measured before anything reads it.** `borrowed-toplevel`,
+  `unmeasurable`, an unreadable verdict, and a `null` delivery probe all route to the park; the branch probe
+  is not even invoked at a leg that is not the card's own checkout (RUFU-425's false green), and a named
+  branch whose probe could not run is never collapsed into zero commits.
+- **No pid reasoning, and Retry is the exit.** Nothing reads a process id — pid reuse would be a false
+  death. An expired lease may park a card through the FN-209 external-block vehicle, and only an operator
+  Retry (or a human lane move) clears that fence; the sweep never re-admits a card it parked.
+
+`merge-rearm` candidacy is the consumer-side half: `stale-claim` is a distinct verdict from `live-session`,
+because a defended claim is waited out while a lapsed claim has an owner elsewhere. Collapsing the two is
+what made the standing wedge indistinguishable from ordinary in-flight work.
+
+Documented in [docs/run-audit.md](run-audit.md) → The claim nobody was renewing.

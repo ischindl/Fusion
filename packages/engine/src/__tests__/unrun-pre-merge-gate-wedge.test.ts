@@ -1,3 +1,4 @@
+import { leaseAwareClaimOccupancy } from "./claim-occupancy-test-helpers.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getBuiltinWorkflow, getLatestFailedPreMergeReviewStep, getTaskMergeBlocker, type Task, type TaskDetail } from "@fusion/core";
 
@@ -155,7 +156,7 @@ describe("unrun pre-merge gate wedge regression", () => {
 
     expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(expect.objectContaining({
       taskId: live.id, nodeId: "code-review", state: "runnable", sourceColumn: "in-review",
-    }));
+    }), leaseAwareClaimOccupancy);
     expect(store.logEntry).toHaveBeenCalledWith(live.id, expect.stringContaining("re-seeded at unrun pre-merge gate"), undefined, undefined);
   });
 
@@ -188,7 +189,7 @@ describe("unrun pre-merge gate wedge regression", () => {
 
     expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(expect.objectContaining({
       taskId: live.id, nodeId: "code-review", state: "runnable", sourceColumn: "in-review",
-    }));
+    }), leaseAwareClaimOccupancy);
     expect(store.logEntry).toHaveBeenCalledWith(live.id, expect.stringContaining("whose last run died without a verdict"), undefined, undefined);
     expect(fixSpy).not.toHaveBeenCalled();
     expect(store.logEntry).not.toHaveBeenCalledWith(live.id, expect.stringContaining("remediation was not scheduled"), expect.anything(), expect.anything());
@@ -284,7 +285,7 @@ describe("unrun pre-merge gate wedge regression", () => {
     await new SelfHealingManager(store, { rootDir: "/tmp/fn-9243-resultless", enqueueMerge } as any)
       .recoverMergeableReviewTasks();
 
-    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(expect.objectContaining({ taskId: live.id, nodeId: "code-review" }));
+    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(expect.objectContaining({ taskId: live.id, nodeId: "code-review" }), leaseAwareClaimOccupancy);
     expect(enqueueMerge).not.toHaveBeenCalled();
   });
 
@@ -331,7 +332,7 @@ it.each([false, true])("recovers a failed unrun gate after engine stall pause=%s
     const store = recoveryStore(live);
     const enqueueMerge = vi.fn();
     await new SelfHealingManager(store, { rootDir: "/tmp/fn-9243-resultless", enqueueMerge } as any).recoverMergeableReviewTasks();
-    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(expect.objectContaining({ nodeId: "code-review" }));
+    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(expect.objectContaining({ nodeId: "code-review" }), leaseAwareClaimOccupancy);
     expect(live).toMatchObject({ status: null, error: null, paused: false, column: "in-review", workflowIrPin: null, workflowIrPinNodeId: null });
     expect(enqueueMerge).not.toHaveBeenCalled();
   });
@@ -369,7 +370,7 @@ it.each([false, true])("recovers a failed unrun gate after engine stall pause=%s
     await new SelfHealingManager(store, { rootDir: "/tmp/fn-9243-resultless" }).recoverMergeableReviewTasks();
 
     expect(live).toMatchObject({ status: null, error: null });
-    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(expect.objectContaining({ nodeId: "security-review" }));
+    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(expect.objectContaining({ nodeId: "security-review" }), leaseAwareClaimOccupancy);
     expect(store.seedWorkspaceCodeReviewContinuationIfIdle).not.toHaveBeenCalledWith(expect.objectContaining({ nodeId: "code-review" }));
   });
 
@@ -393,7 +394,7 @@ it.each([false, true])("recovers a failed unrun gate after engine stall pause=%s
     expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(expect.objectContaining({
       nodeId: "code-review",
       expectedWorkflowSelection: { workflowId: "old-review-workflow", stepIds: ["code-review"] },
-    }));
+    }), leaseAwareClaimOccupancy);
   });
 
   it.each([
@@ -448,7 +449,7 @@ it.each([false, true])("recovers a failed unrun gate after engine stall pause=%s
     store.listWorkflowDefinitions.mockResolvedValue([{ id: "custom-review", ir }]);
     store.listTasks.mockImplementation(async (options: { column: string }) => options.column === "checking" ? [live] : []);
     await new SelfHealingManager(store, { rootDir: "/tmp/fn-9243-resultless" }).recoverMergeableReviewTasks();
-    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(expect.objectContaining({ nodeId: "code-review", sourceColumn: "checking" }));
+    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(expect.objectContaining({ nodeId: "code-review", sourceColumn: "checking" }), leaseAwareClaimOccupancy);
     expect(live.column).toBe("checking");
     expect(live.status).toBeNull();
   });
@@ -470,7 +471,7 @@ it.each([false, true])("recovers a failed unrun gate after engine stall pause=%s
     await new SelfHealingManager(store, { rootDir: "/tmp/fn-9243-resultless" }).recoverMergeableReviewTasks();
     expect(first.status).toBe("failed");
     expect(live.status).toBeNull();
-    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(expect.objectContaining({ taskId: live.id }));
+    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(expect.objectContaining({ taskId: live.id }), leaseAwareClaimOccupancy);
   });
 
   it.each([undefined, "still-pinned"])("recovers drift only after the stale pin was cleared: %s", async (workflowIrPin) => {
@@ -498,7 +499,7 @@ it.each([false, true])("recovers a failed unrun gate after engine stall pause=%s
     const blocker = await (engine as any).resolveMergeGateBlocker(store, live, { autoMerge: true });
 
     expect(blocker).toBe("task has enabled pre-merge workflow steps that never ran");
-    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(expect.objectContaining({ taskId: live.id, nodeId: "code-review" }));
+    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(expect.objectContaining({ taskId: live.id, nodeId: "code-review" }), leaseAwareClaimOccupancy);
   });
 
   it("lets the shipped stale-content reroute enter its WIP review gate in place", async () => {

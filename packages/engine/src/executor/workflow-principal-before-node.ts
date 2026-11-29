@@ -26,6 +26,8 @@ import {
 import type { WorkflowAgentCapacity } from "../agents/workflow-agent-capacity.js";
 import type { WorkflowNodeResult } from "../workflows/workflow-graph-executor.js";
 import { executorLog } from "../logger.js";
+/* FNXC:WorkItemClaimLease 2026-11-26-10:25 (RUFU-1222): a claim is armed with an expiry at authoring. */
+import { freshWorkItemClaimExpiry } from "./work-item-claim-lease.js";
 
 export type ActiveWorkflowAuthority = {
   agentId: string;
@@ -323,7 +325,15 @@ if (!durableWorkItemId) {
       kind: "task",
       state: "running",
       leaseOwner: `executor:${nodeTask.id}`,
-      leaseExpiresAt: null,
+      /*
+      FNXC:WorkItemClaimLease 2026-11-26-09:31 (RUFU-1222):
+      The durable principal fence is a CLAIM, and a claim with no expiry is a liveness assertion that
+      outlives its holder: measured 2026-11-25, 119 of 150 `running` rows carried an already-past expiry
+      and the live ones carried none at all. It is defended by the same executor-run timer as the
+      continuation row (one holder renews every `running` claim on the card owned by `executor:<card>`),
+      because this row routinely REPLACES that continuation through the atomic replace primitive.
+      */
+      leaseExpiresAt: freshWorkItemClaimExpiry(),
       principalAgentId: routed.route.agent.id,
       workflowRole: routed.route.role,
       authorityKind: routed.route.authority,

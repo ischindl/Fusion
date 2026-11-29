@@ -152,6 +152,15 @@ export type MergeRarmVerdict =
   | "not-review-lane"
   | "active-work-exists"
   | "live-session"
+  /*
+  FNXC:WorkItemClaimLease 2026-11-26-10:25 (RUFU-1222):
+  The half of `live-session` that used to be invisible: a `running` row whose lease expired without
+  renewal. Kept as its own verdict because the owner differs — a defended claim is waited out by THIS
+  seam, while a lapsed claim belongs to `reconcile-expired-work-item-claims`, which verifies it against
+  the leg on disk, the branch's delivery status, and the recorded gate verdict, then retires it. Once
+  retired the row is `failed` and reaches THIS seam as an ordinary candidate.
+  */
+  | "stale-claim"
   | "no-failed-merge-item"
   | "failure-belongs-to-gate"
   | "gate-not-approved"
@@ -292,12 +301,16 @@ export function classifyInertMergeReentry(input: {
     workItems: input.workItems,
     irMergeNodeIds: input.irMergeNodeIds,
     reviewColumns: input.reviewColumns,
+    // FNXC:WorkItemClaimLease 2026-11-26-09:31 (RUFU-1222): the candidate's lease verdict runs on THIS
+    // sweep's injected clock, so a test that moves `nowMs` moves the lease verdict with it.
+    nowMs: input.nowMs,
   });
   if (!candidate.eligible) {
     const detail: Record<Exclude<typeof candidate.reason, "eligible">, string> = {
       "not-review-lane": `the card rests in '${task.column}', which its own workflow does not resolve as a review lane`,
       "active-work-exists": "an active continuation already owns this card",
-      "live-session": "a running row or live session still owns the card",
+      "live-session": "a claim whose lease is still being renewed, or a live session, owns the card",
+      "stale-claim": "a `running` row whose lease expired without renewal still asserts the card; `reconcile-expired-work-item-claims` verifies it against reality and answers it",
       "no-failed-merge-item": "no failed work item exists at any node",
       "failure-belongs-to-gate": "the newest failed row belongs to a review gate or the step frontier, which has its own owner",
       "human-merge-hold": "a held row waits on an operator merge decision (`releaseHumanMergeApprovalHolds` owns it)",

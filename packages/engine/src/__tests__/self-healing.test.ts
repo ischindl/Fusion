@@ -7,6 +7,7 @@ again. A fixture left there exercised a state the product can no longer produce 
 and, because the converted sweeps resolve intake by ROLE, would have quietly
 asserted that the sweeps do nothing.
 */
+import { leaseAwareClaimOccupancy } from "./claim-occupancy-test-helpers.js";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { resetPostMergeEvidenceContractCacheForTest } from "../merge/post-merge-evidence-contract.js";
 
@@ -4886,7 +4887,7 @@ describe("SelfHealingManager", () => {
         taskId: "FN-9234-STUCK",
         nodeId: "code-review",
         state: "runnable",
-      }));
+      }), leaseAwareClaimOccupancy);
       expect(store.logEntry).toHaveBeenCalledWith(
         "FN-9234-STUCK",
         expect.stringContaining("Review lane 'code-review' approved older content"),

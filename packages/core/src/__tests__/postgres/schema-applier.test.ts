@@ -152,6 +152,7 @@ import {
   /* FNXC:PlanReviewReplanCap 2026-11-28-11:58 (RUFU-850 AC2): 0099 drops the dead
      plan_review_replan_count column, so it joins the applied-marker tail. */
   PLAN_REVIEW_REPLAN_COUNT_DROP_VERSION,
+  REVIEWER_RUN_ATTRIBUTION_VERSION,
 } from "../../postgres/schema-applier.js";
 import { ProjectPartitionRekeyError, rekeyFallbackProjectPartition } from "../../postgres/migration-stamping.js";
 import type { PluginSchemaInitHook } from "../../postgres/plugin-schema-hook.js";
@@ -287,7 +288,7 @@ describe("schema-applier: immutable migration identities", () => {
     FNXC:PlanReviewReplanCap 2026-11-28-10:12 (RUFU-850 AC2): bumped to 0099 with the ceiling, the
     drop of `tasks.plan_review_replan_count`; the scan below is unchanged.
     */
-    expect(SCHEMA_BASELINE_VERSION).toBe("0099");
+    expect(SCHEMA_BASELINE_VERSION).toBe("0100");
 
       /*
       FNXC:MigrationRestack 2026-10-12-18:24: readiness keeps upstream's 0087 and the receipts keep 0086, so
@@ -2414,6 +2415,7 @@ FILE_SCOPE_LEASE_RELEASE_VERSION,
       /* FNXC:PlanReviewReplanCap 2026-11-28-11:58 (RUFU-850 AC2): a marker list that stops at
          0098 is a count assertion about a schema this binary no longer installs. */
       PLAN_REVIEW_REPLAN_COUNT_DROP_VERSION,
+      REVIEWER_RUN_ATTRIBUTION_VERSION,
       /* FNXC:MigrationCollisionRepair 2026-10-05-11:29: this fork records the non-numeric repair
       identity and ORDER BY version is TEXT, so it sorts after every numeric slot. Keep it last. */
       MIXED_0065_REPAIR_VERSION,
@@ -2875,6 +2877,7 @@ FILE_SCOPE_LEASE_RELEASE_VERSION,
       /* FNXC:PlanReviewReplanCap 2026-11-28-11:58 (RUFU-850 AC2): a marker list that stops at
          0098 is a count assertion about a schema this binary no longer installs. */
       PLAN_REVIEW_REPLAN_COUNT_DROP_VERSION,
+      REVIEWER_RUN_ATTRIBUTION_VERSION,
       /* keep the non-numeric repair identity last: ORDER BY version is TEXT */
       MIXED_0065_REPAIR_VERSION,
     ]);
@@ -3035,6 +3038,7 @@ FILE_SCOPE_LEASE_RELEASE_VERSION,
       /* FNXC:PlanReviewReplanCap 2026-11-28-11:58 (RUFU-850 AC2): a marker list that stops at
          0098 is a count assertion about a schema this binary no longer installs. */
       PLAN_REVIEW_REPLAN_COUNT_DROP_VERSION,
+      REVIEWER_RUN_ATTRIBUTION_VERSION,
       /* keep the non-numeric repair identity last: ORDER BY version is TEXT */
       MIXED_0065_REPAIR_VERSION,
     ]);

@@ -1,3 +1,4 @@
+import { leaseAwareClaimOccupancy } from "./claim-occupancy-test-helpers.js";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 
 /*
@@ -163,6 +164,7 @@ describe("stale-content park recovery against the real merge door", () => {
     // The real seed lane ran for real under the engine's own park.
     expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(
       expect.objectContaining({ taskId: task.id, nodeId: "code-review" }),
+      leaseAwareClaimOccupancy,
     );
     expect(task).toMatchObject({
       status: null,

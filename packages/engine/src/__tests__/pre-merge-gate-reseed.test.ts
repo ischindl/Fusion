@@ -1,3 +1,4 @@
+import { leaseAwareClaimOccupancy } from "./claim-occupancy-test-helpers.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const core = vi.hoisted(() => ({
@@ -118,7 +119,7 @@ describe("unrun pre-merge gate reseed", () => {
       .resolves.toMatchObject({ rerouted: true, reason: "seeded", nodeId: "security-review", workflowStepId: "security-review" });
     expect(fake.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(expect.objectContaining({
       taskId: "FN-9243", nodeId: "security-review", state: "runnable", sourceColumn: "in-review", targetColumn: "in-progress",
-    }));
+    }), leaseAwareClaimOccupancy);
     expect(fake.moveTask).not.toHaveBeenCalled();
     expect(task).toEqual(before);
   });
@@ -188,7 +189,7 @@ describe("unrun pre-merge gate reseed", () => {
       .resolves.toMatchObject({ rerouted: true, reason: "seeded", nodeId: "plan-review" });
     expect(fake.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(expect.objectContaining({
       taskId: "FN-9243", nodeId: "plan-review", state: "runnable", sourceColumn: "in-review", targetColumn: "in-review",
-    }));
+    }), leaseAwareClaimOccupancy);
     expect(fake.moveTask).not.toHaveBeenCalled();
   });
 
@@ -207,7 +208,7 @@ describe("unrun pre-merge gate reseed", () => {
       .resolves.toMatchObject({ rerouted: true, reason: "seeded", nodeId: "code-review" });
     expect(fake.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(expect.objectContaining({
       nodeId: "code-review", sourceColumn: "in-progress", targetColumn: "in-review",
-    }));
+    }), leaseAwareClaimOccupancy);
   });
 
   it("re-seeds exactly a failed no-verdict code review while retaining its finding evidence", async () => {
@@ -232,7 +233,7 @@ describe("unrun pre-merge gate reseed", () => {
       taskId: task.id,
       nodeId: "code-review",
       runId: expect.stringContaining("failed-no-verdict-pre-merge-gate-reseed"),
-    }));
+    }), leaseAwareClaimOccupancy);
     expect(task).toEqual(before);
     expect(task.steps).toHaveLength(1);
     expect(task.steps[0]).toMatchObject({ status: "done" });

@@ -37,6 +37,7 @@ import {
   formatWipAdmissionStallWait,
   isWipRefusalGate,
   isTaskWipAdmissionReadinessReason,
+  isWorkItemClaimProvenNonLive,
   readWipAdmissionStallEpisode,
   resolveWorkflowIrForTask,
   WIP_ADMISSION_READINESS_STALL_SENTENCES,
@@ -56,6 +57,10 @@ import {
   type WorkflowWorkItem,
   type WorkflowWorkItemKind,
 } from "@fusion/core";
+// FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6): claim read 4 of the census in
+// `workflows/claim-liveness.ts`; it takes the same occupancy windows every other claim read uses, so this
+// probe cannot grow a private opinion about a lease.
+import { workItemClaimOccupancyWindows } from "../workflows/claim-liveness.js";
 import { executorLog } from "../logger.js";
 /*
 FNXC:UnclaimedWorkClaimantVerdict 2026-11-28-03:11 (RUFU-1110):
@@ -197,7 +202,23 @@ export async function wipAdmissionInLaneWork(
   if (!store || typeof store.listWorkflowWorkItemsForTask !== "function") return true;
   try {
     const items = await store.listWorkflowWorkItemsForTask(task.id, { kinds: ["task"] });
-    const active = items.filter((item) => ACTIVE_WORKFLOW_WORK_ITEM_STATES.includes(item.state));
+    /*
+    FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6):
+    Claim read 4 of the census in `workflows/claim-liveness.ts`, and the one this probe had wrong in the
+    dangerous direction: a dead-lease `running` row is not "in-lane work" — running the graph for it means
+    dispatching a continuation nobody is defending — and it is not "nothing to do here" either. It is the
+    reason the card was being EXEMPTED from deferral by a claim that defends nothing: measured 2026-11-26, a
+    card whose only active row was a dead `running` claim kept answering `true` here, so a `downstream-full`
+    refusal was exempted from its own deferral indefinitely and the episode never expired.
+
+    The exclusion is the narrowest thing that fixes that and stays honest to the fail-open rule above:
+    ACTIVE-state membership is still required first (this probe never widens the vocabulary), and only a
+    row the shared predicate PROVES non-live stops counting. An unresolvable IR, a throwing read, or a
+    missing reader still answer `true` and dispatch.
+    */
+    const claimLiveness = workItemClaimOccupancyWindows();
+    const active = items.filter((item) => ACTIVE_WORKFLOW_WORK_ITEM_STATES.includes(item.state)
+      && !isWorkItemClaimProvenNonLive(item, claimLiveness));
     // Nothing active means nothing for a graph run to resume: the crossing is all there is to attempt.
     if (active.length === 0) return false;
     const ir = await resolveWorkflowIrForTask(store as Parameters<typeof resolveWorkflowIrForTask>[0], task.id);

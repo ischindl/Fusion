@@ -648,6 +648,15 @@ export const legacyTaskReviewerRuns = projectSchema.table("task_reviewer_runs", 
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
   invalidatedAt: text("invalidated_at"),
+  /*
+  FNXC:WorkItemClaimLease 2026-11-26-10:50 (RUFU-1222): attribution the ledger was missing — which run
+  claimed the attempt, who holds it, and until when it is defended. Nullable TEXT like this table's other
+  time columns; `migrations/0100_rufu_1222_reviewer_run_attribution.sql` is the source of truth on upgraded
+  clusters. Rows predating it read as UNATTRIBUTED (`null`) and are classified by the same proofs as before.
+  */
+  claimRunId: text("claim_run_id"),
+  leaseOwner: text("lease_owner"),
+  leaseExpiresAt: text("lease_expires_at"),
 }, (t) => [
   primaryKey({ columns: [t.projectId, t.id] }),
   index("idxLegacyTaskReviewerRunsTask").on(t.projectId, t.taskId),
