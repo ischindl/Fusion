@@ -202,6 +202,76 @@ Before spending the outage, do the arithmetic: `2 × current heap_used` versus (
 | `probe_failures > 0` | An attribution hole, not a memory bug: one source's probe throws so its bytes fall into the residual. Read the census warning naming the failing source and fix the probe | `probe_failures` back to 0 and the source's bytes reappear |
 | Nothing grows at all, but the operator got a pressure warning | The warning line names its own reason: `retention pressure (heap-ratio):` means heap used reached 75 % of the V8 ceiling even though nothing is ramping — the process is near its limit for another reason (a very large board, big store reads, a legitimately big working set). `retention pressure (source-at-ceiling):` names the source instead. Both are warnings only: nothing is dropped, restarted, or resized to produce them | The warning stops firing after the load that caused it goes away |
 
+<!--
+FNXC:MemoryDiagnosis 2026-11-29-00:12 (RUFU-627, Step 1's named gap):
+RUFU-627 shipped its mechanism in October while its evidence stayed in the code comment, so a reader of
+this runbook alone could not learn what the list-read path was measured to cost, what the fix bought, or
+that the card's headline death mechanism turned out to be false. The operator-facing requirement this block
+encodes: the runbook must carry the sourced retention figures, the no-limit-breach disclaimer, and the
+measured cause of the process deaths, because "~27 MiB/min therefore the watchdog kills us" was an
+inference that a supervisor journal later contradicted. Numbers come from named artifacts only; the
+withdrawn per-parse figures stay withdrawn and are not restated here.
+-->
+
+## The board list-read path (RUFU-627) — what it measured, and what it did not kill
+
+The card was filed on a forced-GC floor slope of **live +33 MiB/min, old_space +27 MiB/min** on the live
+process, and a sampling-profile pass that found **1.327 GiB** of retained samples in the bundle with
+`rowToTask` **0.625 GiB**, `DataRow` **0.343 GiB** (the retained wire bytes of the same query), `fromJson`
+**0.218 GiB**, `parse` **0.105 GiB**, and every other path at **0.013 GiB or less**. One full parsed board
+cost **~0.58 GiB** (about 240 KB of JS heap per Task against a ~30 KB stored row, `log` being 42.7 % of the
+row bytes). The authoritative copy of those figures is the `FNXC:MemoryDiagnosis` block in
+`packages/core/src/task-store/reads.ts`; restate them here only by citing it, so the two cannot drift.
+
+What shipped against it — the contract lives in
+[`list-tasks-derive-optout-and-memo.md`](list-tasks-derive-optout-and-memo.md):
+
+- **In-flight coalescing** of identical non-paginated list reads, keyed on the full read shape, so overlapping consumers of one tick share one parse.
+- **Declared field sets** (`fields`) so a read stops paying for text no consumer renders, and the `FNXC:MemoryDiagnosis` conclusion replaced the earlier "short-lived" sentence.
+- **A trimmed auto-claim snapshot** (`RetainedAutoClaimCandidate`), which no longer retains card text across its 30 s TTL.
+
+**What the mechanism may not be claimed to have done.** Three bounds, each measured:
+
+1. **No heap-limit breach was ever measured.** The floor slope is a slope, not a breach. Any headroom
+   sentence requires sampling `heap_size_limit` (or the used-vs-limit pair) in the same run; without that
+   sample, write the slope and stop there.
+2. **The read path alone is not a leak.** A `dashboard --no-engine` shadow process on the same database
+   went 0.49 → 1.28 GiB under 12 sequential plus 18 concurrent full-project reads and fell back to 0.80 GiB
+   after 20 s idle. It plateaus and releases; only overlapping engine consumers make the allocation survive.
+3. **Read reduction is not the lever for this host's heap.** Measured five times on one instrument
+   (RUFU-871's falsification record, 2026-11-06, project memory): RUFU-883 negative, RUFU-756 neutral,
+   RUFU-584 slices neutral, and RUFU-584c `9f23bbcbcb` A/B where allocation per 90 s was unchanged
+   (739.5 vs 740.6 MiB) while per-retained-GiB objects fell 16 %. Narrow reads count the same as wide ones.
+   A sixth read-reduction pass is not a candidate fix for a rising floor.
+
+### The "watchdog kills us every ~2 h" premise is false (measured 2026-11-29)
+
+The card's own title asserted the growth ended in a periodic watchdog kill. Four independent reads of the
+production supervisor say the deaths on this host are **deploy-orchestrated dashboard recycles**, authored
+by `~/bin/fusion-prod-redeploy-on-landing.sh`, which restarts `fusion-engine.service` and then deliberately
+kills the dashboard once the engine proves reachable (the handshake and its one-kill-per-tip bound are
+documented in that script's own comments):
+
+| Check | Reading (2026-11-24 → 2026-11-29) |
+| --- | --- |
+| V8 heap abort in the supervised log (`/tmp/fusion-prod-20261006.log`) | **0** matches for `out of memory` or `Ineffective mark-compacts` in 3.98 MB |
+| Watchdog probe line at each death | `pid=zadny rss=0kB` — no pid, zero RSS, so the RSS ceiling branch never fired |
+| Last 14 dashboard deaths vs engine requested stops | **14/14** land **23–66 s** after a requested `fusion-engine.service` stop (a deploy) |
+| RSS kill ceiling vs observed | `RSS_KILL_KB` default **33 554 432 kB** (32 GiB); dashboard RSS **3 090 944 kB** (2.95 GiB) at 3 h 36 m of life |
+
+Two consequences for whoever reads this next:
+
+- **Do not price heap work against "killed executions" on this host.** A recycled dashboard at deploy time
+  costs availability, and that is a drain-before-stop problem in the deploy path, not a heap problem. The
+  45 `status=87` refused boots and 15 `start-limit-hit` episodes in the same 14-day window belong to the
+  engine-claim guard, and are a third thing again.
+- **Re-derive the death mechanism from the supervisor journal before opening any heap card.** Slope
+  measurements prove cost. They never prove *how the process died* — that answer lives in the unit journal,
+  the watchdog's own telemetry lines, and the deploy script, and it changed the remedy class completely.
+
+The multi-hour forced-GC soak stays operator-run and out of the merge gate; `heap-floor-probe-runbook.md`
+carries how to take the samples, and their absence must be recorded as unmeasured rather than implied.
+
 ## Do not raise the heap ceiling
 
 `--max-old-space-size` is **not** increased as part of this work, and must not be as a fix for this class.
