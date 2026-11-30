@@ -3759,11 +3759,24 @@ export function createTaskPromptWriteTool(
         make the planner retry a write that already landed. The audit row is bounded (`emitBoundedRunAudit`)
         and awaited after the write, so a dead or hanging audit sink cannot alter the result the caller sees;
         metadata is code points and counts only, never the offending characters or the surrounding prose.
+
+        FNXC:RunAuditEmitShape 2026-11-30-18:31 (RUFU-1025): `run_id` is a NOT NULL column with no writer-side
+        default on either lane (`project.run_audit_events` in `@fusion/core`'s schema; the sink writer and
+        `recordRunAuditEventWithinTransaction` both pass the field straight through), so an event built without a
+        `runId` is a row the database refuses at INSERT and the sink then spills to the dead-letter file, where it
+        stays and takes its whole batch of 50 with it. This emitter carried no `runId` for its entire life, so the
+        warning it exists to record was never queryable. The seam cannot catch that at compile time: its loose event
+        arm accepts an unknown key set, which is why this site and the emit-shape cases in
+        `__tests__/agent-tools-agent-text-charset.test.ts` stay locked together - the test is the only check that
+        sees a required column missing. The synthetic-run-id fallback beside this field is load-bearing, not
+        decorative: the executor's shared-worker registration and the reviewer lane both register this tool with no
+        run context, so without it those two producers would answer a `runId`-less event again.
         */
         if (promptCharsetFindings.length > 0) {
           await emitBoundedRunAudit(store, {
             taskId,
             agentId: runContext?.agentId ?? "agent",
+            runId: runContext?.runId ?? generateSyntheticRunId("prompt-write-charset", taskId),
             domain: "database",
             mutationType: "task:agent-text-charset-warned",
             target: `task:${taskId}`,

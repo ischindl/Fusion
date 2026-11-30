@@ -827,6 +827,49 @@ describe("RUFU-307 agent text charset guard (engine surfaces)", () => {
     });
 
     /*
+    FNXC:RunAuditEmitShape 2026-11-30-18:31 (RUFU-1025):
+    Emit-shape half of the two-part proof that this warning actually has telemetry. `project.run_audit_events.run_id`
+    is NOT NULL (`packages/core/src/postgres/schema/project.ts`) and both write paths pass the field through with no
+    default, yet the seam's loose event arm (`packages/engine/src/util/emit-bounded-run-audit.ts`) lets a missing
+    required column through typecheck, and this file's `promptStore()` double has no column to violate. So a green
+    run of everything above could still accompany a row the database refuses and the sink spills to the dead-letter
+    file forever, which is exactly what happened for this emitter. These two cases are the ONLY assertions on the
+    event's `runId`; the real-store delivery proof lives in `prompt-write-charset-run-audit-delivery.pg.test.ts`.
+    Both run-context shapes are pinned because the callers disagree: triage passes its own id, while the reviewer
+    lane and the shared-worker registration pass none, so the synthetic fallback is load-bearing there.
+    */
+    it("attributes the charset audit row to the caller's own run id when a run context exists", async () => {
+      const dirtyPlan = `# Plan\n\nKrok ${DIRTY}\n`;
+      const { store, recordRunAuditEvent } = promptStore(dirtyPlan);
+      // The triage-lane shape: `triage.ts` builds its run context with its own generated run id.
+      await createTaskPromptWriteTool(store, TASK_ID, { runId: "triage-known-run", agentId: "agent-x" })
+        .execute("c", { content: dirtyPlan } as never);
+
+      expect(recordRunAuditEvent).toHaveBeenCalledTimes(1);
+      const event = recordRunAuditEvent.mock.calls[0][0] as { runId?: string; agentId?: string };
+      // Attribution, not mere non-emptiness: the caller's id must win so the row answers "which run saved this?".
+      expect(event.runId).toBe("triage-known-run");
+      expect(event.agentId).toBe("agent-x");
+    });
+
+    it("generates a synthetic run id for the charset audit row when no run context exists", async () => {
+      const dirtyPlan = `# Plan\n\nKrok ${DIRTY}\n`;
+      const { store, recordRunAuditEvent } = promptStore(dirtyPlan);
+      // The reviewer-lane shape (`execution/reviewer.ts` registers the tool with no third argument).
+      await createTaskPromptWriteTool(store, TASK_ID).execute("c", { content: dirtyPlan } as never);
+
+      expect(recordRunAuditEvent).toHaveBeenCalledTimes(1);
+      const event = recordRunAuditEvent.mock.calls[0][0] as { runId?: string; agentId?: string };
+      expect(typeof event.runId).toBe("string");
+      expect((event.runId ?? "").length).toBeGreaterThan(0);
+      // The card id must be recoverable from the id; the random suffix's length is `slice(2, 6)` (0-4 chars) and
+      // is deliberately not pinned, so no full-format regex belongs here.
+      expect(event.runId).toContain(TASK_ID);
+      expect(event.runId).not.toBe(TASK_ID);
+      expect(event.agentId).toBe("agent");
+    });
+
+    /*
     FNXC:AgentTextCharset 2026-11-26-20:17 (RUFU-911):
     This is the one guarded surface that must never refuse: a refused PROMPT.md write dead-locks the card
     lifecycle, so the promise is "plan authoring is never blocked". The promise has to hold for a plan written
