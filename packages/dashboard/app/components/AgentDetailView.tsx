@@ -5399,6 +5399,11 @@ function ConfigTab({
                   review_gate_bypass: projectDefaultPermissionPolicy?.rules?.review_gate_bypass ?? "require-approval",
                   // FNXC:ToolPermissions 2026-07-09-08:30: FN-7737 — file_scope keeps the uniform grant-all default (allow), unlike review_gate_bypass.
                   file_scope: projectDefaultPermissionPolicy?.rules?.file_scope ?? "allow",
+                  // FNXC:ToolPermissions 2026-11-30-19:57 (RUFU-1144) — the seed from a project default must
+                  // stay stricter-than-uniform like core's withStrictClosureOverrides, or the first edit an
+                  // operator makes here would mint a per-agent policy that allows a terminal closure the
+                  // project default never allowed.
+                  outside_workflow_closure: projectDefaultPermissionPolicy?.rules?.outside_workflow_closure ?? "require-approval",
                 },
               })}
             >

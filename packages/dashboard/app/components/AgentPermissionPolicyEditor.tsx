@@ -50,6 +50,10 @@ function getCategoryLabels(t: TFunction<"app">): Record<string, { label: string;
     review_gate_bypass: { label: t("agentPolicy.category.reviewGateBypass.label", "Review gate bypass"), description: t("agentPolicy.category.reviewGateBypass.description", "Bypassing a failed pre-merge review step to force a card past the review lane.") },
     // FNXC:ToolPermissions 2026-07-09-08:30: FN-7737 — file_scope governs the File Scope additional-approval action, distinct from ordinary file_write_delete/task_agent_mutation. Uniform grant-all default (allow), unlike review_gate_bypass.
     file_scope: { label: t("agentPolicy.category.fileScope.label", "File Scope expansion"), description: t("agentPolicy.category.fileScope.description", "Extending a task's declared File Scope beyond its initial spec at runtime.") },
+    // FNXC:ToolPermissions 2026-11-30-19:57 (RUFU-1144) — the closure category needs its own row: an
+    // operator deciding whether an agent may retire a card outside the workflow reads this label, and a
+    // category rendered without a label would show a raw snake_case key.
+    outside_workflow_closure: { label: t("agentPolicy.category.outsideWorkflowClosure.label", "Outside-workflow closure"), description: t("agentPolicy.category.outsideWorkflowClosure.description", "Closing a card as delivered outside the workflow, into its Done lane, without the workflow's own gate evidence.") },
   };
 }
 
@@ -73,6 +77,10 @@ function buildAllowRules(): AgentPermissionPolicyRules {
     review_gate_bypass: "require-approval",
     // FNXC:ToolPermissions 2026-07-09-08:30: FN-7737 — file_scope stays uniform allow (no override), mirroring the core unrestricted preset.
     file_scope: "allow",
+    // FNXC:ToolPermissions 2026-11-30-19:57 (RUFU-1144) — outside_workflow_closure mirrors core's
+    // withStrictClosureOverrides: require-approval even under the allow-seeded preset, because a card
+    // landing in its TERMINAL lane on a human's word is at least as consequential as bypassing a gate.
+    outside_workflow_closure: "require-approval",
   };
 }
 
@@ -87,6 +95,10 @@ const PRESET_RULES: Record<"unrestricted" | "approval-required" | "locked-down",
     review_gate_bypass: "require-approval",
     // FNXC:ToolPermissions 2026-07-09-08:30: FN-7737 — file_scope stays uniform allow under unrestricted (see agent-permission-policy.ts buildRules, no override function applied).
     file_scope: "allow",
+    // FNXC:ToolPermissions 2026-11-30-19:57 (RUFU-1144) — stricter-than-uniform under unrestricted, exactly
+    // as core applies it; an editor that derived `allow` here would show a preset badge the engine does not
+    // enforce, and `rulesEqual` would then classify a stored policy as `custom` forever.
+    outside_workflow_closure: "require-approval",
   },
   "approval-required": {
     git_write: "require-approval",
@@ -96,6 +108,9 @@ const PRESET_RULES: Record<"unrestricted" | "approval-required" | "locked-down",
     task_agent_mutation: "require-approval",
     review_gate_bypass: "require-approval",
     file_scope: "require-approval",
+    // FNXC:ToolPermissions 2026-11-30-19:57 (RUFU-1144) — uniform require-approval already covers this
+    // category; core applies no override to `approval-required`, so the mirror states the uniform value.
+    outside_workflow_closure: "require-approval",
   },
   "locked-down": {
     git_write: "block",
@@ -105,6 +120,9 @@ const PRESET_RULES: Record<"unrestricted" | "approval-required" | "locked-down",
     task_agent_mutation: "block",
     review_gate_bypass: "block",
     file_scope: "block",
+    // FNXC:ToolPermissions 2026-11-30-19:57 (RUFU-1144) — `locked-down` stays stricter than the override
+    // core applies to the allow-seeded presets, so the uniform block stands.
+    outside_workflow_closure: "block",
   },
 };
 
