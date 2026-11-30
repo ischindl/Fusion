@@ -1135,6 +1135,19 @@ export {
   type ClosureUnresolvedMember,
 } from "./merge/closure-worktree-proof.js";
 /*
+FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
+The store seam is exported for the surfaces that carry a closure — the CLI verb, the dashboard route, and
+the pi-extension tool. None of them may construct a record or forward the move option: the seam owns the
+validation ladder, the checkout measurement, and the single write, so a surface that skipped it could
+author a discharge the card never earned. The refusal shape is a returned discriminated union rather than
+a thrown string precisely so every surface prints ONE deterministic sentence and writes ONE audit row.
+*/
+export {
+  closeTaskOutsideWorkflowImpl,
+  type CloseTaskOutsideWorkflowInput,
+  type CloseTaskOutsideWorkflowResult,
+} from "./task-store/closure-ops.js";
+/*
 FNXC:CompleteLaneBoundary 2026-11-08-13:36 (RUFU-349):
 The authoring rule and its sentence are exported so the runtime boundary can repeat the SAME advice an
 operator sees at save time. A refusal that names only the symptom ("not allowed here") sends the operator

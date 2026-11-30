@@ -65,6 +65,7 @@ import {
   describeCompleteColumnGateFindings,
   resolveCompleteColumnGateEvidence,
 } from "../workflows/complete-column-gate-evidence.js";
+import { OUTSIDE_WORKFLOW_CLOSURE_KEY } from "../workflows/closure-disposition.js";
 import {type DefaultWorkflowMoveContext, applyDefaultWorkflowMoveEffects, isReopenIntoPlanning} from "../workflows/default-workflow-hooks.js";
 import {columnsWithFlag, resolveLifecycleColumns, resolveReviewColumns, toTaskMoveLanes} from "../workflows/workflow-lifecycle-traits.js";
 import {resolveWorkflowIrForTask} from "../workflows/workflow-ir-resolver.js";
@@ -535,6 +536,28 @@ export async function moveTaskInternalImpl(store: TaskStore, id: string, toColum
     Public moveTask calls without an explicit source keep the legacy emitted source of "engine", but they do not inherit workflow guard bypass. Engine, scheduler, handoff, and recovery call sites opt into bypass semantics with an explicit moveSource or skipMergeBlocker.
     */
     const moveSource = options?.moveSource ?? "engine";
+    /*
+    FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
+    The record is stamped onto the DRAFT here, one seam above every guard, for two reasons that are the
+    whole design:
+      1. Both complete-bound doors read the disposition from the task they are handed — `getTaskMergeBlocker`
+         (whose missing-gate arm is the one confined discharge) and `resolveCompleteColumnGateEvidence` —
+         so a record that arrives on the option must be visible to them BEFORE they decide, not after.
+      2. The draft is what `upsertTaskRowInTransaction` writes below, so the durable record and the column
+         change land in ONE transaction. A separate `updateTask` would leave a card carrying a discharged
+         gate in a non-terminal lane when the move threw, which is the half-state this option exists to
+         make unrepresentable.
+    Nothing is written when a later guard refuses: the transaction aborts and the draft is discarded.
+    */
+    if (options?.outsideWorkflowClosure) {
+      task = {
+        ...task,
+        sourceMetadata: {
+          ...(task.sourceMetadata ?? {}),
+          [OUTSIDE_WORKFLOW_CLOSURE_KEY]: options.outsideWorkflowClosure,
+        },
+      };
+    }
 
     // ── U4: flag-gated workflow-resolved transition path (KTD-8) ─────────────
     // Flag OFF (default): the legacy `VALID_TRANSITIONS` / inline-side-effect
@@ -765,7 +788,22 @@ export async function moveTaskInternalImpl(store: TaskStore, id: string, toColum
       //    re-home (recoveryRehome) skips this so a stranded card can reach its
       //    new workflow's entry column from any current column.
       const allowed = resolveAllowedColumns(workflowIr, fromColumn);
-      if (!terminalFailureApplySameColumn && options?.recoveryRehome !== true && !allowed.includes(toColumn)) {
+      /*
+      FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
+      The ONLY guard the closure option reaches: column-graph adjacency, and only when the target carries
+      the `complete` TRAIT. A card delivered outside the workflow arrives from whatever lane the operator
+      found it in (`todo`, `in-progress`, a review lane, a renamed board's own id), and no workflow declares
+      an edge from every lane to its terminal one — that is why the operator's working escape was soft
+      delete. It is deliberately NOT `bypassGuards` and deliberately NOT keyed on a column-name literal:
+      capacity (KTD-10), the plugin gate, the merge-blocker invariant, the gate-EVIDENCE classifier, and
+      every exit effect stay in force, so the crossing relaxes topological reachability and nothing else.
+      A record whose target is not the complete lane therefore still refuses as an invalid transition —
+      the option cannot be reused as a general adjacency bypass.
+      */
+      const closureCrossingIntoComplete =
+        options?.outsideWorkflowClosure !== undefined
+        && isCompleteColumn(resolveTransitionColumnFacts(workflowIr, toColumn).flags);
+      if (!terminalFailureApplySameColumn && options?.recoveryRehome !== true && !closureCrossingIntoComplete && !allowed.includes(toColumn)) {
         throw new TransitionRejectionError(
           makeTransitionRejection(
             "guard-rejected",
@@ -931,7 +969,11 @@ export async function moveTaskInternalImpl(store: TaskStore, id: string, toColum
             || options?.lifecycleReason === "workflow-graph-node-column"
           )
         ) {
-          const gateEvidence = resolveCompleteColumnGateEvidence({ ir: workflowIr, task });
+          const gateEvidence = resolveCompleteColumnGateEvidence({
+            ir: workflowIr,
+            task,
+            closure: options?.outsideWorkflowClosure,
+          });
           if (gateEvidence.refuse) {
             throw new CompleteColumnGateEvidenceRejectionError(
               makeTransitionRejection("gate-evidence-missing", "transition.rejected.gateEvidenceMissing", true),

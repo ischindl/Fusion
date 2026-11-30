@@ -124,7 +124,7 @@ async function loadCommandHandlers() {
   This line retired task archiving (only `fn goals archive` remains), and `commands/task.ts` exports neither handler,
   so keeping canonical's names would destructure `undefined` and re-add a dead dispatch. Ours + canonical's addition.
   */
-  const { runTaskCreate, runTaskList, runTaskLockCensus, runTaskStaleVerdictCensus, runTaskMove, runTaskRename, runTaskMerge, runTaskReconcile, parseTaskReconcileArgs, runTaskUpdate, runTaskDeps, runTaskLog, runTaskLogs, runTaskShow, runTaskAttach, runTaskPause, runTaskUnpause, runTaskImportFromGitHub, runTaskImportFromGitLab, runTaskDuplicate, runTaskRefine, runTaskPlan, runTaskDelete, runTaskRetry, runTaskComment, runTaskComments, runTaskSteer, runTaskSetNode, runTaskClearNode } = await import("./commands/task.js");
+  const { runTaskCreate, runTaskList, runTaskLockCensus, runTaskStaleVerdictCensus, runTaskMove, runTaskCloseOutside, runTaskRename, runTaskMerge, runTaskReconcile, parseTaskReconcileArgs, runTaskUpdate, runTaskDeps, runTaskLog, runTaskLogs, runTaskShow, runTaskAttach, runTaskPause, runTaskUnpause, runTaskImportFromGitHub, runTaskImportFromGitLab, runTaskDuplicate, runTaskRefine, runTaskPlan, runTaskDelete, runTaskRetry, runTaskComment, runTaskComments, runTaskSteer, runTaskSetNode, runTaskClearNode } = await import("./commands/task.js");
   const { runPrCreate, runPrShow, runPrList, runPrRespond, runPrApprove, runPrRetry, runPrMerge, runPrClose, runPrAutomerge, runPrAutomergeCleanup, runPrMergeability } = await import("./commands/pr.js");
   const { runSettingsShow, runSettingsSet } = await import("./commands/settings.js");
   const { runSettingsExport } = await import("./commands/settings-export.js");
@@ -177,6 +177,7 @@ async function loadCommandHandlers() {
     runTaskLockCensus,
     runTaskStaleVerdictCensus,
     runTaskMove,
+    runTaskCloseOutside,
     runTaskRename,
     runTaskMerge,
     runTaskReconcile,
@@ -862,6 +863,7 @@ export async function main() {
     runTaskLockCensus,
     runTaskStaleVerdictCensus,
     runTaskMove,
+    runTaskCloseOutside,
     runTaskRename,
     runTaskMerge,
     runTaskReconcile,
@@ -1530,6 +1532,34 @@ export async function main() {
               process.exit(1);
             }
             await runTaskMove(id, column, projectName);
+            break;
+          }
+          /*
+          FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
+          The operator verb for a card whose work was delivered outside the workflow. It is NOT an alias of
+          `move`: `move` writes a column and is refused by the complete-lane gate-evidence guard, while this
+          verb runs the store's closure ladder and refuses with the same deterministic sentence as every
+          other surface. The authorization flag is mandatory by contract — a reason alone is not a carry —
+          so the usage line names it rather than leaving it discoverable only from a refusal.
+          */
+          case "close-outside": {
+            const id = args[2];
+            const rest = args.slice(3);
+            const flagValue = (name: string) => {
+              const index = rest.indexOf(name);
+              return index >= 0 ? rest[index + 1] : undefined;
+            };
+            if (!id) {
+              console.error("Usage: fn task close-outside <id> --reason <text> (--comment <operatorCommentId> | --approval <approvalRequestId>)");
+              console.error("       Closes a card whose work was delivered outside the Fusion workflow into its own Done lane.");
+              process.exit(1);
+            }
+            await runTaskCloseOutside(id, {
+              reason: flagValue("--reason"),
+              comment: flagValue("--comment"),
+              approval: flagValue("--approval"),
+              projectName,
+            });
             break;
           }
           case "show": {

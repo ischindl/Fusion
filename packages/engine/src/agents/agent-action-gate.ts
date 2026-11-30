@@ -13,6 +13,7 @@ import {
   COMMAND_EXECUTION_FN_TOOLS,
   COORDINATION_EXEMPT_TOOLS,
   FILE_SCOPE_FN_TOOLS,
+  OUTSIDE_WORKFLOW_CLOSURE_FN_TOOLS,
   FILE_WRITE_DELETE_FN_TOOLS,
   READONLY_BUILTIN_TOOLS,
   READONLY_FN_TOOLS,
@@ -121,6 +122,8 @@ const COMMAND_EXECUTION_TOOLS = COMMAND_EXECUTION_FN_TOOLS;
 const READONLY_DISCOVERY_TOOLS = READONLY_BUILTIN_TOOLS;
 const REVIEW_GATE_BYPASS_TOOLS = REVIEW_GATE_BYPASS_FN_TOOLS;
 const FILE_SCOPE_TOOLS = FILE_SCOPE_FN_TOOLS;
+// FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144): mirror the permanent-agent gate's classification here so both paths resolve fn_task_close_external identically.
+const OUTSIDE_WORKFLOW_CLOSURE_TOOLS = OUTSIDE_WORKFLOW_CLOSURE_FN_TOOLS;
 
 function normalizeArgs(args: unknown): Record<string, unknown> {
   return args && typeof args === "object" ? (args as Record<string, unknown>) : {};
@@ -230,6 +233,20 @@ export function evaluateAgentActionGate(params: {
     category = "review_gate_bypass";
     operation = params.toolName;
     resourceType = "task";
+  } else if (OUTSIDE_WORKFLOW_CLOSURE_TOOLS.has(params.toolName)) {
+    // FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144): the outside-workflow closure is its own category — it is neither ordinary task mutation nor a gate bypass, and under every uniform preset it resolves to require-approval, so an agent must be explicitly granted the door before this gate lets it through.
+    category = "outside_workflow_closure";
+    operation = params.toolName;
+    resourceType = "task";
+    /*
+    FNXC:ApprovalRedemption 2026-11-30-08:12 (RUFU-1144): bind the approval to the EXACT card, the same
+    rule FN-3548 established for task mutations — an ambient `gateContext.taskId` can be empty for a
+    project-scoped tool, and a closure approval minted for card A must never authorize card B. The closure
+    is the more consequential of the two: it lands a card in its terminal lane without gate evidence.
+    */
+    resourceId = (typeof args.task_id === "string" && args.task_id.trim())
+      || (typeof args.id === "string" && args.id.trim())
+      || undefined;
   } else if (FILE_SCOPE_TOOLS.has(params.toolName)) {
     // FNXC:ToolGovernance 2026-07-09-08:30: FN-7737 — fn_task_file_scope_add (File Scope additional-approval) is governed by its own file_scope category, distinct from task_agent_mutation/file_write_delete, so operators can dial it independently. Uniform grant-all default (no stricter override like review_gate_bypass).
     category = "file_scope";

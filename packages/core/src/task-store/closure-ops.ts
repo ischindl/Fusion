@@ -1,0 +1,448 @@
+import { existsSync, realpathSync } from "node:fs";
+import { resolve as resolvePath } from "node:path";
+import type { TaskStore } from "../store.js";
+import type { RunMutationContext, Task } from "../types.js";
+import type { WorktreeContentClassification } from "../types/merge/worktree-content.js";
+import type { AgentPermissionPolicyDisposition } from "../types/agents/agents.js";
+import { createLogger } from "../process/logger.js";
+import { resolveEffectiveAgentPermissionPolicy } from "../agents/agent-permission-policy.js";
+import { ApprovalRequestStore } from "../agents/approval-request-store.js";
+import { isHumanMergeApprovalEnabled } from "../merge/human-merge-approval.js";
+import {
+  evaluateOutsideWorkflowClosureProof,
+  type ClosureLegObservation,
+  type ClosureUnresolvedMember,
+} from "../merge/closure-worktree-proof.js";
+import { emitBoundedRunAudit } from "../run-audit/emit-bounded-run-audit.js";
+import { resolveWorkflowIrForTask } from "../workflows/workflow-ir-resolver.js";
+import { resolveLifecycleColumns } from "../workflows/workflow-lifecycle-traits.js";
+import {
+  OUTSIDE_WORKFLOW_CLOSURE_KEY,
+  describeOutsideWorkflowClosureRefusal,
+  readOutsideWorkflowClosure,
+  type OutsideWorkflowClosureActor,
+  type OutsideWorkflowClosureAuthorization,
+  type OutsideWorkflowClosureKind,
+  type OutsideWorkflowClosureLegProof,
+  type OutsideWorkflowClosureRecord,
+  type OutsideWorkflowClosureRefusalCode,
+} from "../workflows/closure-disposition.js";
+
+const closureLog = createLogger("closure-ops");
+
+/*
+FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
+Operator request (verbatim, 2026-11-24): "Mame ulohu ktora by umoznovala externe spracovanu kartu dat
+do done z lubovolnej line? Teraz to bezne riesime cez soft delete ale tym padom nevidim v done ze to
+bolo spravene."
+
+This is the STORE SEAM for that disposition — the only writer of a closure record. The vocabulary
+(`workflows/closure-disposition.ts`) and the leg classifier (`merge/closure-worktree-proof.ts`) landed
+first precisely so this file stays thin glue: it measures, it authorizes, it writes once.
+
+Three rules the ladder below encodes, in the order the plan fixed them:
+
+1. DISCHARGE, NEVER FABRICATE. Nothing here writes `workflowStepResults`, a reviewer verdict, or
+   `mergeDetails`. The record is a registered decision that a required gate's evidence will never exist
+   here, and the two complete-bound doors discharge ONLY their `missing` arm over it.
+
+2. AUTHORITY IS AN OPERATOR CARRY, PROVEN FROM DURABLE ROWS. A free-text reason is not authorization:
+   the attempt must reference a comment ON THIS CARD authored by a human, or an approval request that a
+   human redeemed FOR THIS CARD. Both are resolved from durable state inside the seam, so a forged
+   reference at a surface cannot survive the store, and an agent without one is refused before any write.
+
+3. NOTHING TO DELIVER, OR NOTHING. The card's own checkout is measured first. Real undelivered work
+   (dirty tree, commits ahead of the integration branch) refuses, because `done` over undelivered work
+   is worse than the soft-delete escape this disposition replaces. An unmeasurable leg also refuses:
+   unknown is never absent (AGENTS.md → RUFU-476), and a read taken at a leg that is not its own
+   repository describes the enclosing one (AGENTS.md → RUFU-425).
+*/
+
+/** One closure attempt, as stated by the surface that received it. */
+export interface CloseTaskOutsideWorkflowInput {
+  taskId: string;
+  /** The operator's stated cause. Stored verbatim on the record and on the card's History line. */
+  reason: string;
+  /** Defaults to the only kind today; a second kind is a vocabulary change, not a new seam. */
+  kind?: OutsideWorkflowClosureKind;
+  /** Who is acting. Resolved by the surface from the session or the process marker, never from a body field. */
+  actor: OutsideWorkflowClosureActor;
+  /** The durable anchor for the operator request. At least one reference is mandatory. */
+  authorization: OutsideWorkflowClosureAuthorization;
+  runContext?: RunMutationContext;
+}
+
+export type CloseTaskOutsideWorkflowResult =
+  | {
+      closed: true;
+      task: Task;
+      record: OutsideWorkflowClosureRecord;
+      fromColumn: string;
+      toColumn: string;
+      /** True when the card already stood in its complete lane and only the record was written. */
+      recordOnly: boolean;
+    }
+  | { closed: false; code: OutsideWorkflowClosureRefusalCode; sentence: string };
+
+function refuse(code: OutsideWorkflowClosureRefusalCode, taskId: string): { closed: false; code: OutsideWorkflowClosureRefusalCode; sentence: string } {
+  return { closed: false, code, sentence: describeOutsideWorkflowClosureRefusal(code, { taskId }) };
+}
+
+function quoteGitPath(path: string): string {
+  return `'${path.replaceAll("'", "'\\\"'\\\"'")}'`;
+}
+
+/*
+FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
+`git status --porcelain --untracked-files=all` never lists ignored paths, so an empty answer here means
+exactly one thing: nothing a human would call work is uncommitted. Any listed entry is therefore
+deliverable content, and the richer `regenerable-ignored` / `ignored-only` states the engine's
+worktree backend distinguishes are unreachable by this probe — reported as `clean`, which is the same
+verdict `NOTHING_DELIVERABLE` in `merge/zero-commit-landing-proof.ts` reaches for those states. A probe
+that failed, timed out, or overflowed its buffer is `unverifiable`, which the leg classifier refuses:
+the difference between "clean" and "could not look" is the whole point.
+*/
+function classifyPorcelainStatus(result: { exitCode: number | null; stdout: string; timedOut?: boolean; bufferExceeded?: boolean } | null): WorktreeContentClassification {
+  if (!result || result.exitCode !== 0 || result.timedOut || result.bufferExceeded) {
+    return { state: "unverifiable", probeDetail: "status-probe-failed" };
+  }
+  const entries = result.stdout.split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
+  if (entries.length === 0) return { state: "clean" };
+  const untrackedCount = entries.filter((line) => line.startsWith("??")).length;
+  return { state: "deliverable", modifiedCount: entries.length - untrackedCount, untrackedCount };
+}
+
+/*
+FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
+The integration base is what "ahead" is measured against, and it is resolved from what the CARD records,
+never guessed. `origin/HEAD` is the last candidate because it is the remote's own declaration of its
+trunk rather than this tool assuming a branch is called `main`. No candidate resolves → `null` → the leg
+classifier answers `git-unreadable` and the closure refuses: a closure that invented a base could
+declare undelivered work delivered.
+*/
+async function resolveIntegrationBase(
+  store: TaskStore,
+  path: string,
+  leg: { baseCommitSha?: string | null; baseBranch?: string | null },
+  task: Task,
+): Promise<string | null> {
+  const candidates = [
+    leg.baseCommitSha ?? null,
+    task.baseCommitSha ?? null,
+    leg.baseBranch ? `origin/${leg.baseBranch}` : null,
+    task.baseBranch ? `origin/${task.baseBranch}` : null,
+    "origin/HEAD",
+  ].filter((candidate): candidate is string => typeof candidate === "string" && candidate.length > 0);
+
+  for (const candidate of candidates) {
+    const resolved = await store.runGitCommand(`git -C ${quoteGitPath(path)} rev-parse --verify ${quoteGitPath(candidate)}^{commit}`, 5_000);
+    const sha = resolved.stdout.trim();
+    if (resolved.exitCode === 0 && !resolved.timedOut && !resolved.bufferExceeded && sha.length > 0) return sha;
+  }
+  return null;
+}
+
+/** Measure one recorded checkout leg, in the ordering existence → ownership → HEAD → dirt. */
+async function observeLeg(
+  store: TaskStore,
+  task: Task,
+  leg: { surface: ClosureLegObservation["surface"]; repo?: string; path: string | null; baseCommitSha?: string | null; baseBranch?: string | null },
+): Promise<ClosureLegObservation> {
+  const base = { surface: leg.surface, ...(leg.repo ? { repo: leg.repo } : {}), path: leg.path };
+  if (!leg.path) return base;
+  if (!existsSync(leg.path)) return { ...base, directoryPresent: false };
+
+  // Ownership first, always. A path that is not its own toplevel makes every later read a fact about
+  // some OTHER repository, which is the false-green this ordering exists to make impossible.
+  const toplevel = await store.runGitCommand(`git -C ${quoteGitPath(leg.path)} rev-parse --show-toplevel`, 5_000);
+  const reported = toplevel.stdout.trim();
+  if (toplevel.exitCode !== 0 || toplevel.timedOut || toplevel.bufferExceeded || reported.length === 0) {
+    return { ...base, directoryPresent: true, ownership: "unknown" };
+  }
+  const canonicalize = (candidate: string): string => {
+    try {
+      return realpathSync(candidate);
+    } catch {
+      return resolvePath(candidate);
+    }
+  };
+  const ownership = canonicalize(reported) === canonicalize(leg.path) ? "own" : "foreign";
+  if (ownership === "foreign") return { ...base, directoryPresent: true, ownership };
+
+  const baseSha = await resolveIntegrationBase(store, leg.path, leg, task);
+  if (!baseSha) return { ...base, directoryPresent: true, ownership: "own", commitsAhead: null, content: null };
+  const ahead = await store.runGitCommand(`git -C ${quoteGitPath(leg.path)} rev-list --count ${quoteGitPath(baseSha)}..HEAD`, 5_000);
+  const aheadText = ahead.stdout.trim();
+  if (ahead.exitCode !== 0 || ahead.timedOut || ahead.bufferExceeded || !/^\d+$/.test(aheadText)) {
+    return { ...base, directoryPresent: true, ownership: "own", commitsAhead: null, content: null };
+  }
+  const status = await store.runGitCommand(`git -C ${quoteGitPath(leg.path)} status --porcelain --untracked-files=all`, 5_000);
+  return {
+    ...base,
+    directoryPresent: true,
+    ownership: "own",
+    commitsAhead: Number.parseInt(aheadText, 10),
+    content: classifyPorcelainStatus(status),
+  };
+}
+
+/**
+ * Measure everything the card records as its own checkout.
+ *
+ * A card with no recorded path yields NO legs — the classifier's `empty` verdict for a missing path is
+ * reached by the caller omitting the leg, so a closure over a card that never had a checkout is a
+ * closure over a card that demonstrably owes nothing from one.
+ */
+async function measureCardCheckouts(store: TaskStore, task: Task): Promise<{ legs: ClosureLegObservation[]; unresolvedMembers: ClosureUnresolvedMember[] }> {
+  const legs: ClosureLegObservation[] = [];
+  const unresolvedMembers: ClosureUnresolvedMember[] = [];
+  if (task.worktree) {
+    legs.push(await observeLeg(store, task, { surface: "worktree", path: task.worktree, baseCommitSha: task.baseCommitSha, baseBranch: task.baseBranch }));
+  }
+  for (const [repo, entry] of Object.entries(task.workspaceWorktrees ?? {})) {
+    if (!entry) {
+      unresolvedMembers.push({ repo });
+      continue;
+    }
+    legs.push(await observeLeg(store, task, {
+      surface: "workspace-member",
+      repo,
+      path: entry.worktreePath ?? null,
+      baseCommitSha: entry.baseCommitSha,
+      baseBranch: entry.baseBranch,
+    }));
+  }
+  return { legs, unresolvedMembers };
+}
+
+/*
+FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
+The authorization reference is resolved from DURABLE ROWS, which is what makes it a carry rather than a
+claim, and it is bound to this card by construction: the comment is read out of this card's own
+`comments`, and an approval request must name this task and carry a human decision.
+
+Comment authorship accepts either spelling of a human origin because both exist in shipped rows:
+`author === "user"` (the CLI and older dashboard writes) and `source === "user"` (the comment-delivery
+seam's own discriminator). An agent-authored comment never satisfies it — an agent asking for its own
+closure is not an operator request, which is the exact laundering this reference exists to refuse.
+*/
+type AuthorizationReferenceResolution =
+  | { resolved: true; via: "comment" | "approval-request" }
+  | { resolved: false };
+
+async function resolveAuthorizationReference(
+  store: TaskStore,
+  task: Task,
+  authorization: OutsideWorkflowClosureAuthorization,
+): Promise<AuthorizationReferenceResolution> {
+  if (authorization.operatorCommentId) {
+    const comment = (task.comments ?? []).find((entry) => entry.id === authorization.operatorCommentId);
+    if (!comment) return { resolved: false };
+    const humanAuthored = comment.author.trim().toLowerCase() === "user" || comment.source === "user";
+    return humanAuthored ? { resolved: true, via: "comment" } : { resolved: false };
+  }
+  if (authorization.approvalRequestId) {
+    if (!store.asyncLayer) return { resolved: false };
+    try {
+      const request = await new ApprovalRequestStore(null, { asyncLayer: store.asyncLayer }).get(authorization.approvalRequestId);
+      // `approved` is the human's decision; `completed` is that same decision already redeemed by the
+      // action. A pending or denied request is not an operator carry.
+      const redeemedByHuman = request !== null && request.taskId === task.id && (request.status === "approved" || request.status === "completed");
+      return redeemedByHuman ? { resolved: true, via: "approval-request" } : { resolved: false };
+    } catch (error) {
+      closureLog.warn(`closeTaskOutsideWorkflow: approval-request reference unreadable for ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+      return { resolved: false };
+    }
+  }
+  return { resolved: false };
+}
+
+/*
+FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
+An agent is authorized when its OWN resolved policy carries an explicit allow on the `outside_workflow_closure`
+category, or when it redeemed a `require-approval` grant bound to this card (the vocabulary file's own
+definition of `approvalRequestId`). Every preset keeps that category at `require-approval`, so no uniform
+preset can hand an agent this door, and an unreadable agent row resolves to no disposition at all —
+fail closed. The surface-level permission gate is defence-in-depth; this is the authority.
+*/
+async function resolveAgentDisposition(store: TaskStore, actor: OutsideWorkflowClosureActor): Promise<AgentPermissionPolicyDisposition | null> {
+  if (actor.actorKind !== "agent" || !actor.agentId) return null;
+  try {
+    const agent = await store.getIntakeOwnerAgentStore().getAgent(actor.agentId);
+    if (!agent) return null;
+    const settings = await store.getSettings();
+    return resolveEffectiveAgentPermissionPolicy(agent.permissionPolicy, settings.defaultAgentPermissionPolicy).rules.outside_workflow_closure;
+  } catch (error) {
+    closureLog.warn(`closeTaskOutsideWorkflow: agent policy unreadable for ${actor.agentId}: ${error instanceof Error ? error.message : String(error)}`);
+    return null;
+  }
+}
+
+/**
+ * Close a card as delivered outside the Fusion workflow, into the complete lane its OWN workflow declares.
+ *
+ * Refusals return `{ closed: false, code, sentence }` carrying the deterministic sentence from
+ * `describeOutsideWorkflowClosureRefusal`, so every surface prints one wording and writes one audit row.
+ */
+export async function closeTaskOutsideWorkflowImpl(
+  store: TaskStore,
+  input: CloseTaskOutsideWorkflowInput,
+): Promise<CloseTaskOutsideWorkflowResult> {
+  const task = await store.getTask(input.taskId);
+  if (!task) throw new Error(`Task not found: ${input.taskId}`);
+
+  const emitClosureAudit = (args: { mutationType: "task:closed-outside-workflow" | "task:closed-outside-workflow-refused"; refusalCode?: OutsideWorkflowClosureRefusalCode; fromColumn?: string; toColumn?: string; proof?: readonly OutsideWorkflowClosureLegProof[] }) => {
+    const verdictCounts: Record<string, number> = {};
+    for (const leg of args.proof ?? []) {
+      verdictCounts[leg.verdict] = (verdictCounts[leg.verdict] ?? 0) + 1;
+    }
+    void emitBoundedRunAudit(store, {
+      taskId: input.taskId,
+      agentId: input.actor.actorKind === "agent" ? input.actor.agentId ?? "agent" : "operator",
+      runId: input.runContext?.runId ?? `outside-workflow-closure:${input.taskId}`,
+      domain: "database",
+      mutationType: args.mutationType,
+      target: input.taskId,
+      metadata: {
+        actorKind: input.actor.actorKind,
+        kind: input.kind ?? "delivered-outside-workflow",
+        ...(args.refusalCode ? { refusalCode: args.refusalCode } : {}),
+        ...(args.fromColumn ? { fromColumn: args.fromColumn } : {}),
+        ...(args.toColumn ? { toColumn: args.toColumn } : {}),
+        legVerdictCounts: verdictCounts,
+      },
+    });
+  };
+
+  // 1. Written once. A second crossing would rewrite who authorized the first one.
+  if (readOutsideWorkflowClosure(task)) {
+    const refusal = refuse("already-closed-outside-workflow", input.taskId);
+    emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: refusal.code, fromColumn: task.column });
+    return refusal;
+  }
+
+  // 2. An operator's hold is never lifted here.
+  const humanMergeLocked = isHumanMergeApprovalEnabled(task) && task.humanMergeApproval?.decision === undefined;
+  if (task.userPaused === true || task.paused === true || humanMergeLocked) {
+    const refusal = refuse("operator-held", input.taskId);
+    emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: refusal.code, fromColumn: task.column });
+    return refusal;
+  }
+
+  // 3. No cause, nothing auditable.
+  const reason = input.reason.trim();
+  if (reason.length === 0) {
+    const refusal = refuse("reason-missing", input.taskId);
+    emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: refusal.code, fromColumn: task.column });
+    return refusal;
+  }
+
+  // 4. An agent carrying nothing is refused for the reason that is true about the PRINCIPAL, not about
+  //    a missing field: it is not authorized, and no reference would have made it one by accident.
+  const carriesReference = Boolean(input.authorization.operatorCommentId || input.authorization.approvalRequestId);
+  if (input.actor.actorKind === "agent" && !carriesReference) {
+    const refusal = refuse("principal-not-authorized", input.taskId);
+    emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: refusal.code, fromColumn: task.column });
+    return refusal;
+  }
+  if (!carriesReference) {
+    const refusal = refuse("authorization-reference-missing", input.taskId);
+    emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: refusal.code, fromColumn: task.column });
+    return refusal;
+  }
+
+  const reference = await resolveAuthorizationReference(store, task, input.authorization);
+  if (!reference.resolved) {
+    const refusal = refuse("authorization-reference-missing", input.taskId);
+    emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: refusal.code, fromColumn: task.column });
+    return refusal;
+  }
+
+  if (input.actor.actorKind === "agent") {
+    const disposition = await resolveAgentDisposition(store, input.actor);
+    const allowedByPolicy = disposition === "allow";
+    const allowedByRedeemedGrant = disposition === "require-approval" && reference.via === "approval-request";
+    if (!allowedByPolicy && !allowedByRedeemedGrant) {
+      const refusal = refuse("principal-not-authorized", input.taskId);
+      emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: refusal.code, fromColumn: task.column });
+      return refusal;
+    }
+  }
+
+  // 5. Nothing undelivered may be hidden by `done`.
+  const { legs, unresolvedMembers } = await measureCardCheckouts(store, task);
+  const proofResult = evaluateOutsideWorkflowClosureProof({ legs, unresolvedMembers });
+  if (proofResult.refuse) {
+    emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: proofResult.code, fromColumn: task.column, proof: proofResult.proof });
+    return { closed: false, code: proofResult.code, sentence: describeOutsideWorkflowClosureRefusal(proofResult.code, { taskId: input.taskId }) };
+  }
+
+  // 6. Nowhere lawful to land, nowhere to write.
+  const ir = await resolveWorkflowIrForTask(store, input.taskId);
+  const completeColumn = resolveLifecycleColumns(ir)?.complete;
+  if (!completeColumn) {
+    const refusal = refuse("complete-lane-unresolvable", input.taskId);
+    emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: refusal.code, fromColumn: task.column });
+    return refusal;
+  }
+
+  const at = new Date().toISOString();
+  const record: OutsideWorkflowClosureRecord = {
+    kind: input.kind ?? "delivered-outside-workflow",
+    at,
+    reason,
+    authorizedBy: input.actor,
+    authorization: input.authorization,
+    proof: proofResult.proof,
+  };
+
+  /*
+  FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
+  A card already standing in its complete lane gains the record and no move: `moveTaskInternal` early-returns
+  on a same-column target, so driving the crossing through the move would have written nothing at all —
+  the disposition would have been silently lost while the card still read as `done`.
+  */
+  const recordOnly = task.column === completeColumn;
+  if (recordOnly) {
+    await store.updateTask(input.taskId, { sourceMetadataPatch: { [OUTSIDE_WORKFLOW_CLOSURE_KEY]: record } }, input.runContext);
+  } else {
+    await store.moveTask(input.taskId, completeColumn, {
+      // A closure is an operator-attributed crossing even when an agent carried it: `moveSource` names
+      // the INTENT contract, and the agent's identity is on the record, not in this field.
+      moveSource: "user",
+      outsideWorkflowClosure: record,
+    });
+  }
+
+  const closed = await store.getTask(input.taskId);
+  const authorizationRef = input.authorization.operatorCommentId
+    ? `comment ${input.authorization.operatorCommentId}`
+    : `approval request ${input.authorization.approvalRequestId}`;
+  const actorLabel = input.actor.actorKind === "agent" ? `agent ${input.actor.agentId ?? input.actor.principal}` : `operator ${input.actor.principal}`;
+  // Reason prose lives HERE and on the record, never in run-audit.
+  const historyLine = `Closed as delivered outside the workflow by ${actorLabel}: ${reason} (authorization: ${authorizationRef})`;
+  try {
+    await store.logEntryOnce(input.taskId, {
+      action: historyLine,
+      dedupeKey: `outside-workflow-closure:${at}`,
+      windowMs: 60_000,
+    });
+  } catch (error) {
+    /*
+    FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
+    `logEntryOnce` is the backend-mode seam and refuses where it is unavailable. The card must still be
+    explained where the operator reads, so the plain append is the fallback — a closure with no History
+    line is RUFU-351's defect (a real park the operator can only discover by querying tables), and the
+    once-seam is a noise bound, never a guarantee worth losing the sentence over.
+    */
+    closureLog.warn(`closeTaskOutsideWorkflow: deduped history append refused for ${input.taskId}, falling back to a plain entry: ${error instanceof Error ? error.message : String(error)}`);
+    try {
+      await store.logEntry(input.taskId, historyLine);
+    } catch (fallbackError) {
+      closureLog.warn(`closeTaskOutsideWorkflow: history line refused for ${input.taskId}: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`);
+    }
+  }
+  emitClosureAudit({ mutationType: "task:closed-outside-workflow", fromColumn: task.column, toColumn: completeColumn, proof: proofResult.proof });
+
+  return { closed: true, task: closed ?? task, record, fromColumn: task.column, toColumn: completeColumn, recordOnly };
+}

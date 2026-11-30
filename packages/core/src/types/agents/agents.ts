@@ -141,6 +141,18 @@ export const PERMANENT_AGENT_ACTION_CATEGORIES = [
   "network_api",
   "task_agent_mutation",
   "review_gate_bypass",
+  /*
+  FNXC:ToolPermissions 2026-11-30-08:12 (RUFU-1144):
+  `outside_workflow_closure` governs `fn_task_close_external` (RUFU-1144), the disposition that lands a
+  card whose work was delivered outside the Fusion workflow into its `complete` lane. It is its own
+  category rather than a member of `task_agent_mutation` or `review_gate_bypass` because it is neither:
+  it writes no verdict (so it is not a gate bypass) and it moves a card to terminal (so ordinary task
+  mutation policy must not silently carry it). Like `review_gate_bypass` it keeps a STRICTER disposition
+  than the uniform preset default — see the preset override in `agents/agent-permission-policy.ts` — and
+  it is resolved identically by `evaluateAgentActionGate` and the permanent-agent gate through the shared
+  `OUTSIDE_WORKFLOW_CLOSURE_TOOLS` set in gating-classifications.ts.
+  */
+  "outside_workflow_closure",
   "file_scope",
   "none",
 ] as const;
@@ -159,6 +171,7 @@ export const AGENT_PERMISSION_POLICY_ACTION_CATEGORIES: readonly PermanentAgentS
   "network_api",
   "task_agent_mutation",
   "review_gate_bypass",
+  "outside_workflow_closure",
   "file_scope",
 ] as const;
 
@@ -195,6 +208,8 @@ export const AGENT_PERMISSION_POLICY_CATEGORY_TOOL_EXAMPLES: Record<
   ],
   /* FNXC:ToolPermissions 2026-07-09-00:00: FN-7728 — review_gate_bypass governs merge-gate override tools as a distinct, more-restricted permission from ordinary task mutation. fn_task_bypass_review (FN-7720) is CLI/pi-extension operator-tool-only; it is never exposed to executor/reviewer/triage agent tool lists. */
   review_gate_bypass: ["fn_task_bypass_review"],
+  /* FNXC:ToolPermissions 2026-11-30-08:12 (RUFU-1144): outside_workflow_closure governs the outside-workflow closure disposition. Unlike fn_task_bypass_review it is NOT withheld from agents outright — the operator explicitly asked for a CEO-agent lane to carry their request — so the door is principal-scoped: an agent may act only on a policy `allow` or a redeemed grant bound to the card, and the store seam re-checks that independently. */
+  outside_workflow_closure: ["fn_task_close_external"],
   /* FNXC:ToolPermissions 2026-07-09-08:30: FN-7737 — file_scope governs the File Scope additional-approval action (fn_task_file_scope_add), which lets an executing agent extend its task's declared ## File Scope beyond the initial spec at runtime. Unlike review_gate_bypass, it keeps the uniform grant-all default (handled by "allow" under the unrestricted preset), so it is not patched by a *Override-style function. */
   file_scope: ["fn_task_file_scope_add"],
 };

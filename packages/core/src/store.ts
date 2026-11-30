@@ -97,6 +97,7 @@ import { assertLoadedPluginSchemaInitHooksSupported, type LoadedPluginSchemaCont
 import { DEFAULT_WORKFLOW_POOL_ID } from "./workflows/workflow-capacity.js";
 import type { WorkflowIr, WorkflowFieldDefinition, WorkflowSettingDefinition } from "./workflows/workflow-ir-types.js";
 import type { WorkflowMovePolicyInput } from "./workflows/workflow-extension-types.js";
+import type { OutsideWorkflowClosureRecord } from "./workflows/closure-disposition.js";
 import { type CustomFieldRejection } from "./tasks/task-fields.js";
 // Side-effect import: registers the 14 built-in trait DEFINITIONS into the
 // shared trait registry on load (the flag-ON path resolves traits by id).
@@ -162,6 +163,7 @@ import type { IntakeOwnershipExemption } from "./tasks/task-intake-owner-resolve
 import { TASK_JSONB_COLUMNS, type TaskRow, type TaskPersistSerializationContext, type TaskColumnDescriptor } from "./task-store/persistence.js";
 import { pgRowToTaskRow as pgRowToTaskRowExternal, rowToTask as rowToTaskExternal, rowToBranchGroup as rowToBranchGroupExternal, generateBranchGroupId as generateBranchGroupIdExternal, computeTimedExecutionMs as computeTimedExecutionMsExternal, archiveEntryToTask as archiveEntryToTaskExternal, summarizeAgentLog as summarizeAgentLogExternal, rowToTaskDocument as rowToTaskDocumentExternal, rowToArtifact as rowToArtifactExternal, rowToTaskDocumentRevision as rowToTaskDocumentRevisionExternal, rowToGoalCitation as rowToGoalCitationExternal } from "./task-store/serialization.js";
 import { moveTaskImpl, moveTaskIfImpl, handoffToReviewImpl, moveTaskInternalImpl, TerminalFailureApplyRejected, type MoveTaskIfResult } from "./task-store/moves.js";
+import { closeTaskOutsideWorkflowImpl, type CloseTaskOutsideWorkflowInput, type CloseTaskOutsideWorkflowResult } from "./task-store/closure-ops.js";
 import { resetTaskPublicationImpl } from "./task-store/reset-lifecycle.js";
 import { recordGoalCitationsImpl, insertTaskWithFtsRecoveryImpl2, assertTaskIdAvailableImpl, atomicWriteTaskJsonImpl2, createTaskWithDistributedReservationImpl, toStoredWorkflowStepImpl, ensureWorkflowStepForTemplateImpl, resolveEnabledWorkflowStepsImpl, setTaskBranchGroupImpl, getTaskColumnsImpl, prepareWorkflowMovePolicyPreflightImpl, updateTaskCustomFieldsImpl, listWorkflowPromptOverridesForProjectImpl, listWorkflowWorkItemsForTaskImpl, listWorkflowWorkItemsForTasksImpl, listActiveTaskContinuationTaskIdsImpl, listDueWorkflowWorkItemsImpl, rewriteBlockedByResidueDependentsForRemovalImpl, getAllDocumentsImpl, deleteWorkflowStepImpl, toWorkflowDefinitionImpl, materializeDefaultWorkflowStepsImpl, reconcileTaskCustomFieldsForSchemaImpl, getTaskMovedCountsByDayImpl, getGoalStoreImpl, getNoteStoreImpl, getWhiteboardStoreImpl, upsertTaskCommitAssociationImpl } from "./task-store/workflow-task-create-ops.js";
 import { applyLegacyWorkflowStepOverridesImpl, assertNoDependencyCycleImpl, atomicCreateTaskJsonImpl, buildActiveTaskDependencyLookupImpl, buildArchivedAgentLogFieldsImpl, buildTaskIdIntegrityFallbackReportImpl, createBranchGroupImpl, dbImpl, detectAndCacheTaskIdIntegrityReportImpl, findLiveDependentsImpl, findLiveLineageChildrenImpl, getLegacyWorkflowStepSnapshotImpl, getMalformedTaskMetadataReasonImpl, getMergeQueuedTaskIdsAsyncImpl, insertRunAuditEventRowImpl, insertTaskImpl, invokeTaskCreatedHookImpl, isTaskIdPresentInArchivedTasksTableAsyncImpl, isTaskIdPresentInArchivedTasksTableImpl, logTaskCreateConflictImpl, maybeResolveTombstonedTaskIdImpl, mergeTaskIdIntegrityReportsImpl, optionalGroupIdSetImpl, patchTaskRowInTransactionImpl, readConfigFastImpl, readConfigImpl, readPromptForArchiveImpl, readTaskFromDbImpl, reconcileDistributedTaskIdStateOnOpenImpl, recordActivityFromListenerImpl, recordDependencyCycleRejectedAuditImpl, refreshTaskIdIntegrityReportImpl, resolveLocalNodeIdForTaskAllocationImpl, runTaskFtsWriteWithRecoveryImpl, scanAndRecordCitationsImpl, resolveTaskIdPresenceForIdsImpl, resolveTaskIdPresenceImpl, taskIdExistsAnywhereImpl, type TaskIdPresence, throwSoftDeletedWriteBlockedImpl, toBuiltInWorkflowStepImpl, trackDeferredTaskCreatedWorkImpl, upsertTaskImpl, withConfigLockImpl, withTaskLockImpl, withWorktreeAllocationLockImpl } from "./task-store/task-id-integrity.js";
@@ -497,6 +499,23 @@ export interface MoveTaskOptions {
   bypassGuards?: boolean;
   /** U5 (R15/R20): workflow-reconciliation re-home move. Skips adjacency check (step 2) in addition to bypassGuards. Structural unknown-column check (step 1) and capacity check (KTD-10) still apply. Engine-internal only. When set, implies bypassGuards. */
   recoveryRehome?: boolean;
+  /*
+  FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
+  The narrow option a card crosses into its complete lane on when its work was delivered outside the
+  Fusion workflow. Set ONLY by `closeTaskOutsideWorkflow` in `task-store/closure-ops.ts`, which has
+  already measured the card's own checkout; the HTTP route, the CLI verb, and the pi-extension tool never
+  forward it, so an agent cannot carry a record into the terminal lane by hand.
+
+  It is NOT a smaller `bypassGuards`. It reaches exactly one check — column-graph adjacency, and only for
+  a target carrying the `complete` trait — and additionally makes the record visible to the two doors that
+  read gate EVIDENCE (`getTaskMergeBlocker`'s missing arm and `resolveCompleteColumnGateEvidence`), where
+  it is a registered discharge rather than a verdict. Capacity, plugin gates, the merge-blocker invariant,
+  the terminal re-entry invariant, and every exit/entry effect stay in force.
+
+  The record is written in the SAME transaction as the column change (`moveTaskInternal` stamps it onto the
+  draft it upserts), which is what makes "discharged but never landed" unrepresentable.
+  */
+  outsideWorkflowClosure?: OutsideWorkflowClosureRecord;
 }
 
 /** @internal Extracted to task-store/moves.ts */
@@ -2615,6 +2634,18 @@ export class TaskStore extends EventEmitter<TaskStoreEvents> {
   }
   async moveTask( id: string, toColumn: ColumnId, options?: MoveTaskOptions, ): Promise<Task> {
     return moveTaskImpl(this, id, toColumn, options);
+  }
+  /*
+  FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
+  The ONLY lawful way to land a card in its complete lane when its work was delivered outside the
+  workflow. It is a sibling of `moveTask`, never a flag on it: the closure owns a validation ladder
+  (authorization reference, principal authority, measured checkout) that a move has no business running,
+  and folding the two would let every existing mover inherit the discharge by passing a record nobody
+  measured. Refusions come back as `{ closed: false, code, sentence }`, never as a thrown string, so all
+  three surfaces (CLI verb, HTTP route, `fn_task_close_external`) report one wording and write one row.
+  */
+  async closeTaskOutsideWorkflow( input: CloseTaskOutsideWorkflowInput, ): Promise<CloseTaskOutsideWorkflowResult> {
+    return closeTaskOutsideWorkflowImpl(this, input);
   }
 
   /** Publish the post-cleanup fresh-planning reset as one project-scoped transaction. */

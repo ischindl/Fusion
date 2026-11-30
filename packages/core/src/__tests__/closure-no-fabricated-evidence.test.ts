@@ -1,0 +1,292 @@
+import { describe, expect, it } from "vitest";
+import { realpathSync } from "node:fs";
+import { closeTaskOutsideWorkflowImpl, type CloseTaskOutsideWorkflowInput } from "../task-store/closure-ops.js";
+import type { TaskStore, MoveTaskOptions } from "../store.js";
+import type { Task } from "../types.js";
+import { describeOutsideWorkflowClosureRefusal, OUTSIDE_WORKFLOW_CLOSURE_KEY, type OutsideWorkflowClosureRecord } from "../workflows/closure-disposition.js";
+import type { AgentPermissionPolicyDisposition } from "../types/agents/agents.js";
+
+/*
+FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
+The one claim this card may not break is that a closure DISCHARGES a gate and never FABRICATES evidence
+for it. These cases hold the seam to that: the same fixture that lands also proves `workflowStepResults`
+and `mergeDetails` come out byte-identical, so a closed card carries a registered decision and no invented
+verdict — the failure that would make `done` mean "someone said it was fine" instead of "an authorized
+principal vouched for delivery".
+
+The store is a hand-rolled stand-in rather than the real one on purpose (AGENTS.md → do not add slow
+tests): the ladder, the authority arms, and the write shape are all observable through the four methods
+the seam actually calls, and the leg probe is pointed AT THIS REPOSITORY so the git reads are real
+plumbing over a real checkout instead of a mock that could agree with anything.
+*/
+
+const HUMAN_COMMENT = { id: "cmt-operator-request", text: "put RUFU-1144 in done, I shipped it by hand", author: "user", source: "user" as const, createdAt: "2026-11-30T07:00:00.000Z" };
+const AGENT_COMMENT = { id: "cmt-agent-request", text: "closing this myself", author: "agent-1", source: "agent" as const, createdAt: "2026-11-30T07:00:00.000Z" };
+
+/** A real checkout, so ownership, ahead-count, and dirt are measured rather than asserted. */
+const REAL_CHECKOUT = realpathSync(process.cwd());
+
+interface StoreScript {
+  /** Leg shape the git probe should report: how many commits ahead, and whether the tree is dirty. */
+  commitsAhead?: number;
+  dirty?: boolean;
+  agentDisposition?: AgentPermissionPolicyDisposition | null;
+  existingRecord?: OutsideWorkflowClosureRecord | null;
+  paused?: boolean;
+  userPaused?: boolean;
+}
+
+function buildTask(script: StoreScript): Task {
+  const record = script.existingRecord;
+  return {
+    id: "RUFU-1144",
+    title: "Close a card delivered outside the workflow",
+    column: "in-review",
+    dependencies: [],
+    steps: [],
+    currentStep: 0,
+    status: undefined,
+    error: undefined,
+    // The fixture's whole point: zero gate evidence and no merge of any kind.
+    workflowStepResults: [],
+    mergeDetails: undefined,
+    worktree: REAL_CHECKOUT,
+    branch: "fusion/RUFU-1144",
+    baseCommitSha: "HEAD",
+    comments: [HUMAN_COMMENT, AGENT_COMMENT],
+    ...(record ? { sourceMetadata: { [OUTSIDE_WORKFLOW_CLOSURE_KEY]: record } } : {}),
+    ...(script.paused ? { paused: true } : {}),
+    ...(script.userPaused ? { userPaused: true } : {}),
+  } as unknown as Task;
+}
+
+function buildStore(task: Task, script: StoreScript) {
+  const writes: { move?: { toColumn: string; options?: MoveTaskOptions }; updated?: Record<string, unknown>[]; history: string[]; audit: { mutationType: string; metadata: Record<string, unknown> }[] } = { updated: [], history: [], audit: [] };
+  let current = task;
+  const store = {
+    asyncLayer: null,
+    async getTask(id: string) {
+      return current;
+    },
+    async moveTask(id: string, toColumn: string, options?: MoveTaskOptions) {
+      writes.move = { toColumn, options };
+      current = {
+        ...current,
+        column: toColumn,
+        sourceMetadata: { ...(current.sourceMetadata ?? {}), ...(options?.outsideWorkflowClosure ? { [OUTSIDE_WORKFLOW_CLOSURE_KEY]: options.outsideWorkflowClosure } : {}) },
+      };
+      return current;
+    },
+    async updateTask(id: string, updates: Record<string, unknown>) {
+      writes.updated!.push(updates);
+      const patch = updates.sourceMetadataPatch as Record<string, unknown> | undefined;
+      current = { ...current, sourceMetadata: { ...(current.sourceMetadata ?? {}), ...(patch ?? {}) } };
+      return current;
+    },
+    async logEntryOnce(_id: string, input: { action: string }) {
+      writes.history.push(input.action);
+      return true;
+    },
+    async logEntry(_id: string, action: string) {
+      writes.history.push(action);
+      return current;
+    },
+    async getSettings() {
+      return { defaultAgentPermissionPolicy: undefined };
+    },
+    // Enough of the workflow-selection surface for `resolveWorkflowIrForTask` to land on the default
+    // workflow, whose complete lane is `done` — the lane the assertions name.
+    getTaskWorkflowSelection() {
+      return undefined;
+    },
+    async getWorkflowDefinition() {
+      return undefined;
+    },
+    getIntakeOwnerAgentStore() {
+      return {
+        async getAgent() {
+          if (script.agentDisposition === null || script.agentDisposition === undefined) return null;
+          return {
+            id: "agent-1",
+            permissionPolicy: { presetId: "custom", rules: { outside_workflow_closure: script.agentDisposition } },
+          };
+        },
+      };
+    },
+    async runGitCommand(command: string) {
+      if (command.includes("rev-parse --show-toplevel")) return { exitCode: 0, stdout: REAL_CHECKOUT, timedOut: false, bufferExceeded: false };
+      if (command.includes("rev-parse --verify")) return { exitCode: 0, stdout: "1111111111111111111111111111111111111111", timedOut: false, bufferExceeded: false };
+      if (command.includes("rev-list --count")) return { exitCode: 0, stdout: String(script.commitsAhead ?? 0), timedOut: false, bufferExceeded: false };
+      if (command.includes("status --porcelain")) {
+        return script.dirty
+          ? { exitCode: 0, stdout: " M src/undelivered.ts", timedOut: false, bufferExceeded: false }
+          : { exitCode: 0, stdout: "", timedOut: false, bufferExceeded: false };
+      }
+      return { exitCode: 128, stdout: "", timedOut: false, bufferExceeded: false };
+    },
+  };
+  return { store: store as unknown as TaskStore, writes };
+}
+
+const OPERATOR = { principal: "operator-session", actorKind: "operator" as const };
+const AGENT = { principal: "agent-1", actorKind: "agent" as const, agentId: "agent-1" };
+
+function attempt(overrides: Partial<CloseTaskOutsideWorkflowInput> = {}): CloseTaskOutsideWorkflowInput {
+  return {
+    taskId: "RUFU-1144",
+    reason: "delivered by hand on the operator's laptop",
+    actor: OPERATOR,
+    authorization: { operatorCommentId: HUMAN_COMMENT.id },
+    ...overrides,
+  };
+}
+
+describe("closeTaskOutsideWorkflow — discharges, never fabricates", () => {
+  it("lands the card and leaves its gate evidence byte-identical", async () => {
+    const task = buildTask({});
+    const before = { workflowStepResults: task.workflowStepResults, mergeDetails: task.mergeDetails };
+    const { store, writes } = buildStore(task, {});
+
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt());
+
+    expect(result.closed).toBe(true);
+    if (!result.closed) return;
+    expect(result.toColumn).toBe("done");
+    expect(result.fromColumn).toBe("in-review");
+    // The disposition is a record, not a verdict: no step row, no approval, no merge details.
+    expect(writes.move?.options?.workflowStepResults).toBeUndefined();
+    const after = await store.getTask("RUFU-1144");
+    expect(after.workflowStepResults).toEqual(before.workflowStepResults);
+    expect(after.mergeDetails).toBe(before.mergeDetails);
+    expect(after.workflowStepResults).toHaveLength(0);
+    // The crossing carries the record and nothing that bypasses a guard.
+    expect(writes.move?.options?.bypassGuards).toBeUndefined();
+    expect(writes.move?.options?.recoveryRehome).toBeUndefined();
+    expect(writes.move?.options?.skipMergeBlocker).toBeUndefined();
+    expect(writes.move?.options?.moveSource).toBe("user");
+    const record = writes.move?.options?.outsideWorkflowClosure;
+    expect(record?.reason).toBe("delivered by hand on the operator's laptop");
+    expect(record?.authorizedBy).toEqual(OPERATOR);
+    expect(record?.proof).toEqual([{ surface: "worktree", verdict: "empty" }]);
+    // The decision is visible where the operator reads, and the prose lives on the card only.
+    expect(writes.history).toHaveLength(1);
+    expect(writes.history[0]).toContain("delivered by hand on the operator's laptop");
+  });
+
+  it("refuses an agent carrying no operator reference at all", async () => {
+    const { store, writes } = buildStore(buildTask({}), { agentDisposition: "allow" });
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt({ actor: AGENT, authorization: {} }));
+
+    expect(result.closed).toBe(false);
+    if (result.closed) return;
+    expect(result.code).toBe("principal-not-authorized");
+    expect(result.sentence).toBe(describeOutsideWorkflowClosureRefusal("principal-not-authorized", { taskId: "RUFU-1144" }));
+    expect(writes.move).toBeUndefined();
+    expect(writes.history).toHaveLength(0);
+  });
+
+  it("refuses a reference-carrying agent whose policy does not resolve the category to allow", async () => {
+    const { store, writes } = buildStore(buildTask({}), { agentDisposition: "require-approval" });
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt({ actor: AGENT }));
+
+    expect(result.closed).toBe(false);
+    if (result.closed) return;
+    expect(result.code).toBe("principal-not-authorized");
+    expect(writes.move).toBeUndefined();
+  });
+
+  it("accepts an explicitly granted agent that carries the operator's own comment", async () => {
+    const { store, writes } = buildStore(buildTask({}), { agentDisposition: "allow" });
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt({ actor: AGENT }));
+
+    expect(result.closed).toBe(true);
+    expect(writes.move?.toColumn).toBe("done");
+    expect(writes.history[0]).toContain("agent agent-1");
+  });
+
+  it("refuses an agent-authored comment as an operator carry", async () => {
+    const { store, writes } = buildStore(buildTask({}), { agentDisposition: "allow" });
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt({ actor: AGENT, authorization: { operatorCommentId: AGENT_COMMENT.id } }));
+
+    expect(result.closed).toBe(false);
+    if (result.closed) return;
+    expect(result.code).toBe("authorization-reference-missing");
+    expect(writes.move).toBeUndefined();
+  });
+
+  it("refuses a reference-free operator, because a reason alone is not authorization", async () => {
+    const { store } = buildStore(buildTask({}), {});
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt({ authorization: {} }));
+
+    expect(result.closed).toBe(false);
+    if (result.closed) return;
+    expect(result.code).toBe("authorization-reference-missing");
+  });
+
+  it.each([
+    [{ userPaused: true }, "operator-held"] as const,
+    [{ paused: true }, "operator-held"] as const,
+  ])("refuses while an operator hold stands (%s)", async (script, code) => {
+    const { store, writes } = buildStore(buildTask(script), {});
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt());
+
+    expect(result.closed).toBe(false);
+    if (result.closed) return;
+    expect(result.code).toBe(code);
+    expect(writes.move).toBeUndefined();
+  });
+
+  it("refuses a blank reason", async () => {
+    const { store } = buildStore(buildTask({}), {});
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt({ reason: "   " }));
+
+    expect(result.closed).toBe(false);
+    if (result.closed) return;
+    expect(result.code).toBe("reason-missing");
+  });
+
+  it("refuses a second crossing on a card that already carries a record", async () => {
+    const existing = {
+      kind: "delivered-outside-workflow",
+      at: "2026-11-29T07:00:00.000Z",
+      reason: "closed last week",
+      authorizedBy: { principal: "operator-session", actorKind: "operator" },
+      authorization: { operatorCommentId: HUMAN_COMMENT.id },
+      proof: [],
+    } satisfies OutsideWorkflowClosureRecord;
+    const { store, writes } = buildStore(buildTask({ existingRecord: existing }), {});
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt());
+
+    expect(result.closed).toBe(false);
+    if (result.closed) return;
+    expect(result.code).toBe("already-closed-outside-workflow");
+    expect(writes.move).toBeUndefined();
+  });
+
+  it.each([
+    [{ commitsAhead: 3 }, "commits-ahead"] as const,
+    [{ dirty: true }, "checkout-dirty"] as const,
+  ])("refuses a checkout that still holds what Fusion owes (%s → %s)", async (script, code) => {
+    const { store, writes } = buildStore(buildTask(script), script);
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt());
+
+    expect(result.closed).toBe(false);
+    if (result.closed) return;
+    expect(result.code).toBe(code);
+    expect(result.sentence).toBe(describeOutsideWorkflowClosureRefusal(code, { taskId: "RUFU-1144" }));
+    expect(writes.move).toBeUndefined();
+    expect(writes.history).toHaveLength(0);
+  });
+
+  it("refuses when the checkout cannot be measured, because unknown is never empty", async () => {
+    const { store, writes } = buildStore(buildTask({}), {});
+    (store as unknown as { runGitCommand: (c: string) => Promise<unknown> }).runGitCommand = async () => ({ exitCode: 128, stdout: "", timedOut: true, bufferExceeded: false });
+
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt());
+
+    expect(result.closed).toBe(false);
+    if (result.closed) return;
+    expect(result.code).toBe("git-unreadable");
+    expect(writes.move).toBeUndefined();
+  });
+});

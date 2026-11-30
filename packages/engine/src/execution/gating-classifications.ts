@@ -177,6 +177,18 @@ export const REVIEW_GATE_BYPASS_FN_TOOLS: ReadonlySet<string> = new Set(["fn_tas
  */
 export const FILE_SCOPE_FN_TOOLS: ReadonlySet<string> = new Set(["fn_task_file_scope_add"]);
 
+/*
+FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
+`fn_task_close_external` lands a card in its terminal lane on an operator's authorization instead of on
+gate evidence. It gets its OWN `outside_workflow_closure` classification rather than riding
+`task_agent_mutation` (which every lane that can already create cards holds) or `review_gate_bypass`
+(which it is not — it writes no verdict and overrides no gate), so an operator can dial "who may close a
+card outside the workflow" independently and the tool can never fall through to the unrecognized-tool
+fallback. Both `evaluateAgentActionGate` and the permanent-agent gate consume this same set, so the two
+gate paths cannot drift — the rule every category above already follows.
+*/
+export const OUTSIDE_WORKFLOW_CLOSURE_FN_TOOLS: ReadonlySet<string> = new Set(["fn_task_close_external"]);
+
 export const FILE_WRITE_DELETE_FN_TOOLS: ReadonlySet<string> = new Set(["fn_task_attach"]);
 
 export const NETWORK_API_TOOLS: ReadonlySet<string> = new Set([

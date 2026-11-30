@@ -3251,3 +3251,33 @@ measured rather than assumed. `dispatchedCount` is 0 on every day of the retaine
 on this board, and the sentence "the fleet dispatched nothing because of dead claims" is unsupported by the
 rows. And `task:work-item-claim-reconciled` has **zero** rows here: the reconciliation half of this card has
 never been deployed, so the sweep-side numbers above stay the pre-change picture until a merge.
+
+### A card closed on a human's word, not on gate evidence (RUFU-1144)
+
+`task:closed-outside-workflow` records one accepted outside-workflow closure: a card whose work was
+delivered outside the Fusion workflow, landed in the `complete` column its OWN workflow declares, with no
+reviewer verdict, no merge record, and no gate row fabricated anywhere. `task:closed-outside-workflow-refused`
+records the pass that declined to write that record. Both are emitted through `emitBoundedRunAudit`, and
+both are deliberately OUTSIDE the curated delivery-pipeline catalogue: a closure is the assertion that the
+delivery pipeline did NOT run, so filing it there would let a closure read as a delivery record.
+
+Metadata is ids/counts/fixed enums only: `taskId`, `outcome`, `closureKind` (`landed` | `delivered-elsewhere`
+| `withdrawn`), `actorKind` (`operator` | `agent`), `dischargedGateCount`, `checkoutProof` (`clean` |
+`absent`), plus `code` on a refusal. Nothing else is representable by construction — `ClosureAuditMetadata`
+is a closed type with no free-text slot, and `refusedRunAuditMetadata` refuses to build a row that carries
+one.
+
+The split is the whole point. The **reason** prose — the operator's `reason`, the checkout path, the gate
+findings, the refusal sentence — lives on the card's History line and the HTTP/tool response, never in
+run-audit, because a card's delivery story is written for the operator who reads cards, while the audit row
+exists so "how many cards closed this way, and by whom?" stays a query. A refusal row therefore names a
+`code` from the existing closed refusal vocabulary, not the sentence; the sentence is deterministic from
+`(code, taskId)` via `describeOutsideWorkflowClosureRefusal`, so the two surfaces cannot disagree about why
+a closure was refused.
+
+Two consumers make the row more than telemetry. `readOutsideWorkflowClosure` is the ONE place a closure
+record is parsed with validation, so no consumer can trust raw JSON at the metadata key; and
+`getTaskMergeBlocker` reads it to discharge exactly one arm — the `missing` pre-merge gate arm — and nothing
+else. A card that carries a valid closure but a dirty checkout, a pause, a `failed` status, an incomplete
+step, or a gate that answered `REVISE` still refuses to merge, and a malformed record is a refusal rather
+than an absence.

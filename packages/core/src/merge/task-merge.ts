@@ -11,6 +11,7 @@ import { taskHasManualOpenPullRequest } from "../tasks/task-helpers.js";
 import type { BranchGroup, Settings, Task, WorkflowStepResult } from "../types.js";
 import type { MergeContentDescriptor } from "./merge-content-descriptor.js";
 import { evaluatePreMergeAdmissionDecision, evaluatePreMergeApprovals } from "./pre-merge-approval.js";
+import { readOutsideWorkflowClosure } from "../workflows/closure-disposition.js";
 /* FNXC:HumanMergeApproval 2026-09-17-18:09: FN-514's per-card delivery lock is a merge-door predicate like every other gate. */
 import { getHumanMergeApprovalBlocker, type HumanMergeApprovalEvidence } from "./human-merge-approval.js";
 import { isArchivedRemediationCarrier } from "../workflows/workflow-step-results.js";
@@ -707,7 +708,14 @@ export function describeEngineStallParkBlocker(
 }
 
 export function getTaskMergeBlocker(
-  task: Pick<Task, "column" | "paused" | "status" | "error" | "steps" | "workflowStepResults" | "repositoryScope" | "mergeDetails"> & Partial<Pick<Task, "humanMergeApproval" | "noCommitsExpected">> & Partial<Pick<Task, "pausedReason">>,
+  /*
+  FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
+  `sourceMetadata` joins the pick because the ONE registered discharge of the missing-gate arm reads
+  the closure record from it through the same validated reader every other classifier uses. Reading
+  `task.sourceMetadata` directly would let a malformed record discharge a merge gate; `readOutsideWorkflowClosure`
+  returns null for anything it cannot validate, so an unreadable record keeps today's refusal.
+  */
+  task: Pick<Task, "column" | "paused" | "status" | "error" | "steps" | "workflowStepResults" | "repositoryScope" | "mergeDetails"> & Partial<Pick<Task, "humanMergeApproval" | "noCommitsExpected">> & Partial<Pick<Task, "pausedReason">> & Partial<Pick<Task, "sourceMetadata">>,
   options: {
     manual?: boolean;
     skipColumnIdentityCheck?: boolean;
@@ -881,7 +889,23 @@ export function getTaskMergeBlocker(
   results exit through a fresh gate run (or the audited FN-7720 bypass); stale and
   unprovable diff evidence exit through a review over current content.
   */
-  const approval = evaluatePreMergeAdmissionDecision(task, options).gates.find((candidate) => candidate.state !== "approved");
+  /*
+  FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
+  THE ONE CONFINED DISCHARGE. A card closed as delivered outside the workflow carries a record whose
+  proof measured its own checkout — clean, or already contained in the integration branch — so the
+  merge door has nothing left to deliver and the unrun gate is unrunnable here, not unmet work. That
+  discharges the `missing` state and NOTHING ELSE: the scan skips a discharged `missing` gate but keeps
+  hunting, so a `not-approved` / `stale-content` / `unprovable-content` gate further down the list still
+  refuses on the same card. A gate that DID speak keeps its opinion; only silence is discharged, which
+  is the rule `complete-column-gate-evidence.ts` encodes for the move door. Every other arm of this
+  function (uncommitted-work hold, pause, blocking status, incomplete steps, human merge approval, failed
+  rows) is untouched, so a closed card with undelivered content is still refused.
+  */
+  const closureDischargesMissingGate = readOutsideWorkflowClosure(task) !== null;
+  const approval = evaluatePreMergeAdmissionDecision(task, options).gates.find((candidate) => {
+    if (candidate.state === "approved") return false;
+    return !(closureDischargesMissingGate && candidate.state === "missing");
+  });
   if (approval?.state === "missing") return PRE_MERGE_STEPS_NOT_RUN_BLOCKER;
   /*
   FNXC:PreMergeApproval 2026-09-05-23:08:
@@ -1048,7 +1072,7 @@ export function clearMergeConfirmedTransientStatus(status: string | undefined): 
 }
 
 export function getTaskHardMergeBlocker(
-  task: Pick<Task, "column" | "paused" | "status" | "error" | "steps" | "workflowStepResults" | "repositoryScope" | "mergeDetails"> & Partial<Pick<Task, "humanMergeApproval" | "noCommitsExpected">>,
+  task: Pick<Task, "column" | "paused" | "status" | "error" | "steps" | "workflowStepResults" | "repositoryScope" | "mergeDetails"> & Partial<Pick<Task, "humanMergeApproval" | "noCommitsExpected">> & Partial<Pick<Task, "sourceMetadata">>,
   options: { reviewColumns?: ReadonlySet<string>; requiredPreMergeStepIds?: ReadonlySet<string>; mergeContent?: MergeContentDescriptor; staleReviewCallbackWaiver?: NonNullable<Parameters<typeof evaluatePreMergeApprovals>[1]>["staleReviewCallbackWaiver"] } = {},
 ): string | undefined {
   return getTaskMergeBlocker({

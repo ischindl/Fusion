@@ -35,13 +35,18 @@ describe("agent-permission-policy", () => {
     ]);
   });
 
-  it("normalizes unrestricted preset with all categories allow, except review_gate_bypass which stays require-approval", () => {
+  it("normalizes unrestricted preset with all categories allow, except the two stricter-than-uniform categories", () => {
     // FN-7728: review_gate_bypass intentionally diverges from the uniform unrestricted default —
     // a merge-gate bypass must never be silently allowed by default even under the permissive preset.
     // FN-7737: file_scope stays on the uniform "allow" default (no override), unlike review_gate_bypass.
+    // RUFU-1144: outside_workflow_closure joins the stricter pair — landing a card in its terminal lane
+    // on a human's word instead of on gate evidence is at least as consequential as bypassing a gate, so
+    // an agent must be explicitly granted it (or redeem a grant bound to that card) and no uniform preset
+    // can hand it over.
+    const stricterThanUniform = ["review_gate_bypass", "outside_workflow_closure"] as const;
     const policy = normalizeAgentPermissionPolicyFromPreset("unrestricted");
     for (const category of AGENT_PERMISSION_POLICY_ACTION_CATEGORIES) {
-      if (category === "review_gate_bypass") {
+      if ((stricterThanUniform as readonly string[]).includes(category)) {
         expect(policy.rules[category]).toBe("require-approval");
         continue;
       }
@@ -66,8 +71,11 @@ describe("agent-permission-policy", () => {
   it("resolves legacy missing policy to unrestricted default", () => {
     const effective = resolveEffectiveAgentPermissionPolicy(undefined);
     expect(effective.presetId).toBe(DEFAULT_AGENT_PERMISSION_POLICY_PRESET_ID);
+    // Same pair as above: a legacy row with no policy inherits the unrestricted seed, and the seed keeps
+    // BOTH stricter categories gated (RUFU-1144 added outside_workflow_closure to it).
+    const stricterThanUniform = ["review_gate_bypass", "outside_workflow_closure"] as const;
     for (const category of AGENT_PERMISSION_POLICY_ACTION_CATEGORIES) {
-      if (category === "review_gate_bypass") {
+      if ((stricterThanUniform as readonly string[]).includes(category)) {
         expect(effective.rules[category]).toBe("require-approval");
         continue;
       }

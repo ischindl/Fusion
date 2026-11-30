@@ -20,6 +20,24 @@ export type RunAuditMutationType =
   | "task:handoff"
   | "task:handoff-invariant-violation"
   /*
+  FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
+  A card closed as delivered outside the Fusion workflow. `task:closed-outside-workflow` is written once
+  per accepted closure, `task:closed-outside-workflow-refused` once per refused attempt, both through the
+  FN-9175 bounded seam so telemetry can never alter or delay the crossing it reports.
+
+  METADATA IS CLOSED AND PROSE-FREE: `actorKind`, `kind`, `refusalCode`, `fromColumn`, `toColumn`, and
+  `legVerdictCounts` (a count per leg-verdict enum). The operator's reason lives on the card's History
+  line and on the durable record, NEVER in a row: the reason is the one free-text field this disposition
+  accepts, and the audit store is readable by anything with query access. The authorization reference is
+  likewise absent here — it is an id on the record, resolvable from the card.
+
+  Both events are deliberately OUTSIDE the curated delivery-pipeline catalogue (`DELIVERY_PIPELINE_RUN_AUDIT_EVENTS`),
+  like RUFU-279's `memory:*` trio and RUFU-462's `runtime:heap-ceiling`, and are documented as prose in
+  docs/run-audit.md → Outside-workflow closure.
+  */
+  | "task:closed-outside-workflow"
+  | "task:closed-outside-workflow-refused"
+  /*
   FNXC:ApprovalHoldMoveClear 2026-09-25-11:12 (RUFU-297 defect A):
   `task:move-cleared-approval-hold` is emitted post-commit by `moveTaskInternal` when a user-driven
   move out of a review lane clears an approval hold whose evidence the reopen hooks just destroyed

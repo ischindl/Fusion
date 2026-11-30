@@ -8,7 +8,7 @@ Import union for this line: ours adds `isFollowUpTask`, `resolveWorkflowIrForTas
 but the merged body has no call site, so keeping them would be dead references. Engine side keeps ours
 (`admitTaskToWip`/`isFirstPlanningToWipAdmission`/`planTaskWorktreePath`) and `SelfHealingManager`, which both lines need.
 */
-import { TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, isOperatorClosureDisposition, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation } from "@fusion/core";
+import { TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation } from "@fusion/core";
 import { isFailedNoVerdictPreMergeReviewResult, admitTaskToWip, isFirstPlanningToWipAdmission, isInReviewMissingWorktreeSessionStartFailure, planTaskWorktreePath, runAiMerge, landWorkspaceTask, withWorkspaceMergeDispatchLease, clearOwnedMergeStamp, reconcileUnownedStaleMergeStamp, SelfHealingManager, resolveIntegrationBranch, resolveProjectNamespace, readLandedRefVanishedVerdict, type LandedRefVanishedOutcome, type LandedRefVerdictRead, type PreMergeGateApprovalDetail } from "@fusion/engine";
 /*
 FNXC:SpecLockGuard 2026-11-19-10:15 (RUFU-535): `fn task lock-census` reads through the SAME three core
@@ -2436,6 +2436,55 @@ export async function runTaskMove(id: string, column: string, projectName?: stri
     */
     if (caller.moveCallerSurface === "agent-cli" && columnHasFlag(ir, column, "complete")) {
       console.log(`  · closed by: agent shell${caller.moveCallerPrincipal?.sessionId ? ` (session ${caller.moveCallerPrincipal.sessionId})` : ""}`);
+    }
+    console.log();
+  });
+}
+
+/*
+FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
+`fn task close-outside <id> --reason "<why>" --comment <operatorCommentId>` is the operator's verb for a
+card whose work was delivered outside the Fusion workflow. It exists because the two alternatives were
+both wrong: `fn task move <id> done` is refused by the complete-lane gate-evidence guard (a card delivered
+elsewhere has no gate rows by construction), and soft delete — what operators do today — removes the card
+from EVERY board read, so `done` never shows the work that really shipped.
+
+It is a SIBLING verb, never a `fn task move` flag: `move` is a bare column write and this command owns an
+authorization ladder. It is also principal-scoped in the one direction the transport can prove — a shell
+with an agent marker is refused with the deterministic `principal-not-authorized` sentence, because the
+marker carries no durable agent id and the CLI must not invent an identity to satisfy a policy check.
+An agent that was asked to close a card carries it through `fn_task_close_external`, where the principal
+is provable. Either way the store seam re-runs the whole ladder; this verb is not the authority.
+*/
+export async function runTaskCloseOutside(
+  id: string,
+  options: { reason?: string; comment?: string; approval?: string; projectName?: string },
+) {
+  await withBoardWrite(options.projectName, { id, action: "close outside the workflow" }, async (context) => {
+    const caller = cliMoveCallerOptions();
+    if (caller.moveCallerSurface === "agent-cli") {
+      console.error(`  ✗ ${describeOutsideWorkflowClosureRefusal("principal-not-authorized", { taskId: id })}`);
+      console.error("    This shell is an agent transport and carries no durable agent id; use the fn_task_close_external tool, which can prove the principal.");
+      process.exit(1);
+    }
+    const result = await context.store.closeTaskOutsideWorkflow({
+      taskId: id,
+      reason: options.reason ?? "",
+      actor: { principal: `cli-operator:${process.env.USER ?? process.env.USERNAME ?? "unknown"}`, actorKind: "operator" },
+      authorization: {
+        ...(options.comment ? { operatorCommentId: options.comment } : {}),
+        ...(options.approval ? { approvalRequestId: options.approval } : {}),
+      },
+    });
+    if (!result.closed) {
+      // The deterministic sentence, verbatim — the same wording the tool and the HTTP route print.
+      console.error(`  ✗ ${result.sentence}`);
+      process.exit(1);
+    }
+    console.log();
+    console.log(`  ✓ Closed ${id} → ${columnLabel(result.toColumn)} as delivered outside the workflow`);
+    if (result.recordOnly) {
+      console.log("    The card already stood in its complete lane; the closure record was written without a move.");
     }
     console.log();
   });

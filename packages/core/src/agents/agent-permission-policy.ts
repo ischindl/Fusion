@@ -30,7 +30,7 @@ const BUILT_IN_PRESETS: Record<AgentPermissionPolicyPresetId, BuiltInAgentPermis
     id: "unrestricted",
     name: "Unrestricted",
     description: "Allows all runtime action categories (legacy-compatible default).",
-    rules: withReviewGateBypassOverride(buildRules("allow")),
+    rules: withStrictClosureOverrides(buildRules("allow")),
   },
   "approval-required": {
     id: "approval-required",
@@ -48,7 +48,7 @@ const BUILT_IN_PRESETS: Record<AgentPermissionPolicyPresetId, BuiltInAgentPermis
     id: "custom",
     name: "Custom",
     description: "Category-level custom overrides.",
-    rules: withReviewGateBypassOverride(buildRules("allow")),
+    rules: withStrictClosureOverrides(buildRules("allow")),
   },
 };
 
@@ -59,12 +59,24 @@ function buildRules(disposition: AgentPermissionPolicyDisposition): AgentPermiss
   }, {} as AgentPermissionPolicyRules);
 }
 
-/**
- * FNXC:ToolPermissions 2026-07-09-00:00:
- * FN-7728 — `review_gate_bypass` (governing the `fn_task_bypass_review` merge-gate override) intentionally diverges from the uniform per-preset disposition: even the `unrestricted` preset (and the `unrestricted`-seeded `custom` base) must never silently allow a review-gate bypass by default, since that is a stricter security posture than ordinary task mutation. `approval-required` (already `require-approval`) and `locked-down` (already `block`, stricter still) need no override — only the two presets whose uniform disposition would otherwise be `allow` are patched here, post-`buildRules`, so the single-disposition preset builder stays simple for every other category.
- */
-function withReviewGateBypassOverride(rules: AgentPermissionPolicyRules): AgentPermissionPolicyRules {
-  return { ...rules, review_gate_bypass: "require-approval" };
+/*
+FNXC:ToolPermissions 2026-11-30-08:12 (RUFU-1144) — extends FN-7728 (2026-07-09-00:00).
+
+FN-7728 established the posture: `review_gate_bypass` (governing the `fn_task_bypass_review` merge-gate
+override) intentionally diverges from the uniform per-preset disposition, because even the `unrestricted`
+preset (and the `unrestricted`-seeded `custom` base) must never silently allow a review-gate bypass.
+RUFU-1144 extends the same posture to `outside_workflow_closure`: a card landing in its TERMINAL lane on a
+human's word instead of on gate evidence is at least as consequential as bypassing a failed gate, so no
+uniform preset may hand an agent that door either.
+
+`approval-required` (already `require-approval`) and `locked-down` (already `block`, stricter still) need
+no patch — only the two presets whose uniform disposition would otherwise be `allow` are, post-`buildRules`,
+so the single-disposition preset builder stays simple for every other category. Both overrides sit in ONE
+function now: a third stricter-than-uniform category must be added here, in the same place its two
+predecessors are declared, never as a second spread that a future preset can forget.
+*/
+function withStrictClosureOverrides(rules: AgentPermissionPolicyRules): AgentPermissionPolicyRules {
+  return { ...rules, review_gate_bypass: "require-approval", outside_workflow_closure: "require-approval" };
 }
 
 export function isValidAgentPermissionPolicyDisposition(value: unknown): value is AgentPermissionPolicyDisposition {
