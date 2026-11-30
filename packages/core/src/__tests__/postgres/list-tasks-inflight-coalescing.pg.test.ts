@@ -13,7 +13,9 @@
  *  2. no two different read SHAPES ever share an entry — including the `includeArchived: true` live
  *     read against the `includeDeleted: true` forensic read, the exact collision RUFU-201 recorded;
  *  3. a caller that starts after a committed `task:created` re-issues and observes the write, while a
- *     caller that already joined resolves with the snapshot it joined.
+ *     caller that already joined resolves with the snapshot it joined;
+ *  4. (RUFU-1004) the LONE caller that starts a coalescable fetch receives frozen rows, so a consumer that
+ *     assigns through a returned row throws deterministically rather than only under concurrency.
  */
 import { afterEach, beforeEach, describe, expect, it, beforeAll, afterAll } from "vitest";
 import {
@@ -121,6 +123,41 @@ pgTest("listTasks in-flight coalescing (PostgreSQL)", () => {
     // The sibling is unaffected: same frozen array, same order it arrived in.
     expect(Object.is(first, second)).toBe(true);
     expect(second.map((task) => task.id)).toEqual(first.map((task) => task.id));
+  });
+
+  /*
+  FNXC:TaskReadImmutability 2026-11-30-12:19 (RUFU-1004 — the producer side of the precondition):
+  RUFU-1004's crash needed NO second caller. `ProjectEngine.clearStaleMergingStatuses` issues one
+  `store.listTasks({ derive: false, excludeLog: true })` at engine start and, on a board holding a leftover
+  `merging` row, wrote the cleared value into a returned row — `TypeError: Cannot assign to read only
+  property 'status'`, which aborted `engine.start()` because that sweep is awaited UNWRAPPED on the critical
+  startup path. The assertion the whole diagnosis rests on is therefore about a LONE read: the caller that
+  STARTS a coalescable fetch receives the same frozen materialisation a joiner would, so the throw is
+  deterministic whenever a stale row exists and is not a concurrency race. Freezing at fill is what the
+  seam's own FNXC note claims; nothing above pinned it for a single caller, and nothing pinned it at
+  ROW level for a non-slim read (the leg above freezes a `slim` array and asserts an ARRAY-level `sort`).
+
+  Same read shape as the sweep, and it reaches the coalescing seam, not the RUFU-201 memo: the memo's gate
+  requires `slim`, which this shape does not set. The row-level assignment below is the exact statement the
+  engine used to make.
+  */
+  it("hands the lone caller that STARTS a coalescable read a frozen row too (RUFU-1004 precondition)", async () => {
+    await seedCards(2);
+    const store = h.store();
+    const options = { derive: false, excludeLog: true } as const;
+
+    const before = listReadCalls();
+    const rows = await store.listTasks(options);
+    expect(listReadCalls() - before).toBe(1);
+    expect(rows.length).toBeGreaterThan(0);
+    expect(Object.isFrozen(rows)).toBe(true);
+    expect(Object.isFrozen(rows[0])).toBe(true);
+    const statusBefore = rows[0].status;
+    expect(() => {
+      (rows[0] as unknown as { status: string | null }).status = null;
+    }).toThrow(TypeError);
+    // And the refused write landed nowhere, so a later reader of the same snapshot cannot see it.
+    expect(rows[0].status).toBe(statusBefore);
   });
 
   it("never shares an entry across read shapes, including the RUFU-201 tombstone collision", async () => {

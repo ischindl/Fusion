@@ -7741,6 +7741,35 @@ export class ProjectEngine {
     return [...byId.values()];
   }
 
+  /*
+  FNXC:TaskReadImmutability 2026-11-23-13:03 (RUFU-1004 — a row from `listTasks` is read-only):
+  Rows handed out by `store.listTasks` may be ONE FROZEN SHARED SNAPSHOT, not a private copy. Two seams
+  freeze them in `packages/core/src/task-store/reads.ts`: the startup slim-list memo (`Object.freeze(memoTask)`,
+  RUFU-201) and the in-flight read coalescing (`for (const row of rows) Object.freeze(row)`, RUFU-627). This
+  read reaches the SECOND one: `isCoalescableListRead` is `coalesce ?? true` with no limit/offset/cursor, so
+  this method's own `{ derive: false, excludeLog: true }` is coalescable, and the caller that STARTS the fetch
+  receives the frozen array too — no joiner is required, so the throw is deterministic whenever a stale row
+  exists. The memo seam does not apply here because it requires `slim`, which this shape does not set.
+
+  The freeze is deliberate and must not be relaxed: N consumers share one materialisation, so a consumer that
+  patched a row in place would silently corrupt every other consumer's view of the same board. Freezing is
+  what turns that corruption into a loud failure.
+
+  The contract this method now honours: persist the clear through `updateTask`, then return CLEARED COPIES.
+  Never assign through a returned row, and never `sort`/`push`/`splice` the returned array — it is frozen as
+  well. Measured cost of violating it: `cleared.push(t)` after `(t as any).status = null` threw
+  `TypeError: Cannot assign to read only property 'status'` in strict ESM, and because this method is awaited
+  UNWRAPPED on the critical startup path (`FNXC:FasterStartup`), the TypeError aborted `engine.start()` for
+  every project holding a leftover `merging` / `merging-pr` row — no scheduler, no heartbeats, no merge
+  enqueue, while `agent_runs` kept reading `status = 'active'`. The reported attribution to RUFU-496 was
+  wrong: the assignment is from 0690c9ee84 (2026-04-13) and what made it fatal was RUFU-627's freeze
+  (5507da7d58, 2026-10-23).
+
+  `undefined` (not `null`) is the cleared value because `Task["status"]` is `status?: string`; the `as any`
+  existed only because `null` is not assignable. `undefined` is also what the repo's existing cleared-view
+  helper returns (`clearMergeConfirmedTransientStatus` in `core/src/merge/task-merge.ts`). The PERSISTED clear
+  stays `null` at the store call, which is what `updateTask` has always written.
+  */
   private async clearStaleMergingStatuses(store: TaskStore): Promise<Task[]> {
     // No merge is actually running at startup, so any task still marked
     // as merging is a leftover from a previous engine lifecycle.
@@ -7767,9 +7796,11 @@ export class ProjectEngine {
       if (t.status && staleStatuses.has(t.status)) {
         runtimeLog.log(`Startup sweep: clearing stale '${t.status}' status on ${t.id}`);
         await store.updateTask(t.id, { status: null });
-        // Update in-memory object so canMergeTask sees the cleared status
-        (t as any).status = null;
-        cleared.push(t);
+        // Return a cleared COPY: `t` belongs to a frozen shared snapshot and patching it would throw
+        // (RUFU-1004) while corrupting every other consumer's view. Consumers of the cleared status
+        // (`getTaskMergeBlocker`, `isMergePending`, `canMergeTask`) read the PERSISTED row on next access,
+        // which is what the replaced comment wrongly claimed this in-memory patch was for.
+        cleared.push({ ...t, status: undefined });
       }
     }
     return cleared;

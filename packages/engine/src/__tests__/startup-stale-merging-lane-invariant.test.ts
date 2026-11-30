@@ -46,7 +46,26 @@ function card(id: string, column: string, status: string | null): Task {
   return { id, column, status, paused: false, mergeRetries: 0 } as Task;
 }
 
-function makeEngine(rows: Task[]) {
+/*
+FNXC:TaskReadImmutability 2026-11-30-12:19 (RUFU-1004 — the fixture must be the production shape):
+Every board this file hands the fake store is FROZEN, row by row and array-wide, because that is exactly
+what `TaskStore.listTasks` hands back: `packages/core/src/task-store/reads.ts` freezes at fill time in both
+its sharing seams — the RUFU-201 startup slim-list memo (`Object.freeze(memoTask)`) and the RUFU-627
+in-flight read coalescing (`for (const row of rows) Object.freeze(row)`) — and the coalescing seam returns
+the frozen array to the caller that STARTED the fetch, so a lone reader gets it too. This file's own read
+shape (`{ derive: false, excludeLog: true }`, asserted below) is coalescable, so the unfrozen fixture here
+was NOT the shape production uses: that is the whole reason the suite stayed green for a week while
+production threw `TypeError: Cannot assign to read only property 'status'` and killed `engine.start()`.
+A green run over an editable fixture proves nothing about the data the store actually gives away.
+Freezing lives in `makeEngine` rather than at each call site so no future case can opt out of it.
+*/
+function freezeBoard(board: Task[]): Task[] {
+  for (const row of board) Object.freeze(row);
+  return Object.freeze(board) as Task[];
+}
+
+function makeEngine(board: Task[]) {
+  const rows = freezeBoard(board);
   const listTasks = vi.fn(async () => rows);
   const updateTask = vi.fn(async () => undefined);
   const store = { listTasks, updateTask } as unknown as TaskStore;
@@ -61,7 +80,9 @@ function makeEngine(rows: Task[]) {
     {} as never,
     { skipNotifier: true },
   ) as unknown as { clearStaleMergingStatuses(store: TaskStore): Promise<Task[]> };
-  return { engine, store, listTasks, updateTask };
+  // `rows` is the SAME frozen array the fake store hands the sweep, so a test can prove afterwards that
+  // the sweep did not patch the shared snapshot it was given.
+  return { engine, store, listTasks, updateTask, rows };
 }
 
 describe("startup stale-merging clear covers every live lane", () => {
@@ -72,7 +93,7 @@ describe("startup stale-merging clear covers every live lane", () => {
       card("P-STUCK", "parked", "merging"),
       card("T-BACK", "todo", "merging-pr"),
     ];
-    const { engine, store, updateTask } = makeEngine(rows);
+    const { engine, store, updateTask, rows: board } = makeEngine(rows);
 
     const cleared = await engine.clearStaleMergingStatuses(store);
 
@@ -83,7 +104,50 @@ describe("startup stale-merging clear covers every live lane", () => {
       ["T-BACK", { status: null }],
     ]);
     // Callers that keep the returned rows must see the cleared value, not the stale one.
-    expect(cleared.map((t) => t.status)).toEqual([null, null, null, null]);
+    // `undefined` not `null` since RUFU-1004: the sweep used to patch the shared row in place and hand it
+    // back, so the cleared view carried the `null` it wrote to the store. It now returns cleared COPIES,
+    // because `store.listTasks` may hand out a frozen shared snapshot (see `FNXC:TaskReadImmutability` at
+    // the method) and `Task["status"]` is `status?: string`. The PERSISTED clear above stays `null`.
+    expect(cleared.map((t) => t.status)).toEqual([undefined, undefined, undefined, undefined]);
+    // The rows the store handed out are the caller's own view of the board, never this sweep's scratch pad:
+    // patching them would corrupt every other consumer reading the same materialisation.
+    expect(board.map((t) => t.status)).toEqual(["merging", "merging-pr", "merging", "merging-pr"]);
+  });
+
+  /*
+  FNXC:TaskReadImmutability 2026-11-30-12:19 (RUFU-1004 — the symptom case, not the happy path):
+  The reported failure was `journalctl --user -u fusion-engine.service` carrying
+  `Failed to start engine for project <id>: Cannot assign to read only property 'status' of
+  object '#<Object>'` (measured six times for one project), while that project had no scheduler and its
+  `agent_runs` rows still read `status = 'active'` with `ended_at IS NULL`. Cause: this sweep persisted its
+  clear and THEN wrote the cleared value into the row object the store handed back; that row is frozen, so
+  the write threw a TypeError in strict ESM, and because the sweep is awaited UNWRAPPED on the critical
+  startup path (`FNXC:FasterStartup`) the throw aborted the whole engine start.
+
+  Pre-fix, THIS test is the failing one: the same fixture unfrozen passes, which is exactly the blind spot
+  that let the bug ship. The last two assertions are what make it an immutability test rather than a
+  no-throw test — the shared snapshot must be byte-identical afterwards, and a write into it must still
+  throw, so the fixture can never be softened into an editable object to make a future regression pass.
+  */
+  it("clears a stale merging row handed over FROZEN, the shape the real store returns", async () => {
+    const { engine, store, updateTask, rows } = makeEngine([card("STAS-484", "in-review", "merging")]);
+
+    // The precondition the production throw rested on. Measured here, not assumed.
+    expect(Object.isFrozen(rows)).toBe(true);
+    expect(Object.isFrozen(rows[0])).toBe(true);
+
+    const cleared = await engine.clearStaleMergingStatuses(store);
+
+    // The persisted clear is unchanged: `null` at the store, exactly as before the fix.
+    expect(updateTask.mock.calls.map((c) => [c[0], c[1]])).toEqual([["STAS-484", { status: null }]]);
+    // The caller-visible cleared view is a COPY carrying the cleared value (`Task["status"]` is optional).
+    expect(cleared.map((t) => t.status)).toEqual([undefined]);
+    expect(Object.is(cleared[0], rows[0])).toBe(false);
+    // The shared snapshot is untouched: it is the caller's view of the board, never this sweep's scratch pad.
+    expect(rows[0].status).toBe("merging");
+    expect(() => {
+      (rows[0] as unknown as { status: string | null }).status = null;
+    }).toThrow(TypeError);
   });
 
   it("leaves non-merge statuses untouched and reads the board without the log column", async () => {

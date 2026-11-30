@@ -49,6 +49,42 @@ refusing the card forever at a ceiling it exhausted in an earlier episode. Both 
 that cannot be merged). Lifecycle containment holds: neither sweep moves a card, clears an operator pause,
 or burns a retry budget, and `self-healing.ts` carries only their registrations and two delegating methods.
 
+## A frozen shared read model is never a consumer's scratchpad (RUFU-1004)
+
+`TaskStore.listTasks` hands every coalescable reader ONE frozen shared snapshot (the in-flight
+coalescing seam added by RUFU-627, `5507da7d58`), and the freeze is the point: a reader that
+patched a row in place would silently corrupt every other consumer's view of the same board, so
+freezing is what turns that corruption into a loud failure. The invariant is therefore on the
+consumer side: **persist the write through the store and return a copy; never assign through a
+returned row, and never `sort`/`push`/`splice` the returned array** (it is frozen as well).
+
+Measured cost of violating it: the startup stale-merge sweep in
+`packages/engine/src/project-engine.ts` did `(t as any).status = null` on a row it had just read.
+The write predates the freeze by six months (`0690c9ee84`, 2026-04-13) and was harmless until the
+freeze made it throw, so the fix belongs at the consumer, not at the freeze. Because that sweep is
+awaited UNWRAPPED on the critical startup path (`FNXC:FasterStartup`), the strict-mode
+`TypeError: Cannot assign to read only property 'status'` aborted `engine.start()` for every project
+holding a leftover `merging` / `merging-pr` row: no scheduler, no heartbeats, no merge enqueue, no
+self-healing, while `agent_runs` kept reading `status = 'active'`. The differing condition between a
+living project and a dead one was board state, not configuration (no settings field participates in
+the path, and all 25 live projects had `settings IS NULL`). The failure is also self-enclosing: the
+row that kills the start is cleared by the sweep that dies on it, so the first restart after a
+leftover appears is the one that loses the project.
+
+The method now persists `{ status: null }` and returns cleared COPIES with `status: undefined`
+(`Task["status"]` is `status?: string`; the same cleared-view value `clearMergeConfirmedTransientStatus`
+already returns in `@fusion/core`). The throw deliberately stayed fatal, with no try/catch on the
+critical path.
+
+Two ratchets keep the class from returning: the engine startup test's fake board freezes its rows
+exactly as production does (the suite had been green against the throwing code, and its old
+assertion on `[null, null, null, null]` *required* the in-place mutation), and
+`packages/engine/src/__tests__/no-task-row-mutation.test.ts` fails the suite on any
+`(t|task|row as any).<field> =` write in a production file under `packages/engine/src`, with an empty
+allowlist and non-vacuity pinned in both directions. The producer side is pinned at the seam that
+freezes, in `list-tasks-inflight-coalescing.pg.test.ts`. Full write-up:
+[`docs/solutions/reliability/frozen-shared-task-row-aborts-engine-start.md`](./solutions/reliability/frozen-shared-task-row-aborts-engine-start.md).
+
 ## Structural approval mail
 
 Action gates emit a best-effort, idempotent system-mail item for each pending approval request. The item uses `mailKind: "approval"` and references its live `approvalRequestId`; `sendMessageOnce` keys it as `approval-mail:<approvalRequestId>`, so repeated deduped gate attempts do not spam the inbox and a mailbox failure cannot interrupt the safety pause.
