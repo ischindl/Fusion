@@ -246,6 +246,28 @@ describe("review-lane dispatch sweep classification", () => {
     expect(decision.dispatch).toBe(false);
   });
 
+  /*
+  FNXC:ReviewDispatchCapacityWait 2026-11-30-05:04 (review-attempt-accounting):
+  The exhausted-ledger branch had no capacity arm, so "every reviewer is busy elsewhere" read as `parked` the
+  moment the card's last attempt row closed — measured on RunFusion as 9 cards alternating `reviewer-busy` and
+  `parked` on a pool of two reviewers. A wait may not spend the budget, but the budget must still bite when a
+  reviewer IS free, so the pair is asserted together over one fixture.
+  */
+  it("reports a busy pool as the wait it is, even on a spent ledger", () => {
+    const spent = [finished("failed"), finished("failed"), finished("failed")];
+    const decision = decide(spent, {}, heartbeatRun("FN-SOMEONE-ELSE"));
+    expect(decision.bucket).toBe("reviewer-busy");
+    expect(decision.dispatch).toBe(false);
+    // Same rows, capacity free: the charge still stands, and the card still parks.
+    expect(decide(spent).bucket).toBe("parked");
+  });
+
+  it("keeps the exhausted-ledger park when the busy run belongs to this card", () => {
+    // Not a capacity wait: the pool's occupied reviewer is holding THIS card, so the budget rules apply.
+    const spent = [finished("failed"), finished("failed"), finished("failed")];
+    expect(decide(spent, {}, heartbeatRun(TASK_ID)).bucket).toBe("parked");
+  });
+
   it("never re-reviews a card whose verdict is already recorded, even over a failed attempt", () => {
     const decision = decide([finished("failed")], { workflowStepResults: [reviewResult("passed")] });
     expect(decision.bucket).toBe("verdict-recorded");

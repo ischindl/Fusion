@@ -275,6 +275,35 @@ function unfinishedAttempts(rows: ReviewerRunRow[]): number {
 }
 
 /*
+FNXC:ReviewDispatchCapacityWait 2026-11-30-05:04 (review-attempt-accounting):
+`reviewer-busy` is a WAIT, and the classifier must answer it with the one thing the caller actually handed it:
+the reviewer run the routing layer attached to this card, which belongs to a DIFFERENT card. That is proof no
+reviewer in the pool is free this tick — it is not evidence about the card at all.
+
+Measured on RunFusion (`proj_9326d74a133b421a`) 2026-11-30 over a 30-minute window: 38 `reviewer-busy` lines
+across 9 cards and 42 `parked` lines across the same 9 cards, highest `attempts=65`, against a pool of TWO
+reviewers. The cards flipped between the two dispositions tick by tick, and the flip is the defect: a card with
+a live attempt row hit the live-row branch and reported the honest wait, while the same card one tick later —
+its row now closed — fell to the exhausted-ledger branch, which consulted no pool state at all and called the
+same capacity wait `parked`. `parked` is terminal-until-a-human-retries, so a two-reviewer pool with nine cards
+wanting review stopped reviewing them permanently, on a charge it had been accumulating for a queue wait.
+
+The rule this predicate exists to serve: an attempt is charged only for a dispatch that actually reached a
+reviewer. A capacity wait must not open a ledger row, must not advance the retry count the budget reads, and
+must not be able to produce `parked`. A refusal from a reviewer that DID receive the work (`dispatch-failed:`,
+a failed attempt) keeps charging — otherwise `maxAttempts` has no counting class left, which is RUFU-381's
+unbounded-dispatch polarity.
+
+Identity, not liveness: `run.taskId` is the same field the live-row arm above compares, and
+`resolveReviewSlot` passes `activeRun: null` whenever it found a free reviewer, so `activeRun` naming another
+card is exactly "the pool had nobody to give this card to". A run bound to THIS card is not a wait and is
+excluded here, which keeps the pre-existing dispositions of the exhausted-ledger branch byte-identical.
+*/
+function isCapacityWait(activeRun: AgentHeartbeatRun | null, taskId: string): boolean {
+  return activeRun !== null && activeRun.taskId !== taskId;
+}
+
+/*
 FNXC:ReviewDispatchBudgetEpoch 2026-11-28-13:58 (RUFU-532 step 2):
 An engine-authored park must not be a dead end (RUFU-380's norm, the one this card's acceptance block cites).
 Before this arm the ONLY code able to retire ledger rows was `dispatch()`'s supersession, which a
@@ -431,7 +460,7 @@ export function classifyReviewCard(input: {
     demonstrably running is not a refusal.
     */
     if (input.capabilityDeclinedForPool) return skip("capability-declined");
-    if (input.activeRun) return skip("reviewer-busy");
+    if (isCapacityWait(input.activeRun, input.task.id)) return skip("reviewer-busy");
     if (input.now - Date.parse(live.startedAt) < input.startLatencyMs) return skip("awaiting-handoff");
     if (unfinishedAttempts(rows) >= input.maxAttempts) return skip("parked");
     return { bucket: "stalled-attempt", dispatch: true, supersedeFirst: true, nextRound };
@@ -442,6 +471,17 @@ export function classifyReviewCard(input: {
     if (isVerdictRecorded(newest)) return skip("verdict-recorded");
     if (newest.status === "skipped") return skip("nothing-reviewable");
     if (input.capabilityDeclinedForPool) return skip("capability-declined");
+    /*
+    FNXC:ReviewDispatchCapacityWait 2026-11-30-05:04 (review-attempt-accounting):
+    The arm the live-row branch has always had, missing here — and this is the branch a card with a spent
+    ledger sits in once its last attempt row closes, so it is where a capacity wait became `parked`. Ordering
+    matches the live branch: a capability refusal is permanent and outranks a wait that ends, so it stays
+    first; the wait outranks the budget, because the budget's own count is unchanged by waiting and the park
+    would spend the card's ONE bounded revival (`reviveExhaustedReviewBudget` is reached only on `parked`) on
+    a queue instead of on a review. Remove this arm and the anti-loop budget keeps its bound while nine cards
+    on a two-reviewer pool are told, permanently, that nobody will review them.
+    */
+    if (isCapacityWait(input.activeRun, input.task.id)) return skip("reviewer-busy");
     if (unfinishedAttempts(rows) >= input.maxAttempts) return skip("parked");
     return { bucket: "stalled-attempt", dispatch: true, supersedeFirst: false, nextRound };
   }
