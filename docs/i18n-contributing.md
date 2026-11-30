@@ -41,6 +41,11 @@ fail the gate because runtime falls back to English. Use
 counts empty placeholders as untranslated; that report is informational and may
 exit non-zero until translations are filled.
 
+Since RUFU-1033 the same structural parity also runs inside the blocking merge gate as
+`node scripts/check-i18n-parity-gate.mjs`, so an English-only key fails the introducing card's own
+verification step rather than being reported after the merge. See
+"Catalog parity is enforced by the blocking merge gate" below.
+
 ## Is extraction authoritative?
 
 **No. Do not commit the output of `pnpm i18n:extract`.** The sanctioned way to add a key is to author
@@ -101,6 +106,33 @@ Two rules follow, both machine-checked:
    `t("board.rejection.X")` call site in the file: 16 of the 21 keys are authored in shared helpers, so a
    guard that scrapes `case` labels out of one switch agrees with a key nobody listed.
 
+## Catalog parity is enforced by the blocking merge gate
+
+`pnpm i18n:status` and the `@fusion/i18n` package tests are both non-blocking. The merge gate is Lint,
+Typecheck, Build, and `pnpm test:gate`, and `test:gate` composes the static validators plus engine
+`test:core`, core `test:pg-gate`, core `test:unit-gate` and the CLI `test:ci-shape` — `@fusion/i18n` is in
+none of them. That is not a hypothetical hole: RUFU-599 authored 11 keys in `en/app.json` and never
+propagated them, a blocking review note naming all 11 became a History line at 04:36 UTC, the code-review
+gate answered `APPROVE_WITH_NOTES` at 04:44:10Z, and the merge ran eight minutes later, leaving 11 keys x 6
+secondary locales = 66 `absent` violations as main's permanent state. A History line carries no gate
+authority.
+
+`scripts/check-i18n-parity-gate.mjs` is therefore registered in `test:gate:static`, `pretest`, and
+`pretest:full`, and it refuses an `en`-only key with the same output as `pnpm i18n:status`.
+
+It is a second implementation of one invariant, deliberately: `pnpm i18n:status` runs under `tsx` because
+`packages/i18n/scripts/check-i18n-parity.mjs` imports `../src/parity.ts`, while the static gate spawns every
+validator as plain `node scripts/check-<name>.mjs` with no TypeScript loader and accepts only that shape.
+Because two programs can now disagree, `packages/i18n/src/__tests__/parity-gate-wiring.test.ts` compares
+them directly on the real catalogs and on a plural-suffix fixture, and carries negative controls asserting
+exactly one `absent` violation for an `en`-only key and exactly one `orphan` for a secondary-only key from
+both implementations.
+
+What the gate does NOT see, and never claimed to: a `t()` call site with no catalog entry anywhere, or a key
+that moved namespace. Structure parity only compares `en` against each locale, so deleting a key from every
+locale at once satisfies it while the copy silently vanishes — which is why copy that must not lose its text
+also gets a named-keys test such as `waiver-catalog-keys.test.ts` or `board-rejection-catalog.test.ts`.
+
 ## Lint baseline policy
 
 `pnpm i18n:lint` is the hardcoded user-facing string guardrail and must stay
@@ -127,7 +159,11 @@ pnpm --filter @fusion/i18n exec vitest run src/__tests__/i18n-lint-baseline.test
 installed `runLinter` API directly. It therefore checks the same production
 inputs as the CLI rather than relying on a mocked catalog or a source-text count.
 The `@fusion/i18n` regression tests also assert the lint-ignore scope and live
-catalog key parity so those guardrails cannot silently drift.
+catalog key parity so those guardrails cannot silently drift. Package tests alone
+cannot hold that line, since nothing required runs `@fusion/i18n`: the parity
+invariant is enforced in the blocking gate by
+`scripts/check-i18n-parity-gate.mjs`, and the agreement between the two
+implementations of it is what `parity-gate-wiring.test.ts` pins.
 
 ## Translating an existing language
 
@@ -139,6 +175,12 @@ catalog key parity so those guardrails cannot silently drift.
    words around it.
 4. Run `pnpm i18n:status` to confirm key parity still holds, then optionally run
    `pnpm i18n:status:report` to inspect remaining untranslated placeholders.
+
+For a handful of keys, step 1 has a smaller alternative: add each key to every secondary catalog by hand
+with the value `""`, inside the same parent object it occupies in `en`. Presence is what parity requires, not
+a translation. That is the change RUFU-152 was closed with, and it reviews as one line per key per locale,
+where `pnpm i18n:sync` costs a measured 504 churn lines and reformats unrelated entries — sanctioned, but
+review its whole diff. Neither route is `pnpm i18n:extract`, which must never be committed.
 
 `zh-CN` and `zh-TW` are independent — different script **and** vocabulary. Do
 not machine-convert one into the other.

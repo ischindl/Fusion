@@ -167,6 +167,16 @@ const PRETEST_CHECKS = [
   see a credential reaching a log statement: lint, typecheck, build and tests all stay green while it does.
   */
   "scripts/check-bearer-token-sink.mjs",
+  /*
+  FNXC:i18nParityGate 2026-11-30-20:39 (RUFU-1033):
+  Appends the i18n catalog-parity validator to the canonical pretest chain, so verify:fast runs it too. A card
+  shipped 11 English-only keys and main has been red on parity ever since, because parity.test.ts lives in a
+  package that no required check executes: the merge gate is lint, typecheck, build and test:gate, and none of
+  the lanes test:gate composes includes the i18n package, so its tests run non-blocking on push to main. The
+  author learns in about 0.4 s at a command they were already running instead of eight minutes after merge, as
+  a review note no gate can read.
+  */
+  "scripts/check-i18n-parity-gate.mjs",
 ];
 const STATIC_STEP_IDS = PRETEST_CHECKS.map((script) => `static-check:${script.slice("scripts/".length, -".mjs".length)}`);
 const PRETEST_VALIDATORS_START = "<!-- pretest-validators:start -->";

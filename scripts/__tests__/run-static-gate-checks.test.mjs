@@ -160,6 +160,23 @@ const EXPECTED_GATE_CHECKS = [
   is: this mirror list is updated by the very reshuffle that would drop a validator.
   */
   check("bearer-token-sink"),
+  /*
+  FNXC:i18nParityGate 2026-11-30-20:39 (RUFU-1033):
+  Appends the 28th validator, check-i18n-parity-gate, at the end of the blocking chain. A card shipped 11
+  English-only keys into the en app catalog and main has been red on catalog parity ever since: a blocking
+  review note naming all 11 landed as a History line at 04:36 UTC, the code-review gate answered
+  APPROVE_WITH_NOTES at 04:44:10Z, and the merge ran eight minutes later, because a History line has no gate
+  authority. The reason the defect could reach main at all is that parity.test.ts is not in the gate: the
+  merge gate is lint, typecheck, build and test:gate, and test:gate composes the static validators plus engine
+  test:core, core test:pg-gate, core test:unit-gate and the CLI ci-shape, none of which include the i18n
+  package, so its tests run non-blocking on push to main. The same class had already been closed by hand once
+  (RUFU-152), which is the signature of a missing machine check. It appends (never inserts) so the contiguous
+  validator prefix keeps the order package.json declares, which the deep-equal mirror below compares
+  positionally, and it is pinned on its own below for the reason RUFU-257/265/266/324 pinned theirs.
+  Measured in-chain cost: 0.4-0.5 s per run (408 ms reported in its own ok line), so it stays in pretest and
+  pretest:full as well rather than taking the check-fusion-skill-sync shape.
+  */
+  check("i18n-parity-gate"),
 ];
 
 function createFixture() {
@@ -310,6 +327,23 @@ test("blocking gate chain enforces the bearer-token sink rule", () => {
   assert.ok(
     checks.includes(check("bearer-token-sink")),
     "scripts/check-bearer-token-sink.mjs must stay in the contiguous blocking validator prefix of test:gate:static",
+  );
+});
+
+/*
+FNXC:i18nParityGate 2026-11-30-20:39 (RUFU-1033):
+Same membership pin as the validators above, and the reason it is not optional here is measured rather than
+theoretical: the deep-equal mirror is updated in the same commit that adds or moves a validator, so a
+reshuffle that silently drops this one also rewrites the mirror that would have reported it. English-only
+keys are invisible to lint, typecheck, build and every test lane outside the i18n package, and a card that
+merges them leaves the whole board red on a command no gate runs, so a parity validator that quietly left the
+blocking chain would restore exactly the state that cost RUFU-1033 its existence.
+*/
+test("blocking gate chain enforces i18n catalog parity", () => {
+  const checks = readStaticGateChecks();
+  assert.ok(
+    checks.includes(check("i18n-parity-gate")),
+    "scripts/check-i18n-parity-gate.mjs must stay in the contiguous blocking validator prefix of test:gate:static",
   );
 });
 

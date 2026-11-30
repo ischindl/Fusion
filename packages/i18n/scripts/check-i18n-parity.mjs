@@ -100,8 +100,24 @@ export function run() {
   }
 
   console.error("\nRemediation:");
-  console.error("  - Run `pnpm i18n:sync` and commit generated secondary-locale keys for absent-key violations.");
+  /*
+   * FNXC:i18n-ParityGate 2026-11-30-20:39 (RUFU-1033):
+   * The previous first line named only `pnpm i18n:sync`. That is not wrong: docs/i18n-contributing.md
+   * sanctions it and measures it as churn with zero keys lost. It is not the smallest reviewable change
+   * either, and RUFU-1033 is the second card whose actual remedy was a hand-edited empty-string insertion
+   * (RUFU-152, precedent commit 5d895dd72b). Name the manual route first, keep sync described as the docs
+   * measure it, and warn explicitly against `pnpm i18n:extract`, which is destructive at 910 keys deleted
+   * per locale and whose output must never be committed. RUFU-726 tracks that extraction churn.
+   */
+  console.error("  - Preferred: add each absent key to every secondary-locale catalog with an EMPTY STRING");
+  console.error('    value ("") in the same parent object it has in en. Presence is the requirement, not a');
+  console.error('    translation, and runtime falls back to en for "". This is how RUFU-152 was closed.');
+  console.error("  - `pnpm i18n:sync` also propagates the en key structure and is sanctioned, but it");
+  console.error("    reformats unrelated lines, so review its whole diff before committing.");
+  console.error("  - NEVER fix parity with `pnpm i18n:extract`: it deletes keys no scanner can bind and its");
+  console.error("    output must not be committed. See docs/i18n-contributing.md.");
   console.error("  - Remove or reconcile stale secondary-locale keys for orphan-key violations.");
+  console.error("  - The same parity is enforced in the blocking merge gate by scripts/check-i18n-parity-gate.mjs.");
   return 1;
 }
 

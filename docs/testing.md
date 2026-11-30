@@ -42,6 +42,20 @@ The default-on workflow `post-merge-verification` gate makes Full Suite evidence
 <!-- FNXC:MergeGatePerformance 2026-08-16-10:41: FN-9122 corrected the W33 composition ledger: all 15 static validators, all 21 engine-core files, every PG/unit canary, nonzero propagation, and CI-shape-after-success remain blocking; a timing win that weakens any of those contracts is not accepted. -->
 **Static-validator and lane ordering:** `test:gate:static` declares the canonical, directly runnable read-only validators — `scripts/run-static-gate-checks.mjs` prints the live count on success (17 as of RUFU-265; prefer it over any number quoted here, because this count grows and the sentence above it sat stale at 15 for a month). `scripts/run-static-gate-checks.mjs` starts them concurrently and waits for **every** result, so zero, one, or multiple policy failures remain fail-closed and observable before tests start. It then starts `engine-core`, `test:pg-gate`, and `test:unit-gate` concurrently; the shell waits for all **three** and returns nonzero if any fail. CI-shape runs only after that successful wait.
 
+<!-- FNXC:i18nParityGate 2026-11-30-21:28 (RUFU-1033):
+A package the gate does not name has no blocking test at all, whatever its own suite asserts. `test:gate` runs
+engine `test:core`, core `test:pg-gate`, core `test:unit-gate` and the CLI `test:ci-shape`, so an invariant
+owned by `@fusion/i18n` — or by any other package — is green-or-red only in the non-blocking push-to-main run,
+and a red there does not stop the merge that caused it. Measured on the card that found this: 11 English-only
+keys reached main while a blocking review note naming them sat in that card's History line, because a History
+line has no gate authority and the code-review gate approved eight minutes later.
+The remedy for an invariant that must be blocking is a read-only validator in `test:gate:static`, not a
+package test. `scripts/check-i18n-parity-gate.mjs` is the worked example, including the reason it duplicates
+`packages/i18n/src/parity.ts` rather than importing it: validators spawn as plain `node scripts/check-<name>.mjs`
+with no TypeScript loader, and a duplicated invariant has to be pinned against its original, which
+`packages/i18n/src/__tests__/parity-gate-wiring.test.ts` does with shared negative controls.
+-->
+
 <!-- FNXC:SkillCatalogDrift 2026-09-22-15:34: RUFU-265 moves generated skill-doc enforcement onto the gate. `packages/cli/skill/fusion/SKILL.md`, `references/extension-tools.md`, and the `fusion-capabilities.md` tool table are generator output from the canonical pi-extension registrations, and the ONLY regeneration path is `pnpm sync:fusion-skill` (== `node scripts/sync-fusion-skill-tools.mjs`). Drift is measured by `pnpm sync:fusion-skill:check` and enforced by the blocking `check-fusion-skill-sync` gate validator. `packages/cli` no longer has a `prebuild` that writes these tracked files: a build that rewrites a tracked doc both dirties the working tree and — because the Gate job builds before it checks anything — makes the drift check structurally unable to fail on committed content. Generation stays an explicit author action; the check is the enforcement point. -->
 **Generated skill docs:** edit the tool registrations, then run `pnpm sync:fusion-skill`; never hand-edit inside the `BEGIN`/`END` marker blocks. `pnpm sync:fusion-skill:check` reports per-artifact drift, and `scripts/check-fusion-skill-sync.mjs` runs that same check as a blocking gate validator, so a stale committed catalog fails CI on a clean tree before any build can overwrite it. `pnpm build` writes no tracked docs. The validator is deliberately absent from `pretest`, where the cache-gated call sites (`scripts/test-changed.mjs`, `scripts/ci-test-shard.mjs`) already run the check.
 
@@ -226,6 +240,8 @@ FNXC:TestInfrastructure 2026-10-31-22:53 (RUFU-330 merge): RUFU-330 restored thi
 - `check-merge-fixture-store-surface`
 <!-- FNXC:BearerTokenSink 2026-11-23-11:15 (RUFU-687): appends the bearer-token sink ratchet, the 23rd validator of the canonical pretest chain and the 27th of `test:gate:static`. -->
 - `check-bearer-token-sink`
+<!-- FNXC:i18nParityGate 2026-11-30-20:39 (RUFU-1033): appends the i18n catalog-parity validator, the 24th of the canonical pretest chain and the 28th of `test:gate:static` (both read back from `readStaticGateChecks()` and root `pretest`, not counted by hand). A card shipped 11 English-only keys into the en app catalog and main has been red on parity ever since: a blocking review note naming all 11 became a History line at 04:36 UTC, the code-review gate answered APPROVE_WITH_NOTES at 04:44:10Z, and the merge ran eight minutes later. The parity test itself cannot prevent that because it is not in the merge gate at all - the gate is lint, typecheck, build and `pnpm test:gate`, and `test:gate` composes the static validators plus engine `test:core`, core `test:pg-gate`, core `test:unit-gate` and the CLI `test:ci-shape`, none of which is `@fusion/i18n`, so those tests run non-blocking on push to main. The validator recomputes the same verdict as `pnpm i18n:status` without importing the TypeScript parity module, because the gate spawns validators as plain `node scripts/check-<name>.mjs` with no loader, and `scripts/__tests__/parity-gate-wiring.test.ts` pins the two implementations against each other plus a shared negative control so they cannot drift apart. Measured cost: 0.4-0.5 s, printed in its own ok line. -->
+- `check-i18n-parity-gate`
 <!-- pretest-validators:end -->
 
 `scripts/check-bearer-token-sink.mjs` is the blocking structural guard for the global dashboard bearer credential. It reads

@@ -286,6 +286,17 @@ describe("Merge gate (.github/workflows/pr-checks.yml)", () => {
     expect(staticGateScript).toContain("node scripts/check-no-kill-" + "40" + "40" + ".mjs"); // port-4040-allowlist: asserts the gate wires the checker; not a real port bind
     expect(staticGateScript).toContain("node scripts/check-no-test-timeout-appeasement.mjs");
     expect(staticGateScript).toContain("node scripts/check-changeset-format.mjs");
+    /*
+     * FNXC:i18nParityGate 2026-11-30-20:39 (RUFU-1033):
+     * Pinned here rather than only in scripts/__tests__, because this file is the one that runs INSIDE the
+     * gate (test:gate ends with `pnpm --filter @runfusion/fusion test:ci-shape`), which makes the gate's own
+     * membership gate-enforced. A card that shipped 11 English-only keys reached main with green CI because the
+     * parity test lives in @fusion/i18n, a package no required check executes, and the blocking review note
+     * naming those keys had no authority: it became a History line at 04:36 UTC, the code-review gate answered
+     * APPROVE_WITH_NOTES at 04:44:10Z, and the merge ran eight minutes later. Enforcing membership in the gate is
+     * what turns that note into a refusal the introducing card actually feels.
+     */
+    expect(staticGateScript).toContain("node scripts/check-i18n-parity-gate.mjs");
     expect(testGateScript).toContain("pnpm --filter @fusion/engine test:core");
     expect(testGateScript).toContain("pnpm --filter @fusion/core test:pg-gate");
     expect(testGateScript).toContain("pnpm --filter @fusion/core test:unit-gate");
