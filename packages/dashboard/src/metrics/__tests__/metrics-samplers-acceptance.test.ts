@@ -53,7 +53,15 @@ function inertRuntime(): RuntimeSamplerInit {
     processRef: {
       pid: 1234,
       cpuUsage: () => ({ user: 1_000_000, system: 500_000 }),
-      memoryUsage: () => ({ rss: 2_000_000, heapTotal: 1_000_000, heapUsed: 400_000 }),
+      // Five distinct figures (RUFU-891): the off-heap pair belongs to the same tick,
+      // and distinct values keep a mis-wired gauge from reading as inert-but-correct.
+      memoryUsage: () => ({
+        rss: 2_000_000,
+        heapTotal: 1_000_000,
+        heapUsed: 400_000,
+        external: 300_000,
+        arrayBuffers: 200_000,
+      }),
     },
     psProbe: async () => ({ ok: true, childCommands: ["git"] }),
   };
@@ -72,6 +80,10 @@ const FIVE_GAP_FAMILIES = [
   "fusion_system_git_child_processes",
   "fusion_system_cpu_user_seconds_total",
   "fusion_system_process_rss_bytes",
+  // Gap 5 is "engine CPU / memory": RUFU-891 widened the memory side from three figures
+  // to five, so the off-heap pair is part of this same gap, not a sixth gap.
+  "fusion_system_process_external_bytes",
+  "fusion_system_process_array_buffers_bytes",
 ];
 
 describe("orchestrator render() acceptance", () => {

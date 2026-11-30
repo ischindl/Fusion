@@ -595,6 +595,8 @@ The dashboard HTTP server exposes **`GET /metrics`** — a plain-text Prometheus
 | `fusion_system_last_request_age_ms` | gauge | live request pipeline | ms since the last served request — **grows during event-loop starvation** (the freeze indicator) |
 | `fusion_system_process_rss_bytes` | gauge | ~5s tick | RSS of the serving process |
 | `fusion_system_process_heap_used_bytes` / `…_heap_total_bytes` | gauge | ~5s tick | Heap usage of the serving process |
+| `fusion_system_process_external_bytes` | gauge | ~5s tick | Memory the serving process allocates outside the V8 heap, exactly what `process.memoryUsage()` reports as `external`; reads `0` before the first tick and on any process surface that does not report the figure |
+| `fusion_system_process_array_buffers_bytes` | gauge | ~5s tick | `Buffer` backing memory held by the serving process, exactly what `process.memoryUsage()` reports as `arrayBuffers`; reads `0` before the first tick and on any process surface that does not report the figure |
 | `fusion_system_cpu_user_seconds_total` / `…_system_seconds_total` | counter | ~5s tick | CPU time consumed by the serving process |
 | `fusion_system_child_process_spawn_total` | counter | spawn hook | Cumulative `child_process` spawn/fork/execFile/exec invocations |
 | `fusion_system_child_process_spawn_total_by_kind{kind="…"}` | counter | spawn hook | Per-kind cumulative spawn counts |
@@ -611,6 +613,24 @@ The dashboard HTTP server exposes **`GET /metrics`** — a plain-text Prometheus
 | `fusion_retention_residual_bytes` / `…_coverage_ratio` | gauge | ~5s census tick | `heapUsed − trackedBytes` (the unexplained part) and `trackedBytes / heapUsedBytes` (RUFU-257) |
 | `fusion_retention_swept_entries` / `…_probe_failures` | gauge | ~5s census tick | Cumulative entries reclaimed by the sweep without a read, and sources whose probe threw — an attribution hole (RUFU-257) |
 | `fusion_retention_op_total{source="…"}` / `fusion_retention_op_latency_bucket{le="…"}` | counter / gauge | every cache get + set, read at scrape | Operations and per-operation latency **per cache source**, so a cache can be caught costing more than the work it avoids. Emitters: every cache built through the bounded TTL seam plus the diff-stats cache. A source with no line is hand-registered and off the op lane — which is a different statement from a line at `0`. Joins the byte gauges above on `source` (RUFU-257) |
+
+The two `fusion_system_process_{external,array_buffers}_bytes` rows are there so a single scrape answers "is this resident-size growth the heap, or something the V8 heap does not account for?": RSS, both heap gauges, and both off-heap figures all come off one ~5s tick, which replaces a hand reading of the OS per-process status files taken at two different instants (RUFU-891).
+
+<!--
+FNXC:MetricsEndpoint 2026-11-30-05:59 (RUFU-891):
+These two rows were added because the sampler already received `external` and `arrayBuffers` from
+`process.memoryUsage()` on every tick while its `ProcessLike` interface declared only rss, heapTotal and
+heapUsed, so the figures were unreachable rather than unused. The row wording is load-bearing in two ways.
+(1) Each Meaning names the source of the number and never interprets it: no arithmetic identity between
+`rss`, the heap gauges, and these two figures is claimed anywhere, because none was measured. The operator
+withdrew the off-heap magnitude claim that prompted the card (measured RSS minus heap_total was 0.88 GiB
+with 99.5 percent of RSS in RssAnon, no mmap, no shmem, no swap), so a catalogue sentence that decomposes
+RSS into these four numbers would mislead the next reader exactly as that claim did. (2) Both rows state
+the zero ambiguity, because "not measured yet" and "measured zero" share one line here: `0` is what
+renders before the first tick and on an injected or non-Node process surface that omits the field.
+Nothing was added to obtain these numbers: the pair costs no second syscall, and the three pre-existing
+memory gauges keep their names, values, and ~5s cadence.
+-->
 
 ### Retention census and pressure signal (RUFU-257)
 

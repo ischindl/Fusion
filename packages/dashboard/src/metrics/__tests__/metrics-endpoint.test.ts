@@ -92,7 +92,15 @@ function inertInit(): {
       processRef: {
         pid: 1234,
         cpuUsage: () => ({ user: 100, system: 50 }),
-        memoryUsage: () => ({ rss: 1_000_000, heapTotal: 512_000, heapUsed: 256_000 }),
+        // Five figures (RUFU-891); distinct so an off-heap gauge wired to a heap
+        // figure would not silently look like a working inert surface.
+        memoryUsage: () => ({
+          rss: 1_000_000,
+          heapTotal: 512_000,
+          heapUsed: 256_000,
+          external: 128_000,
+          arrayBuffers: 64_000,
+        }),
       },
       psProbe: async () => ({ ok: true, childCommands: [] }),
     },
@@ -133,6 +141,13 @@ describe("GET /metrics (app-level route)", () => {
     // Process gauges are finite and present.
     expect(body).toContain("# TYPE fusion_system_process_rss_bytes gauge");
     expect(body).toMatch(/^fusion_system_process_rss_bytes \d+$/m);
+    // RUFU-891: the off-heap pair must be served as gauge text too — the operator's
+    // requirement was that BOTH layers answer, the text endpoint and the parse, so the
+    // TYPE line and the scalar value line are each asserted, as rss already is.
+    expect(body).toContain("# TYPE fusion_system_process_external_bytes gauge");
+    expect(body).toMatch(/^fusion_system_process_external_bytes \d+$/m);
+    expect(body).toContain("# TYPE fusion_system_process_array_buffers_bytes gauge");
+    expect(body).toMatch(/^fusion_system_process_array_buffers_bytes \d+$/m);
 
     // Spawn counter scalar is present (0 before any spawn).
     expect(body).toContain("# TYPE fusion_system_child_process_spawn_total counter");

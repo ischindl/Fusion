@@ -23,7 +23,9 @@ import { get } from "../../test-request.js";
  *     module), being idempotent, and restoring the originals exactly;
  *   - the hook keeping `superviseSpawn` + `execFileAsync` working against the
  *     REAL `node:child_process` module after install;
- *   - process CPU/memory and the git-subprocess gauge via injected probes.
+ *   - process CPU/memory and the git-subprocess gauge via injected probes, including
+ *     all five process-memory figures (rss/heap/external/arrayBuffers, RUFU-891) and
+ *     both degradation paths: an omitted field and a throwing `memoryUsage()`;
  */
 
 const NODE = process.execPath;
@@ -185,13 +187,42 @@ describe("spawn hook on the real child_process module", () => {
   });
 });
 
+/*
+FNXC:MetricsEndpoint 2026-11-24-19:27:
+RUFU-891 process-memory family census used by the fallback assertions below. A name belongs here once and
+is asserted from one loop, because the defect these tests exist for is a family that silently stops
+rendering: an enumerate-and-look-up loop makes "absent" a failure instead of an `undefined` that a
+per-name assertion would happily compare against.
+*/
+/** The five process-memory families one `memoryUsage()` reading feeds. */
+const PROCESS_MEMORY_FAMILIES = [
+  "fusion_system_process_rss_bytes",
+  "fusion_system_process_heap_used_bytes",
+  "fusion_system_process_heap_total_bytes",
+  "fusion_system_process_external_bytes",
+  "fusion_system_process_array_buffers_bytes",
+] as const;
+
+/** Assert every memory family rendered as a one-sample gauge (present, never `NaN`). */
+function expectMemoryGaugesRendered(families: ReturnType<ReturnType<typeof createRuntimeSampler>["buildSnapshot"]>) {
+  for (const name of PROCESS_MEMORY_FAMILIES) {
+    const family = families.find((f) => f.name === name);
+    expect(family, `${name} must render, never vanish from the snapshot`).toBeDefined();
+    expect(family!.type).toBe("gauge");
+    expect(family!.samples).toHaveLength(1);
+    expect(Number.isFinite(family!.samples[0]!.value)).toBe(true);
+  }
+}
+
 describe("process + git gauges (injected probes)", () => {
   it("renders process cpu/memory gauges from the injected process surface", async () => {
     const sampler = createRuntimeSampler({
       processRef: {
         pid: 1234,
         cpuUsage: () => ({ user: 2_000_000, system: 1_000_000 }), // 2s + 1s
-        memoryUsage: () => ({ rss: 1000, heapTotal: 500, heapUsed: 200 }),
+        // Five DISTINCT sentinels: RUFU-891 adds two gauges over the same reading, and a
+        // family wired to the wrong figure only fails when no two figures share a value.
+        memoryUsage: () => ({ rss: 1000, heapTotal: 500, heapUsed: 200, external: 400, arrayBuffers: 300 }),
       },
       psProbe: async () => ({ ok: false, childCommands: [], reason: "non-posix" }),
     });
@@ -206,6 +237,102 @@ describe("process + git gauges (injected probes)", () => {
     expect(byName.fusion_system_process_rss_bytes).toBe(1000);
     expect(byName.fusion_system_process_heap_used_bytes).toBe(200);
     expect(byName.fusion_system_process_heap_total_bytes).toBe(500);
+    // RUFU-891: the off-heap pair comes off the same tick, so one scrape answers
+    // heap-versus-off-heap without a second probe.
+    expect(byName.fusion_system_process_external_bytes).toBe(400);
+    expect(byName.fusion_system_process_array_buffers_bytes).toBe(300);
+    expectMemoryGaugesRendered(families);
+  });
+
+  /*
+  FNXC:MetricsEndpoint 2026-11-24-19:27:
+  RUFU-891: an injected surface that omits `external`/`arrayBuffers` IS every pre-existing fake and a
+  non-Node host, so absence must read as the same "not measured = 0" that `rss` already means before the
+  first tick. A missing line would make the series disappear from a scrape and a NaN would poison it.
+  */
+  it("renders the off-heap gauges as 0 for a surface that does not report them", async () => {
+    const sampler = createRuntimeSampler({
+      processRef: {
+        pid: 1234,
+        cpuUsage: () => ({ user: 0, system: 0 }),
+        memoryUsage: () => ({ rss: 11, heapTotal: 22, heapUsed: 33 }),
+      },
+      psProbe: async () => ({ ok: false, childCommands: [], reason: "non-posix" }),
+    });
+    await sampler.sampleProcessAndGit();
+
+    const families = sampler.buildSnapshot(Date.now());
+    expectMemoryGaugesRendered(families);
+
+    const byName = Object.fromEntries(families.map((f) => [f.name, f.samples[0]?.value]));
+    expect(byName.fusion_system_process_external_bytes).toBe(0);
+    expect(byName.fusion_system_process_array_buffers_bytes).toBe(0);
+    // The three figures the surface DID report stay exact — normalization must not touch them.
+    expect(byName.fusion_system_process_rss_bytes).toBe(11);
+    expect(byName.fusion_system_process_heap_total_bytes).toBe(22);
+    expect(byName.fusion_system_process_heap_used_bytes).toBe(33);
+  });
+
+  it("zeroes all five memory gauges when memoryUsage() throws, without throwing out", async () => {
+    // This fallback existed before RUFU-891 with no test at all, and it is the path a
+    // stale or half-written reading would otherwise be rendered from.
+    let calls = 0;
+    const sampler = createRuntimeSampler({
+      processRef: {
+        pid: 1234,
+        cpuUsage: () => ({ user: 0, system: 0 }),
+        memoryUsage: () => {
+          calls += 1;
+          throw new Error("host surface unavailable");
+        },
+      },
+      psProbe: async () => ({ ok: false, childCommands: [], reason: "non-posix" }),
+    });
+
+    await expect(sampler.sampleProcessAndGit()).resolves.toBeUndefined();
+    expect(calls).toBeGreaterThan(0);
+
+    const families = sampler.buildSnapshot(Date.now());
+    expectMemoryGaugesRendered(families);
+    for (const name of PROCESS_MEMORY_FAMILIES) {
+      const family = families.find((f) => f.name === name)!;
+      expect(family.samples[0]!.value, `${name} must be 0, not stale`).toBe(0);
+    }
+  });
+
+  it("answers heap-versus-off-heap from ONE real-process tick, with no /proc read", async () => {
+    /*
+    FNXC:MetricsEndpoint 2026-11-24-19:27:
+    This is the operator's symptom in test form. "Is this RSS growth the heap, or something outside it?"
+    was answered by hand from /proc/<pid>/status and /proc/<pid>/smaps_rollup — twice a week, once with two
+    numbers not sampled in the same instant, once wrongly. The assertion is therefore not merely that the
+    two new series exist, but that they arrive in the SAME snapshot as rss and both heap gauges, from the
+    default process surface. `held` is read after the sample so the 8 MiB backing store is provably alive
+    when the tick ran and cannot be reclaimed first — no polling, no timers, no waits.
+    */
+    const held = Buffer.alloc(8 * 1024 * 1024, 1);
+    const sampler = createRuntimeSampler({
+      eventLoopDelay: null,
+      psProbe: async () => ({ ok: false, childCommands: [], reason: "non-posix" }),
+    });
+
+    await sampler.sampleProcessAndGit();
+    const families = sampler.buildSnapshot(Date.now());
+    expectMemoryGaugesRendered(families);
+
+    const byName = Object.fromEntries(families.map((f) => [f.name, f.samples[0]?.value]));
+    expect(byName.fusion_system_process_array_buffers_bytes).toBeGreaterThan(0);
+    // `external` legitimately reads 0 on a runtime with no V8-external allocations, so it is
+    // asserted present-and-finite here; its real magnitude is recorded in the delivery evidence,
+    // never asserted as a claim.
+    expect(byName.fusion_system_process_external_bytes).toBeGreaterThanOrEqual(0);
+    // Same scrape, same tick: the heap side of the comparison is in this very snapshot.
+    expect(byName.fusion_system_process_rss_bytes).toBeGreaterThan(0);
+    expect(byName.fusion_system_process_heap_total_bytes).toBeGreaterThan(0);
+    expect(byName.fusion_system_process_heap_used_bytes).toBeGreaterThan(0);
+    // Keep the buffer live to this point (and prove it was really filled, not elided).
+    expect(held[0]).toBe(1);
+    expect(held.byteLength).toBe(8 * 1024 * 1024);
   });
 
   it("counts git child processes from a successful single-level probe", async () => {

@@ -41,7 +41,10 @@ family names, never assumed ones.
  *   3. PostgreSQL query rate         -> fusion_domain_postgres_queries_per_second
  *   4. git subprocess gauge          -> fusion_system_git_child_processes
  *   5. engine CPU / memory / RSS     -> fusion_system_cpu_{user,system}_seconds_total /
- *                                        fusion_system_process_{rss,heap_*}_bytes
+ *                                        fusion_system_process_{rss,heap_*}_bytes /
+ *                                        fusion_system_process_{external,array_buffers}_bytes
+ *                                        (the off-heap pair RUFU-891 adds, so resident size
+ *                                        and its heap/off-heap split come from one tick)
  */
 
 /** Minimal store double (mirrors the app-level route test fixtures). */
@@ -110,6 +113,11 @@ describe("GET /metrics (RUFU-082 acceptance)", () => {
     ["engine CPU (user seconds)", "fusion_system_cpu_user_seconds_total"],
     ["engine process RSS", "fusion_system_process_rss_bytes"],
     ["engine heap used", "fusion_system_process_heap_used_bytes"],
+    // RUFU-891: the off-heap pair, so one scrape answers "is this RSS growth the heap
+    // or something outside it?" The value bar stays Number.isFinite on purpose — this
+    // route test never ticks the sampler, so process gauges are legitimately 0 here.
+    ["engine memory outside the V8 heap", "fusion_system_process_external_bytes"],
+    ["engine Buffer backing memory", "fusion_system_process_array_buffers_bytes"],
   ])("exposes the %s measurement gap as a parseable family", async (_label, familyName) => {
     const app = createApp(new MockStore());
     const res = await request(app, "GET", "/metrics");

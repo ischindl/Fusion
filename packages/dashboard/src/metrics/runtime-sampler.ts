@@ -10,7 +10,10 @@
  *   - request latency is recorded per served request in O(1) and stored in a
  *     bounded ring;
  *   - process CPU/memory come from the synchronous `process.cpuUsage()` /
- *     `process.memoryUsage()` calls;
+ *     `process.memoryUsage()` calls; the memory tick retains five figures (rss,
+ *     heapTotal, heapUsed, external, arrayBuffers) and renders all five as
+ *     gauges, so resident size sits beside the heap and the off-heap figures in
+ *     one scrape instead of needing a hand reading of /proc;
  *   - the spawn counter is a monkey-patch that delegates to the bound original
  *     via `.call(this, ...)` so child spawning is never broken and nested usage
  *     through `superviseSpawn` / `runCommandAsync` keeps working;
@@ -51,6 +54,19 @@ Non-negotiable constraints honored here:
   - Metric values are numeric gauges; nothing here writes prose into the
     run-audit (FN-7158/FN-7528). No GitHub push; this lands via local main /
     operator only.
+
+FNXC:MetricsEndpoint 2026-11-18-15:34:
+RUFU-891 widened the process-memory surface of this sampler from three gauges to five. Node reported
+`external` and `arrayBuffers` on every tick from the first day, and `defaultProcessLike` returned them,
+but `ProcessLike` declared three fields, so the values were unreachable rather than unused. The operator
+needed "is this RSS growth the heap or something outside it?" and answered it by hand from
+/proc/<pid>/status and /proc/<pid>/smaps_rollup, twice a week, once with two numbers not sampled in the
+same instant and once wrongly. What this card deliberately is NOT: it is not a leak hunt and it is not
+evidence for any particular machine. The operator withdrew the "16 GiB outside the heap" reading (RSS
+minus heap_total measured 0.88 GiB, 99.5% of RSS was RssAnon, no mmap, no shmem, no swap), so no gauge
+here carries a magnitude claim, no help text or catalogue row asserts an arithmetic identity between rss,
+heap and these two figures, the three pre-existing gauges keep their names, values and ~5s tick, and no
+second probe or /proc read was added.
 */
 
 import { exec } from "node:child_process";
@@ -90,10 +106,59 @@ const SPAWN_KIND_LABEL = "kind";
 export interface ProcessLike {
   pid: number;
   cpuUsage: (prev?: { user: number; system: number }) => { user: number; system: number };
+  /*
+  FNXC:MetricsEndpoint 2026-11-18-15:34:
+  RUFU-891: `process.memoryUsage()` already reported `external` and `arrayBuffers` on every tick and
+  `defaultProcessLike` already returned them, but this three-field declaration gave no path to them, so
+  the values were unreachable rather than unused. That made "did RSS grow because the heap grew or
+  because of something the V8 heap does not account for?" unanswerable from `/metrics`, and the operator
+  answered it by hand from /proc twice a week, once from two readings taken at different instants.
+  Both fields are OPTIONAL, not required: an injected surface on a non-Node host and every pre-existing
+  test fake must keep compiling, and a figure nobody measured renders `0` rather than a missing line or
+  `NaN` (see {@link normalizeMemorySample}).
+  */
   memoryUsage: () => {
     rss: number;
     heapTotal: number;
     heapUsed: number;
+    external?: number;
+    arrayBuffers?: number;
+  };
+}
+
+/**
+ * The retained memory reading. All five figures are REQUIRED numbers here (unlike the injected
+ * surface above) so a render can never emit `NaN` or lose a value line, whichever surface produced
+ * the sample.
+ */
+type MemorySample = {
+  rss: number;
+  heapTotal: number;
+  heapUsed: number;
+  external: number;
+  arrayBuffers: number;
+};
+
+/** Fresh zeroed reading; a function so no two owners ever alias one mutable object. */
+function zeroMemorySample(): MemorySample {
+  return { rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 };
+}
+
+/*
+FNXC:MetricsEndpoint 2026-11-18-15:34:
+RUFU-891: normalization lives at the ONE sample site, not at each render, because the alternative puts
+the `?? 0` in front of every gauge and lets a future gauge forget it. A surface that omits a field
+stores 0: that is the same "not measured renders as 0" ambiguity `rss` already carries before the first
+tick, and the catalogue in docs/diagnostics.md states it for the two new series.
+*/
+/** Normalize one reading from an injected surface into the all-numbers retained shape. */
+function normalizeMemorySample(mem: ReturnType<ProcessLike["memoryUsage"]>): MemorySample {
+  return {
+    rss: mem.rss,
+    heapTotal: mem.heapTotal,
+    heapUsed: mem.heapUsed,
+    external: mem.external ?? 0,
+    arrayBuffers: mem.arrayBuffers ?? 0,
   };
 }
 
@@ -411,7 +476,7 @@ export function createRuntimeSampler(init: RuntimeSamplerInit = {}): RuntimeSamp
 
   // Last sampled process gauges + git subprocess count.
   let lastCpu: { user: number; system: number } = { user: 0, system: 0 };
-  let lastMem: { rss: number; heapTotal: number; heapUsed: number } = { rss: 0, heapTotal: 0, heapUsed: 0 };
+  let lastMem: MemorySample = zeroMemorySample();
   let lastGitCount = 0;
 
   // ── Interval timer slots ────────────────────────────────────────────────
@@ -460,9 +525,12 @@ export function createRuntimeSampler(init: RuntimeSamplerInit = {}): RuntimeSamp
       lastCpu = { user: 0, system: 0 };
     }
     try {
-      lastMem = proc.memoryUsage();
+      // One call per tick supplies all five figures; normalizing here is what keeps an
+      // injected surface that reports only three fields from leaking undefined into a gauge.
+      lastMem = normalizeMemorySample(proc.memoryUsage());
     } catch {
-      lastMem = { rss: 0, heapTotal: 0, heapUsed: 0 };
+      // A throwing surface must not leave a stale or partial reading behind.
+      lastMem = zeroMemorySample();
     }
     try {
       const result = await psProbe(proc.pid);
@@ -642,6 +710,27 @@ export function createRuntimeSampler(init: RuntimeSamplerInit = {}): RuntimeSamp
       help: "Total heap allocated to the server process",
       type: "gauge",
       samples: [{ value: lastMem.heapTotal }],
+    });
+    /*
+    FNXC:MetricsEndpoint 2026-11-18-15:34:
+    RUFU-891: these two families are pushed AFTER heap_total, not appended elsewhere, because the
+    serializer emits families in push order — inserting here keeps the process block contiguous and moves
+    no existing line in the body. Both values come from the SAME `memoryUsage()` reading Step 1 retained,
+    so the pair costs no extra probe and answers heap-versus-off-heap from one tick. The help text names
+    the source of each number and interprets nothing: no arithmetic identity between rss, heap and these
+    two figures is asserted anywhere, because none was measured.
+    */
+    families.push({
+      name: "fusion_system_process_external_bytes",
+      help: "Memory allocated outside the V8 heap by the server process, as reported by process.memoryUsage()",
+      type: "gauge",
+      samples: [{ value: lastMem.external }],
+    });
+    families.push({
+      name: "fusion_system_process_array_buffers_bytes",
+      help: "Buffer backing memory held by the server process, as reported by process.memoryUsage()",
+      type: "gauge",
+      samples: [{ value: lastMem.arrayBuffers }],
     });
 
     // ── Child-process spawn counters ───────────────────────────────────────

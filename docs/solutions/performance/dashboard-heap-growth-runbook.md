@@ -156,7 +156,11 @@ chat):
    delete-on-expire), never a monotonic climb — **and** `heap_used_bytes` plateaus within its normal
    sawtooth (growth between GC cycles is fine; a rising floor is not). RSS is a third line worth
    overlaying: it can stay flat while `heapUsed` saws, and it can climb while `heapUsed` is flat, which
-   means off-heap `Buffer`/`Uint8Array` retention, not a cache.
+   means off-heap `Buffer`/`Uint8Array` retention, not a cache. Since RUFU-891 the sampler publishes that
+   split directly: `fusion_system_process_external_bytes` and `fusion_system_process_array_buffers_bytes`
+   render from the same ~5s tick as RSS and the heap gauges, so the heap-versus-off-heap call comes from
+   one scrape instead of a second measurement taken at a different moment (catalogued in
+   `docs/diagnostics.md`, *Served metric families*).
 4. **Record the before/after numbers** in the task or issue you are working, along with dashboard uptime
    and traffic level. "Flat over 4 h at 10.77 GB→flat" is meaningless without the uptime it covers.
 
