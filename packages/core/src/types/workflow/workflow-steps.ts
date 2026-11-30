@@ -445,6 +445,30 @@ export interface WorkflowStepResult {
   notRunReason?: WorkflowStepNotRunReason;
   /** Durable input identity used to detect a repeated review over unchanged code or plan text. */
   reviewInputFingerprint?: string;
+  /*
+   * STAS-400: the identity of the plan artifact a Plan Review round was actually shown,
+   * hashed by the engine's existing plan-change hasher over the PROMPT.md text embedded in
+   * the reviewer prompt. A REVISE over bytes identical to the previous same-episode REVISE
+   * is not a revision, so this identity is what the charge guard and the remediation seam
+   * compare. It is deliberately NOT the `reviewInputFingerprint` above: that field's mere
+   * presence binds merge admission (`requiresContentReviewProof` in pre-merge-approval.ts),
+   * so a plan artifact hash written there turns every plan round into a merge blocker.
+   * Absent on rows written before this field existed, and absence means identity unknown,
+   * which both consumers treat as changed (charge), never as unchanged.
+   *
+   * FNXC:PlanReviewArtifactIdentity 2026-11-21-19:21 (RUFU-954):
+   * The digest authority is `computePlanApprovalFingerprint` (core/planner/plan-approval.ts)
+   * and must stay that way, because it is already the identity `approvedPlanFingerprint` and
+   * the triage spec lock use on this same write path: the artifact the approval model locks
+   * and the artifact the biller compares have to be one measurement or a card can be billed
+   * for a byte the pipeline itself wrote. The rejected alternative is `computeSpecFingerprint`
+   * (engine/healing/deterministic-spec-rejection.ts), which folds CRLF but does NOT strip the
+   * deterministically injected `## Original Description` and Frontend UX hygiene sections, so
+   * a byte the hygiene pass itself appended would spend one of this card's revision turns.
+   * A third fingerprint helper is not an option either; two content authorities already exist
+   * and each normalizes a different thing deliberately.
+   */
+  planReviewArtifactFingerprint?: string;
   /**
    * FNXC:ReviewConvergence 2026-08-28-10:57:
    * This is the commit the review actually inspected, anchoring the next same-gate round's

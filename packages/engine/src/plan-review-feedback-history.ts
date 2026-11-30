@@ -11,6 +11,7 @@ type ReviewResultLike = {
   startedAt?: string;
   supersededAt?: string;
   planReviewAttemptCount?: number;
+  planReviewArtifactFingerprint?: string;
   priorAttempts?: ReviewResultLike[];
 };
 
@@ -121,6 +122,126 @@ export function countPlanReviewRevisionAttempts(
 }
 
 /*
+ * STAS-400: one identity predicate, consumed by the biller and by the remediation seam.
+ *
+ * A round only counts as "the same round again" when BOTH sides carry an identity and the
+ * predecessor belongs to the same planning episode. Identity absent on either side is
+ * unknown, and unknown is never evidence of equality: treating absence as equality is the
+ * exact rechargeable-ceiling defect class that STAS-382 closed for code review.
+ *
+ * Each caller resolves its own predecessor with `newestSameEpisodeRejection` and passes it as
+ * `previous`; a predecessor carrying `supersededAt` is an episode boundary, so the artifact
+ * restarts its own count instead of freezing a new episode.
+ */
+export function isPlanReviewArtifactUnchanged(
+  previous: ReviewResultLike | undefined,
+  incoming: ReviewResultLike,
+): boolean {
+  if (!isPlanReviewRevision(incoming)) return false;
+  if (!previous || previous.supersededAt) return false;
+  if (!isPlanReviewRevision(previous)) return false;
+  const previousIdentity = previous.planReviewArtifactFingerprint?.trim();
+  const incomingIdentity = incoming.planReviewArtifactFingerprint?.trim();
+  if (!previousIdentity || !incomingIdentity) return false;
+  return previousIdentity === incomingIdentity;
+}
+
+/*
+ * STAS-400: the ONE definition of "which round is the previous round", shared by the biller and
+ * the remediation seam so the two can never disagree about what they compared.
+ *
+ * It is deliberately not `priorAttempts[0]`. That slice is newest-first retained history and mixes
+ * shapes: a superseded boundary snapshot or a non-verdict failure snapshot can both sit at index 0,
+ * and either one silently disarms a guard that only reads that index. The newest SAME-EPISODE
+ * rejection is the only comparable predecessor, and the module's existing episode walk is what
+ * finds it.
+ *
+ * `includeCurrent` is the single axis the two callers differ on. The biller receives the row being
+ * REPLACED, which in production is this attempt's own `status: "pending"` lease — no verdict and no
+ * artifact identity — so it must look through into history; when it is handed a terminal rejection
+ * directly (triage's recorder, a fixture) that row IS the predecessor. The seam runs AFTER this
+ * round's terminal row is persisted, so the row in its hand is the round being judged and only its
+ * history holds a predecessor.
+ */
+export function newestSameEpisodeRejection(
+  row: ReviewResultLike | undefined,
+  includeCurrent: boolean,
+): ReviewResultLike | undefined {
+  if (!row) return undefined;
+  const sameEpisode = sameEpisodeRevisionAttempts(row, includeCurrent);
+  return sameEpisode[sameEpisode.length - 1];
+}
+
+/*
+FNXC:PlanReviewUnbilledRound 2026-11-30-07:18 (RUFU-954):
+The exemption is itself bounded, and this constant is the only bound for the shape this card
+removes from the other two. Nothing else catches it today: `hasRepeatedUnchangedReview` is inert
+for Plan Review (its `reviewInputSignature` keys on `reviewInputFingerprint`, which a plan row
+provably never carries, and falls through to `repositoryReviewOutcomes`, which a plan row also has
+none of), `reviewInputSignature` may not be widened because its values are STORED remediation-claim
+witnesses that outlive a deploy (`persisted-signatures-are-storable.test.ts`), and routing the
+convergence ladder's `repeat-unchanged` stop from a plan round would author
+`awaitingApprovalReason: "code-review-non-convergence"` on a plan card. All three are why the bound
+lives here instead.
+
+The ceiling is code-owned rather than a new settings key for the same reason RUFU-1100 made
+`MAX_TIP_ADVANCE_REBUILDS` a constant: the knob would hand the escape hatch back to the loop that
+just proved it cannot self-limit. It counts ROUNDS, not turns: at most this many consecutive
+same-episode rounds over one identical artifact are unbilled, and the next one bills and writes its
+revision marker exactly as it did before this card, so the pre-existing `plan-review-replan-cap`
+arithmetic stays the only ceiling.
+
+What this bound provably does NOT catch, stated so nobody re-discovers it: a reviewer that
+alternates DIFFERENT findings over a plan the planner rewrites every round is billed normally on
+every round. That is the ordinary capped path, not a gap in this rule.
+*/
+export const MAX_UNCHANGED_PLAN_REVIEW_ROUNDS = 3;
+
+/** Trailing run, newest-first, of same-episode REVISE rounds that carry exactly this artifact identity. */
+function trailingIdenticalArtifactRounds(
+  sameEpisodeOldestFirst: ReviewResultLike[],
+  identity: string,
+): number {
+  let run = 0;
+  for (let index = sameEpisodeOldestFirst.length - 1; index >= 0; index -= 1) {
+    if (sameEpisodeOldestFirst[index]?.planReviewArtifactFingerprint?.trim() !== identity) break;
+    run += 1;
+  }
+  return run;
+}
+
+/*
+ * RUFU-954: THE single billing rule, shared by the biller and the remediation seam so a round can
+ * never be unbilled on one ledger and counted on the other.
+ *
+ * A terminal Plan Review `REVISE` is unbilled when its artifact identity equals that of the last
+ * comparable Plan Review round in the same episode, AND the run of consecutive identical-artifact
+ * rounds has not yet passed MAX_UNCHANGED_PLAN_REVIEW_ROUNDS. Identity absent on either side is
+ * unknown, and unknown bills: an un-instrumented history — every row written before this field
+ * existed, including all eleven cards this card was filed for — must never launder a budget.
+ *
+ * The run length is derived from data that is already durable (`priorAttempts`, newest-first
+ * snapshots of the same episode), so the rule adds no persisted counter and nothing to migrate.
+ *
+ * `row`/`includeCurrent` follow `newestSameEpisodeRejection`: the biller passes the row being
+ * replaced and counts it when it is itself a rejection (triage's recorder, a fixture) because in
+ * production that row is this attempt's identity-less pending lease; the seam passes the round
+ * being judged and excludes it, because its terminal row is already persisted.
+ */
+export function isPlanReviewRoundUnbilled(
+  row: ReviewResultLike | undefined,
+  incoming: ReviewResultLike,
+  includeCurrent: boolean,
+): boolean {
+  if (!row) return false;
+  const sameEpisode = sameEpisodeRevisionAttempts(row, includeCurrent);
+  if (!isPlanReviewArtifactUnchanged(newestSameEpisodeRejection(row, includeCurrent), incoming)) return false;
+  const identity = incoming.planReviewArtifactFingerprint?.trim();
+  if (!identity) return false;
+  return trailingIdenticalArtifactRounds(sameEpisode, identity) <= MAX_UNCHANGED_PLAN_REVIEW_ROUNDS;
+}
+
+/*
  * FNXC:PlanReviewConvergence 2026-08-04-06:35 (FN-8768):
  * Advance the durable Plan Review counter while a result is upserted.
  * A pending result carries the completed-revision count forward; its terminal
@@ -140,5 +261,11 @@ export function nextPlanReviewAttemptCount(
 
   if (!isPlanReviewRevision(incoming)) return previousCount;
   if (sameAttempt && previous && isPlanReviewRevision(previous)) return previousCount;
+  // RUFU-954: a REVISE over the artifact the previous round already rejected is not a revision, so it
+  // does not bill — for at most MAX_UNCHANGED_PLAN_REVIEW_ROUNDS consecutive rounds, after which the
+  // exemption lapses and this arithmetic is back in force unchanged. The predecessor is resolved
+  // through the shared helper because at this call site the row in hand is usually this attempt's own
+  // pending lease. Nothing else about the arithmetic moves.
+  if (isPlanReviewRoundUnbilled(previous, incoming, true)) return previousCount;
   return previousCount + 1;
 }

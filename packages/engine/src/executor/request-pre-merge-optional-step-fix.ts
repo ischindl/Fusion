@@ -56,6 +56,7 @@ import {
 import {
   countPlanReviewRevisionAttempts,
   formatPlanReviewRevisionFeedback,
+  isPlanReviewRoundUnbilled,
 } from "../plan-review-feedback-history.js";
 import { executorLog } from "../logger.js";
 import type { EngineRunContext } from "../util/run-audit.js";
@@ -407,10 +408,37 @@ async function requestPreMergeOptionalStepFixInner(
     const hasEpisodeBoundary = matchingProjection?.supersededAt != null
       || matchingProjection?.priorAttempts?.some((attempt) => attempt.supersededAt != null) === true;
     const loggedAttemptCount = countOptionalStepRevisionAttempts(liveTask, revisionKey, info.stepName);
-    const nextCount = hasEpisodeBoundary
-      ? Math.max(1, currentEpisodeAttemptCount)
-      : Math.max(currentEpisodeAttemptCount, loggedAttemptCount + 1);
-    const currentCount = nextCount - 1;
+    /*
+    FNXC:PlanReviewUnbilledRound 2026-11-30-07:18 (RUFU-954):
+    The unbilled verdict is decided ONCE here, from the same durable row the ceiling comparison reads
+    (`matchingProjection`, this round's terminal row, persisted before remediation), through the same
+    shared predicate the biller applies to the row scalar. Two opinions about "was this round
+    charged?" is exactly the defect this card exists to remove, so the seam asks the helper and never
+    recomputes, and never reaches into `priorAttempts` by index.
+    */
+    const planReviewRoundUnbilled = matchingProjection !== undefined
+      && isPlanReviewRoundUnbilled(matchingProjection, matchingProjection, false);
+    /*
+    FNXC:PlanReviewTwoLedgers 2026-11-30-07:18 (RUFU-954):
+    The seam composes two ledgers: the persisted row scalar (`currentEpisodeAttemptCount`, advanced by
+    the biller) and the History-prose ledger (`loggedAttemptCount`, one `attempt N/` marker per replan
+    round). `currentCount` is what the ceiling comparison names in its park sentence, so it must mean
+    ROUNDS ALREADY COUNTED, and this round may not enter it unless it was charged. The billed path is
+    arithmetically identical to what this line did before (`max(row-1, logged)` = `max(row, logged+1) -
+    1`), pinned by every cap case in `workflow-graph-optional-step-fix.test.ts`; the unbilled path
+    simply declines the +1, because `loggedAttemptCount + 1` is the shape that bills a round through the
+    prose leg while the row scalar stands still - Mission fact Three's "freezing only the durable scalar
+    releases zero cards", reproduced inside one expression. A park that counted one fewer round than it
+    names is as false as one that counted one more.
+    */
+    const countedPriorRounds = hasEpisodeBoundary
+      ? Math.max(0, currentEpisodeAttemptCount - (planReviewRoundUnbilled ? 0 : 1))
+      : Math.max(
+          currentEpisodeAttemptCount - (planReviewRoundUnbilled ? 0 : 1),
+          loggedAttemptCount,
+        );
+    const nextCount = countedPriorRounds + 1;
+    const currentCount = countedPriorRounds;
     const configuredPlanReplanCap = typeof settings.planReviewReplanCap === "number"
       && Number.isInteger(settings.planReviewReplanCap)
       && settings.planReviewReplanCap >= 0
@@ -419,6 +447,41 @@ async function requestPreMergeOptionalStepFixInner(
     const effectivePlanReplanCap = budget.unbounded
       ? Math.min(budget.max, configuredPlanReplanCap)
       : budget.max;
+    /*
+     * RUFU-954 (rule transplanted from STAS-400): a round whose plan artifact is byte-identical to the
+     * last comparable Plan Review round bills NOTHING, on either ledger, for at most
+     * MAX_UNCHANGED_PLAN_REVIEW_ROUNDS consecutive rounds. `planReviewRoundUnbilled` (computed above,
+     * through the shared predicate) is the only source of that verdict; its two effects are the ceiling
+     * arithmetic above and the History line below.
+     *
+     * FNXC:PlanReviewArtifactIdentity 2026-11-30-07:18 (RUFU-954) - what this rule does NOT do:
+     * - It does not PARK. The transplanted revision called `deps.parkPlanReviewReplanCapExhausted()` at
+     *   this decision point, at a count below the ceiling by construction, so every hit stamped
+     *   `awaitingApprovalReason: "plan-review-replan-cap"` and wrote "requested a planning revision N
+     *   times without converging (cap 8)" directly above a sentence saying nothing had been billed.
+     *   That is the cap-park-without-proof-of-consumption class RUFU-850 owns, and it made this seam a
+     *   second author of a reason string this card's contract marks must-stay-untouched. The ceiling
+     *   comparison below is the only author of that park, and it fires only when a count it names has
+     *   really reached the cap.
+     * - It does not write the `attempt N/` marker for an unbilled round. That grammar IS the counter
+     *   grammar (`countOptionalStepRevisionAttempts` reads it), exactly as `docs/run-audit.md` records for
+     *   `spec-complete-recycled`: "No marker is written for this shape, because the marker grammar is
+     *   also the counter grammar." Writing it anyway would leave the prose ledger climbing while the row
+     *   scalar stood still, so the card still parked at the same round count and the fix released nothing.
+     *   The counter's grammar is NOT weakened to get here - only this one writer changes.
+     * - It does not change the planner's round: the `AI spec revision requested` feedback entry, the
+     *   `postReviewFixCount` bump, the replan move and the `needs-replan` write all stay as they were.
+     *   Only the charge and its marker are withheld.
+     *
+     * The loop still terminates, by a named bound rather than by this rule: after
+     * MAX_UNCHANGED_PLAN_REVIEW_ROUNDS consecutive identical-artifact rounds the exemption lapses, that
+     * round bills and writes its marker on both ledgers exactly as before this card, and
+     * `currentCount >= effectivePlanReplanCap` parks the card with a true sentence (measured shape on this
+     * board: the binding member of the ceiling chain is ABSOLUTE_MAX_AUTOMATIC_REVIEW_REVISIONS = 8, not
+     * the operator-configurable planReviewReplanCap = 15). Identity absent on either side is unknown, and
+     * unknown bills, so an un-instrumented history - which is all eleven frozen cards - keeps billing
+     * exactly as today.
+     */
     if (currentCount >= effectivePlanReplanCap) {
       const feedbackForPark = info.feedback?.trim()
         || "Plan Review requested another planning revision but the replan budget is exhausted.";
@@ -447,14 +510,38 @@ async function requestPreMergeOptionalStepFixInner(
     in an undeclared "triage" column, which the board rendered back in the intake lane.
     */
     const replanColumn = await resolveReplanTargetColumn(deps.store, taskId);
-    await deps.store.logEntry(
-      taskId,
-      liveTask.column === replanColumn
-        ? `Plan Review requested a plan revision — task stays in '${replanColumn}' (attempt ${nextCount}/${budgetLabel})`
-        : `Plan Review requested a plan revision — moved to '${replanColumn}' (attempt ${nextCount}/${budgetLabel})`,
-      optionalStepRevisionLogOutcome(feedback, revisionKey),
-      deps.getRunContextFor(taskId),
-    );
+    if (planReviewRoundUnbilled) {
+      /*
+      FNXC:PlanReviewTwoLedgers 2026-11-30-07:18 (RUFU-954):
+      This line replaces the counted marker for an unbilled round, and its SHAPE is load-bearing:
+      `countOptionalStepRevisionAttempts` counts a History entry on either of two legs - an
+      `attempt <digits>/` in the action, or the `Workflow revision key:` marker / `step: <name>`
+      fallback in the outcome. This action carries no `attempt N/`, and this outcome carries neither
+      marker, so the prose ledger sees no round. The counter's grammar is not widened to get that
+      property and the counter is not trusted to ignore a line it was written to find; the writer
+      simply stops writing it, exactly as `spec-complete-recycled` does for its own shape. What the
+      card is told instead is the thing the operator can act on: the round happened, it cost nothing,
+      and only the ceiling can park it. `plan-review-unchanged-artifact-charge.test.ts` asserts the
+      no-growth property by running the real counter over the recorded lines.
+      */
+      await deps.store.logEntry(
+        taskId,
+        liveTask.column === replanColumn
+          ? `Plan Review replanned an unchanged plan artifact — task stays in '${replanColumn}' with no revision turn billed`
+          : `Plan Review replanned an unchanged plan artifact — moved to '${replanColumn}' with no revision turn billed`,
+        `Plan Review rejected the same plan artifact bytes (${matchingProjection?.planReviewArtifactFingerprint ?? "unknown"}) as the previous round, so this round consumed no revision turn on either ledger. The planner still receives this round, and only the replan ceiling can park the card.\nLatest Plan Review feedback:\n${feedback}`,
+        deps.getRunContextFor(taskId),
+      );
+    } else {
+      await deps.store.logEntry(
+        taskId,
+        liveTask.column === replanColumn
+          ? `Plan Review requested a plan revision — task stays in '${replanColumn}' (attempt ${nextCount}/${budgetLabel})`
+          : `Plan Review requested a plan revision — moved to '${replanColumn}' (attempt ${nextCount}/${budgetLabel})`,
+        optionalStepRevisionLogOutcome(feedback, revisionKey),
+        deps.getRunContextFor(taskId),
+      );
+    }
     deps.workflowLifecycleMovesInFlight.add(taskId);
     try {
       const replanResult = await moveTaskToReplanColumn(

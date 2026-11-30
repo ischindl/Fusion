@@ -510,6 +510,7 @@ export async function executeWorkflowStep(
     const scopedFiles = await deps.captureModifiedFiles(worktreePath, diffBaseCommitSha, task.id, undefined, "workflow-step-handler");
     let diffShortstat: string | undefined;
     let reviewInputFingerprint: string | undefined;
+    let planReviewArtifactFingerprint: string | undefined;
     let reviewedCommitSha: string | undefined;
     let baseRef: string | undefined;
     try {
@@ -652,7 +653,37 @@ CRITICAL SCOPING RULES — read before doing anything else:
 - If NONE of the modified files are relevant to your review category, confirm that from the list and fast-bail without broad repository exploration.
 - Keep adjacent reads bounded to the changed behavior and its immediate production/test chain so the review finishes within its wall-clock budget.${approvedContractBlock}`;
 
-    if (isPlanReviewStep && workflowReviewSpecText.trim()) reviewInputFingerprint = computePlanApprovalFingerprint(workflowReviewSpecText);
+    /*
+     * FNXC:PlanReviewArtifactIdentity 2026-11-30-07:18 (RUFU-954, rule transplanted from STAS-400):
+     * The same expression the reviewer was shown is what gets hashed. The prompt embeds
+     * `planReviewSpecText`, which the line above assigns from `workflowReviewSpecText`, so this hash is
+     * provably over the reviewed bytes rather than a re-read that could drift.
+     *
+     * The digest goes to a DISTINCT field, `planReviewArtifactFingerprint`, because the DURABLE copy of that
+     * name is the only plan identity the billing rule may read: both step-row writers
+     * (`workflows/workflow-graph-executor.ts:1614` and `:3065`) persist `reviewInputFingerprint` only when
+     * `requiresContentReviewProof` is true, and that predicate is `workflowStepId === "code-review" ||
+     * reviewKind === "code"`, so a plan-domain row can never carry a content proof. Every consumer that would
+     * misread a plan digest as a diff digest - `bindsContent`, the stale-content reroute, the remediation-claim
+     * episode digest, and the convergence ladder's repeated-unchanged-input rung - reads the ROW, so the gate is
+     * what keeps them honest, not the absence of an in-memory value. `computeSpecFingerprint`
+     * (healing/deterministic-spec-rejection.ts) was rejected as the authority because it does not strip the two
+     * deterministically injected sections, so a byte the pipeline's own hygiene pass wrote would spend one of
+     * the card's turns.
+     *
+     * FNXC:ReviewInputReuse 2026-11-30-07:18 (RUFU-954): the digest is ALSO still mirrored into the in-memory
+     * `reviewInputFingerprint`, and dropping that mirror is a regression, not a hardening. It is the key
+     * `findReusableReviewResult` compares, which returns early on an undefined key; without the mirror a
+     * plan-review outcome carries no input identity at all and the reuse contract pinned by
+     * `review-unchanged-tree-loop.test.ts` (one dispatch for identical authoritative input, a fresh dispatch
+     * once it changes) silently degrades to "never reuse". Measured: removing the mirror failed 2 assertions in
+     * that file with everything else green. The billing rule added by this card never reads that field - it
+     * reads `planReviewArtifactFingerprint` off the row - so the mirror is inert for billing either way.
+     */
+    if (isPlanReviewStep && workflowReviewSpecText.trim()) {
+      planReviewArtifactFingerprint = computePlanApprovalFingerprint(workflowReviewSpecText);
+      reviewInputFingerprint = planReviewArtifactFingerprint;
+    }
     const changeSummaryBlock = workflowStepMetadata.reviewKind === "code"
       ? await buildCodeReviewChangeSummaryBlock(latestTaskForUserComments, sameGateStepId, worktreePath)
       : undefined;
@@ -1873,6 +1904,7 @@ CRITICAL SCOPING RULES — read before doing anything else:
             ...(parsed.notesMissing ? { notesMissing: true } : {}),
             ...(parsed.findings ? { findings: parsed.findings } : {}),
             ...(reviewInputFingerprint ? { reviewInputFingerprint } : {}),
+            ...(planReviewArtifactFingerprint ? { planReviewArtifactFingerprint } : {}),
             ...(reviewedCommitSha ? { reviewedCommitSha } : {}),
             ...(repositoryScopeRevision !== undefined ? { repositoryScopeRevision } : {}),
             ...(parsed.supersededFindingSourceWorkflowStepId && parsed.supersededFindingIds ? { supersededFindingSourceWorkflowStepId: parsed.supersededFindingSourceWorkflowStepId, supersededFindingIds: parsed.supersededFindingIds } : {}),

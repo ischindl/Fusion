@@ -208,6 +208,8 @@ export interface WorkflowStepOutcome {
   repositoryScopeRevision?: number;
   /** Content-addressed review input used to detect unchanged remediation loops. */
   reviewInputFingerprint?: string;
+  /** STAS-400: hash of the plan artifact a Plan Review round reviewed; see the row field of the same name. */
+  planReviewArtifactFingerprint?: string;
   /** Commit inspected by this review, used to anchor the next same-gate change summary. */
   reviewedCommitSha?: string;
   /** Specific prior result containing the findings this review step claims are superseded. */

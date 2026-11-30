@@ -1421,6 +1421,18 @@ export async function runGraphCustomNode(
     if (outcome.repositoryScopeRevision !== undefined) contextPatch.repositoryScopeRevision = outcome.repositoryScopeRevision;
     if (outcome.reviewInputFingerprint !== undefined) contextPatch.reviewInputFingerprint = outcome.reviewInputFingerprint;
     if (outcome.reviewedCommitSha !== undefined) contextPatch.reviewedCommitSha = outcome.reviewedCommitSha;
+    /*
+    FNXC:PlanReviewArtifactIdentity 2026-11-10-14:45 (STAS-400):
+    This mapping is a one-key-at-a-time allowlist, so an outcome field that is not named here is
+    silently destroyed at the node boundary. STAS-400's unchanged-artifact guard reads the plan
+    artifact's identity off the persisted row, and the identity is produced three layers away in
+    `executeWorkflowStep`; without this line the guard was unreachable in production — every
+    persisted plan-review row carried `planReviewArtifactFingerprint === undefined`, the identity
+    predicate short-circuited on "unknown is not unchanged", and a REVISE over bytes nobody edited
+    kept billing a round until the ceiling parked the card. `reviewedCommitSha` needed the same
+    one-line forwarding for the same reason and has its own plumbing suite for the same reason.
+    */
+    if (outcome.planReviewArtifactFingerprint !== undefined) contextPatch.planReviewArtifactFingerprint = outcome.planReviewArtifactFingerprint;
     if (outcome.verdictRequired) contextPatch.verdictRequired = true;
     if (outcome.supersededFindingIds?.length && outcome.supersededFindingSourceWorkflowStepId) {
       contextPatch.supersededFindingSourceWorkflowStepId = outcome.supersededFindingSourceWorkflowStepId;

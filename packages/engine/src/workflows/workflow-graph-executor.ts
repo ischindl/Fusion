@@ -1615,6 +1615,15 @@ export class WorkflowGraphExecutor {
             && typeof exitContextPatch?.reviewInputFingerprint === "string"
             ? exitContextPatch.reviewInputFingerprint
             : undefined;
+          /*
+           * STAS-400: forwarded unconditionally. Conditioning it on the merge gate's
+           * `requiresContentReviewProof` is what dropped the plan identity on the floor here,
+           * because a plan row fails that predicate by definition and the rounds therefore
+           * stopped being comparable to each other.
+           */
+          const planReviewArtifactFingerprint = typeof exitContextPatch?.planReviewArtifactFingerprint === "string"
+            ? exitContextPatch.planReviewArtifactFingerprint
+            : undefined;
           const reviewedCommitSha = this.workflowReviewKind(node) && typeof exitContextPatch?.reviewedCommitSha === "string"
             ? exitContextPatch.reviewedCommitSha
             : undefined;
@@ -1681,6 +1690,7 @@ export class WorkflowGraphExecutor {
             ...(repositoryReviewOutcomes?.length ? { repositoryReviewOutcomes } : {}),
             ...(repositoryScopeRevision !== undefined ? { repositoryScopeRevision } : {}),
             ...(reviewInputFingerprint !== undefined ? { reviewInputFingerprint } : {}),
+            ...(planReviewArtifactFingerprint !== undefined ? { planReviewArtifactFingerprint } : {}),
             ...(reviewedCommitSha !== undefined ? { reviewedCommitSha } : {}),
             ...(supersededFindingSourceWorkflowStepId && supersededFindingIds?.length ? { supersededFindingSourceWorkflowStepId, supersededFindingIds } : {}),
             startedAt: stepStartedAt,
@@ -3056,6 +3066,10 @@ export class WorkflowGraphExecutor {
       && typeof contextPatch.reviewInputFingerprint === "string"
       ? contextPatch.reviewInputFingerprint
       : undefined;
+    // STAS-400: forwarded unconditionally, for the reason recorded at the group-terminal builder.
+    const planReviewArtifactFingerprint = typeof contextPatch.planReviewArtifactFingerprint === "string"
+      ? contextPatch.planReviewArtifactFingerprint
+      : undefined;
     const verdictRaw = typeof nodeResult.value === "string" ? nodeResult.value : undefined;
     const verdict = verdictRaw === "APPROVE" || verdictRaw === "APPROVE_WITH_NOTES" || verdictRaw === "REVISE"
       ? verdictRaw
@@ -3104,6 +3118,7 @@ export class WorkflowGraphExecutor {
       ...(repositoryReviewOutcomes?.length ? { repositoryReviewOutcomes } : {}),
       ...(repositoryScopeRevision !== undefined ? { repositoryScopeRevision } : {}),
       ...(reviewInputFingerprint !== undefined ? { reviewInputFingerprint } : {}),
+      ...(planReviewArtifactFingerprint !== undefined ? { planReviewArtifactFingerprint } : {}),
       ...(reviewedCommitSha !== undefined ? { reviewedCommitSha } : {}),
       ...(supersededFindingSourceWorkflowStepId && supersededFindingIds?.length ? { supersededFindingSourceWorkflowStepId, supersededFindingIds } : {}),
       startedAt: started?.result.startedAt ?? new Date().toISOString(),

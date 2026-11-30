@@ -11,6 +11,8 @@ import type { Task } from "@fusion/core";
 
 import { TaskExecutor } from "../executor.js";
 import { MAX_RECOVERY_RETRIES } from "../healing/recovery-policy.js";
+import { countOptionalStepRevisionAttempts } from "../executor/optional-step-revision.js";
+import { MAX_UNCHANGED_PLAN_REVIEW_ROUNDS } from "../plan-review-feedback-history.js";
 import { createMockStore, resetExecutorMocks, setMockSettings } from "./executor-test-helpers.js";
 
 function task(overrides: Partial<Task> = {}): Task {
@@ -1434,5 +1436,306 @@ describe("TaskExecutor pre-merge optional-step fix seam", () => {
       expect(store.updateTask).not.toHaveBeenCalledWith(liveTask.id, expect.objectContaining({ postReviewFixCount: expect.any(Number) }), undefined);
       expect(sendBack).not.toHaveBeenCalled();
     }
+  });
+});
+
+
+/*
+RUFU-954 (rule transplanted from STAS-400): the remediation seam decides its charge from TWO ledgers
+- the persisted row scalar the biller owns and the History-prose ledger `countOptionalStepRevisionAttempts`
+reads - and an unchanged-artifact round is unbilled on BOTH of them, which is the whole content of this
+card: a round counted by one path and not the other parks the card at the same round number. What bounds
+a no-progress loop instead is MAX_UNCHANGED_PLAN_REVIEW_ROUNDS, after which the round bills and writes
+its marker on both ledgers exactly as before this change, leaving the ceiling comparison the single
+author of the cap park. Every case below therefore asserts BOTH ledgers at the decision, and the park
+cases parse the emitted sentence, because a park whose count sits below the cap it names is a false
+attribution no status assertion sees.
+*/
+const PLAN_REVIEW_ARTIFACT_UNCHANGED = "aa".repeat(32);
+const PLAN_REVIEW_ARTIFACT_EDITED = "bb".repeat(32);
+const WORKTREE_FIXTURE = join(tmpdir(), "stas-400-fixture");
+
+type StepResultFixture = NonNullable<Task["workflowStepResults"]>[number];
+
+function planReviewRound(
+  attemptCount: number,
+  currentFingerprint: string | undefined,
+  previousFingerprints: string | string[] | undefined,
+): StepResultFixture {
+  const attempt = (fingerprint: string | undefined) => ({
+    workflowStepId: "plan-review",
+    workflowStepName: "Plan Review",
+    phase: "pre-merge" as const,
+    status: "failed" as const,
+    verdict: "REVISE" as const,
+    notes: "the artifact was not edited at any of the named locations",
+    ...(fingerprint ? { planReviewArtifactFingerprint: fingerprint } : {}),
+  });
+  // priorAttempts is persisted newest-first, so the array reads newest to oldest.
+  const priors = previousFingerprints === undefined
+    ? []
+    : Array.isArray(previousFingerprints)
+      ? previousFingerprints
+      : [previousFingerprints];
+  return {
+    ...attempt(currentFingerprint),
+    planReviewAttemptCount: attemptCount,
+    ...(priors.length ? { priorAttempts: priors.map(attempt) } : {}),
+  } as StepResultFixture;
+}
+
+function planReviewFixInfo(feedback: string) {
+  return {
+    stepName: "Plan Review",
+    feedback,
+    phase: "pre-merge" as const,
+    status: "failed" as const,
+    verdict: "REVISE",
+    nodeId: "plan-review",
+    maxRevisions: "unbounded",
+  };
+}
+
+/*
+ * The second ledger is prose in task.log, so the honest measurement replays the
+ * store's recorded logEntry calls over the base log and counts the result.
+ */
+function revisionLedgerCount(baseLog: NonNullable<Task["log"]>, logEntryCalls: unknown[][]): number {
+  const appended = logEntryCalls.map(([, action, outcome]) => ({
+    action: typeof action === "string" ? action : undefined,
+    outcome: typeof outcome === "string" ? outcome : undefined,
+  }));
+  return countOptionalStepRevisionAttempts({ log: [...baseLog, ...appended] } as Task, "plan-review", "Plan Review");
+}
+
+function attemptMarkerCalls(logEntryCalls: unknown[][]): unknown[][] {
+  return logEntryCalls.filter(([, action]) => typeof action === "string" && /attempt \d+\//.test(action));
+}
+
+/*
+ * The cap park is one sentence carrying two numbers, so the honest assertion parses them instead
+ * of just noting a park happened. A park whose counted rounds are fewer than the cap it names is a
+ * false attribution, and no `awaitingApprovalReason` assertion can see it.
+ */
+function capParkClaims(logEntryCalls: unknown[][]): Array<{ claimed: number; cap: number }> {
+  const claims: Array<{ claimed: number; cap: number }> = [];
+  for (const [, action, outcome] of logEntryCalls as [unknown, unknown, unknown][]) {
+    if (typeof action !== "string" || !action.includes("replan cap reached")) continue;
+    const match = typeof outcome === "string"
+      ? /requested a planning revision (\d+) times without converging \(cap (\d+)\)/.exec(outcome)
+      : null;
+    claims.push({ claimed: match ? Number(match[1]) : Number.NaN, cap: match ? Number(match[2]) : Number.NaN });
+  }
+  return claims;
+}
+
+function unchangedArtifactNotes(logEntryCalls: unknown[][]): string[] {
+  return logEntryCalls
+    .filter(([, action]) => typeof action === "string" && action.includes("replanned an unchanged plan artifact"))
+    .map(([, action]) => String(action));
+}
+
+describe("Plan Review unchanged-artifact remediation seam", () => {
+  beforeEach(() => {
+    resetExecutorMocks();
+  });
+
+  /*
+   * FNXC:PlanReviewTwoLedgers 2026-11-30-07:18 (RUFU-954):
+   * The round this card exists for. An unchanged artifact bills nothing on EITHER ledger, and the seam
+   * is NOT the authority that ends the loop, so it neither parks the card nor borrows the cap's reason
+   * string. The transplanted shape parked here awaiting-approval at a count below the cap, which wrote
+   * "requested a planning revision N times without converging (cap 8)" over a sentence saying nothing
+   * had been billed - the cap-park-without-proof-of-consumption class RUFU-850 owns - and it made this
+   * seam a second author of `plan-review-replan-cap`. Freezing only the row scalar was the other wrong
+   * shape: the `attempt N/` marker kept being appended, so the prose ledger still climbed one per round
+   * and the card parked at the same round number, which is Mission fact Three's "releases zero cards".
+   */
+  it("replans a REVISE over an unchanged plan artifact without billing it on either ledger", async () => {
+    const store = createMockStore();
+    const baseLog = Array.from({ length: 2 }, (_, index) => revisionLog("Plan Review", "plan-review", index + 1));
+    const liveTask = task({
+      postReviewFixCount: 2,
+      column: "in-progress",
+      log: baseLog,
+      workflowStepResults: [planReviewRound(3, PLAN_REVIEW_ARTIFACT_UNCHANGED, PLAN_REVIEW_ARTIFACT_UNCHANGED)],
+    });
+    store.getTask.mockResolvedValue(liveTask);
+    store.getSettings.mockResolvedValue({ maxPostReviewFixes: 9 }); // unbounded default -> absolute backstop 8
+    const executor = new TaskExecutor(store, WORKTREE_FIXTURE);
+    const ledgerBefore = countOptionalStepRevisionAttempts(liveTask, "plan-review", "Plan Review");
+
+    await expect((executor as any).requestPreMergeOptionalStepFix(
+      liveTask.id,
+      liveTask,
+      planReviewFixInfo("the artifact is unchanged on all three points"),
+    )).resolves.toBe(true);
+
+    // The card keeps its planner: an unchanged round is free, but it does not end the loop.
+    expect(store.moveTask).toHaveBeenCalledWith("FN-7066", "todo", expect.objectContaining({
+      lifecycleReason: "plan-review-revise-replan",
+      workflowMoveSource: "workflow-remediation",
+    }));
+    // The planner still receives the feedback entry and the fix counter still records the round.
+    expect(store.logEntry.mock.calls.filter(([, action]) => action === "AI spec revision requested")).toHaveLength(1);
+    expect(store.updateTask).toHaveBeenCalledWith("FN-7066", { postReviewFixCount: 3 }, undefined);
+    // The park must not be authored from this branch, in either of its two durable writes.
+    expect(store.updateTask).not.toHaveBeenCalledWith(
+      "FN-7066",
+      expect.objectContaining({ awaitingApprovalReason: "plan-review-replan-cap" }),
+      undefined,
+    );
+    expect(capParkClaims(store.logEntry.mock.calls)).toEqual([]);
+    // The no-charge outcome is stated on the card instead, and it names no ceiling.
+    expect(unchangedArtifactNotes(store.logEntry.mock.calls)).toHaveLength(1);
+    // THE LOG-PATH PIN: the marker grammar is the counter grammar, so an unbilled round writes no
+    // `attempt N/` line and the prose-derived ledger the ceiling composes cannot climb.
+    expect(attemptMarkerCalls(store.logEntry.mock.calls)).toEqual([]);
+    expect(revisionLedgerCount(baseLog, store.logEntry.mock.calls)).toBe(ledgerBefore);
+  });
+
+  /*
+   * FNXC:PlanReviewUnbilledRound 2026-11-30-07:18 (RUFU-954):
+   * The exemption is the thing that needed a bound, because nothing else catches this shape: the
+   * `repeat-unchanged` convergence rung is Code-Review-only (`reviewInputSignature` is inert on a plan
+   * row) and the stored-signature surface may not be widened. Past MAX_UNCHANGED_PLAN_REVIEW_ROUNDS
+   * identical rounds the exemption lapses and the round bills on BOTH ledgers exactly as it did before
+   * this card, so the pre-existing ceiling remains the only stop. Below the ceiling the same fixture is
+   * the case above; here the run is one longer than the ceiling and the marker is back.
+   */
+  it("resumes billing on both ledgers once the identical-artifact run passes the lapse ceiling", async () => {
+    const store = createMockStore();
+    const baseLog = Array.from({ length: 2 }, (_, index) => revisionLog("Plan Review", "plan-review", index + 1));
+    const lapsedRun = Array.from({ length: MAX_UNCHANGED_PLAN_REVIEW_ROUNDS + 1 }, () => PLAN_REVIEW_ARTIFACT_UNCHANGED);
+    const liveTask = task({
+      postReviewFixCount: 2,
+      column: "in-progress",
+      log: baseLog,
+      workflowStepResults: [planReviewRound(3, PLAN_REVIEW_ARTIFACT_UNCHANGED, lapsedRun)],
+    });
+    store.getTask.mockResolvedValue(liveTask);
+    store.getSettings.mockResolvedValue({ maxPostReviewFixes: 9 });
+    const executor = new TaskExecutor(store, WORKTREE_FIXTURE);
+    const ledgerBefore = countOptionalStepRevisionAttempts(liveTask, "plan-review", "Plan Review");
+
+    await expect((executor as any).requestPreMergeOptionalStepFix(
+      liveTask.id,
+      liveTask,
+      planReviewFixInfo("the same bytes again, but the free allowance is spent"),
+    )).resolves.toBe(true);
+
+    expect(store.moveTask).toHaveBeenCalledWith("FN-7066", "todo", expect.objectContaining({
+      lifecycleReason: "plan-review-revise-replan",
+    }));
+    // The round is charged: the counted marker is written and the prose ledger grows by exactly one.
+    expect(attemptMarkerCalls(store.logEntry.mock.calls)).toHaveLength(1);
+    expect(revisionLedgerCount(baseLog, store.logEntry.mock.calls)).toBe(ledgerBefore + 1);
+    // And it is not narrated as free, because the card must not be told twice contradictory things.
+    expect(unchangedArtifactNotes(store.logEntry.mock.calls)).toEqual([]);
+  });
+
+  /*
+   * FNXC:PlanReviewArtifactIdentity 2026-11-21-20:15 (RUFU-954):
+   * The mixed-ledger safety case. If the two ledgers ever disagree - an older build wrote markers an
+   * unchanged round should not have owned, or a row scalar was rewritten - the ceiling comparison still
+   * reads the larger of them and parks, and the sentence it writes is TRUE about the rounds it counts.
+   * At the transplanted shape this fixture parked at the unchanged-artifact branch instead, over a
+   * ledger that had not reached the ceiling.
+   */
+  it("terminates a no-progress loop at the real ceiling with a truthful count, not a cap claim below it", async () => {
+    const store = createMockStore();
+    const cappedLog = Array.from({ length: ABSOLUTE_MAX_AUTOMATIC_REVIEW_REVISIONS }, (_, index) => revisionLog("Plan Review", "plan-review", index + 1));
+    const liveTask = task({
+      postReviewFixCount: ABSOLUTE_MAX_AUTOMATIC_REVIEW_REVISIONS,
+      column: "in-progress",
+      log: cappedLog,
+      // One artifact refused repeatedly while the billed scalar stands frozen at 3. Only the marker
+      // ledger knows eight rounds really happened, and the ceiling must believe it.
+      workflowStepResults: [planReviewRound(3, PLAN_REVIEW_ARTIFACT_UNCHANGED, PLAN_REVIEW_ARTIFACT_UNCHANGED)],
+    });
+    store.getTask.mockResolvedValue(liveTask);
+    store.getSettings.mockResolvedValue({ maxPostReviewFixes: 9 });
+    const executor = new TaskExecutor(store, WORKTREE_FIXTURE);
+
+    await expect((executor as any).requestPreMergeOptionalStepFix(
+      liveTask.id,
+      liveTask,
+      planReviewFixInfo("round nine: still unresolved, and stated in freshly written words this time"),
+    )).resolves.toBe(true);
+
+    expect(store.moveTask).not.toHaveBeenCalled();
+    expect(store.updateTask).toHaveBeenCalledWith(
+      "FN-7066",
+      expect.objectContaining({ status: "awaiting-approval", awaitingApprovalReason: "plan-review-replan-cap" }),
+      undefined,
+    );
+    const claim = capParkClaims(store.logEntry.mock.calls)[0];
+    expect(claim).toEqual({
+      claimed: ABSOLUTE_MAX_AUTOMATIC_REVIEW_REVISIONS,
+      cap: ABSOLUTE_MAX_AUTOMATIC_REVIEW_REVISIONS,
+    });
+    // The parked round writes no marker: a park may not also charge the round it refuses.
+    expect(attemptMarkerCalls(store.logEntry.mock.calls)).toEqual([]);
+  });
+
+  it("still replans a REVISE whose artifact identity differs, charging the round and advancing the log ledger", async () => {
+    const store = createMockStore();
+    const baseLog = Array.from({ length: 2 }, (_, index) => revisionLog("Plan Review", "plan-review", index + 1));
+    const liveTask = task({
+      postReviewFixCount: 2,
+      column: "in-progress",
+      log: baseLog,
+      workflowStepResults: [planReviewRound(3, PLAN_REVIEW_ARTIFACT_EDITED, PLAN_REVIEW_ARTIFACT_UNCHANGED)],
+    });
+    store.getTask.mockResolvedValue(liveTask);
+    store.getSettings.mockResolvedValue({ maxPostReviewFixes: 9 });
+    const executor = new TaskExecutor(store, WORKTREE_FIXTURE);
+    const ledgerBefore = countOptionalStepRevisionAttempts(liveTask, "plan-review", "Plan Review");
+
+    await expect((executor as any).requestPreMergeOptionalStepFix(liveTask.id, liveTask, planReviewFixInfo("the revision moved AC2 but left AC5 unmet")))
+      .resolves.toBe(true);
+
+    expect(store.moveTask).toHaveBeenCalledWith("FN-7066", "todo", expect.objectContaining({
+      lifecycleReason: "plan-review-revise-replan",
+      workflowMoveSource: "workflow-remediation",
+    }));
+    // The control: a changed artifact is not narrated as unchanged, and nothing parks.
+    expect(unchangedArtifactNotes(store.logEntry.mock.calls)).toEqual([]);
+    expect(capParkClaims(store.logEntry.mock.calls)).toEqual([]);
+    // Second ledger proof for the control: exactly one marker was appended.
+    expect(attemptMarkerCalls(store.logEntry.mock.calls)).toHaveLength(1);
+    expect(revisionLedgerCount(baseLog, store.logEntry.mock.calls)).toBe(ledgerBefore + 1);
+  });
+
+  it("still parks at the effective ceiling when every round really moved the artifact", async () => {
+    const store = createMockStore();
+    const cappedLog = Array.from({ length: ABSOLUTE_MAX_AUTOMATIC_REVIEW_REVISIONS }, (_, index) => revisionLog("Plan Review", "plan-review", index + 1));
+    const liveTask = task({
+      postReviewFixCount: ABSOLUTE_MAX_AUTOMATIC_REVIEW_REVISIONS,
+      column: "in-progress",
+      log: cappedLog,
+      // Distinct identities per round: nothing here is an unchanged-artifact round.
+      workflowStepResults: [planReviewRound(ABSOLUTE_MAX_AUTOMATIC_REVIEW_REVISIONS + 1, PLAN_REVIEW_ARTIFACT_EDITED, PLAN_REVIEW_ARTIFACT_UNCHANGED)],
+    });
+    store.getTask.mockResolvedValue(liveTask);
+    store.getSettings.mockResolvedValue({ maxPostReviewFixes: 9 });
+    const executor = new TaskExecutor(store, WORKTREE_FIXTURE);
+
+    await expect((executor as any).requestPreMergeOptionalStepFix(liveTask.id, liveTask, planReviewFixInfo("a genuinely different plan each round, still refused")))
+      .resolves.toBe(true);
+
+    expect(store.moveTask).not.toHaveBeenCalled();
+    expect(store.updateTask).toHaveBeenCalledWith(
+      "FN-7066",
+      expect.objectContaining({ status: "awaiting-approval", awaitingApprovalReason: "plan-review-replan-cap" }),
+      undefined,
+    );
+    expect(unchangedArtifactNotes(store.logEntry.mock.calls)).toEqual([]);
+    // The unchanged-artifact rule did not soften the ceiling: the count and the cap agree.
+    expect(capParkClaims(store.logEntry.mock.calls)[0]).toEqual({
+      claimed: ABSOLUTE_MAX_AUTOMATIC_REVIEW_REVISIONS,
+      cap: ABSOLUTE_MAX_AUTOMATIC_REVIEW_REVISIONS,
+    });
+    expect(attemptMarkerCalls(store.logEntry.mock.calls)).toEqual([]);
   });
 });
