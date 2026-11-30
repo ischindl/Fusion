@@ -343,3 +343,48 @@ describe("closeTaskOutsideWorkflow — discharges, never fabricates", () => {
     expect(writes.move).toBeUndefined();
   });
 });
+
+/*
+FNXC:OutsideWorkflowClosure 2026-11-30-19:39 (RUFU-1278):
+A refused batch was undiagnosable because the verdict existed only as stderr of a process the operator
+had already interrupted. These two cases hold the dry run to its one contract: it must say exactly what
+a live run would have said, and it must say it while touching nothing — `moveTask`, `updateTask` and the
+History seam all stay untouched, and the card keeps both its column and its empty closure record.
+*/
+describe("closeTaskOutsideWorkflow — a dry run answers without writing", () => {
+  it("returns the would-close verdict and leaves the row untouched", async () => {
+    const { store, writes } = buildStore(buildTask({}), {});
+
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt({ dryRun: true }));
+
+    expect(result.closed).toBe(false);
+    if (result.closed) return;
+    expect("wouldClose" in result && result.wouldClose).toBe(true);
+    if (!("wouldClose" in result)) return;
+    expect(result.fromColumn).toBe("in-review");
+    expect(result.toColumn).toBe("done");
+    expect(result.recordOnly).toBe(false);
+    expect(result.proof).toEqual([{ surface: "worktree", verdict: "empty" }]);
+    expect(writes.move).toBeUndefined();
+    expect(writes.updated).toHaveLength(0);
+    expect(writes.history).toHaveLength(0);
+    const after = await store.getTask("RUFU-1144");
+    expect(after.column).toBe("in-review");
+    expect((after.sourceMetadata ?? {})[OUTSIDE_WORKFLOW_CLOSURE_KEY]).toBeUndefined();
+  });
+
+  it("answers a dirty checkout with the same refusal a live run answers", async () => {
+    const dryStore = buildStore(buildTask({}), { dirty: true });
+    const liveStore = buildStore(buildTask({}), { dirty: true });
+
+    const dry = await closeTaskOutsideWorkflowImpl(dryStore.store, attempt({ dryRun: true }));
+    const live = await closeTaskOutsideWorkflowImpl(liveStore.store, attempt());
+
+    expect(dry).toEqual(live);
+    expect(dry.closed).toBe(false);
+    if (dry.closed) return;
+    expect(dry.code).toBe("checkout-dirty");
+    expect(dryStore.writes.move).toBeUndefined();
+    expect(dryStore.writes.history).toHaveLength(0);
+  });
+});

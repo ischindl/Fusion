@@ -3202,6 +3202,20 @@ export default function kbExtension(pi: ExtensionAPI) {
       });
 
       if (!result.closed) {
+        /*
+        FNXC:OutsideWorkflowClosure 2026-11-30-19:39 (RUFU-1278):
+        The tool surface never requests a dry run, so a would-close verdict here means the seam answered
+        a question this caller did not ask. It is named rather than cast: the refusal `sentence`/`code`
+        fields do not exist on that shape, and a tool that prints a refusal for a verdict that was not a
+        refusal is the misreport this card exists to prevent.
+        */
+        if (!("code" in result)) {
+          return {
+            content: [{ type: "text" as const, text: "The closure seam answered with a dry-run verdict for a live request; nothing was written. Retry the closure." }],
+            isError: true as const,
+            details: { taskId, unexpectedVerdict: true },
+          };
+        }
         // The deterministic sentence, verbatim — the same wording the CLI verb and the store write.
         return {
           content: [{ type: "text" as const, text: result.sentence }],

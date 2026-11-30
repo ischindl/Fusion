@@ -2458,11 +2458,19 @@ is provable. Either way the store seam re-runs the whole ladder; this verb is no
 */
 export async function runTaskCloseOutside(
   id: string,
-  options: { reason?: string; comment?: string; approval?: string; projectName?: string },
+  options: { reason?: string; comment?: string; approval?: string; dryRun?: boolean; projectName?: string },
 ) {
   await withBoardWrite(options.projectName, { id, action: "close outside the workflow" }, async (context) => {
     const caller = cliMoveCallerOptions();
-    if (caller.moveCallerSurface === "agent-cli") {
+    /*
+    FNXC:OutsideWorkflowClosure 2026-11-30-19:39 (RUFU-1278):
+    The agent-transport refusal protects a WRITE, so it is scoped to the write. A `--dry-run` call writes
+    no row, no lane crossing and no History line, and the principal question it asks has already been
+    answered by the store's own ladder — refusing it would deny an agent the one thing that makes a
+    refused batch diagnosable, while protecting nothing. The announcement below keeps the asymmetry
+    visible: the dry run exercised the ladder, not the transport.
+    */
+    if (caller.moveCallerSurface === "agent-cli" && options.dryRun !== true) {
       console.error(`  ✗ ${describeOutsideWorkflowClosureRefusal("principal-not-authorized", { taskId: id })}`);
       console.error("    This shell is an agent transport and carries no durable agent id; use the fn_task_close_external tool, which can prove the principal.");
       process.exit(1);
@@ -2470,12 +2478,28 @@ export async function runTaskCloseOutside(
     const result = await context.store.closeTaskOutsideWorkflow({
       taskId: id,
       reason: options.reason ?? "",
+      ...(options.dryRun ? { dryRun: true } : {}),
       actor: { principal: `cli-operator:${process.env.USER ?? process.env.USERNAME ?? "unknown"}`, actorKind: "operator" },
       authorization: {
         ...(options.comment ? { operatorCommentId: options.comment } : {}),
         ...(options.approval ? { approvalRequestId: options.approval } : {}),
       },
     });
+    if ("wouldClose" in result) {
+      console.log();
+      console.log(`  ✓ Dry run: ${id} would close → ${columnLabel(result.toColumn)}${result.recordOnly ? " (record only; the card already stands in its complete lane)" : ""}`);
+      if (result.proof.length === 0) {
+        console.log("    no checkout leg is recorded, so the card owes nothing measurable from one");
+      }
+      for (const leg of result.proof) {
+        console.log(`    leg ${leg.surface}${leg.repo ? ` (${leg.repo})` : ""}: ${leg.verdict}`);
+      }
+      if (caller.moveCallerSurface === "agent-cli") {
+        console.log("    Nothing was written. A dry run proves the ladder's verdict, never the transport's authority to close.");
+      }
+      console.log();
+      return;
+    }
     if (!result.closed) {
       // The deterministic sentence, verbatim — the same wording the tool and the HTTP route print.
       console.error(`  ✗ ${result.sentence}`);

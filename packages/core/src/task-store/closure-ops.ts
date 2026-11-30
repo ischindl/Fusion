@@ -70,6 +70,16 @@ export interface CloseTaskOutsideWorkflowInput {
   actor: OutsideWorkflowClosureActor;
   /** The durable anchor for the operator request. At least one reference is mandatory. */
   authorization: OutsideWorkflowClosureAuthorization;
+  /**
+   * Run the whole ladder and report the verdict without writing a row, a move, or a History line.
+   *
+   * FNXC:OutsideWorkflowClosure 2026-11-30-19:39 (RUFU-1278):
+   * An operator closing a delivered batch needs the verdict BEFORE the attempt, because the attempt is
+   * the only thing that ever produced one and a refused attempt writes nothing the board can read. So a
+   * refused dry run returns the SAME refusal member a live run returns — a dry run that softened or
+   * renamed the verdict would be a second opinion about the ladder, not a preview of it.
+   */
+  dryRun?: boolean;
   runContext?: RunMutationContext;
 }
 
@@ -83,7 +93,21 @@ export type CloseTaskOutsideWorkflowResult =
       /** True when the card already stood in its complete lane and only the record was written. */
       recordOnly: boolean;
     }
-  | { closed: false; code: OutsideWorkflowClosureRefusalCode; sentence: string };
+  | { closed: false; code: OutsideWorkflowClosureRefusalCode; sentence: string }
+  /**
+   * A dry run that reached the write site: everything the ladder checks is satisfied, and NOTHING was
+   * written. `proof` is the same leg evidence a live closure would stamp onto its record, so the
+   * operator sees why the seam believes the work is delivered.
+   */
+  | {
+      closed: false;
+      dryRun: true;
+      wouldClose: true;
+      fromColumn: string;
+      toColumn: string;
+      recordOnly: boolean;
+      proof: readonly OutsideWorkflowClosureLegProof[];
+    };
 
 function refuse(code: OutsideWorkflowClosureRefusalCode, taskId: string): { closed: false; code: OutsideWorkflowClosureRefusalCode; sentence: string } {
   return { closed: false, code, sentence: describeOutsideWorkflowClosureRefusal(code, { taskId }) };
@@ -400,6 +424,25 @@ export async function closeTaskOutsideWorkflowImpl(
     const refusal = refuse("complete-lane-unresolvable", input.taskId);
     emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: refusal.code, fromColumn: task.column });
     return refusal;
+  }
+
+  /*
+  FNXC:OutsideWorkflowClosure 2026-11-30-19:39 (RUFU-1278):
+  The dry-run short-circuit sits at the write site and nowhere else: every refusal above returned before
+  it, so this is the single place a `--dry-run` call could still touch state. `recordOnly` repeats the
+  live expression below rather than reading it from a shared variable, because the two must be free to
+  diverge only in the live branch — a dry run must not pre-commit to a move decision.
+  */
+  if (input.dryRun) {
+    return {
+      closed: false,
+      dryRun: true,
+      wouldClose: true,
+      fromColumn: task.column,
+      toColumn: completeColumn,
+      recordOnly: task.column === completeColumn,
+      proof: proofResult.proof,
+    };
   }
 
   const at = new Date().toISOString();
