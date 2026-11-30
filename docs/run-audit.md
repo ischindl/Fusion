@@ -590,6 +590,51 @@ would turn "stranded" into "attempts exhausted, parked forever". Metadata is ids
 `live-session` / `unparseable-start`), `source`. The registered sweep runs at startup and in maintenance batch 2,
 alongside `reconcile-orphaned-pending-step-results`, whose FN-8492 rules it deliberately mirrors.
 
+### The reviewer reap that looked and found nothing (stranded-reap-noaction, 2026-11-30)
+
+`task:reconcile-stranded-reviewer-runs-no-action` is the `-no-action` companion for the RUFU-559 sweep above: it
+records a pass of `reconcileStrandedReviewerRuns` that finished without examining a single candidate. The
+sweep previously reported itself only through its per-candidate row, so the pass that wrote nothing and the
+pass that never ran were the same observation. Measured on production 2026-11-30: after the 01:10Z engine
+restart `task:reconcile-stranded-reviewer-runs` produced **zero rows for the whole uptime**, while six reviewer
+attempt rows sat `running` with `started_at` between 01:03 and 01:29 — older than the 30-minute
+`REVIEWER_RUN_LIVENESS_FLOOR_MS` — with no `agent_task_sessions` row behind any of them, and the engine journal
+recorded the maintenance pass 381 times since 01:10Z without ever naming this step. Nothing on disk could
+separate "the sweep was never dispatched" from "the sweep ran and its candidate scan returned nothing", which
+is the ambiguity every `-no-action` pair exists to close (RUFU-273's
+`task:planning-admission-stalled-no-action`, RUFU-318's `task:merge-unrun-gate-park-no-action`).
+
+Nothing about the reap changed: the floor, the scan limit, the liveness triple, the one-way completion guard,
+and every lifecycle behavior are exactly where RUFU-559 left them. Only the silence is instrumented. The row
+carries `scannedCount` (rows the ledger scan returned), `candidateCount` (rows that survived the pre-filters —
+missing, deleted, or `userPaused` cards were skipped with no row of any kind, so a whole lane of operator-held
+cards was its own silent arm), `floorMs`, `limit`, and `outcome` from the closed set `no-candidates`, `global-paused`, `engine-paused`,
+`scan-failed`. `scannedCount`/`candidateCount` are **null** on the two arms
+that never reached a scan, never a zero: an empty-looking count from a pass that never queried the ledger is
+the false all-clear RUFU-372's honest-absence rule refuses. A pass that aborted inside its own outer `catch`
+emits no row here either — RUFU-898's `sweep:pass-failure` family owns "the examination died", and folding an
+abort into this vocabulary would make the two facts uncountable together.
+
+**The row is window-bounded, which no other `-no-action` event in this family needs to be.** Every existing
+`-no-action` row is candidate-gated, so it is naturally silent on a healthy board; `no-candidates` is this
+sweep's steady healthy state and recurs on every maintenance pass (381 in the measured window). One row per
+pass would be 381 rows a day reporting nothing that happened, so the row is claimed once per
+`(outcome, WEDGE_RENOTIFY_COOLDOWN_MS window)` through the same prune-then-check helper RUFU-898's
+`sweep-failure-audit` uses — at most four rows a day per cause, with the bucket inside the key so a rolling
+window re-announces and a changed `outcome` is immediate news. The memo is in-process, so the engine restart
+that produced this measurement re-announces on the first pass after boot. Zero rows still means the sweep did
+not run. The per-pass info log (`[self-healing] reconcile-stranded-reviewer-runs: pass looked — scanned=…
+candidates=… closed=… floorMs=… limit=…`) is deliberately NOT bounded, because it is the `journalctl` heartbeat
+and must print even when the audit row was deduped; the other batch steps log only when they act.
+
+The event is intentionally outside the curated delivery-pipeline catalogue — that table is locked
+table-for-table with the doc's table rows by `run-audit-catalogue.test.ts`, and a maintenance-pass no-op is not
+a delivery-pipeline step — so it is documented here as prose, the same way RUFU-273, RUFU-318, and RUFU-898
+registered theirs. Emission is the FN-9175 bounded seam; an absent, throwing, or hanging sink cannot change the
+pass's return value. Pinned by `packages/engine/src/__tests__/self-healing-stranded-reviewer-runs-no-action.test.ts`
+(one row for a no-candidate pass, none for a pass that closed a row, null counts on the unscanned arms, the
+window bound, and the log line).
+
 ### The heartbeat review that had nowhere to publish (RUFU-531)
 
 `task:review-verdict-recorded` is emitted once per heartbeat-lane review verdict that actually persisted a

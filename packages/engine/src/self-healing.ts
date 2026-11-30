@@ -283,6 +283,7 @@ import { prefetchWorkflowSelections, type WorkflowSelectionCache,
   listStrandedLiveReviewerRuns,
   isReviewerRunLeaseDefended,
   REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX,
+  REVIEWER_RUN_LIVENESS_FLOOR_MS,
   type ReviewerRunRow,
 } from "@fusion/core";
 import { AUTO_MERGE_RETRY_REJECTED_PREFIX, classifyStaleContentPark, type StaleContentParkShape } from "./merge/stale-content-park.js";
@@ -438,6 +439,17 @@ One shared observation seam for every sweep that catches its own exception, so a
 is distinguishable from a healthy pass that found no work without opening the daemon console.
 */
 import { emitSweepFailureAudit } from "./self-healing/sweep-failure-audit.js";
+/*
+FNXC:ReviewLaneDispatch 2026-11-30-01:50 (stranded-reap-noaction):
+The stranded-reviewer-reap pass reports the arms where it examined nothing, through the same window-bounded
+shape RUFU-898's failure seam uses, so a silent sweep is no longer indistinguishable from an absent one.
+*/
+import {
+  reportStrandedReviewerRunPassNoAction,
+  STRANDED_REVIEWER_RUN_SCAN_LIMIT,
+  STRANDED_REVIEWER_RUN_SWEEP_NAME,
+  type StrandedReviewerRunNoActionOutcome,
+} from "./self-healing/stranded-reviewer-run-pass-report.js";
 import { activeSessionRegistry, executingTaskLock } from "./agents/active-session-registry.js";
 /* FNXC:WorkItemClaimLease 2026-11-26-10:05 (RUFU-1222): the lane that answers an un-renewed claim, and
 the ONE classifier every liveness question about a claim row now asks. */
@@ -2623,6 +2635,15 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   on this manager carries, including the one directly above.
   */
   private readonly sweepFailureAuditMemo = new Map<string, number>();
+  /*
+  FNXC:ReviewLaneDispatch 2026-11-30-01:50 (stranded-reap-noaction):
+  Bounds the `task:reconcile-stranded-reviewer-runs-no-action` rows per (outcome, 6-hour window). Its
+  sibling memo above carries the same bound for the same reason: a pass-level row that fires on the steady
+  healthy state would otherwise be one row per maintenance pass (~381/day on the measured host) reporting
+  nothing. In-process, so the engine restart that produced this measurement re-announces on the first pass
+  after boot.
+  */
+  private readonly strandedReviewerRunPassAuditMemo = new Map<string, number>();
   /** Withheld reclaim reports already written this process, keyed by task/pid/outcome. */
   private planningLifecycleOrphanWithheldAudited = new Set<string>();
   /*
@@ -18193,9 +18214,50 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   */
   async reconcileStrandedReviewerRuns(): Promise<number> {
     let closed = 0;
+    /*
+    FNXC:ReviewLaneDispatch 2026-11-30-01:50 (stranded-reap-noaction):
+    Two counters and one always-on info line, added to instrument the silence WITHOUT touching the reap.
+    Measured 2026-11-30: after the 01:10Z engine restart `task:reconcile-stranded-reviewer-runs` emitted
+    zero rows for the whole uptime while six reviewer attempt rows sat `running` with `started_at`
+    01:03–01:29 — past the 30-minute floor, no `agent_task_sessions` row — and the journal logged the
+    maintenance pass 381 times without ever naming this step. `scannedCount` is what the ledger scan
+    returned; `candidateCount` is what survived the pre-filters (missing / deleted / userPaused rows are
+    skipped without any per-candidate row today, so a whole lane of operator-held cards was its own silent
+    arm). The pass line prints on EVERY pass including the ones that act, because `journalctl` must answer
+    "did it look?" even when the window-bounded audit row was deduped; other batch steps log only when
+    they act. The floor/limit reported here are the values the scan actually used.
+    */
+    let scannedCount: number | null = null;
+    let candidateCount: number | null = null;
+    const reportPass = async (
+      outcome: StrandedReviewerRunNoActionOutcome,
+    ): Promise<void> => {
+      await reportStrandedReviewerRunPassNoAction({
+        store: this.store,
+        memo: this.strandedReviewerRunPassAuditMemo,
+        outcome,
+        scannedCount,
+        candidateCount,
+        floorMs: REVIEWER_RUN_LIVENESS_FLOOR_MS,
+        limit: STRANDED_REVIEWER_RUN_SCAN_LIMIT,
+      }).catch(() => false);
+    };
+    const logPass = (suffix?: string): void => {
+      log.log(
+        `${STRANDED_REVIEWER_RUN_SWEEP_NAME}: pass looked — scanned=${scannedCount ?? "unscanned"}`
+          + ` candidates=${candidateCount ?? "unscanned"} closed=${closed}`
+          + ` floorMs=${REVIEWER_RUN_LIVENESS_FLOOR_MS} limit=${STRANDED_REVIEWER_RUN_SCAN_LIMIT}`
+          + (suffix ? ` outcome=${suffix}` : ""),
+      );
+    };
     try {
       const settings = await this.store.getSettings().catch(() => undefined);
-      if (settings?.globalPause || settings?.enginePaused) return 0;
+      if (settings?.globalPause || settings?.enginePaused) {
+        const outcome = settings?.globalPause ? "global-paused" : "engine-paused";
+        await reportPass(outcome);
+        logPass(outcome);
+        return 0;
+      }
 
       const isSessionLive = (taskId: string): boolean => {
         const livePaths = activeSessionRegistry.pathsForTask(taskId);
@@ -18206,15 +18268,22 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
 
       let rows: ReviewerRunRow[] = [];
       try {
-        rows = await listStrandedLiveReviewerRuns(this.store, { limit: 200 });
+        rows = await listStrandedLiveReviewerRuns(this.store, { limit: STRANDED_REVIEWER_RUN_SCAN_LIMIT });
       } catch (error) {
         log.warn(`reconcileStrandedReviewerRuns: candidate scan failed: ${error instanceof Error ? error.message : String(error)}`);
+        // The counts stay null: a scan that threw never measured the ledger, and a zero here would read
+        // as "the table is empty" — the exact false all-clear RUFU-372's honest-absence rule forbids.
+        await reportPass("scan-failed");
+        logPass("scan-failed");
         return 0;
       }
+      scannedCount = rows.length;
+      candidateCount = 0;
 
       for (const run of rows) {
         const task = await this.store.getTask(run.taskId).catch(() => null);
         if (!task || task.deletedAt || task.userPaused === true) continue;
+        candidateCount++;
 
         const startedAt = Date.parse(run.startedAt);
         const stalenessMs = Number.isFinite(startedAt) ? Date.now() - startedAt : Number.NaN;
@@ -18298,9 +18367,23 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
 
         if (transitioned) closed++;
       }
+      /*
+      FNXC:ReviewLaneDispatch 2026-11-30-01:50 (stranded-reap-noaction):
+      The pass examined nothing — either the scan returned zero rows past the floor (the 2026-11-30 shape:
+      six `running` rows older than the floor, an empty scan result) or every scanned row was pre-filtered
+      as deleted / userPaused / gone. One window-bounded row says which, and it is the only shape that
+      separates "the ledger scan is the suspect" from "there was genuinely nothing to reap". A pass whose
+      candidates all failed to close (the per-row catch above) is deliberately NOT reported here: that arm
+      had a candidate, and this row's closed vocabulary means only "nothing was examined".
+      */
+      if (candidateCount === 0) await reportPass("no-candidates");
       if (closed > 0) log.log(`Closed ${closed} stranded reviewer run(s) whose session was provably gone`);
+      logPass(candidateCount === 0 ? "no-candidates" : undefined);
       return closed;
     } catch (error) {
+      // Unchanged behavior, and deliberately no pass row: an aborted pass is not "looked, found nothing".
+      // RUFU-898's `sweep:pass-failure` family owns that fact; this row's vocabulary claims only the arms
+      // that reached a decision, so inventing an outcome here would make the two families uncountable.
       log.error(`reconcileStrandedReviewerRuns failed: ${error instanceof Error ? error.message : String(error)}`);
       return 0;
     }

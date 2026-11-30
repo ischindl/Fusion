@@ -1652,6 +1652,25 @@ export type DatabaseMutationType =
   sentence, the reviewer's output, and any error text never enter run-audit.
   */
   | "task:reconcile-stranded-reviewer-runs"
+  /*
+  FNXC:ReviewLaneDispatch 2026-11-30-01:50 (stranded-reap-noaction):
+  The `-no-action` companion, so "the sweep never ran" and "the sweep ran and its scan returned nothing"
+  stop being the same observation. Measured on production 2026-11-30: after the 01:10Z engine restart
+  `task:reconcile-stranded-reviewer-runs` produced ZERO rows while six reviewer attempt rows sat `running`
+  with `started_at` 01:03–01:29 — older than the 30-minute floor — and no `agent_task_sessions` row behind
+  them. The engine journal showed the maintenance pass 381 times since 01:10Z and never mentioned this
+  step, and every one of those passes wrote no row of any kind, so the silence had no owner.
+  Emitted once per pass (window-bounded) that ended without a per-candidate row: the scan returned nothing,
+  every scanned row was pre-filtered (deleted / userPaused / disappeared), the pass was withheld by
+  global/engine pause, or the scan threw. Metadata is ids/counts/fixed enums only:
+  { scannedCount, candidateCount, floorMs, limit, outcome } where `outcome` is
+  `no-candidates` | `global-paused` | `engine-paused` | `scan-failed`, and `scannedCount`/`candidateCount`
+  are null — never a guessed zero — on the two arms that never reached a scan. No run id, no card title,
+  no error text, no path. Deliberately OUTSIDE `DELIVERY_PIPELINE_RUN_AUDIT_EVENTS`: that catalogue is
+  locked table-for-table against the doc's table rows, and this is documented as prose in
+  `docs/run-audit.md`, exactly like RUFU-273's and RUFU-318's `-no-action` pairs.
+  */
+  | "task:reconcile-stranded-reviewer-runs-no-action"
   /**
    * Rewrites orphaned `pending` step results to `failed`. Metadata is ids/counts/outcomes-only:
    * { taskId, column, orphanedCount, resultCount, lifecycleStatus, needsOperatorBypass }.
