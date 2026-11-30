@@ -22,6 +22,12 @@ the writer, the owner sweep, and this alert must agree on one prefix or a card c
 silent at the same time.
 */
 import { isDeterministicSpecValidationParkError } from "../healing/deterministic-spec-rejection.js";
+/*
+FNXC:PromptWriteOutputBudget 2026-11-30-08:10 (RUFU-1067):
+Same rule RUFU-485 states for its own arm: the predicate and the sentinel come from the lane's leaf module,
+never from a copy of the string, or a card can be parked, owned, and silent at once.
+*/
+import { isPromptWriteOutputBudgetParkError } from "../healing/prompt-write-output-budget.js";
 
 /** A bounded, operator-safe description of a task that cannot make progress. */
 export interface TaskWedgeDescriptor {
@@ -446,6 +452,28 @@ export function describeTaskWedge(task: Task): TaskWedgeDescriptor | null {
       reasonKey: "deterministic-spec-validation-exhausted",
       reason: "Spec planning stopped after the same deterministic defect was refused twice: the planner rewrote the specification and reproduced the cited text, so re-planning cannot pass.",
       action: "Edit this card's PROMPT.md (or its description) to remove the cited text - self-healing re-queues planning automatically once the spec changes (reconcile-deterministic-spec-rejection-park); retry forces one now.",
+    };
+  }
+  /*
+  FNXC:PromptWriteOutputBudget 2026-11-30-08:10 (RUFU-1067):
+  The oversized-specification park gets its own key for the two reasons RUFU-482 taught for the deterministic
+  arm, and a third that is specific to this shape. Falling through to the generic `terminal-failed`
+  descriptor would (a) tell the operator "inspect the task error" for a condition with a named remedy the
+  board can state, and (b) via `classifyTerminalFailureAutoRecovery` hand the card to an automatic recovery
+  that can only re-run the same oversized write, which then withholds the one alert that names the fix. The
+  third reason is that this class was invisible for 226 attempts on one card: the alert IS the discovery
+  mechanism, because no board surface can read run-audit.
+
+  Deliberately NOT folded into `deterministic-spec-validation-exhausted`: that park's remedy is a sentence
+  deleted from the spec, this one's is a publication channel, and merging two reason keys is how one
+  wedge's cooldown silently silences the other.
+  */
+  if (isPromptWriteOutputBudgetParkError(error)) {
+    if (describeTaskRecoveryOwner(task)) return null;
+    return {
+      reasonKey: "prompt-write-output-budget-exhausted",
+      reason: "Spec planning stopped: the PROMPT.md is larger than one assistant message can emit, so the write never reached the board and repeating the single call cannot pass.",
+      action: "Publish this card's PROMPT.md in parts with fn_task_prompt_write (stage \"start\", then \"append\", then \"commit\"), or edit the on-disk PROMPT.md - self-healing re-queues planning automatically once the spec changes (reconcile-prompt-write-output-budget-parks); retry restarts the budget now.",
     };
   }
   /*

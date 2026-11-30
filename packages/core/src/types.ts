@@ -691,6 +691,7 @@ import {
   PLAN_ADMISSION_STALL_METADATA_KEY,
   HOLD_RELEASE_STARVATION_METADATA_KEY,
   DETERMINISTIC_SPEC_REJECTION_METADATA_KEY,
+  PROMPT_WRITE_OUTPUT_BUDGET_METADATA_KEY,
   WIP_ADMISSION_STALL_METADATA_KEY,
   TASK_WIP_REFUSAL_GATES,
   isWipRefusalGate,
@@ -726,6 +727,7 @@ export {
   PLAN_ADMISSION_STALL_METADATA_KEY,
   HOLD_RELEASE_STARVATION_METADATA_KEY,
   DETERMINISTIC_SPEC_REJECTION_METADATA_KEY,
+  PROMPT_WRITE_OUTPUT_BUDGET_METADATA_KEY,
   WIP_ADMISSION_STALL_METADATA_KEY,
   TASK_WIP_REFUSAL_GATES,
   isWipRefusalGate,
@@ -756,6 +758,8 @@ export type { TaskPlanAdmissionStallCode, TaskPlanAdmissionStallEpisode } from "
  * operator-reset patch clears it, so both lanes must resolve the same declared type. */
 export type { TaskHoldReleaseStarvationCode, TaskHoldReleaseStarvationEpisode } from "./types/task/task-core.js";
 export type { TaskDeterministicSpecRejectionEpisode } from "./types/task/task-core.js";
+/* FNXC:PromptWriteOutputBudget 2026-11-30-07:40 (RUFU-1067): the episode the planning lane writes and core's operator-reset patch clears, declared once and named from every barrel that names its sibling. */
+export type { TaskPromptWriteOutputBudgetEpisode } from "./types/task/task-core.js";
 export type { TaskWipAdmissionStallCode, TaskWipAdmissionStallEpisode, TaskWipRefusalGate } from "./types/task/task-core.js";
 /* FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110): the readiness arm's own pair, in the barrels
  * that enumerate `TaskWipRefusalGate` by name - the engine's publish site writes the arm, core's episode

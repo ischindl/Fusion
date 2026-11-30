@@ -967,6 +967,30 @@ export type DatabaseMutationType =
   | "task:reconcile-deterministic-spec-rejection-parks"
   | "task:reconcile-deterministic-spec-rejection-parks-no-action"
   /*
+  FNXC:PromptWriteOutputBudget 2026-11-30-07:40 (RUFU-1067):
+  The planning lane published the same oversized specification until it ran out of planner, not out of
+  attempts. On RUFU-1044 the runtime refused `fn_task_prompt_write` 226 times in 13.5 hours because a
+  59 973 B body cannot fit in one assistant message, and because the writer never ran there was no refusal
+  reason, no budget charge, and no owner - the card was simply re-dispatched, while RUFU-402 waited on its
+  file scope. This row is the pass that stopped the loop. Deliberately OUTSIDE the curated delivery-pipeline
+  catalogue, the same precedent as `task:deterministic-spec-rejection-parked` and
+  `task:merge-gate-reroute-budget-parked` - a loop-stop diagnostic, not a delivery stage - so
+  `run-audit-catalogue.test.ts`'s table-for-table lock stays green.
+  Metadata is ids/counts/digests/fixed enums only: { taskId, truncationCount, attemptLimit, specFingerprint,
+  outcome: "parked" }. The runtime's sentence, the specification content, and any error prose never enter
+  run-audit; the sentence stays on the card's agent log, which is where an operator reads it.
+  */
+  | "task:prompt-write-output-budget-parked"
+  /*
+  FNXC:PromptWriteOutputBudget 2026-11-30-07:40 (RUFU-1067):
+  The owner half of that park. `task:reconcile-prompt-write-output-budget-parks` records the ONE re-admission
+  a changed specification earns; `-no-action` records why a candidate was left parked, so "why is this card
+  still failed and who is going to move it?" is one query instead of a guess. Same closed metadata as the
+  deterministic owner pair: { taskId, column, truncationCount, withheldAgeMs, outcome }.
+  */
+  | "task:reconcile-prompt-write-output-budget-parks"
+  | "task:reconcile-prompt-write-output-budget-parks-no-action"
+  /*
   FNXC:PlanningContinuationDispatch 2026-11-16-16:35 (RUFU-1069):
   One planning-continuation dispatch pass examined due rows and dispatched none of them. Before this
   event existed that state was unanswerable without SQL: the operator boosted five cards, waited six

@@ -865,6 +865,55 @@ export interface TaskDeterministicSpecRejectionEpisode {
 }
 
 /*
+FNXC:PromptWriteOutputBudget 2026-11-30-07:40 (RUFU-1067):
+An oversized specification has a failure mode no lane could see. `fn_task_prompt_write` receives the whole
+document as one tool-call argument, so when the document is larger than one assistant message's output
+budget the RUNTIME refuses the call before our writer runs; the only trace anywhere is a `tool_error` row
+in the card's agent-log. Nothing charged a budget, nothing named the cause, no lane owned the recovery, so
+the same planner session was re-dispatched 226 times in 13.5 hours on RUFU-1044 over a 59 973 B PROMPT.md
+while a second card waited on its file scope.
+
+The cadence cannot bound this on its own, for the reason RUFU-485 states for the deterministic checker: the
+input is a durable file and the author is a model whose output bound is a property of the runtime, so the
+next attempt is not a new fact — it is the same refusal. This key carries the residue that proves it: how
+many attempts ended with the writer never reached, OVER WHAT SPEC, measured through
+`computeSpecFingerprint`. A spec that genuinely changed is a different episode with a full budget; a spec
+that did not is the same episode and is bounded.
+
+Key-level `sourceMetadataPatch` only, exactly like its sibling planning episodes, so `duplicateOfTaskIds`,
+`handoffFrom`, `planAdmissionStall` and `deterministicSpecRejection` all survive this write; and cleared by
+`buildManualRetryResetPatch` in the same statement that zeroes the borrowed counters, because RUFU-395
+proved a park that reads a number Retry cannot reset has no door.
+*/
+export const PROMPT_WRITE_OUTPUT_BUDGET_METADATA_KEY = "promptWriteOutputBudgetStall" as const;
+
+/**
+ * One bounded episode of "the planner tried to publish this card's specification and the author's own
+ * output budget refused the call". Sibling of `TaskDeterministicSpecRejectionEpisode`, with the same
+ * discipline: nothing here keys on `task.status`, because the escalation itself writes status.
+ */
+export interface TaskPromptWriteOutputBudgetEpisode {
+  /**
+   * Planning attempts charged for this shape over these bytes (1-based). It counts ATTEMPTS the lane
+   * charged, never log rows: N rows from one session must not read as N attempts, and a re-scan of rows
+   * the episode already accounts for must not inflate the number an operator reads.
+   */
+  truncationCount: number;
+  /** sha256 of the durable spec the attempts failed against, normalized by the shared `computeSpecFingerprint`. */
+  specFingerprint: string;
+  /** Where this episode stands: a further attempt is still allowed (`hold`) or the sentinel park happened. */
+  escalation: "hold" | "park";
+  /** ISO timestamp of the FIRST charged attempt, preserved across refreshes so the operator sees how long the episode ran. */
+  firstAt: string;
+  /** ISO timestamp of the most recent charged attempt. */
+  lastAt: string;
+  /** ISO timestamp of the terminal park. Present only with `escalation: "park"`. */
+  parkedAt?: string;
+  /** The spec bytes this park was already repaired for, stamped by the owner sweep so one content change buys exactly one re-admission. */
+  staleSpecFingerprint?: string;
+}
+
+/*
 FNXC:WipAdmissionPark 2026-11-02-07:10 (RUFU-393):
 The execution lane had the same silence RUFU-273 closed for the planning lane. A card resting in a
 `hold` column whose graph run crosses into the first WIP column is refused there by rule — KTD-2 makes

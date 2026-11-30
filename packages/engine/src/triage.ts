@@ -342,6 +342,26 @@ import {
   DETERMINISTIC_SPEC_PARK_HISTORY_WINDOW_MS,
   DETERMINISTIC_SPEC_VALIDATION_EXHAUSTED,
 } from "./healing/deterministic-spec-rejection.js";
+/*
+FNXC:PromptWriteOutputBudget 2026-11-30-07:40 (RUFU-1067):
+The attempt that ended with the spec writer never reached, bounded. This is the charge point, and the
+charge lives HERE rather than in the writer because the writer never runs: a body larger than one assistant
+message's output budget is refused by the runtime, so `createTaskPromptWriteTool` has nothing to attribute.
+Every lane that re-dispatches this card — todo discovery, `reconcileAbandonedPlanningSessions` (RUFU-470),
+`reconcile-stranded-hold-continuation` (FN-8592), `reconcile-principal-held-planning` (FN-8923), the
+owner sweeps for the two sibling parks, and the planner overseer's `tick` — arrives as a fresh
+`specifyTask` pass through this verdict, which is why the count cannot live in any of them.
+*/
+import {
+  advancePromptWriteOutputBudgetEpisode,
+  buildPromptWriteOutputBudgetError,
+  detectPromptWriteOutputBudgetAttempt,
+  emitPromptWriteOutputBudgetParkAudit,
+  PROMPT_WRITE_OUTPUT_BUDGET_EXHAUSTED,
+  PROMPT_WRITE_OUTPUT_BUDGET_HISTORY_WINDOW_MS,
+  PROMPT_WRITE_OUTPUT_BUDGET_LIMIT,
+  promptWriteOutputBudgetPatch,
+} from "./healing/prompt-write-output-budget.js";
 import type { StuckTaskDetector } from "./healing/stuck-task-detector.js";
 /*
 */
@@ -362,8 +382,20 @@ that burned 6 planning attempts while running many sessions and leaving no artif
 export function describeUnwrittenPlanArtifact(
   attemptId: string,
   refusals: readonly PlanPromptWriteRefusalReason[] = [],
+  /*
+  FNXC:PromptWriteOutputBudget 2026-11-30-07:40 (RUFU-1067):
+  Charged truncation attempts for this card, 0 when this shape was not the cause. The old sentence blamed
+  the planner for "not updating PROMPT.md" on a card whose planner emitted the document perfectly and was
+  refused by its own message budget — a misattribution RUFU-651 named for the writer-refusal case and which
+  is worse here, because nobody could act on it: the planner cannot emit more tokens. A fixed token plus a
+  count, never the runtime's sentence, which would make this error string vary with foreign text.
+  */
+  outputBudgetAttempts = 0,
 ): string {
   const base = `Planner did not update the authoritative PROMPT.md during attempt ${attemptId}`;
+  if (outputBudgetAttempts > 0) {
+    return `${base} — the spec writer was never reached because the response hit the author's output budget (promptWriteOutputBudget x${outputBudgetAttempts}); this is an oversized-document failure, not a planner that produced no plan`;
+  }
   if (refusals.length === 0) return base;
   const tally = [...new Set(refusals)]
     .map((reason) => `${reason} x${refusals.filter((candidate) => candidate === reason).length}`)
@@ -4548,6 +4580,13 @@ export class TriageProcessor {
         const planningAttempt = {
           id: `${task.id}:${++this.planningAttemptSequence}`,
           baseline: planningAttemptBaseline,
+          /*
+          FNXC:PromptWriteOutputBudget 2026-11-30-07:40 (RUFU-1067):
+          The truncation rows are append-only agent-log entries, so "did THIS attempt end with the writer
+          never reached" needs a start stamp or every later pass re-charges the same history. A count that
+          grows by re-reading its own record is the RUFU-395 mistake in durable form.
+          */
+          startedAtIso: new Date().toISOString(),
           fallbackEngaged: false,
           fallbackSettlements: [] as Array<Promise<void>>,
           /*
@@ -5177,13 +5216,113 @@ export class TriageProcessor {
           if (sessionFailureByDispatchShape || (!artifactChangedByAttempt && !specReleasableUnchanged)) {
             const liveTask = await Promise.resolve(this.store.getTask(task.id)).catch(() => task) ?? task;
             const transportFailure = getPlanningLifecycleLockTransportFailure(liveTask);
+            /*
+            FNXC:PromptWriteOutputBudget 2026-11-30-07:40 (RUFU-1067):
+            The release door wins, always. An unchanged spec that is releasable on its own merits, or whose
+            durable bytes still hash to the fingerprint the operator approved, releases forward and is
+            charged NOTHING — the card is done planning, and a writer-shaped failure beside a released plan
+            is not a reason to park it. Only a closed release door charges the episode, because charging an
+            attempt that released would let the bound park a card the lane was about to hand off.
+
+            The durable content, not `task.approvedPlanFingerprint` alone, is what the fingerprint is taken
+            over: this is the same `written` string `finalizeApprovedTask` compares when it decides whether
+            to re-ask for approval, so the two lanes cannot disagree about "same approved document?".
+            */
+            const outputBudgetScan = artifactChangedByAttempt
+              ? { hit: false, rowCount: 0 }
+              : await detectPromptWriteOutputBudgetAttempt(this.store, task.id, planningAttempt.startedAtIso);
+            const approvedFingerprintMatchesDurable = typeof liveTask.approvedPlanFingerprint === "string"
+              && liveTask.approvedPlanFingerprint === computePlanApprovalFingerprint(written ?? "");
+            const releaseDoorOpen = specReleasableUnchanged || approvedFingerprintMatchesDurable;
+            const chargeOutputBudget = outputBudgetScan.hit && !releaseDoorOpen;
+            const outputBudgetStep = chargeOutputBudget
+              ? advancePromptWriteOutputBudgetEpisode(liveTask, { specContent: written ?? "" })
+              : null;
+            /*
+            FNXC:PromptWriteOutputBudget 2026-11-30-09:15 (RUFU-1067):
+            A dispatch of a card that is already parked over the same bytes is a TOTAL no-op on this lane's
+            writes: no second sentinel, no second History line, no second audit row, no cadence increment,
+            and no Plan Review turn. The card's own disposition already explains it, and the owner sweep
+            (`reconcile-prompt-write-output-budget-parks`) is the only thing allowed to move it - it lifts
+            the park when the spec changes, and `buildManualRetryResetPatch` clears the episode when an
+            operator retries. Anything this attempt wrote here would be a duplicate of a verdict already on
+            the card, at poll cadence (RUFU-442).
+            */
+            if (outputBudgetStep?.carriedParked) {
+              planLog.warn(`${task.id} already parked on an un-emittable specification — this attempt changed nothing and the owner sweep is the only re-admission door.`);
+              return;
+            }
             const failure = transportFailure
               ? `Planning lifecycle lock transport failure recorded at ${transportFailure.at}: ${transportFailure.message}`
               : fallbackDispatchBoundaryMissing
                 ? `Planner runtime ${runtimeId} did not provide a fallback-dispatch settlement boundary for attempt ${planningAttempt.id}`
                 : planningAttempt.fallbackEngaged
                   ? `Planner fallback engaged during attempt ${planningAttempt.id}`
-                  : describeUnwrittenPlanArtifact(planningAttempt.id, planningAttempt.promptWriteRefusals);
+                  : describeUnwrittenPlanArtifact(
+                    planningAttempt.id,
+                    planningAttempt.promptWriteRefusals,
+                    chargeOutputBudget ? outputBudgetStep?.episode.truncationCount ?? 1 : 0,
+                  );
+            /*
+            FNXC:PromptWriteOutputBudget 2026-11-30-07:40 (RUFU-1067):
+            The ceiling parks, and the park is the whole disposition: no `escalatePlanningReseed`, no
+            cadence increment, no Plan Review turn (this attempt spent none of that ledger), no `column`
+            write, and no pause — FN-207/FN-217 keep a planning-lane park inside the planning lane. The
+            borrowed `recoveryRetryCount` is left EXACTLY as it is rather than cleared or advanced: four
+            other owners write that field, and RUFU-395 settled that a lane which borrows a counter must
+            not spend it. The episode is the only number this park reads, and `buildManualRetryResetPatch`
+            nulls that key, so one operator Retry really does restart the budget.
+            */
+            if (outputBudgetStep && outputBudgetStep.episode.escalation === "park") {
+              const parkedEpisode = outputBudgetStep.episode;
+              const parkError = buildPromptWriteOutputBudgetError({
+                attempts: parkedEpisode.truncationCount,
+                specBytes: Buffer.byteLength(written ?? "", "utf8"),
+                limit: PROMPT_WRITE_OUTPUT_BUDGET_LIMIT,
+              });
+              planLog.warn(`${task.id} ${parkError}`);
+              const parkHistory = `Specification write stopped after ${parkedEpisode.truncationCount} attempts that never reached the writer — the document is larger than one assistant message can emit. Publish it with fn_task_prompt_write stage "start"/"append"/"commit", or Retry to restart the budget.`;
+              if (typeof this.store.logEntryOnce === "function") {
+                await this.store.logEntryOnce(task.id, {
+                  action: parkHistory,
+                  outcome: "parked",
+                  dedupeKey: `${PROMPT_WRITE_OUTPUT_BUDGET_EXHAUSTED}park:${parkedEpisode.specFingerprint}`,
+                  windowMs: PROMPT_WRITE_OUTPUT_BUDGET_HISTORY_WINDOW_MS,
+                }).catch(() => undefined);
+              } else {
+                await this.store.logEntry(task.id, parkHistory).catch(() => undefined);
+              }
+              await this.updatePlanningStateIfStillCurrent(task, {
+                status: "failed",
+                error: parkError,
+                /*
+                FNXC:PromptWriteOutputBudget 2026-11-30-08:10 (RUFU-1067):
+                `recoveryRetryCount` is not written at all (the borrowed-counter rule above). The stale
+                SCHEDULED WAKE is: the attempt before this one left `nextRecoveryAt` pointing at a cadence
+                retry the park now supersedes, and `describeTaskRecoveryOwner` treats that pair as a live
+                owner, which is precisely the condition that withholds the wedge alert. A card parked at a
+                ceiling nobody can raise, with its one alert suppressed by a wake that will never run, is
+                RUFU-485's silence again — so the wake is cleared and the count is not.
+                */
+                nextRecoveryAt: null,
+                ...promptWriteOutputBudgetPatch(parkedEpisode),
+              });
+              await emitPromptWriteOutputBudgetParkAudit(this.store, {
+                taskId: task.id,
+                runContext: triageRunContext,
+                truncationCount: parkedEpisode.truncationCount,
+                specFingerprint: parkedEpisode.specFingerprint,
+              });
+              return;
+            }
+            if (outputBudgetStep) {
+              // Below the ceiling: record the episode on its own key-level write so the next attempt
+              // recognises its own predecessor, then let today's cadence decide the rebound.
+              await this.updatePlanningStateIfStillCurrent(
+                task,
+                promptWriteOutputBudgetPatch(outputBudgetStep.episode),
+              ).catch(() => undefined);
+            }
             /*
             FNXC:PlanReplanSessionBudget 2026-09-21-10:45 (RUFU-251):
             Inside a live Plan Review REVISE episode this is a planner-session failure, so it consumes

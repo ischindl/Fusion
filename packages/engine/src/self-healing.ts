@@ -687,6 +687,19 @@ import {
   deterministicSpecRepairPatch,
   readDeterministicSpecRejectionPark,
 } from "./healing/deterministic-spec-rejection.js";
+/*
+FNXC:PromptWriteOutputBudget 2026-11-30-08:15 (RUFU-1067):
+The owner of the oversized-specification park. Same structural reason RUFU-485 records: a `failed` card has
+no planning claimant at all, so the park is invisible until a pass names it. The premise is CONTENT, not
+elapsed time - the durable PROMPT.md is what has to change for the next attempt to be a different fact -
+which is why this sweep re-reads and re-fingerprints the file through the SAME helper the deterministic
+owner uses, and why the re-admission is stamped so one content change buys exactly one attempt.
+*/
+import {
+  promptWriteOutputBudgetRepairPatch,
+  PROMPT_WRITE_OUTPUT_BUDGET_LIMIT,
+  readPromptWriteOutputBudgetPark,
+} from "./healing/prompt-write-output-budget.js";
 
 type FileScopeLeaseTaskRoles = {
   isWipColumn: boolean;
@@ -2664,6 +2677,12 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   */
   private deterministicSpecParkNoActionAudited = new Set<string>();
   /*
+  FNXC:PromptWriteOutputBudget 2026-11-30-08:15 (RUFU-1067):
+  Dedupes this sweep's `-no-action` findings per (card, outcome), exactly like the deterministic owner's
+  memo above: a refusal that stays true must stay countable once per process, not once per pass.
+  */
+  private promptWriteOutputBudgetNoActionAudited = new Set<string>();
+  /*
   FNXC:StrandedContinuationReclaim 2026-11-11-23:38 (RUFU-547):
   The paragraph above claimed the row's own `retryAfter` IS the durable bound. It is not, and the claim was
   false in both directions. The row is the artifact a reclaim re-creates: the re-queue write nulls
@@ -3934,6 +3953,13 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       steady state is what catches the edit made without one.
       */
       { name: "reconcile-deterministic-spec-rejection-park", fn: () => this.reconcileDeterministicSpecRejectionParks().then(() => undefined) },
+      /*
+      FNXC:PromptWriteOutputBudget 2026-11-30-08:15 (RUFU-1067):
+      The owner of the prompt-write output-budget park, in BOTH startup recovery and maintenance batch 1 for
+      the reason RUFU-485 states for its sibling: `status:"failed"` has no planning claimant, so a card
+      parked here is invisible to every discovery pass until this one names it.
+      */
+      { name: "reconcile-prompt-write-output-budget-parks", fn: () => this.reconcilePromptWriteOutputBudgetParks().then(() => undefined) },
       /*
       FNXC:StrandedContinuationReclaim 2026-08-11-09:12:
       Runs AFTER the two narrow continuation sweeps above and before any step that classifies a card as
@@ -5630,6 +5656,10 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           // sweep above - an operator usually edits the spec without restarting anything, and the premise
           // is the file content, not the engine's uptime.
           { name: "reconcile-deterministic-spec-rejection-park", fn: () => this.reconcileDeterministicSpecRejectionParks() },
+          // FNXC:PromptWriteOutputBudget 2026-11-30-08:15 (RUFU-1067): steady-state half of the startup
+          // sweep above - an operator edits the oversized PROMPT.md or publishes it through the staged
+          // channel without restarting anything, and the premise is the file's bytes, not the engine's uptime.
+          { name: "reconcile-prompt-write-output-budget-parks", fn: () => this.reconcilePromptWriteOutputBudgetParks() },
           // FNXC:StrandedContinuationReclaim 2026-08-11-09:12: steady-state half of the startup sweep —
           // a session can die mid-run without a restart, and the grace window keeps live work untouched.
           { name: "reconcile-stranded-workflow-continuations", fn: () => this.reconcileStrandedWorkflowContinuations() },
@@ -17110,6 +17140,157 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       return repaired;
     } catch (error) {
       log.warn(`reconcileDeterministicSpecRejectionParks failed: ${error instanceof Error ? error.message : String(error)}`);
+      return 0;
+    }
+  }
+
+  /*
+  FNXC:PromptWriteOutputBudget 2026-11-30-08:20 (RUFU-1067):
+  The owner of the oversized-specification park. It exists because the park has no other claimant: triage's
+  todo discovery excludes `failed`, `reconcile-stranded-hold-continuation` answers `retry-owned` for any
+  failed card, and the park deliberately nulls nothing in the two retry fields `describeTaskRecoveryOwner`
+  reads, so nothing else ever looks at this population again.
+
+  The premise is CONTENT, not elapsed time. The next attempt over an unchanged PROMPT.md is the same fact
+  RUFU-1067 just stopped, so re-admitting on a clock would trade one park for one planner session per pass.
+  The sweep therefore re-reads the authoritative file, fingerprints it with the SAME shared normalization
+  the writer and the planning lane use, and re-admits at most once per distinct content by stamping
+  `staleSpecFingerprint` with the bytes that earned the repair.
+
+  Outcomes are a closed vocabulary so a refusal is greppable and never prose: `re-admitted`,
+  `live-session`, `operator-held`, `auto-merge-off`, `workflow-unresolvable`,
+  `lane-vocabulary-unreadable`, `left-planning-lane`, `spec-unreadable`, `spec-unchanged`,
+  `already-repaired`, `raced` - the same ladder RUFU-485 states, for the same reasons, including the
+  fail-closed rule that a card whose lane cannot be proven stays parked rather than being handed a
+  planning signal in a lane that will never re-plan.
+  */
+  async reconcilePromptWriteOutputBudgetParks(): Promise<number> {
+    try {
+      // One minute, the same grace the deterministic owner uses: the only writers worth waiting out are
+      // triage's trailing work on the card and an operator Retry.
+      const graceMs = 60_000;
+      const settings = await this.store.getSettings();
+      if (settings.globalPause === true || settings.enginePaused === true) return 0;
+      const live = (taskId: string) => isTaskPlanningOrExecutionLive(taskId, {
+        isTaskActive: this.options.isTaskActive,
+        getPlanningTaskIds: this.options.getPlanningTaskIds,
+      });
+      let offset = 0;
+      let repaired = 0;
+      for (;;) {
+        const tasks = await this.store.listTasks({ slim: false, includeArchived: false, includeDeleted: false, limit: 500, offset, excludeLog: true });
+        const parkIrCache = new Map<string, WorkflowIr>();
+        const parkSelectionCache = await this.newSelectionCache(tasks.map((entry) => entry.id));
+        for (const snapshot of tasks) {
+          try {
+            const snapshotEpisode = readPromptWriteOutputBudgetPark(snapshot);
+            if (!snapshotEpisode) continue;
+            const parkedAt = Date.parse(snapshotEpisode.parkedAt ?? snapshotEpisode.lastAt);
+            if (!Number.isFinite(parkedAt)) continue;
+            const withheldAgeMs = Math.max(0, Date.now() - parkedAt);
+            if (withheldAgeMs < graceMs) continue;
+
+            const task = await this.store.getTask(snapshot.id);
+            const episode = task ? readPromptWriteOutputBudgetPark(task) : null;
+            if (!task || !episode) continue;
+
+            const audit = async (outcome: string) => {
+              const key = `${task.id}:${outcome}`;
+              if (outcome !== "re-admitted") {
+                if (this.promptWriteOutputBudgetNoActionAudited.has(key)) return;
+                this.promptWriteOutputBudgetNoActionAudited.add(key);
+              }
+              await emitBoundedRunAudit(this.store, {
+                taskId: task.id,
+                agentId: "self-healing",
+                runId: generateSyntheticRunId("reconcile-prompt-write-output-budget-parks", task.id),
+                domain: "database",
+                mutationType: outcome === "re-admitted"
+                  ? "task:reconcile-prompt-write-output-budget-parks"
+                  : "task:reconcile-prompt-write-output-budget-parks-no-action",
+                target: task.id,
+                // ids / column / counts / fixed enum only. The fingerprint lives on the card's episode and
+                // the runtime's sentence lives on its agent log; neither belongs in run-audit.
+                metadata: {
+                  taskId: task.id,
+                  column: task.column,
+                  truncationCount: episode.truncationCount,
+                  attemptLimit: PROMPT_WRITE_OUTPUT_BUDGET_LIMIT,
+                  withheldAgeMs,
+                  outcome,
+                },
+              }, { log });
+            };
+
+            if (live(task.id)) { await audit("live-session"); continue; }
+            if (task.userPaused === true || task.paused === true) { await audit("operator-held"); continue; }
+            if (!allowsAutoMergeProcessing(task, { autoMerge: resolveEffectiveAutoMerge(task, settings) })) {
+              await audit("auto-merge-off");
+              continue;
+            }
+            const laneIr = await resolveWorkflowIrForTask(this.store, task.id, parkIrCache, parkSelectionCache).catch(() => undefined);
+            if (!laneIr) { await audit("workflow-unresolvable"); continue; }
+            const planningLanes = resolvePlanningLanes(laneIr);
+            if (!planningLanes) { await audit("lane-vocabulary-unreadable"); continue; }
+            if (!planningLanes.has(task.column)) { await audit("left-planning-lane"); continue; }
+
+            const preFingerprint = await this.readDeterministicSpecFingerprint(task.id);
+            if (preFingerprint === null) { await audit("spec-unreadable"); continue; }
+            if (preFingerprint === episode.specFingerprint) { await audit("spec-unchanged"); continue; }
+            if (preFingerprint === episode.staleSpecFingerprint) { await audit("already-repaired"); continue; }
+
+            const repairUnderLifecycleLock = async (): Promise<boolean> => {
+              const currentFingerprint = await this.readDeterministicSpecFingerprint(task.id);
+              if (currentFingerprint === null) { await audit("spec-unreadable"); return false; }
+              const fresh = await this.store.getTask(task.id);
+              const freshEpisode = fresh ? readPromptWriteOutputBudgetPark(fresh) : null;
+              if (!fresh || !freshEpisode || fresh.userPaused === true || fresh.paused === true) {
+                await audit("raced");
+                return false;
+              }
+              if (currentFingerprint === freshEpisode.specFingerprint) { await audit("spec-unchanged"); return false; }
+              if (currentFingerprint === freshEpisode.staleSpecFingerprint) { await audit("already-repaired"); return false; }
+
+              const wrote = await this.store.updateTaskAtomic(task.id, (row) => {
+                const liveEpisode = readPromptWriteOutputBudgetPark(row);
+                if (!liveEpisode || row.paused === true || row.userPaused === true) return null;
+                return {
+                  status: "needs-replan",
+                  error: null,
+                  nextRecoveryAt: null,
+                  // Key-level: the sibling planning episodes and the duplicate-of / handoff-from
+                  // provenance all live in the same jsonb and must survive this write.
+                  ...promptWriteOutputBudgetRepairPatch(liveEpisode, currentFingerprint),
+                };
+              });
+              if (readPromptWriteOutputBudgetPark(wrote)) { await audit("raced"); return false; }
+              await this.store.logEntry(
+                task.id,
+                `[recovery] prompt-write output-budget park lifted — the PROMPT.md on disk differs from the bytes this park refused; planning re-queued (one re-admission per content change). Publish it in parts with fn_task_prompt_write stage "start"/"append"/"commit" if the document is still larger than one message.`,
+              ).catch(() => undefined);
+              await audit("re-admitted");
+              return true;
+            };
+            const lifecycleLock = (this.store as Partial<TaskStore>).withPlanningLifecycleLock;
+            const didRepair = lifecycleLock
+              ? await lifecycleLock.call(this.store, task.id, repairUnderLifecycleLock, { holderLabel: "sweep" }) as unknown as boolean
+              : await repairUnderLifecycleLock();
+            if (!didRepair) continue;
+            for (const memoKey of this.promptWriteOutputBudgetNoActionAudited) {
+              if (memoKey.startsWith(`${task.id}:`)) this.promptWriteOutputBudgetNoActionAudited.delete(memoKey);
+            }
+            repaired += 1;
+          } catch (error) {
+            log.warn(`reconcilePromptWriteOutputBudgetParks: failed for ${snapshot.id}: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+        if (tasks.length < 500) break;
+        offset += tasks.length;
+      }
+      if (repaired > 0) log.log(`Re-queued planning for ${repaired} task(s) parked on an un-emittable specification`);
+      return repaired;
+    } catch (error) {
+      log.warn(`reconcilePromptWriteOutputBudgetParks failed: ${error instanceof Error ? error.message : String(error)}`);
       return 0;
     }
   }

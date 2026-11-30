@@ -1,4 +1,4 @@
-import { BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, MERGE_GATE_REROUTE_EPISODE_METADATA_KEY, EXECUTION_REARM_EPISODE_METADATA_KEY, HOLD_RELEASE_STARVATION_METADATA_KEY, MERGE_REARM_EPISODE_METADATA_KEY, PLAN_ADMISSION_STALL_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, STALL_PARK_EPISODE_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, UNCLAIMED_GRAPH_WORK_EPISODE_METADATA_KEY, WORKSPACE_TEARDOWN_NOTICE_METADATA_KEY, WORKSPACE_TEARDOWN_STALL_METADATA_KEY, type Task } from "../types.js";
+import { BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, PROMPT_WRITE_OUTPUT_BUDGET_METADATA_KEY, MERGE_GATE_REROUTE_EPISODE_METADATA_KEY, EXECUTION_REARM_EPISODE_METADATA_KEY, HOLD_RELEASE_STARVATION_METADATA_KEY, MERGE_REARM_EPISODE_METADATA_KEY, PLAN_ADMISSION_STALL_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, STALL_PARK_EPISODE_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, UNCLAIMED_GRAPH_WORK_EPISODE_METADATA_KEY, WORKSPACE_TEARDOWN_NOTICE_METADATA_KEY, WORKSPACE_TEARDOWN_STALL_METADATA_KEY, type Task } from "../types.js";
 import { isOperatorClosureDisposition } from "./task-external-block.js";
 import type { TaskStore } from "../store.js";
 
@@ -318,6 +318,16 @@ export function buildManualRetryResetPatch(options?: { resetMergeRetries?: boole
       of this release; Retry is the immediate half.
       */
       [MERGE_GATE_REROUTE_EPISODE_METADATA_KEY]: null,
+      /*
+      FNXC:PromptWriteOutputBudget 2026-11-30-08:05 (RUFU-1067):
+      And to the prompt-write output-budget episode, the next key in this one statement. RUFU-1067's park
+      reads `truncationCount` against `PROMPT_WRITE_OUTPUT_BUDGET_LIMIT`, so a Retry that cleared the
+      `failed` badge and left the register standing would be a no-op on the RUFU-395 shape for the seventh
+      time: the next planning attempt would recompute the same count over the same bytes, read the ceiling
+      already spent, and re-park the card the operator just released - while the operator had just pressed
+      the button the park's own sentence named. Nothing else in this patch changes.
+      */
+      [PROMPT_WRITE_OUTPUT_BUDGET_METADATA_KEY]: null,
     },
     nextRecoveryAt: null as unknown as Task["nextRecoveryAt"],
     sessionContentionWaitReason: null as unknown as Task["sessionContentionWaitReason"],

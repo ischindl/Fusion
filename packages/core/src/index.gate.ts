@@ -2124,11 +2124,13 @@ extra sharp edge: the engine writes the key and the CORE operator-reset patch cl
 only from the full barrel would have the gate lane persist `undefined` as a literal property name while
 `buildManualRetryResetPatch` nulls the real one — an operator Retry that silently never lifts the bound.
 */
-export { PLAN_ADMISSION_STALL_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, WIP_ADMISSION_STALL_METADATA_KEY, BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, STALL_PARK_EPISODE_METADATA_KEY, /* FNXC:HoldReleaseArmedPriority 2026-11-21-05:32 (RUFU-807 Step 3): in BOTH barrels for the reason RUFU-547 states above - the engine writes this key and core's operator-reset patch clears it, so a gate lane that could not name it would persist `undefined` as a literal property while buildManualRetryResetPatch nulled the real one. */ HOLD_RELEASE_STARVATION_METADATA_KEY, MERGE_GATE_REROUTE_EPISODE_METADATA_KEY } from "./types.js";
+export { PLAN_ADMISSION_STALL_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, PROMPT_WRITE_OUTPUT_BUDGET_METADATA_KEY, WIP_ADMISSION_STALL_METADATA_KEY, BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, STALL_PARK_EPISODE_METADATA_KEY, /* FNXC:HoldReleaseArmedPriority 2026-11-21-05:32 (RUFU-807 Step 3): in BOTH barrels for the reason RUFU-547 states above - the engine writes this key and core's operator-reset patch clears it, so a gate lane that could not name it would persist `undefined` as a literal property while buildManualRetryResetPatch nulled the real one. */ HOLD_RELEASE_STARVATION_METADATA_KEY, MERGE_GATE_REROUTE_EPISODE_METADATA_KEY } from "./types.js";
 export type { StrandedContinuationReclaimAnnouncement, StrandedContinuationReclaimEpisode } from "./types.js";
 export type { TaskPlanAdmissionStallCode, TaskPlanAdmissionStallEpisode } from "./types.js";
 export type { TaskHoldReleaseStarvationCode, TaskHoldReleaseStarvationEpisode } from "./types.js";
 export type { TaskDeterministicSpecRejectionEpisode } from "./types.js";
+/* FNXC:PromptWriteOutputBudget 2026-11-30-07:40 (RUFU-1067): BOTH barrels, for the reason RUFU-547 states above - the engine writes this episode and core's operator-reset patch clears it, so a gate lane that could not name it would persist `undefined` as a literal property while buildManualRetryResetPatch nulled the real one. */
+export type { TaskPromptWriteOutputBudgetEpisode } from "./types.js";
 export type { TaskWipAdmissionStallCode, TaskWipAdmissionStallEpisode, TaskWipRefusalGate, TaskWipAdmissionReadinessReason } from "./types.js";
 /*
 FNXC:WipRefusalAttribution 2026-11-24-16:20 (RUFU-1059): the closed refusal-gate vocabulary in BOTH barrels.

@@ -48,6 +48,14 @@ import { mirrorPlanToProjectDb } from "./plan-artifact-writeback.js";
 // shared with `TriageProcessor.validateGeneratedPrompt`, imported from the detector module directly (not
 // the barrel) so this tool's import graph stays free of the fs-reading sibling detector.
 import { detectUnparseablePlanPremises, type PlanPremiseGrammarFinding } from "./spec-validation/plan-premise-grammar.js";
+/*
+FNXC:PromptWriteStaging 2026-11-30-07:40 (RUFU-1067):
+`commit`'s drift check and the planning lane's spec-change test must be the SAME function, so the staged
+channel imports the one normalization from the healing module rather than carrying a second `sha256` — the
+RUFU-485 rule that a fingerprint two lanes compute differently is a lane that disagrees about whether the
+input changed.
+*/
+import { computeSpecFingerprint } from "./healing/deterministic-spec-rejection.js";
 import { fetchWebContent, WebFetchError } from "./util/web-fetch.js";
 import type { RunAuditor } from "./util/run-audit.js";
 /*
@@ -238,8 +246,26 @@ export const taskDocumentReadParams = Type.Object({
   task_id: crossCardWriteTargetParam,
 });
 
+/*
+FNXC:PromptWriteStaging 2026-11-30-07:40 (RUFU-1067):
+One document, two channels. Before this, `content` alone was the contract, and `content` arrives as a
+single tool-call argument: a specification larger than one assistant message's output budget can never
+land, because the runtime refuses the whole call ("the response hit the output token limit, so its
+arguments may be truncated") and our writer never runs. Measured on RUFU-1044: 226 such refusals in 13.5 h
+over a 59 973 B PROMPT.md, zero bytes written, no refusal code anywhere.
+
+`stage` therefore adds the assembly path (`start` -> `append`* -> `commit`) while the single-call path
+stays byte-for-byte what it was: `stage` is optional, and omitting it runs exactly the old sequence.
+`content` became optional in the SCHEMA only because `commit` carries no body; the runtime check below
+still requires the string for every other shape, and `content-required` says so. Publishing remains the
+single guarded seam (`updateTaskUnlocked` + its guards + read-back) in both channels.
+*/
 export const taskPromptWriteParams = Type.Object({
-  content: Type.String({ description: "Complete replacement content for this task's PROMPT.md." }),
+  content: Type.Optional(Type.String({ description: "Complete replacement content for this task's PROMPT.md. Required unless stage is 'commit'." })),
+  stage: Type.Optional(Type.Union([Type.Literal("start"), Type.Literal("append"), Type.Literal("commit")], {
+    description:
+      "Assembly channel for a body larger than one assistant message can carry. 'start' opens a staging buffer with the first part, 'append' adds the next part, 'commit' publishes the assembled document through this tool's normal guarded write and clears the buffer. Omit for a single-call complete-document write.",
+  })),
 });
 
 export const taskFileScopeAddParams = Type.Object({
@@ -3039,7 +3065,23 @@ export type PlanPromptWriteRefusalReason =
   | "invalid-plan-premises"
   | "duplicated-prompt-section"
   | "prompt-read-back-mismatch"
-  | "prompt-shrink-rejected";
+  | "prompt-shrink-rejected"
+  /*
+  FNXC:PromptWriteStaging 2026-11-30-07:40 (RUFU-1067):
+  The staged channel's own refusals. Each is a refusal with a remedy the planner can perform, never an
+  outage to retry: `staging-unavailable` names a store with no CAS document seam (the remedy is the
+  single-call path, which still exists), `staged-append-without-buffer` names a buffer that is not open
+  (re-`start`), `staged-over-byte-ceiling` names a body that grew past the declared bound (the remedy is
+  a smaller specification, NOT more parts), and `staged-base-drifted` names the one condition that must
+  never be published over — the durable spec moved while the parts were arriving, so the assembled body
+  is no longer a revision of what is on disk. `content-required` is the schema consequence of `commit`
+  carrying no body: every other shape still needs the string.
+  */
+  | "content-required"
+  | "staging-unavailable"
+  | "staged-append-without-buffer"
+  | "staged-over-byte-ceiling"
+  | "staged-base-drifted";
 
 export class PlanPromptWriteRefusalError extends Error {
   constructor(readonly reason: PlanPromptWriteRefusalReason, detail: string) {
@@ -3102,6 +3144,16 @@ const PLAN_PROMPT_WRITE_REFUSAL_GUIDANCE: Record<PlanPromptWriteRefusalReason, s
   */
   "prompt-shrink-rejected":
     "Nothing was persisted: the submitted specification is materially smaller than the accepted spec, so the store kept the larger version as the recovery source. Do NOT retry with the shorter text. Re-issue the COMPLETE specification; if the previous body was lost from your context, recover it from the named task document revision.",
+  "content-required":
+    "Nothing was persisted: `content` is required for every call except `stage: \"commit\"`, which publishes what the staging buffer already holds. Re-issue with the body, or with `stage: \"commit\"` if the parts are already staged.",
+  "staging-unavailable":
+    "Nothing was persisted: this board stores no task-document revision chain, so the staged channel has nowhere to accumulate parts. Publish the document in one call with `content` and no `stage`.",
+  "staged-append-without-buffer":
+    "Nothing was persisted: no staging buffer is open on this card, so the part you sent has nothing to attach to. Call `fn_task_prompt_write` with `stage: \"start\"` and the first part, then `append` the rest, then `commit`.",
+  "staged-over-byte-ceiling":
+    "Nothing was persisted: the staged body passed the declared staging ceiling, so it cannot be assembled here. This is not a reason to send more parts — a document this large is either genuinely oversized (write a specification the executor can read) or was assembled wrong (re-`start` and send each part exactly once).",
+  "staged-base-drifted":
+    "Nothing was persisted: this card's durable PROMPT.md changed after the staging buffer was opened, so the assembled body is a revision of bytes that no longer exist and publishing it would clobber the newer spec. Read the current PROMPT.md, re-`start` a buffer over it, and re-send the parts.",
 };
 
 function planPromptWriteRefusalResult(
@@ -3269,6 +3321,173 @@ async function submissionHasUnparseablePlanPremises(
   return finding;
 }
 
+/**
+ * Document key the staged `fn_task_prompt_write` channel accumulates under. Deliberately NOT `plan`:
+ * `plan` is the authoritative-spec mirror every recovery path reads, and a half-assembled body sitting
+ * under that key would be read as a real specification by `describeUnwrittenPlanArtifact`'s fallback and
+ * by `mirrorPlanToProjectDb`'s identity check.
+ */
+export const PROMPT_STAGING_DOCUMENT_KEY = "prompt-staging";
+
+/*
+FNXC:PromptWriteStaging 2026-11-30-07:40 (RUFU-1067):
+A code-owned ceiling, not a setting — the same reason RUFU-965 gave for the memory write ceiling: a knob
+here hands the escape hatch back to the writer that just proved it cannot self-limit. Sized well above
+the largest specification this repository has ever carried (the motivating document measured 59 973 B) so
+the bound catches an assembled-wrong body, not a large-but-real plan. Exceeding it refuses the APPEND, so
+no partial state is ever published.
+*/
+export const PROMPT_STAGING_MAX_BYTES = 2_000_000;
+
+interface StagedPromptBuffer {
+  /** `computeSpecFingerprint` of the durable PROMPT.md at the moment `start` opened the buffer. */
+  readonly baseFingerprint: string;
+  /** Parts received so far, concatenated in order. */
+  readonly body: string;
+  /** Revision the next CAS write must name. */
+  readonly revision: number;
+}
+
+/** Reads the open staging buffer, or `null` when no buffer is open (absent document counts as absent). */
+async function readPromptStagingBuffer(store: TaskStore, taskId: string): Promise<StagedPromptBuffer | null> {
+  if (typeof store.getTaskDocument !== "function") return null;
+  const document = await store.getTaskDocument(taskId, PROMPT_STAGING_DOCUMENT_KEY).catch(() => null);
+  if (!document || typeof document.content !== "string") return null;
+  const baseFingerprint = document.metadata?.baseSpecFingerprint;
+  if (typeof baseFingerprint !== "string" || baseFingerprint.length === 0) return null;
+  return { baseFingerprint, body: document.content, revision: document.revision };
+}
+
+/**
+ * Best-effort buffer clear. A staging buffer that outlives its episode is worse than no buffer: the next
+ * `append` would attach to a body whose base spec no longer exists, which is the `staged-base-drifted`
+ * case arriving silently. Every terminal outcome therefore clears it, and a failed clear is swallowed
+ * because the refusal it follows is the fact that matters.
+ */
+async function clearPromptStagingBuffer(store: TaskStore, taskId: string): Promise<void> {
+  try {
+    if (typeof store.deleteTaskDocument === "function") {
+      await store.deleteTaskDocument(taskId, PROMPT_STAGING_DOCUMENT_KEY);
+      return;
+    }
+    if (typeof store.upsertTaskDocument === "function") {
+      const open = await readPromptStagingBuffer(store, taskId);
+      if (!open) return;
+      await store.upsertTaskDocument(taskId, {
+        key: PROMPT_STAGING_DOCUMENT_KEY,
+        content: "",
+        author: "agent",
+        metadata: {},
+        expectedRevision: open.revision,
+      });
+    }
+  } catch {
+    // Cleared best-effort; the next `start` overwrites whatever survived.
+  }
+}
+
+/*
+FNXC:PromptWriteStaging 2026-11-30-07:40 (RUFU-1067):
+The `start` / `append` half of the staged channel. Neither arm publishes anything — they only accumulate.
+The engine does the concatenation (`stored + incoming`) under the CAS revision it just read, so the model
+never has to re-read and re-emit what it already sent, which is the whole point: a planner that cannot
+emit 60 KB in one message cannot re-emit 60 KB plus a new part either. `start` records the durable spec's
+fingerprint as the staged base, which is what makes `commit`'s drift check possible.
+*/
+async function stagePromptWriteBody(
+  store: TaskStore,
+  taskId: string,
+  stage: "start" | "append",
+  content: string | undefined,
+  runContext?: RunMutationContext,
+) {
+  if (typeof content !== "string") {
+    return planPromptWriteRefusalResult(
+      taskId,
+      "content-required",
+      `stage "${stage}" requires a string \`content\` part`,
+    );
+  }
+  if (typeof store.upsertTaskDocument !== "function" || typeof store.getTaskDocument !== "function") {
+    return planPromptWriteRefusalResult(
+      taskId,
+      "staging-unavailable",
+      "this store exposes no task-document revision chain to accumulate parts in",
+    );
+  }
+
+  const partBytes = Buffer.byteLength(content, "utf8");
+  if (partBytes > PROMPT_STAGING_MAX_BYTES) {
+    return planPromptWriteRefusalResult(
+      taskId,
+      "staged-over-byte-ceiling",
+      `one part is ${partBytes} B and the staging ceiling is ${PROMPT_STAGING_MAX_BYTES} B`,
+      { stagedBytes: partBytes, stagingCeilingBytes: PROMPT_STAGING_MAX_BYTES },
+    );
+  }
+
+  const open = stage === "append" ? await readPromptStagingBuffer(store, taskId) : null;
+  if (stage === "append" && !open) {
+    return planPromptWriteRefusalResult(taskId, "staged-append-without-buffer", "no staging buffer is open on this card");
+  }
+  const assembled = open ? open.body + content : content;
+  const assembledBytes = Buffer.byteLength(assembled, "utf8");
+  if (assembledBytes > PROMPT_STAGING_MAX_BYTES) {
+    return planPromptWriteRefusalResult(
+      taskId,
+      "staged-over-byte-ceiling",
+      `the staged body would be ${assembledBytes} B and the staging ceiling is ${PROMPT_STAGING_MAX_BYTES} B`,
+      { stagedBytes: assembledBytes, stagingCeilingBytes: PROMPT_STAGING_MAX_BYTES },
+    );
+  }
+
+  let baseFingerprint: string;
+  if (open) {
+    baseFingerprint = open.baseFingerprint;
+  } else {
+    // The staged base is the durable spec `start` saw. Read through the same fingerprint helper the
+    // planning lane and the owner sweep use, so `commit` cannot disagree with them about "same bytes?".
+    let durablePrompt = "";
+    try {
+      durablePrompt = (await store.getTask(taskId))?.prompt ?? "";
+    } catch {
+      // Fail-open on the read: an unreadable row means no proven base, and `start` must still be able to
+      // open a buffer (the drift check at `commit` re-measures the durable side either way).
+      durablePrompt = "";
+    }
+    baseFingerprint = computeSpecFingerprint(durablePrompt);
+  }
+
+  try {
+    await store.upsertTaskDocument(taskId, {
+      key: PROMPT_STAGING_DOCUMENT_KEY,
+      content: assembled,
+      author: runContext?.agentId ?? "agent",
+      metadata: { baseSpecFingerprint: baseFingerprint },
+      // CAS over the revision just read: a concurrent append from a second session is refused rather
+      // than silently interleaved into a body whose parts are now in the wrong order.
+      ...(open ? { expectedRevision: open.revision } : {}),
+    });
+  } catch (error: unknown) {
+    return storeErrorResult(`PROMPT.md staging buffer for ${taskId}`, error, "write");
+  }
+
+  return {
+    content: [{
+      type: "text" as const,
+      text: stage === "start"
+        ? `Staged PROMPT.md part 1 for ${taskId} (${assembledBytes} B). Call fn_task_prompt_write with stage "append" for each remaining part, then stage "commit" to publish. Do not repeat a part.`
+        : `Staged PROMPT.md for ${taskId} (${assembledBytes} B accumulated). Call fn_task_prompt_write with stage "commit" to publish, or stage "append" with the next part.`,
+    }],
+    details: {
+      staged: true,
+      stage,
+      stagedBytes: assembledBytes,
+      stagingCeilingBytes: PROMPT_STAGING_MAX_BYTES,
+    },
+  };
+}
+
 export function createTaskPromptWriteTool(
   store: TaskStore,
   taskId: string,
@@ -3283,7 +3502,15 @@ export function createTaskPromptWriteTool(
     description:
       "Create or replace this task's PROMPT.md with complete plan/spec content. " +
       "Use during fresh triage planning, replanning, or Plan Review repair; provide the complete final PROMPT.md content. " +
-      "One section means one generation: the board builds its step list from the headings a submission leaves visible, so the only place a heading may appear a second time is inside the fenced region that quotes the operator's own request. A submission that repeats a section outside that region is refused and nothing is written.",
+      "One section means one generation: the board builds its step list from the headings a submission leaves visible, so the only place a heading may appear a second time is inside the fenced region that quotes the operator's own request. A submission that repeats a section outside that region is refused and nothing is written. " +
+      /*
+      FNXC:PromptWriteStaging 2026-11-30-07:40 (RUFU-1067):
+      The staged channel has to be discoverable from the tool description, because the alternative the
+      model otherwise reaches for is the one the operator forbade: repeat the identical oversized call
+      (the runtime refuses it again) or shorten the specification to fit (loses approved content). This
+      line is the third option, and it names the shape, not a retry.
+      */
+      "If one call cannot carry the whole document because your own output budget is the limit, do NOT repeat that call and do NOT shorten the specification: send it in parts with stage \"start\", then stage \"append\" per remaining part, then stage \"commit\". The engine assembles the parts and publishes them through this same guarded write.",
     parameters: taskPromptWriteParams,
     execute: async (_id: string, params: Static<typeof taskPromptWriteParams>) => {
       /*
@@ -3295,6 +3522,65 @@ export function createTaskPromptWriteTool(
       */
       const writeTargetRefusal = guardBoundWriteTarget(taskId, params, "fn_task_prompt_write");
       if (writeTargetRefusal) return writeTargetRefusal;
+      /*
+      FNXC:PromptWriteStaging 2026-11-30-07:40 (RUFU-1067):
+      Everything below this line is the SINGLE publication path, and `stage` only decides where the body
+      came from. `start`/`append` accumulate and return before any guard runs (they publish nothing), so
+      they cannot half-publish; `commit` reads the assembled body and then behaves exactly like a
+      single-call write of those bytes — same step-heading parse, same reset fence, same
+      `requireExecutableSteps` / `requireValidPlanPremises` ladder re-run behind the fence, same
+      `updateTaskUnlocked` under the planning lifecycle lock, same spec-drift reconcile, same
+      `mirrorPlanToProjectDb`, same `getTask` read-back. No guard is skipped for a staged body, because a
+      guard skipped for the staged path is a guard the biggest documents never meet.
+
+      The drift check runs BEFORE anything is read from the buffer into the publish path: publishing an
+      assembled body over a spec that moved while the parts were arriving would silently retire a newer
+      approved plan, which is the exact harm RUFU-534 and RUFU-536 were built to stop.
+      */
+      let content = params.content;
+      let stagedCommit: Awaited<ReturnType<typeof readPromptStagingBuffer>> = null;
+      if (params.stage === "start" || params.stage === "append") {
+        return stagePromptWriteBody(store, taskId, params.stage, content, runContext);
+      }
+      if (params.stage === "commit") {
+        stagedCommit = await readPromptStagingBuffer(store, taskId);
+        if (!stagedCommit) {
+          return planPromptWriteRefusalResult(
+            taskId,
+            "staged-append-without-buffer",
+            "no staging buffer is open on this card, so there is nothing to commit",
+          );
+        }
+        let durablePrompt = "";
+        try {
+          const durableRow = await store.getTask(taskId);
+          durablePrompt = (durableRow as { prompt?: string | null } | null)?.prompt ?? "";
+        } catch {
+          durablePrompt = "";
+        }
+        if (computeSpecFingerprint(durablePrompt) !== stagedCommit.baseFingerprint) {
+          await clearPromptStagingBuffer(store, taskId);
+          return planPromptWriteRefusalResult(
+            taskId,
+            "staged-base-drifted",
+            `the durable PROMPT.md no longer matches the bytes stage "start" measured (staged ${stagedCommit.body.length} B)`,
+          );
+        }
+        content = stagedCommit.body;
+      }
+      if (typeof content !== "string") {
+        return planPromptWriteRefusalResult(
+          taskId,
+          "content-required",
+          params.stage
+            ? `stage "${params.stage}" needs \`content\` unless it is "commit"`
+            : "a single-call PROMPT.md write requires the complete document in `content`",
+        );
+      }
+      /** Buffer teardown for the terminal outcomes of a `commit`; a no-op on every other path. */
+      const clearStagedCommitBuffer = async (): Promise<void> => {
+        if (stagedCommit) await clearPromptStagingBuffer(store, taskId);
+      };
       /*
       FNXC:AgentTextCharset 2026-11-04-12:08 (RUFU-307):
       This is the ONE guarded surface that SAVES instead of refusing, and the reason is a lifecycle trap,
@@ -3309,7 +3595,7 @@ export function createTaskPromptWriteTool(
       one bounded audit row. The plan author sees exactly which lines to rewrite on the next revision, and
       the event makes the retained text queryable instead of silent. Never the raw characters in the row.
       */
-      const promptCharsetFindings = fusionCore.findDisallowedAgentTextChars(params.content);
+      const promptCharsetFindings = fusionCore.findDisallowedAgentTextChars(content);
       /*
       FNXC:RepositoryScope 2026-08-21-00:58:
       updateTask's authoritative prompt path owns the planning lifecycle lock. Do not wrap this
@@ -3322,7 +3608,7 @@ export function createTaskPromptWriteTool(
         // FNXC:PlanPromptWriteRefusal 2026-10-14-10:04 (RUFU-651): that refusal is the writer's
         // verdict on submitted content, so it must not reach the caller as a store outage.
         try {
-          fusionCore.parseStepHeadings(params.content);
+          fusionCore.parseStepHeadings(content);
         } catch (validationError: unknown) {
           throw new PlanPromptWriteRefusalError(
             "invalid-step-headings",
@@ -3365,8 +3651,8 @@ export function createTaskPromptWriteTool(
         reason drift apart.
         */
         const requireExecutableSteps = async (): Promise<void> => {
-          if (await submissionRequiresExecutableSteps(store, taskId, params.content)) {
-            const receivedBytes = Buffer.byteLength(params.content, "utf8");
+          if (await submissionRequiresExecutableSteps(store, taskId, content)) {
+            const receivedBytes = Buffer.byteLength(content, "utf8");
             await recordPlanWriteRefusalNotice(store, taskId, {
               action: `Plan write refused: no executable steps (receivedBytes=${receivedBytes}, parsedStepCount=0)`,
               dedupeKey: `plan-prompt-write-refused:${taskId}:missing-implementation-steps:${receivedBytes}`,
@@ -3386,7 +3672,7 @@ export function createTaskPromptWriteTool(
         `PLAN_PROMPT_WRITE_REFUSAL_GUIDANCE`.
         */
         const requireValidPlanPremises = async (): Promise<void> => {
-          const premiseFinding = await submissionHasUnparseablePlanPremises(store, taskId, params.content);
+          const premiseFinding = await submissionHasUnparseablePlanPremises(store, taskId, content);
           if (!premiseFinding) return;
           await recordPlanWriteRefusalNotice(store, taskId, {
             action: `Plan write refused: unparseable ## Plan Premises (${premiseFinding.reason}): ${premiseFinding.detail}`,
@@ -3400,7 +3686,7 @@ export function createTaskPromptWriteTool(
         await requireExecutableSteps();
         await requireValidPlanPremises();
         // Workspace membership is derived from workspace.json at task start; PROMPT.md is plan-only.
-        const promptUpdate = { prompt: params.content };
+        const promptUpdate = { prompt: content };
         if (canPersist) {
           /*
           FNXC:TaskReset 2026-08-22-18:07:
@@ -3426,7 +3712,7 @@ export function createTaskPromptWriteTool(
               });
             }
             /* FNXC:TaskReset 2026-08-22-18:15: Reset clears agent-authored plan documents under this lifecycle lock. */
-            await mirrorPlanToProjectDb(store, taskId, params.content, {
+            await mirrorPlanToProjectDb(store, taskId, content, {
               author: runContext?.agentId ?? "agent",
             });
           });
@@ -3449,7 +3735,7 @@ export function createTaskPromptWriteTool(
             "authoritative PROMPT.md read-back did not match the requested content; persistence could not be verified",
           );
         }
-        if (persisted?.prompt !== params.content) {
+        if (persisted?.prompt !== content) {
           throw new PlanPromptWriteRefusalError(
             "prompt-read-back-mismatch",
             "authoritative PROMPT.md read-back did not match the requested content; persistence could not be verified",
@@ -3463,7 +3749,7 @@ export function createTaskPromptWriteTool(
         the document and then observing a stale mirror recreated after its transaction commits.
         */
         if (!canPersist) {
-          await mirrorPlanToProjectDb(store, taskId, params.content, {
+          await mirrorPlanToProjectDb(store, taskId, content, {
             author: runContext?.agentId ?? "agent",
           });
         }
@@ -3489,6 +3775,7 @@ export function createTaskPromptWriteTool(
               persisted: true,
             },
           });
+          await clearStagedCommitBuffer();
           return {
             content: [{
               type: "text" as const,
@@ -3500,14 +3787,25 @@ export function createTaskPromptWriteTool(
             },
           };
         }
+        await clearStagedCommitBuffer();
         return {
           content: [{ type: "text" as const, text: `Updated PROMPT.md for ${taskId}.` }],
           details: {},
         };
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       } catch (err: any) {
+        /*
+        FNXC:PromptWriteStaging 2026-11-30-07:40 (RUFU-1067):
+        A REFUSAL consumes the buffer; an OUTAGE does not. The distinction is the RUFU-651 rule applied to
+        this channel: a refusal will answer the same way forever, so leaving the buffer open invites a
+        retry over a base that has since drifted, while a store that was unreachable may well be reachable
+        on the next call and `commit` re-checks its staged base fingerprint before publishing anything.
+        Forcing a planner to re-emit 60 KB because one INSERT timed out is the failure this card exists to
+        remove, so the assembled body survives exactly the case where retrying can succeed.
+        */
         if (err instanceof PlanPromptWriteRefusalError) {
           onWriteRefused?.({ reason: err.reason, detail: err.message });
+          await clearStagedCommitBuffer();
           /*
           FNXC:PlanArtifactIntegrity 2026-11-13-02:36 (RUFU-693): the stepless-plan refusal carries the
           two counts that make a future instance classifiable without a re-run. Bytes of content the tool
@@ -3518,7 +3816,7 @@ export function createTaskPromptWriteTool(
             err.reason,
             err.message,
             err.reason === "missing-implementation-steps"
-              ? { receivedBytes: Buffer.byteLength(params.content, "utf8"), parsedStepCount: 0 }
+              ? { receivedBytes: Buffer.byteLength(content, "utf8"), parsedStepCount: 0 }
               : undefined,
           );
         }
@@ -3532,6 +3830,7 @@ export function createTaskPromptWriteTool(
         */
         if (isDuplicatedPromptSectionError(err)) {
           onWriteRefused?.({ reason: "duplicated-prompt-section", detail: err.message });
+          await clearStagedCommitBuffer();
           return planPromptWriteRefusalResult(taskId, "duplicated-prompt-section", err.message);
         }
         /*
@@ -3544,6 +3843,7 @@ export function createTaskPromptWriteTool(
         */
         if (isPromptDocumentUnpublishableError(err) && err.kind === "plan-premises-unparseable") {
           onWriteRefused?.({ reason: "invalid-plan-premises", detail: err.message });
+          await clearStagedCommitBuffer();
           return planPromptWriteRefusalResult(taskId, "invalid-plan-premises", err.message);
         }
         /*
@@ -3576,6 +3876,7 @@ export function createTaskPromptWriteTool(
           }
           const detail = `${err.message} Largest durable copy: ${pointer}.`;
           onWriteRefused?.({ reason: "prompt-shrink-rejected", detail });
+          await clearStagedCommitBuffer();
           return planPromptWriteRefusalResult(taskId, "prompt-shrink-rejected", detail);
         }
         return storeErrorResult(`PROMPT.md plan mirror for ${taskId}`, err);
