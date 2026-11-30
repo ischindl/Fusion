@@ -77,6 +77,8 @@ export type StrandedReviewerRunNoActionMetadata = {
   floorMs: number;
   limit: number;
   outcome: StrandedReviewerRunNoActionOutcome;
+  /** Present whenever the lane is known; an absent key means unscoped, never a guessed id. */
+  projectId?: string;
 };
 
 export function strandedReviewerRunNoActionMetadata(input: {
@@ -87,6 +89,7 @@ export function strandedReviewerRunNoActionMetadata(input: {
   candidateCount: number | null;
   floorMs: number;
   limit: number;
+  projectId?: string | null;
 }): StrandedReviewerRunNoActionMetadata {
   return {
     scannedCount: input.scannedCount,
@@ -94,12 +97,30 @@ export function strandedReviewerRunNoActionMetadata(input: {
     floorMs: input.floorMs,
     limit: input.limit,
     outcome: input.outcome,
+    // An id, permitted by the family's metadata contract; never a project name, path, or card prose.
+    ...(input.projectId ? { projectId: input.projectId } : {}),
   };
 }
 
-/** Window-bucketed episode key: the outcome is part of the identity, so a CHANGED cause is new information. */
-export function strandedReviewerRunNoActionKey(outcome: StrandedReviewerRunNoActionOutcome, now: number): string {
-  return `${STRANDED_REVIEWER_RUN_SWEEP_NAME}:no-action:${outcome}:${Math.floor(now / WEDGE_RENOTIFY_COOLDOWN_MS)}`;
+/*
+FNXC:ReviewLaneDispatch 2026-11-30-03:10 (stranded-reap-noaction):
+The project is part of the episode identity, because the sweep is PER PROJECT and this host serves 28 of them.
+Measured the first hour after this row shipped: the journal printed `scanned=9` and `scanned=2` in different
+passes, which are exactly the live-slot populations of two other projects, while RunFusion's own 6 rows were
+never reported at all — the first project to state `no-candidates` claimed the (outcome, window) bucket and
+silenced every later project for six hours. A bound whose key omits the subject is not a bound on that subject:
+it is a global mute that happens to be filed under one project's counts, and it makes the very question this
+row exists to answer ("did it look at MY lane?") unanswerable on exactly the multi-project host that needs it.
+*/
+/** Window-bucketed episode key: project and outcome are both part of the identity, so a changed cause or a
+ * different lane is new information rather than a duplicate. */
+export function strandedReviewerRunNoActionKey(
+  outcome: StrandedReviewerRunNoActionOutcome,
+  now: number,
+  projectId?: string | null,
+): string {
+  return `${STRANDED_REVIEWER_RUN_SWEEP_NAME}:no-action:${projectId ?? "unscoped"}:${outcome}`
+    + `:${Math.floor(now / WEDGE_RENOTIFY_COOLDOWN_MS)}`;
 }
 
 export interface StrandedReviewerRunPassReport {
@@ -107,6 +128,8 @@ export interface StrandedReviewerRunPassReport {
   /** The manager's in-process memo, held on the instance so the bound survives across passes. */
   memo: Map<string, number>;
   outcome: StrandedReviewerRunNoActionOutcome;
+  /** Which lane this pass looked at; the dedupe is per project, see the key's FNXC note. */
+  projectId?: string | null;
   scannedCount: number | null;
   candidateCount: number | null;
   floorMs: number;
@@ -124,7 +147,11 @@ export async function reportStrandedReviewerRunPassNoAction(
   report: StrandedReviewerRunPassReport,
 ): Promise<boolean> {
   const now = report.now ?? Date.now();
-  if (!claimSweepFailureEpisode(report.memo, strandedReviewerRunNoActionKey(report.outcome, now), now)) {
+  if (!claimSweepFailureEpisode(
+    report.memo,
+    strandedReviewerRunNoActionKey(report.outcome, now, report.projectId),
+    now,
+  )) {
     return false;
   }
   await emitBoundedRunAudit(report.store, {

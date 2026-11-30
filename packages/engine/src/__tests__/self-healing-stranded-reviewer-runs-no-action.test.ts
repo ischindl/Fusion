@@ -71,8 +71,11 @@ function task(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function storeFor(options: { task?: ReturnType<typeof task> | null; settings?: Record<string, unknown> } = {}) {
+function storeFor(options: { task?: ReturnType<typeof task> | null; settings?: Record<string, unknown>; projectId?: string | null } = {}) {
   const store: any = Object.assign(new EventEmitter(), {
+    // The sweep reads its lane through the same accessor task-lifecycle retention uses. The fake must answer,
+    // or the project axis of the dedupe key would be asserted against a lane the pass never saw.
+    getAsyncLayer: vi.fn(() => (options.projectId === null ? null : { projectId: options.projectId ?? "proj-test" })),
     getSettings: vi.fn().mockResolvedValue(options.settings ?? { globalPause: false, enginePaused: false }),
     getTask: vi.fn().mockResolvedValue(options.task === undefined ? task() : options.task),
     logEntry: vi.fn().mockResolvedValue(undefined),
@@ -117,6 +120,8 @@ describe("reconcileStrandedReviewerRuns reports the passes that examined nothing
     });
     expect(rows[0].taskId).toBeUndefined();
     expect(rows[0].metadata).toEqual({
+      // A count without a lane is not attributable on the 28-project host this row ships into.
+      projectId: "proj-test",
       scannedCount: 0,
       candidateCount: 0,
       floorMs: REVIEWER_RUN_LIVENESS_FLOOR_MS,
@@ -197,10 +202,24 @@ describe("reconcileStrandedReviewerRuns reports the passes that examined nothing
 
   it("re-announces an unchanged verdict once the window rolls, and treats a changed cause as new", () => {
     const window = WEDGE_RENOTIFY_COOLDOWN_MS;
-    const first = strandedReviewerRunNoActionKey("no-candidates", 0);
-    expect(strandedReviewerRunNoActionKey("no-candidates", window - 1)).toBe(first);
-    expect(strandedReviewerRunNoActionKey("no-candidates", window)).not.toBe(first);
-    expect(strandedReviewerRunNoActionKey("scan-failed", 0)).not.toBe(first);
+    const first = strandedReviewerRunNoActionKey("no-candidates", 0, "proj-a");
+    expect(strandedReviewerRunNoActionKey("no-candidates", window - 1, "proj-a")).toBe(first);
+    expect(strandedReviewerRunNoActionKey("no-candidates", window, "proj-a")).not.toBe(first);
+    expect(strandedReviewerRunNoActionKey("scan-failed", 0, "proj-a")).not.toBe(first);
+  });
+
+  /*
+  FNXC:ReviewLaneDispatch 2026-11-30-03:10 (stranded-reap-noaction): the discriminating assertion for the
+  defect shipped in the previous commit. The sweep is PER PROJECT, and on a 28-project host the first lane to
+  state `no-candidates` claimed the shared bucket and muted every other lane for six hours — measured as
+  `scanned=9` / `scanned=2` journal passes matching OTHER projects' live-slot counts while RunFusion's own 6
+  rows were never reported. Two projects stating the same verdict in the same window must be two rows.
+  */
+  it("gives every project its own verdict in the same window, because the sweep runs per project", () => {
+    const first = strandedReviewerRunNoActionKey("no-candidates", 0, "proj-a");
+    expect(strandedReviewerRunNoActionKey("no-candidates", 0, "proj-b")).not.toBe(first);
+    // An unscoped pass is its own lane too, and must not collide with a named one.
+    expect(strandedReviewerRunNoActionKey("no-candidates", 0, null)).not.toBe(first);
   });
 
   it("logs the pass at info level even when it acted on nothing, so journalctl answers 'did it look?'", async () => {

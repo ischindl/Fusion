@@ -18229,6 +18229,12 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     */
     let scannedCount: number | null = null;
     let candidateCount: number | null = null;
+    /*
+    FNXC:ReviewLaneDispatch 2026-11-30-03:10 (stranded-reap-noaction): the lane this pass looked at is part of
+    the report, not a garnish — see the key's note for the measured six-hour mute its absence caused. Read the
+    same single accessor task-lifecycle retention uses, so the sweep cannot invent a second project identity.
+    */
+    const laneProjectId = this.store.getAsyncLayer?.()?.projectId ?? null;
     const reportPass = async (
       outcome: StrandedReviewerRunNoActionOutcome,
     ): Promise<void> => {
@@ -18236,6 +18242,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         store: this.store,
         memo: this.strandedReviewerRunPassAuditMemo,
         outcome,
+        projectId: laneProjectId,
         scannedCount,
         candidateCount,
         floorMs: REVIEWER_RUN_LIVENESS_FLOOR_MS,
@@ -18244,7 +18251,8 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     };
     const logPass = (suffix?: string): void => {
       log.log(
-        `${STRANDED_REVIEWER_RUN_SWEEP_NAME}: pass looked — scanned=${scannedCount ?? "unscanned"}`
+        `${STRANDED_REVIEWER_RUN_SWEEP_NAME}: pass looked — project=${laneProjectId ?? "unscoped"}`
+          + ` scanned=${scannedCount ?? "unscanned"}`
           + ` candidates=${candidateCount ?? "unscanned"} closed=${closed}`
           + ` floorMs=${REVIEWER_RUN_LIVENESS_FLOOR_MS} limit=${STRANDED_REVIEWER_RUN_SCAN_LIMIT}`
           + (suffix ? ` outcome=${suffix}` : ""),

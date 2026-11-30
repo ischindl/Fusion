@@ -621,7 +621,12 @@ sweep's steady healthy state and recurs on every maintenance pass (381 in the me
 pass would be 381 rows a day reporting nothing that happened, so the row is claimed once per
 `(outcome, WEDGE_RENOTIFY_COOLDOWN_MS window)` through the same prune-then-check helper RUFU-898's
 `sweep-failure-audit` uses — at most four rows a day per cause, with the bucket inside the key so a rolling
-window re-announces and a changed `outcome` is immediate news. The memo is in-process, so the engine restart
+window re-announces and a changed `outcome` is immediate news. **The project is part of that identity too.**
+The sweep is per project and the measured host serves 28 of them; the first shipped key omitted the lane, so
+the first project to state `no-candidates` claimed the shared bucket and muted every later project for six
+hours — visible only as journal passes whose `scanned=9` / `scanned=2` counts matched OTHER projects'
+live-slot populations while the project being asked about never got a row. A bound that omits its subject is
+not a bound on that subject, it is a global mute filed under one project's counts. The memo is in-process, so the engine restart
 that produced this measurement re-announces on the first pass after boot. Zero rows still means the sweep did
 not run. The per-pass info log (`[self-healing] reconcile-stranded-reviewer-runs: pass looked — scanned=…
 candidates=… closed=… floorMs=… limit=…`) is deliberately NOT bounded, because it is the `journalctl` heartbeat
