@@ -38,6 +38,7 @@ import {
   optionalStepRevisionLogOutcome,
   REVIEW_DISPATCH_BUDGET_KEY,
 } from "../executor/optional-step-revision.js";
+import { heartbeatWakeDeclinedBeforeSession } from "../agents/heartbeat-session-decline.js";
 import {
   clearReviewDispatchDeclineSignature,
   recordReviewDispatchDecline,
@@ -1097,11 +1098,15 @@ export class ReviewDispatchSweep {
   them, and every re-dispatch spent another unit of `maxAttempts` on a review nobody was asked to perform.
 
   The proof is the identity the wake hands back — see `reviewerWakeStartedSessionFor`. The rule is deliberately
-  about IDENTITY and not about completion: a wake that returns a run bound to this card opened a session for it,
-  even if that session then skipped the work (the budget and pause arms return their own run, already bound), so
-  this pass leaves the row to `reconcile-stranded-reviewer-runs`, which owns the proof of death. Closing an
+  about IDENTITY and not about completion: a wake that returns a run bound to this card and recorded nothing about
+  closing its own run early is left to `reconcile-stranded-reviewer-runs`, which owns the proof of death. Closing an
   attempt whose session ran is a different decision from the one below, and the one this card was filed for is
   the attempt that was never answered at all.
+
+  FNXC:ReviewDispatchSessionDecline 2026-11-30-06:01 (review-budget-waste): this paragraph originally claimed that
+  a run bound to this card PROVED a session, naming "the budget and pause arms" as cases to tolerate. That claim was
+  the defect: those arms bind the card from the sweep's own `contextSnapshot` stamp and then close the run before
+  any session exists, so identity could not distinguish them. The named-decline gate below is what replaces it.
 
   Doing it here rather than waiting for that sweep is what makes the fix worth anything: its floor is
   `REVIEWER_RUN_LIVENESS_FLOOR_MS` and the lease is armed to the same length, so a session-less attempt costs the
@@ -1116,7 +1121,57 @@ export class ReviewDispatchSweep {
     reviewerAgentId: string,
     wake: AgentHeartbeatRun | null | undefined,
   ): Promise<void> {
-    if (reviewerWakeStartedSessionFor(wake, taskId)) return;
+    /*
+    FNXC:ReviewDispatchSessionDecline 2026-11-30-06:01 (review-budget-waste):
+    Identity alone was NOT the proof, and the row that proves it is the one this sweep stamped itself.
+    `dispatch()` passes `contextSnapshot` into the wake, `runContextSnapshot` adds `taskId` to it, and `startRun`
+    persists that snapshot on the run it creates — so EVERY run this dispatch opens carries
+    `contextSnapshot.taskId === taskId` from the instant it exists, before any session and whatever happens after.
+    `agent-heartbeat.ts` has twelve arms that close their own run BEFORE the provider session is constructed (the
+    reviewer does not hold the card's checkout, the lane is over budget, a global pause landed, the worktree
+    acquisition parked, …) and each returns `getRunDetail(...)` for that just-opened run. `reviewerWakeStartedSessionFor`
+    therefore answers "a session started" for a wake that never started one: the attempt row stays `running`, holds
+    the live slot, and holds one unit of `unfinishedAttempts` for its whole 30-minute lease window. Measured on
+    RunFusion `proj_9326d74a133b421a` 2026-11-30: nine cards sat `in-review` with status null and no `error` while
+    the journal repeated `parked: <id> (attempts=66) — no reviewer work dispatched`; EVERY `failed` row on those
+    cards was already closed `engine-lost:` (budget-exempt), and the entire charge was 3-4 rows per card still
+    `status='running'` with `claim_run_id` set, a future `lease_expires_at`, and zero `agent_task_sessions` rows —
+    attempts with nothing behind them, which `maxAttempts=3` parks permanently once the card's one bounded budget
+    revival is spent.
+
+    So the second question is the wake's own named refusal: see `heartbeatWakeDeclinedBeforeSession`, whose closed
+    list is written by the very arms that produce it. It is asked only after the identity matched, because a run
+    bound to a DIFFERENT card is already explained by the branch below. Null means "this wake did not prove the
+    absence of a session" and the row is left exactly as it was: a still-`active` run, a run that recorded no
+    `reason`, or a run that ended for anything outside that named list (a model-unavailable throw after a session
+    had run, a superseded wake whose other owner may be mid-review) is never judged here.
+    `reconcile-stranded-reviewer-runs` keeps the proof of death and `isReviewerRunLeaseDefended` is untouched — this
+    close reaches ONLY the row the current pass opened, never a row defended by a lease this process did not write.
+
+    `engine-lost:` is the honest family, not a discount: the attempt was never judged by a reviewer, because no
+    reviewer ever received the card. `dispatch-failed:` stays reserved for a wake that reached the point of
+    launching and threw — the class that legitimately spends the budget (RUFU-559, RUFU-381's counting polarity).
+    */
+    if (reviewerWakeStartedSessionFor(wake, taskId)) {
+      const declinedBeforeSession = heartbeatWakeDeclinedBeforeSession(wake);
+      if (declinedBeforeSession === null) return;
+      try {
+        await this.closeUnfinishedRun(
+          taskId,
+          runId,
+          reviewerAgentId,
+          `${REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX} no reviewer session opened behind the attempt `
+            + `(the wake closed its own run before a session: ${declinedBeforeSession})`,
+        );
+      } catch (closeError) {
+        log.error(
+          `Review run ${runId} for ${taskId} could not be closed after a pre-session wake decline: ${
+            closeError instanceof Error ? closeError.message : String(closeError)
+          }`,
+        );
+      }
+      return;
+    }
     const boundTo = wake?.taskId ?? wake?.contextSnapshot?.taskId ?? null;
     const detail = wake
       ? `run ${wake.id} is bound to ${boundTo ?? "no card"}`

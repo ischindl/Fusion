@@ -105,6 +105,7 @@ reimplemented here; the seam stays the single place review-lane candidacy is dec
 */
 import { heartbeatReviewVerdictGateOpens } from "./review/record-review-verdict.js";
 import { AgentLogger } from "./agents/agent-logger.js";
+import { HEARTBEAT_PRE_SESSION_DECLINE_REASONS } from "./agents/heartbeat-session-decline.js";
 import { isTaskPlanningOrExecutionLive } from "./agents/planning-execution-liveness.js";
 /*
 FNXC:ReviewerWakeCandidacy 2026-10-19-12:40 (RUFU-369):
@@ -4368,7 +4369,7 @@ export class HeartbeatMonitor {
             heartbeatLog.debug(`Agent ${agentId} budget exhausted — heartbeat skipped`);
             await this.completeRun(agentId, run.id, {
               status: "completed",
-              resultJson: { reason: "budget_exhausted", budgetStatus },
+              resultJson: { reason: HEARTBEAT_PRE_SESSION_DECLINE_REASONS.budgetExhausted, budgetStatus },
               skipStateTransition: true,
             });
             return (await this.store.getRunDetail(agentId, run.id))!;
@@ -4397,7 +4398,7 @@ export class HeartbeatMonitor {
             heartbeatLog.debug(`Agent ${agentId} heartbeat skipped — global pause active (source=${source})`);
             await this.completeRun(agentId, run.id, {
               status: "completed",
-              resultJson: { reason: "global_pause", source },
+              resultJson: { reason: HEARTBEAT_PRE_SESSION_DECLINE_REASONS.globalPause, source },
               skipStateTransition: true,
             });
             return (await this.store.getRunDetail(agentId, run.id))!;
@@ -4470,7 +4471,7 @@ export class HeartbeatMonitor {
             await this.completeRun(agentId, run.id, {
               status: "completed",
               resultJson: {
-                reason: "throttle-cooldown",
+                reason: HEARTBEAT_PRE_SESSION_DECLINE_REASONS.throttleCooldown,
                 source,
                 cooldownUntilAt: throttleCooldown.cooldownUntilAt,
                 throttleStreak: throttleCooldown.throttleStreak,
@@ -4585,7 +4586,7 @@ export class HeartbeatMonitor {
             }
             await this.completeRun(agentId, run.id, {
               status: "completed",
-              resultJson: { reason: "invalid_state", state: agent.state, recoveryEligible: false },
+              resultJson: { reason: HEARTBEAT_PRE_SESSION_DECLINE_REASONS.invalidState, state: agent.state, recoveryEligible: false },
               skipStateTransition: true,
             });
             return (await this.store.getRunDetail(agentId, run.id))!;
@@ -4994,7 +4995,7 @@ export class HeartbeatMonitor {
             heartbeatLog.log(`Agent ${agentId} has no task assignment — graceful exit`);
             await this.completeRun(agentId, run.id, {
               status: "completed",
-              resultJson: { reason: "no_assignment" },
+              resultJson: { reason: HEARTBEAT_PRE_SESSION_DECLINE_REASONS.noAssignment },
             });
             return (await this.store.getRunDetail(agentId, run.id))!;
           }
@@ -5018,7 +5019,7 @@ export class HeartbeatMonitor {
             heartbeatLog.log(`Agent ${agentId} state is "${agent.state}" — graceful exit`);
             await this.completeRun(agentId, run.id, {
               status: "completed",
-              resultJson: { reason: "invalid_state", state: agent.state },
+              resultJson: { reason: HEARTBEAT_PRE_SESSION_DECLINE_REASONS.invalidState, state: agent.state },
               skipStateTransition: true,
             });
             return (await this.store.getRunDetail(agentId, run.id))!;
@@ -5036,7 +5037,7 @@ export class HeartbeatMonitor {
             heartbeatLog.warn(`Task ${resolvedTaskId} fetch failed: ${taskDetailErr instanceof Error ? taskDetailErr.message : String(taskDetailErr)} — graceful exit`);
             await this.completeRun(agentId, run.id, {
               status: "completed",
-              resultJson: { reason: "task_not_found", taskId: resolvedTaskId },
+              resultJson: { reason: HEARTBEAT_PRE_SESSION_DECLINE_REASONS.taskNotFound, taskId: resolvedTaskId },
             });
             return (await this.store.getRunDetail(agentId, run.id))!;
           }
@@ -5061,7 +5062,7 @@ export class HeartbeatMonitor {
               if (!canRunNoTaskHeartbeat) {
                 await this.completeRun(agentId, run.id, {
                   status: "completed",
-                  resultJson: { reason: "no_assignment" },
+                  resultJson: { reason: HEARTBEAT_PRE_SESSION_DECLINE_REASONS.noAssignment },
                 });
                 return (await this.store.getRunDetail(agentId, run.id))!;
               }
@@ -5071,7 +5072,7 @@ export class HeartbeatMonitor {
               );
               await this.completeRun(agentId, run.id, {
                 status: "completed",
-                resultJson: { reason: "terminal_task", taskId: resolvedTaskId, column: taskDetail.column },
+                resultJson: { reason: HEARTBEAT_PRE_SESSION_DECLINE_REASONS.terminalTask, taskId: resolvedTaskId, column: taskDetail.column },
               });
               return (await this.store.getRunDetail(agentId, run.id))!;
             }
@@ -5085,7 +5086,7 @@ export class HeartbeatMonitor {
               heartbeatLog.warn(`Task ${resolvedTaskId} lost detail after terminal-assignment handling — graceful exit`);
               await this.completeRun(agentId, run.id, {
                 status: "completed",
-                resultJson: { reason: "task_not_found", taskId: resolvedTaskId },
+                resultJson: { reason: HEARTBEAT_PRE_SESSION_DECLINE_REASONS.taskNotFound, taskId: resolvedTaskId },
               });
               return (await this.store.getRunDetail(agentId, run.id))!;
             }
@@ -5101,7 +5102,7 @@ export class HeartbeatMonitor {
               await this.completeRun(agentId, run.id, {
                 status: "completed",
                 resultJson: {
-                  reason: "checkout_conflict",
+                  reason: HEARTBEAT_PRE_SESSION_DECLINE_REASONS.checkoutConflict,
                   taskId: resolvedTaskId,
                   checkedOutBy: liveTaskDetail.checkedOutBy,
                 },
@@ -5962,7 +5963,7 @@ export class HeartbeatMonitor {
               }
               await this.completeRun(agentId, run.id, {
                 status: "completed",
-                resultJson: { reason: "worktree_base_refresh_blocked", refreshKind, detail },
+                resultJson: { reason: HEARTBEAT_PRE_SESSION_DECLINE_REASONS.worktreeBaseRefreshBlocked, refreshKind, detail },
                 stderrExcerpt: detail,
                 skipStateTransition: true,
               });
@@ -5998,7 +5999,7 @@ export class HeartbeatMonitor {
               }
               await this.completeRun(agentId, run.id, {
                 status: "completed",
-                resultJson: { reason: "task_base_diverged", detail },
+                resultJson: { reason: HEARTBEAT_PRE_SESSION_DECLINE_REASONS.taskBaseDiverged, detail },
                 stderrExcerpt: detail,
                 skipStateTransition: true,
               });
@@ -6062,7 +6063,7 @@ export class HeartbeatMonitor {
               await this.completeRun(agentId, run.id, {
                 status: "completed",
                 resultJson: {
-                  reason: "overlap_acquisition_parked",
+                  reason: HEARTBEAT_PRE_SESSION_DECLINE_REASONS.overlapAcquisitionParked,
                   detail,
                   missingEvidence: worktreeErr.artifacts.missingEvidence,
                   blockerTaskIds: worktreeErr.artifacts.blockerTaskIds,
@@ -6118,7 +6119,7 @@ export class HeartbeatMonitor {
                   await this.completeRun(agentId, run.id, {
                     status: "completed",
                     resultJson: {
-                      reason: "overlap_acquisition_parked",
+                      reason: HEARTBEAT_PRE_SESSION_DECLINE_REASONS.overlapAcquisitionParked,
                       detail,
                       holdWrite: capHoldWrite,
                       holdSource: "cap-composed",
@@ -6162,7 +6163,7 @@ export class HeartbeatMonitor {
             }
             await this.completeRun(agentId, run.id, {
               status: "completed",
-              resultJson: { reason: "worktree_acquisition_failed", detail, attempt: attemptsSoFar, retryCapExhausted, overlapWait: overlapWaitBeforeCap },
+              resultJson: { reason: HEARTBEAT_PRE_SESSION_DECLINE_REASONS.worktreeAcquisitionFailed, detail, attempt: attemptsSoFar, retryCapExhausted, overlapWait: overlapWaitBeforeCap },
               stderrExcerpt: detail,
               skipStateTransition: true,
             });
