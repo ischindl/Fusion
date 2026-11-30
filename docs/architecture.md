@@ -450,6 +450,25 @@ class in its `code`, plus the reviewer-run refusal witness) and mutates nothing:
 no strike, no durable unbind. The verdict/exclusion predicates live in
 `packages/core/src/workflows/review-verdict-state.ts` so this seam and the review dispatch sweep cannot drift apart.
 
+**The parity extends to the merge authority, not just between the two review lanes (RUFU-872).** Sharing one core
+predicate made the wake and the dispatch sweep agree with each other, and that is what RUFU-369 was for; it could
+not make either of them agree with the merge door, because that predicate is deliberately structural — core owns no
+`TaskStore`, no git, and no content descriptor, so the store-attested stale-callback waiver the door has accepted
+since 2026-10-01 is invisible to it. The resulting asymmetry made a card the door was willing to release a permanent
+review candidate, and after U10 a waived `code-review` gate has no surface left on which to record the verdict the
+lane was waiting for, so the wake and the sweep re-found each other's dispatch indefinitely (RUFU-281, RUFU-343).
+The parity is therefore carried by a question, not by a restated rule:
+`packages/engine/src/workflows/review-gate-parity.ts` is a CONSUMER of the merge authority — it assembles the same
+admission context `resolvePreMergeAdmissionDecision` assembles, calls `hasValidStaleReviewCallbackWaiver` against
+the store's receipt rows, and takes only the `approved` that `evaluatePreMergeApprovals` returns for `code-review`
+over the descriptor captured from current content. A second copy of the receipt or fingerprint comparison in the
+review lane is the halves-disagreeing defect this removes, which is why that file contains neither, and why it
+always passes `mergeContent`: `evaluateStep` answers `approved` when handed no descriptor, and that is the different
+question RUFU-384 names. Fail-closed is the only direction: an unaskable question resolves to "not satisfied" and
+leaves the card findable, the RUFU-475 unprovable-input class stays a candidate by construction with no deadline,
+retry cap, or budget attached to it, and the git-backed capture runs only for a card whose live row claims a waiver
+(one boolean in core otherwise) and is memoized to once per card per pass.
+
 ## 1) Overview
 
 Fusion is an AI-orchestrated task board. It takes tasks through a structured lifecycle (`planning → todo → in-progress → in-review → done`) and automates planning, execution, review, merge, and operational recovery.

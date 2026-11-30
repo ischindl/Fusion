@@ -1,5 +1,6 @@
 import {
   evaluateWakeCapabilityBind,
+  hasCodeReviewWaiverCarrier,
   hasNoCommitReviewExclusion,
   hasRecordedCodeReviewVerdict,
   hasWorkflowRoleCapability,
@@ -8,11 +9,13 @@ import {
 } from "@fusion/core";
 import type {
   Agent,
+  Settings,
   WakeCapabilityBindContext,
   WakePurpose,
   Task,
   TaskStore,
 } from "@fusion/core";
+import { codeReviewWaiverSatisfiesGate } from "../workflows/review-gate-parity.js";
 
 /*
 FNXC:ReviewerWakeCandidacy 2026-10-19-12:40 (RUFU-369):
@@ -84,6 +87,18 @@ export interface WakeReviewCandidacyContext {
   reviewColumns: ReadonlySet<string>;
   /** False when the card's workflow could not be resolved; candidacy is then UNKNOWN, never a decline. */
   resolvable: boolean;
+  /**
+   * The merge authority's OWN verdict that this card's automatic stale-callback waiver satisfies its `code-review`
+   * gate over current content. Absent means "not asked", and not-asked never takes a card out of candidacy: the
+   * step-result carrier field is a claim, and a wake that read that field directly would decline on a forgery.
+   */
+  codeReviewWaiverSatisfied?: boolean;
+}
+
+/** What the waiver question needs beyond the card: the same two inputs the merge pump hands the content capture. */
+export interface WakeReviewCandidacyDeps {
+  workspaceRootDir: string;
+  settings?: Settings;
 }
 
 /**
@@ -93,6 +108,7 @@ export interface WakeReviewCandidacyContext {
 export async function resolveWakeReviewCandidacyContext(
   store: TaskStore,
   task: WakeCandidacyTask,
+  deps?: WakeReviewCandidacyDeps,
 ): Promise<WakeReviewCandidacyContext> {
   const gate = await resolvePreMergeGateForTask(store, task.id, task.enabledWorkflowSteps, task);
   /*
@@ -101,9 +117,24 @@ export async function resolveWakeReviewCandidacyContext(
   on an unknown is the fail-closed direction this seam must never take — the pre-existing wake behavior stays
   authoritative, exactly as the lane-capability revalidation already fails open on an unreadable card row.
   */
+  /*
+  FNXC:ReviewWaiverVerdictParity 2026-11-30-04:04 (RUFU-872):
+  Asked through the same shared consumer the dispatch sweep uses, so the wake and the door give ONE answer about
+  the same card. This is the lane where the parity mattered most: a reviewer wake exists to re-find work the board
+  has stopped noticing, and it was also the lane that kept waking reviewers for a gate the merge door had already
+  accepted. `deps` absent means the caller cannot ask (no root dir, no settings read), which is `false` and not a
+  decline. A card with no waiver carrier pays one boolean, never a git call.
+  */
+  const codeReviewWaiverSatisfied = deps && hasCodeReviewWaiverCarrier(task)
+    // `WakeCandidacyTask` is the narrow Pick this module's pure predicates need; the caller hands the full row,
+    // and only the merge authority's content capture reads the fields the Pick does not name. The settings row is
+    // read here, for a card that CLAIMS a waiver, so an ordinary wake pays no read it did not pay before.
+    ? await codeReviewWaiverSatisfiesGate(store, task as Task, deps.settings ?? await store.getSettings(), { workspaceRootDir: deps.workspaceRootDir })
+    : false;
   return {
     reviewColumns: gate.reviewColumns,
     resolvable: gate.resolution === "selection" || gate.resolution === "no-selection",
+    codeReviewWaiverSatisfied,
   };
 }
 
@@ -141,8 +172,21 @@ export function isReviewWakeCandidate(
   if (!hasReviewableWork(task)) {
     facts.push(`the card declares "No commits expected", so it has no diff to review`);
   }
-  if (hasRecordedCodeReviewVerdict(task)) {
-    facts.push(`a code-review verdict is already recorded`);
+  /*
+  FNXC:ReviewWaiverVerdictParity 2026-11-30-04:04 (RUFU-872):
+  The merge authority's answer, never the row's claim. `codeReviewWaiverSatisfied` arrives only from
+  `resolveWakeReviewCandidacyContext` asking `evaluatePreMergeApprovals` over current content, so a `skipped` row
+  carrying an `automatedStaleCallbackWaiver` block cannot by itself make a reviewer wake decline a card whose
+  review the door has not actually accepted. Post-U10 a waived gate has no surface left on which to record a
+  verdict, so before this the wake and the dispatch sweep re-found each other's dispatch forever on a card the
+  door was already willing to release (RUFU-281, RUFU-343).
+  */
+  if (hasRecordedCodeReviewVerdict(task, context.codeReviewWaiverSatisfied === true)) {
+    facts.push(
+      context.codeReviewWaiverSatisfied === true
+        ? `the merge authority accepts this card's automatic stale-callback waiver as satisfying its code-review gate`
+        : `a code-review verdict is already recorded`,
+    );
   }
 
   return facts.length === 0

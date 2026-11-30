@@ -71,11 +71,34 @@ function reviewResult(status: WorkflowStepResult["status"], supersededAt: string
   };
 }
 
+/*
+FNXC:ReviewWaiverVerdictParity 2026-11-30-04:04 (RUFU-872):
+The carrier exactly as the waiver transaction writes it (no verdict, `skipped`, carrying `priorAttempts` and the
+waiver block). Presence is a CLAIM; every case below still has to say what the merge authority answered, which is
+why the fixture is never enough on its own to make a card non-findable.
+*/
+function waivedReviewResult(patch: Record<string, unknown> = {}): WorkflowStepResult {
+  return {
+    ...reviewResult("skipped"),
+    priorAttempts: [{ workflowStepId: CODE_REVIEW_GROUP_ID, status: "failed", startedAt: ENTERED_AT, completedAt: null }],
+    automatedStaleCallbackWaiver: {
+      receiptId: "receipt-1",
+      policyVersion: "fn-9429-v1",
+      actor: "system:stale-review-callback-waiver",
+      reason: "proven-stale-code-review-callback",
+      issuedAt: ENTERED_AT,
+      priorStatus: "failed",
+      attemptId: `failed:${ENTERED_AT}:`,
+    },
+    ...patch,
+  } as unknown as WorkflowStepResult;
+}
+
 function decide(
   rows: ReviewerRunRow[],
   overrides: Partial<Task> = {},
   activeRun: AgentHeartbeatRun | null = null,
-  extra: { reviewEnteredAt?: number | null } = {},
+  extra: { reviewEnteredAt?: number | null; codeReviewWaiverSatisfied?: boolean } = {},
 ) {
   return classifyReviewCard({
     reviewEnteredAt: extra.reviewEnteredAt ?? null,
@@ -83,6 +106,7 @@ function decide(
     reviewerFound: true,
     rows,
     activeRun,
+    codeReviewWaiverSatisfied: extra.codeReviewWaiverSatisfied,
     now: NOW,
     graceMs: DEFAULT_REVIEW_GRACE_MS,
     startLatencyMs: DEFAULT_REVIEW_START_LATENCY_MS,
@@ -280,6 +304,17 @@ describe("review-lane dispatch sweep classification", () => {
   recorded verdict only when it carries authored evidence; an evidence-free `failed` row (verdict null, no bypass,
   zero completed reviewer runs) is the wedge this sweep exists to rescue and must not hide the card from dispatch
   while the merge gate refuses it for the same reason.
+
+  FNXC:ReviewWaiverVerdictParity 2026-11-30-04:04 (RUFU-872):
+  "for the same reason" was true of THIS shape and was never a general claim, and reading it as one is the premise
+  this card removes. The two authorities do not answer the waiver question alike: since 2026-10-01 the merge door
+  accepts a receipt-verified automatic waiver on a `skipped` row (`hasValidStaleReviewCallbackWaiver`), while the
+  lane's predicate could not see it at all — core owns no store, no git, and no content descriptor. That asymmetry
+  is what made a card the door was willing to release an eternal review candidate (RUFU-281, RUFU-343), and post-U10
+  the waived gate has no surface left on which to record the verdict the lane was waiting for. So the parity is now
+  carried by an explicit `codeReviewWaiverSatisfied` answer from the merge authority, never by a structural field
+  read. An evidence-free `failed` row is unchanged by any of that and stays a candidate, which is what this test
+  still pins.
   */
   it("does not call an evidence-free failed code-review row a recorded verdict", () => {
     const evidenceFreeFailure = reviewResult("failed");
@@ -324,6 +359,74 @@ describe("review-lane dispatch sweep classification", () => {
     const decision = decide([finished("skipped")]);
     expect(decision.bucket).toBe("nothing-reviewable");
     expect(decision.dispatch).toBe(false);
+  });
+
+  /*
+  FNXC:ReviewWaiverVerdictParity 2026-11-30-04:04 (RUFU-872):
+  The symptom this card exists for. Since 2026-10-01 the merge door accepts a proven stale-callback waiver, and
+  since U10 a waived `code-review` gate has no surface left on which to record a verdict — so a card the door is
+  already willing to release used to sit in this classifier forever, being handed reviewer session after reviewer
+  session (RUFU-281, RUFU-343). It now reads as `verdict-recorded`, which is the lane's existing word for "this
+  gate is settled; stop looking for a verdict". RUFU-369 closed the other three skip sites in 2026-11 and missed
+  this fourth, so the drift it was filed against was not closed at this line.
+
+  Skip ORDER is the contract, and these cases pin it: the verdict arm still outranks every ledger signal, so the
+  waived card reports `verdict-recorded` where the same ledger alone would have said `nothing-reviewable`, and a
+  skipped row with NO carrier still reports `nothing-reviewable` rather than being laundered into
+  `verdict-recorded`.
+  */
+  it("reads a merge-accepted waiver as a recorded verdict, not as work the lane still owes", () => {
+    const decision = decide(
+      [finished("approve")],
+      { workflowStepResults: [waivedReviewResult()] },
+      null,
+      { codeReviewWaiverSatisfied: true },
+    );
+    expect(decision.bucket).toBe("verdict-recorded");
+    expect(decision.dispatch).toBe(false);
+  });
+
+  it("keeps a merge-accepted waiver's skip reason honest: `verdict-recorded`, never `nothing-reviewable`", () => {
+    const waived = decide(
+      [finished("skipped")],
+      { workflowStepResults: [waivedReviewResult()] },
+      null,
+      { codeReviewWaiverSatisfied: true },
+    );
+    expect(waived.bucket).toBe("verdict-recorded");
+    // The same ledger with no carrier on the live row keeps its original reason and its original findability.
+    const unwaived = decide([finished("skipped")], { workflowStepResults: [reviewResult("skipped")] });
+    expect(unwaived.bucket).toBe("nothing-reviewable");
+  });
+
+  /*
+  The permission boundary, stated at the call site that could get it wrong: the carrier field is NOT evidence, so
+  a card whose waiver the merge authority has not accepted (an unavailable content capture — RUFU-475's class — a
+  missing or `revoked` receipt, a carrier copied onto a newer attempt) must stay exactly as findable as a card
+  with no waiver at all. Getting this backwards hides real review work behind a field anyone with a row write
+  could set, and every one of those cards stayed releasable through this lane.
+  */
+  it("still dispatches a waived-card the merge authority could not prove (the RUFU-475 negative control)", () => {
+    const decision = decide(
+      [finished("failed"), finished("failed")],
+      { workflowStepResults: [waivedReviewResult()] },
+      null,
+      { codeReviewWaiverSatisfied: false },
+    );
+    expect(decision.bucket).not.toBe("verdict-recorded");
+  });
+
+  it("still dispatches a gate that was never dispatched (`notRunReason` skip) even when told a waiver exists", () => {
+    // The forgery guard at THIS call site: `true` beside a carrier-less row must not close the lane.
+    const neverDispatched = { ...reviewResult("skipped"), notRunReason: "gate never dispatched" };
+    const decision = decide(
+      [],
+      { workflowStepResults: [neverDispatched] },
+      null,
+      { codeReviewWaiverSatisfied: true },
+    );
+    expect(decision.bucket).toBe("never-dispatched");
+    expect(decision.dispatch).toBe(true);
   });
 
   it("skips a card that opted out of code review", () => {

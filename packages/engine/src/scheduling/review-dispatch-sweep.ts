@@ -39,6 +39,7 @@ import {
   REVIEW_DISPATCH_BUDGET_KEY,
 } from "../executor/optional-step-revision.js";
 import { heartbeatWakeDeclinedBeforeSession } from "../agents/heartbeat-session-decline.js";
+import { codeReviewWaiverSatisfiesGate } from "../workflows/review-gate-parity.js";
 import {
   clearReviewDispatchDeclineSignature,
   recordReviewDispatchDecline,
@@ -376,6 +377,13 @@ export function classifyReviewCard(input: {
    * Computed by the caller from the ledger's decline witnesses (`declinedReviewersForTask`), never from a guess.
    */
   capabilityDeclinedForPool?: boolean;
+  /**
+   * RUFU-872 — the merge authority's OWN verdict that this card's automatic stale-callback waiver satisfies its
+   * `code-review` gate over current content. Resolved by `runPass` through `codeReviewWaiverSatisfiesGate`, which
+   * asks `evaluatePreMergeApprovals`; never inferable from the step-result field, which is a claim. Absent means
+   * "not asked", and not-asked keeps the card a candidate.
+   */
+  codeReviewWaiverSatisfied?: boolean;
   now: number;
   graceMs: number;
   startLatencyMs: number;
@@ -448,7 +456,24 @@ export function classifyReviewCard(input: {
   closes this card's live reviewer-run row, which is what releases the `ledger-*` branches below; when it
   refuses, that row stays live so the next wake re-dispatches instead of parking.
   */
-  if (hasRecordedCodeReviewVerdict(input.task)) return skip("verdict-recorded");
+  /*
+  FNXC:ReviewWaiverVerdictParity 2026-11-30-04:04 (RUFU-872):
+  A waived gate counts as verdict-recorded ONLY on the merge authority's own answer, which `runPass` resolves
+  once per card per tick before calling this classifier. The lane and the door had drifted apart in both
+  directions: `hasRecordedCodeReviewVerdict` could not see a waiver the door had accepted, so this line kept
+  handing cards to reviewer sessions whose gate had no surface left to record a verdict on (RUFU-281, RUFU-343,
+  post-U10), and RUFU-369's fix closed the other three skip sites and simply missed this one. The boolean
+  cannot be forged from the step-result field — the carrier is only consulted inside the predicate, and only
+  beside `true` from the merge authority.
+
+  What stays a candidate with a carrier present, all still reaching this line: a card whose content capture
+  fails (`git-diff-too-large`, `git-diff-failed`, a reclaimed worktree), a card whose receipt row is missing or
+  `revoked`, and a carrier copied onto a newer attempt. The first class is RUFU-475's and gets no deadline here.
+  Skip ORDER is load-bearing and unchanged: this arm still outranks every ledger signal, and a `nothing-reviewable`
+  from a skipped row with no carrier is still reported as `nothing-reviewable`, never laundered into
+  `verdict-recorded`.
+  */
+  if (hasRecordedCodeReviewVerdict(input.task, input.codeReviewWaiverSatisfied === true)) return skip("verdict-recorded");
 
   if (live) {
     // B4 requires corroboration by the live session itself, not merely the ledger row.
@@ -759,6 +784,26 @@ export class ReviewDispatchSweep {
      * before `executeHeartbeat` ran, and a second start on the same agent would fail the session just begun.
      */
     const allocatedThisTick = new Set<string>();
+    /*
+    FNXC:ReviewWaiverVerdictParity 2026-11-30-04:04 (RUFU-872):
+    One memo per tick, so a waived card's git-backed content capture costs one capture per pass and not one per
+    classification site or per re-poll. Every card pays only a boolean: the resolver does zero store or git work
+    until a live row CLAIMS a waiver.
+    */
+    const waiverVerdicts = new Map<string, boolean>();
+    /*
+    Read ONCE per pass and defensively. `getRootDir` is not part of the surface every `TaskStore` double or legacy
+    embedder implements, and an eager call here sits on the path of every candidate: left unguarded, one missing
+    accessor threw out of the whole pass and silenced reviewer dispatch for the project — a stricter failure than
+    the waiver question it was read for. An empty root degrades only the capture, and a failed capture resolves to
+    `false`, which leaves cards as findable as they were.
+    */
+    let workspaceRootDir = "";
+    try {
+      workspaceRootDir = this.options.store.getRootDir?.() ?? "";
+    } catch {
+      workspaceRootDir = "";
+    }
 
     let dispatches = 0;
     const maxDispatches = this.options.maxDispatchesPerTick ?? DEFAULT_MAX_DISPATCHES_PER_TICK;
@@ -776,6 +821,31 @@ export class ReviewDispatchSweep {
        * then refuse it in the classifier would keep writing attempts, which is the loop this closes.
        */
       const declined = declinedReviewersForTask(rows, policyByReviewer, reviewCapableByReviewer);
+      /*
+      FNXC:ReviewWaiverVerdictParity 2026-11-30-04:04 (RUFU-872):
+      Asked BEFORE classification, once per card per tick, because the answer is the merge authority's and cannot
+      be derived from the row. A card with no waiver carrier costs one boolean; only a card whose live row claims
+      a waiver pays the receipt read and the content capture, and the per-tick memo bounds even that to one.
+      A failure to ask resolves to `false`, which leaves the card as findable as it was.
+      */
+      let codeReviewWaiverSatisfied = false;
+      try {
+        codeReviewWaiverSatisfied = await codeReviewWaiverSatisfiesGate(
+          this.options.store,
+          candidate.task,
+          settings,
+          { workspaceRootDir, memo: waiverVerdicts },
+        );
+      } catch {
+        /*
+        The resolver resolves `false` for every failure it can name, so reaching here means a fault it did not
+        expect. A waived card then stays a candidate, which is the same disposition a refused waiver gives; what
+        this catch actually buys is that the fault cannot abort the pass. An exception thrown from inside the loop
+        propagates out of `tick`, and the settings-abort contract above shows what that costs: reviewer dispatch
+        stops for every card in the project over a question asked about one of them.
+        */
+        codeReviewWaiverSatisfied = false;
+      }
       const { free, activeRun } = resolveReviewSlot({
         pool,
         busyRunByReviewer,
@@ -789,6 +859,7 @@ export class ReviewDispatchSweep {
         activeRun,
         reviewerFound: pool.length > 0,
         capabilityDeclinedForPool: pool.length > 0 && declined.size >= pool.length,
+        codeReviewWaiverSatisfied,
         now: now.getTime(),
         reviewEnteredAt: candidate.enteredReviewAt === null ? null : Date.parse(candidate.enteredReviewAt),
         graceMs: this.options.graceMs ?? DEFAULT_REVIEW_GRACE_MS,

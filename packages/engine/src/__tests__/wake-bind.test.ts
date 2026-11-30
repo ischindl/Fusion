@@ -107,6 +107,50 @@ describe("isReviewWakeCandidate: only durable lifecycle facts", () => {
     }
   });
 
+  /*
+  FNXC:ReviewWaiverVerdictParity 2026-11-30-04:04 (RUFU-872):
+  The wake is the lane that re-finds work the board has stopped noticing, and it was the lane waking reviewers
+  forever over a gate the merge door had already accepted — post-U10 a waived `code-review` gate has no surface
+  left on which to record the verdict the wake was waiting for. The two cases below are the whole permission:
+  the merge authority's answer declines the wake, and the step-result field on its own does not. Reading that
+  field directly is the forgery this must never allow, because it is writable by anything that can write a row,
+  and a wake that declined on it would hide a card whose review nobody has actually accepted from the one
+  authority that can still rescue it.
+  */
+  const waivedRow = {
+    workflowStepId: "code-review",
+    status: "skipped",
+    priorAttempts: [{ workflowStepId: "code-review", status: "failed", startedAt: "2026-10-18T00:00:00.000Z", completedAt: null }],
+    automatedStaleCallbackWaiver: {
+      receiptId: "receipt-1",
+      policyVersion: "fn-9429-v1",
+      actor: "system:stale-review-callback-waiver",
+      reason: "proven-stale-code-review-callback",
+      issuedAt: "2026-10-18T00:00:00.000Z",
+      priorStatus: "failed",
+      attemptId: "failed:2026-10-18T00:00:00.000Z:",
+    },
+  };
+
+  it("declines the wake only when the merge authority accepts the automatic waiver", () => {
+    const verdict = isReviewWakeCandidate(
+      card({ workflowStepResults: [waivedRow] }),
+      { ...REVIEW_LANES, codeReviewWaiverSatisfied: true },
+    );
+    expect(verdict.known && !verdict.candidate).toBe(true);
+    expect(verdict.facts.join("; ")).toContain("the merge authority accepts this card's automatic stale-callback waiver");
+  });
+
+  it("still wakes for a carrier the merge authority has not accepted (the RUFU-475 negative control)", () => {
+    // An unavailable content capture, a missing or revoked receipt, or a carrier copied onto a newer attempt all
+    // resolve to the merge authority refusing, which is exactly the card this lane exists to keep findingable.
+    expect(isReviewWakeCandidate(card({ workflowStepResults: [waivedRow] }), REVIEW_LANES)).toEqual({ known: true, candidate: true });
+    expect(isReviewWakeCandidate(
+      card({ workflowStepResults: [waivedRow] }),
+      { ...REVIEW_LANES, codeReviewWaiverSatisfied: false },
+    )).toEqual({ known: true, candidate: true });
+  });
+
   it("declines a card whose plan declared zero commits — it has no diff to review", () => {
     const verdict = isReviewWakeCandidate(card({ noCommitsExpected: true }), REVIEW_LANES);
     expect(verdict.known && !verdict.candidate).toBe(true);

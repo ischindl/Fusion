@@ -594,7 +594,7 @@ export type { ResolvedWorkflowOptionalStep } from "./workflows/workflow-optional
 export { resolveWorkflowStepVerdictRequirement } from "./workflows/review-verdict-authority.js";
 export type { WorkflowStepVerdictRequirementInput } from "./workflows/review-verdict-authority.js";
 // RUFU-369: the review STATE predicates shared by the review-dispatch sweep and the heartbeat wake seam.
-export { hasRecordedCodeReviewVerdict, carriesAuthoredReviewOutcome, isCodeReviewExcluded, hasNoCommitReviewExclusion, type WorkflowStepResultLike } from "./workflows/review-verdict-state.js";
+export { hasRecordedCodeReviewVerdict, carriesAuthoredReviewOutcome, hasCodeReviewWaiverCarrier, latestCodeReviewStepResult, isCodeReviewExcluded, hasNoCommitReviewExclusion, type WorkflowStepResultLike } from "./workflows/review-verdict-state.js";
 export {
   FAST_LANE_STEP_NAME,
   FAST_LANE_SKIP_VALUE,
@@ -2317,11 +2317,20 @@ export {
   OWED_VERDICT_GATE_RERUN_ATTEMPT_LIMIT,
   requiresAuthoredReviewVerdict,
   requiresContentReviewProof,
+  hasValidStaleReviewCallbackWaiver,
   evaluateGateRelease,
   resolveCollateralArchivedReviewGate,
   resolveUnprovenReviewApproval,
   COLLATERAL_ARCHIVED_REVIEW_GATE_DIAGNOSTIC,
 } from "./merge/pre-merge-approval.js";
+/*
+FNXC:ReviewWaiverVerdictParity 2026-11-30-04:04 (RUFU-872):
+The receipt type belongs with the predicate that verifies it. The review lane now asks the merge authority
+whether a store-issued waiver closed a `code-review` gate, and the caller that assembles that question has to
+name the receipt rows it read; until this export the type existed only inside `merge/` and a consumer had to
+re-declare it, which is how a caller ends up matching a shape the store never writes.
+*/
+export type { StaleReviewCallbackWaiverReceipt } from "./merge/pre-merge-approval.js";
 export { getPostMergeFinalizeBlocker, getRequiredPostMergeEvidenceBlocker, getRequiredPostMergeEvidenceDecision, getPostMergeEvidenceGateStatuses, isNotRunPostMergeEvidence, postMergeGateWaiverReason, resolveRequiredPostMergeGateIds, planConfirmedMergeChecklistReconciliation } from "./merge/confirmed-merge-reconciliation.js";
 export type { ConfirmedMergeChecklistReconciliation, PostMergeEvidenceGateState, PostMergeEvidenceGateStatus, PostMergeEvidenceNotApplicableReason, PostMergeGateWaiverReason } from "./merge/confirmed-merge-reconciliation.js";
 /*

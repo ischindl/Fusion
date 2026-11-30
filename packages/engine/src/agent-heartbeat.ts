@@ -4749,10 +4749,19 @@ export class HeartbeatMonitor {
               and the reviewer session ran on a card that cannot hold the gate it was told to clear.
               An unreadable workflow yields `{known:false}`, which performs no decline — the wake keeps the
               pre-existing behavior rather than being refused on an unknown.
+
+              FNXC:ReviewWaiverVerdictParity 2026-11-30-04:04 (RUFU-872):
+              The call now also hands the resolver its `workspaceRootDir`, because the merge authority's waiver
+              question is answered over the card's CURRENT content and that capture needs the repo root. Nothing
+              else about this seam changes: the `rootDir` guard at the top of `executeHeartbeat` already proved it,
+              the whole chain still resolves inside the existing `.catch(() => ({known:false}))`, so a settings read
+              or capture that fails yields an unknown and no decline; and `automationCorroborated` /
+              `freshCommentWake` keep their exact meaning. The waiver answer can only ever REMOVE this card from
+              candidacy, and only when the merge authority itself has accepted it.
               */
               const reviewCandidacy = wakeLaneIsReviewerOnly(agent)
                 ? await Promise.resolve()
-                  .then(() => resolveWakeReviewCandidacyContext(taskStore, boundTask))
+                  .then(async () => resolveWakeReviewCandidacyContext(taskStore, boundTask, { workspaceRootDir: rootDir }))
                   .then((ctx) => isReviewWakeCandidate(boundTask, ctx))
                   .catch(() => ({ known: false as const }))
                 : ({ known: false as const });

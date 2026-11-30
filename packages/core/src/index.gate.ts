@@ -1658,7 +1658,7 @@ real while the fixture id stayed `undefined`, and 7 gate assertions went red —
 wrong. Admitting the constant makes the gate lane assert what the default lane already asserts.
 */
 export { CODE_REVIEW_GROUP_ID } from "./workflows/builtin-code-review-group.js";
-export { hasRecordedCodeReviewVerdict, carriesAuthoredReviewOutcome, isCodeReviewExcluded, hasNoCommitReviewExclusion } from "./workflows/review-verdict-state.js";
+export { hasRecordedCodeReviewVerdict, carriesAuthoredReviewOutcome, hasCodeReviewWaiverCarrier, latestCodeReviewStepResult, isCodeReviewExcluded, hasNoCommitReviewExclusion } from "./workflows/review-verdict-state.js";
 export type { WorkflowStepResultLike } from "./workflows/review-verdict-state.js";
 export { emitBoundedRunAudit, submitRunAuditToSinkWriter } from "./run-audit/emit-bounded-run-audit.js";
 export type { RunAuditBufferedSubmitResult } from "./run-audit/emit-bounded-run-audit.js";
@@ -1852,11 +1852,21 @@ export {
   OWED_VERDICT_GATE_RERUN_ATTEMPT_LIMIT,
   requiresAuthoredReviewVerdict,
   requiresContentReviewProof,
+  hasValidStaleReviewCallbackWaiver,
   evaluateGateRelease,
   resolveCollateralArchivedReviewGate,
   resolveUnprovenReviewApproval,
   COLLATERAL_ARCHIVED_REVIEW_GATE_DIAGNOSTIC,
 } from "./merge/pre-merge-approval.js";
+/*
+FNXC:ReviewWaiverVerdictParity 2026-11-30-04:04 (RUFU-872):
+Mirrored from `index.ts` deliberately, not incidentally. `review-lane-dispatch-sweep.test.ts` is an
+`engine-core` gate file, and that vitest project resolves `@fusion/core` to THIS barrel, so a value export the
+gate bundle does not carry resolves as `undefined` at gate-bundle runtime while every package-scoped run and
+the typecheck stay green. `hasValidStaleReviewCallbackWaiver` is consumed as a VALUE by the engine's waiver
+parity resolver, which the same sweep calls.
+*/
+export type { StaleReviewCallbackWaiverReceipt } from "./merge/pre-merge-approval.js";
 export { getPostMergeFinalizeBlocker, getRequiredPostMergeEvidenceBlocker, getRequiredPostMergeEvidenceDecision, planConfirmedMergeChecklistReconciliation } from "./merge/confirmed-merge-reconciliation.js";
 export type { RequiredPostMergeEvidenceDecision } from "./merge/confirmed-merge-reconciliation.js";
 export type { ConfirmedMergeChecklistReconciliation } from "./merge/confirmed-merge-reconciliation.js";
