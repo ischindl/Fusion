@@ -1396,6 +1396,52 @@ function denyWithheldToolForAgentPrincipal(
 }
 
 /*
+FNXC:OutsideWorkflowClosure 2026-11-30-13:32 (RUFU-1144):
+The outside-workflow closure is the one disposition whose AUTHORITY is a durable human row rather than a
+policy verdict, so the id of the approval request a `require-approval` grant just redeemed has to reach
+the tool that will hand it to the store. It must NOT reach it from the tool's own parameters: an
+agent-supplied `approvalRequestId` would let any approved request bound to the card — minted for an
+ordinary task mutation — launder itself into a terminal closure. This sink is the only channel through
+which the id travels, and it fires solely on the branch where THIS gate call consumed the grant.
+*/
+export interface ExtensionGateGrantCapture {
+  /** Called once, with the id of the approval request consumed by THIS call, immediately before the gate proceeds. */
+  onGrantConsumed?: (approvalRequestId: string) => void;
+}
+
+/*
+FNXC:OutsideWorkflowClosure 2026-11-30-13:32 (RUFU-1144):
+Fail-closed identity refusal for the closure surface, run BEFORE any store access. It refuses exactly one
+principal shape — `ambiguous`, the registry seeing more than one live session — because that principal has
+no durable identity to put on a closure record, and a record whose `authorizedBy` is a guess would make
+the audit row unattributable while the card still read as closed. An operator and a named agent both pass
+here: neither is the authority. The policy gate and `closeTaskOutsideWorkflowImpl`'s own ladder decide
+authorization, and the store re-checks independently, so this helper is defence-in-depth for identity,
+never the door.
+*/
+export function denyOutsideWorkflowClosureUnlessAuthorized(
+  toolName: string,
+  ctx: ExtensionCallerContext,
+  taskId: string,
+): AgentGateDenyResult | null {
+  const principal = resolveExtensionCallerPrincipal(ctx);
+  if (principal.kind !== "ambiguous") return null;
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text:
+          `${toolName} refused: this shell's owning agent identity is ambiguous (multiple live sessions on one cwd), ` +
+          `so no durable principal can be recorded as authorized on the closure. ` +
+          fusionCore.describeOutsideWorkflowClosureRefusal("principal-not-authorized", { taskId }),
+      },
+    ],
+    isError: true as const,
+    details: { deniedFor: "agent-principal-ambiguous", tool: toolName },
+  };
+}
+
+/*
 FNXC:ToolPermissionGates 2026-07-26-13:55:
 Policy gate for sensitive-but-policy-governed extension tools called by agent/ambiguous
 principals. Resolves the caller's effective permission policy (agent row policy layered over
@@ -1417,6 +1463,8 @@ async function applyAgentPolicyGateForExtensionTool(
   toolName: string,
   args: Record<string, unknown>,
   ctx: ExtensionCallerContext,
+  // FNXC:OutsideWorkflowClosure 2026-11-30-13:32 (RUFU-1144): optional sink for the consumed-grant id; every existing caller omits it and behaves byte-identically.
+  grantCapture?: ExtensionGateGrantCapture,
 ): Promise<
   | AgentGateDenyResult
   | { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown> }
@@ -1565,6 +1613,8 @@ async function applyAgentPolicyGateForExtensionTool(
         note: `Approval consumed by ${toolName}`,
         expectedRequesterActorId: gateAgentId,
       });
+      // FNXC:OutsideWorkflowClosure 2026-11-30-13:32 (RUFU-1144): the grant is spent, so the id may now travel to the tool that will prove the spend to the store. Reporting it before markCompleted would report a grant the call might still fail to consume.
+      grantCapture?.onGrantConsumed?.(outcome.approvalRequestId);
       return null;
     }
 
@@ -3057,6 +3107,124 @@ export default function kbExtension(pi: ExtensionAPI) {
       return {
         content: [{ type: "text", text: `Parked ${task.id} as Blocked for operator closure (${fusionCore.OPERATOR_CLOSE_REQUIRED}). ${fusionCore.OPERATOR_CLOSURE_CLEAR_ACTION}` }],
         details: { taskId: task.id },
+      };
+    },
+  });
+
+  // ── fn_task_close_external ──────────────────────────────
+
+  /*
+   * FNXC:OutsideWorkflowClosure 2026-11-30-13:32 (RUFU-1144):
+   * The agent-facing surface of the closure RUFU-1144 landed in the store. Without it the disposition was
+   * reachable only by the operator's own `fn task close-outside`, so an agent that PROVED a card delivered
+   * (branch tip contained in `main`, zero commits ahead) still had no lawful exit and the card sat in WIP or
+   * review holding a slot — the dust this card exists to clear. Deliberately NOT in
+   * `WITHHELD_FROM_AGENT_EXTENSION_TOOLS`: that list is all-or-nothing and would refuse the exact card the
+   * operator authorizes. The authority is not here — `closeTaskOutsideWorkflowImpl` re-runs the whole ladder
+   * (durable human reference, resolved agent policy or redeemed grant, measured checkout legs) and this tool
+   * merely carries the principal the session-identity registry can prove, which the CLI shell cannot.
+   *
+   * It is the sibling of `fn_task_park_for_operator`, not a synonym: that one FREEZES a card Blocked until a
+   * human closes it, this one CLOSES it into its complete lane on a human's proven authorization.
+   */
+  pi.registerTool({
+    name: "fn_task_close_external",
+    label: "fn: Close Card as Delivered Outside the Workflow",
+    description:
+      "Close a card into its own Done lane as delivered outside the Fusion workflow, on an operator authorization. " +
+      "Use when the card's work is proven landed or otherwise delivered yet its gates will never produce evidence here, " +
+      "so the workflow cannot close it and soft delete would erase it from `done`. " +
+      "Authorization is a durable human row, never your reason: pass the operator's comment id on THIS card, or let the " +
+      "permission gate ask the operator to approve this card and retry once that request is granted. " +
+      "The store measures the card's own checkout first and refuses while it holds uncommitted work or commits ahead of its " +
+      "integration branch. Writes no verdict, no gate evidence, no merge record. Not a freeze: " +
+      "`fn_task_park_for_operator` is the Blocked-until-human park.",
+    promptSnippet: "Close a Fusion card as delivered outside the workflow, on an operator's durable authorization",
+    promptGuidelines: [
+      "Use only when the work is landed or otherwise delivered and the workflow's own gates cannot produce evidence for it",
+      "A free-text reason is never authorization: carry the operator's comment id on this card, or the approval request the operator granted for it",
+      "A refusal naming a dirty tree or commits ahead means the work is NOT delivered — land it instead of closing it",
+      "Do not retry a pending approval request; the operator must decide it first",
+    ],
+    parameters: Type.Object({
+      id: Type.String({ description: "Task ID to close (e.g. FN-001)" }),
+      reason: Type.String({ description: "Why the card is delivered outside the workflow (commit/PR/task evidence where known). Stored verbatim on the closure record and the card's History line." }),
+      operatorCommentId: Type.Optional(Type.String({ description: "Id of an operator-authored comment ON THIS CARD that asked for this closure. Optional only because the redeemed approval-request path carries the same authority." })),
+    }),
+
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const taskId = String(params.id ?? "").trim();
+      const deniedPrincipal = denyOutsideWorkflowClosureUnlessAuthorized("fn_task_close_external", ctx as ExtensionCallerContext, taskId);
+      if (deniedPrincipal) return deniedPrincipal;
+
+      /*
+      FNXC:OutsideWorkflowClosure 2026-11-30-13:32 (RUFU-1144):
+      The consumed-grant id comes ONLY from the gate sink, never from a parameter — see
+      `ExtensionGateGrantCapture`. `params` is forwarded to the gate with the approval identity stripped, so
+      the dedupe key cannot be steered by a caller-supplied request id.
+      */
+      let redeemedApprovalRequestId: string | undefined;
+      const gated = await applyAgentPolicyGateForExtensionTool(
+        "fn_task_close_external",
+        params as Record<string, unknown>,
+        ctx as ExtensionCallerContext,
+        { onGrantConsumed: (approvalRequestId) => { redeemedApprovalRequestId = approvalRequestId; } },
+      );
+      if (gated) return gated;
+
+      const principal = resolveExtensionCallerPrincipal(ctx as ExtensionCallerContext);
+      const authorization: fusionCore.OutsideWorkflowClosureAuthorization = {
+        ...(typeof params.operatorCommentId === "string" && params.operatorCommentId.trim()
+          ? { operatorCommentId: params.operatorCommentId.trim() }
+          : {}),
+        ...(redeemedApprovalRequestId ? { approvalRequestId: redeemedApprovalRequestId } : {}),
+      };
+
+      const store = await getStore(ctx.cwd);
+      const existing = await store.getTask(taskId);
+      if (!existing) {
+        return {
+          content: [{ type: "text" as const, text: `Task ${taskId} not found` }],
+          isError: true as const,
+          details: { error: "Task not found" },
+        };
+      }
+
+      const actor: fusionCore.OutsideWorkflowClosureActor = principal.kind === "agent"
+        ? { principal: principal.identity.agentId, actorKind: "agent", agentId: principal.identity.agentId }
+        : { principal: `extension-operator:${process.env.USER ?? process.env.USERNAME ?? "unknown"}`, actorKind: "operator" };
+
+      const result = await store.closeTaskOutsideWorkflow({
+        taskId,
+        reason: String(params.reason ?? ""),
+        actor,
+        authorization,
+      });
+
+      if (!result.closed) {
+        // The deterministic sentence, verbatim — the same wording the CLI verb and the store write.
+        return {
+          content: [{ type: "text" as const, text: result.sentence }],
+          isError: true as const,
+          details: { taskId, refusalCode: result.code },
+        };
+      }
+
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: result.recordOnly
+              ? `Recorded the outside-workflow closure on ${taskId}; it already stood in ${result.toColumn}, so no move was written.`
+              : `Closed ${taskId} → ${result.toColumn} as delivered outside the workflow (${authorization.operatorCommentId ? `authorized by comment ${authorization.operatorCommentId}` : `authorized by approval request ${authorization.approvalRequestId}`}).`,
+          },
+        ],
+        details: {
+          taskId,
+          toColumn: result.toColumn,
+          recordOnly: result.recordOnly,
+          legVerdicts: result.record.proof.map((leg) => leg.verdict),
+        },
       };
     },
   });

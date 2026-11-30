@@ -365,6 +365,15 @@ legacyDescribe("fn pi extension (legacy exhaustive suite)", () => {
         extension no longer matches while nothing fails.
         */
         "fn_task_park_for_operator",
+        /*
+        FNXC:OutsideWorkflowClosure 2026-11-30-13:32 (RUFU-1144):
+        The census has to name the door RUFU-1144's store seam already had an authority for. The tool was
+        absent from this list AND from the extension while its gating classification, policy category and
+        audit rows existed, so the disposition read as available to every surface but the one an agent can
+        actually call. `fn_task_park_for_operator` FREEZES until a human closes; this closes on a proven
+        human authorization.
+        */
+        "fn_task_close_external",
         "fn_task_unpause",
         "fn_task_retry",
         "fn_task_bypass_review",
