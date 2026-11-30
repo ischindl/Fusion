@@ -56,6 +56,10 @@ import {
   type PostgresConnections,
 } from "./connection.js";
 import { applySchemaBaseline, MIGRATION_BOOKKEEPING_TABLE } from "./schema-applier.js";
+import {
+  applySchemaBaselineOncePerProcess,
+  schemaBaselineLatchKey,
+} from "./schema-baseline-latch.js";
 import type { RunAuditSinkHost } from "../run-audit/emit-bounded-run-audit.js";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import { createAsyncDataLayer, type AsyncDataLayer } from "./data-layer.js";
@@ -648,8 +652,24 @@ async function bootSchemaBackendOnce(
     log.log(`startup phase backend.connect: ${Date.now() - openT0}ms`);
     options.onBootStage?.({ phase: "connect", durationMs: Date.now() - openT0, ok: true });
     const applyT0 = Date.now();
-    await applySchemaBaseline(connections.migration);
-    log.log(`startup phase backend.applySchema: ${Date.now() - applyT0}ms`);
+    /*
+    FNXC:SchemaBaselineLatch 2026-11-30-07:22: One baseline per process, per schema target.
+    `applySchemaBaseline` holds the cluster-wide `fusion:sqlite-migration-state` + `fusion:schema-applier`
+    advisory pair for its whole DDL run, so N project boots in one process queued N of those runs and the
+    later ones died at the 20 s lock bound (`backend.schemaBackend FAILED after 21140ms`, 20 lane-runtime
+    boots in 40 min on the 06:33Z production engine). A skipped run is reported, not silently folded into
+    the same log line: an operator reading `0ms` must be able to tell "nothing to do" from "someone else
+    in this process already did it", because those two have opposite remedies.
+    */
+    const baselineKey = schemaBaselineLatchKey(resolvedBackend, embeddedDataDir);
+    const migrationDb = connections.migration;
+    const baseline = await applySchemaBaselineOncePerProcess(baselineKey, () =>
+      applySchemaBaseline(migrationDb),
+    );
+    log.log(
+      `startup phase backend.applySchema: ${Date.now() - applyT0}ms`
+        + (baseline.ran ? "" : " (skipped: already applied in this process for this schema target)"),
+    );
     options.onBootStage?.({ phase: "applySchema", durationMs: Date.now() - applyT0, ok: true });
     return {
       backend: resolvedBackend,
