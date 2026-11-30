@@ -28,11 +28,21 @@ notification and never a state change — so nothing downstream may branch on on
 routing move lands with its own IR edges. Reporting first, moving second, is what keeps the two
 changes independently revertable.
 
-COVERAGE IS PARTIAL ON PURPOSE. `runImplementation` has ~28 lifecycle dispositions (measured by
-`executor-lifecycle-ownership-ledger.test.ts`) and this instruments the six completion-adjacent
-ones — the three graph handbacks and the three inline review handoffs. Those are the exits U8's
-routing move needs; the rest report nothing yet and the ledger, not this enum, is the record of
-that gap.
+COVERAGE IS PARTIAL ON PURPOSE. `runImplementation` has 23 lifecycle dispositions (measured by
+`executor-lifecycle-ownership-ledger.test.ts`: 9 guarded column moves, 2 executor-performed review
+handoffs, 9 terminal parks, 3 graph handbacks) and this instruments the six completion-adjacent
+ones — the three graph handbacks and three review-handoff exits, of which only the two
+`review-handoff-paused-after-completion` sites are still executor-performed inline handoffs;
+`review-handoff-pending-review` reports an ending the graph's own node performs (see the 2026-07-29
+note below). Those are the exits U8's routing move needs; the rest report nothing yet and the
+ledger, not this enum, is the record of that gap.
+
+FNXC:WorkflowExecutionOwnership 2026-11-30-11:53 (RUFU-1000): the "~28" and the "three inline review
+handoffs" above were stale. The ledger measures 23 dispositions and exactly 2 executor-performed
+review handoffs for `runImplementation` at this revision: the two sites are both
+`paused-after-completion` handoffs, and the third instrumented review-handoff id names an ending the
+graph performs. Comment text only; no instrumented exit and no routing changed. Correcting a citation
+to the measurement it cites is the whole duty of a citation.
 */
 
 /*

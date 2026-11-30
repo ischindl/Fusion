@@ -178,9 +178,18 @@ export function createAuthoritativeWorkflowSeams(
         /*
         FNXC:WorkflowExecutionOwnership 2026-07-27-16:25 (U8 / R4):
         THIS BOOLEAN IS THE OWNERSHIP BOUNDARY, and it is too narrow. `runImplementation` has
-        28 measured ways of disposing of a task (16 column moves, 3 review handoffs, 9 terminal
-        parks — counted by `executor-lifecycle-ownership-ledger.test.ts`) and exactly 3 ways of
+        20 measured ways of disposing of a task (9 column moves, all nine now through the
+        containment-guarded `moveTaskToReboundLane` seam; 2 review handoffs; 9 terminal parks —
+        counted by `executor-lifecycle-ownership-ledger.test.ts`) and exactly 3 ways of
         telling the graph anything, all of which collapse to `taskDone: true` here.
+
+        FNXC:WorkflowExecutionOwnership 2026-11-30-11:53 (RUFU-1000): the counts above are re-measured
+        through that ledger's AST seam at this revision. They had drifted twice over since this
+        paragraph was written: the column-move count had been stale for two months (it claimed 16
+        against a body that measured 11), and RUFU-670 then routed all nine remaining moves through
+        the guarded rebound seam, which the ledger counts under its own label rather than laundering.
+        The asymmetry this paragraph is about is unchanged in kind and only slightly improved in
+        degree: one boolean against twenty executor-owned dispositions.
 
         The consequence is not a missing feature, it is a second lifecycle owner. Because the
         seam has no value for "the agent stopped because a step is blocked on a pending review"

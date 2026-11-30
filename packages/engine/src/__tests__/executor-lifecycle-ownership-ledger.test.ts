@@ -257,12 +257,25 @@ const LEDGER = {
      * FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
      * 11 -> 0. Two facts are kept apart deliberately. The body measured NINE raw `deps.store.moveTask`
      * calls at the commit this card branched from (aebafbc6f4), so this constant was already two high —
-     * RUFU-433's two removals, the drift the bound note below names. RUFU-670 then converted those nine:
+     * a two-high drift whose mover is named in the addendum below. RUFU-670 then converted those nine:
      * every rebound in this method is now a `moveTaskToReboundLane` call counted on the next line.
      * No executor-owned column transition disappeared; they stopped being raw calls that core's direction
      * policy never saw (`store.moveTask` with no `moveSource` is the documented operator-compatible
      * legacy route), which is how a recovery rebound could drop an approved card out of review into the
      * ready lane, where its own merge retry can no longer legally leave.
+     *
+     * FNXC:WorkflowExecutionOwnership 2026-11-30-11:53 (RUFU-1000): attribution correction. This note
+     * formerly booked the two-high drift to "RUFU-433's two removals". It was not RUFU-433. Measured
+     * through this file's own AST classifier: the body measures 9 raw `deps.store.moveTask` calls at
+     * b98c3c4f1b^ AND 9 at b98c3c4f1b itself, and that commit's entire footprint in
+     * `run-implementation.ts` is the `createArtifactRetractTool` import, its registration, and a
+     * comment — none of which any bucket here counts. RUFU-433 moved ZERO counts in this ledger.
+     * The 11 -> 9 decrement arrived a month earlier at merge e1c427d107, which reconciled the FN-9514
+     * lineage (body 11 at 58fa1681ea, the revision that wrote this constant) with the other lineage
+     * (body 8 at 8a0a25ef5e) at 9. That reconciliation moved two sites OUT of the measured body; it
+     * made no transition a graph outcome, so it books no U8 progress. A decrement is only creditable
+     * when the disposition becomes visible as a graph outcome, and here it became visible as a scope
+     * artifact instead.
      */
     "column transitions (store.moveTask)": 0,
     /*
@@ -283,7 +296,9 @@ const LEDGER = {
      *
      * FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670): 6 -> 9, and RUFU-670 authored none of them.
      * The body measured 9 at aebafbc6f4, the commit this card branched from — the drift the bound note
-     * below already anticipated (RUFU-425's added parks, plus one more landed since) — so this assertion
+     * below already anticipated (RUFU-425's added parks, plus one more landed since; measured by
+     * RUFU-1000 as 6 -> 8 at 618af6bc98 (RUFU-425) and 8 -> 9 at f336f52e28 (RUFU-1040), the
+     * file-scope overlap HOLD refusal at the implementation entry) — so this assertion
      * was already red before this card opened. Recorded rather than absorbed, the way the
      * `handleGraphFailure` entry records its own 7 -> 9, because a drift nobody owns is how a ledger
      * becomes fiction. This change added zero `status: "failed"` writes: that commit and the working
@@ -354,7 +369,8 @@ describe("U8 execution-lifecycle ownership ledger", () => {
     this card branched (`git show main:packages/engine/src/executor/handle-graph-failure.ts` read
     through the same AST), so the bound was stale here BEFORE this change added its 61 lines; the
     new ceiling covers both. `runImplementation`'s ledger counts drifting on main (RUFU-425 added
-    two `status: "failed"` parks, RUFU-433 removed two `store.moveTask` sites) is deliberately NOT
+    two `status: "failed"` parks; the `store.moveTask` drift belongs to merge e1c427d107 and NOT to
+    RUFU-433, which moved zero counts — see the addendum above) is deliberately NOT
     folded into this number — refreshing those constants needs each increment justified in its own
     PR per the note above the ledger, so it stays owned by the commits that moved them.
     */
@@ -387,8 +403,9 @@ describe("U8 execution-lifecycle ownership ledger", () => {
     /*
     FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
     19 -> 20. Not because the executor decides more than before — the rebound moves it already made are
-    now counted under their new label, and the drift the bound note above already anticipated (RUFU-433's
-    two removed `store.moveTask` sites, RUFU-425's added parks) is recorded at its measured value. The
+    now counted under their new label, and the drift the bound note above already anticipated (merge
+    e1c427d107's two relocated `store.moveTask` sites and RUFU-425's added parks — NOT RUFU-433, which
+    moved zero counts in this ledger per the addendum above) is recorded at its measured value. The
     ratio's claim is unchanged and still uncomfortable: 20 dispositions performed vs 3 handed back.
     */
     expect({ owned, handbacks }).toEqual({ owned: 20, handbacks: 3 });
