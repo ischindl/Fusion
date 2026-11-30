@@ -4,6 +4,7 @@ import { closeTaskOutsideWorkflowImpl, type CloseTaskOutsideWorkflowInput } from
 import type { TaskStore, MoveTaskOptions } from "../store.js";
 import type { Task } from "../types.js";
 import { describeOutsideWorkflowClosureRefusal, OUTSIDE_WORKFLOW_CLOSURE_KEY, type OutsideWorkflowClosureRecord } from "../workflows/closure-disposition.js";
+import { classifyClosurePauseHold } from "../tasks/task-external-block.js";
 import type { AgentPermissionPolicyDisposition } from "../types/agents/agents.js";
 
 /*
@@ -34,6 +35,8 @@ interface StoreScript {
   existingRecord?: OutsideWorkflowClosureRecord | null;
   paused?: boolean;
   userPaused?: boolean;
+  /** Durable fence the row carries. Absence plus `paused` is the unattributed mirror shape. */
+  externalBlock?: { origin: string; code?: string; source?: string };
 }
 
 function buildTask(script: StoreScript): Task {
@@ -57,6 +60,7 @@ function buildTask(script: StoreScript): Task {
     ...(record ? { sourceMetadata: { [OUTSIDE_WORKFLOW_CLOSURE_KEY]: record } } : {}),
     ...(script.paused ? { paused: true } : {}),
     ...(script.userPaused ? { userPaused: true } : {}),
+    ...(script.externalBlock ? { externalBlock: script.externalBlock } : {}),
   } as unknown as Task;
 }
 
@@ -226,6 +230,16 @@ describe("closeTaskOutsideWorkflow — discharges, never fabricates", () => {
   it.each([
     [{ userPaused: true }, "operator-held"] as const,
     [{ paused: true }, "operator-held"] as const,
+    // RUFU-648's terminal-until-human park: the fence itself names a human close as the only remedy.
+    [
+      { paused: true, externalBlock: { origin: "operator-closure", code: "OPERATOR_CLOSE_REQUIRED" } },
+      "operator-held",
+    ] as const,
+    // `userPaused` wins over an engine fence: the operator's own flag is never inferred away.
+    [
+      { userPaused: true, externalBlock: { origin: "host-environment", code: "WORK_ITEM_CLAIM_PROOF_UNAVAILABLE" } },
+      "operator-held",
+    ] as const,
   ])("refuses while an operator hold stands (%s)", async (script, code) => {
     const { store, writes } = buildStore(buildTask(script), {});
     const result = await closeTaskOutsideWorkflowImpl(store, attempt());
@@ -234,6 +248,45 @@ describe("closeTaskOutsideWorkflow — discharges, never fabricates", () => {
     if (result.closed) return;
     expect(result.code).toBe(code);
     expect(writes.move).toBeUndefined();
+  });
+
+  /*
+  FNXC:OutsideWorkflowClosure 2026-11-30-17:54 (RUFU-1273):
+  The twelve measured cards (`origin:"host-environment"`, `code:"WORK_ITEM_CLAIM_PROOF_UNAVAILABLE"`,
+  delivery proven by their own `merge_details.commitSha`) were refused as `operator-held` because the
+  ladder asked the mirror who decided. A motor-authored freeze is not a human hold, and closing a
+  DELIVERED card over it destroys nothing — the fence must survive the closure, because it is the
+  evidence that the card was ever frozen.
+  */
+  it("closes a delivered card whose pause is an engine-authored FN-209 freeze, and clears no fence", async () => {
+    const fence = { origin: "host-environment", code: "WORK_ITEM_CLAIM_PROOF_UNAVAILABLE", source: "session-failure" };
+    const { store, writes } = buildStore(buildTask({ paused: true, externalBlock: fence }), {});
+
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt());
+
+    expect(result.closed).toBe(true);
+    const closed = await store.getTask("RUFU-1144");
+    expect(closed?.column).toBe("done");
+    // No pause write anywhere in the closure: fence and mirrors stay as they were.
+    for (const update of writes.updated ?? []) {
+      expect(Object.keys(update)).not.toContain("paused");
+      expect(Object.keys(update)).not.toContain("externalBlock");
+      expect(update).not.toHaveProperty("userPaused");
+    }
+    expect(closed?.externalBlock).toEqual(fence);
+    expect(closed?.paused).toBe(true);
+  });
+
+  it.each([
+    ["no pause at all", {}, "none"],
+    ["the operator's own flag", { userPaused: true }, "operator"],
+    ["operator's flag over an engine fence", { userPaused: true, externalBlock: { origin: "host-environment" } }, "operator"],
+    ["RUFU-648 park, mirror set", { paused: true, externalBlock: { origin: "operator-closure" } }, "operator"],
+    ["RUFU-648 park, mirror wiped", { externalBlock: { origin: "operator-closure" } }, "operator"],
+    ["motor freeze", { paused: true, externalBlock: { origin: "host-environment", code: "WORK_ITEM_CLAIM_PROOF_UNAVAILABLE" } }, "engine"],
+    ["mirror with no fence", { paused: true }, "unattributed"],
+  ] as const)("classifyClosurePauseHold reads %s as %s", (_label, row, expected) => {
+    expect(classifyClosurePauseHold(row as Pick<Task, "paused" | "userPaused" | "externalBlock">)).toBe(expected);
   });
 
   it("refuses a blank reason", async () => {

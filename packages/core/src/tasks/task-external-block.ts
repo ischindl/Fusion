@@ -156,6 +156,46 @@ export function isOperatorClosureDisposition(task: Pick<Task, "externalBlock">):
   return task.externalBlock?.origin === "operator-closure";
 }
 
+/** Who authored a standing pause, as the outside-workflow closure ladder must read it. */
+export type ClosurePauseHold = "none" | "operator" | "engine" | "unattributed";
+
+/**
+ * Attribute a standing pause to the authority that authored it, reading the FENCE FIELD and never the
+ * mirror alone.
+ *
+ * FNXC:OutsideWorkflowClosure 2026-11-30-17:54 (RUFU-1273):
+ * The closure ladder refused on `task.paused === true`, which asks the mirror who decided — and the
+ * mirror cannot answer. Measured 2026-11-30 on twelve cards whose `merge_details.commitSha` is an
+ * ancestor of `main`: all twelve carried
+ * `{origin:"host-environment", source:"session-failure", code:"WORK_ITEM_CLAIM_PROOF_UNAVAILABLE"}`
+ * in `external_block` — an FN-209 freeze authored by the MOTOR because its claim-proof read died, not a
+ * human decision — yet the ladder answered `operator-held` and no surface could close them as delivered.
+ * RUFU-648 already fixed the direction of that asymmetry once (`isOperatorClosureDisposition` reads
+ * `externalBlock` because a mirror is not a decision); this is the same defect seen from the other side:
+ * a mirror also cannot prove a human hold exists.
+ *
+ * The classifier is closed and fails closed on the shape it cannot attribute:
+ * - `userPaused` is the operator's own flag and Retry is what clears it, so it is always `operator`.
+ * - the `operator-closure` origin (RUFU-648's terminal-until-human park) is `operator` by definition,
+ *   mirror set or not — the fence is what carries the disposition.
+ * - every other origin is a machine condition (network, credential, billing, claim-proof, dependency
+ *   readiness) whose remedy is a repaired environment, so it is `engine` — and closing a DELIVERED card
+ *   over it destroys nothing, because the closure writes no lane re-entry and clears no fence.
+ * - no pause state at all is `none`.
+ * - a pause mirror with no fence is `unattributed`, and callers must treat it as held: absence of the
+ *   fence is not proof that no human decided, whatever the mirror's age claims.
+ */
+export function classifyClosurePauseHold(
+  task: Pick<Task, "paused" | "userPaused" | "externalBlock">,
+): ClosurePauseHold {
+  if (task.userPaused === true) return "operator";
+  const origin = task.externalBlock?.origin;
+  if (origin === "operator-closure") return "operator";
+  if (task.paused !== true) return "none";
+  if (origin !== undefined) return "engine";
+  return "unattributed";
+}
+
 /**
  * Whether an unpause-style lever must REFUSE this row, and so must leave the fence standing.
  *

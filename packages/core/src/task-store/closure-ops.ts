@@ -27,6 +27,7 @@ import {
   type OutsideWorkflowClosureRecord,
   type OutsideWorkflowClosureRefusalCode,
 } from "../workflows/closure-disposition.js";
+import { classifyClosurePauseHold } from "../tasks/task-external-block.js";
 
 const closureLog = createLogger("closure-ops");
 
@@ -321,9 +322,24 @@ export async function closeTaskOutsideWorkflowImpl(
     return refusal;
   }
 
-  // 2. An operator's hold is never lifted here.
+  // 2. An operator's hold is never lifted here — but a pause mirror is not an operator hold.
+  /*
+  FNXC:OutsideWorkflowClosure 2026-11-30-17:54 (RUFU-1273):
+  This arm used to read `task.paused === true` and answer `operator-held` for whatever set the mirror.
+  Twelve cards whose own `merge_details.commitSha` is an ancestor of `main` were in that population with
+  an engine-authored FN-209 freeze (`origin:"host-environment"`, `code:"WORK_ITEM_CLAIM_PROOF_UNAVAILABLE"`),
+  so the one verb that could retire delivered work refused them as if a human had frozen them — and the
+  only sanctioned unfreeze (`POST /api/tasks/:id/external-block-resume`) publishes a runnable continuation
+  at `externalBlock.resume.nodeId`, i.e. it re-drives review/merge for a branch already in `main`.
+  Attribution now comes from the fence field via `classifyClosurePauseHold`; `userPaused`, the
+  `operator-closure` park (RUFU-648), a pending human-merge decision, and an unattributed mirror all keep
+  refusing. Nothing here clears a fence: the closure writes the record and the lane crossing, and the
+  `externalBlock` row survives as the evidence that the card was ever frozen.
+  */
   const humanMergeLocked = isHumanMergeApprovalEnabled(task) && task.humanMergeApproval?.decision === undefined;
-  if (task.userPaused === true || task.paused === true || humanMergeLocked) {
+  const pauseHold = classifyClosurePauseHold(task);
+  const engineAuthoredFreeze = pauseHold === "engine";
+  if (humanMergeLocked || task.userPaused === true || (!engineAuthoredFreeze && task.paused === true)) {
     const refusal = refuse("operator-held", input.taskId);
     emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: refusal.code, fromColumn: task.column });
     return refusal;
