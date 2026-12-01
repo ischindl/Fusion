@@ -183,6 +183,11 @@ export {
   createTaskPauseTool,
   createTaskUnpauseTool,
   createTaskParkForOperatorTool,
+  /* FNXC:OutsideWorkflowClosure 2026-12-01-13:49 (RUFU-1270): the chat/durable-agent carrier of the
+     RUFU-1144 closure, exported beside its sibling `fn_task_park_for_operator` so both dispositions are
+     reachable from the same surface list. */
+  createTaskCloseExternalTool,
+  taskCloseExternalParams,
   createTaskDuplicateTool,
   createTaskMergeTool,
   createTaskUpdateTool,

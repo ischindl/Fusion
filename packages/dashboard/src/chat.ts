@@ -124,6 +124,9 @@ import {
   createTaskPauseTool,
   createTaskUnpauseTool,
   createTaskParkForOperatorTool,
+  /* FNXC:OutsideWorkflowClosure 2026-12-01-13:49 (RUFU-1270): the chat lane is where the CEO agent is
+     told "close this card"; without this tool that instruction had no lawful carrier at all. */
+  createTaskCloseExternalTool,
   createTaskDuplicateTool,
   createTaskMergeTool,
   createTraitListTool,
@@ -643,6 +646,13 @@ export interface ChatFusionToolsetOptions {
   /** Required for command-execution requests; status remains safely readable without it. */
   actionGateContext?: AgentActionGateContext;
   /*
+  FNXC:OutsideWorkflowClosure 2026-12-01-13:49 (RUFU-1270):
+  Reads the human's already-recorded consent for ONE card out of the approval store, so a card the operator
+  approved on the board can be closed by the agent whose request it was. Built where the approval store and
+  the bound durable agent are both in scope; absent whenever there is no enforceable gate.
+  */
+  resolveRedeemedClosureGrant?: (args: { taskId: string; agentId: string }) => Promise<string | null>;
+  /*
   FNXC:ChatMemoryFocus 2026-08-24-04:21:
   Per-conversation memory focus storage remains available, but every reader is gated by
   experimentalFeatures.chatFocus. A persisted topic is inert and recall stays whole-project
@@ -667,7 +677,9 @@ async function createChatMissionGateContexts(
   taskStore: TaskStore | undefined,
   agentStore: AgentStore | undefined,
   agent: Agent | null,
-): Promise<Pick<ChatFusionToolsetOptions, "missionMutationGated"> & Pick<import("@fusion/engine").AgentRuntimeOptions, "actionGateContext" | "permanentAgentGating">> {
+/* FNXC:OutsideWorkflowClosure 2026-12-01-13:49 (RUFU-1270): the gate builder also hands back the reader for
+   a consent the operator already recorded on the board, so the toolset can close a card on its redemption. */
+): Promise<Pick<ChatFusionToolsetOptions, "missionMutationGated" | "resolveRedeemedClosureGrant"> & Pick<import("@fusion/engine").AgentRuntimeOptions, "actionGateContext" | "permanentAgentGating">> {
   if (!taskStore || !agentStore || !agent || isEphemeralAgent(agent)) {
     return { missionMutationGated: false };
   }
@@ -748,7 +760,28 @@ async function createChatMissionGateContexts(
     },
   };
 
-  return { missionMutationGated: true, actionGateContext, permanentAgentGating };
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-01-13:49 (RUFU-1270):
+  The operator's decided flow is consent-by-click: the agent asks, the operator answers the approval request
+  on the board, and the redemption performs the close. The action gate consumes that grant and calls the tool
+  with the ORIGINAL args, so the request id has to be read back here — from the row the human decided, scoped
+  to this agent as requester and to the card being closed. `approved` is the live decision and `completed` is
+  that same decision already redeemed; a pending or denied request is returned as nothing, and the closure
+  seam re-validates the row it is handed, so this can point at authority but never create it.
+  */
+  const decidedForCard = async (status: "approved" | "completed", taskId: string): Promise<string | null> => {
+    const rows = await approvalStore.list({ status, requesterActorId: agent.id, taskId, limit: 10 });
+    const decided = rows
+      .map((row) => ({ id: row.id, at: Date.parse(row.decidedAt ?? row.createdAt ?? "") || 0 }))
+      .sort((a, b) => b.at - a.at);
+    return decided[0]?.id ?? null;
+  };
+  const resolveRedeemedClosureGrant = async ({ taskId, agentId }: { taskId: string; agentId: string }): Promise<string | null> => {
+    if (agentId !== agent.id) return null;
+    return (await decidedForCard("approved", taskId)) ?? (await decidedForCard("completed", taskId));
+  };
+
+  return { missionMutationGated: true, actionGateContext, permanentAgentGating, resolveRedeemedClosureGrant };
 }
 
 /*
@@ -915,6 +948,18 @@ export async function createChatFusionToolset(options: ChatFusionToolsetOptions)
         createTaskPauseTool(taskStore),
         createTaskUnpauseTool(taskStore),
         createTaskParkForOperatorTool(taskStore),
+        /*
+        FNXC:OutsideWorkflowClosure 2026-12-01-13:49 (RUFU-1270):
+        Registered INSIDE the `actionGateContext` guard, not beside it: `wrapToolsWithActionGate` is a
+        pass-through when no enforceable gate exists, so an ungated chat surface would expose a terminal
+        lane crossing whose only remaining check is the store's ladder. The bound durable agent id is
+        passed as the principal — the closure record has to name a provable author, and the chat lane is
+        the one surface where an agent is told to carry the operator's request.
+        */
+        createTaskCloseExternalTool(taskStore, {
+          agentId: actionGateContext.agentId,
+          ...(options.resolveRedeemedClosureGrant ? { resolveRedeemedGrant: options.resolveRedeemedClosureGrant } : {}),
+        }),
         createTaskDuplicateTool(taskStore),
         createTaskMergeTool(taskStore, ""),
       );
@@ -3068,6 +3113,7 @@ export class ChatManager {
       agentId: input.responder.id,
       missionMutationGated: missionGateContexts.missionMutationGated,
       actionGateContext: missionGateContexts.actionGateContext,
+      ...(missionGateContexts.resolveRedeemedClosureGrant ? { resolveRedeemedClosureGrant: missionGateContexts.resolveRedeemedClosureGrant } : {}),
       isMergePending: this.isMergePending,
       resetInReviewMergeRetry: this.resetInReviewMergeRetry,
       rerouteFailedNoVerdictPreMergeReview: this.rerouteFailedNoVerdictPreMergeReview,
@@ -3319,7 +3365,7 @@ export class ChatManager {
     const skillSelection = mergeTypedSkillCommands(skillContext.skillSelectionContext, skills.requestedSkillNames, this.rootDir, "heartbeat");
     const workflowTools = createChatWorkflowAuthoringTools(this.taskStore, input.session.projectId ?? null);
     const gates = await createChatMissionGateContexts(this.taskStore, this.agentStore, input.responder);
-    const fusionTools = await createChatFusionToolset({ taskStore: this.taskStore, agentStore: this.agentStore, rootDir: this.rootDir, agentId: input.responder.id, missionMutationGated: gates.missionMutationGated, actionGateContext: gates.actionGateContext, isMergePending: this.isMergePending });
+    const fusionTools = await createChatFusionToolset({ taskStore: this.taskStore, agentStore: this.agentStore, rootDir: this.rootDir, agentId: input.responder.id, missionMutationGated: gates.missionMutationGated, actionGateContext: gates.actionGateContext, ...(gates.resolveRedeemedClosureGrant ? { resolveRedeemedClosureGrant: gates.resolveRedeemedClosureGrant } : {}), isMergePending: this.isMergePending });
     let fallback: { primaryModel: string; fallbackModel: string; triggerPoint: "session-creation" | "prompt-time" } | undefined;
     const resolved = await createResolvedAgentSession({
       sessionPurpose: "heartbeat", pluginRunner: this.pluginRunner, runtimeHint: extractRuntimeHint(input.responder.runtimeConfig), cwd: this.rootDir, systemPrompt, tools: CHAT_CODING_TOOLS,
@@ -4244,6 +4290,7 @@ export class ChatManager {
         agentId: agent?.id,
         missionMutationGated: missionGateContexts.missionMutationGated,
         actionGateContext: missionGateContexts.actionGateContext,
+      ...(missionGateContexts.resolveRedeemedClosureGrant ? { resolveRedeemedClosureGrant: missionGateContexts.resolveRedeemedClosureGrant } : {}),
         /*
         FNXC:ChatMemoryFocus 2026-08-24-04:21:
         Direct-chat sessions retain their persisted topic for storage compatibility, but the

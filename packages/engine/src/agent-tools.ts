@@ -441,6 +441,20 @@ export const taskParkForOperatorParams = Type.Object({
   reason: Type.String({ description: "Why only a human may close this card - what already landed or was withdrawn, and where. Names the delivery evidence (commit/PR/task id) when known." }),
 });
 
+/*
+FNXC:OutsideWorkflowClosure 2026-12-01-13:49 (RUFU-1270):
+The durable-agent / chat-lane parameter shape for the RUFU-1144 closure. `reason` alone is never
+authorization (the store's ladder step 3/4 says so), so both carry fields are optional and BOTH are
+forwarded verbatim to the seam, which validates them against the durable rows on the card. A caller-
+supplied id cannot manufacture authority: it can only point at a human decision that already exists.
+*/
+export const taskCloseExternalParams = Type.Object({
+  id: Type.String({ description: "Task ID to close (e.g. FN-001)" }),
+  reason: Type.String({ description: "Why the card is delivered outside the workflow (commit/PR/task evidence where known). Stored verbatim on the closure record and the card's History line. Never authorization on its own." }),
+  operatorCommentId: Type.Optional(Type.String({ description: "Id of an operator-authored comment ON THIS CARD that asked for this closure. Optional only because the redeemed approval-request path carries the same authority." })),
+  approvalRequestId: Type.Optional(Type.String({ description: "Id of an approval request for THIS card that the operator has already approved. The store re-reads the row and refuses anything pending, denied, or bound to another card." })),
+});
+
 export const taskDuplicateParams = Type.Object({
   id: Type.String({ description: "Source task ID to duplicate (e.g. FN-001)" }),
 });
@@ -5546,6 +5560,149 @@ export function createTaskParkForOperatorTool(store: TaskStore): ToolDefinition 
         };
       } catch (err: unknown) {
         return storeErrorResult("task park-for-operator", err);
+      }
+    },
+  };
+}
+
+/*
+FNXC:OutsideWorkflowClosure 2026-12-01-13:49 (RUFU-1270):
+The chat/durable-agent surface for the closure RUFU-1144 landed in the store and RUFU-1269 landed in
+the pi extension. Measured 2026-12-01T13:2xZ: the CEO agent was told in chat to retire RUFU-1300, whose
+work is a proven ancestor of `main` (`d2552fd44a`, content equals the card's File Scope), and had NO tool
+that could carry that instruction — `fn task close-outside` refuses the agent CLI transport
+(`moveCallerSurface: "agent-cli"`) because the shell carries no durable agent id, so the only path left
+was a shell script the operator ran himself. That is the hole this factory closes: the tool carries the
+principal a session CAN prove, and the authority stays where it always was — `closeTaskOutsideWorkflowImpl`
+re-runs the whole ladder (written-once, no operator hold, non-empty reason, a durable human reference,
+the agent's own resolved policy or a redeemed grant, measured checkout legs, a resolvable complete lane).
+
+Why the agent's policy alone is not enough and this tool does not change that: every preset keeps
+`outside_workflow_closure` at `require-approval` (`withStrictClosureOverrides`), so an `allow` here means
+only that the ACTION GATE stops withholding the call — the store still demands the human row. Deliberate:
+this verb lands a card in its terminal lane on a person's word instead of on gate evidence.
+
+The trap the description names is measured, not hypothetical: parking the card first with
+`fn_task_park_for_operator` writes `externalBlock.origin = "operator-closure"`, which RUFU-1273's
+`classifyClosurePauseHold` classifies as an operator hold, so the closure refuses with `operator-held`
+and the card can no longer be closed by the very verb meant to retire it.
+*/
+export function createTaskCloseExternalTool(
+  store: TaskStore,
+  options?: {
+    agentId?: string;
+    runContext?: RunMutationContext;
+    /*
+    FNXC:OutsideWorkflowClosure 2026-12-01-13:49 (RUFU-1270):
+    The consent-click flow the operator decided on 2026-11-30T14:52Z is: the agent authors the analysis,
+    the gate files an approval request, the operator answers it on the board, and THE REDEMPTION PERFORMS
+    THE CLOSE. `wrapToolsWithActionGate` consumes the grant and calls the tool with the caller's original
+    args (pi.ts `execute-once-then-complete`), so the request id never arrives as a parameter on this
+    surface — the pi extension gets it through `ExtensionGateGrantCapture`, the chat lane had no such
+    channel. A resolver injected by the surface that owns the approval store closes that gap without
+    letting the caller steer anything: this tool never sends a row it invented, and `resolveAuthorizationReference`
+    re-reads the row and refuses anything not approved/completed and not bound to THIS card.
+    */
+    resolveRedeemedGrant?: (args: { taskId: string; agentId: string }) => Promise<string | null>;
+  },
+): ToolDefinition {
+  return {
+    name: "fn_task_close_external",
+    label: "Close Card as Delivered Outside the Workflow",
+    description:
+      "Close a card into its own Done lane as delivered outside the Fusion workflow, on an operator authorization. " +
+      "Use when the card's work is proven landed or otherwise delivered yet its gates will never produce evidence here " +
+      "(e.g. the card never ran, so no code-review row will ever exist), so the workflow cannot close it and soft delete would erase it from `done`. " +
+      "Authorization is a durable human row, never your reason: pass the operator's comment id on THIS card or the approval request the operator approved for it. " +
+      "The store measures the card's own checkout first and refuses while it holds uncommitted work or commits ahead of its integration branch. " +
+      "Writes no verdict, no gate evidence, no merge record. Do NOT park the card first: an `operator-closure` park is read as an operator hold and this verb refuses it. " +
+      "Not a freeze — `fn_task_park_for_operator` is the Blocked-until-human park.",
+    parameters: taskCloseExternalParams,
+    execute: async (_id: string, params: Static<typeof taskCloseExternalParams>) => {
+      const agentId = options?.agentId?.trim();
+      /*
+      FNXC:OutsideWorkflowClosure 2026-12-01-13:49 (RUFU-1270):
+      A closure record must name WHO crossed the card. The CLI refuses the agent shell for the same
+      reason (the shell carries no durable id); a chat surface bound to no durable agent is the same
+      shape, and inventing `"agent"` here would write an unfalsifiable principal into a durable record.
+      */
+      if (!agentId) {
+        const message = "fn_task_close_external needs a durable agent principal and this surface has none; the operator closes the card with `fn task close-outside`.";
+        return { content: [{ type: "text" as const, text: message }], details: { error: "principal-unprovable" }, isError: true };
+      }
+      const reason = params.reason?.trim();
+      if (!reason) {
+        const message = "fn_task_close_external requires a non-empty `reason` naming what landed and where; a reason is never authorization, so carry the operator's comment id or their approved request too.";
+        return { content: [{ type: "text" as const, text: message }], details: { error: message }, isError: true };
+      }
+      const operatorCommentId = params.operatorCommentId?.trim();
+      const approvalRequestId = params.approvalRequestId?.trim();
+      const authorization: fusionCore.OutsideWorkflowClosureAuthorization = {
+        ...(operatorCommentId ? { operatorCommentId } : {}),
+        ...(approvalRequestId ? { approvalRequestId } : {}),
+      };
+      try {
+        const task = await store.getTask(params.id);
+        if (!task) {
+          return { content: [{ type: "text" as const, text: `Task ${params.id} not found - nothing was closed.` }], details: { error: "not-found" }, isError: true };
+        }
+        /*
+        FNXC:OutsideWorkflowClosure 2026-12-01-13:49 (RUFU-1270):
+        An explicitly named human reference always wins; the resolver is consulted only when the caller
+        carries nothing, so a redeemed grant can never shadow the comment the operator actually wrote.
+        */
+        let redeemedApprovalRequestId: string | undefined;
+        if (!operatorCommentId && !approvalRequestId && options?.resolveRedeemedGrant) {
+          redeemedApprovalRequestId = (await options.resolveRedeemedGrant({ taskId: params.id, agentId }))?.trim() || undefined;
+        }
+        const result = await store.closeTaskOutsideWorkflow({
+          taskId: params.id,
+          reason,
+          actor: { principal: agentId, actorKind: "agent", agentId },
+          authorization: {
+            ...authorization,
+            ...(redeemedApprovalRequestId && !authorization.approvalRequestId
+              ? { approvalRequestId: redeemedApprovalRequestId }
+              : {}),
+          },
+          ...(options?.runContext ? { runContext: options.runContext } : {}),
+        });
+        if (!result.closed) {
+          /*
+          FNXC:OutsideWorkflowClosure 2026-12-01-13:49 (RUFU-1270):
+          Mirrors the pi-extension tool's honesty: this surface never asks for a dry run, so a
+          would-close verdict is a shape this caller cannot interpret — it is NAMED, not cast into a
+          refusal sentence that does not exist on that result.
+          */
+          if (!("code" in result)) {
+            return {
+              content: [{ type: "text" as const, text: "The closure seam answered with a dry-run verdict for a live request; nothing was written. Retry the closure." }],
+              details: { taskId: params.id, unexpectedVerdict: true },
+              isError: true,
+            };
+          }
+          return {
+            content: [{ type: "text" as const, text: result.sentence }],
+            details: { taskId: params.id, refusalCode: result.code },
+            isError: true,
+          };
+        }
+        return {
+          content: [{
+            type: "text" as const,
+            text: result.recordOnly
+              ? `Recorded the outside-workflow closure on ${params.id}; it already stood in ${result.toColumn}, so no move was written.`
+              : `Closed ${params.id} → ${result.toColumn} as delivered outside the workflow (${operatorCommentId ? `authorized by comment ${operatorCommentId}` : `authorized by approval request ${approvalRequestId ?? redeemedApprovalRequestId}`}).`,
+          }],
+          details: {
+            taskId: params.id,
+            toColumn: result.toColumn,
+            recordOnly: result.recordOnly,
+            legVerdicts: result.record.proof.map((leg) => leg.verdict),
+          },
+        };
+      } catch (err: unknown) {
+        return storeErrorResult("task close-outside", err);
       }
     },
   };
