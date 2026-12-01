@@ -494,9 +494,32 @@ Postup pri kazdom kole:
 2. Najdi zaznam so state OPEN, ktory si nikto nepriznal. Priznanie je CLAIMED zaznam s tvojim ID. Ak
    nie je ziadny OPEN, vykonaj MEASURE-ONLY kolo: odmer produkciu a odpoved.
 3. Over si podmienky meranim, nie pamatou: tip main, prod HEAD, dokaz landingu targetu, sledovane zmeny
-   v prod worktree, volne GB, merge in-flight (karty so statusom merging*/merging-pr/merging-fix a
-   runnuce merge work itemy). Cokolvek z toho nesedi, prepis state na REFUSED a napisi, ktory guard
-   odmietol a ake cisla si nameral.
+   v prod worktree, volne GB, merge in-flight. Cokolvek z toho nesedi, prepis state na REFUSED a napisi,
+   ktory guard odmietol a ake cisla si nameral.
+
+   <!-- FNXC:MergeLivenessTiebreak 2026-12-01-19:34 (RUFU-1270, operator ruling 2026-12-01):
+      Povodne znel tento krok "karty so statusom merging* a runnuce merge work itemy" a prave toto
+      ocitanie sposilo odmietnutie D-0107 na `merge-in-flight-work=12`. Zmerane 2026-12-01T18:05Z:
+      z tych 12 riadkov patrilo 11 kartam uz uzatvorenym v `done` (10 done/blocked, 1 done) a kazdy
+      niesol lease `executor:<taskId>` bez ziveho procesu. Ochrana je spravna, predpoklad bol mrtvy:
+      opusteny continuation nikto nezatvara, tak by guard odmietol kazdy dalsi deploy naveky. -->
+
+   Kanonicky predikat "je merge skutocne v behu" ma jeden zdroj a nie je nim text tohto dokumentu:
+
+   ```bash
+   . "$HOME/bin/lib/fusion-merge-liveness.sh"
+   merge_liveness_counts "$DATABASE_URL"   # MERGE_LIVE / MERGE_IGNORED / MERGE_IGNORED_IDS / MERGE_STATUS
+   merge_liveness_note                     # tuto vetu napis do odpovede
+   ```
+
+   Pravidla, ktore tento predikat zakotvuje a ktore nesmie deployer obist vlastnou otazkou do DB:
+   (a) pocet je vzdy `MERGE_LIVE`, nikdy nie sucet riadkov so `state='running'` na merge node;
+   (b) riadky na karte v terminal lane bez procesu sa IGNORUJU a ich id sa vypisu do odpovede, nikdy nie
+       ticho: karta v terminal lane ma merge dokonceny, tak jej running ridok je opusteny stav;
+   (c) `MERGE_STATUS != measured` je NOT MEASURED a to je dovod REFUSED s tymto kodom, nie dovod hadat;
+   (d) karta MIMO terminal lane si svoj running ridok drzi aj bez procesu (RUFU-642) a pre tento guard je
+       to ziva fronta - demovat ho moze iba engine sweep (karta RUFU-1173), nie deployer.
+
 3b. Freeze okna (povinne, tesne pred aktivaciou): napis PUT /api/settings s {"enginePaused": true}
    (project scope, daemon token) a zaznamenal vek zamrazenia do
    /home/schindler/fusion-watchdogs/deploy-freeze/state (FREEZE_SINCE=<ISO>, FREEZE_FOR=<ID zaznamu>).
