@@ -1,0 +1,214 @@
+{
+  "numTotalTestSuites": 6,
+  "numPassedTestSuites": 6,
+  "numFailedTestSuites": 0,
+  "numPendingTestSuites": 0,
+  "numTotalTests": 13,
+  "numPassedTests": 13,
+  "numFailedTests": 0,
+  "numPendingTests": 0,
+  "numTodoTests": 0,
+  "snapshot": {
+    "added": 0,
+    "failure": false,
+    "filesAdded": 0,
+    "filesRemoved": 0,
+    "filesRemovedList": [],
+    "filesUnmatched": 0,
+    "filesUpdated": 0,
+    "matched": 0,
+    "total": 0,
+    "unchecked": 0,
+    "uncheckedKeysByFile": [],
+    "unmatched": 0,
+    "updated": 0,
+    "didUpdate": false
+  },
+  "startTime": 1796077887903,
+  "success": true,
+  "testResults": [
+    {
+      "assertionResults": [
+        {
+          "ancestorTitles": [
+            "handoff-to-review transactional invariant (PostgreSQL)"
+          ],
+          "fullName": "handoff-to-review transactional invariant (PostgreSQL) atomically moves column + enqueues merge queue + creates workflow work item",
+          "status": "passed",
+          "title": "atomically moves column + enqueues merge queue + creates workflow work item",
+          "duration": 209.90448500000002,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "handoff-to-review transactional invariant (PostgreSQL)"
+          ],
+          "fullName": "handoff-to-review transactional invariant (PostgreSQL) is idempotent and records the retry status in the handoff audit",
+          "status": "passed",
+          "title": "is idempotent and records the retry status in the handoff audit",
+          "duration": 157.3857740000003,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "handoff-to-review transactional invariant (PostgreSQL)"
+          ],
+          "fullName": "handoff-to-review transactional invariant (PostgreSQL) rejects handoff of a soft-deleted task without partial writes",
+          "status": "passed",
+          "title": "rejects handoff of a soft-deleted task without partial writes",
+          "duration": 117.04834500000015,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "handoff-to-review transactional invariant (PostgreSQL)"
+          ],
+          "fullName": "handoff-to-review transactional invariant (PostgreSQL) rollback of the outer handoff tx must not leave orphaned workflow work items (#12)",
+          "status": "passed",
+          "title": "rollback of the outer handoff tx must not leave orphaned workflow work items (#12)",
+          "duration": 75.45620400000007,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        }
+      ],
+      "startTime": 1796077900517,
+      "endTime": 1796077901077.4563,
+      "status": "passed",
+      "message": "",
+      "name": "src/__tests__/postgres/handoff-to-review-atomicity.pg.test.ts"
+    },
+    {
+      "assertionResults": [
+        {
+          "ancestorTitles": [
+            "task:entered-review lifecycle write at the move chokepoint (PostgreSQL)"
+          ],
+          "fullName": "task:entered-review lifecycle write at the move chokepoint (PostgreSQL) records exactly one review-entry event per entry path, with from, to, and the writer",
+          "status": "passed",
+          "title": "records exactly one review-entry event per entry path, with from, to, and the writer",
+          "duration": 1217.7108669999998,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "task:entered-review lifecycle write at the move chokepoint (PostgreSQL)"
+          ],
+          "fullName": "task:entered-review lifecycle write at the move chokepoint (PostgreSQL) records one event for a completion handoff and no second event for its idempotent retry",
+          "status": "passed",
+          "title": "records one event for a completion handoff and no second event for its idempotent retry",
+          "duration": 252.3650690000004,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "task:entered-review lifecycle write at the move chokepoint (PostgreSQL)"
+          ],
+          "fullName": "task:entered-review lifecycle write at the move chokepoint (PostgreSQL) writes nothing for a non-review transition or a same-column move",
+          "status": "passed",
+          "title": "writes nothing for a non-review transition or a same-column move",
+          "duration": 245.5145679999996,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "task:entered-review lifecycle write at the move chokepoint (PostgreSQL)"
+          ],
+          "fullName": "task:entered-review lifecycle write at the move chokepoint (PostgreSQL) rolls the event and the move back together, and accepts no other event type",
+          "status": "passed",
+          "title": "rolls the event and the move back together, and accepts no other event type",
+          "duration": 220.99931900000047,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        }
+      ],
+      "startTime": 1796077900158,
+      "endTime": 1796077902093.9993,
+      "status": "passed",
+      "message": "",
+      "name": "src/__tests__/postgres/review-lane-entry-lifecycle.pg.test.ts"
+    },
+    {
+      "assertionResults": [
+        {
+          "ancestorTitles": [
+            "VAL-CROSS-001: End-to-end task lifecycle (PostgreSQL)"
+          ],
+          "fullName": "VAL-CROSS-001: End-to-end task lifecycle (PostgreSQL) creates a task and reads it back",
+          "status": "passed",
+          "title": "creates a task and reads it back",
+          "duration": 170.69322099999954,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "VAL-CROSS-001: End-to-end task lifecycle (PostgreSQL)"
+          ],
+          "fullName": "VAL-CROSS-001: End-to-end task lifecycle (PostgreSQL) moves a task through all columns",
+          "status": "passed",
+          "title": "moves a task through all columns",
+          "duration": 247.5798080000004,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "VAL-CROSS-001: End-to-end task lifecycle (PostgreSQL)"
+          ],
+          "fullName": "VAL-CROSS-001: End-to-end task lifecycle (PostgreSQL) updates task fields and they persist",
+          "status": "passed",
+          "title": "updates task fields and they persist",
+          "duration": 109.3565839999992,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "VAL-CROSS-001: End-to-end task lifecycle (PostgreSQL)"
+          ],
+          "fullName": "VAL-CROSS-001: End-to-end task lifecycle (PostgreSQL) searches tasks by description",
+          "status": "passed",
+          "title": "searches tasks by description",
+          "duration": 145.2352460000002,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "VAL-CROSS-001: End-to-end task lifecycle (PostgreSQL)"
+          ],
+          "fullName": "VAL-CROSS-001: End-to-end task lifecycle (PostgreSQL) deletes a task (soft-delete)",
+          "status": "passed",
+          "title": "deletes a task (soft-delete)",
+          "duration": 109.00264400000015,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        }
+      ],
+      "startTime": 1796077900524,
+      "endTime": 1796077901306.0027,
+      "status": "passed",
+      "message": "",
+      "name": "src/__tests__/postgres/task-lifecycle-e2e.pg.test.ts"
+    }
+  ]
+}

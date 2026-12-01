@@ -14,8 +14,10 @@
  *   - The returned `PgTestHarness` exposes the ready `TaskStore`, the raw
  *     `AsyncDataLayer` (for direct row seeding), and a `teardown()` that drops
  *     the database and closes all connections.
- *   - When PostgreSQL is unreachable (FUSION_PG_TEST_SKIP=1), the describe
- *     blocks that use `pgDescribe` are skipped so the merge gate stays green.
+ *   - When PostgreSQL is unreachable, `pgDescribe` skips in every non-blocking
+ *     lane (and for `FUSION_PG_TEST_SKIP=1`), so a machine without a server
+ *     never turns an ordinary suite red. In the one blocking `test:pg-gate`
+ *     carrier lane it refuses instead of skipping — see `pg-lane-disposition.ts`.
  *
  * Usage pattern:
  * ```ts
@@ -34,9 +36,13 @@
  * });
  * ```
  *
- * The gate-safe contract: tests using this helper are auto-skipped when PG is
- * not available, so they never break the merge gate in CI environments without
- * PostgreSQL. Run locally with PG on 5432 to exercise the PG paths.
+ * The gate-safe contract is two-tier, not one rule: skipping is free only where the same coverage
+ * exists in another lane. A unit or full-suite run auto-skips when PG is unreachable, so CI without a
+ * server stays green; `test:pg-gate` is the sole carrier of the transactional-handoff and
+ * task-lifecycle invariants, so the same condition makes it run-and-fail and
+ * `scripts/assert-pg-gate-executed.mjs` refuses a lane that executed nothing. Run locally with
+ * `pnpm pg:test:up` (or `FUSION_PG_TEST_URL_BASE` at a server you can authenticate to) to exercise
+ * the PG paths.
  */
 
 import { randomUUID } from "node:crypto";
@@ -44,7 +50,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { createPostgresDdlAdmissionGate } from "./pg-ddl-admission.js";
 import { tmpdir } from "node:os";
-import { parsePgProbeTarget, probePgUsable, type PgProbeTarget } from "./pg-startup-probe.js";
+import { parsePgProbeTarget, probePgUsable } from "./pg-startup-probe.js";
 
 import {
   createPgTimeoutBoundaryObserver,
@@ -59,6 +65,14 @@ import {
   type PgTeardownActivityRow,
 } from "./pg-teardown-diagnostics.js";
 import { describe as vitestDescribe, expect as vitestExpect } from "vitest";
+import {
+  formatPgLaneRefusal,
+  formatPgLaneSkipNotice,
+  PG_LANE_NOT_PROBED,
+  readPgLaneEnv,
+  resolvePgLaneDisposition,
+  type PgLaneDecision,
+} from "./pg-lane-disposition.js";
 import postgres, { type Sql } from "postgres";
 import { drizzle, type PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import { and, eq, sql } from "drizzle-orm";
@@ -90,16 +104,43 @@ import {
 export const PG_TEST_URL_BASE =
   process.env.FUSION_PG_TEST_URL_BASE ?? "postgresql://localhost:5432";
 
-let pgProbeRefusalWarned = false;
+let pgLaneAnnounced = false;
 
-function warnPgProbeRefused(target: PgProbeTarget): void {
-  if (pgProbeRefusalWarned) return;
-  pgProbeRefusalWarned = true;
-  console.warn(
-    `[pg-test-harness] PostgreSQL at ${target.host}:${target.port} refused the probe startup for role "${target.user}" ` +
-      "(the target URL carries no password), so pgDescribe suites will SKIP rather than crash mid-run. " +
-      "Point FUSION_PG_TEST_URL_BASE at a server this process can authenticate to (see docs/testing.md) to run them.",
-  );
+/**
+ * One line per process, on the stream a lane log keeps. The dispositions are opposite claims and must
+ * never share a sentence: a lane about to skip has to say so, and a lane about to run-and-fail must not
+ * be described as skipping - the old single sentence did exactly that, and it is the sentence RUFU-1041
+ * was opened on. Every sentence is authored in `pg-lane-disposition.ts`, so the reason code, the target
+ * and the remedy cannot drift from the rule that produced them.
+ *
+ * All three branches use one stream (`console.error`) so a lane log cannot carry a skip explanation and
+ * a refusal explanation in two places. Measured reach under `--silent=passed-only`, which every gate
+ * lane uses: a file whose own tests were skipped has both its stdout and stderr elided, so the line
+ * reaches the lane log from the global-setup import of this module instead - which is why the
+ * setup-participation marker belongs in the blocking lane's environment
+ * (`assert-pg-gate-executed.mjs` sets it) and why that wrapper states the counts itself rather than
+ * trusting this line to be visible.
+ */
+function announcePgLaneDisposition(decision: PgLaneDecision): void {
+  if (pgLaneAnnounced) return;
+  pgLaneAnnounced = true;
+  if (decision.disposition === "refuse") {
+    console.error(formatPgLaneRefusal(decision));
+    return;
+  }
+  if (decision.disposition === "skip" && decision.requireExecution) {
+    console.error(formatPgLaneSkipNotice(decision));
+    return;
+  }
+  if (decision.disposition === "skip" && decision.reasonCode !== "explicit-skip") {
+    console.error(
+      `[pg-test-harness] PG_GATE_LANE_SKIP reason=${decision.reasonCode}: the PostgreSQL test target is`
+        + " not usable by this process, so pgDescribe suites will SKIP rather than crash mid-run."
+        + " This is the non-blocking lane behavior; in test:pg-gate the same condition refuses instead."
+        + " Point FUSION_PG_TEST_URL_BASE at a server this process can authenticate to (see"
+        + " docs/testing.md) to run them.",
+    );
+  }
 }
 
 /**
@@ -123,18 +164,46 @@ function warnPgProbeRefused(target: PgProbeTarget): void {
  * workspace land/finalize files fail mid-run on `password authentication failed`
  * instead of skipping as documented. The handshake half is refusal-only, so an
  * environment that can connect is never newly silenced.
+ *
+ * FNXC:PgGateLaneRefusal 2026-11-30-22:34 (RUFU-1041):
+ * Condition #3 stayed a single boolean answering two questions, and for
+ * `test:pg-gate` the "skip" answer was wrong: one merge-blocking carrier lane of
+ * three invariants reported `Tests 13 skipped (13)` with exit 0. PG_AVAILABLE
+ * keeps meaning exactly "this process can connect" — widening it would have made
+ * the golden-template preflight, the DDL admission seam, and every
+ * `PG_AVAILABLE ? describe : describe.skip` call site claim a connection they do
+ * not have. Whether a refusal means skip or refusal moved to
+ * `resolvePgLaneDisposition`, which takes the lane marker as an input.
  */
-function computePgAvailable(): boolean {
-  if (process.env.FUSION_PG_TEST_SKIP === "1") return false;
-  if (!PG_TEST_URL_BASE) return false;
-  const target = parsePgProbeTarget(PG_TEST_URL_BASE);
-  const { usable, refused } = probePgUsable(target);
-  if (refused) warnPgProbeRefused(target);
-  return usable;
-}
+const pgProbeTarget = parsePgProbeTarget(PG_TEST_URL_BASE);
 
-export const PG_AVAILABLE = computePgAvailable();
+/*
+ * The opt-out short-circuits before the probe deliberately: FUSION_PG_TEST_SKIP=1 means "do not touch
+ * PostgreSQL", and a probe still opens a TCP connection to the server the operator just excluded.
+ */
+const pgProbe = readPgLaneEnv(process.env).skipRequested
+  ? PG_LANE_NOT_PROBED
+  : probePgUsable(pgProbeTarget);
 
+/**
+ * What this process decided about `pgDescribe`: run, refuse, or skip, plus the reason code that
+ * decided it. Exported so a lane log and any consumer can read the decision instead of inferring it
+ * from a skip count, and so the refusal sentence is authored from the same object the rule returned.
+ */
+export const PG_LANE = resolvePgLaneDisposition({
+  urlBase: PG_TEST_URL_BASE,
+  probe: pgProbe,
+  target: pgProbeTarget,
+});
+
+/**
+ * "This process can connect." The lane rule never widens it: `vitest-teardown.ts`'s golden-template
+ * preflight and `__pgTestDdlAdmission` below would provision against a server this process cannot
+ * authenticate to if a refusal ever made this truthy.
+ */
+export const PG_AVAILABLE = PG_LANE.available;
+
+announcePgLaneDisposition(PG_LANE);
 /** Test-only observation seam for proving harness DDL remains structurally bounded. */
 export const __pgTestDdlAdmission = createPostgresDdlAdmissionGate({
   available: () => PG_AVAILABLE,
@@ -151,10 +220,17 @@ export const __pgTestDdlAdmission = createPostgresDdlAdmissionGate({
  * vitest registers a skipped suite. A no-op leaves the test file with zero
  * registered tests, which vitest treats as a failure ("no tests found") —
  * breaking the gate-safe contract in CI environments without PostgreSQL.
+ *
+ * FNXC:PgGateLaneRefusal 2026-11-30-22:34 (RUFU-1041):
+ * The selection stays exactly two-valued — `vitestDescribe` or `vitestDescribe.skip`, never a custom
+ * wrapper — because the zero-registration failure mode above is what the `.skip` half exists to
+ * prevent, and a third shape would reintroduce it. What changed is the INPUT: `skip` is now chosen
+ * only when the lane disposition allows a skip, so the sole blocking carrier registers its suites and
+ * fails at the real connection instead of registering them as skipped.
  */
-export const pgDescribe: typeof vitestDescribe = PG_AVAILABLE
-  ? vitestDescribe
-  : (vitestDescribe.skip as typeof vitestDescribe);
+export const pgDescribe: typeof vitestDescribe = PG_LANE.disposition === "skip"
+  ? (vitestDescribe.skip as typeof vitestDescribe)
+  : vitestDescribe;
 
 /**
  * The harness returned by `createTaskStoreForTest()`. Provides the ready

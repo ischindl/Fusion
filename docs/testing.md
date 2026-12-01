@@ -56,6 +56,30 @@ with no TypeScript loader, and a duplicated invariant has to be pinned against i
 `packages/i18n/src/__tests__/parity-gate-wiring.test.ts` does with shared negative controls.
 -->
 
+<!--
+FNXC:PgGateLaneRefusal 2026-11-30-23:36 (RUFU-1041):
+The gate is the only blocking lane in this repo, so a PG lane that executes nothing and exits 0 made a
+green gate claim nothing about the invariants it exists to protect. Measured before the fix: on a host
+whose PostgreSQL refuses this process's identity, `pnpm --filter @fusion/core test:pg-gate` printed
+`Test Files 3 skipped (3) / Tests 13 skipped (13)` and exited 0, and the root gate reported green.
+The static half of this guard already existed (`scripts/lib/engine-gate-policy.mjs` knows the
+`empty-gate` kind) but reads only the script TEXT, so it could never see an empty RUN.
+-->
+**PG lane execution refusal:** `test:pg-gate` runs through `scripts/assert-pg-gate-executed.mjs`, which
+launches the same Vitest invocation with `--reporter=json` in addition to the dot reporter, then refuses
+(a verdict, never a skip) whenever the lane exits 0 but executed nothing: `executed-none` (zero tests
+registered - lane-membership drift), `all-skipped` (every test skipped, including the
+`FUSION_PG_TEST_SKIP=1` opt-out, which the wrapper names), `missing-report`, or `unparseable`. A real
+Vitest failure is mirrored with its own exit code and no added prose. Every outcome prints exactly one
+grep-able line on stdout, `pg-gate execution evidence: lane=test:pg-gate files=<n> total=<n>
+executed=<n> skipped=<n> verdict=<verdict>`, because Vitest's own summary for a fully skipped run is
+elided under `--silent=passed-only`. Executed count is derived from per-assertion statuses, never from
+the file status: an all-skipped file is reported `status: "passed"` by the JSON reporter. The shared
+evaluator is `scripts/lib/vitest-execution-report.mjs`, which also backs `assert-engine-slow-nonempty.mjs`,
+so one measurement serves both guards. `packages/cli/src/__tests__/ci-workflow.test.ts` pins the wiring
+*and* drives the committed all-skipped artifact (`scripts/__tests__/fixtures/
+pg-gate-report-all-skipped.json`) through the real wrapper, so un-guarding the lane fails CI-shape.
+
 <!-- FNXC:SkillCatalogDrift 2026-09-22-15:34: RUFU-265 moves generated skill-doc enforcement onto the gate. `packages/cli/skill/fusion/SKILL.md`, `references/extension-tools.md`, and the `fusion-capabilities.md` tool table are generator output from the canonical pi-extension registrations, and the ONLY regeneration path is `pnpm sync:fusion-skill` (== `node scripts/sync-fusion-skill-tools.mjs`). Drift is measured by `pnpm sync:fusion-skill:check` and enforced by the blocking `check-fusion-skill-sync` gate validator. `packages/cli` no longer has a `prebuild` that writes these tracked files: a build that rewrites a tracked doc both dirties the working tree and — because the Gate job builds before it checks anything — makes the drift check structurally unable to fail on committed content. Generation stays an explicit author action; the check is the enforcement point. -->
 **Generated skill docs:** edit the tool registrations, then run `pnpm sync:fusion-skill`; never hand-edit inside the `BEGIN`/`END` marker blocks. `pnpm sync:fusion-skill:check` reports per-artifact drift, and `scripts/check-fusion-skill-sync.mjs` runs that same check as a blocking gate validator, so a stale committed catalog fails CI on a clean tree before any build can overwrite it. `pnpm build` writes no tracked docs. The validator is deliberately absent from `pretest`, where the cache-gated call sites (`scripts/test-changed.mjs`, `scripts/ci-test-shard.mjs`) already run the check.
 
@@ -65,7 +89,7 @@ with no TypeScript loader, and a duplicated invariant has to be pinned against i
 **FN-9122 W33 re-measure:** the reported 14.0s weekly row did not reproduce. After a build preflight and priming pass, three serialized warm `pnpm test:gate` samples measured **9.5s, 9.3s, and 9.9s** (median **9.5s**); post-ledger-repair samples measured **10.1s, 9.5s, and 9.0s** (median **9.5s**). A cold-cache sample was 10.9s. Static fan-out was 2.0s, engine-core 5.3s, PG gate 3.5s, unit gate 5.5s, and CI-shape 0.7s, so no gate-only seam explained a three-second increase. Treat an isolated weekly spike as a diagnosis trigger: retain raw samples and only change the gate after at least three warm samples have median above 11.0s. See [the W33 gate investigation](solutions/developer-experience/merge-gate-w33-walltime-regression.md).
 
 <!-- FNXC:PgGateRootTopology 2026-10-18-00:35: FN-9563 requires diagnosis to execute the real concurrent root gate and to retain observer evidence that global template readiness precedes both transactional canary bodies. -->
-**PostgreSQL and unit gate policy:** `packages/core`'s `test:pg-gate` intentionally runs `handoff-to-review-atomicity.pg.test.ts` and `task-lifecycle-e2e.pg.test.ts`, preserving atomic-handoff and lifecycle real-backend canaries. `sync-workflow-ir-is-always-default.pg.test.ts` was evicted under the merge-gate flake rule; its coverage remains in the non-blocking core suite (see the [observed suite-only flakes register](solutions/test-failures/suite-only-flakes-observed-register.md#6-sync-workflow-ir-default-canary-setup-hook)). `test:unit-gate` runs `task-merge.test.ts`, `legacy-adoption.test.ts`, `no-hardcoded-lifecycle-columns.test.ts`, and `sync-workflow-ir-callsite-allowlist.test.ts`. Every other former PG gate member remains enabled and discovered by the non-blocking command `pnpm --filter @fusion/core test` (default config: `src/**/*.test.ts`, no PG quarantine exclusions). `pnpm test:pg-gate-root-topology -- --evidence <absolute-path>` runs the exact root gate with the default-off observer enabled and fails unless preflight precedes setup and real test bodies for both canaries without a boundary breach. `scripts/__tests__/engine-vitest-gate-policy.test.mjs` pins the exact two PG and four unit files, all waits, CI-shape ordering, and every engine/static member.
+**PostgreSQL and unit gate policy:** `packages/core`'s `test:pg-gate` intentionally runs `handoff-to-review-atomicity.pg.test.ts` and `task-lifecycle-e2e.pg.test.ts`, preserving atomic-handoff and lifecycle real-backend canaries. The three canary paths stay visible as argv tokens of the script text - the wrapper receives them as arguments rather than owning them - because `scripts/__tests__/engine-vitest-gate-policy.test.mjs`, `scripts/test-pg-gate-root-topology.mjs`, and the root `test:gate` literal all parse that text. `sync-workflow-ir-is-always-default.pg.test.ts` was evicted under the merge-gate flake rule; its coverage remains in the non-blocking core suite (see the [observed suite-only flakes register](solutions/test-failures/suite-only-flakes-observed-register.md#6-sync-workflow-ir-default-canary-setup-hook)). `test:unit-gate` runs `task-merge.test.ts`, `legacy-adoption.test.ts`, `no-hardcoded-lifecycle-columns.test.ts`, and `sync-workflow-ir-callsite-allowlist.test.ts`. Every other former PG gate member remains enabled and discovered by the non-blocking command `pnpm --filter @fusion/core test` (default config: `src/**/*.test.ts`, no PG quarantine exclusions). `pnpm test:pg-gate-root-topology -- --evidence <absolute-path>` runs the exact root gate with the default-off observer enabled and fails unless preflight precedes setup and real test bodies for both canaries without a boundary breach. `scripts/__tests__/engine-vitest-gate-policy.test.mjs` pins the exact two PG and four unit files, all waits, CI-shape ordering, and every engine/static member.
 
 <!-- FNXC:PgTestBootstrap 2026-08-16-18:59: PostgreSQL integration fixtures must use pg-test-harness bootstrap primitives so reachability, bounded maintenance DDL, and forced cleanup do not drift between files under forked loaded runs. Select createEmptyPgTestDatabase when the test proves first application/upgrades; use a baselined clone only when the schema-present state itself is the contract. -->
 **PostgreSQL fixture bootstrap:** Do not hand-roll per-file `CREATE DATABASE` or drop helpers. Use `createEmptyPgTestDatabase` for migration-application and upgrade contracts, and `createBaselinedPgTestDatabase` only when an already-applied schema is the intended fixture state. Both keep database lifecycle and cleanup behavior aligned with the shared harness. Engine reliability fixtures follow the same bounded maintenance-connection and forced-cleanup contract; see [the reliability helper DDL audit](solutions/test-failures/postgres-reliability-helper-ddl-audit.md).
@@ -105,6 +129,32 @@ The configured identity follows `postgres@3.4.9`: role is URL username, then `PG
 <!-- FNXC:PgTestProbe 2026-11-09-10:03: RUFU-517 - a TCP-only probe classified a credential-refusing foreign server on the default port as available, so three pgDescribe files crashed mid-run instead of skipping. -->
 
 The `pgDescribe` auto-skip decides on wire evidence, not on a socket. `packages/core/src/__test-utils__/pg-startup-probe.ts` sends a real `StartupMessage` and reads the server's first reply, and it downgrades availability **only** on positive proof of refusal: `AuthenticationOk` means the URL works; a `SASL`/`MD5`/`cleartext` request arriving on a URL that carries no password, or an `ErrorResponse`, means this process can never connect. Everything indeterminate — timeout, EOF, a non-PostgreSQL listener, and **any** reply to a URL that does carry a password (CI's shape, whose SCRAM exchange the probe does not negotiate) — keeps the plain TCP verdict, so the probe can never newly silence a suite that previously ran. A proven refusal also warns once per process naming host, port and role (never a password) with the `FUSION_PG_TEST_URL_BASE` remedy, because an invisible skip is what made the workspace land/finalize files read as product defects while a foreign container squatted `localhost:5432`.
+
+<!--
+FNXC:PgGateLaneRefusal 2026-11-30-23:36 (RUFU-1041):
+The probe's verdict used to answer a second question it was never built for: whether skipping is FREE.
+It is free only where the same coverage exists in another lane, and `test:pg-gate` is the sole carrier of
+the transactional-handoff and task-lifecycle invariants, so the one boolean turned a missing execution
+into a green gate. The disposition moved to `packages/core/src/__test-utils__/pg-lane-disposition.ts`,
+which takes the lane marker as an input instead of guessing it from availability.
+-->
+**The auto-skip is two-tier, not one rule.** `resolvePgLaneDisposition` returns `run`, `skip`, or `refuse`
+and a reason code from a closed set (`usable`, `explicit-skip`, `url-unset`, `probe-refused`,
+`probe-unreachable`). Non-blocking lanes are unchanged: an unusable target yields `skip`, so a machine
+without a server never turns an ordinary suite red. `pgDescribe` is therefore still only ever
+`vitestDescribe` or `vitestDescribe.skip` - never a custom function - because a zero-registered file fails
+loudly and `pgDescribe.skipIf` has to keep existing. The blocking carrier lane is marked by
+`FUSION_PG_GATE_REQUIRE_EXECUTION=1`, which only `scripts/assert-pg-gate-executed.mjs` writes: there the
+same refusal means `refuse`, i.e. the suites are registered normally and fail at their own first real
+connection, and the harness prints `PG_GATE_LANE_REFUSED reason=<code>` naming endpoint, role, the
+no-password cause and the remedy. `FUSION_PG_TEST_SKIP=1` remains the one skip a carrier lane may take -
+it is a refusal to touch databases at all, and running DDL anyway would disobey the flag - so the harness
+prints `PG_GATE_LANE_SKIP_REQUESTED_IN_BLOCKING_LANE` and the wrapper turns the resulting all-skipped
+report into a refusal naming the flag. `PG_AVAILABLE` keeps meaning exactly "this process can connect":
+`vitest-teardown.ts`'s golden-template preflight and `__pgTestDdlAdmission` provision DDL on it, and an
+unusable target must never make them try. Measured: refused target → `reason=probe-refused`, lane exits
+1; `FUSION_PG_TEST_URL_BASE` at an authenticating server → `Tests 13 passed (13)`, exit 0; the same file
+run ad-hoc without the marker → still skips, exit 0.
 
 <!-- FNXC:PgCredentialRefusal 2026-11-18-05:40: RUFU-724 - since FN-9563's golden-template prebuild a credential refusal can no longer stay an opaque 28P01 stack; it is named at the raising seam. -->
 
@@ -700,11 +750,24 @@ that package's vitest `include` only sees `src/**` inside `packages/cli`, and a 
 The engine's curated gate list carries `review-lane-dispatch-sweep.test.ts`, which is the confirmation that
 these paths belong to `@fusion/engine`.
 
-The two `.pg.test.ts` files follow the engine's Postgres convention: they skip when no server is
-reachable so the merge gate stays green headless, which means a headless `test:gate` pass is **not**
-evidence they ran. Prove the Postgres lanes executed by the reported test count — measured 13 across the
-three files of `test:pg-gate`, 12 in the engine entry-path file, 4 in the core entry-lifecycle file — never
-by a green check mark on a skipped file. Give
+<!--
+FNXC:PgGateLaneRefusal 2026-11-30-23:36 (RUFU-1041):
+This passage told a reader that a headless gate pass proves nothing because the PG files skip. Half of
+it went stale the moment the blocking lane learned to refuse: the sentence still had to keep the
+"prove execution by the reported count" advice, which is the part that survives any disposition change.
+-->
+The engine's own `.pg.test.ts` file follows the engine's Postgres convention: it skips when no server is
+reachable, because it is not a blocking carrier, so a headless `test:gate` pass is **not** evidence it ran.
+The three files of `test:pg-gate` no longer skip on an unreachable or credential-refusing target - that
+lane is the sole blocking carrier and now refuses instead, exiting non-zero with a named reason (see
+**PG lane execution refusal** above). Either way, prove the Postgres lanes executed by the reported test
+count - measured 13 across the three files of `test:pg-gate`, 12 in the engine entry-path file, 4 in the
+core entry-lifecycle file - never by a green check mark on a skipped file, and in the gate lane read the
+one line the wrapper always prints: `pg-gate execution evidence: lane=test:pg-gate files=3 total=13
+executed=13 skipped=0 verdict=passed`. The cheapest way to get a target that authenticates is
+`pnpm pg:test:up`.
+
+Give
 `FUSION_PG_TEST_URL_BASE` a throwaway server with admin DDL: on Linux, **export**
 `FUSION_PG_TEST_URL_BASE=postgresql://localhost:<free port>` (a port nothing is listening on — `ss -ltn`
 answers that) with **no** database path appended and **then** run `pnpm pg:test:up`, which provisions that

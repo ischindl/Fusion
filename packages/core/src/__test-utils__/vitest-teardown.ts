@@ -176,6 +176,14 @@ export default function setup(): () => Promise<void> {
   ready golden schema template for the explicit PG gate. Keep the harness lazy
   so all other Vitest lanes remain connectionless, and leave unavailable PG
   targets to pgDescribe's existing skip contract.
+
+  FNXC:PgGateLaneRefusal 2026-11-30-22:34 (RUFU-1041):
+  That last clause now means two things, and this line keeps the same guard for both. When the lane
+  disposition is `skip`, no template is needed because nothing runs. When it is `refuse` — the blocking
+  carrier against a target that refused this process — building a template is impossible by
+  definition, and pretending otherwise would report a preflight that never proved a connection.
+  `PG_AVAILABLE` still means "this process can connect", so the carrier's suites proceed and fail at
+  their own first real connection, which is the loud outcome the lane wants.
   */
   return runPgSetupPreflight(async () => {
     const { PG_AVAILABLE, preparePgTestGoldenTemplate } = await import("./pg-test-harness.js");

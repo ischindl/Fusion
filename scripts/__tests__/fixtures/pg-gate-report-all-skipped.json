@@ -1,0 +1,201 @@
+{
+  "numTotalTestSuites": 6,
+  "numPassedTestSuites": 6,
+  "numFailedTestSuites": 0,
+  "numPendingTestSuites": 0,
+  "numTotalTests": 13,
+  "numPassedTests": 0,
+  "numFailedTests": 0,
+  "numPendingTests": 13,
+  "numTodoTests": 0,
+  "snapshot": {
+    "added": 0,
+    "failure": false,
+    "filesAdded": 0,
+    "filesRemoved": 0,
+    "filesRemovedList": [],
+    "filesUnmatched": 0,
+    "filesUpdated": 0,
+    "matched": 0,
+    "total": 0,
+    "unchecked": 0,
+    "uncheckedKeysByFile": [],
+    "unmatched": 0,
+    "updated": 0,
+    "didUpdate": false
+  },
+  "startTime": 1796077822259,
+  "success": true,
+  "testResults": [
+    {
+      "assertionResults": [
+        {
+          "ancestorTitles": [
+            "handoff-to-review transactional invariant (PostgreSQL)"
+          ],
+          "fullName": "handoff-to-review transactional invariant (PostgreSQL) atomically moves column + enqueues merge queue + creates workflow work item",
+          "status": "skipped",
+          "title": "atomically moves column + enqueues merge queue + creates workflow work item",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "handoff-to-review transactional invariant (PostgreSQL)"
+          ],
+          "fullName": "handoff-to-review transactional invariant (PostgreSQL) is idempotent and records the retry status in the handoff audit",
+          "status": "skipped",
+          "title": "is idempotent and records the retry status in the handoff audit",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "handoff-to-review transactional invariant (PostgreSQL)"
+          ],
+          "fullName": "handoff-to-review transactional invariant (PostgreSQL) rejects handoff of a soft-deleted task without partial writes",
+          "status": "skipped",
+          "title": "rejects handoff of a soft-deleted task without partial writes",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "handoff-to-review transactional invariant (PostgreSQL)"
+          ],
+          "fullName": "handoff-to-review transactional invariant (PostgreSQL) rollback of the outer handoff tx must not leave orphaned workflow work items (#12)",
+          "status": "skipped",
+          "title": "rollback of the outer handoff tx must not leave orphaned workflow work items (#12)",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        }
+      ],
+      "startTime": 1796077822259,
+      "endTime": 1796077822259,
+      "status": "passed",
+      "message": "",
+      "name": "src/__tests__/postgres/handoff-to-review-atomicity.pg.test.ts"
+    },
+    {
+      "assertionResults": [
+        {
+          "ancestorTitles": [
+            "task:entered-review lifecycle write at the move chokepoint (PostgreSQL)"
+          ],
+          "fullName": "task:entered-review lifecycle write at the move chokepoint (PostgreSQL) records exactly one review-entry event per entry path, with from, to, and the writer",
+          "status": "skipped",
+          "title": "records exactly one review-entry event per entry path, with from, to, and the writer",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "task:entered-review lifecycle write at the move chokepoint (PostgreSQL)"
+          ],
+          "fullName": "task:entered-review lifecycle write at the move chokepoint (PostgreSQL) records one event for a completion handoff and no second event for its idempotent retry",
+          "status": "skipped",
+          "title": "records one event for a completion handoff and no second event for its idempotent retry",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "task:entered-review lifecycle write at the move chokepoint (PostgreSQL)"
+          ],
+          "fullName": "task:entered-review lifecycle write at the move chokepoint (PostgreSQL) writes nothing for a non-review transition or a same-column move",
+          "status": "skipped",
+          "title": "writes nothing for a non-review transition or a same-column move",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "task:entered-review lifecycle write at the move chokepoint (PostgreSQL)"
+          ],
+          "fullName": "task:entered-review lifecycle write at the move chokepoint (PostgreSQL) rolls the event and the move back together, and accepts no other event type",
+          "status": "skipped",
+          "title": "rolls the event and the move back together, and accepts no other event type",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        }
+      ],
+      "startTime": 1796077822259,
+      "endTime": 1796077822259,
+      "status": "passed",
+      "message": "",
+      "name": "src/__tests__/postgres/review-lane-entry-lifecycle.pg.test.ts"
+    },
+    {
+      "assertionResults": [
+        {
+          "ancestorTitles": [
+            "VAL-CROSS-001: End-to-end task lifecycle (PostgreSQL)"
+          ],
+          "fullName": "VAL-CROSS-001: End-to-end task lifecycle (PostgreSQL) creates a task and reads it back",
+          "status": "skipped",
+          "title": "creates a task and reads it back",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "VAL-CROSS-001: End-to-end task lifecycle (PostgreSQL)"
+          ],
+          "fullName": "VAL-CROSS-001: End-to-end task lifecycle (PostgreSQL) moves a task through all columns",
+          "status": "skipped",
+          "title": "moves a task through all columns",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "VAL-CROSS-001: End-to-end task lifecycle (PostgreSQL)"
+          ],
+          "fullName": "VAL-CROSS-001: End-to-end task lifecycle (PostgreSQL) updates task fields and they persist",
+          "status": "skipped",
+          "title": "updates task fields and they persist",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "VAL-CROSS-001: End-to-end task lifecycle (PostgreSQL)"
+          ],
+          "fullName": "VAL-CROSS-001: End-to-end task lifecycle (PostgreSQL) searches tasks by description",
+          "status": "skipped",
+          "title": "searches tasks by description",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "VAL-CROSS-001: End-to-end task lifecycle (PostgreSQL)"
+          ],
+          "fullName": "VAL-CROSS-001: End-to-end task lifecycle (PostgreSQL) deletes a task (soft-delete)",
+          "status": "skipped",
+          "title": "deletes a task (soft-delete)",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        }
+      ],
+      "startTime": 1796077822259,
+      "endTime": 1796077822259,
+      "status": "passed",
+      "message": "",
+      "name": "src/__tests__/postgres/task-lifecycle-e2e.pg.test.ts"
+    }
+  ]
+}

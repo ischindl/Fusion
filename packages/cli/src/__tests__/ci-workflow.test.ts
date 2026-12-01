@@ -1,9 +1,31 @@
 import { describe, it, expect, beforeAll } from "vitest";
-import { readFileSync, accessSync, constants, existsSync, readdirSync } from "node:fs";
+import { readFileSync, accessSync, constants, existsSync, readdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { parse } from "yaml";
+import { runPgLaneAssertion } from "../../../../scripts/assert-pg-gate-executed.mjs";
 
 const workspaceRoot = join(import.meta.dirname!, "..", "..", "..", "..");
+
+/*
+FNXC:PgGateLaneRefusal 2026-11-30-22:34 (RUFU-1041):
+The two Vitest json reports committed under scripts/__tests__/fixtures are REAL captured lane runs, not
+hand-written fixtures: one is the `Tests 13 skipped (13)` artifact that exited 0 (the defect), the other
+is the same lane green at 13/13. They live in scripts/ because that is where the guard that reads them
+lives; these pins reach them so the merge gate refuses the first and accepts the second.
+*/
+function readFixtureText(name: string): string {
+  return readFileSync(join(workspaceRoot, "scripts", "__tests__", "fixtures", name), "utf-8");
+}
+
+function readFixture(name: string): {
+  success: boolean;
+  numTotalTests: number;
+  numPassedTests: number;
+  testResults: { assertionResults?: { status: string }[] }[];
+} {
+  return JSON.parse(readFixtureText(name));
+}
 
 function loadYamlFile(...pathParts: string[]): any {
   const path = join(workspaceRoot, ...pathParts);
@@ -112,6 +134,7 @@ describe("Merge gate (.github/workflows/pr-checks.yml)", () => {
   let contributingContent: string;
   let readmeContent: string;
   let rootPackageJson: any;
+  let corePackageJson: any;
   let enginePackageJson: any;
   let cliPackageJsonContent: string;
   let engineVitestConfigContent: string;
@@ -127,6 +150,7 @@ describe("Merge gate (.github/workflows/pr-checks.yml)", () => {
     contributingContent = readFileSync(join(workspaceRoot, "docs", "contributing.md"), "utf-8");
     readmeContent = readFileSync(join(workspaceRoot, "README.md"), "utf-8");
     rootPackageJson = JSON.parse(readFileSync(join(workspaceRoot, "package.json"), "utf-8"));
+    corePackageJson = JSON.parse(readFileSync(join(workspaceRoot, "packages", "core", "package.json"), "utf-8"));
     enginePackageJson = JSON.parse(readFileSync(join(workspaceRoot, "packages", "engine", "package.json"), "utf-8"));
     cliPackageJsonContent = readFileSync(join(workspaceRoot, "packages", "cli", "package.json"), "utf-8");
     engineVitestConfigContent = readFileSync(join(workspaceRoot, "packages", "engine", "vitest.config.ts"), "utf-8");
@@ -301,6 +325,91 @@ describe("Merge gate (.github/workflows/pr-checks.yml)", () => {
     expect(testGateScript).toContain("pnpm --filter @fusion/core test:pg-gate");
     expect(testGateScript).toContain("pnpm --filter @fusion/core test:unit-gate");
     expect(testGateScript).toContain("pnpm --filter @runfusion/fusion test:ci-shape");
+  });
+
+  /*
+  FNXC:PgGateLaneRefusal 2026-11-30-22:34 (RUFU-1041):
+  The merge gate read an exit code as evidence that tests ran, and `test:pg-gate` proved that wrong:
+  on a host whose PostgreSQL refuses the process identity it printed `Test Files 3 skipped (3) /
+  Tests 13 skipped (13)` and exited 0, so the only merge-blocking carrier of the transactional-handoff
+  and task-lifecycle invariants reported green without executing one assertion.
+  scripts/lib/engine-gate-policy.mjs already refuses that lane being EMPTY in text (`empty-gate`) and
+  the static policy test floors its member count, but both read the script TEXT; a lane that registers
+  13 tests and runs none is a RUNTIME fact. These three pins hold the runtime half in place: the lane
+  must route through the guard, the guard's own tests must run in this blocking job, and the artifact
+  they feed it must stay shaped like the defect. Deleting any one of them turns the gate green over an
+  unexecuted lane again, which is exactly what a text-only check could not see.
+  */
+  it("routes the blocking pg-gate lane through the execution guard", () => {
+    const pgGateScript: string = corePackageJson.scripts?.["test:pg-gate"] ?? "";
+    expect(
+      pgGateScript.trim().startsWith("node ../../scripts/assert-pg-gate-executed.mjs"),
+      "test:pg-gate must run through the execution guard, not a bare vitest invocation",
+    ).toBe(true);
+    expect(existsSync(join(workspaceRoot, "scripts", "assert-pg-gate-executed.mjs"))).toBe(true);
+
+    // The three canaries must stay whitespace-delimited ARGUMENTS of the script text: the static
+    // policy parser's gateFileArguments regex and the `empty-gate` policy both read this text, and
+    // the wrapper forwards them to Vitest as argv. A rewrite that buries them in a quoted string or
+    // a config file would keep the lane looking named while nothing collected it.
+    const argv = pgGateScript.trim().split(/\s+/);
+    for (const canary of [
+      "src/__tests__/postgres/handoff-to-review-atomicity.pg.test.ts",
+      "src/__tests__/postgres/review-lane-entry-lifecycle.pg.test.ts",
+      "src/__tests__/postgres/task-lifecycle-e2e.pg.test.ts",
+    ]) {
+      expect(argv, `test:pg-gate must name ${canary}`).toContain(canary);
+    }
+  });
+
+  it("refuses the committed all-skipped artifact through the guard the gate runs", () => {
+    // Driving the real wrapper here, rather than pinning a CI step that would run its tests, is
+    // deliberate: the claim an operator needs from the merge gate is "this artifact can no longer
+    // exit 0", and that is only proven by executing the guard on it. The spawn is injected, so this
+    // costs no nested Vitest run (FN-5048), and the report path is a throwaway temp file.
+    const fixtureText = readFixtureText("pg-gate-report-all-skipped.json");
+    const reportDir = mkdtempSync(join(tmpdir(), "fusion-ci-shape-pg-"));
+    const printed: string[] = [];
+    try {
+      const outcome = runPgLaneAssertion({
+        files: [
+          "src/__tests__/postgres/handoff-to-review-atomicity.pg.test.ts",
+          "src/__tests__/postgres/review-lane-entry-lifecycle.pg.test.ts",
+          "src/__tests__/postgres/task-lifecycle-e2e.pg.test.ts",
+        ],
+        env: {},
+        reportPath: join(reportDir, "report.json"),
+        spawnImpl: (_command: string, args: string[]) => {
+          const outputFile = args.find((arg) => arg.startsWith("--outputFile=")).slice("--outputFile=".length);
+          writeFileSync(outputFile, fixtureText);
+          return { status: 0 };
+        },
+        log: (line: string) => printed.push(line),
+        errorLog: (line: string) => printed.push(line),
+      });
+      expect(outcome.exitCode, "the artifact that once exited 0 must no longer be able to").not.toBe(0);
+      expect(outcome.verdict).toBe("all-skipped");
+      expect(printed.join("\n")).toContain("executed=0");
+    } finally {
+      rmSync(reportDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the committed all-skipped artifact shaped like the defect the guard refuses", () => {
+    const statusesOf = (fixture: { testResults: any[] }) =>
+      fixture.testResults.flatMap((file: any) => (file.assertionResults ?? []).map((a: any) => a.status));
+
+    const allSkipped = readFixture("pg-gate-report-all-skipped.json");
+    expect(allSkipped.success, "Vitest itself called the empty lane a success").toBe(true);
+    expect(allSkipped.numTotalTests).toBeGreaterThan(0);
+    expect(allSkipped.numPassedTests).toBe(0);
+    // Per-ASSERTION status is the only honest signal: the json reporter labels an all-skipped FILE
+    // "passed", which is why a guard reading file status would have called this lane green.
+    expect(new Set(statusesOf(allSkipped))).toEqual(new Set(["skipped"]));
+
+    const populated = readFixture("pg-gate-report-populated.json");
+    expect(populated.numTotalTests).toBe(allSkipped.numTotalTests);
+    expect(statusesOf(populated)).toContain("passed");
   });
 
   it("pins engine test:core to the engine-core vitest project", () => {
