@@ -16,7 +16,12 @@ import {
   removeWorktree as removeWorktreeViaBackend,
 } from "./worktree-backend.js";
 import { pruneWorktreeAdminEntries } from "./worktree-prune.js";
-import { resolveWorkflowIrForTask, columnsWithFlag } from "@fusion/core";
+import {
+  resolveWorkflowIrForTask,
+  columnsWithFlag,
+  type WorkflowSelection,
+  type WorkflowSelectionCache,
+} from "@fusion/core";
 import { FINGERPRINT_FILE } from "./secrets-env-writer.js";
 
 export {
@@ -540,6 +545,41 @@ function retireEmptyLegacyWorktreesRoot(
  * @param store — Task store for listing tasks and their worktree assignments
  * @returns Absolute paths of idle worktree directories
  */
+/*
+FNXC:SelectionBatchRead 2026-12-01-19:25 (RUFU-1298):
+Both board-wide git-churn scans (`scanIdleWorktrees`, `scanOrphanedBranches`) resolved a workflow IR once
+per card and passed NO selection cache, so the resolver's documented live-per-call branch (RUFU-588)
+issued one awaited SELECT per card per pass — measured 1 348 050 ms at 1066 cards (~1 265 ms/card), paid
+hourly and paid in full even when the scan then reclaims nothing. Those numbers are the per-card cost the
+operator was chasing, and they are read cost, not git cost.
+
+Each of these scans is ONE board-wide loop over every live card, which is precisely the shape that may do
+what the hold-release sweep already does: a single batched selection read into a pass-scoped cache, then
+synchronous hits. This is the caller-side fix; the resolver's live-per-call default for the ~hundred other
+call sites is deliberately untouched, because those callers are not one scan and weakening them would make
+selection writes invisible to lane state.
+
+A store without the batch method, or a batch read that throws, returns an EMPTY cache — which is exactly
+the pre-existing behavior (per-task live read), so the fallback stays correct and a half-filled cache can
+never assert a selection this pass did not actually read.
+*/
+export async function buildPassSelectionCache(
+  store: TaskStore,
+  taskIds: string[],
+): Promise<WorkflowSelectionCache> {
+  const cache = new Map<string, WorkflowSelection | undefined>();
+  const ids = [...new Set(taskIds)];
+  const batched = store.getTaskWorkflowSelectionsAsync;
+  if (ids.length === 0 || !batched) return cache;
+  try {
+    const selections = await batched.call(store, ids);
+    for (const id of ids) cache.set(id, selections.get(id));
+  } catch {
+    cache.clear();
+  }
+  return cache;
+}
+
 export async function scanIdleWorktrees(
   rootDir: string,
   store: TaskStore,
@@ -595,12 +635,16 @@ export async function scanIdleWorktrees(
   forever, which is this bug.
   */
   const reclaimIrCache = new Map<string, Awaited<ReturnType<typeof resolveWorkflowIrForTask>>>();
+  const reclaimSelectionCache = await buildPassSelectionCache(
+    store,
+    tasks.filter((task) => task.worktree).map((task) => task.id),
+  );
   const completeByTaskId = new Map<string, ReadonlySet<string>>();
   for (const task of tasks) {
     if (!task.worktree) continue;
     const columns = new Set<string>(["done"]);
     try {
-      const ir = await resolveWorkflowIrForTask(store, task.id, reclaimIrCache);
+      const ir = await resolveWorkflowIrForTask(store, task.id, reclaimIrCache, reclaimSelectionCache);
       if (ir) for (const id of columnsWithFlag(ir, "complete")) columns.add(id);
     } catch { /* degraded: legacy id only */ }
     completeByTaskId.set(task.id, columns);
@@ -918,12 +962,13 @@ export async function scanOrphanedBranches(rootDir: string, store: TaskStore): P
   merge. One IR cache for the pass; the predicates below stay synchronous.
   */
   const poolIrCache = new Map<string, Awaited<ReturnType<typeof resolveWorkflowIrForTask>>>();
+  const poolSelectionCache = await buildPassSelectionCache(store, tasks.map((task) => task.id));
   const poolLanes = new Map<string, Set<string>>();
   for (const task of tasks) {
     if (poolLanes.has(task.id)) continue;
     const managed = new Set<string>(["in-review", "done"]);
     try {
-      const ir = await resolveWorkflowIrForTask(store, task.id, poolIrCache);
+      const ir = await resolveWorkflowIrForTask(store, task.id, poolIrCache, poolSelectionCache);
       if (ir) {
         for (const flag of ["mergeOrchestration", "mergeBlocker", "humanReview", "complete"] as const) {
           for (const id of columnsWithFlag(ir, flag)) managed.add(id);

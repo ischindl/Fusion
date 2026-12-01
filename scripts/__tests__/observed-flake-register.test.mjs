@@ -398,6 +398,17 @@ test("observed-flake register active count, escalation state, and owners stay sy
       heading: "24. System Controls rebuild-tail manual-scroll preservation",
       status: "Active first sighting — recorded 2026-10-23 by FN-9573; no quarantine.",
     },
+    /*
+    FNXC:TestFlakeRegister 2026-12-01-19:34:
+    RUFU-1298 appended active record 25 while proving its own change innocent: the same red reproduced
+    byte-identically against the unpatched worktree-pool.ts, so the file's shared store-mock harness is the
+    subject, not the product. The pinned list mirrors document order, so the record and this element are
+    added in one change or the guard reddens on the mismatch instead of on the drift it catches.
+    */
+    {
+      heading: "25. Worktree-pool idle scan asserts a listTasks call shape that depends on file order",
+      status: "Active first sighting — recorded 2026-12-01 by RUFU-1298; no quarantine.",
+    },
   ]);
 });
 

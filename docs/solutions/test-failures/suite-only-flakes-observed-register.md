@@ -19,7 +19,7 @@ tags:
 
 # Observed suite-only flakes register
 
-This register has **7 active observation records** (entries 2, 13, 20, 21, 22, 23, and 24), plus the separately maintained active CLI dispatcher timeout below; all are **active first sightings**. Entries 1, 15, 18, and 25 closed after structural fixes with recorded verification, and stay in place below for campaign and first-sighting evidence. Entries 7 and 14 below are closed and retained for cross-reference only. It also has **1 merge-gate eviction record** (entry 6) and **12 archived closed records**. Only the active section drives quarantine and escalation decisions; the other sections preserve historical evidence.
+This register has **8 active observation records** (entries 2, 13, 20, 21, 22, 23, 24, and 25), plus the separately maintained active CLI dispatcher timeout below; all are **active first sightings**. Entries 1, 15, 18, and 25 closed after structural fixes with recorded verification, and stay in place below for campaign and first-sighting evidence. Entries 7 and 14 below are closed and retained for cross-reference only. It also has **1 merge-gate eviction record** (entry 6) and **12 archived closed records**. Only the active section drives quarantine and escalation decisions; the other sections preserve historical evidence.
 
 <!--
 FNXC:TestFlakeRegister 2026-08-19-11:14:
@@ -396,6 +396,21 @@ FN-9551 ran the unchanged focused engine-pipeline-smoke Coding S17 file successf
 The hosted job exposes only a generic process-failure annotation; GitHub restricts the downloadable log, so its expected/received scroll values are unavailable. FN-9573 reran the subject file first and then `pnpm --filter @fusion/dashboard run test:quality:app:backfill-1` at the reported SHA; both passed. The focused check proves the reachable ordering: an SSE line, synchronous manual unpin at scroll position 100, geometry growth, a second SSE line that retains 100, then a near-bottom re-pin and a third line that follows the new 700-pixel bottom. The equivalent server-log path passes too.
 
 Production tracing found separate synchronous rebuild and server-log follow refs, with their respective line-effects as the only auto-follow writers. Job hydration, adoption, reconnect reconciliation, duplicate suppression, cap handling, and terminal handling do not reset an ordinary manually unpinned line tail. No product or fixture defect was reproduced, no timeout/retry/skip/assertion weakening was made, and FN-9570's engine MCP ledger-only files do not overlap this dashboard surface. This high-value multi-case file remains active rather than quarantined. A second sighting requires a same-change file-level quarantine in `scripts/lib/test-quarantine.json` and `quarantinedDashboardTests` under the deletion ratchet.
+
+### 25. Worktree-pool idle scan asserts a listTasks call shape that depends on file order
+
+- **Status:** Active first sighting — recorded 2026-12-01 by RUFU-1298; no quarantine.
+- **File:** `packages/engine/src/__tests__/worktree-pool.test.ts`
+- **Exact test:** `scanIdleWorktrees > correctly identifies idle vs active worktrees`
+- **Observed tree/SHA:** local `main@5e9bf8f95d`, `pnpm --filter @fusion/engine exec vitest run src/__tests__/worktree-pool.test.ts --silent=passed-only --reporter=dot` → `1 failed | 20 passed (21)`, assertion `expected "vi.fn()" to be called with arguments: [ { slim: true, …(2) } ]`.
+- **Observed frequency:** Deterministic in the full-file run, absent when the case is selected alone (`-t "correctly identifies idle vs active worktrees"` → green), so the failure depends on a sibling test's shared store mock state rather than on timing or parallelism.
+
+Attributed to the file's own shared `createMockStore`/`execSync` harness, not to product code: the same run
+was reproduced byte-identically with `packages/engine/src/worktree/worktree-pool.ts` reverted to its
+committed content (`1 failed | 20 passed (21)`, same assertion), so the RUFU-1298 batched-selection-read
+change neither caused nor widened it. Quarantine is file-level and would evict 20 passing tests including
+the branch-reclaim coverage this file is the only owner of, so the sighting is recorded, not quarantined.
+A second sighting is an ordinary on-sight quarantine under AGENTS.md.
 
 ### Common shape and investigated result
 
