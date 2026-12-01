@@ -470,7 +470,7 @@ describe("hold-release sweep evaluate attribution (RUFU-209)", () => {
     expect(printed).toHaveLength(1);
     expect(printed[0]!).toContain("budget-truncated unevaluated=0");
     expect(printed[0]!).toContain(
-      "(candidate-filter=0ms, armed-read=0ms, order-build=0ms, release-config=0ms, dependency=0ms, readiness=0ms, issue-release=0ms, prompt=0ms, unplanned=0ms, workitem=0ms, handoff=0ms, slot=0ms, unattributed=0ms)",
+      "(candidate-filter=0ms, armed-read=0ms, order-build=0ms, release-config=0ms, dependency=0ms, readiness=0ms, issue-release=0ms, prompt=0ms, unplanned=0ms, workitem=0ms, handoff=0ms, slot=0ms, announce=0ms, unattributed=0ms)",
     );
     expect(printed[0]!).toContain("reads(settings=1");
     expect(board.fsPromptReads()).toBe(0);

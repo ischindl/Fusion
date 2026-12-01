@@ -2113,7 +2113,26 @@ export async function runHoldReleaseSweep(
     deficits, pruning/windowing the fairness queue and sorting the order. `unattributed` stays the honest
     residual; these three names exist so the next cut is decidable from one log line instead of from a guess.
     */
-    const PHASE_ORDER = ["candidate-filter", "armed-read", "order-build", "release-config", "dependency", "readiness", "issue-release", "prompt", "unplanned", "workitem", "handoff", "slot"] as const;
+    /*
+    FNXC:HoldReleaseAnnounceAttribution 2026-12-01-10:53 (RUFU-1296):
+    `announce` names the never-evaluated announcement legs, which sat OUTSIDE every bucket while being the
+    only awaits left in the residual. Measured on proj_9326d74a133b421a (RunFusion), one pass:
+    `evaluate 1368629ms over 1063 tasks (candidate-filter=5ms, armed-read=2078ms, order-build=9ms,
+    release-config=6ms, prompt=1903ms, workitem=2814ms, slot=0ms), unattributed=1361814ms`, with
+    `never-evaluated-announced=20` and `reads(settings=1, tasks=1, workItems=1, prompts=1)`. Five
+    hypotheses were eliminated by measurement before this one was named: pass DB I/O (four counted reads in
+    23 minutes), the slot/symbol-lock leg (`slot=0ms`, `slot-calls=0`), task-row materialisation (every
+    project's rows are 103-142 KB and saneca's are FATTER while paying 10x less per scanned card), the
+    RUFU-1207 per-pass preparation (all three of its buckets are milliseconds), and a peer lane saturating
+    the loop (82 other-project sweeps finished in 2-19 s inside the same window). What remained were the two
+    `await`s in the starvation path that no bucket named and the counting store did not observe —
+    `announceNeverEvaluatedResolved` and `announceNeverEvaluatedCards`, 20 accepted writes per pass, 1 361 814ms
+    of residual. FNXC:HoldReleasePreambleAttribution (RUFU-1207) predicted exactly this debt: named buckets
+    exist "so the next cut is decidable from one log line instead of from a guess"; these two legs had no name.
+    This adds attribution only. It changes no ordering, no write cap, no budget, and no lifecycle write; the
+    reconciliation contract holds — `sum(PHASE_ORDER buckets) + unattributed == evaluate`.
+    */
+    const PHASE_ORDER = ["candidate-filter", "armed-read", "order-build", "release-config", "dependency", "readiness", "issue-release", "prompt", "unplanned", "workitem", "handoff", "slot", "announce"] as const;
     /*
     FNXC:HoldReleaseSlotAttribution 2026-10-16-17:19 (RUFU-698 Step 1):
     Printed as its OWN group after the reconciling parenthesis, never inside it: the existing
@@ -2843,7 +2862,13 @@ export async function runHoldReleaseSweep(
     const announceNowMs = deps.now();
     const announceWindow = announceBucket(announceNowMs);
     if (drainedEntries.length > 0) {
-      const resolved = await announceNeverEvaluatedResolved(store, drainedEntries, MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS, announceNowMs);
+      // RUFU-1296: timed into `announce`, never left in `unattributed` — see PHASE_ORDER for the measurement.
+      const resolved = await pass.net("announce", () => announceNeverEvaluatedResolved(
+        store,
+        drainedEntries,
+        MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS,
+        announceNowMs,
+      ));
       if (resolved.announcedCount > 0) result.neverEvaluatedResolvedCount = resolved.announcedCount;
       if (resolved.cappedCount > 0 || resolved.failedCount > 0) {
         schedulerLog.warn(
@@ -2873,7 +2898,13 @@ export async function runHoldReleaseSweep(
         heldThisPass,
       );
       if (notices.length > 0) {
-        const announced = await announceNeverEvaluatedCards(store, notices, MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS, announceNowMs);
+        // RUFU-1296: timed into the same `announce` bucket as the retraction leg above.
+        const announced = await pass.net("announce", () => announceNeverEvaluatedCards(
+          store,
+          notices,
+          MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS,
+          announceNowMs,
+        ));
         /*
         Only ACCEPTED writes mark the window. Marking a suppression repeats the P0 one level up - the card
         would sit mute for a whole window on the strength of a write that never landed - and marking a
