@@ -37,6 +37,14 @@ FORBIDDEN BY CONSTRUCTION, and where each prohibition lives:
   route to the park, never to the close — RUFU-476's `unknown` is never `absent`.
 - No re-dispatch of delivered work. `delivery-contained` closes; it never queues.
 - No column move, no status rewrite except the park's own mirrors, no verdict fabrication.
+
+FNXC:WorkItemClaimProofBudget 2026-11-30-23:38 (RUFU-1256):
+TWO COST BOUNDS live here, because this sweep now runs on its own 5-minute cadence instead of the hourly
+git-churn flag, and a tighter trigger over a per-candidate git cost is how RUFU-076's storm is rebuilt:
+(1) at most `EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS` candidates are examined per pass, the rest reported as
+`deferred`; (2) a claim whose card already carries this sweep's own fence is answered BEFORE proof is
+gathered, so a permanently-unprovable claim costs zero git and its audit row is re-asserted on a window.
+Neither bound changes a verdict: they decide only how much of the backlog one pass looks at.
 */
 import {
   buildTaskExternalBlockPatch,
@@ -72,6 +80,28 @@ export const WORK_ITEM_CLAIM_PROOF_UNAVAILABLE = "WORK_ITEM_CLAIM_PROOF_UNAVAILA
 /** The bounded candidate page. Matches the reviewer-run sweep's bound; the scan is index-backed
  * (`idx_workflow_work_items_leaseExpiresAt`). */
 export const EXPIRED_CLAIM_SCAN_LIMIT = 200;
+
+/*
+FNXC:WorkItemClaimProofBudget 2026-11-30-23:38 (RUFU-1256):
+The per-pass bound on the EXPENSIVE half of a pass, required by the cadence this sweep just gained. The scan
+is one indexed query; `gatherClaimEvidence` is the only git-spawning site and costs up to four subprocesses
+per candidate (containment, cherry, and patch-id tiers plus the leg probe). Measured on the deployed host
+2026-11-29: the one pass that survived an entire maintenance cycle reported `candidates=45 retired=16` and
+tripped seven step-watchdog warnings before finishing — 440 s to 500 s of git inside one batch-1 step.
+
+The number is arithmetic, not taste:
+- worst-case SUSTAINED load is 10 x (60 / 5) = 120 candidate-proofs per hour, strictly below the 200-candidate
+  page the hourly churn gate could already spend in a single pass, so tightening the cadence cannot become
+  the RUFU-076 git storm;
+- the measured backlog (37 lease-expired `plan` claims) drains in ceil(37 / 10) = 4 passes, about 20 minutes
+  at the new cadence, which is the same order as the 20-minute lapse point that made them candidates;
+- steady state costs ZERO proofs, because the scan returns no rows on a healthy board and the budget only
+  applies when it does.
+
+`EXPIRED_CLAIM_SCAN_LIMIT` stays 200 and stays the SCAN bound: the page is cheap and reporting the true
+backlog is what the log line and `deferred` are for.
+*/
+export const EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS = 10;
 
 /**
  * The closed proof vocabulary that may decide a claim. `proof-unavailable` is not a proof of anything
@@ -201,6 +231,11 @@ export interface ReconcileExpiredClaimsDeps {
   /** In-process liveness (registry paths for the task, `executingTaskLock`, `isTaskActive`). */
   isTaskExecutionLive: (taskId: string) => boolean;
   messageStore?: ExpiredClaimMailbox | null;
+  /**
+   * Process-local signature memo for the windowed `already-parked` audit re-assert. Injected only so a test
+   * can prove the window; production passes nothing and shares one Map (this module is the sole writer).
+   */
+  alreadyParkedMemo?: Map<string, number>;
   /** Injectable seams for tests; both default to the repo's own proofs. */
   inspectLeg?: (path: string) => Promise<LaneLegLocalState>;
   probeUnmerged?: (branchRef: string) => Promise<number | null>;
@@ -212,12 +247,52 @@ export interface ExpiredClaimSweepResult {
   candidates: number;
   resolved: number;
   parked: number;
+  /**
+   * Candidates the scan found but this pass did not examine, because they sat past
+   * `EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS`. Log/disk truth for the operator only: it is deliberately NOT an
+   * audit key or enum — the per-claim row already answers "what happened to this claim", and a backlog
+   * count would put a variable number into the notice signature that exists to stay stable.
+   */
+  deferred: number;
   outcomes: ClaimResolutionOutcome[];
 }
 
 /** The per-UTC-window notice bucket, imported rather than copied so the row and the notice share one clock. */
 function noticeBucket(nowMs: number): string {
   return String(Math.floor(nowMs / WEDGE_RENOTIFY_COOLDOWN_MS));
+}
+
+/*
+FNXC:WorkItemClaimProofBudget 2026-11-30-23:38 (RUFU-1256):
+Why a standing fence needs a WINDOW and not a pass. `already-parked` is not a decision — the decision was made
+the first time this claim proved unprovable, and the fence (the card's `externalBlock`) is the durable record
+of it. Re-emitting that row on every pass therefore reports a fact that has not changed. At the pre-RUFU-1256
+cadence it was invisible; at the new 5-minute cadence, the measured residual of 12 standing fences would write
+12 x 12 = 144 rows an hour, which is exactly the RUFU-393 audit-storm shape (a bound whose cadence is the tick
+rather than the window). So the row is re-asserted at most once per `WEDGE_RENOTIFY_COOLDOWN_MS` per claim: the
+standing fence stays visible in the audit store without one row per pass.
+
+Prune-then-check mirrors `claimSweepFailureEpisode` in `sweep-failure-audit.ts` and shares its honest bound:
+the Map is in-process, so a restart inside a window may write one extra row per standing fence — startup
+recovery runs a pass anyway, so that row is a true report of a real pass.
+*/
+const alreadyParkedAuditMemo = new Map<string, number>();
+
+/** True when this claim's `already-parked` re-assert has not been written yet in this window. */
+function shouldReassertAlreadyParked(
+  claimId: string,
+  nowMs: number,
+  memo: Map<string, number> = alreadyParkedAuditMemo,
+): boolean {
+  const key = `${EXPIRED_CLAIM_SWEEP_NAME}:already-parked:${claimId}:${noticeBucket(nowMs)}`;
+  for (const [pruneKey, stamp] of memo) {
+    if (!Number.isFinite(stamp) || stamp > nowMs || nowMs - stamp >= WEDGE_RENOTIFY_COOLDOWN_MS) {
+      memo.delete(pruneKey);
+    }
+  }
+  if (memo.has(key)) return false;
+  memo.set(key, nowMs);
+  return true;
 }
 
 /**
@@ -230,7 +305,7 @@ export async function reconcileExpiredWorkItemClaims(
   const nowMs = deps.now?.() ?? Date.now();
   const now = new Date(nowMs).toISOString();
   const outcomes: ClaimResolutionOutcome[] = [];
-  const empty: ExpiredClaimSweepResult = { candidates: 0, resolved: 0, parked: 0, outcomes };
+  const empty: ExpiredClaimSweepResult = { candidates: 0, resolved: 0, parked: 0, deferred: 0, outcomes };
 
   const settings = await deps.store.getSettings().catch(() => undefined);
   if (settings?.globalPause || settings?.enginePaused) return empty;
@@ -260,10 +335,23 @@ export async function reconcileExpiredWorkItemClaims(
 
   if (claims.length === 0) return empty;
 
+  /*
+  FNXC:WorkItemClaimProofBudget 2026-11-30-23:38 (RUFU-1256):
+  The budget is applied to the scanned list BEFORE the loop, so one pass can never call `gatherClaimEvidence`
+  more than `EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS` times — applying it inside the loop would bound the git calls
+  only after the cheap guards had already been paid for, and bounding the loop is what keeps a 5-minute cadence
+  from being 12 git storms an hour. The bound is deliberately conservative: a candidate released by a cheap
+  guard (deleted card, live session, renewed lease, standing fence) still occupies a slot, because the slots
+  bound the whole per-candidate pass, not just its git half. `candidates` stays the true scanned count so the
+  log line names the backlog the pass chose not to look at.
+  */
+  const examined = claims.slice(0, EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS);
+  const deferred = Math.max(0, claims.length - examined.length);
+
   const probe = deps.probeUnmerged ?? createUnmergedCommitProbe(deps.rootDir, deps.baseBranch ?? "main");
   const inspectLeg = deps.inspectLeg ?? inspectLaneLegLocal;
 
-  for (const claim of claims) {
+  for (const claim of examined) {
     const task = await deps.store.getTask(claim.taskId).catch(() => null);
     if (!task || task.deletedAt || task.userPaused === true) {
       outcomes.push("candidate-gate");
@@ -296,6 +384,34 @@ export async function reconcileExpiredWorkItemClaims(
       continue;
     }
 
+    /*
+    FNXC:WorkItemClaimProofBudget 2026-11-30-23:38 (RUFU-1256):
+    A claim whose card ALREADY carries this sweep's own fence is answered here, before `gatherClaimEvidence`
+    runs, because the fence is the durable record that proof could not be produced. Re-running the leg probe and
+    the delivery tiers would spend git to re-derive a verdict an operator has not yet acted on, and at the new
+    cadence it would do so twelve times an hour per standing fence. Zero probes, zero writes, and the
+    disposition stays `already-parked`: a fence is never a retirement, and this branch must not touch the
+    work-item row (see the acceptance note on `parkUnprovableClaim`). The audit re-assert is windowed so the
+    fence stays visible in the store without one row per pass.
+
+    FNXC:WorkItemClaimProofBudget 2026-12-01-01:18 (RUFU-1256):
+    Stating the disposition this branch CHOOSES, so its cost is on the record rather than implied: the fence is
+    terminal until an operator Retry on the parked card clears `externalBlock`, and only after that does
+    `gatherClaimEvidence` run again — a claim that later becomes provable (its branch is delivered by another
+    card, a gate verdict is recorded, its leg is materialised) is NOT retired automatically. Before this branch
+    every pass re-proved a fenced claim, so such a claim could self-retire; that automatic path is deliberately
+    traded away here, because keeping it would mean paying git every 5 minutes for the rare re-proof while
+    re-deciding a park a human has not yet answered. The residual cost is one planning slot per standing fence
+    until Retry, which is the same terminal-until-human contract RUFU-648 gives every operator-closure park.
+    */
+    if (task.externalBlock?.code === WORK_ITEM_CLAIM_PROOF_UNAVAILABLE) {
+      outcomes.push("already-parked");
+      if (shouldReassertAlreadyParked(claim.id, nowMs, deps.alreadyParkedMemo)) {
+        await emitClaimAudit(deps, task.id, claim, liveness, "proof-unavailable", "already-parked", nowMs);
+      }
+      continue;
+    }
+
     const evidence = await gatherClaimEvidence({ task, claim, inspectLeg, probe });
     const verdict = decideClaimVerdict(evidence);
 
@@ -308,7 +424,16 @@ export async function reconcileExpiredWorkItemClaims(
           + "could not be resolved from any proof; parked for an operator",
         );
       }
-      await emitClaimAudit(deps, task.id, claim, liveness, verdict.proof, parked, nowMs);
+      /*
+      FNXC:WorkItemClaimProofBudget 2026-11-30-23:38 (RUFU-1256):
+      A FIRST park is decision-bearing and always reports. A re-encounter with a fence that already stands is not
+      a new decision, so its row is windowed (the RUFU-393 shape). With the pre-proof fenced answer above, this
+      `already-parked` leg is defense-in-depth over the same task object rather than the normal path; it stays so
+      that no future reordering can put a per-pass row behind a standing fence.
+      */
+      if (parked !== "already-parked" || shouldReassertAlreadyParked(claim.id, nowMs, deps.alreadyParkedMemo)) {
+        await emitClaimAudit(deps, task.id, claim, liveness, verdict.proof, parked, nowMs);
+      }
       continue;
     }
 
@@ -372,10 +497,11 @@ export async function reconcileExpiredWorkItemClaims(
   const parked = outcomes.filter((o) => o === "parked").length;
   if (resolved > 0 || parked > 0) {
     deps.log?.info?.(
-      `${EXPIRED_CLAIM_SWEEP_NAME}: ${claims.length} candidate(s), ${resolved} retired with proof, ${parked} parked for an operator`,
+      `${EXPIRED_CLAIM_SWEEP_NAME}: ${claims.length} candidate(s), ${resolved} retired with proof, `
+      + `${parked} parked for an operator, ${deferred} deferred past the per-pass proof budget`,
     );
   }
-  return { candidates: claims.length, resolved, parked, outcomes };
+  return { candidates: claims.length, resolved, parked, deferred, outcomes };
 }
 
 /*

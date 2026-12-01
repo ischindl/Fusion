@@ -32,8 +32,10 @@
  */
 import { describe, expect, it, vi } from "vitest";
 import type { Task, WorkflowWorkItem } from "@fusion/core";
+import { WEDGE_RENOTIFY_COOLDOWN_MS } from "@fusion/core";
 import {
   WORK_ITEM_CLAIM_PROOF_UNAVAILABLE,
+  EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS,
   decideClaimVerdict,
   reconcileExpiredWorkItemClaims,
   type ClaimEvidence,
@@ -84,6 +86,8 @@ function task(overrides: Partial<Task> = {}): Task {
 
 interface FakeStoreOptions {
   claim?: WorkflowWorkItem | null;
+  /** Multi-candidate backlog; takes precedence over `claim` when provided. */
+  claims?: WorkflowWorkItem[];
   task?: Task | null;
   freshState?: string | null;
   casWins?: boolean;
@@ -92,7 +96,7 @@ interface FakeStoreOptions {
 
 function fakeStore(options: FakeStoreOptions = {}) {
   const row = options.claim === undefined ? claim() : options.claim;
-  const rows: WorkflowWorkItem[] = row ? [row] : [];
+  const rows: WorkflowWorkItem[] = options.claims ?? (row ? [row] : []);
   const held = options.task === undefined ? task() : options.task;
   const calls = {
     scanned: 0,
@@ -135,7 +139,7 @@ function fakeStore(options: FakeStoreOptions = {}) {
       return { message: { id: `msg_${messages.length}` }, inserted: true } as never;
     },
   };
-  return { store, calls, messages, messageStore, probes: [] as string[] };
+  return { store, calls, messages, messageStore, probes: [] as string[], rows, legs: [] as string[] };
 }
 
 interface SweepArgs {
@@ -144,19 +148,28 @@ interface SweepArgs {
   legState?: "own-checkout" | "empty-directory" | "missing-directory" | "borrowed-toplevel" | "unmeasurable";
   unmerged?: number | null;
   globalPause?: boolean;
+  /** Clock override for the windowed-re-assert cases; defaults to the file's fixed `NOW`. */
+  nowMs?: number;
+  /** Signature memo for the `already-parked` window; pass the SAME Map across passes to test the window. */
+  memo?: Map<string, number>;
 }
 
 /** One pass with every external fact injected: the leg probe, the delivery probe, the clock, the notice sink. */
 async function runSweep(args: SweepArgs): Promise<ExpiredClaimSweepResult> {
   const f = args.store;
   f.probes.length = 0;
+  f.legs.length = 0;
   return reconcileExpiredWorkItemClaims({
     store: args.globalPause ? { ...f.store, getSettings: async () => ({ globalPause: true }) } : f.store,
     rootDir: "/repo",
     messageStore: f.messageStore as never,
     isTaskExecutionLive: () => args.live === true,
-    now: () => NOW,
-    inspectLeg: async () => args.legState ?? "own-checkout",
+    now: () => args.nowMs ?? NOW,
+    alreadyParkedMemo: args.memo,
+    inspectLeg: async () => {
+      f.legs.push("leg");
+      return args.legState ?? "own-checkout";
+    },
     probeUnmerged: async (branch) => {
       f.probes.push(branch);
       return args.unmerged === undefined ? null : args.unmerged;
@@ -313,6 +326,119 @@ describe("reconcileExpiredWorkItemClaims — the reported symptom is gone", () =
     const result = await runSweep({ store: f, unmerged: null });
     expect(result.outcomes).toContain("already-parked");
     expect(f.calls.updated).toHaveLength(0);
+  });
+});
+
+/*
+FNXC:WorkItemClaimReconcileCadence 2026-11-30-23:38 (RUFU-1256):
+The cost bounds that make the sweep's new 5-minute cadence safe. RUFU-1222 shipped the classifier and the
+repair; this card shipped the trigger, and a tighter trigger over a per-candidate git cost is exactly how
+RUFU-076's git storm is rebuilt, so the two bounds are pinned as behaviour here:
+ (a) one pass examines at most `EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS` candidates and names the remainder as
+     `deferred`, and the backlog drains across the following passes;
+ (b) a card that already carries the park's own fence costs ZERO probes and ZERO writes, and its
+     `already-parked` row is re-asserted per `WEDGE_RENOTIFY_COOLDOWN_MS` window rather than per pass;
+ (c) row AGE is never the selector. The operator's counter-example is a 2026-09-16 row that is a correct
+     survivor: an old row whose lease is defended is left exactly alone even when a scan hands it over.
+*/
+describe("per-pass proof budget and the zero-cost standing fence (RUFU-1256)", () => {
+  function backlog(n: number): WorkflowWorkItem[] {
+    return Array.from({ length: n }, (_, index) => claim({ id: `wri_rufu_1256_${index}` }));
+  }
+
+  it("examines at most the proof budget per pass and reports the remainder as deferred", async () => {
+    const f = fakeStore({ claims: backlog(25) });
+    const result = await runSweep({ store: f, unmerged: 0 });
+
+    // The scan still sees the whole backlog, so the log line can name it.
+    expect(result.candidates).toBe(25);
+    expect(result.deferred).toBe(25 - EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS);
+    // The bound is on the expensive half: proof calls, not just retirements.
+    expect(f.calls.retired).toHaveLength(EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS);
+    expect(f.probes).toHaveLength(EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS);
+    expect(f.legs).toHaveLength(EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS);
+  });
+
+  it("drains a backlog larger than the budget across the following passes", async () => {
+    const f = fakeStore({ claims: backlog(25) });
+    let retiredTotal = 0;
+    let firstPassDeferred = 0;
+
+    for (let pass = 0; pass < 3; pass += 1) {
+      const result = await runSweep({ store: f, unmerged: 0, nowMs: NOW + pass * 60_000 });
+      if (pass === 0) firstPassDeferred = result.deferred;
+      retiredTotal += result.resolved;
+      // Mirror what the compare-and-set does in production: a retired row leaves the candidate page.
+      const settled = new Set(f.calls.retired.map((call) => call.itemId));
+      f.rows.splice(0, f.rows.length, ...f.rows.filter((row) => !settled.has(row.id)));
+      f.calls.retired.length = 0;
+    }
+
+    expect(firstPassDeferred).toBe(15);
+    expect(retiredTotal).toBe(25);
+    expect(f.rows).toHaveLength(0);
+  });
+
+  it("answers a standing fence with zero probes, zero writes, and one audit row", async () => {
+    const f = fakeStore({ task: task({ externalBlock: { code: WORK_ITEM_CLAIM_PROOF_UNAVAILABLE } as never }) });
+    const result = await runSweep({ store: f, unmerged: 0, memo: new Map<string, number>() });
+
+    expect(result.outcomes).toEqual(["already-parked"]);
+    // The whole point of the ordering: neither the leg probe nor a single git tier runs.
+    expect(f.legs).toHaveLength(0);
+    expect(f.probes).toHaveLength(0);
+    // A fence is never a retirement: the work-item row is untouched and no mirror is refreshed.
+    expect(f.calls.retired).toHaveLength(0);
+    expect(f.calls.updated).toHaveLength(0);
+    expect(f.calls.audit).toHaveLength(1);
+    expect(f.calls.audit[0]?.metadata).toMatchObject({ outcome: "already-parked", proof: "proof-unavailable" });
+  });
+
+  it("re-asserts the standing fence once per window instead of once per pass", async () => {
+    const f = fakeStore({ task: task({ externalBlock: { code: WORK_ITEM_CLAIM_PROOF_UNAVAILABLE } as never }) });
+    const memo = new Map<string, number>();
+
+    await runSweep({ store: f, memo });
+    // Twelve passes inside the window (the new cadence for an hour) add no rows at all.
+    for (let pass = 1; pass <= 12; pass += 1) {
+      await runSweep({ store: f, memo, nowMs: NOW + pass * 60_000 });
+    }
+    expect(f.calls.audit).toHaveLength(1);
+
+    // The next window re-asserts it, so a standing park never silently disappears from the audit store.
+    await runSweep({ store: f, memo, nowMs: NOW + WEDGE_RENOTIFY_COOLDOWN_MS });
+    expect(f.calls.audit).toHaveLength(2);
+  });
+
+  it("never treats row age as a candidate: an ancient row with a defended lease is left alone", async () => {
+    // The operator's counter-example, kept as data: this row is older than the whole measurement window and
+    // its lease is still current, so it is a correct survivor even if a scan hands it to the sweep.
+    const f = fakeStore({
+      claim: claim({
+        updatedAt: iso(NOW - 60 * 86_400_000),
+        leaseExpiresAt: iso(NOW + WORK_ITEM_CLAIM_RENEW_INTERVAL_MS),
+      }),
+    });
+    const result = await runSweep({ store: f, unmerged: 0 });
+
+    expect(result.outcomes).toEqual(["lease-renewed"]);
+    expect(f.calls.retired).toHaveLength(0);
+    expect(f.legs).toHaveLength(0);
+    expect(f.probes).toHaveLength(0);
+  });
+
+  it("still retires an ancient row once its lease is genuinely undefended", async () => {
+    // The other half of the same rule: age neither selects a candidate nor protects one.
+    const f = fakeStore({
+      claim: claim({
+        updatedAt: iso(NOW - 60 * 86_400_000),
+        leaseExpiresAt: iso(NOW - WORK_ITEM_CLAIM_LEASE_MS - WORK_ITEM_CLAIM_LAPSE_GRACE_MS - 60 * 86_400_000),
+      }),
+    });
+    const result = await runSweep({ store: f, unmerged: 0 });
+
+    expect(result.outcomes).toEqual(["retired-clean"]);
+    expect(f.calls.retired[0]?.lastError).toContain("delivery-contained");
   });
 });
 

@@ -455,6 +455,7 @@ import { activeSessionRegistry, executingTaskLock } from "./agents/active-sessio
 the ONE classifier every liveness question about a claim row now asks. */
 import { isWorkItemClaimLive } from "./workflows/claim-liveness.js";
 import {
+  EXPIRED_CLAIM_SWEEP_NAME,
   reconcileExpiredWorkItemClaims,
   type ExpiredClaimSweepResult,
 } from "./self-healing/expired-claim-reconciliation.js";
@@ -1237,6 +1238,24 @@ const BRANCH_CONFLICT_UNRECOVERABLE_REASON = "branch-conflict-unrecoverable";
  * `git worktree prune` / `git worktree list --porcelain` / `git branch --list 'fusion/*'` every cycle.
  */
 const GIT_WORKTREE_CHURN_INTERVAL_MS = 60 * 60 * 1000;
+/*
+FNXC:WorkItemClaimReconcileCadence 2026-11-30-23:38 (RUFU-1256):
+Cadence for `reconcile-expired-work-item-claims`, deliberately its OWN constant and not the churn clock
+above. Why the churn gate was the wrong home: a claim's whole semantic is a LEASE — `WORK_ITEM_CLAIM_LEASE_MS`
+(15 min) plus `WORK_ITEM_CLAIM_LAPSE_GRACE_MS` (5 min) means a claim becomes lapsed at 20 minutes, so a
+5-minute gate is never the binding constraint on correctness; it only decides how long a provably-dead claim
+keeps refusing admission after it died. Measured 2026-11-29 on the deployed host, the hourly churn flag
+shared with `prune-worktrees`/`cleanup-orphans` delivered exactly one surviving pass in a 9-hour window, and
+37 `plan` claims sat `running` on a lease that had expired over 90 minutes earlier, which is what starved
+planning admission (RUFU-1222 shipped the repair; this ships the trigger).
+
+Why this cadence is affordable where the churn steps are not: the steady-state cost of one gate is a SINGLE
+index-backed candidate scan on `idx_workflow_work_items_leaseExpiresAt`, which returns zero rows on a healthy
+board. The expensive half (up to four git subprocesses per candidate) is bounded per pass by
+`EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS`, not by this interval — that is the RUFU-076 obligation this gate
+honours by a different instrument than the churn flag.
+*/
+const WORK_ITEM_CLAIM_RECONCILE_INTERVAL_MS = 5 * 60_000;
 const BOARD_STALL_NOTIFICATION_COOLDOWN_MS = 60 * 60_000;
 const DB_CORRUPTION_NOTIFICATION_COOLDOWN_MS = 60 * 60 * 1000;
 const PHANTOM_EXECUTOR_BINDING_AGE_MULTIPLIER = 3;
@@ -2426,6 +2445,17 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   restart re-probing is harmless because the pass is idempotent by predicate.
   */
   private lastRunAuditRunIdProbeAt = 0;
+  /*
+  FNXC:WorkItemClaimReconcileCadence 2026-11-30-23:38 (RUFU-1256):
+  Last wall-clock the expired-claim reconciler ran on this manager. It exists because the step shared
+  `lastGitWorktreeChurnAt` with the worktree-pruning passes: a lease-bound repair whose backlog is measured in
+  dead planning slots cannot share a flag with filesystem pruning, because the two costs are different (one
+  index-backed scan versus a per-candidate git storm) and the two urgencies are different (20 minutes to a
+  lapsed lease versus an hour for a prune to matter). Stamped on the manager like the two gates above it —
+  a restart re-runs the sweep from startup recovery anyway, and every write it makes is a lease compare-and-set,
+  so the cadence is a cost bound and never a correctness dependency.
+  */
+  private lastWorkItemClaimReconcileAt = 0;
   /**
    * FNXC:MemoryBudget 2026-09-29-23:56 (RUFU-279): signature → last emitted timestamp for
    * `memory:long-term-over-budget`, owned here so the rate limit survives across sweeps. The engine
@@ -4460,6 +4490,17 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     return Date.now() - this.lastRunAuditRunIdProbeAt >= RUN_AUDIT_RUN_ID_PROBE_INTERVAL_MS;
   }
 
+  /*
+  FNXC:WorkItemClaimReconcileCadence 2026-11-30-23:38 (RUFU-1256):
+  The reconciler's own cadence gate, the same instrument as the two above it. Read it HERE, never from inside
+  the step: `runMaintenance()` advances the gate timestamps before batch 1 executes, so a step that re-queried
+  this predicate in its own `fn` would read `false` on every pass and silently never run — the exact failure
+  RUFU-356 names for the churn flag, and why the flag below is pre-captured.
+  */
+  private isWorkItemClaimReconcileDue(): boolean {
+    return Date.now() - this.lastWorkItemClaimReconcileAt >= WORK_ITEM_CLAIM_RECONCILE_INTERVAL_MS;
+  }
+
   private syncMaintenanceOnRefresh(settings: Settings): void {
     const paused = settings.globalPause || settings.enginePaused;
     if (paused) {
@@ -5217,6 +5258,18 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         this.lastRunAuditRunIdProbeAt = Date.now();
       }
 
+      /*
+      FNXC:WorkItemClaimReconcileCadence 2026-11-30-23:38 (RUFU-1256):
+      PRE-CAPTURED for the third time in this block, for the identical reason: `runMaintenance()` advances the
+      gate stamps before batch 1 executes, so the claim step re-querying its own predicate inside its `fn`
+      would read false forever. Advancing only when unpaused mirrors the two gates above it, so a project
+      waking from a pause gets its next reconciler pass instead of spending its window while idle.
+      */
+      const workItemClaimReconcileDue = this.isWorkItemClaimReconcileDue();
+      if (!maintenancePaused && workItemClaimReconcileDue) {
+        this.lastWorkItemClaimReconcileAt = Date.now();
+      }
+
       // Batch 1 — housekeeping (safe under pause: filesystem/db cleanup only)
       const batch1Fns: Array<{ name: string; fn: () => Promise<unknown> }> = [
         {
@@ -5290,22 +5343,31 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         },
         /*
         FNXC:WorkItemClaimLease 2026-11-26-10:05 (RUFU-1222):
-        Churn-gated like the per-candidate git-worktree passes around it: one sweep costs up to four git
-        subprocesses per candidate (the delivery probe's containment / cherry / patch-id tiers), which
-        belongs on the churn clock and not on every maintenance tick. The gate is a cadence, never a
-        correctness dependency — the startup registration runs on every restart, and a claim whose holder
-        died stays PARKED (never closed) between passes, so the bound costs an operator's patience rather
-        than work.
+        The sweep's cost is up to four git subprocesses per candidate (the delivery probe's containment /
+        cherry / patch-id tiers), which is why it is gated at all. The gate is a cadence, never a correctness
+        dependency — the startup registration runs on every restart, and a claim whose holder died stays
+        PARKED (never closed) between passes, so the bound costs an operator's patience rather than work.
+
+        FNXC:WorkItemClaimReconcileCadence 2026-11-30-23:38 (RUFU-1256):
+        That cadence is no longer the churn clock. Sharing `gitWorktreeChurnDue` with the worktree-pruning
+        passes starved this step: on the deployed host a 9-hour window delivered 23 firings that threw before
+        examining a candidate and exactly one pass that survived (candidates=45 retired=16, still >440 s of
+        git), while 37 `plan` claims held planning admission on a lease that had expired over 90 minutes
+        earlier. A lease-bound repair must not share a flag with filesystem pruning: the lease says a claim is
+        suspect at 20 minutes, so an hourly trigger is never fast enough to matter, and the git cost is bounded
+        per pass by `EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS` instead of by an unrelated hour. `deferred` in the log
+        line is the backlog left past that budget for this pass: log truth for an operator, and deliberately not
+        an audit key or enum.
         */
         {
           name: "reconcile-expired-work-item-claims",
           fn: async () => {
-            if (maintenancePaused || !gitWorktreeChurnDue) return 0;
+            if (maintenancePaused || !workItemClaimReconcileDue) return 0;
             const result = await this.reconcileExpiredWorkItemClaimsForMaintenance();
             if (result.resolved > 0 || result.parked > 0) {
               log.log(
-                `Maintenance batch 1 step "reconcile-expired-work-item-claims" candidates=${result.candidates} `
-                + `retired=${result.resolved} parked=${result.parked}`,
+                `Maintenance batch 1 step "${EXPIRED_CLAIM_SWEEP_NAME}" candidates=${result.candidates} `
+                + `retired=${result.resolved} parked=${result.parked} deferred=${result.deferred}`,
               );
             }
             return result.resolved + result.parked;
@@ -12918,7 +12980,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   sweep that reports must not be able to fail the maintenance batch around it.
   */
   async reconcileExpiredWorkItemClaimsForMaintenance(): Promise<ExpiredClaimSweepResult> {
-    const none: ExpiredClaimSweepResult = { candidates: 0, resolved: 0, parked: 0, outcomes: [] };
+    const none: ExpiredClaimSweepResult = { candidates: 0, resolved: 0, parked: 0, deferred: 0, outcomes: [] };
     try {
       const settings = await this.store.getSettings();
       const base = await resolveIntegrationBranch(this.options.rootDir, settings).catch(() => "main");

@@ -3211,6 +3211,44 @@ unreadable verdict all park; a git fact is never even TAKEN at a leg that is not
 and a named branch whose probe could not run is never read as zero commits, so delivered work is never
 re-dispatched and undelivered work is never closed.
 
+**When the sweep is allowed to run, and what one pass may cost (RUFU-1256).** The step is registered twice —
+ungated in startup recovery, gated in maintenance batch 1 — and its gate is now its OWN cadence,
+`WORK_ITEM_CLAIM_RECONCILE_INTERVAL_MS` (5 minutes), not the hourly `gitWorktreeChurnDue` flag it inherited
+at ship time. That flag was never this sweep's clock: on the deployed host the 2026-11-29 09:00–18:00 window
+logged **23 firings of this step that threw before examining a candidate and exactly one pass that survived a
+whole maintenance cycle** (`candidates=45 retired=16 parked=0`), while 37 `plan` claims sat `running` on a
+lease that had expired over 90 minutes earlier and starved planning admission. `Maintenance cycle skipped`
+counted zero that day, so the starvation was the shared gate and the step's own failures, not a wedged cycle.
+The surviving pass is also why the cadence cannot ship alone: that step trips the batch-1 watchdog on its own
+— 60 `has not completed` lines named it since 2026-11-28, the longest at **600 078 ms** of one step's wall
+clock. A tighter trigger over an unbounded per-candidate cost is how RUFU-076's git storm is rebuilt, so two
+bounds travel with the cadence:
+
+- **One page per pass.** At most `EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS` (10) candidates reach proof; the rest
+  are reported as `deferred` on the step's log line. The worst-case sustained cost is 10 × (60/5) = 120 proof
+  passes an hour — below the 200-candidate page the hourly flag already allowed in a single pass — and the
+  measured 37-row backlog drains in 4 passes (~20 minutes), the same order as the 20 minutes at which a lease
+  makes a claim a candidate at all.
+- **A standing fence costs nothing.** A card already carrying `WORK_ITEM_CLAIM_PROOF_UNAVAILABLE` is answered
+  *before* `gatherClaimEvidence`: zero leg probes, zero git, zero writes to the work-item row, and its
+  `already-parked` row re-asserted once per `WEDGE_RENOTIFY_COOLDOWN_MS` window instead of once per pass.
+  Measured on the deployed host before the change, that row ran 334 rows in 4 days (~84 a day, 10–14 per
+  pass) for ~12 standing fences — all of it re-deriving a verdict nobody had acted on. At the new cadence an
+  unwindowed row would be 12 × 12 = 144 rows an hour (the RUFU-393 shape); windowed, each fence re-asserts at
+  most four times a day.
+
+Neither bound decides anything: they choose how much of the backlog one pass looks at, never what a claim is
+worth, and no metadata key, outcome value, or occupancy read was added — `deferred` is log truth on the
+batch-1 step line. So the cadence delivers the **retirable** bucket and nothing else: `proof` of
+`delivery-contained | gate-verdict-recorded | lane-leg-clean` with `outcome` `retired-clean | retired-requeued`
+is what stops a card holding admission. The **fenced** bucket (`outcome` `parked | already-parked`) stays
+operator-only: the work-item row deliberately remains `running` on its expired lease until a human acts, and
+**operator Retry on the parked card is the only door** — it clears `externalBlock`, after which proof resumes
+on the next pass and the claim can be retired normally. A cadence that could lift a fence would be this same
+sweep re-deciding a park a human has not yet answered, and `already-parked` is never a retirement. Judging
+this sweep on the aggregate lease-expired row count is therefore wrong by construction: query it split by
+whether the owning card carries the fence, and expect a nonzero fenced residual as the correct steady state.
+
 ```sql
 -- Was the fleet's stall the false-claim kind, and what decided each claim?
 SELECT metadata->>'proof', metadata->>'outcome', count(*), max(created_at)
