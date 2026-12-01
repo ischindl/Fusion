@@ -90,14 +90,43 @@ function codeReviewApprove(overrides: Partial<WorkflowStepResult> = {}): Workflo
   };
 }
 
-/** A failed NON-required pre-merge row: it is outside the selection, so the required set still
- *  approves and only the failed-row scan can refuse — the exact third blocker reason. */
+/**
+ * A failed pre-merge row for a gate the card does NOT run. `enabledWorkflowSteps` is an explicit
+ * selection (`["code-review"]`), so `browser-verification` sits outside the required identity.
+ *
+ * FNXC:OrphanGateRowScope 2026-12-01-00:33 (RUFU-1261, attributing RUFU-1071 / `338be54517`):
+ * Before that commit this row was a merge blocker on its own — the door's failed-row scan discovered
+ * rows by result, so a leftover row from a gate a finished card no longer runs made it unmergeable
+ * forever, with no owner to retire the row. RUFU-1071 scoped the door's pending/failed row scans to the
+ * required identity and shipped `reconcile-orphaned-pre-merge-gate-rows` to stamp `supersededAt` on
+ * exactly such rows, so the door and that sweep agree: OUTSIDE the required set, a failed row is no
+ * longer evidence and the card advances. Proven by reverting `packages/core/src/merge/*` alone to
+ * `338be54517^`: the blocker `task has failed pre-merge workflow steps` returns, and disappears again
+ * at HEAD. The door is the authority here; this fixture asserts its current truth.
+ */
 function failedExtraPreMergeRow(): WorkflowStepResult {
   return {
     workflowStepId: "browser-verification",
     phase: "pre-merge",
     status: "failed",
     output: "screen recordings unavailable",
+    completedAt: "2026-09-15T00:00:00.000Z",
+  };
+}
+
+/**
+ * A failed row for a gate that IS in the required set, carrying an authored `REVISE` so it is not the
+ * verdict-less shape the rerun owner handles. This is the half that keeps the advance above honest:
+ * narrowing the row scan must have discharged orphan rows, never an unmet required gate.
+ */
+function failedRequiredPreMergeRow(): WorkflowStepResult {
+  return {
+    workflowStepId: "code-review",
+    phase: "pre-merge",
+    status: "failed",
+    reviewKind: "code",
+    verdict: "REVISE",
+    output: "reviewer named pending remediation",
     completedAt: "2026-09-15T00:00:00.000Z",
   };
 }
@@ -211,9 +240,41 @@ describe("review-verdict advance / deferral boundary through merge recovery (RUF
     expect(doorInputs(task)).toBeUndefined();
   });
 
-  it("declines the card the door refuses on the failed-pre-merge family, and advances it once that row is gone", async () => {
+  /*
+  FNXC:OrphanGateRowScope 2026-12-01-00:33 (RUFU-1261):
+  This case was written as "declines the card the door refuses on the failed-pre-merge family, and
+  advances it once that row is gone" and had been RED on `main` since `338be54517` (RUFU-1071,
+  2026-11-29) — not by RUFU-1144, which the finding first suspected. It asserted that a failed row of
+  `browser-verification`, a gate the card does not run, held the merge. RUFU-1071 deliberately retired
+  that contract, with its own changeset, docs and `pre-merge-gate-row-scope.test.ts`; this file was the
+  one assertion left behind. The rewrite owns the retired behavior per "a behavior change owns every test
+  that asserted the old behavior", and the two directions stay split into two cases so neither half can
+  silently carry the other: an out-of-identity failed row advances, an in-identity failed row refuses.
+  */
+  it("advances a card whose only failed row belongs to a gate it does not run — the row scan is required-scoped", async () => {
     captureFingerprint(CURRENT_FP);
     const task = reviewTask({ workflowStepResults: [codeReviewApprove(), failedExtraPreMergeRow()] });
+    const store = sweepStore(task);
+    const { manager, enqueueMerge } = runSweep(task, { store });
+
+    await manager.recoverMergeableReviewTasks();
+
+    expect(enqueueMerge).toHaveBeenCalledTimes(1);
+    expect(enqueueMerge).toHaveBeenCalledWith(task.id);
+    // Sweep and door still agree — the advance is the door's verdict, not a sweep-side opinion.
+    expect(doorInputs(task)).toBeUndefined();
+
+    // Non-vacuity: dropping the orphan row changes nothing, because it was never the obstacle.
+    task.workflowStepResults = [codeReviewApprove()];
+    await manager.recoverMergeableReviewTasks();
+
+    expect(enqueueMerge).toHaveBeenCalledTimes(2);
+    expect(doorInputs(task)).toBeUndefined();
+  });
+
+  it("declines a card whose REQUIRED gate has a failed row with an authored verdict — narrowing discharged orphans, not unmet gates", async () => {
+    captureFingerprint(CURRENT_FP);
+    const task = reviewTask({ workflowStepResults: [failedRequiredPreMergeRow()] });
     const store = sweepStore(task);
     const { manager, enqueueMerge } = runSweep(task, { store });
 
@@ -228,14 +289,6 @@ describe("review-verdict advance / deferral boundary through merge recovery (RUF
     const blocker = doorInputs(task);
     expect(blocker).toBeDefined();
     expect(isPreMergeGateFailedBlocker(blocker as string)).toBe(true);
-
-    // Non-vacuity: the same card minus the extra failed row advances on the very next sweep.
-    task.workflowStepResults = [codeReviewApprove()];
-    await manager.recoverMergeableReviewTasks();
-
-    expect(enqueueMerge).toHaveBeenCalledTimes(1);
-    expect(enqueueMerge).toHaveBeenCalledWith(task.id);
-    expect(doorInputs(task)).toBeUndefined();
   });
 
   it("routes an APPROVE bound to DIFFERENT content to the stale-content owner instead of advancing it", async () => {

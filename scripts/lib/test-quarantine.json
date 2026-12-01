@@ -15,6 +15,16 @@
       "file": "packages/engine/src/__tests__/executor-prompt.test.ts",
       "reason": "Second sightings: https://github.com/Runfusion/Fusion/actions/runs/33034719148 (5769d5cd610e8830be24c4ede6eb79b38d2143c1) and https://github.com/Runfusion/Fusion/actions/runs/37339500295 (1a648d35d3987a6722b221e37df3084f75df6f0d); TaskExecutor pause-resume agent-creation count was zero only in shard/multi-file execution.",
       "quarantinedAt": "2026-10-05"
+    },
+    {
+      "file": "packages/engine/src/__tests__/heartbeat-done-boundary-closure.test.ts",
+      "reason": "2nd sighting; register-prescribed wait-condition rewrite NOT applied (:379/:396/:411/:422 still post-wait reads). Measured RUFU-1261 @ae62b1c4ae: 3 of 8 paired runs red (1 case each), 4 of 4 isolated green. On-sight quarantine, no appeasement; rescue = that rewrite.",
+      "quarantinedAt": "2026-11-30"
+    },
+    {
+      "file": "packages/engine/src/__tests__/heartbeat-unresponsive-recovery-bound.test.ts",
+      "reason": "On-sight quarantine, no stabilization attempted or claimed. Measured RUFU-1261 @ae62b1c4ae: red in 3 of 6 isolated runs (not load-only) and 2 of 8 paired runs (2-3 cases); counts read after a fixed timer advance at :456/:474. Sibling of the recorded heartbeat-done-boundary-closure flake.",
+      "quarantinedAt": "2026-11-30"
     }
   ]
 }

@@ -503,6 +503,20 @@ export default defineConfig({
             assertion or changing the production lifecycle fence.
             */
             "src/__tests__/executor-prompt.test.ts",
+            /*
+            FNXC:EngineTests 2026-11-30-23:52 (RUFU-1261):
+            Quarantined both RUFU-524/RUFU-783 heartbeat boundary files. Measured here (not the earlier
+            audit's counts): done-boundary went red in 3 of 8 paired runs (1 case each) and passed 4 of 4
+            isolated runs; recovery-bound went red in 3 of 6 ISOLATED runs and 2 of 8 paired runs (2-3
+            cases). Neither file had any stabilization attempted, so neither may claim one: the register's
+            prescribed fix (make each post-close assertion the wait condition instead of a post-wait read,
+            done-boundary :379/:396/:411/:422, recovery-bound post-advance reads at :456/:474) is STILL NOT
+            APPLIED and is the rescue the deletion clock now requires. Deadline 2026-12-14.
+            No timeout widened, no retry added, no assertion relaxed, no .skip -- both files stay
+            byte-identical; only collection moved. Mirrored in scripts/lib/test-quarantine.json.
+            */
+            "src/__tests__/heartbeat-done-boundary-closure.test.ts",
+            "src/__tests__/heartbeat-unresponsive-recovery-bound.test.ts",
             "node_modules/**",
             "dist/**",
             // FNXC:PgMigrationQuarantine 2026-07-18-04:30: FN-8270 rescued the final seven VAL-REMOVAL-005 holdouts by awaiting PG audit reads and modeling async collaborators. Their paired ledger entries and excludes were removed only after targeted green runs.

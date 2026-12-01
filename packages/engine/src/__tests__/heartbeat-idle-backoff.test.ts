@@ -518,7 +518,7 @@ describe("the reports-health section — the manager's stale arithmetic is ladde
   });
 });
 
-describe("the two timer-tick wiring sites stay identical", () => {
+describe("the single timer-tick wiring site forwards the effective interval and the gate's signal classification", () => {
   /*
   FNXC:HeartbeatIdleBackoff 2026-11-01-14:45 (RUFU-268):
   A timer tick reaches `executeHeartbeat` through exactly two construction sites — the in-process runtime
@@ -527,12 +527,23 @@ describe("the two timer-tick wiring sites stay identical", () => {
   to one and not the other is a bug no behaviour test in this file can see, because both sites are outside
   the monitor. Read as text, because the alternative is booting two engines to assert what a grep answers
   exactly.
+
+  FNXC:HeartbeatIdleBackoff 2026-11-30-23:52 (RUFU-1261):
+  There is now exactly ONE such site, so the loop over two files became one entry and the describe states
+  the count it actually covers. `FNXC:HeartbeatOwnership 2026-11-11-00:07` (step 0 of the process-split
+  rollback) removed the UI-only `--no-engine` host's own monitor and scheduler, which deleted all three
+  forwarded literals from `packages/cli/src/commands/dashboard.ts` — measured 0 matches for each, both before
+  and after RUFU-872 — while this pin kept demanding them and went red on `main` for three weeks.
+  `grep -rn 'new HeartbeatTriggerScheduler('` over production source now answers one file: this runtime.
+  The deleted half of the invariant is NOT re-pinned here. "the dashboard host never builds a heartbeat
+  runtime" is owned by the package that owns the file —
+  `packages/cli/src/commands/__tests__/dashboard-supervise.test.ts`, `UI-only host owns no agent runtime >
+  never constructs a heartbeat runtime in the dashboard host`, which asserts `not.toMatch(/new\s+HeartbeatTriggerScheduler\s*\(/)`
+  over `../dashboard.ts`. Re-asserting that from an engine test would recreate the cross-package source-text
+  coupling that made this pin die silently in the first place.
   */
   const sites = [
     new URL("../runtimes/in-process-runtime.ts", import.meta.url),
-    // The CLI file is the UI-only scheduler; it is not importable from the engine package, so it is read
-    // from the repo root rather than resolved as a module.
-    new URL("../../../cli/src/commands/dashboard.ts", import.meta.url),
   ];
 
   it("forwards the effective interval the gate must measure against", () => {
