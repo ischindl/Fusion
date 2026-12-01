@@ -58,8 +58,21 @@ export const OPERATOR_CHAT_CARRY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
  */
 export const OPERATOR_CHAT_CLOSURE_VERB_STEMS = ["clos", "finalize", "finish", "zavri", "zatvor", "uzavri", "uzatv"] as const;
 
-/** Metadata keys a machine-authored send carries. Any one of them voids the carry. */
-const MACHINE_SEND_MARKERS = ["autoRetry", "systemInitiated", "recoveredFromStaleGeneration", "senderAgentId"] as const;
+/*
+FNXC:OutsideWorkflowClosure 2026-12-01-17:58 (RUFU-1270):
+`questionAnswer` joined this list from a measured row, not from theory. `msg-f04672c8` (this session,
+2026-12-01T17:58:04.405Z) carries `metadata.questionAnswer.questionMessageId` and its body is the transport's
+composition: the question echo plus the option label the human clicked — one label read
+`Napíšem „zavri RUFU-1300“ (canonical id)`. That row passes the naming arm (canonical id inside a boundary)
+and the verb arm (`zavri`) on words AN AGENT WROTE. Accepting it would mean the closure instruction is
+minted by the agent's own option label and ratified by a menu click, which is the laundering this seam
+exists to refuse; the human chose a route, he did not type an order.
+
+The exclusion is at the metadata arm, not a content heuristic: a real typed sentence stays valid whether or
+not it quotes the same words, and the carrier a menu-click SHOULD use already exists and is per-card by
+construction — a human comment or a redeemed approval request, both bound to the task row in the database.
+*/
+const MACHINE_SEND_MARKERS = ["autoRetry", "systemInitiated", "recoveredFromStaleGeneration", "senderAgentId", "questionAnswer"] as const;
 
 export type OperatorChatCarryRefusal =
   | "chat-store-unavailable"

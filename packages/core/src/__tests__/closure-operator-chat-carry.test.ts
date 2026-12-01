@@ -181,3 +181,30 @@ describe("liveTaskTailLikePattern — the count that decides the bare-tail arm",
     expect(countFn.slice(0, 1200)).toContain("like(schema.project.tasks.id, pattern)");
   });
 });
+
+/*
+FNXC:OutsideWorkflowClosure 2026-12-01-17:58 (RUFU-1270):
+The answer row of an ask-question card is NOT a closure instruction, even when its body quotes one. Measured
+row msg-f04672c8 (2026-12-01T17:58:04.405Z, `metadata.questionAnswer.questionMessageId = msg-5fda6c41`): the
+transport composes the body as question echo + clicked option label, and one of MY labels read
+`Napíšem „zavri RUFU-1300“ (canonical id)` — canonical id inside a boundary plus the `zavri` stem, i.e. an
+agent-authored sentence that a menu click would have ratified into a terminal-lane crossing.
+*/
+describe("question-answer rows carry no closure instruction", () => {
+  const session = { id: "chat-4b3a0d88", agentId: CEO };
+
+  it("refuses the measured answer row shape, whose words came from an agent-authored option label", () => {
+    const answerRow = message({
+      content: '> Q: Allow je nastavené a živé. Ako chceš dokončiť RUFU-1300? Napíšem „zavri RUFU-1300“ (canonical id)',
+      metadata: { piParentLeafId: "3ab77183", questionAnswer: { questionMessageId: "msg-5fda6c41" } },
+    });
+    expect(proveOperatorChatCarry({ ...base, message: answerRow, session, liveTasksCarryingTail: 1 }))
+      .toEqual({ resolved: false, code: "machine-authored-send" });
+  });
+
+  it("still accepts the same sentence typed by hand, without the marker", () => {
+    const typed = message({ content: "zavri RUFU-1300", metadata: null });
+    const verdict = proveOperatorChatCarry({ ...base, message: typed, session, liveTasksCarryingTail: 1 });
+    expect(verdict.resolved).toBe(true);
+  });
+});
