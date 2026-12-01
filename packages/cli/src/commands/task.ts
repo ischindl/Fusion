@@ -388,7 +388,18 @@ async function retryBoardCall<T>(context: ProjectContext, id: string, action: st
   }
 }
 
-/** Close the resolved board context, then exit — used for exit paths reached AFTER context resolution, since `process.exit()` skips pending `finally` blocks. */
+/*
+FNXC:CliTerminalExitNarrowing 2026-12-01-20:26 (RUFU-1270):
+Every call site of this helper MUST be followed by an explicit `return` (or `throw`). The `Promise<never>`
+annotation does not do that work for it: TypeScript's never-call control-flow analysis only fires on a bare
+call *statement*, and `await closeBoardContextAndExit(...)` is an AwaitExpression, so a refusal branch that
+exits through here leaves the enclosing union un-narrowed for everything below it. Replacing a bare
+`process.exit(1)` (which does narrow) with this call therefore breaks `tsc` wherever the code after the guard
+reads a shared branch of a discriminated union — measured as `main` red on
+`pnpm --filter @runfusion/fusion typecheck` at `task.ts` 2930/2931 (TS2339 on `toColumn`/`recordOnly`).
+The trailing `return` is unreachable at runtime — `process.exit` has already fired — and is required by the
+type checker, which is why the file's other exit sites (see `runTaskSetNode`) already carry it.
+*/
 async function closeBoardContextAndExit(context: ProjectContext, code: number): Promise<never> {
   await closeProjectStore(context).catch(() => {});
   process.exit(code);
@@ -2873,6 +2884,7 @@ export async function runTaskCloseOutside(
       path reached after context resolution closes the context first.
       */
       await closeBoardContextAndExit(context, 1);
+      return; // unreachable; required so the union below stays narrowed (see the helper's FNXC note)
     }
     /*
     FNXC:OutsideWorkflowClosure 2026-12-01-15:38 (RUFU-1270):
@@ -2925,6 +2937,10 @@ export async function runTaskCloseOutside(
       /* FNXC:OutsideWorkflowClosure 2026-12-01-16:35 (RUFU-1270): same drain reason as the transport refusal —
          a refused close is exactly the record an operator needs, and a bare `process.exit` discarded it. */
       await closeBoardContextAndExit(context, 1);
+      /* FNXC:CliTerminalExitNarrowing 2026-12-01-20:26 (RUFU-1270): without this `return` the drain fix silently
+         cost `main` its typecheck — the success block below reads `result.toColumn`/`result.recordOnly`, and an
+         awaited never-returning call does not narrow `result` to `closed: true`. */
+      return; // unreachable; process.exit already ran
     }
     console.log();
     console.log(`  ✓ Closed ${id} → ${columnLabel(result.toColumn)} as delivered outside the workflow`);
