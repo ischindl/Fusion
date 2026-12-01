@@ -2288,7 +2288,25 @@ export type DatabaseMutationType =
   the FN-9175 bounded seam and deduped per (sweep, card, stage, 6-hour window), in-process. Deliberately
   NOT part of RUFU-470's nine-code refusal vocabulary — see `sweep:pass-failure` above.
   */
-  | "sweep:candidate-failure";
+  | "sweep:candidate-failure"
+  /*
+  FNXC:DuplicateIntake 2026-11-25-15:38 (RUFU-1070):
+  One row per explicit `DUPLICATE: <id>` marker closed against a canonical that is still live work. An
+  exact marker naming a live task is a decision that has been MADE, and until this row the class had no
+  terminal disposition at all: the disposition write was refused by a planning-stage predicate that reads
+  the marker card's own shape as "advanced", so `status: null` stayed in a planner lane and the planning
+  poll re-admitted the same marker every pass (RUFU-722 against canonical RUFU-697: redirect lines every
+  ~5 minutes sustained for hours, each consuming a planning-admission slot, until an operator deleted the
+  card by hand). Metadata (ids/fixed enums only): { taskId; canonicalId; outcome: "closed" | "withheld";
+  reason; column } — no marker text, no spec text, no canonical title, no error prose. One row per closure
+  EPISODE rather than per poll because the emission rides the accepted write: the next pass reads the
+  disposition just written, is refused `already-closed` by the admission predicate, and emits nothing. The
+  `withheld` arm is the reciprocal-marker pair (A names B, B names A), which is RUFU-566's cycle class and
+  parks for an operator instead of closing. Outside the curated delivery-pipeline catalogue by decision (a
+  duplicate call is intake hygiene, not a delivery-pipeline step), documented as prose in
+  `docs/run-audit.md`.
+  */
+  | "task:duplicate-closed";
 
 // ── Filesystem mutation types ─────────────────────────────────────────────────
 

@@ -191,7 +191,14 @@ describe("triage finalize duplicate lineage", () => {
     }));
   });
 
-  it("flags and parks DUPLICATE markers under default prompt resolution", async () => {
+  /*
+  FNXC:DuplicateIntake 2026-11-25-15:38 (RUFU-1070): superseded expectation.
+  This case asserted the disposition a `DUPLICATE:` marker wrote when a live canonical parked the card on
+  `duplicate-decision-required` and triage re-planned it once a poll forever. An exact marker naming a
+  live canonical IS the decision, so the marker now closes the card. The keep-or-delete paths still own a
+  prompt; this one no longer exists.
+  */
+  it("closes a DUPLICATE marker whose canonical is still live, under default prompt resolution", async () => {
     const store = createMockStore({
       getTask: vi.fn().mockImplementation(async (id: string) => {
         if (id === "FN-4894") {
@@ -202,20 +209,26 @@ describe("triage finalize duplicate lineage", () => {
     });
     await runRecovery(createTask(), "DUPLICATE: FN-4894\n", store);
 
-    expect(store.recordActivity).toHaveBeenCalledWith(expect.objectContaining({
-      type: "task:near-duplicate-flagged",
-      taskId: "FN-001",
-    }));
     expect(store.updateTask).toHaveBeenCalledWith(
       "FN-001",
       expect.objectContaining({
-        sourceMetadataPatch: expect.objectContaining({ nearDuplicateOf: "FN-4894", duplicateSource: "triage-marker" }),
+        status: "failed",
+        paused: false,
+        error: expect.stringContaining("DUPLICATE_CLOSED: FN-4894"),
       }),
     );
     expect(store.updateTask).toHaveBeenCalledWith(
       "FN-001",
-      expect.objectContaining({ paused: true, pausedReason: "duplicate-decision-required" }),
+      expect.objectContaining({
+        sourceMetadataPatch: expect.objectContaining({ duplicateOfTaskIds: ["FN-4894"] }),
+      }),
     );
+    /*
+    No decision badge and no activity feed entry: nothing is waiting on anyone, and the loop this closes
+    was a card that continued to appear `Flagged as triage duplicate` while it could not be decided.
+    */
+    expect(store.recordActivity).not.toHaveBeenCalled();
+    expect(store.updateTask).not.toHaveBeenCalledWith("FN-001", expect.objectContaining({ pausedReason: "duplicate-decision-required" }));
     expect(store.deleteTask).not.toHaveBeenCalled();
   });
 });

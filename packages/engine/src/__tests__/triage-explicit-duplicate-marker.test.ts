@@ -87,14 +87,23 @@ describe("triage explicit duplicate marker short-circuit", () => {
     await processor.specifyTask(task);
 
     expect(onSpecifyStart).not.toHaveBeenCalled();
+    /*
+    FNXC:DuplicateIntake 2026-11-25-15:38 (RUFU-1070): superseded expectation.
+    A title redirect naming a LIVE canonical used to park the card on `duplicate-decision-required`.
+    An exact marker naming a live task is a decision already made, so the card is closed instead; the
+    pause this assertion used to require held the card while its canonical continued without it.
+    */
     expect(store.updateTask).toHaveBeenCalledWith("FN-002", expect.objectContaining({
-      paused: true,
-      pausedReason: "duplicate-decision-required",
-      sourceMetadataPatch: expect.objectContaining({ nearDuplicateOf: "KB-123" }),
+      status: "failed",
+      paused: false,
+      error: expect.stringContaining("DUPLICATE_CLOSED:"),
+    }));
+    expect(store.updateTask).toHaveBeenCalledWith("FN-002", expect.objectContaining({
+      sourceMetadataPatch: expect.objectContaining({ duplicateOfTaskIds: ["KB-123"] }),
     }));
   });
 
-  it("flags and system-pauses duplicates by default instead of deleting", async () => {
+  it("closes a marker duplicate against a live canonical instead of deleting or parking it", async () => {
     const canonical = createTask({ id: "FN-001", column: "todo" });
     const task = createTask();
     const store = createMockStore({
@@ -102,11 +111,19 @@ describe("triage explicit duplicate marker short-circuit", () => {
     });
     await expect(runExplicitDuplicateMarker(store, task, "DUPLICATE: FN-001\n")).resolves.toBe(true);
     expect(store.deleteTask).not.toHaveBeenCalled();
-    expect(store.updateTask).toHaveBeenCalledWith("FN-002", expect.objectContaining({ paused: true, pausedReason: "duplicate-decision-required" }));
-    expect(store.updateTask).toHaveBeenCalledWith("FN-002", expect.objectContaining({ sourceMetadataPatch: expect.objectContaining({ nearDuplicateOf: "FN-001", duplicateSource: "triage-marker" }) }));
+    expect(store.updateTask).toHaveBeenCalledWith("FN-002", expect.objectContaining({ status: "failed", paused: false }));
+    expect(store.updateTask).toHaveBeenCalledWith("FN-002", expect.objectContaining({ sourceMetadataPatch: expect.objectContaining({ duplicateOfTaskIds: ["FN-001"] }) }));
+    /*
+    The FN-8356 flag metadata is what renders a `Needs your decision` badge and the "continues normally"
+    chip. Neither is true of a closed card, so neither is written - asserted, not merely unasserted.
+    */
+    expect(store.updateTask).not.toHaveBeenCalledWith("FN-002", expect.objectContaining({
+      sourceMetadataPatch: expect.objectContaining({ nearDuplicateOf: expect.anything() }),
+    }));
+    expect(store.recordActivity).not.toHaveBeenCalled();
   });
 
-  it("still pauses a user-authored task when the duplicate target is active", async () => {
+  it("closes a user-authored card whose duplicate target is active", async () => {
     const canonical = createTask({ id: "FN-001", column: "in-progress" });
     const task = createTask({ sourceType: "dashboard_ui" });
     const store = createMockStore({
@@ -115,9 +132,11 @@ describe("triage explicit duplicate marker short-circuit", () => {
 
     await expect(runExplicitDuplicateMarker(store, task, "DUPLICATE: FN-001\n")).resolves.toBe(true);
 
+    // Provenance stops changing this verdict: the marker is the operator's own statement either way.
     expect(store.updateTask).toHaveBeenCalledWith("FN-002", expect.objectContaining({
-      paused: true,
-      pausedReason: "duplicate-decision-required",
+      status: "failed",
+      paused: false,
+      error: expect.stringContaining("DUPLICATE_CLOSED:"),
     }));
   });
 
@@ -196,7 +215,7 @@ describe("triage explicit duplicate marker short-circuit", () => {
     expect(store.updateTask).not.toHaveBeenCalledWith("FN-002", expect.objectContaining({ paused: true }));
   });
 
-  it("prompts when a reprocessed marker names a different active canonical", async () => {
+  it("closes when a reprocessed marker names a different active canonical", async () => {
     const canonical = createTask({ id: "FN-001", column: "todo" });
     const task = createTask({
       sourceMetadata: { nearDuplicateOf: "FN-003", duplicateSource: "triage-marker", nearDuplicateDismissed: true },
@@ -207,10 +226,15 @@ describe("triage explicit duplicate marker short-circuit", () => {
 
     await expect(runExplicitDuplicateMarker(store, task, "DUPLICATE: FN-001\n")).resolves.toBe(true);
 
+    /*
+    FNXC:DuplicateIntake 2026-11-25-15:38 (RUFU-1070): superseded expectation - a marker naming a
+    DIFFERENT active canonical is still a marker naming a live canonical, and it closes. A prior
+    dismissal of some other id does not earn a second prompt.
+    */
     expect(store.updateTask).toHaveBeenCalledWith("FN-002", expect.objectContaining({
-      paused: true,
-      pausedReason: "duplicate-decision-required",
-      sourceMetadataPatch: expect.objectContaining({ nearDuplicateDismissed: false, nearDuplicateOf: "FN-001" }),
+      status: "failed",
+      paused: false,
+      error: expect.stringContaining("DUPLICATE_CLOSED: "),
     }));
   });
 

@@ -3319,3 +3319,69 @@ record is parsed with validation, so no consumer can trust raw JSON at the metad
 else. A card that carries a valid closure but a dirty checkout, a pause, a `failed` status, an incomplete
 step, or a gate that answered `REVISE` still refuses to merge, and a malformed record is a refusal rather
 than an absence.
+
+### The marker whose decision was already made (RUFU-1070)
+
+`DUPLICATE: <id>` in a card's PROMPT.md or title is a decision an operator already made, so the class that
+consumed it had, until this section's change, no terminal disposition at all when the named canonical was
+still live work. Triage logged a redirect and handed the card to `finalizeApprovedTask`, whose disposition
+write goes through `updatePlanningStateIfStillCurrent` → `isTaskStillInPlanningStage(liveTask)` — called
+with its DEFAULT planner column, the legacy `"triage"`. The "a planner column never counts as advanced"
+shortcut fires only on an exact column match, so a card resting in `todo` fails it, and with no execution
+stamps to consult the last arm decides: a non-empty parsed step list reads as advanced, the write is
+refused, and `status: null` stays in a planner lane. Discovery re-admits a planner-lane card with a null
+status every pass, so the card re-decided the same marker forever. Measured on production: RUFU-722 against
+live canonical RUFU-697 emitted its redirect line every ~5 minutes for hours, each pass consuming a
+planning-admission slot, until an operator deleted the card by hand (RUFU-1070 is the fix card, not the
+card that looped).
+
+Both doors that consume the marker — triage's `resolution === "prompt"` arm and self-healing's
+`resolveExplicitDuplicateMarkerTasks` — now call one closure primitive
+(`applyLiveCanonicalDuplicateClosure`, `packages/engine/src/duplicate-marker-clear.ts`) which emits:
+
+- `task:duplicate-closed` — one row per closure episode. Metadata `{ taskId, canonicalId, outcome, reason,
+  column }`. `outcome` is `closed` (the terminal `DUPLICATE_CLOSED:` disposition landed) or `withheld` (the
+  FN-8356 `duplicate-decision-required` pause was kept instead). `reason` carries `explicit-marker-live-canonical`
+  on a closure and `canonical-points-back` on the withhold (the canonical's own marker or structured lineage
+  names this card back — the RUFU-566 mutual-marker pair). The withhold is the one refusal that still earns a
+  disposition, because a card left undecided in a planner lane with a standing marker re-decides every poll.
+
+Every OTHER non-admission refuses without writing anything and without an audit row: `already-closed`,
+`user-paused`, `paused`, `canonical-inactive`, `canonical-self`, `not-in-planner-lane`,
+`execution-stamps-postdate-arrival`, `write-refused`. Those name a card that is already held, already
+explained, or already someone else's, so the row would be re-encountered by every maintenance pass and say
+nothing new; `logDuplicateClosureRefusal` names the fixed code on the planning log once per
+(card, code) per process instead, which is what "a refusal that announces itself per poll is the noise this
+class is being removed for" costs. `canonical-self` is screened a full step earlier by both doors, so the
+predicate's refusal of it is defence in depth, and `write-refused` — a fenced-write failure on a card this
+predicate authorised — is the one refusal that arguably deserves its own row and does not have one yet.
+
+The row is written for a closure or for either withhold; both are one row per episode. `refused` is the loud half of the
+contract: every non-admission (card already closed, not in its own workflow's planner lanes, paused, the
+canonical is this card itself, the canonical is inactive, the canonical points back, execution stamps that
+postdate the card's arrival, the fenced write said no) leaves the card byte-identical and says which code
+refused it, because a silent refusal here is the shape this card exists to remove.
+
+`closed` is bounded by the accepted write rather than a timer: the next pass re-reads the row, finds the
+closure already standing, is refused `already-closed`, and emits nothing — so one closure produces exactly
+one row and one History line at any poll cadence, with no memoisation key to expire. Emission goes through
+the FN-9175 bounded seam (`emitBoundedRunAudit`), so an absent, throwing, or hanging sink cannot alter or
+delay the closure it reports.
+
+Like RUFU-684's `task:workflow-step-timeout`, RUFU-462's `runtime:heap-ceiling` and RUFU-279's `memory:*`
+trio, this event is deliberately outside the curated delivery-pipeline catalogue that
+`run-audit-catalogue.test.ts` locks table-for-table: a duplicate closure is not a step every card passes
+through, and a catalogue row would imply it is. Nothing else about the class is new to run-audit — the
+canonical id also rides the card's History line, and `sourceMetadata.duplicateOfTaskIds` remains the durable
+structured pointer. No path, marker text, spec text, verdict, or error sentence from either card enters the
+row.
+
+```sql
+-- Closures and refusals, so "why did this card get closed as a duplicate" and "why was it not closed"
+-- answer from one query.
+SELECT metadata->>'outcome', metadata->>'reason', count(*)
+FROM run_audit_events
+WHERE mutation_type = 'task:duplicate-closed'
+GROUP BY 1, 2
+ORDER BY 3 DESC;
+```

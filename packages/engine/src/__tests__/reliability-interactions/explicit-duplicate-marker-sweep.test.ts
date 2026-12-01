@@ -97,7 +97,14 @@ const canRun = hasGit && hasPg;
     await h.afterEach();
   });
 
-  it("resolves an FN-5217-style stuck marker task during maintenance", async () => {
+  /*
+  FNXC:DuplicateIntake 2026-11-25-15:38 (RUFU-1070): superseded expectation.
+  This case pinned the disposition that left FN-5217 stuck: a marker naming a LIVE canonical parked the
+  card on `duplicate-decision-required` and the planning poll re-decided it every pass. The marker is a
+  decision already made, so the sweep now closes the card; the `liveTasks` assertion below is the part of
+  this case that always mattered (nothing is deleted), and it still holds.
+  */
+  it("closes an FN-5217-style stuck marker task during maintenance", async () => {
     const fx = await makeMarkerFixture({ settings: { taskPrefix: "FN", triageDuplicateResolution: "prompt" } });
     fixtures.push(fx);
 
@@ -106,17 +113,24 @@ const canRun = hasGit && hasPg;
 
     await (fx.manager as any).runMaintenance();
 
-    const parkedDuplicate = await fx.store.getTask(duplicate.id);
-    expect(parkedDuplicate).toMatchObject({ paused: true, pausedReason: "duplicate-decision-required", sourceMetadata: expect.objectContaining({ nearDuplicateOf: canonical.id, duplicateSource: "triage-marker" }) });
+    const closedDuplicate = await fx.store.getTask(duplicate.id);
+    expect(closedDuplicate).toMatchObject({
+      status: "failed",
+      error: expect.stringContaining(`DUPLICATE_CLOSED: ${canonical.id}`),
+      sourceMetadata: expect.objectContaining({ duplicateOfTaskIds: [canonical.id] }),
+    });
+    // This suite's own convention: the row projects a non-paused card as `paused: undefined`, never `false`.
+    expect(closedDuplicate.paused).not.toBe(true);
     const liveTasks = await fx.store.listTasks({ includeArchived: false });
     expect(liveTasks.map((task) => task.id)).toContain(duplicate.id);
     expect((await fx.store.getTask(canonical.id)).column).toBe("todo");
+    /*
+    A closure is not a decision someone owes, so it announces nothing on the activity feed. The one flag
+    entry this assertion used to require is what made a closed-looking card keep rendering as awaiting a
+    verdict, which is the report this card answers.
+    */
     const activity = await fx.store.getActivityLog({ type: "task:near-duplicate-flagged", limit: 20 });
-    expect(activity.find((entry) => entry.taskId === duplicate.id)).toEqual(
-      expect.objectContaining({
-        metadata: expect.objectContaining({ canonicalTaskId: canonical.id, source: "triage-marker-flagged" }),
-      }),
-    );
+    expect(activity.find((entry) => entry.taskId === duplicate.id)).toBeUndefined();
   });
 
   it("does not disturb unrelated in-review tasks when autoMerge is false", async () => {
@@ -241,7 +255,7 @@ const canRun = hasGit && hasPg;
     expect(existsSync(promptPath)).toBe(false);
   });
 
-  it("still prompts when a marker names a different active canonical", async () => {
+  it("still closes when a marker names a different active canonical", async () => {
     const fx = await makeMarkerFixture({ settings: { taskPrefix: "FN", triageDuplicateResolution: "prompt" } });
     fixtures.push(fx);
 
@@ -254,11 +268,42 @@ const canRun = hasGit && hasPg;
 
     await (fx.manager as any).resolveExplicitDuplicateMarkerTasks();
 
+    /*
+    FNXC:DuplicateIntake 2026-11-25-15:38 (RUFU-1070): superseded expectation - a dismissal of some OTHER
+    id does not earn a second prompt. A marker naming a different active canonical is still a marker naming
+    a live canonical, and it closes; the prior pointer is kept in the structured union rather than rewritten.
+    */
+    expect(await fx.store.getTask(duplicate.id)).toMatchObject({
+      status: "failed",
+      error: expect.stringContaining(`DUPLICATE_CLOSED: ${canonical.id}`),
+      sourceMetadata: expect.objectContaining({ duplicateOfTaskIds: [canonical.id] }),
+    });
+    expect((await fx.store.getTask(duplicate.id)).paused).not.toBe(true);
+  });
+
+  it("honours a standing pause instead of closing over it", async () => {
+    const fx = await makeMarkerFixture({ settings: { taskPrefix: "FN", triageDuplicateResolution: "prompt" } });
+    fixtures.push(fx);
+
+    const canonical = await fx.store.createTask({ title: "Canonical", description: "canonical", column: "todo" });
+    const duplicate = await createPromptTask(fx, { id: "FN-5310", column: "triage", prompt: duplicateStub(canonical.id) });
+    // The shape a card carries after an earlier pass flagged it: paused, awaiting a decision.
+    await fx.store.updateTask(duplicate.id, { paused: true, pausedReason: "duplicate-decision-required" });
+
+    await (fx.manager as any).resolveExplicitDuplicateMarkerTasks();
+
+    /*
+    The closure refuses a paused row rather than writing over a hold it does not own, and the refusal is
+    the honest answer here: this pause still has a decision attached to it (the banner's Keep/Delete), so
+    closing the card would delete an operator's pending choice. The pause screens the card out of planning
+    discovery, so the refusal is not the loop this card removes - it is a decision waiting where it is
+    visible. Asserted so the two dispositions cannot silently trade places.
+    */
     expect(await fx.store.getTask(duplicate.id)).toMatchObject({
       paused: true,
       pausedReason: "duplicate-decision-required",
-      sourceMetadata: expect.objectContaining({ nearDuplicateOf: canonical.id, nearDuplicateDismissed: false }),
     });
+    expect((await fx.store.getTask(duplicate.id))?.error ?? null).toBeNull();
   });
 
   it("preserves a user pause while cleaning an acknowledged marker", async () => {

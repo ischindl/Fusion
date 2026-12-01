@@ -604,11 +604,15 @@ import {
 import { softDeleteAsGhostBug } from "./self-healing.js";
 import {
   TRIAGE_MARKER_CLEARED_REPLAN_LOG_ACTION,
+  applyLiveCanonicalDuplicateClosure,
+  duplicateMarkerPlannerColumns,
   buildInactiveDuplicateClearFeedback,
   buildKeepDuplicateClearFeedback,
   buildMarkerClearedReplanTaskPatch,
   buildMarkerExhaustedFailedTaskPatch,
   buildDuplicateReplanExhaustedError,
+  isDuplicateClosedTask,
+  logDuplicateClosureRefusal,
 } from "./duplicate-marker-clear.js";
 import { createRunAuditor, generateSyntheticRunId } from "./util/run-audit.js";
 import { diagnosticSignature, logDiagnosticOnce } from "./util/durable-diagnostic-log.js";
@@ -6824,6 +6828,17 @@ export class TriageProcessor {
     report: PlanningHandoffReport = { outcome: "parked" },
   ): Promise<boolean> {
     try {
+      /*
+      FNXC:DuplicateIntake 2026-11-25-15:38 (RUFU-1070):
+      Idempotency is the FIRST act, before any store read. A closed card still carries its marker in the
+      spec - that is what the operator's override exit is - so re-deciding it on a later pass would undo
+      the terminality this whole method exists to create. Returning true keeps the meaning this method's
+      boolean has always had ("this was a duplicate marker, do not run the normal approval gate") while
+      writing nothing, so an operator Retry over an unremoved marker costs no second closure, no second
+      audit row, and no second planner session.
+      */
+      if (isDuplicateClosedTask(task)) return true;
+
       const duplicateResolution = resolveExplicitDuplicateMarker(written, task.title);
       if (!duplicateResolution.marker || duplicateResolution.conflict) {
         return false;
@@ -7191,15 +7206,47 @@ export class TriageProcessor {
         return;
       }
       if (resolution === "prompt") {
-        const applied = await this.updatePlanningStateIfStillCurrent(task, {
-          paused: true,
-          pausedReason: "duplicate-decision-required",
-          status: null,
-          sourceMetadataPatch: { nearDuplicateOf: canonicalId, nearDuplicateScore: 1, duplicateSource: "triage-marker", nearDuplicateDismissed: false },
+        /*
+        FNXC:DuplicateIntake 2026-11-25-15:38 (RUFU-1070):
+        The terminal closure for an explicit marker whose canonical is still live work. The disposition
+        this arm used to write - `paused: true` + `status: null` + the FN-8356 flag metadata, guarded by
+        `updatePlanningStateIfStillCurrent` - could not land on the row shape finalize actually produces:
+        `isTaskStillInPlanningStage` measures a null-status card with materialized `steps` in the merged
+        planner column as "advanced", so the write was refused, `status: null` stayed in a planner lane,
+        and triage's `couldBeHold` screen (`t.status !== "planning"`) re-admitted the same marker every
+        poll. The closure therefore rides `applyLiveCanonicalDuplicateClosure`, whose admission predicate
+        answers the same question without consulting `steps`, and it is NOT a pause: pausing a card whose
+        canonical is live holds the card while its canonical continues without it, which is why the FN-8356
+        banner for this shape says the duplicate "continues normally".
+
+        The pause disposition survives only where it was always right - the reciprocal-marker pair, which
+        the shared closure withholds rather than closing - and it now lands through the admitting predicate
+        so the pair cannot re-open the loop either.
+        */
+        const plannerLanes = await resolvePlannerLanesForTaskAsync(this.store, task.id);
+        const canonicalPromptPath = join(this.rootDir, ".fusion", "tasks", canonicalId, "PROMPT.md");
+        const canonicalPromptText = existsSync(canonicalPromptPath)
+          ? await readFile(canonicalPromptPath, "utf-8").catch(() => null)
+          : null;
+        const closure = await applyLiveCanonicalDuplicateClosure(this.store, {
+          task,
+          canonicalId,
+          canonicalTask,
+          canonicalInactive: false,
+          canonicalPromptText,
+          plannerColumns: duplicateMarkerPlannerColumns(plannerLanes),
+          agentId: "triage",
+          runId: generateSyntheticRunId("triage-duplicate-closure", task.id),
         });
-        if (!applied) return;
-        await this.store.logEntry(task.id, "Flagged as triage duplicate", `Duplicate marker points to ${canonicalId}; awaiting operator decision`);
-        await this.store.recordActivity({ type: "task:near-duplicate-flagged", taskId: task.id, details: "Flagged as triage-marker duplicate", metadata: { canonicalTaskId: canonicalId, source: "triage-marker-flagged" } });
+        if (!closure.applied) {
+          logDuplicateClosureRefusal(task.id, canonicalId, closure.refusal);
+          return;
+        }
+        if (closure.outcome === "withheld") {
+          // The FN-8356 decision banner is the surface an operator acts on for a reciprocal pair.
+          await this.store.logEntry(task.id, "Flagged as triage duplicate", `Duplicate marker points to ${canonicalId}; awaiting operator decision`);
+          await this.store.recordActivity({ type: "task:near-duplicate-flagged", taskId: task.id, details: "Flagged as triage-marker duplicate", metadata: { canonicalTaskId: canonicalId, source: "triage-marker-flagged" } });
+        }
         return;
       }
       // resolution === "keep" (and any other non-prompt/delete policy that drops the marker)

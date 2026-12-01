@@ -321,11 +321,15 @@ import {
 import { createProcfsGitChildProbe, reapOrphanedGitChildren, type GitChildProcessProbe } from "./util/orphaned-git-child-reaper.js";
 import {
   TRIAGE_MARKER_CLEARED_REPLAN_LOG_ACTION,
+  applyLiveCanonicalDuplicateClosure,
+  duplicateMarkerPlannerColumns,
   buildInactiveDuplicateClearFeedback,
   buildKeepDuplicateClearFeedback,
   buildMarkerClearedReplanTaskPatch,
   buildMarkerExhaustedFailedTaskPatch,
   buildDuplicateReplanExhaustedError,
+  isDuplicateClosedTask,
+  logDuplicateClosureRefusal,
 } from "./duplicate-marker-clear.js";
 import { mergeEffectiveSettings } from "./project/effective-settings.js";
 import { RemovalReason, canonicalizePath, classifyTaskWorktree, describeRegisteredWorktrees, isInsideWorktreesDir, getRegisteredWorktreeBranchMap, getRegisteredWorktreePaths, isUsableTaskWorktree, relocateReclaimableWorktreeIntoRoot, removeWorktree, resolveWorktreeBackend, scanIdleWorktrees, scanOrphanedBranches } from "./worktree/worktree-pool.js";
@@ -468,7 +472,7 @@ import {
   type TaskLivenessSignal,
 } from "./agents/planning-execution-liveness.js";
 import type { AbandonedPlanningClaimRelease } from "./triage.js";
-import { isTaskStillInPlanningStage } from "./execution/replan-target.js";
+import { isTaskStillInPlanningStage, resolvePlannerLanesForTaskAsync } from "./execution/replan-target.js";
 import {
   classifyPersistedPlanHandoff,
   classifyWorkflowPrincipalFenceFailure,
@@ -30884,6 +30888,17 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
           }
           processedMarkers += 1;
 
+          /*
+          FNXC:DuplicateIntake 2026-11-25-15:38 (RUFU-1070):
+          Silence is the terminal state of this class. A card already carrying `DUPLICATE_CLOSED:` still
+          holds its marker in the spec - that is what the operator's override exit is - so the sweep must
+          walk past it rather than re-decide it, exactly as triage's marker short-circuit does. Skipping
+          BEFORE the canonical read keeps a closed card costing zero store reads per pass.
+          */
+          if (isDuplicateClosedTask(task)) {
+            continue;
+          }
+
           const canonicalTask = await this.store.getTask(marker.canonicalId).catch(() => null);
           if (canonicalTask?.id.toLowerCase() === task.id.toLowerCase()) {
             continue;
@@ -30968,8 +30983,43 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
           if (resolution === "delete") {
             await this.store.deleteTask(task.id, { removeLineageReferences: true, auditContext: { agentId: "self-healing", runId: generateSyntheticRunId("self-heal-explicit-duplicate", task.id), callerKind: "engine" } });
           } else if (resolution === "prompt") {
-            await flagTriageDuplicate(this.store, task.id, canonicalTask.id);
-            await this.store.updateTask(task.id, { paused: true, pausedReason: "duplicate-decision-required", status: null });
+            /*
+            FNXC:DuplicateIntake 2026-11-25-15:38 (RUFU-1070):
+            This arm used to write `flagTriageDuplicate(...)` plus an UNGUARDED
+            `updateTask({ paused: true, pausedReason: "duplicate-decision-required", status: null })`. Two
+            defects rode on that pair: the sweep's candidates come from `listTasks({ slim: true })`, so the
+            row it wrote about was a projection rather than the live row; and an unguarded write over an
+            advanced or concurrently-claimed card is exactly what triage's own guarded writer refuses to
+            do. It now routes through the SAME `applyLiveCanonicalDuplicateClosure` triage's finalize calls,
+            with the planner lanes this file already resolves and a live-row re-read, so one class has one
+            disposition and one emission per closure episode across both doors. `flagTriageDuplicate` is kept
+            only for the withheld reciprocal-marker pair, which is the one outcome that legitimately carries
+            the FN-8356 flag metadata.
+            */
+            const liveTask = await this.store.getTask(task.id).catch(() => null) ?? task;
+            if (isDuplicateClosedTask(liveTask)) {
+              continue;
+            }
+            const canonicalPromptPath = join(this.options.rootDir, ".fusion", "tasks", canonicalTask.id, "PROMPT.md");
+            const canonicalPromptText = existsSync(canonicalPromptPath) ? readFileSync(canonicalPromptPath, "utf-8") : null;
+            const plannerLanes = await resolvePlannerLanesForTaskAsync(this.store, task.id);
+            const closure = await applyLiveCanonicalDuplicateClosure(this.store, {
+              task: liveTask,
+              canonicalId: canonicalTask.id,
+              canonicalTask,
+              canonicalInactive: false,
+              canonicalPromptText,
+              plannerColumns: duplicateMarkerPlannerColumns(plannerLanes),
+              agentId: "self-healing",
+              runId: generateSyntheticRunId("self-heal-explicit-duplicate", task.id),
+            });
+            if (!closure.applied) {
+              logDuplicateClosureRefusal(task.id, canonicalTask.id, closure.refusal);
+              continue;
+            }
+            if (closure.outcome === "withheld") {
+              await flagTriageDuplicate(this.store, task.id, canonicalTask.id);
+            }
           } else {
             // FNXC:DuplicateIntake 2026-08-09-02:14: title-only redirects must not erase executable prompts.
             if (duplicateResolution.source !== "title") rmSync(promptPath, { force: true });
