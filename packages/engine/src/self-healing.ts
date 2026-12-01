@@ -932,6 +932,78 @@ Both are bounded: the summary is one line per batch per cycle, and the stall lin
 */
 const MAINTENANCE_STEP_STALL_WARN_MS = 60_000;
 const MAINTENANCE_STEP_WATCHDOG_INTERVAL_MS = 30_000;
+
+/*
+FNXC:MaintenanceStepWallBound 2026-12-01-20:36 (RUFU-1298 Step 5):
+A maintenance step that holds the event loop holds everything that shares the process. Measured on the
+deployed engine 2026-12-01: batch-1 `reconcile-orphaned-task-dirs` sat 967 637 ms and
+`reconcile-long-term-memory-budget` 731 366 ms on one project while that same project's scheduler pass
+reported `unattributed=727269ms` against `reads(tasks=1)` with only 5 cards evaluated and 1061 left
+unevaluated. The sweep was not slow, it was starved, and RUFU-1223's watchdog only ANNOUNCED the
+starvation — nothing bounded the step that caused it, so one unlocalized step held a queue for 77 minutes.
+
+So the bound is a fuse that hands the loop back, never a scope change: it moves no card, cancels no lane,
+and drops no work. These steps are awaited sequences of store writes with no abort seam, so the fuse
+detaches rather than kills, which makes the second half load-bearing: a step that overran is registered
+as running-past-its-bound and the NEXT cycle reports it `deferred` instead of starting a second copy on
+top of the first. The guard is cleared by the orphan's own settlement, so an overrun delays a step exactly
+as long as its own leftover runs and never longer. A batch budget sits above it for the same reason: once
+spent, the remaining steps are announced `notReached`, never silently skipped.
+
+Both numbers are a code-owned default with an env escape hatch for an operator whose box legitimately
+needs a longer pass; they are not a per-project knob, because a knob is how a fuse gets disabled one
+project at a time until nothing bounds anything.
+
+One consequence is accepted and named rather than discovered later. `runMaintenance()` advances the coarse
+cadence gates (git-churn, the run-audit probe) BEFORE batch 1 executes, so a batch that breaks on its
+budget before reaching a cadence-gated step spends that window without running the step: the work is
+delayed to the next hourly window, not lost, and `notReached=` says so on the batch line. The alternative —
+letting one unlocalized step hold the release path for 77 minutes — is the state this fuse ends.
+*/
+export const MAINTENANCE_STEP_WALL_BOUND_MS = 90_000;
+export const MAINTENANCE_BATCH_BUDGET_MS = 8 * 60_000;
+
+/** Read an operator override, refusing anything that is not a positive finite number. */
+function readBoundOverrideMs(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+/**
+ * Await one step under a wall bound. The step's own rejection must survive the race unchanged — the
+ * batch counts a throwing step as `failed` and that accounting may not depend on how fast it died.
+ */
+function awaitStepWithWallBound(
+  stepCall: Promise<unknown>,
+  boundMs: number,
+): Promise<{ kind: "settled"; error: unknown } | { kind: "timed-out" }> {
+  return new Promise((resolve) => {
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      resolve({ kind: "timed-out" });
+    }, boundMs);
+    timer.unref?.();
+    stepCall.then(
+      () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve({ kind: "settled", error: null });
+      },
+      (error: unknown) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve({ kind: "settled", error });
+      },
+    );
+  });
+}
+
 /** Per-(batch, step) suppression so a sustained stall re-announces once per stall window, not per watchdog tick. */
 const maintenanceStepStallLog = createRepeatSuppressedLog();
 
@@ -1335,6 +1407,13 @@ export interface SelfHealingOptions {
    * real time to prove a stall line exists is a slow test this repo forbids.
    */
   maintenanceStepStallWarnMs?: number;
+  /*
+   * FNXC:MaintenanceStepWallBound 2026-12-01-20:36 (RUFU-1298 Step 5): test seams for the per-step fuse
+   * and the per-batch budget. Production resolves them from the code-owned constants (plus env override);
+   * a test that waits 90 s of real time to prove a fuse exists is the slow-test class this repo forbids.
+   */
+  maintenanceStepWallBoundMs?: number;
+  maintenanceBatchBudgetMs?: number;
   /** Test seam for the watchdog's own poll period (default `MAINTENANCE_STEP_WATCHDOG_INTERVAL_MS`). */
   maintenanceStepWatchdogIntervalMs?: number;
   /** Refreshes authoritative provider PR state before external-merge recovery. */
@@ -5129,6 +5208,13 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   the same cycle. One manager exists per project, so this field cannot mix projects.
   */
   private maintenanceStepInFlight: { batch: string; name: string; startedAt: number } | null = null;
+  /**
+   * Steps whose PREVIOUS pass is still running past its wall bound. The fuse detaches instead of killing
+   * (these steps have no abort seam), so without this set the next cycle would start a second copy on top
+   * of the first and an unlocalized step would compound until the loop belongs to it. Cleared by the
+   * orphan's own settlement, never by a timer — see MAINTENANCE_STEP_WALL_BOUND_MS.
+   */
+  private readonly maintenanceStepsPastBound = new Set<string>();
 
   /**
    * Run one maintenance batch sequentially and report where the cycle actually spent its time.
@@ -5156,6 +5242,12 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       (typeof layerReader === "function" ? layerReader.call(this.store)?.projectId : undefined) || "unscoped";
     const stallWarnMs = this.options.maintenanceStepStallWarnMs ?? MAINTENANCE_STEP_STALL_WARN_MS;
     const watchdogIntervalMs = this.options.maintenanceStepWatchdogIntervalMs ?? MAINTENANCE_STEP_WATCHDOG_INTERVAL_MS;
+    const stepWallBoundMs =
+      this.options.maintenanceStepWallBoundMs ??
+      readBoundOverrideMs("FUSION_MAINTENANCE_STEP_WALL_BOUND_MS", MAINTENANCE_STEP_WALL_BOUND_MS);
+    const batchBudgetMs =
+      this.options.maintenanceBatchBudgetMs ??
+      readBoundOverrideMs("FUSION_MAINTENANCE_BATCH_BUDGET_MS", MAINTENANCE_BATCH_BUDGET_MS);
     const batchStartedAt = Date.now();
     let ran = 0;
     let failed = 0;
@@ -5184,15 +5276,56 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     watchdog.unref?.();
 
     let loopError: unknown = null;
+    let timedOut = 0;
+    let deferred = 0;
+    let notReached = 0;
     try {
-      for (const step of steps) {
+      for (let index = 0; index < steps.length; index++) {
+        const step = steps[index]!;
+        /*
+        The budget is consulted BEFORE the step, never after it: a batch that has already spent its
+        allowance hands the loop back now and names what it did not reach. That is the reportable
+        difference between a slow engine and an engine whose queue is held overnight.
+        */
+        if (Date.now() - batchStartedAt >= batchBudgetMs) {
+          notReached = steps.length - index;
+          break;
+        }
+        if (this.maintenanceStepsPastBound.has(step.name)) {
+          deferred++;
+          log.warn(
+            `Maintenance ${batchLabel} step "${step.name}" deferred — the previous pass's copy is still running past its ${stepWallBoundMs}ms bound`,
+          );
+          continue;
+        }
         this.maintenanceStepInFlight = { batch: batchLabel, name: step.name, startedAt: Date.now() };
         const stepStartedAt = Date.now();
-        try {
-          await step.fn();
-        } catch (stepErr) {
+        const stepCall = step.fn();
+        const bounded = await awaitStepWithWallBound(stepCall, stepWallBoundMs);
+        if (bounded.kind === "timed-out") {
+          timedOut++;
+          /*
+          The orphan keeps running, so the guard's lifetime is the orphan's own: cleared when it settles.
+          Both handlers are attached here, so a rejection that arrives after the fuse is never an
+          unhandled rejection and never silently vanishes either — the batch already said the step
+          overran, and this line is what distinguishes "still running" from "ran and broke".
+          */
+          this.maintenanceStepsPastBound.add(step.name);
+          const forget = () => this.maintenanceStepsPastBound.delete(step.name);
+          stepCall.then(forget, (lateErr: unknown) => {
+            forget();
+            log.warn(
+              `Maintenance ${batchLabel} step "${step.name}" failed after its ${stepWallBoundMs}ms bound was handed back: ${lateErr instanceof Error ? lateErr.message : String(lateErr)}`,
+            );
+          });
+          log.warn(
+            `Maintenance ${batchLabel} step "${step.name}" hit its ${stepWallBoundMs}ms wall bound and was handed back (project=${projectId}); the work continues detached and its next pass is deferred until it settles`,
+          );
+        } else if (bounded.error !== null) {
           failed++;
-          log.error(`Maintenance ${batchLabel} step "${step.name}" failed: ${stepErr instanceof Error ? stepErr.message : String(stepErr)}`);
+          log.error(
+            `Maintenance ${batchLabel} step "${step.name}" failed: ${bounded.error instanceof Error ? bounded.error.message : String(bounded.error)}`,
+          );
         }
         const stepMs = Date.now() - stepStartedAt;
         ran++;
@@ -5211,7 +5344,9 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
 
     log.log(
       `Maintenance ${batchLabel} complete (project=${projectId}): ${ran}/${steps.length} steps in ${Date.now() - batchStartedAt}ms, ` +
-        `slowest "${slowestName}" ${slowestMs}ms${failed > 0 ? `, failed=${failed}` : ""}`,
+        `slowest "${slowestName}" ${slowestMs}ms${failed > 0 ? `, failed=${failed}` : ""}` +
+        `${timedOut > 0 ? `, timedOut=${timedOut}` : ""}${deferred > 0 ? `, deferred=${deferred}` : ""}` +
+        `${notReached > 0 ? `, notReached=${notReached} (batch budget ${batchBudgetMs}ms spent)` : ""}`,
     );
     if (loopError) throw loopError;
   }
