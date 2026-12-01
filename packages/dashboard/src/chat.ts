@@ -31,7 +31,7 @@ import type {
   PermanentAgentGatingContext,
 } from "@fusion/core";
 import { completeColumnsForTask, wipColumnsForTask } from "./task-lifecycle-lanes.js";
-import { buildLlmTokenUsageMeta, LLM_TOKEN_USAGE_EVENT_KIND } from "@fusion/core";
+import { LLM_TOKEN_USAGE_EVENT_KIND, buildLlmTokenUsageMeta, readOperatorChatCarry } from "@fusion/core";
 import type { AgentActionGateContext, SkillSelectionContext } from "@fusion/engine";
 import {
   ApprovalRequestStore,
@@ -959,6 +959,31 @@ export async function createChatFusionToolset(options: ChatFusionToolsetOptions)
         createTaskCloseExternalTool(taskStore, {
           agentId: actionGateContext.agentId,
           ...(options.resolveRedeemedClosureGrant ? { resolveRedeemedGrant: options.resolveRedeemedClosureGrant } : {}),
+          /*
+          FNXC:OutsideWorkflowClosure 2026-12-01-15:38 (RUFU-1270):
+          "naco je tam ten moj approve ked uz raz som ta o to cez chat explicitne poziadal" — the operator had
+          already ordered this card, in a `project.chat_messages` row the transport wrote and no agent tool can
+          mint. This resolver answers "which message said so" out of the live conversation, newest human turn
+          first, so the human is never asked to re-authorize in a shape the code happens to prefer.
+          Selection, not authority: every candidate is re-read and re-decided by core's `readOperatorChatCarry`,
+          which requires role=user, no machine marker, THIS session bound to THIS agent, the card named, a
+          closure verb, and a seven-day window. A resolver that points at a non-qualifying row gets a refusal.
+          Bounded at twelve recent human turns — a closure attempt is not a history scan.
+          */
+          ...(chatStore && currentChatSessionId && taskStore.asyncLayer ? {
+            resolveOperatorChatCarry: async ({ taskId, agentId: carryingAgentId }) => {
+              const recent = await chatStore.getMessages(currentChatSessionId, { limit: 40, order: "desc" });
+              for (const turn of recent.filter((message) => message.role === "user").slice(0, 12)) {
+                const carry = await readOperatorChatCarry(taskStore.asyncLayer, {
+                  messageId: turn.id,
+                  taskId,
+                  closingAgentId: carryingAgentId,
+                });
+                if (carry.resolved) return turn.id;
+              }
+              return null;
+            },
+          } : {}),
         }),
         createTaskDuplicateTool(taskStore),
         createTaskMergeTool(taskStore, ""),

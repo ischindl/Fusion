@@ -2072,6 +2072,14 @@ export {
   formatTaskExternalBlockReason,
 } from "./tasks/task-external-block.js";
 export type { TaskExternalBlock, TaskExternalBlockOrigin, TaskExternalBlockReport } from "./tasks/task-external-block.js";
+/*
+FNXC:OutsideWorkflowClosure 2026-12-01-15:38 (RUFU-1270):
+The operator's chat instruction as a third outside-workflow carrier. Exported so a surface can ask "which of
+this conversation's messages ordered the card closed" with the SAME predicate the store re-runs on its own
+read — a surface that re-implemented the arms would be a second opinion about the door.
+*/
+export { readOperatorChatCarry, proveOperatorChatCarry, numericIdTail, OPERATOR_CHAT_CARRY_MAX_AGE_MS, OPERATOR_CHAT_CLOSURE_VERB_STEMS } from "./tasks/operator-chat-carry.js";
+export type { OperatorChatCarryVerdict, OperatorChatCarryRefusal } from "./tasks/operator-chat-carry.js";
 export { LANE_CAPABILITY_DECLINE_CODE, LANE_CAPABILITY_DECLINE_REMEDY, REVIEW_CAPABILITY_DECLINE_CODE, REVIEW_CAPABILITY_DECLINE_REMEDY, REVIEWER_RUN_LANE_DECLINE_PREFIX, formatLaneCapabilityDeclineReason, formatReviewCapabilityDeclineReason, describeLaneCapabilityDecline, laneCapabilityDeclinePolicy, reviewerRunLaneDeclineReason, reviewerRunLaneDeclineSignature, buildLaneCapabilityFreezePatch, isLaneCapabilityDecline, hasLaneCapabilityFreeze } from "./tasks/lane-capability-decline.js";
 export type { LaneCapabilityDeclineDescriptor } from "./tasks/lane-capability-decline.js";
 export { emitBoundedRunAudit, submitRunAuditToSinkWriter } from "./run-audit/emit-bounded-run-audit.js";

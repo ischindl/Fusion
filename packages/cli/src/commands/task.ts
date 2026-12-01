@@ -8,7 +8,7 @@ Import union for this line: ours adds `isFollowUpTask`, `resolveWorkflowIrForTas
 but the merged body has no call site, so keeping them would be dead references. Engine side keeps ours
 (`admitTaskToWip`/`isFirstPlanningToWipAdmission`/`planTaskWorktreePath`) and `SelfHealingManager`, which both lines need.
 */
-import {TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation} from "@fusion/core";
+import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation} from "@fusion/core";
 import { isFailedNoVerdictPreMergeReviewResult, admitTaskToWip, isFirstPlanningToWipAdmission, isInReviewMissingWorktreeSessionStartFailure, planTaskWorktreePath, runAiMerge, landWorkspaceTask, withWorkspaceMergeDispatchLease, clearOwnedMergeStamp, reconcileUnownedStaleMergeStamp, SelfHealingManager, resolveIntegrationBranch, resolveProjectNamespace, readLandedRefVanishedVerdict, type LandedRefVanishedOutcome, type LandedRefVerdictRead, type PreMergeGateApprovalDetail } from "@fusion/engine";
 /*
 FNXC:SpecLockGuard 2026-11-19-10:15 (RUFU-535): `fn task lock-census` reads through the SAME three core
@@ -2846,8 +2846,11 @@ is provable. Either way the store seam re-runs the whole ladder; this verb is no
 */
 export async function runTaskCloseOutside(
   id: string,
-  options: { reason?: string; comment?: string; approval?: string; dryRun?: boolean; projectName?: string },
+  options: { reason?: string; comment?: string; approval?: string; chatCarry?: boolean; dryRun?: boolean; projectName?: string },
 ) {
+  /* Set inside the callback, reported after it: a failed discovery must not exit inside `withBoardWrite`,
+     whose `finally` is what drains the audit sink. */
+  let chatCarryFailure: string | null = null;
   await withBoardWrite(options.projectName, { id, action: "close outside the workflow" }, async (context) => {
     const caller = cliMoveCallerOptions();
     /*
@@ -2863,6 +2866,25 @@ export async function runTaskCloseOutside(
       console.error("    This shell is an agent transport and carries no durable agent id; use the fn_task_close_external tool, which can prove the principal.");
       process.exit(1);
     }
+    /*
+    FNXC:OutsideWorkflowClosure 2026-12-01-15:38 (RUFU-1270):
+    `--chat-carry` closes the card on the operator's OWN chat instruction, so a human at a terminal needs one
+    command instead of "write a comment first" — his objection of 2026-12-01T15:33Z: "naco je tam ten moj
+    approve ked uz raz som ta o to cez chat explicitne poziadal". Nothing is trusted from the command line: the
+    message is DISCOVERED here and proved by core's `readOperatorChatCarry` against the durable row (role=user,
+    no machine marker, this card named, closure verb, seven-day window). A human principal needs no
+    session-agent binding — that arm exists to stop one agent quoting another agent's conversation, and this
+    transport's principal is a human.
+    */
+    let discoveredChatCarry: string | null = null;
+    if (options.chatCarry) {
+      discoveredChatCarry = await discoverOperatorChatCarry(context.store, id);
+      if (!discoveredChatCarry) {
+        chatCarryFailure = `No qualifying operator chat instruction names ${id}. The search read the 10 most recently active conversations and up to 6 human turns each; every row had to be a human send (no auto-retry or restart-recovery marker), name this card, carry a closure verb (zavri/zatvor/uzavri/close), and be under seven days old.`;
+        return;
+      }
+      console.log(`  · carried on operator chat message ${discoveredChatCarry}`);
+    }
     const result = await context.store.closeTaskOutsideWorkflow({
       taskId: id,
       reason: options.reason ?? "",
@@ -2871,6 +2893,7 @@ export async function runTaskCloseOutside(
       authorization: {
         ...(options.comment ? { operatorCommentId: options.comment } : {}),
         ...(options.approval ? { approvalRequestId: options.approval } : {}),
+        ...(discoveredChatCarry ? { operatorChatMessageId: discoveredChatCarry } : {}),
       },
     });
     if ("wouldClose" in result) {
@@ -2900,6 +2923,85 @@ export async function runTaskCloseOutside(
     }
     console.log();
   });
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-01-15:38 (RUFU-1270):
+  The failed-search exit sits AFTER `withBoardWrite` returned, because the store's audit drain runs in that
+  helper's `finally` and a `process.exit` issued inside its callback skips the drain — the defect measured on
+  this card's own dry run (a refused attempt printed `sink accepted=1 written=0 queued=1`).
+  */
+  if (chatCarryFailure) {
+    console.error(`  ✗ ${chatCarryFailure}`);
+    process.exit(1);
+  }
+}
+
+/*
+FNXC:OutsideWorkflowClosure 2026-12-01-15:38 (RUFU-1270):
+Finds the operator's own instruction to close THIS card, newest first, out of the conversations the board
+already stores. Deliberately narrow and deliberately bounded: ten most recently active sessions, six most
+recent human turns each, and every candidate proved by core's reader rather than by a string match here — a
+search that decided the arms itself would be a second opinion about the door, and this board has enough of
+those. Worst case is ~60 primary-key reads on a verb an operator runs a handful of times a day.
+
+A chat read that throws is treated as "no instruction found", never as a crash: `--chat-carry` is one way to
+satisfy the human-reference arm, and a board whose chat store is unhealthy must still answer with the
+ladder's own refusal instead of a stack trace. The three chat touches are injectable so the CLI contract
+(nothing written without a proved row, the exit landing after the audit drain) is testable without a database.
+*/
+type OperatorChatCarryProbe = {
+  listSessions: (layer: NonNullable<TaskStore["asyncLayer"]>) => Promise<Array<{ id: string }>>;
+  listUserMessages: (layer: NonNullable<TaskStore["asyncLayer"]>, sessionId: string) => Promise<Array<{ id: string; role: string }>>;
+  readCarry: typeof readOperatorChatCarry;
+};
+
+const liveOperatorChatCarryProbe: OperatorChatCarryProbe = {
+  async listSessions(layer) {
+    const chatStore = new ChatStore(layer);
+    return chatStore.listSessions({ projectId: layer.projectId ?? undefined });
+  },
+  async listUserMessages(layer, sessionId) {
+    const chatStore = new ChatStore(layer);
+    const messages = await chatStore.getMessages(sessionId, { limit: 30, order: "desc" });
+    return messages.filter((entry) => entry.role === "user");
+  },
+  readCarry: readOperatorChatCarry,
+};
+
+export async function discoverOperatorChatCarry(
+  store: TaskStore,
+  taskId: string,
+  probe: OperatorChatCarryProbe = liveOperatorChatCarryProbe,
+): Promise<string | null> {
+  const layer = store.asyncLayer;
+  if (!layer) return null;
+  let sessions: Array<{ id: string }>;
+  try {
+    sessions = (await probe.listSessions(layer)).slice(0, 10);
+  } catch {
+    return null;
+  }
+  for (const session of sessions) {
+    let candidates: Array<{ id: string; role: string }>;
+    try {
+      candidates = await probe.listUserMessages(layer, session.id);
+    } catch {
+      continue;
+    }
+    for (const message of candidates.slice(0, 6)) {
+      try {
+        const carry = await probe.readCarry(layer, {
+          messageId: message.id,
+          taskId,
+          // A human principal is acting; the session-binding arm exists for agent carriers only.
+          closingAgentId: null,
+        });
+        if (carry.resolved) return carry.messageId;
+      } catch {
+        continue;
+      }
+    }
+  }
+  return null;
 }
 
 export async function runTaskDuplicate(id: string, projectName?: string) {

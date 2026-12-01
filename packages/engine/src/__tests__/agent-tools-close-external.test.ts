@@ -238,6 +238,80 @@ describe("fn_task_close_external", () => {
     expect(input.authorization).toEqual({ operatorCommentId: "c-named" });
   });
 
+  it("carries the operator's own chat instruction when the caller names no reference", async () => {
+    /*
+    FNXC:OutsideWorkflowClosure 2026-12-01-15:38 (RUFU-1270):
+    The operator's second instruction: he had already said "zavri 1300" in this conversation, so a surface that
+    still demands a comment or a click is asking him to re-authorize in a shape the code prefers. The resolver
+    only points; core re-reads the row.
+    */
+    const closeTaskOutsideWorkflow = vi.fn(async () => ({
+      closed: true as const,
+      toColumn: "done",
+      recordOnly: false,
+      record: { proof: [] },
+    }));
+    const resolveOperatorChatCarry = vi.fn(async () => "msg-a9c46d5f");
+    const store = {
+      getTask: vi.fn(async () => todoCard()),
+      closeTaskOutsideWorkflow,
+    };
+    const tool = createTaskCloseExternalTool(store as unknown as TaskStore, { agentId: CEO, resolveOperatorChatCarry });
+
+    const { text, isError } = await call(tool, baseParams);
+
+    expect(isError).toBe(false);
+    expect(resolveOperatorChatCarry).toHaveBeenCalledWith({ taskId: "RUFU-1300", agentId: CEO });
+    const input = closeTaskOutsideWorkflow.mock.calls[0][0] as { authorization: Record<string, unknown> };
+    expect(input.authorization).toEqual({ operatorChatMessageId: "msg-a9c46d5f" });
+    expect(text).toContain("operator chat message msg-a9c46d5f");
+  });
+
+  it("prefers an explicit human reference over both resolvers", async () => {
+    const closeTaskOutsideWorkflow = vi.fn(async () => ({
+      closed: true as const,
+      toColumn: "done",
+      recordOnly: false,
+      record: { proof: [] },
+    }));
+    const resolveOperatorChatCarry = vi.fn(async () => "msg-OTHER");
+    const resolveRedeemedGrant = vi.fn(async () => "apr-OTHER");
+    const store = {
+      getTask: vi.fn(async () => todoCard()),
+      closeTaskOutsideWorkflow,
+    };
+    const tool = createTaskCloseExternalTool(store as unknown as TaskStore, { agentId: CEO, resolveOperatorChatCarry, resolveRedeemedGrant });
+
+    await call(tool, { ...baseParams, operatorChatMessageId: "msg-named" });
+
+    expect(resolveOperatorChatCarry).not.toHaveBeenCalled();
+    expect(resolveRedeemedGrant).not.toHaveBeenCalled();
+    const input = closeTaskOutsideWorkflow.mock.calls[0][0] as { authorization: Record<string, unknown> };
+    expect(input.authorization).toEqual({ operatorChatMessageId: "msg-named" });
+  });
+
+  it("lets a redeemed click outrank the chat carry when both are available", async () => {
+    const closeTaskOutsideWorkflow = vi.fn(async () => ({
+      closed: true as const,
+      toColumn: "done",
+      recordOnly: false,
+      record: { proof: [] },
+    }));
+    const resolveOperatorChatCarry = vi.fn(async () => "msg-QUIET");
+    const resolveRedeemedGrant = vi.fn(async () => "apr-click");
+    const store = {
+      getTask: vi.fn(async () => todoCard()),
+      closeTaskOutsideWorkflow,
+    };
+    const tool = createTaskCloseExternalTool(store as unknown as TaskStore, { agentId: CEO, resolveRedeemedGrant, resolveOperatorChatCarry });
+
+    await call(tool, baseParams);
+
+    expect(resolveOperatorChatCarry).not.toHaveBeenCalled();
+    const input = closeTaskOutsideWorkflow.mock.calls[0][0] as { authorization: Record<string, unknown> };
+    expect(input.authorization).toEqual({ approvalRequestId: "apr-click" });
+  });
+
   it("reports a record-only closure without claiming a move", async () => {
     const { tool } = harness(
       todoCard({ column: "done" }),

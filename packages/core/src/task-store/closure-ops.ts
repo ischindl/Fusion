@@ -28,6 +28,7 @@ import {
   type OutsideWorkflowClosureRefusalCode,
 } from "../workflows/closure-disposition.js";
 import { classifyClosurePauseHold } from "../tasks/task-external-block.js";
+import { readOperatorChatCarry } from "../tasks/operator-chat-carry.js";
 
 const closureLog = createLogger("closure-ops");
 
@@ -252,13 +253,14 @@ seam's own discriminator). An agent-authored comment never satisfies it — an a
 closure is not an operator request, which is the exact laundering this reference exists to refuse.
 */
 type AuthorizationReferenceResolution =
-  | { resolved: true; via: "comment" | "approval-request" }
+  | { resolved: true; via: "comment" | "approval-request" | "operator-chat-message" }
   | { resolved: false };
 
 async function resolveAuthorizationReference(
   store: TaskStore,
   task: Task,
   authorization: OutsideWorkflowClosureAuthorization,
+  actor: OutsideWorkflowClosureActor,
 ): Promise<AuthorizationReferenceResolution> {
   if (authorization.operatorCommentId) {
     const comment = (task.comments ?? []).find((entry) => entry.id === authorization.operatorCommentId);
@@ -276,6 +278,38 @@ async function resolveAuthorizationReference(
       return redeemedByHuman ? { resolved: true, via: "approval-request" } : { resolved: false };
     } catch (error) {
       closureLog.warn(`closeTaskOutsideWorkflow: approval-request reference unreadable for ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+      return { resolved: false };
+    }
+  }
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-01-15:38 (RUFU-1270):
+  The operator's chat instruction is read from `project.chat_messages` and classified by the pure predicate,
+  which is where the five arms live (human role, no machine marker, session bound to THIS agent, names THIS
+  card, closure verb, age window). A missing/blank acting agent id cannot carry: the session-binding arm has
+  nothing to compare against, and a carrier that cannot prove whom the human addressed is a claim again.
+  */
+  if (authorization.operatorChatMessageId) {
+    const messageId = authorization.operatorChatMessageId.trim();
+    if (!messageId) return { resolved: false };
+    /*
+    A human principal needs no session-agent match (nothing quotes another agent's conversation); an agent
+    without a proven id gets `undefined`, which the classifier refuses as `closing-agent-unproven` rather
+    than falling through to a carry nobody is bound to.
+    */
+    let carryAgentId: string | null;
+    if (actor.actorKind === "agent") {
+      if (!actor.agentId) return { resolved: false };
+      carryAgentId = actor.agentId;
+    } else {
+      carryAgentId = null;
+    }
+    try {
+      const carry = await readOperatorChatCarry(store.asyncLayer, { messageId, taskId: task.id, closingAgentId: carryAgentId });
+      if (carry.resolved) return { resolved: true, via: "operator-chat-message" };
+      closureLog.warn(`closeTaskOutsideWorkflow: chat-message carry refused for ${task.id} (${carry.code})`);
+      return { resolved: false };
+    } catch (error) {
+      closureLog.warn(`closeTaskOutsideWorkflow: chat-message carry unreadable for ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
       return { resolved: false };
     }
   }
@@ -379,7 +413,7 @@ export async function closeTaskOutsideWorkflowImpl(
 
   // 4. An agent carrying nothing is refused for the reason that is true about the PRINCIPAL, not about
   //    a missing field: it is not authorized, and no reference would have made it one by accident.
-  const carriesReference = Boolean(input.authorization.operatorCommentId || input.authorization.approvalRequestId);
+  const carriesReference = Boolean(input.authorization.operatorCommentId || input.authorization.approvalRequestId || input.authorization.operatorChatMessageId);
   if (input.actor.actorKind === "agent" && !carriesReference) {
     const refusal = refuse("principal-not-authorized", input.taskId);
     emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: refusal.code, fromColumn: task.column });
@@ -391,7 +425,7 @@ export async function closeTaskOutsideWorkflowImpl(
     return refusal;
   }
 
-  const reference = await resolveAuthorizationReference(store, task, input.authorization);
+  const reference = await resolveAuthorizationReference(store, task, input.authorization, input.actor);
   if (!reference.resolved) {
     const refusal = refuse("authorization-reference-missing", input.taskId);
     emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: refusal.code, fromColumn: task.column });
@@ -476,7 +510,9 @@ export async function closeTaskOutsideWorkflowImpl(
   const closed = await store.getTask(input.taskId);
   const authorizationRef = input.authorization.operatorCommentId
     ? `comment ${input.authorization.operatorCommentId}`
-    : `approval request ${input.authorization.approvalRequestId}`;
+    : input.authorization.operatorChatMessageId
+      ? `operator chat message ${input.authorization.operatorChatMessageId}`
+      : `approval request ${input.authorization.approvalRequestId}`;
   const actorLabel = input.actor.actorKind === "agent" ? `agent ${input.actor.agentId ?? input.actor.principal}` : `operator ${input.actor.principal}`;
   // Reason prose lives HERE and on the record, never in run-audit.
   const historyLine = `Closed as delivered outside the workflow by ${actorLabel}: ${reason} (authorization: ${authorizationRef})`;

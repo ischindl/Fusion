@@ -1,0 +1,234 @@
+/*
+FNXC:OutsideWorkflowClosure 2026-12-01-15:38 (RUFU-1270):
+Third durable carrier of a human closure authorization: the operator's own chat message.
+
+Operator requirement (verbatim, 2026-11-24, RUFU-1144): "Mame ulohu ktora by umoznovala externe spracovanu
+kartu dat do done z lubovolnej line? Teraz to bezne riesime cez soft delete ale tym padom nevidim v done ze
+bolo spravene."
+
+Operator requirement (verbatim, 2026-12-01T13:44Z, direct chat): "moja poziadavka bola aby si mal moznost ty
+ako CEO uzatvarat ulohy mimo lane ... ak to tak nie je, tak to tak uprav."
+
+Operator requirement (verbatim, 2026-12-01T15:33Z, direct chat): "naco je tam ten moj approve ked uz raz som
+ta o to cez chat explicitne poziadal?"
+
+That last sentence is the design change. Before it, the closure seam knew two carriers it could read back as
+durable human rows — a card comment authored by a human and a redeemed approval request bound to the card —
+so an instruction the operator gave in chat had nowhere to be pointed at and the seam refused. The refusal was
+never about distrust of the operator; it was about the shape the code could read, and the shape it could not
+read was the row the operator actually wrote.
+
+Why a chat row is a legitimate carrier rather than a weaker one: `project.chat_messages` rows with
+`role = 'user'` are written by transports a human drives (dashboard HTTP send, room send, CLI chat), and NO
+agent tool can mint one. Measured 2026-12-01 on this checkout: the only engine-side writer of a chat message
+is `SelfHealingManager`'s stale-generation recovery (`packages/engine/src/self-healing.ts`
+`reconcile-stale-in-flight-chat-generations`) and it writes `role: "assistant"`, never `user`; the
+machine-initiated re-sends (auto-retry, `restart-recovery`) are marked in metadata and are excluded here. The
+board's own laundering hole (RUFU-1269: `fn task comment` accepting `--author user` from an agent shell) sits
+on the COMMENT path, which is exactly why the comment carrier needs this second door and not the reverse.
+
+What keeps this a per-card carry instead of a standing intent — the reason RUFU-1144 rejected chat claims the
+first time, and the rejection stays true for every message that does not pass these five arms:
+1. `role === "user"`, unmarked by any machine marker;
+2. the message sits in a session bound to the agent that is acting, so one agent cannot quote another agent's
+   conversation into a closure;
+3. the message NAMES this card — the canonical id inside a boundary, or the numeric id tail proven unique on
+   the live board — so one sentence can never authorize a card it did not name;
+4. the same message carries a closure verb, so a question about a card ("pozi 1300, co si myslis") is not an
+   instruction to close it;
+5. the message is inside a bounded age window, so an old quote cannot be dug up later.
+*/
+import { and, count, isNull, like } from "drizzle-orm";
+import * as schema from "../postgres/schema/index.js";
+import { taskProjectScope, type AsyncDataLayer } from "../postgres/data-layer.js";
+import * as asyncChatStore from "../async-stores/async-chat-store.js";
+
+/**
+ * How far back a chat instruction stays a carry. Seven days is deliberately generous (an operator may ask
+ * once and the closer may run after a review cycle) and deliberately finite: an undated quote re-usable
+ * forever is the standing intent RUFU-1144 refuses, and the age bound is what makes the "names the card"
+ * arm honest instead of permanent.
+ */
+export const OPERATOR_CHAT_CARRY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Closure verbs in the languages this board's operators actually write in, matched as lowercase stems
+ * ("uzatv" covers uzavriet/uzatváranie/uzavřít; "clos" covers close/closed/closing). A message that names a
+ * card without any of these asks about it rather than ordering it closed.
+ */
+export const OPERATOR_CHAT_CLOSURE_VERB_STEMS = ["clos", "finalize", "finish", "zavri", "zatvor", "uzavri", "uzatv"] as const;
+
+/** Metadata keys a machine-authored send carries. Any one of them voids the carry. */
+const MACHINE_SEND_MARKERS = ["autoRetry", "systemInitiated", "recoveredFromStaleGeneration", "senderAgentId"] as const;
+
+export type OperatorChatCarryRefusal =
+  | "chat-store-unavailable"
+  | "message-not-found"
+  | "session-not-found"
+  | "role-not-user"
+  | "machine-authored-send"
+  | "session-agent-mismatch"
+  | "closing-agent-unproven"
+  | "message-too-old"
+  | "card-not-named"
+  | "tail-unproven"
+  | "tail-ambiguous";
+
+export type OperatorChatCarryVerdict =
+  | { resolved: true; via: "operator-chat-message"; sessionId: string; messageId: string; namedBy: "canonical-id" | "unique-numeric-tail" }
+  | { resolved: false; code: OperatorChatCarryRefusal };
+
+/** The projection of `project.chat_messages` this classifier may read. */
+export interface OperatorChatCarryMessage {
+  id: string;
+  sessionId: string;
+  role: string;
+  content: string;
+  metadata: Record<string, unknown> | null;
+  createdAt: string;
+}
+
+/**
+ * `liveTasksCarryingTail` is only consulted when the message carries no canonical id. It must be the count of
+ * LIVE (not soft-deleted) tasks whose id ends with `-${tail}`; anything other than exactly one, and not that
+ * one being the card named by the caller, refuses. Absence of the number is not a pass — a tail arm without a
+ * measured count is a guess about what "1300" meant.
+ */
+export interface OperatorChatCarryProofInput {
+  taskId: string;
+  /**
+   * The agent the closure is being carried by. `null` means a human principal is acting (a CLI close), for
+   * whom the session-binding arm does not apply; `undefined` means nobody proved who the human addressed,
+   * which refuses rather than falls through.
+   */
+  closingAgentId: string | null;
+  nowMs: number;
+  maxAgeMs?: number;
+  message?: OperatorChatCarryMessage | null;
+  session?: { id: string; agentId: string } | null;
+  liveTasksCarryingTail?: number;
+}
+
+/** Canonical id inside an id boundary: `RUFU-1001` must never match inside `RUFU-10011`. */
+function namesCanonicalId(content: string, taskId: string): boolean {
+  const escaped = taskId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![A-Za-z0-9_.-])${escaped}(?![0-9A-Za-z-])`).test(content);
+}
+
+/** The numeric tail of a task id (`RUFU-1300` → `1300`), or null for an id without one. */
+export function numericIdTail(taskId: string): string | null {
+  const match = /(\d+)$/.exec(taskId);
+  return match ? match[1] : null;
+}
+
+/** A bounded occurrence of the bare tail digits: not part of a longer number, not an id's own suffix. */
+function namesNumericTail(content: string, tail: string): boolean {
+  const escaped = tail.replace(/\D/g, "");
+  if (!escaped) return false;
+  return new RegExp(`(?<![0-9A-Za-z-])${escaped}(?![0-9])`).test(content);
+}
+
+function carriesClosureVerb(content: string): boolean {
+  const lowered = content.toLowerCase();
+  return OPERATOR_CHAT_CLOSURE_VERB_STEMS.some((stem) => lowered.includes(stem));
+}
+
+/** True when metadata proves the send was authored by the machine rather than by a human hand. */
+function isMachineSend(metadata: Record<string, unknown> | null): boolean {
+  if (!metadata) return false;
+  for (const marker of MACHINE_SEND_MARKERS) {
+    if (metadata[marker]) return true;
+  }
+  // A reason-carrying user send is a system-originated continuation (restart-recovery, auto-retry):
+  // `chat-question-link.ts` names `userMessageMetadata.reason` as exactly this class.
+  return typeof metadata.reason === "string" && metadata.reason.trim().length > 0;
+}
+
+/**
+ * Pure classifier — no store, no clock of its own, closed refusal vocabulary. Everything a caller must trust
+ * about a chat carry is decided here so the shape is testable without a database.
+ */
+export function proveOperatorChatCarry(input: OperatorChatCarryProofInput): OperatorChatCarryVerdict {
+  const { message, session, taskId, closingAgentId } = input;
+  if (closingAgentId === undefined) return { resolved: false, code: "closing-agent-unproven" };
+  if (!message) return { resolved: false, code: "message-not-found" };
+  if (message.role !== "user") return { resolved: false, code: "role-not-user" };
+  if (isMachineSend(message.metadata)) return { resolved: false, code: "machine-authored-send" };
+  if (!session) return { resolved: false, code: "session-not-found" };
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-01-15:38 (RUFU-1270):
+  The session's bound agent must be the acting agent. Without this arm any agent that learns a message id
+  could spend a human sentence addressed to a different agent.
+  */
+  if (closingAgentId !== null && session.agentId !== closingAgentId) return { resolved: false, code: "session-agent-mismatch" };
+  const createdAtMs = Date.parse(message.createdAt);
+  const maxAgeMs = input.maxAgeMs ?? OPERATOR_CHAT_CARRY_MAX_AGE_MS;
+  if (!Number.isFinite(createdAtMs) || input.nowMs - createdAtMs > maxAgeMs || createdAtMs > input.nowMs) {
+    return { resolved: false, code: "message-too-old" };
+  }
+  if (!carriesClosureVerb(message.content)) return { resolved: false, code: "card-not-named" };
+  if (namesCanonicalId(message.content, taskId)) {
+    return { resolved: true, via: "operator-chat-message", sessionId: message.sessionId, messageId: message.id, namedBy: "canonical-id" };
+  }
+  const tail = numericIdTail(taskId);
+  if (!tail || !namesNumericTail(message.content, tail)) {
+    /* No naming token at all: the sentence was about something else, or was a standing intent. */
+    return { resolved: false, code: "card-not-named" };
+  }
+  if (input.liveTasksCarryingTail === undefined) {
+    /* The tail is named but nothing counted what else could answer to it. Unproven is not proven unique. */
+    return { resolved: false, code: "tail-unproven" };
+  }
+  if (input.liveTasksCarryingTail !== 1) return { resolved: false, code: "tail-ambiguous" };
+  return { resolved: true, via: "operator-chat-message", sessionId: message.sessionId, messageId: message.id, namedBy: "unique-numeric-tail" };
+}
+
+/** Live (not soft-deleted) tasks whose id ends with `-${tail}` — the ambiguity the tail arm must disprove. */
+async function countLiveTasksCarryingTail(asyncLayer: AsyncDataLayer, tail: string): Promise<number> {
+  const rows = await asyncLayer.db
+    .select({ count: count() })
+    .from(schema.project.tasks)
+    .where(and(
+      like(schema.project.tasks.id, `-${tail}`),
+      taskProjectScope(asyncLayer),
+      isNull(schema.project.tasks.deletedAt),
+    ));
+  return rows[0]?.count ?? 0;
+}
+
+/**
+ * Reads the carrier out of the durable rows and classifies it. A store without an async layer cannot carry a
+ * chat instruction at all and says so with its own code rather than pretending the message did not exist.
+ */
+export async function readOperatorChatCarry(
+  asyncLayer: AsyncDataLayer | undefined | null,
+  args: { messageId: string; taskId: string; closingAgentId: string | null; nowMs?: number },
+): Promise<OperatorChatCarryVerdict> {
+  if (!asyncLayer) return { resolved: false, code: "chat-store-unavailable" };
+  const nowMs = args.nowMs ?? Date.now();
+  const message = await asyncChatStore.getChatMessage(asyncLayer.db, args.messageId, asyncLayer.projectId ?? undefined);
+  if (!message) return { resolved: false, code: "message-not-found" };
+  const session = await asyncChatStore.getChatSession(asyncLayer.db, message.sessionId);
+  let liveTasksCarryingTail: number | undefined;
+  if (message.role === "user" && !isMachineSend(message.metadata) && !namesCanonicalId(message.content, args.taskId)) {
+    const tail = numericIdTail(args.taskId);
+    if (tail && namesNumericTail(message.content, tail)) {
+      liveTasksCarryingTail = await countLiveTasksCarryingTail(asyncLayer, tail);
+    }
+  }
+  return proveOperatorChatCarry({
+    taskId: args.taskId,
+    closingAgentId: args.closingAgentId,
+    nowMs,
+    message: {
+      id: message.id,
+      sessionId: message.sessionId,
+      role: message.role,
+      content: message.content,
+      metadata: message.metadata ?? null,
+      createdAt: message.createdAt,
+    },
+    session: session ? { id: session.id, agentId: session.agentId } : null,
+    liveTasksCarryingTail,
+  });
+}

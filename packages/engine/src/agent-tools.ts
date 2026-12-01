@@ -453,6 +453,14 @@ export const taskCloseExternalParams = Type.Object({
   reason: Type.String({ description: "Why the card is delivered outside the workflow (commit/PR/task evidence where known). Stored verbatim on the closure record and the card's History line. Never authorization on its own." }),
   operatorCommentId: Type.Optional(Type.String({ description: "Id of an operator-authored comment ON THIS CARD that asked for this closure. Optional only because the redeemed approval-request path carries the same authority." })),
   approvalRequestId: Type.Optional(Type.String({ description: "Id of an approval request for THIS card that the operator has already approved. The store re-reads the row and refuses anything pending, denied, or bound to another card." })),
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-01-15:38 (RUFU-1270):
+  Id of the operator's own chat message (a `project.chat_messages` row, `msg-…`) that ordered THIS card closed.
+  The third carrier: the store re-reads the row and requires role=user, no machine marker, a session bound to
+  the acting agent, this card named, a closure verb, and a seven-day window. Omit it on a chat surface — the
+  surface resolves it out of the live conversation, so the operator never has to quote himself.
+  */
+  operatorChatMessageId: Type.Optional(Type.String({ description: "Id of the operator's chat message (msg-…) that asked for THIS card to be closed. The store proves the row is a human send in a session bound to you, names this card, carries a closure verb, and is within seven days." })),
 });
 
 export const taskDuplicateParams = Type.Object({
@@ -5604,6 +5612,15 @@ export function createTaskCloseExternalTool(
     re-reads the row and refuses anything not approved/completed and not bound to THIS card.
     */
     resolveRedeemedGrant?: (args: { taskId: string; agentId: string }) => Promise<string | null>;
+    /*
+    FNXC:OutsideWorkflowClosure 2026-12-01-15:38 (RUFU-1270):
+    The operator's second instruction of 2026-12-01 was "naco je tam ten moj approve ked uz raz som ta o to
+    cez chat explicitne poziadal" — he had already said the thing, in a row the transport wrote and no agent
+    can mint. This resolver lets the surface that owns the conversation answer "which message said so", so
+    the human is never asked to re-authorize in a shape the code prefers. Selection is not authority: the
+    store re-reads the message and re-decides, so a resolver that names a non-qualifying row is refused.
+    */
+    resolveOperatorChatCarry?: (args: { taskId: string; agentId: string }) => Promise<string | null>;
   },
 ): ToolDefinition {
   return {
@@ -5613,7 +5630,7 @@ export function createTaskCloseExternalTool(
       "Close a card into its own Done lane as delivered outside the Fusion workflow, on an operator authorization. " +
       "Use when the card's work is proven landed or otherwise delivered yet its gates will never produce evidence here " +
       "(e.g. the card never ran, so no code-review row will ever exist), so the workflow cannot close it and soft delete would erase it from `done`. " +
-      "Authorization is a durable human row, never your reason: pass the operator's comment id on THIS card or the approval request the operator approved for it. " +
+      "Authorization is a durable human row, never your reason: the operator's comment id on THIS card, the approval request they approved for it, or the id of the operator chat message that ordered THIS card closed (omitted on a chat surface, where the conversation resolves it). " +
       "The store measures the card's own checkout first and refuses while it holds uncommitted work or commits ahead of its integration branch. " +
       "Writes no verdict, no gate evidence, no merge record. Do NOT park the card first: an `operator-closure` park is read as an operator hold and this verb refuses it. " +
       "Not a freeze — `fn_task_park_for_operator` is the Blocked-until-human park.",
@@ -5637,9 +5654,11 @@ export function createTaskCloseExternalTool(
       }
       const operatorCommentId = params.operatorCommentId?.trim();
       const approvalRequestId = params.approvalRequestId?.trim();
+      const operatorChatMessageId = params.operatorChatMessageId?.trim();
       const authorization: fusionCore.OutsideWorkflowClosureAuthorization = {
         ...(operatorCommentId ? { operatorCommentId } : {}),
         ...(approvalRequestId ? { approvalRequestId } : {}),
+        ...(operatorChatMessageId ? { operatorChatMessageId } : {}),
       };
       try {
         const task = await store.getTask(params.id);
@@ -5652,8 +5671,17 @@ export function createTaskCloseExternalTool(
         carries nothing, so a redeemed grant can never shadow the comment the operator actually wrote.
         */
         let redeemedApprovalRequestId: string | undefined;
-        if (!operatorCommentId && !approvalRequestId && options?.resolveRedeemedGrant) {
+        let carriedChatMessageId: string | undefined;
+        const carriesNothingExplicit = !operatorCommentId && !approvalRequestId && !operatorChatMessageId;
+        if (carriesNothingExplicit && options?.resolveRedeemedGrant) {
           redeemedApprovalRequestId = (await options.resolveRedeemedGrant({ taskId: params.id, agentId }))?.trim() || undefined;
+        }
+        /*
+        A redeemed click outranks a chat carry when both exist: the click is the narrower, per-card artifact.
+        With neither, the operator's own sentence in this conversation is the carrier.
+        */
+        if (carriesNothingExplicit && !redeemedApprovalRequestId && options?.resolveOperatorChatCarry) {
+          carriedChatMessageId = (await options.resolveOperatorChatCarry({ taskId: params.id, agentId }))?.trim() || undefined;
         }
         const result = await store.closeTaskOutsideWorkflow({
           taskId: params.id,
@@ -5663,6 +5691,9 @@ export function createTaskCloseExternalTool(
             ...authorization,
             ...(redeemedApprovalRequestId && !authorization.approvalRequestId
               ? { approvalRequestId: redeemedApprovalRequestId }
+              : {}),
+            ...(carriedChatMessageId && !authorization.operatorChatMessageId
+              ? { operatorChatMessageId: carriedChatMessageId }
               : {}),
           },
           ...(options?.runContext ? { runContext: options.runContext } : {}),
@@ -5692,7 +5723,13 @@ export function createTaskCloseExternalTool(
             type: "text" as const,
             text: result.recordOnly
               ? `Recorded the outside-workflow closure on ${params.id}; it already stood in ${result.toColumn}, so no move was written.`
-              : `Closed ${params.id} → ${result.toColumn} as delivered outside the workflow (${operatorCommentId ? `authorized by comment ${operatorCommentId}` : `authorized by approval request ${approvalRequestId ?? redeemedApprovalRequestId}`}).`,
+              : `Closed ${params.id} → ${result.toColumn} as delivered outside the workflow (${
+                operatorCommentId
+                  ? `authorized by comment ${operatorCommentId}`
+                  : operatorChatMessageId || carriedChatMessageId
+                    ? `authorized by operator chat message ${operatorChatMessageId ?? carriedChatMessageId}`
+                    : `authorized by approval request ${approvalRequestId ?? redeemedApprovalRequestId}`
+              }).`,
           }],
           details: {
             taskId: params.id,

@@ -1854,15 +1854,17 @@ export async function main() {
               return index >= 0 ? rest[index + 1] : undefined;
             };
             if (!id) {
-              console.error("Usage: fn task close-outside <id> --reason <text> (--comment <operatorCommentId> | --approval <approvalRequestId>) [--dry-run]");
+              console.error("Usage: fn task close-outside <id> --reason <text> (--comment <operatorCommentId> | --approval <approvalRequestId> | --chat-carry) [--dry-run]");
               console.error("       Closes a card whose work was delivered outside the Fusion workflow into its own Done lane.");
               console.error("       --dry-run answers the ladder's verdict (refusal sentence, or the lane it would land in) and writes nothing.");
+              console.error("       --chat-carry carries the closure on the operator's own chat message naming this card (no id to type; the row is proved, not claimed).");
               process.exit(1);
             }
             await runTaskCloseOutside(id, {
               reason: flagValue("--reason"),
               comment: flagValue("--comment"),
               approval: flagValue("--approval"),
+              chatCarry: rest.includes("--chat-carry"),
               dryRun: rest.includes("--dry-run"),
               projectName,
             });

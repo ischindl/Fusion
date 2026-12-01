@@ -67,6 +67,15 @@ export interface OutsideWorkflowClosureAuthorization {
   readonly operatorCommentId?: string;
   /** Approval request the principal redeemed to act (a `require-approval` grant bound to this card). */
   readonly approvalRequestId?: string;
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-01-15:38 (RUFU-1270):
+  The operator's own chat instruction, named by message id. A third carrier, not a weaker one: the row is
+  written only by transports a human drives, and `tasks/operator-chat-carry.ts` proves it names THIS card,
+  carries a closure verb, sits in a session bound to the acting agent, and is inside the age window.
+  Operator's words (2026-12-01T15:33Z): "naco je tam ten moj approve ked uz raz som ta o to cez chat
+  explicitne poziadal?"
+  */
+  readonly operatorChatMessageId?: string;
 }
 
 /**
