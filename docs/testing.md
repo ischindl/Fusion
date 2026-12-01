@@ -505,6 +505,22 @@ Cost, measured on this branch: **~2.5 s standalone**, and the blocking static ch
 
 A fourth note: once the missing read is repaired, expect the fixture's own unfinished business to surface behind it. RUFU-715 found a started-but-never-stopped `SelfHealingManager`, and a settlement barrier that a throwing assertion left parked so `planningContinuationRuns` kept the task's run key and every later case was refused `deferred-in-flight-leak`. Both multiplied one expired wait into a cluster, and both made the file pass alone while failing in a multi-file run. See [the recorded attribution](solutions/test-failures/scheduler-overlap-red-cluster-rufu-715.md).
 
+<!--
+FNXC:TestInfrastructure 2026-12-01-16:58 (RUFU-1081):
+RUFU-686's own follow-up recommendation named `check:mock-completeness` as the validator to extend for the
+"store fake has no method" class. Measured on HEAD it cannot reach it: its BARRELS config validates the
+hardcoded `vi.mock` factories for the `@fusion/dashboard` and `@fusion/engine` barrels, and its `testDirs`
+are the three `packages/cli/src` test directories plus `packages/dashboard/src/__tests__`. An object-literal
+store double under `packages/engine/src/__tests__` is neither a barrel mock nor inside a scanned directory,
+so it is invisible there structurally, not by omission. RUFU-1081, the card specced to build a third guard
+for this class, found both of its prescribed guards already landed (this section's validator from RUFU-919
+and the duplicate-key validator documented above from RUFU-932) and so built neither; a second reader over
+the same population is the overlap its own intake forbids. The paragraph below records the boundary where a
+planner will read it rather than in a task document.
+-->
+
+**The validator that is *not* this class's guard:** `pnpm check:mock-completeness` checks barrel-export parity against hardcoded `vi.mock` factories in the CLI and dashboard test directories, never an inline store fake. When a fixture store stops answering a read production performs, the machine that refuses it is `check-merge-fixture-store-surface` (this section) and, for a key declared twice inside one fake, `check-no-duplicate-test-object-keys`; widening `check:mock-completeness` to reach object literals would mean rewriting it into a different validator rather than extending it, which is why this class has its own file.
+
 ## Fresh-worktree dist bootstrap
 
 `pnpm test` auto-runs `scripts/ensure-test-artifacts.mjs` to rebuild missing/stale dist artifacts. Dashboard and `dependency-graph` package lanes auto-bootstrap too. If you hit opaque `Failed to resolve import "./cli-spawn.js"` (or similar), treat it as bootstrap regression against FN-4605 — don't work around with a manual `pnpm build`.
