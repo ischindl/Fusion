@@ -150,3 +150,6 @@ packages/core/src/postgres/pg_hba_trust.conf
 # recovery can't accidentally `git add` a multi-GB dump into history.
 fusion-pg-*.sql
 fusion-pg-*.dump
+
+# V8 CPU profiles land in the repo root when a profiled process dies there (measured 2026-12-01: CPU.20261201.182035.3457837.0.001.cpuprofile, 5 KB, untracked). They are regenerable runtime output and they make every "tracked dirt: 0" cleanliness measurement read nonzero, which is a deploy-request input.
+*.cpuprofile
