@@ -29,12 +29,36 @@ const SRC = (rel: string) => fileURLToPath(new URL(`../${rel}`, import.meta.url)
 function listTasksOptionsAt(file: string, marker: string): string {
   const src = readFileSync(file, "utf8");
   const at = src.indexOf(marker);
-  expect(at, `${file} no longer contains the audit text "${marker.slice(0, 60)}…" — the call site moved; `
+  expect(at, `${file} no longer contains the audit text "${marker.slice(0, 60)}…" — the call site moved; ` 
     + `update this guard in the same change that moves it`).toBeGreaterThan(-1);
   const open = src.indexOf("listTasks({", at);
   expect(open, `no listTasks({ call after the marker in ${file}`).toBeGreaterThan(at);
+  return sliceBalancedObject(src, open + "listTasks(".length);
+}
+
+/*
+FNXC:TaskLogProjections 2026-12-01-23:12 (RUFU-1207 merge):
+A read shape can move out of the call site into a factory without changing what the caller asks for.
+RUFU-1207's single-board-read pass (AC4) collapsed the scheduler tick's dispatch sweep AND its post-sweep
+re-read onto `schedulerBoardRead()`, so an inline `listTasks({` anchor at either site now lands on the
+NEXT read in the file and measures the wrong call — which is how this guard went red over an unchanged
+shape. Anchor the factory itself, and pin that both call sites still route through it so neither can
+quietly grow its own inline read again.
+*/
+function returnedObjectAt(file: string, marker: string): string {
+  const src = readFileSync(file, "utf8");
+  const at = src.indexOf(marker);
+  expect(at, `${file} no longer contains "${marker.slice(0, 60)}…" — the read-shape factory moved; ` 
+    + `update this guard in the same change that moves it`).toBeGreaterThan(-1);
+  const open = src.indexOf("return {", at);
+  expect(open, `no returned object literal after the marker in ${file}`).toBeGreaterThan(at);
+  return sliceBalancedObject(src, open + "return".length);
+}
+
+/** Balanced-brace slice of the object literal whose opening `{` sits at `index`. */
+function sliceBalancedObject(src: string, index: number): string {
   let depth = 0;
-  let i = open + "listTasks(".length;
+  let i = index;
   const start = i + 1;
   for (; i < src.length; i += 1) {
     const ch = src[i];
@@ -58,8 +82,6 @@ describe("board-shaped engine reads carry the read shape their consumer audit ju
     { file: SRC("triage.ts"), label: "planning-admission refresh", marker: "A whole-board read whose only job is to find plannable cards" },
     { file: SRC("triage.ts"), label: "stale-planning sweep", marker: "This sweep filters on `status`, keys by `id`" },
     { file: SRC("triage.ts"), label: "triage poll/discovery", marker: "The engine's hottest board read" },
-    { file: SRC("scheduler.ts"), label: "dispatch sweep", marker: "let tasks = await this.store.listTasks" },
-    { file: SRC("scheduler.ts"), label: "post-sweep re-read", marker: "tasks = await this.store.listTasks" },
   ];
 
   for (const { file, marker, label } of switched) {
@@ -90,6 +112,25 @@ describe("board-shaped engine reads carry the read shape their consumer audit ju
       expect(options, `${label} must NOT drop the log — a consumer pattern-matches its content`).not.toContain("excludeLog");
     });
   }
+
+  /*
+  FNXC:TaskLogProjections 2026-12-01-23:12 (RUFU-1207 merge):
+  The two scheduler rows this replaces were pinned inline until RUFU-1207 collapsed both board reads onto
+  one factory. Counting the shared call is what proves BOTH the dispatch sweep and the post-sweep re-read
+  still carry the audited shape — the re-read's text is a suffix of the sweep's, so a per-site `indexOf`
+  would silently check the same line twice.
+  */
+  it("the scheduler's two board reads share one factory, and it keeps both switches off", () => {
+    const src = readFileSync(SRC("scheduler.ts"), "utf8");
+    const factoryCalls = src.match(/await this\.store\.listTasks\(schedulerBoardRead\(\)\)/g) ?? [];
+    expect(
+      factoryCalls.length,
+      "the dispatch sweep and the post-sweep re-read must both read through schedulerBoardRead()",
+    ).toBe(2);
+    const options = returnedObjectAt(SRC("scheduler.ts"), "function schedulerBoardRead()");
+    expect(options, "the scheduler board read must stop selecting the log column").toContain("excludeLog: true");
+    expect(options, "the scheduler board read reads no derived badge, so derivation stays off").toContain("derive: false");
+  });
 
   /*
   Pre-existing shape from RUFU-202, pinned here so the fleet of board-shaped reads has one table rather

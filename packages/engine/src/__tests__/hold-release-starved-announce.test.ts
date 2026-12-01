@@ -400,10 +400,11 @@ describe("never-evaluated announcement (RUFU-1064 Step 3)", () => {
     /*
     FNXC:HoldReleaseFairWindow 2026-11-24-13:20 (RUFU-1064 Code Review, the announcement's qualification):
     Queue membership alone satisfied only half of "absent from `evaluatedTaskIds` AND absent from
-    `result.held`". `A-TRUNC` is a queue member whose dependency fan-out blows the per-pass budget, so from
-    pass 2 on every pass pushes `{ reason: "sweep-budget-exhausted" }` onto `result.held` and breaks BEFORE
-    recording it as evaluated. Aged by the queue, it reached the announcement threshold and carried "the sweep
-    has not examined this card ... no gate refused it" while the same pass printed it in `held=N` - a real
+    `result.held`". The card this fixture truncates inside every pass (RUFU-1207 AC3 moved that role from
+    `A-TRUNC` to `B-STUCK`, the queue's true head) blows the per-pass budget on its dependency fan-out, so
+    every pass pushes `{ reason: "sweep-budget-exhausted" }` onto `result.held` and breaks BEFORE recording
+    it as evaluated. Aged by the queue, it reaches the announcement threshold and would carry "the sweep has
+    not examined this card ... no gate refused it" while the same pass printed it in `held=N` - a real
     refusal manufacturing the one sentence whose job is to tell a refusal and a non-examination apart. Two
     further claims this board pins:
     - the siblings are the control. The fix silences the liar, not the witnesses;
@@ -444,17 +445,26 @@ describe("never-evaluated announcement (RUFU-1064 Step 3)", () => {
     /*
     Pass 0 truncates inside the first card it reaches, which defers the rest of the board and fills the
     queue; pass 1 truncates inside the new head; from pass 2 on the queue's own head is truncated every
-    single pass, and it is always `A-TRUNC`.
+    single pass.
+
+    FNXC:HoldReleaseFairnessOrder 2026-11-30-19:55 (RUFU-1207 AC3): WHICH card that head is changed here, and
+    the change is the fix, not a regression. Pass 0 truncates inside `A-TRUNC`, and RUFU-1064's own re-queue
+    rule puts a truncated card back at the TAIL, behind the cards that never had a turn - so the queue's
+    order after pass 0 is `[B-STUCK, S-0..S-3, A-TRUNC]`. Until `takeDeferredFront` honoured that order, the
+    pass re-sorted its front by board order and `A-TRUNC` led every later pass anyway, contradicting the
+    queue it had just been given. With the queue's order respected, the longest-waiting card - `B-STUCK`, the
+    one pass 0 never reached - is the card refused pass after pass, and `A-TRUNC` drops into the population
+    that is genuinely never examined. Every assertion below is the SAME invariant on the swapped roles.
     */
-    expect(refused).toEqual(["A-TRUNC", "B-STUCK", "A-TRUNC", "A-TRUNC", "A-TRUNC", "A-TRUNC"]);
+    expect(refused).toEqual(["A-TRUNC", "B-STUCK", "B-STUCK", "B-STUCK", "B-STUCK", "B-STUCK"]);
 
     const spoke = () => history.keys
       .filter((key) => key.includes("has not examined this card"))
       .map((key) => key.split("|")[0]!);
     // The card refused pass after pass never claimed a non-examination, in any pass.
-    expect(spoke()).not.toContain("A-TRUNC");
+    expect(spoke()).not.toContain("B-STUCK");
     // Every card the passes genuinely never reached did speak - once each, and nothing else spoke.
-    expect(new Set(spoke())).toEqual(new Set(["B-STUCK", "S-0", "S-1", "S-2", "S-3"]));
+    expect(new Set(spoke())).toEqual(new Set(["A-TRUNC", "S-0", "S-1", "S-2", "S-3"]));
     expect(spoke()).toHaveLength(5);
     // The queue's own population is the hold-lane waiters, and only them.
     expect([...releaseQueueFor(PROJECT_ID).ids].sort()).toEqual(["A-TRUNC", "B-STUCK", "S-0", "S-1", "S-2", "S-3"]);

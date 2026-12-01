@@ -74,6 +74,10 @@ import {
   /* FNXC:HumanPlanApproval 2026-09-15-06:24: FN-408 per-card decision gate. */
   isHumanPlanApprovalEnabled,
   isHumanPlanApprovalPending,
+  /* FNXC:HoldReleasePassAudit 2026-11-30-13:41 (RUFU-1207 Step 2): the shared core window for a durable
+   * notice that must stay countable without becoming one row per pass. Imported, never copied: a local
+   * 6-hour literal is how two owners of one bound drift apart. */
+  WEDGE_RENOTIFY_COOLDOWN_MS,
   type TaskStore,
   type Task,
   type TaskReleaseGateVerdict,
@@ -492,6 +496,29 @@ export interface HoldReleaseDeps {
   irCache?: Map<string, WorkflowIr>;
   /** Maximum sweep work budget; in-flight store operations cannot be cancelled. */
   budgetMs?: number;
+  /*
+  FNXC:HoldReleaseSingleBoardRead 2026-11-30-16:20 (RUFU-1207 Step 4 / AC4):
+  The board this pass decides on, supplied by a caller that has ALREADY read it. Why this exists: the
+  scheduler tick read the whole board in its own shape and the sweep then read the whole board AGAIN in
+  `SWEEP_READ_FIELDS`, so one tick paid twice for the same 984 rows, and on the saturated host the
+  duplicated read was the entire measured 8.8-18.9 s `prefetch` — the budget was already spent before
+  the first card, which is why those passes reported `scanned=0` and `released=0`. A second argument
+  for collapsing rather than caching: the two reads were DELIBERATELY different shapes, and a pass whose
+  occupancy snapshot and candidate pool came from different reads could disagree with itself.
+
+  The contract is exact, because the danger is a row set shaped for somebody else's question:
+  - Supply rows read in `SWEEP_READ_FIELDS` (or a superset of it). `slim` rows are NOT acceptable: they
+    carry `steps` re-derived from `PROMPT.md`, which is a different value from the persisted one the
+    release decisions are computed from today. The veto above is a veto on the SHAPE, not on who owns
+    the read, and `schedulerBoardRead()` in `scheduler.ts` is written to satisfy it.
+  - `includeArchived: false` must hold. An archived row in the candidate pool is a release candidate
+    that no longer exists.
+  - Supplied rows change no decision by themselves: the pass performs ZERO board reads when supplied,
+    which `hold-release-sweep-read-shape.test.ts` and `hold-release-sweep-supplied-board.pg.test.ts`
+    prove as a byte-identical release vector, not as an assumption.
+  - Omitted (the default for every non-scheduler caller) leaves today's self-read byte-identical.
+  */
+  tasks?: Task[];
 }
 
 /** Outcome of one sweep pass (for tests + observability). */
@@ -552,6 +579,25 @@ export interface HoldReleaseResult {
   neverEvaluatedAnnouncedCount?: number;
   /** Retraction lines the store ACCEPTED this pass for cards that finally got their turn. */
   neverEvaluatedResolvedCount?: number;
+  /*
+  FNXC:HoldReleasePostLoopBound 2026-11-30-13:41 (RUFU-1207 Step 3):
+  What the post-loop bound withheld, so a pass that explain-wrote less than it wanted says so. The two
+  numbers answer different questions and neither implies the other: `postLoopWriteCount` is how many
+  awaited writes the pass actually issued after the loop (today it is unbounded and unmeasured), and
+  `postLoopWithheldCount` is how many items a phase refused to touch because the allowance or the write
+  ceiling ran out first. `postLoopWithheldByPhase` is keyed by the five closed `POST_LOOP_PHASES` names,
+  so a phase that stops delivering is identifiable without a second opinion about which phase it was.
+  Printed flat, never as a parenthesis group: `hold-release-sweep-budget-fit.test.ts` parses `name=(...)`
+  groups out of the line and a new group is how an unrelated contract starts failing.
+  */
+  /** Awaited writes the pass issued after the candidate loop. */
+  postLoopWriteCount?: number;
+  /** Items the post-loop phases withheld in total (0 unless the allowance or a ceiling bit). */
+  postLoopWithheldCount?: number;
+  /** Per-phase withheld counts, keyed by the closed `POST_LOOP_PHASES` names. */
+  postLoopWithheldByPhase?: Record<string, number>;
+  /** The code-owned post-loop allowance this pass was granted. */
+  postLoopAllowanceMs?: number;
 }
 
 export type WipAdmissionRejection =
@@ -1617,11 +1663,24 @@ shape), and `steps` (that same handoff shape). Dropped: `summary`, `comments` + 
 would otherwise hand to JSON.parse for a card this pass may only release or hold.
 
 `slim: true` stays rejected for the reason already audited below the call site — it re-derives `steps`
-from each card's `PROMPT.md` and blanks `prInfo`/`review`/`attachments`, so release decisions could
-shift as a side effect of a bandwidth change. A declared read-set buys the same bandwidth with
-neither side effect, and is a strict SUBSET of today's row by construction.
+from each card's `PROMPT.md`, so release decisions could shift as a side effect of a bandwidth change.
+A declared read-set buys the same bandwidth with no such side effect, and is a strict SUBSET of today's
+row by construction.
+
+FNXC:HoldReleaseSingleBoardRead 2026-11-30-16:20 (RUFU-1207 Step 4):
+This set is EXPORTED because it is no longer only the sweep's read shape: the scheduler's tick now reads
+the board ONCE in this shape and hands the rows down (`deps.tasks`), so the two spellings must be one
+fact. It is also the measured answer to "which wide field does anything actually read?" — the union of
+what the release decisions read and what every other consumer of the tick's rows reads, checked against
+the closed `TaskListReadField` union rather than guessed. Correcting one claim made above while doing
+that audit: at HEAD `slim` no longer blanks `prInfo`/`review`. Those derivations are gated on `derive`,
+which both the tick and this read already pass as false; the live `slim` delta is the `steps`
+re-derivation in `finalizeSlimListTask` plus `task.log = []` (which `excludeLog` already buys). The
+`steps` half is why the export exists as a SELECTION rather than as a `slim` flag: a tick row set that
+re-derived steps would hand the sweep a different `steps` value than the one its own read returns, which
+is precisely the decision-shift the paragraph above refuses.
 */
-const SWEEP_READ_FIELDS = [
+export const SWEEP_READ_FIELDS = [
   "description",
   "steps",
   "source",
@@ -1668,6 +1727,224 @@ RUFU-698's rotation applies INSIDE this partition too, under the same one-pass-b
 an armed population larger than one pass's budget rotates instead of re-refusing the same tail.
 */
 const MAX_ARMED_PRIORITY_IDS = 200;
+/*
+FNXC:HoldReleasePostLoopBound 2026-11-30-13:41 (RUFU-1207 Step 3):
+The five write phases that run AFTER the candidate loop were outside every bound and outside every named
+bucket at once, so their cost printed as `unattributed` and their duration was unbounded. Which five: the
+starvation naming, the badge clear, the never-evaluated retraction, the never-evaluated announcement, and
+the per-held-card WIP-admission publish - the last of them uncapped outright, one awaited write for every
+entry of `result.held`.
+
+Measured on the board this defect starves (proj_9326d74a133b421a, 2026-11-25): pass durations of 87 s to
+2 117 s against `SWEEP_BUDGET_MS = 10 000`, one pass reporting `evaluate 1536439ms over 984 tasks
+(unattributed=1536439ms)` with `released=0`, and `budgetOverrunMs` up to 1 535 275. The pass that had
+already given up on evaluating a card then went on writing for twenty minutes.
+
+Why a SEPARATE allowance and not the release budget: the release decision itself is taken inside the loop
+and is never withheld, so what this bound governs is the pass's ability to EXPLAIN itself. For three of the
+five phases the write is a report the next pass owes again anyway - `wip-admission-park.ts`'s refresh floor
+bounds how often one card's marker may be rewritten, RUFU-807's own refresh floor bounds a starvation badge,
+and the never-evaluated announcements are deduped per window - so withholding one pass's share delays a
+line, it does not delete it. The publish fan-out is the exception and is stated where it runs: its episode
+feeds the next pass's refusal cooldown, so withholding it re-costs a release attempt, and only the time
+bound is admissible there. Folding these writes into `SWEEP_BUDGET_MS` instead would have let the diagnostics
+compete with releases for the same minutes, which is how a pass ends up explaining nothing AND releasing
+nothing.
+
+Why a write ceiling sits beside the time bound: `POST_LOOP_ALLOWANCE_MS` is the wall a healthy store fits
+inside, but a store that answers slowly is exactly the host where the pass was already measured at tens of
+minutes. A time gate cannot interrupt an awaited write, so the awaited-write ceiling is what makes the
+bound true against a hostile sink rather than only against a fast one - sized so that it can never lower a
+phase's own documented cap, which is a bound's job no more than an ordering change is.
+*/
+const POST_LOOP_ALLOWANCE_MS = 2_000;
+/*
+FNXC:HoldReleasePostLoopBound 2026-11-30-14:20 (RUFU-1207 Step 3, corrected by measurement):
+The pass-wide awaited-write ceiling is deliberately FOUR TIMES the largest per-phase cap
+(`MAX_STARVATION_WRITES_PER_PASS` and `MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS` are both 100), so it can
+only ever bite a pass whose store is already misbehaving; it never lowers a phase's own cap. An earlier
+value of 120 did exactly that, and the measurement is `hold-release-sweep-fair-window.test.ts`'s AC1 bound
+case: 600 capacity-hold candidates at `budgetMs=100/chargeMs=5`, and with the ceiling at 120 the queue froze
+at `fairness-queue=480, fairness-advanced=120` while the SAME 120 ids were re-evaluated on every pass from
+7 to 31, so the deepest card was never reached and RUFU-1064's acceptance bound went red. At 400 the same
+run is green. A ceiling that silently re-ranks a phase below its own documented cap is not a bound, it is an
+undeclared behavior change wearing a bound's clothes.
+*/
+const MAX_POST_LOOP_WRITES_PER_PASS = 400;
+/*
+FNXC:HoldReleasePostLoopBound 2026-11-30-14:20 (RUFU-1207 Step 3, corrected by measurement):
+The `publishWipAdmissionHold` fan-out is bounded by the post-loop ALLOWANCE (checked per item, so a slow
+store stops mid-loop and reports what it withheld) and deliberately NOT by a per-pass write count, which is
+the one shape an earlier revision of this block capped. The reason is measured, not assumed: the episode
+this fan-out writes is not only a badge, it is the INPUT to RUFU-558's refusal cooldown
+(`wipAdmissionReleaseAttemptIsCooling`, fed by `wip-admission-park.ts`), so a card whose publish is withheld
+pays the expensive leg — readiness probes, `reserveSlot`, the in-transaction move — all over again on the
+next pass. Measured with a count cap of 100 on a 600-card fixture: the withheld cards never cooled, the pass
+spent its whole charged reach re-paying them, and the fairness queue stopped advancing (see the 120 ceiling
+note above). So the honest statement is the inverse of the obvious one: withholding a publish is NOT merely
+a cadence miss, it re-costs a release attempt. Only the time bound is admissible here, because on a healthy
+store it withholds nothing, and on a slow one it withholds the tail of a fan-out that was about to overrun
+the pass anyway.
+*/
+/** The five post-loop phases, in the order the pass runs them. Closed, because the withheld map, the
+ *  summary and the audit row all name the same five and a sixth name must be a deliberate act.
+ *
+ *  Exported, not because a consumer outside the module is required, but because a closed vocabulary that
+ *  only the producer can name gets re-typed by every matcher: the test that checks the withheld map covers
+ *  the vocabulary has to carry its own copy otherwise, and a copy a producer can drift away from is a
+ *  drift waiting to happen (the same reason a refusal matcher reads the exported literal it matches).
+ */
+export const POST_LOOP_PHASES = [
+  "post-loop-starved",
+  "post-loop-badges",
+  "post-loop-resolved",
+  "post-loop-wait-lines",
+  "post-loop-publish",
+] as const;
+type PostLoopPhase = (typeof POST_LOOP_PHASES)[number];
+
+/**
+ * The post-loop budget: a second, smaller bound with its own clock start, one awaited-write ceiling, and
+ * a per-phase record of what it withheld. Created at the loop's end, never before it, so the release budget
+ * keeps every millisecond it was promised.
+ */
+interface PostLoopBudget {
+  /** The code-owned allowance this pass granted its post-loop writes. */
+  readonly allowanceMs: number;
+  /** True once the allowance is spent. A phase that sees it starts no work it could not finish. */
+  expired(): boolean;
+  /** Awaited writes still affordable this pass (0 once the ceiling is reached). */
+  remainingWrites(): number;
+  /** Charge the writes a phase actually issued. */
+  spendWrites(count: number): void;
+  /** Record that a phase withheld `count` items - the number the summary and the row must print. */
+  withhold(phase: PostLoopPhase, count: number): void;
+  withheldByPhase(): Record<string, number>;
+  withheldCount(): number;
+  writeCount(): number;
+}
+
+/*
+FNXC:HoldReleasePassAudit 2026-11-30-13:41 (RUFU-1207 Step 2):
+One durable row per notable hold-release pass. Why a row at all: every number that decides whether a card
+leaves `todo` existed only in the process journal (`journalctl -u fusion-engine.service`), and the board
+exposes a card's History line, not the sweep's arithmetic — so "why is this card still held?" could only be
+answered by reading the daemon's log from the host. The measured line this replaces:
+
+  Hold-release sweep: board=984, candidates=33, armed-first=2, slots=0, budget-truncated unevaluated=984,
+  evaluate 1536439ms over 984 tasks (…, unattributed=1536439ms), fairness-queue=31, fairness-advanced=0
+
+Dedupe is RUFU-318/RUFU-898's bucket over the SHARED core `WEDGE_RENOTIFY_COOLDOWN_MS` (never a copied
+literal), with the window's bucket inside the key so expiry is a property of the key shape, and prune-before-
+check so a sustained wedge stays bounded at 4 rows/day and the map cannot grow without bound. An ordinary
+pass emits nothing, so the row means "this pass was not fine" rather than "a pass happened".
+*/
+const holdReleasePassAuditBuckets = new Map<string, number>();
+
+/** True when this pass's shape is reportable and its window is open (claim the window as it is granted). */
+function holdReleasePassAuditDue(key: string, nowMs: number): boolean {
+  const bucket = Math.floor(nowMs / WEDGE_RENOTIFY_COOLDOWN_MS);
+  for (const [seenKey, seenBucket] of holdReleasePassAuditBuckets) {
+    if (seenBucket !== bucket) holdReleasePassAuditBuckets.delete(seenKey);
+  }
+  if (holdReleasePassAuditBuckets.get(key) === bucket) return false;
+  holdReleasePassAuditBuckets.set(key, bucket);
+  return true;
+}
+
+/**
+ * Write the per-pass row through the FN-9175 bounded seam. Deliberately fire-and-forget: an audit sink that
+ * is absent, throwing, or hanging may not delay a release sweep that is already the thing running long —
+ * that inversion (telemetry becoming a lifecycle dependency) is what FN-9175 exists to prevent.
+ */
+function recordHoldReleasePassAudit(
+  store: TaskStore,
+  projectId: string,
+  nowMs: number,
+  metadata: Record<string, unknown>,
+): void {
+  const key = `${projectId}:${String(metadata.budgetTruncated) === "true" ? "truncated" : "overran"}`;
+  if (!holdReleasePassAuditDue(key, nowMs)) return;
+  void emitBoundedRunAudit(store, {
+    agentId: "scheduler",
+    runId: `hold-release-pass:${projectId}:${Math.floor(nowMs / WEDGE_RENOTIFY_COOLDOWN_MS)}`,
+    domain: "database",
+    mutationType: "scheduler:hold-release-pass",
+    target: projectId,
+    metadata,
+  });
+}
+
+function createPostLoopBudget(now: () => number): PostLoopBudget {
+  const startedMs = now();
+  const withheld = new Map<PostLoopPhase, number>();
+  let writes = 0;
+  return {
+    allowanceMs: POST_LOOP_ALLOWANCE_MS,
+    expired: () => now() >= startedMs + POST_LOOP_ALLOWANCE_MS,
+    remainingWrites: () => Math.max(0, MAX_POST_LOOP_WRITES_PER_PASS - writes),
+    spendWrites: (count: number) => {
+      writes += Math.max(0, count);
+    },
+    withhold: (phase, count) => {
+      if (count > 0) withheld.set(phase, (withheld.get(phase) ?? 0) + count);
+    },
+    withheldByPhase: () => Object.fromEntries(
+      /*
+      Every declared phase is keyed, zero included. This repo's own counting rule (RUFU-372) is that an
+      ABSENT count means "nothing was asked", never "an empty pool"; emitting only the nonzero phases
+      would make a reader answer "which phases ran out?" from a missing key. The map is present only when
+      the pass withheld something at all (decided at the row's call site), so the row keeps its sparse
+      shape while a present map is always total.
+      */
+      POST_LOOP_PHASES.map((phase) => [phase, withheld.get(phase) ?? 0]),
+    ),
+    withheldCount: () => [...withheld.values()].reduce((sum, count) => sum + count, 0),
+    writeCount: () => writes,
+  };
+}
+/*
+FNXC:HoldReleasePostLoopBound 2026-11-30-15:56 (RUFU-1207 Step 3, AC2):
+How many items a phase hands to its writer before re-reading the allowance. Four of the five post-loop
+phases issue their writes INSIDE a module-owned helper (`recordHoldReleaseStarvation`, the badge clear, the
+two announce helpers), so a per-item allowance check is not available to them and a check taken only BEFORE
+the call bounds nothing: measured with every write charged 300 ms, the naming phase spent 6 000 ms — three
+Times the allowance — on one pre-check that said "not expired yet", and the publish phase then got nothing
+and reported `post-loop-skipped=20`. Slicing is what makes the allowance observable between writes for a
+phase the sweep cannot see inside, at the cost of overshooting by at most one slice of the slowest write.
+The remaining hard bound for a store that answers slowly but never crosses the slice boundary is the
+pass-wide awaited-write ceiling, which the loop also consults.
+*/
+/** Exported because the post-loop bound is only expressible as `allowance + one slice of the slowest write`. */
+export const POST_LOOP_WRITE_CHUNK = 4;
+
+/**
+ * Drive one post-loop phase's writes in slices, stopping at the first slice the allowance or the write
+ * ceiling will not pay for. Returns how many items ran and how many the bound refused to START — the
+ * number the phase must add to its withheld report, because a phase that silently stopped is the same lie
+ * as a phase that never ran.
+ */
+async function runPostLoopSlices<T>(
+  items: T[],
+  postLoop: PostLoopBudget,
+  run: (slice: T[]) => Promise<void>,
+): Promise<{ ran: number; withheld: number }> {
+  let index = 0;
+  while (index < items.length) {
+    if (postLoop.expired() || postLoop.remainingWrites() <= 0) break;
+    const slice = items.slice(index, index + POST_LOOP_WRITE_CHUNK);
+    await run(slice);
+    index += slice.length;
+  }
+  return { ran: index, withheld: Math.max(0, items.length - index) };
+}
+/*
+FNXC:HoldReleasePostLoopBound 2026-11-30-13:41 (RUFU-1207 Step 3):
+Ceiling on the post-loop window's TOTAL time, asserted rather than hoped: the five phases plus the
+summary must land inside `POST_LOOP_ALLOWANCE_MS`, so a pass's charged wall time is bounded by
+`budgetMs + POST_LOOP_ALLOWANCE_MS`. This is the number the bound test reads, and it is deliberately
+the sum of the parts a truncated pass can still spend after its release budget died.
+*/
 /*
 FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 1):
 The non-armed deferred state moved out of this file. `deferredTailsByProject` was a
@@ -1773,17 +2050,44 @@ function sweepProjectKey(store: TaskStore): string {
   return key;
 }
 
-/** Split a queue-ordered list into (previously-deferred, the rest), keeping queue order WITHIN each part. */
+/*
+FNXC:HoldReleaseFairnessOrder 2026-11-30-19:05 (RUFU-1207 AC3):
+The front run keeps the ORDER the deferred ids arrived in, not the order the board sort puts them in.
+
+`deferredIds` is `ReleaseQueue.window()`, and that array IS the fairness memory: the queue is a Map whose
+`enqueue` appends to the TAIL and never re-appends an existing member, so an id that has been waiting since
+pass 1 stays ahead of an id that entered at pass 7. The module's own contract says the served card "cannot
+re-enter ahead of an id that never was - which is precisely the displacement that livelocked a naive queue
+at the capacity ceiling". Iterating `ordered` and testing membership rebuilt exactly that displacement:
+the pass's own truncated tail is everything BEHIND ITS BREAK POINT, and cards the previous passes already
+served sit ahead of the break in board order, so they rejoined the front AHEAD of the deepest waiters.
+
+Measured here on a 20-card, 4-evaluations-per-pass board with an empty armed set: passes alternated
+`C-000..C-003` and `C-004..C-007` forever, `fairnessQueueCount` stayed 16, `fairnessAdvancedCount` printed
+4 every pass, and `C-008..C-019` were never examined by any pass — eight passes, then nine passes, while
+each of them carried its own `Release sweep has not examined this card for 3 consecutive passes` History
+line that nothing ever retracted. The aggregate counters said the queue was advancing; the card rows said
+thirteen cards had been waiting the whole time. AC3 exists because those two sources disagreed, and this
+function is where they were made to disagree.
+
+Ordering by the arrival sequence costs nothing the board sort was doing: candidates that left the board
+still never appear (the lookup just misses them), and `rest` keeps the board's queue order unchanged.
+*/
+/** Split a queue-ordered list into (previously-deferred, the rest), keeping the queue's order in the front. */
 function takeDeferredFront(
   ordered: readonly Task[],
   deferredIds: readonly string[] | undefined,
 ): { front: Task[]; rest: Task[] } {
+  if (!deferredIds || deferredIds.length === 0) return { front: [], rest: [...ordered] };
+  const byId = new Map(ordered.map((task) => [task.id, task]));
   const front: Task[] = [];
-  const rest: Task[] = [];
-  if (!deferredIds || deferredIds.length === 0) return { front, rest: [...ordered] };
-  const deferred = new Set(deferredIds);
-  // Ids that left the board simply never appear, so a stale tail cannot shift any other card.
-  for (const task of ordered) (deferred.has(task.id) ? front : rest).push(task);
+  for (const id of deferredIds) {
+    // Ids that left the board simply never appear, so a stale tail cannot shift any other card.
+    const task = byId.get(id);
+    if (task) front.push(task);
+  }
+  const inFront = new Set(front.map((task) => task.id));
+  const rest = ordered.filter((task) => !inFront.has(task.id));
   return { front, rest };
 }
 
@@ -2042,6 +2346,12 @@ export function resetHoldReleaseInstrumentation(): void {
   armedDeferredTailsByProject.clear();
   armedLeadsNextPassByProject.clear();
   resetReleaseQueues();
+  /*
+  FNXC:HoldReleasePassAudit 2026-11-30-13:41 (RUFU-1207 Step 2): the per-pass audit notice dedupe is
+  process-local in the same shape as the two tail maps above, so a test harness that reseeds the pass
+  state must reseed it too, or the second pass in a test would be silenced by the first's window.
+  */
+  holdReleasePassAuditBuckets.clear();
 }
 
 export async function runHoldReleaseSweep(
@@ -2115,8 +2425,8 @@ export async function runHoldReleaseSweep(
     */
     /*
     FNXC:HoldReleaseAnnounceAttribution 2026-12-01-10:53 (RUFU-1296):
-    `announce` names the never-evaluated announcement legs, which sat OUTSIDE every bucket while being the
-    only awaits left in the residual. Measured on proj_9326d74a133b421a (RunFusion), one pass:
+    The never-evaluated announcement legs sat OUTSIDE every bucket while being the only awaits left in the
+    residual. Measured on proj_9326d74a133b421a (RunFusion), one pass:
     `evaluate 1368629ms over 1063 tasks (candidate-filter=5ms, armed-read=2078ms, order-build=9ms,
     release-config=6ms, prompt=1903ms, workitem=2814ms, slot=0ms), unattributed=1361814ms`, with
     `never-evaluated-announced=20` and `reads(settings=1, tasks=1, workItems=1, prompts=1)`. Five
@@ -2129,10 +2439,16 @@ export async function runHoldReleaseSweep(
     `announceNeverEvaluatedResolved` and `announceNeverEvaluatedCards`, 20 accepted writes per pass, 1 361 814ms
     of residual. FNXC:HoldReleasePreambleAttribution (RUFU-1207) predicted exactly this debt: named buckets
     exist "so the next cut is decidable from one log line instead of from a guess"; these two legs had no name.
-    This adds attribution only. It changes no ordering, no write cap, no budget, and no lifecycle write; the
-    reconciliation contract holds — `sum(PHASE_ORDER buckets) + unattributed == evaluate`.
+
+    FNXC:HoldReleasePostLoopBound 2026-12-01-22:15 (RUFU-1207 Step 2/3, merged over RUFU-1296):
+    RUFU-1207 gave those two legs their names — `announceNeverEvaluatedResolved` is `post-loop-resolved` and
+    `announceNeverEvaluatedCards` is `post-loop-wait-lines`, each timed AND bounded by the post-loop allowance.
+    RUFU-1296's separate `announce` bucket is therefore not declared: a bucket that is DECLARED but never
+    recorded satisfies a field-list assertion while leaving the residual anonymous, which is the exact failure
+    this ladder of names exists to prevent. The reconciliation contract holds unchanged —
+    `sum(PHASE_ORDER buckets) + unattributed == evaluate`.
     */
-    const PHASE_ORDER = ["candidate-filter", "armed-read", "order-build", "release-config", "dependency", "readiness", "issue-release", "prompt", "unplanned", "workitem", "handoff", "slot", "announce"] as const;
+    const PHASE_ORDER = ["candidate-filter", "armed-read", "order-build", "release-config", "dependency", "readiness", "issue-release", "prompt", "unplanned", "workitem", "handoff", "slot", "post-loop-starved", "post-loop-badges", "post-loop-resolved", "post-loop-wait-lines", "post-loop-publish"] as const;
     /*
     FNXC:HoldReleaseSlotAttribution 2026-10-16-17:19 (RUFU-698 Step 1):
     Printed as its OWN group after the reconciling parenthesis, never inside it: the existing
@@ -2224,6 +2540,42 @@ export async function runHoldReleaseSweep(
         + (sweepMs > budgetMs ? `, budgetOverrunMs=${sweepMs - budgetMs}` : "")
         + `, reads(settings=${counters.settings}, tasks=${counters.tasks}, batchSelections=${counters.batchSelections}, selections=${counters.selections}, definitions=${counters.definitions}, handoffMarkers=${counters.handoffMarkers}, prompts=${counters.prompts}, workItems=${counters.workItems}, evalSettings=${counters.evalSettings}), scanned=0, heldCandidates=0`;
       schedulerLog.warn(summary);
+      /*
+      FNXC:HoldReleasePassAudit 2026-11-30-14:05 (RUFU-1207 Step 2): the preamble-truncated pass reports
+      itself through the same row as a loop-truncated one, because the operator's question — "what did the
+      sweep spend, and did it reach anybody?" — is the same question, and a pass that died in the PREAMBLE is
+      exactly the pass whose bucket list is the only answer. `postLoopWriteCount` is absent here by design:
+      this site returns before the post-loop budget exists, so the row states zero releases and zero
+      post-loop writes rather than an invented allowance.
+      */
+      recordHoldReleasePassAudit(store, projectKey, deps.now(), {
+        phaseMs: Object.fromEntries([...pass.phases].map(([name, ms]) => [name, Math.max(0, ms)])),
+        prefetchMs,
+        irResolveMs,
+        evaluateMs: 0,
+        unattributedMs: 0,
+        sweepMs,
+        budgetMs,
+        budgetOverrunMs: Math.max(0, sweepMs - budgetMs),
+        budgetTruncated: true,
+        truncatedInPreamble: true,
+        unevaluatedCount,
+        scannedCount: 0,
+        heldCandidateCount: 0,
+        armedFirstCount: 0,
+        rotatedDeferredCount: 0,
+        fairnessQueueCount: queuedCount,
+        fairnessAdvancedCount: 0,
+        fairnessDroppedCount: 0,
+        starvedArmedCount: 0,
+        neverEvaluatedAnnouncedCount: 0,
+        neverEvaluatedResolvedCount: 0,
+        releasedCount: 0,
+        heldCount: 0,
+        boardReadCount: counters.tasks,
+        postLoopWriteCount: 0,
+        postLoopWithheldCount: 0,
+      });
       return { ...result, budgetTruncated: true, unevaluatedCount, ...(queuedCount > 0 ? { fairnessAdvancedCount: 0 } : {}) };
     };
 
@@ -2238,7 +2590,15 @@ export async function runHoldReleaseSweep(
     */
     pass.settingsCheckedAtMs = deps.now();
     if (expired()) return logPreambleTruncation(0);
-    counters.tasks += 1;
+    /*
+    FNXC:HoldReleaseSingleBoardRead 2026-11-30-16:35 (RUFU-1207 Step 4):
+    `boardReadCount` counts board reads THIS pass PAID FOR, so the pre-charge sits with the read that
+    actually happens: a pass handed its rows by the tick (`deps.tasks`) issued zero board reads and must
+    report zero rather than borrowing the tick's. This is RUFU-372's honest-absence rule applied to a
+    count: a 0 here means "nobody was asked", never "the board is empty", and `scanned=` is the number
+    that answers how many rows the pass decided on.
+    */
+    if (!deps.tasks) counters.tasks += 1;
     /*
     FNXC:WorkflowScheduling 2026-09-05-23:12:
     listTasks used to hide N individual selection reads behind one list call, making this diagnostic
@@ -2307,7 +2667,7 @@ export async function runHoldReleaseSweep(
     decisions. Do not restore the unmemoised wording, and do not switch this sweep to `slim` on the
     strength of the cache alone.
     */
-    const allTasks = await store.listTasks({ includeArchived: false, selectionCache, selectionReadTally, irCache, definitionReadTally, derive: false, excludeLog: true, fields: SWEEP_READ_FIELDS });
+    const allTasks = deps.tasks ?? await store.listTasks({ includeArchived: false, selectionCache, selectionReadTally, irCache, definitionReadTally, derive: false, excludeLog: true, fields: SWEEP_READ_FIELDS });
     counters.batchSelections += selectionReadTally.batched;
     counters.selections += selectionReadTally.singles;
     counters.definitions += definitionReadTally.definitions;
@@ -2673,6 +3033,15 @@ export async function runHoldReleaseSweep(
     evaluated, so this set only ever bites that one arm plus any future arm that forgets to.
     */
     const heldThisPass = new Set(result.held.map((held) => held.taskId));
+    /*
+    FNXC:HoldReleasePostLoopBound 2026-11-30-13:41 (RUFU-1207 Step 3):
+    The post-loop allowance starts HERE, at the end of the candidate loop, not at the start of the pass:
+    the release budget keeps every millisecond it was promised, and the bound only governs what the pass
+    does after it stopped taking release decisions. A pass that truncated in the preamble returns long
+    before this line, so it performs no post-loop write at all and reports no post-loop fields — which is
+    the exact clause the bound test asserts for a preamble-truncated pass.
+    */
+    const postLoop = createPostLoopBudget(deps.now);
     if (breakIndex !== undefined) { result.budgetTruncated = true; result.unevaluatedCount = tasksForReleaseEvaluation.length - breakIndex;
       /*
       FNXC:HoldReleaseTruncationRotation 2026-10-16-19:56 (RUFU-698 Step 3):
@@ -2812,16 +3181,36 @@ export async function runHoldReleaseSweep(
         concern bounded by the floor.
         */
         result.starvedArmedCount = starvedCards.length;
-        const naming = await recordHoldReleaseStarvation(store, starvedCards, deps.now(), {
-          unevaluatedCount: result.unevaluatedCount ?? truncatedTasks.length,
-          ...(oldestDeferred !== undefined ? { oldestDeferredAgeMs: oldestDeferred } : {}),
-        });
-        if (naming.cappedCount > 0 || naming.writeFailedCount > 0) {
-          schedulerLog.warn(
-            `Hold-release starvation naming degraded: named=${naming.namedCount} already-named=${naming.alreadyNamedCount} `
-            + `write-failed=${naming.writeFailedCount} capped=${naming.cappedCount} (cap ${MAX_STARVATION_WRITES_PER_PASS})`,
-          );
-        }
+        /*
+        FNXC:HoldReleasePostLoopBound 2026-11-30-13:41 (RUFU-1207 Step 3):
+        The naming phase is now gated twice before it starts: on the post-loop allowance and on the pass's
+        remaining awaited-write ceiling. Withheld cards keep their `starvedArmedCount` above — that field
+        counts the STATE by RUFU-807's asserted contract, so a withheld write must not quiet it — and the
+        withheld count is printed, because a pass that named nobody has to say that it chose not to rather
+        than look like a pass with nothing to name.
+        */
+        const namingCap = Math.min(MAX_STARVATION_WRITES_PER_PASS, postLoop.remainingWrites());
+        const namable = starvedCards.slice(0, Math.max(0, namingCap));
+        const namingRun = await pass.net("post-loop-starved", () => runPostLoopSlices(namable, postLoop, async (slice) => {
+          const naming = await recordHoldReleaseStarvation(store, slice, deps.now(), {
+            unevaluatedCount: result.unevaluatedCount ?? truncatedTasks.length,
+            ...(oldestDeferred !== undefined ? { oldestDeferredAgeMs: oldestDeferred } : {}),
+          });
+          postLoop.spendWrites(naming.namedCount + naming.writeFailedCount);
+          if (naming.cappedCount > 0 || naming.writeFailedCount > 0) {
+            schedulerLog.warn(
+              `Hold-release starvation naming degraded: named=${naming.namedCount} already-named=${naming.alreadyNamedCount} `
+              + `write-failed=${naming.writeFailedCount} capped=${naming.cappedCount} (cap ${MAX_STARVATION_WRITES_PER_PASS})`,
+            );
+          }
+        }));
+        /*
+        One withheld figure for both reasons a card went unnamed: the phase cap could not reach it, or the
+        allowance/ceiling stopped the slice loop before it. They are reported as one number because the
+        operator's question is "how many starved cards did this pass NOT name", and the answer is the same
+        whichever of the two bounds refused.
+        */
+        postLoop.withhold("post-loop-starved", starvedCards.length - namingRun.ran);
       }
     }
     /*
@@ -2831,11 +3220,24 @@ export async function runHoldReleaseSweep(
     is queried for a fact the pass already read.
     */
     if (evaluatedTaskIds.size > 0) {
-      const reachedStarvedCards = allTasks
-        .filter((task) => evaluatedTaskIds.has(task.id) && task.sourceMetadata?.[HOLD_RELEASE_STARVATION_METADATA_KEY] != null)
-        .slice(0, MAX_STARVATION_WRITES_PER_PASS)
-        .map((task) => task.id);
-      if (reachedStarvedCards.length > 0) await clearHoldReleaseStarvationBadges(store, reachedStarvedCards);
+      /*
+      FNXC:HoldReleasePostLoopBound 2026-11-30-13:41 (RUFU-1207 Step 3):
+      The badge clear keeps its own cap and additionally obeys the pass-wide write ceiling, because the two
+      caps bound different things: the module's cap bounds this phase's ambition, the pass ceiling bounds
+      the tick. A card whose badge is not cleared this pass keeps it one more pass, which is exactly what a
+      starved card already does while the deficit holds.
+      */
+      const badgeCandidates = allTasks.filter((task) => evaluatedTaskIds.has(task.id) && task.sourceMetadata?.[HOLD_RELEASE_STARVATION_METADATA_KEY] != null);
+      const clearCap = Math.min(MAX_STARVATION_WRITES_PER_PASS, postLoop.remainingWrites());
+      const clearRun = await pass.net("post-loop-badges", () => runPostLoopSlices(
+        badgeCandidates.slice(0, Math.max(0, clearCap)),
+        postLoop,
+        async (slice) => {
+          await clearHoldReleaseStarvationBadges(store, slice.map((task) => task.id));
+          postLoop.spendWrites(slice.length);
+        },
+      ));
+      postLoop.withhold("post-loop-badges", badgeCandidates.length - clearRun.ran);
     }
     /*
     FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 3, AC2):
@@ -2862,21 +3264,32 @@ export async function runHoldReleaseSweep(
     const announceNowMs = deps.now();
     const announceWindow = announceBucket(announceNowMs);
     if (drainedEntries.length > 0) {
-      // RUFU-1296: timed into `announce`, never left in `unattributed` — see PHASE_ORDER for the measurement.
-      const resolved = await pass.net("announce", () => announceNeverEvaluatedResolved(
-        store,
-        drainedEntries,
-        MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS,
-        announceNowMs,
+      /*
+      FNXC:HoldReleasePostLoopBound 2026-11-30-13:41 (RUFU-1207 Step 3):
+      The retraction half is a `logEntryOnce` per drained card, so it is bounded by the pass-wide ceiling
+      and reports what it refused. A withheld retraction leaves the card's stale wait line on its History
+      one pass longer; it does not lose the fact, and the next pass that reaches the card owes the line again.
+      */
+      const resolvedCap = Math.min(MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS, postLoop.remainingWrites());
+      const resolvedRun = await pass.net("post-loop-resolved", () => runPostLoopSlices(
+        drainedEntries.slice(0, Math.max(0, resolvedCap)),
+        postLoop,
+        async (slice) => {
+          const resolved = await announceNeverEvaluatedResolved(store, slice, slice.length, announceNowMs);
+          postLoop.spendWrites(resolved.announcedCount + resolved.failedCount);
+          if (resolved.announcedCount > 0) {
+            result.neverEvaluatedResolvedCount = (result.neverEvaluatedResolvedCount ?? 0) + resolved.announcedCount;
+          }
+          if (resolved.cappedCount > 0 || resolved.failedCount > 0) {
+            schedulerLog.warn(
+              `Hold-release never-evaluated retraction degraded: announced=${resolved.announcedCount} `
+              + `suppressed=${resolved.suppressedCount} failed=${resolved.failedCount} capped=${resolved.cappedCount} `
+              + `(cap ${MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS})`,
+            );
+          }
+        },
       ));
-      if (resolved.announcedCount > 0) result.neverEvaluatedResolvedCount = resolved.announcedCount;
-      if (resolved.cappedCount > 0 || resolved.failedCount > 0) {
-        schedulerLog.warn(
-          `Hold-release never-evaluated retraction degraded: announced=${resolved.announcedCount} `
-          + `suppressed=${resolved.suppressedCount} failed=${resolved.failedCount} capped=${resolved.cappedCount} `
-          + `(cap ${MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS})`,
-        );
-      }
+      postLoop.withhold("post-loop-resolved", drainedEntries.length - resolvedRun.ran);
     }
     if (breakIndex !== undefined && queue.size > 0) {
       /*
@@ -2897,29 +3310,35 @@ export async function runHoldReleaseSweep(
         MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS * NEVER_EVALUATED_ATTEMPT_MULTIPLIER,
         heldThisPass,
       );
-      if (notices.length > 0) {
-        // RUFU-1296: timed into the same `announce` bucket as the retraction leg above.
-        const announced = await pass.net("announce", () => announceNeverEvaluatedCards(
-          store,
-          notices,
-          MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS,
-          announceNowMs,
-        ));
-        /*
-        Only ACCEPTED writes mark the window. Marking a suppression repeats the P0 one level up - the card
-        would sit mute for a whole window on the strength of a write that never landed - and marking a
-        failure mutes the exact card whose History line is missing.
-        */
-        queue.markAnnounced(announced.acceptedTaskIds, announceWindow);
-        if (announced.announcedCount > 0) result.neverEvaluatedAnnouncedCount = announced.announcedCount;
-        if (announced.cappedCount > 0 || announced.failedCount > 0) {
-          schedulerLog.warn(
-            `Hold-release never-evaluated announcement degraded: announced=${announced.announcedCount} `
-            + `suppressed=${announced.suppressedCount} failed=${announced.failedCount} capped=${announced.cappedCount} `
-            + `(cap ${MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS})`,
-          );
-        }
-      }
+      const announcedCap = Math.min(MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS, postLoop.remainingWrites());
+      /*
+      FNXC:HoldReleasePostLoopBound 2026-11-30-15:56 (RUFU-1207 Step 3, AC2):
+      Sliced, for the reason the naming phase has: the accepted History writes happen inside the announce
+      helper, so the allowance had to be re-read between slices rather than once before a fan-out of up to
+      twenty awaited writes. `markAnnounced` is called per slice on purpose — RUFU-1064's P0 rule is that
+      only ACCEPTED writes mark the window, and marking them as each slice lands is what keeps a slice the
+      allowance never reached from being muted for the window by a write that never happened.
+      */
+      const announceRun = await pass.net("post-loop-wait-lines", () => runPostLoopSlices(
+        notices.slice(0, Math.max(0, announcedCap)),
+        postLoop,
+        async (slice) => {
+          const announced = await announceNeverEvaluatedCards(store, slice, slice.length, announceNowMs);
+          postLoop.spendWrites(announced.announcedCount + announced.failedCount);
+          queue.markAnnounced(announced.acceptedTaskIds, announceWindow);
+          if (announced.announcedCount > 0) {
+            result.neverEvaluatedAnnouncedCount = (result.neverEvaluatedAnnouncedCount ?? 0) + announced.announcedCount;
+          }
+          if (announced.cappedCount > 0 || announced.failedCount > 0) {
+            schedulerLog.warn(
+              `Hold-release never-evaluated announcement degraded: announced=${announced.announcedCount} `
+              + `suppressed=${announced.suppressedCount} failed=${announced.failedCount} capped=${announced.cappedCount} `
+              + `(cap ${MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS})`,
+            );
+          }
+        },
+      ));
+      postLoop.withhold("post-loop-wait-lines", notices.length - announceRun.ran);
     }
     /*
     FNXC:WipAdmissionPark 2026-11-02-07:10 (RUFU-393):
@@ -2937,9 +3356,34 @@ export async function runHoldReleaseSweep(
     cleared at the move seam.
     */
     const heldTaskById = new Map(allTasks.map((candidate) => [candidate.id, candidate]));
-    for (const heldEntry of result.held) {
-      const heldTask = heldTaskById.get(heldEntry.taskId);
-      if (!heldTask) continue;
+    /*
+    FNXC:HoldReleasePostLoopBound 2026-11-30-13:41, corrected 2026-11-30-14:20 (RUFU-1207 Step 3):
+    This fan-out was the only post-loop phase with NO bound at all: one awaited `publishWipAdmissionHold`
+    per refused candidate, so a pass that refused 200 cards issued 200 writes after its budget had already
+    died, and the whole cost printed as `unattributed`. It is now bounded by the post-loop allowance, checked
+    PER ITEM, because this is a loop of awaits and can therefore actually observe the bound mid-phase and
+    report the tail it refused.
+
+    It is deliberately NOT bounded by a write count, and the correction is measured rather than stylistic:
+    an earlier revision capped this fan-out at 100 publishes and RUFU-1064's own acceptance bound went red —
+    on a 600-card fixture the queue froze at `fairness-queue=480, fairness-advanced=120` with the same 120
+    ids re-evaluated on every pass. The episode this loop writes is not only a badge: it is the input to
+    RUFU-558's refusal cooldown (`wipAdmissionReleaseAttemptIsCooling`), so a card whose publish is withheld
+    pays the expensive leg — readiness probes, `reserveSlot`, the in-transaction move — again on the next
+    pass. A withheld publish therefore re-costs a release attempt; it is not a cadence miss. The release
+    DECISION is still never withheld: `result.held` carries the arm verdict, which is what the summary
+    prints and the audit row counts, and only the marker waits for a later pass.
+    */
+    await pass.time("post-loop-publish", async () => {
+      let publishIndex = 0;
+      for (const heldEntry of result.held) {
+        publishIndex += 1;
+        if (postLoop.expired()) {
+          postLoop.withhold("post-loop-publish", result.held.length - publishIndex + 1);
+          break;
+        }
+        const heldTask = heldTaskById.get(heldEntry.taskId);
+        if (!heldTask) continue;
       const facts = capacityFactsByTaskId.get(heldEntry.taskId);
       /*
       FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
@@ -2958,16 +3402,24 @@ export async function runHoldReleaseSweep(
       An unnamed `move-rejected-or-no-slot` keeps the pool facts, because on that path the sweep's own capacity
       measurement genuinely is the relevant observation.
       */
-      const refusalGate = wipRefusalGateFromHeldReason(heldEntry.reason);
-      const refusal = refusalGate ? refusalVerdictsByTaskId.get(heldEntry.taskId) : undefined;
-      await publishWipAdmissionHold(store, heldTask, {
-        fromColumn: heldTask.column,
-        toColumn: targetByTaskId.get(heldEntry.taskId) ?? "none",
-        heldReason: heldEntry.reason,
-        // Pass what this pass measured; `publishWipAdmissionHold` decides what the verdict may keep.
-        ...(facts ? { poolId: facts.poolId, occupants: facts.occupants, limit: facts.limit } : {}),
-        ...(refusal?.holders !== undefined ? { heldBy: refusal.holders } : {}),
-      }, deps.now());
+        const refusalGate = wipRefusalGateFromHeldReason(heldEntry.reason);
+        const refusal = refusalGate ? refusalVerdictsByTaskId.get(heldEntry.taskId) : undefined;
+        await publishWipAdmissionHold(store, heldTask, {
+          fromColumn: heldTask.column,
+          toColumn: targetByTaskId.get(heldEntry.taskId) ?? "none",
+          heldReason: heldEntry.reason,
+          // Pass what this pass measured; `publishWipAdmissionHold` decides what the verdict may keep.
+          ...(facts ? { poolId: facts.poolId, occupants: facts.occupants, limit: facts.limit } : {}),
+          ...(refusal?.holders !== undefined ? { heldBy: refusal.holders } : {}),
+        }, deps.now());
+        postLoop.spendWrites(1);
+      }
+    });
+    result.postLoopWriteCount = postLoop.writeCount();
+    result.postLoopAllowanceMs = postLoop.allowanceMs;
+    if (postLoop.withheldCount() > 0) {
+      result.postLoopWithheldCount = postLoop.withheldCount();
+      result.postLoopWithheldByPhase = postLoop.withheldByPhase();
     }
 
     const sweepMs = deps.now() - sweepStartedMs;
@@ -3040,10 +3492,59 @@ export async function runHoldReleaseSweep(
       + (sweepMs > budgetMs ? `, budgetOverrunMs=${sweepMs - budgetMs}` : "")
       + `, reads(settings=${counters.settings}, tasks=${counters.tasks}, batchSelections=${counters.batchSelections}, selections=${counters.selections}, definitions=${counters.definitions}, handoffMarkers=${counters.handoffMarkers}, prompts=${counters.prompts}, workItems=${counters.workItems}, evalSettings=${counters.evalSettings})`
       + `, scanned=${allTasks.length}, heldCandidates=${counters.heldCandidates}`
+      /*
+      FNXC:HoldReleasePostLoopBound 2026-11-30-14:05 (RUFU-1207 Step 3):
+      What the post-loop bound let the pass do, printed on every full-summary pass rather than only when it
+      bit, because "the phase wrote nothing this pass" is a fact only a printed zero can carry — the same
+      reason RUFU-1064 prints `fairness-advanced=0` instead of omitting it. The field is named `skipped`,
+      NOT `withheld`: `held=(\d+)` is an asserted anchor in `hold-release-sweep-budget-fit.test.ts` and the
+      substring of `withheld=` would have let that regex capture the post-loop count as the held count.
+      */
+      + `, post-loop-writes=${postLoop.writeCount()}, post-loop-skipped=${postLoop.withheldCount()}`
+      + (postLoop.withheldCount() > 0 ? ` (${Object.entries(postLoop.withheldByPhase()).map(([phase, count]) => `${phase}=${count}`).join(" ")})` : "")
       + (longestHeldMs > 0 ? `, longest held ${longestHeldMs}ms` : "");
     if (result.budgetTruncated) schedulerLog.warn(summary);
     else if (sweepMs >= SLOW_SWEEP_WARN_MS) schedulerLog.warn(`${summary} — sweep exceeded ${SLOW_SWEEP_WARN_MS}ms and is itself the delay`);
     else if (result.released.length > 0) schedulerLog.log(summary); else schedulerLog.debug(summary);
+    /*
+    FNXC:HoldReleasePassAudit 2026-11-30-14:05 (RUFU-1207 Step 2):
+    The durable twin of the line above, written only when the pass was NOT fine — it truncated, or it blew
+    its budget — so a healthy board emits nothing and the row means "this pass needs reading" rather than
+    "a pass ran". Emitted AFTER the journal line on purpose: the log line is free and the row is deduped,
+    so nothing here can delay a release, and an operator reading the journal and an operator querying the
+    store see the same numbers because both are built from the same locals.
+    */
+    if (result.budgetTruncated || sweepMs > budgetMs) {
+      recordHoldReleasePassAudit(store, projectKey, deps.now(), {
+        phaseMs: Object.fromEntries([...pass.phases].map(([name, ms]) => [name, Math.max(0, ms)])),
+        prefetchMs,
+        irResolveMs,
+        evaluateMs,
+        unattributedMs: Math.max(0, evaluateMs - [...PHASE_ORDER].reduce((sum, name) => sum + Math.max(0, pass.phases.get(name) ?? 0), 0)),
+        sweepMs,
+        budgetMs,
+        budgetOverrunMs: Math.max(0, sweepMs - budgetMs),
+        budgetTruncated: result.budgetTruncated === true,
+        unevaluatedCount: result.unevaluatedCount ?? 0,
+        scannedCount: allTasks.length,
+        heldCandidateCount: counters.heldCandidates,
+        armedFirstCount: result.armedPriorityCount ?? 0,
+        rotatedDeferredCount: result.rotatedDeferredCount ?? 0,
+        fairnessQueueCount: result.fairnessQueueCount ?? 0,
+        fairnessAdvancedCount: result.fairnessAdvancedCount ?? 0,
+        fairnessDroppedCount: result.fairnessDroppedCount ?? 0,
+        starvedArmedCount: result.starvedArmedCount ?? 0,
+        neverEvaluatedAnnouncedCount: result.neverEvaluatedAnnouncedCount ?? 0,
+        neverEvaluatedResolvedCount: result.neverEvaluatedResolvedCount ?? 0,
+        releasedCount: result.released.length,
+        heldCount: result.held.length,
+        boardReadCount: counters.tasks,
+        postLoopAllowanceMs: postLoop.allowanceMs,
+        postLoopWriteCount: postLoop.writeCount(),
+        postLoopWithheldCount: postLoop.withheldCount(),
+        ...(postLoop.withheldCount() > 0 ? { postLoopWithheldByPhase: postLoop.withheldByPhase() } : {}),
+      });
+    }
     const stillHeld = new Set(result.held.map((held) => held.taskId));
     for (const taskId of [...heldSince.keys()]) if (evaluatedTaskIds.has(taskId) && !stillHeld.has(taskId)) heldSince.delete(taskId);
     return result;

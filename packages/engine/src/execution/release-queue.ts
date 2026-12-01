@@ -46,17 +46,35 @@ So bounding and advancing are separate operations here, and each has its own num
   `enqueue`d, because the truncation tail is a slice of the ordered board and cards outside the hold lane await
   no release and must not hold a slot or a sentence.
 
-The armed-priority partition is deliberately NOT modelled here. Which partition leads is a different
-question from how one partition advances, and folding the two together is how this queue's fairness
-became an accident of the armed count. Its own tail map and RUFU-1167's deficit ordering are untouched.
+The armed-priority partition's MEMBERSHIP is not modelled here — which ids are armed comes from the
+continuation read, and this module stays the owner of how one partition ADVANCES. What changed for
+RUFU-1064/RUFU-1067 (see `weaveDeferredFronts` in `hold-release.ts`) is which partition LEADS: the two
+front streams are woven one slot apiece and the leading stream alternates pass to pass, so the head of
+this queue is reached within one extra pass of any pass that evaluates a card at all. The armed stream can
+no longer consume the whole front, which is the difference between a queue that waits and a queue that
+starves. The armed partition's own tail map and RUFU-1167's deficit ordering are untouched.
 
 **Honest exceptions, both of which the summary line and `docs/architecture.md` must state:**
 - The queue is process-local. A restart forgets it and the next pass rebuilds it from its own
   truncation, exactly as RUFU-704 described the rotation window. Nothing here survives a restart, and no
   History line this module feeds may claim a wait longer than the process has observed.
-- A pass that evaluates no queued non-armed card advances nothing. Under sustained armed-front pressure
-  the queue can stand still indefinitely; that state is REPORTED (`fairness-advanced=0`), never counted
-  toward the pass bound, and the cards standing in it still get their own History line.
+
+FNXC:HoldReleaseFairnessProgress 2026-11-30-14:12 (RUFU-1207 Step 5):
+The second exception below used to read: "Under sustained armed-front pressure the queue can stand still
+indefinitely; that state is REPORTED (`fairness-advanced=0`)". It is retired rather than reworded, because
+`weaveDeferredFronts` + the alternating `takeDeferredLead` destroyed the mechanism it described: an armed
+front can now cost the queue head at most ONE pass, and the pass after it leads with the deferred stream.
+Keeping the sentence would have been worse than stale — it told a reader that no fix was possible, which is
+the excuse shape this card's whole existence disproves. What genuinely remains is a pass that evaluates
+NO card at all (the budget dies on the first card), and that pass advances nothing by construction: the
+weave reorders a reach, it cannot create one. `fairness-advanced=0` is the report for that pass, and
+`hold-release-sweep-fairness-progress.test.ts` proves the bounded version of the claim from the head card's
+own durable outcome — a History line it received — rather than from any counter on the pass.
+
+- A pass that evaluates no card at all advances nothing. The weave reorders which card the reach touches;
+  it cannot widen the reach, so a pass whose budget dies on the first card consumes nothing from the
+  queue. That state is REPORTED (`fairness-advanced=0`), never counted toward the pass bound, and the
+  cards standing in the queue still get their own History line.
 */
 
 /*

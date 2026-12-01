@@ -400,7 +400,19 @@ describe("hold-release bounded database work", () => {
     const result = await runHoldReleaseSweep(store, { now: () => now, budgetMs: 10 });
 
     expect(result.held).toEqual([{ taskId: "WAIT", reason: "sweep-budget-exhausted" }]);
-    expect(store.recordRunAuditEvent).not.toHaveBeenCalled();
+    /*
+    FNXC:HoldReleasePostLoopBound 2026-11-30-14:20 (RUFU-1207 Step 3):
+    The subject of this case is the PARITY row, and the assertion now names it. It used to be "the audit seam
+    was never touched", which was only ever true while the sweep wrote no other audit row; RUFU-1207 gave
+    every pass a durable accounting row (`scheduler:hold-release-pass`) that travels through the very same
+    `recordRunAuditEvent` seam, so the seam fires on every pass by design. Naming the mutation type keeps the
+    claim the case was always making — an edge the deadline cut before evaluation produces no parity diff.
+    */
+    expect(
+      (store.recordRunAuditEvent as ReturnType<typeof vi.fn>).mock.calls.filter(
+        ([row]) => (row as { mutationType?: string }).mutationType === "merge:dependency-parity-diff",
+      ),
+    ).toEqual([]);
   });
 
   it("clears a failed sweep's project guard before the next invocation", async () => {

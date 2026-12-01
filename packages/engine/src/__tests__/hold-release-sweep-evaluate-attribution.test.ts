@@ -469,8 +469,15 @@ describe("hold-release sweep evaluate attribution (RUFU-209)", () => {
     const printed = summaries(lines);
     expect(printed).toHaveLength(1);
     expect(printed[0]!).toContain("budget-truncated unevaluated=0");
+    /*
+    FNXC:HoldReleasePostLoopBound 2026-11-30-14:41 (RUFU-1207 Step 2):
+    The five post-loop buckets are named here too, and they read 0 ms on a preamble-truncated pass because
+    that pass returns before the post-loop budget exists. A name that only ever appears when it cost
+    something is how a phase that stopped delivering stays invisible: the zero is what proves the phase was
+    reached by the print and not by the work.
+    */
     expect(printed[0]!).toContain(
-      "(candidate-filter=0ms, armed-read=0ms, order-build=0ms, release-config=0ms, dependency=0ms, readiness=0ms, issue-release=0ms, prompt=0ms, unplanned=0ms, workitem=0ms, handoff=0ms, slot=0ms, announce=0ms, unattributed=0ms)",
+      "(candidate-filter=0ms, armed-read=0ms, order-build=0ms, release-config=0ms, dependency=0ms, readiness=0ms, issue-release=0ms, prompt=0ms, unplanned=0ms, workitem=0ms, handoff=0ms, slot=0ms, post-loop-starved=0ms, post-loop-badges=0ms, post-loop-resolved=0ms, post-loop-wait-lines=0ms, post-loop-publish=0ms, unattributed=0ms)",
     );
     expect(printed[0]!).toContain("reads(settings=1");
     expect(board.fsPromptReads()).toBe(0);

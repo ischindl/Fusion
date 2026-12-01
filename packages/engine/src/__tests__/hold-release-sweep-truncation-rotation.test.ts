@@ -410,15 +410,23 @@ describe("hold-release sweep truncation rotation (RUFU-698)", () => {
     expect(heldOrder(second)).toEqual(["ARM-001"]);
 
     /*
-    A full pass evaluates every one of the 400 exactly once — the partitions never overlap. The head is
-    ARM-000 (deferred again by pass 2, and queue-first), while ARM-001 — the card pass 2 actually spent its
-    evaluation on — has LEFT the armed tail: the rotation advances by real progress, not by a fixed step.
+    A full pass evaluates every one of the 400 exactly once — the partitions never overlap. ARM-001 — the
+    card pass 2 actually spent its evaluation on — has LEFT the armed tail: the rotation advances by real
+    progress, not by a fixed step.
+
+    FNXC:HoldReleaseFairnessOrder 2026-11-30-20:10 (RUFU-1207 AC3): the head of this pass is a card that has
+    gone unevaluated LONGEST, not the card with the smallest id. Pass 1 evaluated and refused ARM-000; pass 2
+    died inside ARM-001's arm, which left ARM-000 in the tail's `rest` half — behind ARM-002…ARM-200, the
+    cards neither pass ever reached. Ordering the front by the recorded tail's arrival order therefore leads
+    on ARM-002, which has stood two whole passes untouched, ahead of ARM-000, which already had its turn in
+    pass 1. The replaced expectation (`ARM-000` first) was board order asserting itself over the fairness
+    record: the same displacement RUFU-1064's re-queue rule exists to prevent, one partition over.
     */
     const third = await runHoldReleaseSweep(storeWith(tasks, clock, { armed: armedIds }), deps);
     expect(third.budgetTruncated).toBeUndefined();
     expect(heldOrder(third)).toHaveLength(400);
     expect(new Set(heldOrder(third)).size).toBe(400);
-    expect(heldOrder(third).slice(0, 2)).toEqual(["ARM-000", "ARM-002"]);
+    expect(heldOrder(third).slice(0, 2)).toEqual(["ARM-002", "ARM-003"]);
   });
 
   /*

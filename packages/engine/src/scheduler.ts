@@ -60,7 +60,7 @@ import { resolveProjectColumnsForRoles, resolveWorkflowIrForTask, resolveWorkflo
 import type { WorkflowIr, WorkflowIrV2, WorkflowSelectionCache } from "@fusion/core";
 import type { ColumnRoleTraitFlags } from "@fusion/core";
 
-import { checkAndRecordUnplannedExecutionBlock, runHoldReleaseSweep, isUnplannedForExecution, type SlotReservation, type HoldReleasePass, refuseReservation } from "./execution/hold-release.js";
+import { checkAndRecordUnplannedExecutionBlock, runHoldReleaseSweep, isUnplannedForExecution, SWEEP_READ_FIELDS, type SlotReservation, type HoldReleasePass, refuseReservation } from "./execution/hold-release.js";
 import { evaluateParkedAgentTaskLink } from "./agents/task-agent-sync.js";
 import { decideMissionSymbolAdmission, resolveMissionFeatureForTask } from "./missions/mission-symbol-admission.js";
 import { computeRecoveryDecision, formatDelay, MAX_RECOVERY_RETRIES } from "./healing/recovery-policy.js";
@@ -80,6 +80,63 @@ function logTaskRouting(taskId: string, node: EffectiveNode): void {
     return;
   }
   schedulerLog.log(message);
+}
+
+/*
+FNXC:SchedulerBoardReadShape 2026-11-30-14:22 (RUFU-1207 Step 4):
+The scheduler's board read, stated ONCE. Two things happened because it was spelled inline at each call
+site, and both cost a full board read:
+
+1. **A duplicate read survived a fork re-base.** `f2db502381` (the `refactor/ruku-940-patchnode`
+   re-base merge) resolved the post-sweep re-read by keeping BOTH parents' lines — each parent had exactly
+   two `listTasks` calls in `schedule()` (the tick's read and the post-sweep re-read); the merge produced
+   three, with the two adjacent ones at the same site and identical option objects. The first result was
+   overwritten unread, so every tick paid for a whole extra board read of ~2 600 rows. Measured on the
+   board this card starves: the tick performed 4 board reads where its own history performed 2.
+2. **The shape could drift between the two sites.** RUFU-615's field audit (no `log` column, no
+   projections, no derivation) is the whole reason the tick read costs what it costs; two hand-copied
+   literals are two chances for one site to lose `excludeLog` and silently re-attach a projection that the
+   audit above proves nothing here consumes.
+
+A factory, not a shared object: `listTasks` treats its options as caller-owned, and a mutable module
+constant would let one call's edit become another call's read shape.
+
+FNXC:HoldReleaseSingleBoardRead 2026-11-30-16:40 (RUFU-1207 Step 4 / AC4):
+The shape is now the SWEEP's declared field set, and the tick hands those rows to the sweep, so one pass
+reads the board ONCE. RUFU-1207's H2 measured the cost of not doing this: on the saturated host the tick
+read 984 rows in `slim` shape and `runHoldReleaseSweep` immediately read the same 984 rows again in
+`SWEEP_READ_FIELDS`, and that second read was the whole 8.8-18.9 s `prefetch` — `expired()` was already
+true at the loop's entry, so the pass printed `scanned=0, released=0` having spent its entire budget on a
+read it had already paid for one line earlier.
+
+Why `slim: true` left and `fields: SWEEP_READ_FIELDS` arrived, and why that direction is the safe one:
+`slim` re-derives `steps` from each card's `PROMPT.md` (`finalizeSlimListTask`), so slim rows carry a
+`steps` value the release decisions have never been computed from. The sweep's veto on `slim` is a veto
+on that SHAPE, so the collapse goes the other way: the tick takes the sweep's declared read, which is a
+strict SUBSET of a wide row. What the tick gives up is the three wide fields its declared read drops
+(`summary`, `comments` + `steeringComments`, `attachments`) and the `steps` re-derivation.
+
+The finite consumer audit that made that admissible (the tick's `tasks` value has exactly five readers,
+and `TaskListReadField` is a closed union, so this is a checklist and not a guess):
+- `recoverIdleSemaphoreLeak` -> `recoverIdleSemaphoreLeakCandidate` -> `persistedTopLevelAgentSlots`:
+  lane, status and pause fields only. No declarable field.
+- `renewActiveMissionSymbolLocks`: `id`, `column`, `declaredSymbols`, `missionId`, `sliceId`. Narrow.
+- `runHoldReleaseSweepPass` -> `runHoldReleaseSweep`: the declared union itself.
+- `revalidateFileScopeLeaseReleases`: `fileScopeLeaseRelease` (not a declarable member, always selected).
+- `emitHighOverlapFanoutWarnings` -> `computeBlockerFanoutMap`: `id`, `column`, `blockedBy`,
+  `dependencies`. Narrow.
+Across those five, the only declarable members read anywhere are `workflowStepResults` and
+`sourceMetadata`, and both are IN `SWEEP_READ_FIELDS`. So the union of "what the release decisions need"
+and "what the tick's other consumers need" is exactly the set below - no consumer is one `undefined`
+away, and `scheduler-board-read-shape.test.ts` proves the identity rather than resting on this list.
+
+`startupMemo: false` and `derive: false` are unchanged and stay load-bearing: this read gates
+todo->in-progress graduation, so it must not act on a snapshot an out-of-process writer invalidated, and
+nothing here consumes a derived board signal. The declared field set is part of the read-shape and memo
+key (`normalizeTaskListReadFields`), so a different declaration can never be served this shape's rows.
+*/
+function schedulerBoardRead(): Parameters<TaskStore["listTasks"]>[0] {
+  return { includeArchived: false, startupMemo: false, derive: false, excludeLog: true, fields: SWEEP_READ_FIELDS };
 }
 
 function shouldRunWorkflowColumnScheduler(_settings: Settings): boolean {
@@ -2776,7 +2833,7 @@ export class Scheduler {
       /* FNXC:TaskLogProjections 2026-10-10-20:15 (RUFU-615): the field audit above is the whole
          justification — none of the ten listed fields is `log`, so the dispatch sweep stops selecting
          it. Measured 372 ms → 206 ms median on a 2 417-row board. */
-      let tasks = await this.store.listTasks({ slim: true, includeArchived: false, startupMemo: false, derive: false, excludeLog: true });
+      let tasks = await this.store.listTasks(schedulerBoardRead());
       let settings = await this.store.getSettings();
       this.idleSemaphoreLeakCandidateSince = recoverIdleSemaphoreLeak(
         this.options.semaphore,
@@ -2861,8 +2918,7 @@ export class Scheduler {
         this.schedulingPhase = "post-sweep-reread";
         // FNXC:TaskLogProjections 2026-10-10-20:15 (RUFU-615): the post-sweep re-read keeps the SAME
         // read shape as the pass above, so the two comparisons see the same fields.
-        tasks = await this.store.listTasks({ slim: true, includeArchived: false, startupMemo: false, derive: false, excludeLog: true });
-        tasks = await this.store.listTasks({ slim: true, includeArchived: false, startupMemo: false, derive: false, excludeLog: true });
+        tasks = await this.store.listTasks(schedulerBoardRead());
         tasks = await revalidateFileScopeLeaseReleases(this.store, tasks);
         settings = await this.store.getSettings();
         await this.emitHighOverlapFanoutWarnings(tasks);
@@ -3557,6 +3613,19 @@ export class Scheduler {
       const result = await runHoldReleaseSweep(this.store, {
         // FNXC:CapacitySlotCost 2026-10-29-12:02 (RUFU-698 Step 2): real clock in production; see `SchedulerOptions.holdReleaseClock`.
         now: this.options.holdReleaseClock ?? (() => Date.now()),
+        /*
+        FNXC:HoldReleaseSingleBoardRead 2026-11-30-16:45 (RUFU-1207 Step 4 / AC4):
+        Hand the sweep the board this tick already read, in the shape it reads. This is the collapse:
+        before it, one tick read all ~2 600 rows twice - once here in the tick's shape and once inside
+        `runHoldReleaseSweep` in `SWEEP_READ_FIELDS` - and the second read was the measured 8.8-18.9 s
+        `prefetch` that spent the sweep's whole budget before its first card. The shapes agree because
+        `schedulerBoardRead()` selects `SWEEP_READ_FIELDS`; the rows are the same object, so the pass's
+        candidate pool, its capacity occupancy counts and its dependency snapshot cannot disagree with
+        each other the way two separate reads could. `hold-release-sweep-supplied-board.pg.test.ts`
+        proves the release vector is byte-identical to the self-read path on a real store, and the sweep
+        issues zero `listTasks` calls on this path (`boardReadCount: 0` on its own audit row).
+        */
+        tasks,
         selectionCache,
         /*
         FNXC:WorkflowIrHoist 2026-11-08-05:57 (RUFU-871):

@@ -2306,7 +2306,30 @@ export type DatabaseMutationType =
   duplicate call is intake hygiene, not a delivery-pipeline step), documented as prose in
   `docs/run-audit.md`.
   */
-  | "task:duplicate-closed";
+  | "task:duplicate-closed"
+  /*
+  FNXC:HoldReleasePassAudit 2026-11-30-13:41 (RUFU-1207 Step 2):
+  ONE durable row per notable hold-release pass, because every number that decides whether a card leaves
+  `todo` lived only in the process journal. Measured shape this exists to make readable without journalctl
+  (proj_9326d74a133b421a, 2026-11-25T01:47:54 CET): `evaluate 1536439ms over 984 tasks
+  (…, unattributed=1536439ms), fairness-queue=31, fairness-advanced=0, starved-armed=389, released=0,
+  budget-truncated unevaluated=984` — a pass 150x its budget that moved nobody and left no row.
+  Metadata is ids/counts/fixed enums only: { prefetchMs, irResolveMs, evaluateMs, phaseMs (closed bucket
+  names to ms), unattributedMs, budgetMs, budgetOverrunMs, budgetTruncated, unevaluatedCount, scannedCount,
+  heldCandidateCount, armedFirstCount, rotatedDeferredCount, fairnessQueueCount, fairnessAdvancedCount,
+  fairnessDroppedCount, starvedArmedCount, neverEvaluatedAnnouncedCount, neverEvaluatedResolvedCount,
+  releasedCount, heldCount, boardReadCount, postLoopAllowanceMs, postLoopMs, postLoopWriteCount,
+  postLoopWithheldCount, postLoopWithheldByPhase (closed phase names to counts) }. No card id, no reason
+  prose, no path: which card starved is the History line's job, this row answers which PHASE cost what.
+  `target` is the project id and `task_id` stays NULL — a pass spans the whole board, so naming one card
+  would be a false claim about which one it starved. Emitted only for a pass that truncated or overran its
+  budget, deduped per (project, bucket) over the shared core wedge window (RUFU-318/RUFU-898 shape);
+  an ordinary pass writes nothing. Emitted through the FN-9175 bounded seam, so telemetry can neither
+  delay nor alter a release. Deliberately OUTSIDE the curated delivery-pipeline catalogue (the release
+  sweep is a scheduler control loop, not a delivery-pipeline step), documented as prose in
+  `docs/run-audit.md`.
+  */
+  | "scheduler:hold-release-pass";
 
 // ── Filesystem mutation types ─────────────────────────────────────────────────
 

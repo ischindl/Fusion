@@ -131,6 +131,9 @@ const WORKFLOW_BY_TASK: Record<string, string> = {
   "GATE-1": "custom:gate",
   "PAUSED-1": "custom:capacity",
   "BACKOFF-1": "custom:capacity",
+  // RUFU-1207 AC4: the steps-re-derivation card shares REL-1's capacity pool, so it lands on a
+  // deterministic `downstream-full` in every shape rather than falling back to a default workflow.
+  "SLIM-1": "custom:capacity",
 };
 
 /** Planned cards get a PROMPT.md that is not a seed prompt; seed cards get the bootstrap text. */
@@ -142,6 +145,9 @@ interface SeedCard {
   createdAt: string;
   /** Written to PROMPT.md; a seed card is unplanned (FN-245) and must be refused. */
   seed?: boolean;
+  /** PROMPT.md carries `### Step N:` headings while the persisted `steps` stays empty: the
+   *  `finalizeSlimListTask` delta RUFU-1207 AC4 has to be able to SEE. */
+  stepsInPrompt?: boolean;
   paused?: boolean;
   userPaused?: boolean;
   nextRecoveryAt?: string;
@@ -217,8 +223,45 @@ function seedTask(card: SeedCard): Task {
  * it derives the board badges, ships the `log` payload, and hydrates the selection cache from inside
  * the list call (reporting one batched read on the tally). `converted` mimics the shipped core for
  * `{ derive: false, excludeLog: true }`: no derived own-properties, `log: []`, zero hydration.
+ *
+ * FNXC:HoldReleaseSingleBoardRead 2026-11-30-16:55 (RUFU-1207 Step 4 / AC4):
+ * Two more shapes, because RUFU-1207's AC4 asks a question the two above cannot: it asks whether
+ * HANDING the sweep a row set (instead of letting it read its own) moves a release decision, and the
+ * only row sets in play are the scheduler tick's `slim` one and the sweep's own DECLARED one. The old
+ * two modes varied `derive` and `log` only, so they were inert to exactly the delta that matters:
+ * - `slim` models what `finalizeSlimListTask` (`packages/core/src/task-store/reads.ts`) actually does
+ *   today: for a card whose PERSISTED `steps` is empty it re-parses that card's `PROMPT.md` and ships
+ *   the parsed steps, and every wide column ships because a `slim` read declares nothing.
+ * - `declared` models the sweep's own read: a strict SUBSET (the wide columns `SWEEP_READ_FIELDS`
+ *   drops are absent) and NO steps re-derivation, because that read is not `slim`.
+ * `dropFields` exists only to build the deliberate WRONG shape the witness needs: a probe that cannot
+ * make a release vector differ has not measured anything.
  */
-async function makeBoardStore(board: SeedCard[], shape: "baseline" | "converted") {
+type BoardShape = "baseline" | "converted" | "slim" | "declared";
+
+/** The wide payload a card CAN carry and a declared read omits; seeded so the subset direction is real. */
+const OMITTED_WIDE_PAYLOAD = {
+  summary: "a summary no release decision reads",
+  comments: [{ id: "c-1", body: "a comment" }],
+  steeringComments: [{ id: "s-1", body: "a steering comment" }],
+  attachments: [{ path: "attachments/notes.txt" }],
+} as const;
+
+/** `### Step N:` headings a `slim` read recovers from PROMPT.md for a card with persisted steps empty. */
+const SLIM_RECOVERED_STEPS = [
+  { title: "Preflight", status: "pending" as const },
+  { title: "Implementation", status: "pending" as const },
+];
+
+async function makeBoardStore(
+  board: SeedCard[],
+  shape: BoardShape,
+  // Named `storeOptions`, NOT `options`: the `listTasks` mock below takes a parameter called `options`
+  // and shadowed it, so `options.dropFields` silently read the LIST call's options and was always
+  // undefined - the declared shape could never be made wrong, and a witness built on that fake fails for
+  // the wrong reason forever. The rename is the fix.
+  storeOptions: { dropFields?: readonly string[] } = {},
+) {
   const root = await mkdtemp(join(tmpdir(), "fusion-rufu-202-read-shape-"));
   roots.push(root);
   const tasksDir = join(root, "tasks");
@@ -231,7 +274,11 @@ async function makeBoardStore(board: SeedCard[], shape: "baseline" | "converted"
       getPromptPath(tasksDir, card.id),
       seed
         ? buildBootstrapPrompt(seed.id, seed.title, seed.description)
-        : PLANNED_PROMPT,
+        : card.stepsInPrompt
+          // A planned card whose PROMPT.md carries parseable steps: the ONLY shape in which `slim`
+          // and a declared read disagree about `steps`, so the fixture that proves AC4 needs it.
+          ? "# Planned\n\n## Mission\nImplement the approved work.\n\n### Step 0: Preflight\n\n- [ ] Read the spec\n\n### Step 1: Implementation\n\n- [ ] Ship it\n"
+          : PLANNED_PROMPT,
       "utf8",
     );
   }
@@ -259,9 +306,36 @@ async function makeBoardStore(board: SeedCard[], shape: "baseline" | "converted"
         timedExecutionMs: 0,
       } as Task));
     }
+    if (shape === "slim" || shape === "declared") {
+      // Both are derive-off / excludeLog reads: no derived own-properties, no list-side hydration, and
+      // the selection tally is the sweep's own batch rather than one bought inside the list call.
+      const wide = tasks.map((task) => ({ ...task, ...OMITTED_WIDE_PAYLOAD, log: [] }) as Task);
+      return wide.map((row0) => {
+        if (shape === "slim") {
+          // `finalizeSlimListTask`: persisted steps empty + steps declared + slim -> re-parse PROMPT.md.
+          const card = board.find((item) => item.id === (row0 as Task).id);
+          if (card?.stepsInPrompt && (row0 as Task).steps.length === 0) {
+            return { ...row0, steps: SLIM_RECOVERED_STEPS } as Task;
+          }
+          return row0 as Task;
+        }
+        // `declared`: the strict-subset direction, minus any field the caller asks to drop. A declared
+        // read never re-derives steps, so a `stepsInPrompt` card keeps its empty persisted value here.
+        const row = { ...row0 } as Record<string, unknown>;
+        for (const field of [
+          "summary",
+          "comments",
+          "steeringComments",
+          "attachments",
+          ...(storeOptions.dropFields ?? []),
+        ]) {
+          delete row[field];
+        }
+        return row as unknown as Task;
+      });
+    }
     return tasks.map((task) => ({ ...task, log: [] } as Task));
   });
-
   const store = {
     getWorkflowSettingsProjectId: () => "project-rufu-202",
     getRootDir: () => root,
@@ -297,8 +371,13 @@ async function makeBoardStore(board: SeedCard[], shape: "baseline" | "converted"
   return { store, listTasks };
 }
 
-async function sweepBoard(board: SeedCard[], shape: "baseline" | "converted", deps = {}) {
-  const { store, listTasks } = await makeBoardStore(board, shape);
+async function sweepBoard(
+  board: SeedCard[],
+  shape: BoardShape,
+  deps: Record<string, unknown> = {},
+  storeOptions: { dropFields?: readonly string[] } = {},
+) {
+  const { store, listTasks } = await makeBoardStore(board, shape, storeOptions);
   const result = await runHoldReleaseSweep(store, { now: () => Date.parse("2026-06-01T00:00:00.000Z"), ...deps });
   return { store, listTasks, result };
 }
@@ -410,5 +489,100 @@ describe("hold-release sweep read shape (RUFU-202)", () => {
     expect(baseline.result.released).toEqual([]);
     expect(converted.result.released).toEqual([]);
     expect(sortVector(converted.result)).toEqual(sortVector(baseline.result));
+  });
+});
+
+/*
+FNXC:HoldReleaseSingleBoardRead 2026-11-30-17:05 (RUFU-1207 Step 4 / AC4):
+AC4 asks whether a pass that is HANDED its board decides the same as a pass that READS it. Two traps
+make that easy to assert falsely, and both are handled here rather than in prose:
+
+1. A probe that cannot see the delta proves nothing. The two pre-existing modes vary `derive` and
+   `log`, and neither is what `slim` and a declared read disagree about. So the first case below is not
+   an identity claim at all: it asserts that the `slim` and `declared` row sets DIFFER on the fields
+   the sweep reads. An identity proof built on two identical fakes would be vacuous, which is the
+   specific defect this card's AC4 names.
+2. A witness that cannot fail is the same trap from the other side. The last case hands the sweep a
+   deliberately WRONG shape - the declared set minus `workflowStepResults` - and asserts the release
+   vector MOVES. If that assertion ever stops failing, this file has lost the ability to see a shape
+   difference and the identity case above has stopped meaning anything.
+*/
+describe("hold-release sweep supplied-board identity (RUFU-1207 AC4)", () => {
+  /** Every decision branch from BOARD, plus the steps-re-derivation card AC4's delta needs. */
+  const SHAPE_BOARD: SeedCard[] = [
+    ...BOARD,
+    { id: "SLIM-1", column: "hold", createdAt: "2026-01-01T00:00:12.000Z", stepsInPrompt: true },
+  ];
+
+  /** The rows one shape would hand the sweep, read the way that shape reads. */
+  async function rowsFor(shape: BoardShape, storeOptions: { dropFields?: readonly string[] } = {}): Promise<Task[]> {
+    const { store } = await makeBoardStore(SHAPE_BOARD, shape, storeOptions);
+    return (store.listTasks as (options?: unknown) => Promise<Task[]>)({ derive: false, excludeLog: true });
+  }
+
+  it("makes the slim and declared row sets differ on the fields the sweep reads (the probe is not inert)", async () => {
+    const slimRows = await rowsFor("slim");
+    const declaredRows = await rowsFor("declared");
+
+    const slimCard = slimRows.find((row) => row.id === "SLIM-1")!;
+    const declaredCard = declaredRows.find((row) => row.id === "SLIM-1")!;
+    // The `finalizeSlimListTask` delta: slim re-derives steps from PROMPT.md, a declared read does not.
+    expect(slimCard.steps.length).toBeGreaterThan(0);
+    expect(declaredCard.steps).toEqual([]);
+    // The strict-subset direction: the wide columns a declared read omits really are absent there.
+    expect(declaredCard.summary).toBeUndefined();
+    expect(declaredCard.attachments).toBeUndefined();
+    expect((declaredCard as unknown as Record<string, unknown>).comments).toBeUndefined();
+    // The delta is FIELD-LEVEL and nothing else: same cards, same order, and every field the release
+    // decisions actually read survives in both shapes. That is what makes the identity claim below
+    // non-vacuous - the two row sets are provably DIFFERENT where the decisions do not look, and
+    // provably the SAME where they do.
+    expect(slimRows.map((row) => row.id)).toEqual(declaredRows.map((row) => row.id));
+    for (const row of declaredRows) {
+      expect(typeof row.description).toBe("string");
+      expect(row.column).toBeDefined();
+    }
+  });
+
+  it("hands the sweep rows and reads the board zero times, deciding identically", async () => {
+    const selfRead = await sweepBoard(SHAPE_BOARD, "declared");
+    const boardRows = await rowsFor("declared");
+    const supplied = await sweepBoard(SHAPE_BOARD, "declared", { tasks: boardRows });
+
+    // The collapse AC4 claims: a pass handed its board issues no board read of its own at all.
+    expect(supplied.listTasks).not.toHaveBeenCalled();
+    expect(selfRead.listTasks).toHaveBeenCalledTimes(1);
+    // Byte-identical decision vector, including the FN-245 seed canary and the plan-gate canary.
+    expect(sortVector(supplied.result)).toEqual(sortVector(selfRead.result));
+    expect(JSON.stringify(sortVector(supplied.result))).toBe(JSON.stringify(sortVector(selfRead.result)));
+    expect(sortVector(supplied.result).held).toContainEqual({
+      taskId: "SEED-1",
+      reason: "awaiting-planning:seed-prompt",
+    });
+    expect(sortVector(supplied.result).held).toContainEqual({
+      taskId: "GATE-1",
+      reason: "awaiting-planning:plan-review-pending",
+    });
+  });
+
+  it("MOVES the release vector when the supplied shape drops a field the decisions read (witness)", async () => {
+    // The deliberately wrong shape: a row set that drops `description`. The FN-245 refusal compares the
+    // card's PROMPT.md against the bootstrap prompt REBUILT from id + title + description, so a supplied
+    // row without `description` makes a seed card read as already planned and RELEASE it. If this case
+    // ever passes with an unchanged vector, this file can no longer see a shape difference and the
+    // identity case above has silently become vacuous - which is the failure mode AC4 warns about.
+    const wrongRows = await rowsFor("declared", { dropFields: ["description"] });
+    const supplied = await sweepBoard(SHAPE_BOARD, "declared", { tasks: wrongRows });
+    const rightVector = sortVector((await sweepBoard(SHAPE_BOARD, "declared")).result);
+
+    // The guard that this file can still SEE a shape difference at all: the wrong rows really are wrong.
+    expect(wrongRows.every((row) => row.description === undefined)).toBe(true);
+    expect(sortVector(supplied.result)).not.toEqual(rightVector);
+    expect(sortVector(supplied.result).released).toContain("SEED-1");
+    expect(rightVector.released).not.toContain("SEED-1");
+    expect(sortVector(rightVector).held).toContainEqual({
+      taskId: "SEED-1",
+      reason: "awaiting-planning:seed-prompt",
+    });
   });
 });

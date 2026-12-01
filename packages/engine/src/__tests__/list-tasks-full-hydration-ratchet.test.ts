@@ -94,6 +94,34 @@ function listFiles(dir: string): string[] {
 }
 
 /**
+ * FNXC:BoardReadExcludeLog 2026-12-01-23:12 (RUFU-1207):
+ * A call may name a read-shape factory instead of writing the options object inline. RUFU-1207 collapsed
+ * the scheduler tick's dispatch sweep and its post-sweep re-read onto `schedulerBoardRead()`, so a textual
+ * search for `excludeLog` inside the argument expression no longer sees the switch — the shape moved one
+ * level up, and a scan that cannot follow it charges a bounded read to the full-hydration ledger.
+ * Resolve a bare `name()` argument to the literal that function returns in the SAME file. Anything this
+ * cannot resolve stays counted: a read the scan cannot bound is charged, never waved through.
+ */
+function resolveReadFactory(code: string, args: string): string | null {
+  const call = /^([A-Za-z_$][\w$]*)\(\)$/.exec(args);
+  if (!call) return null;
+  const decl = new RegExp(`function ${call[1]}\\s*\\(`).exec(code);
+  if (!decl) return null;
+  const returned = code.indexOf("return", decl.index + decl[0].length);
+  const open = returned === -1 ? -1 : code.indexOf("{", returned);
+  if (open === -1) return null;
+  let depth = 0;
+  for (let i = open; i < code.length; i += 1) {
+    if (code[i] === "{") depth += 1;
+    else if (code[i] === "}") {
+      depth -= 1;
+      if (depth === 0) return code.slice(open + 1, i);
+    }
+  }
+  return null;
+}
+
+/**
  * A call site is "full" when its argument expression asks for neither `slim: true` nor `excludeLog`.
  * Calls with no argument object at all are full too - the shared loader's default is the expensive shape.
  */
@@ -112,7 +140,8 @@ export function fullHydrationSites(source: string): Array<{ line: number; args: 
       end++;
     }
     const args = code.slice(i, end - 1);
-    if (args.includes("slim: true") || args.includes("excludeLog")) continue;
+    const effectiveArgs = resolveReadFactory(code, args.trim()) ?? args;
+    if (effectiveArgs.includes("slim: true") || effectiveArgs.includes("excludeLog")) continue;
     sites.push({ line: code.slice(0, match.index).split("\n").length, args: args.trim().slice(0, 60) });
   }
   return sites;
