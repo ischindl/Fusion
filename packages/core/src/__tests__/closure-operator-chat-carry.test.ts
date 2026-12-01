@@ -1,6 +1,8 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   OPERATOR_CHAT_CARRY_MAX_AGE_MS,
+  liveTaskTailLikePattern,
   numericIdTail,
   proveOperatorChatCarry,
   type OperatorChatCarryMessage,
@@ -131,5 +133,51 @@ describe("proveOperatorChatCarry", () => {
       .toEqual({ resolved: false, code: "message-not-found" });
     expect(proveOperatorChatCarry({ ...base, message: message(), session: null, liveTasksCarryingTail: 1 }))
       .toEqual({ resolved: false, code: "session-not-found" });
+  });
+});
+
+
+/*
+FNXC:OutsideWorkflowClosure 2026-12-01-17:48 (RUFU-1270):
+The count query, not the classifier, is what this block pins. Shipped code asked
+`LIKE '-1300'` — a pattern with no wildcard is an equality test on an id that IS `-1300`, so it matched no
+`RUFU-1300` row, the count came back 0, and the bare-tail arm refused the operator's own sentence
+(`ako CEO zavri 1300`, msg-a9c46d5f) as `tail-ambiguous` while every classifier test stayed green on an
+injected `liveTasksCarryingTail: 1`. A seam handed a fact as an argument cannot fail on the code meant to
+produce that fact, so the pin reaches the pattern itself and the call site that must use it.
+
+PostgreSQL would be the honest place to prove LIKE semantics, and it was attempted here: the pg lane for
+this file skips in this sandbox (the local test server on 127.0.0.1:55599 refuses the credential this
+session holds, and chasing its generated password is exactly the containment RUFU-1142 exists for). What
+ships is therefore the strongest claim available WITHOUT a database, and it is a claim about the pattern,
+not about the engine's matching.
+*/
+describe("liveTaskTailLikePattern — the count that decides the bare-tail arm", () => {
+  it("is a wildcard pattern, because an id-anchored equality can never match a prefixed task id", () => {
+    expect(liveTaskTailLikePattern("1300")).toBe("%-1300");
+    expect((liveTaskTailLikePattern("1300") ?? "").startsWith("%")).toBe(true);
+  });
+
+  it("carries no LIKE metacharacter, so a tail can never widen its own ambiguity count", () => {
+    // `%` and `_` are wildcards in LIKE; a tail that smuggles one could match unrelated ids.
+    expect(liveTaskTailLikePattern("13_00%")).toBe("%-1300");
+    expect(liveTaskTailLikePattern("1300; drop")).toBe("%-1300");
+  });
+
+  it("refuses to build a pattern for a tail with no digits", () => {
+    expect(liveTaskTailLikePattern("abc")).toBeNull();
+    expect(liveTaskTailLikePattern("")).toBeNull();
+  });
+
+  it("is the only way the count query may name the task id column", () => {
+    /*
+    Code-construct guard, not a prose assertion: the defect was a literal built at the call site, and a
+    future edit that re-inlines `-${tail}` restores a dead arm that no test can see.
+    */
+    const src = readFileSync(new URL("../tasks/operator-chat-carry.ts", import.meta.url), "utf-8");
+    const countFn = src.slice(src.indexOf("async function countLiveTasksCarryingTail"));
+    expect(countFn.slice(0, 1200)).toContain("liveTaskTailLikePattern(tail)");
+    expect(countFn.slice(0, 1200)).not.toMatch(/like\(schema\.project\.tasks\.id,\s*`-/);
+    expect(countFn.slice(0, 1200)).toContain("like(schema.project.tasks.id, pattern)");
   });
 });

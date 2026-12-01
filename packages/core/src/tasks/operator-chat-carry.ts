@@ -183,13 +183,37 @@ export function proveOperatorChatCarry(input: OperatorChatCarryProofInput): Oper
   return { resolved: true, via: "operator-chat-message", sessionId: message.sessionId, messageId: message.id, namedBy: "unique-numeric-tail" };
 }
 
+/*
+FNXC:OutsideWorkflowClosure 2026-12-01-17:48 (RUFU-1270):
+The LIKE pattern lives here, alone, because shipping it inline made the tail arm DEAD and every test stayed
+GREEN. `LIKE '-1300'` carries no wildcard, so it is an equality test on a task whose id IS `-1300` and it
+never matches `RUFU-1300`; the count answered 0, `liveTasksCarryingTail !== 1` held, and the arm refused the
+very population it exists to carry — the operator's real sentence ("ako CEO zavri 1300") was rejected as
+`tail-ambiguous` by a query that had counted nothing.
+
+Every classifier test passed because each one INJECTED `liveTasksCarryingTail: 1` — the number the query was
+supposed to produce. A seam that accepts a fact as an argument cannot fail on the code that computes that
+fact; this helper is the part that is worth pinning.
+
+Digits only, so no `LIKE` metacharacter (`%`, `_`) can enter from a tail: an id tail is `\d+` by construction
+(`numericIdTail`), and a tail with no digits has nothing to be ambiguous about and gets no pattern.
+*/
+export function liveTaskTailLikePattern(tail: string): string | null {
+  const digits = tail.replace(/\D/g, "");
+  return digits ? `%-${digits}` : null;
+}
+
 /** Live (not soft-deleted) tasks whose id ends with `-${tail}` — the ambiguity the tail arm must disprove. */
 async function countLiveTasksCarryingTail(asyncLayer: AsyncDataLayer, tail: string): Promise<number> {
+  const pattern = liveTaskTailLikePattern(tail);
+  /* No pattern is not "no matches": returning 0 here would read as "proved not unique" only by accident.
+     The arm refuses on any count other than 1, and 0 refuses, so the fail-closed direction is the safe one. */
+  if (!pattern) return 0;
   const rows = await asyncLayer.db
     .select({ count: count() })
     .from(schema.project.tasks)
     .where(and(
-      like(schema.project.tasks.id, `-${tail}`),
+      like(schema.project.tasks.id, pattern),
       taskProjectScope(asyncLayer),
       isNull(schema.project.tasks.deletedAt),
     ));
