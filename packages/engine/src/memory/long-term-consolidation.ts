@@ -508,11 +508,13 @@ export type LongTermMemoryMaintenanceOptions = {
    * (`MemoryBackupManager.cleanupOldBackups`) reachable only from `runMemoryBackupCommand`, so on a
    * default project — where `memoryBackupEnabled: false` means the scheduled backup is never even
    * created — every snapshot this sweep took survived forever. A snapshot producer owns its eviction,
-   * so the seam carries the cleanup companion next to the create it bounds. It is entered only after a
-   * snapshot actually succeeded, and it runs best-effort: a rejection here cannot reject a maintenance
-   * pass that already did its work. An injected `createBackup` with NO companion performs no eviction —
-   * the injection then owns both halves — which is why every pre-existing single-field injection stays
-   * valid.
+   * so the seam carries the cleanup companion next to the create it bounds. RUFU-1301 widened when it is
+   * entered — every sweep now enforces retention, not only a sweep whose snapshot succeeded, because a
+   * project that stopped rewriting had stopped reclaiming and froze at 31 snapshots against a retention of
+   * 14 — and it is unchanged here: an injected `createBackup` with NO companion still performs no eviction,
+   * because the injection then owns both halves, which is why every pre-existing single-field injection
+   * stays valid. It runs best-effort: a rejection here cannot reject a maintenance pass that already did
+   * its work.
    */
   cleanupOldBackups?: () => Promise<number>;
   /** Settings used to resolve the operator's backup dir/retention/scope. */
@@ -544,6 +546,13 @@ export type LongTermMemoryMaintenanceResult = {
   rewritten: number;
   skippedTooLarge: number;
   failures: number;
+  /**
+   * Snapshot trees this sweep removed (over-retention snapshots plus abandoned staging trees). Added by
+   * RUFU-1301 because retention that reports nothing is indistinguishable from retention that never ran.
+   * It carries no run-audit key: the `memory:*` metadata set is a locked closed set and this is a disk
+   * count a caller can log, not a finding an operator must be routed for.
+   */
+  snapshotsPruned: number;
   /**
    * Files this pass proved it cannot bring under budget (`collapseCanConverge: false` beside
    * `retirementCanConverge: false`). RUFU-965 added this: the audit row already carried the pair, but no
@@ -679,6 +688,34 @@ type PendingRewrite = {
  * narrowed `memoryBackupScope`, an uncovered target is reported as a `backup-scope` failure and left
  * untouched rather than written without its backup.
  */
+/*
+FNXC:MemorySnapshotRetention 2026-12-01-13:48 (RUFU-1301):
+How often a sweep that produced NO snapshot may still walk the snapshot directory. The floor exists
+because the maintenance tick is short (`maintenanceIntervalMs`, shipped default 300 000 = 5 min ⇒ 288
+passes/day) and the sweep is a `readdir` plus a `stat` per snapshot rather than a cheap read. Only the
+no-snapshot arm consults it: a pass that actually grew the directory evicts in that pass, which is the
+property RUFU-441 was landed to guarantee. State is process-volatile and keyed by project root (the same
+bounded-key shape as the other once-per-window registries here), so a restart costs one extra walk.
+*/
+export const MEMORY_SNAPSHOT_RETENTION_FLOOR_MS = 60 * 60_000;
+const snapshotRetentionLastRunAt = new Map<string, number>();
+
+/** True (and claims the slot) when this root has not had a no-snapshot retention sweep this floor. */
+function snapshotRetentionDue(rootDir: string, nowMs: number): boolean {
+  const prior = snapshotRetentionLastRunAt.get(rootDir);
+  if (prior !== undefined && nowMs - prior < MEMORY_SNAPSHOT_RETENTION_FLOOR_MS) return false;
+  snapshotRetentionLastRunAt.set(rootDir, nowMs);
+  return true;
+}
+
+/**
+ * Test seam: forgets the floor state so a test can observe both the due and the not-due arm without
+ * advancing a clock by an hour.
+ */
+export function resetSnapshotRetentionFloorForTests(): void {
+  snapshotRetentionLastRunAt.clear();
+}
+
 export async function runLongTermMemoryMaintenance(
   options: LongTermMemoryMaintenanceOptions,
 ): Promise<LongTermMemoryMaintenanceResult> {
@@ -691,6 +728,40 @@ export async function runLongTermMemoryMaintenance(
   const state = options.overBudgetAuditState ?? new Map<string, number>();
   const cooldownMs = options.cooldownMs ?? LONG_TERM_MEMORY_OVER_BUDGET_AUDIT_COOLDOWN_MS;
   const targets = options.targets ?? discoverLongTermMemoryTargets(options.rootDir);
+
+  /*
+  FNXC:MemorySnapshotRetention 2026-12-01-13:48 (RUFU-1301):
+  The snapshot producer owns its eviction on EVERY sweep, not only on a sweep that happened to write.
+  RUFU-441 paired eviction with a successful snapshot, which is right about the pass that grows the
+  directory and silent about the pass that does not: a project whose long-term files sit within budget
+  returned before the eviction below and so stopped reclaiming anything at exactly the moment it stopped
+  rewriting. Measured on one production project: **31 snapshots against `memoryBackupRetention: 14`**,
+  whose oldest survivor was dated the day its eviction last ran, with 0.50 GB of abandoned staging trees
+  beside it on a filesystem reporting 119 GB free. Retention that exists only while writes happen is not a
+  bound.
+
+  RUFU-441's two properties are kept, with one widening named where it happens:
+  - an injected `createBackup` with NO companion still evicts nothing — the injection owns both halves —
+    and a real manager is never *called* behind an injected seam (it is constructed, which does no I/O);
+  - the sweep stays best-effort: a rejecting seam neither rejects this pass nor changes its audit outcome.
+  */
+  const snapshotManager = createMemoryBackupManager(join(options.rootDir, ".fusion"), withEvictableRetention(options.settings));
+  const retentionSeam: (() => Promise<number>) | null = options.createBackup
+    ? (options.cleanupOldBackups ?? null)
+    : () => snapshotManager.cleanupOldBackups();
+
+  async function runSnapshotRetention(): Promise<void> {
+    if (!retentionSeam) return;
+    try {
+      const removed = await retentionSeam();
+      result.snapshotsPruned += removed;
+      if (removed > 0) {
+        options.log?.debug?.(`long-term memory snapshot retention: removed ${removed} snapshot(s).`);
+      }
+    } catch (error) {
+      options.log?.warn?.(`long-term memory snapshot retention sweep failed: ${describe(error)}`);
+    }
+  }
 
   const result: LongTermMemoryMaintenanceResult = {
     scanned: 0,
@@ -705,6 +776,7 @@ export async function runLongTermMemoryMaintenance(
     rewritten: 0,
     skippedTooLarge: 0,
     failures: 0,
+    snapshotsPruned: 0,
     nonConvergentFindings: [],
   };
 
@@ -876,20 +948,24 @@ export async function runLongTermMemoryMaintenance(
     }
   }
 
-  if (pending.length === 0) return result;
+  if (pending.length === 0) {
+    /*
+    FNXC:MemorySnapshotRetention 2026-12-01-13:48 (RUFU-1301):
+    This is the arm that used to freeze a snapshot directory forever. See the block above the seam for the
+    measured 31-against-14 state it produced; the floor is why this is not a directory walk every 5 min.
+    */
+    if (snapshotRetentionDue(options.rootDir, now())) await runSnapshotRetention();
+    return result;
+  }
 
   // No rewrite without a backup taken in this same sweep, after the planned bytes were read.
   // The manager instance is held, not discarded, because the same object owns the eviction below.
   let receipt: LongTermMemoryBackupReceipt | null = null;
-  let evictSnapshots: (() => Promise<number>) | null = null;
   try {
     if (options.createBackup) {
       receipt = await options.createBackup();
-      evictSnapshots = options.cleanupOldBackups ?? null;
     } else {
-      const manager = createMemoryBackupManager(join(options.rootDir, ".fusion"), withEvictableRetention(options.settings));
-      receipt = await manager.createBackup();
-      evictSnapshots = () => manager.cleanupOldBackups();
+      receipt = await snapshotManager.createBackup();
     }
   } catch (error) {
     options.log?.warn?.(`long-term memory maintenance skipped ${pending.length} rewrite(s): backup failed (${describe(error)})`);
@@ -910,6 +986,17 @@ export async function runLongTermMemoryMaintenance(
         },
       });
     }
+
+    /*
+    FNXC:MemorySnapshotRetention 2026-12-01-13:48 (RUFU-1301):
+    RUFU-441 reached eviction only on the path where a snapshot succeeded. A failed snapshot returns here,
+    and the pass then leaves the directory un-swept for as long as the failure lasts — which is the failure
+    mode that grows it fastest, because the rewrites stay pending and every retry pays another copy before
+    it fails. What a sweep would remove here is over-retention snapshots and abandoned staging trees; both
+    are exactly as stale after a failed copy as after a successful one, and a rule that keeps `retention
+    >= 1` cannot collect the newest snapshot. Still best-effort inside `runSnapshotRetention`.
+    */
+    await runSnapshotRetention();
     return result;
   }
 
@@ -925,24 +1012,17 @@ export async function runLongTermMemoryMaintenance(
    * scoped to the pass rather than to a target, and reads `memoryBackupRetention` through the same
    * manager that read `memoryBackupDir`/`memoryBackupScope`.
    *
-   * Two properties the rest of this block must not lose:
-   * 1. It runs only after a snapshot SUCCEEDED. A pass with nothing pending returns earlier and a failed
-   *    snapshot returns below, so neither ever scans or deletes the directory.
+   * Two properties the rest of this block must not lose, plus one widening from RUFU-1301:
+   * 1. It runs after a snapshot SUCCEEDED, and now also after one FAILED. The old guard existed to avoid
+   *    scanning a directory the pass never grew; what it would find is over-retention snapshots and
+   *    abandoned staging trees, which are exactly as stale after a failed copy as after a successful one,
+   *    and a rule that keeps `retention >= 1` can never collect the newest snapshot.
    * 2. It is best-effort. `cleanupOldBackups()` already swallows its own listing and per-directory `rm`
    *    errors, so a partial eviction returns quietly in production; an injected seam that rejects must
    *    likewise neither reject this pass nor change its audit outcome. Losing the eviction is a disk cost,
    *    failing the consolidation would be data loss.
    */
-  if (evictSnapshots) {
-    try {
-      const evicted = await evictSnapshots();
-      if (evicted > 0) {
-        options.log?.debug?.(`long-term memory snapshot retention: evicted ${evicted} old memory backup(s).`);
-      }
-    } catch (error) {
-      options.log?.warn?.(`long-term memory snapshot retention sweep failed: ${describe(error)}`);
-    }
-  }
+  await runSnapshotRetention();
 
   for (const item of pending) {
     const identity = identityOf(item.target);

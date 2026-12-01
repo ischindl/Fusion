@@ -8,6 +8,8 @@ import {
   consolidateLongTermMemoryContent,
   discoverLongTermMemoryTargets,
   longTermMemoryOverBudgetSignature,
+  MEMORY_SNAPSHOT_RETENTION_FLOOR_MS,
+  resetSnapshotRetentionFloorForTests,
   runLongTermMemoryMaintenance,
   type LongTermMemoryAuditEmit,
   type LongTermMemoryBackupReceipt,
@@ -1000,7 +1002,17 @@ describe("runLongTermMemoryMaintenance snapshot retention", () => {
     expect(Number(audit.rows[1].metadata.entryCountAfter)).toBeLessThan(9);
   });
 
-  it("does not evict on a pass that took no snapshot, even at retention zero", async () => {
+  /*
+   * FNXC:MemorySnapshotRetention 2026-12-01-13:48 (RUFU-1301):
+   * This case asserted RUFU-441's rule that a pass which took no snapshot never evicts. That rule is what
+   * this change removes: a project whose long-term files sit within budget takes no snapshot, so under the
+   * old rule it also stopped reclaiming anything, and its directory froze — measured at 31 snapshots against
+   * a configured retention of 14, oldest survivor dated the day eviction last ran. The data-safety half of
+   * the old assertion is kept and hardened: the pass must still not touch the memory file, and the NEWEST
+   * snapshot must survive a retention read of `0`, because `keep` floors at 1 precisely so no configuration
+   * can delete a project's only copy.
+   */
+  it("sweeps the snapshot directory on a pass that took no snapshot and keeps the newest copy at retention zero", async () => {
     /*
      * FNXC:MemorySnapshotRetention 2026-11-05-10:28 (RUFU-441):
      * Retention 0 makes any eviction maximally destructive, so an untouched directory is proof the scan
@@ -1033,13 +1045,27 @@ describe("runLongTermMemoryMaintenance snapshot retention", () => {
 
     expect(result).toMatchObject({ overBudget: 1, rewritten: 0, failures: 0 });
     expect(await readFile(path, "utf8")).toBe(before);
+    // No `createBackup` was injected, so this pass ran against the real manager. An injected
+    // `cleanupOldBackups` WITHOUT `createBackup` is still not a seam — the injection owns both halves
+    // (RUFU-441's property, deliberately unchanged by this case).
     expect(cleanupOldBackups).not.toHaveBeenCalled();
-    expect((await readdir(dir)).sort()).toEqual(["memory-2026-09-01-000000", "memory-2026-09-02-000000"]);
+    expect(result.snapshotsPruned).toBe(1);
+    // The newest snapshot is the project's only remaining copy, so it is the one thing kept.
+    expect((await readdir(dir)).sort()).toEqual(["memory-2026-09-02-000000"]);
   });
 
-  it("does not evict when the snapshot itself was refused", async () => {
-    // The refusal path already reports a `backup` failure per pending target; a directory scan on top of
-    // it would delete the very history a failed backup leaves the operator depending on.
+  /*
+   * FNXC:MemorySnapshotRetention 2026-12-01-13:48 (RUFU-1301):
+   * Asserted that a refused snapshot suppresses the sweep, reasoning that the scan would delete the history
+   * a failed backup leaves the operator depending on. The scan cannot do that: retention keeps the newest
+   * `max(1, retention)` entries, so when a fresh snapshot failed the newest copy — the only one there is —
+   * is not collectable. The suppression's real cost was the opposite: a persistent backup failure is the
+   * fastest-growing case (the rewrites stay pending and every retry pays a full copy before it fails) and it
+   * left the directory un-swept for its entire duration. The sweep now runs; the refusal is still reported.
+   */
+  it("sweeps even when the snapshot itself was refused, and still reports the refusal", async () => {
+    // The refusal still reports a `backup` failure per pending target. The sweep that follows cannot collect
+    // the newest snapshot, so what a failed backup leaves the operator depending on is exactly what stays.
     const root = await makeTempProject();
     const path = await writeProjectMemory(root, memoryContent(6, { duplicateOf: 3 }));
     const before = await readFile(path, "utf8");
@@ -1058,7 +1084,8 @@ describe("runLongTermMemoryMaintenance snapshot retention", () => {
 
     expect(result).toMatchObject({ rewritten: 0, failures: 1 });
     expect(await readFile(path, "utf8")).toBe(before);
-    expect(cleanupOldBackups).not.toHaveBeenCalled();
+    expect(cleanupOldBackups).toHaveBeenCalledTimes(1);
+    expect(result.snapshotsPruned).toBe(0);
     expect(audit.rows.some((row) => row.metadata.stage === "backup")).toBe(true);
     expect(audit.rows.some((row) => row.metadata.stage === "concurrent-write")).toBe(false);
   });
@@ -1296,5 +1323,195 @@ describe("runLongTermMemoryMaintenance non-convergent findings (RUFU-965)", () =
     const byScope = new Map(result.nonConvergentFindings.map((finding) => [finding.scope, finding]));
     expect(byScope.get("project")).not.toHaveProperty("agentId");
     expect(byScope.get("agent")).toMatchObject({ agentId: "agent-9" });
+  });
+});
+
+/*
+ * FNXC:MemorySnapshotRetention 2026-12-01-13:48 (RUFU-1301):
+ * RUFU-441 entered eviction only after a snapshot SUCCEEDED, so the sweep that found nothing to rewrite
+ * returned above it and a project stopped reclaiming snapshots at exactly the moment it stopped rewriting
+ * them. Measured on one production project: 31 snapshots against `memoryBackupRetention: 14`, whose oldest
+ * survivor was dated the day its eviction last ran, with 0.50 GB of abandoned staging trees beside it.
+ * The invariant these cases own: a snapshot producer evicts on EVERY sweep it runs, the pass that grew the
+ * directory still evicts inside that pass, RUFU-441's injected-seam property is unbroken, and the walk is
+ * rate-limited rather than free on a 5-minute maintenance tick.
+ */
+describe("runLongTermMemoryMaintenance snapshot retention without a snapshot", () => {
+  const MEMORY_BACKUP_REL = join(".fusion", "backups", "memory");
+  const SNAPSHOT_NAME = /^memory-\d{4}-\d{2}-\d{2}-\d{6}(?:-\d+)?$/;
+  const SEEDED = [
+    "memory-2026-09-01-000000",
+    "memory-2026-09-02-000000",
+    "memory-2026-09-03-000000",
+    "memory-2026-09-04-000000",
+    "memory-2026-09-05-000000",
+    "memory-2026-09-06-000000",
+  ];
+
+  async function seedSnapshots(root: string, names: string[]): Promise<string> {
+    const dir = join(root, MEMORY_BACKUP_REL);
+    for (const name of names) {
+      await mkdir(join(dir, name, "project"), { recursive: true });
+      await writeFile(join(dir, name, "project", "MEMORY.md"), `seeded copy of ${name}\n`);
+    }
+    return dir;
+  }
+
+  /** Recognized snapshots only, in a stable order. */
+  async function recognized(dir: string): Promise<string[]> {
+    return (await readdir(dir)).filter((name) => SNAPSHOT_NAME.test(name)).sort();
+  }
+
+  it("evicts an over-retention directory on a sweep that rewrote nothing", async () => {
+    const root = await makeTempProject();
+    // Within the default budget: the pending list is empty, which is the arm that used to return early.
+    await writeProjectMemory(root, memoryContent(2));
+    const dir = await seedSnapshots(root, SEEDED);
+    resetSnapshotRetentionFloorForTests();
+
+    const result = await runLongTermMemoryMaintenance({
+      rootDir: root,
+      settings: { memoryBackupRetention: 3 },
+      audit: collectAudit().emit,
+    });
+
+    expect(result.rewritten).toBe(0);
+    expect(result.snapshotsPruned).toBe(3);
+    expect(await recognized(dir)).toEqual([
+      "memory-2026-09-04-000000",
+      "memory-2026-09-05-000000",
+      "memory-2026-09-06-000000",
+    ]);
+  });
+
+  it("reports the removals it made through the result, so a sweep that never ran is distinguishable", async () => {
+    const root = await makeTempProject();
+    await writeProjectMemory(root, memoryContent(2));
+    await seedSnapshots(root, SEEDED);
+    resetSnapshotRetentionFloorForTests();
+
+    const first = await runLongTermMemoryMaintenance({
+      rootDir: root,
+      settings: { memoryBackupRetention: 3 },
+      audit: collectAudit().emit,
+    });
+    // Second call inside the floor: the directory is already bounded, so the count says "nothing removed".
+    const second = await runLongTermMemoryMaintenance({
+      rootDir: root,
+      settings: { memoryBackupRetention: 3 },
+      audit: collectAudit().emit,
+    });
+
+    expect(first.snapshotsPruned).toBe(3);
+    expect(second.snapshotsPruned).toBe(0);
+  });
+
+  it("holds the floor on the no-snapshot arm and re-runs once the floor passes", async () => {
+    const root = await makeTempProject();
+    await writeProjectMemory(root, memoryContent(1));
+    const dir = await seedSnapshots(root, SEEDED);
+    resetSnapshotRetentionFloorForTests();
+
+    let clock = 1_700_000_000_000;
+    const settings = { memoryBackupRetention: 5 };
+    const call = () => runLongTermMemoryMaintenance({
+      rootDir: root,
+      settings,
+      now: () => clock,
+      audit: collectAudit().emit,
+    });
+
+    await call();
+    expect(await recognized(dir)).toHaveLength(5);
+
+    // The directory grows again, and a sweep inside the floor must NOT walk it — this is the observable
+    // half of the rate limit: an unbounded sweep would already have brought it back to 5.
+    await seedSnapshots(root, ["memory-2026-09-07-000000"]);
+    clock += 60_000;
+    await call();
+    expect(await recognized(dir)).toHaveLength(6);
+
+    clock += MEMORY_SNAPSHOT_RETENTION_FLOOR_MS;
+    await call();
+    expect(await recognized(dir)).toHaveLength(5);
+  });
+
+  it("keeps RUFU-441's property: an injected createBackup with no companion evicts nothing and writes nothing", async () => {
+    const root = await makeTempProject();
+    await writeProjectMemory(root, memoryContent(6, { duplicateOf: 3 }));
+    const dir = await seedSnapshots(root, SEEDED);
+    resetSnapshotRetentionFloorForTests();
+
+    const result = await runLongTermMemoryMaintenance({
+      rootDir: root,
+      budgetBytes: 200,
+      settings: { memoryBackupRetention: 2 },
+      createBackup: async () => ({ scope: "all" as const }),
+      audit: collectAudit().emit,
+    });
+
+    expect(result.rewritten).toBe(1);
+    expect(result.snapshotsPruned).toBe(0);
+    // No eviction AND no real snapshot constructed behind the injected seam.
+    expect(await readdir(dir)).toHaveLength(SEEDED.length);
+  });
+
+  it("counts an injected companion's removals and survives one that rejects", async () => {
+    const root = await makeTempProject();
+    await writeProjectMemory(root, memoryContent(6, { duplicateOf: 3 }));
+    resetSnapshotRetentionFloorForTests();
+    const warnings: string[] = [];
+
+    const counted = await runLongTermMemoryMaintenance({
+      rootDir: root,
+      budgetBytes: 200,
+      createBackup: async () => ({ scope: "all" as const }),
+      cleanupOldBackups: async () => 4,
+      audit: collectAudit().emit,
+      log: { warn: (message: string) => warnings.push(message) } as never,
+    });
+    expect(counted.rewritten).toBe(1);
+    expect(counted.snapshotsPruned).toBe(4);
+
+    const explodedRoot = await makeTempProject();
+    await writeProjectMemory(explodedRoot, memoryContent(6, { duplicateOf: 3 }));
+    resetSnapshotRetentionFloorForTests();
+    const exploded = await runLongTermMemoryMaintenance({
+      rootDir: explodedRoot,
+      budgetBytes: 200,
+      createBackup: async () => ({ scope: "all" as const }),
+      cleanupOldBackups: async () => {
+        throw new Error("backup directory unreadable");
+      },
+      audit: collectAudit().emit,
+      log: { warn: (message: string) => warnings.push(message) } as never,
+    });
+
+    // Losing the eviction is a disk cost; failing a consolidation that already wrote its files is data loss.
+    expect(exploded.rewritten).toBe(1);
+    expect(exploded.failures).toBe(0);
+    expect(exploded.snapshotsPruned).toBe(0);
+    expect(warnings.some((line) => line.includes("snapshot retention sweep failed"))).toBe(true);
+  });
+
+  it("sweeps even when the snapshot itself failed (the widening over RUFU-441)", async () => {
+    const root = await makeTempProject();
+    await writeProjectMemory(root, memoryContent(6, { duplicateOf: 3 }));
+    resetSnapshotRetentionFloorForTests();
+    const cleanup = vi.fn(async () => 0);
+
+    const result = await runLongTermMemoryMaintenance({
+      rootDir: root,
+      budgetBytes: 200,
+      createBackup: async () => {
+        throw new Error("disk full");
+      },
+      cleanupOldBackups: cleanup,
+      audit: collectAudit().emit,
+    });
+
+    expect(result.rewritten).toBe(0);
+    expect(result.failures).toBeGreaterThan(0);
+    expect(cleanup).toHaveBeenCalledTimes(1);
   });
 });

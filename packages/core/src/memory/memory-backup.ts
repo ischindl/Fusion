@@ -8,6 +8,22 @@ import { validateBackupSchedule } from "../backup/backup.js";
 export const MEMORY_BACKUP_SCHEDULE_NAME = "Memory Backup";
 const AGENT_MEMORY_ROOT = ".fusion/agent-memory";
 
+/*
+FNXC:MemorySnapshotRetention 2026-12-01-13:48 (RUFU-1301):
+`createBackup` stages its copy at `<name>.tmp` and removes that staging tree only inside its OWN catch.
+A copy interrupted by anything other than its own error — a process death under a deploy, a restart, an
+OOM kill — therefore leaves a complete partial tree behind, and no reclaim path could ever see it:
+`listBackups` filters entries through a regex with no `.tmp` arm, and `cleanupOldBackups` deletes only
+what that listing returns. Measured on one project: 9 abandoned staging trees, 0.50 GB, the oldest three
+days old, while the same disk reported only 119 GB free. An abandoned partial is immortal bytes of the
+exact kind a snapshot exists to protect.
+The age bound is what makes reclaiming them safe rather than destructive: a full copy of a 40 MB tree
+measures <1 s on this host, so a staging tree older than this bound is not an in-flight write in this or
+another process, it is debris. Nothing younger is ever touched.
+*/
+export const MEMORY_BACKUP_PARTIAL_MAX_AGE_MS = 6 * 60 * 60_000;
+const ABANDONED_PARTIAL_ENTRY = /^memory-\d{4}-\d{2}-\d{2}-\d{6}(?:-\d+)?\.tmp$/;
+
 type MemoryBackupScope = "project" | "agents" | "all";
 
 export interface MemoryBackupInfo {
@@ -124,15 +140,32 @@ export class MemoryBackupManager {
     }
   }
 
-  async cleanupOldBackups(): Promise<number> {
+  /*
+  FNXC:MemorySnapshotRetention 2026-12-01-13:48 (RUFU-1301):
+  Reclaims abandoned staging trees alongside the retention window, because this is the one routine the
+  snapshot producers (the `fn memory backup` command and the long-term memory maintenance sweep) call,
+  and a retention pass that leaves 0.5 GB of debris behind is not a cleanup. Returns the combined count
+  so both callers keep their existing single-number report.
+
+  Two bounds, both deliberate:
+  - `keep` floors at 1. A caller that constructs the manager with `retention: 0` (the settings schema
+    default is 14, but the engine's `withEvictableRetention` guard sits in a different package) would
+    otherwise compute `slice(0, length - 0)` = every backup, and a retention knob reading of `0` must
+    never be readable as "delete the only copy you have".
+  - `nowMs` is a parameter so the age test is reachable from a test without waiting six hours.
+  */
+  async cleanupOldBackups(nowMs: number = Date.now()): Promise<number> {
+    const abandoned = await this.removeAbandonedPartials(nowMs);
     const backups = await this.listBackups();
-    if (backups.length <= this.retention) return 0;
+    if (backups.length <= this.retention) return abandoned;
+    const keep = Math.max(1, this.retention);
+    if (backups.length <= keep) return abandoned;
     const sorted = [...backups].sort((a, b) => {
       const timeCompare = a.createdAt.localeCompare(b.createdAt);
       if (timeCompare !== 0) return timeCompare;
       return a.filename.localeCompare(b.filename);
     });
-    const toDelete = sorted.slice(0, sorted.length - this.retention);
+    const toDelete = sorted.slice(0, sorted.length - keep);
     let deleted = 0;
     for (const backup of toDelete) {
       try {
@@ -142,7 +175,40 @@ export class MemoryBackupManager {
         // ignore
       }
     }
-    return deleted;
+    return abandoned + deleted;
+  }
+
+  /**
+   * Removes staging trees left by a copy that never completed. Age-gated on `mtime` (see
+   * `MEMORY_BACKUP_PARTIAL_MAX_AGE_MS`), matched to the exact staging name shape so nothing a human
+   * placed in the backup directory can be collected here, and best-effort per entry on the same
+   * discipline as the retention loop above: one undeletable tree must not abort the rest of the sweep.
+   */
+  private async removeAbandonedPartials(nowMs: number): Promise<number> {
+    let entries: string[];
+    // `getBackupDirPath()`, never `this.backupDir`: the field is the configured RELATIVE shape and would
+    // resolve against the process cwd. The `catch` below is best-effort by design, so a wrong path here
+    // would look exactly like "no debris found" — which is how this first shipped.
+    const backupRoot = this.getBackupDirPath();
+    try {
+      entries = await readdir(backupRoot);
+    } catch {
+      return 0;
+    }
+    let removed = 0;
+    for (const entry of entries) {
+      if (!ABANDONED_PARTIAL_ENTRY.test(entry)) continue;
+      const fullPath = join(backupRoot, entry);
+      try {
+        const st = await stat(fullPath);
+        if (nowMs - st.mtimeMs < MEMORY_BACKUP_PARTIAL_MAX_AGE_MS) continue;
+        await rm(fullPath, { recursive: true, force: true });
+        removed++;
+      } catch {
+        // ignore
+      }
+    }
+    return removed;
   }
 
   async restoreBackup(filename: string, opts?: { overwrite?: boolean }): Promise<void> {
