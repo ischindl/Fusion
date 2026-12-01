@@ -21,9 +21,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runTaskCloseOutside } from "../commands/task.js";
 import { describeOutsideWorkflowClosureRefusal } from "@fusion/core";
 
+/*
+Order is the whole assertion here. A mocked `process.exit` that THROWS unwinds through `withBoardWrite`'s
+`finally`, so "was the store closed at all?" stays green even for the bare-exit shape that skips the drain in a
+real process; only "did the drain happen BEFORE the exit?" separates the sanctioned exit from the losing one.
+*/
+const exitSequence = vi.hoisted(() => [] as string[]);
 const closeTaskOutsideWorkflow = vi.hoisted(() => vi.fn());
 const resolveProjectMock = vi.hoisted(() => vi.fn());
-const closeProjectStoreMock = vi.hoisted(() => vi.fn(async () => undefined));
+const closeProjectStoreMock = vi.hoisted(() => vi.fn(async () => { exitSequence.push("drain"); }));
 
 vi.mock("../project-context.js", () => ({
   resolveProject: resolveProjectMock,
@@ -61,8 +67,10 @@ beforeEach(() => {
     errorLines.push(args.map(String).join(" "));
   });
   vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
+    exitSequence.push("exit");
     throw Object.assign(new Error(EXIT_SENTINEL), { code });
   }) as never);
+  exitSequence.length = 0;
   previousSessionFile = process.env.PI_SESSION_FILE;
   closeTaskOutsideWorkflow.mockReset();
 });
@@ -120,6 +128,17 @@ describe("fn task close-outside --dry-run", () => {
     expect(caught).toBeInstanceOf(Error);
     expect((caught as Error).message).toBe(EXIT_SENTINEL);
     expect(errorLines.join("\n")).toContain(describeOutsideWorkflowClosureRefusal("checkout-dirty", { taskId: "RUFU-1278" }));
+    /*
+    FNXC:OutsideWorkflowClosure 2026-12-01-16:35 (RUFU-1270):
+    The refusal must reach the store's audit drain BEFORE the process leaves. Measured on a real refused dry
+    run, the CLI printed `sink accepted=1 written=0 queued=1`: the refusal row was accepted by the buffered
+    sink and then discarded, because the exit was a bare `process.exit` inside `withBoardWrite`, whose
+    `finally` is what flushes it. The pin is the ORDER, not the call: a mocked exit unwinds through that
+    `finally` anyway, so only "drain, then exit" distinguishes the sanctioned exit from the losing one.
+    */
+    // `withBoardWrite`'s `finally` closes once more as the mocked exit unwinds; only the first two entries
+    // describe what the command did at its own refusal site.
+    expect(exitSequence.slice(0, 2)).toEqual(["drain", "exit"]);
   });
 
   it("answers a dry run from an agent transport, and still refuses the live close", async () => {

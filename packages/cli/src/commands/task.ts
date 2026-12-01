@@ -2864,7 +2864,15 @@ export async function runTaskCloseOutside(
     if (caller.moveCallerSurface === "agent-cli" && options.dryRun !== true) {
       console.error(`  ✗ ${describeOutsideWorkflowClosureRefusal("principal-not-authorized", { taskId: id })}`);
       console.error("    This shell is an agent transport and carries no durable agent id; use the fn_task_close_external tool, which can prove the principal.");
-      process.exit(1);
+      /*
+      FNXC:OutsideWorkflowClosure 2026-12-01-16:35 (RUFU-1270):
+      The refusal is recorded by the store before this exit, and the store's audit sink is drained by
+      `closeProjectStore` in `withBoardWrite`'s `finally` — which `process.exit` skips. A refused attempt then
+      printed `sink accepted=1 written=0 queued=1`: the row that exists to explain a 43-card batch died with
+      the process, which is the same failure mode as an audit row with no addressee. The sanctioned exit for a
+      path reached after context resolution closes the context first.
+      */
+      await closeBoardContextAndExit(context, 1);
     }
     /*
     FNXC:OutsideWorkflowClosure 2026-12-01-15:38 (RUFU-1270):
@@ -2914,7 +2922,9 @@ export async function runTaskCloseOutside(
     if (!result.closed) {
       // The deterministic sentence, verbatim — the same wording the tool and the HTTP route print.
       console.error(`  ✗ ${result.sentence}`);
-      process.exit(1);
+      /* FNXC:OutsideWorkflowClosure 2026-12-01-16:35 (RUFU-1270): same drain reason as the transport refusal —
+         a refused close is exactly the record an operator needs, and a bare `process.exit` discarded it. */
+      await closeBoardContextAndExit(context, 1);
     }
     console.log();
     console.log(`  ✓ Closed ${id} → ${columnLabel(result.toColumn)} as delivered outside the workflow`);
