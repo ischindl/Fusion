@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# RUFU-1300 harness for the deploy REPLY block (docs/deploy/fusion-handoff-reply-fields-block.sh).
+#
+# Why this file exists: `fusion-handoff-reply-fields-block.sh` is the only writer of two of the six `measured:`
+# figures — `engine:` and `oproti procesu:` — and it was shipping both as named absences on a host where both
+# were measurable (RUFU-1300). Every other harness here (run-tests.sh) tests the FREEZE blocks and stubs the
+# board API; nothing in the repo ever exercised the reply block's reads.
+#
+# Everything is a shim in a private PATH: no network, no socket, no :4040, no sleeps, no systemd. The shim
+# answers in the order the real systemd 262 answers, because the defect being guarded is a POSITIONAL read of
+# a multi-property query.
+set -uo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+BLOCK="$ROOT/fusion-handoff-reply-fields-block.sh"
+if [ ! -r "$BLOCK" ]; then
+  printf 'ABORT  harness subject is not readable: %s\n' "$BLOCK"
+  printf 'ABORT  refusing to report a verdict over a missing block.\n'
+  exit 2
+fi
+
+pass=0; fail=0
+ok()  { printf '  PASS  %s\n' "$1"; pass=$((pass + 1)); }
+bad() { printf '  FAIL  %s\n' "$1"; fail=$((fail + 1)); }
+chk() { if [ "$2" = "0" ]; then ok "$1"; else bad "$1"; fi; }
+
+SANDBOX="$(mktemp -d -t reply-fields-XXXXXX)"
+trap 'rm -rf "$SANDBOX"' EXIT
+SHIM="$SANDBOX/bin"; mkdir -p "$SHIM"
+CALLS="$SANDBOX/systemctl-calls"
+: > "$CALLS"
+
+# The user manager owns fusion-engine.service on this host; the system manager does not know it and answers
+# MainPID=0 with an empty ExecMainStartTimestamp (measured rc=0, so nothing about the exit status says "wrong
+# manager"). $REPLY_MODE picks which world the shim lives in.
+cat > "$SHIM/systemctl" <<'SHIM'
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "$*" >> "$CALLS"
+case "$*" in
+  *--user*)
+    case "$REPLY_MODE" in
+      swap)    # systemd 262 answers `-p MainPID -p ExecMainStartTimestamp` with the timestamp FIRST
+        printf 'ExecMainStartTimestamp=Tue 2026-12-01 13:15:15 CET\nMainPID=3055245\n'; exit 0 ;;
+      empty)   printf 'MainPID=7\nExecMainStartTimestamp=\n'; exit 0 ;;
+      na)      printf 'MainPID=7\nExecMainStartTimestamp=n/a\n'; exit 0 ;;
+      *)       printf 'MainPID=3055245\nExecMainStartTimestamp=Tue 2026-12-01 13:15:15 CET\n'; exit 0 ;;
+    esac ;;
+  *) printf 'MainPID=0\nExecMainStartTimestamp=\n'; exit 0 ;;   # the system manager, rc=0
+esac
+SHIM
+chmod +x "$SHIM/systemctl"
+
+# Never let the block look at the real board or the real artifact during a test.
+printf '#!/usr/bin/env bash\nprintf "{\\"status\\":\\"ok\\",\\"engine\\":{\\"available\\":true}}"\n' > "$SHIM/curl"
+printf '#!/usr/bin/env bash\nprintf "LISTEN 0 511 0.0.0.0:4040 0.0.0.0:* users:(\\"node\\",pid=3101541,fd=28))"\n' > "$SHIM/ss"
+chmod +x "$SHIM/curl" "$SHIM/ss"
+
+# A real artifact in a fake main checkout: the freshness verdict is a comparison, so it needs both sides.
+REPO="$SANDBOX/repo"; mkdir -p "$REPO/packages/cli"
+printf 'x\n' > "$REPO/packages/cli/dist/bin.js" 2>/dev/null || { mkdir -p "$REPO/packages/cli/dist"; printf 'x\n' > "$REPO/packages/cli/dist/bin.js"; }
+touch -d '2026-11-30T16:15:38Z' "$REPO/packages/cli/dist/bin.js"
+
+measure() {
+  # measure <mode> <scope> -> prints the composed measured block
+  local mode="$1" scope="$2" out=""
+  out="$(
+    set +u
+    export PATH="$SHIM:$PATH" CALLS="$CALLS" REPLY_MODE="$mode"
+    export DHT_HANDOFF_STATE_DIR="$SANDBOX/state" DHT_MAIN_REPO="$REPO" DHT_SYSTEMCTL_SCOPE="$scope"
+    . "$BLOCK"
+    dhr_compose_measured "239e9a431bfd690455d983e3c0bbb320a14a6095"
+    printf '%s\n' "$DHR_MEASURED_BLOCK"
+  )"
+  printf '%s' "$out"
+}
+
+printf '\n-- engine: figure and the verdict that consumes it --\n'
+
+: > "$CALLS"
+B="$(measure ordered user)"
+printf '%s\n' "$B" | sed -n 's/^/    /p'
+printf '%s' "$B" | grep -q 'engine: MainPID 3055245 start 2026-12-01T12:15:15Z'
+chk "scope=user reads MainPID and ExecMainStartTimestamp into a real instant" "$?"
+grep -q '^  - oproti procesu: čerstvý' <<<"$B"
+chk "the freshness verdict is stated, not absent, when both sides were read" "$?"
+grep -q -- '--user' "$CALLS"
+chk "the ask named the manager that owns the unit (--user)" "$?"
+
+B="$(measure swap user)"
+printf '%s\n' "$B" | sed -n '/engine:/p;s/^/    /'
+printf '%s' "$B" | grep -q 'engine: MainPID 3055245 start 2026-12-01T12:15:15Z'
+chk "properties are read BY NAME: systemd answering the timestamp first still yields the right pid" "$?"
+printf '%s' "$B" | grep -q '2026120131515'
+if [ "$?" = "0" ]; then bad "the date digits must never become the pid (positional read is back)"; else ok "no date digits leaked into the pid"; fi
+
+B="$(measure ordered system)"
+printf '%s\n' "$B" | sed -n '/engine:/p;s/^/    /'
+printf '%s' "$B" | grep -q 'engine: ABSENT:engine-pid-unreadable'
+chk "the system manager's MainPID=0 is a named absence, never a fabricated start" "$?"
+printf '%s' "$B" | grep -q 'oproti procesu: ABSENT:comparison-impossible'
+chk "the verdict refuses when the start is unknown" "$?"
+
+printf '\n-- GNU date invents an instant for an empty string; the block must not hand it one --\n'
+# `date -u -d "" +%s` answers 1796083200 = 2026-12-01T00:00:00Z. An empty ExecMainStartTimestamp therefore
+# becomes a PLAUSIBLE start instant that silently flips the verdict on any engine that did not start at midnight.
+for mode in empty na; do
+  B="$(measure "$mode" user)"
+  LINE="$(printf '%s' "$B" | grep 'engine:')"
+  printf '    %s\n' "$LINE"
+  printf '%s' "$LINE" | grep -q 'ABSENT:timestamp-unparseable'
+  chk "an absent timestamp ($mode) is refused before the parse" "$?"
+  printf '%s' "$LINE" | grep -Eq 'start (20[0-9][0-9]-|ABSENT)' && ! printf '%s' "$LINE" | grep -Eq 'start 20[0-9][0-9]-'
+  chk "no invented instant on an absent timestamp ($mode)" "$?"
+  printf '%s' "$B" | grep -q 'oproti procesu: ABSENT:comparison-impossible'
+  chk "the verdict stays absent downstream of a refused timestamp ($mode)" "$?"
+done
+
+printf '\n-- the manager is stated, never guessed --\n'
+: > "$CALLS"
+B="$(measure ordered machine)"
+printf '    %s\n' "$(printf '%s' "$B" | grep 'engine:')"
+printf '%s' "$B" | grep -q 'engine: ABSENT:scope-unknown:machine'
+chk "an unstated scope refuses instead of falling back to a default manager" "$?"
+[ "$(wc -l < "$CALLS" | tr -d ' ')" = "0" ]
+chk "the refusal asks systemd nothing (no silent fallback call)" "$?"
+
+printf '\n-- ratchet: the two reads that caused RUFU-1300 may not come back in CODE --\n'
+# Prose names the thing it forbids: this block's FNXC notes contain the words `--value` and
+# `ActiveEnterTimestamp` precisely to explain why neither may be used. A scan that matches comments would be a
+# false-positive machine, so every ratchet below looks at code lines only.
+CODE_ONLY() { grep -vE '^[[:space:]]*(#|\*|/)' "$BLOCK"; }
+CODE_ONLY | grep -Eq 'systemctl.*--value'
+if [ "$?" = "0" ]; then bad "the engine query uses --value again (Key=Value is what makes name-parsing possible)"; else ok "engine query answers as Key=Value lines"; fi
+CODE_ONLY | grep -Eq "head -n 1 \| tr -cd '0-9'"
+if [ "$?" = "0" ]; then bad "the positional pid read is back"; else ok "no positional pid read"; fi
+CODE_ONLY | grep -Eq 'ActiveEnterTimestamp'
+if [ "$?" = "0" ]; then bad "ActiveEnterTimestamp is in the code: a re-activated unit would be credited a process restart"; else ok "freshness reads the process start, not unit activation"; fi
+CODE_ONLY | grep -Eq 'systemctl[^)]*show'
+chk "the engine query still goes through systemctl (the ratchet is not green because the call vanished)" "$?"
+bash -n "$BLOCK"; chk "bash -n on the reply block" "$?"
+
+printf '\n===============================================================================================\n'
+printf 'RESULT  PASS=%s  FAIL=%s\n' "$pass" "$fail"
+[ "$fail" = "0" ] || exit 1

@@ -58,10 +58,23 @@ DHT_STATE_DIR="${DHT_HANDOFF_STATE_DIR:-$DHT_CHANNEL/record-state}"
 DHT_MAIN_REPO="${DEPLOY_MAIN_REPO:-$HOME/git/Fusion}"
 DHT_BIN_JS="${DHT_BIN_JS:-packages/cli/dist/bin.js}"
 
-# The engine unit whose restart the build-vs-process comparison needs. systemctl answers even when
-# fusion-engine.service is masked and a hand-rolled process is running, and the answer is then the
-# TRUTH of this host — a timestamp that cannot be parsed is refused as ABSENT rather than guessed.
+# The engine unit whose restart the build-vs-process comparison needs. `systemctl` answers even when
+# fusion-engine.service is masked and a hand-rolled process is running — but only when the manager ASKED owns
+# the unit. See DHT_SYSTEMCTL_SCOPE: asking the other manager is not a failed read, it is a read of nothing.
+# A timestamp that cannot be parsed is refused as ABSENT rather than guessed.
 DHT_ENGINE_UNIT="${DHT_ENGINE_UNIT:-fusion-engine.service}"
+
+# FNXC:DeployHandoffReply 2026-12-01-13:06 (RUFU-1300):
+# Which manager owns the unit. `systemctl show` with NO scope argument asks the SYSTEM manager, and for a unit
+# the system manager does not know it answers rc=0 with `MainPID=0` and an EMPTY `ExecMainStartTimestamp=`.
+# Measured 2026-12-01T13:06Z on this host, where fusion-engine.service is a USER unit:
+#   systemctl show fusion-engine.service -p MainPID -p ExecMainStartTimestamp   -> MainPID=0, empty timestamp
+#   systemctl --user show …                                                      -> MainPID=3055245, 13:15:15 CET
+# So the scope is STATED here once, never guessed per call: `user` for a user unit (this host: the board, the
+# engine and every watchdog here run as the user), `system` for a host that installs the unit system-wide.
+# An unknown value refuses the figure with `ABSENT:scope-unknown:<value>` instead of falling back to a default,
+# because the fallback would reproduce the bug this name exists to prevent.
+DHT_SYSTEMCTL_SCOPE="${DHT_SYSTEMCTL_SCOPE:-user}"
 
 # The port the board must hold, and the built artifact inside the main checkout. Read-only inputs: this
 # block never binds the port, never probes it by killing anything, and never restarts a service.
@@ -529,23 +542,60 @@ dhr_figure_build() {
   DHR_FIG="  - build: $DHT_BIN_JS $bytes bajtov, mtime $mtime"
 }
 
+# FNXC:DeployHandoffReply 2026-12-01-13:06 (RUFU-1300):
+# This figure produced `engine: ABSENT:engine-pid-unreadable`, and downstream
+# `oproti procesu: ABSENT:comparison-impossible`, ON A HOST WHERE BOTH ARE MEASURABLE — measured
+# 2026-12-01T12:57Z while `systemctl --user show` answered MainPID=3055245 and
+# ExecMainStartTimestamp=Tue 2026-12-01 13:15:15 CET. The purpose of the field is to say whether the RUNNING
+# PROCESS contains the DEPLOYED BUILD; shipping an absence for a value the writer could have read is the
+# failure this rewrite removes. Three requirements, each learned from a measured behaviour of the old body:
+# * ASK THE MANAGER THAT OWNS THE UNIT (DHT_SYSTEMCTL_SCOPE). The old call had no scope, so it asked the system
+#   manager, which returned MainPID=0 and an empty timestamp — an empty answer is "wrong manager", never "gone".
+# * READ PROPERTIES BY NAME, NEVER BY LINE POSITION. The old body took `head -n 1` as the pid and `tail -n 1`
+#   as the timestamp of a two-property query, but systemd 262 answers
+#   `-p MainPID,ActiveEnterTimestamp --value` with the TIMESTAMP FIRST:
+#       Tue 2026-12-01 13:15:15 CET   <- read as the pid, and `tr -cd '0-9'` made it the non-zero 2026120131515
+#       3055245                       <- read as the start instant
+#   so the absence guard could not fire and a swapped record would have passed the checker (M3 accepts any
+#   digit). Same class as `rev-parse HEAD` at an unmaterialised lane leg: the read succeeds and describes the
+#   wrong thing. `-p MainPID -p ExecMainStartTimestamp` without `--value` prints `Key=Value`, parsed by sed.
+# * AN EMPTY TIMESTAMP IS NOT A PARSE FAILURE, IT IS A MISSING VALUE, AND GNU `date` DOES NOT REFUSE IT:
+#   `date -u -d "" +%s` answers 1796083200, which formats as 2026-12-01T00:00:00Z — a plausible instant that
+#   silently flips the freshness verdict on any host whose engine did not start at midnight. Empty, `n/a` and
+#   whitespace-only are therefore refused BEFORE the parse. The property is ExecMainStartTimestamp, the
+#   process start the guide's post-deploy checklist asks for; ActiveEnterTimestamp would credit a restart to a
+#   unit that re-activated without re-execing its main process.
 dhr_figure_engine() {
-  local fields pid started epoch_iso
+  local fields pid started epoch_iso scope_args
   DHR_ENGINE_START_EPOCH=""
   if ! command -v systemctl >/dev/null 2>&1; then
     DHR_FIG="  - engine: $(dhr_absent systemctl-unavailable)"
     return 0
   fi
-  fields="$(systemctl show "$DHT_ENGINE_UNIT" -p MainPID,ActiveEnterTimestamp --value 2>/dev/null || true)"
-  pid="$(printf '%s\n' "$fields" | head -n 1 | tr -cd '0-9')"
-  started="$(printf '%s\n' "$fields" | tail -n 1)"
+  case "$DHT_SYSTEMCTL_SCOPE" in
+    user) scope_args="--user" ;;
+    system) scope_args="" ;;
+    *)
+      DHR_FIG="  - engine: $(dhr_absent "scope-unknown:$DHT_SYSTEMCTL_SCOPE")"
+      return 0
+      ;;
+  esac
+  fields="$(systemctl $scope_args show "$DHT_ENGINE_UNIT" -p MainPID -p ExecMainStartTimestamp 2>/dev/null || true)"
+  pid="$(printf '%s\n' "$fields" | sed -n 's/^MainPID=//p' | head -n 1)"
+  started="$(printf '%s\n' "$fields" | sed -n 's/^ExecMainStartTimestamp=//p' | head -n 1)"
+  started="${started#"${started%%[![:space:]]*}"}"   # strip leading whitespace only; an empty value stays empty
   if [ -z "$pid" ] || [ "$pid" = "0" ]; then
-    DHR_FIG="  - engine: $(dhr_absent engine-pid-unreadable)"
+    DHR_FIG="  - engine: $(dhr_absent engine-pid-unreadable) (scope=${DHT_SYSTEMCTL_SCOPE} hodnota=${pid:-prazdna})"
+    return 0
+  fi
+  # Refuse an absent value BEFORE handing it to `date`, which invents an instant for the empty string.
+  if [ -z "$started" ] || [ "$started" = "n/a" ]; then
+    DHR_FIG="  - engine: MainPID $pid start $(dhr_absent timestamp-unparseable) (hodnota: ${started:-prazdna})"
     return 0
   fi
   DHR_ENGINE_START_EPOCH="$(date -u -d "$started" +%s 2>/dev/null || true)"
   epoch_iso="$(date -u -d "$started" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true)"
-  if [ -n "$epoch_iso" ]; then
+  if [ -n "$epoch_iso" ] && [ -n "$DHR_ENGINE_START_EPOCH" ]; then
     DHR_FIG="  - engine: MainPID $pid start $epoch_iso"
   else
     # The timestamp exists but this host will not parse it. Say which value refused and keep the pid

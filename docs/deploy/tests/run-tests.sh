@@ -452,6 +452,11 @@ bash -n "$TICK";    chk "bash -n on the tick block" "$?"
 bash -n "$WDRIVER"; chk "bash -n on the wrapper model" "$?"
 bash -n "$TDRIVER"; chk "bash -n on the tick model" "$?"
 
+# The reply-fields block is a third subject with its own shims (a fake systemctl, a fake board), and it is the
+# only writer of the `engine:` and `oproti procesu:` figures. Run it here so `bash run-tests.sh` still means
+# "every delivered deploy block was exercised", and let its exit code count as one case of this run.
+bash "$HERE/run-reply-fields-tests.sh"; chk "the reply-fields block measures the engine figures it claims" "$?"
+
 printf '\n===============================================================================================\n'
 printf 'RESULT  PASS=%s  FAIL=%s\n' "$pass" "$fail"
 [ "$fail" = "0" ] || exit 1

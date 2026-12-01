@@ -88,7 +88,8 @@ nesklzne do ticha — napíše `ABSENT:marker-missing` a companion riadok
 | `DHT_HANDOFF_STATE_DIR` | `$DHT_HANDOFF_CHANNEL/record-state` | TTL claimy a per-record stav; nikdy nededí watchdog state dir |
 | `DEPLOY_MAIN_REPO` | `$HOME/git/Fusion` | main checkout, kde sa meria `prod HEAD` a artifact |
 | `DHT_BIN_JS` | `packages/cli/dist/bin.js` | artifact relativne k `DEPLOY_MAIN_REPO`, ktorého mtime sa meria |
-| `DHT_ENGINE_UNIT` | `fusion-engine.service` | unit pre `MainPID` a `ActiveEnterTimestamp` |
+| `DHT_ENGINE_UNIT` | `fusion-engine.service` | unit, ktorého `MainPID` a `ExecMainStartTimestamp` sa meria (RUFU-1300: skôr tu bol `ActiveEnterTimestamp` — to je aktivácia unitu, nie štart procesu, a svedectvo o čerstvosti buildu sa vzťahuje na proces) |
+| `DHT_SYSTEMCTL_SCOPE` | `user` | ktorý manager unit vlastní (RUFU-1300). `systemctl show` bez scope sa pýta systémového manažéra, ktorý o user unite odpovie `MainPID=0` s prázdnym časom a nodrou 0. Nemenovaná hodnota je odmietnutie `ABSENT:scope-unknown:<hodnota>` bez dotazu, nikdy nie default. |
 | `DHT_BOARD_PORT` | `4040` | port, ktorý má board držať; kontrola sa viaže na `127.0.0.1:<port>` |
 | `DEPLOY_FREEZE_CURL_MAX_TIME` | `10` | strop health odberu |
 | `DEPLOY_FREEZE_STATE` | `/home/schindler/fusion-watchdogs/deploy-freeze/state` | ZDROJ 3 marker; dnes neexistuje |

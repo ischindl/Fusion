@@ -164,6 +164,24 @@ v samostatnom `health:` riadku, oboje je platné), `oproti procesu:` (verdikt `�
 `cas merania:` (kedy presne sa meralo). Číslo, ktoré sa nenašlo, má meno a dôvod; prázdne pole ani
 „neviem“ nie sú hodnota.
 
+**Ako sa to číslo smie zmerať (RUFU-1300).** Dve z týchto šiestich čísiel (`engine:` a `oproti procesu:`) sa
+nedajú vypísať od ruky, musia pochádzať z jedného dotazu na manažera, ktorý unit vlastní. Writer ich preto
+kladie takto a odpovedajúci to má overiť rovnako: manager unitu sa **menuje** premennou
+`DHT_SYSTEMCTL_SCOPE` (`user` na tohtom hostiteľovi, `system` hostiteľ s unitom systémovým); nevolá sa
+`systemctl show` bez scope, lebo systémový manažér odpovie o cudzom unite `MainPID=0` s prázdnym časom a
+návratovou kodou 0 – teda nič na výstupe nehovorí, že sme sa opýtali zle. Property sa čítajú **podľa mena** z
+`Key=Value` výstupu (`-p MainPID -p ExecMainStartTimestamp` bez `--value`), nikdy podľa pozície riadku:
+systemd 262 odpovedá na `-p MainPID,ActiveEnterTimestamp` tak, že čas ide **pred** `MainPID`, a pozíčné
+čítanie by z dátumu urobilo pid a zo skutočného pidu čas – a checker také pole prijme, lebo `engine:` požaduje
+len číslicu. Štart procesu sa pýta na `ExecMainStartTimestamp`, nie na `ActiveEnterTimestamp`: svedectvo sa
+vzťahuje na proces, nie na unit, a unit, ktorý sa len pre-aktivoval bez nového main procesu, by inak dostal
+započítaný restart, ktorý nebol. Prázdna hodnota času sa **zamietne pred** parsovaním, pretože GNU `date` prázdny
+reťazec neodmietne – `date -u -d "" +%s` odpovie `1796083200`, čo je `2026-12-01T00:00:00Z`, teda dôveryhodne
+vyzerajúci štart, ktorý ticho obráti verdikt o čerstvosti na akomkoľvek hostiteľovi, ktorého engine neštartoval
+o polnoci. Nemenovaný scope je odmietnutie `ABSENT:scope-unknown:<hodnota>` a bez dotazu, nie default. Tieto
+tyri pravidlá drží `docs/deploy/tests/run-reply-fields-tests.sh` (shimovaný `systemctl`, žiadna sieť, žiadny
+`:4040`), ktorý púšťa aj `bash docs/deploy/tests/run-tests.sh`.
+
 ## Pravidlá zápisu (záväzné pre obe strany)
 
 1. **Len pridávať na koniec.** Existujúci záznam sa nemaže ani neprepisuje. Oprava je nový záznam,
