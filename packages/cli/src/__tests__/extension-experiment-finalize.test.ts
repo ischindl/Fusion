@@ -123,6 +123,7 @@ vi.mock("@fusion/engine", () => ({
   resolveFeatureRepairTargets: vi.fn(),
   // FNXC:MissionAutoReconcile 2026-08-11-03:27: FN-8948 exposes the mission reconciliation authority through extension.ts.
   reconcileMissionState: vi.fn(),
+  collectBoardHealthSnapshot: vi.fn(),
   emitGoalRetrievalAudit: vi.fn(),
   createWorkflowAuthoringTools: vi.fn(() => ({})),
   workflowListParams: {},

@@ -501,6 +501,9 @@ PR:
                              Restore memory from a backup directory snapshot
   fn knowledge-graph build [--force] [--dir <path>] [--json]
                              Build the deterministic knowledge graph
+  fn board health [--window-minutes <n>] [--json]
+                             Report board health as one verdict plus every floor;
+                             exits 0 only when the board is verifiably moving
   fn plugin list | ls                List installed plugins
   fn plugin install <path-or-package> [--ai-scan] Install a plugin from path or package
   fn plugin add <path-or-package>     Alias for plugin install
@@ -2553,6 +2556,42 @@ export async function main() {
           console.error("Usage: fn backup --create | --list | --cleanup | --restore <filename>");
           process.exit(1);
         }
+        break;
+      }
+
+      case "board": {
+        /*
+        FNXC:BoardHealthVerdict 2026-12-01-03:40 (RUFU-578):
+        The read-only board-health verb. Imported inline rather than in the eager command table because
+        the whole point of the read is that it stays cheap enough to run on a schedule next to a cron
+        check, and its exit code — 0 for `BOARD MOVING` and nothing else — is what makes it usable there.
+        */
+        if (args[1] !== "health") {
+          console.error("Usage: fn board health [--window-minutes <minutes>] [--json]");
+          process.exit(1);
+        }
+        const windowIdx = args.indexOf("--window-minutes");
+        if (windowIdx >= 0 && !args[windowIdx + 1]) {
+          console.error("--window-minutes requires a value");
+          process.exit(1);
+        }
+        const windowRaw = windowIdx >= 0 ? Number(args[windowIdx + 1]) : undefined;
+        if (windowRaw !== undefined && (!Number.isFinite(windowRaw) || windowRaw <= 0)) {
+          console.error("--window-minutes must be a positive number of minutes");
+          process.exit(1);
+        }
+        const unknown = args.slice(2).filter((arg) => arg !== "--json" && arg !== "--window-minutes" && arg !== args[windowIdx + 1]);
+        if (unknown.length > 0) {
+          console.error(`Unknown argument(s): ${unknown.join(", ")}`);
+          console.error("Usage: fn board health [--window-minutes <minutes>] [--json]");
+          process.exit(1);
+        }
+        const { runBoardHealth } = await import("./commands/board-health.js");
+        process.exitCode = await runBoardHealth({
+          projectName,
+          windowMinutes: windowRaw,
+          json: args.includes("--json"),
+        });
         break;
       }
 

@@ -96,6 +96,16 @@ Declare that a task's work is already delivered or withdrawn and that only a hum
 | `id` | string | ✓ | Task ID (e.g. FN-001) |
 | `reason` | string | ✓ | Why only a human may close this task - what already landed or was withdrawn, naming the commit/PR/task evidence when known. |
 
+### fn_task_close_external
+
+Close a card into its own Done lane as delivered outside the Fusion workflow, on an operator authorization. Use when the card's work is proven landed or otherwise delivered yet its gates will never produce evidence here, so the workflow cannot close it and soft delete would erase it from `done`. Authorization is a durable human row, never your reason: pass the operator's comment id on THIS card, or let the permission gate ask the operator to approve this card and retry once that request is granted. The store measures the card's own checkout first and refuses while it holds uncommitted work or commits ahead of its integration branch. Writes no verdict, no gate evidence, no merge record. Not a freeze: `fn_task_park_for_operator` is the Blocked-until-human park.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `id` | string | ✓ | Task ID to close (e.g. FN-001) |
+| `reason` | string | ✓ | Why the card is delivered outside the workflow (commit/PR/task evidence where known). Stored verbatim on the closure record and the card's History line. |
+| `operatorCommentId` | string | — | Id of an operator-authored comment ON THIS CARD that asked for this closure. Optional only because the redeemed approval-request path carries the same authority. |
+
 ### fn_task_retry
 
 Retry a failed task — clears the error state. Non-review failures move to todo; in-review execution failures move to todo preserving progress; in-review merge failures stay in-place for auto-merge retry. Also reaches a card stranded by a dead workflow gate (a required Plan/Code Review row that failed with no verdict while the card sits in a pre-execution lane with an approved plan) and discharges that gate in place — no move, no discarded plan. It further reaches a card whose PLANNING run itself exhausted (a spec timeout parked as `queued` or `needs-replan` in its own planning lane, which no status gate used to accept) and re-arms it to needs-replan in place, leaving the card's lane, specification, steps and worktree untouched.
@@ -898,6 +908,14 @@ This tool is withheld from agent sessions and must be invoked by a human operato
 | `dryRun` | boolean | — | Preview plan only; do not create branches |
 | `planOverride` | unknown | — | Optional plan override payload |
 | `summary` | string | — | Optional finalize summary |
+
+### fn_board_health
+
+Read board health as one verdict plus every measured floor: moves in the window, review queue depth, review cards the merge door refuses, stall-parked cards, and live executing cards. Verdicts are ACTION DUE (a floor breached), BOARD MOVING (measured and healthy), BOARD QUIET (nothing completed in the window while the board holds live work) and BOARD UNKNOWN (a floor could not be measured). QUIET and UNKNOWN are not breaches but never read as healthy, and a board that completed nothing is never reported as OK.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `window_minutes` | number | — | Window the movement floor is counted over, in minutes. Omitted -> 30 minutes. |
 
 <!-- END: extension-tools -->
 

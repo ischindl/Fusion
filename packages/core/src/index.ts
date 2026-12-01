@@ -2630,6 +2630,25 @@ export {
 } from "./tasks/stale-paused-todo.js";
 export type { StalePausedTodoCode, StalePausedTodoSignal } from "./tasks/stale-paused-todo.js";
 export {
+  evaluateBoardHealth,
+  renderBoardHealthReceipt,
+  countWindowMoves,
+  verdictRank,
+  effectiveMovementFloor,
+  MOVEMENT_FLOOR,
+  REVIEW_QUEUE_FLOOR,
+  BOARD_HEALTH_DEFAULT_WINDOW_MS,
+} from "./tasks/board-health.js";
+export type {
+  BoardHealthVerdict,
+  BoardHealthFloorId,
+  BoardHealthUnknownCode,
+  BoardHealthSnapshot,
+  BoardHealthFloorReport,
+  BoardHealthAssessment,
+  BoardHealthWindowRow,
+} from "./tasks/board-health.js";
+export {
   getTaskAgeStalenessSignal,
   DEFAULT_TASK_AGE_STALENESS_THRESHOLDS,
 } from "./tasks/task-age-staleness.js";

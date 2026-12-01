@@ -32,6 +32,8 @@ import {
   type AgentUpdateInput,
   getTaskDuplicateLineage,
   resolveAgentProvisioningPolicy,
+  evaluateBoardHealth,
+  renderBoardHealthReceipt,
   MAX_TASK_LIST_TEXT_CHARS,
   MAX_TASK_MESSAGE_LENGTH,
   resolveSecretAccessPolicy,
@@ -98,6 +100,7 @@ import {
   resolveGateOutcome,
   resolveFeatureRepairTargets,
   reconcileMissionState,
+  collectBoardHealthSnapshot,
   storeErrorResult,
   storeWriteFailure,
   dependencyDomainRefusal,
@@ -4635,6 +4638,86 @@ export default function kbExtension(pi: ExtensionAPI) {
           content: [{ type: "text", text: error instanceof Error ? error.message : "Unknown experiment finalize error" }],
           isError: true,
           details: { code: "INTERNAL_ERROR" },
+        };
+      }
+    },
+  });
+
+  // -- Board Health Tool -----------------------------------------------
+
+  /*
+  FNXC:BoardHealthVerdict 2026-12-01-03:40 (RUFU-578):
+  The agent-facing surface for the same read `fn board health` prints, sharing its authority instead of
+  restating it. What it must never hand back is a bare word: the reported incident was one read whose
+  single `OK` meant both "no wedge detected" and "the board is progressing", and its severity went DOWN as
+  movement went down. So the tool returns the receipt - one line per floor, plus a named line for every
+  floor that could not be measured - and the verdict is the shared vocabulary, never a summary composed
+  here. An unmeasured floor arrives as `null` and prints as `unmeasured`, because a `0` standing in for
+  "we could not read it" is how the original read reached its comfortable wrong answer.
+  */
+  pi.registerTool({
+    name: "fn_board_health",
+    label: "fn: Board Health",
+    description:
+      "Read board health as one verdict plus every measured floor: moves in the window, review queue " +
+      "depth, review cards the merge door refuses, stall-parked cards, and live executing cards. " +
+      "Verdicts are ACTION DUE (a floor breached), BOARD MOVING (measured and healthy), BOARD QUIET " +
+      "(nothing completed in the window while the board holds live work) and BOARD UNKNOWN (a floor " +
+      "could not be measured). QUIET and UNKNOWN are not breaches but never read as healthy, and a " +
+      "board that completed nothing is never reported as OK.",
+    promptSnippet: "Report board health as a verdict with every measured floor",
+    promptGuidelines: [
+      "Use fn_board_health to answer 'is the board moving?' and read the verdict AND the floor lines; treat an `unmeasured` floor as unread, never as zero.",
+      "Do not summarize the verdict as OK or healthy: BOARD MOVING is the only verdict that claims progress.",
+    ],
+    parameters: Type.Object({
+      window_minutes: Type.Optional(
+        Type.Number({
+          description: "Window the movement floor is counted over, in minutes. Omitted -> 30 minutes.",
+        }),
+      ),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const windowMinutes = params.window_minutes;
+      if (windowMinutes !== undefined && (!Number.isFinite(windowMinutes) || windowMinutes <= 0)) {
+        return {
+          content: [{ type: "text", text: "Invalid window_minutes. Provide a number greater than 0." }],
+          isError: true,
+          details: { error: "Invalid window_minutes" },
+        };
+      }
+
+      try {
+        const store = await getStore(ctx.cwd);
+        const snapshot = await collectBoardHealthSnapshot({
+          store,
+          ...(windowMinutes ? { windowMs: windowMinutes * 60_000 } : {}),
+        });
+        const assessment = evaluateBoardHealth(snapshot);
+        return {
+          content: [{ type: "text", text: renderBoardHealthReceipt(assessment).join("\n") }],
+          details: {
+            verdict: assessment.verdict,
+            rank: assessment.rank,
+            windowMs: assessment.windowMs,
+            breachedFloors: assessment.breachedFloors,
+            notChecked: assessment.notChecked,
+            floors: assessment.floors,
+            notes: assessment.notes,
+          },
+        };
+      } catch (error) {
+        /*
+        A health read that could not run answers with the unreadable verdict rather than an exception, so
+        a caller cannot mistake a failed read for the absence of a problem - the failure mode of the read
+        this tool replaces.
+        */
+        return {
+          content: [{
+            type: "text",
+            text: `BOARD UNKNOWN | board health could not be read: ${error instanceof Error ? error.message : String(error)}`,
+          }],
+          details: { verdict: "BOARD UNKNOWN", reason: "read-failed" },
         };
       }
     },

@@ -1945,6 +1945,72 @@ Subcommands: `search`, `install`, `get`.
 
 ---
 
+## `fn board health`
+
+Answer "is the board moving?" with one verdict and every number that verdict rests on.
+The read exists because its predecessor printed a single word — `OK` — for a board that
+had completed nothing in the window, and grew *less* severe as movement fell: severity
+must not fall when movement falls.
+
+```bash
+fn board health [--window-minutes <n>] [--json]
+```
+
+**Verdicts** (a closed vocabulary; none of them is `OK`):
+
+| Verdict | Meaning |
+| --- | --- |
+| `ACTION DUE` | At least one floor is breached — the strongest signal, and the verdict a board that completed nothing while holding live work receives. |
+| `BOARD MOVING` | The only verdict that claims health: every floor was measured, none is breached, and cards actually moved inside the window. |
+| `BOARD QUIET` | No floor could breach because the non-terminal board holds no cards. Not a claim of health. |
+| `BOARD UNKNOWN` | At least one floor could not be measured. Suppresses the good verdict and names what was not checked. |
+
+**Floors** are printed one per line, each with the lane or window it names:
+
+| Floor | Authority it reads | Default threshold |
+| --- | --- | --- |
+| `moves/30m` | Project activity log, `task:moved` rows inside the window | 0 moves on a board holding live cards is a breach |
+| `review_depth` | Cards in this project's review lanes | 10 |
+| `red_in_review` | `getTaskMergeBlocker` — review cards the merge door refuses | any refusal |
+| `stall_parked` | Review cards carrying a stall reason (`Task["stallReason"]`) | any |
+| `live_exec` | Cards in this project's execution lanes | context only — never claims health by itself |
+
+A floor that could not be measured prints as `unmeasured` with a named reason —
+`read-failed`, `read-truncated`, `authority-unavailable`, `lane-vocabulary-degraded` —
+and never as `0`. A `0` is a measurement; `unmeasured` is the absence of one, and it
+suppresses `BOARD MOVING`. Lane floors are computed over *this project's* resolved
+lanes, never a hardcoded column id list; if the lane vocabulary silently degraded to
+legacy ids alone, the lane floors are reported as unmeasured instead of reading a board
+whose cards all sit in unrecognised columns as healthy.
+
+**Exit codes** are a verdict, so a scheduled check cannot stay green through a board that
+completed nothing:
+
+| Code | Verdict |
+| --- | --- |
+| `0` | `BOARD MOVING` — and nothing else |
+| `1` | `ACTION DUE` |
+| `2` | `BOARD UNKNOWN` |
+| `3` | `BOARD QUIET` |
+
+`--window-minutes` re-keys the movement floor (`moves/120m`); it is the one floor that is
+a policy choice, so widening it must name the window it measured. `--json` emits
+`{ verdict, windowMs, floors[], breachedFloors[], notChecked[], notes[], exitCode }` and
+exits with the same code. A store that cannot be read answers `BOARD UNKNOWN` with a
+non-zero exit — an unreadable board is never a healthy board.
+
+The same read is available to agent sessions as the `fn_board_health` tool
+(`window_minutes` optional), which returns the same receipt text.
+
+A scheduled check should gate on the exit code rather than re-reading the wording, and
+should treat exit `2` (`BOARD UNKNOWN`) as needing attention: it means a floor of the
+measurement was unavailable, not that the board was found healthy. Any stored automation
+prompt that pre-dates this command asks a model to write a verdict down; pointing it at
+`fn board health` replaces that prose with the deterministic read above — the automation
+row itself is operator-owned data and is not rewritten by this release.
+
+---
+
 ## Useful option flags by context
 
 | Option | Used by |

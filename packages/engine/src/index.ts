@@ -1184,6 +1184,19 @@ export type { NtfyProviderConfig, NotificationServiceOptions, WebhookProviderCon
 export { CronRunner, type CronRunnerOptions, type AiPromptExecutor, createAiPromptExecutor, isInProcessBackupCommand, isInProcessMemoryBackupCommand, formatInProcessBackupError } from "./scheduling/cron-runner.js";
 export { RoutineRunner, type RoutineRunnerOptions } from "./scheduling/routine-runner.js";
 export { RoutineScheduler, type RoutineSchedulerOptions } from "./scheduling/routine-scheduler.js";
+/*
+FNXC:BoardHealthVerdict 2026-12-01-03:40 (RUFU-578):
+The board-health collector is exported for the CLI and pi surfaces, which hold a store but must not
+re-derive its floors: a second collector would be a second opinion about the same board, which is how the
+reported read and the lane verdicts drifted apart in the first place.
+*/
+export {
+  collectBoardHealthSnapshot,
+  MOVEMENT_PAGE_BUDGET,
+  MOVEMENT_PAGE_LIMIT,
+  type BoardHealthStore,
+  type BoardHealthReporterOptions,
+} from "./scheduling/board-health-reporter.js";
 export { StuckTaskDetector, type StuckTaskDetectorOptions, type DisposableSession } from "./healing/stuck-task-detector.js";
 export { HeartbeatMonitor, HeartbeatTriggerScheduler, type WakeContext, type TimerWakeContext, type TimerWakeDecision } from "./agent-heartbeat.js";
 /*
