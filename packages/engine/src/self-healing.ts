@@ -5215,6 +5215,14 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
    * orphan's own settlement, never by a timer — see MAINTENANCE_STEP_WALL_BOUND_MS.
    */
   private readonly maintenanceStepsPastBound = new Set<string>();
+  /**
+   * Per-batch rotation cursor, keyed by batch label. A budget that always restarts at index 0 does not
+   * bound work, it starves a tail: measured in production on the first pass after the fuse shipped,
+   * batch 2 registers 106 steps and reached 21 of them (`notReached=85`) — without rotation that 85 is
+   * permanent, because every next pass re-walks the same first 21. The cursor is what turns
+   * `notReached=` into the card's promise: reported here, picked up next pass.
+   */
+  private readonly maintenanceBatchCursors = new Map<string, number>();
 
   /**
    * Run one maintenance batch sequentially and report where the cycle actually spent its time.
@@ -5279,18 +5287,27 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     let timedOut = 0;
     let deferred = 0;
     let notReached = 0;
+    let visited = 0;
+    /*
+    The walk starts at the cursor this batch was cut at, not at index 0. Without this, `notReached=85` is
+    not a report but a sentence permanently disowning 85 sweeps, since every pass would begin again from
+    the first step and burn the whole budget there.
+    */
+    const cursor = this.maintenanceBatchCursors.get(batchLabel) ?? 0;
     try {
-      for (let index = 0; index < steps.length; index++) {
-        const step = steps[index]!;
+      for (let offset = 0; offset < steps.length; offset++) {
+        const step = steps[(cursor + offset) % steps.length]!;
         /*
         The budget is consulted BEFORE the step, never after it: a batch that has already spent its
         allowance hands the loop back now and names what it did not reach. That is the reportable
         difference between a slow engine and an engine whose queue is held overnight.
         */
         if (Date.now() - batchStartedAt >= batchBudgetMs) {
-          notReached = steps.length - index;
+          notReached = steps.length - offset;
           break;
         }
+        // A deferred visit still consumed its check, so it advances the cursor like any other.
+        visited = offset + 1;
         if (this.maintenanceStepsPastBound.has(step.name)) {
           deferred++;
           log.warn(
@@ -5340,13 +5357,28 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     } finally {
       clearInterval(watchdog);
       this.maintenanceStepInFlight = null;
+      /*
+        Only a budget cut moves the cursor. A batch that walked its whole list resets to 0, and one that
+        died on an unrelated list error restarts from 0 — a crashed loop is not a capacity decision, so
+        re-running steps that already ran is the honest cost, not silently skipping the rest.
+      */
+      if (steps.length > 0) {
+        this.maintenanceBatchCursors.set(
+          batchLabel,
+          notReached > 0 ? (cursor + visited) % steps.length : 0,
+        );
+      }
     }
+
+    const resumeName =
+      notReached > 0 && steps.length > 0 ? steps[(cursor + visited) % steps.length]!.name : "";
 
     log.log(
       `Maintenance ${batchLabel} complete (project=${projectId}): ${ran}/${steps.length} steps in ${Date.now() - batchStartedAt}ms, ` +
         `slowest "${slowestName}" ${slowestMs}ms${failed > 0 ? `, failed=${failed}` : ""}` +
         `${timedOut > 0 ? `, timedOut=${timedOut}` : ""}${deferred > 0 ? `, deferred=${deferred}` : ""}` +
-        `${notReached > 0 ? `, notReached=${notReached} (batch budget ${batchBudgetMs}ms spent)` : ""}`,
+        `${notReached > 0 ? `, notReached=${notReached} (batch budget ${batchBudgetMs}ms spent)` : ""}` +
+        `${resumeName ? `, resume-at="${resumeName}"` : ""}`,
     );
     if (loopError) throw loopError;
   }

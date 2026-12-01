@@ -175,6 +175,70 @@ describe("maintenance step wall bound and batch budget (RUFU-1298 Step 5)", () =
     expect(reported).toContain("died late");
   });
 
+  it("resumes the next pass where the budget cut this one, so no step is permanently starved", async () => {
+    /*
+    The budget is a per-batch allowance, so every pass gets a fresh one; each step is made slower than
+    that allowance so exactly one step runs per pass and the rotation is observable rather than racy.
+    */
+    const manager = managerFor(root, "proj-test", {
+      maintenanceStepWallBoundMs: 5_000,
+      maintenanceBatchBudgetMs: 8,
+    });
+    const reached: string[] = [];
+    const mk = (name: string) => ({
+      name,
+      fn: async () => {
+        reached.push(name);
+        await sleep(25);
+      },
+    });
+    const steps: StepList = [mk("a"), mk("b"), mk("c"), mk("d")];
+
+    const expectedAfter = [
+      { ran: ["a"], resume: 'resume-at="b"' },
+      { ran: ["a", "b"], resume: 'resume-at="c"' },
+      { ran: ["a", "b", "c"], resume: 'resume-at="d"' },
+      { ran: ["a", "b", "c", "d"], resume: 'resume-at="a"' },
+    ];
+
+    for (const pass of expectedAfter) {
+      const { lines } = await withCapturedLog(() => runBatch(manager, "batch 2", steps));
+      const reported = lines.join("\n");
+      expect(reached).toEqual(pass.ran);
+      expect(reported).toContain(pass.resume);
+      expect(reported).toContain("notReached=3");
+    }
+
+    /*
+    Pass 5 is the reset proof: with the cursor left at 1 the walk would run "b" next, so seeing "a" again
+    says the cursor came back to the head after the list was completed.
+    */
+    const fifth = await withCapturedLog(() => runBatch(manager, "batch 2", steps));
+    expect(reached).toEqual(["a", "b", "c", "d", "a"]);
+    expect(fifth.lines.join("\n")).toContain('resume-at="b"');
+  });
+
+  it("reports no cut and leaves no cursor when the batch reaches every step", async () => {
+    const manager = managerFor(root, "proj-test", {
+      maintenanceStepWallBoundMs: 5_000,
+      maintenanceBatchBudgetMs: 60_000,
+    });
+
+    const { lines } = await withCapturedLog(() =>
+      runBatch(
+        manager,
+        "batch 1",
+        ["a", "b", "c"].map((name) => ({ name, fn: async () => {} })),
+      ),
+    );
+
+    const reported = lines.join("\n");
+    expect(reported).toContain("3/3 steps");
+    expect(reported).not.toContain("resume-at=");
+    expect(reported).not.toContain("notReached=");
+    expect(reported).not.toContain("timedOut=");
+  });
+
   it("keeps failed= accounting for a step that throws inside the bound", async () => {
     const manager = managerFor(root, "proj-test", { maintenanceStepWallBoundMs: 5_000 });
 
