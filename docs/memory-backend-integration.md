@@ -84,7 +84,8 @@ non-Stash or memory-disabled project triggers no secret read at all.
 A failed read still degrades to `[]` / `""` / `false` — no memory read path throws at a caller, and
 that contract is unchanged. What changed is that the cause is now recorded, so **"nothing was
 stored" and "we were not allowed to look" are two different answers**. Each read attempt records one
-outcome per endpoint (`keyword-search`, `semantic-search`, `read`, `exists`) from a closed set:
+outcome per endpoint (`keyword-search`, `semantic-search`, `recent-events`, `read`, `exists`) from a
+closed set:
 
 | Code | What it means for an operator |
 | --- | --- |
@@ -94,8 +95,10 @@ outcome per endpoint (`keyword-search`, `semantic-search`, `read`, `exists`) fro
 | `refused-auth` | A credential was sent and Stash refused it (`401`/`403`). The key is wrong, revoked, or not granted on the read routers. |
 | `refused-capability` | The route itself refuses (`404`/`405`/`501`/`503`) — an unpatched server or an unconfigured embedder. |
 | `rejected-request` | The request was malformed to the server (`4xx` other than auth). |
-| `unreachable` | No answer at all: connection refused, DNS failure, or timeout. |
-| `malformed` | A 2xx whose body Fusion could not parse. |
+| `timeout` | The connection was accepted and the request was sent, but the answer came later than Fusion's request bound (`STASH_REQUEST_TIMEOUT_MS`, 10 s). The server is UP and slow: the knob is the bound or which lane/limit the query asks for — **not** the URL, and not a container restart. |
+| `no-connection` | Nothing answered the connection (`ECONNREFUSED`, `ENOTFOUND`, `EAI_AGAIN`, `EHOSTUNREACH`, `ENETUNREACH`). The knob is the project's `stashUrl` setting (default empty, code-owned fallback `http://127.0.0.1:3457`) or the server's availability — **not** the timeout. Fusion records this code only when the operating system actually reported one of those codes; it never infers a dead server from missing information. |
+| `unreachable` | The read failed below the status layer and Fusion cannot attribute a cause. It is **not** a statement that the server is down: a severed connection (`ECONNRESET`), an aborted request, and any rejection carrying no status and no error code all land here. Start with the two codes above — if the record were attributable it would have been one of them. Rows written before this split used this one code for every transport failure *including timeouts*, so a query spanning the change must not read the old rows as dead servers. |
+| `malformed` | The server ANSWERED with something Fusion could not use: a 2xx whose body would not parse, or (since RUFU-1160) a data lane's 2xx that carried no usable result list. This is a bad answer, not a connectivity problem — the address is fine. `exists()` is the deliberate exception: it is a reachability probe, so an answer with no body there is `no-match`, not `malformed`. |
 
 Three surfaces carry it, none of which needs the container log:
 
@@ -104,6 +107,10 @@ Three surfaces carry it, none of which needs the container log:
 - `memory:stash-read-refused` run-audit rows count a standing refusal (see
   [`docs/run-audit.md`](run-audit.md) → A Stash read that was refused rather than empty).
 - One `log.warn` per (server, code) per 15-minute window names the code and the endpoint class.
+
+Because that last record is keyed by (server, code), a server that both refuses connections and
+exceeds the bound now yields **two** records per window where it used to yield one. That is the split
+working: the two arms are opposite repairs and must not share one counter.
 
 No key material, URL, response body, or server error text reaches any of the three.
 

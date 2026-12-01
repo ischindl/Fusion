@@ -5,6 +5,8 @@ import {
   StashMemoryBackend,
   DEFAULT_STASH_URL,
   stashProjectIdentityFor,
+  getStashReadOutcome,
+  __resetStashReadDiagnosticsForTests,
 } from "../memory/memory-backend-stash.js";
 import type { MemorySearchOptions } from "../memory/memory-backend.js";
 
@@ -285,6 +287,46 @@ describe("StashMemoryBackend", () => {
       const promise = backend().exists("/proj");
       await deliver();
       expect(await promise).toBe(false);
+    });
+  });
+
+  /*
+  FNXC:StashTransportFailureCodes 2026-12-01-17:12 (RUFU-1160):
+  These two fixtures are the pair the split exists to prove, and they live HERE because this file's
+  seam emits onto the real transport's `req.on("error")` handler: one rejection carries the operating
+  system's code, one only repeats its name in prose. `deliver()` above turns a throwing responder into
+  exactly that emit, so the difference is decided by `classifyStashTransportFailure` and nowhere else.
+  The six message-only `new Error("ECONNREFUSED")` fixtures elsewhere in this file are deliberately NOT
+  converted and assert no code: their fail-closed assertions are the net that keeps a message-shaped
+  string from being read as evidence of a connection failure.
+  */
+  describe("transport failure attribution (RUFU-1160)", () => {
+    it("records no-connection when the emitted rejection carries a connection error code", async () => {
+      __resetStashReadDiagnosticsForTests();
+      const url = "http://127.0.0.1:3477";
+      responder = () => {
+        throw Object.assign(new Error("connect failed"), { code: "ECONNREFUSED" });
+      };
+      const promise = backend(url).search("/proj", { query: "x" });
+      await deliver();
+
+      expect(await promise).toEqual([]);
+      expect(getStashReadOutcome(url, "keyword-search")?.code).toBe("no-connection");
+    });
+
+    it("records unreachable, never no-connection, for a code-less rejection", async () => {
+      __resetStashReadDiagnosticsForTests();
+      const url = "http://127.0.0.1:3476";
+      responder = () => {
+        throw new Error("connect failed");
+      };
+      const promise = backend(url).search("/proj", { query: "x" });
+      await deliver();
+
+      expect(await promise).toEqual([]);
+      const code = getStashReadOutcome(url, "keyword-search")?.code;
+      expect(code).toBe("unreachable");
+      expect(code).not.toBe("no-connection");
     });
   });
 

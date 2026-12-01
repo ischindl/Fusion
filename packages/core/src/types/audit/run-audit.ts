@@ -389,13 +389,26 @@ export type RunAuditMutationType =
   Review Read path — fails closed to `[]` / `""` / `false` by design, so the only surviving signal was
   a container log the operator had to grep by hand.
 
-  Metadata is the closed set `endpoint` (fixed enum `keyword-search` | `semantic-search` | `read` |
-  `exists`), `code` (fixed enum `key-unresolved` | `refused-auth` | `refused-capability` |
-  `rejected-request` | `unreachable` | `malformed`), `keyResolved` (boolean), and `resultCount`
-  (number). Nothing else: neither the key, nor the Stash URL (its userinfo can carry credentials and
-  the audit store is readable by anything with query access — FN-9059's rule for remote URLs), nor the
-  server's refusal sentence, which is why `target` is the fixed literal `stash-memory`. `no-match` —
-  the honest empty answer — deliberately writes no row, so counts mean "refusals", not traffic.
+  Metadata is the closed set `endpoint` (fixed enum `keyword-search` | `semantic-search` | `recent-events`
+  | `read` | `exists`), `code` (fixed enum `key-unresolved` | `refused-auth` | `refused-capability` |
+  `rejected-request` | `timeout` | `no-connection` | `unreachable` | `malformed`), `keyResolved`
+  (boolean), and `resultCount` (number). Nothing else: neither the key, nor the Stash URL (its userinfo
+  can carry credentials and the audit store is readable by anything with query access — FN-9059's rule
+  for remote URLs), nor the server's refusal sentence, which is why `target` is the fixed literal
+  `stash-memory`. `no-match` — the honest empty answer — deliberately writes no row, so counts mean
+  "refusals", not traffic.
+
+  FNXC:StashTransportFailureCodes 2026-12-01-16:54 (RUFU-1160):
+  Two reading corrections to this declaration, both of the same class the card fixes in code — a
+  declaration that misstates a closed enum.
+  1. `code` gains `timeout` (this transport's own bound expired) and `no-connection` (nothing answered
+     the connection). `unreachable` remains, narrowed to "failed below the status layer, cause NOT
+     attributable": it no longer claims the server is down. A row written BEFORE this card means "any
+     transport failure, including a timeout", so a query spanning the split must not read pre-split
+     `unreachable` rows as dead servers. No metadata key changed and the event name is unchanged.
+  2. `endpoint` listed four ids while `STASH_READ_ENDPOINTS` shipped five — `recent-events`, the lane
+     RUFU-1152 added for a query with no terms, was never declared here. A refusal on that lane was
+     always writable; the declaration just did not admit it.
 
   Emitted through the FN-9177 bounded core seam, so an absent, throwing, rejecting, or never-settling
   sink cannot alter, delay, or fail the recall it reports.

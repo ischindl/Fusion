@@ -136,6 +136,35 @@ export type StashHttpClient = (
   payload?: unknown,
 ) => Promise<unknown>;
 
+/*
+FNXC:StashTransportFailureCodes 2026-12-01-16:54 (RUFU-1160):
+The request bound is a named constant so a test (and a future per-lane bound) can see the number the
+transport enforces instead of only seeing its rejection. Measured on the live host: a refused
+connection answers in ~0.1 ms with NO HTTP status, while a live server answers 401 in 5.6-11 ms, so
+the bound is a different physical event from "nobody is listening" and must be nameable separately.
+Value unchanged at 10_000 ms: Step 1 could not certify the bound as insufficient (no authenticated
+latency was measurable from the card's sandbox), and widening a bound on the evidence of an
+unattributable code is the same guessing this card removes.
+*/
+export const STASH_REQUEST_TIMEOUT_MS = 10_000;
+
+/**
+ * RUFU-1160: the transport's own bound, self-identifying.
+ *
+ * FNXC:StashTransportFailureCodes 2026-12-01-16:54 (RUFU-1160):
+ * The bound used to reject with a bare `Error("Stash request timed out")` - no status, no `code` - so
+ * the classifier fell through to `unreachable` and an operator could not tell a slow server from a
+ * dead one. The fix is STRUCTURAL, not a message match: the classifier tests `instanceof` this class,
+ * so no rejection whose text merely mentions a timeout can reach the `timeout` arm, and no wording
+ * change in a dependency can silently move the code.
+ */
+export class StashRequestTimeoutError extends Error {
+  constructor(message = "Stash request timed out") {
+    super(message);
+    this.name = "StashRequestTimeoutError";
+  }
+}
+
 /**
  * FNXC:RUFU121TransportSeam 2026-08-18-19:53:
  * RUFU-121: the real node:http JSON transport (moved out of
@@ -175,7 +204,7 @@ export function stashHttpJsonRequest<T>(
       path: url.pathname + url.search,
       method,
       headers,
-      timeout: 10_000,
+      timeout: STASH_REQUEST_TIMEOUT_MS,
     };
 
     // FNXC:StashTransportScheme 2026-08-21-13:35: transport follows the scheme.
@@ -196,7 +225,14 @@ export function stashHttpJsonRequest<T>(
     });
 
     req.on("error", (err) => reject(err));
-    req.on("timeout", () => { req.destroy(); reject(new Error("Stash request timed out")); });
+    /*
+    FNXC:StashTransportFailureCodes 2026-12-01-16:54 (RUFU-1160):
+    First settle wins: `req.destroy()` can make an `error` event follow, but this rejection is already
+    latched by the time destroy() can raise anything, so a request whose bound expired is recorded
+    `timeout` and never re-attributed to whatever the teardown raised. The message stays byte-identical
+    to the pre-split one; the arm reads the CLASS, not the text.
+    */
+    req.on("timeout", () => { req.destroy(); reject(new StashRequestTimeoutError("Stash request timed out")); });
 
     if (body) req.write(body);
     req.end();
@@ -308,8 +344,18 @@ Code meanings — `no-match` and `refused-auth` are the pair the operator asked 
 - `refused-auth`       401/403 with a credential actually sent — Stash rejected a key it received.
 - `refused-capability` 404/405/501/503 — the route is absent or the feature is unconfigured.
 - `rejected-request`   any other non-2xx (400/422/500/…).
-- `unreachable`        transport-level failure with no status (connection refused, timeout, DNS).
-- `malformed`          2xx whose body could not be parsed as the expected JSON shape.
+- `timeout`            THE TRANSPORT'S OWN BOUND EXPIRED: the request was accepted, sent, and answered
+                       later than `STASH_REQUEST_TIMEOUT_MS`. Written only on this class's own marker or
+                       a code in `STASH_TRANSPORT_TIMEOUT_ERROR_CODES`. Knob: the bound or the lane.
+- `no-connection`      NOTHING ANSWERED THE CONNECTION. Written only on a code in
+                       `STASH_TRANSPORT_CONNECTION_ERROR_CODES` that is actually present on the
+                       rejection. Knob: the configured `stashUrl`/port. Never a fallback for "no status".
+- `unreachable`        failed below the status layer with NO ATTRIBUTABLE CAUSE. Since RUFU-1160 this
+                       claims nothing about the server being down; before it, it covered every
+                       status-less rejection INCLUDING timeouts, so rows older than the split carry the
+                       wider meaning. See the classifier's own prohibition below.
+- `malformed`          an answer Fusion could not use: a 2xx whose body would not parse, or (RUFU-1160)
+                       a data lane whose 2xx carried no usable result list. The server REPLIED.
 
 Nothing here may carry key material, a URL with a query string, a response body, or an exception
 message — the map stores only the fixed code, the fixed endpoint id, a boolean and a count.
@@ -325,7 +371,16 @@ borrowing one that would put the wrong URL under the outcome the operator reads.
 export const STASH_READ_ENDPOINTS = ["keyword-search", "semantic-search", "recent-events", "read", "exists"] as const;
 export type StashReadEndpoint = (typeof STASH_READ_ENDPOINTS)[number];
 
-/** Closed read-outcome vocabulary (see the FNXC block above for each meaning). */
+/**
+ * Closed read-outcome vocabulary (see the FNXC block above for each meaning).
+ *
+ * FNXC:StashTransportFailureCodes 2026-12-01-16:54 (RUFU-1160):
+ * `timeout` and `no-connection` split the two OPPOSITE repairs that `unreachable` used to cover, and
+ * `unreachable` is RETAINED with both duties: 7+ days of existing rows must stay readable (the
+ * RUFU-366 precedent of keeping a historical name while naming the new arms honestly), and it is the
+ * honest home for a cause Fusion cannot attribute. Adding a code here means moving every surface that
+ * maps the set: `STASH_READ_REFUSAL_CODES`, the run-audit JSDoc enum, and both docs tables.
+ */
 export const STASH_READ_OUTCOME_CODES = [
   "ok",
   "no-match",
@@ -333,6 +388,8 @@ export const STASH_READ_OUTCOME_CODES = [
   "refused-auth",
   "refused-capability",
   "rejected-request",
+  "timeout",
+  "no-connection",
   "unreachable",
   "malformed",
 ] as const;
@@ -444,12 +501,23 @@ const STASH_READ_AUDIT_AGENT_ID = "memory-read";
  */
 export const STASH_READ_REFUSAL_AUDIT_REFRESH_FLOOR_MS = 15 * 60_000;
 
-/** Codes worth a row. `ok` and `no-match` are deliberately absent (see the block above). */
+/**
+ * Codes worth a row. `ok` and `no-match` are deliberately absent (see the block above).
+ *
+ * FNXC:StashTransportFailureCodes 2026-12-01-16:54 (RUFU-1160):
+ * Both new transport arms are row-worthy, and `unreachable` stays row-worthy so a pre-split query
+ * still finds the rows it always found. Consequence, documented rather than tuned: the audit/warn
+ * record is keyed by (server, code), so one server that both refuses connections and exceeds the
+ * bound now produces TWO records per window where it used to produce one. That is the split working,
+ * not a leak.
+ */
 const STASH_READ_REFUSAL_CODES: ReadonlySet<StashReadOutcomeCode> = new Set([
   "key-unresolved",
   "refused-auth",
   "refused-capability",
   "rejected-request",
+  "timeout",
+  "no-connection",
   "unreachable",
   "malformed",
 ]);
@@ -728,8 +796,74 @@ function parseStashTransportStatus(err: unknown): number | null {
   return m ? Number(m[1]) : null;
 }
 
-/** Map a transport rejection onto the closed code set, without retaining any of its text. */
-function classifyStashTransportFailure(err: unknown): StashReadOutcomeCode {
+/**
+ * RUFU-1160: the error codes that mean "the bound expired", read off `(err as {code?}).code` only.
+ * A membership test, so a rejection carrying no `code` cannot reach the `timeout` arm this way.
+ * `ETIMEDOUT` is the socket-level timeout; the other two are what node's own HTTP layer raises when a
+ * connection or its socket times out before a response. Every member names a waited-too-long cause.
+ */
+export const STASH_TRANSPORT_TIMEOUT_ERROR_CODES = [
+  "ETIMEDOUT",
+  "ERR_SOCKET_CONNECTION_TIMEOUT",
+  "ESOCKETTIMEDOUT",
+] as const;
+
+/**
+ * RUFU-1160: the error codes that mean "nothing answered the connection", read off
+ * `(err as {code?}).code` only.
+ *
+ * FNXC:StashTransportFailureCodes 2026-12-01-16:54 (RUFU-1160):
+ * The list is deliberately tight, and each omission is a reason:
+ * - `ECONNRESET` / `EPIPE` prove a connection EXISTED and was severed - that is neither "we waited too
+ *   long" nor "nothing is listening", so they belong to the residual.
+ * - `ECONNABORTED` accompanies a destroyed request (what OUR bound does to itself) and would fight the
+ *   `timeout` arm for the same event.
+ * A code joins this list only with a named reason that nothing else can already mean.
+ */
+export const STASH_TRANSPORT_CONNECTION_ERROR_CODES = [
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+] as const;
+
+function transportErrorCode(err: unknown): string | null {
+  if (typeof err !== "object" || err === null) return null;
+  const code = (err as { code?: unknown }).code;
+  return typeof code === "string" ? code : null;
+}
+
+/**
+ * Map a transport rejection onto the closed code set, without retaining any of its text.
+ *
+ * FNXC:StashTransportFailureCodes 2026-12-01-16:54 (RUFU-1160):
+ * THE FORBIDDEN MAPPING, stated so nobody re-authors it: an absence of evidence is not evidence of a
+ * dead server. Before this card every status-less rejection resolved to `unreachable`, which read as
+ * "nothing is listening at this address" - so one word covered two OPPOSITE repairs (fix the URL vs
+ * fix the bound) and 78 refusals across three projects could not say which knob to turn.
+ *
+ * The ladder's own rule is that each arm names only a cause its own evidence proves:
+ * 1. status digits present        -> the server answered; name the status class.
+ * 2. the transport's marked unparseable 2xx -> it answered, the body is unusable.
+ * 3. this transport's bound class, or a timeout `code` -> we waited and it answered late.
+ * 4. a connection-establishment `code` that is PRESENT -> nothing answered.
+ * 5. everything else              -> `unreachable`: failed below the status layer, cause NOT attributable.
+ *
+ * `no-connection` is therefore unreachable-by-absence: arm 4 is a membership test over a fixed
+ * allowlist, so a rejection that carries no `code` cannot reach it. The shipped case that proves why
+ * this matters: an empty-body 2xx resolves `null`, `fetchKeywordRows` read `resp.results` off that
+ * `null`, and the resulting status-less, code-less `TypeError` reached this function for a server that
+ * had replied 200 - a message-or-absence-driven mapping would have sent the operator to fix a URL.
+ * (That shape no longer reaches here: both readers now raise the malformed-marked answer. Case E of
+ * the RUFU-1160 suite keeps it as a classifier-level witness anyway, because the residual must not
+ * start guessing again if a future reader forgets its guard.)
+ *
+ * Neither new arm may be chosen from message text. The pre-existing `malformed` identification by the
+ * transport's own `Invalid JSON response` prefix stays as written: it is the transport naming its own
+ * failure, not a third party's sentence.
+ */
+export function classifyStashTransportFailure(err: unknown): StashReadOutcomeCode {
   const status = parseStashTransportStatus(err);
   if (status === 401 || status === 403) return "refused-auth";
   if (status === 404 || status === 405 || status === 501 || status === 503) return "refused-capability";
@@ -737,7 +871,45 @@ function classifyStashTransportFailure(err: unknown): StashReadOutcomeCode {
   const msg = typeof err === "object" && err !== null ? (err as { message?: unknown }).message : undefined;
   // A 2xx whose body would not parse is a shape problem, not a connectivity one.
   if (typeof msg === "string" && msg.startsWith("Invalid JSON response")) return "malformed";
+  if (err instanceof StashRequestTimeoutError) return "timeout";
+  const code = transportErrorCode(err);
+  if (code !== null) {
+    if ((STASH_TRANSPORT_TIMEOUT_ERROR_CODES as readonly string[]).includes(code)) return "timeout";
+    if ((STASH_TRANSPORT_CONNECTION_ERROR_CODES as readonly string[]).includes(code)) return "no-connection";
+  }
+  // Residual: names no physical cause. Do not move anything up into the arms above from here.
   return "unreachable";
+}
+
+/**
+ * RUFU-1160: the malformed-marked rejection raised when an ANSWERED data-lane page carries no usable
+ * result list. The message deliberately begins with the transport's own `Invalid JSON response` marker
+ * so it reaches the classifier's PRE-EXISTING malformed arm - no new arm, and nothing new for a
+ * message-text match to be fooled by. It carries no body, no URL, and no key.
+ */
+export const STASH_UNUSABLE_PAGE_MESSAGE = "Invalid JSON response (2xx): the answer carried no usable result list";
+
+/*
+FNXC:StashTransportFailureCodes 2026-12-01-16:54 (RUFU-1160):
+The single shape reader for the two DATA lanes (keyword, recency). This is the seam the mapping defect
+lived on: the transport resolves `null` for an empty 2xx body, and `resp.results` on that `null` threw a
+`TypeError` with no status, no `code`, and no malformed marker - so a server that had REPLIED 200 was
+recorded as a transport failure, and under a cause-by-absence mapping as "nothing is listening".
+
+The answer mirrors what `vectorSearchHits()` already shipped for the semantic lane: an array (even an
+empty one) is an answer with zero rows and stays `no-match`; anything else is a bad ANSWER, reported
+through the malformed arm. It is NOT `resp?.results ?? []`: optional chaining here would launder a
+broken answer into "nothing is stored", which is exactly the RUFU-1152 prohibition.
+
+The contract the helpers keep is the one their docstrings already state - "throws like the transport
+seam it wraps; the caller classifies" - so the caller's catch still owns the endpoint id it records.
+`exists()` deliberately does NOT use this: a body-less answer there is `no-match`, because that surface
+asks only "did the server answer at all" and is a probe, not a data surface.
+*/
+function stashAnsweredPageItems(resp: StashSearchResponse | null | undefined): StashSearchResultItem[] {
+  const items = resp?.results ?? resp?.events;
+  if (!Array.isArray(items)) throw new Error(STASH_UNUSABLE_PAGE_MESSAGE);
+  return items.filter((it): it is StashSearchResultItem => Boolean(it) && typeof it === "object");
 }
 
 /*
@@ -1534,21 +1706,19 @@ export class StashMemoryBackend implements MemoryBackend {
   server changes a default. Throws like the transport seam it wraps; the caller classifies.
   */
   private async fetchRecentEventRows(windowLimit: number): Promise<StashSearchResultItem[]> {
-    const resp = await this.httpRequest<StashSearchResponse>(
+    const resp = await this.httpRequest<StashSearchResponse | null>(
       `/api/v1/me/sessions/events?limit=${windowLimit}&order=desc`,
       "GET",
     );
-    const items = resp.results ?? resp.events ?? [];
-    return items.filter((it): it is StashSearchResultItem => Boolean(it) && typeof it === "object");
+    return stashAnsweredPageItems(resp);
   }
 
   private async fetchKeywordRows(q: string, windowLimit: number): Promise<StashSearchResultItem[]> {
-    const resp = await this.httpRequest<StashSearchResponse>(
+    const resp = await this.httpRequest<StashSearchResponse | null>(
       `/api/v1/me/sessions/events/search?q=${encodeURIComponent(q)}&limit=${windowLimit}`,
       "GET",
     );
-    const items = resp.results ?? resp.events ?? [];
-    return items.filter((it): it is StashSearchResultItem => Boolean(it) && typeof it === "object");
+    return stashAnsweredPageItems(resp);
   }
 
   /**

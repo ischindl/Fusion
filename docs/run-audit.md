@@ -2551,7 +2551,8 @@ broad recall no longer appears as a keyword-search refusal; `read()` and `exists
 and record once each),
 `code` (the closed read-outcome vocabulary in
 [`docs/memory-backend-integration.md`](memory-backend-integration.md) § 3 — `key-unresolved`,
-`refused-auth`, `refused-capability`, `rejected-request`, `unreachable`, `malformed`), `keyResolved`
+`refused-auth`, `refused-capability`, `rejected-request`, `timeout`, `no-connection`, `unreachable`,
+`malformed`), `keyResolved`
 (boolean), and `resultCount` (number). Nothing else may enter the row. Two codes are absent by
 decision: `ok` writes no row, and neither does `no-match`, because `no-match` is the honest empty answer
 and auditing it would bury the refusals under exactly the traffic the operator is trying to count —
@@ -2581,6 +2582,20 @@ keeps a sustained refusal countable at four rows a day per (server, code) instea
 same window carries one `log.warn` naming the code and endpoint class, and `GET /api/memory/backend` plus
 `POST /api/memory/test` return the last outcome code as `stashReadOutcome` so the answer is available in
 the memory settings surface the operator already opens.
+
+FNXC:StashTransportFailureCodes 2026-12-01-16:54 (RUFU-1160): `unreachable` used to be the single code
+for every rejection with no status digits, so "the server answered later than the 10 s request bound"
+and "nothing answered the connection at all" — opposite failures with opposite repairs — shared one row
+value, and 78 such rows across three projects over seven days could not say which knob to turn. The
+vocabulary now carries `timeout` (written only on this transport's own bound marker or a code in
+`STASH_TRANSPORT_TIMEOUT_ERROR_CODES`) and `no-connection` (written only on a code actually present in
+`STASH_TRANSPORT_CONNECTION_ERROR_CODES`, which makes a dead-server claim unreachable by absence of
+evidence). `unreachable` stays declared and stays row-worthy, narrowed to "failed below the status
+layer, cause not attributable"; **rows written before the split carry the wider meaning, including
+timeouts**, so a query spanning the change must not read old `unreachable` rows as dead servers. A
+consequence of the (server, code) key rather than a defect: one server that both refuses connections and
+exceeds the bound now produces two rows per window where it produced one, which is precisely the
+distinction the event was missing.
 
 Like RUFU-462's `runtime:heap-ceiling`, RUFU-279's `memory:*` trio and RUFU-871's
 `task:unbound-list-read`, this event sits deliberately OUTSIDE the curated delivery-pipeline catalogue that
