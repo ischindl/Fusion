@@ -201,7 +201,7 @@ import {
 } from "./project-list-coalescer.js";
 import { resolveNativeStructurePreview } from "../native-structure-preview.js";
 import { isBackwardMoveBlockedByOpenPr, PR_OPEN_BLOCKS_MOVE_BACK_MESSAGE } from "./register-pull-requests-routes.js";
-import { allowsAutoMergeProcessing, computePlanApprovalFingerprint, isTaskAwaitingPlanning, isWorkspaceTask, resolveEffectiveAutoMerge, withTaskLifecycle, withTaskLifecycleAll, type RunAuditEventInput } from "@fusion/core";
+import { allowsAutoMergeProcessing, computePlanApprovalFingerprint, describeCreateTaskTitleRejection, isTaskAwaitingPlanning, isWorkspaceTask, resolveEffectiveAutoMerge, withTaskLifecycle, withTaskLifecycleAll, type RunAuditEventInput } from "@fusion/core";
 import { FUSION_CLIENT_HEADER, resolveHttpDeleteCallerKind, isValidTaskBranchName } from "@fusion/core";
 import { ApiError, badRequest, conflict, notFound } from "../api-error.js";
 /* FNXC:HumanMergeApproval 2026-09-17-18:09: FN-514's operator surface for the per-card delivery lock. */
@@ -2506,6 +2506,18 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
 
       const normalizedDescription = description.trim();
       const normalizedTitle = typeof title === "string" ? title : undefined;
+      /*
+      FNXC:TaskTitleCreationFloor 2026-11-25-16:10 (RUFU-864):
+      RULING A on the HTTP edge. A body that carries `title` and gives it no text is a caller that
+      reached for the naming field and sent nothing, so it gets a 400 that says what is missing - the
+      same sentence the CLI, the agent tools and the store's last line of defence print, from core's
+      shared `describeCreateTaskTitleRejection`. An ABSENT `title` is not a refusal: the create seam
+      floors the row to a derived label. Without this arm the store's own create refusal (added in
+      Step 1) would surface as a 500 on a request that is simply malformed, and a 500 tells a client
+      nothing about the field it got wrong.
+      */
+      const blankTitleRejection = describeCreateTaskTitleRejection(normalizedTitle);
+      if (blankTitleRejection) throw badRequest(`title: ${blankTitleRejection}`);
       const acknowledgedDuplicateIds = acknowledgedDuplicates ?? [];
       let intentSignature: ReturnType<typeof extractIntentSignature> = {
         routePaths: [],

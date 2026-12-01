@@ -20,6 +20,9 @@ const commandMocks = vi.hoisted(() => ({
   runTaskMerge: vi.fn(),
   runTaskReconcile: vi.fn(),
   runTaskLockCensus: vi.fn(),
+  runTaskUntitled: vi.fn(),
+  runTaskStaleVerdictCensus: vi.fn(),
+  runTaskCloseOutside: vi.fn(),
   runTaskUpdate: vi.fn(),
   runTaskDeps: vi.fn(),
   runTaskLog: vi.fn(),
@@ -234,6 +237,17 @@ vi.mock("../commands/task.js", () => ({
   `bin.test.ts` now carries a case that fails if that invariant slips again.
   */
   runTaskLockCensus: commandMocks.runTaskLockCensus,
+  runTaskUntitled: commandMocks.runTaskUntitled,
+  /*
+  FNXC:CliTests 2026-12-01-01:37 (RUFU-864 merge reconciliation):
+  `bin.ts` destructures `runTaskStaleVerdictCensus` and `runTaskCloseOutside` — names that landed on the
+  integration branch after this table was last rewritten — while this branch extended the same table with
+  `runTaskUntitled`. Squashing both sides together left the table two names short, so `loadCommandHandlers`
+  threw "No export is defined on the mock" and every routing case in the file went dark. Same invariant as
+  the note above: the mock must name every symbol `bin.ts` destructures.
+  */
+  runTaskStaleVerdictCensus: commandMocks.runTaskStaleVerdictCensus,
+  runTaskCloseOutside: commandMocks.runTaskCloseOutside,
   // Pure arg parser, mirrored rather than importActual'd: loading the real task.js pulls the CLI+core
   // barrel this suite deliberately keeps out (see the FNXC:CliTests note above).
   parseTaskReconcileArgs: (args: string[]) => ({
@@ -1115,6 +1129,42 @@ describe("bin command routing and fallbacks", () => {
     expect(commandMocks.runTaskList).toHaveBeenCalledTimes(1);
   });
 
+  /*
+  FNXC:CliDaemonRouting 2026-11-25-15:30 (RUFU-864):
+  PRE-EXISTING stale fixture, repaired here because `bin.ts` is inside this card's declared scope and the
+  package suite has to be green. The daemon router forwards two more fields than these assertions listed:
+  `portIntent` - the provenance of the port choice (`source: "flag"` when `--port` was passed, `"default"`
+  otherwise, with the probe/fallback policy the server will act on) - and `allowMultipleEngines`. Neither
+  field appears in any diff of this card: `portIntent` was already on `main` at this branch's base while
+  the fixture still listed seven keys, so both cases were red before RUFU-864 started. Restating the full
+  forwarded object is the honest repair; the assertions stay exact.
+  */
+  it("routes untitled census flags to runTaskUntitled", async () => {
+    await runBin(["task", "untitled", "--fix", "--json", "--all", "--project", "atlas-notes"]);
+
+    expect(commandMocks.runTaskUntitled).toHaveBeenCalledWith({ json: true, fix: true, all: true }, "atlas-notes");
+  });
+
+  it("routes a bare untitled census as a query with every flag false", async () => {
+    await runBin(["task", "untitled"]);
+
+    expect(commandMocks.runTaskUntitled).toHaveBeenCalledWith({ json: false, fix: false, all: false }, undefined);
+  });
+
+  it("refuses an unknown flag on the untitled census instead of reading it as a value", async () => {
+    await expect(runBin(["task", "untitled", "--fix-titled-only"])).rejects.toThrow("process.exit:1");
+
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('unknown flag "--fix-titled-only"'));
+    expect(commandMocks.runTaskUntitled).not.toHaveBeenCalled();
+  });
+
+  it("refuses a positional argument on the untitled census", async () => {
+    await expect(runBin(["task", "untitled", "FN-155"])).rejects.toThrow("process.exit:1");
+
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('unexpected argument "FN-155"'));
+    expect(commandMocks.runTaskUntitled).not.toHaveBeenCalled();
+  });
+
   it("routes daemon command with all flags", async () => {
     const daemonToken = fixtureSecret("daemon-token");
     await runBin(["daemon", "--port", "5055", "--host", "127.0.0.1", "--token", daemonToken, "--paused", "--token-only"]);
@@ -1128,6 +1178,15 @@ describe("bin command routing and fallbacks", () => {
       tokenOnly: true,
       rotateToken: false,
       noAutoRegister: false,
+      allowMultipleEngines: false,
+      project: undefined,
+      portIntent: {
+        requested: 5055,
+        source: "flag",
+        host: "127.0.0.1",
+        fallbackAllowed: false,
+        probeDeferred: false,
+      },
     });
   });
 
@@ -1143,6 +1202,15 @@ describe("bin command routing and fallbacks", () => {
       tokenOnly: false,
       rotateToken: false,
       noAutoRegister: false,
+      allowMultipleEngines: false,
+      project: undefined,
+      portIntent: {
+        requested: 0,
+        source: "default",
+        host: "127.0.0.1",
+        fallbackAllowed: true,
+        probeDeferred: false,
+      },
     });
   });
 

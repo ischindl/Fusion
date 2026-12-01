@@ -6,6 +6,7 @@ import {
   compactBoardFeedRow,
   resolveBoardFeedCostVisibility,
 } from "../task-store/reads.js";
+import { MAX_TASK_LABEL_LENGTH } from "../ai/ai-summarize.js";
 
 /*
 FNXC:BoardPayloadBudget 2026-11-07-13:55 (RUFU-871):
@@ -123,5 +124,26 @@ describe("board feed row projection (RUFU-871)", () => {
     await expect(resolveBoardFeedCostVisibility(off)).resolves.toBe(false);
     await expect(resolveBoardFeedCostVisibility(on)).resolves.toBe(true);
     await expect(resolveBoardFeedCostVisibility(hostile)).resolves.toBe(true);
+  });
+
+  /*
+  FNXC:TaskTitleCreationFloor 2026-11-25-16:05 (RUFU-864):
+  The preview clamp has to leave enough body for a card WITH NO TITLE to still be nameable.
+  `getTaskTitleDisplay` (dashboard) and `cliTaskLabel` (CLI) both derive a blank-titled card's label
+  from `description`, the dashboard at a 220-character budget (`MAX_TASK_LABEL_LENGTH`, mirrored as
+  `MAX_DESCRIPTION_FALLBACK_LENGTH`, whose equality the dashboard's task-title-derivation-parity test
+  pins). So the clamp is not only a payload decision: at 400 characters it keeps 180 characters more
+  than the longest label the projection can produce, and a future trim below that budget would make
+  every one of the 82 blank-title cards fall back to its bare id on the dashboard while the CLI - which
+  reads the unclamped column - keeps showing the first sentence. The two surfaces disagreeing about the
+  same card is the failure this asserts against.
+  */
+  it("leaves a titleless card enough body to derive its label from", () => {
+    const untitled = boardTask({ title: null, description: FULL_SPEC });
+    compactBoardFeedRow(untitled, { includeTokenUsage: false });
+
+    expect(untitled.title).toBeNull();
+    expect(untitled.description.length).toBeGreaterThanOrEqual(MAX_TASK_LABEL_LENGTH);
+    expect(BOARD_DESCRIPTION_PREVIEW_CHARS).toBeGreaterThanOrEqual(MAX_TASK_LABEL_LENGTH);
   });
 });

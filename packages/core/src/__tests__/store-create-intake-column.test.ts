@@ -9,6 +9,7 @@ import {
   type SharedPgTaskStoreHarness,
 } from "../__test-utils__/pg-test-harness.js";
 import { buildBootstrapPrompt } from "../mesh/mesh-task-replication.js";
+import { deriveCreateTaskTitleFloor } from "../ai/ai-summarize.js";
 
 const pgTest = pgDescribe;
 
@@ -93,7 +94,15 @@ pgTest("createTask intake-column wiring (Coding (Ideas))", () => {
     await settleTaskCreatedHook(hook);
     const persisted = await store.getTask(created.id);
     expect(summarizeCalls).toBe(0);
-    expect(persisted?.title).toBeUndefined();
+    /*
+    FNXC:TaskTitleCreationFloor 2026-11-25-14:35 (RUFU-864):
+    This asserted `title === undefined` - FN-391's "an untitled row is a stable, re-derivable
+    state" contract. RUFU-864 measured that state as 82 of 772 cards (11 %) and reversed it: no
+    summarizer still means no GENERATED title, but the create seam floors the row to a derived
+    label, so a card is never born without a name.
+    */
+    expect(persisted?.title?.trim()).toBeTruthy();
+    expect(persisted?.title).toBe(deriveCreateTaskTitleFloor("x".repeat(length), created.id));
   });
 
   /*
@@ -102,8 +111,9 @@ pgTest("createTask intake-column wiring (Coding (Ideas))", () => {
   caractères, ça sera résumé". The length-parameterized cases above use a single repeated character,
   which cannot distinguish a character threshold from a WORD-count threshold. These two shapes are
   the operator's own examples: a five-word description and an exactly-400-character prose
-  description. Both must summarize exactly once when enabled, and neither must store a title when
-  disabled — the display fallback supplies the label instead.
+  description. Both must summarize exactly once when enabled; when disabled neither gets a
+  GENERATED title, but RUFU-864's create floor names the row deterministically instead of leaving it
+  blank - see FNXC:TaskTitleCreationFloor in the disabled cases below.
   */
   const FIVE_WORD_DESCRIPTION = "Corriger le bouton de partage";
   const FOUR_HUNDRED_CHAR_DESCRIPTION = "Refondre la hiérarchie des tâches. ".repeat(20).slice(0, 400);
@@ -129,7 +139,7 @@ pgTest("createTask intake-column wiring (Coding (Ideas))", () => {
   it.each([
     { label: "five words", description: FIVE_WORD_DESCRIPTION },
     { label: "exactly 400 characters", description: FOUR_HUNDRED_CHAR_DESCRIPTION },
-  ])("stores no title for a titleless description of $label when disabled", async ({ description }) => {
+  ])("names a titleless description of $label deterministically when summarization is disabled", async ({ description }) => {
     const store = h.store();
     await store.updateSettings({ autoSummarizeTitles: false });
     let summarizeCalls = 0;
@@ -141,7 +151,13 @@ pgTest("createTask intake-column wiring (Coding (Ideas))", () => {
 
     await settleTaskCreatedHook(hook);
     expect(summarizeCalls).toBe(0);
-    expect((await store.getTask(created.id))?.title).toBeUndefined();
+    /*
+    FNXC:TaskTitleCreationFloor 2026-11-25-14:35 (RUFU-864):
+    The operator's own examples ("cinq mots", 400 characters) used to prove the row stays untitled
+    with the setting off. "No model ran" is no longer "no name": the seam floors it.
+    */
+    expect((await store.getTask(created.id))?.title)
+      .toBe(deriveCreateTaskTitleFloor(description, created.id));
   });
 
   it("preserves an explicit title and allows summarize:true to force generation", async () => {
@@ -260,7 +276,15 @@ pgTest("createTask intake-column wiring (Coding (Ideas))", () => {
 
     await settleTaskCreatedHook(hook);
     expect(summarizeCalls).toBe(1);
-    expect((await store.getTask(created.id))?.title).toBeUndefined();
+    /*
+    FNXC:TaskTitleCreationFloor 2026-11-25-14:35 (RUFU-864):
+    A null result and a throwing summarizer are the ONE window Ruling A leaves open - a title
+    summarization that provably IS in flight - so the row may be born blank and must then be named
+    by the same floor. The old assertion here was `toBeUndefined()`, i.e. the exact terminal state
+    this task removes.
+    */
+    expect((await store.getTask(created.id))?.title)
+      .toBe(deriveCreateTaskTitleFloor(`summary ${result}`, created.id));
   });
 
   /*
@@ -426,7 +450,12 @@ pgTest("createTask intake-column wiring (Coding (Ideas))", () => {
       join(h.rootDir(), ".fusion", "tasks", task.id, "PROMPT.md"),
       "utf-8",
     );
-    expect(prompt).toBe(`# ${task.id}\n\n${task.description}\n`);
+    /*
+    FNXC:TaskTitleCreationFloor 2026-11-25-14:35 (RUFU-864):
+    The hand-written `# <task id>` heading was the untitled shape. A create is always named now, so
+    the seed is asserted through the same projection every sibling case in this file uses.
+    */
+    expect(prompt).toBe(buildBootstrapPrompt(task.id, task.title, task.description));
   });
 
   /*

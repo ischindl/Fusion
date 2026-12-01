@@ -550,10 +550,35 @@ pgDescribe("Patchnode ledger (PostgreSQL)", () => {
     const store = h.store();
     const description = "z".repeat(400);
     const task = await store.createTask({ description });
+    /*
+    FNXC:TaskTitleCreationFloor 2026-11-25-14:50 (RUFU-864):
+    A create can no longer leave `tasks.title` blank, so the 220-character ledger bound is no longer
+    reachable through `createTask` - the row is born with a 60-character derived title and that is
+    what the ledger reads. The bound itself still governs every pre-existing untitled row (82 such
+    cards existed when this was measured), so the case clears the title back through the update
+    seam, whose blank-clear semantics RULING A deliberately leaves alone, and asserts the ledger's
+    own budget against that legacy shape.
+    */
+    await store.updateTask(task.id, { title: "   " });
     await deliver(task.id);
     const row = (await ledgerRows(task.id))[0]!;
     expect(row.title).toBe(description.slice(0, 220));
     expect(row.title).toHaveLength(220);
+  });
+
+  /*
+  FNXC:TaskTitleCreationFloor 2026-11-25-14:50 (RUFU-864):
+  The counterpart of the case above on the shape create now actually produces: a born-named card's
+  ledger row carries the stored title, so a delivery ledger is attributable without a description.
+  */
+  it("persists the stored derived title for a delivered card that a create named", async () => {
+    const store = h.store();
+    const task = await store.createTask({ description: `${"z".repeat(400)}.` });
+    await deliver(task.id);
+
+    const row = (await ledgerRows(task.id))[0]!;
+    expect(row.title).toBe(task.title);
+    expect(row.title).toHaveLength(60);
   });
 
   it("backfills an archived titleless completion with its description label", async () => {

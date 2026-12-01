@@ -771,6 +771,21 @@ A title is validated on every creation path (CLI, `fn_task_create`, `fn_delegate
 blank, markdown-heading, multi-line, or over-220-character input is refused with an actionable message
 instead of being silently replaced by a derived label.
 
+**Card argv is parsed strictly, on `create` and on `plan` alike (RUFU-864).** Measured 2026-11-02, an
+unrecognised flag used to become the card's own text: `fn task create --title X --body-file f` stored the
+literal `--body-file /tmp/newcard.md` as the card BODY, and the card created by that typo (RUFU-863) had to
+be replaced by the one that removed the behaviour. So a token beginning with `--` that the command does not
+know is a hard error naming that flag and printing the flags that do exist, and so is:
+
+- a value flag with nothing after it (`--title`, `--depends`, `--node`, `--github-repo`, `--base-branch`, `--resume`);
+- a switch given a value (`--yes=1`, `--no-dedup=true`);
+- `--title` whose text is empty or whitespace — omit the flag to let the card be named from its body.
+
+A bare `--` ends flag parsing, so a body that genuinely starts with a dash stays reachable
+(`fn task create --title "Label" -- "--body-file is named in this spec"`). Single-dash words are text, not
+flags. `fn task plan` reads the same flag table as `fn task create`, so the two cannot disagree about what
+is a flag.
+
 ### Renaming a card
 
 ```bash
@@ -822,7 +837,15 @@ Planning flow:
 | Option | Description |
 |---|---|
 | `--yes` | Skip final confirmation before creating the planned task. |
+| `--base-branch <branch>` | Base branch for the task the session creates. A value is required; a bare `--base-branch` is refused rather than planned with. |
+| `--resume <session-id>` | Reopen an existing planning session (even a validated one whose task exists) to keep refining and create another task. |
+| `--json` | Global output flag; consumed by planning and inert for it — it is never read as the idea text. |
 | `--project <name>`, `-P <name>` | Run planning mode against a specific registered project. |
+
+Planning argv is as strict as `fn task create`'s and shares its flag table (RUFU-864): an unknown `--flag`,
+a value flag with no value, and a switch given `=value` all exit non-zero naming the flag, and a bare `--`
+ends flag parsing. Before this, `fn task plan --body-file /tmp/x build the thing` seeded the session with
+the literal text `--body-file /tmp/x` — the same silent substitution that cost the card RUFU-863.
 
 Planning session limit: maximum **1000 planning sessions per hour**.
 
@@ -832,6 +855,7 @@ Planning session limit: maximum **1000 planning sessions per hour**.
 fn task list
 fn task lock-census [--json]
 fn task stale-verdict-census [--json]
+fn task untitled [--fix] [--json] [--all]
 fn task show FN-001
 fn task logs FN-001 --follow --limit 50 --type tool
 ```
@@ -909,6 +933,56 @@ failures is the boundary made visible: a card in `done` with its branch absent a
 `main` reports `no-changes-finalized` — with a deleted branch that classification means *no comparison was
 possible*, not *the work arrived* — so it is reported as a standing failure rather than forgiven. That card
 is the first case that would be laundered if delivery were ever inferred from a quiet git command.
+
+#### Untitled-card census (`fn task untitled`)
+
+A card with no title is a card no listing can identify. Measured 2026-11-02 on a 772-card board, 82 cards
+(11%) had none, and the only way to find them was a database query. `fn task untitled` is the board-level
+answer, and the same command with `--fix` closes the backlog it reports.
+
+```bash
+fn task untitled                     # one table row per card with no title, exit 1 while any remain
+fn task untitled --json              # machine-readable census for scripts and CI pre-flight
+fn task untitled --all               # include soft-deleted and archived cards
+fn task untitled --fix               # name each one from its own body
+```
+
+A card counts as untitled when its title is absent, empty, or whitespace only — all three shapes are
+reported as such (`absent`, `empty`, `whitespace`) because they arrived through different holes.
+
+| Flag | Effect |
+|---|---|
+| `--fix` | Write the derived title into each listed card. Without it the command is **read-only**. |
+| `--json` | Print one object instead of a table: `count`, `fixed`, `remaining`, `duplicateDerivedTitles`, `normalizedTitles`, `failures`, and `cards[]` (`id`, `column`, `lifecycle`, `titleState`, `bodyChars`, `derivedTitle`, `fixed`, and `storedTitle` for a card whose title the store rewrote). |
+| `--all` | Include soft-deleted and archived cards, whose row also carries its lifecycle (`deleted`, `archived`). |
+
+Each row carries the card's ID, its lane, which blank shape it holds, the size of its body, and the title
+`--fix` would write. That replacement name comes from the same core derivation the create seam uses, so a
+remediated card and a card created after RUFU-864 satisfy one invariant: non-blank, one line, never a
+markdown heading, at most 60 characters, and a body with no words at all names the card by its own ID. The
+proposal is also put through the same title canonicalisation the store applies to every title write, so the
+printed name is the string the board will actually hold: a title that names **another** card is shortened by
+the store on write, and five of these bodies open with exactly such a reference.
+
+`--fix` is guarded against racing another writer: every card is re-read immediately before its write and
+skipped if a title arrived in the meantime, and success is counted from the stored row rather than from the
+write's return value, so a second pass over an already-named card writes nothing. A card is **named** when
+the stored row carries a title; if that title differs from the proposal the store rewrote it and the run
+prints a `NOTE <id>: the store rewrote the title as it saved it` line naming what the row now reads, which
+is not a failure. A derived title that collides with another card's is **warned about, not withheld** — a
+duplicated name is still a name, and refusing to write it would leave the card undispositional; separate the
+ones that matter with `fn task rename <id> "<title>"`.
+
+The exit code is a tripwire: **1** while any card in scope still carries no title (including after a `--fix`
+that failed on some of them), **0** when the census is clean. `failures[]` names only a card the write could
+not land on — a row still blank after the write, or gone from the board — and why.
+
+Measured on this project's own board when the command landed: 76 cards, every one of them `absent`, 71 in
+`done` and 5 in `todo`, the largest body 45,991 characters. The 6 fewer than the 2026-11-02 count were
+disposed of, not repaired — which is exactly the operation the census makes possible. Running `--fix` here
+moved that census from **76 to 0**: every card ended with a non-blank one-line title, 71 of them stored
+byte-for-byte as proposed and 5 stored in the store's shortened form because their body opens with a
+reference to a different card.
 
 Every `fn task` subcommand that touches the board retries transient storage
 

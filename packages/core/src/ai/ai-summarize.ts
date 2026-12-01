@@ -1402,6 +1402,56 @@ export function resolveTaskTitleWrite(input: {
   return deriveTaskLabelFromDescription(input.description ?? trimmed, MAX_TASK_LABEL_LENGTH);
 }
 
+/** The remedy half of the blank-title refusal, shared by the update and create wordings. */
+const BLANK_TITLE_REMEDY = "pass one line of prose (a blank value clears a title, it does not set one)";
+
+/**
+ * Create-edge refusal for an explicit title that carries no characters, or `null` when the value is
+ * acceptable. Unlike `describeTaskTitleRejection` this refuses NOTHING about shape: a non-blank
+ * title is still policed by the store guard, and an ABSENT title is not a refusal at all — that is
+ * the case the deterministic create floor names (see `deriveCreateTaskTitleFloor`).
+ *
+ * FNXC:TaskTitleCreationFloor 2026-11-25-13:55:
+ * RUFU-864 Ruling A reverses FN-391's wish that a blank explicit title be "a deliberate stable
+ * re-derivable state": measured on the RunFusion board, that state was 82 of 772 rows (11 %), and a
+ * card with no name cannot be identified in a listing, so it cannot be dispositioned at all. The
+ * distinction the whole family hinges on is ABSENT versus BLANK: absent means "the caller had no
+ * opinion, name it deterministically", blank means "the caller tried to name it and sent nothing",
+ * which is the only case allowed to refuse. The message names the card being refused, because a
+ * refusal that does not say which card it rejected is unactionable in a batch.
+ */
+export function describeCreateTaskTitleRejection(
+  title: string | undefined | null,
+  taskId?: string,
+): string | null {
+  if (typeof title !== "string") return null;
+  if (title.trim()) return null;
+  const subject = taskId?.trim() ? `task ${taskId.trim()}` : "this task";
+  return `cannot create ${subject} without a title: ${BLANK_TITLE_REMEDY}`;
+}
+
+/**
+ * The never-blank title a newly created row is born with when no explicit title arrived: the
+ * canonical derived label of the description, and the card's own ID when the description offers
+ * nothing derivable (empty, whitespace-only, or structurally-rejected text).
+ *
+ * FNXC:TaskTitleCreationFloor 2026-11-25-13:55:
+ * RUFU-864: the ID is the last resort precisely because it is always available and always unique —
+ * the failure this replaces was `FALLBACK_TASK_TITLE` ("Untitled task") stored 82 times, which is
+ * identical on every row and therefore not an identifier. Callers may not pass a model here: the
+ * process that creates a card over the CLI is short-lived and its deferred LLM summarizer never
+ * gets to run, which is how the blank rows were made.
+ */
+export function deriveCreateTaskTitleFloor(
+  description: string | undefined | null,
+  taskId: string | undefined | null,
+): string {
+  const derived = deriveFallbackTaskTitle(description);
+  if (derived && derived !== FALLBACK_TASK_TITLE) return derived;
+  const id = (taskId ?? "").trim();
+  return id || FALLBACK_TASK_TITLE;
+}
+
 /**
  * Refusal text for a title a caller is not allowed to store, or `null` when the value is acceptable.
  *
@@ -1415,7 +1465,7 @@ export function resolveTaskTitleWrite(input: {
 export function describeTaskTitleRejection(title: string | undefined | null): string | null {
   const trimmed = typeof title === "string" ? title.trim() : "";
   if (!trimmed) {
-    return "a title is required: pass one line of prose (a blank value clears a title, it does not set one)";
+    return `a title is required: ${BLANK_TITLE_REMEDY}`;
   }
   if (isHeadingShapedTaskTitle(trimmed)) {
     return "a markdown heading is not a title: drop the leading `#` marks and keep the sentence they were wrapping";

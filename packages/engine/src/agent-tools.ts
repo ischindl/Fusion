@@ -24,7 +24,7 @@ The tool body below owns schema-shaped refusals only; candidacy, content proof, 
 import { HEARTBEAT_REVIEW_VERDICTS, recordHeartbeatReviewVerdict, type HeartbeatReviewVerdict } from "./review/record-review-verdict.js";
 import { emitBoundedRunAudit } from "./util/emit-bounded-run-audit.js";
 import { STORE_RETRY_GUIDANCE, dependencyDomainRefusal, dependencyRefusalResult, recordDependencyRefusal, stepLifecycleNoopResult, storeErrorResult, storeWriteFailure } from "./tool-store-errors.js";
-import { computeCrossParentDiagnosticClaim, computeCrossParentDiagnosticClaimId, computeParentIntentClaimId, DASHBOARD_USER_ID, dailyMemoryPath, ensureOpenClawMemoryFiles, evaluateImplementationTaskBind, extractAgentProvisioningRequest, findSameAgentDuplicates, getMemoryBackendCapabilities, getProjectMemory, isEphemeralAgent, memoryLongTermPath, normalizeMessageParticipant, reconcileDeterministicDuplicate, resolveAgentProvisioningPolicy, resolveMemoryBackend, resolveMemorySearchTopic, resolveResearchSettings, resolveTaskGithubTracking, runDeterministicDuplicateGuard, scheduleQmdProjectMemoryRefresh, searchProjectMemory, shouldSkipBackgroundQmdRefresh, stashPageOrderNote, type StashSecretsReader, AgentTextCharsetError, assertAgentTextAllowed, isDuplicatedPromptSectionError, isPromptDocumentUnpublishableError, isPromptShrinkRejectedError, PLAN_PREMISES_BULLETS_ONLY_RULE, largestPriorPromptBytes, MEMORY_SNIPPET_STRIDE_LINES, MEMORY_SNIPPET_WINDOW_LINES, countMemoryTermMatches, deriveMemoryQueryTerms, dropLineOverlappingMemoryHits, hasProjectMemoryContent } from "@fusion/core";
+import { computeCrossParentDiagnosticClaim, computeCrossParentDiagnosticClaimId, computeParentIntentClaimId, DASHBOARD_USER_ID, dailyMemoryPath, ensureOpenClawMemoryFiles, evaluateImplementationTaskBind, extractAgentProvisioningRequest, findSameAgentDuplicates, getMemoryBackendCapabilities, getProjectMemory, isEphemeralAgent, memoryLongTermPath, normalizeMessageParticipant, reconcileDeterministicDuplicate, resolveAgentProvisioningPolicy, resolveMemoryBackend, resolveMemorySearchTopic, resolveResearchSettings, resolveTaskGithubTracking, runDeterministicDuplicateGuard, scheduleQmdProjectMemoryRefresh, searchProjectMemory, shouldSkipBackgroundQmdRefresh, stashPageOrderNote, type StashSecretsReader, AgentTextCharsetError, assertAgentTextAllowed, describeCreateTaskTitleRejection, isDuplicatedPromptSectionError, isPromptDocumentUnpublishableError, isPromptShrinkRejectedError, PLAN_PREMISES_BULLETS_ONLY_RULE, largestPriorPromptBytes, MEMORY_SNIPPET_STRIDE_LINES, MEMORY_SNIPPET_WINDOW_LINES, countMemoryTermMatches, deriveMemoryQueryTerms, dropLineOverlappingMemoryHits, hasProjectMemoryContent } from "@fusion/core";
 import { formatLongTermMemoryAppendReport, formatMemorySize, measureLongTermMemory, evaluateLongTermMemoryWrite, formatLongTermMemoryWriteRefusal, type LongTermMemoryScope, type LongTermMemoryWriteDecision } from "./memory/memory-budget.js";
 /*
 FNXC:MemoryInlineClamp 2026-11-21-06:49 (RUFU-824): this module previously kept its own private
@@ -1728,6 +1728,14 @@ export async function resolveTerminalColumnsForTasks(
   return (task: Task) => terminalByTaskId.get(task.id)?.has(task.column) === true;
 }
 
+/**
+ * RUFU-864 (Ruling A): the refusal code a create seam raises when a caller supplied a `title` that
+ * carries no characters. Every agent-reachable lane matches on this code to turn the shared core
+ * sentence into its own result shape, so the words come from one place (`describeCreateTaskTitleRejection`)
+ * while the transport stays per-lane. Mirrors the `SELF_DEFEATING_DEPENDENCY` convention.
+ */
+export const TASK_TITLE_BLANK_CODE = "TASK_TITLE_BLANK";
+
 export async function createAgentTask(
   store: TaskStore,
   input: TaskCreateInput,
@@ -1749,6 +1757,28 @@ export async function createAgentTask(
   */
   if (input.title !== undefined) assertAgentTextAllowed("title", input.title);
   assertAgentTextAllowed("description", input.description);
+
+  /*
+  FNXC:TaskTitleCreationFloor 2026-11-25-16:35 (RUFU-864):
+  Same placement argument as the charset guard above - this function is the single chokepoint behind
+  engine `fn_task_create`, `fn_delegate_task`, triage's planner-side create, and the CLI's create - and
+  RULING A applies identically here: an ABSENT title is legal and the store's create floor names the
+  row, a title that is present but carries no characters is the agent reaching for the naming
+  parameter and sending nothing, so nothing is written and the caller is told.
+
+  Before this, both tool handlers did `params.title?.trim() ? { title } : {}`, which silently DISCARDED
+  a blank title: the agent's call looked accepted while the card got its name from its description. The
+  handlers now forward a string title verbatim so this guard can refuse it. Thrown (not returned) with
+  `code: "TASK_TITLE_BLANK"` for the same reason the charset error is thrown: each lane owns its own
+  result shape and converts this to its `ERROR:` tool text at its own call site, and the refusal runs
+  before the duplicate lock and the ID reservation, so a refused create leaves no reservation behind.
+  */
+  const blankTitleRejection = describeCreateTaskTitleRejection(input.title);
+  if (blankTitleRejection) {
+    const refusal = new Error(blankTitleRejection) as Error & { code?: string };
+    refusal.code = TASK_TITLE_BLANK_CODE;
+    throw refusal;
+  }
 
   const validateDuplicateCanonical = (input as AgentTaskInputWithBootstrap).validateDuplicateCanonical;
   const settings = typeof (store as { getSettings?: unknown }).getSettings === "function"
@@ -2063,7 +2093,9 @@ export function createTaskCreateTool(
         */
         const { task, wasDuplicate } = await createAgentTask(store, {
           // FNXC:TaskTitleHygiene 2026-09-26-02:28 (RUFU-295): an explicit title is the caller's own words.
-          ...(params.title?.trim() ? { title: params.title.trim() } : {}),
+          // FNXC:TaskTitleCreationFloor 2026-11-25-16:35 (RUFU-864): a string title is forwarded verbatim, blank
+          // included - `createAgentTask` refuses it. Dropping it here was the silent-accept path.
+          ...(typeof params.title === "string" ? { title: params.title } : {}),
           description: params.description,
           dependencies: params.dependencies,
           ...(workflowId ? { workflowId } : {}),
@@ -2119,6 +2151,19 @@ export function createTaskCreateTool(
           return {
             content: [{ type: "text" as const, text: `ERROR: ${err.message}` }],
             details: {},
+            isError: true,
+          };
+        }
+        /*
+        FNXC:TaskTitleCreationFloor 2026-11-25-16:35 (RUFU-864):
+        The chokepoint's blank-title refusal becomes this lane's `ERROR:` tool text, session-safe like the
+        charset branch above: the agent hears that the card would have had no name and can re-issue the
+        call with one, rather than the exception escaping `execute` and failing the card.
+        */
+        if (err instanceof Error && (err as { code?: string }).code === TASK_TITLE_BLANK_CODE) {
+          return {
+            content: [{ type: "text" as const, text: `ERROR: ${err.message}` }],
+            details: { code: TASK_TITLE_BLANK_CODE },
             isError: true,
           };
         }
@@ -8254,7 +8299,9 @@ export function createDelegateTaskTool(
         const readyColumn = await resolveDelegationReadyColumn(taskStore, workflowId);
         const { task, wasDuplicate } = await createAgentTask(taskStore, {
           // FNXC:TaskTitleHygiene 2026-09-26-02:28 (RUFU-295): an explicit title is the caller's own words.
-          ...(params.title?.trim() ? { title: params.title.trim() } : {}),
+          // FNXC:TaskTitleCreationFloor 2026-11-25-16:35 (RUFU-864): forwarded verbatim so the shared guard can
+          // refuse a blank delegation title instead of quietly naming the delegated card itself.
+          ...(typeof params.title === "string" ? { title: params.title } : {}),
           description: params.description,
           dependencies: params.dependencies,
           column: readyColumn,
@@ -8311,6 +8358,14 @@ export function createDelegateTaskTool(
           return {
             content: [{ type: "text" as const, text: `ERROR: ${err.rejection}` }],
             details: { field: err.field, code: "AGENT_TEXT_CHARSET" },
+            isError: true,
+          };
+        }
+        // FNXC:TaskTitleCreationFloor 2026-11-25-16:35 (RUFU-864): same blank-title refusal as `fn_task_create`.
+        if (err instanceof Error && (err as { code?: string }).code === TASK_TITLE_BLANK_CODE) {
+          return {
+            content: [{ type: "text" as const, text: `ERROR: ${err.message}` }],
+            details: { code: TASK_TITLE_BLANK_CODE },
             isError: true,
           };
         }

@@ -529,6 +529,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import {
   createAgentTask,
+  TASK_TITLE_BLANK_CODE,
   createDelegateTaskTool,
   createTaskAssignTool,
   createListAgentsTool,
@@ -6353,6 +6354,20 @@ export class TriageProcessor {
             return {
               content: [{ type: "text" as const, text: `ERROR: ${err.rejection}` }],
               details: { field: err.field, code: "AGENT_TEXT_CHARSET" },
+              isError: true,
+            };
+          }
+          /*
+          FNXC:TaskTitleCreationFloor 2026-11-25-16:40 (RUFU-864):
+          Same argument as the charset branch directly above: a blank `--title` on the planner's own
+          create is the planner's text, not an infrastructure failure, so it must not fall through to
+          `storeErrorResult` - that reports an outage and invites a retry of the identical bytes. The
+          planner hears that the card would have had no name and re-issues the call with one.
+          */
+          if (err instanceof Error && (err as { code?: string }).code === TASK_TITLE_BLANK_CODE) {
+            return {
+              content: [{ type: "text" as const, text: `ERROR: ${err.message}` }],
+              details: { code: TASK_TITLE_BLANK_CODE },
               isError: true,
             };
           }

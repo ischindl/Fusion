@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { buildPatchnodeSnapshotLabel, deriveTaskLabelFromDescription } from "@fusion/core";
+import { buildPatchnodeSnapshotLabel, deriveTaskLabelFromDescription, MAX_TASK_LABEL_LENGTH } from "@fusion/core";
 import {
   DEFAULT_TASK_LABEL_MAX_LENGTH,
   FALLBACK_TASK_LABEL,
   deriveTaskLabelFromDescription as deriveAppTaskLabel,
 } from "../utils/taskTitleDerivation";
+import { MAX_DESCRIPTION_FALLBACK_LENGTH } from "../utils/taskTitleDisplay";
 
 /*
 FNXC:TaskTitleDerivation 2026-09-26-02:43:
@@ -194,5 +195,18 @@ describe("task title derivation parity (core / dashboard app / Patchnode ledger)
     expect(buildPatchnodeSnapshotLabel({ id: CARD_ID, title: null, description: "Created task FN-295 — x" })).toBe(
       FALLBACK_TASK_LABEL,
     );
+  });
+
+  /*
+  FNXC:TaskTitleCreationFloor 2026-11-25-16:00 (RUFU-864):
+  The dashboard's label budget IS core's, measured across the boundary this file exists to cross. A
+  card with no title is named by 220 characters of its body on BOTH sides; if the app's budget drifted
+  from core's, the CLI (core's number) and the dashboard (the app's number) would render different
+  labels for the same blank-titled card. The companion bound - that the board feed's body clamp keeps at
+  least this much text - lives in `packages/core/src/__tests__/board-feed-payload-projection.test.ts`,
+  because `BOARD_DESCRIPTION_PREVIEW_CHARS` is not part of the core barrel this bundle can reach.
+  */
+  it("keeps the dashboard label budget equal to core's", () => {
+    expect(MAX_DESCRIPTION_FALLBACK_LENGTH).toBe(MAX_TASK_LABEL_LENGTH);
   });
 });

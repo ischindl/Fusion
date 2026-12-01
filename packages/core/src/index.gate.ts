@@ -2526,6 +2526,8 @@ export {
   isHeadingShapedTaskTitle,
   resolveTaskTitleWrite,
   describeTaskTitleRejection,
+  describeCreateTaskTitleRejection,
+  deriveCreateTaskTitleFloor,
   MAX_TASK_LABEL_LENGTH,
   DEFAULT_TASK_LABEL_MAX_LENGTH,
   checkRateLimit,

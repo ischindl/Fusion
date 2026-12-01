@@ -1097,7 +1097,15 @@ export function registerPlanningSubtaskRoutes(ctx: ApiRoutesContext, deps: Plann
         }),
       );
       const task = await scopedStore.createTask({
-        title: summary.title,
+        /*
+        FNXC:TaskTitleCreationFloor 2026-11-25-17:10 (RUFU-864):
+        Twin of the same normalization in `createTaskFromPlanSession` (planning.ts), which this route is
+        documented to stay semantically aligned with. A planning session's summary title is model output
+        and can arrive empty; forwarding `title: ""` would hit the create seam's RULING A refusal and
+        surface as a failed HTTP request over a naming detail, so a blank summary title is treated as
+        absent and the create floor names the row from the plan body.
+        */
+        title: summary.title?.trim() ? summary.title.trim() : undefined,
         description: sourceContext ? appendSourceIssueBlock(planMd, sourceContext.markdown, sourceContext.sourceIssue.url ?? "") : planMd,
         dependencies: dependencies.length > 0 ? dependencies : undefined,
         /* FNXC:TaskQueueOrder 2026-09-17-12:07: FN-509 — a legacy saved summary may still carry a level in

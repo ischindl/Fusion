@@ -8,7 +8,7 @@ Import union for this line: ours adds `isFollowUpTask`, `resolveWorkflowIrForTas
 but the merged body has no call site, so keeping them would be dead references. Engine side keeps ours
 (`admitTaskToWip`/`isFirstPlanningToWipAdmission`/`planTaskWorktreePath`) and `SelfHealingManager`, which both lines need.
 */
-import { TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation } from "@fusion/core";
+import {TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation} from "@fusion/core";
 import { isFailedNoVerdictPreMergeReviewResult, admitTaskToWip, isFirstPlanningToWipAdmission, isInReviewMissingWorktreeSessionStartFailure, planTaskWorktreePath, runAiMerge, landWorkspaceTask, withWorkspaceMergeDispatchLease, clearOwnedMergeStamp, reconcileUnownedStaleMergeStamp, SelfHealingManager, resolveIntegrationBranch, resolveProjectNamespace, readLandedRefVanishedVerdict, type LandedRefVanishedOutcome, type LandedRefVerdictRead, type PreMergeGateApprovalDetail } from "@fusion/engine";
 /*
 FNXC:SpecLockGuard 2026-11-19-10:15 (RUFU-535): `fn task lock-census` reads through the SAME three core
@@ -69,13 +69,40 @@ composers, so pasted operator instructions are admitted consistently on every ta
  * `fn task list`/`fn task show`/create echoes. The fallback now goes through the same core derivation
  * the dashboard and the Patchnode ledger use, and the hand-rolled ellipsis is gone — the canonical
  * label is bounded with no suffix.
+ *
+ * FNXC:TaskTitleCreationFloor 2026-11-25-15:08 (RUFU-864):
+ * Exported for the row-identifiability invariant test (`__tests__/task-listing-label-invariant.test.ts`)
+ * rather than re-deriving the rule in the test. Every line that renders this label prints the card ID
+ * beside it (`buildTaskListBoardLines`, the create/import echoes, and the `fn task show` header all
+ * begin with `task.id`), so identification never depends on the label half. That is the measured
+ * contract: the label's own floor for a card with neither title nor body is `FALLBACK_TASK_TITLE`
+ * ("Untitled task"), a phrase 82 legacy rows carry verbatim and which therefore identifies nothing —
+ * substituting the ID here would duplicate the ID already on the row while leaving the label seam
+ * diverging from the core derivation the parity test locks.
  */
-function cliTaskLabel(task: { title?: string | null; description?: string | null }, maxLength = 60): string {
+export function cliTaskLabel(task: { title?: string | null; description?: string | null }, maxLength = 60): string {
   return task.title?.trim() || deriveTaskLabelFromDescription(task.description ?? "", maxLength);
 }
 
 function columnLabel(column: ColumnId): string {
   return (COLUMN_LABELS as Record<string, string>)[column] ?? column;
+}
+
+/*
+FNXC:TaskTitleCreationFloor 2026-11-25-15:08 (RUFU-864):
+The two header lines `fn task show` prints for a card, extracted for the same reason
+`buildTaskListBoardLines` is exported: `runTaskShowWithStore` resolves a real project context, a
+`CentralCore` node lookup, and project settings before it prints anything, so covering the header
+through that caller would be a mock-the-world shell. This IS the seam — the whole decision about what
+the header says. The invariant it exists to hold: the header line is always `  <id>: <non-blank
+label>` on ONE line, whatever the card's title and description hold.
+*/
+export function formatTaskShowHeadlines(task: { id: string; title?: string | null; description?: string | null }): string[] {
+  const lines = [`  ${task.id}: ${cliTaskLabel(task)}`];
+  if (!task.title?.trim() && task.description?.trim()) {
+    lines.push(task.description.replace(/^/gm, "    "));
+  }
+  return lines;
 }
 
 /*
@@ -419,7 +446,13 @@ function truncateNearDuplicateLabel(value: string): string {
 
 function formatNearDuplicateMatch(match: NearDuplicateMatch, candidates: Map<string, NearDuplicateCandidate>): string[] {
   const candidate = candidates.get(match.id);
-  const labelSource = candidate?.title?.trim() || candidate?.description?.trim() || "(untitled)";
+  /*
+  FNXC:TaskTitleCreationFloor 2026-11-25-15:08 (RUFU-864):
+  This line used to fall back to the raw trimmed description, so a duplicate warning naming a
+  spec-shaped card read as `## Pôvodný popis…` — the RUFU-295 junk this file's own label seam exists to
+  remove, surviving here because this surface re-derived the rule locally.
+  */
+  const labelSource = cliTaskLabel(candidate ?? {});
   const shared = match.sharedTokens.slice(0, 6).join(", ");
   return [
     `  ${match.id}  (${candidate?.column ?? "unknown"})  ${truncateNearDuplicateLabel(labelSource)}`,
@@ -475,7 +508,18 @@ async function runCliNearDuplicateCheck(args: {
         .slice(0, 200)
         .map((task) => ({
           id: task.id,
-          title: task.title ?? "",
+          /*
+          FNXC:TaskTitleCreationFloor 2026-11-25-15:08 (RUFU-864):
+          The candidate used to hand the matcher `title: ""` for a blank-titled card. Measured, and
+          deliberately NOT enabled by this change: `findNearDuplicates` gates on
+          `titleScore >= 0.3` and `jaccard` returns 0 when either token set is empty, so the CLI guard
+          cannot match at all today — it builds its SOURCE as `extractIntentSignature({ description })`
+          with no title either, so every candidate is skipped before any comparison. Sending the derived
+          label here makes the candidate side correct for the day the source side is fixed; flipping the
+          source side in the same breath would convert creates that succeed today into a non-interactive
+          `exit(1)` refusal, which is a duplicate-policy decision this card does not own.
+          */
+          title: cliTaskLabel(task),
           description: task.description,
           column: task.column,
           fileScope: Array.isArray(task.sourceMetadata?.fileScope)
@@ -557,6 +601,25 @@ board stores the name the operator chose and the shared derivation never runs fo
 export async function runTaskCreate(descriptionArg?: string, attachFiles?: string[], depends?: string[], projectName?: string, nodeName?: string, noDedup = false, githubOpts?: { github?: boolean; githubRepo?: string }, _yes = false, titleArg?: string) {
   let description = descriptionArg;
   const explicitTitle = titleArg?.trim() || undefined;
+
+  /*
+  FNXC:TaskTitleCreationFloor 2026-11-25-15:45 (RUFU-864):
+  `parseTaskCreateArgs` already refuses `--title "   "` on the shell path, but `runTaskCreate` is an
+  exported command function — the pi extension and tests reach it directly — so the edge guard lives
+  here too, phrased for the flag the operator typed. RULING A: an ABSENT `--title` is not an error
+  (the create seam names the card from its description), a BLANK one is the caller reaching for the
+  naming flag and sending nothing, which is the only case allowed to refuse. The refusal wording is
+  core's shared sentence, so the CLI, the HTTP route, the agent tools and the store's last line of
+  defence all say the same thing about a missing name.
+  */
+  if (titleArg !== undefined && !explicitTitle) {
+    const rejection = describeCreateTaskTitleRejection(titleArg);
+    console.error(
+      `fn task create --title: ${rejection ?? "cannot create this task without a title"}. `
+      + "Omit the flag to have the card named from its description.",
+    );
+    process.exit(1);
+  }
 
   /*
   FNXC:GithubTracking 2026-08-15-03:50:
@@ -1321,6 +1384,319 @@ export async function runTaskStaleVerdictCensus(options: { json?: boolean } = {}
   }
 }
 
+/*
+FNXC:TaskTitleCensus 2026-11-25-15:45 (RUFU-864):
+`fn task untitled [--fix] [--json] [--all]` is the QUERY half of Acceptance 3: "a blank title" must not
+be a state that is not queryable. Measured 2026-11-02 on the RunFusion board, 82 of 772 rows (11 %)
+carried `coalesce(title,'')=''`, and the operator dispositioning 26 stale-paused `todo` cards could not
+decide them at all: a listing row with no text identifies nothing, and 25-46 KB of specification is not
+something a person reads in a row.
+
+Three shapes reach this state and the census names them separately, because they have different
+histories: `absent` (NULL - rows born before the create floor), `empty` ("" - rows the CLI stored from
+`--title ""` until Step 4 refused it) and `whitespace` (the same from `--title "   "`).
+
+The remediation title comes from `deriveCreateTaskTitleFloor` - the SAME seam the create floor uses,
+imported rather than re-derived here, so a remediated row reads exactly like a row born today. Its last
+resort is the card's own ID, never a shared sentinel: the failure being repaired was the literal
+"Untitled task" stored 82 times, identical on every row and therefore naming nothing.
+
+The exit code is a tripwire a script can key on, mirroring `fn task lock-census`: 1 while any card still
+carries no title, 0 when the census is clean.
+*/
+export type UntitledTaskTitleState = "absent" | "empty" | "whitespace";
+
+export interface UntitledTaskRow {
+  /** The card's own id - the only field that identified these rows before this command existed. */
+  id: string;
+  column: string;
+  lifecycle: "live" | "deleted" | "archived";
+  /** Which blank shape the title column holds. */
+  titleState: UntitledTaskTitleState;
+  /** Body size, so a 46 KB card is visible as large without its body being printed. */
+  bodyChars: number;
+  /**
+   * What `--fix` will actually store: the create floor for this row's body (the card id when nothing
+   * derives), already put through the title canonicalisation the store itself runs on every title write.
+   * See `untitledCanonicalTitle` for why the census may not print the raw floor.
+   */
+  derivedTitle: string;
+}
+
+/*
+FNXC:TaskTitleCensus 2026-11-25-20:45 (RUFU-864):
+The census column and the write must be the same string, and the raw floor is not what lands.
+`store.updateTask` runs `normalizeTitleForTaskId` on every title write (`task-update.ts:338`), which
+removes a token naming ANOTHER card - the RUFU-730 drift strip. Measured on the first real `--fix` run
+here: 5 of 76 bodies open with a cross-card reference ("RUFU-225 has sat `in-review` ..."), the store
+saved the shortened form, and the command printed both `0 still carry no title` and five `FAILED`
+lines in one stdout. Canonicalising the proposal here is the honest half: the table then prints the
+name the board will hold. The own-id fallback is not cosmetic - the strip can collapse a title to
+nothing, and a card's OWN id is never drift (`hasTitleIdDrift` returns false when a token equals the
+row id), so `id` is the one proposal that provably survives the strip.
+*/
+export function untitledCanonicalTitle(description: string | null | undefined, id: string): string {
+  const derived = deriveCreateTaskTitleFloor(description, id);
+  return normalizeTitleForTaskId(derived, id).title ?? id;
+}
+
+/** A census row is a claim about the title column only, so the widest row shape is accepted. */
+type UntitledCensusInput = Pick<Task, "id" | "title" | "description" | "column"> &
+  Partial<Pick<Task, "deletedAt" | "lifecycle">>;
+
+/** The blank-title shape a row carries, or `null` when the row holds a real title. */
+export function classifyBlankTaskTitle(title: string | null | undefined): UntitledTaskTitleState | null {
+  if (typeof title !== "string") return "absent";
+  if (title === "") return "empty";
+  if (title.trim() === "") return "whitespace";
+  return null;
+}
+
+/** Census rows for every card whose title column carries no characters, ordered by id. */
+export function selectUntitledTaskRows(tasks: readonly UntitledCensusInput[]): UntitledTaskRow[] {
+  return tasks
+    .map((task) => {
+      const titleState = classifyBlankTaskTitle(task.title);
+      if (!titleState) return null;
+      return {
+        id: task.id,
+        column: String(task.column ?? ""),
+        lifecycle: task.lifecycle ?? (task.deletedAt ? "deleted" : "live"),
+        titleState,
+        bodyChars: (task.description ?? "").length,
+        derivedTitle: untitledCanonicalTitle(task.description, task.id),
+      } satisfies UntitledTaskRow;
+    })
+    .filter((row): row is UntitledTaskRow => row !== null)
+    .sort((a, b) => a.id.localeCompare(b.id));
+}
+
+/**
+ * Derived titles that repeat across cards. Two cards whose bodies open with the same sentence really do
+ * derive the same name, and a duplicate name still identifies a row far better than no name, so `--fix`
+ * writes them and the census only WARNS - withholding the fix would leave the card undispositional to
+ * keep a uniqueness property nobody asked for.
+ */
+export function findDuplicateDerivedTitles(rows: readonly UntitledTaskRow[]): string[] {
+  const counts = new Map<string, number>();
+  for (const row of rows) counts.set(row.derivedTitle, (counts.get(row.derivedTitle) ?? 0) + 1);
+  return [...counts.entries()]
+    .filter(([, count]) => count > 1)
+    .map(([title]) => title)
+    .sort();
+}
+
+interface UntitledCensusSummary {
+  /** Whether `--fix` ran. */
+  fix: boolean;
+  fixedIds: ReadonlySet<string>;
+  remaining: number;
+  duplicates: readonly string[];
+  /** Cards whose stored title differs from the proposal because the store canonicalised it on write. */
+  normalized: readonly { id: string; proposed: string; stored: string }[];
+  failures: readonly { id: string; error: string }[];
+}
+
+/*
+FNXC:TaskTitleCensus 2026-11-25-20:45 (RUFU-864):
+What a `--fix` write actually has to be judged against. Success is the census's own predicate - the row
+carries a title - and NOT byte equality with the string this command proposed, because the store rewrites
+a title that names another card (`normalizeTitleForTaskId`, RUFU-730) and logs its own History line while
+doing so. The first live run proved the old equality check was a false-failure generator: it reported
+`FAILED RUFU-276: wrote "RUFU-225 has sat ..." but the row reads "has sat ..."` for a card that WAS named,
+next to `0 still carry no title` in the same output - the self-contradicting report this whole card is
+about, reproduced in my own remediation tool. Three verdicts, one per real state: named, renamed by the
+store (a note, with the final name printed), and still blank (the only failure the operator can act on).
+*/
+export type UntitledFixVerdict =
+  | { kind: "named"; stored: string }
+  | { kind: "normalized"; stored: string }
+  | { kind: "still-blank"; stored: string | null };
+
+/** Judge a `--fix` write from the re-read row: non-blank is named, a differing non-blank is the store's rewrite. */
+export function verdictUntitledFixWrite(proposed: string, storedTitle: string | null | undefined): UntitledFixVerdict {
+  if (typeof storedTitle !== "string" || classifyBlankTaskTitle(storedTitle) !== null) {
+    return { kind: "still-blank", stored: typeof storedTitle === "string" ? storedTitle : null };
+  }
+  return storedTitle === proposed
+    ? { kind: "named", stored: storedTitle }
+    : { kind: "normalized", stored: storedTitle };
+}
+
+/** The operator-facing table. Bounded on purpose: the point of the row is to NAME the card, not to print it. */
+export function formatUntitledTaskRows(
+  rows: readonly UntitledTaskRow[],
+  summary: UntitledCensusSummary,
+): string[] {
+  const lines: string[] = [];
+  lines.push("");
+  if (rows.length === 0) {
+    lines.push("  No card carries a blank title. Nothing to remediate.");
+    lines.push("");
+    return lines;
+  }
+
+  lines.push(`  Cards with a blank title: ${rows.length}`);
+  lines.push("");
+  /*
+  A tombstone only appears under --all, so the column exists only when the census actually contains one -
+  a header promising a value every row leaves blank is the kind of noise this command is here to remove.
+  */
+  const showsLifecycle = rows.some((row) => row.lifecycle !== "live");
+  const header = ["ID", "Lane", "Title is", "Body", "Derived title"];
+  if (showsLifecycle) header.push("Lifecycle");
+  lines.push(`  ${header.join(" | ")}`);
+  for (const row of rows) {
+    const written = summary.fix ? (summary.fixedIds.has(row.id) ? "named" : "FAILED") : "--";
+    const cells = [row.id, row.column || "-", `${row.titleState} (${written})`, `${row.bodyChars} chars`, row.derivedTitle];
+    if (showsLifecycle) cells.push(row.lifecycle);
+    lines.push(`  ${cells.join(" | ")}`);
+  }
+  lines.push("");
+
+  if (!summary.fix) {
+    lines.push(
+      `  ${rows.length} card(s) carry no title. Run \`fn task untitled --fix\` to name each one from its own body (add --all to include deleted and archived cards).`,
+    );
+  } else {
+    lines.push(`  Named ${summary.fixedIds.size} of ${rows.length} card(s) from their body; ${summary.remaining} still carry no title.`);
+  }
+  if (summary.duplicates.length > 0) {
+    /*
+    Two tenses, because the same warning means two different things: after `--fix` the duplicate is a
+    fact on the board, and before it the sentence would be a claim about a write that never ran.
+    */
+    lines.push(
+      summary.fix
+        ? `  WARNING: ${summary.duplicates.length} derived title(s) repeat another card's opening sentence. They were written anyway - a duplicate name is still a name; distinguish any you want with \`fn task rename <id> "<title>"\`.`
+        : `  WARNING: ${summary.duplicates.length} derived title(s) would repeat another card's opening sentence once fixed. A duplicate name is still a name; after \`--fix\` distinguish any you want with \`fn task rename <id> "<title>"\`.`,
+    );
+    for (const title of summary.duplicates.slice(0, 10)) {
+      lines.push(`    - ${title}`);
+    }
+  }
+  for (const normalized of summary.normalized.slice(0, 10)) {
+    /*
+    A note, never a failure: the card IS named, and the sentence says which name the board holds, so the
+    table above and the count below can never disagree about what happened.
+    */
+    lines.push(`  NOTE ${normalized.id}: the store rewrote the title as it saved it - the row reads "${normalized.stored}".`);
+  }
+  if (summary.normalized.length > 10) {
+    lines.push(`  NOTE: ${summary.normalized.length - 10} more title(s) were rewritten by the store on write.`);
+  }
+  for (const failure of summary.failures) {
+    lines.push(`  FAILED ${failure.id}: ${failure.error}`);
+  }
+  lines.push("");
+  return lines;
+}
+
+/**
+ * `fn task untitled [--fix] [--json] [--all]` - count, list, and (with --fix) name every card whose title
+ * column is blank. `--fix` writes through `store.updateTask`, re-reads each card both before and after
+ * the write, and is therefore idempotent: a second pass finds nothing to do and prints zero.
+ */
+export async function runTaskUntitled(
+  options: { fix?: boolean; json?: boolean; all?: boolean } = {},
+  projectName?: string,
+): Promise<void> {
+  const json = options.json === true;
+  const fix = options.fix === true;
+  /*
+  FNXC:TaskTitleCensus 2026-11-25-18:17 (RUFU-864 Code Review P1):
+  `--all` promises "include deleted and archived cards", and soft deletion stamps the historical
+  `archived` sentinel COLUMN plus `deletedAt`. `includeArchived` alone only lifts the column filter —
+  the live-read filter `deleted_at IS NULL` still hides every tombstone, so the measured behaviour was
+  `--all` printing the same count as the default pass while its own help promised more. A forensic read
+  has to say so on both axes: `includeDeleted` is the option that admits tombstone rows (VAL-DATA-006).
+  */
+  const listOptions = options.all ? { includeArchived: true, includeDeleted: true } : {};
+  const context = await resolveBoardContext(projectName, "untitled", "resolve project");
+  try {
+    const readCensus = async () =>
+      selectUntitledTaskRows((await retryBoardCall(context, "untitled", "list tasks", () =>
+        context.store.listTasks(listOptions),
+      )) as unknown as UntitledCensusInput[]);
+
+    const rows = await readCensus();
+
+    const fixedIds = new Set<string>();
+    const normalized: Array<{ id: string; proposed: string; stored: string }> = [];
+    const failures: Array<{ id: string; error: string }> = [];
+    if (fix) {
+      for (const row of rows) {
+        try {
+          /*
+          Re-read before writing: the census is a snapshot, and a card that gained a title between the
+          read and this moment - an engine lane, a `fn task rename`, an operator in the dashboard - keeps
+          the title it just got instead of being renamed from its body.
+          */
+          const current = await retryBoardCall(context, row.id, "re-read title", () => context.store.getTask(row.id));
+          if (!current) {
+            failures.push({ id: row.id, error: "card is no longer on the board" });
+            continue;
+          }
+          if (!classifyBlankTaskTitle(current.title)) continue;
+
+          await retryBoardCall(context, row.id, "set derived title", () =>
+            context.store.updateTask(row.id, { title: row.derivedTitle }),
+          );
+          // Idempotence and success are proven from the stored row, never from the write's return value.
+          const after = await context.store.getTask(row.id);
+          const verdict = verdictUntitledFixWrite(row.derivedTitle, after?.title);
+          if (verdict.kind === "still-blank") {
+            failures.push({ id: row.id, error: `wrote "${row.derivedTitle}" but the row still carries no title` });
+          } else {
+            fixedIds.add(row.id);
+            if (verdict.kind === "normalized") {
+              normalized.push({ id: row.id, proposed: row.derivedTitle, stored: verdict.stored });
+            }
+          }
+        } catch (error) {
+          failures.push({ id: row.id, error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+    }
+
+    // The count the operator acts on is always re-measured from the board, never inferred from the loop.
+    const remaining = fix ? (await readCensus()).length : rows.length;
+    const duplicates = findDuplicateDerivedTitles(rows);
+    const exitCode = remaining > 0 ? 1 : 0;
+
+    if (json) {
+      console.log(
+        JSON.stringify(
+          {
+            count: rows.length,
+            fixed: fixedIds.size,
+            remaining,
+            duplicateDerivedTitles: duplicates,
+            normalizedTitles: normalized,
+            failures,
+            cards: rows.map((row) => ({
+              ...row,
+              fixed: fix ? fixedIds.has(row.id) : false,
+              storedTitle: normalized.find((entry) => entry.id === row.id)?.stored,
+            })),
+          },
+          null,
+          2,
+        ),
+      );
+      await closeBoardContextAndExit(context, exitCode);
+    }
+
+    for (const line of formatUntitledTaskRows(rows, { fix, fixedIds, remaining, duplicates, normalized, failures })) {
+      console.log(line);
+    }
+    await closeBoardContextAndExit(context, exitCode);
+  } catch (error) {
+    await closeProjectStore(context).catch(() => {});
+    throw error;
+  }
+}
+
 export async function runTaskUpdate(id: string, stepStr: string, status: string, projectName?: string) {
   const stepIndex = parseInt(stepStr, 10);
   if (isNaN(stepIndex)) {
@@ -1755,7 +2131,19 @@ async function runTaskShowWithStore(id: string, store: TaskStore) {
   }
 
   console.log();
-  console.log(`  ${task.id}: ${task.title || task.description}`);
+  /*
+  FNXC:TaskTitleCreationFloor 2026-11-25-15:08 (RUFU-864):
+  The header used to be `task.title || task.description`, so a card with a blank title printed its raw
+  46 KB specification as the header line — multi-line markdown spliced into a one-field-per-line
+  report — and a card with a blank title AND a blank body printed `  FN-1: ` with nothing after the
+  colon. The header is now the same bounded single-line label every other CLI surface prints, and the
+  body a titleless card used to smuggle into the header is printed under it instead: the full text,
+  indented, because `fn task show` shows the description nowhere else and trimming it would remove the
+  only place the body of such a card is readable.
+  */
+  for (const line of formatTaskShowHeadlines(task)) {
+    console.log(line);
+  }
   console.log(`  Column: ${columnLabel(task.column)}${task.size ? ` · Size: ${task.size}` : ""}${task.reviewLevel !== undefined ? ` · Review: ${task.reviewLevel}` : ""}`);
   if (task.dependencies.length) {
     console.log(`  Dependencies: ${task.dependencies.join(", ")}`);
@@ -3459,7 +3847,13 @@ export async function runTaskImportFromGitLab(
       await retryBoardCall(context, task.id, "log entry", () => store.logEntry(task.id, resource === "merge-requests" ? "Imported merge request from GitLab" : "Imported from GitLab", item.webUrl));
       existingTasks.push(task);
       created += 1;
-      outputResult(`  ✓ Created ${task.id}: ${task.title}\n`);
+      /*
+      FNXC:TaskTitleCreationFloor 2026-11-25-15:08 (RUFU-864):
+      The GitHub importer already echoed through `cliTaskLabel`; the GitLab copy printed the raw stored
+      title, the one echo left that would render `Created FN-1: ` with nothing after the colon for a
+      row whose title is blank. Single-sourced with every other echo.
+      */
+      outputResult(`  ✓ Created ${task.id}: ${cliTaskLabel(task)}\n`);
     }
     console.log(`\n  ✓ Imported ${created} GitLab tasks${skipped > 0 ? ` (${skipped} skipped)` : ""}\n`);
   } finally {

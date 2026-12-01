@@ -4685,7 +4685,15 @@ export async function createTaskFromPlanSession(
       }),
     );
     const task = await store.createTask({
-      title: summary.title,
+      /*
+      FNXC:TaskTitleCreationFloor 2026-11-25-16:45 (RUFU-864):
+      A planning session's summary title is model output, so it can arrive empty. It is not forwarded as
+      `title: ""` - the create seam refuses that (RULING A) and the refusal would surface as a failed
+      planning turn, i.e. a card that could not be created at all. A blank summary title is treated as
+      absent here and the create floor names the row from its body, which is exactly the outcome the
+      operator gets from the dashboard composer, where the title field is deliberately left unset.
+      */
+      title: summary.title?.trim() ? summary.title.trim() : undefined,
       description: sourceContext ? (await import("./github.js")).appendSourceIssueBlock(planMd, sourceContext.markdown, sourceContext.sourceIssue.url ?? "") : planMd,
       /*
       FNXC:PlanningDependencyNormalization 2026-10-08-04:26 (RUFU-319):

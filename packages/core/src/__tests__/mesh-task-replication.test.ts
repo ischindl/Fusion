@@ -39,6 +39,44 @@ describe("mesh-task-replication", () => {
   });
 
   /*
+  FNXC:UntitledCards 2026-11-25-13:35 (RUFU-864):
+  A title written AFTER the seed was authored must not reclassify the card as planned. Both writers
+  that do this are in this task: the create floor tops up a row the title summarizer failed to name,
+  and `fn task untitled --fix` names the 82 measured blank-title cards. Their PROMPT.md still carries
+  the bare `# <id>` heading the pre-fix create wrote, and every caller compares it against the LIVE
+  row title, so without the compatibility arm each remediated card would read as already planned and
+  triage's todo-discovery would never plan it - the remediation would freeze the cards it names.
+
+  Surface enumeration: the remediated legacy card (bare heading + live title), the same card before
+  remediation (bare heading, no title), a newly created card (titled heading + live title), and the
+  negatives - a real planned spec and a heading/body that genuinely differ.
+  */
+  describe("a title added after the seed was written keeps the card unplanned", () => {
+    const DESCRIPTION = "Board cards created without a title cannot be identified";
+    const LEGACY_SEED = buildBootstrapPrompt("FN-1", undefined, DESCRIPTION);
+
+    it("recognizes the bare-id seed once the row gains a title", () => {
+      expect(isUnplannedSeedPrompt(LEGACY_SEED, "FN-1", undefined, DESCRIPTION)).toBe(true);
+      expect(isUnplannedSeedPrompt(LEGACY_SEED, "FN-1", "Derived card label", DESCRIPTION)).toBe(true);
+    });
+
+    it("still recognizes the titled seed it rewrites into", () => {
+      expect(isUnplannedSeedPrompt(
+        buildBootstrapPrompt("FN-1", "Derived card label", DESCRIPTION),
+        "FN-1",
+        "Derived card label",
+        DESCRIPTION,
+      )).toBe(true);
+    });
+
+    it("does not mistake a real spec or a mismatched body for a seed", () => {
+      const planned = `# FN-1: Derived card label\n\n## Original Description\n\n${DESCRIPTION}\n\n## Steps\n\n1. Name it.\n`;
+      expect(isUnplannedSeedPrompt(planned, "FN-1", "Derived card label", DESCRIPTION)).toBe(false);
+      expect(isUnplannedSeedPrompt(LEGACY_SEED, "FN-1", "Derived card label", "A different description")).toBe(false);
+    });
+  });
+
+  /*
   FNXC:WorkflowScheduling 2026-07-25-11:20:
   Regression for the "started card never plans" symptom. Seed detection was raw byte-equality, so
   any benign whitespace/line-ending drift in PROMPT.md reclassified an unplanned card as "already

@@ -252,6 +252,40 @@ fn task plan "Implement role-based access control"
 fn task create "Bug" --attach screenshot.png --depends FN-002
 ```
 
+`fn task create` also takes `--title <text>` to name the card separately from its body. An unrecognised
+`--flag` is refused with `fn task create does not understand the flag "…"` rather than being swallowed as
+a value; pass `--` to end flag parsing when a description starts with a dash. `fn task plan` parses its
+argv from the same flag table, so `fn task plan --body-file /tmp/x …` no longer seeds a planning session
+with the flag as its idea text, and a `--base-branch` that lost its value refuses instead of planning
+without one. See [CLI reference: card argv is parsed strictly](cli-reference.md#creation-and-planning).
+
+#### Every card arrives with a name (RUFU-864)
+
+Measured 2026-11-02 on a 772-card board: 82 cards (11%) carried no title. A listing showed 82 rows that
+looked identical, so an operator could neither identify one nor be sure which one they were disposing of.
+Naming is now a property of creation rather than of whoever happened to type:
+
+- **A card cannot come into being nameless.** A create that carries no title text at all is stored under a
+  label derived from the card's own body — its first sentence, one line, a markdown heading reduced to the
+  words it wrapped, at most 60 characters. A body with no words at all is named by the card's own ID, the
+  one label no two cards share.
+- **A blank explicit title is refused, not stored.** Passing `""` or `"   "` answers `cannot create task
+  without a title: pass one line of prose (a blank value clears a title, it does not set one)`. An *absent*
+  title is never a refusal — that is the derived-label path, so a body-only create still works.
+- **Every create edge prints the same sentence.** `fn task create` and `--title`, `fn task update`,
+  `POST /api/tasks` (HTTP 400, message prefixed `title: `), and the agent tools `fn_task_create` /
+  `fn_delegate_task` all refuse through one core helper, so no client learns a different rule per surface.
+- **A listing always shows something identifiable.** Board feed rows, `fn task list`, `fn task show`, the
+  agent `fn_task_list` projections and the dashboard's card face all derive a display name from the body
+  when a stored title is blank, and a card face never pastes the raw body as a heading.
+- **The pre-existing backlog is one command.** `fn task untitled` counts and lists the cards that were
+  created before this guarantee and exits 1 while any remain; `fn task untitled --fix` names each one from
+  its own body. Run here against this project's board it reported **76** cards and left **0** after `--fix`.
+  See [Untitled-card census](cli-reference.md#untitled-card-census-fn-task-untitled).
+
+A derived name is a floor, not a judgement: when it is technically correct but useless, the operator
+renames the card with `fn task rename <id> "<one-line title>"`.
+
 ### 7) Create/Enrich from Research findings
 
 From the standalone **Research** view, each finding supports two task actions:

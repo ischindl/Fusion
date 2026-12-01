@@ -68,6 +68,20 @@ export function isUnplannedSeedPrompt(
 ): boolean {
   const normalized = normalizeSeedText(content);
   if (normalized === normalizeSeedText(buildBootstrapPrompt(taskId, title, description))) return true;
+  /*
+  FNXC:UntitledCards 2026-11-25-13:35 (RUFU-864):
+  Compatibility arm for the half of history that had no title to put in its heading. Every caller
+  (triage todo-discovery, the scheduler dispatch filter, `hold-release`, Plan Review continuation)
+  passes the LIVE row title, so a card whose title is filled in AFTER its seed was written - the
+  create floor topping up when the title summarizer fails, or `fn task untitled --fix` naming the 82
+  measured cards - would compare its on-disk `# <id>` heading against a `# <id>: <label>` builder
+  output, miss, and be classified as ALREADY PLANNED. That is a silent freeze of precisely the cards
+  being remediated: todo-discovery only ever plans a card whose seed still matches. A planned spec can
+  never normalize into the bare-ID shape (a planner writes Mission/Steps/File Scope sections), so this
+  arm cannot launder a real spec back into unplanned.
+  */
+  if (title !== undefined
+    && normalized === normalizeSeedText(buildBootstrapPrompt(taskId, undefined, description))) return true;
   return title !== undefined
     && normalized === normalizeSeedText(buildRefinementSeedPrompt(title, description));
 }

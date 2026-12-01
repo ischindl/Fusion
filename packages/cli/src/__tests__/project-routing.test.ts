@@ -194,17 +194,169 @@ describe("fn task create argument parsing", () => {
     expect(parse(["--title", "Rename on start", "desc text"]).title).toBe("desc text");
   });
 
-  it("treats a blank --title as no title at all so the derivation still runs", async () => {
+  /*
+  FNXC:TaskCreateArgStrictness 2026-11-25-15:25 (RUFU-864):
+  This case used to read "a blank --title is no title at all so the derivation still runs". Ruling A
+  reverses it: reaching for the naming flag and sending nothing is a caller error, refused at the
+  edge. An ABSENT --title still means "derive it", which is the next case below.
+  */
+  it("refuses a --title whose value is blank", async () => {
     const parse = await loadParser();
-    const args = parse(["desc text", "--title", "   "]);
 
-    expect(args.explicitTitle).toBeUndefined();
-    expect(args.title).toBe("desc text");
+    expect(() => parse(["desc text", "--title", "   "])).toThrow(/--title.*was given no text/);
+    expect(() => parse(["desc text", "--title", ""])).toThrow(/--title.*was given no text/);
+    // The blank value must never reach the description either - that is the silent substitution class.
+    expect(() => parse(["--title", "   ", "desc text"])).toThrow(/--title.*was given no text/);
   });
 
   it("leaves no explicit title when --title is not passed", async () => {
     const parse = await loadParser();
 
     expect(parse(["desc text"]).explicitTitle).toBeUndefined();
+  });
+
+  /*
+  FNXC:TaskCreateArgStrictness 2026-11-25-15:25 (RUFU-864):
+  The second sighting recorded in RUFU-864: `fn task create --title X --body-file f` stored the
+  literal `--body-file /tmp/newcard.md` as the card BODY, because an unrecognised token fell through
+  into the positional description. The card that proves it (RUFU-863) had to be replaced. These cases
+  are the symptom assertion: an unknown flag, a flag with no value, and a switch given a value all
+  refuse, and nothing of the kind is ever stored as text.
+  */
+  it("refuses an unknown flag instead of storing it as the description", async () => {
+    const parse = await loadParser();
+
+    expect(() => parse(["--title", "Real title", "--body-file", "/tmp/newcard.md"])).toThrow(/--body-file/);
+    try {
+      parse(["--body-file", "/tmp/newcard.md"]);
+      throw new Error("expected a refusal");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      expect(message).toContain('--body-file');
+      // The remedy is printed beside the refusal, so the caller does not have to guess the real flags.
+      expect(message).toContain("--title <value>");
+      expect(message).not.toContain("--body-file /tmp/newcard.md");
+    }
+  });
+
+  it("refuses a known value flag that arrives with no value", async () => {
+    const parse = await loadParser();
+
+    expect(() => parse(["desc text", "--title"])).toThrow(/"--title" requires a value/);
+    expect(() => parse(["desc text", "--depends"])).toThrow(/"--depends" requires a value/);
+    expect(() => parse(["--node"])).toThrow(/"--node" requires a value/);
+  });
+
+  it("accepts the --flag=value form for a value flag", async () => {
+    const parse = await loadParser();
+    const args = parse(["body text", "--title=Inline label", "--node=Platform", "--depends=FN-1"]);
+
+    expect(args.explicitTitle).toBe("Inline label");
+    expect(args.nodeName).toBe("Platform");
+    expect(args.depends).toEqual(["FN-1"]);
+    expect(args.title).toBe("body text");
+  });
+
+  it("refuses a switch that is given a value", async () => {
+    const parse = await loadParser();
+
+    expect(() => parse(["text", "--yes=1"])).toThrow(/"--yes" is a switch and takes no value/);
+    expect(() => parse(["text", "--no-dedup=true"])).toThrow(/"--no-dedup" is a switch/);
+  });
+
+  it("ends flag parsing at a bare -- so dash-led body text stays reachable", async () => {
+    const parse = await loadParser();
+    const args = parse(["--title", "Real label", "--", "--body-file is mentioned in this spec"]);
+
+    expect(args.explicitTitle).toBe("Real label");
+    expect(args.title).toBe("--body-file is mentioned in this spec");
+  });
+
+  it("keeps a single-dash word as body text, because only a long token can be a flag", async () => {
+    const parse = await loadParser();
+
+    expect(parse(["fix -dash handling in the parser"]).title).toBe("fix -dash handling in the parser");
+  });
+});
+
+/*
+FNXC:TaskPlanArgStrictness 2026-11-25-18:16 (RUFU-864 Code Review P1):
+`fn task plan` mints a card, so it gets the same argv strictness as `fn task create` from the SAME
+flag table. Before this the loop ended in `else { descParts.push(arg) }`, which seeded a planning
+session with `--body-file /tmp/x` as prompt text and planned with no base branch when
+`--base-branch` lost its value - the RUFU-863 defect class on the second minting surface. These are
+the create cases mirrored onto plan, plus the one difference the two tables legitimately have:
+`--json` is a global output flag that must be consumed, not refused and not read as text.
+*/
+describe("fn task plan argument parsing", () => {
+  /** Load the plan parser without letting `bin.ts` run `main()` on import. */
+  const loadPlanParser = async () => {
+    process.env.FUSION_CLI_SKIP_MAIN = "1";
+    const mod = await import("../bin.js");
+    return mod.parseTaskPlanArgs;
+  };
+
+  it("refuses an unknown flag instead of seeding the planning session with it", async () => {
+    const parse = await loadPlanParser();
+
+    try {
+      parse(["--body-file", "/tmp/f", "build the thing"]);
+      throw new Error("expected a refusal");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      expect(message).toContain("--body-file");
+      // The refusal names the command whose argv is wrong and prints the flags that exist.
+      expect(message).toContain("task plan");
+      expect(message).toContain("--base-branch <value>");
+      // The defect being removed: the value that followed the flag must not reappear as prompt text.
+      expect(message).not.toContain("/tmp/f");
+    }
+  });
+
+  it("keeps flag-free planning text exactly as it was", async () => {
+    const parse = await loadPlanParser();
+
+    expect(parse(["Popis", "bez", "flagu"])).toEqual({ text: "Popis bez flagu", yes: false });
+  });
+
+  it("ends flag parsing at a bare -- so dash-led text stays reachable", async () => {
+    const parse = await loadPlanParser();
+
+    expect(parse(["--", "--x", "not a flag"]).text).toBe("--x not a flag");
+  });
+
+  it("refuses a value flag that arrives with no value", async () => {
+    const parse = await loadPlanParser();
+
+    // The forgotten value used to be swallowed and the prompt carried the flag instead.
+    expect(() => parse(["--base-branch"])).toThrow(/"--base-branch" requires a value/);
+    expect(() => parse(["build it", "--resume"])).toThrow(/"--resume" requires a value/);
+  });
+
+  it("reads --base-branch and --resume in both spellings", async () => {
+    const parse = await loadPlanParser();
+
+    expect(parse(["build it", "--base-branch", "release/1.2", "--resume", "sess-9"])).toEqual({
+      text: "build it",
+      yes: false,
+      baseBranch: "release/1.2",
+      resumeSessionId: "sess-9",
+    });
+    expect(parse(["--base-branch=release/1.2", "build it"]).baseBranch).toBe("release/1.2");
+  });
+
+  it("keeps --yes out of the planning text and consumes the global --json", async () => {
+    const parse = await loadPlanParser();
+
+    const args = parse(["--yes", "--json", "refine the spec"]);
+    expect(args.yes).toBe(true);
+    expect(args.text).toBe("refine the spec");
+    expect(args.text).not.toContain("--json");
+  });
+
+  it("refuses a switch that is given a value", async () => {
+    const parse = await loadPlanParser();
+
+    expect(() => parse(["text", "--yes=1"])).toThrow(/"--yes" is a switch and takes no value/);
   });
 });

@@ -124,7 +124,7 @@ async function loadCommandHandlers() {
   This line retired task archiving (only `fn goals archive` remains), and `commands/task.ts` exports neither handler,
   so keeping canonical's names would destructure `undefined` and re-add a dead dispatch. Ours + canonical's addition.
   */
-  const { runTaskCreate, runTaskList, runTaskLockCensus, runTaskStaleVerdictCensus, runTaskMove, runTaskCloseOutside, runTaskRename, runTaskMerge, runTaskReconcile, parseTaskReconcileArgs, runTaskUpdate, runTaskDeps, runTaskLog, runTaskLogs, runTaskShow, runTaskAttach, runTaskPause, runTaskUnpause, runTaskImportFromGitHub, runTaskImportFromGitLab, runTaskDuplicate, runTaskRefine, runTaskPlan, runTaskDelete, runTaskRetry, runTaskComment, runTaskComments, runTaskSteer, runTaskSetNode, runTaskClearNode } = await import("./commands/task.js");
+  const {runTaskCreate, runTaskList, runTaskLockCensus, runTaskUntitled, runTaskStaleVerdictCensus, runTaskMove, runTaskCloseOutside, runTaskRename, runTaskMerge, runTaskReconcile, parseTaskReconcileArgs, runTaskUpdate, runTaskDeps, runTaskLog, runTaskLogs, runTaskShow, runTaskAttach, runTaskPause, runTaskUnpause, runTaskImportFromGitHub, runTaskImportFromGitLab, runTaskDuplicate, runTaskRefine, runTaskPlan, runTaskDelete, runTaskRetry, runTaskComment, runTaskComments, runTaskSteer, runTaskSetNode, runTaskClearNode} = await import("./commands/task.js");
   const { runPrCreate, runPrShow, runPrList, runPrRespond, runPrApprove, runPrRetry, runPrMerge, runPrClose, runPrAutomerge, runPrAutomergeCleanup, runPrMergeability } = await import("./commands/pr.js");
   const { runSettingsShow, runSettingsSet } = await import("./commands/settings.js");
   const { runSettingsExport } = await import("./commands/settings-export.js");
@@ -176,6 +176,7 @@ async function loadCommandHandlers() {
     runTaskList,
     runTaskLockCensus,
     runTaskStaleVerdictCensus,
+    runTaskUntitled,
     runTaskMove,
     runTaskCloseOutside,
     runTaskRename,
@@ -346,12 +347,14 @@ Usage:
   fn update [--check] [--global] [--json] [--channel <stable|beta>] [--force]
                                        Update Fusion on the selected release channel
   fn upgrade                           Alias for fn update
-  fn task create [desc] [opts]         Create a new task (goes to triage; supports --title <text>, --node <name>, --no-dedup, --yes)
+  fn task create [desc] [opts]         Create a new task (goes to triage; supports --title <text>, --node <name>, --no-dedup, --yes; an unrecognised --flag is refused, pass "--" to end flag parsing)
   fn task plan [description] [opts]    Create task via AI-guided planning (--resume <sessionId> continues a plan to create another task)
   fn task list                        List all tasks
   fn task lock-census [--json]        Report live cards whose spec lock can never be approved (exit 1 when one needs a named recovery)
   fn task stale-verdict-census [--json]
                                       Report cards whose merge-failure write contradicts a proven delivery (read-only; exit 1 when one is found)
+  fn task untitled [--fix] [--json] [--all]
+                                      Count and list cards whose title column is blank; --fix names each one from its own body (exit 1 while any remain; --all includes deleted and archived cards)
   fn task show <id>                   Show task details, steps, log
   fn task logs <id> [--follow] [--limit <n>] [--type <type>]
                                       Show task agent execution logs
@@ -549,6 +552,7 @@ Options:
   --lang <locale>            Terminal-UI locale for this run (en, zh-CN, zh-TW, fr, es, ko, pt-BR); the browser dashboard resolves its own language
   --attach <file>            Attach file(s) on task create (repeatable)
   --depends <id>             Declare dependency on task create (repeatable)
+  --title <text>             Card label on task create; a value that is empty or whitespace is refused
   --no-dedup                 Bypass deterministic duplicate guard on task create
   --github                   Enable GitHub issue tracking for the created task
   --no-github                Disable GitHub issue tracking (overrides project default)
@@ -697,6 +701,115 @@ export interface TaskCreateArgs {
 }
 
 /**
+ * Flags `fn task create` consumes as `--flag <value>`.
+ *
+ * FNXC:TaskCreateArgStrictness 2026-11-25-15:20 (RUFU-864):
+ * The allowlist is data, not prose: it is what the loop matches against AND what the unknown-flag
+ * refusal prints, so the error a caller reads cannot drift from the flags the parser accepts.
+ */
+const TASK_CREATE_VALUE_FLAGS = ["--attach", "--depends", "--node", "--github-repo", "--title"] as const;
+/** Flags `fn task create` consumes as a bare switch. */
+const TASK_CREATE_BOOLEAN_FLAGS = ["--no-dedup", "--github", "--no-github", "--yes"] as const;
+
+/*
+FNXC:TaskPlanArgStrictness 2026-11-25-18:15 (RUFU-864 Code Review P1):
+`fn task plan` mints a card too, and its inline parser kept the shape this card removes: every
+unrecognised token became the planning text. `--project`/`-P` is absent from this table on purpose —
+`extractGlobalProjectFlag` strips it from argv before dispatch, so the plan parser never sees it.
+`--json` IS listed because it is a global output flag that survives into the subcommand argv; it is
+consumed as a no-op here rather than refused (a caller that set it globally must not start failing)
+and certainly not read as prompt text.
+*/
+const TASK_PLAN_VALUE_FLAGS = ["--base-branch", "--resume"] as const;
+const TASK_PLAN_BOOLEAN_FLAGS = ["--yes", "--json"] as const;
+
+/**
+ * The flag vocabulary of one argv parser, as data.
+ *
+ * FNXC:TaskCreateArgStrictness 2026-11-25-18:15 (RUFU-864 Code Review P1):
+ * Both card-minting argv parsers (`fn task create` and `fn task plan`) now read their strictness out
+ * of ONE table rather than each carrying a copy. The rule is that the refusal a caller reads is built
+ * from the SAME list the loop matches against, so a flag can never be advertised in an error the
+ * parser would reject, or accepted while its own error says it is unknown. A second copy of the
+ * sentence builder is how `create` gained the fix and `plan` kept swallowing `--body-file` into the
+ * prompt text — the RUFU-863 defect class on a surface that mints a card.
+ */
+interface CliFlagTable {
+  /** Command name interpolated into every refusal, so the message names the command to fix. */
+  command: string;
+  /** Long flags consumed as `--flag <value>` or `--flag=<value>`. */
+  valueFlags: readonly string[];
+  /** Long flags consumed as bare switches. */
+  booleanFlags: readonly string[];
+}
+
+/** One strict long-flag parser built from a {@link CliFlagTable}. */
+interface CliFlagReader {
+  readonly valueFlags: Set<string>;
+  readonly booleanFlags: Set<string>;
+  /** True for a `--`-led token this table does not contain. */
+  isUnknown(flag: string): boolean;
+  /** Refusal naming the unknown flag and printing the flags that do exist. */
+  unknownRefusal(flag: string): string;
+  /** Refusal for a switch given an inline `=value`. */
+  booleanValueRefusal(flag: string, inlineValue: string): string;
+  /** Refusal for a value flag with nothing after it. */
+  missingValueRefusal(flag: string): string;
+}
+
+function createCliFlagReader(table: CliFlagTable): CliFlagReader {
+  const valueFlags = new Set(table.valueFlags);
+  const booleanFlags = new Set(table.booleanFlags);
+  const recognised = [
+    ...table.valueFlags.map((f) => `${f} <value>`),
+    ...table.booleanFlags,
+  ].join(", ");
+  return {
+    valueFlags,
+    booleanFlags,
+    isUnknown: (flag) => !valueFlags.has(flag) && !booleanFlags.has(flag),
+    /*
+    FNXC:TaskCreateArgStrictness 2026-11-25-15:20 (RUFU-864):
+    Measured 2026-11-02, this message is the difference between a typo and a lost card: a second
+    sighting of the same defect recorded in the same hour stored the literal string
+    `--body-file /tmp/newcard.md` as the CARD BODY, because an unrecognised token fell through into
+    the positional description. That card (RUFU-863) had to be replaced by this one. A refusal that
+    names the flag and lists the real ones is the whole remedy; a silent warning is not, because the
+    operator who typed the typo is not reading stderr of a command that appeared to succeed.
+    */
+    unknownRefusal: (flag) =>
+      `fn ${table.command} does not understand the flag "${flag}". `
+      + `Recognised flags: ${recognised}. `
+      + 'Text is positional; pass "--" first to end flag parsing.',
+    booleanValueRefusal: (flag, inlineValue) =>
+      `fn ${table.command}: "${flag}" is a switch and takes no value (got "${inlineValue}"). Drop "=${inlineValue}".`,
+    missingValueRefusal: (flag) =>
+      `fn ${table.command}: "${flag}" requires a value, and none followed it.`,
+  };
+}
+
+const TASK_FLAGS = createCliFlagReader({
+  command: "task create",
+  valueFlags: TASK_CREATE_VALUE_FLAGS,
+  booleanFlags: TASK_CREATE_BOOLEAN_FLAGS,
+});
+const PLAN_FLAGS = createCliFlagReader({
+  command: "task plan",
+  valueFlags: TASK_PLAN_VALUE_FLAGS,
+  booleanFlags: TASK_PLAN_BOOLEAN_FLAGS,
+});
+
+/**
+ * The refusal sentence for a token `fn task create` does not parse.
+ *
+ * FNXC:TaskCreateArgStrictness 2026-11-25-18:15 (RUFU-864 Code Review P1): kept as a named seam so
+ * the create parser reads as prose; the sentence itself is built from the shared flag table above.
+ */
+function describeUnknownTaskCreateFlag(flag: string): string {
+  return TASK_FLAGS.unknownRefusal(flag);
+}
+
+/**
  * FNXC:ProjectRoutingVisibility 2026-09-22-17:05 (RUFU-269): the create argument loop had no `--yes`
  * branch, so the flag — advertised in help as "Skip confirmation prompts (planning mode)" and already
  * honoured by `fn task plan` — fell through into the positional description. `fn task create "…" --yes`
@@ -705,8 +818,21 @@ export interface TaskCreateArgs {
  * pure function so the flag is recognised, forwarded, and unit-testable, and `--yes` gains its second
  * meaning: answer the cross-project routing confirmation affirmatively (RUFU-242 — 10 cards lost silently).
  *
+ * FNXC:TaskCreateArgStrictness 2026-11-25-15:20 (RUFU-864):
+ * Recognising a flag is only half of it: RUFU-269 fixed one flag, and the loop's shape — every token
+ * that is not recognised becomes the description — stayed. That shape is what lost RUFU-863, so the
+ * fall-through is gone. `--flag <value>` and `--flag=<value>` are both accepted for a known value
+ * flag; a known flag with no value, a known boolean flag given a value, and any unknown long token
+ * now throw, and the top-level `main()` catch turns that into `Error: <sentence>` with exit 1. A
+ * bare `--` ends flag parsing so a body that genuinely begins with a dash stays reachable.
+ *
+ * Ruling A of RUFU-864 decides the blank case: an ABSENT `--title` is not an error (the store derives
+ * a label from the body), but `--title` given empty or whitespace text is the caller reaching for the
+ * naming flag and sending nothing, so it is refused here, at the edge, rather than stored.
+ *
  * @param {string[]} createArgs - argv after `task create`
  * @returns {TaskCreateArgs}
+ * @throws {Error} naming the flag, when an argument cannot be parsed
  */
 export function parseTaskCreateArgs(createArgs: string[]): TaskCreateArgs {
   const attachFiles: string[] = [];
@@ -720,37 +846,92 @@ export function parseTaskCreateArgs(createArgs: string[]): TaskCreateArgs {
   let yes = false;
 
   for (let i = 0; i < createArgs.length; i++) {
-    if (createArgs[i] === "--attach" && i + 1 < createArgs.length) {
-      attachFiles.push(createArgs[i + 1]);
-      i++; // skip the value
-    } else if (createArgs[i] === "--depends" && i + 1 < createArgs.length) {
-      dependsIds.push(createArgs[i + 1]);
-      i++; // skip the value
-    } else if (createArgs[i] === "--node" && i + 1 < createArgs.length) {
-      nodeName = createArgs[i + 1];
-      i++; // skip the value
-    } else if (createArgs[i] === "--no-dedup") {
-      noDedup = true;
-    } else if (createArgs[i] === "--github") {
-      github = true;
-    } else if (createArgs[i] === "--no-github") {
-      github = false;
-    } else if (createArgs[i] === "--github-repo" && i + 1 < createArgs.length) {
-      githubRepo = createArgs[i + 1];
-      i++; // skip the value
-    } else if (createArgs[i] === "--title" && i + 1 < createArgs.length) {
-      explicitTitle = createArgs[i + 1];
-      i++; // skip the value
-    } else if (createArgs[i] === "--yes") {
-      yes = true;
-    } else {
-      descParts.push(createArgs[i]);
+    const arg = createArgs[i]!;
+
+    // A bare "--" ends flag parsing; the rest is the card body verbatim.
+    if (arg === "--") {
+      descParts.push(...createArgs.slice(i + 1));
+      break;
+    }
+
+    const separator = arg.startsWith("--") ? arg.indexOf("=") : -1;
+    const flag = separator === -1 ? arg : arg.slice(0, separator);
+    const inlineValue = separator === -1 ? undefined : arg.slice(separator + 1);
+    const isLongToken = arg.startsWith("--");
+
+    if (isLongToken && TASK_FLAGS.isUnknown(flag)) throw new Error(describeUnknownTaskCreateFlag(flag));
+    if (isLongToken && inlineValue !== undefined && TASK_FLAGS.booleanFlags.has(flag)) {
+      throw new Error(TASK_FLAGS.booleanValueRefusal(flag, inlineValue));
+    }
+
+    // A value flag reads `--flag value` or `--flag=value`; neither form may silently become text.
+    const takeValue = (): { value: string; consumed: boolean } => {
+      if (inlineValue !== undefined) return { value: inlineValue, consumed: false };
+      const next = createArgs[i + 1];
+      if (next === undefined) {
+        throw new Error(TASK_FLAGS.missingValueRefusal(flag));
+      }
+      return { value: next, consumed: true };
+    };
+
+    switch (flag) {
+      case "--attach": {
+        const { value, consumed } = takeValue();
+        attachFiles.push(value);
+        if (consumed) i++;
+        break;
+      }
+      case "--depends": {
+        const { value, consumed } = takeValue();
+        dependsIds.push(value);
+        if (consumed) i++;
+        break;
+      }
+      case "--node": {
+        const { value, consumed } = takeValue();
+        nodeName = value;
+        if (consumed) i++;
+        break;
+      }
+      case "--github-repo": {
+        const { value, consumed } = takeValue();
+        githubRepo = value;
+        if (consumed) i++;
+        break;
+      }
+      case "--title": {
+        const { value, consumed } = takeValue();
+        if (!value.trim()) {
+          throw new Error(
+            'fn task create: "--title" was given no text. Omit the flag to let the card be named from '
+              + 'its description, or pass one line of prose; passing "--" keeps dash-led text as the body.',
+          );
+        }
+        explicitTitle = value.trim();
+        if (consumed) i++;
+        break;
+      }
+      case "--no-dedup":
+        noDedup = true;
+        break;
+      case "--github":
+        github = true;
+        break;
+      case "--no-github":
+        github = false;
+        break;
+      case "--yes":
+        yes = true;
+        break;
+      default:
+        // Short options and bare words are the description; only a `--`-led token can be a flag.
+        descParts.push(arg);
     }
   }
 
   return {
     title: descParts.join(" "),
-    ...(explicitTitle?.trim() ? { explicitTitle: explicitTitle.trim() } : {}),
+    ...(explicitTitle ? { explicitTitle } : {}),
     attachFiles,
     depends: dependsIds,
     nodeName,
@@ -758,6 +939,104 @@ export function parseTaskCreateArgs(createArgs: string[]): TaskCreateArgs {
     github,
     githubRepo,
     yes,
+  };
+}
+
+/** What `fn task plan` parsed out of its argv. */
+export interface TaskPlanArgs {
+  /** Positional planning text (`--`-terminated body), joined by spaces. */
+  text: string;
+  /** `--yes` was passed. */
+  yes: boolean;
+  /** `--base-branch` value. */
+  baseBranch?: string;
+  /** `--resume` value. */
+  resumeSessionId?: string;
+}
+
+/**
+ * Parse the argv after `fn task plan`.
+ *
+ * FNXC:TaskPlanArgStrictness 2026-11-25-18:15 (RUFU-864 Code Review P1):
+ * This loop is the reason RUFU-864's Step 2 names two parsers, not one. Its old shape was
+ * `if/else if/else { descParts.push(arg) }`, so `fn task plan --body-file /tmp/x build the thing`
+ * seeded the planning session with the literal text `--body-file /tmp/x`, and `fn task plan
+ * --base-branch` (value forgotten) planned with `--base-branch` inside the prompt and NO base branch
+ * set — the same silent substitution that turned RUFU-863 into a card whose body was a flag. It is
+ * extracted as a pure function and reads the shared flag table so `plan` cannot drift from `create`
+ * again: an unknown `--flag`, a value flag with no value, and a switch given `=value` all throw a
+ * sentence naming the flag, and a bare `--` ends flag parsing.
+ *
+ * @param {string[]} planArgs - argv after `task plan`
+ * @returns {TaskPlanArgs}
+ * @throws {Error} naming the flag, when an argument cannot be parsed
+ */
+export function parseTaskPlanArgs(planArgs: string[]): TaskPlanArgs {
+  const descParts: string[] = [];
+  let baseBranch: string | undefined;
+  let resumeSessionId: string | undefined;
+  let yes = false;
+
+  for (let i = 0; i < planArgs.length; i++) {
+    const arg = planArgs[i]!;
+
+    // A bare "--" ends flag parsing; the rest is the planning text verbatim.
+    if (arg === "--") {
+      descParts.push(...planArgs.slice(i + 1));
+      break;
+    }
+
+    const separator = arg.startsWith("--") ? arg.indexOf("=") : -1;
+    const flag = separator === -1 ? arg : arg.slice(0, separator);
+    const inlineValue = separator === -1 ? undefined : arg.slice(separator + 1);
+    const isLongToken = arg.startsWith("--");
+
+    if (isLongToken && PLAN_FLAGS.isUnknown(flag)) throw new Error(PLAN_FLAGS.unknownRefusal(flag));
+    if (isLongToken && inlineValue !== undefined && PLAN_FLAGS.booleanFlags.has(flag)) {
+      throw new Error(PLAN_FLAGS.booleanValueRefusal(flag, inlineValue));
+    }
+
+    const takeValue = (): { value: string; consumed: boolean } => {
+      if (inlineValue !== undefined) return { value: inlineValue, consumed: false };
+      const next = planArgs[i + 1];
+      if (next === undefined) {
+        throw new Error(PLAN_FLAGS.missingValueRefusal(flag));
+      }
+      return { value: next, consumed: true };
+    };
+
+    switch (flag) {
+      case "--base-branch": {
+        const { value, consumed } = takeValue();
+        baseBranch = value;
+        if (consumed) i++;
+        break;
+      }
+      case "--resume": {
+        // FNXC:PlanningMultiTask 2026-07-24-02:30: --resume reopens an existing planning session (even a
+        // validated one whose task exists) to keep refining and create another task.
+        const { value, consumed } = takeValue();
+        resumeSessionId = value;
+        if (consumed) i++;
+        break;
+      }
+      case "--yes":
+        yes = true;
+        break;
+      case "--json":
+        // Global output flag that survives into subcommand argv: consumed, inert for planning.
+        break;
+      default:
+        // Short options and bare words are the planning text; only a `--`-led token can be a flag.
+        descParts.push(arg);
+    }
+  }
+
+  return {
+    text: descParts.join(" "),
+    yes,
+    ...(baseBranch ? { baseBranch } : {}),
+    ...(resumeSessionId ? { resumeSessionId } : {}),
   };
 }
 
@@ -862,6 +1141,7 @@ export async function main() {
     runTaskList,
     runTaskLockCensus,
     runTaskStaleVerdictCensus,
+    runTaskUntitled,
     runTaskMove,
     runTaskCloseOutside,
     runTaskRename,
@@ -1479,27 +1759,15 @@ export async function main() {
             break;
           }
           case "plan": {
-            const planArgs = args.slice(2);
-            const yesFlag = planArgs.includes("--yes");
-            let baseBranch: string | undefined;
-            // FNXC:PlanningMultiTask 2026-07-24-02:30: --resume reopens an existing planning session (even a validated one whose task exists) to keep refining and create another task.
-            let resumeSessionId: string | undefined;
-            const descParts: string[] = [];
-            for (let i = 0; i < planArgs.length; i++) {
-              if (planArgs[i] === "--yes") {
-                continue; // skip flag
-              } else if (planArgs[i] === "--base-branch" && i + 1 < planArgs.length) {
-                baseBranch = planArgs[i + 1];
-                i++;
-              } else if (planArgs[i] === "--resume" && i + 1 < planArgs.length) {
-                resumeSessionId = planArgs[i + 1];
-                i++;
-              } else {
-                descParts.push(planArgs[i]);
-              }
-            }
-            const initialPlan = descParts.join(" ");
-            await runTaskPlan(initialPlan || undefined, yesFlag, projectName, baseBranch, resumeSessionId);
+            // RUFU-864 P1: strict argv, shared table with `fn task create` — see parseTaskPlanArgs.
+            const plan = parseTaskPlanArgs(args.slice(2));
+            await runTaskPlan(
+              plan.text || undefined,
+              plan.yes,
+              projectName,
+              plan.baseBranch,
+              plan.resumeSessionId,
+            );
             break;
           }
           /*
@@ -1520,6 +1788,39 @@ export async function main() {
           case "stale-verdict-census":
             await runTaskStaleVerdictCensus({ json: args.includes("--json") }, projectName);
             break;
+          /*
+          FNXC:TaskTitleCensus 2026-11-25-15:45 (RUFU-864):
+          The census of cards whose title column is blank, and the only bulk remediation for the 82 rows
+          measured on 2026-11-02. Unknown flags are refused by the shared task-argument parser rather than
+          silently read as a value, which is the same defect class this card removes on create.
+          */
+          case "untitled": {
+            const censusArgs = args.slice(2);
+            const knownFlags = new Set(["--json", "--fix", "--all"]);
+            const flags = new Set<string>();
+            for (const arg of censusArgs) {
+              if (arg === "--") continue;
+              if (arg.startsWith("-")) {
+                if (!knownFlags.has(arg)) {
+                  console.error(`untitled: unknown flag "${arg}" (usage: fn task untitled [--fix] [--json] [--all])`);
+                  process.exit(1);
+                }
+                flags.add(arg);
+              } else {
+                console.error(`untitled: unexpected argument "${arg}" (usage: fn task untitled [--fix] [--json] [--all])`);
+                process.exit(1);
+              }
+            }
+            await runTaskUntitled(
+              {
+                json: flags.has("--json"),
+                fix: flags.has("--fix"),
+                all: flags.has("--all"),
+              },
+              projectName,
+            );
+            break;
+          }
           case "list":
           case "ls":
             await runTaskList(projectName);

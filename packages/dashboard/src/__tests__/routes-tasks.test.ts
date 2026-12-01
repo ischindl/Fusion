@@ -370,6 +370,41 @@ describe("GET /tasks", () => {
     expect((store.listTasks as ReturnType<typeof vi.fn>).mock.calls[0]![0]).not.toMatchObject({ derive: false });
   });
 
+  /*
+  FNXC:TaskTitleCreationFloor 2026-11-25-15:35 (RUFU-864):
+  The batch listing read has to keep the card BODY, because for a card whose `title` column is NULL the
+  description is the only text a client can derive a label from. `compactBoardFeedRow` is the risk to
+  this claim: it is the board-feed compaction that discards large text, and a projection that dropped
+  `description` outright (or clamped it below the 220-character label budget) would render every
+  blank-titled card as the generic fallback on the dashboard while the CLI kept showing its first
+  sentence. A 46 KB body is the fixture on purpose - the six largest blank-title cards in the incident
+  measured 25-46 KB, so "the body survived" has to mean "the body survived at a size no row can fit in
+  a row", not "a short string passed through".
+  */
+  it("keeps the description of a blank-title card in the batch listing response", async () => {
+    const specBody = `## Pvodny popis\n\n` +
+      Array.from({ length: 700 }, (_, index) => `Requirement ${index} at packages/dashboard/src/routes/register-${index}.ts.`).join(" ");
+    expect(specBody.length).toBeGreaterThanOrEqual(40_000);
+
+    (store.listTasks as ReturnType<typeof vi.fn>).mockResolvedValueOnce([{
+      ...FAKE_TASK_DETAIL,
+      id: "FN-864",
+      title: null,
+      description: specBody,
+    }]);
+
+    const res = await GET(buildApp(), "/api/tasks");
+
+    expect(res.status).toBe(200);
+    const row = res.body[0] as { id: string; title?: string | null; description?: string };
+    expect(row.id).toBe("FN-864");
+    expect(row.title ?? null).toBeNull();
+    expect(typeof row.description).toBe("string");
+    // Long enough to derive a label from, whatever the board-feed compaction decided to keep.
+    expect((row.description ?? "").length).toBeGreaterThanOrEqual(220);
+    expect(row.description).toContain("Pvodny popis");
+  });
+
   it.each(["triage", "todo", "in-progress"] as const)(
     "passes column=%s through to the store and returns only matching rows",
     async (column) => {

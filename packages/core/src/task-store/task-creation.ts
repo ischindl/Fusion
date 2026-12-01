@@ -20,7 +20,7 @@ import {buildHumanPlanApprovalCreationState, resolveHumanPlanApprovalExecutionMo
 /* FNXC:HumanMergeApproval 2026-09-17-18:09: FN-514 arms the per-card DELIVERY lock from a boolean only; the builder drops any client-supplied decision, candidate or receipt so creation can never forge delivery proof. */
 import {buildHumanMergeApprovalCreationState} from "../merge/human-merge-approval.js";
 import {PLAN_REVIEW_GROUP_ID} from "../workflows/builtin-plan-review-group.js";
-import {resolveTaskTitleWrite, sanitizeTitle, summarizeTitle} from "../ai/ai-summarize.js";
+import {deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, resolveTaskTitleWrite, sanitizeTitle, summarizeTitle} from "../ai/ai-summarize.js";
 import {resolveTaskOutputLanguage} from "../ai/ai-output-language.js";
 import {normalizeTitleForTaskId, removedTaskIdTokens} from "../tasks/task-title-id-drift.js";
 import {resolveTitleSummarizerSettingsModel} from "../ai/model-resolution.js";
@@ -338,13 +338,22 @@ export async function createTaskBackendImpl(store: TaskStore, input: TaskCreateI
     }
 
     /*
+    FNXC:TaskTitleCreationFloor 2026-11-25-13:55:
+    RUFU-864 Ruling A, first bullet: an explicit title that carries no characters is refused here
+    rather than laundered into a derived label. Absent (`undefined`/`null`) stays legal and is named
+    by the floor below; GitHub/GitLab import sends `title || undefined`, i.e. absent, which is why
+    the predicate is a typeof-string test and not falsiness.
+    */
+    const blankTitleRejection = describeCreateTaskTitleRejection(input.title);
+    if (blankTitleRejection) throw new Error(blankTitleRejection);
+
+    /*
     FNXC:TaskTitleDerivation 2026-09-26-01:32:
     RUFU-295: the create seam runs the persisted-title write guard instead of a bare trim, so a
     heading-shaped (`## Pôvodný popis`) or multi-line (whole pasted spec) explicit title is replaced
-    by the canonical derived label instead of being stored verbatim. A blank explicit title still
-    means "untitled" so the deferred title-summarizer lane below keeps filling it.
+    by the canonical derived label instead of being stored verbatim.
     */
-    const title = resolveTaskTitleWrite({ title: input.title, description: input.description });
+    const guardedTitle = resolveTaskTitleWrite({ title: input.title, description: input.description });
     /*
     FNXC:TitleSummarization 2026-08-19-13:43:
     The project-scoped autoSummarizeTitles snapshot is the sole automatic eligibility policy.
@@ -352,20 +361,47 @@ export async function createTaskBackendImpl(store: TaskStore, input: TaskCreateI
     same setting, while summarize:true remains an explicit per-create force request.
 
     FNXC:TitleSummarization 2026-09-14-16:20:
-    FN-391 makes this the ONLY writer of a generated title. When the setting is disabled, or the
-    summarizer returns null / rejects / the store closes first, NO durable title is written — the
-    row stays untitled on purpose and the dashboard renders it from its description (exact first
-    220 characters, `getTaskTitleDisplay`). Triage no longer backfills a deterministic title nor
-    copies the PROMPT.md heading, so an untitled row is a stable, re-derivable state rather than a
-    stored guess. An explicit/imported title always wins, including one written while the deferred
-    summary is still in flight (the UPDATE predicate below requires a still-blank title).
+    FN-391 made this the ONLY writer of a GENERATED title: when the setting is disabled, or the
+    summarizer returns null / rejects / the store closes first, no model text is written.
+
+    FNXC:TaskTitleCreationFloor 2026-11-25-14:05:
+    RUFU-864 closed the second half of that sentence. "No model text was written" no longer means
+    "the row stays untitled": the deferred summarizer is fire-and-forget inside the creating
+    process, so a CLI or tool create exits before it lands, and 11 % of the board (82 of 772 rows)
+    ended up with nothing to identify a card by. FN-391's property is kept — a generated title still
+    comes only from this lane, and an explicit/imported title always wins, including one written
+    while a summary is in flight (the UPDATE predicate below still requires a blank title) — but the
+    row is now named by `deriveCreateTaskTitleFloor` in every branch EXCEPT the one where a
+    summarization is provably in flight, and that branch's failure paths apply the same floor.
     */
     const shouldSummarize =
-      !title &&
+      !guardedTitle &&
       input.description.trim().length > 0 &&
       (input.summarize === true || resolvedSettings?.autoSummarizeTitles === true);
-    const hasPendingSummarization = shouldSummarize && typeof onSummarize === "function";
     const shouldInvokeTaskCreatedHook = options?.invokeTaskCreatedHook !== false;
+    /*
+    FNXC:TaskTitleCreationFloor 2026-11-25-17:35:
+    RUFU-864 Ruling A, second bullet ("`title IS NULL` sa stáva nemožným výsledkom create"), which the
+    Code Review proved was falsifiable on the very surface that made the 82 blank rows: `fn task create`
+    passes `invokeTaskCreatedHook: false` on purpose (FNXC:GithubTracking in
+    `packages/cli/src/commands/task.ts`) because the CLI process exits before any deferred chain runs.
+    Core builds its own `onSummarize` from `autoSummarizeTitles` above, so the caller never has to
+    inject one, and a predicate that only asked "is a summarizer wired?" reported a pending title for
+    exactly the create that had forfeited the lane that would ever write it. The block below that closes
+    the window is gated on the same flag the caller turned off and has no `else`, so the blank was
+    terminal while the echo printed a derived label over a NULL column — the silent-write class this
+    card exists to remove.
+
+    The rule: a create that forfeits the task-created hook forfeits the deferred-title window with it.
+    The window is only ever honoured by the deferred chain at the bottom of this function, and that
+    chain is part of the hook, so folding `shouldInvokeTaskCreatedHook` in here makes
+    `hasPendingSummarization` mean "a title is provably arriving later" instead of "someone could
+    summarize this". A suppressed-hook create therefore takes `deriveCreateTaskTitleFloor` at insert
+    time; FN-391's live-summarizer window survives unchanged for callers that actually run the hook.
+    */
+    const hasPendingSummarization = shouldSummarize
+      && typeof onSummarize === "function"
+      && shouldInvokeTaskCreatedHook;
 
     // Resolve enabledWorkflowSteps (same logic as the SQLite path).
     let resolvedWorkflowSteps: string[] | undefined = input.enabledWorkflowSteps?.length
@@ -509,6 +545,17 @@ export async function createTaskBackendImpl(store: TaskStore, input: TaskCreateI
 
     let task: Task;
     let insertedTask = false;
+    /*
+    FNXC:TaskTitleCreationFloor 2026-11-25-14:05:
+    RUFU-864 Ruling A, second bullet: `title IS NULL` stops being a possible outcome of create. The
+    floor needs the minted ID — a row whose description offers nothing derivable falls back to it —
+    so it is computed after the reservation and before the insert. The ONE window still allowed to
+    insert a blank title is a live deferred summarization, whose failure branches apply this same
+    floor below.
+    */
+    const title = guardedTitle ?? (hasPendingSummarization
+      ? undefined
+      : deriveCreateTaskTitleFloor(input.description, reservation.taskId));
     try {
       await store.assertNoDependencyCycle(reservation.taskId, input.dependencies ?? [], "createTask");
       task = await store._createTaskInternalBackend(
@@ -593,8 +640,24 @@ export async function createTaskBackendImpl(store: TaskStore, input: TaskCreateI
     }
 
     // Deferred title summarization (same fire-and-forget pattern as SQLite path).
-    if (hasPendingSummarization && shouldInvokeTaskCreatedHook) {
+    // The hook decision is already inside `hasPendingSummarization` (RUFU-864 above), so a
+    // suppressed-hook create never reaches this window and is named at insert time instead.
+    if (hasPendingSummarization) {
       const id = task.id;
+      /*
+      FNXC:TaskTitleCreationFloor 2026-11-25-14:05:
+      RUFU-864: this is the one window where a create may be born without a title, so every way it
+      can end without a model title has to close the gap - null return, rejection, or a title that
+      `sanitizeTitle` rejects as assistant prose. `persistDeferredTaskTitleIfUntitled` is a
+      still-blank-only UPDATE, so a title the operator or another process wrote in the meantime is
+      never overwritten, and an empty derived description falls back to the card's own ID.
+      */
+      const applyCreateTitleFloor = async () => {
+        await store.trackDeferredTaskCreatedWork(async () => {
+          if (store.closing) return;
+          await persistDeferredTaskTitleIfUntitled(store, id, deriveCreateTaskTitleFloor(input.description, id));
+        });
+      };
       Promise.resolve().then(async () => {
         try {
           const generatedTitle = await onSummarize!(input.description);
@@ -607,12 +670,15 @@ export async function createTaskBackendImpl(store: TaskStore, input: TaskCreateI
                 await persistDeferredTaskTitleIfUntitled(store, id, normalizedTitle.title);
               }
             });
+          } else {
+            await applyCreateTitleFloor();
           }
         } catch (err) {
           storeLog.warn(
             `Title summarization failed for task ${id}: ${err instanceof Error ? err.message : String(err)}`,
             { taskId: id, descriptionLength: input.description.length },
           );
+          await applyCreateTitleFloor();
         }
 
         await store.trackDeferredTaskCreatedWork(async () => {
@@ -739,6 +805,18 @@ export async function _createTaskInternalBackendImpl(store: TaskStore, input: Ta
     if (ownership.status === "rejected") throw new TaskIntakeOwnerResolutionError(ownership.reason);
     const normalizedTitle = normalizeTitleForTaskId(title, id);
     /*
+    FNXC:TaskTitleCreationFloor 2026-11-25-14:12:
+    RUFU-864: the id-token normalizer above may collapse a PRESENT title to nothing - a description
+    whose only candidate line is itself an id token strips to an empty string, and that helper's
+    contract is to answer `null`. The collapse would resurrect exactly the blank-title state this
+    seam exists to make unreachable, so a destroyed title falls back to the same deterministic
+    floor. An ABSENT title still passes through untouched: that is the live deferred-summarizer
+    window, the one shape Ruling A leaves alone.
+    */
+    const createTitleFloor = normalizedTitle.title === null && title
+      ? deriveCreateTaskTitleFloor(input.description, id)
+      : normalizedTitle.title ?? undefined;
+    /*
     FNXC:MergedPlanningColumn 2026-07-29-14:30 (U11 post-merge audit):
     A project that has never explicitly set a default workflow has no persisted default row, so
     `materializeDefaultWorkflowSteps()` returns nothing, `resolvedEntryColumn` stays undefined, and
@@ -770,7 +848,7 @@ export async function _createTaskInternalBackendImpl(store: TaskStore, input: Ta
       id,
       lineageId: input.lineageId ?? generateTaskLineageId(),
       proposalClaimId: input.proposalClaimId,
-      title: normalizedTitle.title ?? undefined,
+      title: createTitleFloor,
       description: input.description,
       tokenUsage: input.tokenUsage,
       declaredSymbols,
@@ -1167,8 +1245,19 @@ export async function createTaskWithReservedIdImpl(store: TaskStore, input: Task
     await store.maybeResolveTombstonedTaskId(id, input, "createTask");
     await store.assertTaskIdAvailable(id);
 
+    /*
+    FNXC:TaskTitleCreationFloor 2026-11-25-14:05:
+    RUFU-864 Ruling A, first and second bullets, applied to the reserved-ID seam too: an explicit
+    blank title refuses and NAMES the card whose create was refused (the ID is already minted on this
+    path, which is exactly the case the backend seam cannot name), and an absent title is filled by
+    the deterministic floor. This path has no deferred summarizer at all, so the floor is
+    unconditional once the guard has produced nothing - `title IS NULL` is not a reachable outcome.
+    */
+    const blankTitleRejection = describeCreateTaskTitleRejection(input.title, id);
+    if (blankTitleRejection) throw new Error(blankTitleRejection);
     // RUFU-295: same write guard as createTaskBackendImpl (`resolveTaskTitleWrite` carries the rule).
-    const title = resolveTaskTitleWrite({ title: input.title, description: input.description });
+    const title = resolveTaskTitleWrite({ title: input.title, description: input.description })
+      ?? deriveCreateTaskTitleFloor(input.description, id);
     let resolvedWorkflowSteps: string[] | undefined = input.enabledWorkflowSteps?.length
       ? await store.resolveEnabledWorkflowSteps(
           input.enabledWorkflowSteps,
@@ -1328,8 +1417,20 @@ export async function createTaskWithReservedIdImpl(store: TaskStore, input: Task
 export async function _createTaskInternalImpl(store: TaskStore, input: TaskCreateInput, title: string | undefined, resolvedWorkflowSteps: string[] | undefined, id: string, options?: { createdAt?: string; updatedAt?: string; promptOverride?: string; invokeTaskCreatedHook?: boolean; resolvedEntryColumn?: string; onProposalClaimConflict?: (task: Task) => void; },): Promise<Task> {
     input = normalizeCreateBranchProvenance(input);
     const now = options?.createdAt ?? new Date().toISOString();
-    // FN-5077: null normalized titles are treated as "no title" and allow standard fallback/summarization behavior.
+    /* FN-5077 kept: a null normalized title means "no title here". RUFU-864 narrowed what follows from that: the create seams now floor an absent title to a derived label (or the row id) at the caller, so the only create path still carrying an undefined title into this function is a live deferred summarization. */
     const normalizedTitle = normalizeTitleForTaskId(title, id);
+    /*
+    FNXC:TaskTitleCreationFloor 2026-11-25-14:12:
+    RUFU-864: the id-token normalizer above may collapse a PRESENT title to nothing - a description
+    whose only candidate line is itself an id token strips to an empty string, and that helper's
+    contract is to answer `null`. The collapse would resurrect exactly the blank-title state this
+    seam exists to make unreachable, so a destroyed title falls back to the same deterministic
+    floor. An ABSENT title still passes through untouched: that is the live deferred-summarizer
+    window, the one shape Ruling A leaves alone.
+    */
+    const createTitleFloor = normalizedTitle.title === null && title
+      ? deriveCreateTaskTitleFloor(input.description, id)
+      : normalizedTitle.title ?? undefined;
     /*
     FNXC:MergedPlanningColumn 2026-07-29-14:30 (U11 post-merge audit):
     A project that has never explicitly set a default workflow has no persisted default row, so
@@ -1362,7 +1463,7 @@ export async function _createTaskInternalImpl(store: TaskStore, input: TaskCreat
       id,
       lineageId: input.lineageId ?? generateTaskLineageId(),
       proposalClaimId: input.proposalClaimId,
-      title: normalizedTitle.title ?? undefined,
+      title: createTitleFloor,
       description: input.description,
       tokenUsage: input.tokenUsage,
       declaredSymbols,

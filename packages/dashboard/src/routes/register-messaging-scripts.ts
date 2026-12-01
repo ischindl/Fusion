@@ -570,7 +570,13 @@ export function registerMessagingScriptRoutes(ctx: ApiRoutesContext): void {
       let task;
       try {
         const proposal = metadata.proposedTask;
-        task = await scopedStore.createTask({ title: proposal!.title, description: proposal!.description, dependencies: proposal!.dependencies, workflowId: proposal!.workflowId, proposalClaimId: claim.idempotencyKey });
+        // FNXC:TaskTitleCreationFloor 2026-11-25-17:12 (RUFU-864): a proposal whose title carries no text is
+        // passed as absent, not as "", so the create seam names the card from the proposal body instead of
+        // refusing the operator's own "create task" action with a 500 it cannot act on.
+        const proposalTitle = typeof proposal!.title === "string" && proposal!.title.trim().length > 0
+          ? proposal!.title.trim()
+          : undefined;
+        task = await scopedStore.createTask({ title: proposalTitle, description: proposal!.description, dependencies: proposal!.dependencies, workflowId: proposal!.workflowId, proposalClaimId: claim.idempotencyKey });
       } catch (error) {
         await msgStore.releaseProposalClaim(messageId, claim.claimOwnerToken);
         throw error;

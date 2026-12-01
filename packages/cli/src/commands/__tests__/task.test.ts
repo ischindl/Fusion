@@ -268,7 +268,7 @@ vi.mock("../../project-context.js", () => {
 });
 
 import { createInterface } from "node:readline/promises";
-import { TaskStore, CentralCore, extractIntentSignature, findNearDuplicates, MAX_TASK_MESSAGE_LENGTH, runDeterministicDuplicateGuard, reconcileDeterministicDuplicate, createRunAuditSinkWriter } from "@fusion/core";
+import { TaskStore, CentralCore, deriveCreateTaskTitleFloor, extractIntentSignature, findNearDuplicates, MAX_TASK_MESSAGE_LENGTH, runDeterministicDuplicateGuard, reconcileDeterministicDuplicate, createRunAuditSinkWriter } from "@fusion/core";
 import { watchFile, unwatchFile, statSync, existsSync, readFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -365,6 +365,15 @@ describe("runTaskShow", () => {
     vi.restoreAllMocks();
   });
 
+  /*
+  FNXC:TaskTitleCreationFloor 2026-11-25-15:25 (RUFU-864):
+  This case asserted the OLD shape: that the header LINE itself carried the description. The intent it
+  was really guarding - the body of a titleless card is never truncated away - survives unchanged; what
+  moved is WHERE the body is printed. RUFU-864 bounded the header to one label line because for these
+  cards the header was 25-46 KB of raw specification spliced into a one-field-per-line report, and the
+  operator's complaint was that the card could only be opened by ID. So the full text is asserted on the
+  whole output and the header is asserted to be a bounded label, which is the pair the change delivers.
+  */
   it("displays the full description without truncation when no title", async () => {
     const longDesc = "A".repeat(120); // well over 60 chars
     const task = makeTask({ description: longDesc });
@@ -373,14 +382,18 @@ describe("runTaskShow", () => {
 
     await runTaskShow("FN-001");
 
+    const printed = logSpy.mock.calls.map((call) => String(call[0])).join("\n");
+    // The body survives in full, with no truncation marker anywhere in the output.
+    expect(printed).toContain(longDesc);
+    expect(printed).not.toContain(longDesc.slice(0, 60) + "…");
+
     const headerLine = logSpy.mock.calls.find(
-      (call) => typeof call[0] === "string" && call[0].includes("FN-001:")
+      (call) => typeof call[0] === "string" && call[0].startsWith("  FN-001: ")
     );
     expect(headerLine).toBeDefined();
-    expect(headerLine![0]).toContain(longDesc);
-    // Ensure no truncation happened
-    expect(headerLine![0]).not.toContain(longDesc.slice(0, 60) + "…");
-    expect(headerLine![0].length).toBeGreaterThan(60 + "  FN-001: ".length);
+    // The header is a label, not a body dump: the id plus at most a 60-character bounded label.
+    expect(headerLine![0].length).toBeLessThanOrEqual("  FN-001: ".length + 60);
+    expect(headerLine![0]).not.toContain("\n");
   });
 
   it("displays the title when present instead of description", async () => {
@@ -839,6 +852,78 @@ describe("project-aware task command behavior", () => {
     expect(findNearDuplicates).not.toHaveBeenCalled();
     expect(listTasks).not.toHaveBeenCalled();
     expect(mockCreateTask).toHaveBeenCalledOnce();
+  });
+
+  /*
+  FNXC:TaskTitleCreationFloor 2026-11-25-15:55 (RUFU-864):
+  RUFU-863 is the proof of what a silent create costs: an unrecognised flag became the card body, the
+  card got no name from it, and it had to be replaced by this task. These cases pin both halves of
+  RULING A at the CLI edge - a blank --title refuses BEFORE anything is written, an absent --title is
+  not an error and leaves the naming to the store's create floor - plus the echo the operator reads:
+  the line must carry the card's stored name, not a description prefix.
+  */
+  it("runTaskCreate refuses a blank --title before writing anything", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation((((code?: number) => {
+      throw new Error(`exit:${code}`);
+    }) as unknown) as (code?: string | number | null | undefined) => never);
+    const mockCreateTask = vi.fn();
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: { resolveOriginWorkflowOverrideId: vi.fn().mockResolvedValue(undefined), createTask: mockCreateTask, addAttachment: vi.fn(), getRootDir: vi.fn().mockReturnValue("/test") } as unknown as TaskStore,
+    });
+
+    await expect(runTaskCreate("desc text", undefined, undefined, "demo-project", undefined, false, undefined, false, "   "))
+      .rejects.toThrow("exit:1");
+
+    const printed = errorSpy.mock.calls.map((call) => String(call[0])).join(" ");
+    expect(printed).toContain("--title");
+    // The shared core sentence, so every surface refuses a missing name in the same words.
+    expect(printed).toContain("cannot create this task without a title");
+    expect(mockCreateTask).not.toHaveBeenCalled();
+    errorSpy.mockRestore();
+    exitSpy.mockRestore();
+  });
+
+  it("runTaskCreate passes an explicit --title through verbatim and names the card absent one", async () => {
+    resultSpy.mockClear();
+    const derivedTitle = deriveCreateTaskTitleFloor("Ship the untitled-card remediation.", "FN-010");
+    const mockCreateTask = vi.fn().mockResolvedValue(makeTask({ id: "FN-010", description: "Ship the untitled-card remediation.", title: derivedTitle }));
+    vi.mocked(reconcileDeterministicDuplicate).mockResolvedValue({ outcome: "kept", canonical: makeTask({ id: "FN-010", description: "Ship the untitled-card remediation.", title: derivedTitle }) });
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: { resolveOriginWorkflowOverrideId: vi.fn().mockResolvedValue(undefined), createTask: mockCreateTask, addAttachment: vi.fn(), getRootDir: vi.fn().mockReturnValue("/test") } as unknown as TaskStore,
+    });
+
+    // No titleArg: the CLI must not invent a title of its own, the store floor names the row.
+    await runTaskCreate("Ship the untitled-card remediation.", undefined, undefined, "demo-project");
+
+    const [createCall] = mockCreateTask.mock.calls as unknown as Array<[{ title?: string }]>;
+    expect(createCall[0].title).toBeUndefined();
+    // The echo reads the stored name, which is what makes the card findable in the next listing.
+    expect(resultSpy.mock.calls.some((call) => String(call[0]).includes(`Created FN-010: ${derivedTitle}`))).toBe(true);
+  });
+
+  it("runTaskCreate surfaces the store's refusal naming the minted id instead of a generic failure", async () => {
+    // A create seam that minted an id and then refused a blank title names that id; the CLI must not
+    // flatten it into "Failed to create or link task", which is the sentence an operator cannot act on.
+    const mockCreateTask = vi.fn().mockRejectedValue(new Error("Cannot create task FN-011: cannot create task FN-011 without a title"));
+    vi.mocked(runDeterministicDuplicateGuard).mockResolvedValue({ action: "proceed", fingerprint: null, releaseLock: vi.fn() });
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: { resolveOriginWorkflowOverrideId: vi.fn().mockResolvedValue(undefined), createTask: mockCreateTask, addAttachment: vi.fn(), getRootDir: vi.fn().mockReturnValue("/test") } as unknown as TaskStore,
+    });
+
+    await expect(runTaskCreate("name me", undefined, undefined, "demo-project")).rejects.toThrow(/FN-011/);
   });
 
   it("runTaskCreate blocks near-duplicates in non-interactive mode", async () => {

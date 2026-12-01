@@ -266,7 +266,14 @@ export async function materializeEvalFollowUps(input: MaterializeEvalFollowUpsIn
 
     const existingTaskId = await findOpenEvalFollowUpTaskId(store, parentTaskId, followUp.suggestionId);
     const createdTaskId = existingTaskId ?? (await store.createTask({
-      title: followUp.title,
+      /*
+      FNXC:TaskTitleCreationFloor 2026-11-25-17:15 (RUFU-864):
+      The suggestion title is model output, so it can reach here without text. It is forwarded as absent
+      rather than as "" - the create seam refuses an explicit blank title (RULING A), and letting that
+      refusal escape would fail the whole eval follow-up write-over for a naming detail. Absent means the
+      create floor names the card from the generated body, so the follow-up still exists and is findable.
+      */
+      title: followUp.title.trim() ? followUp.title.trim() : undefined,
       description: [
         `Follow-up generated from evaluation run ${runId} for ${parentTaskId}.`,
         "",
