@@ -256,29 +256,42 @@ type AuthorizationReferenceResolution =
   | { resolved: true; via: "comment" | "approval-request" | "operator-chat-message" }
   | { resolved: false };
 
+/**
+ * Resolves which carried reference actually PROVES the operator's decision on this card.
+ *
+ * FNXC:OutsideWorkflowClosure 2026-12-02-01:24:
+ * The arm order is a proof-strength order and the ladder falls through on a carrier that does NOT resolve —
+ * never on a carrier that was merely PRESENT. That distinction is a measured production refusal: a closure
+ * call on STAS-526 carried BOTH `operatorCommentId 1796170567949-6ziqml` AND `approvalRequestId apr-ce3ccee1`,
+ * the comment arm ran first, resolved as a human comment, and the approved request was NEVER READ. The result
+ * was `principal-not-authorized` under `require-approval` — the operator's own click sitting unread in the
+ * same arguments, which is the literal shape of "naco je tam ten moj approve".
+ *
+ * Strength, strongest first:
+ * 1. `approval-request` — the human's decision on THIS card, read from the approvals table by id.
+ * 2. `operator-chat-message` — the human's own sentence naming this card with a closure verb (five arms).
+ * 3. `comment` — human authorship on this card, which proves someone typed, not that anyone ordered.
+ *
+ * Weakest-last is not cosmetic: a call carrying a comment and nothing stronger still resolves as `comment`
+ * and still needs the explicit policy `allow`, so the ordering can only ever ADD a carry, never launder one.
+ */
 async function resolveAuthorizationReference(
   store: TaskStore,
   task: Task,
   authorization: OutsideWorkflowClosureAuthorization,
   actor: OutsideWorkflowClosureActor,
 ): Promise<AuthorizationReferenceResolution> {
-  if (authorization.operatorCommentId) {
-    const comment = (task.comments ?? []).find((entry) => entry.id === authorization.operatorCommentId);
-    if (!comment) return { resolved: false };
-    const humanAuthored = comment.author.trim().toLowerCase() === "user" || comment.source === "user";
-    return humanAuthored ? { resolved: true, via: "comment" } : { resolved: false };
-  }
   if (authorization.approvalRequestId) {
-    if (!store.asyncLayer) return { resolved: false };
-    try {
-      const request = await new ApprovalRequestStore(null, { asyncLayer: store.asyncLayer }).get(authorization.approvalRequestId);
-      // `approved` is the human's decision; `completed` is that same decision already redeemed by the
-      // action. A pending or denied request is not an operator carry.
-      const redeemedByHuman = request !== null && request.taskId === task.id && (request.status === "approved" || request.status === "completed");
-      return redeemedByHuman ? { resolved: true, via: "approval-request" } : { resolved: false };
-    } catch (error) {
-      closureLog.warn(`closeTaskOutsideWorkflow: approval-request reference unreadable for ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
-      return { resolved: false };
+    if (store.asyncLayer) {
+      try {
+        const request = await new ApprovalRequestStore(null, { asyncLayer: store.asyncLayer }).get(authorization.approvalRequestId);
+        // `approved` is the human's decision; `completed` is that same decision already redeemed by the
+        // action. A pending or denied request is not an operator carry.
+        const redeemedByHuman = request !== null && request.taskId === task.id && (request.status === "approved" || request.status === "completed");
+        if (redeemedByHuman) return { resolved: true, via: "approval-request" };
+      } catch (error) {
+        closureLog.warn(`closeTaskOutsideWorkflow: approval-request reference unreadable for ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
   }
   /*
@@ -290,27 +303,36 @@ async function resolveAuthorizationReference(
   */
   if (authorization.operatorChatMessageId) {
     const messageId = authorization.operatorChatMessageId.trim();
-    if (!messageId) return { resolved: false };
-    /*
-    A human principal needs no session-agent match (nothing quotes another agent's conversation); an agent
-    without a proven id gets `undefined`, which the classifier refuses as `closing-agent-unproven` rather
-    than falling through to a carry nobody is bound to.
-    */
-    let carryAgentId: string | null;
-    if (actor.actorKind === "agent") {
-      if (!actor.agentId) return { resolved: false };
-      carryAgentId = actor.agentId;
-    } else {
-      carryAgentId = null;
+    if (messageId) {
+      /*
+      A human principal needs no session-agent match (nothing quotes another agent's conversation); an agent
+      without a proven id gets `undefined`, which the classifier refuses as `closing-agent-unproven` rather
+      than falling through to a carry nobody is bound to.
+      */
+      let carryAgentId: string | null;
+      if (actor.actorKind === "agent") {
+        // An agent with no proven id can never satisfy the session-binding arm, so the arm is SKIPPED
+        // rather than asked — the read is not wasted and the weaker carriers still get their turn.
+        carryAgentId = actor.agentId ?? null;
+      } else {
+        carryAgentId = null;
+      }
+      if (actor.actorKind !== "agent" || carryAgentId) {
+        try {
+          const carry = await readOperatorChatCarry(store.asyncLayer, { messageId, taskId: task.id, closingAgentId: carryAgentId });
+          if (carry.resolved) return { resolved: true, via: "operator-chat-message" };
+          closureLog.warn(`closeTaskOutsideWorkflow: chat-message carry refused for ${task.id} (${carry.code})`);
+        } catch (error) {
+          closureLog.warn(`closeTaskOutsideWorkflow: chat-message carry unreadable for ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
     }
-    try {
-      const carry = await readOperatorChatCarry(store.asyncLayer, { messageId, taskId: task.id, closingAgentId: carryAgentId });
-      if (carry.resolved) return { resolved: true, via: "operator-chat-message" };
-      closureLog.warn(`closeTaskOutsideWorkflow: chat-message carry refused for ${task.id} (${carry.code})`);
-      return { resolved: false };
-    } catch (error) {
-      closureLog.warn(`closeTaskOutsideWorkflow: chat-message carry unreadable for ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
-      return { resolved: false };
+  }
+  if (authorization.operatorCommentId) {
+    const comment = (task.comments ?? []).find((entry) => entry.id === authorization.operatorCommentId);
+    if (comment) {
+      const humanAuthored = comment.author.trim().toLowerCase() === "user" || comment.source === "user";
+      if (humanAuthored) return { resolved: true, via: "comment" };
     }
   }
   return { resolved: false };
@@ -534,9 +556,15 @@ export async function closeTaskOutsideWorkflowImpl(
   }
 
   const closed = await store.getTask(input.taskId);
-  const authorizationRef = input.authorization.operatorCommentId
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-02-01:24:
+  The History line names the reference that ACTUALLY carried the closure, not the first id the caller
+  happened to fill in. Naming a comment while an approved request authorized the move would write a
+  record that describes the weakest thing in the arguments.
+  */
+  const authorizationRef = reference.via === "comment"
     ? `comment ${input.authorization.operatorCommentId}`
-    : input.authorization.operatorChatMessageId
+    : reference.via === "operator-chat-message"
       ? `operator chat message ${input.authorization.operatorChatMessageId}`
       : `approval request ${input.authorization.approvalRequestId}`;
   const actorLabel = input.actor.actorKind === "agent" ? `agent ${input.actor.agentId ?? input.actor.principal}` : `operator ${input.actor.principal}`;
