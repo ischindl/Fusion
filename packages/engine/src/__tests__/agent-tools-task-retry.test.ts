@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import type { Task, TaskStore } from "@fusion/core";
+import {
+  BRANCH_CONFLICT_RECOVERY_EXHAUSTED_PAUSE_REASON,
+  STUCK_LOOP_EXHAUSTED_PAUSE_REASON,
+  type Task,
+  type TaskStore,
+} from "@fusion/core";
 import { createTaskRetryTool } from "../agent-tools.js";
 
 function task(overrides: Partial<Task> = {}): Task {
@@ -277,7 +282,21 @@ describe("createTaskRetryTool", () => {
     );
 
     expect((result as { isError?: boolean }).isError).not.toBe(true);
-    expect(updateTask).toHaveBeenCalledWith(failedTask.id, { status: null, error: null });
+    /*
+    FNXC:RetryPauseLiftParity 2026-12-02-16:39:
+    This asserted the literal `{ status: null, error: null }`, which was the whole write. The generic
+    branch now also composes `buildManualRetryResetPatch` (RUFU-395: a park that reads a number Retry
+    cannot reset has no door) and `buildAutoPauseClearPatch` — and this fixture carries `userPaused: true`,
+    so the pause lift contributes NOTHING here. Asserted as the invariant rather than a literal so the
+    next key added to the shared reset cannot silently rewrite this card's contract:
+    failure state cleared, operator hold untouched, kill budget re-armed.
+    */
+    const retryPatch = updateTask.mock.calls[0]?.[1] as Partial<Task>;
+    expect(retryPatch.status).toBeNull();
+    expect(retryPatch.error).toBeNull();
+    expect(retryPatch.paused).toBeUndefined();
+    expect(retryPatch.pausedReason).toBeUndefined();
+    expect(retryPatch.stuckKillCount).toBe(0);
     expect(moveTask).toHaveBeenCalledTimes(1);
     const [, targetColumn, moveOptions] = moveTask.mock.calls[0] as [
       string,
@@ -289,7 +308,11 @@ describe("createTaskRetryTool", () => {
     expect(typeof targetColumn).toBe("string");
     expect(targetColumn.length).toBeGreaterThan(0);
     expect(moveOptions?.moveSource).not.toBe("user");
-    expect(moveOptions?.parkOnHold).not.toBe(true);
+    // FNXC:RetryPauseLiftParity 2026-12-02-16:39: RUFU-261's release intent is now stated explicitly on
+    // this surface (it used to be implied by the ABSENCE of a move source). A retry that merely omits the
+    // option relies on a default; a retry that says `parkOnHold: false` cannot be re-parked by a future
+    // default on the move seam.
+    expect(moveOptions?.parkOnHold).toBe(false);
     // Three-argument call: the third is the "Task reset to <lane> for retry" detail, so the row is
     // auditable with the destination it actually landed in.
     expect(logEntry.mock.calls[0][0]).toBe(failedTask.id);
@@ -709,5 +732,108 @@ describe("createTaskRetryTool — planning-stranded re-arm", () => {
 
     expect((result as { isError?: boolean }).isError).not.toBe(true);
     expect(moveTask).toHaveBeenCalled();
+  });
+
+  /*
+  FNXC:RetryPauseLiftParity 2026-12-02-16:39 (RUFU-562 class; measured live on RUFU-1195, 2026-12-02):
+  `fn_task_retry` exists on FOUR surfaces. Three of them (CLI `fn task retry`, the pi-extension tool, the
+  dashboard route) funnel their destructive write through an `applyRetryReset` ending in
+  `buildManualRetryResetPatchIfCurrent`, and that wrapper spreads `buildAutoPauseClearPatch(live)` into
+  every patch it accepts — so on those surfaces a Retry lifts an engine-authored exhaustion park. This
+  fourth surface wrote `{ status: null, error: null }` and moved the card, with neither the pause lift nor
+  the counter reset.
+
+  Measured on a production card: after this tool reported `Retried RUFU-1195 -> todo`, the row still read
+  `paused=1`, `paused_reason=stuck-loop-exhausted-manual-intervention-required`, `stuck_kill_count=6`.
+  Two rules were unimplemented at that one seam: RUFU-562 (triage's `couldBeCandidate` refuses a paused
+  card outright, so the park makes the card permanently inadmissible while the tool reports success) and
+  RUFU-395 (with the spent kill budget standing, a released card re-parks on its next single kill).
+  The write was self-defeating a third way: this tool's own status gate admits only
+  `failed`/`stuck-killed`, so clearing the status consumed the ONLY state that made the card reachable —
+  afterwards neither the chat tool nor `fn task retry` would touch it (`is not in a retryable state
+  (status: none)`) while the park held it, one notch deeper than it was found.
+
+  The invariant asserted below is the PAIR, not the symptom: after ONE Retry the pause the park wrote is
+  gone AND every number that park reads is reset.
+  */
+  function engineParkedTask(overrides: Partial<Task> = {}): Task {
+    return task({
+      column: "todo",
+      status: "failed",
+      error: null,
+      paused: true,
+      userPaused: undefined,
+      pausedReason: STUCK_LOOP_EXHAUSTED_PAUSE_REASON,
+      stuckKillCount: 6,
+      recoveryRetryCount: 2,
+      branchConflictRecoveryCount: 1,
+      ...overrides,
+    } as Partial<Task>);
+  }
+
+  function parkedStore(parked: Task) {
+    const updateTask = vi.fn().mockResolvedValue(parked);
+    const moveTask = vi.fn().mockResolvedValue(parked);
+    const store = {
+      getTask: vi.fn().mockResolvedValue(parked),
+      getTaskWorkflowSelection: vi.fn().mockReturnValue(undefined),
+      getSettings: vi.fn().mockResolvedValue({}),
+      updateTask,
+      moveTask,
+      logEntry: vi.fn().mockResolvedValue(undefined),
+    } as unknown as TaskStore;
+    return { store, updateTask, moveTask };
+  }
+
+  it("lifts the stuck-loop park whose own remedy names Retry, and re-arms the budget it reads", async () => {
+    const parked = engineParkedTask();
+    const { store, updateTask } = parkedStore(parked);
+
+    const result = await createTaskRetryTool(store).execute(
+      "run", { id: parked.id }, undefined as never, undefined as never, undefined as never,
+    );
+
+    expect((result as { isError?: boolean }).isError).not.toBe(true);
+    const patch = updateTask.mock.calls[0]?.[1] as Partial<Task>;
+    // Half 1 (RUFU-562): the pause the park wrote is gone, so triage can admit the card again.
+    expect(patch.paused).toBe(false);
+    expect(patch.pausedReason).toBeNull();
+    // Half 2 (RUFU-395): every number that park reads, reset by the same statement.
+    expect(patch.stuckKillCount).toBe(0);
+    expect(patch.mergeRetries).toBe(0);
+    expect(patch.recoveryRetryCount).toBe(0);
+    expect(patch.branchConflictRecoveryCount).toBe(0);
+  });
+
+  it("lifts every allow-listed engine exhaustion park, not only the reported reproduction", async () => {
+    // FN-5893: a repro-only regression test is incomplete. RUFU-432/RUFU-588 widened this allow-list to
+    // the whole engine-authored family; the same seam must answer for each member.
+    for (const pausedReason of [
+      STUCK_LOOP_EXHAUSTED_PAUSE_REASON,
+      BRANCH_CONFLICT_RECOVERY_EXHAUSTED_PAUSE_REASON,
+    ]) {
+      const { store, updateTask } = parkedStore(engineParkedTask({ pausedReason } as Partial<Task>));
+      await createTaskRetryTool(store).execute(
+        "run", { id: "FN-9317" }, undefined as never, undefined as never, undefined as never,
+      );
+      const patch = updateTask.mock.calls[0]?.[1] as Partial<Task>;
+      expect(patch.paused).toBe(false);
+      expect(patch.pausedReason).toBeNull();
+    }
+  });
+
+  it("never lifts an operator hand-park on an exhausted card", async () => {
+    // `buildAutoPauseClearPatch` checks `userPaused === true` FIRST and returns `{}` for an operator
+    // hold: the 52-card hand-park population on this board is not this lever's to release.
+    const held = engineParkedTask({ userPaused: true, pausedReason: undefined } as Partial<Task>);
+    const { store, updateTask } = parkedStore(held);
+
+    await createTaskRetryTool(store).execute(
+      "run", { id: held.id }, undefined as never, undefined as never, undefined as never,
+    );
+
+    const patch = updateTask.mock.calls[0]?.[1] as Partial<Task>;
+    expect(patch.paused).toBeUndefined();
+    expect(patch.pausedReason).toBeUndefined();
   });
 });

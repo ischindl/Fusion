@@ -5361,6 +5361,16 @@ export function createTaskRetryTool(store: TaskStore, options: TaskRetryToolOpti
         const planningStrandedRetry = fusionCore.classifyPlanningStrandedRetry({ task, ir: retryIr });
         if (planningStrandedRetry.kind === "planning-stranded") {
           await store.updateTask(params.id, {
+            /*
+            FNXC:RetryPauseLiftParity 2026-12-02-16:39 (RUFU-562 class, agent surface):
+            The counter reset alone is not a release. RUFU-562's finding was that a Retry which zeroes
+            the budget while `paused`+`pausedReason` stand leaves the card permanently inadmissible
+            (`couldBeCandidate` refuses a paused card outright) while the tool reports success. The three
+            operator surfaces get the lift from `buildManualRetryResetPatchIfCurrent`, which spreads
+            `buildAutoPauseClearPatch(live)` into every patch it accepts; this surface writes through
+            plain `store.updateTask`, so the lift must be stated here or it happens nowhere.
+            */
+            ...fusionCore.buildAutoPauseClearPatch(task),
             ...fusionCore.buildManualRetryResetPatch({ resetMergeRetries: true }),
             ...fusionCore.buildPlanningStrandedRetryPatch(task),
           });
@@ -5405,7 +5415,38 @@ export function createTaskRetryTool(store: TaskStore, options: TaskRetryToolOpti
             isError: true,
           };
         }
-        await store.updateTask(params.id, { status: null, error: null });
+        /*
+        FNXC:RetryPauseLiftParity 2026-12-02-16:39 (RUFU-562 + RUFU-395 + RUFU-261, agent surface):
+        Measured live 2026-12-02 on `RUFU-1195`: this generic branch wrote only `{status:null,error:null}`
+        and moved the card, and the row afterwards still read `paused=1`,
+        `paused_reason=stuck-loop-exhausted-manual-intervention-required`, `stuck_kill_count=6`. The Retry
+        reported success, triage still refused the card (`couldBeCandidate` refuses a paused card outright),
+        AND the card was no longer retryable at all — the status gate here admits only
+        `failed`/`stuck-killed`, so this write consumed the only state that made it reachable and left it
+        one notch deeper than it found it. Two rules were unimplemented here:
+
+        - **RUFU-562**: an engine-authored exhaustion park (`stuck-loop-exhausted`,
+           `branch-conflict-recovery-exhausted`, `in-review-stall-deadlock`,
+           `merge-gate-reroute-budget-exhausted`) is in `buildAutoPauseClearPatch`'s allow-list precisely
+           because its own remedy sentence names Retry as its door. The operator surfaces get that lift
+           from the `buildManualRetryResetPatchIfCurrent` wrapper; this branch has no wrapper, so without
+           the explicit spread the door is named and never walked through.
+        - **RUFU-395**: "a park that reads a number Retry cannot reset has no door". With no counter
+           reset the stuck-kill budget stayed spent, so the released card would re-park on its very next
+           kill rather than consuming the declared budget again.
+
+        `userPaused` is safe by that same allow-list's own ordering: `buildAutoPauseClearPatch` checks
+        `userPaused === true` FIRST and returns `{}` for an operator hold, so a hand-parked card is not
+        released here — the 52-card operator-park population stays exactly where the operator left it.
+        `parkOnHold: false` states RUFU-261's release intent so no move-shaped write can re-park the card
+        this call was asked to run.
+        */
+        await store.updateTask(params.id, {
+          status: null,
+          error: null,
+          ...fusionCore.buildAutoPauseClearPatch(task),
+          ...fusionCore.buildManualRetryResetPatch({ resetMergeRetries: true }),
+        });
         /*
         FNXC:TaskRetry 2026-07-31-23:59 (review finding on #3152 — the move resolved, the REPORT did not):
         The rebound target is resolved once and reused for the move, the log line, the response text
@@ -5418,7 +5459,10 @@ export function createTaskRetryTool(store: TaskStore, options: TaskRetryToolOpti
         act on, so a wrong value there is not merely cosmetic.
         */
         const retryTarget = await fusionCore.resolveReboundTargetForTask(store, params.id);
-        await store.moveTask(params.id, retryTarget);
+        // FNXC:RetryPauseLiftParity 2026-12-02-16:39: `parkOnHold: false` is the release statement every
+        // Retry surface carries (RUFU-261); without it this move is a plain move and the hold-lane park
+        // predicate is free to fire on any caller that resolves a user source.
+        await store.moveTask(params.id, retryTarget, { parkOnHold: false });
         await store.logEntry(params.id, "Retry requested via chat tool", `Task reset to ${retryTarget} for retry`);
         return { content: [{ type: "text" as const, text: `Retried ${params.id} → ${retryTarget}` }], details: { taskId: params.id, newColumn: retryTarget } };
       } catch (err: unknown) {
