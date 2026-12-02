@@ -552,6 +552,34 @@ export async function listTasksBySourceLineageImpl(store: TaskStore, input: { so
   return rows.map((row) => store.rowToTask(store.pgRowToTaskRow(row)));
 }
 
+/*
+FNXC:ReservationFreshRead 2026-12-02-10:18 (RUFU-1296 diagnosis):
+The scheduler's capacity-reservation leg re-reads the live card to catch a mid-pass change of column,
+pause or status. Until now it did that through `getTask` — the heaviest read in the store — and paid for
+hydrations it never consumes: `withTaskLock` (a per-task advisory lock that queues behind every writer of
+that card), the whole History (`hydrateTaskLogEntries`: legacy array UNION the side table), `getSettingsFast`,
+the merge queue, the card's workflow IR + selection, and four stall signals. Six round trips and a lock for
+six persisted columns the caller actually reads (`column`, `paused`, `userPaused`, `status`,
+`overlapBlockedBy`, `assignedAgentId`, `checkedOutBy`). Measured on the live board 2026-12-02 that single
+`slot:fresh-read` sampled at 10 175 ms and 23 037 ms against the "~1 ms" its own call-site comment claims,
+and it is what truncates the hold-release sweep at one evaluated card per pass (`SWEEP_BUDGET_MS` is 10 000).
+
+This is the same shape `getTaskPresence` already exists for (RUFU-455: "One round trip, no lock, no
+hydration"). Unlike `getTask`: it returns `null` rather than throwing `TaskNotFoundError` for a missing or
+soft-deleted id, because the caller's `!freshTask` arm already treats absence as a stale snapshot to refuse,
+and the previous call site had no `catch` — a card soft-deleted mid-pass threw out of the reservation.
+
+Returns the row only. `log`, `inReviewStall`, `dependenciesSatisfied` and every other derived detail field
+are NOT present, so this is for a caller that needs persisted columns and nothing else. A caller that
+renders the card, plans it, reviews it or merges it must keep using `getTask`.
+*/
+export async function getTaskRowImpl(store: TaskStore, id: string): Promise<Task | null> {
+  const layer = store.asyncLayer!;
+  const pgRow = await readTaskRow(layer, id, { includeDeleted: false });
+  if (!pgRow) return null;
+  return store.rowToTask(store.pgRowToTaskRow(pgRow));
+}
+
 export async function getTaskImpl(store: TaskStore, id: string, options?: { activityLogLimit?: number; includeDeleted?: boolean }): Promise<TaskDetail> {
     return store.withTaskLock(id, async () => {
       // FNXC:RuntimePersistenceAsync 2026-06-24-10:50:

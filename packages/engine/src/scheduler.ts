@@ -3892,11 +3892,33 @@ export class Scheduler {
 
           /*
           FNXC:HoldReleaseSlotResidual 2026-11-18-00:26 (RUFU-719 Step 2):
-          The re-read of the live row (the ~1 ms measured per reservation) and the assignee-availability
-          probe were both un-attributed; naming them makes the two per-card store reads the reservation
-          always pays visible on the line rather than pooled into the residual.
+          The re-read of the live row and the assignee-availability probe were both un-attributed; naming
+          them makes the two per-card store reads the reservation always pays visible on the line rather
+          than pooled into the residual. That step's note called this read "the ~1 ms measured per
+          reservation" — the measurement is now four orders of magnitude off and the number is retired
+          rather than reworded.
+
+          FNXC:ReservationFreshRead 2026-12-02-10:18 (RUFU-1296 diagnosis):
+          This leg reads the live row to catch a column change or a pause that happened after the pass
+          snapshotted the board, and it consumes six persisted columns. It was calling `store.getTask()`,
+          which is the DETAIL read: per-task advisory lock + the card's whole History + `getSettingsFast`
+          + the merge queue + the card's workflow IR and selection + four stall signals. Measured live on
+          the RunFusion project 2026-12-02 the `slot:fresh-read` child sampled 10 175 ms and 23 037 ms
+          inside a `SWEEP_BUDGET_MS` of 10 000, so one card could alone spend the whole sweep budget and
+          the pass reported `budget-truncated unevaluated=1075` over 1076 tasks — one evaluated card per
+          beat, which is what makes the hold-release fairness queue report `fairness-advanced=0` forever.
+          `getTaskRow` is the same row without the lock or the hydrations.
+
+          The fallback is a store shape, not a behaviour: a minimal or extension store that predates
+          `getTaskRow` keeps the old detail read (same compatibility rule `updateTaskAtomic` and
+          `transitionQueuedEpisode` follow in this file), and `.catch(() => null)` gives it the null-on-
+          missing answer the lite read returns natively — a card soft-deleted mid-pass used to throw out
+          of the reservation leg, which had no `catch` here.
           */
-          const freshTask = await obs("slot:fresh-read", () => this.store.getTask(task.id));
+          const readReservationFreshRow = typeof this.store.getTaskRow === "function"
+            ? () => this.store.getTaskRow(task.id)
+            : () => this.store.getTask(task.id).catch(() => null);
+          const freshTask = await obs("slot:fresh-read", readReservationFreshRow);
           if (!freshTask || freshTask.column !== task.column || freshTask.paused || freshTask.userPaused) {
             if (freshTask?.userPaused === true && freshTask.status !== "queued") {
               await this.store.updateTask(task.id, { status: "queued" });

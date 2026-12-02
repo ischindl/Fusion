@@ -235,7 +235,7 @@ import type { TaskDeleteAuditContext } from "./task-delete-attribution.js";
 import { updateSettingsImpl, updateGlobalSettingsImpl } from "./task-store/settings-ops.js";
 import { mutateScriptImpl, type MutateScriptInput, type ScriptCatalogEntry } from "./task-store/script-ops.js";
 import { createTaskBackendImpl, _createTaskInternalBackendImpl, createTaskImpl, createTaskWithReservedIdImpl, _createTaskInternalImpl, _resolveSameAgentDuplicateIntakeImpl } from "./task-store/task-creation.js";
-import { getTaskImpl, getTaskPresenceImpl, listCompletedTasksImpl, listCurrentTasksPageImpl, listTaskQueuePageImpl, listTasksImpl, searchTasksImpl, listTasksModifiedSinceImpl, getTaskVerificationRequestAsyncImpl, listTaskRecommendationsImpl, findTaskByProposalClaimIdImpl, listTasksBySourceLineageImpl, type CompletedTaskPage, type ListTasksOptions, type TaskListPage, type TaskQueuePageOptions, type TaskPresenceRow } from "./task-store/reads.js";
+import { getTaskImpl, getTaskRowImpl, getTaskPresenceImpl, listCompletedTasksImpl, listCurrentTasksPageImpl, listTaskQueuePageImpl, listTasksImpl, searchTasksImpl, listTasksModifiedSinceImpl, getTaskVerificationRequestAsyncImpl, listTaskRecommendationsImpl, findTaskByProposalClaimIdImpl, listTasksBySourceLineageImpl, type CompletedTaskPage, type ListTasksOptions, type TaskListPage, type TaskQueuePageOptions, type TaskPresenceRow } from "./task-store/reads.js";
 import { drainArchivedTasksIntoDone, inspectArchivedTaskHistory, type ArchivedTaskHistoryInspection, type ArchivedTaskReintegrationResult } from "./task-store/archive-reintegration.js";
 import { supplementTaskHistoryFromEvidence, type SupplementTaskHistoryResult } from "./task-store/async/async-archive-lineage.js";
 import { updateTaskUnlockedImpl } from "./task-store/task-update.js";
@@ -2262,6 +2262,21 @@ export class TaskStore extends EventEmitter<TaskStoreEvents> {
   }
   async getTask(id: string, options?: { activityLogLimit?: number; includeDeleted?: boolean }): Promise<TaskDetail> {
     return getTaskImpl(this, id, options);
+  }
+
+  /**
+   * FNXC:ReservationFreshRead 2026-12-02-10:18 (RUFU-1296 diagnosis):
+   * The cheap sibling of `getTask`: ONE round trip, no task lock, no hydration, and `null` instead of
+   * `TaskNotFoundError` for a missing or soft-deleted id. Returns persisted row fields only — no `log`,
+   * no stall signals — for a caller that is deciding whether a card may move and needs exactly the row
+   * that `updateTask` would write against. `getTask` costs six round trips plus a per-task advisory lock
+   * on top of the same row, which is what made the scheduler's reservation freshness check the dominant
+   * single cost of a hold-release pass (measured 23 037 ms against its own "~1 ms" comment). A caller
+   * that renders, plans, reviews or merges the card still wants `getTask`; see `getTaskRowImpl` for the
+   * full contract.
+   */
+  async getTaskRow(id: string): Promise<Task | null> {
+    return getTaskRowImpl(this, id);
   }
 
   /**
