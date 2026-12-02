@@ -1,17 +1,38 @@
 import { describe, it, expect } from "vitest";
+import { STEP_COMMIT_MATCHER_SOURCE } from "../executor/reconcile-steps-from-git-history.js";
 
 /**
  * This test file validates the step commit regex pattern used in
  * reconcileStepsFromGitHistory. The regex matches commit messages like:
- * "feat(FN-2978): complete Step 3" or "chore(fn-2978): complete step 0"
+ * "feat(RUFU-1104): complete Step 3" or "chore(sane-489): complete step 0"
  *
- * The regex is embedded in executor.ts:5498 but we test it here in isolation
- * for clarity and ease of maintenance.
+ * FNXC:TaskIdGrammar 2026-12-02-00:01 (RUFU-1104):
+ * Two things about this file's own shape are load-bearing:
+ * - It COMPILES the production matcher source. It used to keep a verbatim private copy of the regex,
+ *   which is precisely how the hardcoded `FN` id class stayed green: the copy asserted the bug while the
+ *   module it claimed to test was unreachable from the assertion. This is also why the header used to
+ *   claim the regex "is embedded in executor.ts:5498" — it is a peeled module now
+ *   (`executor/reconcile-steps-from-git-history.ts`), and that stale pointer is gone with the copy.
+ * - Every rejection row below was re-checked against the WIDENED id class rather than assumed, and the
+ *   one rejection that encoded the old contract (a non-`FN` prefix) is now a match assertion.
  */
 
-const stepCommitRegex = /^(?:feat|chore|fix)\([Ff][Nn]-\d+\)(?:!)?:\s*complete\s+step\s+(\d+)/i;
+const stepCommitRegex = new RegExp(STEP_COMMIT_MATCHER_SOURCE, "i");
 
 describe("reconcileStepsFromGitHistory regex pattern", () => {
+  /*
+  FNXC:TaskIdGrammar 2026-12-02-00:01 (RUFU-1104):
+  The task id sits in a NON-capturing group so capture group 1 stays the step index, which is what
+  `parseInt(match[1], 10)` in the module reads. A capturing group there would parse `SANE489` as a step
+  number, make every candidate NaN, and turn a non-`FN`-only no-op into a no-op on every board.
+  */
+  it("keeps capture group 1 as the step index, not the task id", () => {
+    const match = "feat(SANE-489): complete Step 3".match(stepCommitRegex);
+    expect(match).toBeTruthy();
+    expect(match!.length).toBe(2); // whole match + step index only
+    expect(match![1]).toBe("3");
+  });
+
   describe("matching valid commit messages", () => {
     it('matches "feat(FN-2978): complete Step 3"', () => {
       const message = "feat(FN-2978): complete Step 3";
@@ -119,13 +140,48 @@ describe("reconcileStepsFromGitHistory regex pattern", () => {
       expect(match).toBeFalsy();
     });
 
-    it('rejects "feat(ABC-100): complete step 5" (wrong task prefix)', () => {
+    /*
+    FNXC:TaskIdGrammar 2026-12-02-00:01 (RUFU-1104): inverted from a rejection.
+    This row asserted `rejects "feat(ABC-100): complete step 5" (wrong task prefix)` — the old contract,
+    and the assertion that kept the FN-only id class green. A non-`FN` prefix is no longer "wrong":
+    `settings.taskPrefix` decides what a board mints, and the grammar is core's, not one prefix.
+    */
+    it('matches "feat(ABC-100): complete step 5" (a non-FN project prefix)', () => {
       const message = "feat(ABC-100): complete step 5";
       const match = message.match(stepCommitRegex);
-      expect(match).toBeFalsy();
+      expect(match).toBeTruthy();
+      expect(match![1]).toBe("5");
     });
 
-    it('rejects "feat(2978): complete step 5" (missing FN prefix)', () => {
+    // The two prefixes present on this board besides the default FN one.
+    it('matches "feat(SANE-489): complete Step 3" (SANE board)', () => {
+      const match = "feat(SANE-489): complete Step 3".match(stepCommitRegex);
+      expect(match).toBeTruthy();
+      expect(match![1]).toBe("3");
+    });
+
+    it('matches "chore(rufu-1104): complete step 0" (RUFU board, lower-case, step 0)', () => {
+      const match = "chore(rufu-1104): complete step 0".match(stepCommitRegex);
+      expect(match).toBeTruthy();
+      expect(match![1]).toBe("0");
+    });
+
+    it('matches "fix(RUFU-1104)!: Complete Step 5 of refactor" (breaking-change marker + trailing text)', () => {
+      const match = "fix(RUFU-1104)!: Complete Step 5 of refactor".match(stepCommitRegex);
+      expect(match).toBeTruthy();
+      expect(match![1]).toBe("5");
+    });
+
+    it('rejects "docs(RUFU-1104): complete Step 1" (commit type list is unchanged)', () => {
+      // Widening the id class must not silently widen the type list: `docs` is still not a step completion.
+      expect("docs(RUFU-1104): complete Step 1".match(stepCommitRegex)).toBeFalsy();
+    });
+
+    it('rejects "feat(SANE-489): step 3 done" (the complete Step N tail is required)', () => {
+      expect("feat(SANE-489): step 3 done".match(stepCommitRegex)).toBeFalsy();
+    });
+
+    it('rejects "feat(2978): complete step 5" (missing task-id prefix)', () => {
       const message = "feat(2978): complete step 5";
       const match = message.match(stepCommitRegex);
       expect(match).toBeFalsy();

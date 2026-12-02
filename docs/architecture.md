@@ -4105,7 +4105,10 @@ literal is the defect, not a shortcut.**
     a forced `git worktree remove`. The narrow answer costs a scratch directory two extra hours of life on a
     floor that still reaps; the wide answer deletes a live card's merge clean-room after ten minutes.
   Widening any of them requires a card carrying its own destructive-path proof (the RUFU-352 ruling), not a
-  grammar refactor that happens to reach them.
+  grammar refactor that happens to reach them. Each of the three appears in the allowlist of
+  `packages/engine/src/__tests__/task-id-token-source-single-dictionary.test.ts` with a reason naming this
+  ruling, and that allowlist is asserted equal to what the live scan actually hits — so a widening that
+  quietly generalizes one of them fails by leaving a stale exemption, not by nobody noticing.
 - **The narrow language is pinned by behavior, not by source text.**
   `packages/engine/src/__tests__/task-id-grammar-destructive-narrow.test.ts` calls the three exported narrow
   functions and asserts they resolve `FN-` and name no card for `RUFU-`/`SANE-`;
@@ -4114,6 +4117,39 @@ literal is the defect, not a shortcut.**
   branch IS reclaimed. Neither copies a pattern — a test that re-declares the regex would be the second
   source of truth the invariant forbids, and asserting a comment's existence asserts nothing. Measured
   falsification: widening `isForeignTaskPinnedBranch` by one line makes exactly the non-`FN` case fail.
+- **A reading site that hardcodes `FN` is silent on every other prefix.** (RUFU-1104) Two production sites
+  that READ COMMIT MESSAGES carried private `FN-\d+` id grammars and so recognized nothing at all on a board
+  whose `settings.taskPrefix` is not `FN`: the subject arm of `classifyOwnedLandedEvidence`
+  (`merge/merger-owned-landed.ts`, which reads a landed commit's `feat(<SCOPE>):` token to decide whether a
+  card's own work is in history) and the complete-step reconciliation
+  (`executor/reconcile-steps-from-git-history.ts`, which claims a step delivered from a
+  `fix(<ID>): complete Step N` commit). The narrowness fails in the UNSAFE direction, which is why neither is
+  a destructive-lane exclusion: on the merge path `ownedLanded` stays false and the card is told
+  `no-owned-commit-foreign-deltas` — "its own work never landed", delivered work reported as lost — or
+  `no-changes-finalized`; on the step path the commit is skipped, the step is re-executed, and its History
+  line is attributed to `agent` instead of to the commit that delivered it. Both now compose the dictionary:
+  the subject scope is `\((TOKEN)\)`, bounded by the parentheses it sits inside rather than by the prose
+  boundary, and the step matcher exports `STEP_COMMIT_MATCHER_SOURCE` with the id group **non-capturing** so
+  capture group 1 stays the step index. Composing the token does not widen what either site DECIDES — a
+  foreign canonical subject naming a card that is not the task's own still fails the same-subject test and
+  still reports `unproven`; what changed is only that the id is recognized. Both import the leaf
+  `@fusion/core/task-id-token`, never the barrel, which is measured to turn a merge-gate test red by pulling
+  core's module initialization into the merge lane's import graph.
+- **The ratchet is a scan, not a list of files.** RUFU-730's pin read `branch-conflicts.ts` plus core's own
+  files by name, which is precisely why the two bugs above shipped and stayed green: a pin that names its own
+  files cannot discover an unnamed one. `__tests__/task-id-token-source-single-dictionary.test.ts` now sweeps
+  every production `.ts`/`.tsx` under `packages/{engine,dashboard,cli}/src` (1204 files measured) — excluding
+  `__tests__/`, `node_modules`, `dist`, and colocated test files, which may keep pre-fix literals as fixtures
+  — strips block and line comments BEFORE matching, so a comment documenting the narrow grammar is never
+  mistaken for a use of it, and flags an `FN`/`fn`/`Fn`/`fN` spelling or the `[Ff][Nn]` char-class form
+  followed by a dash and either the two characters `\d` or an opening bracket: the two shapes a grammar is
+  written with, not one file's exact string. It reports `file:line`, which is why its comment strip must keep
+  each removed comment's newlines — the `legacy-tombstones.test.ts` shape substitutes one space per comment,
+  and measured on this tree that collapsed line numbers and misattributed hits. The strip is therefore a
+  deliberate divergence from that precedent, not a weaker copy of it. Its allowlist is asserted EQUAL to the
+  live hit set in both directions against the same detector call, so an exemption can never hide a real hit
+  and a stale exemption is itself a failure. Both fixes were verified by drift experiment: pasting the
+  `FN` literal back into either regex turns the ratchet and the non-`FN` behavior rows red together.
 - **Generalizing a refusal guard is not generalizing its vocabulary.** `SELF_DEFEATING_OPERATION_VERBS`
   (`task-store/errors.ts`) is a closed list and holds no `delete`; RUFU-730 widened only which id spellings
   the guard can see, so a non-`FN` board now gets the refusal, the operator-facing sentence naming the real

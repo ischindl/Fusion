@@ -220,6 +220,66 @@ describe("executor tool step numbering is 0-based", () => {
     );
   });
 
+  /*
+  FNXC:TaskIdGrammar 2026-12-02-00:01 (RUFU-1104):
+  The resume path read `complete Step N` commits through a regex whose task-id class was hardcoded to
+  `FN`, so on a board minting any other `settings.taskPrefix` the walk matched nothing and a restarted
+  card re-did steps it had already committed. This is the real `reconcileStepsFromGitHistory` seam, built
+  from the refused-write case above so only the prefix changes and the KTD-12 recency guard is not
+  accidentally implicated: `log: []` means no `-> pending` transition exists to suppress the commit.
+  The `updateStep` mock returns a TERMINAL status here, which the module requires before it writes the
+  reconciliation log entry — asserting that entry against the case above's non-terminal mock could
+  never pass, which is why this case is separate.
+  */
+  it("reconciles steps from complete-step commits on a non-FN project prefix", async () => {
+    const store = createMockStore();
+    const detail = {
+      id: "SANE-489",
+      title: "Non-FN resume reconciliation",
+      description: "",
+      column: "in-progress",
+      dependencies: [],
+      baseCommitSha: "base",
+      steps: [
+        { name: "Preflight", status: "done" },
+        { name: "Implementation", status: "done" },
+        { name: "Delivery", status: "pending" },
+      ],
+      currentStep: 2,
+      log: [],
+      prompt: "# test\n## Steps\n### Step 0: Preflight\n### Step 1: Implementation\n### Step 2: Delivery",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    } as any;
+    store.getTask.mockResolvedValue(detail);
+    store.updateStep.mockResolvedValue({
+      ...detail,
+      steps: [
+        { name: "Preflight", status: "done" },
+        { name: "Implementation", status: "done" },
+        { name: "Delivery", status: "done" },
+      ],
+    } as any);
+    mockedExecSync.mockImplementation((cmd: string) => {
+      if (cmd.includes("git log")) {
+        return "1782832000\tfeat(SANE-489): complete Step 2 - already delivered\n";
+      }
+      return "";
+    });
+
+    const executor = createRoutingExecutor(store);
+    await (executor as any).reconcileStepsFromGitHistory("SANE-489", detail, "/tmp/wt");
+
+    expect(store.updateStep).toHaveBeenCalledWith("SANE-489", 2, "done");
+    // The module calls logEntry(taskId, text, undefined, runContext); `expect.anything()` never matches
+    // `undefined`, so the entry is matched by predicate over the recorded calls, not by position.
+    expect(
+      store.logEntry.mock.calls.some(
+        (call: unknown[]) => call[0] === "SANE-489" && /Reconciled Step 2 as done from git history/.test(String(call[1] ?? "")),
+      ),
+    ).toBe(true);
+  });
+
   it("pending-review loop detection matches 0-based writer strings", async () => {
     const store = createMockStore();
     const task = {

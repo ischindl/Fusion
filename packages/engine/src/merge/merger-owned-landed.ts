@@ -2,7 +2,20 @@
  * FNXC:CodeOrganization 2026-07-15-14:30:
  * Owned-landed commit classification helpers peeled from merger.ts.
  */
+/*
+FNXC:TaskIdGrammar 2026-12-02-00:01 (RUFU-1104):
+The task-id grammar comes from core's `@fusion/core/task-id-token` LEAF export, never from the
+`@fusion/core` barrel and never from `execution/branch-conflicts.js`. That is a measured constraint, not
+a style preference: `execution/branch-attribution.ts:3-17` records that importing this same grammar
+through the barrel turned the merge-gate file `merger-landed-files-capture.test.ts` red (14 failed /
+8 passed) while the grammatically identical leaf value gave 22 passed, because the barrel drags core's
+whole module initialisation into the graph of a module this merge lane already imports. This file is
+imported by `merger.ts` — the same lane — so the leaf is mandatory here. `branch-conflicts.js` is equally
+unusable as the source path: it pulls `merge/integration-branch` and `merge/merger-ref-update-advance`
+along with it. The type-only barrel import below stays type-only (erased at build) for the same reason.
+*/
 import type { Task } from "@fusion/core";
+import { TASK_ID_TOKEN_SOURCE } from "@fusion/core/task-id-token";
 import { promisify } from "node:util";
 import * as childProcess from "node:child_process";
 import { parseDiffStat } from "./merger-file-scope.js";
@@ -257,6 +270,32 @@ export function toTaskToken(value: string): string {
   return value.toUpperCase().replace(/[^A-Z0-9]/g, "");
 }
 
+/*
+FNXC:TaskIdGrammar 2026-12-02-00:01 (RUFU-1104):
+The subject-scope reader used to be `/\((FN-[^)]+)\)/i`, a private `FN` grammar. On a board whose
+`settings.taskPrefix` is not `FN` (RUFU, SANE, AIWO, ...) it extracted nothing from any subject, so in
+`classifyOwnedLandedEvidence` the foreign-commit count was decided by the `Fusion-Task-Id:` trailer arm
+alone and a foreign commit identifiable only by its subject was never counted — the card that carried
+somebody else's work onto its branch merged without the integrity warning an `FN` board would have
+raised. Composing core's one dictionary removes that silence on every prefix.
+
+Two consequences are deliberate and pinned by tests rather than left implicit:
+- NARROWING: a scope that is not a canonically minted id (`feat(FN-OTHER)`, `feat(FN-123abc)`) now names
+  no card, because the shared token is the grammar id minting itself uses (`task-id-integrity.ts`) and is
+  what `extractAttributedTaskId` and `branch-attribution.ts` already require. The classifier fixture that
+  previously asserted that shape as foreign was restated with a canonical foreign id, and a new row pins
+  the new verdict as the intent.
+- OVER-MATCH: the token is case-insensitive, so an id-shaped scope naming another card (`feat(Other-123)`)
+  counts as foreign. At this site the only consequence is `unproven` plus an integrity warning — never a
+  deletion — which is the "widen observation, not deletion" ruling in docs/architecture.md.
+
+Absence of a token means UNATTRIBUTED, never foreign: the OR below only ever counts a token that exists
+and differs, so a `chore(ui): tidy` commit is nobody's card and stays uncounted (RUFU-669's own / foreign
+/ unattributed three-way contract). No `g` flag: `String.prototype.match` against a global regex carries
+mutable `lastIndex` across this loop's iterations.
+*/
+const SUBJECT_TASK_ID_SCOPE_RE = new RegExp(`\\((${TASK_ID_TOKEN_SOURCE})\\)`, "i");
+
 export async function classifyOwnedLandedEvidence(
   rootDir: string,
   task: Task,
@@ -421,7 +460,7 @@ export async function classifyOwnedLandedEvidence(
         const [subject = "", body = ""] = line.split("\x1f");
         const trailerMatch = body.match(/Fusion-Task-Id:\s*([^\n\r]+)/i);
         const trailerToken = trailerMatch ? toTaskToken(trailerMatch[1] || "") : "";
-        const subjectTokenMatch = subject.match(/\((FN-[^)]+)\)/i);
+        const subjectTokenMatch = subject.match(SUBJECT_TASK_ID_SCOPE_RE);
         const subjectToken = subjectTokenMatch ? toTaskToken(subjectTokenMatch[1] || "") : "";
         if ((trailerToken && trailerToken !== currentToken) || (subjectToken && subjectToken !== currentToken)) {
           foreignCount += 1;

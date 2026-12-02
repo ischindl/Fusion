@@ -65,6 +65,17 @@ describeIfGit("classifyOwnedLandedEvidence", () => {
     }
   });
 
+  /*
+  FNXC:TaskIdGrammar 2026-12-02-00:01 (RUFU-1104):
+  The `trailer` value below is git's SECOND `-m`, a free-text body paragraph, so a row only earns a
+  trailer token when its value literally begins `Fusion-Task-Id:`. Rows carrying `trailer: "notes"`
+  therefore have NO trailer token and the subject arm alone decides their verdict — which is what makes
+  them subject-arm tests rather than tests that pass for the wrong reason.
+
+  Each row now carries its own `branch` (defaulting to the canonical `fusion/fn-target` so every
+  pre-existing `FN` fixture stays byte-identical) because a card minted under another
+  `settings.taskPrefix` works its own branch, and the grammar being generalized is the subject scope.
+  */
   it.each([
     {
       name: "foreign trailer token",
@@ -74,8 +85,16 @@ describeIfGit("classifyOwnedLandedEvidence", () => {
       expectForeign: true,
     },
     {
+      /*
+      FNXC:TaskIdGrammar 2026-12-02-00:01 (RUFU-1104): restated, not weakened.
+      This row's intent was always "a subject scope naming ANOTHER card is foreign", but it proved that
+      intent with `FN-OTHER`, which the canonical grammar (`[A-Z][A-Z0-9]*-\d+`) refuses to call an id at
+      all. Composing the shared dictionary therefore flips the untouched fixture to `missing-evidence`,
+      so the id is restated as a canonical one and the shape that is no longer a card id moves to its own
+      row below, where the new verdict is the assertion rather than an accident.
+      */
       name: "foreign subject token",
-      message: "feat(FN-OTHER): foreign subject",
+      message: "feat(FN-9001): foreign subject",
       trailer: "notes",
       taskId: "FN-TARGET",
       expectForeign: true,
@@ -87,7 +106,52 @@ describeIfGit("classifyOwnedLandedEvidence", () => {
       taskId: "FN-TARGET",
       expectForeign: false,
     },
-  ])("does not return no-changes-finalized when aheadCount includes $name", async ({ message, trailer, taskId, expectForeign }) => {
+    // ── RUFU-1104: the symptom — a non-`FN` board attributed nothing ──
+    {
+      name: "foreign non-FN subject",
+      message: "feat(SANE-489): foreign subject",
+      trailer: "notes",
+      taskId: "RUFU-1104",
+      branch: "fusion/rufu-1104",
+      expectForeign: true,
+    },
+    {
+      name: "foreign non-FN subject on an FN card",
+      message: "feat(RUFU-1104): foreign subject",
+      trailer: "notes",
+      taskId: "FN-123",
+      branch: "fusion/fn-123",
+      expectForeign: true,
+    },
+    {
+      name: "foreign non-FN trailer token",
+      message: "feat: foreign non-FN trailer",
+      trailer: "Fusion-Task-Id: SANE-489",
+      taskId: "FN-TARGET",
+      expectForeign: true,
+    },
+    {
+      /*
+      FNXC:TaskIdGrammar 2026-12-02-00:01 (RUFU-1104): the deliberate narrowing.
+      A subject scope that is not a canonically minted id names NO card, so it is unattributed — never
+      foreign. `FN-OTHER` was only ever counted foreign because the old literal accepted any text after
+      `FN-`; the shared dictionary is the grammar id minting itself uses, so this is the intended truth.
+      */
+      name: "non-canonical subject scope names no card",
+      message: "feat(FN-OTHER): not a canonical id",
+      trailer: "notes",
+      taskId: "FN-TARGET",
+      expectForeign: false,
+    },
+    {
+      name: "subject that names no card at all",
+      message: "chore(ui): tidy the parser",
+      trailer: "notes",
+      taskId: "RUFU-1104",
+      branch: "fusion/rufu-1104",
+      expectForeign: false,
+    },
+  ])("does not return no-changes-finalized when aheadCount includes $name", async ({ message, trailer, taskId, branch = "fusion/fn-target", expectForeign }) => {
     const repo = mkdtempSync(join(tmpdir(), "fusion-owned-landed-classify-"));
     try {
       git(repo, "git init -b main");
@@ -95,14 +159,14 @@ describeIfGit("classifyOwnedLandedEvidence", () => {
       git(repo, 'git config user.name "Test User"');
       git(repo, "git commit --allow-empty -m init");
 
-      git(repo, "git checkout -b fusion/fn-target");
+      git(repo, `git checkout -b ${branch}`);
       writeFileSync(join(repo, "foreign.txt"), "foreign\n", "utf-8");
       git(repo, `git add foreign.txt && git commit -m ${JSON.stringify(message)} -m ${JSON.stringify(trailer)}`);
       git(repo, "git checkout main");
 
       const classification = await classifyOwnedLandedEvidence(
         repo,
-        { id: taskId, branch: "fusion/fn-target" } as Task,
+        { id: taskId, branch } as Task,
         { mergeTargetBranch: "main" },
       );
 
