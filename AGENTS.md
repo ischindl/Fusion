@@ -261,6 +261,23 @@ FNXC:TestFlakeRegister 2026-08-01-07:00: Issue #2862 recorded three suite-only P
 - A second quarantine in the same subsystem is a product-race smell — look at the product code before the deletion clock runs out (see `docs/solutions/ui-bugs/skill-autocomplete-highlight-reset-on-swr-revalidation.md`: a flake "stabilized" three times was a real race).
 - Gate admission requires evidence of value; tests never graduate into the gate by default. Mechanics: `docs/testing.md` → "Quarantine ledger and the deletion ratchet".
 
+<!--
+FNXC:PgTestNamingContract 2026-11-23-09:05 (RUFU-869):
+Rule added from a measured mis-deletion risk, not a hypothesis. Quarantine is whole-file
+(scripts/lib/test-quarantine.json plus a per-file exclude), so a file whose database half misbehaves has
+one automated fate: the assertions in its database-free half leave with it. Register record 17 booked
+exactly that on a mixed file, and the recorded symptom was a PostgreSQL connection error, not a failed
+assertion.
+-->
+### Standing Rule: A Test File That Reaches PostgreSQL Must Say So In Its Name
+
+- A test file reaching PostgreSQL must carry a PostgreSQL-bearing filename: the `.pg.test.ts` suffix, or the `.pipeline.test.ts` lane name that already declares its own tier. `scripts/check-pg-test-naming.mjs` enforces this in the blocking `test:gate:static` chain and reports `file:evidence-kind:line`.
+- **A `PostgresError`, `connection refused`, or `ECONNREFUSED` raised from a file-level hook is a lane finding, not a flake.** Do not open a quarantine row for it. Quarantine asserts that a test is unreliable and starts a 14-day deletion clock; a file in a lane with no database is not unreliable. `--strict` on the ledger reports this shape as `mis-scheduled-pg` rather than letting it age into a deletion.
+- **The suffix is a naming contract, not a lane, so never fix the name with an exclusion.** No engine lane selects by the suffix: `engine-default` discovers every engine test file by the `.test.ts` ending, so every suffixed engine file is already included, and each self-skips via `pgDescribe` when no database URL is configured. `scripts/__tests__/engine-vitest-gate-policy.test.mjs` asserts that the default core config keeps discovering PostgreSQL tests, so an exclusion breaks a tested contract and moves nothing. The enforceable remedy is the introducing commit.
+- **A mixed file is split, not renamed and not excluded.** A rename alone changes no engine discovery and only drifts the register record that points at the file. Split so each half declares only what it uses, then require the case-inventory count to be equal before and after; record 17's file held 11 case descriptions before and 6 + 5 after.
+- Pre-existing files are grandfathered in `scripts/lib/pg-test-naming-allowlist.json` with a dated reason and a stated remedy. The list is **shrink-only**: the validator refuses an entry whose file no longer violates or no longer exists, so it can never absorb new work and a paid-off exemption cannot linger. Mechanics and the measured reproduction: `docs/solutions/test-failures/pg-suite-under-plain-filename-deleted-as-flake.md`.
+- A green PostgreSQL lane is not evidence that the database ran: on a host whose server demands a password the configured lane **skips every case and still exits 0** (measured by RUFU-601). Any PostgreSQL claim must name which of the three states it measured — executed, skipped for want of a database, or refused by provisioning.
+
 ### Standing Rule: Do Not Add Slow Tests (FN-5048)
 
 - Prefer narrow seams, in-memory fakes, shared harnesses, and targeted assertions.

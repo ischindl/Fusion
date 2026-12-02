@@ -1,0 +1,895 @@
+{
+  "$comment": "Shrink-only allowlist for scripts/check-pg-test-naming.mjs (RUFU-869). Every entry is a test file that reaches PostgreSQL without carrying a PostgreSQL-bearing filename, grandfathered with a dated reason so the blocking gate is green the moment the check lands and can only get greener. The validator REFUSES an entry whose file no longer violates or no longer exists, so the list can never absorb new work: the remedy is always to rename the test file or split its non-database tests out.",
+  "entries": [
+    {
+      "file": "packages/cli/src/__tests__/extension-agent-class-boot-budget.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier; first at line 52). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/extension-agent-provisioning.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier; first at line 11). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/extension-agent-set-instructions.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier; first at line 7). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/extension-agent-update.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier; first at line 7). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/extension-gitlab-tracking.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier; first at line 5). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/extension-goal-tools-audit.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier; first at line 15). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/extension-goal-tools.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier; first at line 13). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/extension-insights.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 13). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/extension-integration.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 5). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/extension-manager-eval-tools.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier; first at line 7). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/extension-mission-goal-tools.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 2). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/extension-node-override-renamed-wip.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier; first at line 40). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/extension-permission-gates.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier; first at line 37). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/extension-planning-stranded-retry.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 15). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/extension-secret-get-value-delivery.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier; first at line 7). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/extension-stranded-gate-retry.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 2). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/extension-task-execution-task-creation.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier; first at line 9). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/extension-task-tools.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 33). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/extension-task-update-title.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 14). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/extension-workflow-tools.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 15). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/extension.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 29). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/goal-store-resolution.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 17). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/parked-review-cli-visibility.test.ts",
+      "reason": "PostgreSQL-backed suite under a non-PG filename, measured when RUFU-869 rebased onto main (detected: pg-harness-import, pg-harness-identifier; first at line 38). Outside RUFU-869's write scope (packages/cli is read-only for that card), so it is grandfathered rather than renamed here. Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry - the validator reports a stale entry as a violation.",
+      "allowlistedAt": "2026-11-30"
+    },
+    {
+      "file": "packages/cli/src/__tests__/project-context.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 21). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/task-delete-allow-resurrection.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 15). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/task-lineage-unlink.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier; first at line 23). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/task-rename.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 22). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/task-retry.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 21). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/__tests__/task-untitled.test.ts",
+      "reason": "PostgreSQL-backed suite under a non-PG filename, measured when RUFU-869 merged onto main (detected: pg-harness-import, pg-harness-identifier; first at line 23). main added it after RUFU-869 took its census and packages/cli is read-only for that card, so it is grandfathered rather than renamed here. Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry - the validator reports a stale entry as a violation.",
+      "allowlistedAt": "2026-12-02"
+    },
+    {
+      "file": "packages/cli/src/commands/__tests__/agent-export.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 2). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/cli/src/commands/__tests__/plugin.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 6). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/agent-activity-writers.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 13). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/agent-store-builtin-role-provisioning-pool.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 10). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/agent-store-pause-marker-clear.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 4). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/agent-store-routing-policy.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 20). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/artifact-retraction.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 18). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/builtin-workflows.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 30). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/coding-ideas-move.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 3). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/complete-column-post-merge-authoring.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 30). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/custom-review-lane-merge-blocker.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 5). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/delete-task-if-planning.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 3). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/excluded-awaited-run-audit-store-sites.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 6). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/gitlab-source-issue-storage.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 6). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/in-review-entry-audit.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 3). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/lifecycle-move-provenance-emit.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 6). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/live-move-path-undeclared-target.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 36). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/merge-blocker-renamed-review-lane.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 22). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/merge-path-lanes-resolved.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 23). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/move-done-failed-premerge-refusal.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 8). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/move-task-if-planning.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 2). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/moves-flag-equivalence.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 43). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/no-selection-default-workflow-move.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 3). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/operator-closure-store-fence-integrity.test.ts",
+      "reason": "PostgreSQL-backed suite under a non-PG filename, measured when RUFU-869 rebased onto main (detected: pg-harness-identifier, pg-harness-import; first at line 25). Outside RUFU-869's write scope (packages/core is read-only for that card), so it is grandfathered rather than renamed here. Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry - the validator reports a stale entry as a violation.",
+      "allowlistedAt": "2026-11-30"
+    },
+    {
+      "file": "packages/core/src/__tests__/pg-lane-disposition.test.ts",
+      "reason": "Measured when RUFU-869 merged onto main (detected: pg-harness-identifier; first at line 205); grandfathered because the match is not a connection. RUFU-1041 added this suite with NO harness import on purpose - the harness probes at module load - and the flagged identifiers are pgDescribe / PG_AVAILABLE inside test titles and source-text assertions over pg-test-harness.ts that the masked scan still reads as code position. Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry - the validator reports a stale entry as a violation. The honest retirement here is to blank a string interior wherever scripts/lib/pg-test-evidence.mjs currently leaves one, which drops this file from the census without moving it into a lane it does not need.",
+      "allowlistedAt": "2026-12-02"
+    },
+    {
+      "file": "packages/core/src/__tests__/pg-test-harness-orphan-sweep.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import; first at line 16). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/allocator-cross-project.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 32). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/central-archive-secrets.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 34). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/central-core-backend.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 29). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/data-layer.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 44). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/embedded-lifecycle.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: postgres-package-import, postgres-construction; first at line 32). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/fts-replacement.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 30). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/legacy-adoption-runtime-marker.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 18). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/pg-test-harness.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 10). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/postgres-health.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 26). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/project-identity.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 19). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/runtime-lifecycle-async.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 22). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/runtime-persistence-async.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 23). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/runtime-task-orchestration-async.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 19). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/schema-applier-isolation.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: postgres-package-import, pg-harness-identifier, pg-harness-import, postgres-construction; first at line 2). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/schema-applier.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: postgres-package-import, pg-harness-identifier, pg-harness-import, postgres-construction; first at line 25). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/secrets-roundtrip.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: postgres-package-import, pg-harness-identifier, pg-harness-import; first at line 30). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/shared-pg-harness.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 15). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/sqlite-migrator.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: postgres-package-import, pg-harness-import, pg-harness-identifier; first at line 28). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/startup-factory-integration.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: postgres-package-import, pg-harness-identifier; first at line 24). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/task-id-minting-partition.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 41). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/taskstore-lifecycle.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 27). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/taskstore-persistence.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: postgres-package-import, pg-harness-identifier, pg-harness-import; first at line 24). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/taskstore-remaining.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 27). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/postgres/u15-engine-dashboard-consumers.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: postgres-package-import, pg-harness-identifier, pg-harness-import; first at line 25). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/prompt-write-shrink-guard.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 17). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/retry-release-vs-drag-park.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 32). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/schema-mutation-lock-timeout.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: postgres-package-import, pg-harness-import, pg-harness-identifier, postgres-construction; first at line 2). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/settings-revision-attribution.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 7). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/skip-bypass-taint-persistence.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 4). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/store-bypass-post-merge-waiver.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 4). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/store-bypass-review.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 4). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/store-create-intake-column.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 7). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/store-gitlab-tracking-reconcile.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 5). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/store-phantom-reservation-reconcile.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 7). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/store-reservation-atomicity.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 7). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/store-resume-step.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 4). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/store-thinking-levels.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 15). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/store-wedge-pending.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 2). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/symbol-locks.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 6). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/task-assignee-changed.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 6). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/task-detail-prompt-resilience.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 30). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/task-lane-cache-emitter-preservation.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 2). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/task-recommendations-list.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 9). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/task-symbol-resolution.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 14). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/task-title-create-floor.test.ts",
+      "reason": "PostgreSQL-backed suite under a non-PG filename, measured when RUFU-869 merged onto main (detected: pg-harness-identifier, pg-harness-import; first at line 5). main added it after RUFU-869 took its census and packages/core is read-only for that card, so it is grandfathered rather than renamed here. Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry - the validator reports a stale entry as a violation.",
+      "allowlistedAt": "2026-12-02"
+    },
+    {
+      "file": "packages/core/src/__tests__/task-updated-lanes-emit-surfaces.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 2). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/workflow-work-item-cas.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 26). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/__tests__/workflow-work-items-conditional-seed.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 3). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/chat/__tests__/chat-memory-focus.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier; first at line 20). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/config/__tests__/default-workflow-write-validation.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 24). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/postgres/__tests__/board-feed.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: postgres-package-import, pg-harness-identifier, pg-harness-import; first at line 53). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/core/src/task-store/__tests__/lifecycle-outbox-writer.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 11). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/dashboard/src/__tests__/import-translate-service.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 15). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/dashboard/src/__tests__/mission-task-prefix-routes.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 15). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/dashboard/src/__tests__/register-signal-routes.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 18). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/dashboard/src/__tests__/research-routes.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 8). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/dashboard/src/__tests__/routes-agent-prompt-sizes-integration.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 3). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/dashboard/src/__tests__/routes-branch-groups.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 8). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/dashboard/src/__tests__/routes-planning.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 51). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/dashboard/src/__tests__/routes-tasks-transfer.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 24). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/dashboard/src/__tests__/server-view-preload.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 10). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/dashboard/src/__tests__/sse-agent-activity.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 6). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/dashboard/src/__tests__/workflow-body-parser-integration.test.ts",
+      "reason": "PostgreSQL-backed suite under a non-PG filename, measured when RUFU-869 rebased onto main (detected: pg-harness-import, pg-harness-identifier; first at line 25). Outside RUFU-869's write scope (packages/dashboard is read-only for that card), so it is grandfathered rather than renamed here. Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry - the validator reports a stale entry as a violation.",
+      "allowlistedAt": "2026-11-30"
+    },
+    {
+      "file": "packages/dashboard/src/routes/__tests__/agent-identity-resolution-routes.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 7). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/dashboard/src/routes/__tests__/mission-autoMerge-e2e.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 13). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/dashboard/src/routes/__tests__/mission-reconcile-done-route.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 12). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/dashboard/src/routes/__tests__/mission-workflow-triage-route.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 11). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/dashboard/src/routes/__tests__/register-workflow-routes.default-workflow.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 17). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/dashboard/src/routes/__tests__/tasks-overseer-controls.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 14). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/dashboard/src/routes/__tests__/tasks-planner-overseer-state.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 12). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/dashboard/src/routes/__tests__/workflow-setting-attribution.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 9). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/dashboard/src/routes/__tests__/workflow-validate-route.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 6). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/engine/src/__tests__/agent-mission-tools.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 4). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/engine/src/__tests__/agent-tools-intake-column.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 5). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/engine/src/__tests__/agent-workflow-tools-exposure.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 14). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/engine/src/__tests__/artifact-retraction-tools.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 20). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/engine/src/__tests__/cross-node-claim-mutex.integration.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 3). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/engine/src/__tests__/distributed-claim-mutex.integration.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 3). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/engine/src/__tests__/merger-cwd-fallback-removed.test.ts",
+      "reason": "PostgreSQL-backed suite that reaches the database through the engine reliability fixture (_helpers.ts re-exports createPgLayer/makePgTaskStore/makePgAgentStore and gates on hasPg), so it names neither the harness nor the postgres package (detected: pg-reliability-fixture-identifier; first at line 26). Detected by the fourth detection path added in RUFU-869, which widened the scanner past the three specifier/harness paths; grandfathered rather than renamed because retiring 19 files in one card would bury the one motivating split. Retire by renaming to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL fixture call survives under the plain name, then delete this entry - a stale entry is itself reported as a violation.",
+      "allowlistedAt": "2026-11-30"
+    },
+    {
+      "file": "packages/engine/src/__tests__/no-merge-complete-column-real-store.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 19). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/engine/src/__tests__/owning-node-handoff.integration.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 3). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/engine/src/__tests__/persist-workflow-step-result-abort-fence.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 12). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/engine/src/__tests__/planner-overseer-intervention-wiring.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 28). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/engine/src/__tests__/project-engine.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 5). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/engine/src/__tests__/reliability-interactions/audit-and-recovery.test.ts",
+      "reason": "PostgreSQL-backed suite that reaches the database through the engine reliability fixture (_helpers.ts re-exports createPgLayer/makePgTaskStore/makePgAgentStore and gates on hasPg), so it names neither the harness nor the postgres package (detected: pg-reliability-fixture-identifier; first at line 5). Detected by the fourth detection path added in RUFU-869, which widened the scanner past the three specifier/harness paths; grandfathered rather than renamed because retiring 19 files in one card would bury the one motivating split. Retire by renaming to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL fixture call survives under the plain name, then delete this entry - a stale entry is itself reported as a violation.",
+      "allowlistedAt": "2026-11-30"
+    },
+    {
+      "file": "packages/engine/src/__tests__/reliability-interactions/branch-group-automerge-precedence.slow.test.ts",
+      "reason": "PostgreSQL-backed suite that reaches the database through the engine reliability fixture (_helpers.ts re-exports createPgLayer/makePgTaskStore/makePgAgentStore and gates on hasPg), so it names neither the harness nor the postgres package (detected: pg-reliability-fixture-identifier; first at line 8). Detected by the fourth detection path added in RUFU-869, which widened the scanner past the three specifier/harness paths; grandfathered rather than renamed because retiring 19 files in one card would bury the one motivating split. It composes the slow tier with the plain suffix, which the naming contract does not yet define for a PostgreSQL tier; retiring it means deciding that composition, not renaming blindly. Retire by renaming to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL fixture call survives under the plain name, then delete this entry - a stale entry is itself reported as a violation.",
+      "allowlistedAt": "2026-11-30"
+    },
+    {
+      "file": "packages/engine/src/__tests__/reliability-interactions/branch-group-merge-routing.slow.test.ts",
+      "reason": "PostgreSQL-backed suite that reaches the database through the engine reliability fixture (_helpers.ts re-exports createPgLayer/makePgTaskStore/makePgAgentStore and gates on hasPg), so it names neither the harness nor the postgres package (detected: pg-reliability-fixture-identifier; first at line 8). Detected by the fourth detection path added in RUFU-869, which widened the scanner past the three specifier/harness paths; grandfathered rather than renamed because retiring 19 files in one card would bury the one motivating split. It composes the slow tier with the plain suffix, which the naming contract does not yet define for a PostgreSQL tier; retiring it means deciding that composition, not renaming blindly. Retire by renaming to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL fixture call survives under the plain name, then delete this entry - a stale entry is itself reported as a violation.",
+      "allowlistedAt": "2026-11-30"
+    },
+    {
+      "file": "packages/engine/src/__tests__/reliability-interactions/branch-group-pr-sync.slow.test.ts",
+      "reason": "PostgreSQL-backed suite that reaches the database through the engine reliability fixture (_helpers.ts re-exports createPgLayer/makePgTaskStore/makePgAgentStore and gates on hasPg), so it names neither the harness nor the postgres package (detected: pg-reliability-fixture-identifier; first at line 9). Detected by the fourth detection path added in RUFU-869, which widened the scanner past the three specifier/harness paths; grandfathered rather than renamed because retiring 19 files in one card would bury the one motivating split. It composes the slow tier with the plain suffix, which the naming contract does not yet define for a PostgreSQL tier; retiring it means deciding that composition, not renaming blindly. Retire by renaming to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL fixture call survives under the plain name, then delete this entry - a stale entry is itself reported as a violation.",
+      "allowlistedAt": "2026-11-30"
+    },
+    {
+      "file": "packages/engine/src/__tests__/reliability-interactions/branch-group-single-pr-e2e.slow.test.ts",
+      "reason": "PostgreSQL-backed suite that reaches the database through the engine reliability fixture (_helpers.ts re-exports createPgLayer/makePgTaskStore/makePgAgentStore and gates on hasPg), so it names neither the harness nor the postgres package (detected: pg-reliability-fixture-identifier; first at line 17). Detected by the fourth detection path added in RUFU-869, which widened the scanner past the three specifier/harness paths; grandfathered rather than renamed because retiring 19 files in one card would bury the one motivating split. It composes the slow tier with the plain suffix, which the naming contract does not yet define for a PostgreSQL tier; retiring it means deciding that composition, not renaming blindly. Retire by renaming to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL fixture call survives under the plain name, then delete this entry - a stale entry is itself reported as a violation.",
+      "allowlistedAt": "2026-11-30"
+    },
+    {
+      "file": "packages/engine/src/__tests__/reliability-interactions/explicit-duplicate-marker-sweep.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 9). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/engine/src/__tests__/reliability-interactions/in-review-handoff-atomic.test.ts",
+      "reason": "PostgreSQL-backed suite that reaches the database through the engine reliability fixture (_helpers.ts re-exports createPgLayer/makePgTaskStore/makePgAgentStore and gates on hasPg), so it names neither the harness nor the postgres package (detected: pg-reliability-fixture-identifier; first at line 4). Detected by the fourth detection path added in RUFU-869, which widened the scanner past the three specifier/harness paths; grandfathered rather than renamed because retiring 19 files in one card would bury the one motivating split. Retire by renaming to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL fixture call survives under the plain name, then delete this entry - a stale entry is itself reported as a violation.",
+      "allowlistedAt": "2026-11-30"
+    },
+    {
+      "file": "packages/engine/src/__tests__/reliability-interactions/integration-worktree-state.test.ts",
+      "reason": "PostgreSQL-backed suite that reaches the database through the engine reliability fixture (_helpers.ts re-exports createPgLayer/makePgTaskStore/makePgAgentStore and gates on hasPg), so it names neither the harness nor the postgres package (detected: pg-reliability-fixture-identifier; first at line 25). Detected by the fourth detection path added in RUFU-869, which widened the scanner past the three specifier/harness paths; grandfathered rather than renamed because retiring 19 files in one card would bury the one motivating split. It composes the integration tier with the plain suffix, which the naming contract does not yet define for a PostgreSQL tier; retiring it means deciding that composition, not renaming blindly. Retire by renaming to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL fixture call survives under the plain name, then delete this entry - a stale entry is itself reported as a violation.",
+      "allowlistedAt": "2026-11-30"
+    },
+    {
+      "file": "packages/engine/src/__tests__/reliability-interactions/merge-request-cancel-on-hard-cancel.test.ts",
+      "reason": "PostgreSQL-backed suite that reaches the database through the engine reliability fixture (_helpers.ts re-exports createPgLayer/makePgTaskStore/makePgAgentStore and gates on hasPg), so it names neither the harness nor the postgres package (detected: pg-reliability-fixture-identifier; first at line 4). Detected by the fourth detection path added in RUFU-869, which widened the scanner past the three specifier/harness paths; grandfathered rather than renamed because retiring 19 files in one card would bury the one motivating split. Retire by renaming to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL fixture call survives under the plain name, then delete this entry - a stale entry is itself reported as a violation.",
+      "allowlistedAt": "2026-11-30"
+    },
+    {
+      "file": "packages/engine/src/__tests__/reliability-interactions/merge-runner-spawn-enoent-prevention.test.ts",
+      "reason": "PostgreSQL-backed suite that reaches the database through the engine reliability fixture (_helpers.ts re-exports createPgLayer/makePgTaskStore/makePgAgentStore and gates on hasPg), so it names neither the harness nor the postgres package (detected: pg-reliability-fixture-identifier; first at line 29). Detected by the fourth detection path added in RUFU-869, which widened the scanner past the three specifier/harness paths; grandfathered rather than renamed because retiring 19 files in one card would bury the one motivating split. Retire by renaming to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL fixture call survives under the plain name, then delete this entry - a stale entry is itself reported as a violation.",
+      "allowlistedAt": "2026-11-30"
+    },
+    {
+      "file": "packages/engine/src/__tests__/reliability-interactions/multi-node-claim-mutex-interactions.test.ts",
+      "reason": "PostgreSQL-backed suite that reaches the database through the engine reliability fixture (_helpers.ts re-exports createPgLayer/makePgTaskStore/makePgAgentStore and gates on hasPg), so it names neither the harness nor the postgres package (detected: pg-reliability-fixture-identifier; first at line 3). Detected by the fourth detection path added in RUFU-869, which widened the scanner past the three specifier/harness paths; grandfathered rather than renamed because retiring 19 files in one card would bury the one motivating split. Retire by renaming to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL fixture call survives under the plain name, then delete this entry - a stale entry is itself reported as a violation.",
+      "allowlistedAt": "2026-11-30"
+    },
+    {
+      "file": "packages/engine/src/__tests__/reliability-interactions/no-changes-finalized.real-git.test.ts",
+      "reason": "PostgreSQL-backed suite that reaches the database through the engine reliability fixture (_helpers.ts re-exports createPgLayer/makePgTaskStore/makePgAgentStore and gates on hasPg), so it names neither the harness nor the postgres package (detected: pg-reliability-fixture-identifier; first at line 6). Detected by the fourth detection path added in RUFU-869, which widened the scanner past the three specifier/harness paths; grandfathered rather than renamed because retiring 19 files in one card would bury the one motivating split. It composes the real-git tier with the plain suffix, which the naming contract does not yet define for a PostgreSQL tier; retiring it means deciding that composition, not renaming blindly. Retire by renaming to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL fixture call survives under the plain name, then delete this entry - a stale entry is itself reported as a violation.",
+      "allowlistedAt": "2026-11-30"
+    },
+    {
+      "file": "packages/engine/src/__tests__/reliability-interactions/owning-node-unavailable-interactions.test.ts",
+      "reason": "PostgreSQL-backed suite that reaches the database through the engine reliability fixture (_helpers.ts re-exports createPgLayer/makePgTaskStore/makePgAgentStore and gates on hasPg), so it names neither the harness nor the postgres package (detected: pg-reliability-fixture-identifier; first at line 7). Detected by the fourth detection path added in RUFU-869, which widened the scanner past the three specifier/harness paths; grandfathered rather than renamed because retiring 19 files in one card would bury the one motivating split. Retire by renaming to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL fixture call survives under the plain name, then delete this entry - a stale entry is itself reported as a violation.",
+      "allowlistedAt": "2026-11-30"
+    },
+    {
+      "file": "packages/engine/src/__tests__/reliability-interactions/self-defeating-dep-reconcile.test.ts",
+      "reason": "PostgreSQL-backed suite that reaches the database through the engine reliability fixture (_helpers.ts re-exports createPgLayer/makePgTaskStore/makePgAgentStore and gates on hasPg), so it names neither the harness nor the postgres package (detected: pg-reliability-fixture-identifier; first at line 3). Detected by the fourth detection path added in RUFU-869, which widened the scanner past the three specifier/harness paths; grandfathered rather than renamed because retiring 19 files in one card would bury the one motivating split. Retire by renaming to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL fixture call survives under the plain name, then delete this entry - a stale entry is itself reported as a violation.",
+      "allowlistedAt": "2026-11-30"
+    },
+    {
+      "file": "packages/engine/src/__tests__/reliability-interactions/self-healing-interactions.test.ts",
+      "reason": "PostgreSQL-backed suite that reaches the database through the engine reliability fixture (_helpers.ts re-exports createPgLayer/makePgTaskStore/makePgAgentStore and gates on hasPg), so it names neither the harness nor the postgres package (detected: pg-reliability-fixture-identifier; first at line 6). Detected by the fourth detection path added in RUFU-869, which widened the scanner past the three specifier/harness paths; grandfathered rather than renamed because retiring 19 files in one card would bury the one motivating split. Retire by renaming to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL fixture call survives under the plain name, then delete this entry - a stale entry is itself reported as a violation.",
+      "allowlistedAt": "2026-11-30"
+    },
+    {
+      "file": "packages/engine/src/__tests__/reliability-interactions/shared-branch-group-lifecycle.slow.test.ts",
+      "reason": "PostgreSQL-backed suite that reaches the database through the engine reliability fixture (_helpers.ts re-exports createPgLayer/makePgTaskStore/makePgAgentStore and gates on hasPg), so it names neither the harness nor the postgres package (detected: pg-reliability-fixture-identifier; first at line 11). Detected by the fourth detection path added in RUFU-869, which widened the scanner past the three specifier/harness paths; grandfathered rather than renamed because retiring 19 files in one card would bury the one motivating split. It composes the slow tier with the plain suffix, which the naming contract does not yet define for a PostgreSQL tier; retiring it means deciding that composition, not renaming blindly. Retire by renaming to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL fixture call survives under the plain name, then delete this entry - a stale entry is itself reported as a violation.",
+      "allowlistedAt": "2026-11-30"
+    },
+    {
+      "file": "packages/engine/src/__tests__/reliability-interactions/workflow-and-file-scope.test.ts",
+      "reason": "PostgreSQL-backed suite that reaches the database through the engine reliability fixture (_helpers.ts re-exports createPgLayer/makePgTaskStore/makePgAgentStore and gates on hasPg), so it names neither the harness nor the postgres package (detected: pg-reliability-fixture-identifier; first at line 6). Detected by the fourth detection path added in RUFU-869, which widened the scanner past the three specifier/harness paths; grandfathered rather than renamed because retiring 19 files in one card would bury the one motivating split. Retire by renaming to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL fixture call survives under the plain name, then delete this entry - a stale entry is itself reported as a violation.",
+      "allowlistedAt": "2026-11-30"
+    },
+    {
+      "file": "packages/engine/src/__tests__/reliability-interactions/worktree-init-stderr-surfacing.test.ts",
+      "reason": "PostgreSQL-backed suite that reaches the database through the engine reliability fixture (_helpers.ts re-exports createPgLayer/makePgTaskStore/makePgAgentStore and gates on hasPg), so it names neither the harness nor the postgres package (detected: pg-reliability-fixture-identifier; first at line 4). Detected by the fourth detection path added in RUFU-869, which widened the scanner past the three specifier/harness paths; grandfathered rather than renamed because retiring 19 files in one card would bury the one motivating split. Retire by renaming to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL fixture call survives under the plain name, then delete this entry - a stale entry is itself reported as a violation.",
+      "allowlistedAt": "2026-11-30"
+    },
+    {
+      "file": "packages/engine/src/__tests__/reliability-interactions/worktree-lifecycle-certification.test.ts",
+      "reason": "PostgreSQL-backed suite that reaches the database through the engine reliability fixture (_helpers.ts re-exports createPgLayer/makePgTaskStore/makePgAgentStore and gates on hasPg), so it names neither the harness nor the postgres package (detected: pg-reliability-fixture-identifier; first at line 27). Detected by the fourth detection path added in RUFU-869, which widened the scanner past the three specifier/harness paths; grandfathered rather than renamed because retiring 19 files in one card would bury the one motivating split. Retire by renaming to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL fixture call survives under the plain name, then delete this entry - a stale entry is itself reported as a violation.",
+      "allowlistedAt": "2026-11-30"
+    },
+    {
+      "file": "packages/engine/src/__tests__/script-rename-execution.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 17). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/engine/src/__tests__/self-healing-deleted-task-worktree-cleanup.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 13). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/engine/src/__tests__/self-healing-github-check-retention.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 8). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/engine/src/__tests__/stale-review-callback-waiver.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 16). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/engine/src/__tests__/triage-token-usage.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 4). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/engine/src/__tests__/workflow-foreach-wiring.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 4). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/engine/src/__tests__/workflow-graph-task-runner.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 4). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/engine/src/__tests__/workflow-transition-policy-post-merge-evidence.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier, pg-harness-import; first at line 27). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/engine/src/__tests__/workspace-e2e.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 32). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "packages/engine/src/__tests__/workspace-merger-lease.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 31). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "plugins/fusion-plugin-compound-engineering/src/__tests__/base-url-derivation.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-import, pg-harness-identifier; first at line 4). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "plugins/fusion-plugin-compound-engineering/src/__tests__/orchestrator-cancel.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier; first at line 5). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "plugins/fusion-plugin-compound-engineering/src/__tests__/orchestrator-executor-seam.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier; first at line 3). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "plugins/fusion-plugin-compound-engineering/src/__tests__/orchestrator-interrupt-resume.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier; first at line 6). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "plugins/fusion-plugin-compound-engineering/src/__tests__/orchestrator-live-output.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier; first at line 11). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "plugins/fusion-plugin-compound-engineering/src/__tests__/orchestrator-turn-admission.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier; first at line 4). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "plugins/fusion-plugin-compound-engineering/src/__tests__/pipeline-terminal-lanes.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier; first at line 24). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "plugins/fusion-plugin-compound-engineering/src/__tests__/session-routes.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier; first at line 4). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "plugins/fusion-plugin-compound-engineering/src/__tests__/stage-launch-guard.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier; first at line 4). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    },
+    {
+      "file": "plugins/fusion-plugin-compound-engineering/src/__tests__/stage-skill-loading.test.ts",
+      "reason": "Pre-existing PostgreSQL-backed suite under a non-PG filename when the naming contract landed (detected: pg-harness-identifier; first at line 9). Retire by renaming the file to the .pg.test.ts suffix, or by splitting the database-free tests out so no PostgreSQL hook survives under the plain name, then delete this entry.",
+      "allowlistedAt": "2026-11-23"
+    }
+  ]
+}

@@ -4314,3 +4314,22 @@ because a defended claim is waited out while a lapsed claim has an owner elsewhe
 what made the standing wedge indistinguishable from ordinary in-flight work.
 
 Documented in [docs/run-audit.md](run-audit.md) → The claim nobody was renewing.
+
+## PostgreSQL test-naming invariant (RUFU-869)
+
+A test file that reaches PostgreSQL declares it in its filename, because the filename is the only
+statement the surrounding machinery can read. Quarantine is whole-file (`scripts/lib/test-quarantine.json`
+plus a per-file `exclude`), and its 14-day deletion clock fires on the file, not on the hook inside it, so
+a mixed file has one automated fate once its database half misbehaves: the assertions in its
+database-free half leave with it. Register record 17 is the measured instance - a `PostgresError` from a
+file-level connection hook was booked as an assertion flake, and the ratchet began counting down on tests
+that had never failed one. Three surfaces hold the invariant, and they share one detector
+(`scripts/lib/pg-test-evidence.mjs`) so they cannot disagree about a single file: the blocking
+`test:gate:static` validator `scripts/check-pg-test-naming.mjs`, the quarantine ledger's
+`mis-scheduled-pg` lockstep kind, and the shrink-only allowlist whose stale entries are themselves
+violations. Two boundaries make the remedy non-negotiable: the suffix selects **no** engine lane
+(`engine-default` discovers engine test files by the `.test.ts` ending, suffixed files included, each
+self-skipping via `pgDescribe` without a database URL), and the merge-gate policy asserts that the default
+core config keeps discovering PostgreSQL tests - so an exclusion neither moves the work nor stays legal,
+and the only enforceable repair is the introducing commit. Mechanics and measurements:
+[docs/solutions/test-failures/pg-suite-under-plain-filename-deleted-as-flake.md](solutions/test-failures/pg-suite-under-plain-filename-deleted-as-flake.md).

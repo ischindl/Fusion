@@ -177,6 +177,17 @@ const EXPECTED_GATE_CHECKS = [
   pretest:full as well rather than taking the check-fusion-skill-sync shape.
   */
   check("i18n-parity-gate"),
+  /*
+  FNXC:PgTestNamingContract 2026-11-30-01:14 (RUFU-869):
+  Appends the 29th validator, check-pg-test-naming, at the end of the blocking chain (the 23rd when this
+  validator was first written; main had since appended docker-workspace-manifests, vitest-collection-hygiene,
+  no-duplicate-test-object-keys, merge-fixture-store-surface, bearer-token-sink and i18n-parity-gate).
+  Appending never inserting keeps the contiguous validator prefix in the order package.json declares, which
+  the deep-equal mirror below compares positionally. It is gate-only and deliberately absent from
+  PRETEST_CHECKS: pretest is a developer's fast loop, and a file whose name hides its database dependency
+  costs nothing until it is about to be merged into the lane that will run it without one.
+  */
+  check("pg-test-naming"),
 ];
 
 function createFixture() {
@@ -344,6 +355,27 @@ test("blocking gate chain enforces i18n catalog parity", () => {
   assert.ok(
     checks.includes(check("i18n-parity-gate")),
     "scripts/check-i18n-parity-gate.mjs must stay in the contiguous blocking validator prefix of test:gate:static",
+  );
+});
+
+/*
+FNXC:PgTestNamingContract 2026-11-30-01:14 (RUFU-869):
+Same reasoning as the bearer-token and prompt-volatility pins: the positional mirror above is rewritten by
+the very reshuffle that would drop a validator, so blocking membership is asserted on its own. This
+validator especially needs the independent pin, because the defect it prevents reports itself exactly
+once, two weeks late: a test file whose name hides its PostgreSQL dependency is scheduled into a lane
+with no database, its connection hook throws a file-level failure while every assertion is intact, the
+quarantine ledger books that as flakiness, and the 14-day deletion ratchet destroys working coverage.
+Measured on packages/engine/src/__tests__/agent-activity-writers.test.ts (quarantined 2026-09-29,
+register record 17). No other gate in any chain can see that shape - lint, typecheck, build and the
+lane itself all report success for a mis-scheduled file - so a non-blocking placement would leave the
+deletion ratchet as the only automated notice anyone ever gets.
+*/
+test("blocking gate chain enforces the PostgreSQL test-naming contract", () => {
+  const checks = readStaticGateChecks();
+  assert.ok(
+    checks.includes(check("pg-test-naming")),
+    "scripts/check-pg-test-naming.mjs must stay in the contiguous blocking validator prefix of test:gate:static",
   );
 });
 

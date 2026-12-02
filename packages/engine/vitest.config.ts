@@ -496,6 +496,24 @@ export default defineConfig({
             docs/solutions/test-failures/suite-only-flakes-observed-register.md.
             */
             /*
+            FNXC:PgTestNamingContract 2026-11-23-06:35 (RUFU-869):
+            The split that note deferred has now landed, and it is a split rather than a rename. RUFU-956 predicted a
+            rename would change no engine lane, and measuring it confirmed the stronger claim: no engine project
+            selects by suffix at all. engine-default includes every test file under src by the .test.ts ending, which
+            already discovers EVERY engine *.pg.test.ts file (a count is deliberately not quoted here: it grows with
+            every file the contract adds, and the claim is about coverage, not about a number), and each one self-skips
+            through pgDescribe when no database URL is configured. The only config that selects by the suffix is
+            packages/core/vitest.pg.config.ts, invoked
+            with three named core files. So renaming the combined file would have bought no operational separation
+            and would only have cost register record 17 the pointer it documents.
+            The split earns its keep on a different axis, which is why it is worth doing anyway: a quarantine is
+            whole-file (scripts/lib/test-quarantine.json plus a per-file exclude in this config), so while both
+            halves shared one name, any future quarantine of the database half silently disabled the 6 cases that
+            never touch a database. Record 17 is the proof that failure mode was real - its second sighting was a
+            sequence-ordering assertion inside a PostgreSQL block, and the ratchet's remedy took the whole file.
+            This array carries no entry for either file: the quarantine stayed discharged.
+            */
+            /*
             FNXC:ExecutorPauseResumeQuarantine 2026-10-05-17:10:
             FN-9510's second full-suite sighting again observed zero agent creations only under
             shard-wide mock/process interference. Keep the whole high-coverage file out of

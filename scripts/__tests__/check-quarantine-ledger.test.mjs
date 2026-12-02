@@ -390,3 +390,93 @@ test("a reason citing .fusion runtime data paths (not scratch worktrees) stays c
     assert.deepEqual(findLockstepViolations({ rootDir, ledger: readLedger(ledgerPath) }), []);
   } finally { rmSync(rootDir, { recursive: true, force: true }); }
 });
+
+/*
+FNXC:PgTestNamingContract 2026-11-23-07:25 (RUFU-869):
+Both sides of the split-file invariant, as synthetic fixtures rather than a manual lane run. The defect
+these pin is a category error in the ledger: quarantine means "this test is unreliable" and the 14-day
+ratchet means "so delete it", but a file that reaches PostgreSQL under a plain name is not unreliable,
+it is in a lane with no database. Register record 17 booked a PostgresError as a flaky assertion on that
+confusion and started a deletion clock over tests that had never failed one.
+
+The two fixtures differ only in the filename, which is exactly the point: identical content, identical
+quarantine, opposite verdicts. A third fixture proves an ordinary flake is unaffected, so the new kind
+cannot widen quarantine reporting in general.
+*/
+const PG_TEST_BODY = [
+  'import { pgDescribe } from "../__test-utils__/pg-test-harness.js";',
+  "import postgres from \"postgres\";",
+  "pgDescribe(\"durable writer\", () => { it(\"connects\", async () => { await postgres(TEST_DATABASE_URL)`select 1`; }); });",
+  "",
+].join("\n");
+
+function pgQuarantineFixture(rootDir, file) {
+  writeFile(rootDir, file, PG_TEST_BODY);
+  const packageRelative = file.replace(/^packages\/engine\//, "");
+  writeConfig(rootDir, "engine", `export default { test: { exclude: ["${packageRelative}"] } };`);
+  return writeLedger(rootDir, { entries: [{ file, reason: "suite-only flake, second sighting", quarantinedAt: "2026-07-12" }] });
+}
+
+test("a quarantined file carrying the PostgreSQL suffix is not mis-scheduling", () => {
+  const rootDir = tempRoot();
+  try {
+    const ledgerPath = pgQuarantineFixture(rootDir, "packages/engine/src/suite.pg.test.ts");
+    const ledger = readLedger(ledgerPath);
+
+    assert.deepEqual(findLockstepViolations({ rootDir, ledger }), []);
+
+    const stdout = captureStream();
+    const code = main(["--strict"], { rootDir, ledgerPath, stdout: stdout.stream, stderr: captureStream().stream, now: fixedNow });
+    assert.equal(code, 0, `the suffixed file must exit 0, got ${code}: ${stdout.text}`);
+  } finally { rmSync(rootDir, { recursive: true, force: true }); }
+});
+
+test("the same content under a plain name is reported as mis-scheduled-pg, not left to delete", () => {
+  const rootDir = tempRoot();
+  try {
+    const ledgerPath = pgQuarantineFixture(rootDir, "packages/engine/src/suite.test.ts");
+    const violations = findLockstepViolations({ rootDir, ledger: readLedger(ledgerPath) });
+
+    assert.deepEqual(violations.map((row) => row.kind), ["mis-scheduled-pg"]);
+    assert.match(violations[0].detail, /reaches PostgreSQL under a name that does not declare it/);
+    // The remedy names the filename as the repair and the ledger row as the consequence of skipping it.
+    assert.match(violations[0].detail, /\.pg\.test\.ts suffix/);
+    assert.match(violations[0].detail, /deletion ratchet|drop the quarantine/);
+
+    const stdout = captureStream();
+    const code = main(["--strict"], { rootDir, ledgerPath, stdout: stdout.stream, stderr: captureStream().stream, now: fixedNow });
+    assert.equal(code, 1, `--strict must refuse the mis-scheduling: ${stdout.text}`);
+    assert.match(stdout.text, /\[mis-scheduled-pg\] packages\/engine\/src\/suite\.test\.ts/);
+  } finally { rmSync(rootDir, { recursive: true, force: true }); }
+});
+
+test("a quarantined file with no database content stays an ordinary dated row", () => {
+  const rootDir = tempRoot();
+  try {
+    const ledgerPath = ledgerFixture(rootDir);
+    const violations = findLockstepViolations({ rootDir, ledger: readLedger(ledgerPath) });
+
+    assert.deepEqual(violations, []);
+    const stdout = captureStream();
+    assert.equal(main(["--strict"], { rootDir, ledgerPath, stdout: stdout.stream, stderr: captureStream().stream, now: fixedNow }), 0);
+    assert.match(stdout.text, /\[healthy\] packages\/engine\/src\/healthy\.test\.ts/);
+  } finally { rmSync(rootDir, { recursive: true, force: true }); }
+});
+
+test("mis-scheduling is reported once per file and from either quarantine surface alone", () => {
+  const rootDir = tempRoot();
+  try {
+    // Ledger row with no exclude yet: the deletion clock still runs, so the mis-scheduling still reports.
+    const file = "packages/engine/src/both.test.ts";
+    writeFile(rootDir, file, PG_TEST_BODY);
+    writeConfig(rootDir, "engine", "export default { test: { exclude: [] } };");
+    const ledgerOnly = writeLedger(rootDir, { entries: [{ file, reason: "flake", quarantinedAt: "2026-07-12" }] });
+    const first = findLockstepViolations({ rootDir, ledger: readLedger(ledgerOnly) }).map((row) => row.kind);
+    assert.deepEqual(first.filter((kind) => kind === "mis-scheduled-pg"), ["mis-scheduled-pg"]);
+
+    // Both surfaces naming it must not report it twice.
+    writeConfig(rootDir, "engine", 'export default { test: { exclude: ["src/both.test.ts"] } };');
+    const kinds = findLockstepViolations({ rootDir, ledger: readLedger(ledgerOnly) }).map((row) => row.kind);
+    assert.deepEqual(kinds.filter((kind) => kind === "mis-scheduled-pg"), ["mis-scheduled-pg"]);
+  } finally { rmSync(rootDir, { recursive: true, force: true }); }
+});

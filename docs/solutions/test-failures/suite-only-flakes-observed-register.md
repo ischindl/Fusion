@@ -509,7 +509,7 @@ FN-9423 rebuilt the CLI and ran the exact file through the built `bin.mjs` entry
 ### 17. Terminal graph-gate activity outbox contract
 
 - **Status:** Closed — quarantined 2026-09-29 by FN-9419 after the second sighting triggered the deletion ratchet; deletion deadline 2026-10-13.
-- **File:** `packages/engine/src/__tests__/agent-activity-writers.test.ts`
+- **File:** `packages/engine/src/__tests__/agent-activity-writers.pg.test.ts` <!-- FNXC:PgTestNamingContract 2026-11-23-06:25 (RUFU-869): repointed, not rewritten. This case always lived in the file's pgDescribe block, and RUFU-869 split that block into its own PostgreSQL-named file, so the pointer had to follow the code. The record's subject, sightings, and Closed status are unchanged; the File: line names where a future sighting would be reproduced, and it now names the only file that still holds the case. The database-free half of the old combined file stayed at the plain name and never contained this test. -->
 - **Exact test:** `engine agent activity durable writer > persists a terminal graph gate through the production TaskStore outbox facade`
 - **Observed tree/SHA:** `c76cb158f4` (FN-9388).
 - **Observed frequency:** 2 sightings, Full Suite push shard 1 only.
@@ -529,6 +529,8 @@ No product race was established. The terminal writer appends exactly one event a
 Push Full Suite run [36533908544](https://github.com/Runfusion/Fusion/actions/runs/36533908544), SHA `3471d08566` (FN-9406), repeated the exact terminal graph-gate assertion after 195 seconds while ten sibling cases passed. This was the same assertion as the first sighting, so FN-9419 quarantined the file through the dated ledger and direct `engine-default` exclusion.
 
 The strict production TaskStore outbox path remains untouched: `events.length === 1` and the `toMatchObject({ type: "workflow:gate-passed", ... })` contract are unchanged. No timeout, retry, skip, or assertion weakening was introduced. Rescue requires evidence that the test catches a real regression plus a root-cause fix before the 2026-10-13 deletion deadline.
+
+- **Disposition 2026-11-23 (RUFU-869):** both sightings above were observed in `packages/engine/src/__tests__/agent-activity-writers.test.ts`, the file that then carried the database-free suite and this `pgDescribe` case under one plain name. RUFU-869 split that file: this whole PostgreSQL suite moved byte-identically into `packages/engine/src/__tests__/agent-activity-writers.pg.test.ts`, and the plain-named file keeps only its 6 database-free cases. The subject, both run ids, the `Exact test:` line and the Closed status above are unchanged, and the `File:` line names the file that holds the case today. <!-- FNXC:PgTestNamingContract 2026-11-23-04:35 (RUFU-869): this entry keeps the pre-split path literal because scripts/__tests__/observed-flake-register.test.mjs pins it as the archived entry's evidence, and the repointed File: line no longer contains it - the .pg stem is inserted before .test.ts, so the suffixed path is not a superstring. The literal is retained by restating the disposition, never by deleting the observation or renaming the suite: quarantine keys on the whole file, so a plain name carrying a PostgreSQL hook is exactly what made a connection failure read as an assertion flake against 6 healthy database-free cases. -->
 
 ### 16. Native updater setup mock lifecycle
 

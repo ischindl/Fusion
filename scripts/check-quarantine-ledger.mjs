@@ -24,6 +24,15 @@ import { extractConcreteExcludes, stripComments, extractBalancedArray, extractCo
 import { findScratchWorktreeCitations } from "./lib/collection-defect-evidence.mjs";
 
 /*
+FNXC:PgTestNamingContract 2026-11-23-07:05 (RUFU-869):
+The ledger reads PostgreSQL evidence through the SAME scanner the blocking naming gate uses, so the two
+can never disagree about whether a file is a database suite. That sharing is the whole point of Step 1's
+seam: a quarantine decision and a merge-gate decision about one file drawing different conclusions is
+how record 17 happened. Detection lives in scripts/lib/pg-test-evidence.mjs and nowhere else.
+*/
+import { hasPgEvidence, isPgBearingName } from "./lib/pg-test-evidence.mjs";
+
+/*
 FNXC:QuarantineLockstep 2026-09-30-10:20:
 FN-9425 quarantines a CLI test through a static `quarantinedCliTests: string[]` list in
 `packages/cli/vitest.config.ts` instead of a `test.exclude` array, so the ledger guard must read that
@@ -111,6 +120,35 @@ function normalizeRepoPath(value) {
  * Checks the two directions of the quarantine decision without evaluating Vitest configuration.
  * `packageConfigs` accepts root-relative or absolute config paths to keep fixture tests narrow.
  */
+/**
+ * A quarantine is a statement that a test is unreliable. A file that opens a PostgreSQL connection
+ * under a name that does not say so is not unreliable; it is scheduled into a lane that cannot give it
+ * a database. Register record 17 is the measured instance: a PostgreSQL `beforeAll` connection failure
+ * was booked as a flaky assertion, the file was excluded, and the 14-day deletion ratchet began
+ * counting down on tests that had never failed an assertion. This reports that shape as its own kind so
+ * the ledger stops silently converting a lane misrouting into a deletion.
+ *
+ * The remedy is always the filename, never the exclusion: adding the suffix moves the file into a lane
+ * that reads the database URL and the ledger row becomes unnecessary. Reported once per file whether it
+ * is named by the ledger, by a concrete Vitest exclude, or by both.
+ */
+export function findMisScheduledQuarantines({ rootDir, files }) {
+  const violations = [];
+  for (const file of new Set(files.map(normalizeRepoPath))) {
+    if (isPgBearingName(file)) continue;
+    const filePath = path.join(rootDir, file);
+    if (!existsSync(filePath)) continue; // missing-file and dangling-exclude already own that fact.
+    if (!hasPgEvidence(readFileSync(filePath, "utf8"))) continue;
+    violations.push({
+      kind: "mis-scheduled-pg",
+      file,
+      detail:
+        "quarantined test reaches PostgreSQL under a name that does not declare it, so the deletion ratchet is counting down on a lane misrouting rather than a flaky assertion; repair the name with the .pg.test.ts suffix, which is the statement that this file expects a database URL, and drop the quarantine rather than deleting coverage that never failed an assertion",
+    });
+  }
+  return violations;
+}
+
 export function findLockstepViolations({ rootDir, ledger, packageConfigs = discoverPackageConfigs(rootDir) }) {
   const configExcludes = new Map();
   for (const config of packageConfigs) {
@@ -181,6 +219,21 @@ export function findLockstepViolations({ rootDir, ledger, packageConfigs = disco
       }
     }
   }
+  /*
+  FNXC:PgTestNamingContract 2026-11-23-07:05 (RUFU-869):
+  Checked over the union of both quarantine surfaces, because either half alone mis-states the harm: a
+  ledger row with no exclude still starts the deletion clock, and an exclude with no ledger row still
+  evicts the coverage. A file named by both is reported once.
+  */
+  violations.push(
+    ...findMisScheduledQuarantines({
+      rootDir,
+      files: [
+        ...(Array.isArray(ledger?.entries) ? ledger.entries.map((entry) => normalizeRepoPath(entry?.file ?? "")) : []),
+        ...[...configExcludes].flatMap(([config, excludes]) => excludes.map((excluded) => path.posix.join(path.posix.dirname(config), excluded))),
+      ],
+    }),
+  );
   return violations;
 }
 
