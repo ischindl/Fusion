@@ -36,7 +36,7 @@ import { VALID_TRANSITIONS } from "../types.js";
 import type { Column } from "../types.js";
 import type { WorkflowIr, WorkflowIrV2 } from "./workflow-ir-types.js";
 import { DEFAULT_WORKFLOW_COLUMN_IDS } from "./workflow-ir.js";
-import { resolveLifecycleColumns, resolveReboundTarget } from "./workflow-lifecycle-traits.js";
+import { columnHasFlag, resolveLifecycleColumns, resolveReboundTarget } from "./workflow-lifecycle-traits.js";
 
 /** A column→allowed-target-columns adjacency map. */
 export type ColumnAdjacency = Map<string, string[]>;
@@ -208,6 +208,47 @@ export function resolveAllowedColumns(ir: WorkflowIr, fromColumn: string): strin
 export function workflowHasColumn(ir: WorkflowIr, columnId: string): boolean {
   const v2 = ir as WorkflowIrV2;
   return Array.isArray(v2.columns) && v2.columns.some((c) => c.id === columnId);
+}
+
+/*
+FNXC:OutsideWorkflowClosure 2026-12-02-10:19 (RUFU-1144 — found by trying to close RUFU-1144):
+The adjacency exemption an outside-workflow closure earns, stated ONCE so the two halves of one move
+cannot disagree about it.
+
+The defect this removes: `moveTaskInternalImpl` exempted a closure crossing from column-graph adjacency,
+but `prepareWorkflowMovePolicyPreflightImpl` — which runs FIRST and stamps the signature the mover then
+validates — bailed out on that same adjacency test and returned `undefined`. For a source lane the
+workflow does not edge into its complete lane (measured on `resolveDefaultWorkflowIr()`: `todo` →
+`["in-progress"]`, so `todo → done` is not adjacent) the mover therefore skipped the adjacency guard, did
+NOT skip the move-policy check (`shouldSkipWorkflowMovePolicies` is false for `moveSource: "user"`), found
+no preflight to match, and threw `workflow move policy preflight is stale`. The disposition designed to
+rescue a card found in `todo` was reachable only from a lane already adjacent to `done`, i.e. exactly not
+its stated purpose ("resolvable from ANY source lane"). Every closure from a non-adjacent lane was
+refused forever, and the refusal named a stale cache rather than the missing exemption.
+
+Living here (the adjacency authority, imported by BOTH the mover and the preflight) is the point: the
+class is "a guard's exemption stated on one side only", and a predicate neither side can import is how
+the two drifted. It exempts TOPOLOGICAL REACHABILITY ONLY — capacity, the plugin gate, the merge-blocker
+invariant, the gate-EVIDENCE classifier, and every exit effect stay in force in the mover.
+
+The flag read rides `columnHasFlag` from `workflow-lifecycle-traits.js`, the module this file already
+depended on, and NOT a fresh edge into `trait-registry.js` + `workflow-transition-policy.js`. Measured
+with those two fresh edges in place, the predicate exported fine to the test that imports it directly
+while the store seam that consumes it saw `TypeError: isOutsideWorkflowClosureCrossing is not a function`
+at `workflow-task-create-ops.ts:430` — 7 of 8 cases in `closure-preflight-adjacency.pg.test.ts` red on a
+provisioned PostgreSQL, the single green one being the pure describe block that imports the function
+itself. An authority module that gains an import can therefore break a consumer several hops away without
+any test naming the import; this file sits on the move path, so it takes its column facts from the module
+already on its edge list.
+*/
+export function isOutsideWorkflowClosureCrossing(
+  options: { outsideWorkflowClosure?: unknown } | undefined,
+  ir: WorkflowIr,
+  toColumn: string,
+): boolean {
+  if (options?.outsideWorkflowClosure === undefined) return false;
+  // An undeclared column resolves to no flags, never to `complete` — same three-way answer the mover gives.
+  return columnHasFlag(ir, toColumn, "complete");
 }
 
 /*

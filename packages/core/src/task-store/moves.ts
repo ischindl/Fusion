@@ -43,7 +43,7 @@ import type {Task, Column, ColumnId, HandoffToReviewOptions} from "../types.js";
 import {VALID_TRANSITIONS, COLUMNS} from "../types.js";
 import {serializeWorkflowIr} from "../workflows/workflow-ir.js";
 import {emitWorkflowLifecycleEvent} from "../workflow-events.js";
-import {resolveAllowedColumns, workflowHasColumn} from "../workflows/workflow-transitions.js";
+import {resolveAllowedColumns, isOutsideWorkflowClosureCrossing, workflowHasColumn} from "../workflows/workflow-transitions.js";
 import {isBuiltinWorkflowId, getBuiltinWorkflow, resolveDefaultWorkflowIr, DEFAULT_WORKFLOW_ID} from "../workflows/builtin-workflows.js";
 import {parseWorkflowIr} from "../workflows/workflow-ir.js";
 import {findWorkflowColumn, resolveColumnPluginGates} from "../plugins/plugin-gate-verdict.js";
@@ -799,10 +799,15 @@ export async function moveTaskInternalImpl(store: TaskStore, id: string, toColum
       every exit effect stay in force, so the crossing relaxes topological reachability and nothing else.
       A record whose target is not the complete lane therefore still refuses as an invalid transition —
       the option cannot be reused as a general adjacency bypass.
+
+      FNXC:OutsideWorkflowClosure 2026-12-02-10:19 (RUFU-1144):
+      The predicate is imported, not restated. When this exemption lived only HERE, the move-policy
+      preflight that runs before this line still refused the non-adjacent crossing it had just been
+      computed for, and every closure from `todo` died as "workflow move policy preflight is stale" —
+      see `isOutsideWorkflowClosureCrossing` for the measurement. `workflow-task-create-ops.ts` consumes
+      the same function, which is the only thing that keeps the two halves of one move in step.
       */
-      const closureCrossingIntoComplete =
-        options?.outsideWorkflowClosure !== undefined
-        && isCompleteColumn(resolveTransitionColumnFacts(workflowIr, toColumn).flags);
+      const closureCrossingIntoComplete = isOutsideWorkflowClosureCrossing(options, workflowIr, toColumn);
       if (!terminalFailureApplySameColumn && options?.recoveryRehome !== true && !closureCrossingIntoComplete && !allowed.includes(toColumn)) {
         throw new TransitionRejectionError(
           makeTransitionRejection(

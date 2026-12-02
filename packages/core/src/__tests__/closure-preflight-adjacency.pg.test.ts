@@ -1,0 +1,174 @@
+// @vitest-environment node
+/*
+FNXC:OutsideWorkflowClosure 2026-12-02-10:19 (RUFU-1144 — found by trying to close RUFU-1144 itself):
+The disposition RUFU-1144 delivered was advertised as "resolvable from ANY source lane", and it was not:
+
+    Operator request (verbatim, 2026-12-02, direct chat): "myslim ze kartu 1144 mozes zavriet - bola uz
+    riesena mimo dosku"
+    Refusal measured calling the shipped verb: `Cannot move RUFU-1144 to 'done': workflow move policy
+    preflight is stale`, twice, with `The board recorded nothing.`
+
+Root cause is a guard exemption stated on ONE side of a two-part move. `moveTaskInternalImpl` exempts a
+closure crossing from column-graph adjacency; `prepareWorkflowMovePolicyPreflightImpl` runs BEFORE it and
+stamps the signature the mover then validates, and it had no such exemption — it bailed to `undefined` on
+its own adjacency test. Measured on `resolveDefaultWorkflowIr()`: `resolveAllowedColumns(ir, "todo")` is
+`["in-progress"]`, so `todo → done` is not adjacent. The mover therefore skipped adjacency, did NOT skip
+the move-policy check (`shouldSkipWorkflowMovePolicies` is false for `moveSource: "user"`), found no
+preflight, and threw a sentence about a stale cache. Consequence: the tool that exists to retire a card
+found in `todo` could only close a card already adjacent to `done`.
+
+WHY A REAL STORE, AFTER FIVE FILES OF STAND-INS. `closure-no-fabricated-evidence.test.ts` and its siblings
+stub `moveTask`, so the ladder's write was never driven through the mover that refuses it — the card's own
+suite could not have caught this. SQLite runtime support was removed (VAL-REMOVAL-005), so the PostgreSQL
+harness IS the real storage path: this file drives a live `TaskStore` through `closeTaskOutsideWorkflow`
+end to end, and asserts the invariant over EVERY lane of the default workflow rather than only the
+reported `todo` reproduction (AGENTS.md → Fix the Invariant, Not the Repro). The harness is project-bound
+because an unbound writer aborts the Patchnode transaction on any move into `done` (FN-227).
+
+Surface enumeration for the invariant "the preflight and the mover exempt the SAME crossing":
+ - `prepareWorkflowMovePolicyPreflightImpl` — the half that had no exemption at all (the bug);
+ - `moveTaskInternalImpl`'s adjacency guard — the half that had it, now via the imported predicate;
+ - `isOutsideWorkflowClosureCrossing` in `workflow-transitions.ts` — the single authority both import;
+ - every source lane of `resolveDefaultWorkflowIr()` (`triage`, `todo`, `in-progress`, `in-review`), not
+   just the one that reproduced;
+ - the negative controls below, which are what make the exemption mean "the record authorized it" rather
+   than "adjacency is dead" — a bare `todo → done` move must still refuse as an invalid transition, and a
+   closure aimed at a NON-complete column must still refuse too.
+*/
+import { afterEach, beforeEach, describe, expect, it, beforeAll, afterAll } from "vitest";
+import {
+  pgDescribe,
+  createSharedPgTaskStoreTestHarness,
+  type SharedPgTaskStoreHarness,
+} from "../__test-utils__/pg-test-harness.js";
+import { resolveAllowedColumns, isOutsideWorkflowClosureCrossing } from "../workflows/workflow-transitions.js";
+import { resolveDefaultWorkflowIr } from "../workflows/builtin-workflows.js";
+import { resolveLifecycleColumns } from "../workflows/workflow-lifecycle-traits.js";
+import {
+  OUTSIDE_WORKFLOW_CLOSURE_KEY,
+  type OutsideWorkflowClosureRecord,
+} from "../workflows/closure-disposition.js";
+import type { Task, TaskStore } from "../types.js";
+
+const DEFAULT_IR = resolveDefaultWorkflowIr();
+const COMPLETE = resolveLifecycleColumns(DEFAULT_IR)?.complete ?? "done";
+
+/** A record-shaped value; the predicate reads presence only, and the ladder validates the real thing. */
+const RECORD = {
+  kind: "delivered-outside-workflow",
+  at: "2026-12-02T10:19:00.000Z",
+  reason: "delivered by hand outside the workflow",
+  authorizedBy: { principal: "operator-test", actorKind: "operator" },
+  authorization: { operatorCommentId: "cmt-1" },
+  proof: [],
+} satisfies OutsideWorkflowClosureRecord;
+
+/** Lanes a card can be found in, i.e. every non-terminal lane the default workflow declares. */
+const SOURCE_LANES = ["triage", "todo", "in-progress", "in-review"];
+
+describe("isOutsideWorkflowClosureCrossing — the exemption both halves must share", () => {
+  /*
+  Non-vacuity witness first: if adjacency ever became permissive the fix would be inert and this file
+  would pass while proving nothing. `todo → done` MUST stay non-adjacent for the exemption to mean
+  anything, and it is asserted from the same resolver the preflight calls.
+  */
+  it("the reported reproduction is genuinely non-adjacent in the default workflow", () => {
+    expect(COMPLETE).toBe("done");
+    expect(resolveAllowedColumns(DEFAULT_IR, "todo")).not.toContain(COMPLETE);
+    expect(resolveAllowedColumns(DEFAULT_IR, "triage")).not.toContain(COMPLETE);
+  });
+
+  it("is true only for a recorded crossing aimed at a complete-trait column", () => {
+    expect(isOutsideWorkflowClosureCrossing({ outsideWorkflowClosure: RECORD }, DEFAULT_IR, COMPLETE)).toBe(true);
+    // No record → no exemption: an ordinary `todo → done` move keeps its invalid-transition refusal.
+    expect(isOutsideWorkflowClosureCrossing(undefined, DEFAULT_IR, COMPLETE)).toBe(false);
+    expect(isOutsideWorkflowClosureCrossing({}, DEFAULT_IR, COMPLETE)).toBe(false);
+    // A record aimed at a non-complete column is not an adjacency bypass (the option cannot be reused).
+    expect(isOutsideWorkflowClosureCrossing({ outsideWorkflowClosure: RECORD }, DEFAULT_IR, "in-progress")).toBe(false);
+    // A column the workflow does not declare resolves to no flags, never to `complete`.
+    expect(isOutsideWorkflowClosureCrossing({ outsideWorkflowClosure: RECORD }, DEFAULT_IR, "not-a-column")).toBe(false);
+  });
+});
+
+pgDescribe("closeTaskOutsideWorkflow reaches the complete lane from every lane (real store)", () => {
+  const h: SharedPgTaskStoreHarness = createSharedPgTaskStoreTestHarness({
+    prefix: "rufu1144_closure_preflight",
+    projectId: "proj_rufu1144_closure",
+  });
+  beforeAll(h.beforeAll);
+  beforeEach(h.beforeEach);
+  afterEach(h.afterEach);
+  afterAll(h.afterAll);
+
+  /** Seed the durable human authorization the ladder requires, and place the card in the lane under test. */
+  async function cardInLane(store: TaskStore, column: string): Promise<{ task: Task; commentId: string }> {
+    const created = await store.createTask({ description: `Delivered outside the workflow, found in ${column}` });
+    const commented = await store.addTaskComment(created.id, `put ${created.id} in done, I shipped it by hand`, "user");
+    const comment = (commented.comments ?? []).at(-1);
+    expect(comment?.id).toBeTruthy();
+    // Fixture placement, not a transition: the lane a card is FOUND in is what the closure is asked
+    // about, so the card is re-homed there with the mover's own recovery verb (`recoveryRehome` skips
+    // adjacency, which is exactly the topology under test) instead of a raw column write that would let
+    // the fixture land a card anywhere the product itself could not put it.
+    await store.moveTask(created.id, column as Task["column"], { recoveryRehome: true, moveSource: "engine" });
+    const placed = await store.getTask(created.id);
+    expect(placed?.column).toBe(column);
+    return { task: placed!, commentId: comment!.id };
+  }
+
+  for (const lane of SOURCE_LANES) {
+    it(`closes a card found in '${lane}' and lands it in '${COMPLETE}'`, async () => {
+      const store = h.store();
+      const { task, commentId } = await cardInLane(store, lane);
+      const before = await store.getTask(task.id);
+
+      const result = await store.closeTaskOutsideWorkflow({
+        taskId: task.id,
+        reason: "delivered by hand outside the workflow",
+        actor: { principal: "operator-test", actorKind: "operator" },
+        authorization: { operatorCommentId: commentId },
+      });
+
+      /*
+      The assertion is the refusal sentence when it fails, because the shape of this bug was a refusal
+      that named an unrelated mechanism ("preflight is stale"). A bare `closed: false` would let the next
+      drift hide behind a code nobody can act on.
+      */
+      expect(result).toMatchObject({ closed: true });
+      const closed = await store.getTask(task.id);
+      expect(closed?.column).toBe(COMPLETE);
+      expect(closed?.sourceMetadata?.[OUTSIDE_WORKFLOW_CLOSURE_KEY]).toBeDefined();
+
+      /*
+      Discharge, never fabrication (RUFU-1144 acceptance criterion 3): the closure writes a decision, so
+      the card's gate evidence must come out of the move byte-identical to what it was going in.
+      */
+      expect(closed?.workflowStepResults ?? []).toEqual(before?.workflowStepResults ?? []);
+      expect(closed?.mergeDetails ?? null).toEqual(before?.mergeDetails ?? null);
+    });
+  }
+
+  it("negative control: an ordinary move into the complete lane still refuses without a record", async () => {
+    const store = h.store();
+    const { task } = await cardInLane(store, "todo");
+    await expect(store.moveTask(task.id, COMPLETE, { moveSource: "user" })).rejects.toThrow(
+      /Invalid transition|gate.?evidence|gate-evidence/iu,
+    );
+    expect((await store.getTask(task.id))?.column).toBe("todo");
+  });
+
+  it("negative control: a second closure of the same card is refused, not re-written", async () => {
+    const store = h.store();
+    const { task, commentId } = await cardInLane(store, "todo");
+    const input = {
+      taskId: task.id,
+      reason: "delivered by hand outside the workflow",
+      actor: { principal: "operator-test", actorKind: "operator" },
+      authorization: { operatorCommentId: commentId },
+    } as const;
+    expect((await store.closeTaskOutsideWorkflow(input)).closed).toBe(true);
+    const again = await store.closeTaskOutsideWorkflow(input);
+    expect(again.closed).toBe(false);
+    expect(again).toMatchObject({ code: "already-closed-outside-workflow" });
+  });
+});

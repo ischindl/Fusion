@@ -22,7 +22,7 @@ import { workItemClaimOccupancyKeepSql } from "./work-item-claim-liveness.js";
 /* RUFU-320: minting-prefix resolution moved to store.resolveTaskIdMinting (task-prefix.ts). */
 import {ACTIVE_WORKFLOW_WORK_ITEM_STATES, COLUMNS} from "../types.js";
 import {parseWorkflowIr, serializeWorkflowIr} from "../workflows/workflow-ir.js";
-import {resolveAllowedColumns, workflowHasColumn} from "../workflows/workflow-transitions.js";
+import {resolveAllowedColumns, isOutsideWorkflowClosureCrossing, workflowHasColumn} from "../workflows/workflow-transitions.js";
 import type {WorkflowFieldDefinition} from "../workflows/workflow-ir-types.js";
 import {validateCustomFieldPatch, applyFieldDefaults, reconcileFieldsOnWorkflowChange, type CustomFieldRejection} from "../tasks/task-fields.js";
 import "../builtin-traits.js";
@@ -412,7 +412,23 @@ export async function prepareWorkflowMovePolicyPreflightImpl(store: TaskStore, i
     if (!workflowHasColumn(workflowIr, toColumn) && !recoveryToLegacy) return undefined;
 
     const allowed = resolveAllowedColumns(workflowIr, fromColumn);
-    if (options?.recoveryRehome !== true && !allowed.includes(toColumn)) return undefined;
+    /*
+    FNXC:OutsideWorkflowClosure 2026-12-02-10:19 (RUFU-1144 — found by trying to close RUFU-1144):
+    An outside-workflow crossing into the complete lane is exempt from adjacency HERE exactly as it is in
+    `moveTaskInternalImpl`, and the exemption is the imported predicate rather than a restatement of it.
+
+    Without this line the two halves disagreed: the preflight returned `undefined` for a non-adjacent
+    `todo → done` closure, the mover skipped its adjacency guard because the record authorized that, and the
+    signature it then found missing threw `workflow move policy preflight is stale` — a refusal naming a
+    stale cache for what was a missing exemption. Measured on `resolveDefaultWorkflowIr()`: `todo` →
+    `["in-progress"]`.
+
+    Reaching this far down the preflight is what also keeps the move-policy evaluation (the plugin gate
+    surface) in force for a closure, which the mover's note promises; returning `undefined` here would have
+    skipped those policies for the one crossing that deliberately keeps them.
+    */
+    const closureCrossingIntoComplete = isOutsideWorkflowClosureCrossing(options, workflowIr, toColumn);
+    if (options?.recoveryRehome !== true && !closureCrossingIntoComplete && !allowed.includes(toColumn)) return undefined;
 
     await store.evaluateWorkflowMovePolicies({
       task,
