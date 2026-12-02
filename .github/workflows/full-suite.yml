@@ -512,11 +512,28 @@ jobs:
       - name: Typecheck (warms incremental buildinfo)
         run: pnpm typecheck
 
-      # FNXC:DashboardTestCheckGate 2026-08-22-03:19:
-      # RUFU-159: warm the test-check program's incremental buildinfo too.
-      # `pnpm typecheck` above never runs tsconfig.test-check.json, so without
-      # this step the main-seeded cache would lack the test-check buildinfo and
-      # every first-run PR would pay the cold ~75s test-check on the gate's
-      # critical path.
-      - name: Dashboard test-file typecheck (warms incremental buildinfo)
-        run: pnpm --filter @fusion/dashboard exec tsc --noEmit -p tsconfig.test-check.json
+      # FNXC:DashboardTestCheckBudget 2026-12-01-23:25 (RUFU-1085):
+      # Two jobs, one command. It still warms the test-check buildinfo, because
+      # scripts/check-dashboard-test-check-budget.mjs compiles the identical program
+      # (`pnpm --filter @fusion/dashboard exec tsc --noEmit -p tsconfig.test-check.json
+      # --pretty false`), so the main-seeded cache keeps covering
+      # packages/dashboard/dist/.tsbuildinfo-test-check and a first-run PR does not pay the
+      # cold compile on the gate's critical path. `pnpm typecheck` above never reaches that
+      # program at all.
+      #
+      # It also now RECORDS DRIFT ON MAIN, which it never did before. The same ledger
+      # (scripts/lib/dashboard-test-check-baseline.json, ceiling 624 errors across 159 files as
+      # measured at sha 28b849e85ee9eabeb4c7d3acdefcda3deb3f2594 on 2026-12-01) is what the
+      # required `Typecheck` job in pr-checks.yml enforces for pull requests. Before this card
+      # this step only recompiled, so a red main was invisible: the required check never runs on
+      # a direct merge to main, and this non-blocking run reported nothing about the count. Now a
+      # per-file rise fails this step here, on the push that caused it, instead of surfacing
+      # later on an unrelated pull request.
+      #
+      # No `continue-on-error` is added, deliberately: this workflow stays "Full Suite
+      # (non-blocking)", and a post-merge observer step that still fails is this repo's chosen
+      # shape (FNXC:LifecycleColumnCensus 2026-09-20-03:41, the `lifecycle-ratchet-drift` job).
+      # A red observer is information; making it green-with-a-flag would discard the only signal
+      # this step produces. Turning this job into branch protection is out of scope.
+      - name: Dashboard test-file typecheck (warms incremental buildinfo, records ledger drift)
+        run: pnpm check:dashboard-test-check-budget

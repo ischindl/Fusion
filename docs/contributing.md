@@ -238,6 +238,7 @@ Fusion codifies workspace verification as a deterministic contract:
 - Package-scoped hooks now mirror this bootstrap for fresh worktrees where needed: `@fusion/dashboard` and `@fusion-plugin-examples/dependency-graph` run `pretest: node ../../scripts/ensure-test-artifacts.mjs`.
 - This includes clean states where those required dist directories are absent.
 - `pnpm test:gate` is the merge gate: the curated `engine-core` suite plus the CI-shape test. CI blocks PRs on exactly Lint, Typecheck, Build, and Gate (boot smoke + `pnpm test:gate`) — see `.github/workflows/pr-checks.yml` and docs/testing.md.
+- The `Typecheck` job also enforces the dashboard test-file typecheck **budget**: `pnpm check:dashboard-test-check-budget` compiles `packages/dashboard/tsconfig.test-check.json` and refuses any per-file rise over the ceiling in `scripts/lib/dashboard-test-check-baseline.json` (measured 624 errors across 159 files at `28b849e85e`, 2026-12-01). It is a no-rise ratchet, **not** a requirement that your test files typecheck cleanly, and a pre-existing error in a file you touched is not your regression. If you do reduce the count, re-record the smaller ceiling with `pnpm check:dashboard-test-check-budget --strict --update-baseline` in the same PR - never delete the check. See docs/testing.md → The dashboard test-file typecheck budget.
 - `pnpm verify:workspace` is the deep opt-in verification (not the merge gate) and runs in strict order:
   1. `pnpm lint`
   2. `pnpm test:full`

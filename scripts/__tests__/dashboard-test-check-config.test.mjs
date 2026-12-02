@@ -13,6 +13,23 @@ config's declaration:true the checker emits spurious TS2742 portability
 errors in exported-mock test harnesses once a repo-root .mjs declaration
 (eslint.config.d.mts) joined the program. Fast text parse only — NO tsc
 invocation, per the no-slow-tests rule.
+
+FNXC:DashboardTestCheckBudget 2026-12-01-23:25 (RUFU-1085):
+"made it green" above is a statement about 2026-08-21, not about today, and reading it as a
+present-tense claim is what let a red program sit beside a green guard unnoticed. Measured at
+sha 28b849e85ee9eabeb4c7d3acdefcda3deb3f2594 on 2026-12-01 the program reports 624 errors
+across 159 files; nothing reversed RUFU-140's work, the base simply regrew and no check bound
+the number.
+
+What this file still does NOT do is assert an error count, and that split is deliberate: this
+guard ratchets the CONFIG against weakening, so it stays honest when the count moves, and
+scripts/check-dashboard-test-check-budget.mjs owns the COUNT (a committed per-file ceiling in
+scripts/lib/dashboard-test-check-baseline.json that a pull request may not raise). Do not add a
+count assertion here: it would make a config-weakening failure and a regression indistinguishable,
+and it would need a tsc spawn, which the paragraph above rules out.
+
+Header corrected; the assertions below are unchanged, deliberately, because this card's ending
+must not look like the weakening this guard exists to catch.
 */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";

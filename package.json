@@ -21,6 +21,7 @@
     "check:changesets": "node scripts/check-changeset-format.mjs",
     "check:pre-json": "node scripts/check-pre-json-anchor.mjs",
     "check:lifecycle-columns": "node scripts/lifecycle-column-census.mjs --strict",
+    "check:dashboard-test-check-budget": "node scripts/check-dashboard-test-check-budget.mjs --strict",
     "check:sql-column-literals": "node scripts/check-sql-column-literals.mjs",
     "check:move-target-literals": "node scripts/check-move-target-literals.mjs --strict",
     "check:inert-flag-seams": "node scripts/check-inert-flag-seams.mjs",

@@ -579,30 +579,55 @@ describe("Merge gate (.github/workflows/pr-checks.yml)", () => {
   });
 
   /*
-  FNXC:DashboardTestCheckGate 2026-08-22-03:19:
-  RUFU-159 (operator budget decision per RUFU-140's plan) promotes the dashboard
-  test-file typecheck program to a blocking step of the Typecheck job. tsconfig.app.json
-  excludes every __tests__ directory and *.test.* pattern, so that step is the only
-  compile-time typing of dashboard test code in the gate. Pin the step's presence (after
-  the cache step, so the incremental buildinfo is restored first) and its distinct
-  buildinfo path so a future edit cannot silently drop the gate or let the test-check
-  program clobber the inherited .tsbuildinfo. The config itself is ratcheted separately
-  by scripts/__tests__/dashboard-test-check-config.test.mjs (RUFU-140).
+  FNXC:DashboardTestCheckGate 2026-08-22-03:19 (step command superseded by RUFU-1085):
+  RUFU-159 (operator budget decision per RUFU-140's plan) promoted the dashboard test-file
+  typecheck program to a blocking step of the Typecheck job. tsconfig.app.json excludes every
+  __tests__ directory and *.test.* pattern, so that step is still the only compile-time typing
+  of dashboard test code in the gate.
+
+  FNXC:DashboardTestCheckBudget 2026-12-01-23:25 (RUFU-1085):
+  The step's `run` no longer spells tsc directly; it runs pnpm check:dashboard-test-check-budget,
+  which compiles the same program and refuses a per-file RISE over the committed ceiling. Measured
+  at sha 28b849e85ee9eabeb4c7d3acdefcda3deb3f2594 on 2026-12-01: 624 errors across 159 files. The
+  step stays in the same position and still writes the same .tsbuildinfo-test-check.
+
+  What is pinned is a CODE CONSTRUCT, never comment prose (standing rule: a test may not assert
+  that a comment exists). Two halves, and the second is the one that keeps the first honest: the
+  job must still contain a step invoking the guard, ordered after the cache step with the distinct
+  buildinfo path cached; AND the guard's own source must still contain the literal program flag.
+  Without the second half, the first would be satisfied by repointing the guard at a smaller
+  program, which is precisely the weakening this gate must not be able to perform quietly. The
+  config itself stays ratcheted by scripts/__tests__/dashboard-test-check-config.test.mjs.
   */
   it("typecheck job gates the dashboard test-file typecheck with its own buildinfo path", () => {
     const typecheckSteps = workflow.jobs?.typecheck?.steps ?? [];
     const testCheckStep = typecheckSteps.find(
       (step: any) =>
         typeof step.run === "string" &&
-        step.run.includes("tsc --noEmit -p tsconfig.test-check.json"),
+        step.run.includes("check:dashboard-test-check-budget"),
     );
-    expect(testCheckStep, "Typecheck job must run the tsconfig.test-check.json program").toBeDefined();
+    expect(testCheckStep, "Typecheck job must run the dashboard test-check budget guard").toBeDefined();
 
     const cacheStep = typecheckSteps.find(
       (step: any) => typeof step.uses === "string" && step.uses.startsWith("actions/cache"),
     );
     expect(typecheckSteps.indexOf(testCheckStep)).toBeGreaterThan(typecheckSteps.indexOf(cacheStep));
     expect(cacheStep.with?.path).toContain("packages/dashboard/dist/.tsbuildinfo-test-check");
+
+    // The root script the step calls must exist and name the guard, or the step is a green no-op.
+    expect(typeof rootPackageJson?.scripts?.["check:dashboard-test-check-budget"]).toBe("string");
+    expect(rootPackageJson.scripts["check:dashboard-test-check-budget"]).toContain(
+      "scripts/check-dashboard-test-check-budget.mjs",
+    );
+
+    // The anti-shrink half: the guard must still compile THIS program.
+    const guardSource = readFileSync(
+      join(workspaceRoot, "scripts", "check-dashboard-test-check-budget.mjs"),
+      "utf-8",
+    );
+    expect(guardSource, "the guard must compile tsconfig.test-check.json, not a smaller program").toContain(
+      "-p tsconfig.test-check.json",
+    );
   });
 
   it("keeps contributing docs aligned with the gate contract", () => {
@@ -687,6 +712,53 @@ describe("Full suite workflow (.github/workflows/full-suite.yml)", () => {
     );
     expect(ratchet).toBeDefined();
     expect(ratchet?.["continue-on-error"]).not.toBe(true);
+  });
+
+  /*
+  FNXC:DashboardTestCheckBudget 2026-12-01-23:25 (RUFU-1085):
+  The warm-gate job used to only recompile tsconfig.test-check.json, so main's error count was
+  reported nowhere: the required Typecheck job never runs on a direct merge to main, and this
+  non-blocking run wrote no verdict. It now runs the same guard the pull-request gate runs, so a
+  per-file rise is recorded on the push that caused it. Two facts are pinned, both code constructs:
+  the step invokes the guard (so it cannot quietly revert to a bare recompile that reports nothing),
+  and it carries no `continue-on-error`. The second is the shape, not a detail: this repo's
+  post-merge observers stay failing-but-visible (the lifecycle-ratchet-drift job above is the
+  precedent), and a green-with-a-flag observer discards the only signal it produces. Making this
+  job branch protection would be the opposite error and is out of scope.
+  */
+  it("records dashboard test-check ledger drift after main receives a merge", () => {
+    const steps = workflow.jobs?.["warm-gate-build-cache"]?.steps ?? [];
+    const observer = steps.find(
+      (step: any) => typeof step.run === "string" && step.run.includes("check:dashboard-test-check-budget"),
+    );
+    expect(observer, "warm-gate-build-cache must run the test-check guard, not a bare recompile").toBeDefined();
+    expect(observer?.["continue-on-error"]).not.toBe(true);
+
+    // It still warms the buildinfo the required Typecheck job restores. actions/cache versions
+    // caches BY PATH LIST, so the two workflows must name the same buildinfo paths byte-for-byte
+    // or every PR silently goes cold. A job can hold several cache steps (this one caches dist
+    // output as well), so the buildinfo step is selected by its path, not by position.
+    const buildinfoPathsFor = (file: string) => {
+      const parsed = loadWorkflow(file).parsed;
+      const steps = [
+        ...(parsed.jobs?.["warm-gate-build-cache"]?.steps ?? []),
+        ...(parsed.jobs?.typecheck?.steps ?? []),
+      ];
+      const cacheSteps = steps.filter(
+        (step: any) => typeof step.uses === "string" && step.uses.startsWith("actions/cache"),
+      );
+      const buildinfoStep = cacheSteps.find((step: any) =>
+        String(step?.with?.path ?? "").includes("packages/*/dist/.tsbuildinfo"),
+      );
+      expect(buildinfoStep, `${file} must have a buildinfo cache step`).toBeDefined();
+      return String(buildinfoStep.with.path);
+    };
+
+    const fullSuitePaths = buildinfoPathsFor("full-suite.yml");
+    const prCheckPaths = buildinfoPathsFor("pr-checks.yml");
+    expect(fullSuitePaths).toContain("packages/dashboard/dist/.tsbuildinfo-test-check");
+    expect(prCheckPaths).toContain("packages/dashboard/dist/.tsbuildinfo-test-check");
+    expect(fullSuitePaths, "cache path lists must stay byte-identical or every PR goes cold").toBe(prCheckPaths);
   });
 
   it("carries the demoted tier: 4-way shards, engine slow, inventory guard", () => {

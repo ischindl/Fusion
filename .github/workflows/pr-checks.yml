@@ -151,19 +151,41 @@ jobs:
       - name: Typecheck
         run: pnpm typecheck
 
-      # FNXC:DashboardTestCheckGate 2026-08-22-03:19:
-      # RUFU-159 (operator budget decision per RUFU-140's plan): the dashboard
-      # test-file typecheck program is now a blocking merge-gate step. RUFU-140
-      # made it green (~2,012 pre-existing errors across ~400 test files,
-      # type-only edits) and ratchets the config against weakening via
-      # scripts/__tests__/dashboard-test-check-config.test.mjs (pnpm test:scripts).
-      # tsconfig.app.json excludes every __tests__ directory and *.test.*
-      # pattern, so this step is the ONLY compile-time typing of dashboard test
-      # code in the gate. Cold-cache duration measured ~75s locally (2026-08-22);
-      # the incremental buildinfo (packages/dashboard/dist/.tsbuildinfo-test-check,
-      # cached above) keeps warm runs a fast changed-files-only re-check.
+      # FNXC:DashboardTestCheckBudget 2026-12-01-23:25 (RUFU-1085; supersedes the
+      # FNXC:DashboardTestCheckGate 2026-08-22-03:19 claim it replaces, whose history is kept below):
+      # This step remains the ONLY compile-time typing of dashboard test code in a required
+      # check: tsconfig.app.json excludes every __tests__ directory and *.test.* pattern, so
+      # `pnpm typecheck` above never reads a test file. What it ENFORCES changed.
+      #
+      # Until today this comment claimed "RUFU-140 made it green". RUFU-140 really did clear
+      # ~2,012 errors across ~400 test files, but nothing in the repo bound the number after
+      # that, so the base regrew while the claim stayed. Measured at sha
+      # 28b849e85ee9eabeb4c7d3acdefcda3deb3f2594 on 2026-12-01: 624 errors across 159 files
+      # (cold run 350 s, warm 23 s; both report the identical 624, so the count does not depend
+      # on the cached buildinfo). The step was red on every pull request that touched nothing
+      # related, and its own comment said it was green.
+      #
+      # It now runs scripts/check-dashboard-test-check-budget.mjs, which compiles the same
+      # program itself and refuses any PER-FILE RISE over the ceiling committed in
+      # scripts/lib/dashboard-test-check-baseline.json. The rule is "no rise", not "zero", and
+      # the step states that rule instead of claiming green. A rise is fixed by fixing the test;
+      # --update-baseline is for a deliberately accepted change, never for clearing a regression.
+      #
+      # Where the absolute count is still observable: the step's own first output line prints
+      # "measured N errors in M files; ledger records T as the ceiling across K files", the
+      # ledger file carries the count with the sha and instant it was taken, and
+      # `pnpm check:dashboard-test-check-budget --strict --update-baseline` re-prints it.
+      # Nothing local runs this command (not pretest, not lint, not pnpm test, not verify:fast)
+      # because it costs a whole-program compile; docs/testing.md owns that boundary.
+      #
+      # The CONFIG stays ratcheted separately by
+      # scripts/__tests__/dashboard-test-check-config.test.mjs, which guards weakening. The
+      # guard script keeps the literal `-p tsconfig.test-check.json` in its own source so this
+      # step cannot later be repointed at a smaller program; ci-workflow.test.ts pins that.
+      # Still compiles the identical program, so the cached .tsbuildinfo-test-check above stays
+      # warm and this step's position after it is unchanged.
       - name: Dashboard test-file typecheck
-        run: pnpm --filter @fusion/dashboard exec tsc --noEmit -p tsconfig.test-check.json
+        run: pnpm check:dashboard-test-check-budget
 
   build:
     name: Build

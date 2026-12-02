@@ -381,6 +381,56 @@ Agents running verification through `fn_run_verification` are bounded by default
 
 A directory path is not a wider version of the file list. `vitest run src/__tests__/reliability-interactions` collects `*.pg.test.ts` files and shared helpers that the per-file invocations do not, and the suite's own isolation guard then fails most of what it collects: measured on `main` at `f63c88612d`, that single command reported `76 failed | 565 passed` over 112 files, headed by `Tests must operate inside a temp directory. Use tempWorkspace() or useIsolatedCwd()`, while every file in the same directory is green when run by name. Compare any red set against the same command on the baseline tree before treating it as caused by your change.
 
+<!-- FNXC:DashboardTestCheckBudget 2026-12-01-23:25 (RUFU-1085): the required Typecheck job ran the dashboard test-file program while its step comment claimed it was green, at a moment when it reported 624 errors. A number no check holds is not a budget, so this section states the measured figure, what the gate enforces, and what it does not claim. -->
+### The dashboard test-file typecheck budget is a ceiling, not a claim of green (RUFU-1085)
+
+`packages/dashboard/tsconfig.test-check.json` is the repo's only typecheck program that includes
+dashboard test files. Measured on **2026-12-01 at sha `28b849e85ee9eabeb4c7d3acdefcda3deb3f2594`**
+it reports **624 errors across 159 files**. Two independent counters agreed exactly - a `grep -c
+"error TS"` of raw output, and a diagnostic parser that ignores indented elaborations and pnpm
+wrapper noise - and a warm run off the Actions buildinfo reported the identical 624, so the figure
+does not depend on the cache.
+
+The gate is `pnpm check:dashboard-test-check-budget`, which compiles that program itself and
+refuses any **per-file rise** over the ceiling committed in
+`scripts/lib/dashboard-test-check-baseline.json`. The rule is **"no rise", not "zero"**. The
+ratchet is a *ceiling* and carries **no claim that the program is green**; a step printing a
+verdict the measured state contradicts is how this sat red for a reported-healthy stretch.
+
+**Why per-file and not one number.** A total is launderable two ways, and the ledger is shaped to
+close both: fixing 3 errors in file A can pay for 3 new ones in file B, and 8 errors in one file
+can redistribute across two. Both keep the total flat while quality falls. A file the ledger never
+named starts at ceiling 0, so a brand-new red file is a rise immediately.
+
+**Paydown contract.** Reducing the debt is a real improvement and must be recorded as one: land the
+fix, then re-record the ceiling with
+`pnpm check:dashboard-test-check-budget --strict --update-baseline` and commit the smaller ledger.
+The check outlives the paydown - you shrink the number, you never delete the check that holds it.
+The guard refuses to re-record from a blind run or over a ledger it cannot read, so
+`--update-baseline` can never launder a rise it did not actually observe.
+
+**It fails closed, because a check that saw nothing must never print success.** Under
+`--pretty false` the compiler prints no `Found N errors` summary at all, so the witnesses that are
+always available are (a) any error-carrying line the parser could not parse, which means the display
+format drifted, and (b) exit code and parsed count disagreeing - non-zero with zero diagnostics, or
+zero exit with diagnostics. A missing, unparseable, or empty ledger refuses the same way. Each of
+these exits non-zero and prints `TEST_CHECK_BUDGET_INFRASTRUCTURE_FAILURE: <reason>`.
+
+**Honest limitation.** `main` has no *blocking* check on this number. The full-suite job stays
+non-blocking by project policy, and converting it into a merge blocker is out of scope here - it
+would gate every PR on the slowest suite in the repo. What changed is that main is no longer
+*silent*: `full-suite.yml`'s warm-gate step runs the same guard after each merge with no
+`continue-on-error`, matching the shape of the existing lifecycle-ratchet-drift observer, so drift
+lands as a red step rather than an unreported comment. The blocking enforcement remains the PR job.
+
+The two guards stay deliberately split. `scripts/__tests__/dashboard-test-check-config.test.mjs`
+ratchets the **program** against weakening (no test exclusions, no relaxed compiler options) and
+asserts no count; `scripts/check-dashboard-test-check-budget.mjs` owns the **count**. Do not fold a
+count assertion into the config guard: it would make a weakening failure and a regression
+indistinguishable, and it would need a `tsc` spawn, which that file's own header rules out.
+Behavioural coverage is `scripts/__tests__/dashboard-test-check-budget.test.mjs` - 30 cases, no
+compiler spawn, ~100 ms.
+
 ## Bounded run evidence lives outside every working tree
 
 <!-- FNXC:VerificationEvidencePlacement 2026-11-29-04:30: RUFU-715 was refused at its approval gate repeatedly
