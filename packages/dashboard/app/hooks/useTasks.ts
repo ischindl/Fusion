@@ -531,6 +531,52 @@ export function reconcileConfirmedResetSnapshot<T extends Task>(
 }
 
 /*
+FNXC:BoardPausedBadgeIntegrity 2026-12-02-08:17 (RUFU-465 Leg 4):
+An absent id is NOT an absence of authorship for EVERY field — it is only safe for fields a wrong row
+cannot make visible. Pause state is exactly such a field: `TaskCard`/`ListView`/`taskTiming` read
+`task.paused`/`task.userPaused` out of client state, so a paused-family key that arrives on a row the
+server never said is paused renders a *paused badge, a *stopped runtime clock, and a "paused" stall
+label on a card whose database row carries zero pause bytes. RUFU-465 measured exactly that sighting
+(`step5-payload-evidence`): no pause field in the row, on the by-id route, on the board-list route, or
+anywhere in the card's retained mutation history — yet the board displayed the badge until the next
+fetch, which is also why any diagnosis predicting a badge that survives a refresh was already wrong.
+
+So the absent-id acceptance is kept (FN-5148 requires it: a locally-authored patch legitimately omits
+the id its host already knows) but is narrowed to what it can prove. When a patch carries no id there is
+no verifiable ownership at all, and a patch under that condition may not *set* a paused-family field.
+It may still CLEAR one: `{paused:false, userPaused:false, pausedReason:null}` is the shape
+`updateTaskImpl` emits to lift a pause, it may legitimately omit the id, and a clear cannot poison a
+row — refusing it would disable the very fence that un-sticks a genuine pause, which is the failure
+mode PROMPT Step 5 names as the reason the rule must not be a wholesale reject. A patch that stamps an
+owning id is untouched, and both shipped hosts (`MainContent.tsx`, `useModalManager.ts`) stamp
+`id: prev.id`, so this is additive: it closes the seam without changing any shipped caller's outcome.
+
+The rule lives here rather than in a consumer predicate on purpose. A render-side guard could only ever
+suppress one badge in one component, and RUFU-465 enumerated four independent paused-family readers
+(TaskCard x2, ListView x2, the TaskDetailModal stall banner, taskTiming's active-time accounting) — the
+first is the write seam, and pinning the writers is what makes the invariant hold for the rest.
+*/
+
+/** Client-state fields whose truth value alone renders a card as paused. */
+const PAUSED_FAMILY_FIELDS = ["paused", "userPaused", "pausedByAgentId", "pausedReason"] as const;
+
+/** True when a value is an ABSENCE of the pause rather than a claim of it (`false`/`null` clear it). */
+function isPauseClearValue(value: unknown): boolean {
+  return value === false || value === null || value === undefined;
+}
+
+/** Drop only the paused-family SETS from a patch that names no owning row; every other key survives. */
+function withoutUnownedPauseSets(patch: Partial<Task>): Partial<Task> {
+  const dropped = PAUSED_FAMILY_FIELDS.filter(
+    (field) => patch[field] !== undefined && !isPauseClearValue(patch[field]),
+  );
+  if (dropped.length === 0) return patch;
+  const next = { ...patch } as Record<string, unknown>;
+  for (const field of dropped) delete next[field];
+  return next as Partial<Task>;
+}
+
+/*
 FNXC:TaskDetailStateStability 2026-08-09-07:13:
 Open detail views author sparse patches after a PATCH response or derived PR/review refresh. Unlike
 server snapshots, these patches are applied by intent: FN-5148 ignores an explicit foreign id but
@@ -539,9 +585,11 @@ clock and the local patch is strictly older; absent and equal clocks are not sta
 */
 export function applyLocalTaskPatch<T extends Task>(current: T, patch: Partial<Task>): T {
   if (patch.id !== undefined && patch.id !== current.id) return current;
+  // An id-less patch proves nothing about WHICH row it belongs to, so it may not claim a pause.
+  const authorized = patch.id === undefined ? withoutUnownedPauseSets(patch) : patch;
 
   const merged = { ...current } as Record<string, unknown>;
-  for (const [key, value] of Object.entries(patch)) {
+  for (const [key, value] of Object.entries(authorized)) {
     if (value !== undefined) merged[key] = value;
   }
 

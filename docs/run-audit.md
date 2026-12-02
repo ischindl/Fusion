@@ -3406,3 +3406,78 @@ WHERE mutation_type = 'task:duplicate-closed'
 GROUP BY 1, 2
 ORDER BY 3 DESC;
 ```
+
+### The post-merge gate that never reported, and nobody said so (RUFU-465)
+
+`task:post-merge-gate-unreported` records one landed review card whose required post-merge verification gate
+has no report that counts, and for which no pass is already queued. It is written by the report-only sweep
+`reconcile-unreported-post-merge-gate` (`packages/engine/src/self-healing/unreported-post-merge-gate.ts` plus
+its method on `SelfHealingManager`), registered in startup recovery and in maintenance batch 1.
+
+The class had no witness of any kind. Every owner that could act on it declines for a defensible reason of its
+own: the re-check authority answers *not yet* while the card's own re-check is not due; the terminal-review arm
+returns without dispatching when a required gate has already refused; and the re-seed's four surfaces —
+auto-merge, self-healing, manual reconcile, and the CLI/dashboard route behind it — all stop at a card whose
+`status` is already `failed`, which is precisely the disposition the auto-replan arm writes. Each refusal is
+correct in isolation and, folded together, they leave a card that is neither repaired nor counted. A wedge
+nobody reports is indistinguishable from a healthy board, so this row exists to make the population countable
+rather than to fix it.
+
+Three properties are load-bearing and all are pinned by tests:
+
+- **The sweep reports and nothing else.** It writes no column, no status, no pause, no stall field, and sends
+  no notification — it makes no task-row write at all. Because it runs at every engine start and on every
+  maintenance tick, a single field write would make it an unowned second authority over review-lane lifecycle.
+  `recoveryDue` is *reported* rather than used as an admission filter so one query answers "how many of these
+  are due and still unclaimed" without the sweep ever acting on the answer.
+- **Admission requires a LANDING and otherwise ignores `status`.** Post-merge evidence is owed only after a
+  delivery, so the sweep admits a card whose `mergeDetails.mergeConfirmed` is `true` and no other: the sibling
+  post-merge consumers all establish the landing first, and these gate states are only ever read as a MERGE
+  blocker. Landedness is also the cost bound — the per-card delivery-surface probe forks `git show-ref` and
+  `git merge-base`, so admitting ordinary in-review cards would cost every one of them a probe each tick.
+  Beyond that fence the pass takes no disposition position at all: a `failed` card is the population this
+  exists to see, and excluding one status is how an ownerless class survives the fix that was supposed to end
+  it. Suppressions are the opposite shape — a deliberate allow-list: a terminal-until-human park (an operator's
+  own explanation, read through `isTaskParkedAgainstRediscovery` rather than the `status` mirror RUFU-648
+  records as untrustworthy), a satisfied gate, an operator-waived skip (a human answered the gate question),
+  and a runnable, unclaimed successor for that exact gate (a pass is already queued, so reporting it would
+  count sweeps instead of wedges). An **unreadable ledger suppresses nothing**: silencing the only record of a
+  wedge whenever the read itself failed would report a healthy board at exactly the moment the board became
+  unreadable.
+- **Only the two no-answer states are findings.** The sweep reads core's decision about the card rather than
+  reading result rows itself, so its vocabulary is exactly `missing` (no row, or RUFU-375's honest not-run
+  carrier — the same absence downstream) and `pending` (dispatched, never answered). A `failed`/`REVISE`, an
+  unwaived `skipped`, or a non-approval verdict is a report that EXISTS, and each has an owner: the re-seed
+  lane, the convergence ladder, FN-8492's orphaned-pending rewrite, FN-7720's waiver. Naming them here would
+  make a witness a second, unowned claimant over a card another lane is already working, and would inflate the
+  count with cards that are refused rather than unheard.
+
+The cadence bound is measured off the **finding's own age**, not a wall-clock bucket: the dedupe key divides
+the elapsed wait by the window, so a wedge produces one row per additional window of waiting and a card that
+has sat for a month does not announce once per calendar bucket forever. The age is the card's own durable claim
+on the report — its landing stamp, falling back to `updatedAt` and `createdAt` — because a never-run gate has
+no row clock, and an age of `0` would pin the bucket at `:0` and silently reduce "one row per window" to "one
+row per engine lifetime". The register is process-local by design (the durable record is the audit row itself)
+and it is **pruned, not only added to**: a key survives while a pass keeps re-observing that finding on a card
+it examined, and is dropped the moment the card's debt is gone, so a card that resolved and later regressed is
+nameable again instead of permanently mute after its first record. Metadata is ids, counts, and fixed enums
+only, and because the row is written from a card that legitimately carries reviewer prose in its gate rows, the
+allow-list is asserted key-by-key rather than requested:
+`{ taskId; column; workflowStepId; state: missing | pending; taskStatus; ageMs; recoveryDue: due | not-due |
+unknown; unreportedGateCount }`. Verdict notes, prompt text, error sentences, and paths are unrepresentable.
+The unreported-gate count is measured over core's own per-gate requirement statuses — the same authority the
+merge door consults — so the sweep can never hold a second opinion about what the workflow owes; counting result
+rows instead would credit a healthy card for a gate that never wrote a row.
+
+Like the RUFU-898 sweep-failure family and RUFU-462's boot heap ceiling, this event is deliberately **outside**
+the curated delivery-pipeline catalogue: a report-only maintenance sweep is not a delivery-pipeline step, and a
+catalogue row would imply it is.
+
+```sql
+-- How many cards are waiting on an unreported post-merge gate, and does an acting recovery agree?
+SELECT metadata->>'recoveryDue', metadata->>'state', metadata->>'taskStatus', count(*)
+FROM run_audit_events
+WHERE mutation_type = 'task:post-merge-gate-unreported'
+GROUP BY 1, 2, 3
+ORDER BY 4 DESC;
+```

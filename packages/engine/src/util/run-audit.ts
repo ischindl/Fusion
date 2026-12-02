@@ -2290,6 +2290,31 @@ export type DatabaseMutationType =
   */
   | "sweep:candidate-failure"
   /*
+  FNXC:PostMergeRecovery 2026-12-02-02:11 (RUFU-465 Step 4):
+  One row per landed review card whose required post-merge verification gate never reported and for which no
+  pass is already queued. The class had NO witness at all: `isPostMergeGateRecoveryDue` answers not-yet for a
+  card whose re-check is not due, RUFU-611's terminal branch returns without dispatching, and the re-seed's
+  four surfaces (auto-merge, self-healing, manual reconcile, CLI/dashboard) all stop at a card whose `status`
+  is already `failed` — the very disposition the auto-replan arm writes. So a card could sit unverified and
+  unreported indefinitely, which is the "the only outcome is a wedge nobody reports" condition the original
+  report named. Metadata (ids/counts/fixed enums only): { taskId; column; workflowStepId; state: missing |
+  pending; taskStatus; ageMs; recoveryDue: due | not-due | unknown; unreportedGateCount } — the two states are
+  exactly core's no-answer verdicts (`resumable` and `blocked:pending`), because a `failed`/`REVISE`, an
+  unwaived `skipped`, or a non-approval row is a report that EXISTS and already has an owner; naming those here
+  would make a witness a second claimant over a card another lane is working. The gate row's `notes`, verdict
+  prose, prompt text, and any error sentence are excluded because the row is written from a card that
+  legitimately carries all three. The sweep is REPORT-ONLY: it writes no column, status, pause, stall field, or
+  notification, so this row is the only durable trace that the card was seen waiting. Admission requires a
+  landing (`mergeDetails.mergeConfirmed`) and otherwise ignores `status`; `ageMs` is the card's own waiting
+  measured from its landing stamp — a never-run gate has no row clock, and an age of 0 would pin the dedupe
+  bucket and turn "one row per window" into "one row per process lifetime". Cadence is bounded by that FINDING
+  age (one row per additional 6-hour window of waiting), not by a wall-clock bucket, and the in-process register
+  is pruned when a card's debt clears, so a regression after a resolution is nameable again. Outside the
+  curated delivery-pipeline catalogue by decision (a report-only sweep is not a delivery step), documented as
+  prose in `docs/run-audit.md`.
+  */
+ | "task:post-merge-gate-unreported"
+  /*
   FNXC:DuplicateIntake 2026-11-25-15:38 (RUFU-1070):
   One row per explicit `DUPLICATE: <id>` marker closed against a canonical that is still live work. An
   exact marker naming a live task is a decision that has been MADE, and until this row the class had no

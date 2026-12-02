@@ -85,6 +85,87 @@ allowlist and non-vacuity pinned in both directions. The producer side is pinned
 freezes, in `list-tasks-inflight-coalescing.pg.test.ts`. Full write-up:
 [`docs/solutions/reliability/frozen-shared-task-row-aborts-engine-start.md`](./solutions/reliability/frozen-shared-task-row-aborts-engine-start.md).
 
+## A class no owner will act on still owes a witness, named from durable card state (RUFU-465)
+
+A landed card whose required post-merge verification gate never reported could be refused by every owner at
+once and stay invisible: the re-check authority answers *not yet*, the terminal-review arm returns without
+dispatching once a required gate has refused, and the re-seed's four surfaces stop at a card whose `status` is
+already `failed` — the disposition the auto-replan arm itself writes. Each refusal is correct in isolation;
+folded together they leave a card that is neither repaired nor counted. The invariant is therefore about
+**visibility, not repair**: when every acting owner legitimately declines, the delivery pipeline owes a report
+that says the class exists, and that report must be derived from the card's own durable state so it survives
+every thing that made the owners decline.
+
+`reconcile-unreported-post-merge-gate` (`packages/engine/src/self-healing/unreported-post-merge-gate.ts`) is
+that witness, and it is report-only by contract — one audit row, no `updateTask`, no column, no pause, no
+notification, no cooldown table. What it reads, and what it may never read:
+
+- **Reads:** the card's lane (a review-role column), `mergeDetails.mergeConfirmed`, the selected workflow IR's
+  required post-merge gate expressed through core's own per-gate requirement statuses
+  (`getPostMergeEvidenceGateStatuses` — the same authority the merge door consults, so the sweep cannot hold a
+  second opinion about what the workflow owes), the card's `workflowStepResults`, the claim window measured
+  from the gate row's own completion instant, and the workflow work-item ledger as a **suppression** (a
+  runnable, unclaimed successor means a pass is already queued, so counting it would count sweeps, not wedges).
+- **Never reads `task.status`.** A `failed` card is the exact population the class is made of. Excluding one
+  status is how an ownerless class survives the fix meant to end it, and the shape was measured: the external
+  monitor answered "zero refusals, board OK" eight seconds after a refusal had fired, because the card had
+  reached `failed` in between.
+- **Never reads run-audit freshness or log lines.** Two independent reasons: no board surface can read the
+  audit store, so a monitor cannot wait for a row that may never be written; and a row's freshness is a
+  property of its writer, not of the card, so deriving "is this card waiting?" from it makes the backstop
+  depend on the channel it exists to backstop.
+- **An unreadable ledger suppresses nothing.** A failed read must not silence the only record that a card was
+  found waiting, because that would report a healthy board at exactly the moment the board became unreadable.
+
+Cadence is bounded by the finding's own age (one row per additional window of waiting) rather than a
+calendar bucket, so a month-old wedge does not announce once per bucket forever, and the register is
+process-local because the durable record is the audit row itself. Event contract and query shape:
+[`docs/run-audit.md`](./run-audit.md) → The post-merge gate that never reported.
+
+## The board may render only lifecycle state the server actually sent (RUFU-465)
+
+A card was reported wearing a **Paused** badge that no server ever authored. The payload-first measurement
+came first, and the row, the by-id route, the board-list route, and the card's entire retained mutation
+history all carried zero pause bytes — so the question was not "why did the UI mis-render a pause?" but
+"what seam can put a paused-family field onto a row that disproves it?". Two rules hold the answer, both
+pinned in `packages/dashboard/app/utils/__tests__/paused-badge-invariant.test.ts`:
+
+- **A read-time derivation is a claim about the fields it was derived from, never an independent fact.**
+  `stalePausedReview` is derived with `paused === true` inside its own predicate, but a payload can carry the
+  derivation from an earlier read after the row's `paused` has already returned false. No surface may render
+  paused-family copy for a card the row itself disproves: the badge authority
+  (`shouldShowStalePausedReviewBadge`) re-checks the field, and the stall ladder — which is deliberately
+  broader and does classify that payload `stale-paused-review` / "Paused stall" — is only safe while the
+  face-visibility predicate (`stallReasonVisibleOnFace`) stays no wider than that authority. The test names
+  the pairing so widening visibility is a test failure rather than an operator report.
+- **An event or local patch may not introduce a paused-family field onto a row it does not verifiably own.**
+  Three seams close that road, and each was measured rather than assumed. The project-scope gate
+  (`isForeignTaskEvent`) drops a foreign-stamped event before it reaches state. The by-id and board-list
+  routes omit the pause keys entirely when unset (`STRIP_ON_CLEAR_FIELDS`), so a fetch that returns the row
+  without them is the server saying "not paused" — and the live-mutation fence must not re-assert a paused
+  copy over that response, or the badge would survive a refresh, which the measured transience of this very
+  sighting rules out. What remains is the one ownerless seam: `applyLocalTaskPatch` accepts an absent id by
+  design (FN-5148 — a locally-authored sparse patch legitimately omits the id its host already knows), and an
+  absent id is an absence of evidence about WHICH row it belongs to. So the acceptance is narrowed to what it
+  can prove: under an absent id a patch may not SET `paused`/`userPaused`/`pausedByAgentId`/`pausedReason`,
+  while every other key of the same patch survives. A rule of "reject a patch with no id" was measured and
+  rejected: `updateTaskImpl`'s `task:updated` payload is legitimately partial and the lifecycle clear that
+  lifts a real pause may omit an id, so a wholesale rejection would disable the door that *un* pauses a card
+  to protect a door nobody could show being used. A CLEAR (`false`/`null`) is therefore still accepted
+  ownerless — it cannot poison a row — and a patch that stamps an owning id is untouched, so both shipped
+  hosts (`MainContent.tsx`, `useModalManager.ts`, which stamp `id: prev.id`) and the server-sent pause path
+  keep their exact behaviour. Pinning is at the write seam, `applyLocalTaskPatch`, not in a consumer
+  predicate: `TaskCard`, `ListView`, the `TaskDetailModal` stall banner and `taskTiming`'s active-time
+  accounting are four independent readers of these fields, and a predicate of "no pause without a cause"
+  would lie about the legitimate parks (`operator-closure`, `external-block`, `branch-conflict-unrecoverable`
+  each carry a real non-null `pausedReason`).
+
+The transience the operator saw (a refresh showed the truth) is what put the mechanism in the event/patch
+path and out of the durable replay path — a mechanism predicting a badge that survives a refresh was already
+falsified by the observation. No shipped rendering changed: the payload disproved every candidate behavior
+fix, so the deliverable is the invariant, and inventing a fix would have meant guessing at a disposition the
+measurement had ruled out.
+
 ## Structural approval mail
 
 Action gates emit a best-effort, idempotent system-mail item for each pending approval request. The item uses `mailKind: "approval"` and references its live `approvalRequestId`; `sendMessageOnce` keys it as `approval-mail:<approvalRequestId>`, so repeated deduped gate attempts do not spam the inbox and a mailbox failure cannot interrupt the safety pause.

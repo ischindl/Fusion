@@ -1,7 +1,10 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { sql } from "drizzle-orm";
 import { createSharedPgTaskStoreTestHarness, pgDescribe, type SharedPgTaskStoreHarness } from "../__test-utils__/pg-test-harness.js";
+import { CLAIM_MATRIX_FLOOR_MS, CLAIM_MATRIX_GRACE_MS } from "../__test-utils__/claim-liveness-matrix.js";
 import { withTaskWorkflowSerialization } from "../task-store/async/async-workflow-workitems.js";
+import { WORK_ITEM_CLAIM_READ_EXCLUSION_PREFIX } from "../task-store/work-item-claim-liveness.js";
+import type { WorkItemClaimLapseWindows, WorkflowWorkItemUpsertInput } from "../types.js";
 
 const pgTest = pgDescribe;
 
@@ -283,5 +286,114 @@ pgTest("FN-8592 conditional stranded Plan Review seed", () => {
     });
 
     await expect(store.seedStrandedPlanReviewContinuation(continuation(task.id, "repair"))).resolves.toMatchObject({ seeded: true });
+  });
+});
+
+/*
+FNXC:PostMergeRecovery 2026-11-29-08:20 (RUFU-465, code-review P1):
+RUFU-772's sixth clause has a second half the reconciler's own tests cannot reach: the post-merge reseed's
+actual store call is `seedWorkspaceCodeReviewContinuationIfIdle`, which partitions the SAME active set through
+the SAME claim read and RETIRES what it proves undefended, inside the transaction that installs its successor.
+The engine-side test can only assert the token this seam hands the generic idle seed — a unit test that names
+one retired row while the seed quietly retired five, or none, stays green there. Only the real store settles
+it, and only against the real unique active-continuation index, because the clause's whole claim is that the
+retired predecessor stops occupying the slot the successor needs.
+*/
+pgTest("RUFU-772 clause 6: the review seed disposes of an off-gate claim it proved undefended", () => {
+  const h: SharedPgTaskStoreHarness = createSharedPgTaskStoreTestHarness({ prefix: "fusion_conditional_seed" });
+  beforeAll(h.beforeAll);
+  afterAll(h.afterAll);
+  beforeEach(h.beforeEach);
+  afterEach(h.afterEach);
+
+  /** The seed's shipped windows (engine `post-merge-gate-reseed.ts`): a 90-minute floor and grace. */
+  function windowsAging(rowAgeMs: number): WorkItemClaimLapseWindows {
+    return {
+      now: new Date(Date.now() + rowAgeMs).toISOString(),
+      lapseGraceMs: CLAIM_MATRIX_GRACE_MS,
+      unattributedFloorMs: CLAIM_MATRIX_FLOOR_MS,
+    };
+  }
+
+  /** The wedge's shape: the run's merge-node continuation, still `running`, lease never written. */
+  function mergeOccupant(taskId: string, extra: Partial<WorkflowWorkItemUpsertInput> = {}): WorkflowWorkItemUpsertInput {
+    return {
+      runId: `${taskId}:continuation:merge`,
+      taskId,
+      nodeId: "merge",
+      kind: "task",
+      state: "running",
+      stableWorkflowRunId: `${taskId}:workflow`,
+      continuationSequence: 0,
+      waitReason: null,
+      sourceColumn: "in-review",
+      targetColumn: "in-review",
+      irHash: "ir-test",
+      ...extra,
+    };
+  }
+
+  /** The successor the reseed installs: the gate's own node, runnable, on the same stable run. */
+  function gateReseed(taskId: string): WorkflowWorkItemUpsertInput & { kind: "task" } {
+    return {
+      runId: `${taskId}:continuation:gate-reseed`,
+      taskId,
+      nodeId: "post-merge-verification",
+      kind: "task",
+      state: "runnable",
+      stableWorkflowRunId: `${taskId}:workflow`,
+      continuationSequence: 1,
+      waitReason: null,
+      sourceColumn: "in-review",
+      targetColumn: "in-review",
+      irHash: "ir-test",
+    };
+  }
+
+  it("retires the unclaimed occupant it dispossesses, tokened by its own read, and installs the successor", async () => {
+    const store = h.store();
+    const task = await store.createTask({ description: "post-merge gate occupant", column: "in-review" });
+    const occupant = await store.upsertWorkflowWorkItem(mergeOccupant(task.id));
+
+    const result = await store.seedWorkspaceCodeReviewContinuationIfIdle(
+      gateReseed(task.id),
+      { claimLiveness: windowsAging(CLAIM_MATRIX_FLOOR_MS + 60_000) },
+    );
+
+    expect(result).toMatchObject({ seeded: true, retiredUnclaimedCount: 1 });
+    const rows = await store.listWorkflowWorkItemsForTask(task.id);
+    // Failed, not deleted: the row stays forensically legible, and its lastError names WHICH read disposed of
+    // it — the reseed's own id, never the stall reconciler's, so two sweeps never share a cause string.
+    expect(rows.find((row) => row.id === occupant.id)).toMatchObject({
+      state: "failed",
+      lastError: `${WORK_ITEM_CLAIM_READ_EXCLUSION_PREFIX}seed-workspace-review-continuation`,
+    });
+    // The dispossession is what frees the single-active-continuation slot: a retired-but-still-active
+    // predecessor would leave the successor unserved and the gate unrecovered.
+    expect(rows.find((row) => row.id === result.workItemId)).toMatchObject({
+      nodeId: "post-merge-verification",
+      kind: "task",
+      state: "runnable",
+    });
+  });
+
+  it("refuses the same seed while that occupant's lease is still live, leaving the claim untouched", async () => {
+    const store = h.store();
+    const task = await store.createTask({ description: "live post-merge occupant", column: "in-review" });
+    const occupant = await store.upsertWorkflowWorkItem(mergeOccupant(task.id, {
+      leaseOwner: "reviewer-1",
+      leaseExpiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+    }));
+
+    await expect(store.seedWorkspaceCodeReviewContinuationIfIdle(
+      gateReseed(task.id),
+      { claimLiveness: windowsAging(CLAIM_MATRIX_FLOOR_MS + 60_000) },
+    )).resolves.toEqual({ seeded: false, reason: "active-continuation" });
+
+    const live = (await store.listWorkflowWorkItemsForTask(task.id)).find((row) => row.id === occupant.id);
+    expect(live).toMatchObject({ state: "running", leaseOwner: "reviewer-1" });
+    expect(live?.lastError ?? "").not.toContain(WORK_ITEM_CLAIM_READ_EXCLUSION_PREFIX);
+    // Nothing else was installed either: a refused seed performs no mutation.
+    expect(await store.listWorkflowWorkItemsForTask(task.id)).toHaveLength(1);
   });
 });

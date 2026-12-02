@@ -65,7 +65,7 @@ import { PRE_MERGE_STEPS_NOT_RUN_BLOCKER, loadWorkspaceConfig, type TaskMoveLane
   /* FNXC:SelfHealing 2026-09-10-23:14 (merge origin/main 2026-09-10): upstream's stall-deadlock
      repetition logic calls these two in-review-stall helpers; the union import carries them. */
   getLatestFailedPreMergeStepProgressAt, resolveInReviewStallDeadlockThreshold,
-  detectDependencyCycle, detectSelfDefeatingDependency, /* FNXC:ZeroCommitWorkspaceDelivery 2026-09-30-20:43 (RUFU-451): the partial-land sweep builds and reads its own park sentence through ONE core fact, so a wording change can never silently orphan the waiver that lets a zero-commit card reach `done`. */ evaluateNoCommitsNoOpFinalize, hasZeroCommitDeliveryAuthorization, isWorkspacePartialLandParkError, WORKSPACE_PARTIAL_LAND_UNRECOVERABLE_PREFIX, WORKSPACE_PARTIAL_LAND_EVIDENCE_UNAVAILABLE_PREFIX, evaluateCompletedPromotionFailureProvenance, evaluateSkipBypassTaint, evaluatePreMergeAdmissionDecision, getInReviewStalledSignal, getInReviewStallReason, getPrimaryPrInfo, getStalePausedReviewSignal, getStalePausedTodoSignal, getTaskHardMergeBlocker, getPostMergeFinalizeBlocker, getRequiredPostMergeEvidenceBlocker, getRequiredPostMergeEvidenceDecision, planConfirmedMergeChecklistReconciliation, getTaskMergeBlocker, resolvePreMergeGateForTask, /* FNXC:OrphanGateRowScope 2026-11-29-05:55 (RUFU-1071, code-review P2): the no-op finalize lane tolerates the not-run answer on purpose, so it consumes the classifier rather than matching the sentence. */ isPreMergeStepsNotRunRefusal,
+  detectDependencyCycle, detectSelfDefeatingDependency, /* FNXC:ZeroCommitWorkspaceDelivery 2026-09-30-20:43 (RUFU-451): the partial-land sweep builds and reads its own park sentence through ONE core fact, so a wording change can never silently orphan the waiver that lets a zero-commit card reach `done`. */ evaluateNoCommitsNoOpFinalize, hasZeroCommitDeliveryAuthorization, isWorkspacePartialLandParkError, WORKSPACE_PARTIAL_LAND_UNRECOVERABLE_PREFIX, WORKSPACE_PARTIAL_LAND_EVIDENCE_UNAVAILABLE_PREFIX, evaluateCompletedPromotionFailureProvenance, evaluateSkipBypassTaint, evaluatePreMergeAdmissionDecision, getInReviewStalledSignal, getInReviewStallReason, getPrimaryPrInfo, getStalePausedReviewSignal, getStalePausedTodoSignal, getTaskHardMergeBlocker, getPostMergeFinalizeBlocker, getRequiredPostMergeEvidenceBlocker, getRequiredPostMergeEvidenceDecision, /* FNXC:PostMergeRecovery 2026-12-02-02:10 (RUFU-465 Step 4): the report-only sweep counts its unreported gates over core's OWN per-gate requirement statuses, so it can never hold a second opinion about what the IR owes. */ getPostMergeEvidenceGateStatuses, planConfirmedMergeChecklistReconciliation, getTaskMergeBlocker, resolvePreMergeGateForTask, /* FNXC:OrphanGateRowScope 2026-11-29-05:55 (RUFU-1071, code-review P2): the no-op finalize lane tolerates the not-run answer on purpose, so it consumes the classifier rather than matching the sentence. */ isPreMergeStepsNotRunRefusal,
   /* FNXC:SelfHealing 2026-09-06-09:47 (merge origin/main dd808ed2c6): FN-295 collateral-archive restore helpers + stale-content predicate — the auto-merged sweep bodies call all three. */
   resolveCollateralArchivedReviewGate,
   COLLATERAL_ARCHIVED_REVIEW_GATE_DIAGNOSTIC,
@@ -417,6 +417,7 @@ import {
   type PostMergeGateReseedReason,
   type PostMergeGateReseedResult,
   isTerminalPostMergeReseedRefusal,
+  isPostMergeGateRecoveryDue,
 } from "./merge/post-merge-gate-reseed.js";
 import { resolvePostMergeEvidenceContract } from "./merge/post-merge-evidence-contract.js";
 /*
@@ -425,6 +426,24 @@ per recovery pass beside the evidence contract, so the blocker, the decision, an
 measurement rather than three.
 */
 import { resolvePostMergeProducerSurface } from "./merge/post-merge-producer-surface.js";
+/*
+FNXC:PostMergeRecovery 2026-12-02-02:06 (RUFU-465 Step 4): the report-only witness for a required post-merge
+ gate that never reported. The classifier, the ledger suppression, the age-bucketed key and the event name all
+ live in their own module so the sweep's thinness is checkable rather than asserted.
+
+FNXC:PostMergeRecovery 2026-12-02-06:30 (RUFU-465, code-review P1/P2): the classifier now consumes core's
+ decision instead of reading result rows itself, the claim age comes from the card's own landing facts, and the
+ count comes from one counting helper. Each of those was a place where this pass could hold a second opinion
+ about what the workflow owes; none of them is allowed to any more.
+*/
+import {
+  POST_MERGE_GATE_UNREPORTED_EVENT,
+  classifyUnreportedPostMergeGate,
+  countUnreportedPostMergeGates,
+  isPostMergeGatePassAlreadyQueued,
+  postMergeGateClaimAgeMs,
+  unreportedPostMergeGateKey,
+} from "./self-healing/unreported-post-merge-gate.js";
 import { cleanupLandedTaskWorktree, removeEmptyWorkspaceTaskDirectory } from "./merge/post-landing-worktree-cleanup.js";
 import { cleanupDeletedTaskWorktrees } from "./worktree/deleted-task-worktree-cleanup.js";
 import { AutoRecoveryDispatcher } from "./healing/auto-recovery.js";
@@ -4239,6 +4258,18 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       */
       { name: "reconcile-planning-admission-stall", fn: () => this.reconcilePlanningAdmissionStalls(startupSurfacing()).then(() => undefined) },
       /*
+      FNXC:PostMergeRecovery 2026-12-02-02:08 (RUFU-465 Step 4):
+      A landed review card whose required post-merge verification gate never reported is the shape every
+      acting recovery refuses: `isPostMergeGateRecoveryDue` says not-yet, RUFU-611's terminal branch returns
+      without dispatching, and the re-seed's four surfaces all stop at a card already marked `failed`. This
+      pass is the witness that makes the class countable. Registered at startup because a wedge survives an
+      engine restart unnoticed by definition — nothing is trying to fix it, so nothing ever re-announces it.
+      Report-only: it writes one audit row and no task field, so its position relative to the repairs is
+      indifferent, and it is placed AFTER them so a card a repair just re-seeded is not also counted as
+      waiting on this same pass.
+      */
+      { name: "reconcile-unreported-post-merge-gate", fn: () => this.reconcileUnreportedPostMergeGates().then(() => undefined) },
+      /*
       FNXC:AbandonedPlanningClaim 2026-11-06-04:18 (RUFU-470):
       An engine start is exactly when the previous run's abandoned planner turns become provably dead,
       and the shape needs this pass even on a live engine — RUFU-467 sat for hours without ever
@@ -5985,6 +6016,16 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           { name: "surface-in-review-stalled", fn: () => this.surfaceInReviewStalled(maintenanceSurfacing()) },
           { name: "surface-stale-paused-reviews", fn: () => this.surfaceStalePausedReviews(maintenanceSurfacing()) },
           { name: "surface-stale-paused-todos", fn: () => this.surfaceStalePausedTodos(maintenanceSurfacing()) },
+          /*
+          FNXC:PostMergeRecovery 2026-12-02-02:09 (RUFU-465 Step 4):
+          The other cadence of the same witness, registered beside the review-surfacing family because it
+          answers the same operator question for one class the surfacing family does not cover: a card whose
+          required post-merge gate is unreported AND whose acting recovery is not due. It is not merged with
+          `surface-in-review-stalls` — that family raises notifications and this pass notifies nobody — and it
+          is not merged with the planning-admission pass, which names planning stalls and writes a metadata
+          episode. Report-only, so a paused engine's own suppression is the only gate it obeys.
+          */
+          { name: "reconcile-unreported-post-merge-gate", fn: () => (maintenancePaused ? Promise.resolve(0) : this.reconcileUnreportedPostMergeGates()) },
           // RUFU-273: shares the family's cycle; self-gates its git probing on the churn cadence.
           { name: "reconcile-planning-admission-stall", fn: () => this.reconcilePlanningAdmissionStalls(maintenanceSurfacing()) },
           /*
@@ -27084,6 +27125,189 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
   The write is tolerant. A rejected `logEntry` must never change the outcome the caller returns — this line
   is a report about the decision, not a participant in it.
   */
+  /*
+  FNXC:PostMergeRecovery 2026-12-02-02:05 (RUFU-465 Step 4):
+  The reporting owner for a required post-merge gate that never reported. Registered in BOTH startup
+  recovery and maintenance batch 1, beside the other post-merge recovery passes, because the class it
+  counts has no other witness: the acting recoveries all stop at a card whose `status` is already `failed`
+  (the disposition RUFU-611's auto-replan arm writes), so without this pass such a card is neither repaired
+  nor counted — the "wedge nobody reports" the original report named.
+
+  It is REPORT-ONLY and that is a hard property, not a phase-1 shortcut. It writes no column, no status, no
+  pause, no stall field, no notification, and no cooldown state; it makes no `updateTask` call at all. A card
+  admitted here is left exactly as it was, because the recovery that acts on it already exists and may simply
+  not be due — what was missing was the ability to count what is waiting. `recoveryDue` is reported rather
+  than used as an admission filter so one query can answer "how many of these are due and unclaimed".
+  */
+  async reconcileUnreportedPostMergeGates(): Promise<number> {
+    const passKey = "reconcile-unreported-post-merge-gate";
+    try {
+      const reviewColumns = await resolveProjectColumnsForRoles(this.store, REVIEW_ROLES);
+      const contract = await resolvePostMergeEvidenceContract(this.store, { auditHost: this.store }).catch(() => undefined);
+      const tasks = await this.store.listTasks().catch(() => [] as Task[]);
+      const nowMs = Date.now();
+      let reported = 0;
+      /*
+       * Two observations the register prune at the end of the pass needs, and nothing else: which cards this
+       * pass looked at and found EXPLAINED, and which finding keys this pass actually re-saw. A key is only
+       * retired when its card was examined AND its finding was not re-observed, so an unread card can never
+       * erase its own record.
+       */
+      const resolvedTaskIds = new Set<string>();
+      const observedKeys = new Set<string>();
+
+      for (const task of tasks) {
+        if (!reviewColumns.has(task.column)) continue;
+        // A terminal-until-human park is an operator-authored explanation; this pass adds no second opinion.
+        if (isTaskParkedAgainstRediscovery(task)) continue;
+        /*
+         * FNXC:PostMergeRecovery 2026-12-02-06:30 (RUFU-465, code-review P0): ADMISSION REQUIRES A LANDING.
+         * "Post-merge gate unreported" is a claim about a delivery, and an unmerged card has not made one. The
+         * sibling post-merge consumers all establish the landing first (`mergeConfirmed` at the reconcile arm,
+         * the finalize arm, and the blocker readers), and the gate statuses this sweep reports are only ever
+         * read as a merge blocker, so admitting a card with no confirmed landing writes a row about a card
+         * whose gate still has its ordinary pre-merge owners and whose merge has not happened. It also costs
+         * real work: `resolvePostMergeProducerSurface` below is the probe that forks `git show-ref` and
+         * `git merge-base` per card, so a board of ordinary in-review cards became a git probe each, every
+         * maintenance tick. Landing evidence is therefore both the semantic gate and the git-storm bound.
+         */
+        if (task.mergeDetails?.mergeConfirmed !== true) continue;
+        /*
+         * Deliberately NO `status` filter. A `failed` card is the population this sweep exists to see — every
+         * acting owner already refuses it, which is the whole reason the class had no witness. Excluding one
+         * status is how an ownerless class survives its own fix.
+         */
+        try {
+          const producerSurface = await resolvePostMergeProducerSurface(this.store, task).catch(() => undefined);
+          const decision = await getRequiredPostMergeEvidenceDecision(this.store, task, contract, producerSurface);
+          if (decision.outcome === "finalizable") {
+            // Nothing is owed here: any key this card ever held is stale by the merge door's own reading.
+            resolvedTaskIds.add(task.id);
+            continue;
+          }
+
+          /*
+           * The finding is a reading of core's decision, never of the rows this sweep can see: `resumable` is
+           * the zero-record or refused-to-run absence and `blocked:pending` the dispatch that never answered.
+           * A `failed`/`REVISE`, an unwaived `skipped`, or a negative verdict is an ANSWER and belongs to the
+           * lane that owns answers, so no row is written for it here.
+           */
+          const finding = classifyUnreportedPostMergeGate(
+            decision,
+            task.workflowStepResults ?? [],
+            nowMs,
+            postMergeGateClaimAgeMs(task, nowMs),
+          );
+          // A satisfied gate, an operator waiver, or a gate that already reported is not a gap.
+          if (!finding) {
+            resolvedTaskIds.add(task.id);
+            continue;
+          }
+          // The key is computed before any suppression so a suppressed wedge still counts as OBSERVED.
+          const dedupeKey = unreportedPostMergeGateKey(task.id, finding);
+          observedKeys.add(dedupeKey);
+
+          /*
+           * The ledger is a SUPPRESSION, never an admission: a runnable, unclaimed successor for this gate
+           * means a pass is already queued. An unreadable ledger suppresses nothing — silencing the only
+           * record of a wedge whenever the read itself failed would report a healthy board exactly when the
+           * board became unreadable.
+           */
+          let ledger: Array<{ nodeId: string; state: string; leaseOwner?: string | null }> = [];
+          let ledgerReadable = false;
+          try {
+            const reader = this.store as Partial<TaskStore>;
+            if (typeof reader.listWorkflowWorkItemsForTask === "function") {
+              ledger = (await reader.listWorkflowWorkItemsForTask(task.id)) as typeof ledger;
+              ledgerReadable = true;
+            }
+          } catch {
+            ledgerReadable = false;
+          }
+          if (isPostMergeGatePassAlreadyQueued(finding.gateId, ledger, ledgerReadable)) continue;
+
+          // One row per additional window of waiting for this exact finding — see the key's doc.
+          if (this.unreportedPostMergeGateReported.has(dedupeKey)) continue;
+          this.unreportedPostMergeGateReported.add(dedupeKey);
+
+          let recoveryDue: "due" | "not-due" | "unknown" = "unknown";
+          try {
+            recoveryDue = isPostMergeGateRecoveryDue(task, decision) ? "due" : "not-due";
+          } catch {
+            recoveryDue = "unknown";
+          }
+
+          /*
+           * The count is measured over the SAME requirement authority the decision consulted — the per-gate
+           * statuses core derives from the resolved IR — rather than counted off the rows this sweep can see.
+           * Counting rows would silently include a gate the IR does not require and exclude a required gate
+           * whose row was never written, which is the reading that reports a healthy board for a card that
+           * never ran its verification at all.
+           */
+          let unreportedGateCount = 1;
+          try {
+            const ir = await resolveWorkflowIrForTask(this.store, task.id);
+            const statuses = getPostMergeEvidenceGateStatuses(task, ir, contract, producerSurface);
+            unreportedGateCount = Math.max(1, countUnreportedPostMergeGates(statuses, task.workflowStepResults ?? []));
+          } catch {
+            unreportedGateCount = 1;
+          }
+
+          await emitBoundedRunAudit(this.store, {
+            taskId: task.id,
+            agentId: "self-healing",
+            runId: generateSyntheticRunId(passKey, task.id),
+            domain: "database",
+            mutationType: POST_MERGE_GATE_UNREPORTED_EVENT,
+            target: task.id,
+            metadata: {
+              taskId: task.id,
+              column: task.column,
+              workflowStepId: finding.gateId,
+              state: finding.state,
+              taskStatus: task.status ?? "none",
+              ageMs: finding.ageMs,
+              recoveryDue,
+              unreportedGateCount,
+            },
+          }, { log });
+          reported += 1;
+        } catch {
+          // One unreadable card must not cancel the rest of the batch, and a report-only pass earns no park.
+          continue;
+        }
+      }
+      /*
+       * FNXC:PostMergeRecovery 2026-12-02-06:30 (RUFU-465, code-review P2): the register is PRUNED, not just
+       * added to. A key survives only if a pass re-observed that exact finding, so a card whose gate finally
+       * reports stops holding a key that would otherwise suppress its own regression forever — the shape where
+       * a card is named, has its `workflowStepResults` wiped by a reopen move, and can never be named again in
+       * this process. Keys of cards this pass never examined (a different lane, a new park) are left standing:
+       * an unread card is not evidence that the wedge resolved.
+       */
+      for (const key of this.unreportedPostMergeGateReported) {
+        const owner = key.slice(0, key.indexOf(":"));
+        if (resolvedTaskIds.has(owner) && !observedKeys.has(key)) this.unreportedPostMergeGateReported.delete(key);
+      }
+      return reported;
+    } catch (error) {
+      log.warn(`reconcileUnreportedPostMergeGates: failed — ${(error as Error)?.message ?? error}`);
+      return 0;
+    }
+  }
+
+  /**
+   * Process-local dedupe register for the report-only post-merge sweep.
+   *
+   * Keys carry the finding's age bucket, so a wedge produces one row per additional window of waiting. The set
+   * is PRUNED at the end of every pass rather than only added to: a key survives while a pass keeps re-observing
+   * that exact finding on a card it examined, and is dropped the moment the card's debt is gone. An add-only set
+   * would make a card permanently mute after its first record — a gate that reported, had its rows wiped by a
+   * reopen, and went unreported again inside one process could never be named a second time. Bounded per card
+   * without a cooldown store because the durable record is the audit row itself, not this set.
+   */
+  private readonly unreportedPostMergeGateReported = new Set<string>();
+
   private async logMergeConfirmedReconcileRefusal(
     task: Task,
     source: "self-healing" | "manual",

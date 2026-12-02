@@ -15,7 +15,14 @@ This lane must repair that WITHOUT three failure modes, and each has its own tes
   stops a gate that dies identically from burning model budget until the operator arrives.
 */
 import { describe, expect, it, vi } from "vitest";
-import { IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON, type PostMergeProducerSurfaceObservation, type Task, type TaskStore } from "@fusion/core";
+import {
+  IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON,
+  WORK_ITEM_CLAIM_READ_EXCLUSION_PREFIX,
+  isWorkItemClaimProvenNonLive,
+  type PostMergeProducerSurfaceObservation,
+  type Task,
+  type TaskStore,
+} from "@fusion/core";
 
 import {
   MAX_POST_MERGE_GATE_RESEED_ATTEMPTS,
@@ -25,6 +32,8 @@ import {
   postMergeGateReseedLogMarker,
   resumeMissingPostMergeGate,
 } from "../merge/post-merge-gate-reseed.js";
+import { workItemClaimOccupancyWindows } from "../workflows/claim-liveness.js";
+import { leaseAwareClaimOccupancy } from "./claim-occupancy-test-helpers.js";
 
 const GATE_ID = "post-merge-verification";
 
@@ -483,6 +492,263 @@ describe("resumeMissingPostMergeGate stale continuation reclaim", () => {
 
     expect(result.reason).toBe("active-continuation");
     expect(transitions).toEqual([]);
+  });
+});
+
+/*
+FNXC:PostMergeRecovery 2026-12-02-01:35 (RUFU-465 Branch A pin):
+The original wedge was reported on 2026-10-01 as a landed card refused every reseed because its OWN
+still-`running` `merge`-node continuation answered the idle check as an active occupant. Two authorities
+shipped after that measurement, and Step 0 measured which one actually owns the shape:
+  - RUFU-610's `findStaleRunningGateContinuations` does NOT. Its guard requires EVERY active task row to
+    sit on the gate's own node, so an off-gate occupant makes it answer `[]` on purpose (pinned above by
+    "refuses the pass when any active row belongs to a different node", which this change leaves alone).
+  - RUFU-1222 clause 6 DOES. The seam already hands the idle seed `{ claimLiveness: workItemClaimOccupancyWindows() }`,
+    and the seed's idle check partitions `kind:'task'` rows through `isWorkItemClaimProvenNonLive` — a
+    `running` row whose lease nobody is defending, judged at a 90-minute own-clock floor, is excluded from
+    the block list and retired to `failed` inside the seed's own transaction and advisory lock. That floor
+    is STRICTER than RUFU-610's two hours, so it clears the reported row.
+So no new mechanism was authored: a `retirePredecessorId` option over this path would duplicate shipped
+machinery. What was missing was any TEST — the off-gate post-merge shape had none, and the fake seed stub
+above hands back a canned answer, so it could not show which rows the real primitive refuses on. The stub
+below therefore delegates the decision to the shipped predicate, which is what makes these cases non-vacuous:
+widen the exclusion and they go red, narrow it and the symptom case goes red.
+
+The residual refusals are as much of this pin as the seeded case. Each names a claim that could still be
+defending itself, and a fix that swallowed them would be the "widen the idle check to ignore running"
+failure mode the original description forbids.
+*/
+const CLAIM_FLOOR_AGO = new Date(
+  Date.now() - 150 * 60_000,
+).toISOString();
+
+function offGateContinuation(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "wi-merge-running",
+    kind: "task",
+    // Deliberately NOT the gate's node: this is the run's own merge continuation, the row the wedge named.
+    nodeId: "merge-attempt",
+    state: "running",
+    leaseOwner: "merge-dispatch",
+    leaseExpiresAt: null,
+    runId: "RUFU-306:builtin:coding:merge",
+    updatedAt: CLAIM_FLOOR_AGO,
+    createdAt: CLAIM_FLOOR_AGO,
+    ...overrides,
+  };
+}
+
+/**
+ * A seed stub that decides like the shipped core primitive instead of like a fixture.
+ *
+ * `seedWorkspaceCodeReviewContinuationIfIdle` is PostgreSQL-only (a real unique index defines "one active
+ * continuation"), so its own acceptance lives in the pg lane. What is provable here is the seam's half:
+ * that it asks the lease question, and that it maps each partition the predicate produces onto the one
+ * outcome word it owns. The decision itself is the shipped `isWorkItemClaimProvenNonLive`, imported and
+ * never restated, and the windows are the ones the seam passed in, so a dropped second argument makes
+ * every row occupy and the symptom case fails instead of quietly passing.
+ */
+function clauseSixSeedStub(
+  rows: Array<Record<string, unknown>>,
+  recorded: {
+    seedArgs: Array<[Record<string, unknown>, unknown]>;
+    retired: Array<{ id: string; state: string; patch: Record<string, unknown> }>;
+  },
+) {
+  return async (input: Record<string, unknown>, options?: unknown) => {
+    recorded.seedArgs.push([input, options]);
+    const windows = (options as { claimLiveness?: Parameters<typeof isWorkItemClaimProvenNonLive>[1] }).claimLiveness;
+    const unclaimed = rows.filter((row) => row.kind === "task"
+      && isWorkItemClaimProvenNonLive(row as never, windows));
+    // The shipped order, mirrored: a blocking row returns BEFORE any retirement, so a refused seed mutates
+    // nothing. Getting this ordering wrong is what would let a refusal retire a row it never wrote.
+    if (rows.length - unclaimed.length > 0) return { seeded: false as const, reason: "active-continuation" as const };
+    for (const row of unclaimed) {
+      recorded.retired.push({
+        id: row.id as string,
+        state: "failed",
+        patch: {
+          leaseOwner: null,
+          leaseExpiresAt: null,
+          lastError: `${WORK_ITEM_CLAIM_READ_EXCLUSION_PREFIX}seed-workspace-review-continuation`,
+        },
+      });
+    }
+    return { seeded: true as const, workItemId: "wi-successor", retiredUnclaimedCount: unclaimed.length };
+  };
+}
+
+describe("resumeMissingPostMergeGate against clause 6's claim read (RUFU-465)", () => {
+  function harness(rows: Array<Record<string, unknown>>) {
+    const { store, calls } = fakeStore();
+    const recorded = {
+      seedArgs: [] as Array<[Record<string, unknown>, unknown]>,
+      retired: [] as Array<{ id: string; state: string; patch: Record<string, unknown> }>,
+      reclaimed: [] as string[],
+    };
+    Object.assign(store, {
+      listWorkflowWorkItemsForTask: async () => rows,
+      transitionWorkflowWorkItem: async (id: string) => { recorded.reclaimed.push(id); return { id }; },
+      seedWorkspaceCodeReviewContinuationIfIdle: clauseSixSeedStub(rows, recorded),
+    });
+    return { store, calls, recorded };
+  }
+
+  it("seeds past the run's own dead merge continuation and retires exactly that row", async () => {
+    const { store, calls, recorded } = harness([offGateContinuation()]);
+
+    const result = await resumeMissingPostMergeGate(store, task(), { source: "self-healing", contract: undefined });
+
+    expect(result).toMatchObject({ outcome: "seeded", reason: "seeded", workflowStepId: GATE_ID });
+    // The dead predecessor is terminal, so the unique active-continuation index is free for the successor.
+    expect(recorded.retired).toHaveLength(1);
+    expect(recorded.retired[0]).toMatchObject({ id: "wi-merge-running", state: "failed" });
+    // The retired row carries the CLAIM-READ exclusion token and not the reconciler's verdict token: an
+    // excluded claim is permission to stop waiting, never a delivery proof.
+    expect(recorded.retired[0]!.patch.lastError).toMatch(new RegExp(`^${WORK_ITEM_CLAIM_READ_EXCLUSION_PREFIX}`));
+    expect(recorded.retired[0]!.patch.lastError).not.toMatch(/^claim-reconciled:/);
+    // The lease question was asked with the engine-owned windows, never a lease-blind read.
+    expect(recorded.seedArgs).toHaveLength(1);
+    expect(recorded.seedArgs[0]![1]).toEqual(leaseAwareClaimOccupancy);
+    // The successor names the gate and the column the card stands in.
+    expect(recorded.seedArgs[0]![0]).toMatchObject({ nodeId: GATE_ID, kind: "task", state: "runnable", sourceColumn: "in-review", targetColumn: "in-review" });
+    // One marker, and no reclaim line: RUFU-610's authority never owns an off-gate row.
+    expect(calls.logged.filter((line) => line.startsWith(postMergeGateReseedLogMarker(GATE_ID)))).toHaveLength(1);
+    expect(calls.logged.some((line) => line.includes(STALE_CONTINUATION_RECLAIM_LOG_MARKER))).toBe(false);
+    expect(recorded.reclaimed).toEqual([]);
+  });
+
+  it("charges no reseed attempt for a retirement, because a retirement is not a dispatch", async () => {
+    const { store, calls, recorded } = harness([offGateContinuation()]);
+
+    const result = await resumeMissingPostMergeGate(store, task(), { source: "auto-merge", contract: undefined });
+
+    expect(result.priorAttemptCount).toBe(0);
+    expect(recorded.retired).toHaveLength(1);
+    // The budget counts only this seam's own counted markers and its own unreported dispatches; the retired
+    // row carries neither, so a second pass still sees a debt of one, not of two.
+    expect(calls.logged.filter((line) => line.startsWith(postMergeGateReseedLogMarker(GATE_ID)))).toHaveLength(1);
+    const audit = calls.audits.find((event) => event.mutationType === "task:merge-unrun-post-merge-gate-reseeded");
+    expect(audit?.metadata).toMatchObject({ attempt: 1, maxAttempts: MAX_POST_MERGE_GATE_RESEED_ATTEMPTS, outcome: "seeded" });
+  });
+
+  it.each([
+    ["a running row still inside the floor", () => offGateContinuation({ updatedAt: new Date(Date.now() - 60_000).toISOString() })],
+    ["a row whose lease is still live", () => offGateContinuation({ leaseExpiresAt: new Date(Date.now() + 60_000).toISOString() })],
+    ["a held row, which clause 6 never judges", () => offGateContinuation({ state: "held" })],
+    ["a retrying row, which clause 6 never judges", () => offGateContinuation({ state: "retrying" })],
+    ["a non-task kind, which clause 6 never proves dead", () => offGateContinuation({ kind: "workflow-step" })],
+  ] as Array<[string, () => Record<string, unknown>]>)(
+    "still refuses for %s and replaces nothing", async (_label, makeRow) => {
+      const { store, calls, recorded } = harness([makeRow()]);
+
+      const result = await resumeMissingPostMergeGate(store, task(), { source: "self-healing", contract: undefined });
+
+      expect(result).toMatchObject({ outcome: "not-seeded", reason: "active-continuation" });
+      expect(recorded.retired).toEqual([]);
+      expect(recorded.reclaimed).toEqual([]);
+      expect(calls.logged).toHaveLength(0);
+      expect(calls.audits).toHaveLength(0);
+    },
+  );
+
+  it("refuses a mixed population without retiring anything, keeping the live on-gate reviewer", async () => {
+    // RUFU-610 refuses a mixed population on purpose. Clause 6 classifies the off-gate row as unclaimed, but
+    // the seed retires ONLY on the arm it is about to write: a withheld seed must mutate nothing, so the
+    // dead row survives this pass and the live reviewer is untouched. Retirement is never a side effect of a
+    // refusal — that ordering is the same one `retirePredecessorId` was moved to for planning.
+    const { store, recorded } = harness([
+      offGateContinuation({ id: "wi-gate-live", nodeId: GATE_ID, leaseExpiresAt: new Date(Date.now() + 60_000).toISOString() }),
+      offGateContinuation(),
+    ]);
+
+    const result = await resumeMissingPostMergeGate(store, task(), { source: "self-healing", contract: undefined });
+
+    expect(result.reason).toBe("active-continuation");
+    expect(recorded.retired).toEqual([]);
+    expect(recorded.reclaimed).toEqual([]);
+  });
+
+  it("asks the lease question with the windows the engine owns, never a copy", async () => {
+    const { store, recorded } = harness([]);
+
+    await resumeMissingPostMergeGate(store, task(), { source: "self-healing", contract: undefined });
+
+    const windows = (recorded.seedArgs[0]![1] as { claimLiveness: ReturnType<typeof workItemClaimOccupancyWindows> }).claimLiveness;
+    expect(windows.unattributedFloorMs).toBe(workItemClaimOccupancyWindows().unattributedFloorMs);
+    expect(windows.lapseGraceMs).toBe(workItemClaimOccupancyWindows().lapseGraceMs);
+    expect(Number.isFinite(Date.parse(windows.now))).toBe(true);
+  });
+});
+
+/*
+FNXC:PostMergeRecovery 2026-12-02-02:05 (RUFU-465 Step 3):
+A successful seed is only recovered work if every surface that waits on it can SAY so. The reporting word
+for a post-merge seed is `resumed`, and it is produced in exactly one place
+(`reconcileLandedReviewTask` maps this seam's `outcome:"seeded"` onto it); the CLI and the dashboard each
+read that word off the result. What was untested was the whole reporting chain from this seam outward: the
+seam's own result had coverage, the reconcile arm had coverage, and nothing connected them, so a rename on
+either side of that single mapping would have made `fn task reconcile` report a real recovery as a refusal
+while the engine kept working. Each of the four surfaces the description names is pinned below — CLI
+reconciliation and the manual merge lane both enter through `manual-reconcile`, which is why that one source
+carries two cases.
+
+The guard rails matter as much as the happy word: a deferral must stay a deferral (the not-idle refusal
+names a live lease and spends nothing), and a successful seed must not ALSO look terminal — no column move,
+no hand-off, no blocked park, because a card whose gate has just been re-seeded is waiting for work, not
+waiting for an operator.
+*/
+describe("resumeMissingPostMergeGate reports one word to every surface that waits on it (RUFU-465)", () => {
+  function reportingHarness(rows: Array<Record<string, unknown>> = []) {
+    const { store, calls } = fakeStore();
+    const handoff = vi.fn(async () => {
+      throw new Error("a successful post-merge seed must not hand the card off to review");
+    });
+    const moveTask = vi.fn(async () => {
+      throw new Error("a successful post-merge seed must not move the card");
+    });
+    Object.assign(store, {
+      listWorkflowWorkItemsForTask: async () => rows,
+      handoffTaskToReview: handoff,
+      moveTask,
+    });
+    return { store, calls, handoff, moveTask };
+  }
+
+  it.each([["self-healing"], ["auto-merge"], ["manual-reconcile"]])(
+    "reports `seeded` for the %s surface, and only that",
+    async (source) => {
+      const { store, calls, handoff, moveTask } = reportingHarness();
+
+      const result = await resumeMissingPostMergeGate(store, task(), { source, contract: undefined });
+
+      expect(result.outcome).toBe("seeded");
+      // `seeded` is the seam's word; `resumed` is the word the surfaces build on. Nothing else is emitted.
+      expect(calls.audits.map((event) => event.mutationType)).toEqual([
+        "task:merge-unrun-post-merge-gate-reseeded",
+      ]);
+      expect(calls.audits[0]!.metadata).toMatchObject({ outcome: "seeded" });
+      // No false terminal handoff after a successful seed.
+      expect(handoff).not.toHaveBeenCalled();
+      expect(moveTask).not.toHaveBeenCalled();
+      expect(calls.logged.some((line) => /blocked|terminal|exhausted/i.test(line))).toBe(false);
+    },
+  );
+
+  it("keeps an active-lease deferral a deferral: non-terminal, unaudited, and the one refusal a surface must word as 'not idle'", async () => {
+    const { store, calls } = fakeStore();
+    Object.assign(store, {
+      seedWorkspaceCodeReviewContinuationIfIdle: async () => ({ seeded: false as const, reason: "active-continuation" as const }),
+    });
+
+    const result = await resumeMissingPostMergeGate(store, task(), { source: "manual-reconcile", contract: undefined });
+
+    expect(result).toMatchObject({ outcome: "not-seeded", reason: "active-continuation" });
+    // A live lease is not a spent budget; the reconcile arm words it as upstream's not-idle sentence, and
+    // a pass that seeded nothing records no reseed audit.
+    expect(isTerminalPostMergeReseedRefusal(result.reason)).toBe(false);
+    expect(calls.audits).toHaveLength(0);
+    expect(calls.logged).toHaveLength(0);
   });
 });
 

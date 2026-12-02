@@ -486,6 +486,71 @@ describe("FN-9175 non-executor audit sink health", () => {
     });
   });
 
+  describe("self-healing.ts unreported post-merge gate sweep", () => {
+    /*
+    FNXC:PostMergeRecovery 2026-12-02-02:15 (RUFU-465 Step 4):
+    FN-9175's matrix for the report-only sweep. A card admitted here is admitted BECAUSE no acting owner will
+    touch it, so the pass runs unconditionally at every engine start and maintenance tick — a sink that stalls
+    would otherwise stall the whole maintenance batch, and a sink that rejects would surface as a sweep
+    failure the card cannot repair. The assertion is the sweep's own contract: one row reported, and no
+    task-row write under any hostile sink.
+
+    FNXC:PostMergeRecovery 2026-12-02-11:20 (RUFU-465 code-review P1, fixture owns the widened rule):
+    The card is LANDED and its gate holds NO ROW. An earlier shape of this fixture carried a `failed`/`REVISE`
+    row, which the sweep used to report; the finding set is now narrowed to the two states no other lane
+    answers (`missing`, `pending`), so this fixture states the surviving subject instead of the retired one.
+    A `REVISE` row here would now prove only that the sink matrix had gone vacuous.
+    */
+    const gateTask = () => ({
+      id: "RUFU-465", description: "x", column: "in-review", status: "failed",
+      branch: "fusion/rufu-465", dependencies: [], steps: [], currentStep: 0, log: [],
+      mergeDetails: { mergeConfirmed: true, commitSha: "abc1234", baseBranch: "main", mergedAt: new Date(Date.now() - 3 * 60 * 60_000).toISOString() },
+      enabledWorkflowSteps: ["post-merge-verification"],
+      // The wedge this sweep exists to see: the required post-merge gate wrote nothing at all.
+      workflowStepResults: [],
+      createdAt: "2026-01-01T00:00:00Z", updatedAt: new Date().toISOString(),
+    });
+
+    it.each(hostileModes)("reports exactly one wedge with a %s audit sink", async (mode) => {
+      const sink = sinkFor(mode);
+      const task = gateTask();
+      const updateTask = vi.fn(async () => task);
+      const store = {
+        ...sink.host,
+        listTasks: vi.fn(async () => [task]),
+        getTask: vi.fn(async () => task),
+        getSettings: vi.fn(async () => ({ globalPause: false, enginePaused: false })),
+        updateTask,
+        listWorkflowWorkItemsForTask: vi.fn(async () => []),
+        getTaskWorkflowSelection: vi.fn(() => ({ workflowId: "builtin:coding", stepIds: ["post-merge-verification"] })),
+        getWorkflowDefinition: vi.fn(async () => ({
+          ir: {
+            nodes: [
+              { id: "code-review", type: "prompt", column: "in-review" },
+              { id: "merge", type: "merge", column: "in-review" },
+              { id: "post-merge-verification", type: "prompt", column: "in-review" },
+            ],
+            edges: [{ from: "merge", to: "post-merge-verification" }],
+          },
+        })),
+        /*
+        FNXC:WorkflowIrEpoch 2026-12-02-04:35 (RUFU-465 Step 7, merge-fixture store surface):
+        Same seam the sibling merge case above already carries: `batchWorkflowIrCache()` calls
+        `store.workflowDefinitionEpoch()` EAGERLY, so without it the sweep dies inside its own catch and this
+        matrix would report a hostile sink as the cause of a missing row. The count this sweep claims is derived
+        over the resolved IR, so the read must be answerable rather than swallowed.
+        */
+        workflowDefinitionEpoch: vi.fn(() => 0),
+        workflowSelectionEpoch: vi.fn(() => 0),
+        on: vi.fn(), off: vi.fn(),
+      };
+      const manager = new SelfHealingManager(store as never, { rootDir: "/tmp/fn-9175" });
+      await expect(settleBounded(sink, () => manager.reconcileUnreportedPostMergeGates())).resolves.toBe(1);
+      expect(updateTask).not.toHaveBeenCalled();
+      manager.stop();
+    });
+  });
+
   describe("scheduler.ts dispatch entry point", () => {
     it.each(hostileModes)("completes the owning-node handoff with a %s audit sink", async (mode) => {
       const sink = sinkFor(mode);
