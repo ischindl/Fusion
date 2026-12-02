@@ -119,13 +119,22 @@ export function createPlanningBoardTools(store: TaskStore): ToolDefinition[] {
   /**
    * FNXC:AgentTooling 2026-06-27-00:00:
    * Planning-board interviews must expose the task detail read tool as canonical `fn_task_show`, matching prompt text and the FN-7118 shared read-tool factory so every agent surface learns one model-visible show-tool name.
+   *
+   * FNXC:GateEvidenceRead 2026-12-01-19:40 (RUFU-606):
+   * The planning board is where an interview decides whether the idea it is being told about already exists,
+   * and it could not see that a candidate's gates were already passed or that its merge was confirmed. The
+   * canonical bounded gate/merge evidence block is rendered before the PROMPT.md body for the same reason on
+   * every surface: a card with a very large spec is the one card whose tail a reader never reaches, and gate
+   * state is exactly what the reader needed. The block comes from `@fusion/core` so this bespoke lane cannot
+   * word the facts differently from the other four.
    */
   const taskShow: ToolDefinition = {
     name: "fn_task_show",
     label: "Get Task",
     description:
-      "Get full details of a specific task including its PROMPT.md content. " +
+      "Get full details of a specific task including its PROMPT.md content and a canonical bounded block of gate and merge evidence (gate statuses, verdicts, an operator waiver, an automatic remediation archive, a retired planning episode marked as not current evidence, an enabled gate with zero result rows, and mergedAt/mergeConfirmed/commitSha). " +
       "Use to verify duplicates and to read dependency task specs before writing a new PROMPT.md. " +
+      "Read the evidence block here rather than relying on another agent's account of what a gate said. " +
       "Pass commentIds to read the body of comment or steering comments by id.",
     parameters: taskGetParams,
     execute: async (_callId: string, params: { id: string; commentIds?: string[] }) => {
@@ -134,6 +143,7 @@ export function createPlanningBoardTools(store: TaskStore): ToolDefinition[] {
         const parts = [
           `ID: ${task.id}`,
           `Column: ${task.column}`,
+          fusionCore.renderTaskGateEvidenceSection(task),
           `Description: ${task.description}`,
           task.dependencies.length ? `Dependencies: ${task.dependencies.join(", ")}` : null,
           "",

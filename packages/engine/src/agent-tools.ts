@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import * as fusionCore from "@fusion/core";
 import type { Agent, AgentState, AgentCapability, AgentUpdateInput, AgentLogEntry, Artifact, ArtifactCreateInput, ArtifactWithTask, Task, TaskDocument, TaskDocumentCreateInput, TaskStore, RunMutationContext, MessageStore, Message, SourceType, Settings, ResearchRun, ResearchRunStatus, TaskCreateInput, ReflectionStore, ApprovalRequestStore, ProjectSettings, ChatStore, WorkflowSettingDefinition, GoalStatus, WorkflowIrNode, IdeationCandidate, MissionWithHierarchy, DbTransaction } from "@fusion/core";
-import { listTraits, isBuiltinWorkflowId, isTaskNotFoundError, renderTaskCommentSection, AgentStore, validateColumnAgentBindings, ColumnAgentBindingError, stripApprovalBypassFlags, WorkflowSettingRejectionError, resolveEffectiveSettingsById, resolveWorkflowIrById, findOrphanedSettingValues, BUILTIN_WORKFLOW_SETTINGS, MAX_TASK_LIST_TEXT_CHARS, TASK_BOARD_READ_CAVEAT, formatCurrentTaskLine, normalizeWorkflowIcon, parseWorkflowIr, WorkflowIrError, assertColumnTraitsValid, ColumnTraitValidationError, formatAgentTimestamp, formatAgentDiagnosticLines, withAgentPendingApprovalCounts, isArchiveMemoryFileName } from "@fusion/core";
+import { listTraits, isBuiltinWorkflowId, isTaskNotFoundError, renderTaskCommentSection, renderTaskGateEvidenceSection, AgentStore, validateColumnAgentBindings, ColumnAgentBindingError, stripApprovalBypassFlags, WorkflowSettingRejectionError, resolveEffectiveSettingsById, resolveWorkflowIrById, findOrphanedSettingValues, BUILTIN_WORKFLOW_SETTINGS, MAX_TASK_LIST_TEXT_CHARS, TASK_BOARD_READ_CAVEAT, formatCurrentTaskLine, normalizeWorkflowIcon, parseWorkflowIr, WorkflowIrError, assertColumnTraitsValid, ColumnTraitValidationError, formatAgentTimestamp, formatAgentDiagnosticLines, withAgentPendingApprovalCounts, isArchiveMemoryFileName } from "@fusion/core";
 import type { AgentApprovalCountStore } from "@fusion/core";
 import { promoteHeldTask } from "./execution/hold-release.js";
 /*
@@ -2409,7 +2409,17 @@ export function createTaskShowTool(store: TaskStore): ToolDefinition {
   return {
     name: "fn_task_show",
     label: "Show Task",
-    description: "Show full details for a task including its PROMPT.md content.",
+    /*
+    FNXC:GateEvidenceRead 2026-12-01-19:40 (RUFU-606):
+    The description names the gate/merge evidence block because a lane that does not know the block exists
+    asks another agent for gate state and writes the answer onto the card as fact (measured twice on the
+    RUFU-326 lane). It deliberately does not spell the bypass audit tokens: the block emits those only on a
+    gate row that was actually bypassed, and a description that contains them would make a naive text
+    search of this tool's own output report a waiver that does not exist.
+    */
+    description:
+      "Show full details for a task including its PROMPT.md content, plus a canonical bounded block of gate and merge evidence (each enabled gate's status, verdict and completion time, an operator waiver, an automatic remediation archive, a retired planning episode marked as not current evidence, an enabled gate with zero result rows, and mergedAt/mergeConfirmed/commitSha). " +
+      "Read that block instead of asking another agent what a gate said.",
     parameters: taskShowParams,
     execute: async (_id: string, params: Static<typeof taskShowParams>) => {
       /*
@@ -2439,13 +2449,22 @@ export function createTaskShowTool(store: TaskStore): ToolDefinition {
       dropped — the silent drop is what let a wake advertise a body nobody could fetch.
       */
       const commentSection = renderTaskCommentSection(task, params.commentIds);
+      /*
+      FNXC:GateEvidenceRead 2026-12-01-19:40 (RUFU-606):
+      The evidence block is placed BEFORE the PROMPT.md body on purpose. `trimSemanticToolRead` tail-cuts at
+      SEMANTIC_TOOL_READ_MAX_CHARS, so on a card whose spec alone exceeds that budget a block rendered after
+      the prompt would be cut off — reproducing the exact defect this card reports (a 105 KiB card whose
+      gate rows no available read could reach). The card's own spec keeps its priority; the block is small
+      and hard-capped, so it costs the prompt almost nothing.
+      */
       const parts = [
         `ID: ${task.id}`,
         task.title ? `Title: ${task.title}` : null,
         `Column: ${task.column}`,
         `Status: ${task.status ?? task.column}`,
-        `Description: ${task.description || "(no description)"}`,
         task.dependencies.length ? `Dependencies: ${task.dependencies.join(", ")}` : null,
+        renderTaskGateEvidenceSection(task),
+        `Description: ${task.description || "(no description)"}`,
         Array.isArray(task.steps) && task.steps.length
           ? `Steps:\n${task.steps.map((step, index) => `  ${index}. ${step.name} — ${step.status}`).join("\n")}`
           : null,

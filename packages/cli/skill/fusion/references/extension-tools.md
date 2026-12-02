@@ -44,7 +44,7 @@ List all tasks on the Fusion board, grouped by column. Each row shows a one-line
 
 ### fn_task_show
 
-Show full details for a task including steps, progress, and log entries. Pass commentIds to read comment or steering-comment bodies by id (e.g. the ids a wake delta named).
+Show full details for a task including steps, progress, and log entries, plus a canonical bounded block of gate and merge evidence (each enabled gate's status, verdict and completion time, an operator waiver, an automatic remediation archive, a retired planning episode marked as not current evidence, an enabled gate with zero result rows, and mergedAt/mergeConfirmed/commitSha). Read that block instead of asking another agent what a gate said. Pass commentIds to read comment or steering-comment bodies by id (e.g. the ids a wake delta named).
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|

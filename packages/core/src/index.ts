@@ -342,6 +342,15 @@ export { MAX_TASK_LIST_TEXT_CHARS, clampTaskListText, formatTaskListText } from 
 export { TASK_BOARD_READ_CAVEAT } from "./agent-tool-descriptions.js";
 export { collectTaskCommentEntries, renderTaskCommentSection, resolveAdvertisedCommentIds, MAX_COMMENT_LOOKUP_IDS } from "./tasks/task-comment-read.js";
 export type { TaskCommentEntry } from "./tasks/task-comment-read.js";
+/*
+FNXC:GateEvidenceRead 2026-12-01-19:40 (RUFU-606):
+The canonical bounded gate/merge evidence projection, exported beside RUFU-259's comment renderer for the
+same reason: the four `fn_task_show` registrations and the CLI `fn task show` must print ONE projection,
+not four opinions. Named (not `export *`) so a surface cannot accidentally pick up a different helper of
+the module; `packages/core/src/tasks/task-gate-evidence.ts` owns the wording and the merge-key sourcing.
+*/
+export { projectTaskGateEvidence, renderTaskGateEvidenceSection, MAX_GATE_EVIDENCE_LINES } from "./tasks/task-gate-evidence.js";
+export type { TaskGateEvidence, TaskGateEvidenceMergeFacts, TaskGateEvidenceRow } from "./tasks/task-gate-evidence.js";
 export {
   taskCommentLaneRole,
   taskCommentAuthorType,

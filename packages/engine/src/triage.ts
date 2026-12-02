@@ -986,6 +986,41 @@ async function settleAbortWithinBound(
   }
 }
 
+/**
+ * FNXC:GateEvidenceRead 2026-12-01-19:40 (RUFU-606):
+ * The triage lane's `fn_task_show` text, extracted to module scope as a pure function.
+ *
+ * The planner could not read which gates a card had already passed, so duplicate and dependency judgements
+ * were made from a card's prose alone - and gate/merge facts reached this lane second-hand from another
+ * agent's message, which is how a guess becomes a written-on-card fact (measured twice on RUFU-326). The
+ * canonical bounded gate/merge evidence block is therefore rendered BEFORE the PROMPT.md body: on a card
+ * whose spec runs to tens of kilobytes, anything placed after the prompt is the first thing a budgeted
+ * read loses, which is the same defect in a new place.
+ *
+ * Exported and pure so the projection contract is testable without a planner session, and so this surface
+ * cannot drift from the four other `fn_task_show` renderings - all five print the same
+ * `@fusion/core` renderer's string verbatim.
+ */
+export function formatTriageTaskShowText(
+  task: Task,
+  commentIds?: readonly string[],
+): string {
+  const parts = [
+    `ID: ${task.id}`,
+    `Column: ${task.column}`,
+    fusionCore.renderTaskGateEvidenceSection(task),
+    `Description: ${task.description}`,
+    task.dependencies.length
+      ? `Dependencies: ${task.dependencies.join(", ")}`
+      : null,
+    "",
+    "PROMPT.md:",
+    task.prompt || "(not yet specified)",
+    fusionCore.renderTaskCommentSection(task, commentIds) || null,
+  ].filter(Boolean);
+  return parts.join("\n");
+}
+
 export class TriageProcessor {
   private running = false;
   private polling = false;
@@ -6289,8 +6324,9 @@ export class TriageProcessor {
       name: "fn_task_show",
       label: "Get Task",
       description:
-        "Get full details of a specific task including its PROMPT.md content. " +
+        "Get full details of a specific task including its PROMPT.md content and a canonical bounded block of gate and merge evidence (gate statuses, verdicts, an operator waiver, an automatic remediation archive, a retired planning episode marked as not current evidence, an enabled gate with zero result rows, and mergedAt/mergeConfirmed/commitSha). " +
         "Use to verify duplicates and to read dependency task specs before writing a new PROMPT.md. " +
+        "Read the evidence block here rather than relying on another agent's account of what a gate said. " +
         "Pass commentIds to read the body of comment or steering comments by id (e.g. operator steering that woke this run).",
       parameters: taskGetParams,
       execute: async (
@@ -6299,20 +6335,8 @@ export class TriageProcessor {
       ) => {
         try {
           const task = await store.getTask(params.id);
-          const parts = [
-            `ID: ${task.id}`,
-            `Column: ${task.column}`,
-            `Description: ${task.description}`,
-            task.dependencies.length
-              ? `Dependencies: ${task.dependencies.join(", ")}`
-              : null,
-            "",
-            "PROMPT.md:",
-            task.prompt || "(not yet specified)",
-            fusionCore.renderTaskCommentSection(task, params.commentIds) || null,
-          ].filter(Boolean);
           return {
-            content: [{ type: "text" as const, text: parts.join("\n") }],
+            content: [{ type: "text" as const, text: formatTriageTaskShowText(task, params.commentIds) }],
             details: {},
           };
         } catch (err: unknown) {

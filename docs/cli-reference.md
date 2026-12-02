@@ -868,6 +868,36 @@ fn task logs FN-001 --follow --limit 50 --type tool
 - unavailable-node policy value
 - source provenance line (`Source: <origin>`), including parent task / GitHub issue URL context when present
 
+#### Gate & merge evidence block (`fn task show`)
+
+<!-- FNXC:GateEvidenceRead 2026-12-01-21:26 (RUFU-606): the block is always on, before the large content,
+     and its vocabulary is the operator-facing contract. -->
+
+Every `fn task show` — the CLI and all four agent tool surfaces — prints one **always-on, bounded**
+`Gate & merge evidence` block right after the identity header and strictly before the steps list, the log
+tail, or any `PROMPT.md` body, so the fields that decide retry / handoff / bypass never fall behind a
+truncation cut. It is plain ASCII `key=value`, no colour, and is rendered by one shared
+`@fusion/core` function, which is why the CLI and the agent tools cannot state these facts differently.
+The block is capped at 40 gate lines and ends with `... and N more gate line(s) (bounded projection)`
+when a card has more; a truncated block still reports the merge keys.
+
+| Line | Meaning |
+| --- | --- |
+| `merge: mergedAt=<ISO\|null> mergeConfirmed=<true\|false> commitSha=<sha\|null>` | The merge record, read **only** from the card's `mergeDetails`. These three keys are printed on every card, including a fresh one that reads `mergedAt=null mergeConfirmed=false commitSha=null` — an absent key and an unproven merge look different. A trailing `noOpMerge=true` explains a confirmed merge with no landing SHA. |
+| `enabledGates: <id>, <id>, …` | The gates this card's workflow has enabled, in declaration order. |
+| `enabledGates: unknown (enabledWorkflowSteps absent - zero gates NOT proven)` | Enablement was never recorded. This is deliberately **not** the same statement as "the card has no gates". |
+| `gate <id>: status=… phase=… verdict=…` | One recorded gate row. `phase=unset` is printed explicitly when the row omits a phase rather than defaulting it. |
+| `gate <id>: enabled, no-result (zero result rows - gate has not run)` | An enabled gate that has produced **nothing**. Distinct from `enabledGates: unknown`, and the case that a byte-grep of the disk mirror cannot show you. |
+| `gate <id>: result-only (not in enabledWorkflowSteps): …` | A row exists for a gate that is not currently enabled. Its evidence is printed rather than hidden. |
+| `verdict=absent verdictRequired=true` | A required verdict that was never captured — the "(no feedback captured)" wedge, named instead of silently blank. |
+| `superseded (not current evidence) status=passed …` | A **retired** episode (a replanned plan review). The marker is printed ahead of `status=`, so a left-to-right read cannot mistake a stale approval for a live one. A superseded row satisfies no gate even though it still carries its old `status`/`verdict`. |
+| `archivedAt=<ISO>` | Automatic remediation archived this row. This is **not** an operator waiver and prints no bypass tokens. |
+| `bypassedAt=<ISO> bypassedBy=<who> bypassedFrom=<status>` | An operator waived this gate. These three tokens appear on a bypassed row **only** — never in a header, a description, or a card that was not bypassed — so grepping the returned text for them is honest. The operator's free-text reason stays on the card and in the dashboard, not in this block. |
+
+The block never prints payload prose (`output`, `notes`, `findings`, `bypassReason`) so it stays bounded
+and cheap for heartbeat lanes. `GET /api/tasks/:id/workflow-results` remains the dashboard UI's route; it
+requires an authenticated browser session and is not the agent read path — `fn task show` is.
+
 #### Spec-lock census (`fn task lock-census`)
 
 A spec whose plan cannot be locked can never be plan-approved, and until RUFU-535 nothing on the board

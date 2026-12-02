@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { MAX_TASK_LIST_TEXT_CHARS, TaskNotFoundError, type TaskStore } from "@fusion/core";
+import { MAX_TASK_LIST_TEXT_CHARS, TaskNotFoundError, renderTaskGateEvidenceSection, type Task, type TaskStore } from "@fusion/core";
 import { createPlanningBoardTools, resolveTaskListFormatter } from "../planning-board-tools.js";
 
 function createStoreMock(overrides?: {
@@ -162,5 +162,96 @@ describe("createPlanningBoardTools", () => {
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain("connection terminated unexpectedly");
     expect(result.content[0]?.text).not.toContain("not found");
+  });
+});
+
+/*
+FNXC:GateEvidenceRead 2026-12-01-19:40 (RUFU-606):
+The planning board is the surface a planner interview reads to decide whether work already exists, and it
+printed ID/Column/Description/PROMPT.md only - so "is this card already done?" had no answer here at all.
+These cases pin this surface against the SHARED core renderer's exact string, which is what stops the five
+`fn_task_show` surfaces from each inventing their own wording of the same facts.
+*/
+describe("fn_task_show canonical gate/merge evidence (RUFU-606)", () => {
+  function gateCard(overrides: Record<string, unknown> = {}): Task {
+    return {
+      id: "RUFU-326",
+      column: "in-review",
+      description: "Verify gate and merge evidence from an agent lane",
+      dependencies: ["RUFU-300"],
+      prompt: `# Task: RUFU-326\n${"specification body\n".repeat(4_000)}`,
+      enabledWorkflowSteps: ["plan-review", "code-review", "post-merge-verification"],
+      workflowStepResults: [
+        {
+          workflowStepId: "plan-review",
+          workflowStepName: "Plan Review",
+          status: "passed",
+          phase: "pre-merge",
+          verdict: "APPROVE_WITH_NOTES",
+          verdictRequired: true,
+          completedAt: "2026-10-08T12:00:00.000Z",
+        },
+        {
+          workflowStepId: "code-review",
+          workflowStepName: "Code Review",
+          status: "passed",
+          phase: "pre-merge",
+          verdict: "APPROVE_WITH_NOTES",
+          verdictRequired: true,
+          completedAt: "2026-10-08T13:00:00.000Z",
+        },
+      ],
+      mergeDetails: {
+        mergedAt: "2026-10-08T13:09:46.501Z",
+        mergeConfirmed: true,
+        commitSha: "2b14f9b0972a",
+      },
+      ...overrides,
+    } as Task;
+  }
+
+  async function showBoardText(task: Task): Promise<string> {
+    const store = createStoreMock({ getTask: vi.fn(async () => task) as TaskStore["getTask"] });
+    const result = await createPlanningBoardTools(store)
+      .find((tool) => tool.name === "fn_task_show")!
+      .execute("c-gate", { id: task.id });
+    return result.content[0]?.text ?? "";
+  }
+
+  it("renders the shared projection, the zero-row gate, and explicit merge keys", async () => {
+    const task = gateCard();
+    const text = await showBoardText(task);
+
+    expect(text).toContain(renderTaskGateEvidenceSection(task));
+    expect(text).toContain(
+      "gate post-merge-verification: enabled, no-result (zero result rows - gate has not run)",
+    );
+    expect(text).toContain(
+      "merge: mergedAt=2026-10-08T13:09:46.501Z mergeConfirmed=true commitSha=2b14f9b0972a",
+    );
+    // Evidence precedes the prompt body, which this surface renders untruncated but very large.
+    expect(text.indexOf("Gate & merge evidence")).toBeLessThan(text.indexOf("PROMPT.md:"));
+    expect(text).not.toMatch(/bypassed(At|By|From)=/);
+  });
+
+  it("marks a retired planning episode as not current evidence on this surface too", async () => {
+    const text = await showBoardText(gateCard({
+      workflowStepResults: [
+        {
+          workflowStepId: "plan-review",
+          workflowStepName: "Plan Review",
+          status: "passed",
+          phase: "pre-merge",
+          verdict: "APPROVE",
+          verdictRequired: true,
+          supersededAt: "2026-10-05T11:00:00.000Z",
+          supersededReason: "respecify",
+        },
+      ],
+    }));
+    const line = text.split("\n").find((entry) => entry.startsWith("gate plan-review: "))!;
+
+    expect(line.indexOf("superseded (not current evidence)")).toBeLessThan(line.indexOf("status="));
+    expect(text).toContain("supersededReason=respecify");
   });
 });

@@ -1517,6 +1517,19 @@ Why the disk route was never a shortcut:
 
 **Known projection gap, recorded not fixed.** `fn_task_show`'s text projection renders `column` and `status` but not `userPaused`, `pausedReason`, `error`, or `assignedAgentId`, although all four are declared on the `Task` model. The pi-extension result carries the whole row in `details.task`, but an agent turn is fed `content`. Deleting a disk-read workaround that relied on those fields would have removed a real if imprecise capability, so the gap is tracked as its own follow-up rather than absorbed silently here.
 
+<!-- FNXC:GateEvidenceRead 2026-12-01-21:26 (RUFU-606): the gate/merge half of this gap class is closed; the
+     four fields above are not. -->
+
+The gate-and-merge half of that same gap class **is** closed: `workflowStepResults`, `enabledWorkflowSteps`,
+and `mergeDetails` were invisible to every agent-reachable read while being exactly what decides retry,
+handoff, bypass, or leave-alone, so a lane that could not see them asked another agent and wrote the answer
+onto the card as a fact. `fn_task_show` and `fn task show` now carry one always-on bounded
+`Gate & merge evidence` block on every card of any size — gate statuses, verdicts, an operator waiver, a
+remediation archive, a retired planning episode marked as not current, an enabled gate with zero result rows
+versus unrecorded enablement, and `mergedAt` / `mergeConfirmed` / `commitSha`. Read the vocabulary in
+[`docs/workflow-steps.md`](workflow-steps.md) → *Where an agent reads gate results*. The four pause- and
+ownership-adjacent fields above remain open and this paragraph stays accurate about them.
+
 **Propagation limit.** Riding Critical Rules is what makes the pointer survive an agent's own `HEARTBEAT.md`, which otherwise fully replaces the built-in procedure. The converse is the limit: instruction text and durable agent long-term memory that still command those reads live outside this constant, `POST /api/agents/:id/upgrade-heartbeat-procedure` is the only route that re-seeds an already-written per-agent procedure file and it overwrites operator edits, and the memory seam is append-only, so a superseding rule is published beside the stale one instead of replacing it.
 
 #### Wake reason values (message wakes)

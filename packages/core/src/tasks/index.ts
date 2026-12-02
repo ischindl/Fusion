@@ -19,6 +19,7 @@ export * from "./stale-paused-review.js";
 export * from "./stale-paused-todo.js";
 export * from "./stalled-review-detector.js";
 export * from "./step-parsers.js";
+export * from "./task-gate-evidence.js";
 export * from "./task-comment-read.js";
 export * from "./task-comment-delivery.js";
 export * from "./symbol-lock-lineage-approval.js";

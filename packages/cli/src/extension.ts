@@ -2759,7 +2759,23 @@ export default function kbExtension(pi: ExtensionAPI) {
   pi.registerTool({
     name: "fn_task_show",
     label: "fn: Show Task",
-    description: "Show full details for a task including steps, progress, and log entries. Pass commentIds to read comment or steering-comment bodies by id (e.g. the ids a wake delta named).",
+    /*
+    FNXC:GateEvidenceRead 2026-12-01-19:40 (RUFU-606):
+    This is the `fn_task_show` a task-execution session actually holds, and it is the surface the RUFU-606
+    measurement proved could not answer which gate passed or whether the merge was confirmed - so the lane
+    asked another agent and wrote the answer on the card as fact. The block is rendered by `@fusion/core`
+    (`tasks/task-gate-evidence.ts`) exactly like RUFU-259's comment renderer, so this registration, the engine
+    factory, the planner lanes and the CLI cannot state the same evidence differently.
+
+    Two wording constraints are load-bearing, not stylistic. (1) The value stays ONE inline double-quoted
+    literal: `scripts/sync-fusion-skill-tools.mjs` extracts only double-quoted string literals into the tracked
+    skill catalog, so an imported constant ships the sentence out of the catalog (the RUFU-378 failure pinned
+    by `skill-catalog-board-read-caveat.test.ts`). (2) It must not spell the bypass audit tokens: the block
+    emits those only on a gate row that was actually bypassed, and this description is rendered into the
+    tracked catalog too, so a description carrying them would teach a text search to report a waiver that
+    does not exist.
+    */
+    description: "Show full details for a task including steps, progress, and log entries, plus a canonical bounded block of gate and merge evidence (each enabled gate's status, verdict and completion time, an operator waiver, an automatic remediation archive, a retired planning episode marked as not current evidence, an enabled gate with zero result rows, and mergedAt/mergeConfirmed/commitSha). Read that block instead of asking another agent what a gate said. Pass commentIds to read comment or steering-comment bodies by id (e.g. the ids a wake delta named).",
     promptSnippet: "Show full details for a Fusion task",
     parameters: Type.Object({
       id: Type.String({ description: "Task ID (e.g. FN-001)" }),
@@ -2795,6 +2811,15 @@ export default function kbExtension(pi: ExtensionAPI) {
       if (task.dependencies.length) {
         lines.push(`Dependencies: ${task.dependencies.join(", ")}`);
       }
+      /*
+      FNXC:GateEvidenceRead 2026-12-01-19:40 (RUFU-606):
+      Rendered here - before the steps, the truncated prompt preview and the log tail - because this surface
+      truncates the prompt at 500 characters and tails the log. Evidence placed after either would be the
+      first thing lost on exactly the large card this card reports, which is the defect re-created in a new
+      place. Pure synchronous render over the already-fetched task: no extra store read, so the lean-body
+      contract of the registerTool wrapper (single timeout budget) is unchanged.
+      */
+      lines.push(fusionCore.renderTaskGateEvidenceSection(task));
       const sourceLabel = getTaskSourceLabel(task);
       if (sourceLabel) {
         lines.push(`Created via: ${sourceLabel}`);

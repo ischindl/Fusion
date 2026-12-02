@@ -1000,6 +1000,48 @@ this rule lives in the built-in lane seed
 have fixture regressions in `scripts/__tests__/merge-census-contract.test.mjs` and
 `scripts/__tests__/merge-census-git.test.mjs`.
 
+<!-- FNXC:GateEvidenceRead 2026-12-01-21:26 (RUFU-606): the canonical agent read path for gate results, and
+     what a superseded row is worth. -->
+
+### Where an agent reads gate results (RUFU-606)
+
+A retry, handoff, bypass, or leave-alone decision turns on two fields of a card: `workflowStepResults`
+(which gate is `passed` / `failed` / `skipped`, whether an operator waiver is present) and `mergeDetails`
+(`mergedAt`, `mergeConfirmed`, `commitSha`). For a long time no read surface an agent lane could actually
+reach carried either. `fn_task_show` named neither field; the `.fusion/tasks/<id>/task.json` mirror is one
+physical line, so past the reader's 50 KiB cap it is unreadable, and a byte-grep of it is actively wrong —
+`bypassedBy` was measured matching 3 times on a card whose two gate rows both carry `bypassedBy=False`,
+because the match lands in serialized schema text, not in a gate row. Lanes that could not see these fields
+asked another agent and wrote the answer onto the card as fact.
+
+The canonical read is the **`Gate & merge evidence` block** that `fn_task_show` and `fn task show` print on
+every card, produced by one `@fusion/core` projection (`projectTaskGateEvidence` /
+`renderTaskGateEvidenceSection` in `packages/core/src/tasks/task-gate-evidence.ts`) shared by all five
+surfaces — the pi extension tool, the engine shared read-tool factory (which also serves dashboard chat),
+the triage tool, the planning-board tool, and the CLI — so a surface cannot drift from its siblings. Merge
+facts are read **only** from `task.mergeDetails`; `Task` has no flat `mergedAt` / `mergeConfirmed` /
+`commitSha` to read, and `MergeDetails.landedBranchTipSha` is branch evidence that is never projected as a
+landing. Two distinctions the reader must keep apart:
+
+- **`enabled, no-result` vs `enabledGates: unknown`.** The first says an enabled gate produced zero result
+  rows, so it never ran. The second says enablement was never recorded, so zero gates are *not* proven.
+  Collapsing them is how a required-but-unrun gate disappears from view.
+- **`archivedAt=` vs a bypass.** A remediation archive is automatic bookkeeping; only `bypassedAt` together
+  with `bypassedBy` is an operator waiver. The projection prints bypass tokens on a bypassed row and never
+  on an archived one.
+
+**A row carrying `supersededAt` is retired evidence.** It still carries its old `status` and `verdict`, but
+it satisfies no gate: `isPlanReviewSatisfied`, `hasRecordedCodeReviewVerdict`,
+`getLatestFailedPreMergeReviewStep`, the operator bypass, the arbitration fence, follow-up approval, and the
+dashboard review-identity predicate all exclude it. It is not a deleted row — supersession stamps the
+existing row, and an upsert keeps one row per `workflowStepId` — so a retired plan-review episode is often
+the *only* row that gate has. The projection therefore prints `superseded (not current evidence)` ahead of
+`status=` rather than reporting the gate as having no result, and `supersededReason` (a fixed enum) never
+decides the state on its own — `supersededAt` alone is the authority.
+
+`GET /api/tasks/:id/workflow-results` is **not** the agent path: it is the dashboard UI's authenticated
+route, and an agent lane holds no session for it. `fn task show` is.
+
 ## Execution Modes
 
 - **Prompt mode**: starts an AI agent for the step
