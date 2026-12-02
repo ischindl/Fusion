@@ -1216,6 +1216,17 @@ export class TriageProcessor {
         const pending = await this.approvalRequestStore.list({ status: "pending", requesterActorId: actorId, taskId, limit: 100 });
         return pending.find((request) => request.targetAction.context?.approvalDedupeKey === dedupeKey) ?? null;
       },
+      /*
+      FNXC:OutsideWorkflowClosure 2026-12-02-01:24:
+      Status-aware read so a decided request stays visible to the permanent gate. Reading only `pending` made
+      an approved row invisible and the next gated call minted a duplicate approval for a decision already on
+      record — operator requirement (verbatim, 2026-12-02, direct chat): "ty ho posles ako fusion email na
+      approve ale uz si ho neprecitas".
+      */
+      findApprovalRequestByDedupeKey: async (dedupeKey) => await this.approvalRequestStore.findLatestByDedupeKey({ requesterActorId: actorId, taskId, dedupeKey }),
+      markApprovalCompleted: async (approvalRequestId) => {
+        await this.approvalRequestStore.markCompleted(approvalRequestId, { actor: { actorId, actorType: "agent", actorName }, note: "Tool executed after approval" });
+      },
     };
   }
 

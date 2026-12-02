@@ -2342,6 +2342,21 @@ export class HeartbeatMonitor {
         return pending.find((request) => request.targetAction.context?.approvalDedupeKey === dedupeKey) ?? null;
       },
       /*
+      FNXC:OutsideWorkflowClosure 2026-12-02-01:24:
+      Status-aware read for the heartbeat's permanent gate, matching this monitor's own action-gate lookup.
+      A pending-only read made an approved row invisible here, so a retried heartbeat tick minted a second
+      approval for the decision the operator had already made — operator requirement (verbatim, 2026-12-02,
+      direct chat): "ty ho posles ako fusion email na approve ale uz si ho neprecitas".
+      */
+      findApprovalRequestByDedupeKey: async (dedupeKey) => await this.getApprovalRequestStore().findLatestByDedupeKey({ requesterActorId: agent.id, taskId, dedupeKey }),
+      markApprovalCompleted: async (approvalRequestId) => {
+        await this.getApprovalRequestStore().markCompleted(approvalRequestId, {
+          actor: { actorId: agent.id, actorType: "agent", actorName: agent.name },
+          note: "Tool executed after approval",
+          expectedRequesterActorId: agent.id,
+        });
+      },
+      /*
       FNXC:AgentGating 2026-07-26-14:50:
       Gate-path parity (audit): the permanent gate now pauses on a pending
       approval exactly like this monitor's action-gate pauseForApproval —

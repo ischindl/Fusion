@@ -5666,21 +5666,31 @@ export function createTaskCloseExternalTool(
           return { content: [{ type: "text" as const, text: `Task ${params.id} not found - nothing was closed.` }], details: { error: "not-found" }, isError: true };
         }
         /*
-        FNXC:OutsideWorkflowClosure 2026-12-01-13:49 (RUFU-1270):
-        An explicitly named human reference always wins; the resolver is consulted only when the caller
-        carries nothing, so a redeemed grant can never shadow the comment the operator actually wrote.
+        FNXC:OutsideWorkflowClosure 2026-12-02-01:24:
+        Operator requirement (verbatim, 2026-12-02, direct chat): "naco tam je ten approve a je uplne nescestny
+        pretoze ty ho posles ako fusion email na approve ale uz si ho neprecitas". He is right about the read
+        side. The click lookup used to run ONLY when the caller carried nothing explicit, and the tool's own
+        description tells an agent to carry the operator's touchpoint — so the ordinary retry (card id +
+        comment id) skipped the lookup, the approved row stayed unread, and the agent minted another request
+        for the same decision. The grant is therefore consulted on EVERY call that does not name an approval
+        request itself.
+
+        The old rule existed to stop a redeemed grant from SHADOWING the operator's comment. That risk never
+        lived here — it lived in the store's reference ladder, which returned on the first carrier PRESENT;
+        that ladder is now ordered by proof strength (`resolveAuthorizationReference`) and decides among
+        whatever candidates arrive. Gathering more candidates cannot launder a weaker one.
         */
         let redeemedApprovalRequestId: string | undefined;
         let carriedChatMessageId: string | undefined;
-        const carriesNothingExplicit = !operatorCommentId && !approvalRequestId && !operatorChatMessageId;
-        if (carriesNothingExplicit && options?.resolveRedeemedGrant) {
+        if (!authorization.approvalRequestId && options?.resolveRedeemedGrant) {
           redeemedApprovalRequestId = (await options.resolveRedeemedGrant({ taskId: params.id, agentId }))?.trim() || undefined;
         }
         /*
-        A redeemed click outranks a chat carry when both exist: the click is the narrower, per-card artifact.
-        With neither, the operator's own sentence in this conversation is the carrier.
+        A redeemed click outranks a chat carry when both exist: the click is the narrower, per-card artifact,
+        and finding it makes the wider conversation scan unnecessary. With neither, the operator's own sentence
+        in this conversation is the carrier.
         */
-        if (carriesNothingExplicit && !redeemedApprovalRequestId && options?.resolveOperatorChatCarry) {
+        if (!authorization.operatorChatMessageId && !redeemedApprovalRequestId && options?.resolveOperatorChatCarry) {
           carriedChatMessageId = (await options.resolveOperatorChatCarry({ taskId: params.id, agentId }))?.trim() || undefined;
         }
         const result = await store.closeTaskOutsideWorkflow({

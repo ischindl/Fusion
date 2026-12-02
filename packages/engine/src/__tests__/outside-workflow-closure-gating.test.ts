@@ -5,7 +5,7 @@ import {
   type AgentActionGateContext,
 } from "../agents/agent-action-gate.js";
 import { classifyPermanentAgentToolCall } from "../agents/permanent-agent-gating.js";
-import { wrapToolsWithActionGate } from "../pi.js";
+import { wrapToolsWithActionGate, wrapToolsWithPermanentAgentGating } from "../pi.js";
 import { normalizeAgentPermissionPolicyFromPreset } from "@fusion/core";
 
 /*
@@ -193,5 +193,105 @@ describe("outside-workflow closure gate — a human decision already on record",
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+/*
+FNXC:OutsideWorkflowClosure 2026-12-02-01:24:
+The second half of the operator's complaint (verbatim, 2026-12-02, direct chat): "naco tam je ten approve a je
+uplne nescestny pretoze ty ho posles ako fusion email na approve ale uz si ho neprecitas". The permanent-agent
+gate — the one a permanent agent's chat/heartbeat session runs through — only ever looked for a PENDING row, so
+the moment he answered his own request it became invisible to the door that had asked him: the next call minted
+a SECOND request for the same decision. These cases pin that the decided row is now read and consumed, with the
+same TTL and denial semantics the pi action gate already had.
+*/
+function permanentHarness(latest: { id: string; status: string; decidedAt?: string } | null) {
+  const executed = vi.fn(async () => ({ content: [{ type: "text" as const, text: "closed" }] }));
+  const created = vi.fn(async () => ({ id: "apr-fresh" }));
+  const completed = vi.fn(async () => {});
+  const paused = vi.fn(async () => {});
+  const gating = {
+    permissionPolicy: { presetId: "custom", rules: { outside_workflow_closure: "require-approval" }, toolRules: {} },
+    requester: { actorId: "agent-ce645ede", actorType: "agent", actorName: "CEO" },
+    taskId: CLOSED,
+    createApprovalRequest: created,
+    findApprovalRequestByDedupeKey: async () => latest as never,
+    markApprovalCompleted: completed,
+    pauseForApproval: paused,
+  };
+  const [wrapped] = wrapToolsWithPermanentAgentGating(
+    [{ name: "fn_task_close_external", parameters: {}, execute: executed as never } as never],
+    gating as never,
+  );
+  return {
+    wrapped: wrapped as unknown as { execute: (id: string, params: Record<string, unknown>) => Promise<unknown> },
+    executed, created, completed, paused,
+  };
+}
+
+describe("permanent-agent gate — reading the decision the operator already made", () => {
+  it("runs the closure once on an approved request instead of minting a second one", async () => {
+    const harness = permanentHarness({ id: "apr-approved", status: "approved", decidedAt: new Date().toISOString() });
+
+    await harness.wrapped.execute("call-1", { id: CLOSED });
+
+    expect(harness.executed).toHaveBeenCalledTimes(1);
+    expect(harness.created).not.toHaveBeenCalled();
+    expect(harness.paused).not.toHaveBeenCalled();
+    // One approval authorizes one crossing.
+    expect(harness.completed).toHaveBeenCalledWith("apr-approved");
+  });
+
+  it("refuses a denied request without asking the operator again", async () => {
+    const harness = permanentHarness({ id: "apr-denied", status: "denied", decidedAt: new Date().toISOString() });
+
+    const result = await harness.wrapped.execute("call-1", { id: CLOSED }) as { isError?: boolean; details?: Record<string, unknown> };
+
+    expect(harness.executed).not.toHaveBeenCalled();
+    expect(harness.created).not.toHaveBeenCalled();
+    expect(result.isError).toBe(true);
+    expect(harness.completed).not.toHaveBeenCalled();
+  });
+
+  it("mints a fresh request once the grant has aged past its TTL, rather than executing on a stale yes", async () => {
+    const harness = permanentHarness({ id: "apr-stale", status: "approved", decidedAt: new Date(Date.now() - 40 * 24 * 60 * 60 * 1000).toISOString() });
+
+    await harness.wrapped.execute("call-1", { id: CLOSED });
+
+    expect(harness.executed).not.toHaveBeenCalled();
+    expect(harness.created).toHaveBeenCalledTimes(1);
+    expect(harness.paused).toHaveBeenCalledTimes(1);
+  });
+
+  it("reuses a pending request and pauses — the wait-for-decision path is unchanged", async () => {
+    const harness = permanentHarness({ id: "apr-pending", status: "pending" });
+
+    await harness.wrapped.execute("call-1", { id: CLOSED });
+
+    expect(harness.executed).not.toHaveBeenCalled();
+    expect(harness.created).not.toHaveBeenCalled();
+    expect(harness.paused).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the old pending-only behavior when a surface supplies no status-aware lookup", async () => {
+    const executed = vi.fn(async () => ({ content: [] }));
+    const created = vi.fn(async () => ({ id: "apr-fresh" }));
+    const foundPending = vi.fn(async () => ({ id: "apr-pending", status: "pending" }));
+    const [wrapped] = wrapToolsWithPermanentAgentGating(
+      [{ name: "fn_task_close_external", parameters: {}, execute: executed as never } as never],
+      {
+        permissionPolicy: { presetId: "custom", rules: { outside_workflow_closure: "require-approval" }, toolRules: {} },
+        requester: { actorId: "agent-ce645ede", actorType: "agent", actorName: "CEO" },
+        taskId: CLOSED,
+        createApprovalRequest: created,
+        findPendingApprovalRequest: foundPending,
+      } as never,
+    );
+
+    await (wrapped as unknown as { execute: (id: string, params: Record<string, unknown>) => Promise<unknown> }).execute("call-1", { id: CLOSED });
+
+    expect(foundPending).toHaveBeenCalled();
+    expect(executed).not.toHaveBeenCalled();
+    expect(created).not.toHaveBeenCalled();
   });
 });

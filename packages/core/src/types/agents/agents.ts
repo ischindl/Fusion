@@ -288,6 +288,22 @@ export interface PermanentAgentGatingContext {
   }) => Promise<ApprovalRequest | null>;
   findPendingApprovalRequest?: (dedupeKey: string) => Promise<ApprovalRequest | null>;
   /**
+   * FNXC:OutsideWorkflowClosure 2026-12-02-01:24:
+   * Status-aware sibling of `findPendingApprovalRequest`, because that hook lists PENDING rows only. A request
+   * the operator has already decided therefore disappears from the gate's view on the next call: the gate
+   * minted a fresh duplicate for the same decision and paused again — operator requirement (verbatim,
+   * 2026-12-02, direct chat) "naco tam je ten approve a je uplne nescestny pretoze ty ho posles ako fusion
+   * email na approve ale uz si ho neprecitas". This is what `AgentActionGateContext.findApprovalByDedupeKey`
+   * already gives the pi path; the permanent gate had no equivalent. Absent on a legacy context, the gate
+   * keeps its pending-only lookup and today's behavior.
+   */
+  findApprovalRequestByDedupeKey?: (dedupeKey: string) => Promise<ApprovalRequest | null>;
+  /**
+   * Redeem the grant the gate just consumed, so one approval authorizes one crossing instead of every future
+   * call under the same dedupe key. Parity with `AgentActionGateContext.markApprovalCompleted`.
+   */
+  markApprovalCompleted?: (approvalRequestId: string) => Promise<void>;
+  /**
    * FNXC:OutsideWorkflowClosure 2026-12-02-00:26:
    * Mirror of `AgentActionGateContext.alreadyAuthorizedByHumanDecision`. A chat session on a non-pi runtime is
    * wrapped by both gates in sequence, so a probe only on one of them leaves the other asking the operator to

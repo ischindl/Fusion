@@ -61,6 +61,9 @@ import {
   applyNonInteractiveGitEnv,
   PLANNING_READ_ONLY_BOUNDARY_CONTRACT,
   UNVERIFIED_VERIFICATION_BASELINE_MARKER,
+  // FNXC:OutsideWorkflowClosure 2026-12-02-01:24: one approval-grant TTL for both gates — the permanent gate
+  // must not execute on a yes the action gate would already treat as expired.
+  isApprovalRequestExpired,
 } from "@fusion/core";
 import type {
   AgentPermissionPolicyActionCategory,
@@ -2856,7 +2859,46 @@ export function wrapToolsWithPermanentAgentGating(
           });
           details.approvalDedupeKey = dedupeKey;
 
-          let approvalRequest = await gating.findPendingApprovalRequest?.(dedupeKey);
+          /*
+          FNXC:OutsideWorkflowClosure 2026-12-02-01:24:
+          The read side of the operator's complaint (verbatim, 2026-12-02, direct chat): "ty ho posles ako
+          fusion email na approve ale uz si ho neprecitas". This gate only ever asked for a PENDING row, so a
+          request he had already approved was invisible here: the lookup missed, `createApprovalRequest` minted
+          a SECOND request for the same decision, and the agent paused on it. The row the human decided is now
+          read by key whatever its status, and consumed exactly as `resolveGateOutcome` consumes it on the pi
+          action gate — approved and fresh runs once and redeems, denied is refused without a new request
+          (denying must not generate another mail), expired falls through to a fresh request. Same TTL helper,
+          so the two gates cannot disagree about how long a grant is good for.
+          */
+          const latestByKey = gating.findApprovalRequestByDedupeKey
+            ? await gating.findApprovalRequestByDedupeKey(dedupeKey)
+            : null;
+          if (latestByKey?.status === "approved") {
+            const decidedAt = latestByKey.decidedAt;
+            const expired = decidedAt !== undefined
+              && isApprovalRequestExpired({ status: "approved", requestedAt: decidedAt, decidedAt });
+            if (!expired) {
+              const result = await originalExecute(...args);
+              if (latestByKey.id && gating.markApprovalCompleted) {
+                try {
+                  await gating.markApprovalCompleted(latestByKey.id);
+                } catch (error) {
+                  piLog.warn(`[permanent-gate] markApprovalCompleted failed for ${latestByKey.id}: ${error instanceof Error ? error.message : String(error)}`);
+                }
+              }
+              return result;
+            }
+          }
+          if (latestByKey?.status === "denied") {
+            return boundaryRejection(
+              `Action was denied by approver for ${decision.toolName}. The agent must not retry this action.`,
+              { ...details, approvalRequestId: latestByKey.id },
+            );
+          }
+
+          let approvalRequest = latestByKey?.status === "pending"
+            ? latestByKey
+            : await gating.findPendingApprovalRequest?.(dedupeKey);
           if (!approvalRequest && gating.createApprovalRequest) {
             // FNXC:AgentGating 2026-07-05-00:00:
             // FN-7609: pass the dedupe key through so the gating closure can persist

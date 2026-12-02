@@ -777,6 +777,18 @@ async function createChatMissionGateContexts(
       const pending = await approvalStore.list({ status: "pending", requesterActorId: agent.id, limit: 100 });
       return pending.find((request) => request.targetAction.context?.approvalDedupeKey === dedupeKey) ?? null;
     },
+    /*
+    FNXC:OutsideWorkflowClosure 2026-12-02-01:24:
+    Operator requirement (verbatim, 2026-12-02, direct chat): "naco tam je ten approve a je uplne nescestny
+    pretoze ty ho posles ako fusion email na approve ale uz si ho neprecitas". The pending-only lookup above is
+    why: once he answered the request it stopped being pending, this gate stopped seeing it, and the next call
+    minted a SECOND request for the decision he had already made. Same store read the action gate already uses,
+    status-aware, so the row the human decided is readable here too.
+    */
+    findApprovalRequestByDedupeKey: async (dedupeKey) => await approvalStore.findLatestByDedupeKey({ requesterActorId: agent.id, dedupeKey }),
+    markApprovalCompleted: async (approvalRequestId) => {
+      await approvalStore.markCompleted(approvalRequestId, { actor: requester, note: "Tool executed after approval", expectedRequesterActorId: agent.id });
+    },
     // FNXC:AgentGating 2026-07-26-14:50: gate-path parity — pause the bound agent when the permanent gate parks a pending approval, matching the action-gate context above.
     pauseForApproval: async () => {
       await agentStore.updateAgentState(agent.id, "paused");

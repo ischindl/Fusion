@@ -217,7 +217,16 @@ describe("fn_task_close_external", () => {
     expect(text).toContain("apr-77");
   });
 
-  it("never lets a redeemed grant shadow the operator comment it was given", async () => {
+  it("reads the redeemed grant alongside a named comment, because the tool no longer decides which reference wins", async () => {
+    /*
+    FNXC:OutsideWorkflowClosure 2026-12-02-01:24:
+    This case asserted the opposite until today: with a comment named, the click lookup was skipped entirely —
+    so a call carrying the operator's comment never saw the approval he had already granted, and he got asked
+    again (verbatim, 2026-12-02, direct chat): "ty ho posles ako fusion email na approve ale uz si ho neprecitas".
+    The precedence rule that motivated skipping lived in the store's reference ladder, which has since been
+    ordered by proof strength; the tool now GATHERS and core DECIDES. What stays asserted is that a named
+    comment is still passed through untouched — gathering never replaces what the caller named.
+    */
     const closeTaskOutsideWorkflow = vi.fn(async () => ({
       closed: true as const,
       toColumn: "done",
@@ -233,9 +242,9 @@ describe("fn_task_close_external", () => {
 
     await call(tool, { ...baseParams, operatorCommentId: "c-named" });
 
-    expect(resolveRedeemedGrant).not.toHaveBeenCalled();
+    expect(resolveRedeemedGrant).toHaveBeenCalledWith({ taskId: "RUFU-1300", agentId: CEO });
     const input = closeTaskOutsideWorkflow.mock.calls[0][0] as { authorization: Record<string, unknown> };
-    expect(input.authorization).toEqual({ operatorCommentId: "c-named" });
+    expect(input.authorization).toEqual({ operatorCommentId: "c-named", approvalRequestId: "apr-OTHER" });
   });
 
   it("carries the operator's own chat instruction when the caller names no reference", async () => {
@@ -267,7 +276,7 @@ describe("fn_task_close_external", () => {
     expect(text).toContain("operator chat message msg-a9c46d5f");
   });
 
-  it("prefers an explicit human reference over both resolvers", async () => {
+  it("never replaces an explicitly named chat reference, and still reads a granted approval beside it", async () => {
     const closeTaskOutsideWorkflow = vi.fn(async () => ({
       closed: true as const,
       toColumn: "done",
@@ -284,10 +293,32 @@ describe("fn_task_close_external", () => {
 
     await call(tool, { ...baseParams, operatorChatMessageId: "msg-named" });
 
+    // The conversation scan is skipped once a click is found (and a named chat id is never overwritten anyway).
     expect(resolveOperatorChatCarry).not.toHaveBeenCalled();
+    expect(resolveRedeemedGrant).toHaveBeenCalled();
+    const input = closeTaskOutsideWorkflow.mock.calls[0][0] as { authorization: Record<string, unknown> };
+    expect(input.authorization).toEqual({ operatorChatMessageId: "msg-named", approvalRequestId: "apr-OTHER" });
+  });
+
+  it("does not go looking for a grant the caller already named", async () => {
+    const closeTaskOutsideWorkflow = vi.fn(async () => ({
+      closed: true as const,
+      toColumn: "done",
+      recordOnly: false,
+      record: { proof: [] },
+    }));
+    const resolveRedeemedGrant = vi.fn(async () => "apr-Somebody-Elses");
+    const store = {
+      getTask: vi.fn(async () => todoCard()),
+      closeTaskOutsideWorkflow,
+    };
+    const tool = createTaskCloseExternalTool(store as unknown as TaskStore, { agentId: CEO, resolveRedeemedGrant });
+
+    await call(tool, { ...baseParams, approvalRequestId: "apr-named" });
+
     expect(resolveRedeemedGrant).not.toHaveBeenCalled();
     const input = closeTaskOutsideWorkflow.mock.calls[0][0] as { authorization: Record<string, unknown> };
-    expect(input.authorization).toEqual({ operatorChatMessageId: "msg-named" });
+    expect(input.authorization).toEqual({ approvalRequestId: "apr-named" });
   });
 
   it("lets a redeemed click outrank the chat carry when both are available", async () => {

@@ -93,6 +93,22 @@ export function buildPermanentAgentGatingContext(
       const pending = await deps.approvalRequestStore.list({ status: "pending", requesterActorId: actorId, taskId, limit: 100 });
       return pending.find((request) => request.targetAction.context?.approvalDedupeKey === dedupeKey) ?? null;
     },
+    /*
+    FNXC:OutsideWorkflowClosure 2026-12-02-01:24:
+    Status-aware read, so a request the operator already decided stays visible to this gate. The pending-only
+    lookup above made an approved row invisible, so the next call minted a duplicate approval for a decision on
+    record — operator requirement (verbatim, 2026-12-02, direct chat): "ty ho posles ako fusion email na approve
+    ale uz si ho neprecitas". One store primitive with the action gate, so the two cannot disagree about which
+    row is the latest.
+    */
+    findApprovalRequestByDedupeKey: async (dedupeKey) => await deps.approvalRequestStore.findLatestByDedupeKey({ requesterActorId: actorId, taskId, dedupeKey }),
+    markApprovalCompleted: async (approvalRequestId) => {
+      await deps.approvalRequestStore.markCompleted(approvalRequestId, {
+        actor: { actorId, actorType: "agent", actorName },
+        note: "Tool executed after approval",
+        expectedRequesterActorId: actorId,
+      });
+    },
     pauseForApproval: async ({ approvalRequestId, toolName }) => {
       if (!taskId) return;
       deps.approvalSuspended.add(taskId);
