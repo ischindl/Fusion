@@ -87,8 +87,23 @@ export {
   verifyConnection,
   DatabaseConnectionError,
   redactConnectionString,
+  /*
+  FNXC:ProjectIsolationGucContract 2026-11-23-05:51 (RUFU-930):
+  The GUC names and the startup readback are exported next to `poolerWarning` because they are the same
+  class of operator-facing connection fact: a parameter contract whose absence is silently answered
+  with zero rows. The docs-parity test imports the constants rather than retyping them, so code and
+  documentation cannot drift apart.
+  */
+  FUSION_PROJECT_ID_GUC,
+  FUSION_PROJECT_BYPASS_GUC,
+  PROJECT_ISOLATION_BINDING_PROBE_BUDGET_MS,
+  probeProjectIsolationBinding,
+  formatProjectIsolationBindingNotice,
   type PostgresConnections,
   type CreateConnectionOptions,
+  type ProjectIsolationBinding,
+  type ProjectIsolationBindingHandle,
+  type ProjectIsolationBindingState,
 } from "./connection.js";
 
 export {

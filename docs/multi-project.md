@@ -101,6 +101,9 @@ An absent `projectId` remains valid for legacy and unscoped streams. Clients acc
 <!--
 FNXC:MultiProjectIsolation 2026-08-11-09:31:
 Runfusion/Fusion#3414 requires every `project.agents` read, update, and delete—plus its agent-owned satellite rows—to carry the same ownership predicate as writes. External PostgreSQL deployments commonly use owner or superuser connections that bypass RLS, so application predicates remain the isolation boundary.
+
+FNXC:ProjectIsolationGucContract 2026-11-23-06:04 (RUFU-930):
+Correction to the clause above, which was inaccurate about the mechanism while recording a true rule. Under `FORCE ROW LEVEL SECURITY` a table owner does not bypass anything: FORCE is precisely what subjects the owner to the policy. Only a superuser or a role explicitly granted `BYPASSRLS` skips row-level security, so an "owner connection bypasses RLS" deployment is not a thing that exists on this schema. The rule the clause was there to keep stands unchanged: application predicates (`projectScopeFor`) remain the isolation boundary for agent-store operations, because they are the half that works from every session identity, exempt ones included. Full contract: § Project-isolation session parameters below.
 -->
 
 Bound agent-store layers scope those operations with `projectScopeFor(..., projectId)`. An unbound or blank layer is intentionally a no-op scope for compatibility and cross-project analytics callers; it must not be converted to a literal empty `project_id` filter or a throwing project-id accessor.
@@ -129,6 +132,97 @@ What is **not** multi-node via shared DB alone:
 - Embedded Postgres sharing across machines
 
 Canonical ownership / control-plane contract: [`docs/shared-mesh-protocol.md`](./shared-mesh-protocol.md).
+
+<!--
+FNXC:ProjectIsolationGucContract 2026-11-23-06:04 (RUFU-930):
+This is the ONE authority section for the project-isolation session contract. The other surfaces
+(`docs/storage.md`, `docs/postgres-migration-review-2026-07-14.md`) link here instead of restating it,
+so a future change to the predicate has exactly one place to be updated. `packages/core/src/__tests__/
+postgres/postgres-isolation-docs.test.ts` asserts that this file still names both session parameters
+and the policy name, by importing the shipped constants rather than retyping them.
+
+Written because the contract was invisible where an operator would look for it: the literal
+`fusion.project_bypass` appeared nowhere under `docs/` while being the switch that turned a reported
+"the board is empty" into 3217 readable cards. Nothing here changes the policy, the migrations, or any
+schema; it documents what the database already does.
+-->
+
+### Project-isolation session parameters for readers outside Fusion
+
+A second node, a `psql` session, a BI connector, or a Grafana panel is not Fusion. It gets no startup parameters, and against this schema the honest answer to "why does it see nothing" is a rule inside PostgreSQL, not a bug in a restore.
+
+**The rule.** Every table in the `project` schema is row-level-security enabled *and forced* under one policy, `fusion_project_isolation`, with this predicate:
+
+```sql
+current_setting('fusion.project_bypass', true) = 'on'
+  OR project_id = current_setting('fusion.project_id', true)
+```
+
+`0006_project_ownership.sql` is the origin (`ENABLE`/`FORCE` at lines 143-144, the policy with both `USING` and `WITH CHECK` at 146-158, the `fusion_assign_project_id` insert trigger at 159-163), and every table created after it repeats the same three statements — later migrations such as `0025_symbol_locks.sql`, and `packages/core/src/postgres/plugin-schema-hook.ts` for plugin-owned project tables. `archive.archived_tasks` carries the same pair (0006 lines 232-236). `FORCE` is the operative word: it is what subjects the table **owner** to the policy, so holding `SELECT` — or owning the table outright — says nothing about which rows come back.
+
+Measure the census yourself rather than trusting any number below:
+
+```sql
+SELECT count(*) FILTER (WHERE relrowsecurity AND relforcerowsecurity) AS forced,
+       count(*) AS project_tables
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'project' AND c.relkind = 'r';
+```
+
+**Which sessions the rule applies to.** Row-level security decides visibility for `fusion_runtime` (the role 0006 creates `NOLOGIN NOSUPERUSER` at line 54, which Fusion's runtime pool assumes through the `role` start parameter) and for every ordinary login role. It does **not** apply to a superuser or to a role granted `BYPASSRLS`, and `FORCE ROW LEVEL SECURITY` does not change that — FORCE reaches the table owner, not a superuser. Verify the empty-board behavior below **as the role your real reader will use** (`psql` as the BI role, the BI connector's own role). Pointing an exempt session at the database is how this contract gets mistaken for a no-op: it reads every row of every project regardless of both parameters. This repository's own `pnpm pg:test:up` provisions its login role `WITH SUPERUSER LOGIN`, which is why `packages/core/src/__tests__/postgres/project-isolation-guc-binding.pg.test.ts` assumes `fusion_runtime` and asserts `current_setting('is_superuser') = 'off'` before it believes a single count. The same asymmetry applies to a Fusion node: one whose runtime sessions connect as a superuser or a `BYPASSRLS` role has its `fusion.project_id` honored by the server and still reads every tenant, so its boot readback reports `[project-isolation-rls-exempt]` rather than staying silent — database-enforced isolation is inactive for that node and its application-level predicates are the only boundary.
+
+**The empty-board rule, stated the way an operator needs it.** A session that names no project gets **zero rows from every project table, with no error and no hint**, because forced RLS filters rows instead of refusing the query. An unbound reader therefore cannot distinguish "there is no data" from "I am not allowed to see it".
+
+The measurement that produced this section: an external PostgreSQL 18.6 container in `DATABASE_URL` mode — the topology step 2 above names as the only supported multi-node shape — with a role granted `USAGE` on the schema plus `SELECT` on every table. It counted 145 project tables then; the query above reports **150 of 150** forced on this build (PostgreSQL 15.18 embedded payload), and that difference is schema growth, not disagreement. That session returned `tasks=0` and `audit=0` with no error; `SET fusion.project_bypass = on` returned all 3217 cards, and `SET fusion.project_id` to one project id returned that project only.
+
+**Why it looks like an empty database.** The `central` schema carries no row-level security at all, so the project registry, node rows, and health counts answer truthfully in the very session where every project table is empty. Two queries, run in the session that will do the reading, separate the two stories:
+
+```sql
+-- 1. Is the data physically present? `central` is not RLS-filtered, so this answers truthfully.
+SELECT id, name, path FROM central.projects ORDER BY name;
+
+-- 2. What is THIS session allowed to see?
+SELECT current_setting('fusion.project_id', true)    AS bound_project,
+       current_setting('fusion.project_bypass', true) AS bypass,
+       (SELECT count(*) FROM project.tasks)           AS visible_tasks;
+```
+
+A populated list in (1) beside `bound_project IS NULL` and `visible_tasks = 0` in (2) means an unbound connection, not an empty or badly-restored database. Query (1) also yields the exact `id` value that (2) must be bound to.
+
+**What each reader must set.** Pick **exactly one** of the two forms — they are alternatives, not a sequence. Each is shown with the readback that proves the setting took effect; run the readback in the same session that will do the reading, because a reconnect starts unbound again.
+
+A read-only, BI, or Grafana connection sees one project:
+
+```sql
+SET fusion.project_id = 'a-real-central-projects-id';   -- from query (1) above
+SELECT current_setting('fusion.project_id', true);      -- must answer that same string
+```
+
+A cross-tenant administrative or analytics connection — and never a routine reader — sees every project at once:
+
+```sql
+SET fusion.project_bypass = on;
+SELECT current_setting('fusion.project_bypass', true);  -- must answer `on`
+```
+
+Do not paste both: statements run in order, and the second one decides what the session ends up seeing, which turns a "read-only" connection into a cross-tenant one without any error to show for it.
+
+To bind every connection a tool makes without editing its queries, set the parameter at login for that tool's role (`ALTER ROLE <role> SET fusion.project_id = '<id>'`) — but bind it to a `central.projects.id` exactly as stored: the predicate compares the value against `project_id`, so a parameter holding any string that matches no project answers empty exactly like an unbound one.
+
+That login-default trick is for a **reader's** role and must never be pointed at Fusion's own connections. A Fusion runtime session carries `fusion.project_id` and assumes the `fusion_runtime` role; it never carries `fusion.project_bypass`, which Fusion confines to its migration session and to transaction-local sanctioned reads (see the next section). A server-side `ALTER ROLE <role> SET fusion.project_bypass = on` on the role a Fusion node logs in with therefore does not make that node "configured for cross-tenant" — it makes it read every tenant while its own configuration names one project, and `probeProjectIsolationBinding` reports exactly that state at boot as `[project-isolation-cross-tenant]` (or `[project-isolation-rls-exempt]`, when the login role is also exempt from row-level security).
+
+**What bypass exposes.** `fusion.project_bypass = on` makes task rows, agent and task logs, chat content, stored secret rows, and run-audit history from **every project at once** readable in a single result set. It is an operator-administrator switch, not a convenient default and not a way to make a dashboard panel "just work". Fusion itself confines bypass to its migration session and to transaction-local sanctioned reads taken with `set_config(..., true)` inside one explicit transaction — see `packages/core/src/task-store/async/async-settings.ts` and `packages/core/src/async-stores/async-configuration-revision-store.ts` — never to a session default on a runtime pool.
+
+**Pooler caveat, honestly scoped.** Behind a transaction-mode pooler (PgBouncer, Supavisor), a session-level `SET` does not survive between statements: the next statement may land on a different backend that never saw it. That is the same reason step 2 of the runbook requires a direct `DATABASE_MIGRATION_URL` for schema work. Readers should use a direct or session-mode connection, or set the parameter transaction-locally inside one explicit transaction (`SELECT set_config('fusion.project_id', '<id>', true)`). The Fusion-side consequence is the observed state, not an inferred cause: when startup parameters never reach a backend, Fusion's own store reads this same empty board, and the startup notice from `probeProjectIsolationBinding` in `packages/core/src/postgres/connection.ts` is what names it — a Fusion boot that asked for a binding and did not get one now says so (`[project-isolation-unbound]` or `[project-isolation-mismatch]`) instead of serving an empty board quietly. The same readback names the opposite failure, a bound session that is reading more than it asked for, as `[project-isolation-cross-tenant]` or `[project-isolation-rls-exempt]`: the probe reports what the session can actually see, not merely the parameters it was handed.
+
+**Quarantined legacy rows.** A write from a session that names no project is not refused: the `fusion_assign_project_id` trigger stamps it into the `__legacy_unscoped__` partition for operator reconciliation, and such rows are visible only under bypass:
+
+```sql
+SET fusion.project_bypass = on;
+SELECT count(*) FROM project.tasks WHERE project_id = '__legacy_unscoped__';
+```
+
+A non-zero count there after a restore means some writer was unbound at write time; it is also why the symptom cannot be fixed by re-granting privileges — the rows are filtered by ownership, not by permission.
 
 ## Durable workspace coordination across nodes
 

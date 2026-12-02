@@ -81,6 +81,21 @@ const MAX_POOL_MAX = 500;
 const DEFAULT_CONNECT_TIMEOUT_SECONDS = 10;
 const DEFAULT_IDLE_TIMEOUT_SECONDS = 20;
 
+/*
+FNXC:ProjectIsolationGucContract 2026-11-23-05:51 (RUFU-930):
+The two PostgreSQL session parameters that ARE the project-isolation contract. Before this they were
+spelled inline at every use site, so the only place a human or a doc writer could discover them was
+migration SQL, and nothing stopped the code and the operator documentation from disagreeing about the
+name. These are the single textual home in this module: `runtimeConnectionParameters` builds its
+computed keys from them, the startup readback reads them, and `postgres-isolation-docs.test.ts` asserts
+that `docs/multi-project.md` and `docs/storage.md` carry these same values. Migration SQL in `.sql`
+files keeps its own literal SQL — that is schema history and must not be edited to track a constant.
+*/
+/** Session GUC naming which project a session may see. Required for every single-project reader. */
+export const FUSION_PROJECT_ID_GUC = "fusion.project_id";
+/** Session GUC whose value `on` widens one session across every tenant at once. Administrator switch. */
+export const FUSION_PROJECT_BYPASS_GUC = "fusion.project_bypass";
+
 /** Schema type placeholder until the Drizzle schema (U3) is defined. */
 type AnySchema = Record<string, never>;
 
@@ -247,15 +262,19 @@ export async function createConnectionSetFromUrl(
   /*
   FNXC:ProjectDataIsolation 2026-07-14-12:10:
   PostgreSQL row-level security reads these startup parameters on every pooled session. Production project runtimes must provide projectId; unbound maintenance and existing test/admin callers default to the explicit bypass while the migration connection always bypasses isolation.
+
+  FNXC:ProjectIsolationGucContract 2026-11-23-05:51 (RUFU-930):
+  The two names are now computed keys over the exported constants, so the GUC a deployment depends on
+  has exactly one spelling in this module and the operator documentation can be tested against it.
   */
   const runtimeConnectionParameters = options.projectId
     ? {
         ...(options.useRuntimeRole ? { role: "fusion_runtime" } : {}),
-        "fusion.project_id": options.projectId,
+        [FUSION_PROJECT_ID_GUC]: options.projectId,
       }
     : options.bypassProjectIsolation === false
       ? {}
-      : { "fusion.project_bypass": "on" };
+      : { [FUSION_PROJECT_BYPASS_GUC]: "on" };
 
   /*
   FNXC:PostgresPool 2026-11-06-21:23 (RUFU-483):
@@ -329,10 +348,38 @@ export async function createConnectionSetFromUrl(
     connect_timeout: connectTimeout,
     idle_timeout: idleTimeout,
     prepare: false,
-    connection: { "fusion.project_bypass": "on", application_name: "fusion-migration" },
+    connection: { [FUSION_PROJECT_BYPASS_GUC]: "on", application_name: "fusion-migration" },
     onnotice: () => {},
   });
   const migrationDb: PostgresJsDatabase<AnySchema> = drizzle(migrationSql);
+
+  /*
+  FNXC:ProjectIsolationGucContract 2026-11-23-05:51 (RUFU-930):
+  Read back the binding this process ASKED for. A startup parameter that never reached the backend
+  (the classic shape: a transaction-mode pooler that drops connection parameters, or a `DATABASE_URL`
+  whose parameters were rewritten by an installer) left Fusion serving an empty-looking board with
+  nothing in its own startup output to say so. Only a project-bound set is probed; the unbound,
+  bypass, and migration shapes are legitimate administrative stances and stay silent.
+
+  FNXC:ProjectIsolationGucContract 2026-11-25-10:31 (RUFU-930 code review):
+  Because this call site exists only under `if (options.projectId)`, every session it probes asked for
+  EXACTLY ONE project. Two stances on such a session are therefore NOT what was asked for, and both now
+  speak through this same channel instead of being filed under `bound`: a session carrying
+  `fusion.project_bypass = on` (the policy predicate is an OR, so it reads every tenant while appearing
+  bound) and a session whose ROLE is exempt from row-level security (superuser or `BYPASSRLS`, which
+  `FORCE ROW LEVEL SECURITY` does not reach, so the policy filters nothing at all for it).
+  "`fusion.project_bypass` on a session that requested one project" is not hypothetical: `runtimeConnectionParameters`
+  never sets it for the `projectId` branch, but a server-side `ALTER ROLE ... SET fusion.project_bypass = on`
+  or an `options=-c` clause on the URL delivers it anyway.
+  */
+  if (options.projectId) {
+    const binding = await probeProjectIsolationBinding(
+      healthDb as unknown as ProjectIsolationBindingHandle,
+      options.projectId,
+    );
+    const bindingNotice = formatProjectIsolationBindingNotice(binding);
+    if (bindingNotice) onWarning(bindingNotice);
+  }
 
   let closePromise: Promise<void> | undefined;
   const connections: PostgresConnections = {
@@ -357,6 +404,346 @@ export async function createConnectionSetFromUrl(
   };
 
   return connections;
+}
+
+/*
+FNXC:ProjectIsolationGucContract 2026-11-23-05:51 (RUFU-930):
+A project-bound boot that never received its binding used to be indistinguishable from a genuinely
+empty project, and the reported symptom proves nobody can tell the two apart: on an external
+PostgreSQL 18.6 container in `DATABASE_URL` mode, a role holding `USAGE` plus `SELECT` on every table
+counted `tasks=0` and `audit=0` with NO error and NO hint, while the same session returned all 3217
+cards after `SET fusion.project_bypass = on`.
+
+The rule that makes it silent is FORCED row-level security. Every table in the `project` schema carries
+`ENABLE` + `FORCE ROW LEVEL SECURITY` under one policy, `fusion_project_isolation`, whose predicate is
+`current_setting('fusion.project_bypass') = 'on' OR project_id = current_setting('fusion.project_id')`
+(origin: `postgres/migrations/0006_project_ownership.sql`; later migrations and
+`postgres/plugin-schema-hook.ts` repeat it per new table). A session that names no project therefore
+matches zero rows, and `FORCE` is what also subjects the table OWNER to that answer. PostgreSQL answers
+"zero rows", never "not allowed", so an unbound reader cannot distinguish "no data" from "not allowed
+to see it" — and `central.projects` carries NO RLS, so the registry and health counts keep answering
+truthfully right beside the empty project tables, which is what makes the whole thing look like a
+badly restored database rather than a filtering rule.
+
+Two consequences decide this design. (1) The state is only OBSERVABLE through an RLS-subject reader:
+a superuser or a `BYPASSRLS` session reads every row of every table regardless of both GUCs and
+regardless of `FORCE`, because `FORCE ROW LEVEL SECURITY` subjects the table owner, not a superuser.
+That is also why this repo's own pg harness has to `SET ROLE fusion_runtime` to measure it
+(`scripts/pg-test-server.mjs` provisions `WITH SUPERUSER LOGIN`). (2) The state is one Fusion itself
+can be in, not only an external reader's — `startup-factory.ts` is the only caller that passes
+`projectId`, and a startup parameter that never reached the backend lands in exactly this state.
+
+Hence a readback, not a refusal. The probe reports through the existing `onWarning` channel and never
+throws: a diagnostic that can abort the boot it is reporting on would deny service to a working
+deployment on a false positive, which is a worse failure than the symptom it names (the same
+verify-by-readback-then-report-honest-absence posture as `FNXC:ProjectRuntimeOff` in
+`task-store/async/async-settings.ts`, which returns `null` rather than a plausible truncated answer).
+It IS awaited, because a one-shot CLI process must not exit before it has spoken, and it is bounded by
+`PROJECT_ISOLATION_BINDING_PROBE_BUDGET_MS` with an unref'd timer cleared on every path and a catch on
+the losing promise, so it can never hold the boot open nor surface a late rejection as a crash. A read
+that throws, rejects, arrives malformed, or times out is classified `unknown`, and `unknown` emits no
+notice: "could not look" must never be reported as "not bound". Only `options.projectId` is probed —
+the unbound, bypass, and migration session shapes are legitimate administrative stances, and warning
+about them would train the operator to ignore the warning.
+
+The probe rides the HEALTH session because that session already carries the same
+`runtimeConnectionParameters` and already enforces a server-side `statement_timeout`. If those two
+session parameter sets ever diverge, the probe must move with them, or it will report on a session
+nobody queries.
+
+FNXC:ProjectIsolationGucContract 2026-11-25-10:31 (RUFU-930 code review) - a parameter read is not a
+visibility read:
+This card owns the lesson that a row-count means nothing unless the measuring identity is one RLS
+applies to (`project-isolation-guc-binding.pg.test.ts` asserts `is_superuser = 'off'` before its first
+count), and the first cut of this probe broke that rule about its own session: it read the two GUC
+parameters and called the result `bound`, so a node connected as a superuser or a `BYPASSRLS` role —
+which sees every project's rows under any parameter value — reported the healthy verdict while
+reading every tenant. The same OR-predicate blind spot sat in the other direction in the first cut's
+classifier, which returned `bound` for any session answering `fusion.project_bypass = on` even though
+this probe only ever runs on a session that requested a single project. Both are closed by reading the
+session's identity in the SAME round trip and classifying four operator-facing states rather than two:
+`rls-exempt` (the policy filters nothing for this role) and `cross-tenant` (the all-tenant switch is on
+where one project was requested) beside the original `unbound` and `mismatch`. Scope is unchanged: no
+migration, no policy text, no schema object, and still a warning rather than a refusal.
+*/
+
+/**
+ * What the readback concluded about one supposedly project-bound PostgreSQL session.
+ *
+ * The states split into two operator-facing directions, and reading them backwards is the mistake this
+ * enum exists to prevent: `unbound` and `mismatch` mean the node sees TOO LITTLE (an empty board that
+ * looks like an empty database), while `cross-tenant` and `rls-exempt` mean it sees TOO MUCH (every
+ * tenant, right now). `bound` is the only healthy verdict and `unknown` refuses to claim either.
+ */
+export type ProjectIsolationBindingState =
+  /** The session names the requested project, is RLS-subject, and carries no bypass. */
+  | "bound"
+  /** RLS-subject and names no project: forced RLS answers zero rows for every project table. */
+  | "unbound"
+  /** RLS-subject and names a DIFFERENT project than the one requested. */
+  | "mismatch"
+  /** The all-tenant switch is on on a session that requested one project: every tenant is readable. */
+  | "cross-tenant"
+  /** The session's role is exempt (superuser or `BYPASSRLS`), so the isolation policy filters nothing. */
+  | "rls-exempt"
+  /** The read failed, arrived malformed, or expired; nothing may be claimed and nothing is said. */
+  | "unknown";
+
+/** The minimum a readback needs: one statement, one row, no session ownership implied. */
+export interface ProjectIsolationBindingHandle {
+  execute(query: string): Promise<unknown>;
+}
+
+/** The measured session identity, with the request retained so a notice can name both sides. */
+export interface ProjectIsolationBinding {
+  readonly state: ProjectIsolationBindingState;
+  readonly requestedProjectId: string | null;
+  readonly sessionProjectId: string | null;
+  readonly sessionBypass: string | null;
+  /**
+   * Measured `current_setting('is_superuser')`. Null only on the `unknown` path, where nothing was
+   * proven — an absent reading is never reported as `false`, because `false` is what licenses every
+   * other verdict in this record.
+   */
+  readonly sessionSuperuser: boolean | null;
+  /** Measured `pg_roles.rolbypassrls` for `current_user`; null only on the `unknown` path. */
+  readonly sessionBypassrls: boolean | null;
+}
+
+/*
+FNXC:ProjectIsolationGucContract 2026-11-23-05:51 (RUFU-930):
+Wall-clock bound for the startup readback. The statement it runs is two `current_setting` calls, which
+PostgreSQL answers from session memory, so the budget is not a capacity limit — it exists only to cap
+connect latency against an unresponsive host. It sits below the health session's own 4.75 s
+statement cap so the client's classification, not a server-side cancellation, is what names the state.
+*/
+export const PROJECT_ISOLATION_BINDING_PROBE_BUDGET_MS = 2_000;
+
+/** Normalize a `current_setting(..., true)` answer: absent and empty both mean "this session names nothing". */
+function normalizeGucValue(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed === "" ? null : trimmed;
+}
+
+/*
+FNXC:ProjectIsolationGucContract 2026-11-25-10:31 (RUFU-930 code review):
+Tolerant boolean reader for the identity half of the round trip. GUC values arrive as text
+(`is_superuser` answers `on`/`off`), a catalog `bool` column arrives as a real boolean, and some
+drivers hand back `t`/`f`. Every spelling is the same fact; anything NOT in these sets is an
+UNREADABLE identity, which the classifier turns into `unknown` rather than guessing `false` — a
+wrong `false` is what would let an exempt node be called healthy.
+*/
+const TRUTHY_WORDS = new Set(["on", "true", "t", "yes", "1"]);
+const FALSY_WORDS = new Set(["off", "false", "f", "no", "0"]);
+
+function normalizeBooleanValue(value: unknown): boolean | null {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number" && Number.isFinite(value)) {
+    if (value === 1) return true;
+    if (value === 0) return false;
+    return null;
+  }
+  if (typeof value !== "string") return null;
+  const word = value.trim().toLowerCase();
+  if (TRUTHY_WORDS.has(word)) return true;
+  if (FALSY_WORDS.has(word)) return false;
+  return null;
+}
+
+/** The four measurements one round trip yields, before any verdict is drawn from them. */
+interface SessionIsolationFacts {
+  readonly projectId: string | null;
+  readonly bypass: string | null;
+  readonly superuser: boolean | null;
+  readonly bypassrls: boolean | null;
+}
+
+/**
+ * Read back the project-isolation session parameters a backend actually honored, together with the
+ * session identity those parameters are only meaningful for.
+ *
+ * One round trip: both GUCs via `current_setting`'s missing-ok second argument (so an absent parameter
+ * answers `NULL` instead of raising), plus `is_superuser` and the login role's `rolbypassrls` — the
+ * pair that decides whether the policy filters anything at all. Never throws: every failure path —
+ * rejection, unusual row shape, expired budget — resolves to `state: "unknown"`.
+ */
+export async function probeProjectIsolationBinding(
+  handle: ProjectIsolationBindingHandle,
+  requestedProjectId: string,
+  budgetMs: number = PROJECT_ISOLATION_BINDING_PROBE_BUDGET_MS,
+): Promise<ProjectIsolationBinding> {
+  const requested = normalizeGucValue(requestedProjectId);
+  const read = handle.execute(
+    `SELECT current_setting('${FUSION_PROJECT_ID_GUC}', true) AS project_id, ` +
+      `current_setting('${FUSION_PROJECT_BYPASS_GUC}', true) AS bypass, ` +
+      `current_setting('is_superuser', true) AS is_superuser, ` +
+      `(SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user) AS bypassrls`,
+  ).then((rows): SessionIsolationFacts => {
+    const first = Array.isArray(rows) ? rows[0] : undefined;
+    if (typeof first !== "object" || first === null) {
+      throw new Error("project isolation readback returned no readable row");
+    }
+    const record = first as Record<string, unknown>;
+    /*
+    A driver that answered our SELECT always names every column, PostgreSQL or Drizzle alike. A row that
+    carries none of them is therefore a SHAPE this read did not ask for, and reading it as "everything is
+    NULL" would let a broken handle report `unbound` — one of the two verdicts that produces an operator
+    warning. Distinguish it from a genuine NULL: `{ project_id: null, bypass: null }` with a readable
+    identity IS the honest "session names nothing, and RLS applies to it" answer.
+    */
+    for (const column of ["project_id", "bypass", "is_superuser", "bypassrls"] as const) {
+      if (!(column in record)) {
+        throw new Error(`project isolation readback row is missing its ${column} column`);
+      }
+    }
+    return {
+      projectId: normalizeGucValue(record.project_id),
+      bypass: normalizeGucValue(record.bypass),
+      superuser: normalizeBooleanValue(record.is_superuser),
+      bypassrls: normalizeBooleanValue(record.bypassrls),
+    };
+  });
+  // A rejection that arrives after the budget already won must not become an unhandled rejection.
+  read.catch(() => {});
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const budget = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("project isolation readback budget expired")), budgetMs);
+    if (timer && typeof timer === "object" && typeof timer.unref === "function") timer.unref();
+  });
+
+  /*
+  The one record every unreadable path collapses to. It retains the REQUEST and nothing else: a read that
+  could not be understood is not evidence about the session, so it may not be reported as `false` for the
+  identity flags any more than as `unbound` for the parameters.
+  */
+  const unreadable = (): ProjectIsolationBinding => ({
+    state: "unknown",
+    requestedProjectId: requested,
+    sessionProjectId: null,
+    sessionBypass: null,
+    sessionSuperuser: null,
+    sessionBypassrls: null,
+  });
+
+  const classify = (facts: SessionIsolationFacts): ProjectIsolationBinding => {
+    /*
+    IDENTITY FIRST. Every other verdict in this table is a claim about what the session can SEE, and the
+    GUCs only decide visibility for a role that row-level security applies to. A superuser or a
+    `BYPASSRLS` session reads every row of every project table under any parameter value, and
+    `FORCE ROW LEVEL SECURITY` does not change that — FORCE subjects the table OWNER, not a superuser —
+    so an exempt session whose `fusion.project_id` happens to match is precisely the node that believes
+    it is isolated and is not. If the identity half could not be read at all, nothing may be claimed:
+    `unknown`, and silence.
+    */
+    if (facts.superuser === null || facts.bypassrls === null) {
+      return unreadable();
+    }
+    const base = {
+      requestedProjectId: requested,
+      sessionProjectId: facts.projectId,
+      sessionBypass: facts.bypass,
+      sessionSuperuser: facts.superuser,
+      sessionBypassrls: facts.bypassrls,
+    };
+    if (facts.superuser || facts.bypassrls) return { ...base, state: "rls-exempt" };
+    /*
+    The bypass check moved BELOW the identity check and stopped returning `bound`. This probe only runs
+    on a session that requested exactly one project, so `fusion.project_bypass = on` there is never
+    "a deliberate administrative stance we should respect" — it is a parameter this process did not ask
+    for, arriving from a server-side default or a URL `options` clause, and under the OR predicate it
+    widens the session across every tenant while `fusion.project_id` still reads as satisfied.
+    */
+    if (facts.bypass?.toLowerCase() === "on") return { ...base, state: "cross-tenant" };
+    if (!facts.projectId) {
+      return { ...base, state: "unbound" };
+    }
+    if (requested !== null && facts.projectId !== requested) {
+      return { ...base, state: "mismatch" };
+    }
+    return { ...base, state: "bound" };
+  };
+
+  try {
+    return classify(await Promise.race([read, budget]));
+  } catch {
+    return unreadable();
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * The operator-facing sentence for a binding that is not in effect, or `null` when there is nothing
+ * to say. `bound` is silence, and so is `unknown`: an unreadable session is not evidence of a missing
+ * binding, and a warning that lies about it is worse than no warning.
+ *
+ * The two remaining states split by DIRECTION, and the sentence has to state which way it breaks:
+ * `unbound`/`mismatch` mean this node reads too LITTLE (empty board, no error), while `cross-tenant`/
+ * `rls-exempt` mean it reads too MUCH (every tenant right now). Telling an operator their tables will
+ * read empty when they are in fact sitting on every tenant's secrets would be the worse diagnostic.
+ *
+ * Carries the two GUC names and the remedy for the state actually measured, and never a connection
+ * string, URL, or credential — it reaches the same startup output that already prints a redacted
+ * backend description.
+ */
+export function formatProjectIsolationBindingNotice(
+  binding: ProjectIsolationBinding,
+): string | null {
+  const requested = binding.requestedProjectId ?? "(unset)";
+  switch (binding.state) {
+    case "bound":
+    case "unknown":
+      return null;
+    case "unbound":
+    case "mismatch": {
+      const reported = binding.state === "mismatch"
+        ? `it is bound to project "${binding.sessionProjectId}"`
+        : `it names no project at all (${FUSION_PROJECT_ID_GUC} unset, ${FUSION_PROJECT_BYPASS_GUC} ${binding.sessionBypass === null ? "unset" : `"${binding.sessionBypass}"`})`;
+      return (
+        `[project-isolation-${binding.state}] Fusion asked this PostgreSQL session for project "${requested}" and ` +
+        `${reported}. Forced row-level security filters rows instead of refusing queries, so every table in ` +
+        `the project schema (tasks, agent and task logs, chat, secrets, run audit) will read as EMPTY rather ` +
+        `than as an error, while un-RLS'd central catalogs keep answering truthfully. To fix it, make this ` +
+        `node's backend honor ${FUSION_PROJECT_ID_GUC} = '${requested}' (a transaction-mode pooler can drop ` +
+        `startup parameters), or set ${FUSION_PROJECT_BYPASS_GUC} = 'on' deliberately, which is an ` +
+        `administrator switch that exposes EVERY project's rows in one result set.`
+      );
+    }
+    case "cross-tenant": {
+      const named = binding.sessionProjectId
+        ? `it also names project "${binding.sessionProjectId}"`
+        : `it names no project at all (${FUSION_PROJECT_ID_GUC} unset)`;
+      return (
+        `[project-isolation-cross-tenant] Fusion asked this PostgreSQL session for project "${requested}" alone, ` +
+        `but it reports ${FUSION_PROJECT_BYPASS_GUC} = "${binding.sessionBypass}" and ${named}. The isolation ` +
+        `predicate is an OR, so ${FUSION_PROJECT_ID_GUC} does not cancel the bypass: this session can already ` +
+        `read EVERY project's rows (tasks, agent and task logs, chat, secrets, run audit) in one result set. ` +
+        `A project-bound Fusion node never sets that parameter itself — it arrives from a server-side default ` +
+        `(an ALTER ROLE ... SET ${FUSION_PROJECT_BYPASS_GUC} on the login role) or an options clause on the ` +
+        `connection URL — so remove it there and leave this session bound to ` +
+        `${FUSION_PROJECT_ID_GUC} = '${requested}'. Keep ${FUSION_PROJECT_BYPASS_GUC} = 'on' only for a ` +
+        `connection that is deliberately administering every tenant.`
+      );
+    }
+    case "rls-exempt":
+      return (
+        `[project-isolation-rls-exempt] Fusion asked this PostgreSQL session for project "${requested}", but the ` +
+        `session's identity is exempt from row-level security (is_superuser=${binding.sessionSuperuser ? "true" : "false"}, ` +
+        `BYPASSRLS=${binding.sessionBypassrls ? "true" : "false"}), so the fusion_project_isolation policy filters ` +
+        `nothing here: this node can already read EVERY project's rows (tasks, agent and task logs, chat, secrets, ` +
+        `run audit) regardless of ${FUSION_PROJECT_ID_GUC} and ${FUSION_PROJECT_BYPASS_GUC}, because FORCE ROW ` +
+        `LEVEL SECURITY subjects a table owner, not a superuser. Database-enforced tenant isolation is therefore ` +
+        `inactive for this node and its application-level predicates are the only boundary. To put the database ` +
+        `back in charge, run its runtime sessions as a role RLS applies to: Fusion asks for the non-superuser ` +
+        `fusion_runtime role whenever that role exists and is grantable, otherwise the connecting role must stop ` +
+        `holding superuser or BYPASSRLS.`
+      );
+    default:
+      // A state this formatter has never heard of stays silent rather than guessing a sentence.
+      return null;
+  }
 }
 
 /** Resolve the normal runtime capacity without coercing invalid operator input. */

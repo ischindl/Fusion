@@ -6,6 +6,13 @@ import {
   DatabaseConnectionError,
   resolvePoolMax,
   DEFAULT_POOL_MAX,
+  FUSION_PROJECT_ID_GUC,
+  FUSION_PROJECT_BYPASS_GUC,
+  PROJECT_ISOLATION_BINDING_PROBE_BUDGET_MS,
+  probeProjectIsolationBinding,
+  formatProjectIsolationBindingNotice,
+  type ProjectIsolationBindingHandle,
+  type ProjectIsolationBindingState,
   type ResolvedBackend,
 } from "../../postgres/connection.js";
 import { resolveBackendWithOptions } from "../../postgres/backend-resolver.js";
@@ -297,6 +304,123 @@ pgDescribe("connection: external PostgreSQL integration (VAL-CONN-002)", () => {
     expect(runtime[0]).toEqual({ current_user: "fusion_runtime", project_id: "project-a", bypass: null });
     expect(migration[0]).toEqual({ bypass: "on" });
   });
+
+  it("wires the binding readback to the warning channel and names the one unsafe stance a real backend can produce (RUFU-930)", async () => {
+    /*
+    FNXC:ProjectIsolationGucContract 2026-11-23-06:20 (RUFU-930):
+    This call site is the card's only new product behavior, and no pure-unit seam can reach it: the fakes
+    in the binding-readback block prove the classification and the sentence, not that `createConnectionSet-
+    FromUrl` hands the sentence to `onWarning`.
+
+    FNXC:ProjectIsolationGucContract 2026-11-25-10:31 (RUFU-930 code review):
+    The first version of this test proved only silence, and its bound leg omitted `useRuntimeRole` for
+    convenience — which meant it had connected as the harness's SUPERUSER login role and been told
+    `bound` for it. That convenience was the reviewer's finding in miniature, so this file now proves the
+    positive half against a real backend instead of declaring it unreachable:
+      - project-bound AND assuming the non-superuser `fusion_runtime` role -> `bound`, silence;
+      - the SAME project-bound URL with `useRuntimeRole` off, i.e. connected as the provisioning
+        superuser -> `rls-exempt` AND one notice on the warning channel, because that node really does
+        read every tenant's rows whatever `fusion.project_id` says;
+      - the two administrative shapes (explicit-bypass default, `bypassProjectIsolation: false`) stay silent.
+    What a server that HONORS its startup parameters still cannot produce is an `unbound` or `mismatch`
+    binding, so those two stay covered at the fake-handle seam — the only seam where such a handle can be
+    constructed at all — and that limit is stated here rather than silently left unproven.
+    */
+    const backend: ResolvedBackend = {
+      mode: "external",
+      runtimeUrl: PG_TEST_URL,
+      migrationUrl: PG_TEST_URL,
+      migrationUrlOverridden: false,
+    };
+    /** An isolation notice always names at least one of the two parameters; the pooler warning never does. */
+    const isolationNotices = (messages: string[]) =>
+      messages.filter(
+        (m) => m.includes(FUSION_PROJECT_ID_GUC) || m.includes(FUSION_PROJECT_BYPASS_GUC),
+      );
+
+    /*
+    Self-contained role bootstrap: the bound leg below needs `fusion_runtime` to exist and to be
+    grantable to the login role, and this test must not inherit that from a sibling's execution order.
+    */
+    const bootstrap = await createConnectionSetFromUrl(backend, {
+      poolMax: 1,
+      connectTimeoutSeconds: 5,
+    });
+    await bootstrap.migration.execute(`
+      DO $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fusion_runtime') THEN
+          CREATE ROLE fusion_runtime NOLOGIN NOSUPERUSER;
+        END IF;
+        EXECUTE format('GRANT fusion_runtime TO %I', current_user);
+      END $$
+    `);
+    await bootstrap.close();
+
+    const boundWarnings: string[] = [];
+    connections = await createConnectionSetFromUrl(backend, {
+      poolMax: 1,
+      connectTimeoutSeconds: 5,
+      projectId: "project-a",
+      useRuntimeRole: true,
+      onWarning: (message) => boundWarnings.push(message),
+    });
+    const binding = await probeProjectIsolationBinding(
+      connections.health as unknown as ProjectIsolationBindingHandle,
+      "project-a",
+    );
+    expect(binding).toMatchObject({
+      state: "bound",
+      sessionProjectId: "project-a",
+      sessionSuperuser: false,
+      sessionBypassrls: false,
+    });
+    expect(isolationNotices(boundWarnings)).toEqual([]);
+    await connections.close();
+    connections = null;
+
+    /*
+    The over-visible stance a real backend will hand a project-bound node for free: the right
+    `fusion.project_id`, delivered to a role that row-level security does not reach. Printed rather than
+    only asserted, so a run of this file shows the sentence an operator gets.
+    */
+    const exemptWarnings: string[] = [];
+    connections = await createConnectionSetFromUrl(backend, {
+      poolMax: 1,
+      connectTimeoutSeconds: 5,
+      projectId: "project-a",
+      onWarning: (message) => exemptWarnings.push(message),
+    });
+    const exempt = await probeProjectIsolationBinding(
+      connections.health as unknown as ProjectIsolationBindingHandle,
+      "project-a",
+    );
+    expect(exempt).toMatchObject({ state: "rls-exempt", sessionSuperuser: true });
+    const exemptNotices = isolationNotices(exemptWarnings);
+    expect(exemptNotices, "an exempt identity is not a healthy binding").toHaveLength(1);
+    expect(exemptNotices[0]).toContain("[project-isolation-rls-exempt]");
+    console.log(`[RUFU-930 startup notice] ${exemptNotices[0]}`);
+    await connections.close();
+    connections = null;
+
+    const bypassWarnings: string[] = [];
+    connections = await createConnectionSetFromUrl(backend, {
+      poolMax: 1,
+      connectTimeoutSeconds: 5,
+      onWarning: (message) => bypassWarnings.push(message),
+    });
+    expect(isolationNotices(bypassWarnings)).toEqual([]);
+    await connections.close();
+    connections = null;
+
+    const unboundWarnings: string[] = [];
+    connections = await createConnectionSetFromUrl(backend, {
+      poolMax: 1,
+      connectTimeoutSeconds: 5,
+      bypassProjectIsolation: false,
+      onWarning: (message) => unboundWarnings.push(message),
+    });
+    expect(isolationNotices(unboundWarnings)).toEqual([]);
+  });
 });
 
 pgDescribe("connection: DATABASE_MIGRATION_URL split integration (VAL-CONN-003)", () => {
@@ -358,5 +482,299 @@ describe("connection: pooler URL disables prepared statements and warns (VAL-CON
 describe("connection: redactConnectionString re-export", () => {
   it("is accessible and works", () => {
     expect(redactConnectionString("postgresql://u:p@h/db")).not.toContain(":p@");
+  });
+});
+
+/*
+FNXC:ProjectIsolationGucContract 2026-11-23-06:05 (RUFU-930):
+Pure (no-PostgreSQL) coverage of the startup readback. This block must stay pg-free on purpose: the
+`*.pg.test.ts` file that measures the same classification against a real backend SKIPS wherever the
+pg suite is skipped, and "the probe cannot hang boot" is a guarantee that has to survive that skip.
+The whole decision table is exercised against a structurally-typed fake handle.
+*/
+describe("connection: project isolation binding readback (RUFU-930)", () => {
+  const REQUESTED = "project-a";
+
+  /** A handle whose single round trip answers with whatever row shape the case needs. */
+  const handleAnswering = (rows: unknown): ProjectIsolationBindingHandle => ({
+    execute: async () => rows,
+  });
+  /*
+  One round trip's row in the shape the backend actually answers: GUC values are text (`on`/`off`), a
+  catalog `bool` arrives as a real boolean, and the identity columns are NOT optional — the probe now
+  asks PostgreSQL for four columns, so a two-key row is a shape it never sent and classifies `unknown`.
+  */
+  const rows = (
+    projectId: string | null,
+    bypass: string | null,
+    identity: { is_superuser?: unknown; bypassrls?: unknown } = {},
+  ) => [
+    {
+      project_id: projectId,
+      bypass,
+      is_superuser: identity.is_superuser === undefined ? "off" : identity.is_superuser,
+      bypassrls: identity.bypassrls === undefined ? false : identity.bypassrls,
+    },
+  ];
+
+  it("reports bound and stays silent when an RLS-subject session names the requested project", async () => {
+    const binding = await probeProjectIsolationBinding(
+      handleAnswering(rows(REQUESTED, null)),
+      REQUESTED,
+    );
+    expect(binding).toEqual({
+      state: "bound",
+      requestedProjectId: REQUESTED,
+      sessionProjectId: REQUESTED,
+      sessionBypass: null,
+      sessionSuperuser: false,
+      sessionBypassrls: false,
+    });
+    expect(formatProjectIsolationBindingNotice(binding)).toBeNull();
+  });
+
+  it("reports unbound and warns when the session names no project and bypass is off", async () => {
+    const binding = await probeProjectIsolationBinding(
+      handleAnswering(rows(null, null)),
+      REQUESTED,
+    );
+    expect(binding).toEqual({
+      state: "unbound",
+      requestedProjectId: REQUESTED,
+      sessionProjectId: null,
+      sessionBypass: null,
+      sessionSuperuser: false,
+      sessionBypassrls: false,
+    });
+    const notice = formatProjectIsolationBindingNotice(binding);
+    expect(notice).not.toBeNull();
+    expect(notice).toContain(REQUESTED);
+    /*
+    The empty-string case is not hypothetical: `RESET` of a previously-set custom GUC leaves a
+    placeholder whose value is '' rather than removing it, which is what `current_setting(..., true)`
+    answers after a reset in a live session. An empty name must never read as a binding.
+    */
+    expect(
+      (await probeProjectIsolationBinding(handleAnswering(rows("", "  ")), REQUESTED)).state,
+    ).toBe("unbound");
+  });
+
+  it("reports mismatch and names both projects when the session bound a different one", async () => {
+    const binding = await probeProjectIsolationBinding(
+      handleAnswering(rows("project-b", null)),
+      REQUESTED,
+    );
+    expect(binding).toEqual({
+      state: "mismatch",
+      requestedProjectId: REQUESTED,
+      sessionProjectId: "project-b",
+      sessionBypass: null,
+      sessionSuperuser: false,
+      sessionBypassrls: false,
+    });
+    const notice = formatProjectIsolationBindingNotice(binding);
+    expect(notice).toContain(REQUESTED);
+    expect(notice).toContain("project-b");
+  });
+
+  /*
+  FNXC:ProjectIsolationGucContract 2026-11-25-10:31 (RUFU-930 code review):
+  The first cut of the classifier tested bypass FIRST and answered `bound`, which on this call site is a
+  contradiction: the probe only ever runs where `options.projectId` is set, so a session carrying
+  `fusion.project_bypass = on` was NOT allowed to be in that state, and under the OR predicate it reads
+  every tenant while looking healthy. Both bypass shapes are pinned now — the one the first cut's table
+  held (no project id) and the one nothing ever held (project id MATCHING, bypass also on), which is the
+  more dangerous of the two because it also satisfies a naive "did the binding land" reading.
+  */
+  it.each([
+    ["no project id at all", null],
+    ["the requested project id as well", REQUESTED],
+  ] as const)(
+    "reports cross-tenant and warns when a one-project session carries the bypass, with %s",
+    async (_label, projectId) => {
+      const binding = await probeProjectIsolationBinding(
+        handleAnswering(rows(projectId, "on")),
+        REQUESTED,
+      );
+      expect(binding.state).toBe("cross-tenant");
+      expect(binding.sessionBypass).toBe("on");
+      const notice = formatProjectIsolationBindingNotice(binding);
+      expect(notice, "bypass on a bound session is a silent cross-tenant reader").not.toBeNull();
+      expect(notice).toContain(REQUESTED);
+      expect(notice).toContain(FUSION_PROJECT_BYPASS_GUC);
+      expect(notice).toContain(FUSION_PROJECT_ID_GUC);
+      // The claim is over-visibility, never the empty-board claim.
+      expect(notice).toContain("EVERY project");
+      expect(notice).not.toContain("EMPTY");
+      if (projectId === REQUESTED) expect(notice).toContain(`"${REQUESTED}"`);
+    },
+  );
+
+  /*
+  The second half of the same review finding: a parameter read is not a visibility read. This card's own
+  characterization file refuses to trust a row count before asserting `is_superuser = 'off'`; a boot probe
+  that read only the two GUCs would have called a superuser node "bound" while it read every tenant.
+  */
+  it.each([
+    ["superuser", { is_superuser: "on" }],
+    ["BYPASSRLS", { bypassrls: true }],
+    ["both at once", { is_superuser: true, bypassrls: "t" }],
+  ] as const)(
+    "reports rls-exempt and warns when the requested project is held by a %s-shaped session",
+    async (_label, identity) => {
+      const binding = await probeProjectIsolationBinding(
+        handleAnswering(rows(REQUESTED, null, identity)),
+        REQUESTED,
+      );
+      expect(binding.state).toBe("rls-exempt");
+      const notice = formatProjectIsolationBindingNotice(binding);
+      expect(notice, "an exempt node believes it is isolated and is not").not.toBeNull();
+      expect(notice).toContain(REQUESTED);
+      expect(notice).toContain(FUSION_PROJECT_ID_GUC);
+      expect(notice).toContain(FUSION_PROJECT_BYPASS_GUC);
+      expect(notice).toContain("EVERY project");
+      expect(notice).not.toContain("EMPTY");
+    },
+  );
+
+  it("classifies identity ahead of parameters: an exempt session reporting bypass is still rls-exempt", async () => {
+    /*
+    One row that is defective in both directions at once. The identity verdict dominates because it says
+    the parameters are not the filter at all, and it is the shape whose notice must not tell the operator
+    to go remove a server-side bypass while their role is a superuser.
+    */
+    const binding = await probeProjectIsolationBinding(
+      handleAnswering(rows(REQUESTED, "on", { is_superuser: "on" })),
+      REQUESTED,
+    );
+    expect(binding.state).toBe("rls-exempt");
+  });
+
+  it("reports unknown and stays silent for a row-shaped surprise or a throwing handle", async () => {
+    const cases: ProjectIsolationBindingHandle[] = [
+      handleAnswering([]),
+      handleAnswering({}),
+      handleAnswering({ project_id: "project-a" }),
+      handleAnswering(["project-a"]),
+      handleAnswering([[{ project_id: "project-a" }]]),
+      handleAnswering([{ 0: "project-a", 1: null }]),
+      /*
+      The identity half is not decoration: a row that answers the two GUCs but not the role class is a
+      read that cannot say whether RLS filters anything, and "unbound" from it would be a warning about an
+      empty board that a superuser session would never see.
+      */
+      handleAnswering([{ project_id: null, bypass: null, is_superuser: "off" }]),
+      handleAnswering([{ project_id: null, bypass: null, bypassrls: false }]),
+      handleAnswering(rows(null, null, { is_superuser: null })),
+      handleAnswering(rows(null, null, { is_superuser: "maybe" })),
+      handleAnswering(rows(null, null, { bypassrls: null })),
+      { execute: async () => { throw new Error("connection reset by peer"); } },
+      { execute: () => Promise.reject(new Error("schema gone")) } as ProjectIsolationBindingHandle,
+    ];
+    /*
+    A row that carries all four columns with the honest "nothing set, not exempt" answers is NOT in this
+    list: `current_setting(..., true)` answers NULL for an absent parameter, so that shape is the genuine
+    "session names nothing" answer and classifies `unbound`. Only shapes a real driver cannot produce, and
+    identity flags it cannot interpret, are `unknown`.
+    */
+    expect(
+      (await probeProjectIsolationBinding(handleAnswering(rows(null, null)), REQUESTED)).state,
+    ).toBe("unbound");
+    for (const handle of cases) {
+      const binding = await probeProjectIsolationBinding(handle, REQUESTED);
+      expect(binding.state).toBe("unknown");
+      // "Could not look" must never be reported as "not bound", or a transient failure becomes a warning that lies.
+      expect(formatProjectIsolationBindingNotice(binding)).toBeNull();
+    }
+  });
+
+  it("cannot hold the boot open: a never-settling handle resolves to unknown inside its own bound", async () => {
+    const budgetMs = 40;
+    const startedAt = Date.now();
+    const binding = await probeProjectIsolationBinding(
+      { execute: () => new Promise(() => {}) } as ProjectIsolationBindingHandle,
+      REQUESTED,
+      budgetMs,
+    );
+    const elapsedMs = Date.now() - startedAt;
+    expect(binding.state).toBe("unknown");
+    expect(formatProjectIsolationBindingNotice(binding)).toBeNull();
+    // Generous ceiling: the assertion is "bounded", not a timing claim.
+    expect(elapsedMs).toBeLessThan(2_000);
+  });
+
+  it("names both GUCs and the remedy for the state measured in every notice, and never a credential", () => {
+    /*
+    FNXC:ProjectIsolationGucContract 2026-11-25-10:31 (RUFU-930 code review):
+    The four warning states split by direction, and the assertion has to follow that split: a sentence
+    that tells an operator their tables read EMPTY is true for `unbound`/`mismatch` and FALSE for
+    `cross-tenant`/`rls-exempt`, where the node is already reading every tenant. Pinning one blanket
+    sentence for all four is how a future edit would end up reassuring a cross-tenant node.
+    */
+    const filtered: ProjectIsolationBindingState[] = ["unbound", "mismatch"];
+    const overVisible: ProjectIsolationBindingState[] = ["cross-tenant", "rls-exempt"];
+    const noticeFor = (state: ProjectIsolationBindingState) =>
+      formatProjectIsolationBindingNotice({
+        state,
+        requestedProjectId: REQUESTED,
+        sessionProjectId: state === "mismatch" ? "project-b" : state === "cross-tenant" ? REQUESTED : null,
+        sessionBypass: state === "cross-tenant" ? "on" : null,
+        sessionSuperuser: state === "rls-exempt",
+        sessionBypassrls: false,
+      });
+    const all = [...filtered, ...overVisible].map(noticeFor);
+    expect(all).toHaveLength(4);
+    for (const notice of all) {
+      expect(notice, "every non-bound state must speak").not.toBeNull();
+      const text = notice as string;
+      // Greppable per-state tag, so one startup log answers which of the four fired.
+      expect(text.startsWith("[project-isolation-")).toBe(true);
+      // Both parameters, so the reader can act without reading this file.
+      expect(text).toContain(FUSION_PROJECT_ID_GUC);
+      expect(text).toContain(FUSION_PROJECT_BYPASS_GUC);
+      // The project the node asked for, so the sentence is about THIS deployment.
+      expect(text).toContain(REQUESTED);
+      // No transport material of any kind in an operator-facing startup line.
+      expect(text).not.toContain("@");
+      expect(text.toLowerCase()).not.toContain("password");
+      expect(text).not.toMatch(/postgres(ql)?:\/\//);
+    }
+    for (const state of filtered) {
+      const text = noticeFor(state) as string;
+      // Both remedies: bind the one project, or set the bypass deliberately.
+      expect(text).toContain(`${FUSION_PROJECT_ID_GUC} = '${REQUESTED}'`);
+      expect(text).toContain(`${FUSION_PROJECT_BYPASS_GUC} = 'on'`);
+      // The empty-board-not-an-error rule is the part an operator otherwise cannot infer.
+      expect(text).toMatch(/EMPTY/);
+    }
+    for (const state of overVisible) {
+      const text = noticeFor(state) as string;
+      expect(text).toContain("EVERY project");
+      // The empty-board sentence would be the opposite of the truth here.
+      expect(text).not.toMatch(/EMPTY/);
+    }
+    // Each over-visible state names its own repair, not the other one's.
+    expect(noticeFor("cross-tenant")).toContain("ALTER ROLE");
+    expect(noticeFor("rls-exempt")).toContain("fusion_runtime");
+    expect(noticeFor("bound")).toBeNull();
+    expect(noticeFor("unknown")).toBeNull();
+  });
+
+  it("keeps the GUC names single-sourced and reachable from both barrels", async () => {
+    /*
+    The names exist once. A second literal spelling in this module would let the shipped parameters and
+    the operator documentation disagree without anything failing.
+    */
+    expect(FUSION_PROJECT_ID_GUC).toBe("fusion.project_id");
+    expect(FUSION_PROJECT_BYPASS_GUC).toBe("fusion.project_bypass");
+    const postgresBarrel = await import("../../postgres/index.js");
+    expect(postgresBarrel.FUSION_PROJECT_ID_GUC).toBe(FUSION_PROJECT_ID_GUC);
+    expect(postgresBarrel.formatProjectIsolationBindingNotice).toBe(formatProjectIsolationBindingNotice);
+    const coreBarrel = await import("../../index.js");
+    expect(coreBarrel.FUSION_PROJECT_BYPASS_GUC).toBe(FUSION_PROJECT_BYPASS_GUC);
+    expect(coreBarrel.probeProjectIsolationBinding).toBe(probeProjectIsolationBinding);
+    expect(coreBarrel.PROJECT_ISOLATION_BINDING_PROBE_BUDGET_MS).toBe(
+      PROJECT_ISOLATION_BINDING_PROBE_BUDGET_MS,
+    );
   });
 });

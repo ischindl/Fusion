@@ -4,6 +4,45 @@
 
 See the [2026-07-14 PostgreSQL runtime cutover review](./postgres-migration-review-2026-07-14.md) for the audited authority inventory, exact authorized legacy readers, and deployment/rollback checklist.
 
+<!--
+FNXC:ProjectIsolationGucContract 2026-11-23-06:04 (RUFU-930):
+The short version of the project-isolation session contract, for readers who arrive through this file
+because they want to know where runtime data lives. The authority stays in `docs/multi-project.md`; do
+not restate the contract here, or the next predicate change will be applied in one place only.
+-->
+
+## Project-isolation session parameters for readers outside Fusion
+
+Every table holding Fusion runtime data lives in the `project` schema under one forced row-level-security policy, `fusion_project_isolation`, whose predicate is `current_setting('fusion.project_bypass') = 'on' OR project_id = current_setting('fusion.project_id')`. Two PostgreSQL session parameters therefore decide what any connection outside Fusion sees, and neither one is a privilege: a role granted `USAGE` plus `SELECT` on every table still gets **zero rows from every project table, with no error and no hint**, because forced RLS filters rows rather than refusing the query. That is why an unbound `psql`, BI, or Grafana connection reads like an empty or badly-restored database. Verify before concluding anything:
+
+```sql
+SELECT id, name, path FROM central.projects ORDER BY name;                 -- `central` has no RLS: truth about what exists
+SELECT current_setting('fusion.project_id', true)    AS bound_project,      -- NULL here means "this session named nothing"
+       current_setting('fusion.project_bypass', true) AS bypass,
+       (SELECT count(*) FROM project.tasks)           AS visible_tasks;
+SELECT count(*) FILTER (WHERE relrowsecurity AND relforcerowsecurity) AS forced, count(*) AS project_tables
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'project' AND c.relkind = 'r';                            -- the isolation census (150 of 150 on this build)
+```
+
+Then bind the session that will do the reading. Choose **exactly one** of the two forms and never both in one block: statements run in order, so a block that ends with the bypass leaves a "read-only" connection cross-tenant, with no error to show for it.
+
+A read-only, BI, or Grafana connection sees one project:
+
+```sql
+SET fusion.project_id = '<id from central.projects.id>';
+```
+
+A cross-tenant administrative connection — never a routine reader — sees every project at once, which exposes every project's tasks, logs, chat, secrets, and run audit in one result set:
+
+```sql
+SET fusion.project_bypass = on;
+```
+
+Neither form belongs on a Fusion node's own connection: Fusion's runtime sessions carry `fusion.project_id` (and assume the `fusion_runtime` role) and never carry the bypass, which Fusion confines to its migration session and to transaction-local sanctioned reads. The `ALTER ROLE <role> SET ...` login default is therefore advice for a reader role that is **not** the one Fusion logs in with; on a Fusion node it is reported at boot as `[project-isolation-cross-tenant]`.
+
+This rule is only observable through a role that row-level security applies to: a superuser or a `BYPASSRLS` session reads every row of every project regardless of both parameters, and `FORCE ROW LEVEL SECURITY` does not change that (it subjects the table owner, not a superuser). Full contract, pooler caveat, and the `__legacy_unscoped__` quarantine partition: [Project-isolation session parameters for readers outside Fusion](./multi-project.md#project-isolation-session-parameters-for-readers-outside-fusion).
+
 ## Overlap wait synchronization episodes
 
 File-scope contention keeps its durable synchronization obligation in `project.task_overlap_waits`, independently of the transient `tasks.overlap_blocked_by` display marker. Each row is partitioned by `(project_id, task_id, episode_id)`, snapshots the predecessor identity, and advances through observation, freshness, ready, delivery, or cancellation phases with revision/owner compare-and-set fencing. Clearing or replacing the marker therefore cannot erase an unconsumed **delivery**. Reset cancels the reset task's active generations and stamps its incoming waits in the same task-locked publication transaction, preserving any landed snapshots before clearing merge metadata. `reconcileTaskOverlapWaits` retires unlanded waits behind reset, deleted, missing, or completed predecessors; a real landed commit still requires ordinary checkout synchronization. This distinction prevents a discarded execution from becoming a permanent missing-delivery blocker. The obsolete model-verdict phases are drained to `ready` by migration 0077 without deleting delivery proof.

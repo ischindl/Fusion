@@ -4261,6 +4261,21 @@ export {
   POOLER_PREPARED_STATEMENT_WARNING,
   createConnectionSet,
   createConnectionSetFromUrl,
+  /*
+  FNXC:ProjectIsolationGucContract 2026-11-23-05:51 (RUFU-930):
+  The project-isolation session contract, reachable from the root barrel the same way `poolerWarning`
+  is: both are connection facts whose absence produces a plausible empty answer rather than an error.
+  `postgres-isolation-docs.test.ts` imports the two GUC constants from here to prove the operator
+  documentation names what the code actually sets.
+  */
+  FUSION_PROJECT_ID_GUC,
+  FUSION_PROJECT_BYPASS_GUC,
+  PROJECT_ISOLATION_BINDING_PROBE_BUDGET_MS,
+  probeProjectIsolationBinding,
+  formatProjectIsolationBindingNotice,
+  type ProjectIsolationBinding,
+  type ProjectIsolationBindingHandle,
+  type ProjectIsolationBindingState,
   verifyConnection,
   DatabaseConnectionError,
   redactUrlPassword,

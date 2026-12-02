@@ -768,6 +768,19 @@ The panel reads `GET /api/command-center/llm-telemetry?window=10m|1h` (read-only
 window resolves to `1h`). The same aggregate is available directly for diagnosis, and the privacy
 invariant is visible in the result: `meta` carries ids, numbers and fixed enums only.
 
+<!--
+FNXC:ProjectIsolationGucContract 2026-11-23-06:20 (RUFU-930):
+The hand-run SQL in this file (`usage_events`, `workflow_work_items` joined to `tasks`,
+`run_audit_events`) reads `project`-schema tables, which are row-level-security enabled AND forced.
+A session that names no project therefore answers zero rows with no error, which turns a hand-run
+diagnosis into "there is no telemetry". The metrics family above does not need this note: its only
+`psql` mention records how those numbers were collected BEFORE `/metrics` existed, and the gauges it
+lists read `pg_stat_database` / `pg_stat_activity`, which RLS does not filter. Contract authority
+stays in `docs/multi-project.md`; this is a pointer, not a second statement of the rule.
+-->
+
+Bind the session before running any query below — these are `project`-schema tables under forced row-level security, so an unbound connection answers **zero rows with no error** and the read looks like "no telemetry exists": [Project-isolation session parameters for readers outside Fusion](./multi-project.md#project-isolation-session-parameters-for-readers-outside-fusion).
+
 ```sql
 select meta ->> 'lane'                      as lane,
        meta ->> 'requestId'                 as request_id,
