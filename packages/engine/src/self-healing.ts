@@ -982,6 +982,21 @@ letting one unlocalized step hold the release path for 77 minutes — is the sta
 export const MAINTENANCE_STEP_WALL_BOUND_MS = 90_000;
 export const MAINTENANCE_BATCH_BUDGET_MS = 8 * 60_000;
 
+/*
+FNXC:MaintenanceEssentialSegment 2026-12-02-21:18 (RUFU-1232 — a pass that discharges a bounded wait must never be scheduled behind churn):
+The fuse RUFU-1298 shipped bounds one step and truncates one batch, and both halves are correct — the composition was not. Batch 2 registers 106 steps, spends its 8-minute budget after roughly 20 of them, and rotates through a cursor that lives in a process-memory `Map`, so a step at index 76 needs about five consecutive budget-cut passes to be visited once, and every engine restart rewinds that cursor to zero. Measured on the live board 2026-12-02T20:25Z: `reconcile-orphaned-file-scope-holds` sits at index 78, wrote its last row at 14:12Z, and emitted NOTHING (not even the `-no-action` row it authors for every candidate it examines) for 6 h 18 m while other recovery sweeps kept writing — so the pass was not reached, it did not run and find an empty board. The cost of that scheduling is concrete: 123 `held` continuations naming a `file-scope:` blocker, 77 of them releasable by the sweep's own predicate (waiter unpaused and unclaimed, blocker in `done`/`archived`, marker absent), held since 2026-11-23/25 — 8 to 9 days — and the engine restarting repeatedly through that window.
+
+So the bound needed a fairness rule above it, and the rule is a cost class, not an index. A step marked `essential` is visited before the rotating set and whatever budget remains: the steps that discharge a bounded population of WAITERS (file-scope hold release, released-overlap-wait release, stale blocked_by residue) are millisecond DB reads over a capped set, and their waiting cost is measured in the days of every card behind them. A churn step's waiting cost is its own. Ordering those two by list position made 77 cards pay for a directory walk.
+
+Essential membership is declared at the step, never derived from its name or its elapsed time, for the reason this file already states twice: a suppression or priority list that has to be *inferred* is a drift waiting to happen, and an inferred priority would silently drop the segment the first time a cheap step got slower. The rotating cursor indexes only the rotating set, so hoisting the segment can never shift what rotation resumes at.
+*/
+export interface MaintenanceStep {
+  name: string;
+  fn: () => Promise<unknown>;
+  /** Visited ahead of the rotating set and before any budget cut applies. Never starved by churn. */
+  essential?: true;
+}
+
 /** Read an operator override, refusing anything that is not a positive finite number. */
 function readBoundOverrideMs(name: string, fallback: number): number {
   const raw = process.env[name];
@@ -3909,7 +3924,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
 
     // Each recovery step is isolated — one failure doesn't prevent subsequent steps.
     const startupSurfacing = this.surfacingCycleMemo();
-    const steps: Array<{ name: string; fn: () => Promise<unknown> }> = [
+    const steps: MaintenanceStep[] = [
       {
         name: "reap-expired-agent-browser-leases",
         fn: () => this.reapExpiredAgentBrowserLeases(),
@@ -4193,8 +4208,16 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       // at its final state; this sweep is the only writer of the OWNER half for this defect class.
       { name: "reconcile-lane-capability-misbind", fn: () => this.reconcileLaneCapabilityMisbinds().then(() => undefined) },
       { name: "reconcile-soft-delete-column-drift", fn: () => this.reconcileSoftDeletedColumnDrift().then(() => undefined) },
-      { name: "clear-stale-blocked-by", fn: () => this.clearStaleBlockedBy().then(() => undefined) },
-      { name: "reconcile-released-overlap-waits", fn: () => this.reconcileReleasedOverlapWaits().then(() => undefined) },
+      /*
+      FNXC:MaintenanceEssentialSegment 2026-12-02-21:18 (RUFU-1232):
+      The three wait-discharging passes are marked essential in BOTH lists, and in the startup walk the
+      marking is what gets them run at all: that walk is sequential and unbounded, and RUFU-1298 measured
+      steps inside it at 967 637 ms and 731 366 ms, so a release pass placed behind them booted hours
+      after the engine did. Their relative order is unchanged — release, then the orphaned-hold sweep that
+      reads what the release left behind.
+      */
+      { name: "clear-stale-blocked-by", essential: true, fn: () => this.clearStaleBlockedBy().then(() => undefined) },
+      { name: "reconcile-released-overlap-waits", essential: true, fn: () => this.reconcileReleasedOverlapWaits().then(() => undefined) },
       /*
       FNXC:OrphanedFileScopeHold 2026-11-26-15:50 (RUFU-1232):
       Runs right after the event-driven release pass, not before: the release above may clear a blocker this
@@ -4202,7 +4225,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       second decision over the same row. Both are in-place transitions, so the ordering is about accuracy, not
       about containment.
       */
-      { name: "reconcile-orphaned-file-scope-holds", fn: () => this.reconcileOrphanedFileScopeHolds().then(() => undefined) },
+      { name: "reconcile-orphaned-file-scope-holds", essential: true, fn: () => this.reconcileOrphanedFileScopeHolds().then(() => undefined) },
       /*
       FNXC:ProgressOwningRecovery 2026-10-06-15:13:
       A paused scope holder with blocked followers has an automatic recovery owner.
@@ -4310,7 +4333,15 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       { name: "audit-no-commits-expected-candidates", fn: () => this.auditNoCommitsExpectedCandidates().then(() => undefined) },
     ];
 
-    for (const step of steps) {
+    /*
+    FNXC:MaintenanceEssentialSegment 2026-12-02-21:18 (RUFU-1232):
+    The startup walk has no batch budget, but it is sequential and every step is awaited, so a step placed
+    behind the ones RUFU-1298 measured at 967 637 ms and 731 366 ms booted HOURS after the engine did — the
+    second starvation path the same 77 held file-scope continuations died on, and the reason the release
+    pass wrote no row at all in the 48 minutes after the 19:42Z boot. The essential segment is therefore
+    hoisted here too: a wait-discharging pass runs in the first seconds of boot, not after the churn.
+    */
+    for (const step of [...steps.filter((candidate) => candidate.essential === true), ...steps.filter((candidate) => candidate.essential !== true)]) {
       try {
         await step.fn();
         log.debug(`Startup recovery step "${step.name}" completed`);
@@ -5268,7 +5299,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
    */
   private async runMaintenanceStepList(
     batchLabel: string,
-    steps: Array<{ name: string; fn: () => Promise<unknown> }>,
+    steps: MaintenanceStep[],
   ): Promise<void> {
     /*
     Read the project id defensively: this line exists to make a stalled batch visible, so a store that
@@ -5320,25 +5351,48 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     let notReached = 0;
     let visited = 0;
     /*
+    FNXC:MaintenanceEssentialSegment 2026-12-02-21:18 (RUFU-1232):
+    The walk is two segments: the essential ones in declaration order, then the rotating set from the
+    cursor. Essentials come FIRST, so the budget is necessarily unspent while they run and the budget
+    check below never withholds them — and the check still excludes them explicitly, because an essential
+    step that overran its own wall bound in a previous pass could otherwise be skipped by a budget the
+    batch had already spent, which is the starvation this segment exists to end.
+    The cursor indexes the ROTATING set only: an essential step hoisted out of the list must not shift
+    where rotation resumes, and `notReached=` must count steps that can actually be starved.
+    */
+    const essentialSteps = steps.filter((step) => step.essential === true);
+    const rotatingSteps = steps.filter((step) => step.essential !== true);
+    const cursor = rotatingSteps.length > 0
+      ? (this.maintenanceBatchCursors.get(batchLabel) ?? 0) % rotatingSteps.length
+      : 0;
+    let essentialRan = 0;
+    const walk: Array<{ step: MaintenanceStep; rotatingIndex: number | null }> = [
+      ...essentialSteps.map((step) => ({ step, rotatingIndex: null as number | null })),
+      ...Array.from({ length: rotatingSteps.length }, (_, offset) => ({
+        step: rotatingSteps[(cursor + offset) % rotatingSteps.length]!,
+        rotatingIndex: offset as number | null,
+      })),
+    ];
+    /*
     The walk starts at the cursor this batch was cut at, not at index 0. Without this, `notReached=85` is
     not a report but a sentence permanently disowning 85 sweeps, since every pass would begin again from
     the first step and burn the whole budget there.
     */
-    const cursor = this.maintenanceBatchCursors.get(batchLabel) ?? 0;
     try {
-      for (let offset = 0; offset < steps.length; offset++) {
-        const step = steps[(cursor + offset) % steps.length]!;
+      for (const entry of walk) {
+        const step = entry.step;
+        const rotating = entry.rotatingIndex !== null;
         /*
         The budget is consulted BEFORE the step, never after it: a batch that has already spent its
         allowance hands the loop back now and names what it did not reach. That is the reportable
         difference between a slow engine and an engine whose queue is held overnight.
         */
-        if (Date.now() - batchStartedAt >= batchBudgetMs) {
-          notReached = steps.length - offset;
+        if (rotating && Date.now() - batchStartedAt >= batchBudgetMs) {
+          notReached = rotatingSteps.length - entry.rotatingIndex!;
           break;
         }
         // A deferred visit still consumed its check, so it advances the cursor like any other.
-        visited = offset + 1;
+        if (rotating) visited = entry.rotatingIndex! + 1;
         if (this.maintenanceStepsPastBound.has(step.name)) {
           deferred++;
           log.warn(
@@ -5377,6 +5431,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         }
         const stepMs = Date.now() - stepStartedAt;
         ran++;
+        if (!rotating) essentialRan++;
         if (stepMs > slowestMs) {
           slowestMs = stepMs;
           slowestName = step.name;
@@ -5393,19 +5448,22 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         died on an unrelated list error restarts from 0 — a crashed loop is not a capacity decision, so
         re-running steps that already ran is the honest cost, not silently skipping the rest.
       */
-      if (steps.length > 0) {
+      if (rotatingSteps.length > 0) {
         this.maintenanceBatchCursors.set(
           batchLabel,
-          notReached > 0 ? (cursor + visited) % steps.length : 0,
+          notReached > 0 ? (cursor + visited) % rotatingSteps.length : 0,
         );
       }
     }
 
     const resumeName =
-      notReached > 0 && steps.length > 0 ? steps[(cursor + visited) % steps.length]!.name : "";
+      notReached > 0 && rotatingSteps.length > 0
+        ? rotatingSteps[(cursor + visited) % rotatingSteps.length]!.name
+        : "";
 
     log.log(
       `Maintenance ${batchLabel} complete (project=${projectId}): ${ran}/${steps.length} steps in ${Date.now() - batchStartedAt}ms, ` +
+        `${essentialSteps.length > 0 ? `essential=${essentialRan}/${essentialSteps.length}, ` : ""}` +
         `slowest "${slowestName}" ${slowestMs}ms${failed > 0 ? `, failed=${failed}` : ""}` +
         `${timedOut > 0 ? `, timedOut=${timedOut}` : ""}${deferred > 0 ? `, deferred=${deferred}` : ""}` +
         `${notReached > 0 ? `, notReached=${notReached} (batch budget ${batchBudgetMs}ms spent)` : ""}` +
@@ -5473,7 +5531,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       }
 
       // Batch 1 — housekeeping (safe under pause: filesystem/db cleanup only)
-      const batch1Fns: Array<{ name: string; fn: () => Promise<unknown> }> = [
+      const batch1Fns: MaintenanceStep[] = [
         {
           name: "reap-expired-agent-browser-leases",
           fn: () => this.reapExpiredAgentBrowserLeases(),
@@ -5774,7 +5832,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       } else {
         // Batch 2 — Task recovery (operations are independent of each other)
         const maintenanceSurfacing = this.surfacingCycleMemo();
-        const batch2Fns: Array<{ name: string; fn: () => Promise<unknown> }> = [
+        const batch2Fns: MaintenanceStep[] = [
           { name: "reconcile-archived-tasks-into-done", fn: () => this.reconcileArchivedTasksIntoDone() },
           { name: "reconcile-deleted-task-worktrees", fn: () => this.reconcileDeletedTaskWorktrees() },
           {
@@ -5966,10 +6024,17 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           // RUFU-272 startup leg — same ordering rule as the maintenance batch above.
           { name: "reconcile-lane-capability-misbind", fn: () => this.reconcileLaneCapabilityMisbinds() },
           { name: "reconcile-soft-delete-column-drift", fn: () => this.reconcileSoftDeletedColumnDrift() },
-          { name: "clear-stale-blocked-by", fn: () => this.clearStaleBlockedBy() },
-          { name: "reconcile-released-overlap-waits", fn: () => this.reconcileReleasedOverlapWaits() },
+          /*
+          FNXC:MaintenanceEssentialSegment 2026-12-02-21:18 (RUFU-1232):
+          These three sit at rotating index 76-78 of a 106-step batch that spends its budget after roughly
+          20 steps and rewinds its cursor on every restart — the measured reason 77 releasable file-scope
+          holds survived 8 to 9 days. Membership here is a cost class, not a favour to one sweep: each of
+          these is a capped DB read whose delay is paid by every card waiting behind a lease.
+          */
+          { name: "clear-stale-blocked-by", essential: true, fn: () => this.clearStaleBlockedBy() },
+          { name: "reconcile-released-overlap-waits", essential: true, fn: () => this.reconcileReleasedOverlapWaits() },
           // FNXC:OrphanedFileScopeHold 2026-11-26-15:50 (RUFU-1232): same ordering rule as the startup batch above.
-          { name: "reconcile-orphaned-file-scope-holds", fn: () => this.reconcileOrphanedFileScopeHolds() },
+          { name: "reconcile-orphaned-file-scope-holds", essential: true, fn: () => this.reconcileOrphanedFileScopeHolds() },
           { name: "auto-rebound-paused-scope-decay", fn: () => this.autoReboundPausedScopeDecay() },
           /*
            * FNXC:SelfHealing 2026-07-26-16:40:

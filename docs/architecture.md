@@ -4495,3 +4495,25 @@ self-skipping via `pgDescribe` without a database URL), and the merge-gate polic
 core config keeps discovering PostgreSQL tests - so an exclusion neither moves the work nor stays legal,
 and the only enforceable repair is the introducing commit. Mechanics and measurements:
 [docs/solutions/test-failures/pg-suite-under-plain-filename-deleted-as-flake.md](solutions/test-failures/pg-suite-under-plain-filename-deleted-as-flake.md).
+
+## Maintenance essential-segment invariant (RUFU-1232)
+
+A recovery pass whose work discharges a bounded population of waiting cards may never be scheduled behind
+housekeeping churn. Both maintenance batches rotate a step list under a wall bound and a batch budget
+(RUFU-1298), and rotation lives in a process-memory cursor — so a step placed late in a 106-step list needs
+several budget-cut passes to be visited once, and every engine restart rewinds the cursor to zero. Measured
+2026-12-02T20:25Z: `reconcile-orphaned-file-scope-holds` (rotating index 78) authored no audit row at all —
+not even the `-no-action` row it writes for every candidate it examines — for 6 h 18 m, while 77 workflow
+continuations that its own predicate would release sat `held` on `file-scope:` blockers owned by cards
+already in `done`, 8 to 9 days. The startup walk, which has no budget but awaits every step in order behind
+steps measured at 967 s and 731 s, produced the same silence after boot.
+
+`MaintenanceStep.essential` is therefore a cost class declared at the step, never inferred from a name or an
+elapsed time: essential steps are visited first in both the startup walk and each maintenance batch, are
+exempt from the batch-budget cut, and are excluded from the rotating cursor, which indexes only the
+rotating set so hoisting cannot shift where rotation resumes. Membership is exactly the wait-discharging
+passes (`clear-stale-blocked-by`, `reconcile-released-overlap-waits`,
+`reconcile-orphaned-file-scope-holds`). The per-batch summary reports `essential=<ran>/<total>` beside
+`notReached=`, so "the release pass did not run" stays a reading rather than an inference from missing rows.
+A deferred essential (previous copy still past its wall bound) is still deferred — the segment guarantees a
+visit, never two concurrent copies — and never blocks the rotating set behind it.
