@@ -68,9 +68,15 @@ export type InReviewStallCode =
   - `rerun-armed`  — the gate's own attempt evidence still leaves room under
                      `OWED_VERDICT_GATE_RERUN_ATTEMPT_LIMIT`. It says a re-run is OWED; it never says
                      one was performed. Performing the in-place re-review is the review lane's
-                     authority (RUFU-531 owns the mechanism that lets a woken review run actually
-                     record a verdict), NOT this classifier — there is exactly one seed authority per
-                     gate, and this file is not it.
+                     authority, NOT this classifier — there is exactly one seed authority per gate,
+                     and this file is not it. Seeding a gate that never reported is FN-9243 / RUFU-276's;
+                     recording a verdict from a woken review run is the heartbeat reviewer lane's, through
+                     `review/record-review-verdict.ts` (shipped by RUFU-531, whose CARD ROW is purged from
+                     the board while its commits are on `main` — see RUFU-1243's note in
+                     `docs/architecture.md` before treating a missing id as missing work), and since
+                     RUFU-1243 the candidacy question that lane asks is owned by
+                     `review/review-verdict-surface.ts`, so this classifier and that seam cannot disagree
+                     about which owed rows a woken reviewer may answer.
   - `rerun-exhausted` — the row's own attempts are spent. The card is now operator-owned, and the
                      reason sentence names the single remedy (the audited bypass, which
                      `deriveReviewBypassTarget` now resolves for this shape).

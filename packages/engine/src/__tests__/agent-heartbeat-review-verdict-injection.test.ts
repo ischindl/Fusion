@@ -191,3 +191,29 @@ describe("heartbeat review verdict tool injection", () => {
     expect(call.isError).toBe(true);
   });
 });
+
+/*
+FNXC:ReviewVerdictSurface 2026-11-28-08:05 (RUFU-1243):
+The lane's own instruction text is the surface an agent reads when the tool is missing, so it is checked
+against the classifier's vocabulary rather than against a copy of a sentence. The assertion is a parity check
+over `NARRATED_WITHHELD_VERDICT_SURFACE_CODES`: every class the engine will narrate must be one the agent is
+told about too, and the classes the engine stays silent on must NOT appear — the same list AC4 keeps silent on
+the card face.
+*/
+describe("heartbeat instruction text names the withheld classes the engine names", () => {
+  it("lists every narrated withheld class and none of the silent ones", async () => {
+    const { HEARTBEAT_CRITICAL_RULES } = await import("../agents/agent-heartbeat-prompts.js");
+    const {
+      NARRATED_WITHHELD_VERDICT_SURFACE_CODES,
+      REVIEW_VERDICT_SURFACE_SILENT_CODES,
+    } = await import("../review/review-verdict-surface.js");
+
+    for (const code of NARRATED_WITHHELD_VERDICT_SURFACE_CODES) {
+      expect(HEARTBEAT_CRITICAL_RULES, `withheld class ${code} is not named to the lane`).toContain(code);
+    }
+    for (const code of REVIEW_VERDICT_SURFACE_SILENT_CODES) {
+      expect(HEARTBEAT_CRITICAL_RULES, `silent class ${code} must not be advertised`).not.toContain(code);
+    }
+    expect(NARRATED_WITHHELD_VERDICT_SURFACE_CODES.length).toBeGreaterThan(0);
+  });
+});

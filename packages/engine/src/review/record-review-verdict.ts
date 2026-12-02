@@ -45,12 +45,14 @@ import {
   type RunMutationContext,
   findLiveReviewerRunForTask,
   isVerdictLessFailedGateRow,
+  isVerdictLessSkippedOwedVerdictRow,
   type ReviewerRunRow,
   type Task,
   type TaskStore,
   type WorkflowReviewFinding,
   type WorkflowStepResult,
 } from "@fusion/core";
+import { classifyReviewVerdictSurface, liveCodeReviewRow } from "./review-verdict-surface.js";
 import { persistWorkflowStepResultWithOutcome } from "../executor/execute-workflow-graph.js";
 import { resolveDiffBaseRef } from "../executor/worktree-git-refs.js";
 import {
@@ -175,37 +177,25 @@ const DEFAULT_LEDGER: NonNullable<RecordReviewVerdictDeps["ledger"]> = {
 /**
  * FNXC:HeartbeatReviewVerdict 2026-11-12-21:10 (RUFU-531):
  * The wake-side question: would a verdict recorded by THIS agent against THIS card right now have any
- * chance of being written? It is the conjunction of the seam's own structural candidacy rules - a
- * non-workspace card, a live non-superseded pre-merge `code-review` row, no `remediationArchivedAt`, no
- * `reviewInputFingerprint`, and a status that still owes the verdict (`pending`, or FN-8492's
- * verdict-less `failed`) - evaluated over the SAME shipped primitives the write path uses
- * (`describeMergeContentShape`, `liveCodeReviewRow`, `isVerdictLessFailedGateRow`), not a re-spelling.
+ * chance of being written?
  *
- * It exists so the heartbeat lane can withhold the tool instead of offering a surface that can only answer
- * `no-live-gate`, which burns a turn and invites a hallucinated success. This is NOT a second authority:
- * the write path never consults it, and it deliberately answers nothing about the parts that need the
- * caller, the store, or git - reviewer ownership, tip movement, and the content probe. Those stay
- * refusals inside {@link recordHeartbeatReviewVerdict}, which remains the only place a verdict is decided.
- * `false` therefore means "offering this tool would be a lie", never "this card's review is finished".
+ * FNXC:ReviewVerdictSurface 2026-11-28-06:34 (RUFU-1243):
+ * It is now a THIN CONSUMER of `classifyReviewVerdictSurface` rather than its own conjunction, and that is
+ * the whole point of this card. Its previous status arm — `pending || isVerdictLessFailedGateRow(row)`,
+ * where the reused predicate requires `status === "failed"` — disagreed with the DISPATCH authority, which
+ * counts a `skipped` row as a verdict only when it carries `bypassedBy`. A card whose live `code-review`
+ * row was RUFU-657's terminal verdict-less `skipped` shape was therefore dispatched AND handed no tool:
+ * 26 recorded wakes on 2026-11-27, each burning one of three dispatch attempts and delivering prose
+ * instead of a gate row (measured live on RUFU-947, RUFU-927 and RUFU-1015). Offer and write now read one
+ * classifier, so they cannot disagree about which states a woken reviewer may write.
+ *
+ * It still answers nothing about the parts that need the caller, the store, or git - reviewer ownership,
+ * tip movement, and the content probe. Those stay refusals inside {@link recordHeartbeatReviewVerdict},
+ * which remains the only place a verdict is decided. `false` therefore means "offering this tool would be
+ * a lie", never "this card's review is finished".
  */
 export function heartbeatReviewVerdictGateOpens(task: Task): boolean {
-  if (describeMergeContentShape(task) === "workspace") return false;
-  const row = liveCodeReviewRow(task);
-  if (!row) return false;
-  if (row.remediationArchivedAt != null) return false;
-  if (row.reviewInputFingerprint !== undefined) return false;
-  return row.status === "pending" || isVerdictLessFailedGateRow(row);
-}
-
-/** The live row that owns the merge door: the LAST pre-merge `code-review` result that is not superseded. */
-function liveCodeReviewRow(task: Task): WorkflowStepResult | undefined {
-  const rows = (task.workflowStepResults ?? []).filter(
-    (row) => row.workflowStepId === CODE_REVIEW_GROUP_ID && (row.phase ?? "pre-merge") === "pre-merge",
-  );
-  for (let index = rows.length - 1; index >= 0; index -= 1) {
-    if (!rows[index].supersededAt) return rows[index];
-  }
-  return undefined;
+  return classifyReviewVerdictSurface(task).writable;
 }
 
 /**
@@ -390,7 +380,26 @@ export async function recordHeartbeatReviewVerdict(
     };
   }
 
-  if (row.status !== "pending" && !isVerdictLessFailedGateRow(row)) {
+  /*
+  FNXC:ReviewVerdictSurface 2026-11-28-06:34 (RUFU-1243):
+  This arm is widened by the SAME clause the offer gained, in the same commit, so the seam never refuses a
+  row the wake was told it could write. The previous conjunction (pending OR RUFU-217's verdict-less
+  `failed`) left RUFU-657's terminal verdict-less `skipped` shape dispatched-but-unwritable: the dispatch
+  sweep's own `hasRecordedCodeReviewVerdict` counts a `skipped` row as a verdict only when it carries
+  `bypassedBy`, so it kept waking a reviewer that this guard answered `gate-not-pending` — three times,
+  then parked. Reusing `isVerdictLessSkippedOwedVerdictRow` (rather than a local `status === "skipped"`
+  test) is what keeps this widening from stealing a sibling lane's row: that predicate already excludes an
+  authored verdict, any `bypassedBy` waiver, FN-295's `remediationArchivedAt` carrier, an adjudicated
+  `arbitrationDecision`, RUFU-375's honest `notRunReason`, unregistered reason strings, and script-mode
+  gates that never owed a verdict. Nothing is reversed by admitting it — the class is defined by having
+  recorded no opinion at all, so a fresh evaluation at a fresh fingerprint supplies a verdict that never
+  existed rather than overturning one.
+  */
+  if (
+    row.status !== "pending"
+    && !isVerdictLessFailedGateRow(row)
+    && !isVerdictLessSkippedOwedVerdictRow(row)
+  ) {
     /*
     A verdict-less `failed` gate IS a candidate — it is the reported symptom itself (FN-8492 rewrites an
     orphaned `pending` to `failed`, and the original card carried `failed` + "…before producing a

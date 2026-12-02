@@ -33,6 +33,11 @@ import type {
 } from "@fusion/core";
 import type { HeartbeatMonitor } from "../agent-heartbeat.js";
 import { createLogger } from "../logger.js";
+import { classifyReviewVerdictSurface } from "../review/review-verdict-surface.js";
+import {
+  narratesWithheldVerdictSurface,
+  withheldVerdictSurfaceParkLine,
+} from "../review/review-verdict-surface-notice.js";
 import {
   countOptionalStepRevisionAttempts,
   optionalStepRevisionLogOutcome,
@@ -636,6 +641,13 @@ export class ReviewDispatchSweep {
   without that seam gets one line per engine lifetime instead of one per 15 s tick.
   */
   private readonly budgetExhaustionAnnounced = new Set<string>();
+  /*
+  FNXC:ReviewVerdictSurface 2026-11-28-07:19 (RUFU-1243): the park attribution is announced once per
+  (card, withheld-class) episode for the same reason `refusalAnnounced` exists — the sweep ticks every 15 s and
+  `logEntryOnce`'s window is the durable bound, while this map is what stops the sweep taking the card's
+  advisory lock four times a minute over a state that is not changing.
+  */
+  private readonly parkAttributionAnnounced = new Map<string, string>();
 
   public constructor(private readonly options: ReviewDispatchSweepOptions) {
     const projectId = options.projectId ?? options.store.getProjectId?.() ?? null;
@@ -894,6 +906,28 @@ export class ReviewDispatchSweep {
         );
       } else {
         this.refusalAnnounced.delete(candidate.task.id);
+      }
+      /*
+      FNXC:ReviewVerdictSurface 2026-11-28-07:19 (RUFU-1243):
+      The park is attributed on the same pass that observes it, and it is READ-only: the withheld class comes
+      from the one candidacy classifier (`review/review-verdict-surface.ts`) applied to the candidate row this
+      sweep already loaded, so dispatch, the attempt budget, the `parked` arm, and the ledger close are all
+      untouched. RUFU-532 owns that budget and explicitly disclaims the write surface, so this lane adds no
+      counter and no skip arm — it only says, durably and on the card, why the attempts it already spent could
+      not deliver a gate row.
+
+      FNXC:ReviewVerdictSurface 2026-12-02-03:39 (RUFU-1243 code-review P1):
+      The arm keys on the POST-REVIVAL bucket (`effective`), not on `decision`, because RUFU-532 step 2 sits
+      directly above it and can turn a `parked` classification into a dispatch in this same pass. Attributing
+      on the pre-revival bucket announced "Review attempts for X are spent" — a durable History line plus a
+      run-audit row — on a card whose epoch the sweep had just retired and which it was dispatching RIGHT NOW,
+      i.e. a park that never stood. RUFU-532's own block takes the class count and the log line from the FINAL
+      decision for the same reason ("a revived card is never counted as both parked and dispatched"); a
+      narration placed beside it must read the same variable it reads, or the two authorities disagree about
+      whether the card is parked on the one surface an operator actually reads.
+      */
+      if (effective.bucket === "parked") {
+        await this.announceParkedVerdictSurface(candidate.task);
       }
 
       // A dispatch needs a reviewer that is genuinely free — never the one already holding a run.
@@ -1465,6 +1499,54 @@ export class ReviewDispatchSweep {
     } catch (error) {
       // Announcing is never the point; the refusal already stands in the ledger and the sweep's own line.
       log.debug(`${this.projectTag}Could not record the review refusal for ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  /**
+   * FNXC:ReviewVerdictSurface 2026-11-28-07:19 (RUFU-1243):
+   * Name WHY a card's review attempts are spent with no gate row, on the card itself.
+   *
+   * The two authorities this card reconciles used to disagree in an unobservable way: the dispatch authority
+   * woke a reviewer for a row `hasRecordedCodeReviewVerdict` does not count as answered, while the offer
+   * authority withheld the verdict tool from that same row. Each disagreement consumed one of
+   * `DEFAULT_REVIEW_MAX_ATTEMPTS = 3`, and the terminal `parked` warn line reported only the total. That is the
+   * RUFU-466 shape one step on: a class the code could name but no reader could, which is how a capacity-style
+   * park gets blamed on an unavailable reviewer while the real owner is another lane's seed or waiver.
+   *
+   * Scope discipline, stated because the tempting version of this change is the wrong one:
+   * - NO new skip arm and NO new `ReviewDispatchClass` bucket: a withheld class whose automatic owner is not
+   *   proven to run on this board (RUFU-532's measured ledger) would make the card ownerless, which this
+   *   repo's rules refuse. So the sweep keeps dispatching and the narration carries the cause.
+   * - NO budget, park, or ledger-close change: those are RUFU-532's, and it disclaims this surface.
+   * - Silent-by-contract classes (excluded code review, `No commits expected`, an unreadable row) announce
+   *     nothing — the shared `narratesWithheldVerdictSurface` predicate is what keeps this arm and the
+   *     wake-side arm answering one question, and AC4 is the reason it stays silent for an excluded card.
+   * - Called only on the POST-REVIVAL bucket, so a card RUFU-532's revival just re-armed is never narrated as
+   *     parked. See the FNXC at the call site for the measured false-attribution this removes.
+   *
+   * The write reuses the capability-declined narration seam: `logEntryOnce` at the shared refusal window,
+   * reached duck-typed (RUFU-382) so a store without the seam keeps the attribution in the log line instead of
+   * failing the tick. Narration writes no column, status, pause, or stall field.
+   */
+  private async announceParkedVerdictSurface(task: Task): Promise<void> {
+    const surface = classifyReviewVerdictSurface(task);
+    if (!narratesWithheldVerdictSurface(surface)) return;
+    const episode = `${surface.code}:${surface.owner}`;
+    if (this.parkAttributionAnnounced.get(task.id) === episode) return;
+    this.parkAttributionAnnounced.set(task.id, episode);
+
+    const sentence = withheldVerdictSurfaceParkLine(task.id, surface);
+    log.warn(`${this.projectTag}${sentence}`);
+    try {
+      await this.options.store.logEntryOnce?.(task.id, {
+        action: sentence,
+        outcome: "refused",
+        dedupeKey: `review-dispatch-parked-withheld:${task.id}:${surface.code}`,
+        windowMs: ReviewDispatchSweep.REFUSAL_HISTORY_WINDOW_MS,
+      });
+    } catch (error) {
+      // As with the decline narration: the park already stands, so a failed announcement is a log detail.
+      log.debug(`${this.projectTag}Could not record the parked-verdict attribution for ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 

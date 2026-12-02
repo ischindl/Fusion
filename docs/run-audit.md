@@ -663,11 +663,15 @@ a review that never delivered. That closed set is declared once, as `ReviewVerdi
 fall-through.
 
 The same seam also answers the wake-side question, so the refusal classes are visible before an agent spends a turn
-on them: a task-scoped heartbeat wake asks `heartbeatReviewVerdictGateOpens` and injects `fn_record_review_verdict`
-at all only over a live, non-workspace, non-superseded pre-merge `code-review` row that is `pending` or verdict-less
-`failed` and carries neither `reviewInputFingerprint` nor `remediationArchivedAt`. An agent that finishes a review
-and finds no such tool is being told one of those five things about its card - the sentence it must report, rather
-than a verdict it cannot write.
+on them: a task-scoped heartbeat wake asks the candidacy classifier and injects `fn_record_review_verdict` at all
+only over a live, non-workspace, non-superseded pre-merge `code-review` row that is `pending`, verdict-less `failed`,
+or RUFU-657's owed-verdict `skipped` shape, and that carries neither `reviewInputFingerprint` nor
+`remediationArchivedAt` nor `bypassedBy` nor a registered `notRunReason`. Since RUFU-1243 that candidacy lives in ONE
+module, `packages/engine/src/review/review-verdict-surface.ts`, whose `classifyReviewVerdictSurface` returns
+`{ writable, code, owner }` — the offer is a thin consumer of it, and the write path's `gate-not-pending` guard
+admits the same arm, so the two cannot drift again. An agent that finishes a review and finds no such tool is being
+told one of those withheld things about its card - the sentence it must report, rather than a verdict it cannot
+write.
 
 Metadata is ids and fixed enums only: `taskId`, `reviewerAgentId`, `verdict` (`APPROVE` / `APPROVE_WITH_NOTES` /
 `REVISE`), `fingerprintState` (`fingerprint` when the review-input digest bound, `empty` when the branch genuinely
@@ -727,6 +731,80 @@ select task_id, timestamp, metadata->>'attempt' as attempt, metadata->>'failureK
 Like `task:review-verdict-recorded`, RUFU-279's `memory:*` trio and RUFU-462's `runtime:heap-ceiling`, both
 events are declared in the engine's `DatabaseMutationType` and deliberately sit outside the curated
 delivery-pipeline catalogue table above, which `run-audit-catalogue.test.ts` locks table-for-table.
+
+## The review wake that was refused its verdict surface (RUFU-1243)
+
+`task:review-verdict-surface-withheld` is the sibling of `task:review-verdict-recorded` above: it records the wake
+that was DECLINED the surface, which is the other half of the same countable question. Before it existed, a refused
+wake left nothing attributable. RUFU-657's owed-verdict `skipped` row produced 26 individually recorded wakes on
+2026-11-27, each of which ended with a task document plus a History line the agent wrote about itself; nothing on
+the card and no audit row said WHY the tool was missing, so the three-attempt park at
+`DEFAULT_REVIEW_MAX_ATTEMPTS = 3` could not be traced to a cause from board state at all. The two events now answer
+the question against each other: a card with `task:review-verdict-recorded` rows has a working surface, and a card
+with `task:review-verdict-surface-withheld` rows names the class and the owning lane that refused it.
+
+Metadata is ids and fixed enums only: `taskId`, `reviewerAgentId`, `withheldCode` and `ownerCode` (closed vocabularies
+declared as `REVIEW_VERDICT_SURFACE_CODES` and `REVIEW_VERDICT_SURFACE_OWNERS` in
+`packages/engine/src/review/review-verdict-surface.ts`), `attemptRound`, and `attemptRoundSource`
+(`reviewer-run-ledger` / `row-only-fallback`). `attemptRound` is the ledger's own `reworkRound` — the attempt number
+the DISPATCH authority charged for this wake — so each burned attempt is attributable to the class that consumed it
+instead of surfacing only as a total that eventually tripped the park. It is `null` beside the `row-only-fallback`
+source when no live ledger row proved a round; a round is never guessed as `1`, because a fabricated round would
+attribute a burn to an attempt that may not have happened. No exclusion detail, review input, verdict, or error text
+enters the row; the sentence an operator reads lives on the card's History.
+
+Two bounds make the row trustworthy rather than decorative. The audit row is written ONLY when the paired
+`logEntryOnce` History write actually appended, so the row count is the number of announced episodes — at most four
+per card per `WEDGE_RENOTIFY_COOLDOWN_MS` — and not the number of wakes, and the dedupe key is
+`review-verdict-surface-withheld:<taskId>:<class>:<reviewerAgentId>` with no growing counter, because a key that
+changed each wake would make every wake a first sighting. And the write runs under its own wall-clock bound, so a
+log sink that never settles costs a missing notice instead of a stuck wake (the RUFU-1028 shape).
+
+A THIRD bound decides whether the wake may speak at all, because the injection seam runs on every task-scoped
+heartbeat wake of every durable lane: only a genuine review wake narrates. Signal one is a live reviewer-run row
+naming THIS agent on this card — direct dispatch evidence, and the only source of `attemptRound`. Failing that, the
+row-only fallback requires every conjunct the shipped wake candidacy asks: the card did not exclude code review, it
+has reviewable work, no verdict is recorded yet, AND its column is a review-class lane of its own workflow
+(`resolveWakeReviewCandidacyContext`, the same resolver the wake decline uses). The lane conjunct is load-bearing:
+without it an executor or triage wake bound to a `todo`/`in-progress` card whose graph has not created its
+`code-review` row yet — a narrated `gate-row-absent` card — would announce "this card stays in review" on a card
+that never entered review, with a non-reviewer `agentId` on the row, and the count would answer the wrong question.
+An unresolvable lane vocabulary fails soft to silence for the same reason a missing ledger does: a missing notice
+is a smaller error than a false one.
+
+Silence is a named list, not a negation: `review-excluded`, `no-commits-expected`, and `task-read-failed` announce
+nothing, because a card whose own plan contract said it wants no code review has a correct absence and turning it
+into noise would train an operator to ignore the line that matters. Every OTHER withheld class defaults to narrated,
+so a class added later cannot be silently forgotten. The exclusion is keyed on `isCodeReviewExcluded` /
+`hasNoCommitReviewExclusion` and never on a review-level NUMBER — the intake's own exemplar card was labelled
+"Plan Only" while its `enabledWorkflowSteps` actually contained `code-review`.
+
+Attribution is read-only by construction: this seam never writes the reviewer-run ledger, never touches the attempt
+budget or the park, and performs no task-row write. RUFU-532 owns that budget and explicitly disclaims this surface,
+so a second writer to the same counter is the drift that card exists to prevent.
+
+The dispatch side reads the same classifier and writes no new event. When `ReviewDispatchSweep` observes a card in
+its terminal `parked` bucket whose gate the classifier says a woken reviewer may not answer, it writes one History
+line naming the withheld class and the owning lane (`logEntryOnce`, dedupe key
+`review-dispatch-parked-withheld:<taskId>:<class>`, same refusal window as the capability-decline narration) plus one
+warn line. Before that, `parked: <id> (attempts=3) — no reviewer work dispatched` reported only a total, which reads
+as "the reviewer never showed up" even when every wake had been refused the tool. No `ReviewDispatchClass` bucket was
+added and no skip arm was introduced: a withheld class whose automatic owner is not proven to run on this board would
+make the card ownerless, which is the outcome the standing rule refuses, so the sweep keeps dispatching and the
+narration carries the cause.
+
+The bucket that decides this narration is the pass's FINAL one, read AFTER RUFU-532's bounded revival has had its say,
+for the same reason the class count and the `logBucketChange` line are read from it: a card whose exhausted epoch the
+revival just retired is dispatched in that very pass, so announcing "Review attempts for X are spent" about it would
+put a durable "the attempts are spent and nothing will review this" sentence on a card that is being reviewed right
+now, and would consume the `logEntryOnce` episode window that the real terminal park later needs. Both arms read one
+variable; `review-dispatch-parked-attribution.test.ts` pins the pair against a shared in-memory ledger, because the
+interaction belongs to neither card's own suite.
+
+Like RUFU-531's `task:review-verdict-recorded`, RUFU-279's `memory:*` trio, and RUFU-462's `runtime:heap-ceiling`,
+the event is declared in the engine's `DatabaseMutationType` but deliberately outside the curated delivery-pipeline
+catalogue table above, which `run-audit-catalogue.test.ts` locks table-for-table: a wake-side candidacy refusal is a
+tool-availability verdict, not a delivery-pipeline step.
 
 ## Review-lane decline attribution (RUFU-478)
 

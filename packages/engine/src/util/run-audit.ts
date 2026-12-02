@@ -846,6 +846,30 @@ export type DatabaseMutationType =
   `runtime:heap-ceiling`), and documented as prose in `docs/run-audit.md`.
   */
   | "task:review-verdict-recorded"
+  /*
+  FNXC:ReviewVerdictSurface 2026-11-28-07:05 (RUFU-1243):
+  One row per review-lane wake whose `code-review` verdict surface was WITHHELD and whose class the classifier
+  says must be named: metadata is `taskId`, `reviewerAgentId`, `withheldCode`, `ownerCode`, `attemptRound`, and
+  `attemptRoundSource`. The withheld class and the owning lane are closed vocabularies from
+  `review/review-verdict-surface.ts`; `attemptRound` is the reviewer-run ledger's own `reworkRound` - the attempt
+  number the DISPATCH authority charged for this wake - so a burned attempt is attributable to the class that
+  consumed it, which is what makes "why did attempts 1-3 produce no gate row?" a query instead of a total. It is
+  `null` beside `attemptRoundSource: "row-only-fallback"` when no live ledger row proved a round; a round is
+  never guessed as 1. The sentence an operator reads lives on the card's History, never here. Written only when
+  the paired `logEntryOnce` History write actually appended, so the row count IS the number of announced episodes
+  (at most four per card per `WEDGE_RENOTIFY_COOLDOWN_MS`), not the number of wakes.
+
+  Purpose: before this, a withheld surface left nothing attributable. RUFU-657's owed-verdict class produced 26
+  wakes on 2026-11-27 that each ended in a task document plus self-authored prose, so the three-attempt park at
+  `DEFAULT_REVIEW_MAX_ATTEMPTS = 3` could not be traced to a cause from board state at all. The sibling
+  `task:review-verdict-recorded` reports the surface being used; this pair reports it being declined, which is
+  what makes the two branches of AC1 countable against each other.
+
+  Declared deliberately OUTSIDE the curated delivery-pipeline catalogue, which `run-audit-catalogue.test.ts`
+  locks table-for-table against `docs/run-audit.md`: a wake-side candidacy refusal is a tool-availability
+  verdict, not a delivery-pipeline step. Documented as prose in `docs/run-audit.md`.
+  */
+  | "task:review-verdict-surface-withheld"
   | "task:review-arbitration"
   | "task:review-convergence-human-escalation"
   /*

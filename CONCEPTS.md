@@ -175,6 +175,9 @@ The single first-class record of a pull request fusion manages, regardless of ho
 ### Review-response loop
 The named process by which fusion acts on review feedback arriving on a PR entity: new comments and review threads from humans or bots dispatch an agent that either fixes the issue, pushes to the PR branch, and replies to the thread, or disagrees — posting its reasoning as a PR comment and leaving the thread open. Runs without a human gate between feedback and push; the human checkpoint is merge (unless Auto-merge is enabled).
 
+### Verdict surface
+The affordance that lets a reviewer turn its analysis into a gate row: the `fn_record_review_verdict` tool on a task-scoped heartbeat wake. Its **candidacy** is decided by one classifier, not by the lane that offers it, and it is deliberately separate from the **dispatch** question of whom to wake — the two answering differently is how a woken reviewer ends up holding no tool and delivering prose instead of a verdict. Candidacy is keyed on the live pre-merge `code-review` row's shape (pending, verdict-less `failed`, or an owed-verdict `skipped` whose terminal rewrites all left it verdict-less) and on the card's own exclusion contract, never on a review-level number. A withheld surface is not silent: it names its class and its owning lane on the card's History and in run-audit, except for the exclusions whose absence is already correct by contract.
+
 ## Branching & diff attribution
 
 ### Integration branch

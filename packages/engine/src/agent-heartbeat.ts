@@ -103,7 +103,8 @@ import { createTaskCreateTool, createTaskLogToolWithContext, createTaskLogsReadT
 FNXC:HeartbeatReviewVerdict 2026-11-12-21:10 (RUFU-531): the injection gate is ASKED of the verdict seam, never
 reimplemented here; the seam stays the single place review-lane candidacy is decided.
 */
-import { heartbeatReviewVerdictGateOpens } from "./review/record-review-verdict.js";
+import { classifyReviewVerdictSurface } from "./review/review-verdict-surface.js";
+import { recordWithheldReviewVerdictSurface } from "./review/review-verdict-surface-notice.js";
 import { AgentLogger } from "./agents/agent-logger.js";
 import { HEARTBEAT_PRE_SESSION_DECLINE_REASONS } from "./agents/heartbeat-session-decline.js";
 import { isTaskPlanningOrExecutionLive } from "./agents/planning-execution-liveness.js";
@@ -1375,7 +1376,7 @@ export async function heartbeatPlanningLaneAcquisitionSkip(
  * The wake-side injection of `fn_record_review_verdict`, split out of the wake so the injection rule is a
  * tested seam rather than eleven hundred lines of `executeHeartbeatRun` with no honest caller-site test.
  *
- * Candidacy is ASKED of the verdict seam (`heartbeatReviewVerdictGateOpens`), never answered here, so it
+ * Candidacy is ASKED of the verdict seam (`classifyReviewVerdictSurface`), never answered here, so it
  * keeps one authority: a workspace card, a missing/superseded `code-review` gate, FN-295's archived
  * remediation carrier, and a row that already carries `reviewInputFingerprint` all get NO tool. Handing the
  * agent an affordance that can only answer `no-live-gate` spends a turn on a refusal and invites it to
@@ -1384,6 +1385,16 @@ export async function heartbeatPlanningLaneAcquisitionSkip(
  *
  * A task read that fails withholds the tool. That is fail-closed in the only safe direction: the verdict was
  * not going to be writable either way, and a refusal the agent can read beats a tool over a row nobody can.
+ *
+ * FNXC:ReviewVerdictSurface 2026-11-28-07:05 (RUFU-1243):
+ * The withheld branch now NARRATES ITSELF. RUFU-531 shipped the candidacy gate and stopped there, so a wake
+ * that was refused the surface left no record of why: 26 owed-verdict wakes on 2026-11-27 produced a task
+ * document plus self-authored prose and nothing attributable, and the three-attempt park could not be
+ * explained from any board state. Candidacy is still asked of the seam and answered nowhere here — this call
+ * site only reports which class the seam named, so the two authorities cannot drift. Narration is bounded to
+ * one History line per (card, class, reviewer) per `WEDGE_RENOTIFY_COOLDOWN_MS`, writes no lifecycle state,
+ * and cannot fail the wake: a refusal to assemble tools over a dead log sink would be the RUFU-1028 defect
+ * re-imported through the notification path.
  */
 export async function appendHeartbeatReviewVerdictTool(deps: {
   tools: ToolDefinition[];
@@ -1398,15 +1409,42 @@ export async function appendHeartbeatReviewVerdictTool(deps: {
   } catch {
     return;
   }
-  if (!live || !heartbeatReviewVerdictGateOpens(live)) return;
-  deps.tools.push(
-    createRecordReviewVerdictTool({
+  if (!live) return;
+  const decision = classifyReviewVerdictSurface(live);
+  if (decision.writable) {
+    deps.tools.push(
+      createRecordReviewVerdictTool({
+        store: deps.taskStore,
+        agentId: deps.agentId,
+        currentTaskId: deps.taskId,
+        getRunContextFor: () => deps.runContext,
+      }),
+    );
+    return;
+  }
+  /*
+  Withheld. Announce it when the class says it must be announced, and stay silent when the card's own plan
+  contract excluded the gate (AC4) or the row could not be read. Never allowed to throw: this is tool
+  assembly on the heartbeat critical path.
+
+  FNXC:ReviewVerdictSurface 2026-11-28-09:42 (RUFU-1243): this call sits in the task-scoped branch that runs
+  for EVERY durable lane's wake — executor, triage, reviewer alike — so it is a reporter, never a decider of
+  whether this wake was a review wake at all. `recordWithheldReviewVerdictSurface` answers that from the
+  reviewer-run ledger or, failing that, from every conjunct of the shipped wake candidacy including the
+  review-class-lane one; an executor wake bound to a `todo` card therefore writes nothing. Announcing here
+  would have put "this card stays in review" onto cards that never entered review.
+  */
+  try {
+    await recordWithheldReviewVerdictSurface({
       store: deps.taskStore,
-      agentId: deps.agentId,
-      currentTaskId: deps.taskId,
-      getRunContextFor: () => deps.runContext,
-    }),
-  );
+      task: live,
+      decision,
+      reviewerAgentId: deps.agentId,
+      runId: deps.runContext?.runId,
+    });
+  } catch {
+    /* A dead board cannot be narrated; the wake proceeds and the withheld surface stays withheld. */
+  }
 }
 
 export class HeartbeatMonitor {

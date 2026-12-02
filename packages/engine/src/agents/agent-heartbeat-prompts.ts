@@ -6,6 +6,7 @@ import {
   FUSION_RUNTIME_SELF_AWARENESS,
   TRIAGE_HEARTBEAT_PATROL_DISABLED_INSTRUCTION,
 } from "@fusion/core";
+import { NARRATED_WITHHELD_VERDICT_SURFACE_CODES } from "../review/review-verdict-surface.js";
 
 /*
 FNXC:HeartbeatMessageAck 2026-11-10-03:15 (RUFU-348):
@@ -70,6 +71,18 @@ not ours to fix. Hence this rule: the prompt carries its own truthful UTC clock 
 over anything else the agent may see. The rule is an ARRAY element of a template literal, so explanatory prose
 lives here rather than inline, or it would be sent to the model on every heartbeat.
 */
+/*
+FNXC:ReviewVerdictSurface 2026-11-28-08:05 (RUFU-1243):
+The last bullet used to end "...say in your final message that you reviewed the card and no verdict surface was
+available." That sentence is the literal source of the 26 recorded deliverables this card removes: the lane was
+instructed to substitute prose for a gate row, and nothing durable said WHY the row was missing. The withheld
+classes are now enumerated from `NARRATED_WITHHELD_VERDICT_SURFACE_CODES` — the classifier's own vocabulary —
+and the refusal is written to the card's History and to run-audit by the engine before the agent reads anything,
+so the instruction is to leave the narrating to the durable line rather than paraphrase it. The two things the
+agent still owns are unchanged and stay absolute: never fabricate or describe a verdict the tool did not record.
+*/
+const WITHHELD_VERDICT_SURFACE_CLASSES = NARRATED_WITHHELD_VERDICT_SURFACE_CODES.join(", ");
+
 export const HEARTBEAT_CRITICAL_RULES = `## Critical Rules
 
 - Clock of record: the Wake Delta \`execution time (authoritative, UTC)\` line is "now". Trust it over any other timestamp in your prompt, any runtime or session header, and any stamp your environment chrome displays — a stamp that disagrees with it is wrong, not a second clock. Never derive an elapsed-time conclusion (staleness, cooldowns, gaps between ticks, FNXC date stamps) from anything but that line or \`date -u\`.
@@ -84,7 +97,7 @@ export const HEARTBEAT_CRITICAL_RULES = `## Critical Rules
 - Progress notes: short status line + done / remaining / next owner + task ids (FN-####).
 - Your assigned tasks list (when present) is coordination inventory, not an implement-from-heartbeat queue.
 - Board state: ${HEARTBEAT_BOARD_STATE_RULE}
-- Reviewed a bound task and reached a decision? Record it with fn_record_review_verdict before you finish — a review nobody can read is not a review. The tool is offered only on a wake whose bound card still owes that verdict, so if it is NOT in your toolset either this wake is not a review wake or the card's code-review gate cannot take one (already proven, archived by a remediation, a workspace card, or no live gate). In that case do not describe a verdict at all: say in your final message that you reviewed the card and no verdict surface was available.`;
+- Reviewed a bound task and reached a decision? Record it with fn_record_review_verdict before you finish — a review nobody can read is not a review. The tool is offered only when the bound card's code-review gate can take a verdict from a woken reviewer. If it is NOT in your toolset, either this wake is not a review wake, or the surface is withheld as one of ${WITHHELD_VERDICT_SURFACE_CLASSES} — and that refusal is already written on the card's History and in run-audit with the lane that owns the gate row, so read it there instead of writing your own version of it. Never fabricate, paraphrase, or describe a verdict the tool did not record.`;
 
 export const HEARTBEAT_SYSTEM_PROMPT = `${FUSION_RUNTIME_SELF_AWARENESS}
 
