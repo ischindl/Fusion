@@ -1353,6 +1353,7 @@ export {
   type EngineStartStage,
   type EngineStartAttemptInfo,
   type EngineStartFailureRecord,
+  type EngineCapacityProbeRecord,
 } from "./project-engine-manager.js";
 /*
 FNXC:DatabaseEngineClaim 2026-11-24-11:13 (RUFU-1166):

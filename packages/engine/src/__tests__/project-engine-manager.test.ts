@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 // Stub out the per-machine singleton lock so tests with fake working dirs
@@ -37,6 +40,23 @@ vi.mock("../project-engine.js", () => {
   };
 });
 
+/*
+FNXC:CapacityProbeAttribution 2026-11-28-07:01 (RUFU-1235):
+`resolveStartupConcurrency` reads live capacity settings by opening the project's own TaskStore
+through `createTaskStoreForBackend`. To exercise what happens when that boot is refused - which is
+what a lost cluster-wide advisory-lock wait does to every project but one - the boot seam has to be
+nameable. Everything else @fusion/core exports stays the real implementation, so no other case in
+this file sees a different module.
+*/
+const { createTaskStoreForBackendMock } = vi.hoisted(() => ({
+  createTaskStoreForBackendMock: vi.fn(),
+}));
+
+vi.mock("@fusion/core", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@fusion/core")>();
+  return { ...actual, createTaskStoreForBackend: createTaskStoreForBackendMock };
+});
+
 import {
   ProjectEngineManager,
   EngineStartTimeoutError,
@@ -50,6 +70,7 @@ import {
   acquireEngineSingleton,
   EngineAlreadyRunningError,
 } from "../project/engine-singleton-lock.js";
+import { runtimeLog } from "../logger.js";
 import type { RegisteredProject, CentralCore } from "@fusion/core";
 import { ScopedAgentSemaphore } from "../concurrency/concurrency.js";
 
@@ -1297,6 +1318,14 @@ describe("ProjectEngineManager startup attempt tracking", () => {
     expect(manager.getStartAttempt("proj_solo")).toBeUndefined();
     expect(manager.getLastStartFailure("proj_solo")).toBeDefined();
     expect(manager.isStartEligibleAfterBackoff("proj_solo")).toBe(false);
+    /*
+    RUFU-1235: the backoff this armed was always computed and readable on no surface. The payload
+    question "retried how many times, next when" is answered by these two numbers.
+    */
+    const armedBackoff = manager.getStartBackoff("proj_solo");
+    expect(armedBackoff).toBeDefined();
+    expect(armedBackoff!.failures).toBe(1);
+    expect(armedBackoff!.nextEligibleAt).toBeGreaterThan(Date.now());
 
     // Past the capped backoff the project is eligible again, which is the half that
     // `!this.has(p.id)` used to deny forever.
@@ -1343,6 +1372,8 @@ describe("ProjectEngineManager startup attempt tracking", () => {
 
     expect(manager.getExternalEngineIds().has("proj_aaa")).toBe(true);
     expect(manager.getLastStartFailure("proj_aaa")).toBeUndefined();
+    // No pending next attempt may be advertised for a project another process is demonstrably running.
+    expect(manager.getStartBackoff("proj_aaa")).toBeUndefined();
     expect(manager.isStartEligibleAfterBackoff("proj_aaa")).toBe(true);
   });
 
@@ -1387,9 +1418,12 @@ describe("ProjectEngineManager startup attempt tracking", () => {
     await expect(manager.ensureEngine("proj_aaa")).rejects.toThrow("transient");
     expect(manager.getLastStartFailure("proj_aaa")).toBeDefined();
     expect(manager.isStartEligibleAfterBackoff("proj_aaa")).toBe(false);
+    expect(manager.getStartBackoff("proj_aaa")).toMatchObject({ failures: 1 });
 
     await manager.ensureEngine("proj_aaa");
     expect(manager.getLastStartFailure("proj_aaa")).toBeUndefined();
+    // A start that got there clears the count too: a surface must not keep advertising retries.
+    expect(manager.getStartBackoff("proj_aaa")).toBeUndefined();
     expect(manager.isStartEligibleAfterBackoff("proj_aaa")).toBe(true);
   });
 
@@ -1410,6 +1444,72 @@ describe("ProjectEngineManager startup attempt tracking", () => {
     control.resolve();
     await flushAsync();
     expect(manager.getEngine("proj_aaa")).toBeUndefined();
+  });
+
+  /*
+  FNXC:EngineStartAttemptTruth 2026-11-28-07:20 (RUFU-1235):
+  The measured incident's own rejection class: `startup-factory: failed to initialize PostgreSQL
+  schema backend`, which is what a project's boot throws when it loses the cluster-wide
+  `fusion:sqlite-migration-state` wait. Four facts say that rejection is no longer the end of the
+  project's life in this process, all through the machinery RUFU-496 already built (no new retry loop):
+  the refusal is recorded and scheduled, a reconciliation tick BEFORE the armed boundary does not
+  re-attempt, the first tick PAST it does, and once a live handle exists the project leaves the retry
+  set for good.
+  */
+  it("records, schedules and re-attempts a start the schema backend refused, then leaves the live handle alone", async () => {
+    vi.useFakeTimers();
+    const SCHEMA_BACKEND_REFUSAL =
+      "startup-factory: failed to initialize PostgreSQL schema backend: Timed out after 20000ms waiting for the fusion:sqlite-migration-state advisory lock";
+    const project = makeProject("proj_solo", "Solo", "/tmp/solo");
+    const soloCore = createMockCentralCore([project]);
+    let starts = 0;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (ProjectEngine as unknown as ReturnType<typeof vi.fn>).mockImplementation(function (config: any) {
+      const attempt = (starts += 1);
+      return {
+        start: vi.fn().mockImplementation(async () => {
+          if (attempt === 1) throw new Error(SCHEMA_BACKEND_REFUSAL);
+        }),
+        beginDrain: vi.fn(),
+        stop: vi.fn().mockResolvedValue(undefined),
+        shutdownRemoteTunnelForProcessExit: vi.fn().mockResolvedValue(undefined),
+        getTaskStore: vi.fn().mockReturnValue({ projectId: config.projectId }),
+        getWorkingDirectory: vi.fn().mockReturnValue(config.workingDirectory),
+        _config: config,
+      };
+    });
+
+    const manager = new ProjectEngineManager(soloCore);
+    await expect(manager.ensureEngine("proj_solo")).rejects.toThrow(
+      /failed to initialize PostgreSQL schema backend/,
+    );
+
+    // 1 + 2: the refusal is recorded and a real next-attempt time is armed.
+    const armed = manager.getStartBackoff("proj_solo");
+    expect(armed).toBeDefined();
+    expect(armed!.failures).toBe(1);
+    expect(armed!.nextEligibleAt).toBeGreaterThan(Date.now());
+
+    manager.startReconciliation(1_000);
+    // 3: ticks before the boundary must not re-attempt, or the backoff is decorative.
+    await vi.advanceTimersByTimeAsync(3_000);
+    await flushAsync();
+    expect(starts).toBe(1);
+    expect(manager.getEngine("proj_solo")).toBeUndefined();
+
+    // 4: the first tick past the armed boundary re-attempts, and this time the engine lands.
+    await vi.advanceTimersByTimeAsync(armed!.nextEligibleAt - Date.now() + 1_000);
+    await flushAsync();
+    expect(starts).toBe(2);
+    expect(manager.getEngine("proj_solo")).toBeDefined();
+    expect(manager.getLastStartFailure("proj_solo")).toBeUndefined();
+
+    // 5: a live handle outranks the retry set — many ticks later, no third start.
+    await vi.advanceTimersByTimeAsync(600_000);
+    await flushAsync();
+    expect(starts).toBe(2);
+
+    manager.stopReconciliation();
   });
 
   it("resolves the startup ceiling from the environment with a floor", () => {
@@ -1466,5 +1566,135 @@ describe("warmUpProjectEngine", () => {
     ).resolves.toBeUndefined();
 
     expect(onWarning).toHaveBeenCalledWith(expect.stringContaining("plain string failure"));
+  });
+});
+
+/*
+FNXC:CapacityProbeAttribution 2026-11-28-07:01 (RUFU-1235):
+The capacity probe used to read live settings, swallow any throw with an empty catch, and answer with
+the registry snapshot - so on a boot where the cluster-wide migration-state lock was contended, every
+project but one silently ran on a possibly-stale capacity number and nothing anywhere said so. These
+cases hold the two halves of the fix: the degradation is recorded per project and countable, and it
+is NOT a start failure, because the engine still starts, and arming a start backoff over a read that
+merely fell back would punish a project that is working.
+*/
+describe("ProjectEngineManager capacity probe attribution", () => {
+  const LOCK_REFUSAL = "Timed out after 20000ms waiting for the fusion:sqlite-migration-state advisory lock";
+  /**
+   * The two capacity numbers are deliberately different so an assertion can tell WHICH one the
+   * engine was started with: the registry record (the fallback) versus the live project store.
+   */
+  const REGISTRY_SETTINGS = { maxConcurrent: 4 };
+  const LIVE_SETTINGS = { maxConcurrent: 7 };
+  let dir: string;
+  let core: CentralCore;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    dir = await mkdtemp(join(tmpdir(), "fusion-capacity-probe-"));
+    core = createMockCentralCore([
+      { ...makeProject("proj_cap", "Capacity Probe", dir), settings: REGISTRY_SETTINGS } as RegisteredProject,
+    ]);
+    (core.resolveLocalProjectWorkingDirectory as ReturnType<typeof vi.fn>).mockResolvedValue(dir);
+  });
+
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  /** A refused boot: the same rejection a lost advisory-lock race produces. */
+  function refuseTheBoot() {
+    createTaskStoreForBackendMock.mockRejectedValue(new Error(LOCK_REFUSAL));
+  }
+
+  /** A readable probe: the project's live settings came back. */
+  function letTheBootThrough() {
+    createTaskStoreForBackendMock.mockResolvedValue({
+      taskStore: { getSettingsFast: async () => LIVE_SETTINGS },
+      shutdown: async () => undefined,
+    });
+  }
+
+  it("records the degradation instead of swallowing it, and still starts the engine", async () => {
+    refuseTheBoot();
+    const manager = new ProjectEngineManager(core);
+    expect(manager.getCapacityProbeFailure("proj_cap")).toBeUndefined();
+
+    await expect(manager.ensureEngine("proj_cap")).resolves.toBeDefined();
+
+    const recorded = manager.getCapacityProbeFailure("proj_cap");
+    expect(recorded).toBeDefined();
+    expect(recorded!.message).toContain("fusion:sqlite-migration-state");
+    expect(recorded!.fellBackTo).toBe("registry-snapshot");
+    expect(recorded!.failures).toBe(1);
+    expect(recorded!.at).toBeGreaterThan(0);
+
+    // The halves that must stay separate: a degraded read is not a dead engine and not a backoff.
+    expect(manager.getEngine("proj_cap")).toBeDefined();
+    expect(manager.getLastStartFailure("proj_cap")).toBeUndefined();
+    expect(manager.getStartBackoff("proj_cap")).toBeUndefined();
+    expect(manager.isStartEligibleAfterBackoff("proj_cap")).toBe(true);
+  });
+
+  it("still answers with the registry snapshot concurrency, and warns naming the project and the refusal", async () => {
+    refuseTheBoot();
+    const warn = vi.spyOn(runtimeLog, "warn").mockImplementation(() => undefined);
+    try {
+      const manager = new ProjectEngineManager(core);
+      await manager.ensureEngine("proj_cap");
+
+      // No behaviour change: a refused probe still starts the engine on the registry record.
+      expect(ProjectEngine).toHaveBeenLastCalledWith(
+        expect.objectContaining({ maxConcurrent: REGISTRY_SETTINGS.maxConcurrent }),
+        expect.anything(),
+        expect.anything(),
+      );
+      // The blind spot this closes: the journal now names WHICH project took the stale number and why.
+      expect(warn).toHaveBeenCalledTimes(1);
+      const line = warn.mock.calls[0]![0] as string;
+      expect(line).toContain("proj_cap");
+      expect(line).toContain(LOCK_REFUSAL);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("counts consecutive degraded reads and clears the episode when settings become readable", async () => {
+    refuseTheBoot();
+    const manager = new ProjectEngineManager(core);
+
+    await manager.ensureEngine("proj_cap");
+    // Pause/resume is the restart that re-runs the probe: a plain ensureEngine is a cache hit.
+    await manager.pauseProject("proj_cap");
+    await manager.resumeProject("proj_cap");
+
+    expect(manager.getCapacityProbeFailure("proj_cap")!.failures).toBe(2);
+
+    letTheBootThrough();
+    await manager.pauseProject("proj_cap");
+    await manager.resumeProject("proj_cap");
+
+    // A recovered probe ends the episode; leaving the old record would report a stale degradation.
+    expect(manager.getCapacityProbeFailure("proj_cap")).toBeUndefined();
+  });
+
+  it("reports no degradation when the live read succeeds on the first attempt", async () => {
+    letTheBootThrough();
+    const warn = vi.spyOn(runtimeLog, "warn").mockImplementation(() => undefined);
+    try {
+      const manager = new ProjectEngineManager(core);
+      await expect(manager.ensureEngine("proj_cap")).resolves.toBeDefined();
+
+      expect(manager.getCapacityProbeFailure("proj_cap")).toBeUndefined();
+      // The live read wins over the registry record, exactly as before this change, and stays quiet.
+      expect(ProjectEngine).toHaveBeenLastCalledWith(
+        expect.objectContaining({ maxConcurrent: LIVE_SETTINGS.maxConcurrent }),
+        expect.anything(),
+        expect.anything(),
+      );
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

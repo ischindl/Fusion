@@ -38,7 +38,7 @@
 
 import { join, resolve } from "node:path";
 import { existsSync, rmSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { isValidSqliteDatabaseFile } from "../db/sqlite-validation.js";
 import { createLogger } from "../process/logger.js";
@@ -57,9 +57,9 @@ import {
 } from "./connection.js";
 import { applySchemaBaseline, MIGRATION_BOOKKEEPING_TABLE } from "./schema-applier.js";
 import {
-  applySchemaBaselineOncePerProcess,
-  schemaBaselineLatchKey,
-} from "./schema-baseline-latch.js";
+  deriveBootSchemaEndpointKey,
+  ensureBootSchemaVerification,
+} from "./boot-schema-verification.js";
 import type { RunAuditSinkHost } from "../run-audit/emit-bounded-run-audit.js";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import { createAsyncDataLayer, type AsyncDataLayer } from "./data-layer.js";
@@ -653,23 +653,51 @@ async function bootSchemaBackendOnce(
     options.onBootStage?.({ phase: "connect", durationMs: Date.now() - openT0, ok: true });
     const applyT0 = Date.now();
     /*
-    FNXC:SchemaBaselineLatch 2026-11-30-07:22: One baseline per process, per schema target.
-    `applySchemaBaseline` holds the cluster-wide `fusion:sqlite-migration-state` + `fusion:schema-applier`
-    advisory pair for its whole DDL run, so N project boots in one process queued N of those runs and the
-    later ones died at the 20 s lock bound (`backend.schemaBackend FAILED after 21140ms`, 20 lane-runtime
-    boots in 40 min on the 06:33Z production engine). A skipped run is reported, not silently folded into
-    the same log line: an operator reading `0ms` must be able to tell "nothing to do" from "someone else
-    in this process already did it", because those two have opposite remedies.
+    FNXC:BootSchemaVerification 2026-11-28-06:32 (RUFU-1235):
+    Every project boot used to call applySchemaBaseline directly, and that transaction's first
+    statement takes the cluster-wide `fusion:sqlite-migration-state` advisory lock. Its payload is
+    a fact about the DATABASE (bookkeeping markers, cluster schemas, the fixed built-in plugin hook
+    set), so N projects in one process serialized on one exclusive key to re-confirm a fact the
+    process already knew; the measured queue tail exceeded the 20 s bound and those projects lost
+    their engine lanes (journal 2026-11-26 18:21:27-18:38:19 CET, five projects per boot).
+    The verification is now shared per (process, endpoint): concurrent boots join ONE running pass,
+    so no boot in this process ever queues behind a sibling's lock wait. A refusal is never
+    remembered, so a project that lost the race is retried by the engine manager's existing bounded
+    backoff, and the exclusive path stays the only writer of schema DDL - this wraps the boot call
+    site only, and every other applySchemaBaseline caller (migrator, restore reconcile, tests) still
+    runs it unshared. An endpoint we cannot name is verified unshared rather than folded onto a
+    default key.
+
+    FNXC:BootSchemaVerification 2026-11-28-09:58 (RUFU-1235 code review P0):
+    The sharing is bounded to the burst and NOTHING WIDER. A completed verification is not cached, so
+    a boot that arrives when no verification is running performs its own exclusive pass: the applier's
+    payload is also the repair pass (a version whose bookkeeping marker is missing is re-run, its
+    GRANTs re-issued, drifted schema re-added), and a process-lifetime success memo would have deleted
+    that half for every boot after the first one here - including `startup-factory-integration.test.ts`
+    's second boot, which exists to prove the repair. What the seam removes is the repetition, never
+    the verification.
+
+    FNXC:BootSchemaVerification 2026-11-28-08:15 (RUFU-1235):
+    Read the journal line that follows as "this boot joined" versus "this boot acquired". A project that
+    JOINED a verification another boot was already running logs a small duration; only the one boot that
+    actually held the locks logs the few-hundred-millisecond (or, on a first boot, multi-minute) figure.
+    A small number is therefore never evidence that this project's schema went unchecked - nothing here
+    answers for a boot that arrives with no pass running, so a staggered isolated boot logs its own real
+    pass duration again rather than a joiner's near-zero one. A refusal still logs
+    `backend.applySchema FAILED after <n>ms` with the full cause chain, because a joined boot sees the
+    winner's throw unchanged.
     */
-    const baselineKey = schemaBaselineLatchKey(resolvedBackend, embeddedDataDir);
-    const migrationDb = connections.migration;
-    const baseline = await applySchemaBaselineOncePerProcess(baselineKey, () =>
-      applySchemaBaseline(migrationDb),
-    );
-    log.log(
-      `startup phase backend.applySchema: ${Date.now() - applyT0}ms`
-        + (baseline.ran ? "" : " (skipped: already applied in this process for this schema target)"),
-    );
+    const schemaEndpointUrl = resolvedBackend.migrationUrl ?? resolvedBackend.runtimeUrl;
+    // Captured for the closure: `connections` is a re-assigned `let` in this scope, so the deferred
+    // verify must name the pool it was handed rather than re-read the binding later.
+    const migrationPool = connections.migration;
+    await ensureBootSchemaVerification({
+      endpointKey: schemaEndpointUrl
+        ? deriveBootSchemaEndpointKey(schemaEndpointUrl)
+        : `unresolved-endpoint:${randomUUID()}`,
+      verify: () => applySchemaBaseline(migrationPool),
+    });
+    log.log(`startup phase backend.applySchema: ${Date.now() - applyT0}ms`);
     options.onBootStage?.({ phase: "applySchema", durationMs: Date.now() - applyT0, ok: true });
     return {
       backend: resolvedBackend,

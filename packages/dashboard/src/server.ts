@@ -804,6 +804,18 @@ export interface EngineStatusStartFailure {
   timedOut: boolean;
 }
 
+/*
+FNXC:CapacityProbeAttribution 2026-11-28-07:01 (RUFU-1235):
+Serialized form of a degraded capacity read. Names where this project's capacity number came from
+when its live settings could not be read, so a stale limit is attributable.
+*/
+export interface EngineStatusCapacityProbe {
+  at: string;
+  failures: number;
+  message: string;
+  fellBackTo: "registry-snapshot";
+}
+
 export interface EngineStatusPayload {
   connected: boolean;
   starting: boolean;
@@ -831,6 +843,23 @@ export interface EngineStatusPayload {
   startingStage?: EngineStartStage;
   /** RUFU-496 additive: the last recorded start failure, so a failed start explains itself. */
   lastStartFailure?: EngineStatusStartFailure;
+  /**
+   * RUFU-1235 additive: how many start attempts have failed in a row. `lastStartFailure` alone
+   * answers "what happened last"; this answers "how many times", which is what distinguishes a
+   * first stumble from a project that has been refused all morning.
+   */
+  failureCount?: number;
+  /**
+   * RUFU-1235 additive: ISO instant when reconciliation may attempt the next start. The manager has
+   * always computed this backoff; until now no surface could read it, so "is it coming back, or is
+   * it dead until the next restart?" was unanswerable without the journal.
+   */
+  nextAttemptAt?: string;
+  /**
+   * RUFU-1235 additive: this project's live capacity settings could not be read, so its capacity
+   * numbers came from the registry snapshot. Absent while the probe is healthy.
+   */
+  capacityProbe?: EngineStatusCapacityProbe;
   /**
    * RUFU-496 additive: a deliberately paused project whose lanes are down can be resumed. Kept
    * separate from `canStart` because starting and resuming are different actions, and the
@@ -999,6 +1028,8 @@ export async function buildEngineStatusPayload(
 
   const attempt = engineManager.getStartAttempt?.(projectId);
   const failure = engineManager.getLastStartFailure?.(projectId);
+  const backoff = engineManager.getStartBackoff?.(projectId);
+  const capacityProbeFailure = engineManager.getCapacityProbeFailure?.(projectId);
 
   let paused = false;
   let projectExists = true;
@@ -1024,6 +1055,29 @@ export async function buildEngineStatusPayload(
     : {};
   const failureField = failure && !engineHandle
     ? { lastStartFailure: { at: new Date(failure.at).toISOString(), stage: failure.stage, message: failure.message, timedOut: failure.timedOut } }
+    : {};
+  /*
+  FNXC:EngineStartAttemptTruth 2026-11-28-07:01 (RUFU-1235):
+  The backoff is gated exactly like the failure it belongs to - a project this process actually holds
+  a handle for has no pending next attempt to advertise, whatever its history says.
+  */
+  const backoffField = backoff && !engineHandle
+    ? { failureCount: backoff.failures, nextAttemptAt: new Date(backoff.nextEligibleAt).toISOString() }
+    : {};
+  /*
+  FNXC:CapacityProbeAttribution 2026-11-28-07:01 (RUFU-1235):
+  The capacity degradation is NOT masked by liveness: it describes where a number came from, and a
+  project running on a stale capacity limit is still running on a stale capacity limit.
+  */
+  const capacityProbeField = capacityProbeFailure
+    ? {
+      capacityProbe: {
+        at: new Date(capacityProbeFailure.at).toISOString(),
+        failures: capacityProbeFailure.failures,
+        message: capacityProbeFailure.message,
+        fellBackTo: capacityProbeFailure.fellBackTo,
+      },
+    }
     : {};
 
   /*
@@ -1066,6 +1120,8 @@ export async function buildEngineStatusPayload(
     ...(runningAgentCount === undefined ? {} : { runningAgentCount }),
     ...attemptFields,
     ...failureField,
+    ...backoffField,
+    ...capacityProbeField,
   };
 }
 

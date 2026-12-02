@@ -116,6 +116,23 @@ export interface EngineStartFailureRecord {
   timedOut: boolean;
 }
 
+/**
+ * Recorded when a project's LIVE capacity settings could not be read at startup and the manager
+ * fell back to the registry snapshot. Kept distinct from {@link EngineStartFailureRecord} on
+ * purpose: a degraded probe does not stop the engine, so recording it as a start failure would
+ * put a working project into start backoff.
+ */
+export interface EngineCapacityProbeRecord {
+  /** Wall-clock milliseconds since epoch when the probe last failed. */
+  at: number;
+  /** How many consecutive probes have failed without a successful one in between. */
+  failures: number;
+  /** Probe error message (already stringified). */
+  message: string;
+  /** What the manager used instead, so the capacity number on the board has a source. */
+  fellBackTo: "registry-snapshot";
+}
+
 /** Rejection raised when a start attempt exceeds {@link resolveEngineStartTimeoutMs}. */
 export class EngineStartTimeoutError extends Error {
   constructor(projectId: string, stage: EngineStartStage, timeoutMs: number) {
@@ -247,6 +264,18 @@ export class ProjectEngineManager {
   */
   private lastStartFailures = new Map<string, EngineStartFailureRecord>();
   private startBackoff = new Map<string, { failures: number; nextEligibleAt: number }>();
+  /*
+  FNXC:CapacityProbeAttribution 2026-11-28-07:01 (RUFU-1235):
+  `resolveStartupConcurrency` used to open a project-scoped TaskStore, swallow ANY throw from it
+  with an empty `catch`, and quietly answer with the registry snapshot. That read is the same boot
+  path this card is fixing - it calls `createTaskStoreForBackend`, which takes the cluster-wide
+  `fusion:sqlite-migration-state` lock - so on the measured boot (5 of 7 projects refused) every
+  project's capacity silently came from a possibly-stale central record and nothing said so. A
+  capacity number that cannot name its source is the invisible-half of the same defect, so the
+  degradation is recorded per project and surfaced on `/api/engine/status`; it is deliberately NOT a
+  start failure, because the engine still starts and backoff would punish a project for it.
+  */
+  private capacityProbeFailures = new Map<string, EngineCapacityProbeRecord>();
   private attemptToken = 0;
   private engineStartTimeoutMs = resolveEngineStartTimeoutMs();
 
@@ -344,6 +373,23 @@ export class ProjectEngineManager {
   /** The last recorded engine-start failure for a project, or `undefined` if none was recorded. */
   getLastStartFailure(projectId: string): EngineStartFailureRecord | undefined {
     return this.lastStartFailures.get(projectId);
+  }
+
+  /**
+   * How many start attempts have failed in a row for a project and when the next one may run.
+   * RUFU-1235 additive: the backoff already decided this; exposing it is what lets a surface answer
+   * "retried how many times, next when" instead of only "it failed once, at some point".
+   */
+  getStartBackoff(projectId: string): { failures: number; nextEligibleAt: number } | undefined {
+    return this.startBackoff.get(projectId);
+  }
+
+  /**
+   * The project's last degraded capacity read, or `undefined` when live settings were readable.
+   * RUFU-1235 additive: see {@link capacityProbeFailures}.
+   */
+  getCapacityProbeFailure(projectId: string): EngineCapacityProbeRecord | undefined {
+    return this.capacityProbeFailures.get(projectId);
   }
 
   /**
@@ -1032,11 +1078,36 @@ export class ProjectEngineManager {
     try {
       const boot = await createTaskStoreForBackend({ rootDir: workingDirectory, projectId: project.id });
       try {
-        return resolveEffectiveConcurrency(await boot.taskStore.getSettingsFast());
+        const settings = await boot.taskStore.getSettingsFast();
+        /*
+        A readable probe ENDS the episode: leaving the old record behind would keep reporting a
+        degradation the manager has already recovered from, which is the lie this record exists to
+        remove.
+        */
+        this.capacityProbeFailures.delete(project.id);
+        return resolveEffectiveConcurrency(settings);
       } finally {
         await boot.shutdown();
       }
-    } catch {
+    } catch (error) {
+      /*
+      FNXC:CapacityProbeAttribution 2026-11-28-07:01 (RUFU-1235):
+      The fallback stays - a project must still boot when its scoped store cannot be opened - but it
+      is no longer silent: the named project, the failure, and the count are recorded and readable,
+      and the journal says which project took the stale number.
+      */
+      const message = error instanceof Error ? error.message : String(error);
+      const prior = this.capacityProbeFailures.get(project.id);
+      const failures = (prior?.failures ?? 0) + 1;
+      this.capacityProbeFailures.set(project.id, {
+        at: Date.now(),
+        failures,
+        message,
+        fellBackTo: "registry-snapshot",
+      });
+      runtimeLog.warn(
+        `Capacity probe for project ${project.id} could not read live settings (attempt ${failures}); using the registry snapshot: ${message}`,
+      );
       return resolveEffectiveConcurrency(project.settings as Record<string, unknown> | undefined);
     }
   }

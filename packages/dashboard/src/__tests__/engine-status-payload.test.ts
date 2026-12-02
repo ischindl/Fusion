@@ -15,7 +15,7 @@
 import { EventEmitter } from "node:events";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Settings, TaskStore } from "@fusion/core";
-import type { EngineStartAttemptInfo, EngineStartFailureRecord, EngineStartStage } from "@fusion/engine";
+import type { EngineCapacityProbeRecord, EngineStartAttemptInfo, EngineStartFailureRecord, EngineStartStage } from "@fusion/engine";
 import { buildEngineStatusPayload } from "../server.js";
 import type { EngineStatusReason } from "../server.js";
 
@@ -71,6 +71,8 @@ interface ManagerDouble {
   getExternalEngineIds: ReturnType<typeof vi.fn>;
   getStartAttempt: ReturnType<typeof vi.fn>;
   getLastStartFailure: ReturnType<typeof vi.fn>;
+  getStartBackoff: ReturnType<typeof vi.fn>;
+  getCapacityProbeFailure: ReturnType<typeof vi.fn>;
   ensureEngine: ReturnType<typeof vi.fn>;
   resumeProject: ReturnType<typeof vi.fn>;
 }
@@ -80,6 +82,8 @@ function managerDouble(opts: {
   externalIds?: string[];
   attempt?: EngineStartAttemptInfo | null;
   failure?: EngineStartFailureRecord | null;
+  backoff?: { failures: number; nextEligibleAt: number } | null;
+  capacityProbe?: EngineCapacityProbeRecord | null;
 } = {}): ManagerDouble {
   return {
     getEngine: vi.fn(() => opts.engine),
@@ -87,6 +91,8 @@ function managerDouble(opts: {
     getExternalEngineIds: vi.fn(() => new Set(opts.externalIds ?? [])),
     getStartAttempt: vi.fn(() => opts.attempt ?? undefined),
     getLastStartFailure: vi.fn(() => opts.failure ?? undefined),
+    getStartBackoff: vi.fn(() => opts.backoff ?? undefined),
+    getCapacityProbeFailure: vi.fn(() => opts.capacityProbe ?? undefined),
     ensureEngine: vi.fn(async () => opts.engine ?? {}),
     resumeProject: vi.fn(async () => {}),
   };
@@ -358,6 +364,83 @@ describe("buildEngineStatusPayload — a real start attempt", () => {
     expect(payload.lastStartFailure?.timedOut).toBe(true);
     expect(payload.lastStartFailure?.at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
     expectNoContradictoryTriple(payload as Record<string, unknown>);
+  });
+
+  /*
+  FNXC:EngineStartAttemptTruth 2026-11-28-07:01 (RUFU-1235):
+  `lastStartFailure` alone answers "what happened last". The manager had always also computed how
+  many attempts had failed in a row and when the next one may run, and no surface could read either,
+  so "is it coming back or is it dead until the next restart?" needed the journal. These cases pin
+  the two fields and the two ways they must NOT appear.
+  */
+  it("names the retry count and the next attempt alongside the failure", async () => {
+    const nextAt = Date.now() + 60_000;
+    const payload = await buildEngineStatusPayload(
+      "proj_aaa",
+      {
+        engineManager: managerDouble({
+          failure: failure({ stage: "startup-concurrency" }),
+          backoff: { failures: 3, nextEligibleAt: nextAt },
+        }) as never,
+        centralCore: coreDouble() as never,
+      },
+    );
+
+    expect(payload.reason).toBe("start-failed");
+    expect(payload.failureCount).toBe(3);
+    expect(payload.nextAttemptAt).toBe(new Date(nextAt).toISOString());
+    expectNoContradictoryTriple(payload as Record<string, unknown>);
+  });
+
+  it("withholds the retry count and next attempt from a project this process runs", async () => {
+    const payload = await buildEngineStatusPayload(
+      "proj_aaa",
+      {
+        engineManager: managerDouble({
+          engine: {},
+          backoff: { failures: 2, nextEligibleAt: Date.now() + 60_000 },
+        }) as never,
+        centralCore: coreDouble() as never,
+      },
+    );
+
+    expect(payload.connected).toBe(true);
+    expect(payload.reason).toBeUndefined();
+    expect(payload.failureCount).toBeUndefined();
+    expect(payload.nextAttemptAt).toBeUndefined();
+  });
+
+  it("says when a project's capacity numbers came from the fallback read", async () => {
+    const at = Date.now() - 90_000;
+    const payload = await buildEngineStatusPayload(
+      "proj_aaa",
+      {
+        engineManager: managerDouble({
+          capacityProbe: {
+            at,
+            failures: 2,
+            message: "Timed out waiting for the fusion:sqlite-migration-state advisory lock",
+            fellBackTo: "registry-snapshot",
+          },
+        }) as never,
+        centralCore: coreDouble() as never,
+      },
+    );
+
+    expect(payload.capacityProbe).toBeDefined();
+    expect(payload.capacityProbe?.fellBackTo).toBe("registry-snapshot");
+    expect(payload.capacityProbe?.failures).toBe(2);
+    expect(payload.capacityProbe?.at).toBe(new Date(at).toISOString());
+    expectNoContradictoryTriple(payload as Record<string, unknown>);
+  });
+
+  it("reports no capacity degradation while the live read is healthy", async () => {
+    const payload = await buildEngineStatusPayload(
+      "proj_aaa",
+      { engineManager: managerDouble({ engine: {} }) as never, centralCore: coreDouble() as never },
+    );
+
+    expect(payload.capacityProbe).toBeUndefined();
   });
 
   it("prefers a live attempt over a stale failure record", async () => {
