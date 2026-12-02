@@ -1,12 +1,12 @@
 // @ts-nocheck
 /*
 FNXC:WorkflowCancellation 2026-07-15-10:42:
-Regression cover for the graph-cancellation invariant: a cancelled graph walk must collapse an in-flight merge IMMEDIATELY, never sit inside the merge node until its own 30-minute timeout fires.
+Regression cover for the graph-cancellation invariant: a cancelled graph walk must collapse an in-flight merge IMMEDIATELY, never sit inside the merge node until its own wait ceiling fires.
 
 Original symptom: a hard-cancel aborted the graph controller while the `merge` node was in flight. The merge primitive raced the merge only against `GRAPH_MERGE_TIMEOUT_MS` (30 min) using a controller it owned, so it never observed the cancel. Thirty minutes later the timeout fired, aborted the still-running AI merge ("Manual-merge failed: Request was aborted"), and the walk finally discovered it had been cancelled half an hour earlier — reported as `value=merge-timeout`. An abort landing between merger-ai's `worktree: null` write and `mergeConfirmed` then stranded the card as `no-worktree-no-merge-confirmed`.
 
 Surface enumeration (engine-only; no UI, so desktop/mobile breakpoints are N/A):
-- Both merge surfaces: the `requestMerge` runtime primitive AND the legacy merge seam (`createAuthoritativeWorkflowSeams().merge`), which had the identical unguarded 30-minute race.
+- Both merge surfaces: the `requestMerge` runtime primitive AND the legacy merge seam (`createAuthoritativeWorkflowSeams().merge`), which had the identical unguarded ceiling race. Both now import the one ceiling from `merge/graph-merge-ceiling.ts`, so this cover holds at whatever value that constant carries (FNXC:MergeLatency 2026-12-02-02:09 raised it from 30 to 90 minutes; cancel latency is deliberately unaffected by that value).
 - Both cancel timings: signal already aborted at entry (pre-flight) and aborted mid-flight.
 - Data states: signal present vs absent (absent must preserve pre-fix behavior).
 - The plumbing that feeds both: `primitiveNodeContext` / the node-handler context builder / the merge runner — an unthreaded signal silently reintroduces the stall with no type error.
@@ -92,7 +92,7 @@ describe("workflow merge cancellation", () => {
   });
 
   describe("requestMerge primitive", () => {
-    it("collapses immediately when the graph aborts mid-merge instead of waiting for the 30-minute timeout", async () => {
+    it("collapses immediately when the graph aborts mid-merge instead of waiting for the merge ceiling", async () => {
       const liveTask = mergeReadyTask();
       const { executor } = executorFor(liveTask);
       const { requester, calls } = pendingMergeRequester();

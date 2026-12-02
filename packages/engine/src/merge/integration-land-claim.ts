@@ -65,10 +65,20 @@ const INTEGRATION_LAND_RENEW_MS = 60_000;
 
 /*
 FNXC:MergeSingleFlight 2026-11-21-17:13 (RUFU-1148 — the graph merge timeout's relationship to this claim):
-`GRAPH_MERGE_TIMEOUT_MS` (`executor/create-authoritative-workflow-primitives.ts`) returns the graph node
-after 30 minutes and frees the lane, while the measured merge passes ran 51 to 64 minutes. That
+`GRAPH_MERGE_TIMEOUT_MS` (`executor/create-authoritative-workflow-primitives.ts`) returned the graph node
+after 30 minutes and freed the lane, while the measured merge passes ran 51 to 64 minutes. That
 mismatch is one of the ways two passes came to share one window: the node said "done", the queue
 admitted the next card, and the first body was still alive. The relationship is now this:
+
+FNXC:MergeLatency 2026-12-02-02:09 (the same mismatch, closed from the other side):
+That note declined to move the ceiling because the ceiling was never what protected this ref — the
+claim is — and it was right. Leaving 30 minutes in place still cost something: the measured landed
+merge pass has a 39-minute median, so the node gave up on 60 % of the merges that went on to land,
+burning a retry and re-enqueueing each of them (107 `merge` work items in 14 days died at a hard
+floor of 1 802 s). The constant is now one shared export, `merge/graph-merge-ceiling.ts`, raised to
+90 minutes. Everything below stays true at the new value: the timeout still never releases a claim,
+a pass that honours its abort still releases on the way out, and a pass that ignores it still keeps
+the claim so the successor waits on `IntegrationLandClaimBusyError` instead of writing a non-ff.
 
 - The timeout never releases a claim. Nothing outside the holder calls `release`; only the holder's own
   `finally` (when the aborted signal unwinds its stack) or the TTL ending its tenancy can do it.

@@ -43,6 +43,7 @@ import type { EngineRunContext } from "../util/run-audit.js";
 import { executorLog, reviewerLog } from "../logger.js";
 import { normalizeWorkspaceTaskRouting } from "./workspace-config-resolver.js";
 import { isApprovalFamilyVerdict } from "./workspace-review-per-repo.js";
+import { GRAPH_MERGE_TIMEOUT_MS } from "../merge/graph-merge-ceiling.js";
 
 const WORKFLOW_THINKING_LEVEL_SET: ReadonlySet<string> = new Set(THINKING_LEVELS);
 
@@ -317,7 +318,11 @@ export function createAuthoritativeWorkflowSeams(
         // holding the routing claim. On timeout the run fails cleanly and the
         // task is parked for human review; the queue can still finish later.
         // FNXC:WorkflowCancellation 2026-07-15-10:42: the timeout is the wedged-queue bound, `signal` is the cancellation path — both must stay live. See the `requestMerge` primitive for the stall this prevents.
-        const GRAPH_MERGE_TIMEOUT_MS = 30 * 60 * 1000;
+        // FNXC:MergeLatency 2026-12-02-02:09: ceiling imported from `merge/graph-merge-ceiling.ts` so the
+        // two merge surfaces cannot disagree about how long a requester may take. This seam resolves
+        // `"timeout"` WITHOUT aborting the requester, so a kill here leaves a live merge body behind;
+        // that asymmetry is why the bound has to sit above real merge work rather than beside it.
+
         let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
         const timeout = new Promise<"timeout">((resolve) => {
           timeoutHandle = setTimeout(() => resolve("timeout"), GRAPH_MERGE_TIMEOUT_MS);

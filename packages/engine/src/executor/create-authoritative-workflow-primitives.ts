@@ -30,6 +30,7 @@ import { graphActiveContextKey } from "./task-predicates.js";
 import { hasNonTerminalWorkflowSteps } from "./workflow-step-satisfaction.js";
 import { makeAncestryBlastRadiusGuard, resetStepToBaseline } from "../execution/step-runner.js";
 import { finalizeProvenAutoMergeTask } from "../merge/auto-merge-finalization.js";
+import { GRAPH_MERGE_TIMEOUT_MS } from "../merge/graph-merge-ceiling.js";
 import { createRunAuditor, type EngineRunContext } from "../util/run-audit.js";
 import { executorLog } from "../logger.js";
 import { resolveExternalExecutionCheckoutRoute } from "../execution/external-execution-checkout.js";
@@ -447,9 +448,14 @@ export function createAuthoritativeWorkflowPrimitivesFromExecutor(
         }
         /*
         FNXC:WorkflowCancellation 2026-07-15-10:42:
-        The timeout bounds a wedged merge queue; it is NOT the cancellation path. `ctx.signal` (graph abort) is linked in via `AbortSignal.any` so a hard-cancel collapses the merge node immediately instead of after the full timeout, and is raced separately so the walk returns rather than waiting on a requester that may not settle on abort. Keep both signals live: dropping the timeout re-strands the walk behind a wedged queue, dropping the cancel link restores the 30-minute stall.
+        The timeout bounds a wedged merge queue; it is NOT the cancellation path. `ctx.signal` (graph abort) is linked in via `AbortSignal.any` so a hard-cancel collapses the merge node immediately instead of after the full timeout, and is raced separately so the walk returns rather than waiting on a requester that may not settle on abort. Keep both signals live: dropping the timeout re-strands the walk behind a wedged queue, dropping the cancel link restores the full-ceiling stall.
+
+        FNXC:MergeLatency 2026-12-02-02:09:
+        The ceiling is imported, not authored here. It used to be a local `30 * 60 * 1000`, which sat
+        below the measured median landed merge pass (39 min), so the node failed 60 % of merges that
+        were still succeeding and re-enqueued them behind the congestion that killed them. Derivation
+        and the reasons raising it is safe: `merge/graph-merge-ceiling.ts`.
         */
-        const GRAPH_MERGE_TIMEOUT_MS = 30 * 60 * 1000;
         const controller = new AbortController();
         const mergeSignal = ctx.signal ? AbortSignal.any([ctx.signal, controller.signal]) : controller.signal;
         let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
