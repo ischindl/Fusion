@@ -319,10 +319,14 @@ async function resolveAuthorizationReference(
 /*
 FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
 An agent is authorized when its OWN resolved policy carries an explicit allow on the `outside_workflow_closure`
-category, or when it redeemed a `require-approval` grant bound to this card (the vocabulary file's own
-definition of `approvalRequestId`). Every preset keeps that category at `require-approval`, so no uniform
-preset can hand an agent this door, and an unreadable agent row resolves to no disposition at all —
-fail closed. The surface-level permission gate is defence-in-depth; this is the authority.
+category, or when its `require-approval` disposition is discharged by a durable human decision on this card.
+Every uniform preset keeps that category at `require-approval`, so no preset hands an agent the door by
+default, and an unreadable agent row resolves to no disposition at all — fail closed. The surface-level
+permission gate is defence-in-depth; this is the authority.
+
+FNXC:OutsideWorkflowClosure 2026-12-02-00:26:
+What discharges `require-approval` is decided at the arm below, not here: this function only REPORTS the
+disposition and stays free of reference vocabulary, so the read path and the decision path cannot drift.
 */
 async function resolveAgentDisposition(store: TaskStore, actor: OutsideWorkflowClosureActor): Promise<AgentPermissionPolicyDisposition | null> {
   if (actor.actorKind !== "agent" || !actor.agentId) return null;
@@ -435,8 +439,30 @@ export async function closeTaskOutsideWorkflowImpl(
   if (input.actor.actorKind === "agent") {
     const disposition = await resolveAgentDisposition(store, input.actor);
     const allowedByPolicy = disposition === "allow";
-    const allowedByRedeemedGrant = disposition === "require-approval" && reference.via === "approval-request";
-    if (!allowedByPolicy && !allowedByRedeemedGrant) {
+    /*
+    FNXC:OutsideWorkflowClosure 2026-12-02-00:26:
+    Operator requirement (verbatim, 2026-12-02, direct chat): "mam problem s funkcionalitou ktore umoznuje
+    aby CEO agent na moju ziadost poslal ktorukolvek kartu do done (napr ak bola urobena mimo dosky) a
+    aktualne to vzdy este vyzaduje potvrdenie co je uplny nezmysel".
+
+    This arm is why. RUFU-1270 added the operator's chat instruction as a carrier and the gate as a second
+    door, but left `require-approval` dischargeable ONLY by an approval-request reference, so under every
+    shipped preset — which keeps this category at `require-approval` (`withStrictClosureOverrides`) — a
+    proven human instruction resolved one line above was thrown away here as `principal-not-authorized`.
+    The card could then only ever be closed by the click the operator says he already gave his word instead.
+
+    `require-approval` asks a human to decide. A reference that RESOLVED to a durable human row bound to this
+    card is that decision already recorded, so the disposition is discharged by the proof, not by a second
+    confirmation of the same consent. Which references qualify is a closed set and it is not every human row:
+    `approval-request` is the human's click on this card, and `operator-chat-message` passed the five arms of
+    `proveOperatorChatCarry` (role=user, no machine marker, session bound to THIS agent, this card NAMED, a
+    closure VERB, age window). A `comment` reference proves human AUTHORSHIP and nothing about instruction —
+    "looks good" on a card is not an order to close it — so it keeps requiring the explicit policy `allow`.
+    `block` and an unreadable agent row still refuse; a decision the policy denies is not rescued by proof.
+    */
+    const decidedByHumanOnThisCard = reference.via === "approval-request" || reference.via === "operator-chat-message";
+    const allowedByHumanDecision = disposition === "require-approval" && decidedByHumanOnThisCard;
+    if (!allowedByPolicy && !allowedByHumanDecision) {
       const refusal = refuse("principal-not-authorized", input.taskId);
       emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: refusal.code, fromColumn: task.column });
       return refusal;

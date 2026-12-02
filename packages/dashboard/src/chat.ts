@@ -31,7 +31,7 @@ import type {
   PermanentAgentGatingContext,
 } from "@fusion/core";
 import { completeColumnsForTask, wipColumnsForTask } from "./task-lifecycle-lanes.js";
-import { LLM_TOKEN_USAGE_EVENT_KIND, buildLlmTokenUsageMeta, readOperatorChatCarry } from "@fusion/core";
+import { LLM_TOKEN_USAGE_EVENT_KIND, buildLlmTokenUsageMeta, findOperatorChatCarryForAgent } from "@fusion/core";
 import type { AgentActionGateContext, SkillSelectionContext } from "@fusion/engine";
 import {
   ApprovalRequestStore,
@@ -715,12 +715,35 @@ async function createChatMissionGateContexts(
   gate contexts as executor lanes. Unbound or ephemeral chat has no durable principal
   or approval store, so it exposes only positively read-only Mission tools.
   */
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-02-00:26:
+  The chat lane is the surface that OWNS the operator's instruction — the `project.chat_messages` row his send
+  wrote — so it is the surface that can answer the gate's question "has a human already decided this?". Answers
+  for one tool only: the outside-workflow closure is the sole gated action whose authority is a chat sentence,
+  and `fn_task_close_external`'s store seam re-proves the row it is pointed at, so this can waive the redundant
+  click but cannot mint the authority.
+
+  Why the click stays for every other gated action: this is not a chat-wide grant. A carry is per-card by the
+  classifier's own arms (it must NAME this card and carry a closure VERB), which is what keeps it from becoming
+  the standing intent RUFU-1144 refuses; a sentence about card A can never waive an action on card B.
+  */
+  const alreadyAuthorizedByHumanDecision: AgentActionGateContext["alreadyAuthorizedByHumanDecision"] = async ({ toolName, args }) => {
+    if (toolName !== "fn_task_close_external") return false;
+    const taskId = (typeof args.id === "string" && args.id.trim())
+      || (typeof args.task_id === "string" && args.task_id.trim())
+      || "";
+    if (!taskId) return false;
+    const carry = await findOperatorChatCarryForAgent(asyncLayer, { taskId, agentId: agent.id });
+    return carry.resolved;
+  };
+
   const actionGateContext: AgentActionGateContext = {
     agentId: agent.id,
     agentName: agent.name,
     isEphemeral: false,
     permissionPolicy,
     createApprovalRequest,
+    alreadyAuthorizedByHumanDecision,
     findApprovalByDedupeKey: async (dedupeKey) => {
       const latest = await approvalStore.findLatestByDedupeKey({ requesterActorId: agent.id, dedupeKey });
       // FNXC:ApprovalRedemption 2026-07-26-13:50: decidedAt lets resolveGateOutcome apply the approval-grant TTL at redemption.
@@ -737,6 +760,7 @@ async function createChatMissionGateContexts(
   };
   const permanentAgentGating: PermanentAgentGatingContext = {
     permissionPolicy,
+    alreadyAuthorizedByHumanDecision,
     requester,
     createApprovalRequest: async ({ category, toolName, args, approvalDedupeKey }) => await approvalStore.create({
       requester,
@@ -963,27 +987,22 @@ export async function createChatFusionToolset(options: ChatFusionToolsetOptions)
           FNXC:OutsideWorkflowClosure 2026-12-01-15:38 (RUFU-1270):
           "naco je tam ten moj approve ked uz raz som ta o to cez chat explicitne poziadal" — the operator had
           already ordered this card, in a `project.chat_messages` row the transport wrote and no agent tool can
-          mint. This resolver answers "which message said so" out of the live conversation, newest human turn
-          first, so the human is never asked to re-authorize in a shape the code happens to prefer.
-          Selection, not authority: every candidate is re-read and re-decided by core's `readOperatorChatCarry`,
-          which requires role=user, no machine marker, THIS session bound to THIS agent, the card named, a
-          closure verb, and a seven-day window. A resolver that points at a non-qualifying row gets a refusal.
-          Bounded at twelve recent human turns — a closure attempt is not a history scan.
+          mint. This resolver answers "which message said so" so the human is never asked to re-authorize in a
+          shape the code happens to prefer. Selection, not authority: every candidate is re-decided by core's
+          classifier, which requires role=user, no machine marker, THIS session bound to THIS agent, the card
+          named, a closure verb, and a seven-day window. A resolver that points at a non-qualifying row gets a
+          refusal.
+
+          FNXC:OutsideWorkflowClosure 2026-12-02-00:26 (continues RUFU-1270):
+          The scan is core's `findOperatorChatCarryForAgent` now, not a local loop over the current session, so
+          the tool and the permission-gate probe above select from the SAME bounded candidate set. Two selectors
+          would disagree about which row carries — the gate would waive the click for a row the tool then refuses,
+          and the operator would watch an action he authorized come back denied.
           */
-          ...(chatStore && currentChatSessionId && taskStore.asyncLayer ? {
-            resolveOperatorChatCarry: async ({ taskId, agentId: carryingAgentId }) => {
-              const recent = await chatStore.getMessages(currentChatSessionId, { limit: 40, order: "desc" });
-              for (const turn of recent.filter((message) => message.role === "user").slice(0, 12)) {
-                const carry = await readOperatorChatCarry(taskStore.asyncLayer, {
-                  messageId: turn.id,
-                  taskId,
-                  closingAgentId: carryingAgentId,
-                });
-                if (carry.resolved) return turn.id;
-              }
-              return null;
-            },
-          } : {}),
+          resolveOperatorChatCarry: async ({ taskId, agentId: carryingAgentId }) => {
+            const carry = await findOperatorChatCarryForAgent(taskStore.asyncLayer, { taskId, agentId: carryingAgentId });
+            return carry.resolved ? carry.messageId : null;
+          },
         }),
         createTaskDuplicateTool(taskStore),
         createTaskMergeTool(taskStore, ""),

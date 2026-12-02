@@ -233,6 +233,108 @@ async function countLiveTasksCarryingTail(asyncLayer: AsyncDataLayer, tail: stri
   return rows[0]?.count ?? 0;
 }
 
+/*
+FNXC:OutsideWorkflowClosure 2026-12-02-00:26:
+Classifies a chat row the caller already fetched, so the lazy tail-count arm and the five classifier arms
+live in ONE function for every reader. That body was inline in `readOperatorChatCarry` while exactly one
+caller existed; a discovery pass that re-wrote the count is how RUFU-1270's dead `LIKE '-1300'` predicate
+would be reproduced, and the reason it stayed green then was that every test injected the count.
+*/
+async function classifyFetchedCarry(
+  asyncLayer: AsyncDataLayer,
+  args: {
+    message: { id: string; sessionId: string; role: string; content: string; metadata?: Record<string, unknown> | null; createdAt: string };
+    session: { id: string; agentId: string } | null | undefined;
+    taskId: string;
+    closingAgentId: string | null;
+    nowMs: number;
+  },
+): Promise<OperatorChatCarryVerdict> {
+  const { message, session, taskId, closingAgentId, nowMs } = args;
+  let liveTasksCarryingTail: number | undefined;
+  if (message.role === "user" && !isMachineSend(message.metadata ?? null) && !namesCanonicalId(message.content, taskId)) {
+    const tail = numericIdTail(taskId);
+    if (tail && namesNumericTail(message.content, tail)) {
+      liveTasksCarryingTail = await countLiveTasksCarryingTail(asyncLayer, tail);
+    }
+  }
+  return proveOperatorChatCarry({
+    taskId,
+    closingAgentId,
+    nowMs,
+    message: {
+      id: message.id,
+      sessionId: message.sessionId,
+      role: message.role,
+      content: message.content,
+      metadata: message.metadata ?? null,
+      createdAt: message.createdAt,
+    },
+    session: session ? { id: session.id, agentId: session.agentId } : null,
+    liveTasksCarryingTail,
+  });
+}
+
+/**
+ * How far a discovery pass reaches: the three most recently active sessions bound to the acting agent and the
+ * twelve most recent human turns inside each. Bounds, not heuristics — an unbounded scan of an operator's
+ * whole transcript history is a search for a quote, and RUFU-1144 refuses a standing intent.
+ */
+export const OPERATOR_CHAT_CARRY_SCAN_SESSIONS = 3;
+export const OPERATOR_CHAT_CARRY_SCAN_TURNS = 12;
+
+/** A discovery verdict: the classifier's own verdict for the newest qualifying row, or that no row qualified. */
+export type OperatorChatCarryDiscovery =
+  | OperatorChatCarryVerdict
+  | { resolved: false; code: "chat-store-unavailable" | "no-qualifying-message" };
+
+/**
+ * Answers "did the operator order THIS card closed, in a conversation with THIS agent?" without being handed a
+ * message id — which is what a permission gate that runs BEFORE the closure tool must ask, because the tool
+ * has not run yet and no caller has named a row.
+ *
+ * Selection, never authority: every candidate is classified by the same `proveOperatorChatCarry` arms
+ * `readOperatorChatCarry` applies, and the session list is already filtered to sessions bound to this agent,
+ * so a discovery pass can point at the door but cannot widen it. Candidates are ordered newest-first across
+ * the scanned sessions and the first resolved row wins; nothing qualifies, nothing is found.
+ */
+export async function findOperatorChatCarryForAgent(
+  asyncLayer: AsyncDataLayer | undefined | null,
+  args: { taskId: string; agentId: string; nowMs?: number },
+): Promise<OperatorChatCarryDiscovery> {
+  if (!asyncLayer) return { resolved: false, code: "chat-store-unavailable" };
+  const nowMs = args.nowMs ?? Date.now();
+  const projectId = asyncLayer.projectId ?? undefined;
+  const sessions = (await asyncChatStore.listChatSessions(asyncLayer.db, {
+    projectId,
+    agentId: args.agentId,
+  })).slice(0, OPERATOR_CHAT_CARRY_SCAN_SESSIONS);
+  const candidates: Array<{
+    message: { id: string; sessionId: string; role: string; content: string; metadata?: Record<string, unknown> | null; createdAt: string };
+    session: { id: string; agentId: string };
+  }> = [];
+  for (const session of sessions) {
+    // Fetch a wider page than the turn bound: `role` is not a SQL filter here, so the human turns are the
+    // subset, and a session that is mostly assistant turns must still reach twelve of the operator's.
+    const messages = await asyncChatStore.getChatMessages(asyncLayer.db, session.id, { limit: OPERATOR_CHAT_CARRY_SCAN_TURNS * 4, order: "desc" }, projectId);
+    for (const message of messages.filter((entry) => entry.role === "user").slice(0, OPERATOR_CHAT_CARRY_SCAN_TURNS)) {
+      candidates.push({ message, session });
+    }
+  }
+  candidates.sort((a, b) => Date.parse(b.message.createdAt) - Date.parse(a.message.createdAt));
+  for (const candidate of candidates) {
+    const verdict = await classifyFetchedCarry(asyncLayer, {
+      message: candidate.message,
+      session: candidate.session,
+      taskId: args.taskId,
+      closingAgentId: args.agentId,
+      nowMs,
+    });
+    if (verdict.resolved) return verdict;
+  }
+  return { resolved: false, code: "no-qualifying-message" };
+}
+
 /**
  * Reads the carrier out of the durable rows and classifies it. A store without an async layer cannot carry a
  * chat instruction at all and says so with its own code rather than pretending the message did not exist.
@@ -246,26 +348,11 @@ export async function readOperatorChatCarry(
   const message = await asyncChatStore.getChatMessage(asyncLayer.db, args.messageId, asyncLayer.projectId ?? undefined);
   if (!message) return { resolved: false, code: "message-not-found" };
   const session = await asyncChatStore.getChatSession(asyncLayer.db, message.sessionId);
-  let liveTasksCarryingTail: number | undefined;
-  if (message.role === "user" && !isMachineSend(message.metadata) && !namesCanonicalId(message.content, args.taskId)) {
-    const tail = numericIdTail(args.taskId);
-    if (tail && namesNumericTail(message.content, tail)) {
-      liveTasksCarryingTail = await countLiveTasksCarryingTail(asyncLayer, tail);
-    }
-  }
-  return proveOperatorChatCarry({
+  return classifyFetchedCarry(asyncLayer, {
+    message,
+    session,
     taskId: args.taskId,
     closingAgentId: args.closingAgentId,
     nowMs,
-    message: {
-      id: message.id,
-      sessionId: message.sessionId,
-      role: message.role,
-      content: message.content,
-      metadata: message.metadata ?? null,
-      createdAt: message.createdAt,
-    },
-    session: session ? { id: session.id, agentId: session.agentId } : null,
-    liveTasksCarryingTail,
   });
 }

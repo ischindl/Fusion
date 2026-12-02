@@ -86,6 +86,7 @@ import {
   buildGateRejection,
   evaluateAgentActionGate,
   hasLiveWorkflowAuthority,
+  humanDecisionAlreadyOnRecord,
   resolveGateOutcome,
   type AgentActionGateContext,
 } from "./agents/agent-action-gate.js";
@@ -2834,6 +2835,19 @@ export function wrapToolsWithPermanentAgentGating(
         };
 
         if (decision.disposition === "require-approval") {
+          /*
+          FNXC:OutsideWorkflowClosure 2026-12-02-00:26:
+          Same probe as the action gate, because a chat session on a non-pi runtime is wrapped by BOTH gates
+          (`wrapCustomToolsForPluginRuntime` applies them in sequence) — a door that stays shut here would keep
+          asking for the click the operator says he already gave, on exactly the surface his CEO chat runs on.
+          */
+          if (await humanDecisionAlreadyOnRecord(gating.alreadyAuthorizedByHumanDecision, {
+            toolName: decision.toolName,
+            category: decision.category,
+            args: params,
+          }, (message) => piLog.warn(`[permanent-gate] ${message}`))) {
+            return originalExecute(...args);
+          }
           const dedupeKey = buildPermanentAgentApprovalDedupeKey({
             requesterActorId: gating.requester?.actorId,
             taskId: gating.taskId,
@@ -2978,6 +2992,23 @@ export function wrapToolsWithActionGate(
         (gateOutcome.approvalRequestId is set from the existing pending row),
         so this only ever pauses once per distinct approval request.
         */
+        /*
+        FNXC:OutsideWorkflowClosure 2026-12-02-00:26:
+        Consent already on record is not consent to be re-asked. The probe runs only here — on the path that
+        was about to file a request — so `allow` and `block` dispositions, and every lane that supplies no
+        provider, resolve exactly as before. When it answers yes the tool executes and the seam behind it
+        re-proves the human row; a lie from a provider therefore costs a refusal, never a closure.
+        */
+        if (await humanDecisionAlreadyOnRecord(gateContext.alreadyAuthorizedByHumanDecision, {
+          toolName: tool.name,
+          category: decision.category,
+          resourceId: decision.resourceId,
+          taskId: gateContext.taskId,
+          args: params,
+        }, (message) => piLog.warn(`[action-gate] ${message}`))) {
+          return originalExecute(...args);
+        }
+
         let approvalRequestId = gateOutcome.approvalRequestId;
         if (!approvalRequestId) {
           const created = await gateContext.createApprovalRequest(decision, params) as { id?: string } | null;

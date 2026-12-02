@@ -2078,8 +2078,8 @@ The operator's chat instruction as a third outside-workflow carrier. Exported so
 this conversation's messages ordered the card closed" with the SAME predicate the store re-runs on its own
 read — a surface that re-implemented the arms would be a second opinion about the door.
 */
-export { readOperatorChatCarry, proveOperatorChatCarry, numericIdTail, OPERATOR_CHAT_CARRY_MAX_AGE_MS, OPERATOR_CHAT_CLOSURE_VERB_STEMS } from "./tasks/operator-chat-carry.js";
-export type { OperatorChatCarryVerdict, OperatorChatCarryRefusal } from "./tasks/operator-chat-carry.js";
+export { readOperatorChatCarry, findOperatorChatCarryForAgent, proveOperatorChatCarry, numericIdTail, OPERATOR_CHAT_CARRY_MAX_AGE_MS, OPERATOR_CHAT_CARRY_SCAN_SESSIONS, OPERATOR_CHAT_CARRY_SCAN_TURNS, OPERATOR_CHAT_CLOSURE_VERB_STEMS } from "./tasks/operator-chat-carry.js";
+export type { OperatorChatCarryVerdict, OperatorChatCarryRefusal, OperatorChatCarryDiscovery } from "./tasks/operator-chat-carry.js";
 export { LANE_CAPABILITY_DECLINE_CODE, LANE_CAPABILITY_DECLINE_REMEDY, REVIEW_CAPABILITY_DECLINE_CODE, REVIEW_CAPABILITY_DECLINE_REMEDY, REVIEWER_RUN_LANE_DECLINE_PREFIX, formatLaneCapabilityDeclineReason, formatReviewCapabilityDeclineReason, describeLaneCapabilityDecline, laneCapabilityDeclinePolicy, reviewerRunLaneDeclineReason, reviewerRunLaneDeclineSignature, buildLaneCapabilityFreezePatch, isLaneCapabilityDecline, hasLaneCapabilityFreeze } from "./tasks/lane-capability-decline.js";
 export type { LaneCapabilityDeclineDescriptor } from "./tasks/lane-capability-decline.js";
 export { emitBoundedRunAudit, submitRunAuditToSinkWriter } from "./run-audit/emit-bounded-run-audit.js";

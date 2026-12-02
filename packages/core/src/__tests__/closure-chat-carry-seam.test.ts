@@ -27,7 +27,7 @@ const CHAT_MESSAGE_ID = "msg-a9c46d5f";
 const AGENT = { principal: "agent-ce645ede", actorKind: "agent" as const, agentId: "agent-ce645ede" };
 const OPERATOR = { principal: "operator-session", actorKind: "operator" as const };
 
-function buildTask(): Task {
+function buildTask(comments: NonNullable<Task["comments"]> = []): Task {
   return {
     id: "RUFU-1300",
     title: "Ask the right systemd manager",
@@ -39,13 +39,13 @@ function buildTask(): Task {
     // The class this card belongs to: delivered by hand, so the checkout never existed.
     worktree: undefined,
     branch: undefined,
-    comments: [],
+    comments,
   } as unknown as Task;
 }
 
-function buildStore(disposition: AgentPermissionPolicyDisposition | null = "allow") {
+function buildStore(disposition: AgentPermissionPolicyDisposition | null = "allow", comments: NonNullable<Task["comments"]> = []) {
   const writes: { move?: { toColumn: string; options?: Record<string, unknown> }; history: string[] } = { history: [] };
-  let current = buildTask();
+  let current = buildTask(comments);
   const store = {
     asyncLayer: { db: {}, projectId: "proj_9326d74a133b421a" },
     async getTask() {
@@ -146,12 +146,16 @@ describe("closeTaskOutsideWorkflow — the operator's chat message as a carrier"
     expect(writes.history).toHaveLength(0);
   });
 
-  it("keeps the two human touchpoints separate: a proven carry still needs the agent's own allow", async () => {
+  it("lets a proven chat instruction discharge `require-approval`, so the operator is not asked to approve twice", async () => {
     /*
-    The carrier answers WHOSE instruction this was; the category disposition answers whether this agent may
-    cross a lane at all. The ladder reads the carrier FIRST (a reference that cannot be proved is refused
-    before the policy is consulted), so this case resolves the carry and is still refused for the principal —
-    which is why the click-free path requires the operator to set the category to `allow`, not merely to talk.
+    FNXC:OutsideWorkflowClosure 2026-12-02-00:26:
+    This case asserted the opposite until today (`principal-not-authorized`), and that assertion WAS the bug:
+    operator requirement (verbatim, 2026-12-02, direct chat) "aktualne to vzdy este vyzaduje potvrdenie co je
+    uplny nezmysel". `require-approval` means a human must decide, and the reference resolved one arm earlier IS
+    a human decision on this card, proved by `proveOperatorChatCarry` (role=user, no machine marker, session
+    bound to this agent, this card named, a closure verb, seven-day window). Every shipped preset keeps this
+    category at `require-approval`, so refusing here made the click the only lawful path — a card the operator
+    ordered closed in chat could not be closed on his word.
     */
     carryReader.mockClear();
     carryReader.mockResolvedValueOnce({
@@ -166,6 +170,41 @@ describe("closeTaskOutsideWorkflow — the operator's chat message as a carrier"
     const result = await closeTaskOutsideWorkflowImpl(store, attempt());
 
     expect(carryReader).toHaveBeenCalled();
+    expect(result.closed).toBe(true);
+    expect(writes.move?.toColumn).toBe("done");
+    expect(writes.history.join("\n")).toContain(`operator chat message ${CHAT_MESSAGE_ID}`);
+  });
+
+  it("refuses a blocked disposition even on a proven instruction", async () => {
+    carryReader.mockClear();
+    carryReader.mockResolvedValueOnce({
+      resolved: true,
+      via: "operator-chat-message",
+      sessionId: "chat-4b3a0d88",
+      messageId: CHAT_MESSAGE_ID,
+      namedBy: "canonical-id",
+    });
+    const { store, writes } = buildStore("block");
+
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt());
+
+    expect(result.closed).toBe(false);
+    if (result.closed) return;
+    expect(result.code).toBe("principal-not-authorized");
+    expect(writes.move).toBeUndefined();
+  });
+
+  it("keeps the two human touchpoints separate: a human COMMENT proves authorship, not an order, so it still needs the agent's own allow", async () => {
+    /*
+    The chat carrier is proven to ORDER this card closed (the naming + closure-verb arms); a comment row proves
+    only that a human typed something on the card, so it stays behind the explicit policy grant RUFU-1144 asked
+    for. This is the half of the pre-2026-12-02 assertion that survives.
+    */
+    const humanComment = { id: "cmt-1", author: "user", source: "user", body: "looks good" } as unknown as NonNullable<Task["comments"]>[number];
+    const { store, writes } = buildStore("require-approval", [humanComment]);
+
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt({ authorization: { operatorCommentId: "cmt-1" } }));
+
     expect(result.closed).toBe(false);
     if (result.closed) return;
     expect(result.code).toBe("principal-not-authorized");

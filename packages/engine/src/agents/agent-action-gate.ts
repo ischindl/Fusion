@@ -71,6 +71,29 @@ export interface AgentActionGateContext {
   findApprovalByDedupeKey?: (dedupeKey: string) => Promise<{ id: string; status: ApprovalRequestStatus; decidedAt?: string } | null>;
   /** @deprecated Use findApprovalByDedupeKey */
   findPendingApprovalByDedupeKey?: (dedupeKey: string) => Promise<{ id: string } | null>;
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-02-00:26:
+  "Ask a human" is what `require-approval` means. When a durable human row already records that decision for
+  THIS action on THIS resource, filing an approval request asks the operator to consent twice — and the pause
+  that comes with it parks the agent mid-turn. The operator named that exactly (verbatim, 2026-12-01T15:33Z,
+  direct chat): "naco je tam ten moj approve ked uz raz som ta o to cez chat explicitne poziadal?".
+
+  This hook lets the surface that OWNS the human's rows answer that question before the gate mints anything.
+  It is optional and consulted only on the path that would file a request, so: a lane without a provider behaves
+  byte-identically to today; `allow` and `block` never reach it; and a provider that throws, returns nothing, or
+  outlives `HUMAN_DECISION_PROBE_TIMEOUT_MS` fails CLOSED into the ordinary approval flow. Selection lives with
+  the provider; the authority is still re-proved at the store seam, so a provider that lies about a row gets a
+  refusal, not a closure.
+  */
+  alreadyAuthorizedByHumanDecision?: (input: {
+    toolName: string;
+    /** Category as the CALLING gate classified it (action gate category, or permanent-gate including "none"). */
+    category: string;
+    /** The card/resource the gate bound this approval identity to (arg-derived for project-scoped tools). */
+    resourceId?: string;
+    taskId?: string;
+    args: Record<string, unknown>;
+  }) => Promise<boolean>;
   pauseForApproval?: (info: { approvalRequestId: string; decision: AgentActionGateDecision }) => Promise<void>;
   markApprovalCompleted?: (approvalRequestId: string) => Promise<void>;
 }
@@ -466,6 +489,53 @@ export function resolveGateOutcome(
     return { outcome: "block", approvalRequestId: latestRequest.id };
   }
   return { outcome: "wait-for-approval" };
+}
+
+/**
+ * Bound on the "a human already decided" probe. A provider that hangs must not hold a tool call open
+ * forever: the gate's own approval flow is reachable in seconds, so an unanswered probe is a NO, never a wait.
+ */
+export const HUMAN_DECISION_PROBE_TIMEOUT_MS = 5_000;
+
+/**
+ * Single implementation of the probe both gates consult before filing an approval request, so the two doors
+ * cannot disagree about whether consent is already on record (the same no-two-opinions rule that keeps
+ * `agent-action-gate.ts` and `permanent-agent-gating.ts` classifying a tool identically).
+ *
+ * Fail-closed in every direction: no provider, a throw, a non-boolean, or a timeout all answer `false`, which
+ * is exactly today's behavior.
+ */
+export async function humanDecisionAlreadyOnRecord(
+  probe: AgentActionGateContext["alreadyAuthorizedByHumanDecision"],
+  input: {
+    toolName: string;
+    category: string;
+    resourceId?: string;
+    taskId?: string;
+    args: Record<string, unknown>;
+  },
+  warn: (message: string) => void = () => {},
+): Promise<boolean> {
+  if (!probe) return false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const decided = await Promise.race([
+      Promise.resolve(probe(input)).catch((error: unknown) => {
+        warn(`human-decision probe threw for ${input.toolName}: ${error instanceof Error ? error.message : String(error)}`);
+        return false;
+      }),
+      new Promise<false>((resolve) => {
+        timer = setTimeout(() => {
+          warn(`human-decision probe timed out for ${input.toolName}`);
+          resolve(false);
+        }, HUMAN_DECISION_PROBE_TIMEOUT_MS);
+        timer.unref?.();
+      }),
+    ]);
+    return decided === true;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export function buildGateRejection(decision: AgentActionGateDecision, reason: string) {

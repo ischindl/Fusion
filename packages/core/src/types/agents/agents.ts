@@ -288,6 +288,21 @@ export interface PermanentAgentGatingContext {
   }) => Promise<ApprovalRequest | null>;
   findPendingApprovalRequest?: (dedupeKey: string) => Promise<ApprovalRequest | null>;
   /**
+   * FNXC:OutsideWorkflowClosure 2026-12-02-00:26:
+   * Mirror of `AgentActionGateContext.alreadyAuthorizedByHumanDecision`. A chat session on a non-pi runtime is
+   * wrapped by both gates in sequence, so a probe only on one of them leaves the other asking the operator to
+   * approve a decision he already gave in a durable row. Consulted solely on the `require-approval` path before
+   * any request is minted; absent provider, a throw, or a timeout all fail closed into today's flow.
+   */
+  alreadyAuthorizedByHumanDecision?: (input: {
+    toolName: string;
+    /** Category as the calling gate classified it. */
+    category: string;
+    resourceId?: string;
+    taskId?: string;
+    args: Record<string, unknown>;
+  }) => Promise<boolean>;
+  /**
    * FNXC:AgentGating 2026-07-26-14:45:
    * Audit finding: the permanent-agent gate minted an approval request but never
    * paused, unlike the action gate — the agent kept its turn while "awaiting
