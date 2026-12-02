@@ -489,7 +489,11 @@ measurements (`commonFileCount`, `decision`, `freshness`, fingerprints) must be 
 already persisted on the episode observation, which is where a reader looks for it.
 */
 describe("released-overlap-waits retirement audit", () => {
-  function retiredStore(retiredCount: number, audit?: (event: unknown) => Promise<void>) {
+  function retiredStore(
+    retiredCount: number,
+    audit?: (event: unknown) => Promise<void>,
+    discharged: { count: number; blockerIds: string[] } = { count: 0, blockerIds: [] },
+  ) {
     const emits: Array<Record<string, unknown>> = [];
     const waiter = makeTask("RUFU-516", {
       column: "todo",
@@ -514,6 +518,9 @@ describe("released-overlap-waits retirement audit", () => {
         clearedBlockerIds: ["RUFU-1008"],
         retiredCount,
         retiredBlockerIds: retiredCount ? ["RUFU-1008"] : [],
+        dischargedCount: discharged.count,
+        dischargedBlockerIds: discharged.blockerIds,
+        unownedAgedCount: 0,
         cyclePartnerIds: [],
       })),
       logEntry: vi.fn(async () => undefined),
@@ -541,7 +548,32 @@ describe("released-overlap-waits retirement audit", () => {
     expect(JSON.stringify(event)).not.toMatch(/\b\w+\.tsx?\b/);
   });
 
-  it("emits nothing when the pass retired no obligation", async () => {
+  /*
+  FNXC:OverlapWaitRelease 2026-12-02-01:53 (RUFU-1232 — a terminal holder's discharge reports on the same event):
+  The discharge is the terminal-holder sibling of a retirement, so it rides the same event name and the same
+  subset rule: `source` names the lane, and keys this pass never measured (`commonFileCount`, `decision`,
+  `freshness`) stay absent. It is also the only durable trace of a wait that ended because its holder can never
+  answer it — the card keeps the History sentence, the board keeps the row.
+  */
+  it("reports a discharged terminal holder through the same reused release event", async () => {
+    const { store, emits } = retiredStore(0, undefined, { count: 1, blockerIds: ["RUFU-1008"] });
+    expect(await reconcileReleasedOverlapWaits(store, () => false)).toBe(1);
+
+    await vi.waitFor(() => expect(emits).toHaveLength(1));
+    const event = emits[0]!;
+    expect(event.mutationType).toBe("task:overlap-wait-released");
+    expect(event.metadata).toEqual({
+      taskId: "RUFU-516",
+      blockerTaskIds: ["RUFU-1008"],
+      episodeCount: 1,
+      source: "terminal-discharge",
+    });
+    for (const fabricated of ["commonFileCount", "decision", "freshness", "deliveries"]) {
+      expect(event.metadata).not.toHaveProperty(fabricated);
+    }
+  });
+
+  it("emits nothing when the pass retired and discharged no obligation", async () => {
     const { store, emits } = retiredStore(0);
     expect(await reconcileReleasedOverlapWaits(store, () => false)).toBe(1);
     await new Promise((resolve) => setTimeout(resolve, 30));

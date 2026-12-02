@@ -137,7 +137,30 @@ export async function reconcileReleasedOverlapWaits(
           && !current.checkedOutBy && !current.paused && !current.userPaused
           && resolveEffectiveAutoMerge(current, settings) !== false && allowsAutoMergeProcessing(current, settings),
       });
-      if (result.cancelledCount || result.resumed || result.clearedBlockerIds.length || result.retiredCount) count++;
+      if (result.cancelledCount || result.resumed || result.clearedBlockerIds.length || result.retiredCount || result.dischargedCount) count++;
+      /*
+      FNXC:OverlapWaitRelease 2026-12-02-01:53 (RUFU-1232 — a discharged terminal holder reports on the same event):
+      A discharge is the terminal-holder sibling of a retirement: the wait ended because its holder can never
+      answer it, not because a delivery landed. Same reasoning RUFU-1132 used for retirement — one event answers
+      "how many waits ended, and by which lane" — and the same rule about metadata: ids, counts and the fixed
+      `source` facet, because this pass ran neither the overlap analysis nor the Git freshness probe. The
+      `phase` facet is the one addition a reader needs here: `ready` retained unsettled delivery evidence, while
+      `cancelled` had nothing concrete to retain.
+      */
+      if (result.dischargedCount) void emitBoundedRunAudit(store, {
+        taskId: task.id,
+        agentId: "self-healing",
+        runId: `overlap-wait-discharge:${task.id}:${result.dischargedBlockerIds.join(",")}`,
+        domain: "database",
+        mutationType: "task:overlap-wait-released",
+        target: task.id,
+        metadata: {
+          taskId: task.id,
+          blockerTaskIds: result.dischargedBlockerIds,
+          episodeCount: result.dischargedCount,
+          source: "terminal-discharge",
+        },
+      });
       /*
       FNXC:OverlapWaitRelease 2026-11-23-21:45 (RUFU-1132):
       A retired obligation is a release, so it reports on the event the consuming path already uses. Reusing
