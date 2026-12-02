@@ -33,6 +33,7 @@ import {
   MEMORY_WORKSPACE_PATH,
   DEFAULT_MEMORY_BACKEND,
   scheduleQmdInstallAndRefresh,
+  MemoryBackendError,
   type MemorySearchOptions,
   type MemorySearchResult,
   type MemoryGetOptions,
@@ -613,7 +614,29 @@ export async function getProjectMemory(
       }
     }
     return result;
-  } catch {
+  } catch (err) {
+    /*
+    FNXC:MemoryReadTruth 2026-11-24-09:10 (RUFU-927):
+    This `catch {}` had one shape for two different facts, and the shape it printed was the one an absent
+    file also produces: `content: ""`, `totalLines: 0`. A caller could not tell "this memory file is empty"
+    from "this read never happened", which is what `fn_memory_get` reported for a real read failure.
+
+    Two classes, separated by what the backend SAID rather than by whether it threw:
+    - A structured `MemoryBackendError` whose code is NOT `NOT_FOUND` is a read that was ATTEMPTED and
+      FAILED (`READ_FAILED` — EACCES, EISDIR, a file that exists and could not be taken). That is a
+      refusal and travels as one; the tool renders it instead of answering with a zero.
+    - `NOT_FOUND` stays the empty window: it is the absent-path contract (`FileMemoryBackend` on ENOENT)
+      and the pinned `readonly` degradation, both of which must stay byte-identical.
+    - A plain (unstructured) throw stays the empty window. That is RUFU-068's remote read/parse contract
+      — e.g. a Stash client that throws `Error("stash down")` — whose witness is landed; `fn_memory_get`
+      must not block an agent on an unreachable remote.
+    Anything else the backend refuses structurally — `UNSUPPORTED` for a path outside the canonical layered
+    set, which is the restriction `normalizeMemoryRequestPath` enforces — is now reported too. That is a
+    behaviour change on a side branch of this seam, and the honest direction: the restriction itself is
+    untouched, only the flat `0 total lines` it used to hide behind. `getProjectMemory` has exactly one
+    production caller (`fn_memory_get`), which renders these refusals rather than printing a count.
+    */
+    if (err instanceof MemoryBackendError && err.code !== "NOT_FOUND") throw err;
     // FNXC:MemoryResilience 2026-08-13-16:35: (RUFU-068) degrade a remote
     // backend read/parse failure (e.g. Stash down) to an empty window so
     // fn_memory_get never blocks the caller. The unsupported-backend throw

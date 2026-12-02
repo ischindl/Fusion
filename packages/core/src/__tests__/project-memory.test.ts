@@ -23,6 +23,7 @@ import {
 import {
   registerMemoryBackend,
   captureMemory,
+  MemoryBackendError,
   type MemoryCaptureEvent,
 } from "../memory/memory-backend.js";
 
@@ -835,6 +836,72 @@ describe("project-memory", () => {
       expect(result.content).toBe("");
       expect(result.totalLines).toBe(0);
       expect(result.backend).toBe("stash-get-boom");
+    });
+
+    it("reports a structured READ_FAILED as a refusal instead of answering 0 total lines", async () => {
+      /*
+      FNXC:MemoryReadTruth 2026-11-24-09:25 (RUFU-927):
+      The distinction this card exists for. A backend that ATTEMPTED the read and failed says so with a
+      structured `READ_FAILED`; before this change that refusal was flattened into the same empty window
+      an absent file produces, so `fn_memory_get` answered `0 total lines` about a file that exists and
+      was unreadable. The plain-Error witness above stays green on purpose: an unreachable remote is a
+      different contract (RUFU-068) and still degrades.
+      */
+      try {
+        registerMemoryBackend({
+          type: "read-failed-witness",
+          capabilities: { readable: true, writable: false, supportsAtomicWrite: false, hasConflictResolution: false, persistent: true },
+          read: vi.fn(async () => ({ content: "", exists: true })),
+          exists: vi.fn(async () => true),
+          search: vi.fn(async () => []),
+          get: vi.fn(async () => {
+            throw new MemoryBackendError("READ_FAILED", "Failed to read memory path '.fusion/memory/MEMORY.md': EACCES", "read-failed-witness");
+          }),
+        });
+      } catch {
+        /* ignore duplicate registration */
+      }
+
+      const call = getProjectMemory(
+        testDir,
+        { path: ".fusion/memory/MEMORY.md", startLine: 1, lineCount: 5 },
+        { memoryBackendType: "read-failed-witness" },
+      );
+
+      await expect(call).rejects.toBeInstanceOf(MemoryBackendError);
+      await expect(
+        getProjectMemory(testDir, { path: ".fusion/memory/MEMORY.md", startLine: 1, lineCount: 5 }, { memoryBackendType: "read-failed-witness" }),
+      ).rejects.toMatchObject({ code: "READ_FAILED" });
+    });
+
+    it("keeps the readonly NOT_FOUND read degraded to an empty window", async () => {
+      // Pinned by design: `readonly` refuses by CONTRACT, so its read stays the empty window byte-for-byte.
+      const result = await getProjectMemory(
+        testDir,
+        { path: ".fusion/memory/MEMORY.md", startLine: 1, lineCount: 5 },
+        { memoryBackendType: "readonly" },
+      );
+      expect(result).toEqual({
+        path: ".fusion/memory/MEMORY.md",
+        content: "",
+        startLine: 1,
+        endLine: 1,
+        totalLines: 0,
+        backend: "readonly",
+      });
+    });
+
+    it("keeps a genuinely absent path an empty window, not a refusal", async () => {
+      // The other half of the pair: absence is not a failure, and this must not become a refusal either.
+      // A CANONICAL daily path (the layered-path restriction stays enforced for anything else) that does
+      // not exist on disk is the honest "nothing here" the empty window was always for.
+      const result = await getProjectMemory(
+        testDir,
+        { path: ".fusion/memory/2020-01-01.md", startLine: 1, lineCount: 5 },
+        { memoryBackendType: "file" },
+      );
+      expect(result.totalLines).toBe(0);
+      expect(result.content).toBe("");
     });
 
     it("still throws for a backend with no get()", async () => {

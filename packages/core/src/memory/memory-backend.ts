@@ -27,6 +27,27 @@ import { MemoryBackendError } from "./memory-backend-error.js";
 import { StashMemoryBackend, DEFAULT_STASH_URL } from "./memory-backend-stash.js";
 import { resolveStashMemorySettings, type StashSecretsReader } from "./stash-settings.js";
 /*
+FNXC:MemoryIndexTruth 2026-11-24-21:16 (RUFU-927):
+The project-lane verdict vocabulary lives in `memory-surface-truth.ts`, the established home for a memory
+surface that must not re-derive its own verdict. That module already imports two constants from here, so
+this is a genuine ESM cycle, and it is safe for the reason its own header states: BOTH directions read
+the other's exports only from inside functions, never in a top-level initializer, so no binding is
+observed before its module finishes evaluating (the `Cannot access <Backend> before initialization`
+failure mode from memory-backend-error.ts's note is a TOP-LEVEL-use failure).
+*/
+import {
+  classifyQmdSearchFailure,
+  describeQmdIndexVerdict,
+  evaluateQmdCollectionBinding,
+  isQmdCollectionAlreadyExistsMessage,
+  isQmdCollectionNotFoundMessage,
+  parseQmdCollectionPath,
+  sanitizeMemoryTruthDetail,
+  type MemoryProjectLaneVerdict,
+  type QmdIndexVerdict,
+  type QmdSearchFailureCode,
+} from "./memory-surface-truth.js";
+/*
 FNXC:MemoryQueryTerms 2026-11-19-04:35 (RUFU-1012): one tokenizer, one matcher, one window
 geometry for every deterministic memory lane. Static relative import (no dynamic import) so the
 module graph stays analyzable; memory-query-terms.ts itself imports nothing, so this cannot cycle.
@@ -153,6 +174,20 @@ export interface MemorySearchOptions {
    * structured `queryStashEvents()` filters.
    */
   topic?: string;
+  /*
+  FNXC:MemoryIndexTruth 2026-11-24-21:16 (RUFU-927):
+  The ONLY channel by which a project-lane refusal can reach the answer. It is an OUT-PARAM on purpose:
+  `MemorySearchResult[]` is the returned shape every caller already destructures, so widening the return
+  value would touch every lane — including the recall lanes this card must not change — to move one
+  diagnostic. An optional callback is additive: a caller that never passes it sees byte-identical
+  behavior, which is what keeps "the recall/proactive-capture lanes are NOT changed by this card"
+  true by construction rather than by care.
+
+  It is called AT MOST ONCE per search and only when the answer would otherwise be silent: a refusal that
+  arrived as `[]` has no place to live in the rows, and the reported failure was precisely a dead project
+  index whose empty page asserted "every word token was searched".
+  */
+  onProjectLaneDegradation?: (verdict: MemoryProjectLaneVerdict) => void;
 }
 
 export interface MemorySearchResult {
@@ -565,13 +600,34 @@ export class QmdMemoryBackend implements MemoryBackend {
   }
 
   async search(rootDir: string, options: MemorySearchOptions): Promise<MemorySearchResult[]> {
-    const qmdResults = await searchWithQmd(rootDir, options);
+    const outcome = await searchWithQmd(rootDir, options);
+    const qmdResults = outcome.results;
     if (qmdResults.length > 0) {
       // FNXC:MemoryWindowGeometry 2026-11-19-04:35 (RUFU-1012): the external `qmd` index authors
       // these windows, so this lane drops line-overlapping ones rather than choosing a stride.
-      return dropLineOverlappingMemoryHits(qmdResults).map((result) => ({ ...result, backend: this.type }));
+      const windowed = dropLineOverlappingMemoryHits(qmdResults).map((result) => ({ ...result, backend: this.type }));
+      /*
+      FNXC:MemoryIndexTruth 2026-11-24-21:16 (RUFU-927): rows AND a refusal are the reported failure shape,
+      so a refusal is reported whether or not rows arrived. A drifted collection returns rows from the
+      directory the workspace used to occupy; suppressing the verdict because "some results came back"
+      would be the swallow with one more step in it.
+      */
+      if (outcome.verdict) {
+        options.onProjectLaneDegradation?.({ ...outcome.verdict, fallbackRowCount: windowed.length });
+      }
+      return windowed;
     }
-    return searchMemoryFiles(rootDir, options, this.type);
+    const fileResults = await searchMemoryFiles(rootDir, options, this.type);
+    /*
+     * The case that made this invisible: the index refused, the deterministic file scorer answered, and
+     * `searchMemoryFiles(..., "qmd")` stamped those rows `backend: "qmd"` - so the page looked like an
+     * indexed answer about a project whose index had never been queried. The count travels with the
+     * verdict so the agent-facing sentence can name where its own rows came from.
+     */
+    if (outcome.verdict) {
+      options.onProjectLaneDegradation?.({ ...outcome.verdict, fallbackRowCount: fileResults.length });
+    }
+    return fileResults;
   }
 }
 
@@ -621,6 +677,21 @@ export function buildQmdCollectionAddArgs(rootDir: string): string[] {
     "--mask",
     "**/*.md",
   ];
+}
+
+/*
+FNXC:MemoryIndexTruth 2026-11-24-21:16 (RUFU-927):
+The verification read that the whole card exists to add. `qmd collection show <name>` answers with a
+`  Path:     <absolute dir>` line for a registered collection and exits 1 with `Collection not found:
+<name>` for one that was never created (both measured against qmd 2.9.0 on this host). It is a pure read:
+it mutates nothing, so it is legal on every lane, including the awaited search path.
+
+It deliberately does NOT join `buildQmdRefreshCommands`, whose `[add, update, embed]` list is a pinned
+contract (memory-backend.test.ts asserts the exact collected commands): the probe belongs to the
+binding check that sits beside the add, not to the refresh command list.
+*/
+export function buildQmdCollectionShowArgs(rootDir: string): string[] {
+  return ["collection", "show", qmdMemoryCollectionName(rootDir)];
 }
 
 export function buildQmdRefreshCommands(rootDir: string): string[][] {
@@ -1222,9 +1293,42 @@ function normalizeQmdSearchResultPath(rootDir: string, rawPath: unknown): string
   }
 }
 
-async function searchWithQmd(rootDir: string, options: MemorySearchOptions): Promise<MemorySearchResult[]> {
+/**
+ * FNXC:MemoryIndexTruth 2026-11-24-21:16 (RUFU-927):
+ * The qmd project lane's answer PLUS the fact of whether it answered. This used to return
+ * `MemorySearchResult[]` and end in a bare `catch { return [] }`, so six distinct states - skipped in
+ * tests, qmd missing, collection absent, collection drifted, child timed out, answer unparseable - all
+ * arrived at the caller as the same `[]` that an empty project produces. The verdict is carried OUT OF
+ * BAND (see `MemorySearchOptions.onProjectLaneDegradation`) precisely so `MemorySearchResult[]` stays the
+ * shape every existing caller destructures.
+ */
+interface QmdProjectSearchOutcome {
+  results: MemorySearchResult[];
+  /** Set when the project lane did not answer, or answered about some other workspace. */
+  verdict?: MemoryProjectLaneVerdict;
+}
+
+async function searchWithQmd(rootDir: string, options: MemorySearchOptions): Promise<QmdProjectSearchOutcome> {
+  const collectionName = qmdMemoryCollectionName(rootDir);
+  const memoryDir = memoryWorkspacePath(rootDir);
+  /** One constructor so every refusal carries the same identity fields; no arm invents its own shape. */
+  const degraded = (
+    code: MemoryProjectLaneVerdict["code"],
+    extra: Partial<MemoryProjectLaneVerdict> = {},
+  ): QmdProjectSearchOutcome => ({
+    results: [],
+    verdict: { status: "degraded", code, collectionName, memoryDir, ...extra },
+  });
+
   if (shouldSkipBackgroundQmdRefresh()) {
-    return [];
+    /*
+     * Honest name for what this arm always was: the index was NOT queried. Returning `[]` here used to
+     * mean "qmd found nothing" to every caller, which is why a whole test suite could not tell a live
+     * project lane from an absent one.
+     */
+    return degraded("index-unverified", {
+      detail: "qmd search is skipped in a test environment unless FUSION_ENABLE_QMD_REFRESH_IN_TESTS=1",
+    });
   }
   const command = "qmd";
   const limit = Math.max(1, Math.min(options.limit ?? 5, 20));
@@ -1242,17 +1346,51 @@ async function searchWithQmd(rootDir: string, options: MemorySearchOptions): Pro
     // Reuse the same hardened, spawn-based, synchronously-unref'd executor FN-7706
     // established for the refresh path instead of carrying a second leaky copy.
     const execFileAsync = await getDefaultExecFileAsync();
-    await ensureQmdProjectMemoryCollection(rootDir, execFileAsync);
+    const binding = await ensureQmdProjectMemoryCollection(rootDir, execFileAsync);
     scheduleQmdProjectMemoryRefresh(rootDir);
+
+    if (binding.failure) {
+      return degraded(binding.failure.code, {
+        indexVerdict: binding.verdict,
+        reportedPath: binding.reportedPath,
+        detail: binding.failure.detail,
+      });
+    }
+    if (binding.verdict === "drifted") {
+      /*
+       * Refuse the answer rather than serve it. A drifted collection still SEARCHES - it just searches the
+       * directory the workspace used to occupy, so its rows are confident and wrong. Serving them with a
+       * note would still be reporting another workspace's rules as this project's.
+       */
+      return degraded("collection-drifted", {
+        indexVerdict: "drifted",
+        reportedPath: binding.reportedPath,
+        memoryDir: binding.memoryDir,
+      });
+    }
     const args = buildQmdSearchArgs(rootDir, options);
     const { stdout } = await execFileAsync(command, args, {
       cwd: rootDir,
       timeout: 4000,
       maxBuffer: 1024 * 1024,
     });
-    const parsed = JSON.parse(stdout);
-    const rawResults = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.results) ? parsed.results : [];
-    return rawResults
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(stdout);
+    } catch {
+      /*
+       * Measured 2026-11-24: `qmd search --collection <absent>` writes `Collection not found: <name>` to
+       * STDOUT with EXIT 0, so the refusal reaches this lane as a JSON.parse failure and nothing else. It
+       * is classified from the payload qmd actually produced, which is how `collection-not-found` is told
+       * apart from a genuinely unparseable answer.
+       */
+      return degraded(classifyQmdSearchFailure({ message: stdout ?? "", stdout }), {
+        indexVerdict: binding.verdict,
+        detail: sanitizeMemoryTruthDetail(stdout),
+      });
+    }
+    const rawResults = Array.isArray(parsed) ? parsed : Array.isArray((parsed as { results?: unknown })?.results) ? (parsed as { results: unknown[] }).results : [];
+    const results = rawResults
       .slice(0, limit)
       .map((result: Record<string, unknown>, index: number) => {
         const rawPath = result.path ?? result.file ?? `qmd/result-${index + 1}`;
@@ -1269,18 +1407,215 @@ async function searchWithQmd(rootDir: string, options: MemorySearchOptions): Pro
         };
       })
       .filter((result: MemorySearchResult) => result.snippet.trim().length > 0);
-  } catch {
-    return [];
+    // An empty `results` here is the ONE honest empty this lane can produce: the index answered.
+    return { results };
+  } catch (err: unknown) {
+    // The bare `catch { return [] }` this replaces was the swallow: a refusal, a missing binary, and an
+    // empty project were the same value. Every path now leaves through a classified verdict.
+    return degraded(classifyQmdSearchFailure(err), {
+      detail: sanitizeMemoryTruthDetail(qmdChildErrorText(err)),
+    });
   }
 }
 
+/**
+ * FNXC:MemoryIndexTruth 2026-11-24-21:16 (RUFU-927):
+ * What the binding check learned about this workspace's project index. `verdict` is the closed set from
+ * `memory-surface-truth.ts`; `failure` is set only when the lane could not be asked at all (a missing
+ * binary, a child that never answered), which is a different state from "asked, and it is not bound".
+ */
+interface QmdCollectionBindingOutcome {
+  verdict: QmdIndexVerdict;
+  collectionName: string;
+  memoryDir: string;
+  /** True when THIS call registered a collection qmd did not have (the additive repair fired). */
+  repaired: boolean;
+  /** What the registered collection claimed to index, when the probe read one. */
+  reportedPath?: string | null;
+  failure?: { code: QmdSearchFailureCode; detail?: string };
+}
+
+/** Join the three channels a rejected `execFile` child may explain itself through. */
+function qmdChildErrorText(err: unknown): string {
+  if (err instanceof Error) {
+    const stderr = "stderr" in err ? String((err as { stderr?: unknown }).stderr ?? "") : "";
+    const stdout = "stdout" in err ? String((err as { stdout?: unknown }).stdout ?? "") : "";
+    return [err.message, stderr, stdout].filter(Boolean).join("\n");
+  }
+  if (typeof err === "object" && err !== null) {
+    const bag = err as { message?: unknown; stderr?: unknown; stdout?: unknown };
+    return [bag.message, bag.stderr, bag.stdout]
+      .filter((part): part is unknown => part !== undefined && part !== null && part !== "")
+      .map(String)
+      .join("\n");
+  }
+  return String(err ?? "");
+}
+
+/**
+ * Ask qmd WHICH directory it binds this workspace's collection name to.
+ *
+ * This read is the whole deliverable of the card: before it existed, the engine registered a collection
+ * and never asked what it registered, so a workspace move silently re-pointed every project-lane read at
+ * a dead directory (`fusion-memory-fusion-80a31f060f1e` → `/home/schindler/fusion/.fusion/memory` while
+ * the live roots are `/home/schindler/git/Fusion` and this worktree). It is a pure read and is therefore
+ * legal on the awaited search path.
+ *
+ * The child keeps the SAME timeout/maxBuffer/cwd discipline as the `collection add` beside it, so the
+ * verification never adds an unbounded spawn: on the healthy path this REPLACES that add (a bound
+ * collection needs no re-registration) instead of sitting in front of it.
+ */
+async function probeQmdCollectionBinding(
+  rootDir: string,
+  execFileAsync: ExecFileAsync,
+): Promise<QmdCollectionBindingOutcome> {
+  const collectionName = qmdMemoryCollectionName(rootDir);
+  const memoryDir = memoryWorkspacePath(rootDir);
+  const base = { collectionName, memoryDir, repaired: false } as const;
+
+  try {
+    const { stdout } = await execFileAsync("qmd", buildQmdCollectionShowArgs(rootDir), {
+      cwd: rootDir,
+      timeout: 4000,
+      maxBuffer: 512 * 1024,
+    });
+    const reportedPath = parseQmdCollectionPath(stdout);
+    return {
+      ...base,
+      reportedPath,
+      verdict: evaluateQmdCollectionBinding({ expectedPath: memoryDir, reportedPath }),
+    };
+  } catch (err: unknown) {
+    const text = qmdChildErrorText(err);
+    // qmd exits 1 for an unregistered collection, so a refusal here is the PROOF of absence, not a
+    // failed probe. `collection not found` is its exact measured wording.
+    if (isQmdCollectionNotFoundMessage(text)) {
+      return { ...base, verdict: "absent", reportedPath: null };
+    }
+    const code = classifyQmdSearchFailure(err);
+    if (code === "binary-missing" || code === "timeout") {
+      /*
+       * qmd is absent or did not answer. Registering would spend a second 4s child on a binary that is
+       * not there, and the verdict would not change: the lane did not answer either way.
+       */
+      return {
+        ...base,
+        verdict: "unknown",
+        reportedPath: null,
+        failure: { code, detail: sanitizeMemoryTruthDetail(text) },
+      };
+    }
+    // Exited for some other reason, or printed a shape this build cannot read: still worth the
+    // additive registration below, but never a silent `bound`.
+    return { ...base, verdict: "unknown", reportedPath: parseQmdCollectionPath(text) };
+  }
+}
+
+/*
+FNXC:MemoryIndexTruth 2026-11-24-10:05 (RUFU-927):
+The OPERATOR surface for the same measurement the search lane makes. It is a SEPARATE export from
+`ensureQmdProjectMemoryCollection` because a status endpoint must not mutate: this reaches for the pure
+`collection show` probe only and issues NO `collection add`, so a dashboard poll can never create,
+re-register, or race an index an operator is about to repair by hand. That asymmetry is deliberate — the
+search lane may register additively; a page that merely reports may not.
+
+The value is cached per root for the refresh interval so a dashboard polling this route does not pay a
+4s child per poll, and `fromCache` says which it was — a stale row that reads as fresh is its own lie.
+*/
+export interface QmdProjectMemoryIndexStatus {
+  /** Which of the four binding states the collection is in, from the closed vocabulary. */
+  verdict: QmdIndexVerdict;
+  /** The collection name this workspace's project lane reads by. */
+  collectionName: string;
+  /** The directory the project lane SHOULD be indexing (the live root's memory directory). */
+  memoryDir: string;
+  /** The directory qmd actually reported, when it answered; null when it proved absent. */
+  reportedPath: string | null;
+  /** Classified reason for a non-`bound` verdict, from the closed set; never child text. */
+  failureCode?: QmdSearchFailureCode;
+  /** One credential-free sentence stating the state, for an operator to read. */
+  sentence: string;
+  /** When the probe that produced this status actually ran (an ISO instant). */
+  checkedAt: string;
+  /** True when this came from the cache rather than a fresh probe. */
+  fromCache: boolean;
+}
+
+/*
+FNXC:MemoryIndexTruth 2026-11-24-23:35 (RUFU-927):
+The ceiling is declared, not implied. The key space is a workspace ROOT, and on this host roots are not
+few: every task worktree is one, so a cache that only expires-by-TTL would keep every root it ever probed
+for the life of the dashboard process. That is the accumulation shape the retention census exists to catch
+(RUFU-257), and an expiry check is not reclamation — nothing here deletes on its own, so the map names a
+count ceiling and evicts the least-recently-refreshed root past it.
+*/
+const QMD_INDEX_STATUS_CACHE_MAX_ROOTS = 64;
+
+const qmdIndexStatusCache = new Map<string, { at: number; status: QmdProjectMemoryIndexStatus }>();
+
+function rememberIndexStatus(key: string, status: QmdProjectMemoryIndexStatus): void {
+  // Re-inserting moves the root to the back, so eviction drops what has been stale longest.
+  qmdIndexStatusCache.delete(key);
+  qmdIndexStatusCache.set(key, { at: Date.now(), status });
+  while (qmdIndexStatusCache.size > QMD_INDEX_STATUS_CACHE_MAX_ROOTS) {
+    const oldest = qmdIndexStatusCache.keys().next();
+    if (oldest.done) break;
+    qmdIndexStatusCache.delete(oldest.value);
+  }
+}
+
+export async function getQmdProjectMemoryIndexStatus(
+  rootDir: string,
+  options?: { execFileAsync?: ExecFileAsync; force?: boolean },
+): Promise<QmdProjectMemoryIndexStatus> {
+  const key = resolve(rootDir);
+  const cached = qmdIndexStatusCache.get(key);
+  if (!options?.force && cached && Date.now() - cached.at < QMD_REFRESH_INTERVAL_MS) {
+    return { ...cached.status, fromCache: true };
+  }
+
+  const execFileAsync = options?.execFileAsync ?? (await getDefaultExecFileAsync());
+  const probe = await probeQmdCollectionBinding(rootDir, execFileAsync);
+  const status: QmdProjectMemoryIndexStatus = {
+    verdict: probe.verdict,
+    collectionName: probe.collectionName,
+    memoryDir: probe.memoryDir,
+    reportedPath: probe.reportedPath ?? null,
+    ...(probe.failure ? { failureCode: probe.failure.code } : {}),
+    sentence: describeQmdIndexVerdict(probe.verdict, {
+      collectionName: probe.collectionName,
+      memoryDir: probe.memoryDir,
+      reportedPath: probe.reportedPath ?? undefined,
+    }),
+    checkedAt: new Date().toISOString(),
+    fromCache: false,
+  };
+  rememberIndexStatus(key, status);
+  return status;
+}
+
+/**
+ * Ensure the project's memory collection is registered AND actually indexes this workspace.
+ *
+ * The repair is ADDITIVE and never destructive, which is the safety invariant of the whole card: every
+ * command issued here is `collection show` (a read) or `collection add` (create-or-no-op), both legal on
+ * an already-correct installation, and the engine never renames, drops, or clears an index — an operator
+ * who retired a stale collection by hand is never raced, and a partial move never loses an index. What
+ * `add` CANNOT do is re-bind a name the registry already holds (measured: it answers `Collection '<name>'
+ * already exists.` and keeps the old path), which is exactly why `drifted` refuses instead of retrying,
+ * and why the old `/already exists|exists/i` tolerance — the matcher that read ANY failure mentioning
+ * "exists" as a successful registration — had to go.
+ */
 async function ensureQmdProjectMemoryCollection(
   rootDir: string,
   execFileAsync: ExecFileAsync,
-): Promise<string> {
-  const collectionName = qmdMemoryCollectionName(rootDir);
+): Promise<QmdCollectionBindingOutcome> {
   const memoryDir = memoryWorkspacePath(rootDir);
   await mkdir(memoryDir, { recursive: true });
+
+  const probe = await probeQmdCollectionBinding(rootDir, execFileAsync);
+  // `bound` needs no add at all; `drifted` must not attempt one. Both stop here, honestly.
+  if (probe.verdict === "bound" || probe.verdict === "drifted" || probe.failure) return probe;
 
   try {
     await execFileAsync("qmd", buildQmdCollectionAddArgs(rootDir), {
@@ -1289,14 +1624,38 @@ async function ensureQmdProjectMemoryCollection(
       maxBuffer: 512 * 1024,
     });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
-    const stderr = typeof err === "object" && err && "stderr" in err ? String((err as { stderr?: unknown }).stderr ?? "") : "";
-    if (!/already exists|exists/i.test(`${message}\n${stderr}`)) {
-      throw err;
+    const text = qmdChildErrorText(err);
+    if (isQmdCollectionAlreadyExistsMessage(text)) {
+      const reprobe = await probeQmdCollectionBinding(rootDir, execFileAsync);
+      // The registry holds the name but the probe cannot read its path: that is `unknown`, and the
+      // caller reports it as such. It is NOT evidence of a correct binding.
+      return reprobe.verdict === "bound" || reprobe.verdict === "drifted"
+        ? reprobe
+        : { ...reprobe, verdict: "unknown", failure: reprobe.failure ?? { code: "protocol-error", detail: sanitizeMemoryTruthDetail(text) } };
     }
+    return {
+      verdict: "unknown",
+      collectionName: probe.collectionName,
+      memoryDir: probe.memoryDir,
+      reportedPath: parseQmdCollectionPath(text),
+      repaired: false,
+      failure: { code: classifyQmdSearchFailure(err), detail: sanitizeMemoryTruthDetail(text) },
+    };
   }
 
-  return collectionName;
+  /*
+   * A successful `collection add <dir> --name <name>` states the binding itself: qmd refuses the same
+   * name for a different path, so the only readings of a success are "created bound to <dir>" and
+   * "already bound to <dir>". This is a positive answer from qmd, not a tolerated failure — the
+   * distinction the old code erased.
+   */
+  return {
+    verdict: "bound",
+    collectionName: probe.collectionName,
+    memoryDir: probe.memoryDir,
+    reportedPath: memoryDir,
+    repaired: probe.verdict === "absent",
+  };
 }
 
 /**
@@ -1447,7 +1806,22 @@ export async function refreshQmdProjectMemoryIndex(
 
   const promise = (async () => {
     const execFileAsync = options?.execFileAsync ?? await getDefaultExecFileAsync();
-    await ensureQmdProjectMemoryCollection(rootDir, execFileAsync);
+    const binding = await ensureQmdProjectMemoryCollection(rootDir, execFileAsync);
+    /*
+    FNXC:MemoryIndexTruth 2026-11-24-21:16 (RUFU-927):
+    `update`/`embed` run against whatever collection the registration produced, so they are skipped only
+    when the lane could not be reached at all or the registration refused - the same set of cases that
+    made the old code throw out of `collection add` before reaching them. They are NOT skipped for a
+    drifted binding: refreshing the collection qmd does have is harmless and destructive repair is out of
+    scope here by rule.
+    */
+    if (binding.failure) {
+      throw new MemoryBackendError(
+        binding.failure.code === "collection-not-found" ? "NOT_FOUND" : "BACKEND_UNAVAILABLE",
+        `qmd project memory registration did not complete (${binding.failure.code})`,
+        "qmd",
+      );
+    }
     await execFileAsync("qmd", ["update"], {
       cwd: rootDir,
       timeout: 30_000,
@@ -1513,9 +1887,14 @@ export async function refreshQmdAgentMemoryIndex(
         maxBuffer: 512 * 1024,
       });
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      const stderr = typeof err === "object" && err && "stderr" in err ? String((err as { stderr?: unknown }).stderr ?? "") : "";
-      if (!/already exists|exists/i.test(`${message}\n${stderr}`)) {
+      /*
+      FNXC:MemoryIndexTruth 2026-11-24-21:16 (RUFU-927):
+      One precise "qmd says this name is taken" predicate for every collection registration in the product.
+      This is the agent-memory twin of the project-lane matcher: same shared predicate, so the two lanes
+      cannot disagree about what qmd said. The loose `/already exists|exists/i` it replaces accepted any
+      failure whose text happened to contain "exists" as a successful registration.
+      */
+      if (!isQmdCollectionAlreadyExistsMessage(qmdChildErrorText(err))) {
         throw err;
       }
     }

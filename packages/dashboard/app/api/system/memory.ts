@@ -231,6 +231,24 @@ export interface MemoryBackendStatus {
    * `MemorySearchResult` does here).
    */
   stashReadScope?: StashReadScope | null;
+  /*
+  FNXC:MemoryIndexTruth 2026-11-24-10:25 (RUFU-927):
+  The qmd project-lane binding verdict — the operator answer to "is this index actually pointing at my
+  workspace?", which no surface carried before. `qmdAvailable: true` was being read as a healthy lane while
+  the collection indexed a directory the workspace used to occupy, because a moved workspace keeps a
+  collection NAME derived from its old absolute path. One closed verdict plus both paths; the browser bundle
+  keeps its own structural copy the way `MemorySearchResult` and `StashReadScope` do here.
+  */
+  qmdIndex?: {
+    verdict: "bound" | "drifted" | "absent" | "unknown";
+    collectionName: string;
+    memoryDir: string;
+    reportedPath: string | null;
+    failureCode?: string;
+    sentence: string;
+    checkedAt: string;
+    fromCache: boolean;
+  } | null;
 }
 
 export interface MemorySearchResult {

@@ -21,6 +21,8 @@ import {
   QMD_INSTALL_COMMAND,
   buildQmdSearchArgs,
   buildQmdCollectionAddArgs,
+  // FNXC:MemoryIndexTruth 2026-11-24-21:16 (RUFU-927): the verification read the binding check issues.
+  buildQmdCollectionShowArgs,
   buildQmdRefreshCommands,
   refreshQmdProjectMemoryIndex,
   installQmd,
@@ -28,6 +30,9 @@ import {
   qmdMemoryCollectionName,
   QMD_REFRESH_INTERVAL_MS,
   shouldSkipBackgroundQmdRefresh,
+  refreshQmdAgentMemoryIndex,
+  // FNXC:MemoryIndexTruth 2026-11-24-06:40 (RUFU-927): the live directory the binding must point at.
+  memoryWorkspacePath,
   listProjectMemoryFiles,
   readProjectMemoryFile,
   writeProjectMemoryFile,
@@ -42,6 +47,9 @@ import {
   captureMemory,
 } from "../memory/memory-backend.js";
 import type { MemoryBackend } from "../memory/memory-backend.js";
+// FNXC:MemoryIndexTruth 2026-11-24-06:40 (RUFU-927): the verdict classification is asserted next to the
+// command list it must agree with, so the qmd lane and the closed vocabulary cannot drift apart silently.
+import { evaluateQmdCollectionBinding, parseQmdCollectionPath } from "../memory/memory-surface-truth.js";
 // FNXC:MemoryBackend 2026-08-13-16:35: (RUFU-068 Step 1) both the main and the
 // engine-core gate barrel must re-export the capture seam + error types; a
 // one-sided edit fails the gate's sync check. Static named imports (dynamic
@@ -725,7 +733,15 @@ describe("memory-backend", () => {
 
         await refreshQmdProjectMemoryIndex(tempDir, { force: true, execFileAsync });
 
+        /*
+        FNXC:MemoryIndexTruth 2026-11-24-21:16 (RUFU-927): the collected command list gains the binding
+        verification read in front of the add, because registering a collection was never evidence that it
+        indexes this workspace. The ORDER is the contract this test owns and it stays: verify, register,
+        update, embed. What the old expectation encoded — that a blind `add` is the first and only thing
+        the engine asks of qmd — is the assumption that made a moved workspace's index unreachable.
+        */
         expect(calls).toEqual([
+          { file: "qmd", args: buildQmdCollectionShowArgs(tempDir) },
           { file: "qmd", args: buildQmdCollectionAddArgs(tempDir) },
           { file: "qmd", args: ["update"] },
           { file: "qmd", args: ["embed"] },
@@ -740,12 +756,13 @@ describe("memory-backend", () => {
           await refreshQmdProjectMemoryIndex(tempDir, { force: true, execFileAsync });
           await refreshQmdProjectMemoryIndex(tempDir, { execFileAsync });
 
-          expect(execFileAsync).toHaveBeenCalledTimes(3);
+          // Four children per refresh since RUFU-927: show, add, update, embed.
+          expect(execFileAsync).toHaveBeenCalledTimes(4);
 
           vi.advanceTimersByTime(QMD_REFRESH_INTERVAL_MS + 1);
           await refreshQmdProjectMemoryIndex(tempDir, { execFileAsync });
 
-          expect(execFileAsync).toHaveBeenCalledTimes(6);
+          expect(execFileAsync).toHaveBeenCalledTimes(8);
         } finally {
           vi.useRealTimers();
         }
@@ -798,6 +815,205 @@ describe("memory-backend", () => {
       it("clamps qmd result limits", () => {
         expect(buildQmdSearchArgs(tempDir, { query: "memory", limit: 999 })).toContain("20");
         expect(buildQmdSearchArgs(tempDir, { query: "memory", limit: 0 })).toContain("1");
+      });
+
+      /*
+      FNXC:MemoryIndexTruth 2026-11-24-06:40 (RUFU-927):
+      Acceptance for the binding verification — the read the card exists to add. Every case here is
+      driven through the SAME injected `execFileAsync` seam the file already uses, so no live `qmd`
+      binary is needed and the recorded call list is the evidence. The shapes are transcribed from
+      measured qmd 2.9.0 answers on this host (`collection show` prints a `  Path:` line and exits 1
+      with `Collection not found: <name>` when unregistered; `collection add` on a taken name prints
+      `Collection '<name>' already exists.` and KEEPS the old binding).
+
+      The command list IS the safety contract: a `collection drop/rename/clear/wipe` anywhere in it would
+      mean the engine destroyed an index it did not create, which is operator-only authority by rule.
+      */
+      const qmdError = (message: string, stdout = "", stderr = "") => {
+        const err = new Error(message) as Error & { code: number; stdout: string; stderr: string };
+        err.code = 1;
+        err.stdout = stdout;
+        err.stderr = stderr;
+        return err;
+      };
+
+      /** A `collection show` answer claiming this exact directory (the healthy shape). */
+      const boundShowAnswer = (dir: string) =>
+        [`Collection: ${qmdMemoryCollectionName(tempDir)}`, `  Path:     ${dir}`, "  Mask:     **/*.md"].join("\n");
+
+      const destructive = /\b(drop|delete|remove|rename|clear|wipe|prune|reset)\b/i;
+
+      it("builds the collection-show verification args from the project collection name", () => {
+        expect(buildQmdCollectionShowArgs(tempDir)).toEqual([
+          "collection",
+          "show",
+          qmdMemoryCollectionName(tempDir),
+        ]);
+      });
+
+      it("classifies a collection bound to a stale path as drifted and never issues a destructive command", async () => {
+        const calls: Array<readonly string[]> = [];
+        // The moved-workspace signature: the name exists, but it indexes the pre-move directory.
+        const stalePath = join(tempDir, "..", "moved-away", ".fusion", "memory");
+        const execFileAsync = vi.fn(async (_file: string, args: readonly string[]) => {
+          calls.push(args);
+          if (args[0] === "collection" && args[1] === "show") {
+            return { stdout: boundShowAnswer(stalePath), stderr: "" };
+          }
+          return { stdout: "", stderr: "" };
+        });
+
+        await refreshQmdProjectMemoryIndex(tempDir, { force: true, execFileAsync });
+
+        expect(
+          evaluateQmdCollectionBinding({
+            expectedPath: memoryWorkspacePath(tempDir),
+            reportedPath: parseQmdCollectionPath(boundShowAnswer(stalePath)),
+          }),
+        ).toBe("drifted");
+        // The engine must NOT try to `add` over a drifted binding: qmd keeps the old path (measured), so
+        // an add there is a no-op the old code mis-read as success. It stops at the honest verdict.
+        expect(calls.filter((args) => args[0] === "collection" && args[1] === "add")).toEqual([]);
+        // Drift is repaired ADDITIVELY: the engine never renames or drops a collection it did not create.
+        for (const args of calls) {
+          expect(args.join(" ")).not.toMatch(destructive);
+        }
+      });
+
+      it("a missing collection triggers exactly one additive `collection add` for the live root", async () => {
+        const calls: Array<readonly string[]> = [];
+        const execFileAsync = vi.fn(async (_file: string, args: readonly string[]) => {
+          calls.push(args);
+          if (args[0] === "collection" && args[1] === "show") {
+            throw qmdError("Command failed: qmd collection show", "", `Collection not found: ${qmdMemoryCollectionName(tempDir)}`);
+          }
+          return { stdout: "", stderr: "" };
+        });
+
+        await refreshQmdProjectMemoryIndex(tempDir, { force: true, execFileAsync });
+
+        const adds = calls.filter((args) => args[0] === "collection" && args[1] === "add");
+        expect(adds).toEqual([buildQmdCollectionAddArgs(tempDir)]);
+        expect(adds[0]).toContain(join(tempDir, ".fusion", "memory"));
+        expect(calls.filter((args) => args[0] === "collection" && args[1] === "show")).toHaveLength(1);
+        for (const args of calls) expect(args.join(" ")).not.toMatch(destructive);
+      });
+
+      it("a genuinely already-bound collection issues no re-add at all", async () => {
+        const calls: Array<readonly string[]> = [];
+        const execFileAsync = vi.fn(async (_file: string, args: readonly string[]) => {
+          calls.push(args);
+          if (args[0] === "collection" && args[1] === "show") {
+            return { stdout: boundShowAnswer(join(tempDir, ".fusion", "memory")), stderr: "" };
+          }
+          return { stdout: "", stderr: "" };
+        });
+
+        await refreshQmdProjectMemoryIndex(tempDir, { force: true, execFileAsync });
+
+        // The probe REPLACES the blind add on the healthy path — it does not sit in front of it.
+        expect(calls.filter((args) => args[0] === "collection" && args[1] === "add")).toEqual([]);
+        expect(calls).toEqual([buildQmdCollectionShowArgs(tempDir), ["update"], ["embed"]]);
+      });
+
+      it("a `collection add` failure that is not an already-exists answer surfaces as a failure, not success", async () => {
+        const execFileAsync = vi.fn(async (_file: string, args: readonly string[]) => {
+          if (args[0] === "collection" && args[1] === "show") {
+            throw qmdError("Command failed", "", `Collection not found: ${qmdMemoryCollectionName(tempDir)}`);
+          }
+          if (args[0] === "collection" && args[1] === "add") {
+            // The text the OLD `/already exists|exists/i` matcher read as a successful registration.
+            throw qmdError("Error: no index state exists for this collection path");
+          }
+          return { stdout: "", stderr: "" };
+        });
+
+        await expect(refreshQmdProjectMemoryIndex(tempDir, { force: true, execFileAsync })).rejects.toThrow(MemoryBackendError);
+        // Refusing means update/embed never ran against an index that was never created.
+        expect(execFileAsync.mock.calls.map((c) => (c[1] as readonly string[]).join(" "))).not.toContain("embed");
+      });
+
+      it("accepts qmd's own already-exists answer and re-verifies which directory it kept", async () => {
+        const stalePath = join(tempDir, "..", "old-location", ".fusion", "memory");
+        let showCount = 0;
+        const execFileAsync = vi.fn(async (_file: string, args: readonly string[]) => {
+          if (args[0] === "collection" && args[1] === "show") {
+            showCount += 1;
+            if (showCount === 1) {
+              // First probe: genuinely unregistered for this (renamed) workspace's expected name.
+              throw qmdError("Command failed", "", `Collection not found: ${qmdMemoryCollectionName(tempDir)}`);
+            }
+            // Re-probe after the already-exists answer: the registry holds a STALE binding, which is
+            // exactly the state the old code reported as "registration succeeded".
+            return { stdout: boundShowAnswer(stalePath), stderr: "" };
+          }
+          if (args[0] === "collection" && args[1] === "add") {
+            throw qmdError(`Collection '${qmdMemoryCollectionName(tempDir)}' already exists.`);
+          }
+          return { stdout: "", stderr: "" };
+        });
+
+        // The drifted binding must not be laundered into a green registration: the engine re-reads the
+        // binding AFTER the already-exists answer, which is the only way this state becomes visible at all
+        // (the old code returned here as plain success). The re-probe is the observable proof.
+        await expect(refreshQmdProjectMemoryIndex(tempDir, { force: true, execFileAsync })).resolves.toBeUndefined();
+        expect(showCount).toBe(2);
+        expect(
+          evaluateQmdCollectionBinding({
+            expectedPath: memoryWorkspacePath(tempDir),
+            reportedPath: parseQmdCollectionPath(boundShowAnswer(stalePath)),
+          }),
+        ).toBe("drifted");
+      });
+
+      it("a missing qmd binary is reported as a failure instead of an empty registration success", async () => {
+        const enoent = Object.assign(new Error("spawn qmd ENOENT"), { code: "ENOENT" });
+        const execFileAsync = vi.fn(async () => {
+          throw enoent;
+        });
+
+        await expect(refreshQmdProjectMemoryIndex(tempDir, { force: true, execFileAsync })).rejects.toThrow(/binary-missing/);
+      });
+    });
+
+    describe("agent-memory registration uses the same precise answer", () => {
+      it("no longer tolerates an unrelated failure whose text merely contains 'exists'", async () => {
+        const calls: Array<readonly string[]> = [];
+        const execFileAsync = vi.fn(async (_file: string, args: readonly string[]) => {
+          calls.push(args);
+          if (args[0] === "collection" && args[1] === "add") {
+            const err = new Error("Error: no such index state exists") as Error & { code: number; stderr: string };
+            err.code = 1;
+            err.stderr = "the collection database does not exist";
+            throw err;
+          }
+          return { stdout: "", stderr: "" };
+        });
+
+        await expect(
+          refreshQmdAgentMemoryIndex(tempDir, "agent-xyz", { force: true, execFileAsync }),
+        ).rejects.toThrow(/exists/);
+        // A refused registration means the index was never built, so no embed was paid for.
+        expect(calls.map((args) => args.join(" "))).not.toContain("embed");
+      });
+
+      it("still accepts qmd's real already-exists sentence", async () => {
+        const calls: Array<readonly string[]> = [];
+        const execFileAsync = vi.fn(async (_file: string, args: readonly string[]) => {
+          calls.push(args);
+          if (args[0] === "collection" && args[1] === "add") {
+            const err = new Error(`Collection 'fusion-memory-agent-memory-x' already exists.`) as Error & { code: number; stderr: string };
+            err.code = 1;
+            err.stderr = "";
+            throw err;
+          }
+          return { stdout: "", stderr: "" };
+        });
+
+        await expect(
+          refreshQmdAgentMemoryIndex(tempDir, "agent-xyz", { force: true, execFileAsync }),
+        ).resolves.toBeUndefined();
+        expect(calls.map((args) => args.join(" "))).toContain("embed");
       });
     });
   });

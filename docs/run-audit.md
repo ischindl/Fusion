@@ -2733,6 +2733,31 @@ misconfiguration. Emission goes through the FN-9177 bounded core seam: an absent
 never-settling sink leaves the recall result, the log line, and the recorded counts identical, and the
 dedupe marker advances even when the sink fails (`packages/core/src/memory/__tests__/stash-read-scope.test.ts`).
 
+### A project index bound to a directory the workspace left behind (RUFU-927)
+
+This one is recorded here so nobody adds the row. The qmd project-memory binding verdict is **not** a
+run-audit event: it is a read of `getQmdProjectMemoryIndexStatus`, which the memory status route calls
+through the same cached probe the search lane uses. Two reasons it must stay that way, both learned from the
+RUFU-994/1008 pair directly above.
+
+- **The question is "what is the binding right now", and an audit row answers "what happened at some
+  point."** The verdict changes when an operator re-points an index or moves the workspace, and both answers
+  must agree at the moment of reading. A row would also be readable while stale, which is the exact confusion
+  this card exists to remove: the failure it repairs was an empty answer being read as a fact about the
+  project's memory rather than about Fusion's own pointer.
+- **A qmd lane that refuses is already bounded, by its own cadence.** Emitting per refusal would write one
+  row per query on the misconfiguration this is most likely to sit on — a permanently drifted binding after a
+  move, where every recall in every session refuses identically. RUFU-1008 needed a 15-minute floor for that
+  reason on a lane that at least answered; there is no useful rate here to bound.
+
+What the lane *does* persist is the verdict itself, carried to the surfaces that render it: the tool result
+of `fn_memory_search` (`details.projectLane`), the tool result of `fn_memory_get` on a failed read
+(`details.readFailed`, `details.code`, `details.backend`), and `qmdIndex` on the memory status response.
+Those are per-answer and answerable, which is the property an audit row would not have. The credential
+redaction `sanitizeMemoryTruthDetail` applies to any detail quoted from a qmd child (`Authorization:` and
+`Bearer`) is the same discipline every section above enforces: the child's stderr can carry a remote URL
+that holds credentials, and the audit store and the browser both read what we write.
+
 The same counts reach the operator through `stashReadScope` on `GET /api/memory/backend` and
 `POST /api/memory/test`, keyed by (configured server, **this** project's discriminator) so one project's
 drops never appear on another project's page, and rendered by one shared component

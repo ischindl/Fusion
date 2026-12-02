@@ -24,7 +24,7 @@ The tool body below owns schema-shaped refusals only; candidacy, content proof, 
 import { HEARTBEAT_REVIEW_VERDICTS, recordHeartbeatReviewVerdict, type HeartbeatReviewVerdict } from "./review/record-review-verdict.js";
 import { emitBoundedRunAudit } from "./util/emit-bounded-run-audit.js";
 import { STORE_RETRY_GUIDANCE, dependencyDomainRefusal, dependencyRefusalResult, recordDependencyRefusal, stepLifecycleNoopResult, storeErrorResult, storeWriteFailure } from "./tool-store-errors.js";
-import { computeCrossParentDiagnosticClaim, computeCrossParentDiagnosticClaimId, computeParentIntentClaimId, DASHBOARD_USER_ID, dailyMemoryPath, ensureOpenClawMemoryFiles, evaluateImplementationTaskBind, extractAgentProvisioningRequest, findSameAgentDuplicates, getMemoryBackendCapabilities, getProjectMemory, isEphemeralAgent, memoryLongTermPath, normalizeMessageParticipant, reconcileDeterministicDuplicate, resolveAgentProvisioningPolicy, resolveMemoryBackend, resolveMemorySearchTopic, resolveResearchSettings, resolveTaskGithubTracking, runDeterministicDuplicateGuard, scheduleQmdProjectMemoryRefresh, searchProjectMemory, shouldSkipBackgroundQmdRefresh, stashPageOrderNote, type StashSecretsReader, AgentTextCharsetError, assertAgentTextAllowed, describeCreateTaskTitleRejection, isDuplicatedPromptSectionError, isPromptDocumentUnpublishableError, isPromptShrinkRejectedError, PLAN_PREMISES_BULLETS_ONLY_RULE, largestPriorPromptBytes, MEMORY_SNIPPET_STRIDE_LINES, MEMORY_SNIPPET_WINDOW_LINES, countMemoryTermMatches, deriveMemoryQueryTerms, dropLineOverlappingMemoryHits, hasProjectMemoryContent } from "@fusion/core";
+import { computeCrossParentDiagnosticClaim, computeCrossParentDiagnosticClaimId, computeParentIntentClaimId, DASHBOARD_USER_ID, dailyMemoryPath, describeMemoryProjectLaneVerdict, ensureOpenClawMemoryFiles, evaluateImplementationTaskBind, extractAgentProvisioningRequest, findSameAgentDuplicates, getMemoryBackendCapabilities, getProjectMemory, isEphemeralAgent, memoryLongTermPath, normalizeMessageParticipant, reconcileDeterministicDuplicate, resolveAgentProvisioningPolicy, resolveMemoryBackend, resolveMemorySearchTopic, resolveResearchSettings, resolveTaskGithubTracking, runDeterministicDuplicateGuard, scheduleQmdProjectMemoryRefresh, searchProjectMemory, shouldSkipBackgroundQmdRefresh, stashPageOrderNote, type MemoryProjectLaneVerdict, type StashSecretsReader, AgentTextCharsetError, assertAgentTextAllowed, describeCreateTaskTitleRejection, isDuplicatedPromptSectionError, isPromptDocumentUnpublishableError, isPromptShrinkRejectedError, PLAN_PREMISES_BULLETS_ONLY_RULE, largestPriorPromptBytes, MEMORY_SNIPPET_STRIDE_LINES, MEMORY_SNIPPET_WINDOW_LINES, countMemoryTermMatches, deriveMemoryQueryTerms, dropLineOverlappingMemoryHits, hasProjectMemoryContent, MemoryBackendError } from "@fusion/core";
 import { formatLongTermMemoryAppendReport, formatMemorySize, measureLongTermMemory, evaluateLongTermMemoryWrite, formatLongTermMemoryWriteRefusal, type LongTermMemoryScope, type LongTermMemoryWriteDecision } from "./memory/memory-budget.js";
 /*
 FNXC:MemoryInlineClamp 2026-11-21-06:49 (RUFU-824): this module previously kept its own private
@@ -991,6 +991,29 @@ it; the visible text keeps its "NONE" prefix so anything that only greps for emp
 */
 export type MemorySearchEmptyReason = "no-query-terms" | "no-memory-content" | "no-token-match";
 
+/*
+FNXC:MemoryIndexTruth 2026-11-24-06:12 (RUFU-927):
+The SECOND axis of a memory answer, deliberately NOT a fourth member of the closed set above.
+`MemorySearchEmptyReason` answers "why did nothing match?" and is only ever renderable when the page IS
+empty. It cannot express the reported failure at all: the operator's card saw 15 rows out of a limit of
+15 — a full, confident page — while the project index had refused with `Collection not found` and every
+one of those rows came from the agent's own tree. Adding an empty code would have made the lie reachable
+again the moment any row arrived.
+
+So the project-lane verdict is a separate, orthogonal field: an answer may return rows AND have a dead
+index. Its closed vocabulary lives in core (`MEMORY_PROJECT_LANE_CODES`) because the qmd lane that
+measures it lives in core, and the engine re-exports it rather than cloning it — a clone is how two
+surfaces start disagreeing about whether an index is alive. `MemorySearchEmptyReason`, its three codes,
+its hints, and the tool `description` that lists them are all UNCHANGED: for a page that is genuinely
+empty, they remain the truth.
+*/
+export type MemoryProjectLaneStatus = "answered" | "degraded";
+// FNXC:MemoryIndexTruth 2026-11-24-06:55 (RUFU-927): the renderer is imported by value at the top of this
+// file (used in both exit branches of fn_memory_search) while the types stay re-exported here, so the
+// engine renders the one sentence core owns instead of paraphrasing it — a paraphrase is a second opinion
+// about a measurement.
+export type { MemoryProjectLaneCode, MemoryProjectLaneVerdict } from "@fusion/core";
+
 const MEMORY_EMPTY_HINTS: Record<MemorySearchEmptyReason, string> = {
   "no-query-terms": "the query carries no usable word token (need at least one word of 2+ characters)",
   "no-memory-content": "no memory file in scope holds any content yet",
@@ -1272,9 +1295,18 @@ async function refreshAgentMemoryQmdIndex(rootDir: string, agentMemory: AgentMem
         maxBuffer: 512 * 1024,
       });
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error);
-      const stderr = typeof error === "object" && error && "stderr" in error ? String((error as { stderr?: unknown }).stderr ?? "") : "";
-      if (!/already exists|exists/i.test(`${message}\n${stderr}`)) {
+      /*
+      FNXC:MemoryIndexTruth 2026-11-24-21:16 (RUFU-927):
+      The agent-memory twin of the project lane's registration tolerance, and the second of the two
+      `/already exists|exists/i` sites RUFU-927 removes. Both lanes now ask ONE shared predicate what qmd
+      actually said, so an agent-memory registration can no longer be judged by a looser rule than the
+      project's. Agent-memory REPAIR stays out of scope here (the project lane owns that); only the
+      matcher is shared, because a forked matcher is how the two lanes drifted apart in the first place.
+      */
+      const detail = [error instanceof Error ? error.message : String(error), typeof error === "object" && error && "stderr" in error ? String((error as { stderr?: unknown }).stderr ?? "") : ""]
+        .filter(Boolean)
+        .join("\n");
+      if (!fusionCore.isQmdCollectionAlreadyExistsMessage(detail)) {
         throw error;
       }
     }
@@ -6707,7 +6739,15 @@ export function createMemorySearchTool(rootDir: string, settings?: MemoryToolSet
       // what a search covers, otherwise "I thought my note was gone" is the only available reading of an
       // over-budget MEMORY.md. This is a statement of fact about the lanes below, not an instruction.
       "Both scopes include the dated ARCHIVE-YYYY-MM-DD.md cold tier that budget maintenance retires the oldest verbatim entries into, so a retired entry is still found here (and read with fn_memory_get) even though it is no longer injected into your prompt. " +
-      "An empty answer says why: no-query-terms (the query has no usable word), no-memory-content (nothing written yet), or no-token-match (the words matched nothing) — an empty store and a bad query are different situations.",
+      "An empty answer says why: no-query-terms (the query has no usable word), no-memory-content (nothing written yet), or no-token-match (the words matched nothing) — an empty store and a bad query are different situations. " +
+      /*
+      FNXC:MemoryIndexTruth 2026-11-24-07:20 (RUFU-927):
+      The second axis is disclosed where a caller reads what an answer MEANS, because the three codes above
+      are only ever about matching. A project index that refused is announced on the answer itself — beside
+      rows as well as beside an empty page — so "the index never answered" can never again be read as
+      "this project remembers nothing". Stated as a fact about the payload, not an instruction.
+      */
+      "Separately from those three: if the project-memory lane could not answer (its search index points at another directory, was never registered, or is unreachable), the answer carries one plain sentence saying so, with the same wording whether or not rows came back — such a page may hold only the scope that was read, so it is not evidence that the project holds nothing.",
     parameters: memorySearchParams,
     execute: async (_id: string, params: Static<typeof memorySearchParams>) => {
       const limit = params.limit ?? 5;
@@ -6748,10 +6788,21 @@ export function createMemorySearchTool(rootDir: string, settings?: MemoryToolSet
       and the drop counts it produces are reported (`memory:stash-read-scope`).
       */
       const activeTopic = resolveMemorySearchTopic(params.topic ?? options?.focus);
+      /*
+      FNXC:MemoryIndexTruth 2026-11-24-06:55 (RUFU-927):
+      The project lane reports a refusal through an out-param, so the handler collects it here and carries
+      it to BOTH exit branches. Collected before the search, not reconstructed after: the refusal arrives
+      from inside `backend.search` and has no place to live in `MemorySearchResult[]`, which is why 15
+      rows out of a limit of 15 could read as a full page while the index behind them was dead.
+      */
+      let projectLaneVerdict: MemoryProjectLaneVerdict | undefined;
       const projectResults = await searchProjectMemory(rootDir, {
         query: params.query,
         limit,
         ...(activeTopic ? { topic: activeTopic } : {}),
+        onProjectLaneDegradation: (verdict) => {
+          projectLaneVerdict = verdict;
+        },
       }, settings, undefined, options?.secretsReader);
       /*
       FNXC:StashResultHygiene 2026-11-21-12:56 (RUFU-1088):
@@ -6785,9 +6836,22 @@ export function createMemorySearchTool(rootDir: string, settings?: MemoryToolSet
           : await hasAnyMemoryContent(rootDir, options?.agentMemory)
             ? "no-token-match"
             : "no-memory-content";
+        /*
+        FNXC:MemoryIndexTruth 2026-11-24-06:55 (RUFU-927):
+        The empty-reason code stays exactly as RUFU-1012 defined it — it answers "why did nothing match?"
+        and stays renderable because the page IS empty. What gets ADDED is the other axis: a refusal from
+        the project index is not a statement about the corpus or the query, so the answer says which of
+        the two it is. A caller that never hit a refusal gets today's byte-identical text and details.
+        */
+        const laneNote = projectLaneVerdict ? ` ${describeMemoryProjectLaneVerdict(projectLaneVerdict)}` : "";
         return {
-          content: [{ type: "text" as const, text: `NONE (${emptyReason}) — ${MEMORY_EMPTY_HINTS[emptyReason]}` }],
-          details: { results: [], emptyReason, termCount: queryTerms.length },
+          content: [{ type: "text" as const, text: `NONE (${emptyReason}) — ${MEMORY_EMPTY_HINTS[emptyReason]}${laneNote}` }],
+          details: {
+            results: [],
+            emptyReason,
+            termCount: queryTerms.length,
+            ...(projectLaneVerdict ? { projectLane: projectLaneVerdict } : {}),
+          },
         };
       }
 
@@ -6800,7 +6864,16 @@ export function createMemorySearchTool(rootDir: string, settings?: MemoryToolSet
       about hiding measurement.
       */
       const orderNote = stashPageOrderNote(results);
+      /*
+      FNXC:MemoryIndexTruth 2026-11-24-06:55 (RUFU-927):
+      The branch that actually burned the operator: a NON-empty page. The rows here can be entirely from
+      the agent's own tree while the project index refused, and "here are your results" was the whole
+      answer. The note is prefixed, not suffixed — an agent skimming the head of the payload must meet it
+      before it starts quoting rows as project memory.
+      */
+      const laneNote = projectLaneVerdict ? `${describeMemoryProjectLaneVerdict(projectLaneVerdict)}\n` : "";
       const text =
+        laneNote +
         orderNote +
         results
           .map((result, index) => [
@@ -6812,7 +6885,10 @@ export function createMemorySearchTool(rootDir: string, settings?: MemoryToolSet
             result.snippet,
           ].join("\n"))
           .join("\n\n");
-      return { content: [{ type: "text" as const, text }], details: { results } };
+      return {
+        content: [{ type: "text" as const, text }],
+        details: { results, ...(projectLaneVerdict ? { projectLane: projectLaneVerdict } : {}) },
+      };
     },
   };
 }
@@ -6823,7 +6899,13 @@ export function createMemoryGetTool(rootDir: string, settings?: MemoryToolSettin
     label: "Get Memory",
     description:
       "Read a bounded line window from a memory file returned by fn_memory_search. " +
-      "Allowed files include project memory under .fusion/memory/ and this agent's own .fusion/agent-memory/{agentId}/MEMORY.md file.",
+      "Allowed files include project memory under .fusion/memory/ and this agent's own .fusion/agent-memory/{agentId}/MEMORY.md file. " +
+      /*
+      FNXC:MemoryReadTruth 2026-11-24-09:15 (RUFU-927):
+      The refusal branch is stated where the caller reads what an answer means, because the sentence this
+      replaces — `(0 total lines)` — was the same for an empty file and for a read that never happened.
+      */
+      "A read that was attempted and failed (permissions, an unreadable file) comes back as an explicit refusal naming the cause, not as a zero-line window: 0 total lines means the file is genuinely empty.",
     parameters: memoryGetParams,
     execute: async (_id: string, params: Static<typeof memoryGetParams>) => {
       const agentResult = options?.agentMemory
@@ -6842,7 +6924,36 @@ export function createMemoryGetTool(rootDir: string, settings?: MemoryToolSettin
         path: params.path,
         startLine: params.startLine,
         lineCount: params.lineCount,
-      }, settings, options?.secretsReader);
+      }, settings, options?.secretsReader).catch((err: unknown) => {
+        /*
+        FNXC:MemoryReadTruth 2026-11-24-09:15 (RUFU-927):
+        The measured lie: this line printed `(${result.totalLines} total lines)` for a read the core seam
+        had refused, so a permission failure on a file that exists answered `0 total lines` — the same
+        bytes an empty memory file answers with, and the caller concluded there was nothing to read.
+        A structured refusal is now reported as one, and the zero is left meaning what it always should
+        have meant: the file is empty. An absent path and a remote-unreachable read still arrive as an
+        ordinary empty window (core owns that distinction, not this line).
+        */
+        if (err instanceof MemoryBackendError) {
+          return { refusal: err } as const;
+        }
+        throw err;
+      });
+      if ("refusal" in result) {
+        const refusal = result.refusal;
+        return {
+          content: [{
+            type: "text" as const,
+            text: `Memory read FAILED for ${params.path}: ${refusal.message} This is a failed read, not an empty file — the window was never produced.`,
+          }],
+          details: {
+            path: params.path,
+            readFailed: true,
+            code: refusal.code,
+            backend: refusal.backend,
+          },
+        };
+      }
       return {
         content: [{
           type: "text" as const,

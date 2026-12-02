@@ -3632,6 +3632,14 @@ export {
   qmdMemoryCollectionName,
   buildQmdSearchArgs,
   buildQmdCollectionAddArgs,
+  // FNXC:MemoryIndexTruth 2026-11-24-21:16 (RUFU-927): the verification read the binding check issues.
+  buildQmdCollectionShowArgs,
+  /*
+  FNXC:MemoryIndexTruth 2026-11-24-10:10 (RUFU-927): the READ-ONLY index status the operator route reports.
+  Deliberately not `ensureQmdProjectMemoryCollection`: a page that reports must not create or re-register.
+  */
+  getQmdProjectMemoryIndexStatus,
+  type QmdProjectMemoryIndexStatus,
   buildQmdRefreshCommands,
   refreshQmdProjectMemoryIndex,
   scheduleQmdProjectMemoryRefresh,
@@ -3695,14 +3703,38 @@ export {
 FNXC:MemorySurfaceTruth 2026-11-18-02:05:
 The dashboard's memory test and per-file save routes need these decisions from the same module the
 core resolver reads, so the surface cannot re-derive a default backend of its own.
+
+FNXC:MemoryIndexTruth 2026-11-24-21:16 (RUFU-927):
+The project-lane verdict vocabulary joins it because BOTH consumers are outside @fusion/core: the engine's
+`fn_memory_search`/`fn_memory_get` render the refusal to an agent, and the dashboard's memory status route
+renders it to an operator. Either one re-deriving "is this index alive?" differently is the drift this
+module already exists to prevent, and `index.gate.ts` carries no memory-surface-truth mirror — its
+memory-surface gate is the memory-backend/memory-backend-stash pair only — so the barrel is a one-sided
+grow by construction, not by omission.
 */
 export {
+  classifyQmdSearchFailure,
+  describeMemoryProjectLaneVerdict,
+  describeQmdIndexVerdict,
+  evaluateQmdCollectionBinding,
+  isQmdCollectionAlreadyExistsMessage,
+  isQmdCollectionNotFoundMessage,
+  parseQmdCollectionPath,
+  sanitizeMemoryTruthDetail,
+  MEMORY_PROJECT_LANE_CODES,
+  QMD_INDEX_VERDICTS,
+  QMD_SEARCH_FAILURE_CODES,
   describeMemoryFileWrite,
   resolveMemoryTestTarget,
   settingsForMemoryTestTarget,
   type MemoryBackendSettingsInput,
   type MemoryFileWriteTruth,
+  type MemoryProjectLaneCode,
+  type MemoryProjectLaneVerdict,
   type MemoryTestTarget,
+  type QmdIndexVerdict,
+  type QmdIndexVerdictContext,
+  type QmdSearchFailureCode,
 } from "./memory/memory-surface-truth.js";
 
 export {

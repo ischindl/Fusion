@@ -1168,6 +1168,32 @@ Both systems currently use `.fusion/memory/MEMORY.md` as the canonical working s
 | `ReadOnlyMemoryBackend` | `readonly` | Read only, Non-persistent |
 | `QmdMemoryBackend` | `qmd` | Read/Write, Persistent, CLI-based with file fallback |
 
+<!--
+FNXC:MemoryIndexTruth 2026-11-24-23:17 (RUFU-927):
+The invariant for the qmd row above. Written because the failure it prevents is invisible from every
+surface the product has: an installed binary, a healthy capabilities table, and zero results forever.
+-->
+- **Project-memory surface truth must name its index (RUFU-927).** A `qmd` project-memory read must be able
+  to say WHICH collection it asked and whether that collection indexes THIS workspace, and a lane that could
+  not answer must report that it did not answer. A verdict, a fallback, and an empty result are three facts
+  and may never share one shape. Two measurements make this non-theoretical: `qmd collection list` carried
+  `fusion-memory-fusion-80a31f060f1e` bound to `/home/schindler/fusion/.fusion/memory`, a path no longer on
+  the machine, because the collection name is keyed on the absolute workspace root and a move or rename
+  re-derives it while the registry still holds the old binding; and the engine had ONE catch around the
+  whole read that turned a refusal, a fallback, and a real zero-row answer into the same `[]`. The empty
+  result was then rendered to an agent as "the project remembers nothing", which is the opposite of the
+  truth: the project remembered plenty, Fusion had simply stopped able to ask it.
+  Consequences, each with a witness: the read verifies the binding with a `collection show` BEFORE trusting
+  the index and classifies a failure into `collection-not-found | binary-missing | timeout | protocol-error`;
+  the repair is additive (`collection add`) and NEVER destructive (`drop`/`delete`/`remove`/`rename`/`clear`/
+  `wipe`/`prune`/`reset` are not issued for a collection this engine did not create, because `add` cannot
+  re-bind a name the registry holds and a destructive command on a partial move loses the index); a degraded
+  project lane is reported ALONGSIDE the rows it returned, on an axis orthogonal to `MemorySearchEmptyReason`
+  — a fourth empty-reason code would be laundered the moment any rows arrived; a failed memory READ is a
+  refusal naming its cause and `0 total lines` is reserved for the genuinely empty; and the operator surface
+  reports the verdict plus BOTH directory paths, because a drift IS that pair. `qmdAvailable: true` names a
+  binary and is not a claim about the lane.
+
 **Backend registration:**
 ```typescript
 import { registerMemoryBackend, resolveMemoryBackend } from "@fusion/core";

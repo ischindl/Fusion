@@ -2080,6 +2080,15 @@ Memory view provides a multi-file editor for project and daily memory files. Its
 
 When the retrieval test returns no rows on a Stash backend, the result panel now says which of two things happened. An empty memory shows only "no results"; a memory that is not empty but whose rows could not be attributed to this project shows an extra line counting them — "Excluded N line(s) from other Fusion projects and M line(s) with no project identity." A Stash account is shared by every Fusion project of one operator and the search route scopes by owner only, so Fusion verifies project identity when it reads and drops what fails that check; the counts (Settings → Memory shows the same line) are what separates "nothing was stored" from "something was found and deliberately not shown". The line never quotes a dropped row or names the other project.
 
+<!--
+FNXC:MemoryIndexTruth 2026-11-24-23:17 (RUFU-927):
+The qmd sibling of the Stash paragraph above, in the same product language. Written because the sentence
+"qmd is installed" was being read as a healthy memory lane: it names a binary and says nothing about the
+index, and after a workspace move or rename the index keeps pointing at the directory the workspace used to
+occupy, so project memory reads as empty forever with no symptom anywhere.
+-->
+Settings → Memory also reports what your qmd project index is actually bound to. A **bound** index says nothing; anything else adds a line naming the collection and, for a drift, both directory paths — the one the index points at and the one your project memory lives in now. This is the failure a moved or renamed workspace leaves behind: the index name is derived from the workspace's old absolute path, so it survives the move pointing at the old location, and every project-memory search then returns nothing while the page still says qmd is installed. The two faults stay separate lines on purpose: "qmd is not installed" (with its **Install qmd** action) and "the index is bound elsewhere" are different repairs. Fusion only reports the binding and never re-points or deletes an index from this page — the paths are shown precisely so you can decide, since re-registering cannot displace a name the index already holds. An agent asking the same question gets the same honesty through `fn_memory_search` (a project lane that did not answer is announced even when other lanes returned rows) and `fn_memory_get` (a read that failed says it failed and names the cause; `0 total lines` now means the file is genuinely empty).
+
 > Available when the `experimentalFeatures.memoryView` toggle is enabled.
 
 ![Memory view](./screenshots/memory-view.png)

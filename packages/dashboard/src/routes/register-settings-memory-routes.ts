@@ -23,6 +23,8 @@ import {
   stashProjectIdentityFor,
   stashBaseUrlFromSettings,
   getMemoryBackendCapabilities,
+  // FNXC:MemoryIndexTruth 2026-11-24-10:15 (RUFU-927): the read-only qmd binding verdict this status reports.
+  getQmdProjectMemoryIndexStatus,
   importSettings,
   installQmd,
   isGhAuthenticatedAsync,
@@ -1604,6 +1606,20 @@ export function registerSettingsMemoryRoutes(ctx: ApiRoutesContext, deps: Settin
             stashBaseUrlFromSettings(settings),
             stashProjectIdentityFor(scopedStore.getRootDir()).discriminator,
           ) ?? null,
+        /*
+        FNXC:MemoryIndexTruth 2026-11-24-10:15 (RUFU-927):
+        The qmd half of "why does my memory look empty", which until now had no operator surface at all.
+        `stashReadOutcome` above answers whether a remote let us look; NOTHING answered the other lane, whose
+        failure mode is quieter than an outage: a workspace that was moved or renamed keeps a collection name
+        derived from its OLD absolute path, so the index either does not exist or indexes the directory the
+        workspace used to occupy — and the engine reported both as an empty result, never as a refusal. This
+        status already said "qmd is installed", which is a true sentence about a broken lane.
+
+        One closed verdict plus BOTH directory paths, because a drift IS that pair of paths and an operator
+        cannot re-point a binding they are not told. It is a pure read (no `collection add`), so polling this
+        status cannot create, re-register, or race an index the operator is about to fix by hand.
+        */
+        qmdIndex: await getQmdProjectMemoryIndexStatus(scopedStore.getRootDir()),
       });
     } catch (err: unknown) {
       if (err instanceof ApiError) {

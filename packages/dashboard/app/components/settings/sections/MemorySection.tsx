@@ -255,6 +255,34 @@ export function MemorySection({ form, setForm, memory }: MemorySectionProps) {
         </div>)}
 
       {/*
+      FNXC:MemoryIndexTruth 2026-11-24-10:30 (RUFU-927):
+      The line the operator needed and no surface carried: `qmdAvailable` is a true statement about a binary
+      and says nothing about whether the collection indexes THIS workspace. After a move or rename the
+      collection name still derives from the old absolute path, so the lane returned empty forever while this
+      page said qmd was installed. The sentence is core-authored (`qmdIndex.sentence`) and both directory
+      paths are shown, because the pair IS the diagnosis — an operator repairs a binding by naming where it
+      points, and `qmd collection add` cannot re-bind a name the registry already holds.
+      */}
+      {backendStatusResolved && backendStatus.qmdIndex && backendStatus.qmdIndex.verdict !== "bound" && (
+        <div className="settings-empty-state memory-status-message">
+          <span>
+            <code>{backendStatus.qmdIndex.collectionName}</code>
+            {": "}
+            {backendStatus.qmdIndex.sentence}
+            {backendStatus.qmdIndex.verdict === "drifted" && backendStatus.qmdIndex.reportedPath ? (
+              <>
+                {" "}
+                {t("settings.memory.indexPointsAt", "It indexes ")}
+                <code>{backendStatus.qmdIndex.reportedPath}</code>
+                {t("settings.memory.insteadOf", " instead of ")}
+                <code>{backendStatus.qmdIndex.memoryDir}</code>.
+              </>
+            ) : null}
+          </span>
+        </div>
+      )}
+
+      {/*
       FNXC:MemoryBackendSelector 2026-08-13-16:35:
       Per-project memory backend selector (RUFU-068). memoryBackendType is a
       ProjectSettings key, so each project resolves its own backend independently
