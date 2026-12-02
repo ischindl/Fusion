@@ -2732,7 +2732,7 @@ back to the file's own maintenance rule (mirror `index.ts`) rather than widening
 `../types.js` (types) and `./tasks/file-scope-lease.js`, which this barrel already re-exports directly above,
 so no new module enters the gate's import graph and FN-7667's wall-time concern is untouched.
 */
-export { OVERLAP_DELIVERY_UNAVAILABLE_ERROR, hasConcreteOverlapDelivery, isRecoverableOverlapWaitFailure, overlapDeliveryIsSettled, overlapDeliverySnapshots } from "./tasks/overlap-wait-release.js";
+export { OVERLAP_DELIVERY_UNAVAILABLE_ERROR, hasConcreteOverlapDelivery, isRecoverableOverlapWaitFailure, overlapDeliveryIsSettled, overlapDeliverySnapshots, describeOverlapWaitUnmet, type OverlapWaitUnmetConjunct } from "./tasks/overlap-wait-release.js";
 export type { CheckoutEmptinessProofMap, CheckoutEmptinessVerdict, FileScopeLeaseClassification, FileScopeLeaseKind } from "./tasks/file-scope-lease.js";
 
 // ── Mission Hierarchy Types ────────────────────────────────────────────

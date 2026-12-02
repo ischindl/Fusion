@@ -421,3 +421,106 @@ observation nobody ever claimed, so a human or a planner resolves it instead of 
 unowned row (measured: 2026-09-12).
 */
 export const UNOWNED_OVERLAP_OBSERVATION_HORIZON_MS = 6 * 60 * 60 * 1000;
+
+/*
+FNXC:OverlapWaitAttribution 2026-12-02-04:05 (RUFU-1133):
+A withheld overlap wait used to be one sentence with no conjunct in it. The executor's budget-exhaustion arm
+repeats "File-scope overlap wait is still unsatisfied — in-place retry budget exhausted" and nothing else, and
+`overlap-wait-graph-routing.test.ts` pins that sentence, so every pass of a held card re-publishes the same dead
+end: an operator, a later lane, or the card itself cannot tell `the holder is still executing` from `the holder
+finished but kept its checkout` from `the delivery evidence is unusable` from `the lane vocabulary could not be
+resolved`. The measured board behind this card — 107 waiters behind a `done`, checkout-free, delivered holder,
+none of them naming a reason — is what that blindness costs.
+
+This function is the whole attribution: it answers WHICH conjunct of the release rule is unmet, from the same
+authorities the release reads. It is a DERIVATION over `overlapPredecessorRelease` plus
+`overlapDeliveryIsSettled` and adds NO second predicate — a second "is this delivered?" rule is exactly the
+divergence RUFU-1038 removed, and a refusal whose reasoning disagrees with the door's reasoning is worse than no
+refusal at all. Two consequences of deriving rather than re-implementing:
+
+- An empty token list means the rule is SATISFIED. That is the sentence Step 3 must never write, and why the
+  engine arm prints tokens only when the list is non-empty.
+- `lane-vocabulary-unresolved` is load-bearing, not defensive: RUFU-882's guard makes an ABSENT bag refuse the
+  lane faces, so a holder whose workflow cannot be read is held by absence-of-knowledge. Naming it is the only
+  way a withheld release reads as an infrastructure question instead of a delivery question.
+
+The vocabulary is closed by construction — the return type is a union of fixed tokens, so a path, a branch name,
+or an error sentence cannot reach the History line or the audit row that consumes it.
+*/
+
+/** One unmet conjunct of the release rule, as a fixed token. No free text is representable. */
+export type OverlapWaitUnmetConjunct =
+  /** The predecessor rests in a WIP lane, which both the `delivered` and `vacant` faces refuse (RUFU-469/1043). */
+  | "holder-lane:wip"
+  /** The predecessor still holds a single or workspace checkout — the RUFU-330 claim this rule never vacates. */
+  | "holder-checkout-retained"
+  /** No concrete delivery snapshot exists for the predecessor yet. */
+  | "delivery-unproven"
+  /** A snapshot exists but its evidence is the fail-closed `unavailable` shape with no landed sha (RUFU-1038). */
+  | "delivery-evidence-unavailable"
+  /** The `vacant` face is the only one left and its own conjuncts are unmet: the holder's lane can still deliver, or its liveness is unprovable. */
+  | "vacancy-unprovable"
+  /** The caller resolved no lane bag, so RUFU-882's guard refused the lane faces before any conjunct was read. */
+  | "lane-vocabulary-unresolved"
+  /** Nothing above is unmet, yet the release rule still refused — the honest residual, never a guess. */
+  | "release-refused-unclassified";
+
+/**
+ * Name the unmet conjuncts of the release rule for one standing wait.
+ *
+ * Read-only and side-effect free by contract: it is safe on a refusal path, which owns the card's only write
+ * budget for its own disposition and must not become a second writer of the wait it reports on.
+ *
+ * @param episode  The standing durable wait, or `null` when only the task-level marker survives. A `null` is
+ *                 evaluated against a synthetic episode observed NOW, which is the conservative direction: a
+ *                 `blockerResetAt` or a post-observation Reset log line can then never be *invented*, so a
+ *                 caller without the row can only ever report fewer satisfactions than the door would find.
+ * @param blocker  The predecessor's live row, or `null`/`undefined` when it is gone. A gone holder releases on
+ *                 the `missing` face, so the honest answer there is an empty list.
+ * @param lanes    The same bag `overlapPredecessorRelease` was handed — `undefined` included, because that is
+ *                 itself the answer at RUFU-882.
+ * @param liveness The vacant-face inputs. Omitted means "cannot prove", never "not live".
+ */
+export function describeOverlapWaitUnmet(
+  episode: Pick<TaskOverlapWait, "observedAt" | "observation"> | null,
+  blocker: Task | null | undefined,
+  lanes: OverlapReleaseLanes | undefined,
+  liveness: OverlapReleaseLiveness = {},
+): OverlapWaitUnmetConjunct[] {
+  // Satisfied means satisfied: the release rule is the door, and its answer is the fact. Reporting an unmet
+  // conjunct beside a satisfied rule would be the false attribution this function exists to avoid.
+  const evaluated = episode ?? { observedAt: new Date().toISOString(), observation: {} };
+  if (overlapPredecessorRelease(evaluated, blocker ?? undefined, lanes, liveness)) return [];
+
+  /*
+  RUFU-882's guard returns BEFORE any lane conjunct is read, so a caller without a bag has exactly one true
+  answer and it is not a delivery question. Reporting the conjuncts the door never consulted would dress an
+  infrastructure failure up as a delivery failure — the precise misreading this vocabulary exists to prevent.
+  */
+  if (!lanes) return ["lane-vocabulary-unresolved"];
+  // Unreachable in practice (`overlapPredecessorRelease` answers `missing` for a gone holder, which returns
+  // early above); it is the narrowing the reads below require, stated rather than assumed.
+  if (!blocker) return ["release-refused-unclassified"];
+
+  const unmet: OverlapWaitUnmetConjunct[] = [];
+  if (lanes.wipColumns.has(blocker.column)) unmet.push("holder-lane:wip");
+  if (taskHoldsUnmergedCheckout(blocker) || blocker.worktree) unmet.push("holder-checkout-retained");
+
+  const observed = observedOverlapDeliveries(evaluated);
+  const deliveries = observed.length ? observed : overlapDeliverySnapshots(blocker);
+  const concrete = deliveries.filter(hasConcreteOverlapDelivery);
+  if (concrete.length === 0) unmet.push("delivery-unproven");
+  else if (concrete.some((delivery) => !overlapDeliveryIsSettled(delivery))) unmet.push("delivery-evidence-unavailable");
+
+  /*
+  The `vacant` face is the last way out, and it is deliberately narrow (RUFU-1043): a holder resting in a lane
+  that can still deliver — a review lane with an unlanded branch is the normal case, RUFU-832 — keeps its
+  waiters by design. So when both the delivery and the checkout conjuncts above are already clean and the wait
+  is STILL owed, the reason is that face's own inputs, and naming them is what distinguishes "this card waits
+  on real coming work" from "a lane could not be read". A caller that never passed liveness lands here too,
+  which is honest: it cannot claim vacancy either.
+  */
+  if (!unmet.length && (liveness.holderLaneCannotDeliver !== true || liveness.hasLiveWorkItem !== false)) unmet.push("vacancy-unprovable");
+
+  return unmet.length ? unmet : ["release-refused-unclassified"];
+}

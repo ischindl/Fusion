@@ -381,8 +381,18 @@ describe("U8 execution-lifecycle ownership ledger", () => {
     the ceiling was already stale when this card opened — `handle-graph-failure.ts` is not in this
     change's diff and its content is byte-identical to that commit. Stated rather than silently
     widened, because a bound that is quietly raised stops being evidence.
+
+    FNXC:OverlapWaitAttribution 2026-12-02-14:53 (RUFU-1133):
+    1950 -> 1960. The same range, re-recorded for the same reason the two notes above re-recorded it:
+    the overlap-wait exhaustion arm added 12 lines inside the sink (the attribution call plus its FNXC
+    note), putting the body at 1953 through this very AST. Measured, not assumed: `git show
+    45ffd973:packages/engine/src/executor/handle-graph-failure.ts` read 1941 lines, so the pre-image
+    still cleared 1950 and this increment is genuinely this change's. The arm stayed in the sink on
+    purpose — RUFU-1133 peeled the narration itself out to `overlap-wait-exhaustion-notice.ts` so the
+    growth is 12 lines rather than 72 — so the bound moves with the lines instead of the contract note
+    being cut to keep a range that is explicitly not a size ratchet.
     */
-    expect(bodyLineCount(HANDLE_GRAPH_FAILURE, HANDLE_GRAPH_FAILURE_SOURCE)).toBeLessThan(1950);
+    expect(bodyLineCount(HANDLE_GRAPH_FAILURE, HANDLE_GRAPH_FAILURE_SOURCE)).toBeLessThan(1960);
   });
 
   it("runImplementation: executor-owned dispositions match the ledger", () => {

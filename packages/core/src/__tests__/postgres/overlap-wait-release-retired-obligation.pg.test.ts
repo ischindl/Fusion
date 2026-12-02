@@ -245,16 +245,37 @@ pgDescribe("a released file-scope wait retires its durable obligation (RUFU-1132
     expect(await episodeRowCount(waiter.id, holder.id)).toBe(1);
   });
 
+  /*
+  FNXC:OverlapWaitRelease 2026-12-02-08:22 (RUFU-1133 — this suite runs, so its table had to meet the current rule):
+  The last row used to belong to the "row survives unchanged" family, and RUFU-1232's terminal-obligation discharge
+  (`ab6a511421`, landed 2026-12-02) removed the subject of that claim: `overlapTerminalObligationDischarge` returns
+  `"cancelled"` for exactly a `complete`-lane holder with NO concrete delivery whose episode carries an unattributed
+  aggregate receipt (`hasUnattributedReceiptProof && !hasConcreteDelivery`). That is this row's shape, so the pass now
+  writes the row instead of withholding it — which is the whole point of that card (66 `done` holders over 1031
+  forever-pending waits, 193 frozen cards).
+
+  Nothing here weakens the invariant the table owns: the obligation is still NEVER retired (`ready`) on proof the
+  cancel arm may not attribute, and the row is still not deleted. What changed is which terminal vocabulary answers
+  it, so the row now states that truth (`cancelled` + `releaseReason: "complete"` + `dischargedAt`) and cites the
+  pure predicate it came from. The untouched-row clause stays for every row whose release face is genuinely silent —
+  those rows still write nothing, and that is what "retirement is never authority to release" is guarding.
+
+  Measured reason this correction was needed at all: this suite had never been executed. `pgDescribe` SKIPS on a host
+  whose configured PostgreSQL target refuses the handshake (RUFU-601/RUFU-1041), and it skips with exit 0, so the
+  stale expectation shipped green. With `FUSION_PG_TEST_URL_BASE` aimed at a usable server, this file reports
+  18/18 — the one failure was this row and nothing else.
+  */
   it.each([
     // A silent release face writes nothing at all: the wait is still owed.
-    { label: "a WIP-lane holder", options: { holderColumn: "in-progress" }, held: true },
-    { label: "a holder that still holds its unmerged checkout", options: { holderColumn: "in-review", worktree: "/checkouts/holder-unmerged" }, held: true },
+    { label: "a WIP-lane holder", options: { holderColumn: "in-progress" }, held: true, discharged: false },
+    { label: "a holder that still holds its unmerged checkout", options: { holderColumn: "in-review", worktree: "/checkouts/holder-unmerged" }, held: true, discharged: false },
     // The face spoke, so the marker is cleared; the obligation still cannot be retired on this proof.
-    { label: "deliveries captured as evidence-unavailable with no landed SHA", options: { delivery: "unavailable-no-sha" as const }, held: false },
-    { label: "a mixed multi-repository delivery with one unnamed repository", options: { delivery: "mixed-workspace" as const }, held: false },
-    { label: "an outstanding reviewer revalidation demand", options: { seedReceipt: "revalidate" as const }, held: false },
-    { label: "an episode whose only proof is an unattributed aggregate receipt", options: { delivery: "none" as const, seedReceipt: "legacy-aggregate" as const }, held: false },
-  ])("never retires ahead of its release face: $label", async ({ options, held }) => {
+    { label: "deliveries captured as evidence-unavailable with no landed SHA", options: { delivery: "unavailable-no-sha" as const }, held: false, discharged: false },
+    { label: "a mixed multi-repository delivery with one unnamed repository", options: { delivery: "mixed-workspace" as const }, held: false, discharged: false },
+    { label: "an outstanding reviewer revalidation demand", options: { seedReceipt: "revalidate" as const }, held: false, discharged: false },
+    // RUFU-1232's discharge answers this one, so the row is written and only the `ready` phase is refused.
+    { label: "an episode whose only proof is an unattributed aggregate receipt", options: { delivery: "none" as const, seedReceipt: "legacy-aggregate" as const }, held: false, discharged: true },
+  ])("never retires ahead of its release face: $label", async ({ options, held, discharged }) => {
     const { holder, waiter, episodeId } = await seed(options);
     const before = await readEpisode(waiter.id, episodeId);
 
@@ -262,11 +283,18 @@ pgDescribe("a released file-scope wait retires its durable obligation (RUFU-1132
 
     const after = await readEpisode(waiter.id, episodeId);
     // Retirement is never authority to release, so an unreleased card never gains a retired obligation either.
-    expect(after?.phase).toBe(before?.phase);
     expect(after?.phase).not.toBe("ready");
-    // The row survives unchanged: a refusal is a withheld repair, never a deletion or a cancellation.
-    expect(after?.revision).toBe(before?.revision);
-    expect(after?.phase).not.toBe("cancelled");
+    if (discharged) {
+      const observation = (after?.observation ?? {}) as { releaseReason?: string; dischargedAt?: string };
+      expect(after?.phase).toBe("cancelled");
+      expect(observation.releaseReason).toBe("complete");
+      expect(observation.dischargedAt).toBeTruthy();
+    } else {
+      expect(after?.phase).toBe(before?.phase);
+      // The row survives unchanged: a refusal is a withheld repair, never a deletion or a cancellation.
+      expect(after?.revision).toBe(before?.revision);
+      expect(after?.phase).not.toBe("cancelled");
+    }
     expect(await episodeRowCount(waiter.id, holder.id)).toBe(1);
     expect((await readVictim(waiter.id)).overlapBlockedBy).toBe(held ? holder.id : null);
   });

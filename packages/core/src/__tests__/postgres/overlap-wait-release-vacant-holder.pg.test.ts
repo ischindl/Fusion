@@ -69,16 +69,35 @@ pgDescribe("the vacant holder release face is wired to liveness and lane vocabul
     return { holder, waiter };
   }
 
+  /*
+  FNXC:OverlapWaitRelease 2026-12-02-08:22 (RUFU-1133 — the face's own wiring test now actually runs):
+  `rowToTask` hydrates a NULL column to `undefined`, not `null` (`packages/core/src/task-store/serialization.ts`, the
+  `row.x || undefined` contract on `status` and `overlapBlockedBy`), so asserting the raw row against
+  `{ overlapBlockedBy: null, status: null }` compares an absent key to a present one and fails on a card the pass
+  genuinely released — `outcome.clearedBlockerIds` already proved the release on the line above it. The assertion is
+  therefore normalized exactly the way every sibling suite in this family reads a victim (`?? null`), which states the
+  intent the fixture always had: the marker and the queue gate are GONE.
+
+  Why it shipped broken: the file is a `pgDescribe`, and the lane SKIPS (exit 0) on a host whose PostgreSQL target
+  refuses the handshake (RUFU-601/RUFU-1041), so this assertion had never been evaluated. Aimed at a usable server it
+  now reports 3/3.
+  */
   const HELD = (holderId: string) => ({ overlapBlockedBy: holderId, status: "queued" });
   const RELEASED = { overlapBlockedBy: null, status: null };
 
+  /** Marker and queue gate read through the hydration contract: a cleared column arrives as `undefined`. */
+  async function readWaiter(taskId: string) {
+    const task = await h.store().getTask(taskId);
+    return { overlapBlockedBy: task.overlapBlockedBy ?? null, status: task.status ?? null };
+  }
+
   it("releases the waiter when the holder owns no checkout, no delivery and no graph work", async () => {
     const { holder, waiter } = await seed();
-    expect(await h.store().getTask(waiter.id)).toMatchObject(HELD(holder.id));
+    expect(await readWaiter(waiter.id)).toMatchObject(HELD(holder.id));
 
     const outcome = await h.store().reconcileTaskOverlapWaits(waiter.id);
     expect(outcome.clearedBlockerIds).toContain(holder.id);
-    expect(await h.store().getTask(waiter.id)).toMatchObject(RELEASED);
+    expect(await readWaiter(waiter.id)).toMatchObject(RELEASED);
 
     // The release must be attributable to the new face, not to an accidental `delivered` match.
     const [row] = await h.layer().db.execute(sql`
@@ -92,13 +111,13 @@ pgDescribe("the vacant holder release face is wired to liveness and lane vocabul
     const { holder, waiter } = await seed({ liveWorkItem: true });
 
     expect(await h.store().reconcileTaskOverlapWaits(waiter.id)).toMatchObject({ clearedBlockerIds: [] });
-    expect(await h.store().getTask(waiter.id)).toMatchObject(HELD(holder.id));
+    expect(await readWaiter(waiter.id)).toMatchObject(HELD(holder.id));
   });
 
   it("refuses while the holder retains a checkout pointer", async () => {
     const { holder, waiter } = await seed({ worktree: "/tmp/fusion-vacant-holder-checkout" });
 
     expect(await h.store().reconcileTaskOverlapWaits(waiter.id)).toMatchObject({ clearedBlockerIds: [] });
-    expect(await h.store().getTask(waiter.id)).toMatchObject(HELD(holder.id));
+    expect(await readWaiter(waiter.id)).toMatchObject(HELD(holder.id));
   });
 });

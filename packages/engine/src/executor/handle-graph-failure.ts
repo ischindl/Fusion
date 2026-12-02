@@ -48,6 +48,7 @@ import { pinnedWorktreePathForTask } from "../worktree/worktree-pinning.js";
 import { executorLog } from "../logger.js";
 import { generateSyntheticRunId, type EngineRunContext } from "../util/run-audit.js";
 import { emitBoundedRunAudit } from "./emit-bounded-run-audit.js";
+import { logOverlapWaitExhaustion } from "./overlap-wait-exhaustion-notice.js";
 import { captureMergeContentDescriptor } from "../merge/merge-content-capture.js";
 import {
   rerouteUnrunPreMergeGateToReview,
@@ -665,10 +666,22 @@ export async function handleGraphFailure(
           }, TRANSIENT_GRAPH_RESUME_RETRY_BACKOFF_MS);
           handle.unref?.();
         } else {
-          await deps.store.logEntry(
+          /*
+          FNXC:OverlapWaitAttribution 2026-12-02-09:35 (RUFU-1133):
+          Exhaustion used to publish ONE fixed sentence, so a card whose wait was already SPENT kept claiming it
+          was OWED - the census behind this arm is 107 such cards. The three dispositions (spent / conjunct-unmet
+          / nothing-provable), the sentences, and why both writes ride `logDiagnosticOnce` live in
+          `overlap-wait-exhaustion-notice.ts`. What stays here is the arm's own contract, and it is the reason the
+          helper may write nothing but a notice: exhaustion deliberately writes NOTHING else - no status, no
+          error, no counter, and no release from the dispatch path. The wake path is event-driven
+          (`releaseFileScopeWaitingContinuations` on the holder's committed release, plus
+          `reconcileReleasedOverlapWaits`), and a release authored from inside a failed graph run would be a
+          second release authority.
+          */
+          await logOverlapWaitExhaustion(
+            { store: deps.store, logWarn: (message) => executorLog.warn(message) },
             task.id,
-            "File-scope overlap wait is still unsatisfied — in-place retry budget exhausted; the card stays held until its predecessor releases",
-            undefined,
+            current.overlapBlockedBy ?? null,
             deps.getRunContextFor(task.id),
           );
         }

@@ -12,6 +12,7 @@ import {
 } from "@fusion/core";
 import { createLogger } from "../logger.js";
 import { emitBoundedRunAudit } from "../util/emit-bounded-run-audit.js";
+import { diagnosticSignature, logDiagnosticOnce } from "../util/durable-diagnostic-log.js";
 
 const log = createLogger("self-healing");
 
@@ -95,15 +96,33 @@ export async function reconcileReleasedOverlapWaits(
     // caught the sweep never returning). The source is additive, so giving up costs one candidate next pass;
     // waiting forever costs the whole sweep.
     let readTimer: ReturnType<typeof setTimeout> | undefined;
+    /*
+    FNXC:OverlapWaitWithheld 2026-12-02-04:20 (RUFU-1133):
+    The bound was honest about its cost and silent about its occurrence: both losing arms resolved `[]`, so a
+    pass that lost the fourth candidate source looked, from every durable surface, exactly like a board with no
+    episode-backed waiters. That is the reporting half of this card's class — a wait withheld with no named
+    reason — and the bound is NOT to be widened for it (RUFU-1028's asymmetry still holds: one dropped candidate
+    is cheaper than every release in the pass). What changed is only that each losing arm now says which arm lost,
+    in the log the engine operator reads, with the number of cards that can be invisible this pass left OUT
+    because the pass never saw their ids — inventing a count here would be the false measurement RUFU-882
+    refuses elsewhere in this family.
+    */
+    let timedOut = false;
+    let readRefused = false;
     try {
-      const attempt = Promise.resolve(store.listPendingOverlapWaitTaskIds()).then((ids) =>
-        Array.isArray(ids) ? ids : ([] as string[]),
-      );
+      const attempt = Promise.resolve(store.listPendingOverlapWaitTaskIds())
+        .then((ids) => (Array.isArray(ids) ? ids : [] as string[]))
+        .catch(() => { readRefused = true; return [] as string[]; });
       const bound = new Promise<string[]>((resolve) => {
-        readTimer = setTimeout(() => resolve([]), PENDING_EPISODE_READ_BOUND_MS);
+        readTimer = setTimeout(() => { timedOut = true; resolve([]); }, PENDING_EPISODE_READ_BOUND_MS);
         readTimer.unref?.();
       });
-      pendingEpisodeTaskIds = new Set(await Promise.race([attempt.catch(() => [] as string[]), bound]));
+      pendingEpisodeTaskIds = new Set(await Promise.race([attempt, bound]));
+      if (timedOut) {
+        log.warn(`Overlap release: episode source exceeded ${PENDING_EPISODE_READ_BOUND_MS}ms; episode-only candidates are deferred to the next pass (marker/error candidates are unaffected)`);
+      } else if (readRefused) {
+        log.warn("Overlap release: episode source refused the read; episode-only candidates are deferred to the next pass (marker/error candidates are unaffected)");
+      }
     } finally {
       if (readTimer) clearTimeout(readTimer);
     }
@@ -190,7 +209,24 @@ export async function reconcileReleasedOverlapWaits(
       });
       if (result.clearedBlockerIds.length) await onReleased?.(result.clearedBlockerIds.map((blockerId) => ({ taskId: task.id, blockerId })));
     } catch (error) {
-      log.warn(`Overlap recovery deferred for ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+      const reason = error instanceof Error ? error.message : String(error);
+      log.warn(`Overlap recovery deferred for ${task.id}: ${reason}`);
+      /*
+      FNXC:OverlapWaitWithheld 2026-12-02-04:20 (RUFU-1133):
+      A card whose reconciliation threw used to disappear into the engine log: `log.warn` is not a board surface,
+      so the operator saw a card that never moved and a History that never said why — the withheld-release shape
+      this card is named for, in its per-card form. The line is deduped per (card, refusal) by the shared durable
+      seam, so a card that throws on every maintenance pass announces once per window rather than once per pass
+      (RUFU-643: an appending `logEntry` also bumps `updated_at`, which keeps the idle and quiescence clocks open
+      on a card whose only activity is announcing that it is stuck). It writes no column, no status and no pause,
+      and it releases nothing: naming a deferral is not authority to repair it.
+      */
+      await logDiagnosticOnce(store, task.id, {
+        action: `Overlap recovery deferred — the healing pass could not reconcile this card (attempted again next pass)`,
+        outcome: reason.slice(0, 300),
+        dedupeKey: `overlap-wait-recovery-deferred:${diagnosticSignature(reason)}`,
+        onWarn: (message) => log.warn(`Overlap deferral notice unwritable for ${task.id}: ${message}`),
+      });
     }
   }
   return count;
