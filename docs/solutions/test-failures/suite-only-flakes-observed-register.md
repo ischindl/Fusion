@@ -428,6 +428,24 @@ FN-9125 established that former entry 3 was not PostgreSQL-suite-adjacent: `plug
 - **Evidence:** local `/tmp/kb-bin-after.log` (failure), `/tmp/kb-bin-after2.log` (diagnostic re-run: 76/76 passed in 10.03s). These logs are ephemeral, not CI artifacts.
 - **Investigation:** This is the first generic-command invocation, which dynamically loads the command barrel and its transitive graph. Cold transformation overhead is suspected, not proven; collect import/CPU timing if it recurs. No timeout, retry configuration, assertion, or exclusion changed. The entrypoint-reuse refactor removes repeated module loading, not the initial command graph import.
 
+<!--
+FNXC:CliColdImportTimeout 2026-12-03-00:34 (RUFU-595):
+Recurrence of the SAME mechanism at a second CLI file, recorded here rather than as a new entry because this
+record already names the mechanism and asked for timing data "if it recurs". It also carries a pre-existence
+proof, which is what makes it evidence for the next reader instead of an accusation against RUFU-595: the card
+added ~150 lines to `commands/project.ts` and then watched this case go red, which is exactly the situation
+where confidence is worthless and a revert experiment is cheap.
+-->
+
+- **Recurrence (2026-12-03, RUFU-595, first sighting of THIS identity):**
+  - **File:** `packages/cli/src/commands/__tests__/project.test.ts`
+  - **Exact test:** `project commands > exports all project command functions`
+  - **Observed tree/SHA:** RUFU-595 worktree at `d73cbf721da384c6f84937c9745d6319bd776b69`.
+  - **Reproduction:** `pnpm --filter @runfusion/fusion exec vitest run src/commands/__tests__/project.test.ts -t "exports all project command functions" --silent=passed-only --reporter=dot` → red 3 of 3 solo invocations (`Test timed out in 5000ms`), and red 1/36 in the unfiltered whole-file run. Same command with `--testTimeout=30000` → 36/36 green, the case measured at **4,896 ms** against the 5,000 ms budget (run duration 5.46 s, aggregate transform 3.64 s).
+  - **Pre-existence proof:** with `packages/cli/src/commands/project.ts` restored to its pre-RUFU-595 parent (`git checkout 660e14218a^ -- …`) in the same checkout, the identical case timed out at **5,007 ms**. The card's change is not the cause; the import cost was already ~4.9 s and the card's ~150 lines moved it inside the noise band of a loaded host (observed under `CPUQuota=1200%`, `weight=10`, load average ≈ 10 on 24 cores).
+  - **Disposition:** recorded, not quarantined — the file holds 35 other passing cases and quarantine is file-level. No timeout widened, no retry added, no assertion relaxed, no `.skip` added. This card did edit `project.test.ts` elsewhere, but not this case: its hunks in that file land at `:24`, `:76`, `:130`, `:255`, `:263`, `:348` and `:356`, while the failing case sits at `:178` with its body and its dynamic import unedited (zero matching lines in the card's diff of the file). A second sighting of THIS identity is an ordinary file-level quarantine.
+  - **What a fix would look like:** this is the same cold-transform cost the record above suspects; both sightings are the FIRST generic command module an isolated CLI test file imports, so any repair belongs at the shared seam (warm the command graph in a setup file, or split the module the test imports) rather than in either test file.
+
 ## Merge-gate eviction records
 
 ### 6. Sync workflow IR default canary setup hook

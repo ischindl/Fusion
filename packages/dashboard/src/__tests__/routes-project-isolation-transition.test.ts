@@ -1,6 +1,6 @@
 // @vitest-environment node
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import express from "express";
 import { createApiRoutes } from "../routes.js";
 import { request } from "../test-request.js";
@@ -22,6 +22,13 @@ const central = {
   updateProject: vi.fn(),
   unassignProjectFromNode: vi.fn(),
   assignProjectToNode: vi.fn(),
+  /*
+  FNXC:IsolationHonesty 2026-12-03-00:34 (RUFU-595) — code-review P1:
+  The 503 body now picks its sentence from the same gate the boot paths use, whose registry input is
+  `listNodes()`. Answering it here keeps the refusal's stated reason the honest `single-node-local-only` of a
+  local install instead of "the registry could not be read", and lets the capable-host case state a capable host.
+  */
+  listNodes: vi.fn(),
 };
 
 function createStore(): TaskStore {
@@ -58,11 +65,35 @@ function createApp(options?: Parameters<typeof createApiRoutes>[1]) {
   return app;
 }
 
+/** The operator-facing sentence carried by a refusal body, when the route states one. */
+async function message(res: { body: unknown }): Promise<string> {
+  return (res.body as { details?: { message?: string } })?.details?.message ?? "";
+}
+
+/*
+  The ambient HybridExecutor override the gate reads before it looks at any node. Captured once so the suite can
+  pin it and hand it back — see the beforeEach note.
+*/
+const priorHybridExecutorEnv = process.env.FUSION_HYBRID_EXECUTOR;
+
 describe("project isolation transition route", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     central.getProject.mockResolvedValue(project);
     central.updateProject.mockImplementation(async (_id: string, updates: Record<string, unknown>) => ({ ...project, ...updates }));
+    /*
+    FNXC:IsolationHonesty 2026-12-03-00:34 (RUFU-595) — code-review P1:
+    The refusal sentence is now chosen by the same predicate the boot paths use, and that predicate reads
+    `FUSION_HYBRID_EXECUTOR` before it reads any node. Both inputs are pinned here so a verdict in this file is
+    a fact about the route and never a side effect of the machine running it.
+    */
+    delete process.env.FUSION_HYBRID_EXECUTOR;
+    central.listNodes.mockResolvedValue([]);
+  });
+
+  afterAll(() => {
+    if (priorHybridExecutorEnv === undefined) delete process.env.FUSION_HYBRID_EXECUTOR;
+    else process.env.FUSION_HYBRID_EXECUTOR = priorHybridExecutorEnv;
   });
 
   it("uses hybrid executor transition path when available", async () => {
@@ -80,12 +111,9 @@ describe("project isolation transition route", () => {
   });
 
   it("returns 503 with clear remediation when no hybrid executor is configured (local-only)", async () => {
-    // Previously this route silently set transitionDeferred=true and persisted
-    // the new isolationMode without performing the live runtime transition —
-    // confusing UX and active-task safety check was bypassed. The new
-    // behavior throws 503 immediately so the user gets actionable guidance
-    // (restart the dashboard or force-enable HybridExecutor) and the stored
-    // isolationMode stays consistent with the live runtime.
+    // Before that guard, this route set transitionDeferred=true and persisted the new isolationMode without
+    // performing the live runtime transition, and the active-task safety check was bypassed. It now throws
+    // 503 immediately, so the stored isolationMode stays consistent with the live runtime.
     const res = await request(
       createApp(),
       "PATCH",
@@ -95,6 +123,72 @@ describe("project isolation transition route", () => {
     );
     expect(res.status).toBe(503);
     expect((res.body as { error?: string }).error).toBe("isolation_transition_unavailable");
+  });
+
+  /*
+  FNXC:IsolationHonesty 2026-12-02-19:44 (RUFU-595):
+  The body of this refusal used to end "Restart the dashboard to apply the new isolation mode". That guidance is
+  false on this host and was measured false: with the column set to child-process, a restart, and `ps --ppid`
+  on the daemon, no worker process appeared and no log line was written, because `ProjectEngineManager` never
+  consults `isolationMode`. The code, the status, and the other two codes below stay byte-identical so one cause
+  keeps one vocabulary; only the false promise is removed, and the two facts that are true in its place are
+  asserted so the sentence cannot quietly grow the promise back.
+  */
+  it("names the real remedy in the 503 body and makes no restart promise", async () => {
+    const res = await request(
+      createApp(),
+      "PATCH",
+      "/api/projects/proj_1",
+      JSON.stringify({ isolationMode: "child-process" }),
+      { "content-type": "application/json" },
+    );
+
+    const body = await message(res);
+    expect(body).not.toContain("Restart the dashboard");
+    expect(body.toLowerCase()).not.toContain("restart the dashboard");
+    // What is true: the requested mode, the mode that actually runs, and the one remedy that exists.
+    expect(body).toContain("child-process");
+    expect(body).toContain('runs "in-process" instead');
+    expect(body).toContain("FUSION_HYBRID_EXECUTOR=1");
+    // And the mode is not stored, which the refusal has always meant but never said.
+    expect(body).toContain("not persisted");
+    expect(central.updateProject).not.toHaveBeenCalledWith("proj_1", expect.objectContaining({ isolationMode: "child-process" }));
+    // The refusal is diagnosable: the gate's own token says which host condition produced it.
+    expect((res.body as { details?: { gateReason?: string } }).details?.gateReason).toBe("single-node-local-only");
+  });
+
+  /*
+  FNXC:IsolationHonesty 2026-12-03-00:34 (RUFU-595) — code-review P1:
+  The same 503, from the other host. `fn serve` and `fn daemon` build a live `HybridExecutor` and never hand it
+  to `createServer`, so this branch is reached on a host where a child-process runtime genuinely runs — and the
+  shared sentence there asserted the opposite. The outcome is deliberately unchanged (still refused, still not
+  persisted, still one code), because a transition this process holds no handle for cannot be safety-checked;
+  what changes is that the sentence now describes the process's own missing handle instead of denying a
+  capability the process itself just proved.
+  */
+  it("names the missing executor handle, not an incapable host, when the gate reports capability", async () => {
+    central.listNodes.mockResolvedValue([{ id: "node_remote", type: "remote" }]);
+
+    const res = await request(
+      createApp(),
+      "PATCH",
+      "/api/projects/proj_1",
+      JSON.stringify({ isolationMode: "child-process" }),
+      { "content-type": "application/json" },
+    );
+
+    expect(res.status).toBe(503);
+    expect((res.body as { error?: string }).error).toBe("isolation_transition_unavailable");
+    expect((res.body as { details?: { gateReason?: string } }).details?.gateReason).toBe("multi-node");
+
+    const body = await message(res);
+    // The false claim is the one that cannot appear on a host whose executor is live.
+    expect(body).not.toContain("this host cannot run a child-process runtime");
+    expect(body.toLowerCase()).not.toContain("restart the dashboard");
+    // What is true here: no handle, so no restart and no active-task check, and nothing written.
+    expect(body).toContain("no handle");
+    expect(body).toContain("was not persisted");
+    expect(central.updateProject).not.toHaveBeenCalledWith("proj_1", expect.objectContaining({ isolationMode: "child-process" }));
   });
 
   it("returns 409 on active_tasks without force and succeeds with force", async () => {

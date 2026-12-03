@@ -1332,6 +1332,37 @@ like other taskless rows; its volume is bounded by how often a proven-stale owne
 because staleness ends at the next rebuild the population is self-limiting. If it ever needs pruning,
 the `storeOpenAuditEvents` branch in `pruneOperationalLogsAsync` is the shape to copy.
 
+## The isolation-mode refusal a boot used to swallow (RUFU-595)
+
+`project:isolation-mode-refused` records one engine start of a project stored as `child-process` on a host that
+the engine then measures as unable to run it. `central.projects.isolation_mode` accepts the value on every
+surface — the dashboard POST, the dashboard PATCH, `fn project add --isolation`, a direct `UPDATE` — but a
+`ChildProcessRuntime` is constructed only inside `HybridExecutor`, so measured on production the whole
+four-surface handshake produced **nothing**: a mode flip, a restart, no worker process, no log line, no error.
+The row plus its paired `runtimeLog.warn` is the evidence that replaced that silence, and it is deliberately
+outside the curated delivery-pipeline catalogue (it is a boot-time host-capability advisory, not a stage
+verdict), which is why it appears here as prose and has no table row — `run-audit-catalogue.test.ts` locks that
+table table-for-table.
+
+**The host condition is asked, not assumed.** The stored mode records what an operator requested, which is not
+evidence about the running process, so the start calls `shouldUseHybridExecutor()` — the same predicate
+`serve.ts`, `daemon.ts` and `dashboard.ts` consult before constructing an executor — and emits nothing when that
+predicate reports `enabled`, because on such a host `ProjectManager.addRuntime()` is building exactly that
+project's `ChildProcessRuntime` while the sentence would be spoken. A row that could be false would be worse than
+no row: this event is the class's only queryable evidence, and a false write makes "not applied"
+indistinguishable from "applied". A probe that rejects, throws, or never settles resolves to `enabled: false`
+under `ISOLATION_CAPABILITY_PROBE_TIMEOUT_MS` — the direction the gate's own `central-unavailable` arm already
+takes — so an unanswered question costs a conservative row rather than a return to silence. Metadata is
+`{ projectId, projectName, requestedIsolationMode: "child-process", effectiveIsolationMode: "in-process", reason:
+"host-cannot-honor-child-process" }`: ids and fixed enums only, never the gate's reason token, paths, or error
+text. `in-process`, `null`, absent, and unrecognized modes emit nothing at all, and a reconciliation tick that
+reuses a cached engine emits nothing — only an actual start counts. Emission is the FN-9175 bounded seam, so
+telemetry can neither gate a boot nor duplicate a start, and the row is taskless, collecting through retention
+only like the other boot advisories above. The HTTP siblings that share its sentence are not run-audit rows at
+all: they answer `503` with the gate's own reason token as `gateReason`, so a refusal states which condition
+produced it. Shape is pinned by `packages/engine/src/__tests__/project-engine-manager.test.ts` and the two
+`packages/dashboard/src/__tests__/routes-project-*-isolation*.test.ts` suites.
+
 ## The sink drain: how a best-effort row is queued, counted, and spilled (RUFU-453)
 
 Measured 2026-09-30 21:35Z on production: 1332 `[run-audit] timed out recording` lines in the last 20 MB of the

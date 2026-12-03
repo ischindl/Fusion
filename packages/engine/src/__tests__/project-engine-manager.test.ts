@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
 
 // Stub out the per-machine singleton lock so tests with fake working dirs
 // (e.g. /mapped/...) don't try to mkdir or bind real sockets.
@@ -24,7 +24,16 @@ vi.mock("../project-engine.js", () => {
         beginDrain: vi.fn(),
         stop: vi.fn().mockResolvedValue(undefined),
         shutdownRemoteTunnelForProcessExit: vi.fn().mockResolvedValue(undefined),
-        getTaskStore: vi.fn().mockReturnValue({ projectId: config.projectId }),
+        getTaskStore: vi.fn().mockReturnValue({
+          projectId: config.projectId,
+          /*
+          FNXC:IsolationHonesty 2026-12-02-19:44 (RUFU-595):
+          The boot advisory writes a run-audit row against the engine's own store, so the shared double has
+          to be a sink a test can count. It deliberately omits recordRunAuditEventBuffered, which is what
+          routes emitBoundedRunAudit down the direct-write lane instead of the drain writer.
+          */
+          recordRunAuditEvent: vi.fn().mockResolvedValue(undefined),
+        }),
         getHeartbeatMonitor: vi.fn().mockReturnValue(undefined),
         getHeartbeatTriggerScheduler: vi.fn().mockReturnValue(undefined),
         getAutomationStore: vi.fn().mockReturnValue(undefined),
@@ -63,6 +72,7 @@ import {
   DEFAULT_ENGINE_START_TIMEOUT_MS,
   MIN_ENGINE_START_TIMEOUT_MS,
   resolveEngineStartTimeoutMs,
+  resolveIsolationHostCapability,
   warmUpProjectEngine,
 } from "../project-engine-manager.js";
 import { ProjectEngine } from "../project-engine.js";
@@ -90,6 +100,15 @@ function createMockCentralCore(projects: RegisteredProject[]): CentralCore {
     updateProjectHealth: vi.fn().mockResolvedValue(undefined),
     stopDiscovery: vi.fn(),
     markLocalNodeOffline: vi.fn().mockResolvedValue(undefined),
+    /*
+    FNXC:IsolationHonesty 2026-12-03-00:34 (RUFU-595) — code-review P0:
+    The isolation refusal now asks the real `shouldUseHybridExecutor` gate whether this process could run a
+    child-process runtime, and that gate reads the node registry. A local-only registry is the honest default
+    here (no remote node), which is what makes the refusal cases refuse for the reason a local install actually
+    has — `single-node-local-only` — rather than for a missing method. A test that means "a capable host"
+    overrides this with a remote node.
+    */
+    listNodes: vi.fn().mockResolvedValue([]),
     resolveLocalProjectWorkingDirectory: vi
       .fn()
       .mockImplementation((projectId: string) => Promise.resolve(`/mapped/${projectId}`)),
@@ -1696,5 +1715,365 @@ describe("ProjectEngineManager capacity probe attribution", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+
+});
+
+/*
+FNXC:IsolationHonesty 2026-12-02-19:44 (RUFU-595):
+The reported symptom: `UPDATE central.projects.isolation_mode = 'child-process'` plus a restart produced no
+worker process, no log line, and no error, because only `ProjectEngineManager`'s sibling `ProjectManager.addRuntime()`
+builds a `ChildProcessRuntime`, and that path is refused on a local-only single-node install
+(`hybrid-executor-gate.ts`: `single-node-local-only`). These cases are the automated equivalent of that field
+test: mocked `ProjectEngine`, no real spawn, no real Postgres.
+
+Self-contained on purpose. It installs its own `ProjectEngine` double and its own `CentralCore` double rather
+than inheriting a sibling suite's fixture, and it is deliberately the LAST describe in this file because
+`useEngineDouble` replaces the module-level implementation for everything that follows it.
+
+FNXC:IsolationHonesty 2026-12-03-00:34 (RUFU-595) — code-review P0:
+Every case here is a claim about a HOST, and the host's one ambient input is `FUSION_HYBRID_EXECUTOR`, which the
+gate reads from `process.env`. The suite pins it to unset so a developer shell or a CI unit file that sets it
+cannot flip these verdicts — a test that passes only on machines whose environment happens to be plain is the
+same species of false green this card is about.
+*/
+describe("ProjectEngineManager child-process isolation refusal", () => {
+  const priorHybridExecutorEnv = process.env.FUSION_HYBRID_EXECUTOR;
+
+  beforeEach(() => {
+    delete process.env.FUSION_HYBRID_EXECUTOR;
+  });
+
+  afterAll(() => {
+    if (priorHybridExecutorEnv === undefined) delete process.env.FUSION_HYBRID_EXECUTOR;
+    else process.env.FUSION_HYBRID_EXECUTOR = priorHybridExecutorEnv;
+  });
+
+  /** A project row stored as `child-process`, the mode this host cannot honor. */
+  function childProcessProject(id = "proj_child", name = "Child Project"): RegisteredProject {
+    return {
+      ...makeProject(id, name, "/tmp/child"),
+      isolationMode: "child-process",
+    } as RegisteredProject;
+  }
+
+  /**
+   * Replace the engine double so its store exposes a countable audit sink. A `function`, not an arrow:
+   * `createAndStart` constructs the engine with `new`, and an arrow has no `[[Construct]]`.
+   */
+  function useEngineDouble(auditSink?: (input: unknown) => unknown): ReturnType<typeof vi.fn> {
+    const sink = vi.fn((input: unknown) => (auditSink ? auditSink(input) : Promise.resolve()));
+    (ProjectEngine as unknown as ReturnType<typeof vi.fn>).mockImplementation(function (config: any) {
+      return {
+        start: vi.fn().mockResolvedValue(undefined),
+        beginDrain: vi.fn(),
+        stop: vi.fn().mockResolvedValue(undefined),
+        shutdownRemoteTunnelForProcessExit: vi.fn().mockResolvedValue(undefined),
+        getTaskStore: vi.fn().mockReturnValue({ projectId: config.projectId, recordRunAuditEvent: sink }),
+        getHeartbeatMonitor: vi.fn().mockReturnValue(undefined),
+        getHeartbeatTriggerScheduler: vi.fn().mockReturnValue(undefined),
+        getAutomationStore: vi.fn().mockReturnValue(undefined),
+        getRuntime: vi.fn().mockReturnValue({
+          getMissionAutopilot: vi.fn().mockReturnValue(undefined),
+          getMissionExecutionLoop: vi.fn().mockReturnValue(undefined),
+        }),
+        getWorkingDirectory: vi.fn().mockReturnValue(config.workingDirectory),
+        onMerge: vi.fn().mockResolvedValue(undefined),
+        _config: config,
+      };
+    });
+    return sink;
+  }
+
+  /** The refusal rows the start wrote, read back from the sink the double handed the manager. */
+  function refusalRows(sink: ReturnType<typeof vi.fn>): Array<Record<string, unknown>> {
+    return sink.mock.calls
+      .map((call: unknown[]) => call[0] as Record<string, unknown>)
+      .filter((event) => event?.mutationType === "project:isolation-mode-refused");
+  }
+
+/** The refusal sentence among the captured warnings; the audit seam logs its own failures too. */
+  function refusalWarnings(warn: { mock: { calls: unknown[][] } }): string[] {
+    return warn.mock.calls
+      .map((call) => String(call[0]))
+      .filter((line) => line.includes("was not applied"));
+  }
+
+  /** A CentralCore double whose only project is the one under test. */
+  function coreHolding(project: RegisteredProject): CentralCore {
+    const core = createMockCentralCore([project]);
+    (core.getProject as ReturnType<typeof vi.fn>).mockImplementation(async () => project);
+    return core;
+  }
+
+  it("warns once and records exactly one refusal row per start", async () => {
+    const sink = useEngineDouble();
+    const warn = vi.spyOn(runtimeLog, "warn").mockImplementation(() => undefined);
+    try {
+      const manager = new ProjectEngineManager(coreHolding(childProcessProject()));
+      await manager.ensureEngine("proj_child");
+
+      // The log line names the project, both modes, and the one remedy the gate's own comment states.
+      expect(warn).toHaveBeenCalledTimes(1);
+      const sentence = warn.mock.calls[0]![0] as string;
+      expect(sentence).toContain("Child Project");
+      expect(sentence).toContain("child-process");
+      expect(sentence).toContain('runs "in-process" instead');
+      expect(sentence).toContain("FUSION_HYBRID_EXECUTOR=1");
+
+      const rows = refusalRows(sink);
+      expect(rows).toHaveLength(1);
+      // `target` is a NOT NULL column: an omitted one is a failed insert, not a silent no-op.
+      expect(rows[0]!.target).toBe("proj_child");
+      expect(rows[0]!.domain).toBe("database");
+      expect(rows[0]!.metadata).toEqual({
+        projectId: "proj_child",
+        projectName: "Child Project",
+        requestedIsolationMode: "child-process",
+        effectiveIsolationMode: "in-process",
+        reason: "host-cannot-honor-child-process",
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("emits no log line and no row for an in-process project", async () => {
+    /*
+    The zero-noise control, and the reason this cannot become a new boot-time noise source: production
+    carries 24 in-process projects, and each start would otherwise print a warning and write a row about a
+    mode nobody asked for.
+    */
+    const sink = useEngineDouble();
+    const warn = vi.spyOn(runtimeLog, "warn").mockImplementation(() => undefined);
+    try {
+      const manager = new ProjectEngineManager(coreHolding(makeProject("proj_plain", "Plain", "/tmp/plain")));
+      await manager.ensureEngine("proj_plain");
+
+      expect(warn).not.toHaveBeenCalled();
+      expect(refusalRows(sink)).toHaveLength(0);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it.each([
+    ["undefined", undefined],
+    ["null", null],
+  ])("emits nothing when the stored mode is %s", async (_label, stored) => {
+    /*
+    A missing mode is coerced to in-process by `buildRuntimeConfig`'s nullish fallback, so refusing it would
+    report a mode no operator ever stored. The coercion is asserted too, which keeps this silence provably
+    about a normalized value rather than about a refusal that failed to fire.
+    */
+    const coerced = {
+      ...makeProject("proj_coerced", "Coerced", "/tmp/coerced"),
+      isolationMode: stored as RegisteredProject["isolationMode"],
+    } as RegisteredProject;
+    const sink = useEngineDouble();
+    const warn = vi.spyOn(runtimeLog, "warn").mockImplementation(() => undefined);
+    try {
+      const manager = new ProjectEngineManager(coreHolding(coerced));
+      await manager.ensureEngine("proj_coerced");
+
+      expect(ProjectEngine).toHaveBeenLastCalledWith(
+        expect.objectContaining({ isolationMode: "in-process" }),
+        expect.anything(),
+        expect.anything(),
+      );
+      expect(warn).not.toHaveBeenCalled();
+      expect(refusalRows(sink)).toHaveLength(0);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("emits no refusal noise for a stored string outside the mode vocabulary", async () => {
+    /*
+      Measured against the tree, which narrowed the plan's premise: the fallback in `buildRuntimeConfig` is
+      `?? "in-process"`, so it covers NULL and undefined only. A stored value the column should not hold (the
+      column has no CHECK constraint) therefore passes through to `runtimeConfig` unchanged — pre-existing
+      behavior this card deliberately does not change. What is in scope is that it must not be refused: only
+      the mode that genuinely needs an unbuiltable runtime earns a line and a row.
+    */
+    const unrecognised = {
+      ...makeProject("proj_weird", "Weird", "/tmp/weird"),
+      isolationMode: "weird-mode" as RegisteredProject["isolationMode"],
+    } as RegisteredProject;
+    const sink = useEngineDouble();
+    const warn = vi.spyOn(runtimeLog, "warn").mockImplementation(() => undefined);
+    try {
+      const manager = new ProjectEngineManager(coreHolding(unrecognised));
+      await manager.ensureEngine("proj_weird");
+
+      expect(warn).not.toHaveBeenCalled();
+      expect(refusalRows(sink)).toHaveLength(0);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("starts the engine even when the audit sink throws", async () => {
+    /*
+    Telemetry must never gate a boot: the row is FIRED with `void` and never awaited before the start, and the
+    bounded seam absorbs a throwing sink. The engine still publishes, and the refusal still reaches the
+    operator through the surface that cannot fail: the log. The seam adds its own `[run-audit] failed to
+    record` line beside it, so the refusal is counted by its sentence rather than by the warn call total.
+    */
+    const sink = useEngineDouble(() => {
+      throw new Error("audit store unreachable");
+    });
+    const warn = vi.spyOn(runtimeLog, "warn").mockImplementation(() => undefined);
+    try {
+      const manager = new ProjectEngineManager(coreHolding(childProcessProject()));
+      await expect(manager.ensureEngine("proj_child")).resolves.toBeDefined();
+      expect(manager.getEngine("proj_child")).toBeDefined();
+      expect(sink).toHaveBeenCalledTimes(1);
+      expect(refusalWarnings(warn)).toHaveLength(1);
+      // The sink failure is reported too — silence here would hide a broken audit store behind a healthy boot.
+      expect(warn.mock.calls.map((call) => String(call[0])).some((line) => line.includes("[run-audit]"))).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("refuses once per start and never per lazy re-access", async () => {
+    /*
+    The anti-spam bound the manager already applies to its first-detection warning. The refusal sits in
+    `createAndStart`, which a repeat `ensureEngine` (a cache hit) and `onProjectAccessed` on a live engine both
+    bypass, so a 30 s reconciliation pass can never turn one truth into one line per tick.
+    */
+    const child = childProcessProject();
+    const core = coreHolding(child);
+    (core.listProjects as ReturnType<typeof vi.fn>).mockResolvedValue([child]);
+    const sink = useEngineDouble();
+    const warn = vi.spyOn(runtimeLog, "warn").mockImplementation(() => undefined);
+    try {
+      const manager = new ProjectEngineManager(core);
+      await manager.ensureEngine("proj_child");
+      manager.onProjectAccessed("proj_child");
+      await manager.ensureEngine("proj_child");
+
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(refusalRows(sink)).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  /*
+  FNXC:IsolationHonesty 2026-12-03-00:34 (RUFU-595) — code-review P0:
+  The control the first cut was missing, and the reason it was missing was that the report keyed on the STORED
+  mode alone. A project stored as `child-process` on a host whose gate reports the executor enabled gets a real
+  `ChildProcessRuntime` from `ProjectManager.addRuntime()` for that same project, so the warn and the row would
+  both be false there — and the row is the one queryable evidence this card introduces, which a false write
+  renders unable to distinguish "not applied" from "applied". Silence behind a capable gate is therefore not an
+  optimization, it is the difference between a diagnostic and a fabrication.
+  */
+  it("says nothing on a host whose gate reports the executor enabled by a remote node", async () => {
+    const child = childProcessProject();
+    const core = coreHolding(child);
+    (core.listNodes as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "node_local", type: "local" },
+      { id: "node_remote", type: "remote" },
+    ]);
+    const sink = useEngineDouble();
+    const warn = vi.spyOn(runtimeLog, "warn").mockImplementation(() => undefined);
+    try {
+      const manager = new ProjectEngineManager(core);
+      await expect(manager.ensureEngine("proj_child")).resolves.toBeDefined();
+
+      // The refusal sentence never appears, and neither does its audit row.
+      expect(refusalWarnings(warn)).toHaveLength(0);
+      expect(refusalRows(sink)).toHaveLength(0);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("says nothing when the operator force-enables the executor with FUSION_HYBRID_EXECUTOR=1", async () => {
+    /*
+    The other arm of the SAME predicate, asserted separately on purpose: the gate reaches its `enabled` verdict
+    through the env override without ever consulting the registry, so a remote-node test alone would still pass
+    against a report that hardcoded "registry has rows". Pinning the verdict here keeps the manager honest about
+    the force-enable path the gate's own comment names as the operator's remedy.
+    */
+    process.env.FUSION_HYBRID_EXECUTOR = "1";
+    const sink = useEngineDouble();
+    const warn = vi.spyOn(runtimeLog, "warn").mockImplementation(() => undefined);
+    try {
+      const manager = new ProjectEngineManager(coreHolding(childProcessProject()));
+      await expect(manager.ensureEngine("proj_child")).resolves.toBeDefined();
+
+      expect(refusalWarnings(warn)).toHaveLength(0);
+      expect(refusalRows(sink)).toHaveLength(0);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("still refuses when the node registry cannot be read, and the engine survives it", async () => {
+    /*
+    The direction a failed question resolves in. `shouldUseHybridExecutor` maps an unreadable registry to
+    `{ enabled: false, reason: "central-unavailable" }`, so the refusal stands — the honest worst case is a
+    conservative sentence about a host that may have been capable, never a return to the no-evidence-at-all
+    silence this card exists to remove. The engine still publishes: a capability probe is allowed to cost a
+    line, not a boot.
+    */
+    const child = childProcessProject();
+    const core = coreHolding(child);
+    (core.listNodes as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("central unreachable"));
+    const sink = useEngineDouble();
+    const warn = vi.spyOn(runtimeLog, "warn").mockImplementation(() => undefined);
+    try {
+      const manager = new ProjectEngineManager(core);
+      await expect(manager.ensureEngine("proj_child")).resolves.toBeDefined();
+      expect(manager.getEngine("proj_child")).toBeDefined();
+
+      expect(refusalWarnings(warn)).toHaveLength(1);
+      expect(refusalRows(sink)).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  /*
+  FNXC:IsolationHonesty 2026-12-03-00:34 (RUFU-595) — code-review P0:
+  The probe itself, asserted at its own seam. A reviewer asked that a thrown capability question be treated as
+  `false`; that claim is about this function, and driving it directly is what lets it be proven in milliseconds
+  with no timer games and no dependence on a whole engine start. The bound is passed in as an argument for
+  exactly this reason — the production default stays a constant the suite never has to wait out.
+  */
+  describe("resolveIsolationHostCapability", () => {
+    it("reports the gate's positive verdict, so a capable host is never refused", async () => {
+      const core = { listNodes: vi.fn().mockResolvedValue([{ id: "n1", type: "remote" }]) };
+      await expect(resolveIsolationHostCapability(core as never)).resolves.toEqual({
+        enabled: true,
+        reason: "multi-node",
+      });
+    });
+
+    it("treats a probe that throws as false", async () => {
+      const core = { listNodes: vi.fn().mockRejectedValue(new Error("pool down")) };
+      await expect(resolveIsolationHostCapability(core as never)).resolves.toEqual({
+        enabled: false,
+        reason: "central-unavailable",
+      });
+    });
+
+    it("treats a probe that never answers as false", async () => {
+      const core = { listNodes: vi.fn().mockReturnValue(new Promise<never>(() => {})) };
+      await expect(resolveIsolationHostCapability(core as never, 10)).resolves.toEqual({
+        enabled: false,
+        reason: "capability-probe-timeout",
+      });
+    });
+
+    it("treats a capability object it cannot even read as false", async () => {
+      // Not even `isInitialized` is callable: the probe must not let its own question crash a project start.
+      const core = { isInitialized: () => { throw new Error("detached handle"); } };
+      const decision = await resolveIsolationHostCapability(core as never, 10);
+      expect(decision.enabled).toBe(false);
+    });
   });
 });

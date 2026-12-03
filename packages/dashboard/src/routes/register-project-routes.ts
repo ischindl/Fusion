@@ -15,11 +15,19 @@ import {
   isTerminalColumnRole,
   resolveEffectiveConcurrency,
   emitBoundedRunAudit,
+  // FNXC:IsolationHonesty 2026-12-02-19:44 (RUFU-595): core-owned so every accepting surface quotes one sentence.
+  buildIsolationRefusalMessage,
+  needsHonorBoundIsolationRuntime,
 } from "@fusion/core";
 import type { CentralCore as CentralCoreApi } from "@fusion/core";
 import {
   DEFAULT_HYBRID_EXECUTOR_READY_WAIT_MS,
   resolveHybridExecutorReadiness,
+  // FNXC:IsolationHonesty 2026-12-03-00:34 (RUFU-595) — code-review P1: the capability claim is read from the
+  // SAME predicate every boot path uses, so no surface can call a host incapable that its own process proves
+  // capable. `fn serve` (serve.ts) and `fn daemon` (daemon.ts) construct the executor without handing it to
+  // `createServer`, so `options.hybridExecutor` alone is NOT a host-capability read on two of three boot paths.
+  shouldUseHybridExecutor,
   type IsolationTransitionResult,
 } from "@fusion/engine";
 import { ApiError, badRequest, notFound } from "../api-error.js";
@@ -328,6 +336,37 @@ export const registerProjectRoutes: ApiRouteRegistrar = (ctx) => {
     }
   }
 
+  /**
+   * What THIS process can prove about running a `child-process` runtime, measured rather than assumed.
+   *
+   * FNXC:IsolationHonesty 2026-12-03-00:34 (RUFU-595) — code-review P1:
+   * The first cut of the registration refusal asked only `options?.hybridExecutor`, and that option is set on
+   * exactly one boot path — `fn dashboard` assigns its executor before calling `createServer`. `fn serve` and
+   * `fn daemon` build the very same `HybridExecutor` behind `shouldUseHybridExecutor` and never pass it down,
+   * so on a two-node deployment reached through either of them the route called a capable host incapable and
+   * made `child-process` unregistrable through the API at all. An injected executor stays the fast path (a
+   * handle in hand is the strongest evidence there is); everything else is answered by the gate the boot paths
+   * themselves use, imported and never modified. `gateReason` is the gate's own fixed reason token, returned so
+   * a refusal body can name WHY instead of asserting a capability it never measured.
+   */
+  async function resolveIsolationHostCapability(
+    central?: CentralCoreApi,
+  ): Promise<{ canHonor: boolean; gateReason: string }> {
+    if (options?.hybridExecutor) {
+      return { canHonor: true, gateReason: "executor-injected" };
+    }
+    const read = async (c: CentralCoreApi): Promise<{ canHonor: boolean; gateReason: string }> => {
+      // The gate swallows its own read failures into `{ enabled: false, reason: "central-unavailable" }`,
+      // so an unreadable registry refuses the write instead of optimistically persisting it.
+      const decision = await shouldUseHybridExecutor(c);
+      return { canHonor: decision.enabled === true, gateReason: decision.reason };
+    };
+    // A caller already inside a central read hands its own handle over; opening a second store nested in
+    // someone else's transaction would be a worse cost than the one extra query this question needs.
+    if (central) return read(central);
+    return withCentralCore(read);
+  }
+
   // ── Project Management Routes (Multi-Project Support) ───────────────────────
   // These routes require CentralCore for the shared project registry.
 
@@ -623,6 +662,36 @@ export const registerProjectRoutes: ApiRouteRegistrar = (ctx) => {
       }
       if (!["in-process", "child-process"].includes(isolationMode)) {
         throw badRequest("isolationMode must be 'in-process' or 'child-process'");
+      }
+
+      /*
+      FNXC:IsolationHonesty 2026-12-02-19:44 (RUFU-595):
+      Refuse the mode this process cannot honor HERE, before the enum check's survivors reach any side effect.
+      Nothing below this point is cheap to undo: `clone`/`init` run git, and `ensureProjectForPath` persists a
+      row. The status and the code mirror this file's own PATCH refusal for the identical cause, so one cause
+      keeps one vocabulary in one file rather than inventing a second shape for the same host limitation.
+
+      FNXC:IsolationHonesty 2026-12-03-00:34 (RUFU-595) — code-review P1:
+      "Cannot honor" is now measured, not inferred from one constructor argument. `options.hybridExecutor` is
+      only passed by `fn dashboard`; `fn serve` and `fn daemon` build the executor behind the same gate and do
+      not pass it down, so the argument-only check answered 503 "this host cannot run a child-process runtime"
+      — false in that very process — on a two-node deployment and made the mode unregistrable through the API.
+      The gate itself now decides, and the body carries its reason token so the refusal is diagnosable instead
+      of merely confident. A live executor keeps this branch inert, exactly as before.
+      */
+      if (needsHonorBoundIsolationRuntime(isolationMode)) {
+        const capability = await resolveIsolationHostCapability();
+        if (!capability.canHonor) {
+          throw new ApiError(503, "isolation_mode_unsupported_on_host", {
+            error: "isolation_mode_unsupported_on_host",
+            gateReason: capability.gateReason,
+            message: buildIsolationRefusalMessage({
+              projectLabel: name.trim(),
+              requestedMode: isolationMode,
+              notPersisted: true,
+            }),
+          });
+        }
       }
 
       const normalizedName = name.trim();
@@ -1275,19 +1344,47 @@ export const registerProjectRoutes: ApiRouteRegistrar = (ctx) => {
             }
             delete updates.isolationMode;
           } else {
-            // No HybridExecutor available (local-only single-node setup).
-            // The previous behavior here was to set transitionDeferred=true
-            // and silently persist the new isolationMode while the live
-            // ProjectEngine continued under the old isolation — confusing,
-            // and the active-tasks safety check was also bypassed.
-            // Surface the limitation explicitly so the UI can show a clear
-            // error and the user can either restart the dashboard (which
-            // picks up the new isolationMode on next ProjectEngine start)
-            // or force-enable HybridExecutor via FUSION_HYBRID_EXECUTOR=1.
+            // No HybridExecutor handle in this route's options. Before RUFU-595 the behavior was to set
+            // transitionDeferred=true and silently persist the new isolationMode while the live ProjectEngine
+            // continued under the old isolation — confusing, and the active-tasks safety check was also
+            // bypassed. So this branch throws and persists nothing. What it must NOT claim is that a restart
+            // fixes it: on a host whose gate refuses the executor, `ProjectEngineManager` serves every project
+            // and never consults isolationMode, so no restart can apply the mode.
+            /*
+            FNXC:IsolationHonesty 2026-12-03-00:34 (RUFU-595) — code-review P1 (same class as the POST refusal):
+            The shared refusal sentence asserts that the HOST cannot run a child-process runtime, and this branch
+            was reached from the absence of one constructor argument. On `fn serve` / `fn daemon` — which build a
+            live `HybridExecutor` but never hand it to `createServer` — that assertion is false in the process
+            answering the request. The gate is therefore consulted for the wording, while the outcome is
+            unchanged: the write stays refused and unpersisted either way, because a transition this process has
+            no handle for cannot be made safe (the active-task guard lives on the executor). The code stays
+            `isolation_transition_unavailable` for both shapes, so one cause keeps one vocabulary; only the
+            sentence differs, and each says only what its own measurement proves.
+            */
+            const capability = await resolveIsolationHostCapability(central);
             throw new ApiError(503, "isolation_transition_unavailable", {
               error: "isolation_transition_unavailable",
-              message:
-                "Live isolation mode transition requires HybridExecutor, which is disabled on local-only single-node setups. Restart the dashboard to apply the new isolation mode for this project, or set FUSION_HYBRID_EXECUTOR=1 to enable live transitions.",
+              gateReason: capability.gateReason,
+              /*
+              FNXC:IsolationHonesty 2026-12-02-19:44 (RUFU-595):
+              The old sentence promised "Restart the dashboard to apply the new isolation mode", and that
+              promise is false on this host and was measured false: with the column set to child-process, a
+              restart, and `ps --ppid` on the daemon, no worker process appeared and no log line was written,
+              because `ProjectEngineManager` never consults `isolationMode`. Say what is true instead: the mode
+              cannot be applied here at all, and because this branch throws before `updateProject`, it is not
+              persisted either.
+              */
+              message: capability.canHonor
+                ?
+                `Isolation mode "${isolationMode}" was not applied for project "${existing.name ?? req.params.id}": ` +
+                `a live HybridExecutor runs on this host, but this process has no handle on it, so the project's ` +
+                `runtime could not be restarted under the new mode and its active tasks could not be checked. ` +
+                `Make the change from the process that owns that executor. The requested mode was not persisted.`
+                : buildIsolationRefusalMessage({
+                    projectLabel: existing.name ?? req.params.id,
+                    requestedMode: isolationMode,
+                    notPersisted: true,
+                  }),
             });
           }
         }

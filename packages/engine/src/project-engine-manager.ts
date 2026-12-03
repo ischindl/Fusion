@@ -15,7 +15,21 @@
 
 import { existsSync, realpathSync } from "node:fs";
 import { resolve as pathResolve } from "node:path";
-import { createTaskStoreForBackend, resolveEffectiveConcurrency, type CentralCore, type TaskStore, type RegisteredProject, type MigrationProgressEvent } from "@fusion/core";
+import {
+  createTaskStoreForBackend,
+  resolveEffectiveConcurrency,
+  // FNXC:IsolationHonesty 2026-12-02-19:44 (RUFU-595): the refusal sentence is core-owned and pure, so this
+  // manager and the CLI/route quote one copy. See the note at its definition in central/isolation-refusal.ts.
+  ISOLATION_REFUSAL_REASON,
+  CHILD_PROCESS_ISOLATION_MODE,
+  IN_PROCESS_ISOLATION_MODE,
+  buildIsolationRefusalMessage,
+  needsHonorBoundIsolationRuntime,
+  type CentralCore,
+  type TaskStore,
+  type RegisteredProject,
+  type MigrationProgressEvent,
+} from "@fusion/core";
 import { ProjectEngine } from "./project-engine.js";
 import type { ProjectEngineOptions } from "./project-engine.js";
 import type { ProjectRuntimeConfig } from "./project/project-runtime.js";
@@ -26,9 +40,14 @@ import {
 } from "./project/engine-singleton-lock.js";
 import { runtimeLog } from "./logger.js";
 import {
+  emitBoundedRunAudit,
+  type RunAuditSinkHost,
+} from "./util/emit-bounded-run-audit.js";
+import {
   preserveAllRemoteTunnelsForSupervisedRestart,
   shutdownAllRemoteTunnels,
 } from "./remote-access/remote-tunnel-service.js";
+import { shouldUseHybridExecutor, type HybridExecutorGateDecision } from "./concurrency/hybrid-executor-gate.js";
 
 /**
  * Options shared across all engines created by the manager.
@@ -227,6 +246,53 @@ export async function warmUpProjectEngine(
     const message = error instanceof Error ? error.message : String(error);
     options.onWarning?.(`[${options.host}] Failed to warm project engine: ${message}`);
     return undefined;
+  }
+}
+
+/**
+ * Bound on the host-capability probe that gates the isolation refusal.
+ *
+ * FNXC:IsolationHonesty 2026-12-03-00:34 (RUFU-595):
+ * The probe decides whether one honest sentence gets said, so it must never become a new way for a boot to
+ * stall. Two seconds is generous against what it actually does — read `FUSION_HYBRID_EXECUTOR`, then one
+ * `listNodes()` on a central store this start has already read successfully several times over.
+ */
+export const ISOLATION_CAPABILITY_PROBE_TIMEOUT_MS = 2_000;
+
+/**
+ * Ask the SAME predicate every boot path asks before constructing a `HybridExecutor`, so the isolation
+ * refusal can only ever claim what that predicate would refuse.
+ *
+ * FNXC:IsolationHonesty 2026-12-03-00:34 (RUFU-595) — code-review P0:
+ * `central.projects.isolation_mode = 'child-process'` describes what an operator ASKED for; it is not
+ * evidence about what this process is able to run. Where the gate reports `enabled`, `HybridExecutor` does
+ * construct a `ChildProcessRuntime` for that project, and a refusal emitted anyway would be a false
+ * statement on the log plus a durable `project:isolation-mode-refused` row that makes the one queryable
+ * evidence for this class indistinguishable between "not applied" and "applied". The gate is imported and
+ * never modified: it stays the single authority on whether the executor starts. Every failure mode — a
+ * rejected read, a probe that never settles — resolves to `enabled: false`, which is exactly how the gate
+ * itself treats an unreadable node registry (`central-unavailable`), so an unanswered question costs a
+ * conservative sentence rather than a return to the silence this card removed.
+ */
+export async function resolveIsolationHostCapability(
+  centralCore: CentralCore,
+  timeoutMs: number = ISOLATION_CAPABILITY_PROBE_TIMEOUT_MS,
+): Promise<HybridExecutorGateDecision> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<HybridExecutorGateDecision>((resolve) => {
+    timer = setTimeout(
+      () => resolve({ enabled: false, reason: "capability-probe-timeout" }),
+      timeoutMs,
+    );
+    // A probe timer must not be a reason for the process to stay alive.
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([shouldUseHybridExecutor(centralCore), deadline]);
+  } catch {
+    return { enabled: false, reason: "capability-probe-failed" };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
@@ -1028,9 +1094,112 @@ export class ProjectEngineManager {
     runtimeLog.log(
       `Started engine for ${project.name ?? projectId} (${projectId})`,
     );
+    /*
+    FNXC:IsolationHonesty 2026-12-02-19:44 (RUFU-595):
+    The mode this manager just carried into `buildRuntimeConfig` is now reported against what actually
+    started. `central.projects.isolation_mode` accepts `child-process` on every surface, but the only
+    construction of a `ChildProcessRuntime` lives in `ProjectManager.addRuntime()`, which runs exclusively
+    under `HybridExecutor` — and `hybrid-executor-gate.ts` refuses that executor on a local-only single-node
+    install (`single-node-local-only`). On such a host this manager started an in-process `ProjectEngine` and
+    said nothing: measured in production, `UPDATE central.projects.isolation_mode = 'child-process'` plus a
+    restart yielded no worker process, no log line, and no error, while `docs/architecture.md` asserted the
+    opposite. The gate decision is correct (a second `InProcessRuntime` per project plus ~7 s cold start is a
+    real cost) and stays untouched; the silence was the defect.
+
+    Placement: AFTER the engine is published and started, so this reports the measured outcome rather than a
+    prediction, and inside `createAndStart` — which runs only for a real start, never on the 30 s
+    reconciliation pass. That is what bounds this to one line and one row per start; the same anti-spam intent
+    as the "log only on the first detection" note above. A project that never asked for `child-process`
+    (the honest in-process default, `null`, or an unknown string coerced upstream) emits neither.
+
+    FNXC:IsolationHonesty 2026-12-03-00:34 (RUFU-595) — code-review P0: the claim is now ASKED, not assumed.
+    The stored mode alone is not evidence that this process cannot honor it: where the gate says `enabled`
+    (a remote node is registered, or `FUSION_HYBRID_EXECUTOR=1`), `HybridExecutor.initialize` does build a real
+    `ChildProcessRuntime` for this same project through `ProjectManager.addRuntime()`, and on that host the
+    refusal sentence — "was not applied … this host cannot run a child-process runtime" — would be false, and
+    the durable row would make the one queryable piece of evidence this card introduces unable to tell
+    "not applied" from "applied". So the report consults the SAME predicate the boot paths use
+    (`shouldUseHybridExecutor`, imported, never edited) and stays silent when it reports `enabled`. Awaited
+    here, after the start, because a fire-and-forget probe would let the sentence arrive after the caller has
+    already been handed the engine; awaiting is bounded by {@link ISOLATION_CAPABILITY_PROBE_TIMEOUT_MS} and
+    can therefore never delay the start itself, which is what the original placement note meant.
+    */
+    await this.reportUnhonoredIsolationMode(project, engine);
     attempt.stage = "complete";
 
     return engine;
+  }
+
+  /**
+   * FNXC:IsolationHonesty 2026-12-02-19:44 (RUFU-595):
+   * Say out loud that a stored `child-process` mode did not take effect here. Two surfaces, one measurement:
+   * the `runtimeLog.warn` for whoever reads the log, and one `project:isolation-mode-refused` row for a
+   * query an operator can run afterwards.
+   *
+   * Telemetry can never gate a boot: the row is FIRED with `void` and never awaited before the start, the
+   * store read is contained, and `emitBoundedRunAudit` absorbs an absent, throwing, rejecting, or
+   * never-settling sink. A store that cannot answer therefore costs the row, not the engine.
+   *
+   * FNXC:IsolationHonesty 2026-12-03-00:34 (RUFU-595) — code-review P0: neither surface fires unless this
+   * process genuinely cannot honor the mode, and the question is asked of the gate rather than guessed from
+   * the stored row. The probe sits in its own `try` because this runs AFTER the engine is published: a
+   * capability question that could throw would turn a healthy boot into a rejected `ensureEngine`, which is a
+   * worse lie than the silence this card removed. A probe that cannot answer counts as "cannot honor" — the
+   * same way the gate itself maps a failed `listNodes()` to `central-unavailable` / `enabled: false` — so a
+   * lost probe costs a conservative sentence, never a fresh silence.
+   */
+  private async reportUnhonoredIsolationMode(
+    project: RegisteredProject,
+    engine: ProjectEngine,
+  ): Promise<void> {
+    const requested = project.isolationMode as string | null | undefined;
+    if (!needsHonorBoundIsolationRuntime(requested)) return;
+
+    let canHonorIsolationMode: boolean;
+    try {
+      canHonorIsolationMode = (await resolveIsolationHostCapability(this.centralCore)).enabled === true;
+    } catch {
+      // `shouldUseHybridExecutor` already swallows its own read failures; this is belt-and-braces so no
+      // capability question can ever be the thing that fails a start that already succeeded.
+      canHonorIsolationMode = false;
+    }
+    if (canHonorIsolationMode) return;
+
+    runtimeLog.warn(
+      buildIsolationRefusalMessage({
+        projectLabel: project.name ?? project.id,
+        requestedMode: requested as string,
+      }),
+    );
+
+    let store: RunAuditSinkHost;
+    try {
+      store = engine.getTaskStore();
+    } catch {
+      // The log line already told the operator the truth; a missing store cannot undo that.
+      return;
+    }
+
+    void emitBoundedRunAudit(
+      store,
+      {
+        // Taskless advisory row: `target` is a NOT NULL column, so it names the project rather than being
+        // omitted, which would be a failed insert and not a silent no-op.
+        agentId: "engine-manager",
+        runId: `${project.id}:isolation-refusal`,
+        domain: "database",
+        mutationType: "project:isolation-mode-refused",
+        target: project.id,
+        metadata: {
+          projectId: project.id,
+          projectName: project.name ?? null,
+          requestedIsolationMode: CHILD_PROCESS_ISOLATION_MODE,
+          effectiveIsolationMode: IN_PROCESS_ISOLATION_MODE,
+          reason: ISOLATION_REFUSAL_REASON,
+        },
+      },
+      { log: runtimeLog },
+    );
   }
 
   private async buildRuntimeConfig(

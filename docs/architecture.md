@@ -3139,10 +3139,67 @@ Task dispatch routing is resolved in two layers:
      1. `Task.nodeId` → `task-override`
      2. `ProjectSettings.defaultNodeId` → `project-default`
      3. no node set → `local`
-2. **Runtime selection** (`packages/engine/src/project-manager.ts`)
-   - `child-process` isolation always uses `ChildProcessRuntime`
+2. **Runtime selection** (`packages/engine/src/project/project-manager.ts`)
+   - `child-process` isolation uses `ChildProcessRuntime` **only where `HybridExecutor` is live** — see the host precondition below
    - `in-process` isolation uses `RemoteNodeRuntime` when the registered project host node is remote
    - otherwise uses `InProcessRuntime`
+
+<!--
+FNXC:IsolationHonesty 2026-12-02-19:44 (RUFU-595):
+This list formerly said `child-process` isolation "always" uses `ChildProcessRuntime`. That was false on the
+most common deployment, and it was the documentation half of a four-surface lie: the setting stored, the
+dashboard accepted it, the CLI printed the default back, and nothing constructed the runtime.
+`ProjectManager.addRuntime()` is the ONLY construction site, and it runs exclusively under `HybridExecutor`,
+which `concurrency/hybrid-executor-gate.ts` refuses on a local-only single-node install with
+`{ enabled: false, reason: "single-node-local-only" }`. The path that actually serves such an install is
+`ProjectEngineManager`, which carries `isolationMode` into `buildRuntimeConfig` and never consults it.
+Measured in production: `UPDATE central.projects.isolation_mode = 'child-process'`, a restart, and
+`ps --ppid <dashboard-pid>` — no worker, no log line, no error.
+-->
+
+<!--
+FNXC:IsolationHonesty 2026-12-03-00:34 (RUFU-595) — code-review P0/P1:
+The first cut of this section described the refusal as firing on the STORED mode. That produced the mirror
+image of the bug being fixed: a project stored as `child-process` on a host where the gate reports the executor
+enabled — a remote node registered, or `FUSION_HYBRID_EXECUTOR=1` — would be told the mode "was not applied"
+at the very moment `HybridExecutor.initialize` was building its `ChildProcessRuntime`. Every claim below is
+therefore derived from `shouldUseHybridExecutor`, the same predicate `serve.ts` / `daemon.ts` / `dashboard.ts`
+ask before constructing the executor; the gate is consulted, never modified.
+-->
+
+**Host precondition for `child-process` (RUFU-595).** `ChildProcessRuntime` exists only inside
+`HybridExecutor`, so the mode is honored only where that executor actually starts — and "actually starts" is
+ASKED of `shouldUseHybridExecutor` rather than inferred from a stored row or from one constructor argument. On a
+single-node local install the gate returns `single-node-local-only` and `ProjectEngineManager` serves every
+registered project in-process; the mode is then **refused out loud** rather than dropped silently:
+
+- The engine logs one `runtimeLog.warn` per project start naming the project, the requested mode, the
+  effective `in-process` mode, and the `FUSION_HYBRID_EXECUTOR=1` remedy, and records one
+  `project:isolation-mode-refused` run-audit row beside it (ids/enums-only metadata, never awaited before the
+  start, so telemetry cannot gate a boot). Neither surface fires when the gate reports `enabled` — the mode is
+  being honored there, and a false row would make the one queryable evidence for this class unable to tell
+  "not applied" from "applied". A gate that cannot answer resolves to `enabled: false` exactly as the gate's own
+  `central-unavailable` arm does, so a lost probe costs a conservative sentence, never a return to silence.
+- `POST /api/projects` refuses the mode up front with `503 isolation_mode_unsupported_on_host` before any git
+  side effect or row is written, and `PATCH /api/projects/:id` keeps its `503 isolation_transition_unavailable`
+  code while saying the mode cannot be applied here — the earlier sentence promised "Restart the dashboard to
+  apply the new isolation mode", a restart that provably changes nothing. Both bodies carry the gate's own
+  `gateReason` token verbatim (`single-node-local-only`, `env-override`, `central-unavailable`, `multi-node`), so
+  a refusal names which condition produced it rather than asserting a capability it never measured. An injected
+  `hybridExecutor` stays the fast path, and where the
+  capability comes from the gate instead — `fn serve` and `fn daemon` build the executor without handing it to
+  `createServer` — the route still accepts the mode; a PATCH on such a host refuses because that process holds no
+  handle to restart the runtime with, and its sentence says that instead of denying a capability the process
+  itself just proved.
+- `fn project add --isolation child-process` persists the mode and then prints what it can observe (registered
+  remote nodes plus its own `FUSION_HYBRID_EXECUTOR` value) without claiming a verdict about a daemon that
+  re-derives the gate from its own environment at start.
+
+The shared wording, reason code (`host-cannot-honor-child-process`), and predicate live in
+`packages/core/src/central/isolation-refusal.ts`, so the manager, the route, and the CLI quote one copy.
+Full child-runtime parity on a single-node host (one runtime per project in a child process, without a second
+`InProcessRuntime`, given the dashboard's in-process `engineManager.getEngine(projectId)` couplings and the
+degraded `child-process-worker.ts` engine) is separate work, not this behavior.
 
 ### Dispatch flow in scheduler
 

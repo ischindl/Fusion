@@ -460,7 +460,38 @@ Operationally:
 Projects can run with:
 
 - **`in-process`** (default): low overhead, shared process
-- **`child-process`**: stronger isolation with independent process boundary
+- **`child-process`**: stronger isolation with an independent process boundary — **only on a host where `HybridExecutor` runs**
+
+<!--
+FNXC:IsolationHonesty 2026-12-02-19:44 (RUFU-595):
+The `child-process` bullet carried no host caveat, which is how the mode read as universally available. The
+`ChildProcessRuntime` it names is constructed only under `HybridExecutor`, and
+`packages/engine/src/concurrency/hybrid-executor-gate.ts` refuses that executor on a local-only single-node
+install (`reason: "single-node-local-only"`), so on the most common local deployment the mode cannot run at
+all. It is now refused explicitly at every surface that can accept it; see "Host precondition" under
+*Task Routing Architecture* in `docs/architecture.md`.
+-->
+
+On a single-node local install the mode cannot be honored, and every surface that accepts it says so instead of
+storing it quietly: the engine logs one refusal per project start and records a
+`project:isolation-mode-refused` run-audit row, `POST /api/projects` answers
+`503 isolation_mode_unsupported_on_host` before persisting anything, `PATCH /api/projects/:id` keeps answering
+`503 isolation_transition_unavailable` (without promising that a restart will apply the mode), and
+`fn project add --isolation child-process` stores the mode while printing the host requirement it observed.
+Setting `FUSION_HYBRID_EXECUTOR=1`, or registering a remote node, is what makes the mode achievable.
+
+<!--
+FNXC:IsolationHonesty 2026-12-03-00:34 (RUFU-595) — code-review P0/P1:
+"Cannot be honored" is a question the engine now ASKS rather than a conclusion it draws from a stored row. The
+engine start and the two HTTP routes all call `shouldUseHybridExecutor()`
+(`packages/engine/src/concurrency/hybrid-executor-gate.ts`) — the same predicate `fn serve` / `fn daemon` /
+`fn dashboard` consult before constructing a `HybridExecutor` — and stay silent or accept the mode when it
+answers `enabled`. The first cut of the refusal keyed on the stored mode alone, which would have refused a
+project on a host whose executor was genuinely running (`HybridExecutor.initialize` → `ProjectManager.addRuntime`
+→ `ChildProcessRuntime` for exactly that project), and `POST /api/projects` keyed its verdict on whether a
+caller happened to pass an executor into `createServer`, which only `fn dashboard` does. Both bodies now also
+carry the gate's own reason token as `gateReason`, so a refusal states which condition produced it.
+-->
 
 ## Node Routing
 
@@ -507,7 +538,7 @@ So node onboarding records where a given node can access a project on disk, with
 
 `ProjectManager` uses project registration data plus isolation mode to pick runtime type:
 
-- `isolationMode: "child-process"` → always `ChildProcessRuntime`
+- `isolationMode: "child-process"` → `ChildProcessRuntime`, **when `HybridExecutor` is live** (on a host whose gate refuses the executor, this manager never runs and `ProjectEngineManager` refuses the mode explicitly — see *Isolation Modes* above)
 - `isolationMode: "in-process"` + remote `projects.nodeId` → `RemoteNodeRuntime`
 - `isolationMode: "in-process"` + local/unset/missing node assignment → `InProcessRuntime`
 

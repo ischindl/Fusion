@@ -2244,6 +2244,25 @@ export { DatabaseSync } from "./db/sqlite-adapter.js";
 export type { Statement, VacuumResult } from "./db/db.js";
 export type { ProjectIdentity } from "./central/project-identity.js";
 export type { EnsureProjectForPathInput, EnsureProjectForPathResult } from "./central/central-core.js";
+/*
+FNXC:IsolationHonesty 2026-12-02-19:44 (RUFU-595):
+The refusal sentence lives in core, beside the store field it describes, and NOT behind the engine barrel. The
+sentence is pure — no store, logger, or `process.env` — while the HybridExecutor gate that decides the verdict
+is an engine concern, so core owns the words and each lane keeps its own authority over the decision. This also
+keeps `fn project add` from loading the entire engine graph to print one warning line: the CLI, the dashboard
+route, and the engine manager all import the same copy from a package they already need.
+*/
+export {
+  CHILD_PROCESS_ISOLATION_MODE,
+  IN_PROCESS_ISOLATION_MODE,
+  ISOLATION_REFUSAL_REASON,
+  HYBRID_EXECUTOR_ENV_REMEDY,
+  HYBRID_EXECUTOR_ENV_VAR,
+  buildIsolationRefusalMessage,
+  buildIsolationModeRequirementNotice,
+  isolationModeLooksUnhonoredLocally,
+  needsHonorBoundIsolationRuntime,
+} from "./central/isolation-refusal.js";
 export { ArchiveDatabase } from "./db/archive-db.js";
 export { GlobalSettingsStore, resolveGlobalDir, resolveGlobalDirForHome } from "./config/global-settings.js";
 export { ConfigurationRevisionStore, GLOBAL_CONFIGURATION_OWNER_ID } from "./config/configuration-revision-store.js";

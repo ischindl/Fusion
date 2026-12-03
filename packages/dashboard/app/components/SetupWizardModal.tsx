@@ -35,6 +35,22 @@ import {
   type AgentDraftValues,
 } from "./agent-presets/agentCreatePayload";
 
+/**
+ * FNXC:IsolationHonesty 2026-12-02-19:44 (RUFU-595):
+ * A refused registration has to reach the operator as a sentence. The shared client
+ * (`api/client/client.ts`) throws `ApiRequestError(payload.error, status, payload.details)`, so `err.message`
+ * is the machine code (`isolation_mode_unsupported_on_host`) and the human explanation the route wrote — which
+ * mode was asked for, which mode actually runs, and the one remedy — sits in `details.message`. Reading only
+ * `err.message` here would have shown a bare snake_case token at exactly the moment the operator chose an
+ * unavailable mode. Applies to both registration forms, since `SetupProjectForm` (manual path) and the clone
+ * path both submit through this one handler.
+ */
+export function registrationErrorMessage(err: unknown, fallback: string): string {
+  const detail = (err as { details?: { message?: unknown } } | null | undefined)?.details?.message;
+  if (typeof detail === "string" && detail.trim().length > 0) return detail;
+  return err instanceof Error && err.message ? err.message : fallback;
+}
+
 const ExperimentalAgentOnboardingModal = lazy(() =>
   import("./ExperimentalAgentOnboardingModal").then((m) => ({ default: m.ExperimentalAgentOnboardingModal })),
 );
@@ -295,7 +311,7 @@ export function SetupWizardModal({
       setState((prev) => ({
         ...prev,
         isRegistering: false,
-        error: err instanceof Error ? err.message : "Failed to register project",
+        error: registrationErrorMessage(err, "Failed to register project"),
       }));
     } finally {
       registerInFlightRef.current = false;

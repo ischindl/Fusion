@@ -632,6 +632,43 @@ export type GitMutationType =
   | "branch:orphan-prune"
   // reserved; refusal currently thrown pre-audit
   | "project:bootstrap-refused-linked-worktree"
+  /**
+   * FNXC:IsolationHonesty 2026-12-02-19:44 (RUFU-595):
+   * One row per actual engine start of a project stored as `child-process` on a host that cannot honor it.
+   * `central.projects.isolation_mode` accepts the value everywhere, but only `ProjectManager.addRuntime()`
+   * builds a `ChildProcessRuntime`, and it runs exclusively under `HybridExecutor`, which the gate refuses
+   * on a local-only single-node install. Before this row the switch produced no process, no log line, and
+   * no error, so an operator who changed the mode had no evidence either way. Emitted by
+   * `ProjectEngineManager.createAndStart()` through the bounded engine seam, never awaited before the
+   * start: telemetry must not gate a boot. One row per start, never per 30 s reconciliation tick.
+   *
+   * FNXC:IsolationHonesty 2026-12-03-00:34 (RUFU-595) — code-review P0: "cannot honor" is measured, not read
+   * off the row. The start asks `shouldUseHybridExecutor` — the same predicate `serve.ts` / `daemon.ts` /
+   * `dashboard.ts` consult before constructing an executor — and writes nothing when it reports `enabled`,
+   * because on that host `HybridExecutor` is building this project's `ChildProcessRuntime` as the sentence
+   * would be spoken, and a false row would leave this event unable to distinguish "not applied" from
+   * "applied". A probe that cannot answer resolves to `enabled: false` (the gate's own `central-unavailable`
+   * direction), so an unreadable registry keeps the row rather than restoring the silence.
+   *
+   * Deliberately absent from `DELIVERY_PIPELINE_RUN_AUDIT_EVENTS` and from the `docs/run-audit.md` table:
+   * it is a boot-time host-capability advisory, not a delivery-pipeline event, and that catalogue is locked
+   * table-for-table against the doc by `run-audit-catalogue.test.ts`. It is documented in that doc as prose
+   * ("The isolation-mode refusal a boot used to swallow"), the placement every other out-of-catalogue boot
+   * advisory uses.
+   *
+   * Metadata shape (ids/enums only; no prose, paths, gate reason, or error text — the gate's own reason token
+   * rides the HTTP refusal bodies as `gateReason` and never enters this row):
+   * ```ts
+   * {
+   *   projectId: string;
+   *   projectName: string | null;
+   *   requestedIsolationMode: "child-process";
+   *   effectiveIsolationMode: "in-process";
+   *   reason: "host-cannot-honor-child-process";
+   * }
+   * ```
+   */
+  | "project:isolation-mode-refused"
   | "branch:reanchor"
   | "branch:attribution-anomaly"
   | "branch:auto-reattach-authoritative"

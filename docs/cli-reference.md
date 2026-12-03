@@ -1299,6 +1299,18 @@ Subcommands: `list|ls`, `add`, `remove|rm`, `show`, `info`, `set-default|default
 
 `fn project add` registers an existing directory with Fusion. Registration first establishes the shared Git-readiness contract: non-Git and unborn repositories receive a baseline `HEAD`, managed Fusion-local paths are ignored, and committed repositories are preserved. For a single repository, its output also reports the reconciled local integration branch and action. If Git, ignore reconciliation, or baseline creation fails, the project is not registered or activated.
 
+<!--
+FNXC:IsolationHonesty 2026-12-02-19:44 (RUFU-595):
+`--isolation` used to be validated into a local variable and then dropped before the registration call, so the
+value was never stored and the very next line printed `Isolation: in-process` back at the operator — the flag
+was worse than ignored, it reported the value it had thrown away. The mode is now passed through to
+`ensureProjectForPath` and the printed line reports what was actually persisted.
+-->
+
+`fn project add --isolation <in-process|child-process>` (default `in-process`) persists the requested mode, and the `Isolation:` line in its output reports the stored value.
+
+`child-process` needs a host that runs `HybridExecutor`; on a local-only single-node install the executor gate refuses it with `single-node-local-only` and the project runs `in-process`. Because the daemon re-derives that gate from its own environment at start, the CLI does not claim a verdict it cannot observe: when the two inputs it can read — the registered remote-node count and its own `FUSION_HYBRID_EXECUTOR` value — both say no child runtime will run, it prints a warning naming the requirement and those inputs, and points at where the verdict is actually stated (the engine's start log and its `project:isolation-mode-refused` audit row, emitted once per project start). Set `FUSION_HYBRID_EXECUTOR=1` on the daemon, or register a remote node, to make the mode achievable.
+
 ---
 
 ## `fn node`

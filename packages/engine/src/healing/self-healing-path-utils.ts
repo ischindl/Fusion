@@ -85,40 +85,37 @@ export function formatRecoveryTimestamp(date = new Date()): string {
   return `${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}-${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}`;
 }
 
-export function matchGlob(path: string, pattern: string): boolean {
-  if (pattern.includes("**")) {
-    const regexPattern = pattern
-      .replace(/\./g, "\\.")
-      .replace(/\*\*/g, "<<<DOUBLESTAR>>>")
-      .replace(/\*/g, "[^/]*")
-      .replace(/<<<DOUBLESTAR>>>/g, ".*");
-    const regex = new RegExp(`^${regexPattern}$`);
-    return regex.test(path);
-  }
+/*
+FNXC:ScopePatternCompileCache 2026-12-02-19:44 (RUFU-595):
+This used to be a byte-for-byte copy of `merge/merger-glob.ts`'s `matchGlob`, including its per-call
+`new RegExp`. The clone is what makes a fix like the memoization above a half-fix: the merge lane gets it and
+the self-healing lane keeps recompiling, and the two copies drift the first time only one is edited. The
+import is kept as a local binding (not a bare `export { x } from` re-export) because `matchesScope` below
+calls it in this file, while `self-healing.ts` and any test that imports it from here keep resolving the one
+identical function object.
 
-  const lastSlash = pattern.lastIndexOf("/");
-  if (lastSlash !== -1) {
-    const patternDir = pattern.slice(0, lastSlash);
-    const patternFile = pattern.slice(lastSlash + 1);
-    const pathDir = path.lastIndexOf("/") !== -1 ? path.slice(0, path.lastIndexOf("/")) : "";
-    const pathFile = path.lastIndexOf("/") !== -1 ? path.slice(path.lastIndexOf("/")) : path;
+FNXC:ScopePatternCompileCache 2026-12-02-21:55 (RUFU-595):
+One cache now serves both engine lanes. The profiled instance that motivated this class (`matchesScope` at
+7.2 % self-time) was the planner matcher in `packages/core/src/planner/drift-report.ts`, already fixed by
+commit `d1df7b7ed7 perf(RUFU-871)` and guarded by
+`packages/core/src/__tests__/planner/spec-drift-scope-cost.test.ts` -- do not re-open that file looking for
+the remaining cost; these two engine copies were it.
+*/
+import { matchGlob } from "../merge/merger-glob.js";
 
-    if (patternDir.includes("*")) {
-      const dirRegex = new RegExp(`^${patternDir.replace(/\./g, "\\.").replace(/\*/g, "[^/]*")}$`);
-      if (!dirRegex.test(pathDir)) return false;
-    } else if (!pathDir.endsWith(patternDir) && patternDir !== pathDir) {
-      return false;
-    }
+export { matchGlob };
 
-    return matchGlob(pathFile, patternFile);
-  }
-
-  const fileName = path.lastIndexOf("/") !== -1 ? path.slice(path.lastIndexOf("/") + 1) : path;
-  const regexPattern = pattern.replace(/\./g, "\\.").replace(/\*/g, "[^/]*");
-  const regex = new RegExp(`^${regexPattern}$`);
-  return regex.test(fileName) || regex.test(path);
-}
-
+/*
+FNXC:ScopePatternCompileCache 2026-12-02-21:55 (RUFU-595):
+`matchesScope` here and `matchesScope` in `merge/merger-file-scope.ts` stay two bodies ON PURPOSE. They are
+the same seven lines, and the shared compile cache removes the cost that made the duplication worth
+measuring, so the remaining duplication is text, not work. Unifying them was considered and rejected:
+`merge/merger-file-scope.ts` pulls `@fusion/core`, `node:child_process`, `../logger.js` and `./merge-trait.js`
+into scope, and `self-healing.ts` imports both modules -- importing that helper would drag the merge
+subsystem's side-effecting imports onto the self-healing hot path to save nine lines. Guarded by a
+`matchGlob` identity assertion (the clone is gone), deliberately NOT by a `matchesScope` identity assertion,
+which would demand the forbidden import.
+*/
 export function matchesScope(filePath: string, scopePatterns: string[]): boolean {
   for (const pattern of scopePatterns) {
     if (matchGlob(filePath, pattern)) return true;

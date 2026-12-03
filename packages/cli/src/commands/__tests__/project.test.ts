@@ -24,6 +24,8 @@ function makeConstructibleMock<T extends (...args: any[]) => unknown>(impl?: T) 
 
 const mockListProjects = vi.fn();
 const mockRegisterProject = vi.fn();
+/** Node registry for the HybridExecutor gate, which `fn project add --isolation child-process` now consults. */
+const mockListNodes = vi.fn(async () => [{ id: "node-local", type: "local", name: "local" }]);
 const mockEnsureProjectForPath = vi.fn(async (...args: unknown[]) => ({
   outcome: "registered",
   integrationBranches: [],
@@ -76,6 +78,7 @@ vi.mock("@fusion/core", async (importOriginal) => ({
     getProject: mockGetProject,
     getProjectByPath: mockGetProjectByPath,
     getProjectHealth: mockGetProjectHealth,
+    listNodes: mockListNodes,
   })),
   GlobalSettingsStore: makeConstructibleMock(() => ({
     init: mockGlobalInit.mockResolvedValue(undefined),
@@ -258,12 +261,87 @@ describe("project commands", () => {
       expect.objectContaining({
         name: "demo",
         path: process.cwd(),
+        isolationMode: "in-process",
       }),
     );
     const lines = consoleSpy.mock.calls.map((call) => String(call[0]));
     expect(lines.some((line) => line.includes("Registered project 'demo'"))).toBe(true);
     expect(lines.some((line) => line.includes("Location:"))).toBe(true);
     expect(lines.some((line) => line.includes("/tmp/demo"))).toBe(false);
+  });
+
+  /*
+  FNXC:IsolationHonesty 2026-12-02-19:44 (RUFU-595):
+  `--isolation` used to be validated and then dropped before the store call, so `fn project add --isolation
+  child-process` persisted nothing and printed the stored default back as though the flag had worked. It now
+  persists what it was given, and says out loud when this host cannot run what it just stored — the CLI was the
+  worst of the four accepting surfaces, because it did not even have a restart story to offer.
+  */
+  it("runProjectAdd persists child-process and states the host limit on stderr", async () => {
+    const priorEnv = process.env.FUSION_HYBRID_EXECUTOR;
+    delete process.env.FUSION_HYBRID_EXECUTOR;
+    mockListProjects.mockResolvedValue([]);
+    mockRegisterProject.mockResolvedValue({ id: "proj-1", name: "demo", path: "/tmp/demo", isolationMode: "child-process" });
+
+    try {
+      const { runProjectAdd } = await import("../project.js");
+      await runProjectAdd("demo", ".", { force: true, isolation: "child-process" });
+
+      expect(mockEnsureProjectForPath).toHaveBeenCalledWith(
+        expect.objectContaining({ isolationMode: "child-process" }),
+      );
+      const errors = consoleErrorSpy.mock.calls.map((call) => String(call[0])).join("\n");
+      expect(errors).toContain("Only a HybridExecutor-capable host runs it");
+      expect(errors).toContain("FUSION_HYBRID_EXECUTOR unset");
+      // The CLI states its own observations, never the engine's verdict, which the daemon re-derives at start.
+      expect(errors).toContain("0 registered remote nodes");
+      expect(errors).not.toContain("was not applied");
+    } finally {
+      if (priorEnv === undefined) delete process.env.FUSION_HYBRID_EXECUTOR;
+      else process.env.FUSION_HYBRID_EXECUTOR = priorEnv;
+    }
+  });
+
+  it("runProjectAdd stays silent about the host limit for a mode this host runs", async () => {
+    mockListProjects.mockResolvedValue([]);
+    mockRegisterProject.mockResolvedValue({ id: "proj-1", name: "demo", path: "/tmp/demo", isolationMode: "in-process" });
+
+    const { runProjectAdd } = await import("../project.js");
+    await runProjectAdd("demo", ".", { force: true, isolation: "in-process" });
+
+    expect(mockEnsureProjectForPath).toHaveBeenCalledWith(
+      expect.objectContaining({ isolationMode: "in-process" }),
+    );
+    const errors = consoleErrorSpy.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(errors).not.toContain("Isolation mode");
+    expect(mockListNodes).not.toHaveBeenCalled();
+  });
+
+  it("runProjectAdd stays silent when a remote node makes the mode reachable", async () => {
+    /*
+    The other half of the honesty bound: the note exists to warn about a mode that will not run. With a remote
+    node registered the HybridExecutor is in play, and a warning would be a false claim about the operator's
+    own infrastructure.
+    */
+    const priorEnv = process.env.FUSION_HYBRID_EXECUTOR;
+    delete process.env.FUSION_HYBRID_EXECUTOR;
+    mockListNodes.mockResolvedValueOnce([{ id: "node-remote", type: "remote", name: "edge" }]);
+    mockListProjects.mockResolvedValue([]);
+    mockRegisterProject.mockResolvedValue({ id: "proj-1", name: "demo", path: "/tmp/demo", isolationMode: "child-process" });
+
+    try {
+      const { runProjectAdd } = await import("../project.js");
+      await runProjectAdd("demo", ".", { force: true, isolation: "child-process" });
+
+      expect(mockEnsureProjectForPath).toHaveBeenCalledWith(
+        expect.objectContaining({ isolationMode: "child-process" }),
+      );
+      const errors = consoleErrorSpy.mock.calls.map((call) => String(call[0])).join("\n");
+      expect(errors).not.toContain("Isolation mode");
+    } finally {
+      if (priorEnv === undefined) delete process.env.FUSION_HYBRID_EXECUTOR;
+      else process.env.FUSION_HYBRID_EXECUTOR = priorEnv;
+    }
   });
 
   it("runProjectAdd reports an unavailable integration-branch reconciliation without crashing", async () => {

@@ -30,6 +30,9 @@ import {
   type WorkflowSelectionCache,
   readProjectIdentity,
   writeProjectIdentity,
+  buildIsolationModeRequirementNotice,
+  isolationModeLooksUnhonoredLocally,
+  needsHonorBoundIsolationRuntime,
 } from "@fusion/core";
 import { resolve, isAbsolute, relative, basename, join } from "node:path";
 import { existsSync, statSync } from "node:fs";
@@ -476,10 +479,26 @@ export async function runProjectAdd(
     }
 
     const identity = readProjectIdentity(fusionDir);
+    /*
+    FNXC:IsolationHonesty 2026-12-02-19:44 (RUFU-595):
+    Two defects closed at this call site. (1) `--isolation` was validated above and then DROPPED here — the flag
+    never reached `ensureProjectForPath`, so the store kept its default and the command printed that default
+    back as if the flag had worked. (2) A persisted `child-process` mode is not something every host runs: only
+    `HybridExecutor` builds a `ChildProcessRuntime`, and the gate refuses that executor on a local-only
+    single-node install. This command deliberately does NOT import the gate: `hybrid-executor-gate.ts` lives
+    behind the engine barrel, and `fn project add` is a short-lived process that should not load the whole engine
+    graph to print one line. It reads the two inputs the gate reads (registered remote nodes, the env override)
+    while `central` is still open and states them as observations, never as the engine's verdict — the daemon
+    re-derives the gate from its own service environment at start, which is where the verdict is logged.
+    */
+    const remoteNodeCount = needsHonorBoundIsolationRuntime(isolationMode)
+      ? await countRegisteredRemoteNodes(central)
+      : null;
     const ensured = await central.ensureProjectForPath({
       path: absolutePath,
       identity: identity ?? undefined,
       name: projectName,
+      isolationMode,
     });
 
     const project = ensured.project;
@@ -511,6 +530,29 @@ export async function runProjectAdd(
     console.log(`    Location: ${formatDisplayPath(project.path)}`);
     console.log(`    ID: ${project.id}`);
     console.log(`    Isolation: ${project.isolationMode}`);
+    /*
+    FNXC:IsolationHonesty 2026-12-02-19:44 (RUFU-595):
+    The mode IS stored now, which is what the flag always claimed to do — but storing a mode a host cannot run
+    is the silence this card removes, so the command says what it measured, on stderr, beside the success block.
+    It deliberately does not claim the engine's verdict: the daemon re-derives the gate from ITS environment at
+    start, so a service unit carrying `FUSION_HYBRID_EXECUTOR=1` can honor a mode this shell cannot see. The
+    notice therefore names the requirement, the two inputs this process read, and where the verdict is stated
+    (the engine's own start log plus its audit row).
+    */
+    const envOverride = process.env.FUSION_HYBRID_EXECUTOR;
+    if (
+      needsHonorBoundIsolationRuntime(isolationMode) &&
+      isolationModeLooksUnhonoredLocally({ remoteNodeCount, envOverride })
+    ) {
+      console.error(
+        `  ⚠ ${buildIsolationModeRequirementNotice({
+          projectLabel: projectName,
+          requestedMode: isolationMode,
+          remoteNodeCount,
+          envOverride,
+        })}`,
+      );
+    }
     if (ensured.gitRepository === "initialized") {
       console.log(`    Git: initialized`);
     }
@@ -521,6 +563,21 @@ export async function runProjectAdd(
     console.log();
   } finally {
     await central.close();
+  }
+}
+
+/**
+ * FNXC:IsolationHonesty 2026-12-02-19:44 (RUFU-595):
+ * Remote nodes this process can see, or `null` when the registry could not be read. The `null` is load-bearing:
+ * collapsing an unreadable registry into `0` would let the CLI report "no remote nodes" as an observation when
+ * what it actually observed was a failed read, and the notice would then state a fact it never measured.
+ */
+async function countRegisteredRemoteNodes(central: CentralCore): Promise<number | null> {
+  try {
+    const nodes = await central.listNodes();
+    return nodes.filter((node) => node.type === "remote").length;
+  } catch {
+    return null;
   }
 }
 
