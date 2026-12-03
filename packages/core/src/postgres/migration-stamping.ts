@@ -19,6 +19,7 @@
  */
 
 import { sql } from "drizzle-orm";
+import type { SQLWrapper } from "drizzle-orm";
 import { acquireSqliteMigrationStateLock } from "./advisory-locks.js";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 
@@ -85,6 +86,181 @@ export function selectDegradedBindTarget(
   return ownership.registeredOwnedRows ? "registered" : "refuse";
 }
 
+/*
+FNXC:ProjectPartitionRekey 2026-12-03-15:13 (RUFU-1326):
+One reader of partition ownership, shared by the pre-lock skip and by the post-failure binding decision,
+so the two can never disagree about what "the fallback holds nothing" meant. The SQL is the same catalog
+discovery and per-relation EXISTS pair the locked path already ran; nothing here widens what counts as
+owned, it only moves the same measurement to a moment where it can still be acted on safely.
+*/
+type PartitionReadQueryable = { execute: (query: string | SQLWrapper) => PromiseLike<unknown> };
+
+async function readPartitionOwnership(
+  q: PartitionReadQueryable,
+  fallbackProjectId: string,
+  registeredProjectId: string,
+): Promise<{ ownership: ProjectPartitionOwnership; targets: RekeyTarget[]; stateTableExists: boolean }> {
+  const targets = (await q.execute(sql`
+    SELECT table_schema AS schema, table_name AS table
+    FROM information_schema.columns
+    WHERE table_schema = 'project' AND column_name = 'project_id'
+    UNION ALL SELECT 'archive', 'archived_tasks'
+    WHERE to_regclass('archive.archived_tasks') IS NOT NULL
+    ORDER BY 1, 2
+  `)) as unknown as RekeyTarget[];
+  const ownershipByRelation: Record<string, { fallback: boolean; registered: boolean }> = {};
+  for (const target of targets) {
+    const rows = (await q.execute(sql.raw(`SELECT EXISTS (SELECT 1 FROM ${relationName(target)} WHERE project_id = ${quoteLiteral(fallbackProjectId)}) AS fallback, EXISTS (SELECT 1 FROM ${relationName(target)} WHERE project_id = ${quoteLiteral(registeredProjectId)}) AS registered`))) as unknown as Array<{ fallback: boolean; registered: boolean }>;
+    ownershipByRelation[relationKey(target)] = rows[0] ?? { fallback: false, registered: false };
+  }
+  const stateExists = (await q.execute(sql`SELECT to_regclass('public.fusion_sqlite_migrations') IS NOT NULL AS exists`)) as unknown as Array<{ exists: boolean }>;
+  let fallbackMigration = false;
+  let registeredMigration = false;
+  if (stateExists[0]?.exists) {
+    const rows = (await q.execute(sql`SELECT EXISTS (SELECT 1 FROM public.fusion_sqlite_migrations WHERE project_id = ${quoteLiteral(fallbackProjectId)}) AS fallback, EXISTS (SELECT 1 FROM public.fusion_sqlite_migrations WHERE project_id = ${quoteLiteral(registeredProjectId)}) AS registered`)) as unknown as Array<{ fallback: boolean; registered: boolean }>;
+    fallbackMigration = rows[0]?.fallback === true;
+    registeredMigration = rows[0]?.registered === true;
+    ownershipByRelation["public.fusion_sqlite_migrations"] = { fallback: fallbackMigration, registered: registeredMigration };
+  }
+  return {
+    targets,
+    stateTableExists: stateExists[0]?.exists === true,
+    ownership: {
+      fallbackProjectId, registeredProjectId,
+      fallbackOwnedRows: fallbackMigration || Object.values(ownershipByRelation).some((row) => row.fallback),
+      registeredOwnedRows: registeredMigration || Object.values(ownershipByRelation).some((row) => row.registered),
+      ownershipByRelation,
+    },
+  };
+}
+
+/**
+ * FNXC:ProjectPartitionRekey 2026-12-03-15:13 (RUFU-1326):
+ * Whether the promotion has anything to do, measured outside the boot lock.
+ * `"unknown"` is a first-class answer and never means "skip": a read that could not answer leaves the
+ * caller on today's locked path, so this can only ever remove work, never remove a safety.
+ */
+export type PartitionRekeyRequirement = "needed" | "empty-fallback" | "unknown";
+
+export async function classifyPartitionRekeyRequirement(
+  db: Partial<PartitionReadQueryable>,
+  fallbackProjectId: string,
+  registeredProjectId: string,
+): Promise<PartitionRekeyRequirement> {
+  // A db that cannot answer a read-only question (a bare transaction fake) is not a reason to skip.
+  if (typeof db?.execute !== "function") return "unknown";
+  if (!fallbackProjectId || fallbackProjectId === registeredProjectId) return "empty-fallback";
+  try {
+    const { ownership } = await readPartitionOwnership(db as PartitionReadQueryable, fallbackProjectId, registeredProjectId);
+    return ownership.fallbackOwnedRows ? "needed" : "empty-fallback";
+  } catch {
+    return "unknown";
+  }
+}
+
+/**
+ * FNXC:ProjectPartitionRekey 2026-12-03-15:13 (RUFU-1326):
+ * The class of the read that killed a promotion, never its text. The refusal used to say only
+ * `reconciliation failed for A -> B`, and the inner cause was set but never logged, so four projects
+ * refusing in one minute could not be told apart from four independent data defects (measured
+ * 2026-12-03 14:25-14:34Z: `Timed out after 20000ms waiting for the fusion:sqlite-migration-state
+ * advisory lock` / `canceling statement due to lock timeout` on siblings of the same boot).
+ * A class is a fixed enum because the refusal sentence reaches an operator, not a log scraper.
+ */
+export type PartitionReconciliationFailureKind =
+  | "rekey-refused"
+  | "lock-acquisition-timeout"
+  | "statement-cancelled"
+  | "connection-failed"
+  | "unknown";
+
+function errorTextChain(error: unknown, budget = 4000, maxDepth = 6): string {
+  const parts: string[] = [];
+  let total = 0;
+  let cursor: unknown = error;
+  for (let depth = 0; depth < maxDepth && cursor != null && total < budget; depth += 1) {
+    const message = cursor instanceof Error ? cursor.message : String(cursor);
+    parts.push(message);
+    total += message.length;
+    cursor = cursor instanceof Error ? (cursor as { cause?: unknown }).cause : undefined;
+  }
+  return parts.join(" ⇐ ").slice(0, budget);
+}
+
+export function classifyPartitionReconciliationFailure(error: unknown): PartitionReconciliationFailureKind {
+  if (error instanceof ProjectPartitionRekeyError) return "rekey-refused";
+  const text = errorTextChain(error);
+  // Outermost-first: our own bounded acquisition is the actionable fact, and the PostgreSQL
+  // cancellation that accompanies it is the mechanism, not the lesson.
+  if (/timed out after \d+ ?ms waiting for the .*advisory lock/i.test(text)) return "lock-acquisition-timeout";
+  if (/canceling statement due to (?:lock|statement) timeout/i.test(text) || /\b57014\b/.test(text)) return "statement-cancelled";
+  if (/\bECONNREFUSED\b|\bECONNRESET\b|connection refused|connection (?:terminated|closed)|server closed the connection/i.test(text)) return "connection-failed";
+  return "unknown";
+}
+
+/**
+ * FNXC:ProjectPartitionRekey 2026-12-03-15:13 (RUFU-1326):
+ * Who may bind the project's data after a promotion failed. The old seam keyed on the ERROR TYPE
+ * (`error instanceof ProjectPartitionRekeyError ? select(ownership) : "refuse"`), so an infrastructure
+ * refusal was indistinguishable from a proven split and a project whose fallback partition holds zero
+ * rows was still refused an engine. The measurement, not the exception class, now decides, over exactly
+ * the same predicate `selectDegradedBindTarget` already applied to a typed error's snapshot — a rollback
+ * restores the pre-transaction state, so a fresh read states the same facts the snapshot did.
+ * `refuse` keeps every case it keeps today: both partitions holding rows, neither holding rows, and an
+ * ownership read that itself failed.
+ */
+export interface PartitionDegradedDecision {
+  readonly target: "fallback" | "registered" | "refuse";
+  readonly causeKind: PartitionReconciliationFailureKind;
+  readonly fallbackRows: "empty" | "held" | "unreadable";
+}
+
+export async function decidePartitionDegradedBinding(
+  db: Partial<PartitionReadQueryable>,
+  fallbackProjectId: string,
+  registeredProjectId: string,
+  error: unknown,
+): Promise<PartitionDegradedDecision> {
+  const causeKind = classifyPartitionReconciliationFailure(error);
+  if (error instanceof ProjectPartitionRekeyError) {
+    return {
+      target: selectDegradedBindTarget(error.ownership),
+      causeKind,
+      fallbackRows: error.ownership.fallbackOwnedRows ? "held" : "empty",
+    };
+  }
+  if (typeof db?.execute !== "function") {
+    return { target: "refuse", causeKind, fallbackRows: "unreadable" };
+  }
+  try {
+    const { ownership } = await readPartitionOwnership(db as PartitionReadQueryable, fallbackProjectId, registeredProjectId);
+    return {
+      target: selectDegradedBindTarget(ownership),
+      causeKind,
+      fallbackRows: ownership.fallbackOwnedRows ? "held" : "empty",
+    };
+  } catch {
+    return { target: "refuse", causeKind, fallbackRows: "unreadable" };
+  }
+}
+
+/**
+ * FNXC:ProjectPartitionRekey 2026-12-03-15:13 (RUFU-1326):
+ * The operator sentence for a refusal, naming the cause class and the measured ownership side by side,
+ * because those two answers together are what tells "a human must decide where this data lives" from
+ * "the boot lost a lock race and should be retried". Only enums and ids: store error text can carry a
+ * connection string and belongs in the log's `cause`, not in a thrown sentence.
+ */
+export function describePartitionReconciliationRefusal(options: {
+  rootDir: string;
+  fallbackProjectId: string;
+  registeredProjectId: string;
+  decision: PartitionDegradedDecision;
+}): string {
+  const { rootDir, fallbackProjectId, registeredProjectId, decision } = options;
+  return `startup-factory: refusing project ${rootDir}; project partition reconciliation failed for ${fallbackProjectId} -> ${registeredProjectId} (cause: ${decision.causeKind}; fallback rows: ${decision.fallbackRows})`;
+}
+
 type RekeyTarget = { schema: string; table: string };
 type UniqueRule = { schema: string; table: string; name: string; columns: string[]; nullsNotDistinct: boolean; partial: boolean; expression: boolean };
 type ForeignKey = { constraintId: string; constraintName: string; childSchema: string; childTable: string; parentSchema: string; parentTable: string; childColumns: string[]; parentColumns: string[]; deferrable: boolean; updateAction: string; deleteAction: string };
@@ -114,37 +290,29 @@ export async function rekeyFallbackProjectPartition(
 ): Promise<boolean> {
   if (!fallbackProjectId || fallbackProjectId === registeredProjectId) return false;
 
+  /*
+  FNXC:ProjectPartitionRekey 2026-12-03-15:13 (RUFU-1326):
+  Ownership is measured BEFORE the boot lock, and a partition with nothing to move never queues on it.
+  A path keeps its `local-*` fallback id forever, so EVERY boot of a long-migrated project re-entered this
+  function, and the first statement of the locked path is the contended `fusion:sqlite-migration-state`
+  advisory lock with its 20 s bound (RUFU-1324 measures the boot convoy on that lock). Losing that race
+  threw a plain postgres error (`canceling statement due to lock timeout`), which the caller could not
+  distinguish from a proven split, and the project booted with no engine at all — measured on
+  /home/schindler/git/stash, whose fallback partition holds zero rows while the registered one holds 469.
+  An empty fallback cannot lose anything by skipping the promotion, because there is nothing to re-key:
+  the rekey is one transaction, so a concurrent promotion is either uncommitted (this read still sees its
+  rows, so we queue as before) or committed (the rows are already registered). The read is only a
+  permission to skip; every other path is unchanged, and a read that cannot answer falls through to the
+  locked path rather than skipping.
+  */
+  if (await classifyPartitionRekeyRequirement(db, fallbackProjectId, registeredProjectId) === "empty-fallback") {
+    return false;
+  }
+
   return db.transaction(async (tx) => {
     // This remains the first statement: migration-stamping-lock-order.test.ts enforces it.
     await acquireSqliteMigrationStateLock(tx);
-    const targets = (await tx.execute(sql`
-      SELECT table_schema AS schema, table_name AS table
-      FROM information_schema.columns
-      WHERE table_schema = 'project' AND column_name = 'project_id'
-      UNION ALL SELECT 'archive', 'archived_tasks'
-      WHERE to_regclass('archive.archived_tasks') IS NOT NULL
-      ORDER BY 1, 2
-    `)) as unknown as RekeyTarget[];
-    const ownershipByRelation: Record<string, { fallback: boolean; registered: boolean }> = {};
-    for (const target of targets) {
-      const rows = (await tx.execute(sql.raw(`SELECT EXISTS (SELECT 1 FROM ${relationName(target)} WHERE project_id = ${quoteLiteral(fallbackProjectId)}) AS fallback, EXISTS (SELECT 1 FROM ${relationName(target)} WHERE project_id = ${quoteLiteral(registeredProjectId)}) AS registered`))) as unknown as Array<{ fallback: boolean; registered: boolean }>;
-      ownershipByRelation[relationKey(target)] = rows[0] ?? { fallback: false, registered: false };
-    }
-    const stateExists = (await tx.execute(sql`SELECT to_regclass('public.fusion_sqlite_migrations') IS NOT NULL AS exists`)) as unknown as Array<{ exists: boolean }>;
-    let fallbackMigration = false;
-    let registeredMigration = false;
-    if (stateExists[0]?.exists) {
-      const rows = (await tx.execute(sql`SELECT EXISTS (SELECT 1 FROM public.fusion_sqlite_migrations WHERE project_id = ${fallbackProjectId}) AS fallback, EXISTS (SELECT 1 FROM public.fusion_sqlite_migrations WHERE project_id = ${registeredProjectId}) AS registered`)) as unknown as Array<{ fallback: boolean; registered: boolean }>;
-      fallbackMigration = rows[0]?.fallback === true;
-      registeredMigration = rows[0]?.registered === true;
-      ownershipByRelation["public.fusion_sqlite_migrations"] = { fallback: fallbackMigration, registered: registeredMigration };
-    }
-    const ownership: ProjectPartitionOwnership = {
-      fallbackProjectId, registeredProjectId,
-      fallbackOwnedRows: fallbackMigration || Object.values(ownershipByRelation).some((row) => row.fallback),
-      registeredOwnedRows: registeredMigration || Object.values(ownershipByRelation).some((row) => row.registered),
-      ownershipByRelation,
-    };
+    const { ownership, targets, stateTableExists } = await readPartitionOwnership(tx, fallbackProjectId, registeredProjectId);
     if (!ownership.fallbackOwnedRows) return false;
 
     const uniqueRules = (await tx.execute(sql`
@@ -166,7 +334,7 @@ export async function rekeyFallbackProjectPartition(
     `)) as unknown as UniqueRule[];
     const targetKeys = new Set(targets.map(relationKey));
     const relevantRules = uniqueRules.filter((rule) => {
-      const rows = ownershipByRelation[`${rule.schema}.${rule.table}`];
+      const rows = ownership.ownershipByRelation[`${rule.schema}.${rule.table}`];
       /* FNXC:ProjectPartitionMerge 2026-07-20-12:45: A partial/expression rule can depend on project_id even when its key attrs do not. We cannot evaluate that predicate safely, so include it in the fail-closed metadata pass whenever fallback rows will be moved. */
       return targetKeys.has(`${rule.schema}.${rule.table}`) && rows?.fallback
         && (rule.columns.includes("project_id") || rule.expression || rule.partial)
@@ -197,8 +365,8 @@ export async function rekeyFallbackProjectPartition(
       GROUP BY con.oid, con.conname, cns.nspname, child.relname, pns.nspname, parent.relname, con.condeferrable, con.confupdtype, con.confdeltype
     `)) as unknown as ForeignKey[];
     const updateUnsafe = fks.find((fk) => {
-      const parentRows = ownershipByRelation[`${fk.parentSchema}.${fk.parentTable}`];
-      const childRows = ownershipByRelation[`${fk.childSchema}.${fk.childTable}`];
+      const parentRows = ownership.ownershipByRelation[`${fk.parentSchema}.${fk.parentTable}`];
+      const childRows = ownership.ownershipByRelation[`${fk.childSchema}.${fk.childTable}`];
       const rewritesFkIdentity = fk.parentColumns.includes("project_id")
         || (targetKeys.has(`${fk.childSchema}.${fk.childTable}`) && fk.childColumns.includes("project_id"));
       // SET NULL/DEFAULT mutates retained children even when the check is deferred.
@@ -310,7 +478,7 @@ export async function rekeyFallbackProjectPartition(
       await tx.execute(sql.raw(`UPDATE ${relationName(next)} SET project_id = ${quoteLiteral(registeredProjectId)} WHERE project_id = ${quoteLiteral(fallbackProjectId)}`));
       updatePending.delete(relationKey(next));
     }
-    if (stateExists[0]?.exists) {
+    if (stateTableExists) {
       await tx.execute(sql`UPDATE public.fusion_sqlite_migrations SET project_id = ${registeredProjectId}, updated_at = now() WHERE project_id = ${fallbackProjectId}`);
       await tx.execute(sql`INSERT INTO public.fusion_sqlite_migrations(migration_key, project_id, status, last_error, updated_at) SELECT ${`project:${registeredProjectId}`}, ${registeredProjectId}, status, last_error, now() FROM public.fusion_sqlite_migrations WHERE migration_key = ${`project:${fallbackProjectId}`} ON CONFLICT (migration_key) DO UPDATE SET project_id = EXCLUDED.project_id, status = EXCLUDED.status, last_error = EXCLUDED.last_error, updated_at = now()`);
     }

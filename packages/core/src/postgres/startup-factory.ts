@@ -71,10 +71,11 @@ import {
 } from "./active-backend-registry.js";
 import { runLoadedPluginSchemaInitHooks, type LoadedPluginSchemaContract } from "./plugin-schema-hook.js";
 import {
+  decidePartitionDegradedBinding,
+  describePartitionReconciliationRefusal,
   lookupRegisteredProjectIdByPath,
   ProjectPartitionRekeyError,
   rekeyFallbackProjectPartition,
-  selectDegradedBindTarget,
   stampMigratedProjectRows,
 } from "./migration-stamping.js";
 
@@ -1224,9 +1225,14 @@ export async function createTaskStoreForBackend(
           try {
             await rekeyFallbackProjectPartition(connections.migration, fallbackProjectId, migrationProjectId);
           } catch (error) {
-            const target = error instanceof ProjectPartitionRekeyError
-              ? selectDegradedBindTarget(error.ownership)
-              : "refuse";
+            /*
+            FNXC:ProjectPartitionRekey 2026-12-03-15:13 (RUFU-1326):
+            The binding after a failed promotion is decided by measured ownership, not by which exception
+            class arrived: a boot-lock loss and a proven partition split used to arrive at the same `refuse`,
+            and the project booted with no engine even when the safe binding was one cheap read away.
+            */
+            const decision = await decidePartitionDegradedBinding(connections.migration, fallbackProjectId, migrationProjectId, error);
+            const target = decision.target;
             if (target === "fallback") {
               /* FNXC:ProjectPartitionMerge 2026-07-20-12:00: Failed promotion must carry the pre-transaction fallback binding through every first-boot migration consumer; logging while continuing on the registered scaffold hides user data. */
               log.warn(`startup-factory: partition promotion failed for ${rootDir} (${fallbackProjectId} -> ${migrationProjectId}); binding fallback data for this session (${error instanceof ProjectPartitionRekeyError ? error.reason : "unknown"})`);
@@ -1234,7 +1240,7 @@ export async function createTaskStoreForBackend(
             } else if (target === "registered") {
               log.warn(`startup-factory: partition promotion failed for ${rootDir} (${fallbackProjectId} -> ${migrationProjectId}); fallback was empty, retaining registered binding`);
             } else {
-              throw new Error(`startup-factory: refusing project ${rootDir}; project partition reconciliation failed for ${fallbackProjectId} -> ${migrationProjectId}`, { cause: error });
+              throw new Error(describePartitionReconciliationRefusal({ rootDir, fallbackProjectId, registeredProjectId: migrationProjectId, decision }), { cause: error });
             }
           }
         }
@@ -1435,9 +1441,13 @@ export async function createTaskStoreForBackend(
       try {
         await rekeyFallbackProjectPartition(connections.migration, fallbackProjectId, resolvedProjectId);
       } catch (error) {
-        const target = error instanceof ProjectPartitionRekeyError
-          ? selectDegradedBindTarget(error.ownership)
-          : "refuse";
+        /*
+        FNXC:ProjectPartitionRekey 2026-12-03-15:13 (RUFU-1326):
+        Same measured decision as the Step 5 leg above — one authority, two call sites, so neither can
+        refuse a project the other would have bound.
+        */
+        const decision = await decidePartitionDegradedBinding(connections.migration, fallbackProjectId, resolvedProjectId, error);
+        const target = decision.target;
         if (target === "fallback") {
           /* FNXC:ProjectPartitionMerge 2026-07-20-12:00: A rolled-back merge has a reliable ownership snapshot on its typed error. Bind fallback rather than deepening a split by writing the registered scaffold. */
           log.warn(`startup-factory: partition promotion failed for ${rootDir} (${fallbackProjectId} -> ${resolvedProjectId}); binding fallback data for this session (${error instanceof ProjectPartitionRekeyError ? error.reason : "unknown"})`);
@@ -1445,7 +1455,7 @@ export async function createTaskStoreForBackend(
         } else if (target === "registered") {
           log.warn(`startup-factory: partition promotion failed for ${rootDir} (${fallbackProjectId} -> ${resolvedProjectId}); fallback was empty, retaining registered binding`);
         } else {
-          throw new Error(`startup-factory: refusing project ${rootDir}; project partition reconciliation failed for ${fallbackProjectId} -> ${resolvedProjectId}`, { cause: error });
+          throw new Error(describePartitionReconciliationRefusal({ rootDir, fallbackProjectId, registeredProjectId: resolvedProjectId, decision }), { cause: error });
         }
       }
     }
