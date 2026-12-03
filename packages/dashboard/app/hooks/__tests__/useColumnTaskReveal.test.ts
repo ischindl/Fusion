@@ -63,6 +63,7 @@ function request(
     taskId: "RUFU-1233",
     column: "todo",
     workflowId: "wf-a",
+    soleLaneForColumn: true,
     onOutcome: vi.fn(),
     ...overrides,
   };
@@ -88,6 +89,54 @@ describe("useColumnTaskReveal", () => {
     expect(onOutcome).toHaveBeenCalledTimes(1);
     expect(onOutcome).toHaveBeenCalledWith("revealed");
     expect(a.onLoadMore).not.toHaveBeenCalled();
+  });
+
+  /*
+  FNXC:TaskReveal 2026-12-03-20:42 (production repro: a reveal from a search result reported `no-lane`):
+  A header search hands back a task row with no `workflowId`, so the request names no workflow while the
+  lane on the deployed board names one (`[data-workflow-id="WF-001"]`). These two cases are the whole
+  regression: the lane must answer for a card it holds, and must stay silent rather than page its own
+  backlog when another lane of the same column could be the owner.
+  */
+  it("answers a request that names no workflow, which is every request a search result sends", () => {
+    const a = args();
+    const onOutcome = vi.fn();
+    renderHook(() => useColumnTaskReveal(a));
+    act(() => {
+      notifyTaskRevealRequested(PROJECT, request({ workflowId: null, soleLaneForColumn: true, onOutcome }));
+    });
+
+    expect(onOutcome).toHaveBeenCalledTimes(1);
+    expect(onOutcome).toHaveBeenCalledWith("revealed");
+    expect(a.scrollToKey).toHaveBeenCalledWith("RUFU-1233", "center");
+  });
+
+  it("stays silent for an unnamed-workflow request it does not hold while another lane of that column exists", () => {
+    const a = args({ loadedTaskIds: ["RUFU-1233"], hasMore: true, scrollerRef: { current: mountLane(["RUFU-1233"]) } });
+    const onOutcome = vi.fn();
+    renderHook(() => useColumnTaskReveal(a));
+    act(() => {
+      notifyTaskRevealRequested(PROJECT, request({
+        taskId: "RUFU-9999",
+        workflowId: null,
+        soleLaneForColumn: false,
+        onOutcome,
+      }));
+    });
+
+    expect(onOutcome).not.toHaveBeenCalled();
+    expect(a.onLoadMore).not.toHaveBeenCalled();
+  });
+
+  it("still refuses a request naming another workflow, even though it holds the card", () => {
+    const a = args();
+    const onOutcome = vi.fn();
+    renderHook(() => useColumnTaskReveal(a));
+    act(() => {
+      notifyTaskRevealRequested(PROJECT, request({ workflowId: "wf-b", onOutcome }));
+    });
+
+    expect(onOutcome).not.toHaveBeenCalled();
   });
 
   it("aligns a loaded-but-unpainted row, which is the only way to reach a card with no element yet", () => {
@@ -152,12 +201,27 @@ describe("useColumnTaskReveal", () => {
     expect(a.scrollToKey).not.toHaveBeenCalled();
   });
 
-  it("answers a workflow-less request only from a lane without a workflow", () => {
+  /*
+  FNXC:TaskReveal 2026-12-03-20:42 (this assertion is the bug, not the contract):
+  This case used to demand `accepted === 0` — a lane that names a workflow was not allowed to answer a
+  request that names none. That is exactly what made every reveal from a header search report `no-lane`
+  on the deployed board, because a search result carries no workflowId while every mounted lane names one.
+  The corrected invariant keeps the refusal, but moves it off workflow identity and onto ownership: a lane
+  answers a workflow-less request when it holds the card, and refuses while another lane of that column
+  could hold it (covered above), so no lane pages a backlog on a hunch.
+  */
+  it("answers a workflow-less request from a lane that holds the card, whatever workflow it names", () => {
     const a = args({ workflowId: "wf-a" });
-    const onOutcome = request({ workflowId: null }).onOutcome;
+    const onOutcome = vi.fn();
     renderHook(() => useColumnTaskReveal(a));
-    expect(notifyTaskRevealRequested(PROJECT, request({ workflowId: null, onOutcome }))).toBe(0);
-    expect(onOutcome).not.toHaveBeenCalled();
+
+    let accepted = 0;
+    act(() => {
+      accepted = notifyTaskRevealRequested(PROJECT, request({ workflowId: null, onOutcome }));
+    });
+
+    expect(accepted).toBe(1);
+    expect(onOutcome).toHaveBeenCalledWith("revealed");
   });
 
   it("answers exactly once however many renders follow the answer", () => {

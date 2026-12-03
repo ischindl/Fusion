@@ -60,6 +60,9 @@ function mountBoard(lanes: { column: string; workflowId: string | null; cards: s
     for (const id of lane.cards) {
       const card = document.createElement("div");
       card.className = "card";
+      // Production shape: TaskCard carries `data-column` as well as `data-id`, so a reveal that
+      // addressed `[data-column="…"]` without the lane class would land on a card.
+      card.setAttribute("data-column", lane.column);
       card.setAttribute("data-id", id);
       body.appendChild(card);
     }
@@ -102,6 +105,52 @@ afterEach(() => {
 });
 
 describe("useTaskReveal", () => {
+  /*
+  FNXC:TaskReveal 2026-12-03-20:42 (production repro: "1233 nefunguje — it shows a yellow message"):
+  Measured on the deployed board: `.column[data-column="done"]` carries `data-workflow-id="WF-001"`, while
+  the task row the header search returns has no workflowId (measured through the running API: `/api/tasks?q=`
+  answers `workflowId: null`). The shipped reveal demanded `[data-workflow-id=""]`, matched nothing, and
+  returned `no-lane` — the yellow "cannot be shown on the board" toast — for a card that was rendered in a
+  mounted lane. This is the DOM the board actually renders, not a fixture of my own assumption.
+  */
+  it("reveals a card whose request names no workflow, in a lane that names one", async () => {
+    mountBoard([{ column: "todo", workflowId: "WF-001", cards: ["RUFU-1233"] }]);
+    const seen: TaskRevealRequest[] = [];
+    const unsubscribe = fakeLane((request) => {
+      seen.push(request);
+      request.onOutcome("revealed");
+    });
+    const { result } = renderHook(() => useTaskReveal(harness().options));
+
+    const outcome = await act(async () => result.current.revealTask(task({ workflowId: undefined } as Partial<Task>)));
+
+    expect(outcome).toBe("revealed");
+    expect(seen).toHaveLength(1);
+    expect(seen[0].workflowId).toBeNull();
+    expect(seen[0].soleLaneForColumn).toBe(true);
+    expect(document.querySelector(".card--located")?.getAttribute("data-id")).toBe("RUFU-1233");
+    unsubscribe();
+  });
+
+  it("tells the lane it may not page when the column contributes more than one lane", async () => {
+    mountBoard([
+      { column: "todo", workflowId: "WF-001", cards: ["RUFU-1233"] },
+      { column: "todo", workflowId: "WF-002", cards: ["RUFU-1233"] },
+    ]);
+    const seen: TaskRevealRequest[] = [];
+    const unsubscribe = fakeLane((request) => {
+      seen.push(request);
+      request.onOutcome("revealed");
+    });
+    const { result } = renderHook(() => useTaskReveal(harness().options));
+
+    await act(async () => result.current.revealTask(task({ workflowId: undefined } as Partial<Task>)));
+
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen[0].soleLaneForColumn).toBe(false);
+    unsubscribe();
+  });
+
   it("washes the located card and lets the wash expire on its own", async () => {
     vi.useFakeTimers();
     mountBoard([{ column: "todo", workflowId: "wf-a", cards: ["RUFU-1233", "RUFU-1234"] }]);

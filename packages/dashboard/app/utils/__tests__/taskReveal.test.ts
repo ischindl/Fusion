@@ -18,6 +18,8 @@ import {
   findRenderedTaskElement,
   isExactTaskIdMatch,
   scrollElementWithinScroller,
+  countTaskRevealLanesForColumn,
+  findTaskRevealLanes,
   taskRevealLaneSelector,
   taskRevealWorkflowId,
   waitForValue,
@@ -63,12 +65,49 @@ describe("exact task-id matching", () => {
 });
 
 describe("lane addressing", () => {
-  it("names a lane by column AND workflow, because the aggregate view has one lane per workflow", () => {
-    expect(taskRevealLaneSelector("todo", "wf-a")).toBe('[data-column="todo"][data-workflow-id="wf-a"]');
+  it("names a lane by column AND workflow when the workflow is known, because the aggregate view has one lane per workflow", () => {
+    expect(taskRevealLaneSelector("todo", "wf-a")).toBe('.column[data-column="todo"][data-workflow-id="wf-a"]');
   });
 
-  it("addresses a workflow-less card by the empty workflow value, never by guessing one", () => {
-    expect(taskRevealLaneSelector("in-progress", null)).toBe('[data-column="in-progress"][data-workflow-id=""]');
+  it("addresses an unknown-workflow card by EVERY lane of that column, never by an empty workflow value", () => {
+    /*
+    This is the shape that broke the feature in production: the lane is
+    `.column[data-column="done"][data-workflow-id="WF-001"]` and a task row from the header search carries
+    no workflowId at all, so the previous `[data-workflow-id=""]` clause matched ZERO elements and every
+    reveal from a search result reported `no-lane` about a card that was sitting on screen. "Unknown" is
+    the normal case here, so it must widen the search rather than demand a value nothing writes.
+    */
+    expect(taskRevealLaneSelector("in-progress", null)).toBe('.column[data-column="in-progress"]');
+  });
+
+  it("addresses lane roots only, because a rendered card carries data-column too", () => {
+    // Measured: `div.card[data-column="triage"]`. A bare `[data-column="…"]` hands back cards, and a card
+    // is not the lane whose virtualiser and pages the reveal needs.
+    expect(taskRevealLaneSelector("todo", null)).toMatch(/^\.column\[/);
+    expect(taskRevealLaneSelector("todo", "wf-a")).toMatch(/^\.column\[/);
+  });
+
+  it("counts the lanes one column contributes across workflows", () => {
+    const scope = document.createElement("div");
+    for (const [column, workflowId] of [["todo", "wf-a"], ["todo", "wf-b"], ["done", "wf-a"]] as const) {
+      const lane = document.createElement("div");
+      lane.className = "column";
+      lane.setAttribute("data-column", column);
+      lane.setAttribute("data-workflow-id", workflowId);
+      // A card of that lane, carrying data-column exactly as production renders it.
+      const card = document.createElement("div");
+      card.className = "card";
+      card.setAttribute("data-column", column);
+      card.setAttribute("data-id", "RUFU-1233");
+      lane.appendChild(card);
+      scope.appendChild(lane);
+    }
+
+    expect(countTaskRevealLanesForColumn(scope, "todo")).toBe(2);
+    expect(countTaskRevealLanesForColumn(scope, "done")).toBe(1);
+    expect(countTaskRevealLanesForColumn(scope, "vault")).toBe(0);
+    // A card is not a lane, so it never inflates the count.
+    expect(findTaskRevealLanes(scope, "todo", null)).toHaveLength(2);
   });
 
   it("escapes a column or workflow name that would otherwise break the selector", () => {

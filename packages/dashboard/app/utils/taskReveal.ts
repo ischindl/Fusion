@@ -42,8 +42,10 @@ export const TASK_REVEAL_HIGHLIGHT_MS = 1500;
  *
  * `not-loaded` and `no-lane` are different answers and must never be collapsed: the first says "this
  * lane is on screen and the card is not in it, even after the lane paged to its end", the second says
- * "no mounted lane owns that (column, workflow) pair at all" — e.g. the operator is looking at List
- * view, or the card belongs to a workflow the board is not showing.
+ * "no mounted lane can take this card at all" — e.g. the operator is looking at List view, or the card
+ * belongs to a workflow the board is not showing. `no-lane` may only be reached when no lane of that
+ * column accepted the request; a lane that exists but was addressed by a workflow the card does not
+ * name is the failure this vocabulary was meant to expose, and it must not be reported as "no lane".
  */
 export type TaskRevealOutcome =
   | "revealed"
@@ -83,13 +85,49 @@ export function taskRevealLaneSelector(column: string, workflowId: string | null
   const escapedColumn = typeof CSS !== "undefined" && typeof CSS.escape === "function"
     ? CSS.escape(column)
     : column.replace(/["\\]/g, "\\$&");
-  // An unnamed workflow is addressed by the ABSENCE of the attribute's value, never by guessing one:
-  // `data-workflow-id=""` is what Column writes when it has no workflow, so a missing-workflow card
-  // cannot be matched against some other workflow's lane of the same column name.
-  const workflowClause = workflowId === null
-    ? `[${WORKFLOW_ID_ATTRIBUTE}=""]`
-    : `[${WORKFLOW_ID_ATTRIBUTE}="${CSS && typeof CSS.escape === "function" ? CSS.escape(workflowId) : workflowId.replace(/["\\]/g, "\\$&")}"]`;
-  return `[data-column="${escapedColumn}"]${workflowClause}`;
+  // LANE ROOTS ONLY. Measured in production DOM: a rendered card carries `data-column` too
+  // (`div.card[data-column="triage"]`), so a bare `[data-column="…"]` selector matches cards and
+  // returns a descendant of a lane as if it were the lane. `.column` is the lane root's own class.
+  const laneClause = `.column[data-column="${escapedColumn}"]`;
+  /*
+  An UNKNOWN workflow is addressed by every lane of that column, never by `[data-workflow-id=""]`.
+  Measured on the deployed board for a card the search returned: its lane is
+  `.column[data-column="done"][data-workflow-id="WF-001"]` and `[data-workflow-id=""]` matched ZERO
+  elements, so an empty-string constraint made every reveal of a search result report `no-lane` and the
+  operator got "cannot be shown on the board" for a card that was sitting in a mounted lane. The task
+  row a header search returns carries no `workflowId` at all (measured: `/api/tasks?q=<id>` answers
+  `workflowId: null`), so "unknown" is the normal case, not the edge case. When the workflow IS known
+  the constraint stays exact, because in the aggregate view several lanes share one column name and
+  picking the first would scroll the wrong workflow's card.
+  */
+  if (workflowId === null) return laneClause;
+  const escapedWorkflow = typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(workflowId)
+    : workflowId.replace(/["\\]/g, "\\$&");
+  return `${laneClause}[${WORKFLOW_ID_ATTRIBUTE}="${escapedWorkflow}"]`;
+}
+
+/** Every mounted lane this column contributes, disambiguated by workflow only when one is named. */
+export function findTaskRevealLanes(
+  scope: ParentNode,
+  column: string,
+  workflowId: string | null,
+): HTMLElement[] {
+  return Array.from(scope.querySelectorAll<HTMLElement>(taskRevealLaneSelector(column, workflowId)));
+}
+
+/**
+ * How many lanes this column currently contributes, whatever their workflow.
+ *
+ * One lane means a reveal may page that lane on the card's behalf even when the request names no
+ * workflow: there is no other candidate that could own the card. More than one means an
+ * unowned-by-name card must not send every lane paging through its own backlog.
+ */
+export function countTaskRevealLanesForColumn(scope: ParentNode, column: string): number {
+  const escapedColumn = typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(column)
+    : column.replace(/["\\]/g, "\\$&");
+  return scope.querySelectorAll(`.column[data-column="${escapedColumn}"]`).length;
 }
 
 /** The rendered card element for a task id inside `scope`, or null when it is not rendered. */

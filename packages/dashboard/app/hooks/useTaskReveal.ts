@@ -2,8 +2,9 @@ import { useCallback, useEffect, useRef } from "react";
 import type { Task } from "@fusion/core";
 import {
   TASK_REVEAL_HIGHLIGHT_MS,
+  countTaskRevealLanesForColumn,
   findRenderedTaskElement,
-  taskRevealLaneSelector,
+  findTaskRevealLanes,
   taskRevealWorkflowId,
   waitForValue,
   type TaskRevealOutcome,
@@ -131,8 +132,7 @@ export function useTaskReveal({
    * addresses a lane by (column, workflow) rather than by "the lane called todo".
    */
   const ensureOwningLaneMounted = useCallback(async (column: string, workflowId: string | null) => {
-    const selector = taskRevealLaneSelector(column, workflowId);
-    const findLane = () => document.querySelector<HTMLElement>(selector);
+    const findLane = () => findTaskRevealLanes(document, column, workflowId)[0] ?? null;
     const first = findLane();
     if (first) return first;
 
@@ -169,6 +169,16 @@ export function useTaskReveal({
     const lane = await ensureOwningLaneMounted(column, workflowId);
     if (!lane) return "no-lane";
 
+    /*
+    FNXC:TaskReveal 2026-12-03-20:42 (production repro: `no-lane` for a card that was on screen):
+    A search result names no workflow, so which lane owns the card is not knowable from the request — it
+    is knowable from how many lanes the column contributes. One lane means that lane is the only possible
+    owner and may page its backlog for the card; several means a lane may only answer when it already
+    holds the id. Counted from the DOM rather than from this hook's own assumptions about the workflow
+    list, because the DOM is what the lanes are actually mounted from.
+    */
+    const soleLaneForColumn = countTaskRevealLanesForColumn(document, column) <= 1;
+
     let settleOutcome: (outcome: TaskRevealOutcome) => void = () => undefined;
     const settled = new Promise<TaskRevealOutcome>((resolve) => { settleOutcome = resolve; });
     const accepted = notifyTaskRevealRequested(projectId, {
@@ -176,6 +186,7 @@ export function useTaskReveal({
       taskId: task.id,
       column,
       workflowId,
+      soleLaneForColumn,
       onOutcome: (outcome) => settleOutcome(outcome),
     });
     if (accepted === 0) return "no-lane";
@@ -189,17 +200,23 @@ export function useTaskReveal({
     if (!mountedRef.current) return raced;
 
     const board = document.getElementById("board");
-    if (board) scrollBoardToLane(board, lane);
     /*
     The lane answers as soon as it has ISSUED the scroll, and a virtualised lane needs one more commit
-    before the row it just scrolled to exists in the DOM. So the element is waited for, not assumed:
-    highlighting whatever happened to be on screen at that instant would wash the wrong card.
+    before the row it just scrolled to exists in the DOM — so the element is waited for, never assumed.
+    And it is located across the whole board, with its lane read back from the element, rather than
+    trusting the lane this hook picked before the request went out: with an unknown workflow that
+    pre-pick could only be "the first lane of this column", and washing a card in lane B while sliding the
+    board to lane A is exactly the wrong-card/wrong-place split this seam exists to prevent.
     */
     const card = await waitForValue(
-      () => findRenderedTaskElement(lane, task.id),
+      () => findRenderedTaskElement(board ?? document, task.id),
       { attempts: REVEAL_ATTEMPTS, intervalMs: REVEAL_INTERVAL_MS, sleep },
     );
     if (!card) return "not-renderable";
+    if (board) {
+      const owningLane = card.closest<HTMLElement>(".column") ?? lane;
+      scrollBoardToLane(board, owningLane);
+    }
     highlightCard(card);
     return "revealed";
   }, [ensureOwningLaneMounted, onChangeToBoard, projectId, scrollBoardToLane, sleep, taskView]);

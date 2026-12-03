@@ -30,8 +30,21 @@ export interface TaskRevealRequest {
   taskId: string;
   /** Lane the card lives in, as the board names it. */
   column: string;
-  /** Owning workflow view, or null when the card carries no workflow of its own. */
+  /**
+   * Owning workflow view, or null when the issuer does not know it.
+   *
+   * Null is the NORMAL case for a reveal started from a search result: the row a header search returns
+   * carries no `workflowId` (measured against the running board). Lanes must therefore treat null as
+   * "any lane of this column may own it", never as "the lane whose `data-workflow-id` is empty".
+   */
   workflowId: string | null;
+  /**
+   * True when this column contributes exactly one mounted lane, so a lane that has to page its backlog
+   * to find the card is paging the only possible owner. With several lanes of the same column name an
+   * unnamed request may not page: each lane would walk its own backlog on a hunch and the first one to
+   * reach its end would answer `not-loaded` while another lane was holding the card.
+   */
+  soleLaneForColumn: boolean;
   onOutcome: (outcome: TaskRevealOutcome) => void;
 }
 

@@ -78,8 +78,28 @@ export function useColumnTaskReveal({
   const handleRequest = useCallback((request: TaskRevealRequest) => {
     const latest = latestRef.current;
     if (request.column !== latest.column) return false;
-    if ((request.workflowId ?? null) !== (latest.workflowId ?? null)) return false;
     if (!latest.scrollerRef.current) return false;
+
+    /*
+    FNXC:TaskReveal 2026-12-03-20:42 (production repro: every reveal from a search result answered `no-lane`):
+    A request naming a workflow is an exact address, but a request naming NONE is the normal case — the
+    task row a header search hands back has no `workflowId` at all. The previous line compared
+    `request.workflowId ?? null` against this lane's own id, so on the deployed board (lane
+    `[data-workflow-id="WF-001"]`, request `workflowId: null`) no lane accepted and the operator was told
+    a card sitting in a mounted lane "cannot be shown on the board". Unknown is now "any lane of this
+    column that actually has the card", and paging is only allowed for that answer when this column
+    contributes a single lane — otherwise every lane of a shared column name would walk its own backlog
+    on a hunch and the first to reach its end would report `not-loaded` over a card another lane holds.
+    */
+    const requestedWorkflow = request.workflowId ?? null;
+    if (requestedWorkflow !== null) {
+      if (requestedWorkflow !== (latest.workflowId ?? null)) return false;
+    } else {
+      const ownsTheCard = findRenderedTaskElement(latest.scrollerRef.current, request.taskId) !== null
+        || latest.loadedTaskIds.has(request.taskId);
+      if (!ownsTheCard && !request.soleLaneForColumn) return false;
+    }
+
     setPending(request);
     return true;
   }, []);
