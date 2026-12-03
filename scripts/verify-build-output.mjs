@@ -197,15 +197,34 @@ export function main(argv = process.argv.slice(2), { stdout = process.stdout, st
   }
 
   const rootDir = options.root ? path.resolve(options.root) : path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  /*
+  FNXC:BuildArtifactTrust 2026-12-03-17:14 (RUFU-1311 — the report names the tree it inspected):
+  `docs/cli-reference.md` has promised since RUFU-1174 that the report "always names the inspected tree as a
+  `root:` line, so a healthy checkout can never vouch for a broken sibling worktree", and NO code path wrote one —
+  measured on this file: every emit site is a selection line, a counts line, a verdict line, or the JSON payload.
+  So the operator who followed the reference to check a sibling worktree got a report that never said WHICH tree
+  it described, which is precisely the false guarantee the sentence was written to prevent.
+
+  Emitted before any check runs, because the refusal paths below are where borrowing a verdict across trees is
+  most expensive — a `missing-output` from the wrong checkout reads like a broken package. In `--json` mode stdout
+  carries exactly one JSON document, so the tree travels as the `root` KEY there instead of a line, and the refusal
+  paths (which write stderr and emit no document) announce it there. Adding the line cannot break a consumer:
+  every caller in this repo (`verify-fast.mjs`'s `build-output` step, `build-workspace.mjs`) branches on the exit
+  code, never on stdout.
+  */
+  const announceRoot = (stream) => stream.write(`verify-build-output: root: ${rootDir}\n`);
+  if (!options.json) announceRoot(stdout);
   let allPackages;
   try {
     allPackages = discoverWorkspacePackages(rootDir);
   } catch (error) {
+    if (options.json) announceRoot(stderr);
     stderr.write(`verify-build-output: error: cannot read the workspace: ${error instanceof Error ? error.message : String(error)}\n`);
     return 2;
   }
   const { selected, error, scopeMatched } = selectPackages(allPackages, { packages: options.packages, scope: options.scope, rootDir });
   if (error) {
+    if (options.json) announceRoot(stderr);
     stderr.write(`verify-build-output: error: ${error}\n`);
     stderr.write("verify-build-output: help: check the name against `pnpm -r list --depth -1`\n");
     return 2;
@@ -228,6 +247,7 @@ export function main(argv = process.argv.slice(2), { stdout = process.stdout, st
     2, and no test reached it because every `verifyMain` call passed `--package`. The operator's decision
     on the contradiction was explicit: the code moves, the documents do not bend to the bug.
     */
+    if (options.json) announceRoot(stderr);
     stderr.write("verify-build-output: error: no package selected, so nothing was verified\n");
     /*
     FNXC:BuildArtifactTrust 2026-11-24-11:21 (RUFU-1174):
@@ -273,7 +293,7 @@ export function main(argv = process.argv.slice(2), { stdout = process.stdout, st
 
   const ok = result.ok && (!options.strict || result.unverified.length === 0);
   if (options.json) {
-    stdout.write(`${JSON.stringify({ ok, checkedPackages: result.checkedPackages, selectedPackages, checkedFiles: result.checkedFiles, scannedFiles: result.scannedFiles, failures: result.failures, warnings: result.warnings, unverified: result.unverified }, null, 2)}\n`);
+    stdout.write(`${JSON.stringify({ root: rootDir, ok, checkedPackages: result.checkedPackages, selectedPackages, checkedFiles: result.checkedFiles, scannedFiles: result.scannedFiles, failures: result.failures, warnings: result.warnings, unverified: result.unverified }, null, 2)}\n`);
   } else {
     for (const line of lines) {
       if (line.includes(": VIOLATION ")) stderr.write(`${line}\n`);
