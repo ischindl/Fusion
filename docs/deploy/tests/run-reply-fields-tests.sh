@@ -57,6 +57,19 @@ printf '#!/usr/bin/env bash\nprintf "LISTEN 0 511 0.0.0.0:4040 0.0.0.0:* users:(
 chmod +x "$SHIM/curl" "$SHIM/ss"
 
 # A real artifact in a fake main checkout: the freshness verdict is a comparison, so it needs both sides.
+#
+# FNXC:DeployHarnessIsolation 2026-12-03-15:55:
+# The override name is DEPLOY_MAIN_REPO, not DHT_MAIN_REPO. The block composes the figure from
+# `DHT_MAIN_REPO="${DEPLOY_MAIN_REPO:-$HOME/git/Fusion}"` (fusion-handoff-reply-fields-block.sh:58) on purpose —
+# the RUFU-1187 freeze block reads the same name, so one export moves both sides of one measurement. This
+# harness exported `DHT_MAIN_REPO`, a name the block never reads, so the fixture was inert and the pinned
+# 2026-11-30 mtime never reached the comparison: every freshness case measured the DEVELOPER'S REAL
+# packages/cli/dist/bin.js. The case here was therefore green only while the real artifact was older than the
+# shimmed process start, and went red the moment the redeploy rebuilt dist (measured: verdict read
+# `STALE o 184595 s (build mtima 2026-12-03T15:31:50Z)` against a shimmed start of 2026-12-01T12:15:15Z).
+# Invariant: a harness that shims systemd, curl and ss must shim the artifact path it measures too — a
+# fixture that names an unread variable is not a fixture, it is a fact about whoever last ran a build.
+
 REPO="$SANDBOX/repo"; mkdir -p "$REPO/packages/cli"
 printf 'x\n' > "$REPO/packages/cli/dist/bin.js" 2>/dev/null || { mkdir -p "$REPO/packages/cli/dist"; printf 'x\n' > "$REPO/packages/cli/dist/bin.js"; }
 touch -d '2026-11-30T16:15:38Z' "$REPO/packages/cli/dist/bin.js"
@@ -67,7 +80,7 @@ measure() {
   out="$(
     set +u
     export PATH="$SHIM:$PATH" CALLS="$CALLS" REPLY_MODE="$mode"
-    export DHT_HANDOFF_STATE_DIR="$SANDBOX/state" DHT_MAIN_REPO="$REPO" DHT_SYSTEMCTL_SCOPE="$scope"
+    export DHT_HANDOFF_STATE_DIR="$SANDBOX/state" DEPLOY_MAIN_REPO="$REPO" DHT_SYSTEMCTL_SCOPE="$scope"
     . "$BLOCK"
     dhr_compose_measured "239e9a431bfd690455d983e3c0bbb320a14a6095"
     printf '%s\n' "$DHR_MEASURED_BLOCK"
@@ -84,6 +97,10 @@ printf '%s' "$B" | grep -q 'engine: MainPID 3055245 start 2026-12-01T12:15:15Z'
 chk "scope=user reads MainPID and ExecMainStartTimestamp into a real instant" "$?"
 grep -q '^  - oproti procesu: čerstvý' <<<"$B"
 chk "the freshness verdict is stated, not absent, when both sides were read" "$?"
+# Positive control on the fixture itself: only the sandbox artifact carries this instant, so a block that ever
+# reads the real checkout again cannot satisfy this line even if its own verdict happens to match.
+printf '%s' "$B" | grep -q 'build mtima 2026-11-30T16:15:38Z'
+chk "the measured build mtime is the fixture's, never the real checkout's" "$?"
 grep -q -- '--user' "$CALLS"
 chk "the ask named the manager that owns the unit (--user)" "$?"
 
