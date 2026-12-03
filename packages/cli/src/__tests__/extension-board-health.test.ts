@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ActivityLogEntry, Task, TaskStore } from "@fusion/core";
 import { createMockApi, registerExtension, requireTool, type ToolResult } from "./pg-extension-harness.js";
-import { __setCachedStoreForTesting, closeCachedStores } from "../extension.js";
+import { __setCachedStoreForTesting, __clearExtensionStoreBootStateForTesting, __setExtensionStoreBootFactoryForTesting, closeCachedStores } from "../extension.js";
 
 function minutesAgo(minutes: number): string {
   return new Date(Date.now() - minutes * 60_000).toISOString();
@@ -172,5 +172,45 @@ describe("fn_board_health", () => {
     const result = await callTool("fn_board_health", {}, store);
     expect(textOf(result)).toContain("BOARD UNKNOWN");
     expect(result.details).toMatchObject({ verdict: "BOARD UNKNOWN" });
+  });
+
+  /*
+  FNXC:ErrorCauseChain 2026-12-02-06:55 (RUFU-947, review finding F1):
+  `fn_board_health` landed on `main` (RUFU-578) AFTER RUFU-947 had enumerated the file's raw `error.message`
+  renders, and its unreadable-read verdict was one of them: the one surface whose job is to explain why the
+  board could not be read quoted Drizzle's SQL shell as its reason, while the page RUFU-947 added to
+  `docs/diagnostics.md` claimed the helper covered every render site. An injected store cannot reach that
+  catch - the collector swallows a per-floor read failure into an unmeasured floor - so this case makes the
+  store impossible to start instead, which is the failure the catch actually guards. `reason: "read-failed"`
+  is the discriminator proving the catch ran: the unmeasured-floor shape carries no `reason` key at all.
+  */
+  it("names the driver cause when the store cannot be started, and still refuses to guess a verdict", async () => {
+    const cause = "permission denied for schema project";
+    const statement = 'select "id", "column" from "project"."tasks" where "project_id" = $1 params: proj_9326d74a133b421a';
+    const root = await mkdtemp(join(tmpdir(), "fusion-board-health-boot-"));
+    await mkdir(join(root, ".fusion"), { recursive: true });
+    __clearExtensionStoreBootStateForTesting();
+    __setExtensionStoreBootFactoryForTesting((async () => {
+      throw new Error(`Failed query: ${statement}`, { cause: new Error(cause) });
+    }) as never);
+
+    try {
+      const api = createMockApi();
+      registerExtension(api);
+      const result = (await requireTool(api, "fn_board_health")
+        .execute("call", {}, undefined, undefined, { cwd: root })) as ToolResult;
+      const text = textOf(result);
+
+      expect(result.details).toMatchObject({ verdict: "BOARD UNKNOWN", reason: "read-failed" });
+      expect(text).toContain("BOARD UNKNOWN");
+      expect(text).toContain(cause);
+      const shellAt = text.indexOf("Failed query:");
+      expect(shellAt).toBeGreaterThan(text.indexOf(cause));
+    } finally {
+      __setExtensionStoreBootFactoryForTesting(undefined);
+      __clearExtensionStoreBootStateForTesting();
+      await closeCachedStores();
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

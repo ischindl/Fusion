@@ -639,7 +639,27 @@ export function wrapExtensionToolExecute<TArgs extends unknown[], TResult>(
           isError: true as const,
         };
       }
-      const message = error instanceof Error ? error.message : String(error);
+      /*
+      FNXC:ErrorCauseChain 2026-11-23-14:24 (RUFU-947): this wrapper is reached by EVERY `fn_*` tool,
+      because `pi.registerTool` is monkey-patched below to wrap every registered `execute`. A store
+      failure an unguarded handler let escape therefore reached the agent as Drizzle's bare
+      `Failed query: <entire statement> params: ...` shell — the statement is in `message` and the
+      Postgres reason that says what to fix is in `cause`, so reading `message` here discarded the only
+      actionable sentence for every mission, goal, feature, insight and read tool in the file.
+
+      The ORDER of the two values below is load-bearing, not stylistic:
+      - `rawMessage` is the CLASSIFICATION input. `isTransientStoreBootFailure` and `BOOT_DEADLINE_CLASS`
+        read `timed out after Nms`, and RUFU-377's real stall cause is
+        `connection timed out after 20242ms (canceling statement due to lock timeout)` — a sentence that
+        lives in a Drizzle failure's CAUSE. Summarizing before classifying would pull that cause to the
+        front of the string the classifier reads, and a genuinely broken boot would be answered with
+        "Retry this same call": exactly the STAS-281 mislabel this file's boot-transience blocks exist
+        to prevent, in the direction that sends an agent to retry a refusal.
+      - `operatorText` is the RENDER. It is derived from the error object, never from `rawMessage`, so a
+        single-frame chain (any deliberate application prose) comes back byte-identical and only the
+        `Failed query:` wrapper is inverted.
+      */
+      const rawMessage = error instanceof Error ? error.message : String(error);
       /*
       FNXC:BootTimeoutTransience 2026-10-13-03:05 (STAS-299, requirement 3): read-only tools were the
       other half of the measured failure — `fn_task_logs_read` died twice on the raw boot sentence and
@@ -647,17 +667,18 @@ export function wrapExtensionToolExecute<TArgs extends unknown[], TResult>(
       surface, gated or not.
       */
       if (isTransientStoreBootFailure(error)) {
-        console.warn(`[fusion-extension] ${toolName}: ${message}`);
+        console.warn(`[fusion-extension] ${toolName}: ${rawMessage}`);
         return buildStoreBootStallResult(toolName, error);
       }
-      if (BOOT_DEADLINE_CLASS.test(message)) {
-        console.warn(`[fusion-extension] ${toolName}: ${message}`);
+      const operatorText = summarizeErrorForOperator(error);
+      if (BOOT_DEADLINE_CLASS.test(rawMessage)) {
+        console.warn(`[fusion-extension] ${toolName}: ${rawMessage}`);
       } else {
-        console.error(`[fusion-extension] ${toolName} failed: ${message}`);
+        console.error(`[fusion-extension] ${toolName} failed: ${rawMessage}`);
       }
       return {
-        content: [{ type: "text" as const, text: `${toolName} failed: ${message}` }],
-        details: { error: message },
+        content: [{ type: "text" as const, text: `${toolName} failed: ${operatorText}` }],
+        details: { error: operatorText },
         isError: true as const,
       };
     } finally {
@@ -1689,19 +1710,27 @@ async function applyAgentPolicyGateForExtensionTool(
       },
     };
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    /*
+    FNXC:ErrorCauseChain 2026-11-23-14:29 (RUFU-947): this denial is a refusal and keeps its wording,
+    but the parenthesised reason inside it is exactly where the operator is told WHAT to repair, so it
+    has to name the underlying failure. Rendering `error.message` here sent "the agent permission
+    policy could not be resolved (Failed query: select ... params: ...)" — a refusal that named a
+    statement instead of the `permission denied for schema project` behind it, so "ask the operator to
+    run this tool" was the only advice the card could give.
+    */
+    const operatorText = summarizeErrorForOperator(error);
     return {
       content: [
         {
           type: "text" as const,
-          text: `${toolName} denied: the agent permission policy could not be resolved (${message}). Failing closed — ask the operator to run this tool.`,
+          text: `${toolName} denied: the agent permission policy could not be resolved (${operatorText}). Failing closed — ask the operator to run this tool.`,
         },
       ],
       isError: true as const,
       details: {
         deniedFor: "agent-permission-policy-unavailable",
         tool: toolName,
-        error: message,
+        error: operatorText,
         ...(callerAgentId ? { agentId: callerAgentId } : {}),
       },
     };
@@ -4380,7 +4409,35 @@ export default function kbExtension(pi: ExtensionAPI) {
       } catch (err) {
         console.error = originalError;
         console.log = originalLog;
-        throw new Error(`Planning mode failed: ${err instanceof Error ? err.message : String(err)}`);
+        /*
+        FNXC:ErrorCauseChain 2026-11-23-14:29 (RUFU-947): the sharpest of the four remaining renders,
+        because it destroyed the chain twice over. `new Error(`Planning mode failed: ${err.message}`)`
+        reported only Drizzle's wrapper message AND rethrew it as a fresh error with no `cause`, so
+        neither this tool's caller nor the shared wrapper could ever recover the reason again.
+
+        This site is also the only converted one whose output becomes ANOTHER caller's classification
+        input, which is why it classifies before it renders rather than only rendering:
+        `wrapExtensionToolExecute` catches whatever this throws and asks `isTransientStoreBootFailure`
+        about its `message`. A summarised cause is the one thing that must not be handed to that
+        question — RUFU-377's real stall cause, `connection timed out after 20242ms (canceling statement
+        due to lock timeout)`, is a sentence naming a mid-session query that ran out of time, and the
+        retry answer asserts a boot is still running in the background. For a planning failure that
+        claim is unsupported, so the stall check runs HERE, on the raw error, first:
+          - a real stall (typed, or the bare wall-clock sentence) is rethrown untouched, so the shipped
+            retry answer reaches the caller exactly as before — Invariant B and STAS-299 unchanged;
+          - everything else is RETURNED as an error result. Returning rather than throwing is what keeps
+            the cause nameable at all: it is the only way this sentence cannot be re-classified as a
+            boot stall by the seam that catches it. The tool prefix, the console line, and `isError` all
+            stay, so the failure still looks and logs like every other tool failure.
+        */
+        if (isTransientStoreBootFailure(err)) throw err;
+        console.error(`[fusion-extension] fn_task_plan failed: ${err instanceof Error ? err.message : String(err)}`);
+        const operatorText = `Planning mode failed: ${summarizeErrorForOperator(err)}`;
+        return {
+          content: [{ type: "text", text: `fn_task_plan failed: ${operatorText}` }],
+          details: { error: operatorText, logs },
+          isError: true as const,
+        };
       } finally {
         console.error = originalError;
         console.log = originalLog;
@@ -4659,8 +4716,20 @@ export default function kbExtension(pi: ExtensionAPI) {
             },
           };
         }
+        /*
+        FNXC:ErrorCauseChain 2026-12-02-21:50 (RUFU-947):
+        This fallback IS a database path, contrary to an earlier reading of it. The try block above opens with
+        `getStore(ctx.cwd)` (a TaskStore boot) and `store.getExperimentSessionStore()`, and the finalize service
+        then reads and writes through ExperimentSessionStore, which reaches Drizzle nine times via
+        `asyncLayer.db` (getExperimentSession, listExperimentRecords, ...). A driver failure that is not one of
+        the eight typed ExperimentFinalize* errors therefore lands here, so rendering `error.message` alone hands
+        the agent a `Failed query: <SQL> params:` shell with the real cause discarded and `code: INTERNAL_ERROR`.
+        Route it through `summarizeErrorForOperator` like every other render. The typed branch above stays raw on
+        purpose: those eight classes never carry a Drizzle wrapper, so the helper would return them unchanged and
+        touching them buys nothing.
+        */
         return {
-          content: [{ type: "text", text: error instanceof Error ? error.message : "Unknown experiment finalize error" }],
+          content: [{ type: "text", text: error instanceof Error ? summarizeErrorForOperator(error) : "Unknown experiment finalize error" }],
           isError: true,
           details: { code: "INTERNAL_ERROR" },
         };
@@ -4737,10 +4806,21 @@ export default function kbExtension(pi: ExtensionAPI) {
         a caller cannot mistake a failed read for the absence of a problem - the failure mode of the read
         this tool replaces.
         */
+        /*
+        FNXC:ErrorCauseChain 2026-12-02-05:52 (RUFU-947, review finding F1): this catch renders the text of a
+        store/database read that died, so the render goes through `summarizeErrorForOperator` like every other
+        store render in this file; a Drizzle `Failed query:` shell told an operator nothing about WHY the board
+        could not be read. The verdict half of the contract is untouched - the sentence still leads with
+        `BOARD UNKNOWN` and `details.verdict`/`reason` keep their values, because a caller branches on the
+        verdict and only a human reads the reason. No classifier reads this string: it is a returned result and
+        never a stored classification input, so the boot-family exception that keeps `startStoreBoot` raw does
+        not reach here. This site was added on `main` by RUFU-578 after this card's 15-site enumeration, which
+        is why the page in `docs/diagnostics.md` that claimed "every render site" became false on its own.
+        */
         return {
           content: [{
             type: "text",
-            text: `BOARD UNKNOWN | board health could not be read: ${error instanceof Error ? error.message : String(error)}`,
+            text: `BOARD UNKNOWN | board health could not be read: ${summarizeErrorForOperator(error)}`,
           }],
           details: { verdict: "BOARD UNKNOWN", reason: "read-failed" },
         };
@@ -5728,6 +5808,44 @@ export default function kbExtension(pi: ExtensionAPI) {
     },
   });
 
+  /*
+  FNXC:ErrorCauseChain 2026-11-23-14:29 (RUFU-947):
+  THE RULE FOR EVERY STORE-BOUNDARY FAILURE RENDER IN THIS FILE: render the cause chain, never
+  `error.message`.
+
+  RUFU-543 established the shape was wrong — a coaching note was lost behind Drizzle's `Failed query:
+  <entire statement> params: ...` shell — but converted exactly its own two manager-evaluation handlers
+  and left the helper published for the rest. Fourteen handler-local sites in this file still rendered
+  `error.message` at this branch's base commit. The sharpest of them is `fn_delegate_task`'s
+  `landingError`: the failure is caught, stringified, and interpolated into the answer three statements
+  later in the SAME function, so the Postgres reason sitting in `moveError.cause` was discarded one
+  statement before the sentence that told the caller the card was stranded on intake and how to fix it.
+
+  So the requirement is the whole file, not one handler: a tool failure names the underlying failure at
+  all fourteen handler-local sites plus the shared wrapper. Measured against this branch's base commit,
+  those fourteen are the eleven mission/goal/feature handlers (`fn_mission_set_status`,
+  `fn_mission_clear_blocked`, `fn_feature_delete`, `fn_slice_delete`, `fn_milestone_delete`,
+  `fn_feature_link_task`, `fn_feature_repoint_task`, `fn_feature_unlink_task`, `fn_feature_set_status`,
+  `fn_mission_reconcile`, `fn_feature_repair_validation`), the `applyAgentPolicyGateForExtensionTool`
+  outer denial, `fn_task_plan`, and `fn_delegate_task`'s `landingError`; the shared wrapper is
+  `wrapExtensionToolExecute`, reached by every `fn_*` tool through the monkey-patched `registerTool`.
+  Handlers with no catch of their own — `fn_task_import_github` and the other import/browse tools let
+  `store.createTask` throw — need no conversion here: the wrapper is their only render point, so the
+  wrapper change above already covers them. A site-by-site disposition, including which of the file's
+  other catches are deliberately untouched and why, is the RUFU-947 enumeration task document.
+
+  Two constraints every converted site obeys:
+  - A typed refusal keeps its exact text and `details` keys. `summarizeErrorForOperator` returns a
+    single-frame error byte-identical, so a validation or permission refusal is never promoted into a
+    cause-chain narrative; only a multi-frame database failure changes.
+  - Where a catch ALSO classifies, the classification reads the raw message and runs first. Rendering
+    text and classifying a failure are two different jobs: `BOOT_DEADLINE_CLASS` matches
+    `timed out after Nms`, and the real slow-boot cause RUFU-377 pinned is `connection timed out after
+    20242ms (canceling statement due to lock timeout)` — a sentence that lives in a Drizzle failure's
+    `cause`. Summarizing before classifying moves it to the front of the string the classifier reads and
+    answers a genuinely broken boot with "Retry this same call". See the wrapper's `rawMessage` /
+    `operatorText` split.
+  */
   // ── fn_mission_set_status ───────────────────────────────────────
   pi.registerTool({
     name: "fn_mission_set_status", label: "fn: Set Mission Status", description: "Set a mission lifecycle status.", promptSnippet: "Set a mission status", promptGuidelines: ["Use lifecycle statuses only"],
@@ -5736,7 +5854,8 @@ export default function kbExtension(pi: ExtensionAPI) {
       if (!fusionCore.MISSION_STATUSES.includes(params.status)) return { content: [{ type: "text", text: `Invalid status. Must be one of: ${fusionCore.MISSION_STATUSES.join(", ")}` }], isError: true, details: { error: "Invalid status" } };
       const missionStore = (await getStore(ctx.cwd)).getMissionStore();
       try { const mission = await missionStore.updateMission(params.id, { status: params.status }, { actor: missionTransitionActor(ctx), reason: params.reason }); return { content: [{ type: "text", text: `Set ${mission.id} status to ${mission.status}` }], details: { mission } }; }
-      catch (error) { const message = error instanceof Error ? error.message : String(error); return { content: [{ type: "text", text: message }], isError: true, details: { error: message } }; }
+      /* FNXC:ErrorCauseChain 2026-11-23-14:29 (RUFU-947): cause-first render, never Drizzle's bare 'Failed query:' shell; see the rule block above fn_mission_set_status. */
+      catch (error) { const operatorText = summarizeErrorForOperator(error); return { content: [{ type: "text", text: operatorText }], isError: true, details: { error: operatorText } }; }
     },
   });
 
@@ -5787,8 +5906,9 @@ export default function kbExtension(pi: ExtensionAPI) {
         if (error instanceof fusionCore.MissionBlockedClearConflictError) {
           return { content: [{ type: "text", text: `Mission ${params.id} is not blocked (status: ${error.status})` }], isError: true, details: { code: "MISSION_NOT_BLOCKED", status: error.status } };
         }
-        const message = error instanceof Error ? error.message : String(error);
-        return { content: [{ type: "text", text: message }], isError: true, details: { error: message } };
+        /* FNXC:ErrorCauseChain 2026-11-23-14:29 (RUFU-947): cause-first render, never Drizzle's bare 'Failed query:' shell; see the rule block above fn_mission_set_status. */
+        const operatorText = summarizeErrorForOperator(error);
+        return { content: [{ type: "text", text: operatorText }], isError: true, details: { error: operatorText } };
       }
     },
   });
@@ -6026,11 +6146,12 @@ export default function kbExtension(pi: ExtensionAPI) {
       try {
         await missionStore.deleteFeature(params.featureId, params.force === true);
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        /* FNXC:ErrorCauseChain 2026-11-23-14:29 (RUFU-947): cause-first render, never Drizzle's bare 'Failed query:' shell; see the rule block above fn_mission_set_status. */
+        const operatorText = summarizeErrorForOperator(error);
         return {
-          content: [{ type: "text", text: message }],
+          content: [{ type: "text", text: operatorText }],
           isError: true,
-          details: { error: message },
+          details: { error: operatorText },
         };
       }
 
@@ -6063,11 +6184,12 @@ export default function kbExtension(pi: ExtensionAPI) {
       try {
         await missionStore.deleteSlice(params.sliceId, params.force === true);
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        /* FNXC:ErrorCauseChain 2026-11-23-14:29 (RUFU-947): cause-first render, never Drizzle's bare 'Failed query:' shell; see the rule block above fn_mission_set_status. */
+        const operatorText = summarizeErrorForOperator(error);
         return {
-          content: [{ type: "text", text: message }],
+          content: [{ type: "text", text: operatorText }],
           isError: true,
-          details: { error: message },
+          details: { error: operatorText },
         };
       }
 
@@ -6100,11 +6222,12 @@ export default function kbExtension(pi: ExtensionAPI) {
       try {
         await missionStore.deleteMilestone(params.milestoneId, params.force === true);
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        /* FNXC:ErrorCauseChain 2026-11-23-14:29 (RUFU-947): cause-first render, never Drizzle's bare 'Failed query:' shell; see the rule block above fn_mission_set_status. */
+        const operatorText = summarizeErrorForOperator(error);
         return {
-          content: [{ type: "text", text: message }],
+          content: [{ type: "text", text: operatorText }],
           isError: true,
-          details: { error: message },
+          details: { error: operatorText },
         };
       }
 
@@ -6228,11 +6351,12 @@ export default function kbExtension(pi: ExtensionAPI) {
           details: { featureId: updated.id, taskId: params.taskId, title: updated.title, status: updated.status },
         };
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        /* FNXC:ErrorCauseChain 2026-11-23-14:29 (RUFU-947): cause-first render, never Drizzle's bare 'Failed query:' shell; see the rule block above fn_mission_set_status. */
+        const operatorText = summarizeErrorForOperator(error);
         return {
-          content: [{ type: "text", text: message }],
+          content: [{ type: "text", text: operatorText }],
           isError: true,
-          details: { error: message },
+          details: { error: operatorText },
         };
       }
     },
@@ -6283,11 +6407,12 @@ export default function kbExtension(pi: ExtensionAPI) {
           details: { featureId: updated.id, taskId: params.taskId, title: updated.title, status: updated.status },
         };
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        /* FNXC:ErrorCauseChain 2026-11-23-14:29 (RUFU-947): cause-first render, never Drizzle's bare 'Failed query:' shell; see the rule block above fn_mission_set_status. */
+        const operatorText = summarizeErrorForOperator(error);
         return {
-          content: [{ type: "text", text: message }],
+          content: [{ type: "text", text: operatorText }],
           isError: true,
-          details: { error: message },
+          details: { error: operatorText },
         };
       }
     },
@@ -6337,11 +6462,12 @@ export default function kbExtension(pi: ExtensionAPI) {
           details: { featureId: updated.id, title: updated.title, status: updated.status },
         };
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        /* FNXC:ErrorCauseChain 2026-11-23-14:29 (RUFU-947): cause-first render, never Drizzle's bare 'Failed query:' shell; see the rule block above fn_mission_set_status. */
+        const operatorText = summarizeErrorForOperator(error);
         return {
-          content: [{ type: "text", text: message }],
+          content: [{ type: "text", text: operatorText }],
           isError: true,
-          details: { error: message },
+          details: { error: operatorText },
         };
       }
     },
@@ -6358,7 +6484,8 @@ export default function kbExtension(pi: ExtensionAPI) {
       if (!feature) return { content: [{ type: "text", text: `Feature ${params.id} not found` }], isError: true, details: { error: "Feature not found" } };
       if ((["triaged", "in-progress", "done", "blocked"] as const).includes(params.status) && !feature.taskId) return { content: [{ type: "text", text: `Cannot set status to '${params.status}' without a linked task. Use the triage endpoint to create and link a task first, or link an existing task via fn_feature_link_task.` }], isError: true, details: { error: "FEATURE_TASK_REQUIRED" } };
       try { const updated = await missionStore.updateFeatureStatus(params.id, params.status, { actor: missionTransitionActor(ctx), reason: params.reason }); return { content: [{ type: "text", text: `Set ${updated.id} status to ${updated.status}` }], details: { feature: updated } }; }
-      catch (error) { const message = error instanceof Error ? error.message : String(error); return { content: [{ type: "text", text: message }], isError: true, details: { error: message } }; }
+      /* FNXC:ErrorCauseChain 2026-11-23-14:29 (RUFU-947): cause-first render, never Drizzle's bare 'Failed query:' shell; see the rule block above fn_mission_set_status. */
+      catch (error) { const operatorText = summarizeErrorForOperator(error); return { content: [{ type: "text", text: operatorText }], isError: true, details: { error: operatorText } }; }
     },
   });
 
@@ -6371,7 +6498,8 @@ export default function kbExtension(pi: ExtensionAPI) {
         const store = await getStore(ctx.cwd);
         const result = await reconcileMissionState({ taskStore: store, missionStore: store.getMissionStore() }, { missionId: params.id, dryRun: params.dryRun === true, source: "tool", actor: missionTransitionActor(ctx) });
         return { content: [{ type: "text", text: `Reconciled ${params.id ?? "project"}` }], details: result };
-      } catch (error) { const message = error instanceof Error ? error.message : String(error); return { content: [{ type: "text", text: message }], isError: true, details: { error: message } }; }
+      /* FNXC:ErrorCauseChain 2026-11-23-14:29 (RUFU-947): cause-first render, never Drizzle's bare 'Failed query:' shell; see the rule block above fn_mission_set_status. */
+      } catch (error) { const operatorText = summarizeErrorForOperator(error); return { content: [{ type: "text", text: operatorText }], isError: true, details: { error: operatorText } }; }
     },
   });
 
@@ -6407,8 +6535,9 @@ export default function kbExtension(pi: ExtensionAPI) {
         }
       } catch (error) {
         if (error instanceof fusionCore.RepairGroundTruthStaleError) return { content: [{ type: "text", text: "Linked task state changed while repairing; re-check the feature and retry." }], isError: true, details: { code: "FEATURE_REPAIR_STALE" } };
-        const message = error instanceof Error ? error.message : String(error);
-        return { content: [{ type: "text", text: message }], isError: true, details: { error: message } };
+        /* FNXC:ErrorCauseChain 2026-11-23-14:29 (RUFU-947): cause-first render, never Drizzle's bare 'Failed query:' shell; see the rule block above fn_mission_set_status. */
+        const operatorText = summarizeErrorForOperator(error);
+        return { content: [{ type: "text", text: operatorText }], isError: true, details: { error: operatorText } };
       }
       return { content: [{ type: "text", text: "Linked task state changed while repairing; re-check the feature and retry." }], isError: true, details: { code: "FEATURE_REPAIR_STALE" } };
     },
@@ -7764,7 +7893,16 @@ export default function kbExtension(pi: ExtensionAPI) {
             await store.moveTask(task.id, holdColumn);
             landedColumn = holdColumn;
           } catch (moveError) {
-            landingError = moveError instanceof Error ? moveError.message : String(moveError);
+            /*
+            FNXC:ErrorCauseChain 2026-11-23-14:29 (RUFU-947): the shape that made this bug worst to
+            diagnose — the failure is caught, stringified, and interpolated into the answer three
+            statements later in the SAME function, so `landingError` is the only form the reason ever
+            takes. `summarizeErrorForOperator` is applied at that one assignment, which is why both the
+            stranded-card sentence below and `details.error` name the cause without either being
+            touched: stringifying `moveError.message` here discarded the Postgres reason one statement
+            before the sentence that told the caller the card was stranded and how to fix it.
+            */
+            landingError = summarizeErrorForOperator(moveError);
           }
         }
 

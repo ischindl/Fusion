@@ -1050,3 +1050,89 @@ Test seams `maintenanceStepStallWarnMs` / `maintenanceStepWatchdogIntervalMs` ex
 provable in milliseconds instead of real minutes (no slow tests). Pinned by
 `self-healing-maintenance-step-visibility.test.ts`; the anti-spam half is pinned in
 `log-severity-spam-contract.test.ts` (no per-step `succeeded` line may return at info level).
+
+## Why a board tool names its database cause instead of its SQL (RUFU-947)
+
+When a `fn_*` board tool fails on a database problem, the text an agent and an operator read is
+`<innermost cause> (while running: <first 200 chars of the statement>)`, not Drizzle's raw message.
+Drizzle puts the SQL in `error.message` and the actual reason in `error.cause`
+(`packages/core/src/process/error-message.ts`), so a handler that reports `message` alone shows a wall
+of column names and says nothing about what broke. `summarizeErrorForOperator` is the single helper
+that inverts them, and it is applied at every render of a store or database failure in the CLI
+extension (`packages/cli/src/extension.ts`) whose text is not also a classification input: the shared
+`wrapExtensionToolExecute` catch that every registered tool passes through, the mission/goal/feature
+handlers that catch locally, the agent-policy gate's fail-closed policy denial, `fn_task_plan`'s
+failure, `fn_delegate_task`'s stranded-card answer, `fn_experiment_finalize`'s non-typed fallback (its try
+block boots a TaskStore and its finalize service reads/writes through Drizzle), and `fn_board_health`'s
+unreadable-read verdict.
+
+That list is a list, not a universal, and it is bounded by a test rather than by this sentence:
+`raw error.message renders in the CLI extension do not grow past the dispositioned baseline` in
+`packages/cli/src/__tests__/extension-store-cause-chain.test.ts` counts one raw render spelling family in the
+file — the `error instanceof Error ? error.message : String(error)` ternary, matched by the token
+`.message : String(` — and fails an ordinary (non-Postgres) CLI run once that count rises past its
+baseline. It is a ceiling on that one spelling, not a census of every way a file can drop a cause: the same
+file also renders a store failure via `text: error.message` and `... ${error.message} ...`, which this counter
+deliberately does not see. The ratchet exists because this page's
+first version claimed "applied at every render site", enumerated 15 sites correctly at authoring, and was
+falsified by a rebase: RUFU-578 landed `fn_board_health` on `main` carrying a raw store render of its own
+while this card sat in review, so the page promised more than the branch delivered and a reviewer refused
+it as finding F1. The site's behavior is pinned beside that ceiling by `names the driver cause when the
+store cannot be started` in `packages/cli/src/__tests__/extension-board-health.test.ts`: a read that could
+not run still answers `BOARD UNKNOWN` with `details.reason: "read-failed"`, and the cause leads the
+sentence. **A new `catch` in this file that renders a store or database failure into text a reader
+sees must either call the helper or be named in the raw list below.**
+
+What to expect when reading one of these failures:
+
+- **The reason leads, the query follows.** `permission denied for schema project (while running:
+  Failed query: select "id" from ...)` says which repair is needed. Searching for `Failed query:` still
+  finds the statement, and the statement is truncated to 200 characters, so a long statement is
+  deliberately incomplete here - the full text is in the engine log, not the tool result.
+- **Nothing changed for a failure with no cause.** A single-frame error is returned byte-identically.
+  Every typed refusal (`MISSION_NOT_BLOCKED`, `FEATURE_TASK_REQUIRED`, an invalid status, a
+  branch-conflict sentence) renders exactly the sentence it always did, including its `details` keys.
+  That property is what makes a change of this width safe, and it is pinned rather than assumed by
+  `packages/cli/src/__tests__/extension-store-cause-chain.test.ts`. That file is the database-free half of the
+  card's suite (it injects a store double, so it runs with no PostgreSQL server); the site-by-site table that
+  drives each handler against a real PostgreSQL-backed store lives beside it in
+  `packages/cli/src/__tests__/extension-store-cause-chain.pg.test.ts`, whose name says so because the
+  PostgreSQL naming contract requires the suffix of any test file that reaches the database.
+- **Do not assert that `Failed query:` is absent.** The helper keeps it on purpose, as context after
+  the cause. An assertion of that shape would be a test of the wrong contract.
+
+**The renders that stay raw are a bounded family, not a single oversight.** `startStoreBoot`'s catch stores
+its error into a per-project cooldown, and `getStore` later interpolates that stored field verbatim
+into the sentence it throws for the *next* caller. A classifier then decides "slow boot or broken boot"
+by matching `timed out after <N>ms` against exactly that interpolated string
+(`isTransientStoreBootFailure`). Summarising at that site would move the cause to the front of a
+Drizzle-shaped boot failure, where a cause naming a lock timeout would newly match the pattern and a
+genuinely broken boot would be promoted to "retry this same call" - the STAS-281 mislabel this file's
+boot-transience blocks forbid. So the rule for this file is: **classify from the raw error first,
+render for the human second**, and a site whose rendered text becomes another caller's classification
+input must classify before it renders. `fn_task_plan` is the one converted site in that shape, which is
+why it rethrows a real store-boot stall untouched (retry answer intact) and returns a named-cause error
+result for everything else.
+
+The raw spellings allowed today, named by anchor because line numbers drift:
+
+- `buildStoreBootStallResult` composes the retry answer, whose `error:` detail field a caller reads.
+- `wrapExtensionToolExecute` keeps one raw message because `isTransientStoreBootFailure` and
+  `BOOT_DEADLINE_CLASS` match against it before anything renders.
+- `startStoreBoot`'s cooldown write, the case argued above.
+- `getStore`'s deadline branch classifies off the message and rethrows a typed stall.
+- The agent-policy gate's **store-boot** denial - not its policy-resolution denial, which is converted -
+  renders the boot family's own hard-failure sentence after the transient half has already returned. It is
+  the strongest remaining candidate for conversion and is deliberately left alone here: it sat outside this
+  card's measured population, and the text of a fail-closed denial is a separate decision from this one. The
+  asymmetry against `fn_board_health`'s converted verdict render is reasoned, not accidental: at this site the
+  sentence *is* the denial, while `fn_board_health` carries its verdict in `details.verdict` and the sentence
+  after it is free text a reader alone consumes.
+- `fn_task_update`'s workflow re-home translator renders a typed error's own message, which is that
+  error's contract.
+- `fn_task_plan`'s `console.error` line, which is a log and never a returned render.
+
+The observable asymmetry, pinned: the first caller of a tool whose store boot fails gets the cause
+named, while the cooldown entry that serves the next caller stays the raw Drizzle shell. If a future
+change "fixes" that inconsistency, `leaves the cooldown's stored error raw` in the cause-chain suite is
+the test that fails, and it fails for the reason above.
