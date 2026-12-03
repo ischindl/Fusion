@@ -615,8 +615,8 @@ export {
   resolveFastLaneRoute,
 } from "./workflows/workflow-fast-lane.js";
 export type { FastLaneRoute, FastLaneTask } from "./workflows/workflow-fast-lane.js";
-export { deriveRequiredPreMergeStepIds, resolveRequiredPreMergeStepIds, resolvePreMergeGateForTask } from "./merge/required-pre-merge-steps.js";
-export type { ResolvedPreMergeGate } from "./merge/required-pre-merge-steps.js";
+export { deriveRequiredPreMergeStepIds, resolveRequiredPreMergeStepIds, resolvePreMergeGateForTask, classifyWorkflowGateReadFailure } from "./merge/required-pre-merge-steps.js";
+export type { ResolvedPreMergeGate, WorkflowGateReadFailure, WorkflowGateReadFailureReader, WorkflowGateReadFailureKind } from "./merge/required-pre-merge-steps.js";
 export { resolveStepReopenPolicy } from "./workflows/workflow-step-reopen-policy.js";
 /* FNXC:ReviewLaneRecommendations 2026-08-26-07:34: shared with the engine so a review-lane projection is screened by the same rule as the store boundary. */
 export { normalizeTaskRecommendations, parseRecommendationSnapshot, RECOMMENDATION_ID_MAX_LENGTH, RECOMMENDATION_TITLE_MAX_LENGTH, RECOMMENDATION_DESCRIPTION_MAX_LENGTH, RECOMMENDATION_SNAPSHOT_MAX_ENTRIES, RECOMMENDATION_SNAPSHOT_MAX_BYTES } from "./tasks/recommendation-validation.js";

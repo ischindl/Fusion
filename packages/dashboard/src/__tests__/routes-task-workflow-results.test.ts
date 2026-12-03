@@ -5,7 +5,7 @@ import { registerTaskWorkflowRoutes } from "../routes/register-task-workflow-rou
 import { request } from "../test-request.js";
 import { ApiError, sendErrorResponse } from "../api-error.js";
 
-function buildApp(engine: { getPreMergeAdmissionDecision: (taskId: string) => Promise<unknown> }) {
+function buildApp(engine: { getPreMergeAdmissionDecision: (taskId: string) => Promise<unknown> } | null) {
   const router = express.Router();
   const logger = { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() };
   registerTaskWorkflowRoutes({
@@ -17,7 +17,7 @@ function buildApp(engine: { getPreMergeAdmissionDecision: (taskId: string) => Pr
     chatLogger: logger,
     getProjectIdFromRequest: () => undefined,
     getScopedStore: async () => ({}) as never,
-    getProjectContext: async () => ({ store: { getTask: async () => ({ id: "FN-9527" }) }, engine, projectId: "project-a" }),
+    getProjectContext: async () => ({ store: { getTask: async () => ({ id: "FN-9527" }) }, engine: engine ?? undefined, projectId: "project-a" }),
     prioritizeProjectsForCurrentDirectory: (projects: unknown[]) => projects,
     emitRemoteRouteDiagnostic: () => {},
     emitAuthSyncAuditLog: () => {},
@@ -76,5 +76,70 @@ describe("GET /tasks/:id/workflow-admission", () => {
       gates: [{ workflowStepId: "code-review", state: "stale-content" }],
     });
     expect(getPreMergeAdmissionDecision).toHaveBeenCalledWith("FN-9527");
+  });
+
+  /*
+  FNXC:WorkflowAdmissionReadCause 2026-12-03-15:10 (RUFU-1322 item 3):
+  All three refusal arms of this route used to answer the identical body
+  `{ allApproved: false, gates: [], requiredGateIds: [], resolution: "read-failed" }`. Two of them never
+  read anything at all — one had no engine handle in this process, one had an admission decision that
+  threw — and the third is the core selection read. A card measured in production (STAS-511) answered
+  that body with no cause, so the operator could not tell "restart the daemon" from "the database refused
+  a statement". These three cases are the three shapes, asserted apart from each other.
+  */
+  it("names an absent engine handle as `unavailable` rather than as a failed read", async () => {
+    const response = await request(buildApp(null), "GET", "/api/tasks/FN-9527/workflow-admission");
+
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({
+      resolution: "read-failed",
+      readFailure: { reader: "engine-handle", kind: "unavailable" },
+    });
+  });
+
+  it("classifies a throwing admission decision instead of reporting a bare read-failed", async () => {
+    const getPreMergeAdmissionDecision = vi.fn(async () => {
+      throw Object.assign(new Error("canceling statement due to lock timeout"), { code: "57014" });
+    });
+
+    const response = await request(buildApp({ getPreMergeAdmissionDecision }), "GET", "/api/tasks/FN-9527/workflow-admission");
+
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({
+      resolution: "read-failed",
+      readFailure: { reader: "admission-decision", kind: "refused" },
+    });
+    expect(JSON.stringify(response.body)).not.toContain("57014");
+  });
+
+  it("forwards the cause the core helper classified, beside the unchanged `resolution`", async () => {
+    const getPreMergeAdmissionDecision = vi.fn(async () => ({
+      gate: {
+        requiredPreMergeStepIds: new Set<string>(),
+        resolution: "read-failed",
+        readFailure: { reader: "workflow-selection", kind: "connection" },
+      },
+      decision: { allApproved: false, gates: [] },
+    }));
+
+    const response = await request(buildApp({ getPreMergeAdmissionDecision }), "GET", "/api/tasks/FN-9527/workflow-admission");
+
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({
+      resolution: "read-failed",
+      readFailure: { reader: "workflow-selection", kind: "connection" },
+    });
+  });
+
+  it("adds no readFailure key to a healthy admission answer", async () => {
+    const getPreMergeAdmissionDecision = vi.fn(async () => ({
+      gate: { requiredPreMergeStepIds: new Set(["code-review"]), resolution: "selection" },
+      decision: { allApproved: true, gates: [] },
+    }));
+
+    const response = await request(buildApp({ getPreMergeAdmissionDecision }), "GET", "/api/tasks/FN-9527/workflow-admission");
+
+    expect(response.status).toBe(200);
+    expect(response.body.readFailure).toBeUndefined();
   });
 });

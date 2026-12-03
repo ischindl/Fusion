@@ -93,6 +93,7 @@ import {
   isProviderLaneReferenced,
   resolveTaskMergeTarget,
 } from "@fusion/core";
+import type { WorkflowGateReadFailure } from "@fusion/core";
 import { assemblePlannerOverseerRuntimeSnapshot } from "./overseer/planner-overseer-runtime-snapshot.js";
 import { activeSessionRegistry, executingTaskLock } from "./agents/active-session-registry.js";
 import { isTaskExecutionLive } from "./merge/merge-execution-exclusion.js";
@@ -3827,7 +3828,13 @@ export class ProjectEngine {
    * displayed approval cannot silently omit the fingerprint evidence that closes merge admission.
    */
   async getPreMergeAdmissionDecision(taskId: string): Promise<{
-    gate: { requiredPreMergeStepIds: ReadonlySet<string>; resolution: string };
+    /*
+    FNXC:WorkflowAdmissionReadCause 2026-12-03-15:20 (RUFU-1322 item 3):
+    This return type used to hand the route two gate facts and drop everything else, so the cause the core
+    helper had already classified could not reach the operator even once the helper started classifying it.
+    `readFailure` is optional and enum-only: it says which read failed and what kind, never the error text.
+    */
+    gate: { requiredPreMergeStepIds: ReadonlySet<string>; resolution: string; readFailure?: WorkflowGateReadFailure };
     decision: PreMergeAdmissionDecision;
   }> {
     const store = this.runtime.getTaskStore();
@@ -3838,6 +3845,7 @@ export class ProjectEngine {
       gate: {
         requiredPreMergeStepIds: admission.gate.requiredPreMergeStepIds,
         resolution: admission.gate.resolution,
+        ...(admission.gate.readFailure ? { readFailure: admission.gate.readFailure } : {}),
       },
       decision: admission.decision,
     };

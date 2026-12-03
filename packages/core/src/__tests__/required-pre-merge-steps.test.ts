@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { BUILTIN_CODING_WORKFLOW_IR } from "../workflows/builtin-coding-workflow-ir.js";
-import { deriveRequiredPreMergeStepIds, resolvePreMergeGateForTask, resolveRequiredPreMergeStepIds } from "../merge/required-pre-merge-steps.js";
+import { deriveRequiredPreMergeStepIds, resolvePreMergeGateForTask, resolveRequiredPreMergeStepIds, classifyWorkflowGateReadFailure } from "../merge/required-pre-merge-steps.js";
 
 /*
 FNXC:OrphanGateRowScope 2026-11-27-18:15 (RUFU-1071, Step 2):
@@ -46,6 +46,13 @@ describe("deriveRequiredPreMergeStepIds", () => {
     } as never, "RUFU-1071", undefined);
 
     expect(gate.resolution).toBe("read-failed");
+    /*
+    FNXC:WorkflowAdmissionReadCause 2026-12-03-15:10 (RUFU-1322 item 3):
+    The same read that produced `read-failed` now names its own kind, so an operator asking "why can't
+    this card enter work?" gets a classification instead of a shrug. The assertion pins the READER too:
+    a route that reports a selection-read failure as its own would send the operator to the wrong process.
+    */
+    expect(gate.readFailure).toEqual({ reader: "workflow-selection", kind: "connection" });
     expect(deriveRequiredPreMergeStepIds(gate)).toEqual(new Set(["plan-review", "code-review"]));
   });
 
@@ -152,5 +159,73 @@ describe("resolveRequiredPreMergeStepIds", () => {
 
     expect(gate.expectedWorkflowSelection).toEqual(selection);
     expect(gate.expectedWorkflowSelection).not.toBe(selection);
+  });
+});
+
+/*
+FNXC:WorkflowAdmissionReadCause 2026-12-03-15:10 (RUFU-1322 item 3):
+`GET /tasks/:id/workflow-admission` answered "why is this card refused?" with `read-failed` and nothing
+else, because the helper that classified the read threw the error away. Measured: STAS-511 returned
+`{ allApproved: false, gates: [], requiredGateIds: [], resolution: "read-failed" }`. These cases pin the
+closed vocabulary that replaced the shrug, and pin that the vocabulary is the ONLY thing the classifier
+is allowed to produce — an operator surface that echoed store error text would echo credentials.
+*/
+describe("classifyWorkflowGateReadFailure", () => {
+  it("separates a transport failure from a server refusal from a programmer fault", () => {
+    expect(classifyWorkflowGateReadFailure(new Error("connection terminated unexpectedly"), "workflow-selection"))
+      .toEqual({ reader: "workflow-selection", kind: "connection" });
+    expect(classifyWorkflowGateReadFailure(
+      Object.assign(new Error('canceling statement due to lock timeout'), { code: "57014" }),
+      "admission-decision",
+    )).toEqual({ reader: "admission-decision", kind: "refused" });
+    expect(classifyWorkflowGateReadFailure(new TypeError("selection.stepIds is not iterable"), "workflow-selection"))
+      .toEqual({ reader: "workflow-selection", kind: "programmer-fault" });
+    expect(classifyWorkflowGateReadFailure("", "workflow-selection"))
+      .toEqual({ reader: "workflow-selection", kind: "unknown" });
+  });
+
+  it("names a lock-timeout refusal as a refusal, not as a timeout", () => {
+    // The measured production shape: a statement that reached the server and was cancelled. Reading it as
+    // `timeout` would tell the operator to widen a bound when the real lesson is a contention refusal.
+    expect(classifyWorkflowGateReadFailure(new Error("canceling statement due to lock timeout")).kind).toBe("refused");
+    expect(classifyWorkflowGateReadFailure(Object.assign(new Error("slow"), { code: "ETIMEDOUT" })).kind).toBe("timeout");
+  });
+
+  it("never carries the error text, only the closed enums", () => {
+    const secret = new Error("connection refused for postgresql://postgres:secretpassword@127.0.0.1:54321/fusion");
+    const failure = classifyWorkflowGateReadFailure(secret, "workflow-selection");
+    expect(Object.keys(failure).sort()).toEqual(["kind", "reader"]);
+    expect(JSON.stringify(failure)).not.toContain("secretpassword");
+    expect(failure.kind).toBe("connection");
+  });
+
+  it("reports an absent reader as `unavailable` without ever claiming a read failed", () => {
+    expect({ reader: "engine-handle" as const, kind: "unavailable" as const })
+      .toEqual({ reader: "engine-handle", kind: "unavailable" });
+  });
+});
+
+describe("resolvePreMergeGateForTask readFailure field", () => {
+  it("carries no readFailure when the selection read succeeded", async () => {
+    const gate = await resolvePreMergeGateForTask({
+      getTaskWorkflowSelection: vi.fn(() => ({ workflowId: "builtin:coding", stepIds: ["plan-review", "code-review"] })),
+      getWorkflowDefinition: vi.fn(),
+    } as never, "RUFU-1322", undefined);
+
+    expect(gate.resolution).toBe("selection");
+    expect(gate.readFailure).toBeUndefined();
+  });
+
+  it("classifies a throwing selection reader rather than reporting a bare read-failed", async () => {
+    const gate = await resolvePreMergeGateForTask({
+      getTaskWorkflowSelection: vi.fn(() => undefined),
+      getTaskWorkflowSelectionAsync: vi.fn().mockRejectedValue(
+        Object.assign(new Error("canceling statement due to lock timeout"), { code: "57014" }),
+      ),
+      getWorkflowDefinition: vi.fn(),
+    } as never, "RUFU-1322", undefined);
+
+    expect(gate.resolution).toBe("read-failed");
+    expect(gate.readFailure).toEqual({ reader: "workflow-selection", kind: "refused" });
   });
 });

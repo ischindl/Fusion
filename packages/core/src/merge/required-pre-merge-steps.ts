@@ -53,6 +53,70 @@ export function resolveRequiredPreMergeStepIds(
 export type PreMergeGateResolution = "not-workflow-aware" | "no-selection" | "read-failed" | "selection";
 
 /*
+FNXC:WorkflowAdmissionReadCause 2026-12-03-14:10 (RUFU-1323, item 3 of RUFU-1322):
+`read-failed` used to be the whole answer. `resolvePreMergeGateForTask` caught the selection read and
+threw the error away, and `GET /tasks/:id/workflow-admission` answered the operator's question
+"why can't this card enter work?" with a bare `{ resolution: "read-failed" }` — measured on
+`GET /api/tasks/STAS-511/workflow-admission?projectId=proj_203869387892476c`, which returned
+`{ allApproved: false, gates: [], requiredGateIds: [], resolution: "read-failed" }` with no cause at all.
+Three different failures produced that one string: this transaction read throwing, the caller having no
+engine handle at all, and the admission decision read throwing. Those are three different operator
+actions, so they now carry three different readers.
+
+The payload is a CLOSED CLASSIFICATION, never the error text. The message an unreadable store returns
+carries connection strings and credentials (`postgres://user:***@host`), and this object is
+rendered on an operator-facing HTTP surface; the classifier therefore reads only enough of the value to
+place it in a bucket and returns enums. The full error keeps its own home in the engine log.
+*/
+/** Which read failed. One grammar across the core helper and the route that surfaces it. */
+export type WorkflowGateReadFailureReader = "workflow-selection" | "admission-decision" | "engine-handle";
+
+/** What kind of failure it was. `unavailable` means the reader was never there, not that it broke. */
+export type WorkflowGateReadFailureKind =
+  | "connection"
+  | "timeout"
+  | "refused"
+  | "programmer-fault"
+  | "unavailable"
+  | "unknown";
+
+export interface WorkflowGateReadFailure {
+  reader: WorkflowGateReadFailureReader;
+  kind: WorkflowGateReadFailureKind;
+}
+
+/**
+ * Place a caught value into the closed vocabulary above, reading NOTHING beyond the error name, its
+ * `code`, and enough of its message to tell a transport failure from a server refusal. Never echoes
+ * the message back: the caller gets an enum it can assert on and a surface it can render.
+ */
+export function classifyWorkflowGateReadFailure(
+  err: unknown,
+  reader: WorkflowGateReadFailureReader = "workflow-selection",
+): WorkflowGateReadFailure {
+  if (err instanceof TypeError || err instanceof ReferenceError) {
+    return { reader, kind: "programmer-fault" };
+  }
+  const code = typeof (err as { code?: unknown })?.code === "string"
+    ? ((err as { code: string }).code).toLowerCase()
+    : "";
+  const message = (err instanceof Error ? err.message : typeof err === "string" ? err : "").toLowerCase();
+  const haystack = `${code} ${message}`;
+  // A server refusal is not a transport failure: the statement reached the database and was rejected
+  // (a cancelled `lock timeout` read is the measured shape), which is an actionable, different lesson.
+  if (/canceling statement|lock timeout|statement timeout|permission denied|does not exist|syntax error/.test(haystack)) {
+    return { reader, kind: "refused" };
+  }
+  if (/econnrefused|econneshrink|econntimedout|connection refused|connection terminated|server closed|socket hang ?up|econnreset|epipe|unavailable|cannot connect|no connection/.test(haystack)) {
+    return { reader, kind: "connection" };
+  }
+  if (/etimedout|timed? ?out|deadline/.test(haystack)) {
+    return { reader, kind: "timeout" };
+  }
+  return { reader, kind: "unknown" };
+}
+
+/*
 FNXC:OrphanGateRowScope 2026-11-27-17:55 (RUFU-1071, Step 2):
 ONE honest answer to "which gates does this card require?" for a caller holding a `ResolvedPreMergeGate`.
 
@@ -86,6 +150,12 @@ export type ResolvedPreMergeGate = {
   resolution: PreMergeGateResolution;
   /** Exact selection used to resolve this gate; recovery passes it to the transactional seed fence. */
   expectedWorkflowSelection: WorkflowSelection | null;
+  /**
+   * Set only when `resolution === "read-failed"`: the closed classification of the read that threw.
+   * Absent on every other resolution, so `resolution: "read-failed"` without this field means a build
+   * that could not classify the failure, never a build that proved there was none.
+   */
+  readFailure?: WorkflowGateReadFailure;
 };
 
 /*
@@ -116,14 +186,16 @@ export async function resolvePreMergeGateForTask(
 
   let resolution: PreMergeGateResolution;
   let selection: unknown;
+  let readFailure: WorkflowGateReadFailure | undefined;
   if (!readSelection) {
     resolution = "not-workflow-aware";
   } else {
     try {
       selection = await readSelection();
       resolution = selection ? "selection" : "no-selection";
-    } catch {
+    } catch (err: unknown) {
       resolution = "read-failed";
+      readFailure = classifyWorkflowGateReadFailure(err, "workflow-selection");
     }
   }
 
@@ -158,5 +230,6 @@ export async function resolvePreMergeGateForTask(
     selectionAbsent,
     resolution,
     expectedWorkflowSelection,
+    ...(readFailure ? { readFailure } : {}),
   };
 }

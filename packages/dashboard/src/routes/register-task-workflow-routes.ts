@@ -1,4 +1,4 @@
-import { assertAgentLogTaskId, createIngestedCheckResolver, createLogger, DuplicateWorkflowSelectionError, isCurrentSpecDriftReport, MAX_TASK_MESSAGE_LENGTH, resolveRequiredCheckNames, isFollowUpIneligibleError, isOperatorClosureDisposition, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION } from "@fusion/core";
+import { assertAgentLogTaskId, classifyWorkflowGateReadFailure, createIngestedCheckResolver, createLogger, DuplicateWorkflowSelectionError, isCurrentSpecDriftReport, MAX_TASK_MESSAGE_LENGTH, resolveRequiredCheckNames, isFollowUpIneligibleError, isOperatorClosureDisposition, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION } from "@fusion/core";
 import type { Request, Response } from "express";
 
 const severityAuditLog = createLogger("dashboard-register-task-workflow-routes");
@@ -5926,7 +5926,22 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       const { store: scopedStore, engine } = await getProjectContext(req);
       await scopedStore.getTask(req.params.id);
       if (!engine) {
-        res.json({ allApproved: false, gates: [], requiredGateIds: [], resolution: "read-failed" });
+        /*
+        FNXC:WorkflowAdmissionReadCause 2026-12-03-15:05 (RUFU-1322 item 3):
+        This arm used to answer `resolution: "read-failed"`, the SAME string the core helper answers when
+        its workflow-selection read threw — but nothing was read here: this process simply has no engine
+        handle. Three different failures (no engine, admission read threw, selection read threw) collapsed
+        into one word, which is why `GET /api/tasks/STAS-511/workflow-admission` could tell an operator
+        only that admission was unknown. `resolution` keeps its closed vocabulary untouched; the cause
+        rides beside it.
+        */
+        res.json({
+          allApproved: false,
+          gates: [],
+          requiredGateIds: [],
+          resolution: "read-failed",
+          readFailure: { reader: "engine-handle", kind: "unavailable" },
+        });
         return;
       }
       try {
@@ -5935,9 +5950,16 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
           ...admission.decision,
           requiredGateIds: [...admission.gate.requiredPreMergeStepIds],
           resolution: admission.gate.resolution,
+          ...(admission.gate.readFailure ? { readFailure: admission.gate.readFailure } : {}),
         });
-      } catch {
-        res.json({ allApproved: false, gates: [], requiredGateIds: [], resolution: "read-failed" });
+      } catch (err: unknown) {
+        res.json({
+          allApproved: false,
+          gates: [],
+          requiredGateIds: [],
+          resolution: "read-failed",
+          readFailure: classifyWorkflowGateReadFailure(err, "admission-decision"),
+        });
       }
     } catch (err: unknown) {
       if (err instanceof ApiError) throw err;
