@@ -1,0 +1,307 @@
+import { describe, expect, it, vi } from "vitest";
+import type { TaskStore } from "../store.js";
+import type { Task } from "../types.js";
+import type { AgentPermissionPolicyDisposition } from "../types/agents/agents.js";
+
+/*
+FNXC:OutsideWorkflowClosure 2026-12-03-18:30 (RUFU-1327):
+Measured on RUFU-413 at 2026-12-03T18:25Z: the operator typed a closure order, `fn_task_close_external`
+reached the ladder, and step 2 answered `operator-held` — because the card carried the very park whose own
+unblockCondition is "a human closes this card". `OPERATOR_CLOSURE_CLEAR_ACTION` names "closing the card" as
+a lever that clears that park, while the ladder refused exactly that lever, and the alternative it names
+(Blocked-panel Retry) re-publishes the card's continuation instead of closing it. The two operator-only
+doors each required the other, so the promise in the sentence was unfulfillable.
+
+These cases hold both halves of the repaired invariant: a resolved durable human DECISION on this card
+discharges its own `OPERATOR_CLOSE_REQUIRED` fence and clears it wholly, and every weaker carrier — a human
+comment, a request naming another card, the operator's own `userPaused` flag, a pending human-merge lock —
+still refuses and still leaves the fence byte-identical. Attribution is unchanged by design:
+`classifyClosurePauseHold` keeps answering `operator` for this origin, because what lifted the fence is
+proof of a human decision, not a re-label of what the fence means.
+
+Asserted through the seam like the sibling carrier tests: only the two database reads are stubbed, so the
+ladder order, the agent authorization arm, and the write shape are the store's own.
+*/
+
+const carryReader = vi.hoisted(() => vi.fn());
+const approvalGetter = vi.hoisted(() => vi.fn());
+vi.mock("../tasks/operator-chat-carry.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../tasks/operator-chat-carry.js")>();
+  return { ...actual, readOperatorChatCarry: carryReader };
+});
+vi.mock("../agents/approval-request-store.js", () => ({
+  ApprovalRequestStore: class {
+    get(id: string) {
+      return approvalGetter(id);
+    }
+  },
+}));
+
+const { closeTaskOutsideWorkflowImpl } = await import("../task-store/closure-ops.js");
+const { OUTSIDE_WORKFLOW_CLOSURE_KEY } = await import("../workflows/closure-disposition.js");
+
+const CARD = "RUFU-413";
+const COMMENT_ID = "cmt-operator-request";
+const APPROVAL_ID = "apr-operator-approved";
+const CHAT_MESSAGE_ID = "msg-operator-typed-order";
+const AGENT = { principal: "agent-ce645ede", actorKind: "agent" as const, agentId: "agent-ce645ede" };
+
+/** The RUFU-648 terminal-until-human park, in the shape `fn_task_park_for_operator` writes it. */
+const CLOSURE_FENCE = {
+  origin: "operator-closure",
+  code: "OPERATOR_CLOSE_REQUIRED",
+  source: "agent-declaration",
+  resume: { column: "in-progress", branch: `fusion/${CARD.toLowerCase()}`, currentStep: 12 },
+} as unknown as NonNullable<Task["externalBlock"]>;
+
+const humanComment = {
+  id: COMMENT_ID,
+  author: "user",
+  source: "user",
+  body: "zavri kartu, je dodana",
+} as unknown as NonNullable<Task["comments"]>[number];
+
+interface Script {
+  userPaused?: boolean;
+  humanMergeApprovalEnabled?: boolean;
+  /** A fence whose code is NOT OPERATOR_CLOSE_REQUIRED is not this arm's disposition. */
+  fence?: false | "other-code";
+}
+
+function buildTask(script: Script = {}): Task {
+  const fencePresent = script.fence !== false;
+  return {
+    id: CARD,
+    title: "Stale-content merge park loses its recovery lane",
+    column: "in-progress",
+    dependencies: [],
+    steps: [],
+    currentStep: 12,
+    ...(fencePresent ? {
+      status: "blocked",
+      paused: true,
+      pausedReason: "external-block",
+      pausedByAgentId: AGENT.agentId,
+      error: "BLOCKED: operator-closure/OPERATOR_CLOSE_REQUIRED",
+    } : {}),
+    externalBlock: !fencePresent ? undefined : script.fence === "other-code"
+      ? { ...CLOSURE_FENCE, code: "WORK_ITEM_CLAIM_PROOF_UNAVAILABLE" }
+      : CLOSURE_FENCE,
+    ...(script.userPaused ? { userPaused: true } : {}),
+    ...(script.humanMergeApprovalEnabled ? { humanMergeApproval: { enabled: true, decision: undefined } } : {}),
+    comments: [humanComment],
+  } as unknown as Task;
+}
+
+function buildStore(script: Script = {}, disposition: AgentPermissionPolicyDisposition | null = "require-approval") {
+  const writes: {
+    move?: { toColumn: string; options?: Record<string, unknown> };
+    updates: Array<Record<string, unknown>>;
+    history: string[];
+  } = { updates: [], history: [] };
+  let current = buildTask(script);
+  const store = {
+    asyncLayer: { db: {}, projectId: "proj_runfusion" },
+    async getTask() {
+      return current;
+    },
+    async moveTask(_id: string, toColumn: string, options?: Record<string, unknown>) {
+      writes.move = { toColumn, options };
+      current = {
+        ...current,
+        column: toColumn,
+        sourceMetadata: { ...(current.sourceMetadata ?? {}), [OUTSIDE_WORKFLOW_CLOSURE_KEY]: options?.outsideWorkflowClosure },
+      };
+      return current;
+    },
+    async updateTask(_id: string, updates: Record<string, unknown>) {
+      writes.updates.push(updates);
+      const patch = (updates as { sourceMetadataPatch?: Record<string, unknown> }).sourceMetadataPatch ?? {};
+      current = { ...current, sourceMetadata: { ...(current.sourceMetadata ?? {}), ...patch } };
+      return current;
+    },
+    async logEntryOnce(_id: string, input: { action: string }) {
+      writes.history.push(input.action);
+      return true;
+    },
+    async logEntry(_id: string, action: string) {
+      writes.history.push(action);
+      return current;
+    },
+    async getSettings() {
+      return { defaultAgentPermissionPolicy: undefined };
+    },
+    getTaskWorkflowSelection() {
+      return undefined;
+    },
+    async getWorkflowDefinition() {
+      return undefined;
+    },
+    getIntakeOwnerAgentStore() {
+      return {
+        async getAgent() {
+          if (!disposition) return null;
+          return { id: AGENT.agentId, permissionPolicy: { presetId: "custom", rules: { outside_workflow_closure: disposition } } };
+        },
+      };
+    },
+    async runGitCommand() {
+      return { exitCode: 128, stdout: "", timedOut: false, bufferExceeded: false };
+    },
+  };
+  return { store: store as unknown as TaskStore, writes };
+}
+
+function attempt(authorization: Record<string, string>) {
+  return {
+    taskId: CARD,
+    reason: "cely spec je na main ako commit RUFU-343, vetva je 0 commitov pred main a cista",
+    actor: AGENT,
+    authorization,
+  } as Parameters<typeof closeTaskOutsideWorkflowImpl>[1];
+}
+
+function approvedRequest(taskId: string = CARD) {
+  return { id: APPROVAL_ID, taskId, status: "approved" };
+}
+
+function resolvedChatCarry() {
+  return {
+    resolved: true as const,
+    via: "operator-chat-message" as const,
+    sessionId: "chat-4b3a0d88",
+    messageId: CHAT_MESSAGE_ID,
+    namedBy: "unique-numeric-tail" as const,
+  };
+}
+
+describe("closeTaskOutsideWorkflow - an operator-closure park answers a human decision about this card", () => {
+  it("closes on an approved request naming this card and clears the fence wholly", async () => {
+    approvalGetter.mockReset().mockResolvedValue(approvedRequest());
+    carryReader.mockReset();
+    const { store, writes } = buildStore();
+
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt({ approvalRequestId: APPROVAL_ID }));
+
+    expect(result.closed).toBe(true);
+    expect(writes.move?.toColumn).toBe("done");
+    const clear = writes.updates.find((patch) => patch.externalBlock === null);
+    expect(clear).toBeDefined();
+    // Wholly, per RUFU-648: fence plus every mirror, so no row lands dispositioned with a lost badge.
+    expect(clear).toMatchObject({
+      externalBlock: null,
+      paused: false,
+      pausedReason: null,
+      pausedByAgentId: null,
+      status: null,
+      error: null,
+    });
+    expect(writes.history.join("\n")).toContain("OPERATOR_CLOSE_REQUIRED");
+  });
+
+  it("closes on the operator's typed chat order naming the card by its numeric tail", async () => {
+    approvalGetter.mockReset().mockResolvedValue(null);
+    carryReader.mockReset().mockResolvedValue(resolvedChatCarry());
+    const { store, writes } = buildStore();
+
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt({ operatorChatMessageId: CHAT_MESSAGE_ID }));
+
+    expect(result.closed).toBe(true);
+    expect(writes.history.join("\n")).toContain(`authorization: operator chat message ${CHAT_MESSAGE_ID}`);
+    expect(writes.updates.some((patch) => patch.externalBlock === null)).toBe(true);
+  });
+
+  it("refuses when the only human proof is a comment: authorship is not an order", async () => {
+    approvalGetter.mockReset();
+    carryReader.mockReset();
+    const { store, writes } = buildStore();
+
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt({ operatorCommentId: COMMENT_ID }));
+
+    expect(result.closed).toBe(false);
+    if (result.closed) return;
+    expect(result.code).toBe("operator-held");
+    expect(writes.move).toBeUndefined();
+    expect(writes.updates).toHaveLength(0);
+  });
+
+  it("refuses an approved request that names a different card", async () => {
+    approvalGetter.mockReset().mockResolvedValue(approvedRequest("RUFU-999"));
+    carryReader.mockReset();
+    const { store, writes } = buildStore();
+
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt({ approvalRequestId: APPROVAL_ID }));
+
+    expect(result.closed).toBe(false);
+    if (result.closed) return;
+    expect(result.code).toBe("operator-held");
+    expect(writes.move).toBeUndefined();
+  });
+
+  it("never lifts the operator's own flag over the operator's own order", async () => {
+    approvalGetter.mockReset().mockResolvedValue(approvedRequest());
+    carryReader.mockReset();
+    const { store, writes } = buildStore({ userPaused: true });
+
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt({ approvalRequestId: APPROVAL_ID }));
+
+    expect(result.closed).toBe(false);
+    if (result.closed) return;
+    expect(result.code).toBe("operator-held");
+    expect(writes.move).toBeUndefined();
+  });
+
+  it("still defers a pending human-merge decision even with an approved request", async () => {
+    approvalGetter.mockReset().mockResolvedValue(approvedRequest());
+    carryReader.mockReset();
+    const { store, writes } = buildStore({ humanMergeApprovalEnabled: true });
+
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt({ approvalRequestId: APPROVAL_ID }));
+
+    expect(result.closed).toBe(false);
+    if (result.closed) return;
+    expect(result.code).toBe("operator-held");
+    expect(writes.move).toBeUndefined();
+  });
+
+  it("does not let an explicit policy allow lift a human disposition", async () => {
+    approvalGetter.mockReset().mockResolvedValue(null);
+    carryReader.mockReset();
+    const { store, writes } = buildStore({}, "allow");
+
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt({ operatorCommentId: COMMENT_ID }));
+
+    expect(result.closed).toBe(false);
+    if (result.closed) return;
+    expect(result.code).toBe("operator-held");
+    expect(writes.move).toBeUndefined();
+  });
+
+  it("refuses a park carrying a different code: this arm answers only the closure disposition", async () => {
+    approvalGetter.mockReset().mockResolvedValue(approvedRequest());
+    carryReader.mockReset();
+    const { store, writes } = buildStore({ fence: "other-code" });
+
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt({ approvalRequestId: APPROVAL_ID }));
+
+    expect(result.closed).toBe(false);
+    if (result.closed) return;
+    expect(result.code).toBe("operator-held");
+    expect(writes.move).toBeUndefined();
+  });
+
+  /*
+  Anti-regression for the OTHER population: a card with no fence at all must reach the ordinary
+  authorization arms unchanged, so the fence branch adds no new door for a card nobody parked.
+  */
+  it("leaves a fence-free card on the ordinary ladder", async () => {
+    approvalGetter.mockReset().mockResolvedValue(approvedRequest());
+    carryReader.mockReset();
+    const { store, writes } = buildStore({ fence: false });
+
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt({ approvalRequestId: APPROVAL_ID }));
+
+    expect(result.closed).toBe(true);
+    expect(writes.updates).toHaveLength(0);
+  });
+});

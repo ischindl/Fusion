@@ -27,7 +27,7 @@ import {
   type OutsideWorkflowClosureRecord,
   type OutsideWorkflowClosureRefusalCode,
 } from "../workflows/closure-disposition.js";
-import { classifyClosurePauseHold } from "../tasks/task-external-block.js";
+import { classifyClosurePauseHold, isOperatorClosureDisposition, OPERATOR_CLOSE_REQUIRED } from "../tasks/task-external-block.js";
 import { buildAutoPauseClearPatch } from "../tasks/manual-retry-reset.js";
 import { readOperatorChatCarry } from "../tasks/operator-chat-carry.js";
 
@@ -445,7 +445,52 @@ export async function closeTaskOutsideWorkflowImpl(
   */
   const engineParkClear = buildAutoPauseClearPatch(task);
   const engineAuthoredPark = Object.keys(engineParkClear).length > 0;
-  if (humanMergeLocked || task.userPaused === true || (!engineAuthoredFreeze && !engineAuthoredPark && task.paused === true)) {
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-03-18:30 (RUFU-1327):
+  `OPERATOR_CLOSURE_CLEAR_ACTION` (task-external-block.ts) tells the operator that "Blocked-panel Retry (or
+  closing the card)" clears an RUFU-648 park, and step 2 then refused closing the card: the fence classifies
+  `operator` BY DEFINITION, so the ladder answered `operator-held` strictly BEFORE step 4 could read the human
+  decision the fence exists to wait for. Measured on RUFU-413 at 18:25Z: the operator's typed closure order
+  was refused by the park that orders "a human must close me", while the only lever that lifts the park
+  (Blocked-panel Retry) re-publishes the card's own continuation instead of closing it. Two operator-only
+  doors, each naming the other as its precondition, and no third.
+
+  The discharge is AUTHORIZATION, not re-attribution, so `classifyClosurePauseHold` is deliberately untouched:
+  the fence still classifies `operator`, and what changes is that a resolved durable human DECISION on THIS
+  card is allowed to answer it. Carriers are the same closed set the agent arm below already treats as a human
+  decision (`approval-request`, `operator-chat-message`); a `comment` proves someone typed and not that anyone
+  ordered, so it cannot lift a human disposition, and neither can the agent's own policy `allow`. `userPaused`
+  and a pending human-merge decision stay absolute refusals: this arm answers only the fence whose own
+  unblockCondition is this closure.
+  */
+  let operatorClosureCarry: AuthorizationReferenceResolution | undefined;
+  if (
+    isOperatorClosureDisposition(task)
+    && task.externalBlock?.code === OPERATOR_CLOSE_REQUIRED
+    && task.userPaused !== true
+    && !humanMergeLocked
+    && (input.authorization.approvalRequestId || input.authorization.operatorChatMessageId)
+  ) {
+    const carried = await resolveAuthorizationReference(store, task, input.authorization, input.actor);
+    if (carried.resolved && (carried.via === "approval-request" || carried.via === "operator-chat-message")) {
+      operatorClosureCarry = carried;
+    }
+  }
+  const operatorClosureDischarged = operatorClosureCarry !== undefined;
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-03-18:30 (RUFU-1327):
+  A discharged fence must come off WHOLLY. RUFU-648's rule is that a `paused` mirror cleared while the fence
+  survives produces a row that is dispositioned but has lost its badge, and a fence kept while the card lands
+  in `done` claims a human is still owed a decision that was just recorded. So the same patch shape the
+  operator's own Retry and the human lane move at moves.ts:1441 write is spread into BOTH closure write
+  shapes: into the record-only write, and beside `engineParkClear` as the post-crossing follow-up. Mirrors are
+  `paused: false` (updateTask's clear spelling) with the rest nulled, and `status`/`error` go because the park
+  authored them as mirrors of the same disposition.
+  */
+  const operatorClosureClear: Record<string, unknown> = operatorClosureDischarged
+    ? { externalBlock: null, paused: false, pausedReason: null, pausedByAgentId: null, status: null, error: null }
+    : {};
+  if (humanMergeLocked || task.userPaused === true || (!engineAuthoredFreeze && !engineAuthoredPark && !operatorClosureDischarged && task.paused === true)) {
     const refusal = refuse("operator-held", input.taskId);
     emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: refusal.code, fromColumn: task.column });
     return refusal;
@@ -473,7 +518,8 @@ export async function closeTaskOutsideWorkflowImpl(
     return refusal;
   }
 
-  const reference = await resolveAuthorizationReference(store, task, input.authorization, input.actor);
+  // A fence-lift carrier already resolved above is reused, never asked twice: two reads could disagree.
+  const reference = operatorClosureCarry ?? await resolveAuthorizationReference(store, task, input.authorization, input.actor);
   if (!reference.resolved) {
     const refusal = refuse("authorization-reference-missing", input.taskId);
     emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: refusal.code, fromColumn: task.column });
@@ -577,7 +623,7 @@ export async function closeTaskOutsideWorkflowImpl(
   runs strictly after the crossing is durable.
   */
   if (recordOnly) {
-    await store.updateTask(input.taskId, { ...engineParkClear, sourceMetadataPatch: { [OUTSIDE_WORKFLOW_CLOSURE_KEY]: record } }, input.runContext);
+    await store.updateTask(input.taskId, { ...engineParkClear, ...operatorClosureClear, sourceMetadataPatch: { [OUTSIDE_WORKFLOW_CLOSURE_KEY]: record } }, input.runContext);
   } else {
     await store.moveTask(input.taskId, completeColumn, {
       // A closure is an operator-attributed crossing even when an agent carried it: `moveSource` names
@@ -585,9 +631,9 @@ export async function closeTaskOutsideWorkflowImpl(
       moveSource: "user",
       outsideWorkflowClosure: record,
     });
-    if (engineAuthoredPark) {
+    if (engineAuthoredPark || operatorClosureDischarged) {
       try {
-        await store.updateTask(input.taskId, engineParkClear, input.runContext);
+        await store.updateTask(input.taskId, { ...engineParkClear, ...operatorClosureClear }, input.runContext);
       } catch (error) {
         closureLog.warn(`closeTaskOutsideWorkflow: ${input.taskId} closed while its engine park survived the clear: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -608,7 +654,10 @@ export async function closeTaskOutsideWorkflowImpl(
       : `approval request ${input.authorization.approvalRequestId}`;
   const actorLabel = input.actor.actorKind === "agent" ? `agent ${input.actor.agentId ?? input.actor.principal}` : `operator ${input.actor.principal}`;
   // Reason prose lives HERE and on the record, never in run-audit.
-  const historyLine = `Closed as delivered outside the workflow by ${actorLabel}: ${reason} (authorization: ${authorizationRef})`;
+  const fenceClause = operatorClosureDischarged
+    ? `; discharged this card's own ${OPERATOR_CLOSE_REQUIRED} park, whose stated remedy was a human closure`
+    : "";
+  const historyLine = `Closed as delivered outside the workflow by ${actorLabel}: ${reason} (authorization: ${authorizationRef})${fenceClause}`;
   try {
     await store.logEntryOnce(input.taskId, {
       action: historyLine,
