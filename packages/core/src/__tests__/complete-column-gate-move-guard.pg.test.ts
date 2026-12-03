@@ -77,6 +77,42 @@ pgDescribe("complete-column gate-evidence guard at the move seam (RUFU-406)", ()
     expect(after?.column).toBe("in-progress");
   });
 
+  /*
+  FNXC:GateRowRetirement 2026-12-03-17:42 (RUFU-1232):
+  The half of the change that must NOT open. A row stamped `supersededAt` is retired evidence: an
+  operator-authorized outside-workflow closure may discharge it (that is the RUFU-1232 remedy), but a
+  plain move may not — otherwise a card could reach `done` because the engine withdrew the only verdict
+  it ever received. Measured at this seam on a real store rather than inferred from the classifier, so
+  the refusal sentence an operator reads is what is pinned.
+  */
+  it("still refuses an operator move over a retired row, which only an authorized closure may discharge", async () => {
+    await seed("RUFU1232-RETIRED", "in-progress", [
+      {
+        workflowStepId: "plan-review",
+        workflowStepName: "Plan Review",
+        phase: "pre-merge",
+        status: "failed",
+        verdict: "REVISE",
+        completedAt: "2026-11-28T20:27:35.997Z",
+        supersededAt: "2026-11-29T10:23:15.326Z",
+        supersededReason: "dependency-change",
+      },
+      APPROVED("code-review", "Code Review"),
+    ]);
+
+    const error = await h.store()
+      .moveTask("RUFU1232-RETIRED", "done", { moveSource: "user" })
+      .then(() => null, (caught: unknown) => caught as Error);
+
+    expect(error).toBeInstanceOf(CompleteColumnGateEvidenceRejectionError);
+    expect((error as CompleteColumnGateEvidenceRejectionError).gateFindings)
+      .toEqual([{ gateId: "plan-review", lane: "pre-merge", state: "retired" }]);
+    expect(error?.message).toContain("has only a RETIRED result row");
+
+    const after = await h.store().getTask("RUFU1232-RETIRED");
+    expect(after?.column).toBe("in-progress");
+  });
+
   it("keeps the canonical merge-blocker refusal ahead of the new guard", async () => {
     await seed("RUFU406-MERGE-FIRST", "in-review", [APPROVED("plan-review", "Plan Review")]);
 

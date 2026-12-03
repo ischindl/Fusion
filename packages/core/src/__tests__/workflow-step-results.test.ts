@@ -1,7 +1,8 @@
 import { describe, it, expect } from "vitest";
+import { readFileSync } from "node:fs";
 import { isWorkflowStepNotRun as isWorkflowStepNotRunFromGateBarrel } from "../index.gate.js";
 import { isWorkflowStepNotRun as isWorkflowStepNotRunFromMainBarrel } from "../index.js";
-import { applySupersededFindingIds, archiveArbitratedWorkflowStepFailure, archiveTerminalWorkflowStepFailures, classifyRemediationAttemptClaim, closeUnrebuttedDisputedFindings, isArchivedRemediationCarrier, isWorkflowStepNotRun, MAX_WORKFLOW_REVIEW_FINDINGS, MAX_WORKFLOW_STEP_PRIOR_ATTEMPTS, normalizeSupersededFindingIds, normalizeWorkflowReviewFindings, upsertWorkflowStepResult, WORKFLOW_STEP_NOT_RUN_REASONS } from "../workflows/workflow-step-results.js";
+import { applySupersededFindingIds, archiveArbitratedWorkflowStepFailure, archiveTerminalWorkflowStepFailures, classifyRemediationAttemptClaim, closeUnrebuttedDisputedFindings, isArchivedRemediationCarrier, isSupersededStepResult, isWorkflowStepNotRun, MAX_WORKFLOW_REVIEW_FINDINGS, MAX_WORKFLOW_STEP_PRIOR_ATTEMPTS, normalizeSupersededFindingIds, normalizeWorkflowReviewFindings, upsertWorkflowStepResult, WORKFLOW_STEP_NOT_RUN_REASONS } from "../workflows/workflow-step-results.js";
 import type { WorkflowStepResult } from "../types.js";
 
 function makeResult(overrides: Partial<WorkflowStepResult> = {}): WorkflowStepResult {
@@ -12,6 +13,51 @@ function makeResult(overrides: Partial<WorkflowStepResult> = {}): WorkflowStepRe
     ...overrides,
   };
 }
+
+describe("retirement: isSupersededStepResult", () => {
+  /*
+  FNXC:GateRowRetirement 2026-12-03-17:42 (RUFU-1232):
+  One predicate answers "did the engine withdraw this row?" for every reader — the completion classifier,
+  the card's gate projection, Plan Review's close check, and the code-review verdict lookup. RUFU-1232 is
+  what happens when that question is re-expressed per consumer: the projection called a `plan-review /
+  REVISE` row `superseded (not current evidence)` while the completion door read the SAME row as a live
+  refusal, and the card had no lawful path to `done`. The STAMP alone decides: a row carrying only
+  `supersededReason` is still current evidence, and `null` (a cleared stamp) is not retirement.
+  */
+  it("reads retirement from the stamp alone", () => {
+    expect(isSupersededStepResult(makeResult({ supersededAt: "2026-11-29T10:23:15.326Z" }))).toBe(true);
+    expect(isSupersededStepResult(makeResult())).toBe(false);
+    expect(isSupersededStepResult(makeResult({ supersededAt: null as never }))).toBe(false);
+    expect(isSupersededStepResult(makeResult({ supersededReason: "dependency-change" }))).toBe(false);
+    expect(
+      isSupersededStepResult({ supersededAt: "2026-11-29T10:23:15.326Z", supersededReason: "dependency-change" }),
+    ).toBe(true);
+  });
+
+  it("reaches every reader through this predicate, not through a re-expression", () => {
+    /*
+    A call-site inventory, not a prose check: the READ paths that ask "does this retired row still govern
+    its gate?" must go through the shared predicate. The WRITER path in `plan-approval.ts`
+    (`supersedePlanReviewResults`) legitimately tests the stamp to find rows that are NOT yet retired, so
+    a whole-file scan would false-positive on the code that RETIRES rows; the inventory therefore names
+    the two files whose whole job is reading a gate's current evidence, and asserts each imports the
+    predicate. Drift here is what orphaned RUFU-1232's only gate row.
+    */
+    const readers: Record<string, string> = {
+      "workflows/complete-column-gate-evidence": readFileSync(
+        new URL("../workflows/complete-column-gate-evidence.ts", import.meta.url),
+        "utf8",
+      ),
+      "tasks/task-gate-evidence": readFileSync(
+        new URL("../tasks/task-gate-evidence.ts", import.meta.url),
+        "utf8",
+      ),
+    };
+    for (const [name, source] of Object.entries(readers)) {
+      expect(source, `${name} must import the shared retirement predicate`).toContain("isSupersededStepResult(");
+    }
+  });
+});
 
 describe("remediation attempt claim classification", () => {
   it("classifies claim ownership, durable refusal, staleness, and moved input by step id", () => {

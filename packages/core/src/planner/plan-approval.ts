@@ -4,6 +4,7 @@ import { FRONTEND_UX_CRITERIA_SECTION } from "../tasks/frontend-ux-policy.js";
 import type { ProjectSettings, Task } from "../types.js";
 import type { WorkflowStepResult } from "../types/workflow/workflow-steps.js";
 import { PLAN_REVIEW_GROUP_ID } from "../workflows/builtin-plan-review-group.js";
+import { isSupersededStepResult } from "../workflows/workflow-step-results.js";
 
 export type PlanApprovalMode = NonNullable<ProjectSettings["planApprovalMode"]>;
 
@@ -15,7 +16,9 @@ cannot silently open the execution gate.
 */
 export function isPlanReviewSatisfied(result: WorkflowStepResult): boolean {
   if (result.workflowStepId !== PLAN_REVIEW_GROUP_ID) return false;
-  if (result.supersededAt != null) return false;
+  // FNXC:GateRowRetirement 2026-12-03-17:42 (RUFU-1232): one retirement predicate for every
+  // reader, so the door that decides `done` and this gate can never disagree about a retired row.
+  if (isSupersededStepResult(result)) return false;
   if (result.status === "passed") return true;
   if (result.status !== "skipped") return false;
   const operatorBypass = (result.bypassedFromStatus === "failed" || result.bypassedFromStatus === "advisory_failure")

@@ -48,7 +48,7 @@ import {
   OUTSIDE_WORKFLOW_CLOSURE_KEY,
   type OutsideWorkflowClosureRecord,
 } from "../workflows/closure-disposition.js";
-import type { Task, TaskStore } from "../types.js";
+import type { Task, TaskStore, WorkflowStepResult } from "../types.js";
 
 const DEFAULT_IR = resolveDefaultWorkflowIr();
 const COMPLETE = resolveLifecycleColumns(DEFAULT_IR)?.complete ?? "done";
@@ -147,6 +147,55 @@ pgDescribe("closeTaskOutsideWorkflow reaches the complete lane from every lane (
       expect(closed?.mergeDetails ?? null).toEqual(before?.mergeDetails ?? null);
     });
   }
+
+  /*
+  FNXC:GateRowRetirement 2026-12-03-17:42 (RUFU-1232):
+  The reproduction this change exists for, driven through the real verb on a real store. RUFU-1232's work
+  is on `main` as f3939a1318 and its card sat in `todo` carrying exactly ONE gate row: `plan-review /
+  failed / REVISE` stamped `supersededAt=2026-11-29T10:23:15.326Z reason=dependency-change`. The operator
+  typed `zavri RUFU-1232 aj RUFU-1154` and the closure refused: `Required workflow gate evidence is
+  missing for: plan-review (pre-merge) did not approve` — while the card's own projection printed that
+  same row as `superseded (not current evidence)`. One row, two answers, and the audited bypass could not
+  help either because it admits only review-lane cards. Retired is now the same question as absent, so an
+  authorized closure discharges it; the move-guard file holds the negative control that a plain move does
+  NOT get the same pass.
+  */
+  it("closes a card whose ONLY gate row the engine retired, and authors no evidence doing it", async () => {
+    const store = h.store();
+    const { task, commentId } = await cardInLane(store, "todo");
+    await store.updateTask(task.id, {
+      workflowStepResults: [
+        {
+          workflowStepId: "plan-review",
+          workflowStepName: "Plan Review",
+          phase: "pre-merge",
+          status: "failed",
+          verdict: "REVISE",
+          completedAt: "2026-11-28T20:27:35.997Z",
+          supersededAt: "2026-11-29T10:23:15.326Z",
+          supersededReason: "dependency-change",
+        } as WorkflowStepResult,
+      ],
+    });
+    const before = await store.getTask(task.id);
+    expect(before?.workflowStepResults).toHaveLength(1);
+
+    const result = await store.closeTaskOutsideWorkflow({
+      taskId: task.id,
+      reason: "delivered on main by hand while the card sat in the intake lane",
+      actor: { principal: "operator-test", actorKind: "operator" },
+      authorization: { operatorCommentId: commentId },
+    });
+
+    // On refusal the object carries the sentence, so a failure here names WHY rather than `closed: false`.
+    expect(result).toMatchObject({ closed: true });
+    const closed = await store.getTask(task.id);
+    expect(closed?.column).toBe(COMPLETE);
+    // Discharge, not fabrication: the retired row is still there, still REVISE, still retired.
+    expect(closed?.workflowStepResults ?? []).toEqual(before?.workflowStepResults ?? []);
+    expect(closed?.workflowStepResults?.[0]).toMatchObject({ verdict: "REVISE", supersededAt: "2026-11-29T10:23:15.326Z" });
+    expect(closed?.mergeDetails ?? null).toBeNull();
+  });
 
   it("negative control: an ordinary move into the complete lane still refuses without a record", async () => {
     const store = h.store();

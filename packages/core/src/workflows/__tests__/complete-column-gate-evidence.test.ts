@@ -100,6 +100,36 @@ describe("classifyPreMergeGateEvidence", () => {
       "unwaived-skip",
     ],
     ["an unknown status fails closed", row({ workflowStepId: "code-review", status: "done" as never }), "not-approved"],
+    /*
+    FNXC:GateRowRetirement 2026-12-03-17:42 (RUFU-1232):
+    A row carrying `supersededAt` is retired by the engine and satisfies no gate — that is what the
+    projection's own `superseded (not current evidence)` marker and `planner/plan-approval.ts` already
+    claim. Before this case the classifier read such a row as a live `not-approved`, so the card could
+    neither pass the gate on the retired verdict nor be closed over it. Retired is its own refusing
+    state, never `not-approved`: the refusal sentence has to say the row was retired, because "did not
+    approve" describes an opinion the engine itself withdrew. The STAMP alone decides — a row carrying
+    only `supersededReason` never stopped governing.
+    */
+    [
+      "a failed row the engine retired",
+      row({
+        workflowStepId: "code-review",
+        status: "failed",
+        supersededAt: "2026-11-29T10:23:15.326Z",
+        supersededReason: "dependency-change",
+      }),
+      "retired",
+    ],
+    [
+      "an APPROVE row the engine retired — a retired row satisfies nothing either way",
+      row({ workflowStepId: "code-review", verdict: "APPROVE", supersededAt: "2026-11-29T10:23:15.326Z" }),
+      "retired",
+    ],
+    [
+      "a retired-looking row with a reason but no stamp is still current evidence",
+      row({ workflowStepId: "code-review", status: "failed", supersededReason: "respecify" }),
+      "not-approved",
+    ],
   ];
   for (const [label, gateRow, state] of refusing) {
     it(`refuses ${label}`, () => {
@@ -324,6 +354,16 @@ describe("parity with the merge door", () => {
       ],
       false,
     ],
+    [
+      // Both authorities already refuse a retired row; only the NAME differs, and the classifier now
+      // names it `retired` because the engine withdrew the opinion (RUFU-1232).
+      "a verdict the engine retired",
+      [
+        row({ workflowStepId: "plan-review", verdict: "APPROVE" }),
+        row({ workflowStepId: "code-review", status: "failed", supersededAt: "2026-11-29T10:23:15.326Z" }),
+      ],
+      true,
+    ],
   ];
   for (const [label, results, refuses] of agreeing) {
     it(`agrees with the merge door on ${label}`, () => {
@@ -445,6 +485,77 @@ describe("outside-workflow closure discharge (RUFU-1144)", () => {
       [{ gateId: "code-review", lane: "pre-merge", state: "closure-discharged" }],
       { taskId: "RUFU-1144", toColumn: "done" },
     )).toContain("was discharged by an operator-authorized outside-workflow closure");
+  });
+
+  /*
+  FNXC:GateRowRetirement 2026-12-03-17:42 (RUFU-1232):
+  The measured shape that motivated this change. RUFU-1232's work landed on main as f3939a1318 while the
+  card sat in `todo` holding exactly ONE gate row: `plan-review / failed / REVISE` stamped
+  `supersededAt=2026-11-29T10:23:15.326Z reason=dependency-change`. The dashboard printed that row as
+  `superseded (not current evidence)` and the closure door refused with `plan-review (pre-merge) did not
+  approve` — the same row, two answers, and the operator's typed instruction had no lawful path because
+  the audited bypass admits only review-lane cards. A retired row is now the same question as an absent
+  one, so an authorized closure discharges it and the move door without a closure still refuses.
+  */
+  it("discharges a gate whose only row the engine retired (the RUFU-1232 shape)", () => {
+    const retiredPlanRow = row({
+      workflowStepId: "plan-review",
+      status: "failed",
+      verdict: "REVISE",
+      supersededAt: "2026-11-29T10:23:15.326Z",
+      supersededReason: "dependency-change",
+    });
+
+    const without = resolveCompleteColumnGateEvidence({
+      ir: BUILTIN_CODING_WORKFLOW_IR,
+      task: taskWith([retiredPlanRow]),
+    });
+    const withClosure = resolveCompleteColumnGateEvidence({
+      ir: BUILTIN_CODING_WORKFLOW_IR,
+      task: taskWithClosure([retiredPlanRow]),
+    });
+
+    expect(without.findings).toEqual([
+      { gateId: "code-review", lane: "pre-merge", state: "missing" },
+      { gateId: "plan-review", lane: "pre-merge", state: "retired" },
+    ]);
+    expect(withClosure.refuse).toBe(false);
+    expect(withClosure.closureDischargedGateIds).toEqual(["code-review", "plan-review"]);
+    expect(describeCompleteColumnGateFindings(
+      [{ gateId: "plan-review", lane: "pre-merge", state: "retired" }],
+      { taskId: "RUFU-1232", toColumn: "done" },
+    )).toContain("has only a RETIRED result row");
+  });
+
+  it("never resurrects an older approving row behind a retired latest row", () => {
+    // Absence of current evidence is absence. Falling back through the retired row to the APPROVE beneath
+    // it would let a card pass on a verdict the engine withdrew, which is the widening this change must not
+    // smuggle in while opening the closure door.
+    const evidence = resolveCompleteColumnGateEvidence({
+      ir: BUILTIN_CODING_WORKFLOW_IR,
+      task: taskWith([
+        row({ workflowStepId: "plan-review", verdict: "APPROVE_WITH_NOTES" }),
+        row({ workflowStepId: "code-review", verdict: "APPROVE" }),
+        row({ workflowStepId: "code-review", status: "failed", supersededAt: "2026-11-29T10:23:15.326Z" }),
+      ]),
+    });
+
+    expect(evidence.refuse).toBe(true);
+    expect(evidence.findings).toEqual([{ gateId: "code-review", lane: "pre-merge", state: "retired" }]);
+  });
+
+  it("reads a row that was retired and then re-approved as current evidence again", () => {
+    // The retire stamp lives on the retired row, not on the gate, so a later verdict speaks normally.
+    const evidence = resolveCompleteColumnGateEvidence({
+      ir: BUILTIN_CODING_WORKFLOW_IR,
+      task: taskWith([
+        row({ workflowStepId: "plan-review", verdict: "APPROVE_WITH_NOTES" }),
+        row({ workflowStepId: "code-review", status: "failed", supersededAt: "2026-11-29T10:23:15.326Z" }),
+        row({ workflowStepId: "code-review", verdict: "APPROVE" }),
+      ]),
+    });
+
+    expect(evidence.refuse).toBe(false);
   });
 
   it.each([

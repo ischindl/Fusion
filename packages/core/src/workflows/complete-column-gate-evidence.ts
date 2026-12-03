@@ -16,7 +16,7 @@ import {
   isWorkflowOptionalGroupEnabled,
   resolveWorkflowOptionalSteps,
 } from "./workflow-optional-steps.js";
-import { isWorkflowStepNotRun } from "./workflow-step-results.js";
+import { isWorkflowStepNotRun, isSupersededStepResult } from "./workflow-step-results.js";
 import {
   readOutsideWorkflowClosure,
   type OutsideWorkflowClosureRecord,
@@ -58,14 +58,21 @@ can no longer hold the card out of its terminal lane. It is a DISCHARGE, not evi
 authored, no `workflowStepResult` row is written, and `mergeDetails` is untouched. Discharging any
 other state would silently overrule a gate that DID speak here, so `in-flight`, `not-approved`, and
 `unwaived-skip` refuse with a closure present exactly as they refuse without one.
+
+FNXC:GateRowRetirement 2026-12-03-17:42 (RUFU-1232):
+`retired` is the SECOND state this classifier has gained, and it widens the discharge's REACH, not its
+rule: a row stamped `supersededAt` has already been declared not-current by the engine that stamped it,
+so discharging it overrules nothing that is still speaking. The set a closure may never overrule —
+`in-flight`, `not-approved`, `unwaived-skip` — is unchanged.
 */
 
 /**
  * Evidence state of one required gate, as read from its LATEST result row.
  *
  * `satisfied`/`advisory`/`waived`/`not-run`/`closure-discharged` are passing states; `missing`/
- * `in-flight`/`not-approved`/`unwaived-skip` refuse. The split is exhaustive over
- * `WorkflowStepResult["status"]` plus the absent-row case, so an unknown status fails closed.
+ * `retired`/`in-flight`/`not-approved`/`unwaived-skip` refuse. The split is exhaustive over
+ * `WorkflowStepResult["status"]` plus the absent-row case and the retired-row case, so an unknown
+ * status fails closed.
  */
 export type CompleteColumnGateEvidenceState =
   /** Approving evidence exists (`passed` with an approving verdict, or a status-only `passed` that owed none). */
@@ -78,6 +85,14 @@ export type CompleteColumnGateEvidenceState =
   | "not-run"
   /** Zero result rows: the required gate never ran. */
   | "missing"
+  /**
+   * The LATEST row exists but carries `supersededAt`: the engine retired it, so it is not current
+   * evidence and satisfies no gate (RUFU-1232). Refuses without a closure exactly like `missing`, and
+   * the refusal sentence says retired rather than "no result recorded" because a row DID run — the
+   * honest difference matters to whoever reads the sentence. Discharged by a closure for the same
+   * reason `missing` is: the gate has no current say.
+   */
+  | "retired"
   /**
    * Zero result rows AND the card carries a valid outside-workflow closure record (RUFU-1144). The
    * only state that converts a `missing` finding into a pass, and the conversion is a registered
@@ -94,6 +109,7 @@ export type CompleteColumnGateEvidenceState =
 /** States that refuse entry into a complete-trait column. */
 const REFUSING_STATES: readonly CompleteColumnGateEvidenceState[] = [
   "missing",
+  "retired",
   "in-flight",
   "not-approved",
   "unwaived-skip",
@@ -106,6 +122,7 @@ const STATE_CLAUSES: Readonly<Record<CompleteColumnGateEvidenceState, string>> =
   waived: "waived by an audited operator bypass",
   "not-run": "reported it could not run",
   missing: "has no result recorded",
+  retired: "has only a RETIRED result row (superseded, so it is not current evidence)",
   "closure-discharged": "was discharged by an operator-authorized outside-workflow closure",
   "in-flight": "is still running",
   "not-approved": "did not approve",
@@ -209,15 +226,32 @@ export function classifyPreMergeGateEvidence(
   if (!result) {
     /*
     FNXC:OutsideWorkflowClosure 2026-11-28-15:11 (RUFU-1144):
-    The ONE place a closure changes a verdict, and it is the absent-row branch only. The record is
-    validated by `readOutsideWorkflowClosure` before it can reach here, so a malformed or
-    reference-free blob in `sourceMetadata` discharges nothing — the discharge is reachable only
-    through a record the store wrote after its own authorization and proof checks.
+    The ONE place a closure changes a verdict, and it is the no-current-row branch only (absent here,
+    retired just below). The record is validated by `readOutsideWorkflowClosure` before it can reach
+    here, so a malformed or reference-free blob in `sourceMetadata` discharges nothing — the discharge
+    is reachable only through a record the store wrote after its own authorization and proof checks.
     */
     return closure ? "closure-discharged" : "missing";
   }
   // The audited override is the ONLY sanctioned way to pass a gate that never approved.
   if (isAuditedOperatorBypass(result)) return "waived";
+  /*
+  FNXC:GateRowRetirement 2026-12-03-17:42 (RUFU-1232):
+  A row carrying `supersededAt` is the engine's own sentence that the verdict no longer governs its
+  gate — `tasks/task-gate-evidence.ts` prints it as `superseded (not current evidence)`,
+  `planner/plan-approval.ts` refuses to approve on it, and `workflows/review-verdict-state.ts` skips it.
+  This classifier was the ONE authority that still read it as a live `not-approved`, so a card whose
+  only plan-review row was retired by a dependency change could never be closed even with an
+  operator-authorized outside-workflow closure in front of it, while the same card printed a marker
+  declaring the row not current. Measured on RUFU-1232 at 17:28Z: one row, `failed/REVISE`,
+  `supersededAt=2026-11-29T10:23:15.326Z reason=dependency-change`, work landed on main as f3939a1318,
+  closure refused. A retired latest row is therefore the SAME question as an absent one — the gate has
+  no current say — and never falls back to an older row, so a retired APPROVE cannot be resurrected as
+  evidence either. The predicate is the shared `isSupersededStepResult`, not a re-expression.
+  */
+  if (isSupersededStepResult(result)) {
+    return closure ? "closure-discharged" : "retired";
+  }
   switch (result.status) {
     case "pending":
       return "in-flight";

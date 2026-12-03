@@ -200,7 +200,15 @@ describe("accepted Plan Review close - the sentinel and the row's own history de
     const superseded = closeRow({ supersededAt: "2026-11-12T09:00:00.000Z" });
     // The selected row IS the superseded one - the door filters no supersession of its own.
     expect(stateOf([superseded], "plan-review")).toBe("not-approved");
-    expect(classifyPreMergeGateEvidence("plan-review", superseded)).toBe("not-approved");
+    /*
+    FNXC:GateRowRetirement 2026-12-03-17:42 (RUFU-1232):
+    The completion-side classifier's label for this row changed from `not-approved` to `retired`, and its
+    REFUSAL did not. A row stamped `supersededAt` is an opinion the engine withdrew, which is a different
+    fact from "the reviewer declined", and the withdrawal is what lets an operator-authorized outside-
+    workflow closure discharge it. The merge door (`stateOf` above) is untouched and still says
+    `not-approved`: this change moved no verdict-bearing authority, only the honesty of a label.
+    */
+    expect(classifyPreMergeGateEvidence("plan-review", superseded)).toBe("retired");
     expect(hardBlocker([superseded, bypassedCodeReview()])).toContain("plan-review");
   });
 

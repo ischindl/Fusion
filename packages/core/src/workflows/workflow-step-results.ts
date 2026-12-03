@@ -274,8 +274,23 @@ function isTerminalFailure(result: WorkflowStepResult): boolean {
   return TERMINAL_FAILURE_STATUSES.has(result.status);
 }
 
-function isSupersededPlanningEvidence(result: WorkflowStepResult): boolean {
+/*
+FNXC:GateRowRetirement 2026-12-03-17:42 (RUFU-1232):
+ONE PREDICATE FOR "THIS ROW NO LONGER GOVERNS ITS GATE". The shape was re-expressed in four places
+(`isSupersededPlanningEvidence` here, `isSupersededResult` in `tasks/task-gate-evidence.ts`, the
+`result.supersededAt != null` early return in `planner/plan-approval.ts`, the `supersededAt == null`
+arm in `workflows/review-verdict-state.ts`) and a fifth authority — the complete-column gate-evidence
+classifier — had NO arm at all, so a row the projection prints as `superseded (not current evidence)`
+was still read as a live refusal by the door that decides `done`. The classifier now consumes THIS
+export. The test stays `supersededAt` ALONE: a row carrying `supersededReason` with no stamp is not
+retired, and the reason never decides the state on its own.
+*/
+export function isSupersededStepResult(result: { supersededAt?: string | null }): boolean {
   return result.supersededAt != null;
+}
+
+function isSupersededPlanningEvidence(result: WorkflowStepResult): boolean {
+  return isSupersededStepResult(result);
 }
 
 /**

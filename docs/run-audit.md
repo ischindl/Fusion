@@ -85,6 +85,20 @@ marker proved it, and counts. `gateFindings` holds at most eight `lane:gateId:st
 sentence, reviewer findings, verdict text, and paths never enter this row — the sentence lives on the card's
 History line, written alongside it.
 
+**A retired row is a state of its own (`retired`, RUFU-1232).** A step result carrying `supersededAt` was
+withdrawn by the engine — a dependency change, a re-specify — and the product already said so in two other
+places: the card projection marks the row `superseded (not current evidence)` and Plan Review approval
+(`planner/plan-approval.ts`) refuses to treat it as closing evidence. The completion classifier alone kept
+reading such a row as a live `not-approved`, which made a gate whose only row was retired simultaneously
+not-current-evidence (card face) and a live refusal (completion door). It is now its own refusing state: a
+retired latest row is the same question as an absent one, so it never falls back through the retired row to
+an older verdict, and the refusal sentence names the retirement instead of accusing the reviewer of a
+negative verdict they never gave. What retirement does NOT do is open a crossing on its own: with no
+operator-authorized outside-workflow closure the move still refuses, and the audited bypass remains the
+review-lane-only authority. The motivating measurement is RUFU-1232 — work landed on `main` as `f3939a1318`
+while the card sat in `todo` holding only a `plan-review / REVISE` row retired on 2026-11-29, so the
+closure verb and the bypass each refused the other and the card had no lawful path to `done`.
+
 Without this row a refusal is invisible to the board: the move throws, the mover sees the sentence, and the
 card stays put. With it, "how often does a human-attributed move get refused at the completion boundary,
 and from which surface?" is one query.

@@ -1,3 +1,4 @@
+import { isSupersededStepResult } from "./workflow-step-results.js";
 import { CODE_REVIEW_GROUP_ID } from "./builtin-code-review-group.js";
 
 /*
@@ -58,7 +59,7 @@ export function hasRecordedCodeReviewVerdict(
   const authoredOutcomeRecorded = (task.workflowStepResults ?? []).some(
     (result) =>
       result.workflowStepId === CODE_REVIEW_GROUP_ID &&
-      result.supersededAt == null &&
+      !isSupersededStepResult(result) &&
       (result.status === "passed" ||
         ((result.status === "failed" || result.status === "advisory_failure") &&
           carriesAuthoredReviewOutcome(result)) ||
@@ -93,7 +94,7 @@ export function latestCodeReviewStepResult<T extends WorkflowStepResultLike>(tas
   workflowStepResults?: readonly T[] | null;
 }): T | undefined {
   return (task.workflowStepResults ?? [])
-    .filter((result) => result.workflowStepId === CODE_REVIEW_GROUP_ID && result.supersededAt == null)
+    .filter((result) => result.workflowStepId === CODE_REVIEW_GROUP_ID && !isSupersededStepResult(result))
     .at(-1);
 }
 

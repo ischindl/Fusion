@@ -46,6 +46,7 @@ re-truncated on exactly the large cards this card reports.
 
 import type { Task, WorkflowStepResult } from "../types.js";
 import type { WorkflowStepNotRunReason } from "../workflows/workflow-step-results.js";
+import { isSupersededStepResult } from "../workflows/workflow-step-results.js";
 
 /** Hard cap on rendered gate lines. Beyond it the projection emits the first N plus an explicit
  *  omission line, so "bounded" is a property of the projection, not of the caller's discipline. */
@@ -113,15 +114,20 @@ const SUPERSEDED_REASONS: ReadonlySet<string> = new Set(["dependency-change", "r
 /**
  * The one predicate that says a result row no longer governs its gate.
  *
- * It is re-expressed here because `isSupersededPlanningEvidence` in
- * `packages/core/src/workflows/workflow-step-results.ts` is module-private, and every public authority
- * in the repo uses this exact shape (`if (result.supersededAt != null) return false;` in
- * `planner/plan-approval.ts`, `supersededAt == null` in `workflows/review-verdict-state.ts`). The test
- * is `supersededAt` ALONE: a row carrying `supersededReason` with no stamp is not retired, and the
- * reason never decides the state on its own.
+ * FNXC:GateRowRetirement 2026-12-03-17:42 (RUFU-1232): this used to be a local re-expression, and the
+ * sentence below justified it by `isSupersededPlanningEvidence` being module-private. That justification
+ * is what let the projection and the complete-column door disagree about the SAME row — the projection
+ * printed `superseded (not current evidence)` while the door read the row as a live `not-approved` and
+ * refused an operator-authorized closure. The predicate is now exported ONCE from
+ * `workflows/workflow-step-results.ts` (`isSupersededStepResult`) and both consumers delegate to it, so
+ * no surface can again claim currentness on its own reading. Two inline copies remain in
+ * `planner/plan-approval.ts:18` and `workflows/review-verdict-state.ts:61,96`; they read the same field
+ * and are listed here rather than migrated in this change, because the failure mode being removed is two
+ * AUTHORITIES disagreeing, not the text itself. The test stays `supersededAt` ALONE: a row carrying
+ * `supersededReason` with no stamp is not retired, and the reason never decides the state on its own.
  */
 function isSupersededResult(result: WorkflowStepResult): boolean {
-  return result.supersededAt != null;
+  return isSupersededStepResult(result);
 }
 
 /** The current row for one id: the LAST matching entry, the same tie-break the merge door uses
