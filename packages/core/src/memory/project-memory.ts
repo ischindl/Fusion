@@ -155,6 +155,20 @@ export interface MemoryInstructionContext {
  * - "qmd"/non-file backends: instructions without unconditional `.fusion/memory/MEMORY.md` path
  *   (unless `instructionPathHint` is explicitly non-null)
  *
+ * The identity it reports is the identity of the backend `resolveMemoryBackend` actually resolves,
+ * not a parallel description maintained here.
+ *
+ * FNXC:StashInstructionIdentity 2026-12-03-12:37 (RUFU-1314):
+ * This resolver kept its own switch over backend types and `stash` had no arm in it, so a project whose
+ * backend really is Stash was told it ran "QMD (Quantized Memory Distillation)" with
+ * `hasConflictResolution: false` — contradicting `getMemoryBackendCapabilities()` and
+ * `GET /api/memory/backend`, which report `stash`, "Stash (personal knowledge-base)" and
+ * `hasConflictResolution: true`. The switch's `qmd` arm had also drifted from the registered backend's
+ * own name. A second description of a backend is the defect, so the switch is gone: type, name, and
+ * capabilities are read from the resolved backend, and only `instructionPathHint` — a decision about
+ * what PATH to advertise, which no backend declares — stays local. An unregistered type still resolves
+ * to `DEFAULT_MEMORY_BACKEND` and is reported as that, which is honest: that IS the backend it gets.
+ *
  * @param settings - Optional project settings containing memoryEnabled and memoryBackendType
  * @returns The resolved instruction context
  */
@@ -176,66 +190,30 @@ export function resolveMemoryInstructionContext(
     };
   }
 
-  // Synchronous resolution using getMemoryBackendCapabilities
-  // This avoids the async import but requires synchronous access to capabilities
-  // For file backend (default), we can inline the capabilities
-  const backendType = settings?.memoryBackendType || "qmd";
-
-  switch (backendType) {
-    case "readonly":
-      return {
-        backendType: "readonly",
-        backendName: "Read-Only",
-        capabilities: {
-          readable: true,
-          writable: false,
-          supportsAtomicWrite: false,
-          hasConflictResolution: false,
-          persistent: false,
-        },
-        instructionPathHint: null,
-      };
-    case "qmd":
-      return {
-        backendType: "qmd",
-        backendName: "QMD (Quantized Memory Distillation)",
-        capabilities: {
-          readable: true,
-          writable: true,
-          supportsAtomicWrite: false,
-          hasConflictResolution: false,
-          persistent: true,
-        },
-        instructionPathHint: null,
-      };
-    case "file":
-      return {
-        backendType: "file",
-        backendName: "File (.fusion/memory/MEMORY.md)",
-        capabilities: {
-          readable: true,
-          writable: true,
-          supportsAtomicWrite: true,
-          hasConflictResolution: false,
-          persistent: true,
-        },
-        instructionPathHint: ".fusion/memory/MEMORY.md",
-      };
-    default:
-      return {
-        backendType: "qmd",
-        backendName: "QMD (Quantized Memory Distillation)",
-        capabilities: {
-          readable: true,
-          writable: true,
-          supportsAtomicWrite: false,
-          hasConflictResolution: false,
-          persistent: true,
-        },
-        instructionPathHint: null,
-      };
-  }
+  /*
+  One resolver, one identity. `resolveMemoryBackend` is synchronous for every registered backend (the
+  Stash backend needs no secrets read to state its type/name/capabilities — only a request does, and
+  that path goes through `resolveStashMemorySettings`), so agreement with the async callers costs no
+  await and no second source of truth.
+  */
+  const backend = resolveMemoryBackend(settings);
+  return {
+    backendType: backend.type,
+    backendName: backend.name,
+    /* A copy, not the registry's object: `resolveMemoryBackend` hands back the registered instance, so a
+    caller that wrote to `ctx.capabilities` would rewrite the backend for every later caller. */
+    capabilities: { ...backend.capabilities },
+    // The file backend is the only one whose memory lives at a project-relative path worth advertising.
+    instructionPathHint: backend.type === "file" ? FILE_MEMORY_INSTRUCTION_PATH_HINT : null,
+  };
 }
+
+/**
+ * The memory path advertised in instructions for the backend whose memory really is a project file.
+ * Derived from the same two constants that build the real path (`memoryLongTermPath`), so a prompt can
+ * never name a file the file backend does not use.
+ */
+const FILE_MEMORY_INSTRUCTION_PATH_HINT = `${MEMORY_WORKSPACE_PATH}/${MEMORY_LONG_TERM_FILENAME}`;
 
 /**
  * Ensure project memory exists using the configured backend.

@@ -22,10 +22,12 @@ import {
 } from "../memory/project-memory.js";
 import {
   registerMemoryBackend,
+  resolveMemoryBackend,
   captureMemory,
   MemoryBackendError,
   type MemoryCaptureEvent,
 } from "../memory/memory-backend.js";
+import { StashMemoryBackend } from "../memory/memory-backend-stash.js";
 
 describe("project-memory", () => {
   let testDir: string;
@@ -507,7 +509,14 @@ describe("project-memory", () => {
     it("returns qmd backend context by default", () => {
       const ctx = resolveMemoryInstructionContext();
       expect(ctx.backendType).toBe("qmd");
-      expect(ctx.backendName).toBe("QMD (Quantized Memory Distillation)");
+      /*
+      FNXC:StashInstructionIdentity 2026-12-03-12:37 (RUFU-1314):
+      This asserted "QMD (Quantized Memory Distillation)", a name the switch maintained for itself; the
+      registered QmdMemoryBackend has always been named "QMD (qmd index/query integration)". The context
+      now reports the backend's own name, so the old string is gone rather than being kept in sync by
+      hand.
+      */
+      expect(ctx.backendName).toBe("QMD (qmd index/query integration)");
       expect(ctx.capabilities.readable).toBe(true);
       expect(ctx.capabilities.writable).toBe(true);
       expect(ctx.instructionPathHint).toBeNull();
@@ -531,7 +540,7 @@ describe("project-memory", () => {
     it("returns qmd backend context", () => {
       const ctx = resolveMemoryInstructionContext({ memoryBackendType: "qmd" });
       expect(ctx.backendType).toBe("qmd");
-      expect(ctx.backendName).toBe("QMD (Quantized Memory Distillation)");
+      expect(ctx.backendName).toBe("QMD (qmd index/query integration)");
       expect(ctx.capabilities.readable).toBe(true);
       expect(ctx.capabilities.writable).toBe(true);
       expect(ctx.instructionPathHint).toBeNull();
@@ -541,6 +550,54 @@ describe("project-memory", () => {
       const ctx = resolveMemoryInstructionContext({ memoryBackendType: "unknown" });
       expect(ctx.backendType).toBe("qmd");
       expect(ctx.instructionPathHint).toBeNull();
+    });
+
+    /*
+    FNXC:StashInstructionIdentity 2026-12-03-12:37 (RUFU-1314):
+    `stash` had no arm in `resolveMemoryInstructionContext`, so a Stash project was told it ran QMD with
+    no conflict resolution. The required invariant is wider than that one repro: the synchronous context
+    must agree with the backend `resolveMemoryBackend` actually returns, for every type the resolver can
+    resolve — including an unregistered type, whose honest answer IS the default backend.
+    */
+    it("resolves the real Stash identity for a Stash-backed project", () => {
+      const ctx = resolveMemoryInstructionContext({ memoryBackendType: "stash" });
+      expect(ctx.backendType).toBe("stash");
+      expect(ctx.backendName).toBe("Stash (personal knowledge-base)");
+      expect(ctx.capabilities).toEqual({
+        readable: true,
+        writable: true,
+        supportsAtomicWrite: false,
+        hasConflictResolution: true,
+        persistent: true,
+      });
+      // Stash memory is remote: the file path hint must not be handed to a Stash project.
+      expect(ctx.instructionPathHint).toBeNull();
+      expect(ctx.backendName).not.toContain("QMD");
+    });
+
+    it("agrees with a real StashMemoryBackend instance rather than a copy of its values", () => {
+      const backend = new StashMemoryBackend();
+      const ctx = resolveMemoryInstructionContext({ memoryBackendType: "stash" });
+      expect(ctx.backendType).toBe(backend.type);
+      expect(ctx.backendName).toBe(backend.name);
+      expect(ctx.capabilities).toEqual(backend.capabilities);
+    });
+
+    it("reports the resolved backend's own type and name for every registered type", () => {
+      for (const memoryBackendType of ["file", "readonly", "qmd", "stash", "unregistered-type"]) {
+        const backend = resolveMemoryBackend({ memoryBackendType });
+        const ctx = resolveMemoryInstructionContext({ memoryBackendType });
+        expect(ctx.backendType, memoryBackendType).toBe(backend.type);
+        expect(ctx.backendName, memoryBackendType).toBe(backend.name);
+        expect(ctx.capabilities, memoryBackendType).toEqual(backend.capabilities);
+      }
+    });
+
+    it("does not hand the registry's own capabilities object to a caller", () => {
+      const ctx = resolveMemoryInstructionContext({ memoryBackendType: "stash" });
+      ctx.capabilities.hasConflictResolution = false;
+      expect(resolveMemoryInstructionContext({ memoryBackendType: "stash" }).capabilities.hasConflictResolution).toBe(true);
+      expect(resolveMemoryBackend({ memoryBackendType: "stash" }).capabilities.hasConflictResolution).toBe(true);
     });
   });
 
