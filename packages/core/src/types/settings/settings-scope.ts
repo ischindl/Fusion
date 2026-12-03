@@ -2537,6 +2537,22 @@ export interface ProjectSettings {
   /** Opt-in vector (semantic) search for Stash memory recall (default off). */
   stashVectorSearch?: boolean;
   /*
+  FNXC:StashProjectScope 2026-12-03-15:42 (RUFU-1154):
+  The sanctioned per-project Stash scope: a Stash workspace UUID, rendered as the single header
+  `X-Stash-Scope: <scope_user_id>` on EVERY Stash request (reads and writes alike) by the transport seam.
+  Contract from STAS-494 (docs/scope-contract-for-integrators.md, commit 7e69f3cae9bf11686514a683de04d1e8b7f5a6eb):
+  one header only — no folder or session parameter is sanctioned, and STAS-494 section 5 refutes folder
+  filtering as a tenancy boundary because an omittable filter is fail-open. A header naming a workspace the
+  authenticated key is not a member of is a hard 403 with no fallback (read-outcome code `refused-scope`);
+  a value that is not a UUID is a 400. Empty (the default) keeps requests byte-identical to the pre-scope
+  shape, where isolation is Fusion's client-side discriminator (RUFU-1008).
+
+  Cost the operator accepts by setting it: Stash does not migrate pre-scope history (STAS-494 section 4),
+  so memory written before that moment is invisible to scoped reads and there is no migration to request.
+  */
+  /** Stash workspace UUID sent as `X-Stash-Scope`; empty keeps the shared personal read domain. */
+  stashScopeUserId?: string;
+  /*
   FNXC:StashSessionCapture 2026-08-19-04:37:
   (RUFU-122) Task-terminal transcript upload to Stash. On task terminalization
   (done + failed/parked) the engine uploads the task's agent log (agent-log.jsonl)

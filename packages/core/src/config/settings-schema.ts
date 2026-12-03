@@ -1086,6 +1086,30 @@ export const DEFAULT_PROJECT_SETTINGS = {
   */
   stashVectorSearch: false,
   /*
+  FNXC:StashProjectScope 2026-12-03-15:42 (RUFU-1154):
+  One optional per-project Stash scope: the UUID of a Stash workspace, sent on EVERY Stash request as the
+  single sanctioned header `X-Stash-Scope: <scope_user_id>` (STAS-494, docs/scope-contract-for-integrators.md,
+  commit 7e69f3cae9bf11686514a683de04d1e8b7f5a6eb). No folder or session parameter is sanctioned, so this
+  setting carries no folder field and the backend must not grow one: STAS-494 section 5 refutes folder
+  filtering as a tenancy boundary, and an omittable filter is fail-open.
+
+  Default empty keeps today's behavior byte-for-byte: one operator credential, one shared read domain, and
+  Fusion drops foreign rows client-side by `metadata.discriminator` (RUFU-1008).
+
+  The cost of setting it is stated here because the operator is the one who decides it: Stash does NOT
+  migrate pre-scope history (STAS-494 section 4 — no supported re-ownership path, `history_events
+  .owner_user_id` is never updated after insert), so the moment this header is sent, memory written before
+  that moment stops being visible to scoped reads and there is no migration to request. The two honest
+  client-side options STAS-494 leaves are re-pushing rows the operator still holds (and accepting
+  duplicates) or continuing to read the personal scope for the old window.
+
+  A `403` on a scoped request means the key is not a member of that workspace — a provisioning bug, not a
+  transient, so nothing retries it. Provisioning needs no admin: `developer/activate`, a key for that scope
+  with `access: "full"` (a `read` key is refused 403 on folder get-or-create), then
+  `GET /api/v1/me/workspaces` as the membership diagnostic.
+  */
+  stashScopeUserId: "",
+  /*
   FNXC:StashSessionCapture 2026-08-19-04:37:
   (RUFU-122) Task-terminal transcript upload defaults. All are inert unless
   memoryBackendType === "stash". executorSessionCaptureEnabled gates ONLY the

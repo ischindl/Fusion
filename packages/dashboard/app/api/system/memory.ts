@@ -300,6 +300,17 @@ export interface MemoryRetrievalTestResult {
   notice?: string | null;
   /** Last Stash read outcome recorded by real recall paths. */
   stashReadOutcome?: string | null;
+  /*
+  FNXC:StashProjectScope 2026-12-03-16:05 (RUFU-1154):
+  The scope half of the same answer. `stashScopeConfigured` is the workspace id the operator set (null when
+  isolation is still client-side), `stashScopeIsolation` names which mechanism actually isolated the last
+  read, and `stashScopeRefusal` is set only when the configured scope was itself refused (`forbidden` = the
+  key is not a member, `format` = the value is not a UUID). The panel needs all three because a refusal that
+  renders as "no results" is the silent fallback STAS-494 forbids.
+  */
+  stashScopeConfigured?: string | null;
+  stashScopeIsolation?: string | null;
+  stashScopeRefusal?: string | null;
   /** Last scoped-read drop counts for this project (see `MemoryBackendStatus.stashReadScope`). */
   stashReadScope?: StashReadScope | null;
   qmdInstallCommand: string;

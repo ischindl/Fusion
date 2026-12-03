@@ -391,7 +391,7 @@ export type RunAuditMutationType =
 
   Metadata is the closed set `endpoint` (fixed enum `keyword-search` | `semantic-search` | `recent-events`
   | `read` | `exists`), `code` (fixed enum `key-unresolved` | `refused-auth` | `refused-capability` |
-  `rejected-request` | `timeout` | `no-connection` | `unreachable` | `malformed`), `keyResolved`
+  `refused-scope` | `rejected-request` | `timeout` | `no-connection` | `unreachable` | `malformed`), `keyResolved`
   (boolean), and `resultCount` (number). Nothing else: neither the key, nor the Stash URL (its userinfo
   can carry credentials and the audit store is readable by anything with query access — FN-9059's rule
   for remote URLs), nor the server's refusal sentence, which is why `target` is the fixed literal

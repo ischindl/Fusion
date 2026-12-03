@@ -20,6 +20,12 @@ export interface MemoryBackendSettings {
   memoryBackendType?: string;
   stashUrl?: string;
   stashApiKey?: string;
+  /**
+   * RUFU-1154: the sanctioned per-project Stash scope (workspace UUID), rendered as `X-Stash-Scope` on
+   * every Stash request. Not a secret and never resolved from the secrets store — it rides the settings
+   * object through this resolver unchanged, which is why it belongs to the same type the key rides in.
+   */
+  stashScopeUserId?: string;
   [key: string]: unknown;
 }
 

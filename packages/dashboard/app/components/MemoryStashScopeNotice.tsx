@@ -31,3 +31,67 @@ export function MemoryStashScopeNotice({ scope }: { scope?: StashReadScope | nul
     </small>
   );
 }
+
+/** The scope facts one memory surface knows about its last Stash interaction. */
+export interface MemoryStashScopeState {
+  /** The configured scope value, named so a refusal reads as "this key, this workspace". */
+  configuredScope?: string | null;
+  /** Which mechanism isolated the last read: `scope` (server) or `discriminator` (client-side). */
+  isolation?: string | null;
+  /** `forbidden` (server 403 on the scope) or `format` (the value itself was refused). */
+  refusal?: string | null;
+  /** The last Stash read-outcome code, rendered beside the refusal so panel and log agree. */
+  outcome?: string | null;
+}
+
+/**
+ * Did the scope the operator configured actually do the isolating?
+ *
+ * FNXC:StashProjectScope 2026-12-03-16:05 (RUFU-1154):
+ * A configured scope that Stash refused is the one state an operator must not be allowed to miss: the
+ * panel would otherwise keep listing rows from the personal read domain and look healthy, which is the
+ * silent-fallback failure STAS-494 rules out. So a refusal renders even when zero rows were dropped — the
+ * drop count is empty precisely because the scoped read returned nothing. A working scope renders nothing
+ * extra; `discriminator` isolation beside a configured scope renders one factual line, because that
+ * combination is a real state (the scope is set and an unscoped read answered) and hiding it would let an
+ * operator believe in a server-side boundary that never ran.
+ *
+ * What it still never does: quote rows, the Stash URL, or any response body. The identifier shown is the
+ * one the operator typed, and the code comes from the closed read-outcome set.
+ */
+export function MemoryStashScopeStateNotice({ state }: { state?: MemoryStashScopeState | null }) {
+  const { t } = useTranslation("app");
+  if (!state?.configuredScope) return null;
+  if (state.refusal === "forbidden") {
+    return (
+      <small>
+        {t(
+          "memory.stashScopeForbidden",
+          "Stash refused the scope {{scope}} ({{code}}): this API key is not a member of that workspace. Nothing was read from it and Fusion did not fall back to the unscoped store — provision the key for that workspace instead of retrying.",
+          { scope: state.configuredScope, code: state.outcome ?? "refused-scope" },
+        )}
+      </small>
+    );
+  }
+  if (state.refusal === "format") {
+    return (
+      <small>
+        {t(
+          "memory.stashScopeMalformed",
+          "Stash refused the configured scope {{scope}} as malformed ({{code}}): the value must be a Stash workspace UUID. Nothing was read and Fusion did not fall back to the unscoped store.",
+          { scope: state.configuredScope, code: state.outcome ?? "rejected-request" },
+        )}
+      </small>
+    );
+  }
+  if (state.isolation === "scope") return null;
+  return (
+    <small>
+      {t(
+        "memory.stashScopeNotIsolating",
+        "Scope {{scope}} is configured, but the last read was isolated by Fusion's own project filter ({{code}}) rather than by Stash.",
+        { scope: state.configuredScope, code: state.outcome ?? "none-recorded" },
+      )}
+    </small>
+  );
+}

@@ -2093,7 +2093,16 @@ export function resolveMemoryBackend(settings?: MemorySettings): MemoryBackend {
       // undefined/false/any other value keeps the keyword-only baseline.
       // The shared registry default instance (above) stays vector-disabled.
       const vectorSearch = settings?.["stashVectorSearch"] === true;
-      return new StashMemoryBackend({ baseUrl, apiKey, vectorSearch });
+      /*
+      FNXC:StashProjectScope 2026-12-03-15:42 (RUFU-1154):
+      The scope is read here and nowhere else, because this is the seam that materializes a per-project
+      Stash backend: reads, writes, capture, health and the chat-delete helpers all reach the server through
+      the instance built on the next line. A scope set on one path and not another would split a project's
+      memory across two stores, which is the failure this card's acceptance pins by test.
+      */
+      const scopeRaw = settings?.["stashScopeUserId"];
+      const scopeUserId = typeof scopeRaw === "string" && scopeRaw.trim().length > 0 ? scopeRaw.trim() : undefined;
+      return new StashMemoryBackend({ baseUrl, apiKey, vectorSearch, scopeUserId });
     }
     return backend;
   }

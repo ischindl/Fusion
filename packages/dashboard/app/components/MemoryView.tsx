@@ -4,7 +4,7 @@ import { Brain, Loader2 } from "lucide-react";
 import "./MemoryView.css";
 import "./SettingsModal.css";
 import type { MemoryFileInfo, MemoryRetrievalTestResult } from "../api";
-import { MemoryStashScopeNotice } from "./MemoryStashScopeNotice";
+import { MemoryStashScopeNotice, MemoryStashScopeStateNotice } from "./MemoryStashScopeNotice";
 import { FileEditor } from "./FileEditor";
 import { ViewHeader } from "./ViewHeader";
 import { ViewLayout } from "./ViewLayout";
@@ -949,6 +949,20 @@ export function MemoryView({ projectId, addToast, onSendSelectionToTask }: Memor
                       false report this card exists to remove.
                       */}
                       <MemoryStashScopeNotice scope={memoryTestResult.stashReadScope} />
+                      {/*
+                      FNXC:StashProjectScope 2026-12-03-16:05 (RUFU-1154):
+                      The scope-state half of the notice pair, from the same shared component as Settings >
+                      Memory. A refused scope answers zero rows, and zero rows without this line is exactly
+                      the report that looks like an empty memory instead of a closed door.
+                      */}
+                      <MemoryStashScopeStateNotice
+                        state={{
+                          configuredScope: memoryTestResult.stashScopeConfigured,
+                          isolation: memoryTestResult.stashScopeIsolation,
+                          refusal: memoryTestResult.stashScopeRefusal,
+                          outcome: memoryTestResult.stashReadOutcome,
+                        }}
+                      />
                       {memoryTestResult.results.length > 0 ? (
                         <ul>
                           {memoryTestResult.results.map((result, index) => (

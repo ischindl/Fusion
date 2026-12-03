@@ -2666,7 +2666,7 @@ broad recall no longer appears as a keyword-search refusal; `read()` and `exists
 and record once each),
 `code` (the closed read-outcome vocabulary in
 [`docs/memory-backend-integration.md`](memory-backend-integration.md) § 3 — `key-unresolved`,
-`refused-auth`, `refused-capability`, `rejected-request`, `timeout`, `no-connection`, `unreachable`,
+`refused-auth`, `refused-capability`, `refused-scope`, `rejected-request`, `timeout`, `no-connection`, `unreachable`,
 `malformed`), `keyResolved`
 (boolean), and `resultCount` (number). Nothing else may enter the row. Two codes are absent by
 decision: `ok` writes no row, and neither does `no-match`, because `no-match` is the honest empty answer

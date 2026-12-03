@@ -1593,6 +1593,20 @@ export function registerSettingsMemoryRoutes(ctx: ApiRoutesContext, deps: Settin
         */
         stashReadOutcome: getStashReadOutcome(stashBaseUrlFromSettings(settings))?.code ?? null,
         /*
+        FNXC:StashProjectScope 2026-12-03-15:42 (RUFU-1154):
+        Which mechanism isolated this project's last read, and what a configured scope refused. The panel
+        needs both beside the code because `refused-scope` is not a credential repair and `discriminator`
+        isolation is not the server-side boundary the operator may believe they turned on. `stashScopeConfigured`
+        names the configured workspace id (a scope identifier, not a credential) so a 403 can be read as
+        "this key is not a member of THIS scope" instead of a guess.
+        */
+        stashScopeIsolation: getStashReadOutcome(stashBaseUrlFromSettings(settings))?.scopeIsolation ?? null,
+        stashScopeRefusal: getStashReadOutcome(stashBaseUrlFromSettings(settings))?.scopeRefusal ?? null,
+        stashScopeConfigured:
+          typeof settings?.stashScopeUserId === "string" && (settings.stashScopeUserId as string).trim() !== ""
+            ? (settings.stashScopeUserId as string).trim()
+            : null,
+        /*
         FNXC:StashReadScope 2026-11-19-13:41 (RUFU-1008):
         The other half of "why does my memory look empty". `stashReadOutcome` answers whether the
         server let us look; this answers what the answer cost — rows dropped because they belong to
@@ -1693,6 +1707,17 @@ export function registerSettingsMemoryRoutes(ctx: ApiRoutesContext, deps: Settin
         // Stash configured this probe asks that server itself, so the two now agree by construction
         // instead of one echoing the other.
         stashReadOutcome: getStashReadOutcome(stashBaseUrlFromSettings(settings))?.code ?? null,
+        /*
+        FNXC:StashProjectScope 2026-12-03-15:42 (RUFU-1154):
+        Same three scope facts as the settings payload, from the probe that just ran — so the two surfaces
+        cannot disagree about which isolation was in force a moment ago.
+        */
+        stashScopeIsolation: getStashReadOutcome(stashBaseUrlFromSettings(settings))?.scopeIsolation ?? null,
+        stashScopeRefusal: getStashReadOutcome(stashBaseUrlFromSettings(settings))?.scopeRefusal ?? null,
+        stashScopeConfigured:
+          typeof settings?.stashScopeUserId === "string" && (settings.stashScopeUserId as string).trim() !== ""
+            ? (settings.stashScopeUserId as string).trim()
+            : null,
         /*
         FNXC:StashReadScope 2026-11-19-13:41 (RUFU-1008):
         This probe ran a real scoped search a moment ago, so the counts it reports are the counts this

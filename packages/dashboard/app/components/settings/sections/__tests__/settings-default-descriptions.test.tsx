@@ -239,6 +239,9 @@ const SETTING_DESCRIPTION_KEYS: Record<string, string> = {
   supplemented.
   */
   stashVectorSearch: "memory.semanticRecallHelp",
+  // RUFU-1154: rendered row in Settings → Memory, so it maps to its own help key rather than being
+  // allowlisted — the row exists precisely so the operator can read the cost before turning isolation on.
+  stashScopeUserId: "memory.stashScopeHelp",
   /*
   FNXC:StashSessionCapture 2026-08-19-05:09:
   (RUFU-122) Task-terminal transcript upload controls (Stash backend only).

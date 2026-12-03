@@ -1018,7 +1018,13 @@ export function registerChatRoutes(ctx: ApiRoutesContext, deps: ChatRouteDeps): 
               : DEFAULT_STASH_URL;
           const stashApiKey = resolved.stashApiKey;
           if (!stashApiKey) return;
-          const result = await deleteStashChatSession(stashUrl, stashApiKey, sessionId);
+          /*
+          FNXC:StashProjectScope 2026-12-03-15:42 (RUFU-1154):
+          The chat-session delete is a WRITE against the same store the capture lane writes, so it carries
+          the project's scope or the project ends up with a deletion that silently misses its own rows.
+          The transport renders the header; this seam only threads the configured value.
+          */
+          const result = await deleteStashChatSession(stashUrl, stashApiKey, sessionId, undefined, resolved.stashScopeUserId);
           if (result.status !== "ok") {
             chatDeleteSyncLog.debug(`Stash chat-session delete sync skipped/not-found for ${sessionId}: ${result.status}`);
           }
@@ -1161,7 +1167,9 @@ export function registerChatRoutes(ctx: ApiRoutesContext, deps: ChatRouteDeps): 
             limit: 200,
             order: "asc",
             ...(cursor ? { after: cursor } : {}),
-          });
+            // RUFU-1154: same scope as every other Stash read; unscoped here it would read the personal
+            // domain and re-list rows the scoped store no longer holds.
+          }, undefined, resolved.stashScopeUserId);
           if (events.length === 0) break;
           /*
           FNXC:ChatStashBackfillCursorDedupe 2026-08-21-14:49:

@@ -134,6 +134,16 @@ export type StashHttpClient = (
   path: string,
   method: StashHttpMethod,
   payload?: unknown,
+  /*
+  FNXC:StashProjectScope 2026-12-03-16:05 (RUFU-1154):
+  The scope is part of the client CONTRACT, not a detail of the default transport, so every implementation —
+  the real one, a recording test fake, a future proxy — sees the same fourth argument on a read and on a
+  write. Kept last and optional: an injected fake declaring three parameters still satisfies this type, so
+  no existing seam breaks. Without it, the guarantee "writes carry the scope too" is unobservable through
+  the only seam tests can inject, and an unobservable guarantee is the split-store failure this card exists
+  to pin.
+  */
+  scopeUserId?: string,
 ) => Promise<unknown>;
 
 /*
@@ -181,12 +191,36 @@ export class StashRequestTimeoutError extends Error {
  * bases, node:http otherwise, and preserve any base-URL path prefix (e.g.
  * http://host/stash) so proxied deployments keep their /stash routing.
  */
+/**
+ * Render the wire headers for one Stash request.
+ *
+ * FNXC:StashProjectScope 2026-12-03-16:05 (RUFU-1154):
+ * Extracted from the transport so the sanctioned header is asserted as a value instead of as an observation
+ * of a socket: the byte-exact name `X-Stash-Scope` with the exact configured value, present on a read and on
+ * a write alike, and the header ABSENT (not empty-valued) when no scope is configured — `X-Stash-Scope:`
+ * with an empty value is a different server behavior than no header, and an unscoped deployment must stay
+ * byte-identical to the shape that existed before this feature.
+ */
+export function stashRequestHeaders(input: {
+  apiKey: string;
+  hasBody: boolean;
+  scopeUserId?: string;
+}): http.OutgoingHttpHeaders {
+  const headers: http.OutgoingHttpHeaders = { Accept: "application/json" };
+  if (input.hasBody) headers["Content-Type"] = "application/json";
+  if (input.apiKey) headers["Authorization"] = `Bearer ${input.apiKey}`;
+  const scopeHeader = stashScopeHeaderValue(input.scopeUserId);
+  if (scopeHeader) headers[STASH_SCOPE_HEADER] = scopeHeader;
+  return headers;
+}
+
 export function stashHttpJsonRequest<T>(
   baseUrl: string,
   apiKey: string,
   path: string,
   method: StashHttpMethod,
   payload?: unknown,
+  scopeUserId?: string,
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     // Resolve `path` against the full base URL INCLUDING its path prefix:
@@ -194,9 +228,14 @@ export function stashHttpJsonRequest<T>(
     // so strip the leading slash and let URL resolution re-append it.
     const url = new URL(path.startsWith("/") ? path.slice(1) : path, baseUrl.replace(/\/+$/, "") + "/");
     const body = payload !== undefined ? JSON.stringify(payload) : undefined;
-    const headers: http.OutgoingHttpHeaders = { Accept: "application/json" };
-    if (body) headers["Content-Type"] = "application/json";
-    if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
+    /*
+    FNXC:StashProjectScope 2026-12-03-16:05 (RUFU-1154):
+    One header-rendering call, reached by reads and writes alike: a read without the scope and a write with
+    it would split one project's memory across two Stash stores, which is the worst state the feature can
+    reach. A caller holding a configured but unusable scope must not reach here at all, and
+    `StashMemoryBackend` refuses those reads instead of quietly falling back to the personal domain.
+    */
+    const headers = stashRequestHeaders({ apiKey, hasBody: body !== undefined, scopeUserId });
 
     const options: http.RequestOptions = {
       hostname: url.hostname,
@@ -240,6 +279,41 @@ export function stashHttpJsonRequest<T>(
 }
 
 // ── Defaults ─────────────────────────────────────────────────────────
+
+/**
+ * FNXC:StashProjectScope 2026-12-03-15:42 (RUFU-1154):
+ * The ONLY sanctioned scope transport shape, named once so no surface can invent a second one.
+ * STAS-494 (docs/scope-contract-for-integrators.md) sanctions exactly this one header and refuses the
+ * folder/session parameters as a tenancy boundary: an omittable filter is fail-open, so a request that
+ * simply leaves it out would still see foreign rows. Fusion therefore sends the header, never a param.
+ */
+export const STASH_SCOPE_HEADER = "X-Stash-Scope";
+
+/**
+ * Render the scope header value, or nothing when no scope is configured.
+ *
+ * FNXC:StashProjectScope 2026-12-03-15:42 (RUFU-1154):
+ * Two deliberate omissions. It does NOT validate UUID shape: a value that is not a UUID is the server's
+ * `400` to make distinguishable, and a local check would either reject a legitimate id format Fusion has
+ * never seen or, worse, drop the header and fall back to the personal read domain. It DOES refuse a value
+ * carrying CR/LF/NUL, because node:http would raise `ERR_INVALID_CHAR` mid-request — and it refuses by
+ * returning undefined, which callers treat as "configured but unusable" (a refusal), never as "unset".
+ * Whitespace around a pasted UUID is trimmed, not refused.
+ */
+export function stashScopeHeaderValue(scopeUserId: string | undefined | null): string | undefined {
+  if (typeof scopeUserId !== "string") return undefined;
+  const trimmed = scopeUserId.trim();
+  if (!trimmed) return undefined;
+  if (/[\r\n\0]/.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+/** True when the operator asked for scope isolation but the configured value cannot be sent. */
+export function isStashScopeUnusable(scopeUserId: string | undefined | null): boolean {
+  if (typeof scopeUserId !== "string") return false;
+  const trimmed = scopeUserId.trim();
+  return trimmed.length > 0 && stashScopeHeaderValue(trimmed) === undefined;
+}
 
 export const DEFAULT_STASH_URL = "http://127.0.0.1:3457";
 
@@ -342,6 +416,8 @@ Code meanings — `no-match` and `refused-auth` are the pair the operator asked 
                        nothing. Named ahead of any status so our-side configuration never reads as a
                        server-side refusal; `keyResolved: false` accompanies it in the audit row.
 - `refused-auth`       401/403 with a credential actually sent — Stash rejected a key it received.
+- `refused-scope`      403 on a request that SENT `X-Stash-Scope` — the key works, the workspace refused
+                       membership. RUFU-1154/STAS-494: a provisioning bug, never retried, never a fallback.
 - `refused-capability` 404/405/501/503 — the route is absent or the feature is unconfigured.
 - `rejected-request`   any other non-2xx (400/422/500/…).
 - `timeout`            THE TRANSPORT'S OWN BOUND EXPIRED: the request was accepted, sent, and answered
@@ -387,6 +463,16 @@ export const STASH_READ_OUTCOME_CODES = [
   "key-unresolved",
   "refused-auth",
   "refused-capability",
+  /*
+  FNXC:StashProjectScope 2026-12-03-15:42 (RUFU-1154):
+  A 403 that arrives on a request WHICH SENT A SCOPE is a different fact from `refused-auth`: the key was
+  accepted and the workspace said no, which names a provisioning repair (the key is not a member of that
+  scope) rather than a credential repair. STAS-494 closes the semantics — a header naming a workspace the
+  authenticated key is not a member of is a hard 403 with no fallback — so collapsing the two would send the
+  operator to rotate a key that is working. A 403 on a request that carried no scope still reports
+  `refused-auth`, which is why the classifier needs to be told whether a scope was sent.
+  */
+  "refused-scope",
   "rejected-request",
   "timeout",
   "no-connection",
@@ -403,9 +489,32 @@ export interface StashReadOutcome {
   keyResolved: boolean;
   /** Results the caller received (0 for every refusal and for `no-match`). */
   resultCount: number;
+  /*
+  FNXC:StashProjectScope 2026-12-03-16:05 (RUFU-1154):
+  Which isolation was in force for this backend when the read was attempted. "A dropped 57 foreign rows"
+  and "the scope dropped them" are different diagnoses, and after this change both are possible on the same
+  server: rows can be dropped by the RUFU-1008 client-side discriminator (an unscoped deployment) or never
+  returned at all by the server-side scope. A record whose read was itself refused by the scope carries
+  `scopeRefusal` alongside this, so "configured for scope, nothing served" is not readable as "served and
+  filtered". Absent on records written before the field existed and by surfaces that never had a backend in
+  hand; readers treat absent as `discriminator`, which is what every pre-scope read was.
+  */
+  scopeIsolation?: StashScopeIsolation;
+  /** Set only when a CONFIGURED scope was itself the failure, and which shape of failure it was. */
+  scopeRefusal?: StashScopeRefusal;
   /** Epoch ms of the attempt that produced the record. */
   at: number;
 }
+
+/**
+ * FNXC:StashProjectScope 2026-12-03-15:42 (RUFU-1154):
+ * `scope` = the request carried `X-Stash-Scope`, so isolation was the server's; `discriminator` = it did
+ * not, so isolation was Fusion dropping foreign rows client-side (RUFU-1008).
+ */
+export type StashScopeIsolation = "scope" | "discriminator";
+
+/** `forbidden` = the server 403'd the scope (membership/provisioning); `format` = the value was refused (a non-UUID is a 400) or was un-sendable. */
+export type StashScopeRefusal = "forbidden" | "format";
 
 /** Bound mirrors the other Stash maps: distinct Stash servers per process are a small number. */
 const STASH_READ_DIAGNOSTICS_MAX = 64;
@@ -515,6 +624,7 @@ const STASH_READ_REFUSAL_CODES: ReadonlySet<StashReadOutcomeCode> = new Set([
   "key-unresolved",
   "refused-auth",
   "refused-capability",
+  "refused-scope",
   "rejected-request",
   "timeout",
   "no-connection",
@@ -863,8 +973,15 @@ function transportErrorCode(err: unknown): string | null {
  * transport's own `Invalid JSON response` prefix stays as written: it is the transport naming its own
  * failure, not a third party's sentence.
  */
-export function classifyStashTransportFailure(err: unknown): StashReadOutcomeCode {
+export function classifyStashTransportFailure(err: unknown, options?: { scopeSent?: boolean }): StashReadOutcomeCode {
   const status = parseStashTransportStatus(err);
+  /*
+  FNXC:StashProjectScope 2026-12-03-15:42 (RUFU-1154):
+  Checked before the `refused-auth` arm and ONLY when a scope header went out: the same 403 means "your key
+  is not good" unscoped and "your key is fine, this workspace is not yours" scoped, and those two sentences
+  name different repairs. Callers that sent no scope are unaffected, byte for byte.
+  */
+  if (status === 403 && options?.scopeSent === true) return "refused-scope";
   if (status === 401 || status === 403) return "refused-auth";
   if (status === 404 || status === 405 || status === 501 || status === 503) return "refused-capability";
   if (status !== null) return "rejected-request";
@@ -1275,6 +1392,15 @@ export class StashMemoryBackend implements MemoryBackend {
 
   private readonly baseUrl: string;
   private readonly apiKey: string;
+  /*
+  FNXC:StashProjectScope 2026-12-03-15:42 (RUFU-1154):
+  `scopeSendable` is the header value or undefined; `scopeConfigured` is whether the operator ASKED for
+  isolation. The pair, not one boolean, is what keeps the two failure directions apart: configured without a
+  sendable value must REFUSE the read (a silent fall back to the personal domain would be the fail-open this
+  feature exists to close), while unconfigured is simply today's behavior.
+  */
+  private readonly scopeSendable?: string;
+  private readonly scopeConfigured: boolean;
 
   /*
   FNXC:Rufu126VectorSearch 2026-08-19-10:50:
@@ -1305,14 +1431,31 @@ export class StashMemoryBackend implements MemoryBackend {
     httpClient?: StashHttpClient;
     /** RUFU-126: opt-in vector (semantic) search path (default false). */
     vectorSearch?: boolean;
+    /**
+     * RUFU-1154: the sanctioned per-project Stash scope (`X-Stash-Scope`), a workspace UUID from project
+     * settings `stashScopeUserId`. Empty/absent keeps requests byte-identical to the pre-scope shape.
+     */
+    scopeUserId?: string;
   }) {
     this.baseUrl = (options?.baseUrl ?? DEFAULT_STASH_URL).replace(/\/+$/, "");
     this.apiKey = options?.apiKey ?? "";
+    this.scopeConfigured = typeof options?.scopeUserId === "string" && options.scopeUserId.trim().length > 0;
+    this.scopeSendable = stashScopeHeaderValue(options?.scopeUserId);
     this.vectorSearch = options?.vectorSearch === true;
     this.now = options?.now ?? (() => Date.now());
     this.client =
       options?.httpClient ??
-      ((path, method, payload) => stashHttpJsonRequest(this.baseUrl, this.apiKey, path, method, payload));
+      ((path, method, payload) => stashHttpJsonRequest(this.baseUrl, this.apiKey, path, method, payload, this.scopeSendable));
+  }
+
+  /**
+   * FNXC:StashProjectScope 2026-12-03-15:42 (RUFU-1154):
+   * True when the operator configured a scope that cannot be sent (it carries a control character).
+   * Reads answered by this refusal record `rejected-request` + `scopeRefusal: "format"` and return empty:
+   * an unusable scope is a configuration fault to repair, never a licence to read the personal domain.
+   */
+  private scopeUnusable(): boolean {
+    return this.scopeConfigured && this.scopeSendable === undefined;
   }
 
   /** Provenance tag stamped on every write — and the identity every read verifies (RUFU-1008). */
@@ -1353,7 +1496,10 @@ export class StashMemoryBackend implements MemoryBackend {
       const resp = await this.client("/api/v1/me/session-folders/get-or-create", "POST", {
         name,
         external_key: `fusion-${projectId}`,
-      });
+        // RUFU-1154: a project's folder is created in a scope or in the personal domain, and a project whose
+        // events are scoped but whose folder is not writes to a store its own reads will never open. This
+        // call is the split-store hazard the split-store test caught.
+      }, this.scopeSendable);
       const rawId = (resp as { id?: unknown } | null)?.id;
       const folderId = typeof rawId === "string" ? rawId : typeof rawId === "number" ? String(rawId) : undefined;
       if (!folderId) return undefined;
@@ -1499,6 +1645,19 @@ export class StashMemoryBackend implements MemoryBackend {
     return (await this.searchWithOutcome(rootDir, options)).rows;
   }
 
+  /**
+   * FNXC:StashProjectScope 2026-12-03-15:42 (RUFU-1154):
+   * The read choke point already had one job — every read reaches the caller through here — and the scope
+   * refusal hangs on it for that reason. An un-sendable configured scope answers empty and records the
+   * refusal rather than issuing an unscoped request: `no-match` would be a lie (the server was never asked)
+   * and a personal-domain answer would be the fail-open fallback STAS-494 rules out.
+   */
+  private scopeRefusedRead(endpoint: StashReadEndpoint): boolean {
+    if (!this.scopeUnusable()) return false;
+    this.noteReadOutcome(endpoint, "rejected-request", 0);
+    return true;
+  }
+
   /*
   FNXC:StashBroadRecallRoute 2026-11-21-14:28 (RUFU-1152):
   The read lane with one seam that reports its own verdict. `search()` cannot tell a caller whether an
@@ -1513,6 +1672,15 @@ export class StashMemoryBackend implements MemoryBackend {
     options: MemorySearchOptions,
     endpointOverride?: StashReadEndpoint,
   ): Promise<{ rows: MemorySearchResult[]; outcome: StashReadOutcomeCode; count: number }> {
+    /*
+    FNXC:StashProjectScope 2026-12-03-15:42 (RUFU-1154):
+    Refused before any request leaves. An un-sendable configured scope answers empty with a recorded
+    `rejected-request` + `scopeRefusal: "format"`; reporting `no-match` would claim the server was asked, and
+    asking without the header would answer from the personal domain — the fallback STAS-494 forbids.
+    */
+    if (this.scopeRefusedRead(endpointOverride ?? "read")) {
+      return { rows: [], outcome: "rejected-request", count: 0 };
+    }
     const req = options.query || "";
     const limit = Math.max(1, Math.min(options.limit ?? 5, 20));
     // ── RUFU-126 vector-first branch (D1/D2/D3) ──
@@ -1855,7 +2023,20 @@ export class StashMemoryBackend implements MemoryBackend {
   ): void {
     recordStashReadOutcome(
       this.baseUrl,
-      { code, endpoint, keyResolved: this.apiKey !== "", resultCount },
+      {
+        code, endpoint, keyResolved: this.apiKey !== "", resultCount,
+        scopeIsolation: this.scopeConfigured ? "scope" : "discriminator",
+        /*
+        FNXC:StashProjectScope 2026-12-03-15:42 (RUFU-1154):
+        The scope facts are DERIVED from the code plus the backend's own state, never carried as a second
+        opinion: a 403 that the classifier already called `refused-scope` is a membership refusal, and a
+        `rejected-request` on a request that carried a scope can only be the value being refused (STAS-494
+        gives a non-UUID a 400). Two sources for one fact is how a record starts disagreeing with itself.
+        */
+        ...(code === "refused-scope" ? { scopeRefusal: "forbidden" as const }
+          : code === "rejected-request" && this.scopeConfigured ? { scopeRefusal: "format" as const }
+            : {}),
+      },
       this.now(),
     );
   }
@@ -1868,9 +2049,12 @@ export class StashMemoryBackend implements MemoryBackend {
   on the keyword route (a vector-first bypass is exactly why one shared call, not one shared line,
   is the invariant). `read()` needs no separate filter because it calls `search()`.
 
-  What it does NOT do: send a scope parameter. Measured 2026-11-19 against the live server, the route
-  ignores undeclared params (RUFU-121's precedent re-confirmed), so a param would advertise an
-  enforcement that does not exist; the refusal here is explicit and counted instead.
+  What it does NOT do: filter by folder or session. Measured 2026-11-19 against the live server, the route
+  ignores undeclared params, so a param would advertise an enforcement that does not exist — and STAS-494
+  section 5 refutes folder filtering as a tenancy boundary outright (an omittable filter is fail-open).
+  Server-side isolation, when the operator configures it, is the single sanctioned `X-Stash-Scope` header
+  sent by the transport seam (RUFU-1154), not a parameter and not this function. What happens here is the
+  client-side discriminator check, which stays as the fallback for an unscoped deployment.
 
   Every scoped read reaches this record, `all-own` included, because the operator surfaces must
   distinguish "this project has nothing" from "rows arrived and were dropped" — an absent record is
@@ -1904,7 +2088,7 @@ export class StashMemoryBackend implements MemoryBackend {
   /** Classify a read failure, attributing a credential-less attempt to us, not to the server. */
   private readFailureCode(err: unknown): StashReadOutcomeCode {
     if (this.apiKey === "") return "key-unresolved";
-    return classifyStashTransportFailure(err);
+    return classifyStashTransportFailure(err, { scopeSent: this.scopeSendable !== undefined });
   }
 
   // ── exists ─────────────────────────────────────────────────────────
@@ -1925,6 +2109,9 @@ export class StashMemoryBackend implements MemoryBackend {
    * 422. The recency route answers a no-`q` request, so the probe now measures reachability again.
    */
   async exists(_rootDir: string): Promise<boolean> {
+    // RUFU-1154: the probe asks the same server the reads ask, so an unusable scope answers "unreachable"
+    // here too, through the same recorded refusal rather than an unscoped probe.
+    if (this.scopeRefusedRead("exists")) return false;
     try {
       const resp = await this.httpRequest<StashSearchResponse>(
         "/api/v1/me/sessions/events?limit=1&order=desc",
@@ -2100,7 +2287,7 @@ export class StashMemoryBackend implements MemoryBackend {
    * unchanged (10s timeout, Bearer auth, 2xx-only).
    */
   private httpRequest<T>(path: string, method: StashHttpMethod, body?: unknown): Promise<T> {
-    return this.client(path, method, body) as Promise<T>;
+    return this.client(path, method, body, this.scopeSendable) as Promise<T>;
   }
 }
 
@@ -2151,15 +2338,33 @@ function buildStashEventQueryPath(filters: StashEventQueryFilters): string {
  * best-effort capture/delete path). `http` injects a recorder fake in
  * tests; default is the real node:http transport.
  */
+/**
+ * Bind the scope to whichever client a caller injected, so the scope is applied at the seam the caller can
+ * see. Applying it only inside the DEFAULT transport would leave an injected fake — every test, and any
+ * future proxy implementation — blind to the argument that decides which store is touched.
+ *
+ * FNXC:StashProjectScope 2026-12-03-16:05 (RUFU-1154)
+ */
+function createScopedClient(
+  injected: StashHttpClient | undefined,
+  apiKey: string,
+  base: string,
+  scopeUserId?: string,
+): StashHttpClient {
+  const scope = stashScopeHeaderValue(scopeUserId);
+  if (injected) return (path, method, payload) => injected(path, method, payload, scope);
+  return (path, method, payload) => stashHttpJsonRequest(base, apiKey, path, method, payload, scope);
+}
+
 export async function queryStashEvents(
   baseUrl: string,
   apiKey: string,
   filters: StashEventQueryFilters = {},
   http?: StashHttpClient,
+  scopeUserId?: string,
 ): Promise<{ events: Array<Record<string, unknown>>; hasMore: boolean }> {
   const base = (baseUrl ?? DEFAULT_STASH_URL).replace(/\/+$/, "");
-  const client: StashHttpClient =
-    http ?? ((path, method, payload) => stashHttpJsonRequest(base, apiKey, path, method, payload));
+  const client: StashHttpClient = createScopedClient(http, apiKey, base, scopeUserId);
   const resp = (await client(buildStashEventQueryPath(filters), "GET")) as
     | { events?: unknown; has_more?: unknown }
     | null;
@@ -2218,10 +2423,10 @@ export async function deleteStashChatSession(
   apiKey: string,
   sessionId: string,
   http?: StashHttpClient,
+  scopeUserId?: string,
 ): Promise<StashChatSessionDeleteResult> {
   const base = (baseUrl ?? DEFAULT_STASH_URL).replace(/\/+$/, "");
-  const client: StashHttpClient =
-    http ?? ((path, method, payload) => stashHttpJsonRequest(base, apiKey, path, method, payload));
+  const client: StashHttpClient = createScopedClient(http, apiKey, base, scopeUserId);
   try {
     const resp = await client(`/api/v1/me/sessions/${encodeURIComponent(sessionId)}`, "GET");
     const rowId = (resp as { id?: unknown } | null)?.id;
@@ -2316,7 +2521,7 @@ export async function deleteStashChatSessions(
   baseUrl: string,
   apiKey: string,
   sessionIds: string[],
-  opts?: { http?: StashHttpClient; maxPages?: number },
+  opts?: { http?: StashHttpClient; maxPages?: number; scopeUserId?: string },
 ): Promise<StashBulkChatSessionDeleteResult> {
   const targets = [...new Set(sessionIds.filter((id) => typeof id === "string" && id.trim().length > 0))];
   if (targets.length === 0) {
@@ -2324,8 +2529,13 @@ export async function deleteStashChatSessions(
   }
   const maxPages = Math.max(1, opts?.maxPages ?? DEFAULT_STASH_BULK_MAX_PAGES);
   const base = (baseUrl ?? DEFAULT_STASH_URL).replace(/\/+$/, "");
-  const client: StashHttpClient =
-    opts?.http ?? ((path, method, payload) => stashHttpJsonRequest(base, apiKey, path, method, payload));
+  /*
+  FNXC:StashProjectScope 2026-12-03-15:42 (RUFU-1154):
+  A DELETE must carry the same scope as the LIST that found the session. Deleting under a different scope
+  than the one that enumerated the rows is the split-store shape this card exists to prevent, and the
+  route that calls this resolved its settings once — so the scope threads through `opts`, not a second read.
+  */
+  const client: StashHttpClient = createScopedClient(opts?.http, apiKey, base, opts?.scopeUserId);
 
   const remaining = new Set(targets);
   let matched = 0;
@@ -2451,7 +2661,13 @@ export async function bulkDeleteStashChatSessions(
     const stashApiKey = resolved.stashApiKey;
     if (!stashApiKey) return { skipped: true, skipReason: "unresolvable-credentials" };
     if (targets.length === 0) return { skipped: true, skipReason: "no-sessions" };
-    const result = await deleteStashChatSessions(stashUrl, stashApiKey, targets, opts);
+    // RUFU-1154: the bulk delete resolves the SAME settings object as every other Stash surface, so the
+    // scope it sends is the scope the rows were enumerated under. Deleting unscoped while the project is
+    // scoped would target a store the operator has already left.
+    const result = await deleteStashChatSessions(stashUrl, stashApiKey, targets, {
+      ...opts,
+      scopeUserId: stashScopeHeaderValue(resolved.stashScopeUserId),
+    });
     return { skipped: false, result };
   } catch {
     // Unreachable by contract — both awaited dependencies degrade internally.

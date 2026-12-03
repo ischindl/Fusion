@@ -1,7 +1,7 @@
 import { Loader2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { MemoryBackendCapabilities, MemoryBackendStatus, MemoryFileInfo, MemoryRetrievalTestResult, } from "../../../api";
-import { MemoryStashScopeNotice } from "../../MemoryStashScopeNotice";
+import { MemoryStashScopeNotice, MemoryStashScopeStateNotice } from "../../MemoryStashScopeNotice";
 import { FileEditor } from "../../FileEditor";
 import { SettingsToggleRow } from "../SettingsToggleRow";
 import { SettingsNumberRow } from "../SettingsNumberRow";
@@ -349,6 +349,31 @@ export function MemorySection({ form, setForm, memory }: MemorySectionProps) {
           onChange={(v) => setForm((f) => ({ ...f, stashVectorSearch: v === true }))}
         />)}
 
+      {/*
+      FNXC:StashProjectScopeRow 2026-12-03-15:42 (RUFU-1154):
+      The scope was schema-and-transport only until now: STAS-494 sanctions exactly one header
+      (`X-Stash-Scope: <workspace uuid>`) and the backend sends it on every read and write, but with no row
+      the operator could not turn isolation on, could not see it was on, and could not read a refusal. The
+      help text therefore carries the cost STAS-494 section 4 leaves on the client — pre-scope memory does
+      not migrate — because a setting whose price is invisible is a setting that gets enabled by accident.
+      Stash-only, and deliberately not gated on `memoryEnabled`, matching the row above for the same reason:
+      that flag gates tool exposure and is read nowhere under `packages/core/src/memory/`.
+      */}
+      {form.memoryBackendType === "stash" && (<SettingsTextRow
+        descriptor={{
+          key: "stashScopeUserId",
+          label: t("settings.memory.stashScopeLabel", "Stash project scope (workspace UUID)"),
+          help: t(
+            "settings.memory.stashScopeHelp",
+            "A Stash workspace UUID sent on every memory request, so Stash itself — not Fusion — keeps other projects' rows out. Default: empty, which sends no header and keeps today's shared read domain, where Fusion drops foreign rows after they arrive. The price: Stash does not move older memory into a scope, so anything saved before you set this stops appearing in results, and there is no migration to request. A refused scope means this key is not a member of that workspace — a provisioning fix, not something to retry.",
+          ),
+          scope: "project",
+          placeholder: t("settings.memory.stashScopePlaceholder", "e.g. 8f2a1c6e-… (empty = no scope header sent)"),
+        }}
+        value={form.stashScopeUserId ?? ""}
+        onChange={(v) => setForm((f) => ({ ...f, stashScopeUserId: v?.trim() || undefined }))}
+      />)}
+
       <SettingsToggleRow
         descriptor={{
           key: "memoryAutoSummarizeEnabled",
@@ -492,6 +517,20 @@ export function MemorySection({ form, setForm, memory }: MemorySectionProps) {
             `MemoryStashScopeNotice`, identical to the Memory view's by construction.
             */}
             <MemoryStashScopeNotice scope={memoryTestResult.stashReadScope} />
+            {/*
+            FNXC:StashProjectScope 2026-12-03-16:05 (RUFU-1154):
+            Mounted beside the drop notice, not instead of it: the two notices answer different questions —
+            "rows arrived and were filtered" and "was the server-side scope even in force". Same shared
+            component as the Memory view, so the two surfaces cannot word a refusal differently.
+            */}
+            <MemoryStashScopeStateNotice
+              state={{
+                configuredScope: memoryTestResult.stashScopeConfigured,
+                isolation: memoryTestResult.stashScopeIsolation,
+                refusal: memoryTestResult.stashScopeRefusal,
+                outcome: memoryTestResult.stashReadOutcome,
+              }}
+            />
             {memoryTestResult.results.length > 0 ? (<ul>
                 {memoryTestResult.results.map((result, index) => (<li key={`${result.path}-${result.lineStart}-${index}`}>
                     <span>{result.path}:{result.lineStart}</span>

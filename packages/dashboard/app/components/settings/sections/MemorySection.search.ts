@@ -162,6 +162,23 @@ export const memorySearchEntries: SettingsSearchEntry[] = [
     keywords: ["semantic", "vector", "embedding", "meaning"],
   },
   /*
+  FNXC:StashProjectScopeRow 2026-12-03-16:05 (RUFU-1154):
+  The rendered row and this descriptor must agree — `settings-search-index.test.ts` fails on a rendered
+  descriptor key missing here, and this help text is what Settings search shows, so it is the same string
+  the row renders (including the cost sentence: an operator searching for why old memory vanished should
+  meet the price of the scope in the same line). Keywords name the affordance, not the key name.
+  */
+  {
+    sectionId: "memory",
+    key: "stashScopeUserId",
+    labelKey: "settings.memory.stashScopeLabel",
+    labelFallback: "Stash project scope (workspace UUID)",
+    helpKey: "settings.memory.stashScopeHelp",
+    helpFallback:
+      "A Stash workspace UUID sent on every memory request, so Stash itself — not Fusion — keeps other projects' rows out. Leave empty to keep today's shared read domain, where Fusion drops foreign rows after they arrive. The price: Stash does not move older memory into a scope, so anything saved before you set this stops appearing in results, and there is no migration to request. A refused scope means this key is not a member of that workspace — a provisioning fix, not something to retry.",
+    keywords: ["scope", "workspace", "isolation", "tenancy", "header", "x-stash-scope"],
+  },
+  /*
   FNXC:PerTurnMemoryRecall 2026-08-19-15:05:
   (RUFU-120) The per-turn recall rows were rendered with descriptor keys but never
   registered here — the search-index drift guard (settings-search-index.test.ts) fails
