@@ -51,6 +51,7 @@ import {
   WORK_ITEM_CLAIM_LEASE_MS,
   WORK_ITEM_CLAIM_RENEW_INTERVAL_MS,
   workItemClaimExpiry,
+  workItemClaimRetirementError,
 } from "../workflows/claim-liveness.js";
 import { freshWorkItemClaimExpiry } from "../executor/work-item-claim-lease.js";
 import { resolveInertMergeReentryCandidate } from "../executor/merge-rearm-candidate.js";
@@ -89,6 +90,11 @@ interface FakeStoreOptions {
   /** Multi-candidate backlog; takes precedence over `claim` when provided. */
   claims?: WorkflowWorkItem[];
   task?: Task | null;
+  /**
+   * Per-card rows by id, used by the tombstone cases (RUFU-691): a `null` value is a card whose row is
+   * gone, a `Task` carrying `deletedAt` is a soft-delete tombstone. An unlisted id falls back to `task`.
+   */
+  tasksById?: Record<string, Task | null>;
   freshState?: string | null;
   casWins?: boolean;
   settings?: { globalPause?: boolean; enginePaused?: boolean };
@@ -98,6 +104,11 @@ function fakeStore(options: FakeStoreOptions = {}) {
   const row = options.claim === undefined ? claim() : options.claim;
   const rows: WorkflowWorkItem[] = options.claims ?? (row ? [row] : []);
   const held = options.task === undefined ? task() : options.task;
+  /*
+  RUFU-691: a retired claim leaves `running`, so it must leave the NEXT pass's scan too. Without this the
+  fake store would hand the same row back forever and the head-of-line invariant test could not be written.
+  */
+  const retiredIds = new Set<string>();
   const calls = {
     scanned: 0,
     retired: [] as Array<{ itemId: string; expectedLeaseOwner: string | null; expectedLeaseExpiresAt: string | null; lastError: string }>,
@@ -107,16 +118,20 @@ function fakeStore(options: FakeStoreOptions = {}) {
   };
   const store: ExpiredClaimStore = {
     getSettings: async () => options.settings ?? {},
-    getTask: async () => held,
+    getTask: async (taskId: string) => {
+      const byId = options.tasksById?.[taskId];
+      return byId === undefined ? held : byId;
+    },
     getWorkflowWorkItem: async () => (options.freshState === undefined || options.freshState === null
       ? row
       : { ...(row as WorkflowWorkItem), state: options.freshState } as WorkflowWorkItem),
     listLapsedWorkItemClaims: async () => {
       calls.scanned += 1;
-      return rows;
+      return rows.filter((r) => !retiredIds.has(r.id));
     },
     retireLapsedWorkItemClaim: async (input) => {
       calls.retired.push(input);
+      retiredIds.add(input.itemId);
       return options.casWins === false
         ? null
         : { ...(row as WorkflowWorkItem), state: "failed", lastError: input.lastError };
@@ -584,5 +599,82 @@ describe("the lease holder renews what its run owns (contract 1: renewal, not ju
   it("publishes the TTL from one constant, so a claim site and its renewer cannot disagree", () => {
     const at = Date.parse("2026-11-26T00:00:00.000Z");
     expect(freshWorkItemClaimExpiry(at)).toBe(new Date(at + WORK_ITEM_CLAIM_LEASE_MS).toISOString());
+  });
+});
+
+/*
+FNXC:WorkItemClaimProofBudget 2026-12-03-01:01 (RUFU-691):
+A tombstone claim is a permanent head-of-line holder. The production measurement this pins (2026-12-02T21:2xZ):
+41 lease-lapsed `task` claims, a 10-per-pass budget, and the 12 oldest belonging to SOFT-DELETED cards.
+Before this change the cheap candidate gate answered each of them `candidate-gate` and wrote nothing, so the
+same 10 rows were re-selected from a `created_at`-ordered scan on every pass and the remaining 29 cards were
+`deferred` forever -- RUFU-1015 at rank 27 among them, refused by `merge-rearm` with `stale-claim` while that
+lane named this sweep as the owner. The contract is therefore about the QUEUE, not one row: a card that does
+not exist must leave the scan the first time it is looked at.
+*/
+describe("tombstone claims - a claim whose card is gone retires, so it cannot re-consume the budget", () => {
+  const tombstone = (n: number): WorkflowWorkItem =>
+    claim({ id: `wri_tomb_${n}`, taskId: `GONE-${n}`, nodeId: "plan" });
+  const goneTasks = (ids: string[], shape: "deletedAt" | "missing"): Record<string, Task | null> =>
+    Object.fromEntries(ids.map((id) => [
+      id,
+      shape === "missing" ? null : ({ id, column: "archived", deletedAt: iso(NOW - 60_000) } as unknown as Task),
+    ]));
+
+  it("retires a soft-deleted card's claim with `card-absent`, spending no git and writing no History line", async () => {
+    const row = tombstone(1);
+    const f = fakeStore({ claim: row, tasksById: goneTasks(["GONE-1"], "deletedAt") });
+    const result = await runSweep({ store: f });
+
+    expect(result.outcomes).toEqual(["retired-tombstone"]);
+    expect(result.resolved).toBe(1);
+    expect(f.calls.retired).toHaveLength(1);
+    expect(f.calls.retired[0]).toMatchObject({ itemId: row.id, expectedLeaseOwner: row.leaseOwner });
+    // One retirement grammar for every proof, shared with the evidence-backed path.
+    expect(f.calls.retired[0].lastError).toBe(workItemClaimRetirementError("card-absent"));
+    // No card to measure: the leg probe and the delivery probe are never run.
+    expect(f.legs).toHaveLength(0);
+    expect(f.probes).toHaveLength(0);
+    // A soft-deleted row refuses the write and a vanished card has no reader, so the audit row is the trace.
+    expect(f.calls.logged).toHaveLength(0);
+    expect(f.calls.audit[0].metadata).toMatchObject({ proof: "card-absent", outcome: "retired-tombstone" });
+  });
+
+  it("answers a missing card row and a tombstone row identically, because both claim work no card can show", async () => {
+    const missing = await runSweep({ store: fakeStore({ claim: tombstone(2), tasksById: goneTasks(["GONE-2"], "missing") }) });
+    const tombstoned = await runSweep({ store: fakeStore({ claim: tombstone(3), tasksById: goneTasks(["GONE-3"], "deletedAt") }) });
+    expect(missing.outcomes).toEqual(tombstoned.outcomes);
+    // Non-vacuous: both shapes retire, neither is the old `candidate-gate` skip that kept the row live.
+    expect(missing.outcomes).toEqual(["retired-tombstone"]);
+  });
+
+  it("leaves a compare-and-set loss as `already-settled`, so a holder that renewed mid-pass still wins", async () => {
+    const f = fakeStore({ claim: tombstone(4), tasksById: goneTasks(["GONE-4"], "deletedAt"), casWins: false });
+    const result = await runSweep({ store: f });
+    expect(result.outcomes).toEqual(["already-settled"]);
+    expect(result.resolved).toBe(0);
+  });
+
+  it("clears the head of the scan, so a younger living claim is reached on the next pass", async () => {
+    const backlog = [
+      ...Array.from({ length: EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS + 2 }, (_, i) => tombstone(i + 1)),
+      claim({ id: "wri_live_card", taskId: "RUFU-1222", nodeId: "code-review" }),
+    ];
+    const f = fakeStore({
+      claims: backlog,
+      tasksById: goneTasks(backlog.slice(0, backlog.length - 1).map((c) => c.taskId), "deletedAt"),
+    });
+
+    const pass1 = await runSweep({ store: f });
+    expect(pass1.candidates).toBe(13);
+    expect(pass1.outcomes).toEqual(Array(EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS).fill("retired-tombstone"));
+    expect(pass1.resolved).toBe(EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS);
+    expect(pass1.deferred).toBe(3);
+
+    // The tombstones left `running`, so they left the scan: pass two reaches the card behind them, which
+    // pre-change was `deferred` on every pass of every maintenance cycle, indefinitely.
+    const pass2 = await runSweep({ store: f, unmerged: null });
+    expect(pass2.candidates).toBe(3);
+    expect(pass2.outcomes).toEqual(["retired-tombstone", "retired-tombstone", "parked"]);
   });
 });

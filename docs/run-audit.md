@@ -3308,7 +3308,8 @@ smothered the 4 real ones and the fleet recorded `moves/30m=0` that no ledger qu
 registered in startup recovery AND maintenance batch 1) owns the answer. The lease selects WHO gets
 verified; the verdict comes from reality — `inspectLaneLegLocal` for the leg (RUFU-425), `createUnmergedCommit-
 Probe` for delivery, and the recorded `workflowStepResults` row for a verdict. Verification never reads the
-table it is deciding, which is what would make this loop circular. Exactly three dispositions exist:
+table it is deciding, which is what would make this loop circular. Exactly four dispositions exist (RUFU-691
+added the fourth; the first three are RUFU-1222's):
 
 - **proven nothing left behind** → the claim is retired by compare-and-set on the exact lease that was
   verified, landing `failed` with the deciding proof in `last_error`;
@@ -3316,13 +3317,29 @@ table it is deciding, which is what would make this loop circular. Exactly three
   owning lane's releaser consumes (`execution-rearm` RUFU-308, `merge-rearm` RUFU-834, the review re-seed
   seams each refuse a `running` row), so retiring IS the hand-off and no lane state is invented;
 - **not provable** → a named park (`externalBlock.code = WORK_ITEM_CLAIM_PROOF_UNAVAILABLE`) plus one
-  Mailbox notice per card per window. Silence was the defect.
+  Mailbox notice per card per window. Silence was the defect;
+- **the card is gone** (`card-absent`, RUFU-691) → retired by the same compare-and-set with zero git, before
+  any leg probe or delivery tier runs, because the card whose work would be measured no longer exists. This
+  branch exists because of what its absence did to the queue, not because a tombstone is interesting: the
+  candidate list is ordered by the claim's own `created_at` and cut at `EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS`
+  (10), and the old cheap gate answered a deleted card with `candidate-gate` and wrote nothing — so the same
+  rows were re-selected ahead of everything younger on every pass, forever. Measured read-only on production
+  2026-12-02T21:2xZ: 41 lease-lapsed `task` claims, and the **12 oldest were all claims of soft-deleted cards**
+  (oldest created 2026-09-16). They ate the whole budget every pass; the other 29 cards were `deferred`
+  permanently, among them RUFU-1015 at rank 27, whose dead `browser-verification` claim made `merge-rearm`
+  refuse it with `stale-claim` 73 times in six hours while that lane named THIS sweep as the owner. A budget
+  whose head never drains is not a bound, it is a queue-jumper. An operator pause is deliberately NOT part of
+  this branch: a paused card's claim has a named exit (the operator's Retry), and a claim is never
+  dispositioned behind a human hold. No History line is written here — a soft-deleted row refuses the write
+  and a vanished card has no reader — so this audit row is the entire trace, and `proof: card-absent` names
+  why no History exists.
 
 One row per resolution: `task:work-item-claim-reconciled`. Metadata is ids/counts/fixed enums only —
 `{ taskId, workItemId, nodeId, leaseOutcome, leaseStalenessMs, proof, outcome, source }`. `proof` comes from
 the closed set `delivery-contained | gate-verdict-recorded | lane-leg-clean | unmerged-branch-work |
-proof-unavailable`; `outcome` from `retired-clean | retired-requeued | parked | already-parked |
-live-session | lease-renewed | already-settled | candidate-gate | measurement-failed`; `leaseOutcome` is the
+proof-unavailable | card-absent`; `outcome` from `retired-clean | retired-requeued | parked | already-parked |
+live-session | lease-renewed | already-settled | candidate-gate | measurement-failed | retired-tombstone`
+(RUFU-691: `retired-tombstone` counts toward the pass's `resolved` total); `leaseOutcome` is the
 classifier's `live | lapsed | unattributed` (or `unattributed` for a claim that never carried an expiry,
 whose `leaseStalenessMs` is then `null` — never a zero). The refusal sentence lives on the card's History
 line and the Mailbox notice; no leg path, branch name, or git output enters the row. Like RUFU-834's four

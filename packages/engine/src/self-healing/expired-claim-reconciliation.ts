@@ -19,7 +19,7 @@ different facts), the branch's delivery status against the trunk (`createUnmerge
 tri-state `null` is never collapsed into a `0`), and the recorded workflow-step verdict. Verification
 never reads the same table it is deciding, which is what would make this loop circular.
 
-THREE OUTCOMES AND NO FOURTH (the fourth — silence — is the defect being removed):
+FOUR OUTCOMES AND NO FIFTH (the fifth — silence — is the defect being removed):
 1. PROVEN NOTHING LEFT BEHIND (`delivery-contained`, `gate-verdict-recorded`, `lane-leg-clean`) → the
    claim is retired by CAS on the exact lease that was verified. The row leaves `running`, so every
    lane that was refusing on it stops refusing, and the proof that closed it is in `last_error`.
@@ -30,6 +30,26 @@ THREE OUTCOMES AND NO FOURTH (the fourth — silence — is the defect being rem
 3. NOT PROVABLE (`proof-unavailable`) → a NAMED park through the shared FN-209 external-block vehicle
    plus one Mailbox notice per card per window. An operator is told, in the sentence, what could not be
    measured and which door clears it.
+4. THE CARD IS GONE (`card-absent`, RUFU-691) → retired with the same CAS before any git or leg probe, and
+   before the proof budget is spent measuring a card no board read can show.
+
+FNXC:WorkItemClaimProofBudget 2026-12-03-01:01 (RUFU-691):
+Why a fourth path had to exist, measured rather than argued. Outcomes 1, 2 and 4 are the only ones that
+remove the row from the NEXT pass's scan; the cheap candidate gate used to `continue` past a deleted card
+and removed nothing either. `examined` below is a `slice` of a list ordered by the claim's own
+`created_at`, so a candidate that neither retires nor gets fenced is re-selected ahead of everything
+younger, every pass, forever. Measured read-only on the production board at 2026-12-02T21:2xZ: 41
+lease-lapsed `task` claims existed, the budget is 10 per pass, and the 12 oldest were claims of
+SOFT-DELETED cards (oldest created 2026-09-16). They consumed the whole budget on every pass and the other
+29 cards were `deferred` permanently — among them RUFU-1015 at rank 27, whose dead `browser-verification`
+claim made `merge-rearm` refuse it with `stale-claim` 73 times in six hours while naming THIS sweep as
+the owner. A budget whose head never drains is not a bound, it is a queue-jumper.
+
+The distinction that makes the retire safe, and why `userPaused` is NOT part of it: a tombstone has no
+owner and no future state, so nothing but this retire can ever end it, while a paused card's claim has a
+named exit (the operator's Retry) and must not be dispositioned behind a human hold. The absent CARD is
+positive evidence read off the row this sweep already loaded; it is not the absence-of-evidence that
+`proof-unavailable` refuses to close on.
 
 FORBIDDEN BY CONSTRUCTION, and where each prohibition lives:
 - No pid reasoning. Nothing in this file reads a process id (pid reuse would be a false death).
@@ -113,6 +133,13 @@ export const CLAIM_VERDICT_PROOFS = [
   "lane-leg-clean",
   "unmerged-branch-work",
   "proof-unavailable",
+  /*
+  FNXC:WorkItemClaimProofBudget 2026-12-03-01:01 (RUFU-691): authored ONLY by the tombstone branch below,
+  never by `decideClaimVerdict` — that pure decision requires measured evidence, and a claim whose card is
+  gone has no card to measure. It is in this vocabulary rather than a parallel one because `last_error`
+  carries one prefix (`claim-reconciled:`) and an operator reading a retired row must see one grammar.
+  */
+  "card-absent",
 ] as const;
 
 export type ClaimVerdictProof = (typeof CLAIM_VERDICT_PROOFS)[number];
@@ -128,6 +155,9 @@ export const CLAIM_RESOLUTION_OUTCOMES = [
   "already-settled",
   "candidate-gate",
   "measurement-failed",
+  // RUFU-691: retired because its card is deleted/absent. Counts as `resolved`; writes no History line, because
+  // a soft-deleted row refuses the write and a vanished row has no card to read it.
+  "retired-tombstone",
 ] as const;
 
 export type ClaimResolutionOutcome = (typeof CLAIM_RESOLUTION_OUTCOMES)[number];
@@ -348,12 +378,69 @@ export async function reconcileExpiredWorkItemClaims(
   const examined = claims.slice(0, EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS);
   const deferred = Math.max(0, claims.length - examined.length);
 
+  /*
+  FNXC:WorkItemClaimProofBudget 2026-12-03-01:01 (RUFU-691):
+  A slot is spent on candidates THIS pass could act on, not on candidates that can never be acted on. The
+  sentence this replaces claimed a cheap-guard release "still occupies a slot" as if that were free: it is
+  free for a live session or a renewed lease, which leave the scan on their own, and it is permanent for a
+  deleted card, which returns to the head of a `created_at`-ordered scan on every pass. Retiring a tombstone
+  inside the budget is therefore the cheaper design, and the retire costs zero git — no leg probe, no
+  delivery tiers — because the card whose work would be measured does not exist.
+  */
+
   const probe = deps.probeUnmerged ?? createUnmergedCommitProbe(deps.rootDir, deps.baseBranch ?? "main");
   const inspectLeg = deps.inspectLeg ?? inspectLaneLegLocal;
 
   for (const claim of examined) {
     const task = await deps.store.getTask(claim.taskId).catch(() => null);
-    if (!task || task.deletedAt || task.userPaused === true) {
+    /*
+    FNXC:WorkItemClaimProofBudget 2026-12-03-01:01 (RUFU-691):
+    The card is gone, so the claim is retired rather than skipped. `getTask` returning nothing and a row
+    carrying `deletedAt` are the same disposition for the same reason the sibling sweep's classifier
+    answers `task-missing` with a retire: nothing owns this claim and no future pass can produce evidence
+    about a card that no board read shows. `retireLapsedWorkItemClaim` is the SAME compare-and-set the
+    evidence-backed retire uses, so a holder that somehow renewed between the scan and here wins the race
+    and this pass writes nothing. An operator pause is NOT folded in — that claim has a named human exit.
+    */
+    if (!task || task.deletedAt) {
+      if (typeof deps.store.retireLapsedWorkItemClaim !== "function") {
+        outcomes.push("candidate-gate");
+        continue;
+      }
+      let retiredTombstone: WorkflowWorkItem | null = null;
+      try {
+        retiredTombstone = await deps.store.retireLapsedWorkItemClaim({
+          itemId: claim.id,
+          expectedLeaseOwner: claim.leaseOwner,
+          expectedLeaseExpiresAt: claim.leaseExpiresAt,
+          lastError: workItemClaimRetirementError("card-absent"),
+          at: now,
+        });
+      } catch (error) {
+        deps.log?.warn?.(
+          `${EXPIRED_CLAIM_SWEEP_NAME}: retiring tombstone claim ${claim.id} failed:`
+          + ` ${error instanceof Error ? error.message : String(error)}`,
+        );
+        outcomes.push("measurement-failed");
+        continue;
+      }
+      if (!retiredTombstone) {
+        outcomes.push("already-settled");
+        continue;
+      }
+      outcomes.push("retired-tombstone");
+      /*
+      One run-audit row and NO card History line: a soft-deleted row refuses `updateTask`/`logEntry` and a
+      vanished row has no card an operator reads, so narrating here would either throw or write to a
+      tombstone. The audit row is the durable trace, and the `card-absent` proof names why no History exists.
+      */
+      await emitClaimAudit(
+        deps, claim.taskId, claim, claim.leaseExpiresAt ? "lapsed" : "unattributed",
+        "card-absent", "retired-tombstone", nowMs,
+      );
+      continue;
+    }
+    if (task.userPaused === true) {
       outcomes.push("candidate-gate");
       continue;
     }
@@ -493,12 +580,14 @@ export async function reconcileExpiredWorkItemClaims(
     await emitClaimAudit(deps, task.id, claim, liveness, verdict.proof, outcome, nowMs);
   }
 
-  const resolved = outcomes.filter((o) => o === "retired-clean" || o === "retired-requeued").length;
+  const resolved = outcomes.filter((o) => o === "retired-clean" || o === "retired-requeued" || o === "retired-tombstone").length;
   const parked = outcomes.filter((o) => o === "parked").length;
+  const tombstoned = outcomes.filter((o) => o === "retired-tombstone").length;
   if (resolved > 0 || parked > 0) {
     deps.log?.info?.(
-      `${EXPIRED_CLAIM_SWEEP_NAME}: ${claims.length} candidate(s), ${resolved} retired with proof, `
-      + `${parked} parked for an operator, ${deferred} deferred past the per-pass proof budget`,
+      `${EXPIRED_CLAIM_SWEEP_NAME}: ${claims.length} candidate(s), ${resolved} retired with proof`
+      + ` (${tombstoned} of them for an absent card), ${parked} parked for an operator, `
+      + `${deferred} deferred past the per-pass proof budget`,
     );
   }
   return { candidates: claims.length, resolved, parked, deferred, outcomes };
