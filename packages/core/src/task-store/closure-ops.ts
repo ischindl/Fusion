@@ -28,6 +28,7 @@ import {
   type OutsideWorkflowClosureRefusalCode,
 } from "../workflows/closure-disposition.js";
 import { classifyClosurePauseHold } from "../tasks/task-external-block.js";
+import { buildAutoPauseClearPatch } from "../tasks/manual-retry-reset.js";
 import { readOperatorChatCarry } from "../tasks/operator-chat-carry.js";
 
 const closureLog = createLogger("closure-ops");
@@ -423,7 +424,28 @@ export async function closeTaskOutsideWorkflowImpl(
   const humanMergeLocked = isHumanMergeApprovalEnabled(task) && task.humanMergeApproval?.decision === undefined;
   const pauseHold = classifyClosurePauseHold(task);
   const engineAuthoredFreeze = pauseHold === "engine";
-  if (humanMergeLocked || task.userPaused === true || (!engineAuthoredFreeze && task.paused === true)) {
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-03-14:53 (RUFU-1308):
+  The fence test above is right for every freeze that WRITES a fence and wrong for every engine park that
+  writes none. The triage stuck-kill park (`pausedReason: "stuck-loop-exhausted-manual-intervention-required"`,
+  `pausedByAgentId: "triage"`, no `externalBlock` at all) classifies as `unattributed`, so the one verb built
+  to retire delivered work refused it as `operator-held` — while the park's own remedy sentence names Retry,
+  which is an engine-park lift, not a human decision. Measured twice in two days: three cards on 2026-12-02
+  (RUFU-572/1270/1273, recorded in their `closure-blocked` documents) and RUFU-1314 today, whose fix commit
+  `e92c8ca611` is an ancestor of `main` and which closed only after an operator-authorized unpause removed
+  the mirror by hand.
+
+  Attribution and release are decided by ONE authority so the two can never disagree: `buildAutoPauseClearPatch`
+  is already the single exported statement of which `pausedReason` values are engine-authored exhaustion parks,
+  and it refuses `userPaused` and the RUFU-648 operator-closure disposition itself. A non-empty patch therefore
+  means exactly "a sanctioned unfreeze may lift this pause", and the SAME patch is spread into the closure's
+  write below, so admission and clearing cannot drift into two opinion layers. No second reason list is
+  authored here (AGENTS.md → a matcher consumes the SAME exported literal the producer writes), and a pause
+  with an unrecognized reason — or no reason — still classifies `unattributed` and still refuses byte-identically.
+  */
+  const engineParkClear = buildAutoPauseClearPatch(task);
+  const engineAuthoredPark = Object.keys(engineParkClear).length > 0;
+  if (humanMergeLocked || task.userPaused === true || (!engineAuthoredFreeze && !engineAuthoredPark && task.paused === true)) {
     const refusal = refuse("operator-held", input.taskId);
     emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: refusal.code, fromColumn: task.column });
     return refusal;
@@ -544,8 +566,18 @@ export async function closeTaskOutsideWorkflowImpl(
   the disposition would have been silently lost while the card still read as `done`.
   */
   const recordOnly = task.column === completeColumn;
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-03-14:53 (RUFU-1308):
+  An admitted engine park comes off the row in the same statement that writes the record when the record
+  itself is the only write (`recordOnly`). Where a real crossing is needed the pause clear is a follow-up
+  write, deliberately NOT folded into `moveTask`: the move's draft is owned by the move seam, and the
+  record-plus-column single-transaction invariant RUFU-1278 established there is untouched by this card.
+  A failed clear therefore leaves the state that every one of these cards already sits in today (delivered,
+  closed, still wearing an engine `paused` badge) and only warns — a refusal path writes nothing, and this
+  runs strictly after the crossing is durable.
+  */
   if (recordOnly) {
-    await store.updateTask(input.taskId, { sourceMetadataPatch: { [OUTSIDE_WORKFLOW_CLOSURE_KEY]: record } }, input.runContext);
+    await store.updateTask(input.taskId, { ...engineParkClear, sourceMetadataPatch: { [OUTSIDE_WORKFLOW_CLOSURE_KEY]: record } }, input.runContext);
   } else {
     await store.moveTask(input.taskId, completeColumn, {
       // A closure is an operator-attributed crossing even when an agent carried it: `moveSource` names
@@ -553,6 +585,13 @@ export async function closeTaskOutsideWorkflowImpl(
       moveSource: "user",
       outsideWorkflowClosure: record,
     });
+    if (engineAuthoredPark) {
+      try {
+        await store.updateTask(input.taskId, engineParkClear, input.runContext);
+      } catch (error) {
+        closureLog.warn(`closeTaskOutsideWorkflow: ${input.taskId} closed while its engine park survived the clear: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
   }
 
   const closed = await store.getTask(input.taskId);

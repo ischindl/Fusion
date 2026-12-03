@@ -5,6 +5,7 @@ import type { TaskStore, MoveTaskOptions } from "../store.js";
 import type { Task } from "../types.js";
 import { describeOutsideWorkflowClosureRefusal, OUTSIDE_WORKFLOW_CLOSURE_KEY, type OutsideWorkflowClosureRecord } from "../workflows/closure-disposition.js";
 import { classifyClosurePauseHold } from "../tasks/task-external-block.js";
+import { STUCK_LOOP_EXHAUSTED_PAUSE_REASON } from "../tasks/manual-retry-reset.js";
 import type { AgentPermissionPolicyDisposition } from "../types/agents/agents.js";
 
 /*
@@ -34,9 +35,13 @@ interface StoreScript {
   agentDisposition?: AgentPermissionPolicyDisposition | null;
   existingRecord?: OutsideWorkflowClosureRecord | null;
   paused?: boolean;
+  /** The engine park writes a reason and NO fence, so the reason is the only attribution it carries. */
+  pausedReason?: string;
   userPaused?: boolean;
   /** Durable fence the row carries. Absence plus `paused` is the unattributed mirror shape. */
   externalBlock?: { origin: string; code?: string; source?: string };
+  /** Terminal-lane fixture for the record-only closure shape. */
+  column?: string;
 }
 
 function buildTask(script: StoreScript): Task {
@@ -44,7 +49,7 @@ function buildTask(script: StoreScript): Task {
   return {
     id: "RUFU-1144",
     title: "Close a card delivered outside the workflow",
-    column: "in-review",
+    column: script.column ?? "in-review",
     dependencies: [],
     steps: [],
     currentStep: 0,
@@ -59,6 +64,7 @@ function buildTask(script: StoreScript): Task {
     comments: [HUMAN_COMMENT, AGENT_COMMENT],
     ...(record ? { sourceMetadata: { [OUTSIDE_WORKFLOW_CLOSURE_KEY]: record } } : {}),
     ...(script.paused ? { paused: true } : {}),
+    ...(script.pausedReason ? { pausedReason: script.pausedReason } : {}),
     ...(script.userPaused ? { userPaused: true } : {}),
     ...(script.externalBlock ? { externalBlock: script.externalBlock } : {}),
   } as unknown as Task;
@@ -84,7 +90,13 @@ function buildStore(task: Task, script: StoreScript) {
     async updateTask(id: string, updates: Record<string, unknown>) {
       writes.updated!.push(updates);
       const patch = updates.sourceMetadataPatch as Record<string, unknown> | undefined;
-      current = { ...current, sourceMetadata: { ...(current.sourceMetadata ?? {}), ...(patch ?? {}) } };
+      /*
+      Scalar fields are applied, not swallowed: a fake that only merged `sourceMetadataPatch` could not
+      distinguish "the closure wrote the pause clear" from "the closure wrote it and the row ignored it",
+      which is the half of RUFU-1308 the terminal-lane assertion names.
+      */
+      const { sourceMetadataPatch: _patch, ...scalars } = updates;
+      current = { ...current, ...scalars, sourceMetadata: { ...(current.sourceMetadata ?? {}), ...(patch ?? {}) } };
       return current;
     },
     async logEntryOnce(_id: string, input: { action: string }) {
@@ -240,6 +252,9 @@ describe("closeTaskOutsideWorkflow — discharges, never fabricates", () => {
       { userPaused: true, externalBlock: { origin: "host-environment", code: "WORK_ITEM_CLAIM_PROOF_UNAVAILABLE" } },
       "operator-held",
     ] as const,
+    // A pause reason the ONE engine-park authority does not recognize stays an unattributed mirror. The
+    // closure must not grow a second opinion about what `paused` means (RUFU-1308 rule 3).
+    [{ paused: true, pausedReason: "some-reason-no-lane-authors" }, "operator-held"] as const,
   ])("refuses while an operator hold stands (%s)", async (script, code) => {
     const { store, writes } = buildStore(buildTask(script), {});
     const result = await closeTaskOutsideWorkflowImpl(store, attempt());
@@ -275,6 +290,50 @@ describe("closeTaskOutsideWorkflow — discharges, never fabricates", () => {
     }
     expect(closed?.externalBlock).toEqual(fence);
     expect(closed?.paused).toBe(true);
+  });
+
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-03-14:53 (RUFU-1308):
+  The fenceless engine park is the population RUFU-1273's fence test never reached: triage's stuck-kill park
+  writes `paused` + `pausedReason` + `pausedByAgentId` and no `externalBlock`, so it read as a human hold and
+  the delivered card could not be retired. Measured on RUFU-1314 (fix commit `e92c8ca611`, an ancestor of
+  `main`) on 2026-12-03, one day after three sibling cards recorded the same refusal in their
+  `closure-blocked` documents. The invariant is asked across BOTH closure shapes — the crossing and the
+  record-only write — because a fix that only widens one of them leaves a terminal-lane card wearing a
+  `paused` badge forever.
+  */
+  it("closes a delivered card whose pause is an engine stuck-loop park, and lifts that park", async () => {
+    const { store, writes } = buildStore(buildTask({ paused: true, pausedReason: STUCK_LOOP_EXHAUSTED_PAUSE_REASON }), {});
+
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt());
+
+    expect(result.closed).toBe(true);
+    const closed = await store.getTask("RUFU-1144");
+    expect(closed?.column).toBe("done");
+    expect(closed?.paused).toBe(false);
+    expect(closed?.pausedReason).toBeNull();
+    // The clear is the SAME builder's patch, not a hand-written pair of fields.
+    expect(writes.updated).toContainEqual({ paused: false, pausedReason: null });
+    // Delivery metadata survives the closure: the branch and worktree are evidence, not debris.
+    expect(closed?.branch).toBe("fusion/RUFU-1144");
+    expect(writes.move?.options?.outsideWorkflowClosure).toBeDefined();
+  });
+
+  it("lifts the engine park in the same write that records a record-only closure", async () => {
+    const { store, writes } = buildStore(
+      buildTask({ column: "done", paused: true, pausedReason: STUCK_LOOP_EXHAUSTED_PAUSE_REASON }),
+      {},
+    );
+
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt());
+
+    expect(result.closed).toBe(true);
+    expect(writes.move).toBeUndefined();
+    expect(writes.updated).toHaveLength(1);
+    const only = writes.updated[0]!;
+    expect(only.paused).toBe(false);
+    expect(only.pausedReason).toBeNull();
+    expect((only.sourceMetadataPatch as Record<string, unknown>)?.[OUTSIDE_WORKFLOW_CLOSURE_KEY]).toBeDefined();
   });
 
   it.each([
