@@ -452,9 +452,26 @@ pgTest("task→agent routing policy (issue #2015)", () => {
     it.each([false, true])("uses runtime principal eligibility for a disabled owner (builtin=%s)", async (builtin) => {
       const { engineer, task } = await idlePrincipalHold();
       await agentStore.updateAgentState(engineer.id, "active");
+      /*
+      FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+      Built-in ownership is claimed through the `agents.builtin_role` COLUMN (`builtinRole`), not by
+      authoring the `builtInWorkflowRole` / `workflowRole` jsonb mirrors — `updateAgent` refuses those
+      because they are derived from the column. Because the column carries a partial UNIQUE index on
+      (project_id, builtin_role), claiming `executor` here requires TRANSFERRING it: the harness provisions
+      the real built-in owner, and a second row claiming the same role is refused by the database with
+      `uq_agents_project_builtin_role`. That refusal is the invariant working, so the fixture transfers
+      ownership rather than weakening the index.
+      */
+      if (builtin) {
+        const currentOwners = (await agentStore.listAgents({ includeEphemeral: true }))
+          .filter((row) => row.builtinRole === "executor" && row.id !== engineer.id);
+        for (const current of currentOwners) {
+          await agentStore.updateAgent(current.id, { builtinRole: null });
+        }
+      }
       await agentStore.updateAgent(engineer.id, {
         runtimeConfig: { enabled: false },
-        ...(builtin ? { metadata: { builtInWorkflowRole: true, workflowRole: "executor" } } : {}),
+        ...(builtin ? { builtinRole: "executor" as const } : {}),
       });
       const result = await agentStore.handoffTaskToWorkflowExecutor(engineer.id, task.id, undefined, { allowIdleWipPrincipalHold: true });
       expect(result).toMatchObject(builtin ? { ok: false, reason: "owner_available" } : { ok: true });

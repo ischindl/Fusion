@@ -7,12 +7,16 @@ import { createApiRoutes } from "../../routes.js";
 import { request } from "../../test-request.js";
 
 const updateAgent = vi.fn();
+const getAgentDeletionImpact = vi.fn();
+const deleteAgent = vi.fn();
 
 vi.mock("@fusion/core", async () => {
   const actual = await vi.importActual<typeof import("@fusion/core")>("@fusion/core");
   class MockAgentStore {
     async init() {}
     updateAgent = updateAgent;
+    getAgentDeletionImpact = getAgentDeletionImpact;
+    deleteAgent = deleteAgent;
   }
   return {
     ...actual,
@@ -86,5 +90,85 @@ describe("agent core PATCH route", () => {
     expect(response.status, JSON.stringify(response.body)).toBe(200);
     expect(updateAgent).toHaveBeenCalledWith("agent-1", { runtimeConfig });
     expect(store.getFusionDir).toHaveBeenCalled();
+  });
+});
+
+/*
+FNXC:BuiltinAgentOwnership 2026-12-03-05:30 (RUFU-701):
+The delete surface is where an operator cleans up a duplicate built-in set, and it is the one place a
+mistake is unrecoverable: the cascade-owned tables vanish while `run_audit_events`, `usage_events`,
+`agent_activity_events`, `goal_citations`, `workflow_work_items.principal_agent_id` and
+`tasks.assigned_agent_id` keep pointing at the deleted id. The saneca cleanup separated 70 safe deletes
+from 5 unsafe ones by hand-counting references first; this route now answers that per row.
+*/
+describe("agent DELETE route built-in ownership guard", () => {
+  const impact = (over: Record<string, unknown> = {}) => ({
+    agentId: "agent-reviewer",
+    cascadeOwnedCounts: { agent_heartbeats: 12, agent_runs: 3 },
+    assignedTaskIds: [],
+    heldCheckoutTaskIds: [],
+    openContinuationIds: [],
+    leaseHeldContinuationIds: [],
+    danglingEventCounts: { runAuditEvents: 41, agentRatings: 0, agentActivityEvents: 7 },
+    ...over,
+  });
+
+  const buildApp = () => {
+    const app = express();
+    app.use(express.json());
+    app.use("/api", createApiRoutes(createStore()));
+    return app;
+  };
+
+  it("refuses the sole built-in owner with 409 and the impact payload, deleting nothing", async () => {
+    getAgentDeletionImpact.mockResolvedValue(impact({ builtinRole: "reviewer", soleBuiltinOwner: true }));
+    deleteAgent.mockResolvedValue(undefined);
+
+    const response = await request(buildApp(), "DELETE", "/api/agents/agent-sole-owner");
+
+    // A 409, not a 400: the request is well-formed and the conflict is with the project's current state.
+    expect(response.status, JSON.stringify(response.body)).toBe(409);
+    expect(response.body.code).toBe("builtin-role-sole-owner");
+    expect(response.body.role).toBe("reviewer");
+    /*
+    The payload must state BOTH sides of the damage: what disappears with the row (cascade-owned) and what
+    survives it pointing at nothing. An operator deciding between "re-own the role" and "force" needs the
+    dangling count, not just a refusal sentence.
+    */
+    expect(response.body.impact.cascadeOwned.agent_heartbeats).toBe(12);
+    expect(response.body.impact.danglingEvents.runAuditEvents).toBe(41);
+    expect(response.body.remedy).toContain("force=true");
+    // Asserted by id: this mock is shared across the file's tests, so a total call count proves nothing.
+    expect(deleteAgent.mock.calls.map((call) => call[0])).not.toContain("agent-sole-owner");
+  });
+
+  it("deletes on an explicit force, which is the operator acknowledging the dangling references", async () => {
+    getAgentDeletionImpact.mockResolvedValue(impact({ builtinRole: "reviewer", soleBuiltinOwner: true }));
+    deleteAgent.mockResolvedValue(undefined);
+
+    const response = await request(buildApp(), "DELETE", "/api/agents/agent-forced-owner?force=true");
+
+    expect(response.status, JSON.stringify(response.body)).toBe(204);
+    expect(deleteAgent).toHaveBeenCalledWith("agent-forced-owner");
+  });
+
+  it("deletes an ordinary agent and a superseded duplicate owner without a prompt", async () => {
+    /*
+    The guard must not become a general delete tax. An ordinary agent owns no role at all, and a DUPLICATE
+    owner (a second row that also claims the role) is exactly the row the cleanup exists to remove - the
+    project keeps its owner, so refusing here would make the sanctioned cleanup impossible.
+    */
+    getAgentDeletionImpact.mockResolvedValue(impact({}));
+    deleteAgent.mockResolvedValue(undefined);
+    const ordinary = await request(buildApp(), "DELETE", "/api/agents/agent-plain");
+    expect(ordinary.status, JSON.stringify(ordinary.body)).toBe(204);
+
+    getAgentDeletionImpact.mockResolvedValue(impact({ builtinRole: "reviewer", soleBuiltinOwner: false }));
+    const duplicate = await request(buildApp(), "DELETE", "/api/agents/agent-duplicate");
+    expect(duplicate.status, JSON.stringify(duplicate.body)).toBe(204);
+    // Asserted by argument, not by a call count: this mock is shared across the file's tests.
+    expect(deleteAgent.mock.calls.map((call) => call[0])).toEqual(
+      expect.arrayContaining(["agent-plain", "agent-duplicate"]),
+    );
   });
 });

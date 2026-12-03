@@ -2435,6 +2435,33 @@ Permanent agents carry one or more normalized role tags: `triage`, `executor`, `
 
 Workflow routing never changes `assignedAgentId`. An explicit task owner runs classified stages regardless of its tags, except for an exact reviewer-node override. Otherwise a column binding is considered, then an available role-tag pool is selected by fewest active workflow sessions, oldest creation time, and ID. A named unavailable principal holds work rather than falling back.
 
+### Built-in role ownership and safe cleanup
+
+<!-- FNXC:BuiltinAgentOwnership 2026-12-03-05:45 (RUFU-701): added from a measured 80-row duplicate set. -->
+
+Each project has exactly one built-in owner per role, and ownership is a real column — `agents.builtin_role` — enforced by the partial unique index `uq_agents_project_builtin_role`. The role vocabulary is `triage`, `executor`, `reviewer`, `merger`, and `memory-keeper`. `memory-keeper` is an ownership token only: it never enters the workflow-role capability list above, so it cannot be routed to.
+
+The `metadata` keys `builtInWorkflowRole`, `workflowRole`, and `builtInMemoryAgent` still exist, but they are **derived mirrors**. They are what provisioning writes for compatibility and what the dashboard reads; they are never the authority, because provisioning's own demotion step used to delete exactly those keys and every project that lost them wholesale grew a fresh built-in set on the next store start. Do not author them directly — `updateAgent` refuses a change that touches them, and writes them from `builtinRole` instead.
+
+Because the index is partial, an agent that owns no role is unconstrained: naming your own agent `Workflow Reviewer` remains legal, and such an agent is never adopted by provisioning. When provisioning finds a role unowned it repairs rather than creates — it re-adopts an existing row only when that row is provably a demoted built-in (canonical name plus canonical title or managed bundle, no ownership claim, not an ephemeral task worker), and otherwise refuses and records the collision. Every create, re-adoption, demotion, and refusal writes a `agent:builtin-provisioned` or `agent:builtin-ownership-repair` run-audit row plus a matching log line.
+
+**To clean up a duplicate or stale built-in set:**
+
+1. Ask the audit store before touching the dashboard. One create is one row:
+
+   ```sql
+   SELECT metadata->>'role', metadata->>'ownershipSource', count(*)
+   FROM run_audit_events
+   WHERE mutation_type = 'agent:builtin-provisioned'
+   GROUP BY 1, 2;
+   ```
+
+2. Delete **per agent**, never by a bulk `DELETE FROM agents`. `DELETE /api/agents/:id` measures the row first and answers `409 builtin-role-sole-owner` with an impact payload when it is the project's only owner of a role, naming both what the delete destroys (cascade-owned `agent_runs`, `agent_heartbeats`, `agent_task_sessions`, `agent_api_keys`, `agent_config_revisions`, `agent_blocked_states`) and what survives it pointing at a missing row (`run_audit_events`, `usage_events`, `agent_activity_events`, `goal_citations`, `workflow_work_items.principal_agent_id`, `tasks.assigned_agent_id` — none of these cascade). Repeat with `?force=true` only when the dangling references are acceptable.
+
+3. A row that is safe to delete is one that owns nothing: no role claim, no assigned task, no held checkout, no open or lease-held workflow continuation. That is precisely what the impact payload reports — a duplicate built-in owner (`soleBuiltinOwner: false`) deletes without prompting, because the project keeps its owner.
+
+4. Do not expect a delete to cascade the identity away. Deleting the owner frees the role slot; the next store start heals it by creating one fresh owner, and records that create.
+
 ### Memory-first steering and consolidation history
 
 Agent instruction assembly uses the resolved `agentMemoryInclusionMode` across triage, execution, review, heartbeat, and chat lanes. `full` asks agents to query memory before re-reading raw sources, `index` keeps that direction terse, and `off` omits it. Operators can inspect the built-in Memory Keeper's compact consolidation audit history in **Agent Detail → Agent Memory**; it shows only completion outcomes and existing audit counts/reasons, never memory content.

@@ -1101,11 +1101,37 @@ export const agents = projectSchema.table("agents", {
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
   lastHeartbeatAt: text("last_heartbeat_at"),
+  /**
+   * FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+   * Durable built-in role ownership: the single authority for "who owns this built-in role?". Nullable —
+   * every ordinary operator/pool agent holds NULL, and NULLs do not conflict under the partial index below,
+   * so an operator may still name an agent "Workflow Reviewer".
+   *
+   * It exists because the two jsonb keys this decision used to live in (`metadata.builtInWorkflowRole` +
+   * `metadata.workflowRole`) were DELETED by provisioning's own loser-demoting step. When a project lost
+   * them wholesale, the next store init found zero owners for all five built-in identities and created a
+   * brand-new set under the same display names — saneca measured ~80 such rows in ~15 batches with zero
+   * audit rows. A column cannot be dropped by a metadata rewrite, and the index below makes a second owner
+   * for one (project, role) unrepresentable instead of merely unlucky. Added by migration 0101, which also
+   * backfills it from those same jsonb keys, collapsing to one owner per (project, role) first so the index
+   * build cannot fail on already-duplicated data. See docs/solutions/reliability/builtin-agent-provisioning-duplicate-sets.md.
+   */
+  builtinRole: text("builtin_role"),
   metadata: jsonb("metadata").default({}),
   data: jsonb("data").default({}),
 }, (t) => [
   primaryKey({ columns: [t.projectId, t.id] }),
   index("idxAgentsState").on(t.state),
+  /*
+  FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+  ONE built-in owner per project per role, enforced by PostgreSQL rather than by application discipline.
+  PARTIAL on purpose: `WHERE builtin_role IS NOT NULL` keeps every ordinary agent (NULL) out of the unique
+  set, so the invariant constrains built-in owners only and an operator's same-named agent stays legal. The
+  index also serves the ownership lookup provisioning does on every init.
+  */
+  uniqueIndex("uq_agents_project_builtin_role")
+    .on(t.projectId, t.builtinRole)
+    .where(sql`${t.builtinRole} IS NOT NULL`),
 ]);
 
 export const agentHeartbeats = projectSchema.table("agent_heartbeats", {

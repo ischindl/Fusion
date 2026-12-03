@@ -1,6 +1,39 @@
-import type { AgentCapability, InstructionsBundleConfig } from "../types.js";
+import type { AgentCapability, BuiltinAgentRole, InstructionsBundleConfig } from "../types.js";
 
 export type BuiltinWorkflowRole = Extract<AgentCapability, "triage" | "executor" | "reviewer" | "merger">;
+
+/*
+FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+`BuiltinAgentRole` (the closed vocabulary itself) is declared in types/agents/agents.ts beside
+`AgentCapability`; this module owns only its RUNTIME inventory. The vocabulary is deliberately WIDER
+than `BuiltinWorkflowRole`: it also names `memory-keeper`, whose AgentCapability is `custom` (Memory
+Keeper is not a workflow-stage principal — see memory-agent-defaults.ts), so a `memory-keeper` token
+must NEVER be passed to a role-capability check such as `hasWorkflowRoleCapability`. It is an
+ownership identity, not a routing capability.
+
+Why a column and not the existing `metadata.builtInWorkflowRole` / `metadata.workflowRole` jsonb keys:
+provisioning answered "who owns this role?" by scanning those two keys, and its own loser-demoting step
+DELETED them. Once a project lost the keys wholesale, the next store init saw zero owners and created a
+second complete set under the same five display names; saneca accumulated ~80 such rows in ~15 batches
+with no audit row and no log line anywhere. A real column with a partial unique index makes a second
+owner per (project, role) unrepresentable rather than merely unlikely, and no jsonb rewrite can drop it.
+*/
+export const BUILTIN_AGENT_ROLE_VALUES: readonly BuiltinAgentRole[] = [
+  "triage",
+  "executor",
+  "reviewer",
+  "merger",
+  "memory-keeper",
+];
+
+const BUILTIN_AGENT_ROLE_SET: ReadonlySet<string> = new Set(BUILTIN_AGENT_ROLE_VALUES);
+
+/** Narrow an arbitrary stored/serialized value to a valid ownership token, or `undefined`. */
+export function asBuiltinAgentRole(value: unknown): BuiltinAgentRole | undefined {
+  return typeof value === "string" && BUILTIN_AGENT_ROLE_SET.has(value)
+    ? (value as BuiltinAgentRole)
+    : undefined;
+}
 
 export interface WorkflowRoleAgentDefault {
   readonly role: BuiltinWorkflowRole;

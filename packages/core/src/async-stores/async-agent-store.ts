@@ -49,10 +49,21 @@
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import * as schema from "../postgres/schema/index.js";
 import { projectOwnershipPartition, projectScopeFor, type AsyncDataLayer, type DbTransaction } from "../postgres/data-layer.js";
+/*
+FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+`asBuiltinAgentRole` is the single narrowing point for the `agents.builtin_role` vocabulary, reused here
+rather than re-implemented as a local set so the column can never accept a token the rest of the system
+would not recognise as ownership.
+*/
+import { asBuiltinAgentRole } from "../agents/workflow-role-agent-defaults.js";
+// FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701): the deletion-impact query needs the same
+// active-continuation state set the scheduler uses, so "open" means one thing across both surfaces.
+import { ACTIVE_WORKFLOW_WORK_ITEM_STATES } from "../types/merge/merge-queue.js";
 import type {
   Agent,
   AgentState,
   AgentCapability,
+  BuiltinAgentRole,
   AgentHeartbeatEvent,
   AgentHeartbeatRun,
   AgentTaskSession,
@@ -79,6 +90,12 @@ interface AgentRow {
   createdAt: string;
   updatedAt: string;
   lastHeartbeatAt: string | null;
+  /**
+   * FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+   * The durable ownership column. `null` = not a built-in owner (the ordinary case). Read as the authority
+   * in `mergeAgentRow`; never inferred from `metadata` or `data`.
+   */
+  builtinRole: string | null;
   metadata: Record<string, unknown> | null;
   data: Record<string, unknown> | null;
 }
@@ -115,6 +132,13 @@ const agentColumns = {
   createdAt: schema.project.agents.createdAt,
   updatedAt: schema.project.agents.updatedAt,
   lastHeartbeatAt: schema.project.agents.lastHeartbeatAt,
+  /*
+  FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+  Selected on every agent read so `builtinRole` is always populated in the returned Agent. Provisioning
+  decides ownership from this column; omitting it here would silently hand provisioning a NULL for every
+  row and reproduce the duplicate-set bug from the other side.
+  */
+  builtinRole: schema.project.agents.builtinRole,
   metadata: schema.project.agents.metadata,
   data: schema.project.agents.data,
 };
@@ -175,6 +199,13 @@ export function agentToData(agent: Agent): Record<string, unknown> {
     memory: agent.memory,
     bundleConfig: agent.bundleConfig,
     heartbeatProcedurePath: agent.heartbeatProcedurePath,
+    /*
+    FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+    Carried in `data` for round-trip completeness ONLY. It is NOT an authority: `mergeAgentRow` below
+    overwrites this copy with the real `builtin_role` column on every read, so a stale `data` payload can
+    never resurrect ownership the column has cleared.
+    */
+    builtinRole: agent.builtinRole,
   };
 }
 
@@ -194,6 +225,21 @@ export function agentToData(agent: Agent): Record<string, unknown> {
 export async function writeAgent(handle: QueryHandle, agent: Agent, projectId?: string | null): Promise<void> {
   const boundProjectId = projectId?.trim() || "";
   const data = agentToData(agent);
+  /*
+  FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+  THE NO-CLOBBER RULE. `builtinRole` joins the UPDATE set ONLY when the incoming Agent actually carries a
+  value: `undefined` means "this caller knows nothing about built-in roles" and must leave the stored
+  ownership exactly as it is, while an explicit `null` is a CLEAR that only demotion writes.
+
+  Collapsing those two states — the plain `builtinRole: agent.builtinRole ?? null` this line would
+  otherwise be — is the exact failure class this card exists to end. Any surface that edits an agent
+  through a shape that ignores built-in roles (a dashboard config save, an import, a restore) would then
+  null the column on write, and the very next `AgentStore.init()` would find the role ownerless and
+  provision a fresh same-named row. That is the saneca mechanism, re-authored in an upsert.
+  */
+  const ownershipUpdate = agent.builtinRole === undefined
+    ? {}
+    : { builtinRole: agent.builtinRole };
   await handle
     .insert(schema.project.agents)
     .values({
@@ -207,6 +253,8 @@ export async function writeAgent(handle: QueryHandle, agent: Agent, projectId?: 
       createdAt: agent.createdAt,
       updatedAt: agent.updatedAt,
       lastHeartbeatAt: agent.lastHeartbeatAt ?? null,
+      // An insert of an Agent carrying no ownership claim stores NULL, which is correct for a new row.
+      builtinRole: agent.builtinRole ?? null,
       metadata: agent.metadata ?? {},
       data,
     })
@@ -220,6 +268,7 @@ export async function writeAgent(handle: QueryHandle, agent: Agent, projectId?: 
         taskId: agent.taskId ?? null,
         updatedAt: agent.updatedAt,
         lastHeartbeatAt: agent.lastHeartbeatAt ?? null,
+        ...ownershipUpdate,
         metadata: agent.metadata ?? {},
         data,
       },
@@ -272,6 +321,15 @@ export function mergeAgentRow(row: AgentRow): Agent {
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
     lastHeartbeatAt: row.lastHeartbeatAt ?? undefined,
+    /*
+    FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+    The COLUMN is the single authority for built-in ownership and is written LAST so it wins over any copy
+    nested in `data` (which `agentToData` still carries for round-trip completeness). Without this line a
+    stale `data.builtinRole` would survive an ownership clear and hand a demoted row back as an owner.
+    A NULL column normalizes to `undefined`, which `writeAgent` reads as "no claim carried" and therefore
+    leaves untouched — correct, because the stored value is already NULL.
+    */
+    builtinRole: asBuiltinAgentRole(row.builtinRole),
     metadata: (row.metadata ?? {}) as Record<string, unknown>,
   } as Agent;
 }
@@ -1050,6 +1108,124 @@ export async function upsertMetaValue(
       target: [schema.project.projectMeta.projectId, schema.project.projectMeta.key],
       set: { value },
     });
+}
+
+/* ============================================================================
+ * FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+ * Agent deletion impact, measured before the row goes away.
+ *
+ * `deleteAgent` relies on cascade FKs, and six `agent_*` tables do declare `onDelete("cascade")`. But not
+ * every reference to an agent id is a cascade: `tasks.assigned_agent_id`, `tasks.checked_out_by`,
+ * `workflow_work_items.principal_agent_id` / `lease_owner`, `run_audit_events.agent_id`,
+ * `agent_ratings.agent_id`, and `agent_activity_events.agent_id` have NO foreign key to `agents`, so they
+ * survive as ids pointing at nothing. An operator clearing a duplicate built-in set therefore cannot tell
+ * "this row owns six child tables" from "this row is the lease owner of live work and the principal of
+ * open continuations" by looking at the agent list — and deleting the sole owner of a role silently
+ * re-opens the provisioning decision this same card fixes. Only ids and counts are returned: no task
+ * titles, no audit payloads, no prose.
+ * ==========================================================================*/
+
+/** Per-cascade-owned-table row counts that `deleteAgent` will remove with the agent row. */
+export interface AgentDeletionImpact {
+  agentId: string;
+  /** The built-in role this row owns, when it owns one. */
+  builtinRole?: BuiltinAgentRole;
+  /** True when this row is the project's ONLY owner of that role — the delete route's refusal condition. */
+  soleBuiltinOwner?: boolean;
+  /** Cascade-owned child tables that will be DELETED with the row, keyed by table name. */
+  cascadeOwnedCounts: Record<string, number>;
+  /** References with NO foreign key to `agents`; these DANGLE after the delete. Ids, capped by the caller. */
+  assignedTaskIds: string[];
+  heldCheckoutTaskIds: string[];
+  openContinuationIds: string[];
+  leaseHeldContinuationIds: string[];
+  danglingEventCounts: { runAuditEvents: number; agentRatings: number; agentActivityEvents: number };
+}
+
+/**
+ * Measures what an agent row actually owns. Read-only: it authorises nothing and deletes nothing, so the
+ * caller (the dashboard delete route) decides whether to refuse.
+ */
+export async function selectAgentDeletionImpact(
+  handle: QueryHandle,
+  agentId: string,
+  projectId?: string,
+): Promise<Omit<AgentDeletionImpact, "agentId">> {
+  /*
+  FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+  Generic over any project-scoped table that carries an `agentId`, so every one of these counts is one
+  statement against the real Drizzle column rather than a table-name string. Keeps `projectScopeFor`
+  (the RLS/project partition helper) on every read instead of a hand-rolled `project_id =` predicate.
+  The column type is taken from `eq`'s own parameter so this stays correct across Drizzle versions, and
+  `.from()` needs the table cast back to a table expression because the structural type above describes
+  only the two columns this query touches.
+  */
+  type CountableColumn = Parameters<typeof eq>[0];
+  const countAgentRows = async (table: {
+    agentId: CountableColumn;
+    projectId: CountableColumn;
+  }): Promise<number> => {
+    const rows = await handle
+      .select({ n: sql<number>`count(*)::int` })
+      .from(table as unknown as typeof schema.project.agentHeartbeats)
+      .where(and(eq(table.agentId, agentId), projectScopeFor(table.projectId, projectId)));
+    return Number(rows[0]?.n ?? 0);
+  };
+
+  const [heartbeats, runs, taskSessions, apiKeys, configRevisions, blockedStates] = await Promise.all([
+    countAgentRows(schema.project.agentHeartbeats),
+    countAgentRows(schema.project.agentRuns),
+    countAgentRows(schema.project.agentTaskSessions),
+    countAgentRows(schema.project.agentApiKeys),
+    countAgentRows(schema.project.agentConfigRevisions),
+    countAgentRows(schema.project.agentBlockedStates),
+  ]);
+
+  const [assignedTasks, heldCheckouts, openContinuations, leaseHeld, auditRows, ratingRows, activityRows] = await Promise.all([
+    handle
+      .select({ id: schema.project.tasks.id })
+      .from(schema.project.tasks)
+      .where(and(eq(schema.project.tasks.assignedAgentId, agentId), projectScopeFor(schema.project.agents.projectId, projectId))),
+    handle
+      .select({ id: schema.project.tasks.id })
+      .from(schema.project.tasks)
+      .where(and(eq(schema.project.tasks.checkedOutBy, agentId), projectScopeFor(schema.project.agents.projectId, projectId))),
+    handle
+      .select({ id: schema.project.workflowWorkItems.id })
+      .from(schema.project.workflowWorkItems)
+      .where(and(
+        eq(schema.project.workflowWorkItems.principalAgentId, agentId),
+        inArray(schema.project.workflowWorkItems.state, [...ACTIVE_WORKFLOW_WORK_ITEM_STATES]),
+        projectScopeFor(schema.project.agents.projectId, projectId),
+      )),
+    handle
+      .select({ id: schema.project.workflowWorkItems.id })
+      .from(schema.project.workflowWorkItems)
+      .where(and(eq(schema.project.workflowWorkItems.leaseOwner, agentId), projectScopeFor(schema.project.agents.projectId, projectId))),
+    countAgentRows(schema.project.runAuditEvents),
+    countAgentRows(schema.project.agentRatings),
+    countAgentRows(schema.project.agentActivityEvents),
+  ]);
+
+  return {
+    cascadeOwnedCounts: {
+      agent_heartbeats: heartbeats,
+      agent_runs: runs,
+      agent_task_sessions: taskSessions,
+      agent_api_keys: apiKeys,
+      agent_config_revisions: configRevisions,
+      agent_blocked_states: blockedStates,
+    },
+    assignedTaskIds: assignedTasks.map((row) => row.id),
+    heldCheckoutTaskIds: heldCheckouts.map((row) => row.id),
+    openContinuationIds: openContinuations.map((row) => row.id),
+    leaseHeldContinuationIds: leaseHeld.map((row) => row.id),
+    danglingEventCounts: {
+      runAuditEvents: auditRows,
+      agentRatings: ratingRows,
+      agentActivityEvents: activityRows,
+    },
+  };
 }
 
 // Re-export commonly used types for callers constructing data via the helper.

@@ -940,11 +940,47 @@ export function registerAgentCoreRoutes(ctx: ApiRoutesContext, deps: AgentCoreRo
   /**
    * DELETE /api/agents/:id
    * Delete an agent.
+   *
+   * FNXC:BuiltinAgentOwnership 2026-12-03-05:30 (RUFU-701):
+   * Deleting a built-in role OWNER is not a cosmetic delete. Workflow routing resolves a role to that one
+   * row, so removing the sole owner silently un-owns the role: the next store init heals it by creating a
+   * fresh agent, and every run-audit row, heartbeat, run, task session and rating keyed on the old id keeps
+   * pointing at a row that no longer exists (`run_audit_events`, `usage_events`, `agent_activity_events`,
+   * `goal_citations`, `workflow_work_items.principal_agent_id` and `tasks.assigned_agent_id` carry no FK to
+   * `agents`, so nothing cascades and nothing refuses).
+   *
+   * The saneca cleanup is why this route reports BEFORE it destroys: 70 duplicate rows were deleted safely
+   * and 5 were kept precisely because they still carried references, and the only reason that distinction
+   * was possible at all is that somebody counted by hand first. So the route now measures with
+   * `getAgentDeletionImpact` and refuses the sole-owner case with the impact payload attached, which turns
+   * "which of these 80 rows is safe to delete?" into a per-row answer the operator can read. `?force=true`
+   * is the acknowledged escape hatch, and the refusal is deliberately a 409 rather than a 400: the request
+   * is well-formed and the conflict is with the project's current state.
    */
   router.delete("/agents/:id", async (req, res) => {
     try {
       const { store: scopedStore } = await getProjectContext(req);
       const agentStore = await getSharedAgentStore({ rootDir: scopedStore.getFusionDir(), asyncLayer: scopedStore.getAsyncLayer() ?? undefined });
+
+      const force = req.query.force === "true";
+      const impact = await agentStore.getAgentDeletionImpact(req.params.id);
+      if (impact?.soleBuiltinOwner && !force) {
+        res.status(409).json({
+          error: `Agent is the project's only owner of the built-in ${impact.builtinRole} role`,
+          code: "builtin-role-sole-owner",
+          role: impact.builtinRole,
+          impact: {
+            cascadeOwned: impact.cascadeOwnedCounts,
+            assignedTaskIds: impact.assignedTaskIds,
+            heldCheckoutTaskIds: impact.heldCheckoutTaskIds,
+            openContinuationIds: impact.openContinuationIds,
+            leaseHeldContinuationIds: impact.leaseHeldContinuationIds,
+            danglingEvents: impact.danglingEventCounts,
+          },
+          remedy: "Re-own the role with another agent first, or repeat with ?force=true to accept the dangling references.",
+        });
+        return;
+      }
 
       await agentStore.deleteAgent(req.params.id);
       res.status(204).send();

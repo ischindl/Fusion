@@ -9,6 +9,20 @@ import type { AgentState } from "./agent-state.js";
 export type AgentCapability = "triage" | "executor" | "reviewer" | "merger" | "scheduler" | "engineer" | "custom";
 
 /*
+FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+The closed vocabulary stored in the durable `agents.builtin_role` column. It is declared here beside
+`AgentCapability` rather than in agents/workflow-role-agent-defaults.ts on purpose: that module already
+imports from the types barrel, so declaring the type there and reading it from `Agent` would make
+`types` and `agents` import each other. Its runtime inventory (`BUILTIN_AGENT_ROLE_VALUES`,
+`asBuiltinAgentRole`) does live in that module.
+
+The set is WIDER than the four workflow-stage roles: `memory-keeper` is included even though Memory
+Keeper's AgentCapability is `custom`, because it is a provisioned built-in owner too. A
+`memory-keeper` token is an OWNERSHIP identity and must never be treated as an `AgentCapability`.
+*/
+export type BuiltinAgentRole = "triage" | "executor" | "reviewer" | "merger" | "memory-keeper";
+
+/*
 FNXC:WorkflowAgentRouting 2026-08-07-03:12:
 FN-8764 requires durable permanent agents to carry normalized multi-role tags.
 The deprecated singular value remains only at migration/API boundaries and must
@@ -672,6 +686,24 @@ export interface Agent {
   lastHeartbeatAt?: string;
   /** Optional metadata */
   metadata: Record<string, unknown>;
+  /**
+   * Durable built-in role ownership — the single authority for "who owns this built-in role?".
+   *
+   * FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+   * THREE-STATE by design, and the three states are not interchangeable:
+   * - `undefined` — this Agent object carries no ownership claim. An upsert MUST NOT touch the
+   *   stored column, otherwise any agent edited through a surface that ignores built-in roles would
+   *   silently orphan it — the exact failure class this field exists to end.
+   * - `null`      — an explicit CLEAR, written only by demotion (a second provenance owner losing).
+   * - a role token — a claim on that role for this project.
+   *
+   * Backed by the real `agents.builtin_role` column, which `mergeAgentRow` always prefers over any
+   * copy nested inside the `data` jsonb, so the column stays the single authority. The
+   * `metadata.builtInWorkflowRole` / `workflowRole` / `builtInMemoryAgent` keys remain as a DERIVED
+   * MIRROR for existing consumers (`isBuiltinWorkflowRoleAgent`, the dashboard, the bundle
+   * materializer); demotion clears the column AND the mirror.
+   */
+  builtinRole?: BuiltinAgentRole | null;
   /** Job title / description for the agent */
   title?: string;
   /** Custom icon identifier */
@@ -904,6 +936,13 @@ export interface AgentCreateInput {
   memory?: string;
   bundleConfig?: InstructionsBundleConfig;
   heartbeatProcedurePath?: string;
+  /**
+   * FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+   * The durable built-in ownership claim, written to the `agents.builtin_role` column that carries the
+   * partial unique index on (project_id, builtin_role). Only provisioning passes it; an operator-created
+   * agent leaves it undefined, which stores NULL and means "not a built-in owner".
+   */
+  builtinRole?: BuiltinAgentRole | null;
 }
 
 /** Input for updating an existing agent */
@@ -930,6 +969,14 @@ export interface AgentUpdateInput {
   memory?: string;
   bundleConfig?: InstructionsBundleConfig;
   heartbeatProcedurePath?: string;
+  /**
+   * FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+   * The SANCTIONED door for changing built-in ownership: it writes the `agents.builtin_role` column, which
+   * the database enforces with a partial unique index on (project_id, builtin_role). Passing `null` demotes
+   * the agent. The `builtInWorkflowRole` / `workflowRole` / `builtInMemoryAgent` jsonb mirrors may NOT be
+   * written through `updateAgent` at all — they are derived from this column.
+   */
+  builtinRole?: BuiltinAgentRole | null;
 }
 
 /** An API key associated with an agent for bearer token authentication. */

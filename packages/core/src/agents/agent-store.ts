@@ -17,6 +17,12 @@ import type {
   Agent,
   AgentState,
   AgentCapability,
+  /*
+  FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+  The closed built-in ownership vocabulary, imported as a TYPE so `Agent.builtinRole`, `AgentData`, and the
+  impact record all speak the same tokens as the `agents.builtin_role` column.
+  */
+  BuiltinAgentRole,
   AgentCreateInput,
   AgentUpdateInput,
   AgentApiKey,
@@ -110,6 +116,12 @@ import {
   getLastBlockedState as getLastBlockedStateAsync,
   setLastBlockedState as setLastBlockedStateAsync,
   clearLastBlockedState as clearLastBlockedStateAsync,
+  /*
+  FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+  Pre-delete impact measurement, so the operator can see what an agent owns before the row is removed.
+  */
+  selectAgentDeletionImpact,
+  type AgentDeletionImpact,
 } from "../async-stores/async-agent-store.js";
 import { createLogger } from "../process/logger.js";
 import { agentRunLogFileName } from "./agent-log-constants.js";
@@ -118,6 +130,9 @@ import { FsWatchPollController } from "../process/fs-watch-poll-controller.js";
 import {
   BUILTIN_WORKFLOW_AGENT_BUNDLE_CONFIG,
   BUILTIN_WORKFLOW_ROLE_AGENT_DEFAULT_LIST,
+  // FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701): the column is the ownership authority, so
+  // provisioning reads it through the one narrowing point for its vocabulary.
+  asBuiltinAgentRole,
   type BuiltinWorkflowRole,
 } from "./workflow-role-agent-defaults.js";
 import {
@@ -126,6 +141,15 @@ import {
   BUILTIN_MEMORY_AGENT_NAME,
   BUILTIN_MEMORY_AGENT_PROVENANCE_KEY,
 } from "./memory-agent-defaults.js";
+/*
+FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+The bounded FN-9177 seam is the ONLY emitter used for provisioning outcomes, and the host is the injected
+TaskStore (the same host every other core best-effort row uses). Bounded so an absent, throwing, rejecting,
+or never-settling audit store cannot change a provisioning outcome — telemetry must never become the reason
+a project fails to start.
+*/
+import { emitBoundedRunAudit } from "../run-audit/emit-bounded-run-audit.js";
+import type { RunAuditMutationType } from "../types/audit/run-audit.js";
 
 const agentStoreLog = createLogger("agent-store");
 
@@ -175,6 +199,51 @@ function isCompleteBuiltinWorkflowBundle(config: InstructionsBundleConfig | unde
     && config!.files.length === BUILTIN_WORKFLOW_AGENT_BUNDLE_CONFIG.files.length;
 }
 
+/**
+ * FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+ * Refuses a `updateAgent` call that AUTHORS a change to a built-in provenance mirror.
+ *
+ * Why a refusal rather than a silent strip: the caller believes it changed something. Silently dropping the
+ * key would leave it holding a metadata object that the store does not contain, and the disagreement would
+ * surface later as a role with no owner — the same silent class this card removes. Only a CHANGE is
+ * refused: callers legitimately round-trip a whole `metadata` object (dashboard config save, import,
+ * restore) and the mirrors must pass through untouched.
+ *
+ * The mirror set is a named list, never a negation, so a new metadata key defaults to writable.
+ */
+const BUILTIN_PROVENANCE_MIRROR_KEYS = ["builtInWorkflowRole", "workflowRole", BUILTIN_MEMORY_AGENT_PROVENANCE_KEY] as const;
+
+/**
+ * FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+ * Derives the three provenance jsonb mirrors from a role token, so every writer produces the SAME mirror
+ * shape from the SAME authority. Declared keys are stripped first, which is what makes the derivation
+ * total: a demotion (`null`) and a reassignment (role A to role B) both leave no stale mirror behind.
+ *
+ * The mirrors stay writable-for-consumers on purpose — existing readers key off `builtInWorkflowRole` and
+ * `builtInMemoryAgent` — but they are output, never input; `agents.builtin_role` is the authority.
+ */
+function applyBuiltinOwnershipMirrors(
+  metadata: Record<string, unknown> | undefined,
+  role: BuiltinAgentRole | null | undefined,
+): Record<string, unknown> {
+  const { builtInWorkflowRole: _workflow, workflowRole: _role, [BUILTIN_MEMORY_AGENT_PROVENANCE_KEY]: _memory, ...rest } = metadata ?? {};
+  if (role === "memory-keeper") return { ...rest, [BUILTIN_MEMORY_AGENT_PROVENANCE_KEY]: true };
+  if (role) return { ...rest, builtInWorkflowRole: true, workflowRole: role };
+  return rest;
+}
+
+function assertBuiltinProvenanceMirrorsUnchanged(agent: Agent, updates: { metadata?: Record<string, unknown> }): void {
+  if (updates.metadata === undefined) return;
+  const prior = agent.metadata ?? {};
+  const next = updates.metadata;
+  const tampered = BUILTIN_PROVENANCE_MIRROR_KEYS.filter((key) => prior[key] !== next[key]);
+  if (tampered.length === 0) return;
+  throw new Error(
+    `Agent ${agent.id}: built-in provenance metadata [${tampered.join(", ")}] is a derived mirror of the `
+    + `agents.builtin_role column and cannot be written through updateAgent; change ownership via the column.`,
+  );
+}
+
 function compareBuiltinWorkflowOwnerAge(a: Agent, b: Agent): number {
   const aTime = Date.parse(a.createdAt);
   const bTime = Date.parse(b.createdAt);
@@ -183,6 +252,115 @@ function compareBuiltinWorkflowOwnerAge(a: Agent, b: Agent): number {
   if (aValid && bValid && aTime !== bTime) return aTime - bTime;
   if (aValid !== bValid) return aValid ? -1 : 1;
   return a.id.localeCompare(b.id);
+}
+
+/* ============================================================================
+ * FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+ * Built-in role provisioning's ownership decision and its durable record.
+ *
+ * WHY THIS EXISTS, measured: `provisionBuiltinWorkflowRoleAgents` decided "who owns this role?" from
+ * `metadata.builtInWorkflowRole` + `metadata.workflowRole`, and its own loser-demoting step DELETED those
+ * two keys. Once a project lost them wholesale the next `AgentStore.init()` saw zero owners and created a
+ * fresh agent per role under a display name the project already held, and the init after that repeated it.
+ * saneca measured 80 rows across the five built-in names, ~75 carrying neither key, in 14 batches of
+ * exactly five between 2026-10-03T15:26Z and 2026-10-06T13:12Z — and a run-audit query over that window for
+ * agent creation returned NOTHING while no log line mentioned it, so the board read healthy for eight
+ * weeks. The fixes below are therefore three separate properties, and a reviewer should check all three:
+ *   1. ownership is a COLUMN (`agents.builtin_role`) the database enforces, not droppable jsonb;
+ *   2. a missing owner is REPAIRED (re-adopt a provably-demoted row) or REFUSED AND RECORDED — never
+ *      answered by silently creating a second same-named row;
+ *   3. every create / re-adoption / refusal / demotion lands a run-audit row AND a log line.
+ * ==========================================================================*/
+
+/** Run-audit id for "provisioning created a new row to own a role". Declared in core's closed union. */
+export const BUILTIN_PROVISIONED_MUTATION_TYPE: RunAuditMutationType = "agent:builtin-provisioned";
+
+/** Run-audit id for every ownership decision that was not a plain create. Declared in core's closed union. */
+export const BUILTIN_OWNERSHIP_REPAIR_MUTATION_TYPE: RunAuditMutationType = "agent:builtin-ownership-repair";
+
+/**
+ * Synthetic agent id for these rows. It is NOT `"system"`, which authenticates real mutations elsewhere,
+ * and NOT an agent that could ever exist — these rows describe the store's own startup decision.
+ */
+export const BUILTIN_PROVISIONING_AUDIT_AGENT_ID = "builtin-provisioning";
+
+/** Which provisioning path made the decision. Closed enum. */
+export type BuiltinProvisioningPath = "workflow-role" | "memory-keeper";
+
+/**
+ * The closed set of ownership outcomes. `re-adopted` and `refused-operator-owned` are the two the
+ * duplicate-set bug turns on: the first proves a project HEALED without a new row, the second proves an
+ * operator's own same-named agent was neither adopted nor duplicated.
+ */
+export type BuiltinOwnershipOutcome =
+  | "re-adopted"
+  | "refused-operator-owned"
+  | "demoted-duplicate"
+  | "provisioning-refused";
+
+/** How the owner came to own the role. Closed enum. */
+export type BuiltinOwnershipSource = "created" | "re-adopted";
+
+/**
+ * One collected provisioning outcome. Records are gathered INSIDE the advisory-xact transaction and
+ * emitted AFTER it settles — see `emitBuiltinOwnershipAudit` for why that ordering is mandatory.
+ * Every field is an id, a count, or a fixed enum; display names and error prose are unrepresentable here.
+ */
+export interface BuiltinOwnershipAuditRecord {
+  mutationType: typeof BUILTIN_PROVISIONED_MUTATION_TYPE | typeof BUILTIN_OWNERSHIP_REPAIR_MUTATION_TYPE;
+  path: BuiltinProvisioningPath;
+  role: string;
+  outcome?: BuiltinOwnershipOutcome;
+  ownershipSource?: BuiltinOwnershipSource;
+  agentId?: string;
+  ownerAgentId?: string;
+  sameNameRowCount?: number;
+  sameNameNonEphemeralCount?: number;
+  sameNameWithoutOwnershipCount?: number;
+}
+
+/** The three same-name measurements written to the audit row. Counts only — never the names themselves. */
+export interface SameNameCounts {
+  sameNameRowCount: number;
+  sameNameNonEphemeralCount: number;
+  sameNameWithoutOwnershipCount: number;
+}
+
+/**
+ * Counts every row in `agents` sharing `name`, EPHEMERAL ROWS INCLUDED.
+ *
+ * This deliberately does NOT reuse `findAgentByName` / `hasNonEphemeralAgentWithName`: those exclude
+ * ephemeral task workers on purpose, and that exclusion is precisely why a second same-named durable row
+ * can be created without ever tripping the name-uniqueness gate. Reusing them would measure away the very
+ * collision this record exists to report.
+ */
+export function countSameNameAgents(agents: readonly Agent[], name: string): SameNameCounts {
+  const rows = agents.filter((agent) => agent.name === name);
+  return {
+    sameNameRowCount: rows.length,
+    sameNameNonEphemeralCount: rows.filter((agent) => !isEphemeralAgent(agent)).length,
+    sameNameWithoutOwnershipCount: rows.filter((agent) => asBuiltinAgentRole(agent.builtinRole) === undefined).length,
+  };
+}
+
+/**
+ * The re-adoption proof. An existing same-named row may be adopted as a role owner ONLY when every clause
+ * holds — bare name equality is never sufficient, or an operator who named their own agent "Workflow
+ * Executor" would be silently conscripted into the engine's routing.
+ *
+ * `title` and `bundleConfig` are NOT columns (they live inside the `data` jsonb), which is why this proof
+ * is a TypeScript decision over the deserialized `Agent` and cannot be pushed into the migration's SQL.
+ */
+export function isProvablyDemotedBuiltinWorkflowAgent(
+  row: Agent,
+  definition: { name: string; title: string },
+): boolean {
+  if (asBuiltinAgentRole(row.builtinRole) !== undefined) return false;
+  // A task-worker row is implementation infrastructure; it is never adoptable as a durable owner.
+  if (isEphemeralAgent(row)) return false;
+  if (row.name !== definition.name) return false;
+  if (row.title !== definition.title) return false;
+  return isCanonicalOrPartialBuiltinWorkflowBundle(row.bundleConfig);
 }
 
 /** Database row shape returned by SELECT on agentRatings. */
@@ -256,6 +434,16 @@ export interface AgentStoreOptions {
 interface AgentData {
   id: string;
   name: string;
+  /*
+  FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+  Declared here because `listAgents`/`getAgent` route every row through `parseAgent`, and a field this
+  whitelist omits is a field the caller never sees. `mergeAgentRow` already put the authoritative
+  `agents.builtin_role` value on the object; without this declaration `parseAgent` dropped it and
+  provisioning would read "nobody owns this role" for a project whose column says otherwise — the
+  duplicate-set bug re-authored inside its own fix. Measured: every listed row reported `builtinRole`
+  undefined while `metadata.workflowRole` was set and the DB index rejected a second claim.
+  */
+  builtinRole?: BuiltinAgentRole | null;
   roles?: AgentCapability[];
   /** Deprecated compatibility projection persisted for legacy consumers. */
   role: AgentCapability;
@@ -628,8 +816,20 @@ export class AgentStore extends EventEmitter {
     Every upgraded or new project must have the four durable workflow owners
     once storage is ready. Their heartbeat remains disabled; graph routing may
     still invoke them independently of the heartbeat scheduler.
+
+    FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+    Role provisioning is now wrapped exactly the way Memory Keeper's already was. Before this, a name
+    collision raised `AgentAlreadyExistsError` out of `createAgent` and `init()` had no handler, so startup
+    aborted and the whole board hung — a role with no owner was answered by a crash, not a decision. The
+    provisioning path itself now refuses-and-records before it can reach that throw, so anything escaping
+    here is genuinely unexpected; degrading with a warning keeps the project runnable either way, and
+    `routeWorkflowPrincipal` still reaches a role-pool member.
     */
-    await this.provisionBuiltinWorkflowRoleAgents();
+    try {
+      await this.provisionBuiltinWorkflowRoleAgents();
+    } catch (error) {
+      agentStoreLog.warn(`Unable to provision built-in workflow role agents: ${error instanceof Error ? error.message : String(error)}`);
+    }
     // Memory upkeep is optional; its collision-safe provisioning must never prevent startup.
     try {
       await this.provisionBuiltinMemoryAgent();
@@ -953,6 +1153,13 @@ export class AgentStore extends EventEmitter {
       ...(input.memory && { memory: input.memory }),
       ...(input.bundleConfig && { bundleConfig: input.bundleConfig }),
       ...(resolvedHeartbeatProcedurePath && { heartbeatProcedurePath: resolvedHeartbeatProcedurePath }),
+      /*
+      FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+      Carried only when the caller explicitly claims a built-in role, so an ordinary `createAgent` call
+      leaves the field `undefined` and `writeAgent` stores NULL. The partial unique index on
+      (project_id, builtin_role) is what makes a duplicate claim impossible at the database level.
+      */
+      ...(input.builtinRole !== undefined && { builtinRole: input.builtinRole }),
     };
 
     await this.writeAgent(agent, executor);
@@ -1386,6 +1593,16 @@ export class AgentStore extends EventEmitter {
       const beforeSnapshot = agentToConfigSnapshot(agent);
       const updatedAt = new Date().toISOString();
 
+      /*
+      FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+      The built-in provenance jsonb keys are DERIVED MIRRORS of `agents.builtin_role`, which is the single
+      authority. A caller may replace `metadata` wholesale — the mirrors ride along unchanged and that is
+      fine — but may not AUTHOR a change to one, because a mirror that disagrees with the column leaves two
+      conflicting stories about who owns a role. Provisioning writes both representations through
+      `writeAgent`, never through this door.
+      */
+      assertBuiltinProvenanceMirrorsUnchanged(agent, updates);
+
       const normalizedUpdatedPermissionPolicy =
         "permissionPolicy" in updates && updates.permissionPolicy !== undefined
           ? normalizeAgentPermissionPolicy(updates.permissionPolicy)
@@ -1418,6 +1635,19 @@ export class AgentStore extends EventEmitter {
         ...(updates.memory !== undefined && { memory: updates.memory }),
         ...("bundleConfig" in updates && { bundleConfig: updates.bundleConfig }),
         ...("heartbeatProcedurePath" in updates && { heartbeatProcedurePath: updates.heartbeatProcedurePath }),
+        /*
+        FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+        Ownership changed through the sanctioned column door: write the COLUMN and re-DERIVE the mirrors from
+        it. Placed after the `metadata:` field above so the derived shape is what actually persists. Passing
+        `null` demotes the agent and strips every mirror.
+        */
+        ...("builtinRole" in updates && {
+          builtinRole: updates.builtinRole ?? null,
+          metadata: applyBuiltinOwnershipMirrors(
+            updates.metadata !== undefined ? updates.metadata : agent.metadata,
+            updates.builtinRole ?? null,
+          ),
+        }),
       };
 
       await this.writeAgent(updated);
@@ -2322,63 +2552,169 @@ export class AgentStore extends EventEmitter {
   }
 
   /**
+   * Emit every collected provisioning outcome, AFTER the locking transaction has settled.
+   *
+   * FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+   * The placement IS the design, and a reviewer should check it before reading the decision logic.
+   * Provisioning runs on the connection that holds `pg_advisory_xact_lock(...)`, which is what FN-8764
+   * fixed: `recordRunAuditEvent(layer, …)` opens its OWN `transactionImmediate` on a SECOND pooled
+   * connection, so calling it while the lock is held reproduces exactly the exhaustion that fix removed
+   * (DEFAULT_POOL_MAX=3 → the lock holder can never finish and every DB-backed route queues forever).
+   * Writing the row INSIDE that transaction via `recordRunAuditEventWithinTransaction(tx, …)` is the other
+   * wrong answer: a refused audit insert rolls the transaction back, so the provisioning writes are undone
+   * by their own telemetry — a lifecycle dependency in the opposite direction.
+   *
+   * So outcomes are COLLECTED inside `provision(tx)` and emitted here, on the pool, after the transaction
+   * has settled. ACCEPTED TRADE-OFF, recorded on the record: the audit row is then NOT atomic with the
+   * create, and a process dying between commit and emit loses the row. That is the cheaper failure — the
+   * defect this card removes is that the event was unanswerable at all, not that it was occasionally
+   * missing — and the bounded seam additionally guarantees a hostile sink changes no provisioning outcome.
+   */
+  private emitBuiltinOwnershipAudit(records: readonly BuiltinOwnershipAuditRecord[]): void {
+    if (records.length === 0) return;
+    /*
+    FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+    `workflowProjectId` is read here, NOT the `backendProjectId` getter. That getter THROWS on an unbound
+    project by design (heartbeat/run callers must not silently touch the legacy empty-string partition),
+    and calling it from telemetry would turn an audit row into a provisioning failure — the exact lifecycle
+    dependency the bounded seam exists to prevent. Measured: a fake store with no `asyncLayer.projectId`
+    turned every provisioning outcome into a thrown Error out of `provisionBuiltinMemoryAgent`.
+    */
+    const projectId = this.workflowProjectId || "unbound";
+    for (const record of records) {
+      const { mutationType, path, role, ...fields } = record;
+      void emitBoundedRunAudit(
+        this.taskStore,
+        {
+          agentId: BUILTIN_PROVISIONING_AUDIT_AGENT_ID,
+          // Deterministic and short: the (event, project, role) triple, never a growing id.
+          runId: `${mutationType}:${projectId}:${role}`,
+          domain: "database",
+          mutationType,
+          target: role,
+          metadata: { path, role, ...fields },
+        },
+        { log: agentStoreLog },
+      );
+    }
+  }
+
+  /**
+   * Log the same fact the audit row carries, so the two surfaces agree — including on the non-PostgreSQL
+   * branch, where no audit store exists and this line is the only record that anything happened at all.
+   */
+  private logBuiltinOwnershipAudit(record: BuiltinOwnershipAuditRecord): void {
+    const counts = `sameName=${record.sameNameRowCount ?? "?"}/${record.sameNameNonEphemeralCount ?? "?"}/${record.sameNameWithoutOwnershipCount ?? "?"}`;
+    const subject = record.ownerAgentId ?? record.agentId ?? "none";
+    const line = `[agents] built-in ${record.path} ownership role=${record.role} outcome=${record.outcome ?? record.ownershipSource ?? "?"} subject=${subject} ${counts}`;
+    // A refusal or a demotion is an operator-visible decision; a create or a repair is routine startup work.
+    if (record.outcome === "refused-operator-owned" || record.outcome === "provisioning-refused" || record.outcome === "demoted-duplicate") {
+      agentStoreLog.warn(line);
+    } else {
+      agentStoreLog.log(line);
+    }
+  }
+
+  /**
    * Idempotently seed the permanent owners that route built-in workflow stages.
    * Matching operator-created agents are intentionally not reused: provenance
    * makes upgrade repair deterministic while operators remain free to add pool
    * members with the same tag.
+   *
+   * FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+   * Two changes, both load-bearing:
+   * 1. Ownership is READ from the durable `agents.builtin_role` column (the jsonb mirror is consulted only
+   *    to REPAIR a row that predates migration 0101, and is then rewritten into the column).
+   * 2. A role with no owner is no longer answered by an unconditional create. It is decided as
+   *    re-adopt (a provably-demoted built-in) → refuse-and-record (an operator owns that name) → create
+   *    (nothing shares the name). Refusing is safe rather than an outage because `routeWorkflowPrincipal`
+   *    falls through to the role pool (`authority: "role-pool"`) before it holds with the named reason
+   *    `role-pool-exhausted`, so a role without a built-in owner still routes to any durable capable pool
+   *    member, and a hold in that shape is visible and queryable — unlike 80 silent duplicate rows.
+   * Every outcome lands an audit row AND a log line.
    */
   async provisionBuiltinWorkflowRoleAgents(): Promise<Agent[]> {
+    const records: BuiltinOwnershipAuditRecord[] = [];
     const provision = async (executor?: QueryHandle): Promise<Agent[]> => {
       const existing = await this.listAgents({ includeEphemeral: true }, executor);
       const supportedRoles = new Set<BuiltinWorkflowRole>(BUILTIN_WORKFLOW_ROLE_AGENT_DEFAULT_LIST.map(({ role }) => role));
       const groups = new Map<BuiltinWorkflowRole, Agent[]>();
       for (const agent of existing) {
-        const role = agent.metadata?.workflowRole;
-        if (agent.metadata?.builtInWorkflowRole === true && typeof role === "string" && supportedRoles.has(role as BuiltinWorkflowRole)) {
-          const group = groups.get(role as BuiltinWorkflowRole) ?? [];
-          group.push(agent);
-          groups.set(role as BuiltinWorkflowRole, group);
-        }
+        const columnRole = asBuiltinAgentRole(agent.builtinRole);
+        const mirrorRole = agent.metadata?.builtInWorkflowRole === true && typeof agent.metadata?.workflowRole === "string"
+          ? asBuiltinAgentRole(agent.metadata.workflowRole)
+          : undefined;
+        // The column wins; the mirror exists only to repair a row the 0101 backfill could not reach.
+        const role = columnRole ?? mirrorRole;
+        if (!role || role === "memory-keeper" || !supportedRoles.has(role as BuiltinWorkflowRole)) continue;
+        const group = groups.get(role as BuiltinWorkflowRole) ?? [];
+        group.push(agent);
+        groups.set(role as BuiltinWorkflowRole, group);
       }
-
-      /*
-      FNXC:WorkflowAgentIdentities 2026-08-08-06:11:
-      Corrupt legacy data can contain multiple provenance owners. Select by creation time then id,
-      not query order, and demote only the two built-in provenance keys so every losing durable
-      agent remains usable with its operator-owned identity and policy intact.
-      */
-      const winners = new Map<BuiltinWorkflowRole, Agent>();
-      for (const [role, group] of groups) {
-        group.sort(compareBuiltinWorkflowOwnerAge);
-        winners.set(role, group[0]!);
-        for (const loser of group.slice(1)) {
-          const { builtInWorkflowRole: _builtIn, workflowRole: _role, ...metadata } = loser.metadata;
-          await this.writeAgent({ ...loser, metadata, updatedAt: new Date().toISOString() }, executor);
-        }
-      }
+      // A row already owning some role is never re-adopted into another one.
+      const claimed = new Set<string>([...groups.values()].flat().map((agent) => agent.id));
 
       const result: Agent[] = [];
       for (const definition of BUILTIN_WORKFLOW_ROLE_AGENT_DEFAULT_LIST) {
-        let agent = winners.get(definition.role);
-        if (!agent) {
-          agent = await this.createAgent({
-            name: definition.name,
-            roles: [definition.role],
-            title: definition.title,
-            metadata: { builtInWorkflowRole: true, workflowRole: definition.role },
-            /*
-            FNXC:WorkflowAgentRouting 2026-08-10-01:15:
-            Heartbeat OFF and auto-claim OFF is correct for these four: they are invoked BY the workflow engine
-            as stage principals and must not run autonomous loops or claim work on their own. This no longer
-            costs routability — `isWorkflowPrincipalEligible` treats built-in owners as routable structurally,
-            precisely so the heartbeat setting and the routing question stay separate concerns.
-            */
-            runtimeConfig: { enabled: false, autoClaimRelevantTasks: false },
-            instructionsText: definition.instructionsText,
-            soul: definition.soul,
-            bundleConfig: { ...BUILTIN_WORKFLOW_AGENT_BUNDLE_CONFIG, files: [...BUILTIN_WORKFLOW_AGENT_BUNDLE_CONFIG.files] },
-          }, executor);
-        } else {
+        const role = definition.role;
+        const group = (groups.get(role) ?? []).slice().sort(compareBuiltinWorkflowOwnerAge);
+
+        /*
+        FNXC:WorkflowAgentIdentities 2026-08-08-06:11:
+        Corrupt legacy data can contain multiple provenance owners. Select by creation time then id, not
+        query order. FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701): demotion now clears the COLUMN
+        as well as the two metadata keys. Clearing only the keys was the one-way strip that made the losing
+        row permanently unfindable as a built-in, so the NEXT init could not see it and created a fresh
+        same-named agent — the mechanism that produced saneca's 14 batches. The loser stays a fully usable
+        durable agent with its operator-owned identity and policy intact.
+        */
+        for (const loser of group.slice(1)) {
+          const { builtInWorkflowRole: _builtIn, workflowRole: _role, ...metadata } = loser.metadata ?? {};
+          await this.writeAgent({ ...loser, metadata, builtinRole: null, updatedAt: new Date().toISOString() }, executor);
+          const record: BuiltinOwnershipAuditRecord = {
+            mutationType: BUILTIN_OWNERSHIP_REPAIR_MUTATION_TYPE,
+            path: "workflow-role",
+            role,
+            outcome: "demoted-duplicate",
+            ownerAgentId: group[0]?.id,
+            agentId: loser.id,
+            ...countSameNameAgents(existing, definition.name),
+          };
+          records.push(record);
+          this.logBuiltinOwnershipAudit(record);
+        }
+
+        let agent = group[0];
+        if (agent) {
+          /*
+          FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+          Converge the winner onto BOTH representations. A row that owns its role only through the jsonb
+          mirror (created before migration 0101, or by a path that never wrote the column) gets the column
+          repaired and the repair recorded; this is the heal, and it is why a keyless project converges
+          instead of growing a second set.
+          */
+          const needColumn = asBuiltinAgentRole(agent.builtinRole) !== role;
+          const needMirror = agent.metadata?.builtInWorkflowRole !== true || agent.metadata?.workflowRole !== role;
+          if (needColumn || needMirror) {
+            agent = {
+              ...agent,
+              builtinRole: role,
+              metadata: { ...(agent.metadata ?? {}), builtInWorkflowRole: true, workflowRole: role },
+              updatedAt: new Date().toISOString(),
+            };
+            await this.writeAgent(agent, executor);
+            const record: BuiltinOwnershipAuditRecord = {
+              mutationType: BUILTIN_OWNERSHIP_REPAIR_MUTATION_TYPE,
+              path: "workflow-role",
+              role,
+              outcome: "re-adopted",
+              ownershipSource: "re-adopted",
+              ownerAgentId: agent.id,
+              ...countSameNameAgents(existing, definition.name),
+            };
+            records.push(record);
+            this.logBuiltinOwnershipAudit(record);
+          }
           const canonicalOrPartialBundle = isCanonicalOrPartialBuiltinWorkflowBundle(agent.bundleConfig);
           const customInstructions = Boolean(agent.instructionsPath?.trim())
             || agent.bundleConfig?.mode === "external"
@@ -2397,26 +2733,108 @@ export class AgentStore extends EventEmitter {
             agent = { ...agent, ...updates, updatedAt: new Date().toISOString() };
             await this.writeAgent(agent, executor);
           }
+          result.push(agent);
+          continue;
         }
+
+        const counts = countSameNameAgents(existing, definition.name);
+        /*
+        FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+        RE-ADOPTION. The project holds a row under the built-in display name but nothing owns the role, so
+        the ownership was LOST rather than never granted. Adopt only a row that is provably a demoted
+        built-in (see `isProvablyDemotedBuiltinWorkflowAgent`: no column claim, not ephemeral, canonical
+        name, canonical title, canonical-or-partial managed bundle). This is the difference between healing
+        saneca's keyless set in place and adding a fifteenth copy of "Workflow Executor".
+        */
+        const adoptable = existing
+          .filter((row) => !claimed.has(row.id) && isProvablyDemotedBuiltinWorkflowAgent(row, definition))
+          .sort(compareBuiltinWorkflowOwnerAge)[0];
+        if (adoptable) {
+          agent = {
+            ...adoptable,
+            builtinRole: role,
+            metadata: { ...(adoptable.metadata ?? {}), builtInWorkflowRole: true, workflowRole: role },
+            updatedAt: new Date().toISOString(),
+          };
+          await this.writeAgent(agent, executor);
+          claimed.add(agent.id);
+          const record: BuiltinOwnershipAuditRecord = {
+            mutationType: BUILTIN_OWNERSHIP_REPAIR_MUTATION_TYPE,
+            path: "workflow-role",
+            role,
+            outcome: "re-adopted",
+            ownershipSource: "re-adopted",
+            ownerAgentId: agent.id,
+            ...counts,
+          };
+          records.push(record);
+          this.logBuiltinOwnershipAudit(record);
+          result.push(agent);
+          continue;
+        }
+
+        /*
+        FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+        REFUSE RATHER THAN DUPLICATE. Something already wears this exact display name and is NOT provably a
+        built-in, so it belongs to the operator. Creating a second same-named row is what made the saneca
+        set unreadable in every agent list and picker, and adopting it would have conscripted the operator's
+        agent into engine routing. Skip the role, record it, and keep `init()` alive — routing still reaches
+        a pool member, and the reason is now durable in two surfaces.
+        */
+        if (counts.sameNameRowCount > 0) {
+          const record: BuiltinOwnershipAuditRecord = {
+            mutationType: BUILTIN_OWNERSHIP_REPAIR_MUTATION_TYPE,
+            path: "workflow-role",
+            role,
+            outcome: "refused-operator-owned",
+            ...counts,
+          };
+          records.push(record);
+          this.logBuiltinOwnershipAudit(record);
+          continue;
+        }
+
+        agent = await this.createAgent({
+          name: definition.name,
+          roles: [definition.role],
+          title: definition.title,
+          builtinRole: definition.role,
+          metadata: { builtInWorkflowRole: true, workflowRole: definition.role },
+          /*
+          FNXC:WorkflowAgentRouting 2026-08-10-01:15:
+          Heartbeat OFF and auto-claim OFF is correct for these four: they are invoked BY the workflow engine
+          as stage principals and must not run autonomous loops or claim work on their own. This no longer
+          costs routability — `isWorkflowPrincipalEligible` treats built-in owners as routable structurally,
+          precisely so the heartbeat setting and the routing question stay separate concerns.
+          */
+          runtimeConfig: { enabled: false, autoClaimRelevantTasks: false },
+          instructionsText: definition.instructionsText,
+          soul: definition.soul,
+          bundleConfig: { ...BUILTIN_WORKFLOW_AGENT_BUNDLE_CONFIG, files: [...BUILTIN_WORKFLOW_AGENT_BUNDLE_CONFIG.files] },
+        }, executor);
+        claimed.add(agent.id);
+        const record: BuiltinOwnershipAuditRecord = {
+          mutationType: BUILTIN_PROVISIONED_MUTATION_TYPE,
+          path: "workflow-role",
+          role,
+          ownershipSource: "created",
+          agentId: agent.id,
+          ...counts,
+        };
+        records.push(record);
+        this.logBuiltinOwnershipAudit(record);
         result.push(agent);
       }
       return result;
     };
     if (!this.asyncLayer) {
       const agents = await provision();
+      // No audit store exists on this branch, so the log line above is the only record — still emitted.
       await Promise.all(agents.map((agent) => this.materializeBuiltinWorkflowRoleBundle(agent)));
       return agents;
     }
     /*
      * FNXC:WorkflowAgentRouting 2026-08-07-07:16:
-     * Startup and onboarding can run in separate engine processes. Serialize the
-     * read/repair/create sequence with a project-scoped advisory lock so both
-     * callers observe the first four durable built-ins instead of racing to add
-     * duplicate owners. User-created same-role agents are intentionally outside
-     * this provenance lock and remain valid pool members.
-     */
-    /*
-     * FNXC:WorkflowAgentRouting 2026-08-07-16:22:
      * The provisioning work MUST run on `tx`, not on the pool. The lock holder
      * previously called provision() with no executor, so its reads/writes asked
      * the pool for a SECOND connection while concurrent callers occupied the
@@ -2424,11 +2842,16 @@ export class AgentStore extends EventEmitter {
      * that self-deadlocks: the holder can never finish, the waiters can never take
      * the lock, and every later query — i.e. every DB-backed API route — queues
      * forever behind an exhausted pool. Keep the lock and the work on one connection.
+     *
+     * FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701): the same one-connection rule is why the
+     * audit rows are NOT written here. `provision(tx)` only appends to `records`; the emit happens after
+     * `transactionImmediate` has settled, in `emitBuiltinOwnershipAudit`.
      */
     const agents = await this.asyncLayer.transactionImmediate(async (tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${this.backendProjectId}), hashtext('builtin-workflow-role-provisioning'))`);
       return provision(tx);
     });
+    this.emitBuiltinOwnershipAudit(records);
     /*
     FNXC:WorkflowAgentIdentities 2026-08-08-06:11:
     Commit durable ownership before writing managed mirrors. A filesystem failure leaves a complete,
@@ -2447,18 +2870,113 @@ export class AgentStore extends EventEmitter {
   a fallback name, a null degraded result, and the init-side catch keep an operator's same-named
   agent untouched and the project runnable.
   */
+  /**
+   * FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+   * Outcomes are collected inside the advisory-xact transaction and emitted after it settles, for the same
+   * pool-exhaustion reason documented on `provisionBuiltinWorkflowRoleAgents`.
+   */
   async provisionBuiltinMemoryAgent(): Promise<Agent | null> {
+    const records: BuiltinOwnershipAuditRecord[] = [];
     const provision = async (executor?: QueryHandle): Promise<Agent | null> => {
       const existing = await this.listAgents({ includeEphemeral: true }, executor);
+      const counts = countSameNameAgents(existing, BUILTIN_MEMORY_AGENT_NAME);
+      /*
+      FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+      Ownership is read from the `agents.builtin_role` column with the `memory-keeper` token; the
+      `builtInMemoryAgent` jsonb flag (FN-9170) is kept in sync as a mirror for existing consumers and is
+      consulted only to repair a row that predates migration 0101. Demotion clears BOTH, so a loser can
+      never be re-adopted by one representation while the other says it is not a built-in.
+      */
       const owners = existing
-        .filter((agent) => agent.metadata?.[BUILTIN_MEMORY_AGENT_PROVENANCE_KEY] === true)
+        .filter((agent) => {
+          const columnRole = asBuiltinAgentRole(agent.builtinRole);
+          if (columnRole !== undefined) return columnRole === "memory-keeper";
+          return agent.metadata?.[BUILTIN_MEMORY_AGENT_PROVENANCE_KEY] === true;
+        })
         .sort(compareBuiltinWorkflowOwnerAge);
       let owner = owners[0];
       for (const loser of owners.slice(1)) {
         const { [BUILTIN_MEMORY_AGENT_PROVENANCE_KEY]: _builtInMemoryAgent, ...metadata } = loser.metadata ?? {};
-        await this.writeAgent({ ...loser, metadata, updatedAt: new Date().toISOString() }, executor);
+        await this.writeAgent({ ...loser, metadata, builtinRole: null, updatedAt: new Date().toISOString() }, executor);
+        const record: BuiltinOwnershipAuditRecord = {
+          mutationType: BUILTIN_OWNERSHIP_REPAIR_MUTATION_TYPE,
+          path: "memory-keeper",
+          role: "memory-keeper",
+          outcome: "demoted-duplicate",
+          ownerAgentId: owner?.id,
+          agentId: loser.id,
+          ...counts,
+        };
+        records.push(record);
+        this.logBuiltinOwnershipAudit(record);
+      }
+      if (owner && asBuiltinAgentRole(owner.builtinRole) !== "memory-keeper") {
+        // Mirror-only ownership (pre-0101) is repaired into the column and recorded as the heal it is.
+        owner = {
+          ...owner,
+          builtinRole: "memory-keeper",
+          metadata: { ...(owner.metadata ?? {}), [BUILTIN_MEMORY_AGENT_PROVENANCE_KEY]: true },
+          updatedAt: new Date().toISOString(),
+        };
+        await this.writeAgent(owner, executor);
+        const record: BuiltinOwnershipAuditRecord = {
+          mutationType: BUILTIN_OWNERSHIP_REPAIR_MUTATION_TYPE,
+          path: "memory-keeper",
+          role: "memory-keeper",
+          outcome: "re-adopted",
+          ownershipSource: "re-adopted",
+          ownerAgentId: owner.id,
+          ...counts,
+        };
+        records.push(record);
+        this.logBuiltinOwnershipAudit(record);
       }
       if (!owner) {
+        /*
+        FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+        Same three-way decision as the role path, scoped to Memory Keeper. FN-9170's collision handling
+        already refused rather than crashed, but it probed through `findAgentByName`, which EXCLUDES
+        ephemeral task workers — so an ephemeral row wearing the name was invisible to the guard, and the
+        counts written here are the first durable evidence of that shape. A provably-demoted Memory Keeper
+        (canonical name + title + managed bundle, no ownership claim, not ephemeral) is re-adopted in place
+        instead of duplicated under the fallback name.
+        */
+        const adoptable = existing
+          .filter((row) =>
+            !isEphemeralAgent(row)
+            && asBuiltinAgentRole(row.builtinRole) === undefined
+            && row.name === BUILTIN_MEMORY_AGENT_NAME
+            && row.title === BUILTIN_MEMORY_AGENT_DEFAULT.title
+            /*
+            FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+            Memory Keeper's managed bundle IS the workflow bundle (`BUILTIN_MEMORY_AGENT_DEFAULT.bundleConfig`
+            is `BUILTIN_WORKFLOW_AGENT_BUNDLE_CONFIG`), so the same canonical-or-partial proof applies.
+            `InstructionsBundleConfig.mode` is only "managed" | "external", so the partiality lives in the
+            `files` inventory, not in a mode token.
+            */
+            && isCanonicalOrPartialBuiltinWorkflowBundle(row.bundleConfig))
+          .sort(compareBuiltinWorkflowOwnerAge)[0];
+        if (adoptable) {
+          owner = {
+            ...adoptable,
+            builtinRole: "memory-keeper",
+            metadata: { ...(adoptable.metadata ?? {}), [BUILTIN_MEMORY_AGENT_PROVENANCE_KEY]: true },
+            updatedAt: new Date().toISOString(),
+          };
+          await this.writeAgent(owner, executor);
+          const record: BuiltinOwnershipAuditRecord = {
+            mutationType: BUILTIN_OWNERSHIP_REPAIR_MUTATION_TYPE,
+            path: "memory-keeper",
+            role: "memory-keeper",
+            outcome: "re-adopted",
+            ownershipSource: "re-adopted",
+            ownerAgentId: owner.id,
+            ...counts,
+          };
+          records.push(record);
+          this.logBuiltinOwnershipAudit(record);
+          return owner;
+        }
         /*
         FNXC:MemoryAgent 2026-08-11-10:17:
         Probe through the provisioning transaction executor. Opening a second pooled query while the
@@ -2468,6 +2986,14 @@ export class AgentStore extends EventEmitter {
         const name = canonicalTaken ? BUILTIN_MEMORY_AGENT_FALLBACK_NAME : BUILTIN_MEMORY_AGENT_NAME;
         if (canonicalTaken && (await this.findAgentByName(BUILTIN_MEMORY_AGENT_FALLBACK_NAME, executor)) !== null) {
           agentStoreLog.warn(`Built-in memory agent not provisioned: both "${BUILTIN_MEMORY_AGENT_NAME}" and "${BUILTIN_MEMORY_AGENT_FALLBACK_NAME}" are in use`);
+          const record: BuiltinOwnershipAuditRecord = {
+            mutationType: BUILTIN_OWNERSHIP_REPAIR_MUTATION_TYPE,
+            path: "memory-keeper",
+            role: "memory-keeper",
+            outcome: "refused-operator-owned",
+            ...counts,
+          };
+          records.push(record);
           return null;
         }
         try {
@@ -2475,6 +3001,8 @@ export class AgentStore extends EventEmitter {
             name,
             roles: [...BUILTIN_MEMORY_AGENT_DEFAULT.roles],
             title: BUILTIN_MEMORY_AGENT_DEFAULT.title,
+            // FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701): the column claim plus its mirror.
+            builtinRole: "memory-keeper",
             metadata: { [BUILTIN_MEMORY_AGENT_PROVENANCE_KEY]: true },
             /*
             FNXC:MemoryAgent 2026-08-16-02:31:
@@ -2490,10 +3018,28 @@ export class AgentStore extends EventEmitter {
         } catch (error) {
           if (error instanceof Error && error.message.includes("already exists")) {
             agentStoreLog.warn(`Built-in memory agent not provisioned because its candidate name was claimed during creation`);
+            const record: BuiltinOwnershipAuditRecord = {
+              mutationType: BUILTIN_OWNERSHIP_REPAIR_MUTATION_TYPE,
+              path: "memory-keeper",
+              role: "memory-keeper",
+              outcome: "refused-operator-owned",
+              ...counts,
+            };
+            records.push(record);
             return null;
           }
           throw error;
         }
+        const record: BuiltinOwnershipAuditRecord = {
+          mutationType: BUILTIN_PROVISIONED_MUTATION_TYPE,
+          path: "memory-keeper",
+          role: "memory-keeper",
+          ownershipSource: "created",
+          agentId: owner.id,
+          ...counts,
+        };
+        records.push(record);
+        this.logBuiltinOwnershipAudit(record);
         return owner;
       }
       const metadata = { ...(owner.metadata ?? {}), [BUILTIN_MEMORY_AGENT_PROVENANCE_KEY]: true };
@@ -2525,11 +3071,17 @@ export class AgentStore extends EventEmitter {
       await this.writeAgent(owner, executor);
       return owner;
     };
-    if (!this.asyncLayer) return provision();
-    return this.asyncLayer.transactionImmediate(async (tx) => {
+    if (!this.asyncLayer) {
+      const created = await provision();
+      this.emitBuiltinOwnershipAudit(records);
+      return created;
+    }
+    const settled = await this.asyncLayer.transactionImmediate(async (tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${this.backendProjectId}), hashtext('builtin-memory-agent-provisioning'))`);
       return provision(tx);
     });
+    this.emitBuiltinOwnershipAudit(records);
+    return settled;
   }
 
   /**
@@ -2620,6 +3172,41 @@ export class AgentStore extends EventEmitter {
    * @param agentId - The agent ID
    * @throws Error if agent not found
    */
+  /**
+   * FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+   * Measure what an agent row owns BEFORE it is deleted, so a destructive delete stops being a guess.
+   *
+   * `deleteAgent` cascades six `agent_*` child tables and leaves every non-FK reference dangling. That is
+   * invisible from the agent list, so an operator cleaning up a duplicate built-in set could not tell a
+   * inert extra row from the sole lease owner of live workflow work. Returns ids and counts only — never
+   * task titles, audit payloads, or error prose — and performs NO deletion.
+   *
+   * `soleBuiltinOwner` is the field the dashboard delete route refuses on: deleting the only owner of a
+   * role silently re-opens the provisioning decision, which is the exact regression this card removes.
+   */
+  async getAgentDeletionImpact(agentId: string): Promise<AgentDeletionImpact> {
+    const agent = await this.getAgent(agentId);
+    if (!agent) {
+      throw new Error(`Agent ${agentId} not found`);
+    }
+    const measured = this.asyncLayer
+      ? await selectAgentDeletionImpact(this.asyncLayer.db, agentId, this.workflowProjectId)
+      : {
+        cascadeOwnedCounts: {},
+        assignedTaskIds: [],
+        heldCheckoutTaskIds: [],
+        openContinuationIds: [],
+        leaseHeldContinuationIds: [],
+        danglingEventCounts: { runAuditEvents: 0, agentRatings: 0, agentActivityEvents: 0 },
+      };
+    const builtinRole = asBuiltinAgentRole(agent.builtinRole);
+    // Sole-owner is proven against the same column authority provisioning uses, not the jsonb mirror.
+    const siblings = builtinRole === undefined
+      ? []
+      : (await this.listAgents({ includeEphemeral: true })).filter((row) => asBuiltinAgentRole(row.builtinRole) === builtinRole && row.id !== agentId);
+    return { agentId, ...measured, builtinRole, soleBuiltinOwner: builtinRole !== undefined && siblings.length === 0 } as AgentDeletionImpact;
+  }
+
   async deleteAgent(agentId: string, options?: { force?: boolean; reassignTo?: string }): Promise<void> {
     await this.withLock(agentId, async () => {
       const agent = await this.getAgent(agentId);
@@ -3747,6 +4334,13 @@ export class AgentStore extends EventEmitter {
       createdAt: data.createdAt,
       updatedAt: data.updatedAt,
       lastHeartbeatAt: data.lastHeartbeatAt,
+      /*
+      FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+      Carried through so `listAgents` preserves the ownership column that `mergeAgentRow` read. Normalized
+      through the same narrowing point so a hand-edited jsonb value outside the closed vocabulary cannot
+      reach provisioning's decision.
+      */
+      builtinRole: asBuiltinAgentRole(data.builtinRole),
       metadata: data.metadata ?? {},
       title: data.title,
       icon: data.icon,

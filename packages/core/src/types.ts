@@ -1440,8 +1440,16 @@ export interface BlockedStateSnapshot {
 }
 
 /** Capabilities/roles an agent can have */
-import type { AgentCapability } from "./types/agents/agents.js";
-export type { AgentCapability };
+/*
+FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+`BuiltinAgentRole` is the closed vocabulary of the durable `agents.builtin_role` column (RUFU-701) and
+reaches the engine/dashboard through the stable barrel exactly like its sibling `AgentCapability`.
+It is re-exported HERE rather than declared in agents/workflow-role-agent-defaults.ts because that
+module already imports from this barrel — declaring it there and reading it from `Agent` would make
+`types` and `agents` import each other.
+*/
+import type { AgentCapability, BuiltinAgentRole } from "./types/agents/agents.js";
+export type { AgentCapability, BuiltinAgentRole };
 
 /** A configurable agent role prompt template. */
 export interface AgentPromptTemplate {

@@ -7,6 +7,16 @@ const heartbeatConfig = (enabled: boolean) => ({ enabled, autoClaimRelevantTasks
 const agent = (name: string, metadata: Record<string, unknown> = {}, runtimeConfig: Record<string, unknown> = { enabled: true }): Agent => ({ id: name.toLowerCase().replaceAll(/[^a-z]/g, ""), name, role: "custom", roles: ["custom"], state: "idle", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", metadata, runtimeConfig } as Agent);
 const memoryOwner = (enabled: boolean): Agent => ({
   ...agent(BUILTIN_MEMORY_AGENT_NAME, { [BUILTIN_MEMORY_AGENT_PROVENANCE_KEY]: true }, heartbeatConfig(enabled)),
+  /*
+  FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+  The fixture now states its ownership the way a converged post-migration row does: the
+  `agents.builtin_role` COLUMN carries the claim and the `builtInMemoryAgent` jsonb key above is only its
+  derived mirror. Before this card the metadata key WAS the authority, so the fixture omitted the column —
+  and provisioning correctly treated that as ownership that had to be repaired into the column, which is
+  the write these convergence tests assert never happens. The intent was always "a converged Memory
+  Keeper"; the column is how that intent is now expressed.
+  */
+  builtinRole: "memory-keeper",
   title: BUILTIN_MEMORY_AGENT_DEFAULT.title,
   instructionsText: BUILTIN_MEMORY_AGENT_DEFAULT.instructionsText,
   soul: BUILTIN_MEMORY_AGENT_DEFAULT.soul,

@@ -494,6 +494,42 @@ export type RunAuditMutationType =
   `source` (fixed enum `flag` | `env`), and `outcome: "waived"`.
   */
   | "engine:database-claim-waived"
+  /*
+  FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+  One row each time built-in role provisioning CREATES a new row to own a role. The row exists because
+  the creation was previously invisible: saneca accumulated ~80 agents named across the five built-in roles
+  in ~15 same-name batches over four days (measured 2026-10-16) and a run-audit query over that window for
+  agent creation returned NOTHING, and no engine log line mentioned it — so the board and the audit store
+  both read healthy for eight weeks while a project grew a second and third and fourteenth copy of each
+  built-in identity. Metadata is ids/counts/fixed enums only: `path` (`workflow-role` | `memory-keeper`),
+  `role`, `agentId`, `ownershipSource` (`created`), and the three same-name counts `sameNameRowCount`,
+  `sameNameNonEphemeralCount`, `sameNameWithoutOwnershipCount` — the counts are what distinguish a first
+  provisioning on a fresh project from a duplicate set appearing. Display names, error prose, and metadata
+  JSON never enter the row. Emitted through the FN-9177 bounded core seam AFTER the provisioning advisory-xact
+  transaction has settled: `recordRunAuditEvent(layer, …)` opens its own second pooled connection, which is
+  the exhaustion FN-8764 removed, while writing INTO that transaction would let a refused audit insert roll
+  back the ownership writes. Consequence accepted on the record: the row is not atomic with the create.
+  Deliberately OUTSIDE the curated delivery-pipeline catalogue — `docs/run-audit.md` carries it as prose, the
+  same exclusion `memory:stash-read-refused` and `runtime:heap-ceiling` carry, because the curated table is
+  typed against the engine's `DatabaseMutationType` and a core-emitted diagnostic cannot be declared there.
+  */
+  | "agent:builtin-provisioned"
+  /*
+  FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+  One row for every built-in ownership decision that was NOT a plain create: a demoted same-named row
+  re-adopted as the owner, a role whose same-named row belongs to the operator and was therefore refused,
+  a duplicate provenance owner demoted, or a whole provisioning path that degraded. This is the half that
+  makes "where did these 80 agents come from?" answerable, because the incident's mechanism was the store's
+  OWN demotion step deleting the two metadata keys that the next init used to decide ownership — a one-way
+  strip that left the demoted row permanently unfindable and made the following init create a fresh set.
+  Metadata is ids/counts/fixed enums only: `path`, `role`, `outcome` (`re-adopted` | `refused-operator-owned`
+  | `demoted-duplicate` | `provisioning-refused`), and as applicable `ownerAgentId`, `agentId`,
+  `ownershipSource: "re-adopted"`, and the three same-name counts. `outcome: "re-adopted"` proves the heal
+  happened without creating a row; `refused-operator-owned` proves an operator's own agent was neither
+  adopted nor duplicated. Bounded seam, emitted after the locking transaction, curated-catalogue exclusion,
+  and the non-atomicity trade-off are exactly as documented on `agent:builtin-provisioned` above.
+  */
+  | "agent:builtin-ownership-repair"
   | (string & {});
 
 /** Input for recording a run-audit event. */

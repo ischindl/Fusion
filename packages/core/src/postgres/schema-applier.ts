@@ -165,7 +165,12 @@ not "highest upstream number", and a number naming two migrations remains the on
  * database this binary just migrated as newer and log the warn-only stale-binary warning. The two
  * ceiling-equality assertions (postgres/schema-applier.test.ts, artifact-retraction.test.ts) move with it in
  * this same change; rufu-585-list-page-plan.test.ts asserts a floor instead (RUFU-850). */
-export const SCHEMA_BASELINE_VERSION = "0100";
+export const SCHEMA_BASELINE_VERSION = "0101";
+/* FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701): the ceiling follows the highest bundled file
+ * again (0101, the `agents.builtin_role` ownership column plus its partial unique index). Slot 0101 was
+ * free: `main`'s head was 0100 (RUFU-1222) when this was authored, and slot numbers are never reused.
+ * Both ceiling-equality assertions move with it in this same change (postgres/schema-applier.test.ts,
+ * artifact-retraction.test.ts); rufu-585-list-page-plan.test.ts asserts a floor, so it needed no edit. */
 /** FNXC:SymbolLock 2026-07-20-10:00: upgrades need durable task declarations before admission resolves symbols. */
 export const TASK_DECLARED_SYMBOLS_VERSION = "0028";
 const INITIAL_SCHEMA_VERSION = "0000";
@@ -500,6 +505,20 @@ runs (`migration-wiring-integrity.test.ts`). Additive and pre-migration-safe: ex
 unattributed and are classified by the same proofs as before — nothing is invalidated by this DDL.
 */
 export const REVIEWER_RUN_ATTRIBUTION_VERSION = "0100";
+
+/*
+FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+Built-in role ownership moves from two droppable jsonb keys onto a real `agents.builtin_role` column with a
+partial unique index enforcing ONE owner per (project, role). The keys were read by
+`provisionBuiltinWorkflowRoleAgents` to decide ownership and DELETED by its own loser-demoting step, so a
+project that lost them wholesale provisioned a second complete built-in set under display names it already
+held — saneca measured ~80 rows in ~15 batches with zero audit rows naming a create. Explicit registration:
+an unwired `.sql` in `migrations/` silently never runs (`migration-wiring-integrity.test.ts`). Additive and
+re-run safe: the file adds the column, backfills it from the jsonb mirror, COLLAPSES to one owner per
+(project, role) before the index is built — so already-duplicated data heals instead of failing the index
+build and making the project unbootable — then creates the index.
+*/
+export const AGENT_BUILTIN_OWNERSHIP_VERSION = "0101";
 
 export const FILE_SCOPE_LEASE_RELEASE_VERSION = "0089";
 
@@ -855,6 +874,8 @@ const TASKS_LIST_READ_INDEX_MIGRATION_PATH = join(MIGRATIONS_DIR, "0098_rufu_585
 const PLAN_REVIEW_REPLAN_COUNT_DROP_MIGRATION_PATH = join(MIGRATIONS_DIR, "0099_rufu_850_drop_plan_review_replan_count.sql");
 /* FNXC:WorkItemClaimLease 2026-11-26-10:45 (RUFU-1222): explicit registration; see REVIEWER_RUN_ATTRIBUTION_VERSION. */
 const REVIEWER_RUN_ATTRIBUTION_MIGRATION_PATH = join(MIGRATIONS_DIR, "0100_rufu_1222_reviewer_run_attribution.sql");
+/* FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701): explicit registration; see AGENT_BUILTIN_OWNERSHIP_VERSION. */
+const AGENT_BUILTIN_OWNERSHIP_MIGRATION_PATH = join(MIGRATIONS_DIR, "0101_rufu_701_agent_builtin_ownership.sql");
 
 /**
  * Ensure the migration bookkeeping table exists. Lives in the public schema so
@@ -1024,6 +1045,7 @@ export async function applySchemaBaseline(
     const tasksListReadIndexAlreadyApplied = applied.includes(TASKS_LIST_READ_INDEX_VERSION);
     const replanCapColumnDropAlreadyApplied = applied.includes(PLAN_REVIEW_REPLAN_COUNT_DROP_VERSION);
     const reviewerRunAttributionAlreadyApplied = applied.includes(REVIEWER_RUN_ATTRIBUTION_VERSION);
+    const agentBuiltinOwnershipAlreadyApplied = applied.includes(AGENT_BUILTIN_OWNERSHIP_VERSION);
     assertBinaryNotOlderThanDatabase(applied);
     let schemaChanged = false;
 
@@ -2601,6 +2623,38 @@ export async function applySchemaBaseline(
       const migrationSql = await readFile(REVIEWER_RUN_ATTRIBUTION_MIGRATION_PATH, "utf8");
       await tx.execute(sql.raw(migrationSql));
       await tx.execute(sql`INSERT INTO public.${sql.identifier(MIGRATION_BOOKKEEPING_TABLE)} (version) VALUES (${REVIEWER_RUN_ATTRIBUTION_VERSION}) ON CONFLICT (version) DO NOTHING`);
+      schemaChanged = true;
+    }
+
+    /*
+    FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
+    The probe covers BOTH halves of this file's DDL — the `builtin_role` column AND the partial unique index
+    — because a marker written over a half-applied shape would silence the re-apply and leave the project
+    with a column no index protects, which is the exact invariant this migration exists to install. A crash
+    between the ALTER and the CREATE INDEX is therefore self-healing on the next boot. The relation-absent
+    branch matches the 0099/0100 neighbours: a database with no `project.agents` answers "nothing to drift"
+    rather than handing `ALTER TABLE` a 42P01 inside the baseline apply, which would be a project that cannot
+    boot. Re-applying over already-collapsed rows is a no-op: every statement in the file is guarded.
+    */
+    const agentBuiltinOwnershipExists = ((await tx.execute(sql`
+      SELECT (
+        to_regclass('project.agents') IS NULL
+        OR (
+          EXISTS (
+            SELECT 1 FROM information_schema.columns
+             WHERE table_schema = 'project' AND table_name = 'agents' AND column_name = 'builtin_role'
+          )
+          AND EXISTS (
+            SELECT 1 FROM pg_indexes
+             WHERE schemaname = 'project' AND tablename = 'agents' AND indexname = 'uq_agents_project_builtin_role'
+          )
+        )
+      ) AS present
+    `)) as unknown as Array<{ present: boolean }>)[0]?.present === true;
+    if (!agentBuiltinOwnershipAlreadyApplied || !agentBuiltinOwnershipExists) {
+      const migrationSql = await readFile(AGENT_BUILTIN_OWNERSHIP_MIGRATION_PATH, "utf8");
+      await tx.execute(sql.raw(migrationSql));
+      await tx.execute(sql`INSERT INTO public.${sql.identifier(MIGRATION_BOOKKEEPING_TABLE)} (version) VALUES (${AGENT_BUILTIN_OWNERSHIP_VERSION}) ON CONFLICT (version) DO NOTHING`);
       schemaChanged = true;
     }
     return { applied: schemaChanged, pluginHooksRun: pluginHooks.length };

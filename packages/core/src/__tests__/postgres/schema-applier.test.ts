@@ -153,6 +153,7 @@ import {
      plan_review_replan_count column, so it joins the applied-marker tail. */
   PLAN_REVIEW_REPLAN_COUNT_DROP_VERSION,
   REVIEWER_RUN_ATTRIBUTION_VERSION,
+  AGENT_BUILTIN_OWNERSHIP_VERSION,
 } from "../../postgres/schema-applier.js";
 import { ProjectPartitionRekeyError, rekeyFallbackProjectPartition } from "../../postgres/migration-stamping.js";
 import type { PluginSchemaInitHook } from "../../postgres/plugin-schema-hook.js";
@@ -293,8 +294,12 @@ describe("schema-applier: immutable migration identities", () => {
     the whole file skips and the drift rides to `main`. Lint, typecheck and the DB-free
     `migration-wiring-integrity.test.ts` scan all stay green because that scan compares the constant to the
     highest bundled FILE, never to this literal, so only an EXECUTED pg run can see this line.
+
+    FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701): bumped to 0101 with the ceiling — the
+    `agents.builtin_role` ownership column and its partial unique index. Nothing above changes; this is
+    the one line the ceiling bump edits in this file.
     */
-    expect(SCHEMA_BASELINE_VERSION).toBe("0100");
+    expect(SCHEMA_BASELINE_VERSION).toBe("0101");
 
       /*
       FNXC:MigrationRestack 2026-10-12-18:24: readiness keeps upstream's 0087 and the receipts keep 0086, so
@@ -2576,6 +2581,10 @@ FILE_SCOPE_LEASE_RELEASE_VERSION,
          0098 is a count assertion about a schema this binary no longer installs. */
       PLAN_REVIEW_REPLAN_COUNT_DROP_VERSION,
       REVIEWER_RUN_ATTRIBUTION_VERSION,
+      /* FNXC:BuiltinAgentOwnership 2026-12-03-06:05 (RUFU-701): 0101 (`agents.builtin_role` + its partial
+         unique index) grows the ledger tail. Appended to all three expected-version lists in this file, so
+         each of them states the count of a schema this binary actually installs. */
+      AGENT_BUILTIN_OWNERSHIP_VERSION,
       /*
       FNXC:MigrationProbeAbsentRelation 2026-11-25-11:05 (RUFU-1015): RUFU-551's branch expected 0097 to be
       deliberately ABSENT from this ledger, because on its base `seedVersion0000Automation` hand-built a
@@ -3047,6 +3056,7 @@ FILE_SCOPE_LEASE_RELEASE_VERSION,
          0098 is a count assertion about a schema this binary no longer installs. */
       PLAN_REVIEW_REPLAN_COUNT_DROP_VERSION,
       REVIEWER_RUN_ATTRIBUTION_VERSION,
+      AGENT_BUILTIN_OWNERSHIP_VERSION,
       /* keep the non-numeric repair identity last: ORDER BY version is TEXT */
       MIXED_0065_REPAIR_VERSION,
     ]);
@@ -3208,6 +3218,7 @@ FILE_SCOPE_LEASE_RELEASE_VERSION,
          0098 is a count assertion about a schema this binary no longer installs. */
       PLAN_REVIEW_REPLAN_COUNT_DROP_VERSION,
       REVIEWER_RUN_ATTRIBUTION_VERSION,
+      AGENT_BUILTIN_OWNERSHIP_VERSION,
       /* keep the non-numeric repair identity last: ORDER BY version is TEXT */
       MIXED_0065_REPAIR_VERSION,
     ]);

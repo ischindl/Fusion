@@ -3632,3 +3632,81 @@ WHERE mutation_type = 'task:post-merge-gate-unreported'
 GROUP BY 1, 2, 3
 ORDER BY 4 DESC;
 ```
+
+### The built-in role that was provisioned, healed, or refused (RUFU-701)
+
+Built-in workflow-role provisioning was, until this section existed, a **write path with no evidence at all**.
+`AgentStore.provisionBuiltinWorkflowRoleAgents` decided who owns each role from two `metadata` jsonb keys, and
+its own loser-demoting step deleted those two keys. Once a project lost them wholesale the next `init()`
+counted zero owners and created a fresh agent per role under display names the project already held — and the
+init after that repeated it. Measured on one project: **80 rows across the five built-in names, roughly 75 of
+them carrying neither key, created in 14 batches of exactly five between 2026-10-03T15:26Z and
+2026-10-06T13:12Z.** A run-audit query over that window for agent creation returned nothing, and no log line
+mentioned it, so the board read healthy for eight weeks. The absence was the finding; this section is the
+record that replaced the absence.
+
+Two events carry the provisioning decision, both emitted by `AgentStore` under the synthetic agent id
+`builtin-provisioning` (never `"system"`, which authenticates real mutations elsewhere, and never an agent id
+that could belong to a real agent):
+
+`agent:builtin-provisioned` — provisioning created a **new row** to own a role. This is the only event that
+means "a new agent object exists", so the duplicate-set question is answered by its count alone. It is written
+only after the `nothing shares this display name` branch proved `sameNameRowCount == 0`.
+
+`agent:builtin-ownership-repair` — every ownership decision that was not a plain create: `re-adopted` (a
+provably-demoted built-in regained its role claim with no new row), `refused-operator-owned` (something else
+wears that exact display name, so the role was left unowned rather than duplicated), `demoted-duplicate` (this
+row lost a role it previously owned), and `provisioning-refused` (provisioning declined and said why). The
+event covers several decisions on purpose: **the absence of `agent:builtin-provisioned` for a role that still
+has exactly one owner is the proof that the heal happened without creating an agent**, and that proof is only
+readable if the heal itself is recorded.
+
+Both rows carry ids, counts, and fixed enums only — `path` (`workflow-role` | `memory-keeper`), `role`,
+`outcome`, `ownershipSource`, `agentId`, `ownerAgentId`, and the three same-name measurements
+`sameNameRowCount` / `sameNameNonEphemeralCount` / `sameNameWithoutOwnershipCount`. No display names, no
+`metadata` payloads, no error prose. The counts are written for refusals too — that is the point — while the
+pre-existing collision helpers used `findAgentByName`, which **excludes ephemeral task workers**, so an
+ephemeral row wearing the name was invisible to the guard and unreportable. The three counts are the first
+durable evidence of that shape, and the non-obvious field is
+`sameNameWithoutOwnershipCount`: it is what distinguishes "the ownership was lost" from "this name was never
+the engine's to begin with".
+
+**Two placement facts, both of which break something if moved.** The rows are emitted **after** the
+`transactionImmediate` that holds `pg_advisory_xact_lock(...)` has settled, never inside it. Provisioning runs
+on the lock-holding connection (FN-8764); `recordRunAuditEvent(layer, …)` opens its **own**
+`transactionImmediate` on a second pooled connection, so emitting inside the lock reproduces the exact pool
+exhaustion that fix removed (`DEFAULT_POOL_MAX = 3`: the lock holder can never finish and every DB-backed route
+queues forever behind it). The alternative inside-the-transaction writer,
+`recordRunAuditEventWithinTransaction(tx, …)`, is the other wrong answer — a refused audit insert would roll
+back the provisioning writes, making telemetry a lifecycle dependency in the opposite direction. Outcomes are
+therefore **collected** in the transaction and emitted after it, which accepts a real trade-off: the row is not
+atomic with the create, and a process dying in between loses it. That is the cheaper failure, because the
+defect being removed is that the event was unanswerable at all, not that it was occasionally missing. Emission
+uses the FN-9177 bounded core seam, so an absent, throwing, rejecting, or hanging sink cannot change a
+provisioning outcome — measured before that discipline existed, reading `backendProjectId` from the emit path
+turned an unbound test store into a thrown error out of provisioning, which is precisely the class the seam
+forbids.
+
+Like the RUFU-898 sweep-failure family, RUFU-462's boot heap ceiling, and RUFU-279's `memory:*` trio, both
+events are deliberately **outside** the curated delivery-pipeline catalogue: provisioning is store startup, not
+a delivery-pipeline step a human clicks through, and a catalogue row would imply it is. `run-audit-catalogue.test.ts`
+locks that catalogue table-for-table against this document, so **a table row added here for either event breaks
+the engine gate** — this is prose on purpose, and
+`packages/core/src/agents/__tests__/builtin-role-audit-catalogue-exclusion.test.ts` pins the exclusion, the
+exported literals, and the prose-only documentation together.
+
+```sql
+-- Was this project's built-in set created, healed, or refused — and how many times?
+SELECT mutation_type, metadata->>'path', metadata->>'role', metadata->>'outcome',
+       metadata->>'ownershipSource', metadata->>'sameNameRowCount', count(*)
+FROM run_audit_events
+WHERE mutation_type IN ('agent:builtin-provisioned', 'agent:builtin-ownership-repair')
+GROUP BY 1, 2, 3, 4, 5, 6
+ORDER BY 7 DESC;
+
+-- The bug class as one number: roles that gained a NEW row more than once.
+SELECT metadata->>'role', count(*) AS created
+FROM run_audit_events
+WHERE mutation_type = 'agent:builtin-provisioned'
+GROUP BY 1 HAVING count(*) > 1;
+```
