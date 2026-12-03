@@ -27,7 +27,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import fg from "fast-glob";
 
-import { discoverWorkspacePackages, emptyScanDigest, readPluginBuildCache } from "./build-workspace.mjs";
+import { discoverWorkspacePackages, emptyScanDigest, isBuildResponsiblePackage, readPluginBuildCache } from "./build-workspace.mjs";
 import {
   buildVerificationTargets,
   formatVerificationLines,
@@ -46,6 +46,8 @@ Usage:
 Options:
   --package <name>      Verify this package (repeatable). Selects exact workspace package names.
   --scope <glob>        Verify every package whose directory matches the glob (e.g. 'packages/*').
+                        A single glob: a second --scope REPLACES the first rather than adding to
+                        it, so verify several exact packages with repeated --package instead.
   --marker <string>     Require this string in each selected package's artifact files (repeatable).
                         Always checked for every selected package whose artifact exists, whatever
                         the last build decided and whether or not a freshness baseline exists.
@@ -67,8 +69,11 @@ Checks (classes, reported apart because the remedies differ):
                   refusal — but marker and artifact-truth still run and still fail the command.
 
 Exit codes: 0 = every check that ran was satisfied, 1 = a violation was found (or, under --strict,
-something could not be verified), 2 = the invocation itself is unusable. 2 is deliberately distinct
-so a typo in --package never reads as a stale artifact.
+something could not be verified), 2 = the invocation itself is unusable: a flag error, a --package name
+no workspace package holds, or a selection that resolved to ZERO packages (a glob that matched nothing,
+or one whose every match owns no root-build artifact). 2 is deliberately distinct from 1 so a typo and
+an empty selection never read as a stale artifact: exit 1 says "rebuild these bytes", exit 2 says "you
+asked me to check nothing".
 
 Examples:
   node scripts/verify-build-output.mjs --package @runfusion/fusion --marker PULL_REQUEST_READINESS_VERSION
@@ -144,8 +149,23 @@ function parseArgs(argv) {
  *
  * `--package` wins when present (exact names, and an unknown name is a usage error rather than a
  * silent empty plan — a deploy that verifies zero packages and exits 0 is the failure this tool
- * exists to prevent). Otherwise `--scope` filters by directory, and the default is every package a
- * root build would consider.
+ * exists to prevent). Otherwise `--scope` filters by directory and the default is every package a
+ * root build would consider, and BOTH of those paths apply `isBuildResponsiblePackage`.
+ *
+ * ```
+ * FNXC:BuildArtifactTrust 2026-11-24-11:21 (RUFU-1174):
+ * The measured defect: `--scope 'packages/*'` over a healthy tree reported `artifact-truth`/
+ * `missing-output` for all seven packages a root build takes no responsibility for - the six
+ * `packages/*` manifests with no `build` script (`runfusion.ai`, `@fusion/droid-cli`, `@fusion/i18n`,
+ * `@fusion/mobile`, `@fusion/pi-claude-cli`, `@fusion/pi-llama-cpp`) plus `@fusion/desktop`, which HAS
+ * a build script and is excluded from the root build, so a `hasBuild` filter alone cannot drop it.
+ * The scope branch filtered nothing and the default branch filtered only `hasBuild`; the predicate that
+ * `planWorkspaceBuild` decides with is now the same one used here, so `--scope`/default selection equals
+ * the build's planned+skipped set by construction. `--package` deliberately keeps exact-match: a name
+ * an operator typed is honored and refused on the artifact's own evidence, never dropped by a filter -
+ * silence about an explicitly requested package is the same class of false green as the zero-package
+ * pass this command exists to refuse.
+ * ```
  */
 function selectPackages(allPackages, { packages, scope, rootDir }) {
   if (packages.length > 0) {
@@ -158,9 +178,10 @@ function selectPackages(allPackages, { packages, scope, rootDir }) {
   }
   if (scope) {
     const matched = new Set(fg.globSync(scope, { cwd: rootDir, onlyDirectories: true, dot: false }).map((dir) => path.normalize(dir).replaceAll(path.sep, "/")));
-    return { selected: allPackages.filter((pkg) => matched.has(pkg.dir)) };
+    const inScope = allPackages.filter((pkg) => matched.has(pkg.dir));
+    return { selected: inScope.filter(isBuildResponsiblePackage), scopeMatched: inScope.length };
   }
-  return { selected: allPackages.filter((pkg) => pkg.hasBuild !== false) };
+  return { selected: allPackages.filter(isBuildResponsiblePackage) };
 }
 
 export function main(argv = process.argv.slice(2), { stdout = process.stdout, stderr = process.stderr } = {}) {
@@ -183,7 +204,7 @@ export function main(argv = process.argv.slice(2), { stdout = process.stdout, st
     stderr.write(`verify-build-output: error: cannot read the workspace: ${error instanceof Error ? error.message : String(error)}\n`);
     return 2;
   }
-  const { selected, error } = selectPackages(allPackages, { packages: options.packages, scope: options.scope, rootDir });
+  const { selected, error, scopeMatched } = selectPackages(allPackages, { packages: options.packages, scope: options.scope, rootDir });
   if (error) {
     stderr.write(`verify-build-output: error: ${error}\n`);
     stderr.write("verify-build-output: help: check the name against `pnpm -r list --depth -1`\n");
@@ -193,11 +214,32 @@ export function main(argv = process.argv.slice(2), { stdout = process.stdout, st
   const manifest = readBuildManifest({ rootDir });
   const cache = readPluginBuildCache(rootDir);
   const { targets, baselineMsByPackage } = buildVerificationTargets({ packages: selected, manifest, cache });
+  const selectedPackages = targets.map((target) => target.name).sort();
   if (targets.length === 0) {
     // Zero selected packages is not a pass. Say the zero and refuse, so an empty selection can
     // never read as "everything verified" to a deploy script.
+    /*
+    FNXC:BuildArtifactTrust 2026-11-24-11:32 (RUFU-1174):
+    "Nothing was verified" is a claim about the INVOCATION, not about an artifact, so it may not share an
+    exit code with a violation: a caller branching on the number has to tell "rebuild these bytes" (exit
+    1) apart from "you asked me to check nothing" (exit 2). This branch returned 1 - measured on
+    2026-11-24 - while `--help`, `docs/testing.md`, `AGENTS.md` and
+    `docs/solutions/build-errors/workspace-build-skip-cache-certs-stale-dist-as-current.md` all promised
+    2, and no test reached it because every `verifyMain` call passed `--package`. The operator's decision
+    on the contradiction was explicit: the code moves, the documents do not bend to the bug.
+    */
     stderr.write("verify-build-output: error: no package selected, so nothing was verified\n");
-    return 1;
+    /*
+    FNXC:BuildArtifactTrust 2026-11-24-11:21 (RUFU-1174):
+    When a glob DID match packages and the responsibility filter removed them all, "no package
+    selected" alone is misreadable as "your glob matched nothing", which sends the operator to the glob
+    instead of to the filter. Name both numbers so the refusal describes the measurement that produced it.
+    */
+    if (scopeMatched !== undefined && scopeMatched > 0 && selected.length === 0) {
+      stderr.write(`verify-build-output: note: the --scope glob matched ${scopeMatched} package(s) and all ${scopeMatched} were filtered out as not owning a root-build artifact (no build script, or listed in ROOT_BUILD_EXCLUDED_PACKAGES)\n`);
+    }
+    stderr.write("verify-build-output: help: node scripts/verify-build-output.mjs --help\n");
+    return 2;
   }
 
   // `--since` relaxes only freshness, and only where it was asked for: named packages, or the whole
@@ -231,18 +273,42 @@ export function main(argv = process.argv.slice(2), { stdout = process.stdout, st
 
   const ok = result.ok && (!options.strict || result.unverified.length === 0);
   if (options.json) {
-    stdout.write(`${JSON.stringify({ ok, checkedPackages: result.checkedPackages, checkedFiles: result.checkedFiles, scannedFiles: result.scannedFiles, failures: result.failures, warnings: result.warnings, unverified: result.unverified }, null, 2)}\n`);
+    stdout.write(`${JSON.stringify({ ok, checkedPackages: result.checkedPackages, selectedPackages, checkedFiles: result.checkedFiles, scannedFiles: result.scannedFiles, failures: result.failures, warnings: result.warnings, unverified: result.unverified }, null, 2)}\n`);
   } else {
     for (const line of lines) {
       if (line.includes(": VIOLATION ")) stderr.write(`${line}\n`);
       else stdout.write(`${line}\n`);
     }
+    /*
+    FNXC:BuildArtifactTrust 2026-11-24-11:21 (RUFU-1174):
+    The selection is printed on its own line rather than folded into the counts line because a default
+    run spans the whole workspace (31 packages here): `packages=31` is unauditable, while the names are
+    what a deploy cross-checks against the set its build was responsible for.
+    */
+    stdout.write(`verify-build-output: selected (${selectedPackages.length}): ${selectedPackages.join(", ")}\n`);
     stdout.write(
       `verify-build-output: packages=${result.checkedPackages} outputs=${result.checkedFiles} scanned=${result.scannedFiles} violations=${result.failures.length} warnings=${result.warnings.length} unverified=${result.unverified.length}\n`,
     );
+    /*
+    FNXC:BuildArtifactTrust 2026-12-03-01:05 (RUFU-1174):
+    An `ok` line may not be a bare pass while a marker record in `unverified` names a package. The plain
+    (non-`--strict`) exit for an incomplete marker scan is 0 - measured on 2026-12-03, not assumed: the run
+    prints `UNVERIFIED [marker] ... marker-coverage-incomplete`, prints `ok`, and returns 0 - because that
+    is exactly what the documented contract says plain mode tolerates (`0` passed with `unverified > 0`
+    allowed, `1` a violation or anything unverified under `--strict`), and AC5's D1 decision keeps the
+    documented freshness-`unverified` behavior unchanged rather than inventing a third code. What plain mode
+    may NOT do is print an unqualified pass: a verdict that omits the gap is the same false-green family
+    this card removed at the size cap, so the line names the packages whose marker coverage is incomplete
+    and says the scan was not proven clean. The exit code and the printed verdict then describe one
+    measurement; `--strict` remains the caller's way to refuse it.
+    */
+    const markerGapPackages = [...new Set(result.unverified.filter((entry) => entry.class === "marker").map((entry) => entry.package))].sort();
+    const markerGapClause = markerGapPackages.length > 0
+      ? `; marker coverage INCOMPLETE for ${markerGapPackages.join(", ")} - not a proven-clean scan`
+      : "";
     stdout.write(
       ok
-        ? `verify-build-output: ok (freshness baseline known for ${Object.keys(baselineMsByPackage).length} of ${result.checkedPackages} packages)\n`
+        ? `verify-build-output: ok (freshness baseline known for ${Object.keys(baselineMsByPackage).length} of ${result.checkedPackages} packages${markerGapClause})\n`
         : result.failures.length > 0
           ? `verify-build-output: FAILED (${result.failures.length} violation(s))\n`
           : `verify-build-output: FAILED (--strict: ${result.unverified.length} check(s) could not be verified)\n`,

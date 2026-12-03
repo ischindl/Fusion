@@ -22,6 +22,7 @@ import {
   buildArtifactBootstrapStep,
   buildStaticCheckStep,
   buildDistAssetContractStep,
+  buildArtifactTruthStep,
   buildVerifyPlan,
   batchVerifySteps,
   runStep,
@@ -294,6 +295,64 @@ test("the built-artifact migration-asset check is NOT a canonical pretest valida
   assert.ok(!PRETEST_STATIC_CHECK_SCRIPTS.includes("scripts/check-dist-migration-assets.mjs"));
 });
 
+/*
+FNXC:BuildArtifactTrust 2026-11-24-12:43 (RUFU-1174):
+The artifact guard had NO non-test caller when RUFU-565 was merged, and that absence is why two of its
+contract defects (a selection over seven artifact-less packages, and an exit code that contradicted its own
+`--help`) reached `main` unnoticed: nothing ever ran it. These pins hold the caller's shape - it names the
+packages this plan built (never a glob), it is not `--strict` (these builds write no `last-build.json`, so a
+strict run would refuse a healthy tree over an absent record), it is absent rather than empty (the command
+refuses an empty selection with exit 2 by design), and it sits after the builds and before boot-smoke for
+the same reason the migration-asset step above does.
+*/
+test("buildArtifactTruthStep: the artifact guard runs over exactly the packages this plan built", () => {
+  const step = buildArtifactTruthStep("/repo/scripts/verify-build-output.mjs", ["@fusion/engine", "@runfusion/fusion"], NODE);
+  assert.equal(step.command, NODE);
+  assert.deepEqual(step.args, ["/repo/scripts/verify-build-output.mjs", "--package", "@fusion/engine", "--package", "@runfusion/fusion"]);
+  assert.ok(!step.args.includes("--strict"), "not --strict: a per-package build writes no build record, and an absent record is not a refusal");
+  assert.ok(!step.args.includes("--scope"), "no glob: the step names what the plan built, so its verdict is about those bytes");
+  assert.equal(step.kind, "build-output");
+  assert.equal(step.id, "build-output");
+});
+
+test("buildVerifyPlan: the artifact guard sits after every build and before boot-smoke, and never over an empty set", () => {
+  const packageMeta = new Map([
+    ["@fusion/engine", { hasTypecheck: true, hasBuild: true }],
+    ["@runfusion/fusion", { hasTypecheck: true, hasBuild: true }],
+  ]);
+  const plan = buildVerifyPlan({
+    packages: ["@fusion/engine"],
+    packageMeta,
+    staticCheckScripts: [],
+    bootSmokeScriptPath: SMOKE,
+    nodeBin: NODE,
+    verifyBuildOutputScriptPath: "/repo/scripts/verify-build-output.mjs",
+  });
+  const step = stepByKind(plan, "build-output")[0];
+  assert.ok(step, "the plan has exactly one artifact-truth step");
+  const ids = stepIds(plan);
+  assert.ok(ids.indexOf("build-output") > ids.lastIndexOf("build:"), "it runs after the builds whose output it checks");
+  assert.ok(ids.indexOf("build-output") < ids.indexOf("boot-smoke"), "and before the boot that would load those bytes");
+  assert.deepEqual(step.args.slice(1), ["--package", "@fusion/engine", "--package", "@runfusion/fusion"], "it names every package the plan built, including the boot prerequisite");
+});
+
+test("buildVerifyPlan: nothing built means no artifact-truth step, not an empty selection", () => {  /*
+   * The guard refuses an empty selection with exit 2 on purpose. A plan that handed it zero packages
+   * would therefore fail `verify:fast` over a question it never asked, so the step is absent instead.
+   */
+  const plan = buildVerifyPlan({
+    packages: ["@fusion/engine"],
+    packageMeta: new Map([
+      ["@fusion/engine", { hasTypecheck: true, hasBuild: false }],
+      ["@runfusion/fusion", { hasTypecheck: false, hasTsconfig: true, hasBuild: false }],
+    ]),
+    staticCheckScripts: [],
+    bootSmokeScriptPath: SMOKE,
+    nodeBin: NODE,
+  });
+  assert.deepEqual(stepIds(plan), ["bootstrap-artifacts", "typecheck:@fusion/engine", "dist-migration-assets", "boot-smoke"]);
+});
+
 // ---------------------------------------------------------------------------
 // buildVerifyPlan
 // ---------------------------------------------------------------------------
@@ -306,6 +365,7 @@ test("buildVerifyPlan: defaults to every canonical pretest validator before esta
     "bootstrap-artifacts",
     "build:@runfusion/fusion",
     "dist-migration-assets",
+    "build-output",
     "boot-smoke",
   ]);
 
@@ -352,7 +412,7 @@ test("documented pretest validator guard rejects missing, stale, reordered, and 
 
 test("buildVerifyPlan: no packages -> CLI prerequisite build then boot smoke", () => {
   const plan = buildVerifyPlan({ packages: [], staticCheckScripts: [], bootSmokeScriptPath: SMOKE, nodeBin: NODE });
-  assert.deepEqual(stepIds(plan), ["bootstrap-artifacts", "build:@runfusion/fusion", "dist-migration-assets", "boot-smoke"]);
+  assert.deepEqual(stepIds(plan), ["bootstrap-artifacts", "build:@runfusion/fusion", "dist-migration-assets", "build-output", "boot-smoke"]);
   assert.deepEqual(plan.eligiblePackages, []);
   assert.deepEqual(plan.requiredBootBuildPackages, ["@runfusion/fusion"]);
 });
@@ -371,6 +431,7 @@ test("buildVerifyPlan: typecheck for all eligible, then builds, then boot smoke 
     "build:@fusion/core",
     "build:@runfusion/fusion",
     "dist-migration-assets",
+    "build-output",
     "boot-smoke",
   ]);
 });
@@ -388,6 +449,7 @@ test("buildVerifyPlan: a package without a build script gets a typecheck step bu
     "build:@fusion/engine",
     "build:@runfusion/fusion",
     "dist-migration-assets",
+    "build-output",
     "boot-smoke",
   ]);
   // The test-only package's typecheck uses the tsc fallback (no typecheck script).
@@ -406,6 +468,7 @@ test("buildVerifyPlan: skips synthetic typecheck for JavaScript alias packages w
     "typecheck:@runfusion/fusion",
     "build:@runfusion/fusion",
     "dist-migration-assets",
+    "build-output",
     "boot-smoke",
   ]);
 });
@@ -425,7 +488,7 @@ test("buildVerifyPlan: desktop/mobile are excluded from scoped steps but boot sm
   });
   assert.deepEqual(plan.eligiblePackages, ["@fusion/engine"]);
   assert.deepEqual(plan.excludedPackages.sort(), ["@fusion/desktop", "@fusion/mobile"]);
-  assert.deepEqual(stepIds(plan), ["bootstrap-artifacts", "typecheck:@fusion/engine", "build:@fusion/engine", "build:@runfusion/fusion", "dist-migration-assets", "boot-smoke"]);
+  assert.deepEqual(stepIds(plan), ["bootstrap-artifacts", "typecheck:@fusion/engine", "build:@fusion/engine", "build:@runfusion/fusion", "dist-migration-assets", "build-output", "boot-smoke"]);
 });
 
 test("VERIFY_EXCLUDED_PACKAGES mirrors the root build/typecheck exclusions", () => {
@@ -435,6 +498,33 @@ test("VERIFY_EXCLUDED_PACKAGES mirrors the root build/typecheck exclusions", () 
 
 test("BOOT_SMOKE_REQUIRED_BUILD_PACKAGES includes the source-checkout CLI", () => {
   assert.deepEqual(BOOT_SMOKE_REQUIRED_BUILD_PACKAGES, ["@runfusion/fusion"]);
+});
+
+test("the planned artifact-truth step really spawns, and returns the guard's verdict", async () => {
+  /*
+   * The whole reason this card exists is that RUFU-565's guard had no caller, so nothing ever spawned it.
+   * A plan that constructs the right step but never runs it would reproduce that exact state, so this
+   * spawns the step for real against a fixture tree: a present output passes, and deleting the output the
+   * build claimed to emit fails the plan with the guard's own exit code.
+   */
+  const fixture = mkdtempSync(join(tmpdir(), "verify-fast-build-output-"));
+  const step = buildArtifactTruthStep(resolve(REPO_ROOT, "scripts/verify-build-output.mjs"), ["@fusion/good"], process.execPath);
+  const runFixture = () => runStep({ ...step, args: [...step.args, "--root", fixture] }, { log: () => {}, errLog: () => {} });
+  try {
+    mkdirSync(join(fixture, "packages/good/dist"), { recursive: true });
+    writeFileSync(join(fixture, "pnpm-workspace.yaml"), "packages:\n  - 'packages/*'\n");
+    writeFileSync(join(fixture, "packages/good/package.json"), JSON.stringify({ name: "@fusion/good", version: "1.0.0", main: "./dist/index.js", scripts: { build: "tsc" } }));
+    writeFileSync(join(fixture, "packages/good/dist/index.js"), "export const good = 1;\n");
+    await runFixture();
+
+    rmSync(join(fixture, "packages/good/dist/index.js"));
+    const failure = await runFixture().then(() => null, (error) => error);
+    assert.ok(failure, "an artifact the plan says it built, with its only declared output deleted, fails the plan");
+    assert.match(failure.message, /FAILED: built artifacts/);
+    assert.equal(failure.exitCode, 1, "the plan reports the guard's violation code, not a usage error");
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
 });
 
 test("static-check phase rejects a malformed changeset before bootstrap and accepts empty state", async () => {
@@ -485,7 +575,7 @@ test("buildVerifyPlan: scopes to exactly the packages resolveAffectedPackages se
 
   const packageMeta = new Map([["@fusion/engine", { hasTypecheck: true, hasBuild: true }]]);
   const plan = buildVerifyPlan({ packages: affected, packageMeta, staticCheckScripts: [], bootSmokeScriptPath: SMOKE, nodeBin: NODE });
-  assert.deepEqual(stepIds(plan), ["bootstrap-artifacts", "typecheck:@fusion/engine", "build:@fusion/engine", "build:@runfusion/fusion", "dist-migration-assets", "boot-smoke"]);
+  assert.deepEqual(stepIds(plan), ["bootstrap-artifacts", "typecheck:@fusion/engine", "build:@fusion/engine", "build:@runfusion/fusion", "dist-migration-assets", "build-output", "boot-smoke"]);
 });
 
 // ---------------------------------------------------------------------------
@@ -522,6 +612,7 @@ test("batchVerifySteps groups consecutive parallel steps and isolates serial one
       [null, ["build:@fusion/dashboard"]],
       [null, ["build:@runfusion/fusion"]],
       [null, ["dist-migration-assets"]],
+      [null, ["build-output"]],
       [null, ["boot-smoke"]],
     ],
   );

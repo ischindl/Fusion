@@ -48,6 +48,24 @@ keeps emptyScanDigest() consistent with the entries this version writes.
 export const BUILD_CACHE_VERSION = 3;
 export const BUILD_CACHE_FILE = "plugin-build-cache.json";
 export const ROOT_BUILD_EXCLUDED_PACKAGES = new Set(["@fusion/desktop", "@fusion/mobile"]);
+
+/*
+FNXC:BuildArtifactTrust 2026-11-24-11:21 (RUFU-1174):
+ONE answer to "does a root build own the production of this package's artifact", shared by the build
+(`planWorkspaceBuild` below) and by the artifact verifier (`scripts/verify-build-output.mjs`). Before
+this the verifier re-derived its own selection and got it wrong in both directions, so the documented
+deploy invocation `verify:build-output --scope 'packages/*'` refused a healthy tree: `--scope` skipped
+the `hasBuild` filter entirely and the default branch never consulted `ROOT_BUILD_EXCLUDED_PACKAGES`.
+The guarantee being enforced is that a package NO build will ever emit can never be reported on, because
+`requiredPluginOutputs` maps every `src` TypeScript file onto a `dist` JavaScript file and falls back
+to `dist/index.js` when it derives nothing, so a package with no build script is handed a required output
+nobody can ever write, and the verifier answers `artifact-truth` `missing-output` (or
+`no-required-outputs`) about a tree whose health was never part of that decision. A second copy of the predicate at the verifier is how the two
+consumers drift again.
+*/
+export function isBuildResponsiblePackage(pkg) {
+  return pkg?.hasBuild !== false && !ROOT_BUILD_EXCLUDED_PACKAGES.has(pkg?.name);
+}
 export const PACKAGE_BUILD_GLOBAL_INPUT_PATHS = [
   "package.json",
   "pnpm-lock.yaml",
@@ -732,9 +750,16 @@ export function planWorkspaceBuild({ rootDir = repoRoot, packages = discoverWork
   const statMemo = new Map();
 
   for (const pkg of packages) {
-    if (!pkg.hasBuild) continue;
-    if (ROOT_BUILD_EXCLUDED_PACKAGES.has(pkg.name)) {
-      excludedPackages.push(pkg);
+    /*
+    FNXC:BuildArtifactTrust 2026-11-24-11:21 (RUFU-1174):
+    The two decisions this loop already made (`!hasBuild` continue, then the exclusion set) are now the
+    one exported predicate, so the verifier's selection and this plan cannot disagree about build
+    responsibility. `excludedPackages` reporting is unchanged: only a package that DOES declare a build
+    script and is deliberately excluded lands there - a package with no build script was never a build
+    candidate and stays unreported, exactly as before.
+    */
+    if (!isBuildResponsiblePackage(pkg)) {
+      if (pkg.hasBuild) excludedPackages.push(pkg);
       continue;
     }
     const evaluation = evaluatePackageBuild(pkg, { rootDir, cache, existsFn, gitFn, snapshot, force, statFn, statMemo, skipMtimeCheck });

@@ -42,7 +42,7 @@ Every seam is injected and synchronous: `scripts/dev-with-memory.mjs` calls this
 synchronous `runApp()`, and a test must be able to drive mtimes without sleeping.
 */
 
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -62,12 +62,62 @@ how a poisoned cache came to look current to the thing that should have distrust
 export const BUILD_MANIFEST_VERSION = 1;
 export const BUILD_MANIFEST_FILE = "last-build.json";
 
-/** Read-seam default: the file's text, or `null` when it cannot be read (absent or unreadable). */
+/**
+ * Read-seam default for the manifest/registry readers: the file's text, or `null` when it cannot be read.
+ * The marker scan does NOT use this seam by default - it streams (see `defaultContainsMarker`), because
+ * reading a 24 MB bundle into a string to ask "does this substring occur" is the shape that let the
+ * scanner claim it had skipped the files it had in fact read (RUFU-1174).
+ */
 function defaultReadFile(filePath) {
   try {
     return readFileSync(filePath, "utf8");
   } catch {
     return null;
+  }
+}
+
+/**
+ * Seam default: search one file for one marker WITHOUT materialising the file.
+ *
+ * @param {string} absPath
+ * @param {string} marker
+ * @returns {"found" | "absent" | "unreadable"}
+ */
+function defaultContainsMarker(absPath, marker) {
+  const needle = Buffer.from(marker, "utf8");
+  if (needle.length === 0) return "found";
+  let fd;
+  try {
+    fd = openSync(absPath, "r");
+  } catch {
+    return "unreadable";
+  }
+  try {
+    const chunk = Buffer.allocUnsafe(MARKER_SCAN_CHUNK_BYTES);
+    // A window of `needle.length - 1` bytes carried across the boundary is exactly what a match needs
+    // to stay findable when it straddles two chunks, and it is what bounds memory at chunk + marker.
+    const keep = needle.length - 1;
+    let carry = Buffer.alloc(0);
+    let position = 0;
+    for (;;) {
+      const got = readSync(fd, chunk, 0, chunk.length, position);
+      if (got <= 0) break;
+      position += got;
+      const window = carry.length > 0
+        ? Buffer.concat([carry, chunk.subarray(0, got)])
+        : Buffer.from(chunk.subarray(0, got));
+      if (window.indexOf(needle) !== -1) return "found";
+      carry = keep > 0 ? window.subarray(Math.max(0, window.length - keep)) : Buffer.alloc(0);
+    }
+    return "absent";
+  } catch {
+    return "unreadable";
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // The descriptor is ours and the answer is already decided; a failed close adds no fact.
+    }
   }
 }
 
@@ -199,22 +249,46 @@ function artifactRoots(rootDir, target) {
 }
 
 /*
- * Bound the marker scan. A verification command that reads 400 MB of bundle to answer "does this
- * string occur" is one nobody runs twice. 8 MiB per file is far above any hand-written module in this
- * workspace, and a file past the cap is reported as a warning rather than silently skipped, so "the
- * marker could not be looked for everywhere" stays visible.
+ * Bound the marker scan by its READ SHAPE, never by a file's size.
+ *
+ * FNXC:BuildArtifactTrust 2026-11-24-11:58 (RUFU-1174):
+ * This cap used to be a lie. `MARKER_FILE_BYTE_CAP` counted every file above 8 MiB into `oversized` and
+ * the report then claimed those files "were not read", while the read seam had already `readFileSync`-ed
+ * each one whole - measured on 2026-11-24 against this workspace's own artifacts: 11 files past 8 MiB
+ * (largest 23,937,609 bytes) were counted as unscanned, `unverified` reported 0, `scanned` counted every
+ * one of them into its own total, and the run exited 0 both with and without `--strict`. `packages/cli`'
+ * largest file is ~3x the cap, so the command's own claim about its coverage was false on the main
+ * artifact it exists to verify - the RUFU-565 failure inverted: not a false green, but a false statement
+ * about its own blindness sitting inside a green run. The bound is therefore about memory, not about
+ * reach: the default seam streams each file in `MARKER_SCAN_CHUNK_BYTES` pieces with a carry-over window,
+ * so EVERY byte is inspected and peak memory stays chunk + marker. What genuinely cannot be inspected is
+ * a file the read could not open, or a walk that stopped at `MARKER_MAX_FILES`; both now surface as
+ * named `unverified` rows instead of a warning that misdescribed them.
+ *
+ * FNXC:BuildArtifactTrust 2026-12-03-01:05 (RUFU-1174):
+ * What the COUNT bound does, and how close it runs. `fileCapReached` is reported, never silent: once the
+ * walk stops early, `describeScanCoverageGap` folds it into a `marker-coverage-incomplete` `unverified` row
+ * naming the truncation, so a truncated tree can no longer support an absence claim. It is NOT theoretical
+ * on this repository: measured 2026-12-03 with `find <dist> -type f | wc -l`, the per-package artifact trees
+ * are `packages/engine/dist` 3597 files and `packages/core/dist` 3002 - both under the 4000 bound, the
+ * nearer one by under 11 percent - against `packages/dashboard/dist` 1298, `packages/cli/dist` 300, and
+ * `packages/plugin-sdk/dist` 5. So the bound is one ordinary dependency bump away from truncating a real
+ * scan, which is why the honest-reporting half matters more here than the bound itself.
  */
-const MARKER_FILE_BYTE_CAP = 8 * 1024 * 1024;
+const MARKER_SCAN_CHUNK_BYTES = 1024 * 1024;
+/** Exported so a test can place a marker across the real chunk boundary instead of assuming one. */
+export { MARKER_SCAN_CHUNK_BYTES };
 const MARKER_MAX_FILES = 4000;
 
 /**
- * Collect regular files under `dir`, bounded in count and reported past the per-file size cap.
+ * Collect regular files under `dir`, bounded in count.
  *
- * @returns {{ files: string[], oversized: number }}
+ * @returns {{ files: string[], fileCapReached: boolean }} `fileCapReached` is true when the walk found
+ *          more files than `MARKER_MAX_FILES`, so coverage was truncated and the caller must say so.
  */
 function walkArtifactFiles(dirs, { statFn, listFn }) {
   const files = [];
-  let oversized = 0;
+  let fileCapReached = false;
   const seenDirs = new Set();
   const stack = [...dirs];
   while (stack.length > 0) {
@@ -237,11 +311,14 @@ function walkArtifactFiles(dirs, { statFn, listFn }) {
         continue;
       }
       if (!st.isFile()) continue;
-      if (st.size > MARKER_FILE_BYTE_CAP) oversized += 1;
-      if (files.length < MARKER_MAX_FILES && !files.includes(abs)) files.push(abs);
+      if (files.length >= MARKER_MAX_FILES) {
+        fileCapReached = true;
+        continue;
+      }
+      if (!files.includes(abs)) files.push(abs);
     }
   }
-  return { files, oversized };
+  return { files, fileCapReached };
 }
 
 /** Class `artifact-truth`: is there an artifact at all, and is its recorded identity meaningful? */
@@ -300,18 +377,40 @@ function checkArtifactTruth(ctx) {
 }
 
 /** Class `marker`: does the artifact actually contain what the current code must contain? */
+/**
+ * What a marker scan could NOT inspect, stated once, or `null` when it inspected everything.
+ *
+ * FNXC:BuildArtifactTrust 2026-11-24-11:58 (RUFU-1174): "absent" is a conclusion, and it is only
+ * supported by the files that were actually read. Before this, a scan could claim absence while part of
+ * the tree went unread and say nothing about it; now an incomplete scan reports itself as unverified
+ * (`--strict` turns that into a refusal) instead of asserting a violation it did not observe.
+ */
+function describeScanCoverageGap({ fileCapReached, unreadable, scanned }) {
+  const parts = [];
+  if (unreadable > 0) parts.push(`${unreadable} of ${scanned} file(s) could not be read`);
+  if (fileCapReached) parts.push(`the ${MARKER_MAX_FILES}-file scan cap truncated the tree`);
+  return parts.length === 0 ? null : parts.join("; ");
+}
+
 function checkMarkers(ctx) {
-  const { name, target, rootDir, markers, failures, warnings, unverified } = ctx;
+  const { name, target, rootDir, markers, failures, unverified } = ctx;
   if (ctx.present === 0) return;
   const coverage = ctx.markerCoverage;
   const roots = artifactRoots(rootDir, target);
-  const { files, oversized } = walkArtifactFiles(roots, ctx);
+  const { files, fileCapReached } = walkArtifactFiles(roots, ctx);
   ctx.scannedFiles += files.length;
+  // A file that could not be read is a fact about the FILE, so it is remembered across markers rather
+  // than re-counted per marker.
+  const unreadableFiles = new Set();
   for (const marker of markers) {
     let found = false;
     for (const abs of files) {
-      const body = ctx.readFileFn(abs);
-      if (typeof body === "string" && body.includes(marker)) {
+      const verdict = ctx.containsMarker(abs, marker);
+      if (verdict === "unreadable") {
+        unreadableFiles.add(abs);
+        continue;
+      }
+      if (verdict === "found") {
         found = true;
         break;
       }
@@ -320,6 +419,7 @@ function checkMarkers(ctx) {
       if (coverage) coverage[marker].artifactHits += 1;
       continue;
     }
+    const coverageGap = describeScanCoverageGap({ fileCapReached, unreadable: unreadableFiles.size, scanned: files.length });
     if (ctx.markerMode === "propagation") {
       // The build may only demand of an artifact what the package's own SOURCES already contain. A
       // run-wide marker string asserted against every package in scope would refuse a healthy build
@@ -336,10 +436,15 @@ function checkMarkers(ctx) {
         });
         continue;
       }
+      const unreadableSources = new Set();
       let inSources = false;
       for (const abs of src.files) {
-        const body = ctx.readFileFn(abs);
-        if (typeof body === "string" && body.includes(marker)) {
+        const verdict = ctx.containsMarker(abs, marker);
+        if (verdict === "unreadable") {
+          unreadableSources.add(abs);
+          continue;
+        }
+        if (verdict === "found") {
           inSources = true;
           break;
         }
@@ -349,16 +454,45 @@ function checkMarkers(ctx) {
         // contract and there is nothing to say about it. What deserves saying is the aggregate: a
         // marker no package in scope ever mentions verified NOTHING, and that is reported once for the
         // run from `markerCoverage` instead of once per package here.
+        const sourceGap = describeScanCoverageGap({ fileCapReached: src.fileCapReached, unreadable: unreadableSources.size, scanned: src.files.length });
+        if (sourceGap) {
+          unverified.push({
+            package: name,
+            class: "marker",
+            reason: "sources-coverage-incomplete",
+            observed: `${JSON.stringify(marker)} not found in this package's sources and the source scan was incomplete: ${sourceGap}`,
+          });
+        }
         continue;
       }
       if (coverage) coverage[marker].sourceHits += 1;
+      if (coverageGap) {
+        unverified.push({
+          package: name,
+          class: "marker",
+          reason: "marker-coverage-incomplete",
+          observed: `${JSON.stringify(marker)} is in this package's sources and was not found in the artifact, but absence is not proven: ${coverageGap}`,
+          detail: { artifactFiles: files.length, sourceFiles: src.files.length },
+        });
+        continue;
+      }
       failures.push({
         package: name,
         file: path.relative(rootDir, roots[0] ?? rootDir),
         class: "marker",
         reason: "marker-absent-from-artifact",
         observed: `${JSON.stringify(marker)} is in this package's sources and absent from all ${files.length} artifact file(s) - the artifact does not carry what the sources say`,
-        detail: { artifactFiles: files.length, sourceFiles: src.files.length, oversizedFilesUnscanned: oversized },
+        detail: { artifactFiles: files.length, sourceFiles: src.files.length },
+      });
+      continue;
+    }
+    if (coverageGap) {
+      unverified.push({
+        package: name,
+        class: "marker",
+        reason: "marker-coverage-incomplete",
+        observed: `${JSON.stringify(marker)} was not found in the artifact, but absence is not proven: ${coverageGap}`,
+        detail: { searchedFiles: files.length },
       });
       continue;
     }
@@ -368,11 +502,8 @@ function checkMarkers(ctx) {
       class: "marker",
       reason: "marker-absent",
       observed: `${JSON.stringify(marker)} not found in ${files.length} artifact file(s)`,
-      detail: { searchedFiles: files.length, oversizedFilesUnscanned: oversized },
+      detail: { searchedFiles: files.length },
     });
-  }
-  if (oversized > 0) {
-    warnings.push({ package: name, class: "marker", reason: "oversized-files-unscanned", observed: `${oversized} file(s) past the ${Math.round(MARKER_FILE_BYTE_CAP / (1024 * 1024))} MiB scan cap were not read` });
   }
 }
 
@@ -495,7 +626,12 @@ function checkFreshness(ctx) {
  *        EARLIER build: what a recorded baseline may adopt down to when this build legitimately
  *        emitted nothing, and the proof that a stale artifact predates its own build.
  * @param {(absPath: string) => import("node:fs").Stats|null} [options.statFn]
- * @param {(absPath: string) => string|null} [options.readFileFn]
+ * @param {(absPath: string) => string|null} [options.readFileFn] Legacy body seam: a whole-file reader.
+ *        When given (and `containsMarkerFn` is not), the marker scan is derived from it, which is how the
+ *        in-memory fixtures state "this artifact carries this string" without a real tree.
+ * @param {(absPath: string, marker: string) => "found"|"absent"|"unreadable"} [options.containsMarkerFn]
+ *        Marker seam. The default streams each file in bounded chunks and inspects every byte, so an
+ *        artifact of any size is covered without holding it in memory.
  * @param {(absDir: string) => string[]} [options.listFn]
  * @param {string|null} [options.degenerateHash] The zero-file selection digest. Injected rather than
  *        imported so this module stays a leaf with no path back to `build-workspace.mjs`.
@@ -511,7 +647,8 @@ export function verifyBuildArtifacts({
   baselineMsByPackage = {},
   priorBaselineMsByPackage = {},
   statFn = defaultStat,
-  readFileFn = defaultReadFile,
+  readFileFn = null,
+  containsMarkerFn = null,
   listFn = (dir) => readdirSync(dir),
   degenerateHash = null,
   slackMs = DEFAULT_SLACK_MS,
@@ -519,6 +656,22 @@ export function verifyBuildArtifacts({
   now = () => new Date(),
 } = {}) {
   const runs = new Set(classes);
+  /*
+  FNXC:BuildArtifactTrust 2026-11-24-11:58 (RUFU-1174):
+  One marker-search seam, three ways to supply it, in this precedence: an explicit `containsMarkerFn`;
+  else a body-reading `readFileFn` (the fixture shape) reduced to found/absent/unreadable; else the
+  streaming default, which reads every byte of every artifact file within a chunk-plus-marker memory
+  bound. The old shape reached the last case through `readFileSync` and then reported large files as
+  never read; the resolution order is what keeps the injected fixtures unchanged while the production
+  default stops making a false claim about its own coverage.
+  */
+  const containsMarker = containsMarkerFn ?? (readFileFn
+    ? (abs, marker) => {
+      const body = readFileFn(abs);
+      if (typeof body !== "string") return "unreadable";
+      return body.includes(marker) ? "found" : "absent";
+    }
+    : defaultContainsMarker);
   const failures = [];
   const warnings = [];
   const unverified = [];
@@ -541,7 +694,7 @@ export function verifyBuildArtifacts({
       warnings,
       unverified,
       statFn,
-      readFileFn,
+      containsMarker,
       listFn,
       degenerateHash,
       slackMs,

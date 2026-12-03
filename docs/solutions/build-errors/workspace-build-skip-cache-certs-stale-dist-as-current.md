@@ -108,7 +108,11 @@ Three layers, each with a different failure it exists to catch:
 2. **`pnpm verify:build-output` checks the artifact**, in three independently-green classes: `artifact-truth`
    (outputs exist, are files, the tree is not empty, the hash is not the zero-file digest), `marker`, and
    `freshness`. Exit `1` on a violation, `2` on a usage error or a selection that matched no package - a
-   deploy that verified nothing must not exit 0.
+   deploy that verified nothing must not exit 0. Its flags, selection rule, and exit-code contract are
+   documented for lookup in [CLI reference → `verify-build-output`](../../cli-reference.md#verify-build-output--repository-artifact-guard);
+   `pnpm verify:fast`'s `build-output` step is its non-test caller, and RUFU-1174 is the card that gave it
+   one - a check with no caller cannot fail loudly, which is how its selection and exit-code defects reached
+   `main` while this write-up was being trusted.
 3. **Boot refuses what it cannot load.** `pnpm dev`, `pnpm start`, `pnpm local` and `pnpm smoke:boot` check
    the recorded outputs after their prebuild and before spawning (`FUSION_SKIP_BUILD_ARTIFACT_CHECK=1`
    downgrades it to a warning, `FUSION_BUILD_VERIFY_REBUILD=1` repairs once instead).

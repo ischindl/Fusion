@@ -7,7 +7,10 @@ flake-free signal in seconds without running the test suite, by doing exactly:
   2. typecheck — scoped to the changed packages (their `typecheck` script, or
      `pnpm --filter <pkg> exec tsc --noEmit -p .` when none exists).
   3. build — scoped to the changed packages, plus the CLI package needed by boot smoke.
-  4. boot smoke — once (scripts/boot-smoke.mjs: CLI --help + real serve /api/health).
+  4. build-output — the artifact guard over what those builds emitted (scripts/verify-build-output.mjs:
+     declared outputs exist and are files, the artifact tree is not empty, no provably degenerate source
+     hash, no artifact older than the record that claims it was written).
+  5. boot smoke — once (scripts/boot-smoke.mjs: CLI --help + real serve /api/health).
 
 FNXC:TestInfrastructure 2026-06-26-00:49:
 A fresh worktree can have no plugin runtime dist artifacts or `packages/cli/dist/bin.js`.
@@ -53,6 +56,7 @@ const repoRoot = path.resolve(scriptDir, "..");
 const bootSmokeScriptPath = path.join(scriptDir, "boot-smoke.mjs");
 const artifactBootstrapScriptPath = path.join(scriptDir, "ensure-test-artifacts.mjs");
 const distAssetCheckScriptPath = path.join(scriptDir, "check-dist-migration-assets.mjs");
+const verifyBuildOutputScriptPath = path.join(scriptDir, "verify-build-output.mjs");
 const packageManifestPath = path.join(repoRoot, "package.json");
 
 /*
@@ -198,6 +202,46 @@ export function buildDistAssetContractStep(checkScriptPath = distAssetCheckScrip
   };
 }
 
+/*
+FNXC:BuildArtifactTrust 2026-11-24-12:41 (RUFU-1174):
+The artifact guard's FIRST non-test caller. `scripts/verify-build-output.mjs` shipped in RUFU-565 with no
+production caller at all - its only callers were its own tests, while its own completion summary advertised
+it - so no automated run ever exercised its argument parsing, its selection, or its exit-code contract.
+Measured before this step existed: `--scope 'packages/*'` exited 1 over 1,841 failures belonging to seven
+packages that own no root-build artifact, and an empty selection exited 1 where `--help` and three
+documents promise 2. A check with no caller cannot fail loudly, which is how both survived to `main`.
+
+Placement copies the reasoning above, not the subject: it runs AFTER every build (its subject is what those
+builds emitted) and BEFORE boot-smoke (bytes that are not there are not worth booting). It verifies exactly
+the packages this plan built, so a fresh worktree's unbuilt-and-unneeded packages cannot make it vacuously
+red, and `@runfusion/fusion` is always in that set because the boot-smoke prerequisite build put it there.
+Deliberately NOT `--strict`: these builds run each package's own `build` script, which writes no
+`last-build.json` record, so freshness has no baseline here and `--strict` would refuse a healthy tree over
+an absent record. What is left refusing is the shape that reached production: an output that is absent, a
+directory where a file belongs, an empty artifact tree, the provably degenerate source hash, and an
+artifact older than the record that claims it was written.
+
+FNXC:BuildArtifactTrust 2026-12-02-22:14 (RUFU-1174):
+Why this step - and not a CI job - is the guard's caller: CI's Build step already runs with
+`FUSION_BUILD_SKIP_MTIME_CHECK: "1"` because `actions/cache` restores `dist` with file times from the
+archive's transport, and `.github/workflows/pr-checks.yml` states in its own words that such an mtime
+comparison measures the cache service. This command's `freshness` class reads exactly those mtimes and has
+no equivalent opt-out, so a CI step would score the cache rather than the artifact. `verify:fast` runs on a
+checkout that just built the bytes locally, where the same comparison describes the tree. Recorded the same
+way in `docs/cli-reference.md` and `docs/testing.md` so the gap is a stated decision wherever it is read.
+*/
+export function buildArtifactTruthStep(verifyScriptPath = verifyBuildOutputScriptPath, builtPackages = [], nodeBin = process.execPath) {
+  return {
+    id: "build-output",
+    kind: "build-output",
+    pkg: null,
+    label: `built artifacts are present, non-empty, and not older than their build record (${builtPackages.join(", ")})`,
+    command: nodeBin,
+    args: [verifyScriptPath, ...builtPackages.flatMap((pkg) => ["--package", pkg])],
+    klass: "changed",
+  };
+}
+
 /**
  * Build the prerequisite artifact bootstrap step. It is intentionally first so
  * fresh worktrees have the bundled plugin/runtime dist outputs before scoped
@@ -260,10 +304,11 @@ export function buildStaticCheckStep(checkScript, root = repoRoot, nodeBin = pro
  * @param {string} opts.bootSmokeScriptPath
  * @param {string} [opts.artifactBootstrapScriptPath]
  * @param {string} [opts.distAssetCheckScriptPath]
+ * @param {string} [opts.verifyBuildOutputScriptPath]
  * @param {string} [opts.nodeBin]
  * @returns {{ eligiblePackages: string[], excludedPackages: string[], requiredBootBuildPackages: string[], steps: object[] }}
  */
-export function buildVerifyPlan({ packages = [], packageMeta = new Map(), staticCheckScripts = PRETEST_STATIC_CHECK_SCRIPTS, staticCheckRoot = repoRoot, bootSmokeScriptPath: smokeScriptPath, artifactBootstrapScriptPath: bootstrapScriptPath = artifactBootstrapScriptPath, distAssetCheckScriptPath: distAssetCheckPath = distAssetCheckScriptPath, nodeBin = process.execPath } = {}) {
+export function buildVerifyPlan({ packages = [], packageMeta = new Map(), staticCheckScripts = PRETEST_STATIC_CHECK_SCRIPTS, staticCheckRoot = repoRoot, bootSmokeScriptPath: smokeScriptPath, artifactBootstrapScriptPath: bootstrapScriptPath = artifactBootstrapScriptPath, distAssetCheckScriptPath: distAssetCheckPath = distAssetCheckScriptPath, verifyBuildOutputScriptPath: verifyBuildOutputPath = verifyBuildOutputScriptPath, nodeBin = process.execPath } = {}) {
   const eligiblePackages = packages.filter((pkg) => !VERIFY_EXCLUDED_PACKAGES.has(pkg));
   const excludedPackages = packages.filter((pkg) => VERIFY_EXCLUDED_PACKAGES.has(pkg));
 
@@ -307,6 +352,17 @@ export function buildVerifyPlan({ packages = [], packageMeta = new Map(), static
   is not a pretest validator.
   */
   steps.push(buildDistAssetContractStep(distAssetCheckPath, nodeBin));
+
+  /*
+  FNXC:BuildArtifactTrust 2026-11-24-12:41 (RUFU-1174): the artifact guard runs over the packages this plan
+  actually built. With nothing built there is nothing to ask, so the step is ABSENT rather than an empty
+  selection: the command refuses an empty selection with exit 2 on purpose, and a plan must never hand it
+  one.
+  */
+  const artifactTruthPackages = [...builtPackages];
+  if (artifactTruthPackages.length > 0) {
+    steps.push(buildArtifactTruthStep(verifyBuildOutputPath, artifactTruthPackages, nodeBin));
+  }
 
   steps.push(buildBootSmokeStep(smokeScriptPath, nodeBin));
   return { eligiblePackages, excludedPackages, requiredBootBuildPackages, steps };
@@ -476,7 +532,7 @@ export async function runVerifyPlan(steps, { run = runStep, serial = process.env
 
 export async function main() {
   const overallStart = Date.now();
-  console.log("[verify:fast] test-free verification: scoped typecheck/build + CLI build + boot smoke.");
+  console.log("[verify:fast] test-free verification: scoped typecheck/build + CLI build + built-artifact check + boot smoke.");
 
   const { packages, packageDirByName, note } = resolveAffectedForVerify();
   console.log(`[verify:fast] ${note}`);

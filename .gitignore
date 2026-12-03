@@ -46,12 +46,29 @@ coverage/
 .orca/
 kb.db/
 
-# Stray worktrees accidentally created at the repo root by the executor
-# or by manual `git worktree add` invocations. Without this, any such
-# directory gets captured as a 160000 gitlink by `git add -A` during
+# FNXC:RepoScratchHygiene 2026-12-02-19:51:
+# Widened from the two named prefixes to any `.tmp-*` root scratch tree. Measured on RUFU-1174: an
+# ad-hoc measurement probe wrote a fixture workspace at `.tmp-probe-RAYPPL/` (its own `pnpm-workspace.yaml`
+# plus a package manifest) and a `git add -A` staged both files into a real commit. Same capture
+# mechanism as the FN-2152 gitlink case below, different payload: a committed `pnpm-workspace.yaml`
+# inside the repository describes a second workspace to anything that walks the tree, and a root
+# `.tmp-*` tree is also what makes a filtered Vitest run report another card's copy as a failure
+# (AGENTS.md, RUFU-618). The prefix is the bound - nothing legitimate is ever tracked under it.
+#
+# FNXC:RepoScratchHygiene 2026-12-03-00:40 (RUFU-1174):
+# This block's own note above was originally delimited with `/*` and `*/`. A gitignore file has ONE
+# comment syntax, `#`; a leading `/*` is a PATTERN meaning every entry of the repository root, and a
+# bare `*/` means every directory at every depth. Measured on this worktree before the fix:
+# `git check-ignore -v --no-index` answered `.gitignore:49:/*` for a new root file and
+# `.gitignore:58:*/` for a new file under `docs/`, so every file not already tracked was invisible to
+# `git status` and unreachable by `git add` - tracked files kept committing, which is precisely why the
+# breakage stayed silent. The guard that protects the tree from committed scratch must not itself
+# swallow the tree, so this comment carries the `#` prefix the format requires.
+# Stray worktrees and scratch trees accidentally created at the repo root by the executor,
+# by measurement probes, or by manual `git worktree add` invocations. Without this, any such
+# directory gets captured as a 160000 gitlink or as plain files by `git add -A` during
 # merger amend, producing broken submodule entries in HEAD (see FN-2152).
-.tmp-fn-*
-.tmp-kb-*
+.tmp-*
 
 # Pi
 .pi/

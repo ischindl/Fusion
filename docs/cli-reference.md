@@ -2103,3 +2103,121 @@ Knowledge graph: 2023 nodes, 4307 edges; parsed 3, reused 428, pruned 0; read 3/
 ```
 
 `read N/M` is file bodies read against files discovered; `reused` counts files whose work was skipped and `stat-only` the ones reused on a size-and-mtime check alone. An unchanged tree reads nothing, so `read 0/431 (stat-only 431)` is the healthy steady state. When the discovery ceiling truncates the walk the line ends with `; capped N` and the graph is incomplete. The command builds in its own short-lived process, so the board never waits on it; the dashboard's own rebuild button and the Memory Keeper pass run in a forked build child instead. See [Knowledge graph](./knowledge-graph.md).
+
+## `verify-build-output` — repository artifact guard
+
+<!--
+FNXC:BuildArtifactTrust 2026-11-24-12:50 (RUFU-1174):
+`scripts/verify-build-output.mjs` shipped in RUFU-565 documented only inside `docs/testing.md`, in prose
+about a different command, and it had no non-test caller - so nobody could look up its flags or its exit
+codes, and two of its contract defects (a selection over artifact-less packages, an exit code that
+contradicted its own `--help`) reached `main` unnoticed. This section is the lookup surface: an operator or
+deploy script using the command reads this, not the incident write-up.
+-->
+
+`node scripts/verify-build-output.mjs` (pnpm alias: `pnpm verify:build-output`) is a **repository
+maintenance command, not an `fn` subcommand**. It is not part of the published CLI, has no `fn` verb, no
+board surface, and no agent tool; it runs from a checkout of this repository and reads that checkout.
+
+It answers one question and **never rebuilds anything**: *is the `dist` on disk the artifact the build
+claims to have written?* `BUILD_EXIT=0` is the build's opinion about its own evidence, never a statement
+about the bytes; this command is the check on the bytes.
+
+```bash
+pnpm verify:build-output --package @runfusion/fusion --marker TOKEN_ONLY_IN_NEW_CODE   # deploy gate shape
+pnpm verify:build-output --scope 'packages/*' --json                                   # whole-workspace sweep
+pnpm verify:build-output --scope 'packages/*' --strict                                # refuse what it cannot account for
+```
+
+### The three check classes
+
+Each class is reported independently, because each can be green while another is blind.
+
+- **`artifact-truth`** — the package's declared build outputs exist and are regular files (not
+  directories), the artifact tree is not empty, and a recorded source hash is not the provably degenerate
+  zero-file digest.
+- **`marker`** — each `--marker` string occurs somewhere in that package's artifact files. Deliberately
+  *not* nested inside freshness: scoping it to "packages a run rebuilt" verifies nothing in the shape it
+  exists to catch, because the incident's own build verdict for the shipped packages was `unchanged`.
+- **`freshness`** — the emitted outputs are not older than the package's own baseline. It refuses only
+  where staleness is *proven* (an explicit `--since`, or two independent records contradicting the file)
+  and reports `unverified` otherwise, because an incremental compiler that legitimately rewrote zero files
+  and a swapped-in old `dist` otherwise look identical.
+
+### Flags
+
+| Flag | Meaning |
+| --- | --- |
+| `--package <name>` | Verify this package. Repeatable. Exact name: it also reaches a package the root build deliberately never builds (it reports on the artifact that is not there rather than pretend it was out of scope). A name no workspace package holds is a usage error. |
+| `--scope <glob>` | Verify every workspace package whose directory matches the glob, **as written, with no `packages/` prefix** — it is a workspace glob as `pnpm-workspace.yaml` writes it. One glob per run: a second `--scope` replaces the first rather than adding to it, so verify several exact packages with repeated `--package`. |
+| `--marker <token>` | Require this string in the artifact. Repeatable. |
+| `--since <epoch-or-ISO>` | Freshness baseline. A number under 1e12 is seconds, above it milliseconds; anything else is parsed as a timestamp. Applies to the named packages, or to the whole selection when no `--package` was given (which it then says out loud, so a wide relaxation is visible). Relaxes the `freshness` class only, never `marker` or `artifact-truth`. |
+| `--strict` | Turn every `unverified` into a refusal. Without it, `unverified` counts are printed and the run still exits 0. |
+| `--json` | One JSON document on stdout: the full structured result including `selectedPackages`. |
+| `--root <path>` | Verify another checkout. The report always names the inspected tree as a `root:` line, so a healthy checkout can never vouch for a broken sibling worktree. |
+| `--help`, `-h` | Usage, flags, and the exit-code contract. |
+
+### Selection, and what counts as a package the guard should sweep
+
+A **selection** is built from `--package` and `--scope` when either is given, and from every workspace
+package when neither is (the default is *all* manifests, not only those with a build script).
+
+A `--scope` glob, and the default sweep, then keep only the packages that can own a root-build artifact:
+one with a `build` script that the root build does not exclude (`@fusion/desktop` and `@fusion/mobile` are
+in that exclusion set by decision, not by accident). This is the set `pnpm build` takes responsibility for -
+it may still skip a member as cache-fresh, but that member is still one whose artifact the build owes -
+decided by the same predicate (`isBuildResponsiblePackage` in `scripts/build-workspace.mjs`) rather than a
+second opinion, so `--scope 'packages/*'` can never report failures for packages that will never have an
+artifact.
+`--package` is the operator naming a package, so it bypasses that filter and is answered truthfully: an
+artifact that does not exist is reported as an `artifact-truth` violation.
+
+When a glob matched packages and the filter removed them all, the refusal says both numbers
+(`matched N … filtered M`) rather than the ambiguous "no package selected". `--json` carries the chosen set
+as `selectedPackages`, and the human report prints it as its own `selected (N): …` line: which set the
+checks actually ran over is the first fact a refusal has to make readable.
+
+### Exit codes
+
+- **`0`** — every check that ran was satisfied. `unverified` counts are allowed; a package nobody ever
+  built has no freshness baseline and that is not a violation. An incomplete marker scan is one of those
+  allowed states, and plain mode says so rather than flattering itself: the verdict line names the packages
+  whose coverage fell short (`marker coverage INCOMPLETE for <pkg> - not a proven-clean scan`) instead of
+  printing a bare `ok`. Pass `--strict` to turn that same record into a refusal.
+- **`1`** — a violation was found, or under `--strict` something could not be verified. This says
+  *"rebuild these bytes"*.
+- **`2`** — the invocation itself is unusable: a flag error, a `--package` name no workspace package holds,
+  or **a selection that resolved to ZERO packages** (a glob that matched nothing, or one whose every match
+  owns no root-build artifact). This says *"you asked me to check nothing"*. It is an error on purpose: a
+  deploy that verified nothing must not exit 0, and it must not be confused with a stale artifact.
+
+The empty-selection case is part of the contract, not an implementation detail: `--help`, this page,
+`AGENTS.md`, and `docs/testing.md` all state `2`, and `scripts/__tests__/build-artifact-guard.test.mjs`
+asserts the real subprocess returns exactly that.
+
+### Who calls it
+
+`pnpm verify:fast` runs it as the `build-output` step, after every build step and before `boot-smoke`, over
+exactly the packages that plan built (without `--strict`: those per-package builds write no build record,
+so a strict run would refuse a healthy tree over an absent record). That step is the command's only
+non-test caller.
+
+Two other lanes apply the same guard **through the library, not this command**, so they are not callers of
+`verify:build-output` and share only its check classes: `pnpm build --verify-marker <token>` runs the check
+inside a build over just what that build planned (in `propagation` mode - a build may only demand of an
+artifact what the package's own sources already contain), and `pnpm dev` / `pnpm start` / `pnpm local` /
+`pnpm smoke:boot` refuse to boot a recorded artifact that is not on disk
+(`FUSION_SKIP_BUILD_ARTIFACT_CHECK=1` downgrades that refusal to a warning,
+`FUSION_BUILD_VERIFY_REBUILD=1` repairs once instead).
+
+**CI and the local production redeploy script do not call it, and that is an operator decision, not an
+oversight.** Two reasons, both measured on this checkout. First, the `freshness` class compares artifact
+file mtimes against the build record, and a CI runner restores `dist` from `actions/cache`: the archive's
+transport stamps the file times, not the source, so the comparison scores the cache service. That is the
+same defect RUFU-565 opted the build itself out of with `FUSION_BUILD_SKIP_MTIME_CHECK: "1"` in
+`.github/workflows/pr-checks.yml` and `full-suite.yml`, and this command has no equivalent opt-out - a CI
+step would be reading the cache, not the artifact. Second, the merge gate stays thin (Lint, Typecheck,
+Build, Gate) and the guard reads every artifact file in scope, so putting it in the blocking gate is a
+wall-time decision a human owns. A deploy path that wants the guarantee calls the command directly on a
+tree whose bytes it just built - which is precisely the caller that was missing when RUFU-565 landed, and
+the reason three of its defects survived to `main`.

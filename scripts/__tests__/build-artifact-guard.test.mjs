@@ -17,7 +17,7 @@ All mtimes are driven through injected seams or `utimesSync`; nothing sleeps.
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
@@ -25,6 +25,7 @@ import path from "node:path";
 
 import {
   BUILD_MANIFEST_VERSION,
+  MARKER_SCAN_CHUNK_BYTES,
   buildManifestPath,
   buildVerificationTargets,
   evaluateDevBootArtifacts,
@@ -34,7 +35,7 @@ import {
   writeBuildManifest,
 } from "../lib/build-artifact-guard.mjs";
 import { DEFAULT_SLACK_MS } from "../lib/dist-freshness.mjs";
-import { BUILD_CACHE_VERSION, computePackageSourceHash, discoverWorkspacePackages, main as buildMain, readPluginBuildCache, writePluginBuildCache } from "../build-workspace.mjs";
+import { BUILD_CACHE_VERSION, computePackageSourceHash, discoverWorkspacePackages, isBuildResponsiblePackage, main as buildMain, planWorkspaceBuild, readPluginBuildCache, writePluginBuildCache } from "../build-workspace.mjs";
 import { main as verifyMain } from "../verify-build-output.mjs";
 
 const HOUR_MS = 3_600_000;
@@ -344,6 +345,184 @@ test("propagation mode demands of an artifact only what that package's own sourc
     targets: [target()],
   });
   assert.equal(asserted.ok, false, "the operator's own --marker claim stays a violation: they named this package");
+});
+
+/* ------------------------------------------------ class: marker scan coverage -------------*/
+
+/*
+FNXC:BuildArtifactTrust 2026-11-24-12:14 (RUFU-1174):
+The marker scan used to report files it had ALREADY READ as unread: a per-file 8 MiB cap counted them into
+a warning while the read seam had taken each one whole, and `scanned` counted the same files into its own
+total. Measured on 2026-11-24 against this workspace: 11 files past the cap (largest 23,937,609 bytes),
+`unverified: 0`, exit 0 with and without `--strict`. What is asserted below is therefore the scan's own
+coverage claim - that a byte inside an artifact is a byte the scan saw - plus the one case where absence
+is genuinely not proven: a file the read could not open, which must surface as unverified rather than as a
+violation the run never observed.
+*/
+const bigArtifactTarget = {
+  name: "@fusion/big",
+  dir: "packages/big",
+  requiredOutputs: ["packages/big/dist/index.js"],
+};
+
+/** One artifact file of `bytes` filler, with `token` written at `tokenOffset`. */
+function writeBigArtifact(root, { bytes, token, tokenOffset }) {
+  mkdirSync(path.join(root, "packages/big/dist"), { recursive: true });
+  const filler = Buffer.alloc(bytes, 0x61);
+  const head = filler.subarray(0, tokenOffset);
+  const tail = filler.subarray(tokenOffset);
+  const body = Buffer.concat([head, Buffer.from(token, "utf8"), tail]);
+  writeFileSync(path.join(root, "packages/big/dist/index.js"), body);
+}
+
+test("a marker past the size the scan used to claim it skipped is found, and nothing says a file went unread", () => {
+  // The real default seam, against a real file on a real disk: an injected reader would test the
+  // assertion instead of the scan that made the false one.
+  const root = diskWorkspace();
+  try {
+    const token = "MARKER_PAST_THE_SIZE_THE_SCANNER_CLAIMED_IT_SKIPPED";
+    writeBigArtifact(root, { bytes: 9 * 1024 * 1024, token, tokenOffset: 8 * 1024 * 1024 + 4_096 });
+    const found = verifyBuildArtifacts({ rootDir: root, targets: [bigArtifactTarget], markers: [token] });
+    assert.equal(found.ok, true, "a 9 MiB artifact carrying the token at ~8.6 MiB verifies clean");
+    assert.equal(found.failures.filter((line) => line.class === "marker").length, 0);
+    assert.equal(found.unverified.filter((line) => line.class === "marker").length, 0, "every byte was read, so there is nothing to hedge about");
+    assert.deepEqual(found.warnings.filter((line) => line.class === "marker"), [], "and no warning claims a file went unread");
+
+    const absent = verifyBuildArtifacts({ rootDir: root, targets: [bigArtifactTarget], markers: ["TOKEN_THE_SOURCES_NEVER_MENTIONED"] });
+    assert.equal(absent.ok, false, "a token that is truly absent still fails the same way, after reading the whole file");
+    assert.equal(absent.failures.filter((line) => line.class === "marker").length, 1);
+    assert.equal(absent.unverified.filter((line) => line.class === "marker").length, 0, "and a complete scan states absence without a coverage gap");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a marker straddling the scan chunk boundary is found, which is what the carry-over window is for", () => {
+  const root = diskWorkspace();
+  try {
+    const token = "STRADDLE_TOKEN";
+    for (const offset of [-3, -1, 0, 2]) {
+      const tokenOffset = MARKER_SCAN_CHUNK_BYTES + offset;
+      const caseRoot = offset === -3 ? root : diskWorkspace();
+      try {
+        writeBigArtifact(caseRoot, { bytes: 2 * MARKER_SCAN_CHUNK_BYTES, token, tokenOffset });
+        const result = verifyBuildArtifacts({ rootDir: caseRoot, targets: [bigArtifactTarget], markers: [token] });
+        assert.equal(result.ok, true, `a token starting ${offset} byte(s) off the ${MARKER_SCAN_CHUNK_BYTES}-byte boundary is still found`);
+      } finally {
+        if (caseRoot !== root) rmSync(caseRoot, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a file the scan could not open is an unverified coverage gap, never a violation it did not observe", (t) => {
+  const root = diskWorkspace();
+  try {
+    const token = "TOKEN_IN_THE_UNREADABLE_REGION";
+    writeBigArtifact(root, { bytes: 4096, token: "SOMETHING_ELSE_ENTIRELY", tokenOffset: 10 });
+    const unread = path.join(root, "packages/big/dist/unreadable.js");
+    writeFileSync(unread, Buffer.from("x".repeat(4096), "utf8"));
+    chmodSync(unread, 0o000);
+    try {
+      openSync(unread, "r");
+      t.skip("the process may read any file (running as root): an unreadable artifact cannot be built here");
+      return;
+    } catch {
+      // The refusal the seam must report.
+    }
+
+    const asserted = verifyBuildArtifacts({ rootDir: root, targets: [bigArtifactTarget], markers: [token], markerMode: "assert" });
+    const gap = asserted.unverified.filter((line) => line.class === "marker");
+    assert.equal(gap.length, 1, "the incomplete scan reports itself instead of concluding absence");
+    assert.equal(gap[0].reason, "marker-coverage-incomplete");
+    assert.match(gap[0].observed, /1 of 2 file\(s\) could not be read/, "and names how much of the tree it could not inspect");
+    assert.equal(asserted.failures.filter((line) => line.class === "marker").length, 0, "absence the run never observed is not a violation");
+
+    // Propagation mode asks only what the package's own sources contain, so put the token in `src/` and
+    // ask again: the build IS entitled to demand it of the artifact, and still cannot prove its absence.
+    mkdirSync(path.join(root, "packages/big/src"), { recursive: true });
+    writeFileSync(path.join(root, "packages/big/src/index.ts"), `export const t = "${token}";\n`);
+    const propagated = verifyBuildArtifacts({ rootDir: root, targets: [bigArtifactTarget], markers: [token], markerMode: "propagation" });
+    assert.equal(propagated.failures.filter((line) => line.class === "marker").length, 0, "sources carry the token, so the artifact's silence about it is still not proven");
+    assert.ok(
+      propagated.unverified.some((line) => line.reason === "marker-coverage-incomplete"),
+      "and it is said as a coverage gap in propagation mode too",
+    );
+
+    chmodSync(unread, 0o600);
+    const repaired = verifyBuildArtifacts({ rootDir: root, targets: [bigArtifactTarget], markers: [token], markerMode: "assert" });
+    assert.equal(repaired.failures.filter((line) => line.class === "marker").length, 1, "once the file is readable the same run states absence as the violation it is");
+    assert.equal(repaired.unverified.filter((line) => line.class === "marker").length, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the operator command refuses an unverified marker coverage gap under --strict", () => {
+  // End to end through the real CLI with no injected seam: `--strict` is the caller's answer to "the
+  // scan could not see everything", and it has to be reachable from the command, not only the library.
+  const root = diskWorkspace();
+  try {
+    writeBigArtifact(root, { bytes: 4096, token: "SOMETHING_ELSE_ENTIRELY", tokenOffset: 10 });
+    writeFileSync(path.join(root, "pnpm-workspace.yaml"), "packages:\n  - 'packages/*'\n");
+    writeFileSync(path.join(root, "packages/big/package.json"), JSON.stringify({ name: "@fusion/big", version: "1.0.0", main: "./dist/index.js", scripts: { build: "tsc" } }));
+    const unread = path.join(root, "packages/big/dist/unreadable.js");
+    writeFileSync(unread, Buffer.from("y".repeat(4096), "utf8"));
+    chmodSync(unread, 0o000);
+    const streams = captureStreams();
+    let code = 0;
+    try {
+      code = verifyMain(["--root", root, "--package", "@fusion/big", "--marker", "A_TOKEN_THE_ARTIFACT_LACKS", "--strict"], streams);
+    } finally {
+      chmodSync(unread, 0o600);
+    }
+    assert.equal(code, 1, "--strict refuses a run whose marker scan could not see the whole artifact");
+    assert.ok(
+      streams.out.some((line) => line.includes("UNVERIFIED [marker]") && line.includes("marker-coverage-incomplete")),
+      "and the refusal names the coverage gap it refused on",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("plain mode exits 0 on an incomplete marker scan but never prints an unqualified ok", () => {
+  /*
+  FNXC:BuildArtifactTrust 2026-12-03-01:05 (RUFU-1174): both halves of AC5's D1 decision, from one real
+  fixture. Plain mode keeps the documented tolerance for `unverified` (exit 0, unchanged freshness behavior),
+  while the printed verdict has to carry the gap - a bare `ok` over an unread part of the artifact is the
+  same false-green family as the size cap this card removed. `--strict` is the caller's refusal of the same
+  record, so the exit code and the sentence describe one measurement.
+  */
+  const root = diskWorkspace();
+  try {
+    writeBigArtifact(root, { bytes: 4096, token: "SOMETHING_ELSE_ENTIRELY", tokenOffset: 10 });
+    writeFileSync(path.join(root, "pnpm-workspace.yaml"), "packages:\n  - 'packages/*'\n");
+    writeFileSync(path.join(root, "packages/big/package.json"), JSON.stringify({ name: "@fusion/big", version: "1.0.0", main: "./dist/index.js", scripts: { build: "tsc" } }));
+    const unread = path.join(root, "packages/big/dist/unreadable.js");
+    writeFileSync(unread, Buffer.from("z".repeat(4096), "utf8"));
+    chmodSync(unread, 0o000);
+    let plainCode = 0;
+    const streams = captureStreams();
+    try {
+      plainCode = verifyMain(["--root", root, "--package", "@fusion/big", "--marker", "A_TOKEN_THE_ARTIFACT_LACKS"], streams);
+    } finally {
+      chmodSync(unread, 0o600);
+    }
+    assert.equal(plainCode, 0, "plain mode still exits 0 with unverified present, exactly as its documented contract states");
+    const verdict = streams.out.find((line) => line.includes(": ok"));
+    assert.ok(verdict, "the run does print its verdict line");
+    assert.match(verdict, /marker coverage INCOMPLETE for @fusion\/big/, "and the verdict names the package whose marker coverage is incomplete");
+    assert.match(verdict, /not a proven-clean scan/, "so the line cannot be read as a proven-clean scan");
+    assert.ok(
+      streams.out.some((line) => line.includes("unverified=1") || line.includes("unverified=2")),
+      "the counts line still carries the unverified total the verdict refers to",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 /* ------------------------------------------------------------ class: freshness --------------*/
@@ -791,6 +970,183 @@ test("verify-build-output: an unknown baseline reports unverified freshness and 
   }
 });
 
+/* ------------------------------------------------------------ selection contract ----------------*/
+
+/*
+FNXC:BuildArtifactTrust 2026-11-24-11:21 (RUFU-1174):
+Neither `--scope` nor the default branch of `selectPackages` had ANY coverage: every existing
+`verifyMain` call passed `--package`, so the branch that convicted a healthy tree of 1,841
+`artifact-truth` failures over seven packages a root build never emits was never executed. Each test
+below therefore asserts the selection against `planWorkspaceBuild` itself rather than a hand-written
+list: that is the only form of assertion which fails when one of the two consumers of
+`isBuildResponsiblePackage` drifts away from the other.
+*/
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+
+/**
+ * The measured non-owners of `packages/*` on this checkout: six manifests with no `build` script at
+ * all, plus the one package that HAS a build script and is excluded from the root build. A healthy
+ * tree used to report `artifact-truth` `missing-output` for every one of them.
+ */
+const ROOT_BUILD_NON_OWNERS = [
+  "runfusion.ai",
+  "@fusion/droid-cli",
+  "@fusion/i18n",
+  "@fusion/mobile",
+  "@fusion/pi-claude-cli",
+  "@fusion/pi-llama-cpp",
+  "@fusion/desktop",
+];
+
+/**
+ * A three-package workspace holding each selection state at once: a package a root build owns, a
+ * package with no `build` script, and a package NAMED `@fusion/desktop` - it carries a build script and
+ * sits in ROOT_BUILD_EXCLUDED_PACKAGES, so it is the only shape that separates "filters hasBuild"
+ * from "applies the responsibility predicate".
+ */
+function selectionFixture() {
+  const root = mkdtempSync(path.join(tmpdir(), "rufu-1174-select-"));
+  writeFileSync(path.join(root, "pnpm-workspace.yaml"), "packages:\n  - 'packages/*'\n");
+  writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "workspace-root", private: true }, null, 2));
+  const write = (dir, name, { build = true, emit = true } = {}) => {
+    mkdirSync(path.join(root, dir), { recursive: true });
+    if (emit) {
+      mkdirSync(path.join(root, dir, "dist"), { recursive: true });
+      writeFileSync(path.join(root, dir, "dist/index.js"), "export const fixture = 1;\n");
+    }
+    writeFileSync(
+      path.join(root, dir, "package.json"),
+      JSON.stringify({ name, version: "1.0.0", main: "./dist/index.js", ...(build ? { scripts: { build: "tsc" } } : {}) }, null, 2),
+    );
+  };
+  write("packages/buildable", "@fusion/buildable");
+  write("packages/scriptless", "@fusion/scriptless", { build: false, emit: false });
+  // No artifact: naming it explicitly must still be honored, and must refuse on the bytes, not on selection.
+  write("packages/desktop", "@fusion/desktop", { emit: false });
+  return root;
+}
+
+/** The set a root build takes responsibility for: `planWorkspaceBuild`'s own planned + skipped. */
+function planResponsibleSet(root) {
+  const plan = planWorkspaceBuild({
+    rootDir: root,
+    packages: discoverWorkspacePackages(root),
+    cache: { version: BUILD_CACHE_VERSION, entries: {} },
+  });
+  return {
+    responsible: [...plan.plannedPackages, ...plan.skippedPackages].map((pkg) => pkg.name).sort(),
+    excluded: plan.excludedPackages.map((pkg) => pkg.name),
+  };
+}
+
+function selectionOf(streams) {
+  return JSON.parse(streams.out.join("")).selectedPackages;
+}
+
+test("isBuildResponsiblePackage answers the one question both consumers ask", () => {
+  assert.equal(isBuildResponsiblePackage({ name: "@fusion/core", hasBuild: true }), true, "a package with a build script that the root build does not exclude");
+  assert.equal(isBuildResponsiblePackage({ name: "@fusion/desktop", hasBuild: true }), false, "a package with a build script that the root build excludes");
+  assert.equal(isBuildResponsiblePackage({ name: "runfusion.ai", hasBuild: false }), false, "a package nobody can build");
+  assert.equal(isBuildResponsiblePackage({ name: "@fusion/buildable" }), true, "an absent flag is not a refusal: `hasBuild !== false` is the predicate's own contract");
+});
+
+test("verify-build-output: --scope and the default select exactly planWorkspaceBuild's responsible set", () => {
+  const root = selectionFixture();
+  try {
+    const { responsible, excluded } = planResponsibleSet(root);
+    // The fixture only tests the predicate if the excluded-but-has-build package is really in the exclusion report.
+    assert.deepEqual(excluded, ["@fusion/desktop"], "the fixture holds the intake's 'excluded, but has build' case");
+    assert.deepEqual(responsible, ["@fusion/buildable"], "the plan's responsible set is the buildable package alone");
+
+    const scoped = captureStreams();
+    assert.notEqual(verifyMain(["--root", root, "--scope", "packages/*", "--json"], scoped), 2, "a scope that owns one package is a usable invocation");
+    assert.deepEqual(selectionOf(scoped), responsible, "--scope selection equals planWorkspaceBuild's planned+skipped set");
+
+    const viaDefault = captureStreams();
+    assert.notEqual(verifyMain(["--root", root, "--json"], viaDefault), 2);
+    assert.deepEqual(selectionOf(viaDefault), responsible, "the default selection obeys the same predicate");
+
+    const scopedReports = captureStreams();
+    assert.notEqual(verifyMain(["--root", root, "--scope", "packages/*"], scopedReports), 2);
+    assert.ok(
+      scopedReports.out.some((line) => line.includes("selected (1): @fusion/buildable")),
+      "the human summary names the packages it actually took responsibility for",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("verify-build-output: a scope that matched only non-owners exits 2 and says the filter emptied it", () => {
+  const root = selectionFixture();
+  try {
+    const streams = captureStreams();
+    const code = verifyMain(["--root", root, "--scope", "packages/desktop"], streams);
+    assert.equal(code, 2, "an empty selection is an unusable invocation, never a violation and never a pass");
+    assert.ok(streams.err.some((line) => line.includes("no package selected")), "it refuses");
+    assert.ok(
+      streams.err.some((line) => line.includes("matched 1 package(s)") && line.includes("filtered out")),
+      "and it says the glob matched something the filter removed, so 'no package selected' is not read as 'the glob matched nothing'",
+    );
+    assert.ok(streams.err.some((line) => line.includes("help:")), "and points at the help like every other usage refusal");
+
+    const noMatch = captureStreams();
+    assert.equal(verifyMain(["--root", root, "--scope", "packages/no-such-*"], noMatch), 2, "a glob matching no directory at all is the same refusal");
+    assert.ok(
+      !noMatch.err.some((line) => line.includes("filtered out")),
+      "and it does not claim a filter it never applied: nothing matched, so there was nothing to filter",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("verify-build-output: --package honors a name the root build excludes and refuses it on artifact truth", () => {
+  const root = selectionFixture();
+  try {
+    const streams = captureStreams();
+    const code = verifyMain(["--root", root, "--package", "@fusion/desktop", "--json"], streams);
+    assert.equal(code, 1, "an explicitly named non-owner is honored and refused on the bytes it does not have, never dropped by a filter");
+    assert.deepEqual(selectionOf(streams), ["@fusion/desktop"], "the named package is in the selection the run reports");
+    const payload = JSON.parse(streams.out.join(""));
+    assert.equal(payload.failures[0].class, "artifact-truth", "the refusal is about the missing artifact, not about selection");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("verify-build-output: --scope 'packages/*' over the real workspace names only artifact owners", () => {
+  /*
+   * The intake's reproduction turned into a regression test: the documented deploy invocation used to
+   * answer `artifact-truth` `missing-output` for `@fusion/mobile`, `@fusion/desktop`, and the five
+   * scriptless packages over a healthy checkout. It runs against THIS repository, so it fails on the
+   * very command an operator would type.
+   */
+  const streams = captureStreams();
+  const code = verifyMain(["--root", REPO_ROOT, "--scope", "packages/*", "--json"], streams);
+  assert.notEqual(code, 2, "the documented invocation is a usable question, not a usage error");
+  const payload = JSON.parse(streams.out.join(""));
+
+  // Positive control: an assertion that would also pass on an empty selection would test nothing.
+  assert.ok(payload.selectedPackages.length > 0, "the documented scope selects something on this checkout");
+
+  const { responsible } = planResponsibleSet(REPO_ROOT);
+  const ownersUnderPackages = discoverWorkspacePackages(REPO_ROOT)
+    .filter((pkg) => pkg.dir.startsWith("packages/") && responsible.includes(pkg.name))
+    .map((pkg) => pkg.name)
+    .sort();
+  assert.deepEqual(payload.selectedPackages, ownersUnderPackages, "selection is the plan's responsible set narrowed by the glob, not the glob alone");
+
+  for (const nonOwner of ROOT_BUILD_NON_OWNERS) {
+    assert.ok(!payload.selectedPackages.includes(nonOwner), `${nonOwner} owns no root-build artifact and must not be selected`);
+    assert.ok(
+      !payload.failures.some((failure) => failure.package === nonOwner),
+      `${nonOwner} is never convicted by a check for bytes no build was ever asked to write`,
+    );
+  }
+});
+
 /* ------------------------------------------------------------ build self-verification -------*/
 
 /*
@@ -1140,4 +1496,123 @@ test("the command exits 2 before doing any work when the invocation is unusable"
   assert.equal(result.status, 2);
   assert.match(result.stderr, /error:/);
   assert.match(result.stderr, /help:/);
+});
+
+/*
+FNXC:BuildArtifactTrust 2026-11-24-11:32 (RUFU-1174):
+Every exit code this command returns is read by a deploy script, so each is asserted in a REAL child
+process, not only through `verifyMain`'s return value: the number that reaches a shell is the contract,
+and the empty-selection case is the one no test ever reached before this card - the code answered 1 for
+it while `--help` and three documents promised 2, and nothing noticed.
+*/
+test("the command's exit codes in a real subprocess: 0 clean, 1 violation, 2 unusable including an empty selection", () => {
+  const script = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "verify-build-output.mjs");
+  const root = selectionFixture();
+  const run = (args) => spawnSync(process.execPath, [script, "--root", root, ...args], { encoding: "utf8" });
+  try {
+    const emptyGlob = run(["--scope", "packages/no-such-*"]);
+    assert.equal(emptyGlob.status, 2, "a glob that matched no directory exits 2");
+    assert.match(emptyGlob.stderr, /no package selected/);
+
+    const onlyNonOwners = run(["--scope", "packages/desktop"]);
+    assert.equal(onlyNonOwners.status, 2, "a glob whose every match owns no root-build artifact exits 2, not 1 and not 0");
+    assert.match(onlyNonOwners.stderr, /filtered out/, "and it names the filter that emptied the selection");
+
+    const flagError = run(["--nope"]);
+    assert.equal(flagError.status, 2, "an unknown flag keeps its 2");
+
+    const clean = run(["--package", "@fusion/buildable"]);
+    assert.equal(clean.status, 0, "an artifact that exists still exits 0 (no baseline is unverified, not a violation)");
+
+    const violated = run(["--package", "@fusion/buildable", "--marker", "TOKEN_THE_BUILD_DID_NOT_EMIT"]);
+    assert.equal(violated.status, 1, "a marker violation stays a 1, so 2 and 1 remain distinguishable");
+
+    const help = run(["--help"]);
+    assert.equal(help.status, 0);
+    assert.match(help.stdout, /2 = the invocation itself is unusable[\s\S]*selection that resolved to ZERO packages/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("--scope is one glob: a repeated --scope replaces the first, as --help and the reference say", () => {
+  /*
+   * The parser assigns `--scope`, it does not push it, so a second occurrence replaced the first while
+   * nothing said so: `--help` was silent and a draft of the reference page promised the opposite ("globs
+   * accumulate"), which would have made a deploy pass two globs and verify one. The behavior stays - one
+   * glob is the interface, repeated `--package` is the way to name several sets - but the claim is now
+   * written in all three places and pinned here, so code, `--help`, and `docs/cli-reference.md` cannot
+   * drift apart again.
+   */
+  const root = mkdtempSync(path.join(tmpdir(), "rufu-1174-scope-last-wins-"));
+  const script = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "verify-build-output.mjs");
+  try {
+    writeFileSync(path.join(root, "pnpm-workspace.yaml"), "packages:\n  - 'packages/*'\n");
+    for (const [dir, name] of [["packages/aa", "@fusion/aa"], ["packages/zz", "@fusion/zz"]]) {
+      mkdirSync(path.join(root, dir, "dist"), { recursive: true });
+      writeFileSync(path.join(root, dir, "dist/index.js"), "export const fixture = 1;\n");
+      writeFileSync(path.join(root, dir, "package.json"), JSON.stringify({ name, version: "1.0.0", main: "./dist/index.js", scripts: { build: "tsc" } }, null, 2));
+    }
+    const streams = captureStreams();
+    const code = verifyMain(["--root", root, "--scope", "packages/aa", "--scope", "packages/zz", "--json"], streams);
+    assert.equal(code, 0, "both fixtures carry an artifact, so the run that survives is a pass");
+    assert.deepEqual(selectionOf(streams), ["@fusion/zz"], "the last --scope is the selection; a silently unioned one would verify bytes nobody asked about");
+
+    const help = spawnSync(process.execPath, [script, "--help"], { encoding: "utf8" });
+    assert.match(help.stdout, /second --scope REPLACES the first/, "--help says so");
+    const reference = readFileSync(path.join(docRoot, "docs/cli-reference.md"), "utf8");
+    assert.match(reference, /a second `--scope` replaces the first/, "and so does the page an operator reads");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/*
+FNXC:BuildArtifactTrust 2026-11-24-12:54 (RUFU-1174):
+Four documents stated that an empty selection exits `2` while the code returned `1`, and nothing could
+notice: each document is prose to a linter and no test reached that branch. The positive half of the parity
+is the real-subprocess exit-code test above (the code returns 2); what is pinned here is the drift ratchet -
+no document may state `1` for that case, the pages an operator reads must state the case at all, and the
+reference section must describe the surface an operator needs (flags, the empty-selection wording, what
+`--json` carries, and who calls it). These assert DOCUMENTS as the shipped artifact, in the style of the
+pretest-validator order test in `verify-fast.test.mjs`; they assert no source comment.
+*/
+const docRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const READ_ME_FIRST = [
+  "docs/cli-reference.md",
+  "docs/testing.md",
+  "AGENTS.md",
+  "docs/solutions/build-errors/workspace-build-skip-cache-certs-stale-dist-as-current.md",
+];
+
+function referenceSection(body) {
+  const start = body.indexOf("## `verify-build-output`");
+  if (start < 0) return null;
+  const next = body.indexOf("\n## ", start + 1);
+  return body.slice(start, next < 0 ? body.length : next);
+}
+
+test("no document states exit 1 for an empty selection, and the pages an operator reads state the case", () => {
+  for (const rel of READ_ME_FIRST) {
+    const body = readFileSync(path.join(docRoot, rel), "utf8");
+    assert.doesNotMatch(
+      body,
+      /(?:empty selection|selection that (?:resolved to|matched) [^.{\n]{0,40}package)[^.\n]{0,90}exits?\s*`?1`?/i,
+      `${rel}: an empty selection that "exits 1" is the drift this card exists to close`,
+    );
+  }
+
+  const reference = readFileSync(path.join(docRoot, "docs/cli-reference.md"), "utf8");
+  const section = referenceSection(reference);
+  assert.ok(section, "docs/cli-reference.md carries a section named for the command");
+  assert.match(section, /not an `fn` subcommand/, "and says out loud that it is a repository maintenance command");
+  assert.match(section, /--strict/, "documents the --strict flag");
+  assert.match(section, /ZERO packages/, "spells the empty-selection exit code in words");
+  assert.match(section, /selectedPackages/, "names what --json's selectedPackages carries");
+  assert.match(section, /build-output` step/, "names the caller that runs it automatically");
+  assert.match(section, /CI and the local production redeploy script do not call it/, "and states the CI gap as a decision, not an oversight");
+
+  const testing = readFileSync(path.join(docRoot, "docs/testing.md"), "utf8");
+  assert.match(testing, /`2`[^\n]{0,160}selection that resolved to no package/, "docs/testing.md states the empty-selection code");
+  assert.match(testing, /`build-output`/, "docs/testing.md lists the step that calls the guard");
 });
