@@ -139,32 +139,66 @@ function classifyPorcelainStatus(result: { exitCode: number | null; stdout: stri
   return { state: "deliverable", modifiedCount: entries.length - untrackedCount, untrackedCount };
 }
 
+/** A resolved integration base is a hex commit oid (abbreviated or full); a moving name is not a commit. */
+const RESOLVED_COMMIT_SHA = /^[0-9a-f]{7,40}$/;
+
 /*
 FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
 The integration base is what "ahead" is measured against, and it is resolved from what the CARD records,
-never guessed. `origin/HEAD` is the last candidate because it is the remote's own declaration of its
-trunk rather than this tool assuming a branch is called `main`. No candidate resolves → `null` → the leg
-classifier answers `git-unreadable` and the closure refuses: a closure that invented a base could
-declare undelivered work delivered.
+never guessed. No candidate resolves → `null` → the leg classifier answers `git-unreadable` and the
+closure refuses: a closure that invented a base could declare undelivered work delivered.
+
+FNXC:OutsideWorkflowClosure 2026-12-03-19:11 (RUFU-1327 arm 2, measured on RUFU-413):
+The LOCAL integration ref is now the FIRST candidate and a remote is only ever a fallback, because the
+sentence this gate speaks ("ahead of its integration branch") asks a LOCAL question and the old order
+answered it against a remote nobody publishes to. Measured on this host at 19:05Z: `origin/main` resolves
+to `eb7eef49d5` dated 2026-10-26 - 1514 commits behind local `main` - because publishing here is an
+explicit configuration (`merge.pushRemote`, AGENTS.md → RUFU-366 deleted the `"origin"` default precisely
+because a silent origin was a lie) and the deploy path never pushes anywhere. The card's branch tip
+`d740bea508` is contained in `fork/main` and `lan/main` and IS local `main`'s own ancestor, and
+`git rev-list --count main..HEAD` measures 0, yet the leg measured 1514 ahead and refused the operator's
+closure order. A frozen remote made the remedy the refusal names ("land it, then close it normally")
+unreachable for every card whose tip is not in a seven-week-old upstream ref: the landing that happened
+cannot be reported by a ref that was never offered the commit.
+
+So the order is: the branch the merge lane actually advances (`refs/heads/<integration branch>` in THIS
+repository, unambiguous rather than a possibly-ambiguous bare name), then the recorded creation bases, then
+the same branch on a remote, then the remote's declared trunk. The recorded `baseCommitSha` moved BELOW the
+local ref deliberately: it is where the checkout STARTED, and a branch that was fast-forwarded or rebased
+onto a newer trunk is ahead of its own creation base while being fully contained in the integration branch -
+which is the containment question this gate actually asks.
+
+The resolving candidate is returned as `basis` and rides the stored proof, because "which ref did you
+check" is the diagnostic question when a delivery claim is refused (AGENTS.md → RUFU-396's `baseBranch`
+precedent: a ref NAME belongs in the record, its tip does not).
 */
 async function resolveIntegrationBase(
   store: TaskStore,
   path: string,
   leg: { baseCommitSha?: string | null; baseBranch?: string | null },
   task: Task,
-): Promise<string | null> {
-  const candidates = [
+): Promise<{ sha: string; basis: string } | null> {
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-03-19:11 (RUFU-1327 arm 2):
+  The resolved base must BE a commit, not a name that moves. `git rev-parse --verify HEAD^{commit}` succeeds
+  and answers the tip of the very checkout being measured, so a card recording `baseCommitSha: "HEAD"` would
+  measure "commits ahead of itself" forever and read 0 - a self-referring base makes the whole door vacuous.
+  Real git answers every `--verify <x>^{commit}` with a full hex oid, so requiring hex costs nothing honest
+  and refuses only the shapes that cannot state a delivery claim.
+  */
+  const branchNames = [...new Set([leg.baseBranch, task.baseBranch].filter((name): name is string => typeof name === "string" && name.length > 0))];
+  const candidates: readonly string[] = [
+    ...branchNames.map((name) => `refs/heads/${name}`),
     leg.baseCommitSha ?? null,
     task.baseCommitSha ?? null,
-    leg.baseBranch ? `origin/${leg.baseBranch}` : null,
-    task.baseBranch ? `origin/${task.baseBranch}` : null,
+    ...branchNames.map((name) => `origin/${name}`),
     "origin/HEAD",
   ].filter((candidate): candidate is string => typeof candidate === "string" && candidate.length > 0);
 
   for (const candidate of candidates) {
     const resolved = await store.runGitCommand(`git -C ${quoteGitPath(path)} rev-parse --verify ${quoteGitPath(candidate)}^{commit}`, 5_000);
     const sha = resolved.stdout.trim();
-    if (resolved.exitCode === 0 && !resolved.timedOut && !resolved.bufferExceeded && sha.length > 0) return sha;
+    if (resolved.exitCode === 0 && !resolved.timedOut && !resolved.bufferExceeded && RESOLVED_COMMIT_SHA.test(sha)) return { sha, basis: candidate };
   }
   return null;
 }
@@ -196,12 +230,12 @@ async function observeLeg(
   const ownership = canonicalize(reported) === canonicalize(leg.path) ? "own" : "foreign";
   if (ownership === "foreign") return { ...base, directoryPresent: true, ownership };
 
-  const baseSha = await resolveIntegrationBase(store, leg.path, leg, task);
-  if (!baseSha) return { ...base, directoryPresent: true, ownership: "own", commitsAhead: null, content: null };
-  const ahead = await store.runGitCommand(`git -C ${quoteGitPath(leg.path)} rev-list --count ${quoteGitPath(baseSha)}..HEAD`, 5_000);
+  const integrationBase = await resolveIntegrationBase(store, leg.path, leg, task);
+  if (!integrationBase) return { ...base, directoryPresent: true, ownership: "own", commitsAhead: null, content: null };
+  const ahead = await store.runGitCommand(`git -C ${quoteGitPath(leg.path)} rev-list --count ${quoteGitPath(integrationBase.sha)}..HEAD`, 5_000);
   const aheadText = ahead.stdout.trim();
   if (ahead.exitCode !== 0 || ahead.timedOut || ahead.bufferExceeded || !/^\d+$/.test(aheadText)) {
-    return { ...base, directoryPresent: true, ownership: "own", commitsAhead: null, content: null };
+    return { ...base, directoryPresent: true, ownership: "own", commitsAhead: null, content: null, basis: integrationBase.basis };
   }
   const status = await store.runGitCommand(`git -C ${quoteGitPath(leg.path)} status --porcelain --untracked-files=all`, 5_000);
   return {
@@ -210,6 +244,7 @@ async function observeLeg(
     ownership: "own",
     commitsAhead: Number.parseInt(aheadText, 10),
     content: classifyPorcelainStatus(status),
+    basis: integrationBase.basis,
   };
 }
 

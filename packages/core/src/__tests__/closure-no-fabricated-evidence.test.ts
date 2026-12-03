@@ -183,7 +183,9 @@ describe("closeTaskOutsideWorkflow — discharges, never fabricates", () => {
     const record = writes.move?.options?.outsideWorkflowClosure;
     expect(record?.reason).toBe("delivered by hand on the operator's laptop");
     expect(record?.authorizedBy).toEqual(OPERATOR);
-    expect(record?.proof).toEqual([{ surface: "worktree", verdict: "empty" }]);
+    // The proof now names the ref its ahead-ness was measured against (this fixture records
+    // `baseCommitSha: "HEAD"` and declares no base branch, so `HEAD` is the candidate that resolved).
+    expect(record?.proof).toEqual([{ surface: "worktree", verdict: "empty", basis: "HEAD" }]);
     // The decision is visible where the operator reads, and the prose lives on the card only.
     expect(writes.history).toHaveLength(1);
     expect(writes.history[0]).toContain("delivered by hand on the operator's laptop");
@@ -423,7 +425,7 @@ describe("closeTaskOutsideWorkflow — a dry run answers without writing", () =>
     expect(result.fromColumn).toBe("in-review");
     expect(result.toColumn).toBe("done");
     expect(result.recordOnly).toBe(false);
-    expect(result.proof).toEqual([{ surface: "worktree", verdict: "empty" }]);
+    expect(result.proof).toEqual([{ surface: "worktree", verdict: "empty", basis: "HEAD" }]);
     expect(writes.move).toBeUndefined();
     expect(writes.updated).toHaveLength(0);
     expect(writes.history).toHaveLength(0);

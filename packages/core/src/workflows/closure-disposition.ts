@@ -120,6 +120,15 @@ export interface OutsideWorkflowClosureLegProof {
   readonly verdict: ClosureLegVerdict;
   /** Repository-relative identity for a workspace member; a single-repo card leaves it absent. */
   readonly repo?: string;
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-03-19:11 (RUFU-1327 arm 2):
+  The ref or sha the ahead-ness was measured against, recorded so a refusal can be re-read afterwards and
+  attributed: `basis: "origin/main"` on a host that publishes elsewhere is a measurement of a repository
+  this deployment never lands into, while `basis: "refs/heads/main"` is the integration branch itself.
+  Names only, never tips (RUFU-396's `baseBranch` precedent). Absent whenever no candidate resolved at all,
+  which is exactly when no comparison was made — the classifier refuses on `git-unreadable` there.
+  */
+  readonly basis?: string;
 }
 
 /** The durable per-card record. Written once, at the crossing, and never edited afterwards. */

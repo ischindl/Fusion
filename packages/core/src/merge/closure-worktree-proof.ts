@@ -61,6 +61,15 @@ export interface ClosureLegObservation {
   readonly ownership?: ClosureLegOwnership;
   /** `git rev-list --count <base>..HEAD`. `null` means unprobed; a probe failure must pass `null`. */
   readonly commitsAhead?: number | null;
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-03-19:11 (RUFU-1327 arm 2):
+  Which candidate the integration base resolved FROM (a ref name like `refs/heads/main`, or a recorded sha).
+  "Which ref did you check" is the only question that distinguishes "this card has not landed" from "this
+  gate measured a remote nobody publishes to", and a refusal that cannot answer it is unauditable after the
+  fact (measured on RUFU-413: `commits-ahead` over a stale `origin/main`, while local `main` answered 0).
+  A ref NAME only, never its tip - AGENTS.md → RUFU-396's `baseBranch` precedent.
+  */
+  readonly basis?: string | null;
   /** Content classification from `git status --porcelain --untracked-files=all`. */
   readonly content?: WorktreeContentClassification | null;
 }
@@ -166,6 +175,7 @@ export function evaluateOutsideWorkflowClosureProof(input: ClosureProofInput): C
     surface: leg.surface,
     verdict: classifyClosureLeg(leg),
     ...(leg.repo ? { repo: leg.repo } : {}),
+    ...(leg.basis ? { basis: leg.basis } : {}),
   }));
 
   if (input.unresolvedMembers && input.unresolvedMembers.length > 0) {
