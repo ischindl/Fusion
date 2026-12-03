@@ -2013,6 +2013,19 @@ export type DatabaseMutationType =
   | "task:zero-commit-landing-proof-refused"
   /** FNXC:ZeroCommitLandingProof 2026-09-25-12:20 (RUFU-274): zero-ness or content could not be proven, so the lane deferred rather than finalizing. Metadata is ids/counts/fixed enums only. */
   | "task:zero-commit-landing-proof-deferred"
+  /**
+   * FNXC:CompletionClaimEvidence 2026-12-03-09:05 (RUFU-484):
+   * A completion claim cited a commit SHA or a file path that the repository could not corroborate, at
+   * claim intake (`fn_task_done`) or at delivery finalization. Metadata is { taskId, source, outcome,
+   * claimFingerprint, citedShaCount, citedPathCount, per-finding-code counts,
+   * shaOnIntegrationRefCount, squashCorroboratedCount, blockingFindingCount, refusedShas (<=10),
+   * refusedPaths (<=10), integrationRef, reason, notice } — ids/counts/fixed enums/capped citation lists
+   * only; claim prose, diff text, and commit messages never enter run-audit. A refusal is a human wait:
+   * no status, no column move, no merge side effect. SHA corroboration is a ladder (ref ancestry ->
+   * recorded landed commit -> the canonical `Fusion-Task-Id` squash-landing proof plus commit ownership),
+   * because a `git merge --squash` land leaves quoted pre-squash commits non-ancestral by construction.
+   */
+  | "task:completion-claim-evidence-refused"
   /** FNXC:ZeroCommitLandingProof 2026-09-25-12:20 (RUFU-274): a re-probe showed the cause of a durable uncommitted-work hold is gone and the hold was cleared. Metadata is { taskId, source, priorCode } only. */
   | "task:zero-commit-landing-proof-cleared"
   /**

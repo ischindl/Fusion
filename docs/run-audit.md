@@ -3710,3 +3710,112 @@ FROM run_audit_events
 WHERE mutation_type = 'agent:builtin-provisioned'
 GROUP BY 1 HAVING count(*) > 1;
 ```
+
+### The completion claim that cited evidence this repository cannot find (RUFU-484)
+
+A completion summary is an **unverified document**. Until this section existed, a card that said "commit
+976a2034d and commit 59c633591 landed on main; see `packages/engine/src/prompts/heartbeat.ts`" was believed on
+its own prose: the SHAs were never resolved with git, the cited path was never checked against the integration
+ref, and the card advanced. RUFU-355 is the reproduced shape, and the fabricated citations in the sentence
+above are its own words, replayed as a fixture here rather than paraphrased. Nothing was lying about intent -
+the failure is that **no lane ever asked git**, so a hallucinated SHA, a copy-pasted neighbour's commit, and a
+genuine landing produced identical board states.
+
+One event records the asking: **`task:completion-claim-evidence-refused`**, written only by
+`packages/engine/src/merge/completion-claim-evidence-guard.ts` under the synthetic agent id
+`completion-claim-evidence-guard` (never `"system"`, which authenticates real mutations elsewhere) with the
+synthetic run id `completion-claim-evidence:<taskId>`. No real agent runs here, so no real agent is blamed.
+
+**Two doors ask two different questions, and the difference is the whole design.** Door A sits in `fn_task_done`
+(`executor/create-task-done-tool.ts`, after `getTaskCompletionBlocker`, before the verdict providers) and asks
+only **do the cited commit objects exist?** Door B sits in `merge/auto-merge-finalization.ts` - the single
+finalize primitive all seven merge lanes converge on, after the zero-commit and default-branch landing doors
+and before `getPostMergeFinalizeBlocker` - and asks **is this delivery corroborated?**, because that is the
+moment delivery is believed.
+
+Door A must not ask door B's question. Under this repository's `directMergeCommitStrategy="always-squash"`
+default, the commits a card cites while it is still on `fusion/<id>` are **never ancestors of the integration
+ref** - the landing is a squash, so the pre-squash objects are unreachable by construction, exactly the fact
+KTD-3 in `merge/workspace-land-predicate.ts` exists to stop a land-proof from mis-reading. An ancestry demand at
+intake would therefore refuse every honest completion in the project, and the harness proves the opposite
+arm: a real commit that exists on no integration ref passes door A.
+
+Door B walks a three-rung ladder and stops at the first corroboration, so an honest squash-landed card is never
+refused for the shape of its own landing:
+
+1. **Existence** - `cat-file -e <sha>^{commit}`. A SHA naming no commit object is refused by name; this is the
+   one code (`sha-unresolvable`) that is blocking at BOTH doors, and it is not weakened by rungs B and C.
+2. **Reachability** - `merge-base --is-ancestor <sha> refs/heads/<integration ref>` or the recorded
+   `mergeDetails.commitSha`. Cheap, and TRUE for a merge-commit land.
+3. **Squash landing proof** - `findProvenLandedCommit` (the shared predicate, deliberately reused rather than
+   re-implemented, so the door cannot disagree with the land-proof about what "landed" means), then
+   `getCommitTaskOwnership` to prove the cited commit is **this card's** work through the configured
+   `Fusion-Task-Id` trailer or a task-ID subject prefix. A prose mention of the id is not ownership - that is
+   the 2026-05-23 misattribution class this repo already refuses elsewhere - so `owned: false` keeps the
+   refusal. Cited paths are corroborated against `git cat-file -e <ref>:<path>`, then the landing's recorded
+   `mergeDetails.landedFiles`, then the ignore index, because a card instructed to write a forensic artifact
+   under `.fusion/tasks/**` can never have that path on `main`.
+
+**What a refusal is, and is not.** It is a **human wait**, the same disposition the neighbouring zero-commit
+and landing-truth doors produce: `blocked` out of the finalize primitive, the tool's in-place refusal shape at
+intake. It writes **no `status`, no `column`, no `mergeDetails`**, merges nothing, approves nothing, bypasses
+nothing, and moves nothing backward. The sentence names each offending citation together with the rung that
+failed, so a reader can tell "does not resolve in this repository" from "a real commit, but not this card's
+proven landed work". Because the card's own History is the only evidence
+`evaluateCompletedPromotionFailureProvenance` consults when a stranded-completed sweep decides whether to
+promote - it scans log actions and never `task.error` - the class token
+`completion-claim-evidence-unproven:` is written there, through `logDiagnosticOnce`.
+
+**The two halves carry different bounds, on purpose** (the RUFU-662 split). The audit row is written on **every**
+refused attempt, so a card that re-finalizes against a wedge stays countable per attempt. The card-facing half -
+the History line and the Mailbox notice - is window-deduped per `(card, claim fingerprint)` over the shared
+`WEDGE_RENOTIFY_COOLDOWN_MS`, because auto-merge finalization runs on a retry schedule and an undeduped sentence
+per attempt is the RUFU-372 shape (~3/min/card) landing in the card's own history. The dedupe key carries the
+claim fingerprint rather than the card id, so a **corrected** claim that is refused again is a new episode and
+announces itself instead of being swallowed by the previous one.
+
+**A probe that cannot answer abstains, and says so.** `execFile` rejects a git failure with `signal: null`, so
+"git says no" and "git could not be asked" are separated by the exit `code` being numeric - the first version of
+this guard keyed on `signal` and therefore failed OPEN on every negative answer, which is the exact hole
+RUFU-425 documents at the lane legs. Timeout, spawn failure, a path that is not its own `--show-toplevel`, and
+a missing integration ref each resolve to `retry`: the lane proceeds on today's rules, and the row records
+`outcome: "deferred"` with one of five fixed reason codes. A workspace card is skipped at door B outright - its
+root is not a repository, and the per-repo land proof is the authority there.
+
+Metadata is **ids, counts, and closed enums only**: `taskId`, `source`
+(`claim-intake` | `delivery-finalize`), `outcome` (`refused` | `deferred`), `claimFingerprint`,
+`citedShaCount`, `citedPathCount`, the five per-code counts, `shaOnIntegrationRefCount`,
+`squashCorroboratedCount`, `blockingFindingCount`, `refusedShas` and `refusedPaths` (each capped at 10),
+`notice`, and `integrationRef`. The last is a ref NAME, and it is deliberate: which ref was consulted is the
+question a diagnostic answer needs, and RUFU-396 already carries `baseBranch` for the same reason. Claim prose,
+commit subjects, diff text, and git's own error sentences belong to the card's History line and never to this
+table. Both doors use the FN-9175 bounded seam, so an absent, throwing, rejecting, or hanging sink cannot turn a
+refusal into a pass or a pass into a refusal.
+
+Like the RUFU-898 sweep-failure family and RUFU-701's provisioning pair, this event is **outside** the curated
+delivery-pipeline catalogue: a validation door is not a pipeline step an operator clicks through, and
+`run-audit-catalogue.test.ts` locks that catalogue table-for-table against this document, so a table row added
+here would break the engine gate. This is prose on purpose.
+
+```sql
+-- Which completion claims were refused, and by which rung?
+SELECT metadata->>'source', metadata->>'outcome', metadata->>'reason',
+       (metadata->>'shaUnresolvableCount')::int       AS sha_nowhere,
+       (metadata->>'shaNotOnIntegrationRefCount')::int AS sha_uncorroborated,
+       (metadata->>'pathNotOnIntegrationRefCount')::int AS path_missing,
+       count(*)
+FROM run_audit_events
+WHERE mutation_type = 'task:completion-claim-evidence-refused'
+GROUP BY 1, 2, 3, 4, 5, 6, 7
+ORDER BY 8 DESC;
+
+-- The aggregate the RUFU-355 class needs: one card, many attempts, how many rungs disagreed.
+SELECT task_id,
+       count(*) FILTER (WHERE metadata->>'outcome' = 'refused')   AS refused_attempts,
+       count(*) FILTER (WHERE metadata->>'outcome' = 'deferred')  AS abstentions,
+       max((metadata->>'squashCorroboratedCount')::int)           AS best_squash_corroboration
+FROM run_audit_events
+WHERE mutation_type = 'task:completion-claim-evidence-refused'
+GROUP BY 1
+ORDER BY 2 DESC;
+```

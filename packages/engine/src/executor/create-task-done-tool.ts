@@ -32,6 +32,24 @@ import {
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { ReviewVerdict } from "../execution/reviewer.js";
 import { guardBoundWriteTarget } from "../task-write-target.js";
+/*
+FNXC:CompletionClaimEvidence 2026-12-03-09:23 (RUFU-484):
+Door A: the completion claim's first contact with the repository. It asks ONE question — do the cited
+commits exist in this repository? — and never asks reachability. A pre-merge claim legitimately cites its
+own branch commits, and under this repo's `git merge --squash` default those are never ancestors of the
+integration ref (KTD3 in `merge/workspace-land-predicate.ts`), so demanding ancestry here would refuse
+every honest completion; corroboration is door B's question, asked in `merge/auto-merge-finalization.ts`
+at the moment delivery is believed. Paths are likewise not checked here: there is no ref to check them
+against until the landing records one, and the persisted claim is re-read there anyway. A refusal is the
+in-place shape this tool already uses for a scope leak: the session continues, nothing is written except
+the guard's own History line and bounded audit row, `onDone()` is not called, and a corrected claim is
+accepted normally. An unmeasurable worktree (missing, or a workspace root that is not a repository) is a
+silent proceed, never a refusal.
+*/
+import {
+  COMPLETION_CLAIM_EVIDENCE_REFUSAL_PREFIX,
+  enforceCompletionClaimEvidence,
+} from "../merge/completion-claim-evidence-guard.js";
 import {
   BLOCKED_THRASH_LIMIT,
   buildExternalBlockMetadataPatch,
@@ -518,6 +536,32 @@ export function createTaskDoneTool(
             }],
             details: {},
           };
+        }
+
+        /*
+        FNXC:CompletionClaimEvidence 2026-12-03-09:23 (RUFU-484):
+        Rung A only, against the worktree the session is standing in. A SHA that names no commit object is a
+        fabricated citation and is refused back to the session so it can self-correct; a real commit is
+        accepted even when it is on no integration ref, because that is what a branch looks like before a
+        merge. `retry` (no repository, unreadable worktree) proceeds silently — door B re-checks whatever
+        text actually got persisted.
+        */
+        if (params.summary?.trim()) {
+          const claimEvidence = await enforceCompletionClaimEvidence({
+            store,
+            task,
+            claimText: params.summary,
+            repoDir: worktreePath,
+            source: "claim-intake",
+          }).catch(() => ({ disposition: "retry" as const, reason: "claim-guard-threw" }));
+          if (claimEvidence.disposition === "held") {
+            const message = `COMPLETION CLAIM REFUSED: ${claimEvidence.refusal.replace(`${COMPLETION_CLAIM_EVIDENCE_REFUSAL_PREFIX} `, "")}. Correct the claim or cite a real commit, then call fn_task_done() again.`;
+            executorLog.error(`${taskId}: ${claimEvidence.refusal}`);
+            return {
+              content: [{ type: "text" as const, text: message }],
+              details: { error: message, refusalClass: "completion-claim-evidence" },
+            };
+          }
         }
 
         const providerVerdict = await deps.evaluateTaskVerdictProviders(task, {

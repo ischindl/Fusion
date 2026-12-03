@@ -1,0 +1,472 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { execSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Task, TaskStore } from "@fusion/core";
+import {
+  buildCompletionClaimRefusalSentence,
+  completionClaimDoorApplies,
+  completionClaimFingerprint,
+  completionClaimNoticeKey,
+  enforceCompletionClaimEvidence,
+  extractCompletionClaimCitations,
+  resolveCompletionClaimEvidence,
+} from "../completion-claim-evidence-guard.js";
+import { hasGit } from "../../__tests__/_workspace-fixture.js";
+import { RUFU_355_CLAIM_TEXT } from "./completion-claim-fixture.js";
+
+const describeIfGit = hasGit ? describe : describe.skip;
+
+/** One-shot git helper for the throwaway repository under test. */
+function git(cwd: string, command: string): string {
+  return execSync(command, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+interface TempRepo {
+  dir: string;
+  created: string[];
+}
+
+const repos: TempRepo[] = [];
+
+function newRepo(prefix: string): TempRepo {
+  const dir = mkdtempSync(join(tmpdir(), `${prefix}-`));
+  git(dir, "git init -q -b main .");
+  git(dir, 'git config user.email "guard@example.com"');
+  git(dir, 'git config user.name "Guard"');
+  git(dir, 'git config commit.gpgsign false');
+  const repo: TempRepo = { dir, created: [] };
+  repos.push(repo);
+  return repo;
+}
+
+function commitFile(repo: TempRepo, relPath: string, message: string, extraArgs = ""): string {
+  const abs = join(repo.dir, relPath);
+  mkdirSync(join(abs, ".."), { recursive: true });
+  writeFileSync(abs, `${relPath} ${Date.now()} ${Math.random()}\n`);
+  git(repo.dir, `git add -- ${relPath}`);
+  git(repo.dir, `git commit -q ${extraArgs} -m ${JSON.stringify(message)}`.replace(/\s+/, " "));
+  return git(repo.dir, "git rev-parse HEAD");
+}
+
+/** Is `sha` an ancestor of `refs/heads/<ref>`? Used to PROVE a rung does not apply. */
+function isAncestor(repo: TempRepo, sha: string, ref: string): boolean {
+  try {
+    git(repo.dir, `git merge-base --is-ancestor ${sha} refs/heads/${ref}`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Card birth safely before every commit this test makes, so anachronism never refuses proof. */
+const CARD_BIRTH = new Date(Date.now() - 60_000).toISOString();
+
+afterEach(() => {
+  while (repos.length) {
+    const repo = repos.pop();
+    if (repo) rmSync(repo.dir, { recursive: true, force: true });
+  }
+});
+
+describe("completion claim citation parser", () => {
+  it("replays RUFU-355's claim and extracts exactly the two SHAs and the one path", () => {
+    expect(extractCompletionClaimCitations(RUFU_355_CLAIM_TEXT)).toEqual({
+      shas: ["976a2034d", "59c633591"],
+      paths: ["packages/engine/src/prompts/heartbeat.ts"],
+    });
+  });
+
+  it("does not extract an artifact hash whose line carries no commit keyword", () => {
+    expect(extractCompletionClaimCitations("Built artifact de12b133 verified.").shas).toEqual([]);
+    expect(extractCompletionClaimCitations("Built artifact de12b133 in commit de12b133.").shas).toEqual(["de12b133"]);
+  });
+
+  it("excludes hex inside URLs, 0x literals, issue anchors, and longer hex", () => {
+    const claim = [
+      "See https://github.com/o/r/commit/de12b1334455667788990aabbccddeeff0011223 for the change.",
+      "Overflow constant 0xdeadbeefcafe landed on main.",
+      "Follows #1234567 landed on main.",
+      "commit de12b133extra landed on main.",
+    ].join("\n");
+    expect(extractCompletionClaimCitations(claim).shas).toEqual([]);
+  });
+
+  it("treats a decimal measurement on a commit line as a number, not a SHA", () => {
+    expect(extractCompletionClaimCitations("Merged 1000000 records on main.").shas).toEqual([]);
+  });
+
+  /*
+  FNXC:CompletionClaimEvidence 2026-12-03-09:23 (RUFU-484):
+  A sentence-final period is the most common way a claim ends, so it must not silently disarm the door.
+  The dot is a boundary only where the token ENDS: a dotted version or a hex-looking filename is not a SHA.
+  */
+  it("extracts a SHA closed by sentence punctuation but not a dotted version or a hex-shaped filename", () => {
+    expect(extractCompletionClaimCitations("Delivered as commit 976a2034d.").shas).toEqual(["976a2034d"]);
+    expect(extractCompletionClaimCitations("shas: 59c633591, 976a2034d; landed on main").shas).toEqual([
+      "59c633591",
+      "976a2034d",
+    ]);
+    expect(extractCompletionClaimCitations("Released version 1234abc.1 on main.").shas).toEqual([]);
+    expect(extractCompletionClaimCitations("commit abc1234.ts shipped on main.").shas).toEqual([]);
+  });
+
+  it("extracts a full 40-char SHA and a 7-char abbreviation cited on a commit line", () => {
+    const claim = "commit 1d3f5a8c9b0e4f2a6c8d1e3f5a7b9c0d2e4f6a8b and commit abc1234 landed on main.";
+    expect(extractCompletionClaimCitations(claim).shas).toEqual([
+      "1d3f5a8c9b0e4f2a6c8d1e3f5a7b9c0d2e4f6a8b",
+      "abc1234",
+    ]);
+  });
+
+  it("strips sentence punctuation, quotes, and a ./ prefix from a cited path", () => {
+    const claim = [
+      "landed packages/engine/src/agents/agent-heartbeat.ts.",
+      "landed packages/engine/src/agent-heartbeat.ts, packages/engine/src/merge/merger.ts) and `src/x.ts`",
+      "landed ./packages/engine/src/util/run-audit.ts",
+    ].join("\n");
+    expect(extractCompletionClaimCitations(claim).paths).toEqual([
+      "packages/engine/src/agents/agent-heartbeat.ts",
+      "packages/engine/src/agent-heartbeat.ts",
+      "packages/engine/src/merge/merger.ts",
+      "src/x.ts",
+      "packages/engine/src/util/run-audit.ts",
+    ]);
+  });
+
+  it("excludes URLs, domains, and absolute, home, drive and UNC paths from path citations", () => {
+    const claim = [
+      "docs at https://example.com/index.html and example.com/index.html",
+      "scratch in /tmp/verify.png and ~/.fusion/notes.md",
+      "windows path C:\\work\\note.ts and unc \\\\server\\share\\note.ts",
+      "email me at dev@example.com about packages/engine/src/a.ts",
+    ].join("\n");
+    expect(extractCompletionClaimCitations(claim).paths).toEqual(["packages/engine/src/a.ts"]);
+  });
+
+  it("requires a file extension and at least two segments for a path citation", () => {
+    expect(extractCompletionClaimCitations("touched packages/engine and src/index and a/b.txt")
+      .paths).toEqual(["a/b.txt"]);
+  });
+
+  it("dedupes, preserves order, and caps each citation kind at 20", () => {
+    const dupes = "commit abc1234 and commit abc1234 and commit def4567 landed on main.";
+    expect(extractCompletionClaimCitations(dupes).shas).toEqual(["abc1234", "def4567"]);
+    // Distinct 7-char hex tokens (each carries a hex LETTER, so none is the decimal-count shape).
+    const many = Array.from({ length: 30 }, (_, i) => (0xabcdef0 + i).toString(16)).join(" ");
+    const claim = `commit ${many} landed on main.`;
+    expect(extractCompletionClaimCitations(claim).shas).toHaveLength(20);
+    const manyPaths = Array.from({ length: 25 }, (_, i) => `src/f${i}.ts`).join(" ");
+    expect(extractCompletionClaimCitations(`landed ${manyPaths}`).paths).toHaveLength(20);
+  });
+
+  it("returns no citations for prose-free and sentinel summaries, so the doors stay inert", () => {
+    expect(extractCompletionClaimCitations("")).toEqual({ shas: [], paths: [] });
+    expect(extractCompletionClaimCitations("PREMISE STALE: premise no longer holds")).toEqual({ shas: [], paths: [] });
+    expect(extractCompletionClaimCitations("NO-OP: nothing to change in this repository")).toEqual({ shas: [], paths: [] });
+    expect(extractCompletionClaimCitations("Implemented the guard and ran the tests.")).toEqual({ shas: [], paths: [] });
+  });
+});
+
+describe("completion claim door precondition", () => {
+  const task = { id: "T-1", column: "in-review" } as Task;
+
+  it("applies only with a repo root and an integration ref, and never to a workspace card", () => {
+    expect(completionClaimDoorApplies(task, "/repo", "main")).toBe(true);
+    expect(completionClaimDoorApplies(task, undefined, "main")).toBe(false);
+    expect(completionClaimDoorApplies(task, "/repo", undefined)).toBe(false);
+    expect(completionClaimDoorApplies(task, "/repo", "  ")).toBe(false);
+    expect(
+      completionClaimDoorApplies(
+        { ...task, workspaceWorktrees: { "repo-a": { worktreePath: "/w/a", branch: "fusion/T-1" } } } as Task,
+        "/repo",
+        "main",
+      ),
+    ).toBe(false);
+  });
+
+  it("fingerprints a claim stably and keys the notice per (card, claim, cooldown window)", () => {
+    expect(completionClaimFingerprint(RUFU_355_CLAIM_TEXT)).toBe(completionClaimFingerprint(RUFU_355_CLAIM_TEXT));
+    expect(completionClaimFingerprint(RUFU_355_CLAIM_TEXT)).toHaveLength(12);
+    expect(completionClaimFingerprint("other claim")).not.toBe(completionClaimFingerprint(RUFU_355_CLAIM_TEXT));
+    const window = 6 * 60 * 60 * 1000;
+    const first = completionClaimNoticeKey("T-1", "abc123def456", 0);
+    expect(first).toBe(completionClaimNoticeKey("T-1", "abc123def456", window - 1));
+    expect(completionClaimNoticeKey("T-1", "abc123def456", window)).not.toBe(first);
+  });
+});
+
+describe("completion claim refusal sentence", () => {
+  it("names only blocking items and states which rung failed", () => {
+    const sentence = buildCompletionClaimRefusalSentence([
+      { code: "sha-landed-via-squash", blocking: false, sha: "corroborated1" },
+      { code: "sha-unresolvable", blocking: true, sha: "976a2034d" },
+      { code: "sha-not-on-integration-ref", blocking: true, sha: "59c633591" },
+      { code: "path-not-on-integration-ref", blocking: true, path: "packages/engine/src/prompts/heartbeat.ts" },
+    ]);
+    expect(sentence).toContain("976a2034d");
+    expect(sentence).toContain("does not resolve in this repository");
+    expect(sentence).toContain("59c633591");
+    expect(sentence).toContain("not this card's proven landed work");
+    expect(sentence).toContain("packages/engine/src/prompts/heartbeat.ts");
+    expect(sentence).not.toContain("corroborated1");
+  });
+});
+
+describeIfGit("completion claim evidence resolver (real git)", () => {
+  /** Land `fusion/T-1` exactly as the merger does: squash + the canonical task trailer line. */
+  function landBySquash(repo: TempRepo): { squashSha: string; preSquash: string[] } {
+    commitFile(repo, "README.md", "chore: baseline");
+    git(repo.dir, "git branch fusion/T-1");
+    git(repo.dir, "git checkout -q fusion/T-1");
+    const preSquash = [
+      commitFile(repo, "src/a.ts", "feat(T-1): first change"),
+      commitFile(repo, "src/b.ts", "feat(T-1): second change"),
+    ];
+    git(repo.dir, "git checkout -q main");
+    git(repo.dir, "git merge --squash fusion/T-1");
+    git(repo.dir, 'git commit -q -m "feat(T-1): squash land" -m "Fusion-Task-Id: T-1"');
+    return { squashSha: git(repo.dir, "git rev-parse HEAD"), preSquash };
+  }
+
+  const baseResolve = (repo: TempRepo, over: Partial<Parameters<typeof resolveCompletionClaimEvidence>[0]>) =>
+    resolveCompletionClaimEvidence({
+      repoDir: repo.dir,
+      integrationRef: "main",
+      shas: [],
+      paths: [],
+      taskId: "T-1",
+      taskBranch: "fusion/T-1",
+      taskCreatedAt: CARD_BIRTH,
+      ...over,
+    });
+
+  it("accepts an honest squash-landed claim that raw ancestry would refuse", async () => {
+    const repo = newRepo("rufu484-squash");
+    const { squashSha, preSquash } = landBySquash(repo);
+    // Prove rungs A and B genuinely do not apply, so this case cannot pass by accident.
+    for (const sha of preSquash) {
+      git(repo.dir, `git cat-file -e ${sha}^{commit}`);
+      expect(isAncestor(repo, sha, "main")).toBe(false);
+    }
+    expect(isAncestor(repo, squashSha, "main")).toBe(true);
+
+    const result = await baseResolve(repo, {
+      shas: preSquash,
+      paths: ["src/a.ts", "src/b.ts"],
+      landedSha: squashSha,
+    });
+    expect(result.disposition).toBe("resolved");
+    expect(result.findings.filter((finding) => finding.blocking)).toEqual([]);
+    expect(result.squashCorroboratedCount).toBeGreaterThanOrEqual(1);
+    expect(result.findings.some((finding) => finding.code === "sha-landed-via-squash")).toBe(true);
+  });
+
+  it("refuses a real commit owned by ANOTHER task, and one that merely mentions this card in prose", async () => {
+    const repo = newRepo("rufu484-foreign");
+    const { squashSha } = landBySquash(repo);
+    git(repo.dir, "git checkout -q -b fusion/T-9 main");
+    const foreignSha = commitFile(repo, "src/other.ts", "feat(T-9): other card's work\n\nFusion-Task-Id: T-9");
+    const prose = await baseResolve(repo, { shas: [foreignSha], landedSha: squashSha });
+    expect(prose.findings.filter((f) => f.blocking).map((f) => f.code)).toEqual(["sha-not-on-integration-ref"]);
+    expect(prose.findings.find((f) => f.blocking)?.sha).toBe(foreignSha.slice(0, 40).toLowerCase());
+
+    git(repo.dir, "git checkout -q -b prose-mention fusion/T-9");
+    const proseOnlySha = commitFile(repo, "src/prose.ts", "feat: unrelated change\n\nmentions T-1 in a sentence");
+    const proseOnly = await baseResolve(repo, { shas: [proseOnlySha], landedSha: squashSha });
+    expect(proseOnly.findings.filter((f) => f.blocking).map((f) => f.code)).toEqual(["sha-not-on-integration-ref"]);
+  });
+
+  it("refuses a card-owned pre-squash SHA when the card has NOT landed", async () => {
+    const repo = newRepo("rufu484-unlanded");
+    commitFile(repo, "README.md", "chore: baseline");
+    git(repo.dir, "git branch fusion/T-1");
+    git(repo.dir, "git checkout -q fusion/T-1");
+    const branchSha = commitFile(repo, "src/a.ts", "feat(T-1): work not yet landed");
+    const result = await baseResolve(repo, { shas: [branchSha] });
+    expect(result.findings.filter((f) => f.blocking).map((f) => f.code)).toEqual(["sha-not-on-integration-ref"]);
+    expect(result.squashCorroboratedCount).toBe(0);
+  });
+
+  it("corroborates an ancestor land (the always-rebase shape) through rung B", async () => {
+    const repo = newRepo("rufu484-ancestor");
+    commitFile(repo, "README.md", "chore: baseline");
+    git(repo.dir, "git checkout -q -b fusion/T-1 main");
+    const branchSha = commitFile(repo, "src/a.ts", "feat(T-1): on history");
+    git(repo.dir, "git checkout -q main");
+    git(repo.dir, "git merge -q --no-ff -m 'merge: fusion/T-1' fusion/T-1");
+    expect(isAncestor(repo, branchSha, "main")).toBe(true);
+    const result = await baseResolve(repo, { shas: [branchSha], paths: ["src/a.ts"] });
+    expect(result.findings.filter((f) => f.blocking)).toEqual([]);
+    expect(result.shaOnIntegrationRefCount).toBe(1);
+    expect(result.squashCorroboratedCount).toBe(0);
+  });
+
+  it("blocks a fabricated SHA at existence-only intake too, while accepting a real branch commit", async () => {
+    const repo = newRepo("rufu484-intake");
+    commitFile(repo, "README.md", "chore: baseline");
+    git(repo.dir, "git checkout -q -b fusion/T-1 main");
+    const branchSha = commitFile(repo, "src/a.ts", "feat(T-1): pre-merge work");
+    const result = await baseResolve(repo, { integrationRef: undefined, shas: [branchSha, "976a2034d"] });
+    expect(result.disposition).toBe("resolved");
+    const blocking = result.findings.filter((f) => f.blocking);
+    expect(blocking.map((f) => f.code)).toEqual(["sha-unresolvable"]);
+    expect(blocking[0]?.sha).toBe("976a2034d");
+  });
+
+  it("replays the RUFU-355 claim and refuses both SHAs plus the missing path", async () => {
+    const repo = newRepo("rufu484-replay");
+    commitFile(repo, "README.md", "chore: baseline");
+    const { shas, paths } = extractCompletionClaimCitations(RUFU_355_CLAIM_TEXT);
+    const result = await baseResolve(repo, { shas, paths, landedSha: git(repo.dir, "git rev-parse HEAD") });
+    expect(result.disposition).toBe("resolved");
+    expect(result.findings.filter((f) => f.blocking).map((f) => f.code).sort()).toEqual([
+      "path-not-on-integration-ref",
+      "sha-unresolvable",
+      "sha-unresolvable",
+    ]);
+    const sentence = buildCompletionClaimRefusalSentence(result.findings);
+    expect(sentence).toContain("976a2034d");
+    expect(sentence).toContain("59c633591");
+    expect(sentence).toContain("packages/engine/src/prompts/heartbeat.ts");
+  });
+
+  it("asks intake only about commit existence, so a cited path never refuses an honest completion", async () => {
+    const repo = newRepo("rufu484-intake-paths");
+    commitFile(repo, "README.md", "chore: baseline");
+    const branchOnly = await baseResolve(repo, {
+      integrationRef: undefined,
+      shas: [commitFile(repo, "src/wip.ts", "feat(T-1): pre-merge work")],
+      paths: ["src/wip.ts", "never/committed/anywhere.ts"],
+    });
+    expect(branchOnly.disposition).toBe("resolved");
+    expect(branchOnly.findings).toEqual([]);
+  });
+
+  it("satisfies a path from recorded landed files, and exempts a gitignored forensic artifact", async () => {
+    const repo = newRepo("rufu484-paths");
+    commitFile(repo, "README.md", "chore: baseline");
+    writeFileSync(join(repo.dir, ".gitignore"), ".fusion/\n");
+    const result = await baseResolve(repo, {
+      paths: [
+        "packages/deleted/after-landing.ts",
+        ".fusion/tasks/T-1/evidence.md",
+        "not/landed/either.ts",
+      ],
+      landedFiles: ["packages/deleted/after-landing.ts"],
+    });
+    expect(result.findings.map((f) => f.path)).toEqual(["not/landed/either.ts"]);
+  });
+
+  it("reports retry, never a finding, when the repository or the ref cannot be measured", async () => {
+    const missing = await resolveCompletionClaimEvidence({
+      repoDir: join(tmpdir(), "rufu484-directory-that-does-not-exist"),
+      integrationRef: "main",
+      shas: ["976a2034d"],
+      paths: [],
+    });
+    expect(missing.disposition).toBe("retry");
+    expect(missing.findings).toEqual([]);
+
+    const repo = newRepo("rufu484-badref");
+    commitFile(repo, "README.md", "chore: baseline");
+    const badRef = await baseResolve(repo, { integrationRef: "no-such-branch", shas: ["976a2034d"] });
+    expect(badRef.disposition).toBe("retry");
+    expect(badRef.reason).toBe("integration-ref-missing");
+    expect(badRef.findings).toEqual([]);
+  });
+
+  it("refuses to measure an enclosing repository through a nested folder (RUFU-425 shape)", async () => {
+    const outer = newRepo("rufu484-nested");
+    commitFile(outer, "README.md", "chore: baseline");
+    const inner = join(outer.dir, "not-a-repo");
+    mkdirSync(inner, { recursive: true });
+    const result = await resolveCompletionClaimEvidence({
+      repoDir: inner,
+      integrationRef: "main",
+      shas: ["976a2034d"],
+      paths: [],
+    });
+    expect(result.disposition).toBe("retry");
+    expect(result.reason).toBe("repository-not-own-toplevel");
+    expect(result.findings).toEqual([]);
+  });
+
+  it("passes citations through the door: inert without them, held with a refusal row and History line", async () => {
+    const repo = newRepo("rufu484-door");
+    commitFile(repo, "README.md", "chore: baseline");
+    const audit: unknown[] = [];
+    const history: string[] = [];
+    const store = {
+      recordRunAuditEvent: vi.fn(async (event: unknown) => { audit.push(event); }),
+      logEntry: vi.fn(async (_id: string, message: string) => { history.push(message); }),
+    } as unknown as TaskStore;
+    const task = { id: "T-1", column: "in-review", createdAt: CARD_BIRTH } as Task;
+
+    const inert = await enforceCompletionClaimEvidence({
+      store,
+      task,
+      claimText: "Implemented the guard, no citations here.",
+      repoDir: repo.dir,
+      integrationRef: "main",
+      source: "delivery-finalize",
+    });
+    expect(inert.disposition).toBe("inert");
+
+    const held = await enforceCompletionClaimEvidence({
+      store,
+      task,
+      claimText: RUFU_355_CLAIM_TEXT,
+      repoDir: repo.dir,
+      integrationRef: "main",
+      landedFiles: [],
+      source: "delivery-finalize",
+    });
+    expect(held.disposition).toBe("held");
+    if (held.disposition !== "held") return;
+    expect(held.refusal).toContain("976a2034d");
+    expect(held.refusal).toContain("59c633591");
+    expect(held.refusal).toContain("packages/engine/src/prompts/heartbeat.ts");
+    expect(history).toHaveLength(1);
+    expect(history[0]).toContain("completion-claim-evidence-unproven:");
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(audit).toHaveLength(1);
+    const row = audit[0] as { mutationType: string; metadata: Record<string, unknown> };
+    expect(row.mutationType).toBe("task:completion-claim-evidence-refused");
+    expect(row.metadata.source).toBe("delivery-finalize");
+    expect(row.metadata.outcome).toBe("refused");
+    expect(row.metadata.shaUnresolvableCount).toBe(2);
+    expect(row.metadata.pathNotOnIntegrationRefCount).toBe(1);
+    expect(row.metadata.citedShaCount).toBe(2);
+    expect(row.metadata.claimFingerprint).toHaveLength(12);
+    expect(row.metadata.refusedPaths).toEqual(["packages/engine/src/prompts/heartbeat.ts"]);
+    // The row describes citations, never the claim: no sentence fragment of the claim may appear.
+    expect(JSON.stringify(row.metadata)).not.toContain("false REVISE");
+    expect(JSON.stringify(row.metadata)).not.toContain("card done");
+  });
+
+  it("records a deferral instead of a refusal when a citing claim's repository is unreadable", async () => {
+    const audit: unknown[] = [];
+    const store = {
+      recordRunAuditEvent: vi.fn(async (event: unknown) => { audit.push(event); }),
+      logEntry: vi.fn(async () => undefined),
+    } as unknown as TaskStore;
+    const outcome = await enforceCompletionClaimEvidence({
+      store,
+      task: { id: "T-1", column: "in-review", createdAt: CARD_BIRTH } as Task,
+      claimText: "commit 976a2034d landed on main.",
+      repoDir: join(tmpdir(), "rufu484-door-unreadable"),
+      integrationRef: "main",
+      source: "delivery-finalize",
+    });
+    expect(outcome.disposition).toBe("retry");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(audit).toHaveLength(1);
+    const row = audit[0] as { metadata: Record<string, unknown> };
+    expect(row.metadata.outcome).toBe("deferred");
+    expect(typeof row.metadata.reason).toBe("string");
+    expect(store.logEntry).not.toHaveBeenCalled();
+  });
+});

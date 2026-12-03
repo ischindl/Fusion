@@ -61,6 +61,28 @@ a confirmed no-op claim while its deliverable sat uncommitted in the worktree. T
 therefore asked separately, and before any cleanup, because a cleanup would destroy the evidence it reads.
 */
 import { enforceZeroCommitLandingProof } from "./zero-commit-finalization-guard.js";
+/*
+FNXC:CompletionClaimEvidence 2026-12-03-09:23 (RUFU-484):
+The third door on this primitive asks a question neither neighbour asks. `enforceZeroCommitLandingProof`
+proves a claim is DURABLE, `enforceDefaultBranchLandingProof` proves the landing TRUTH against a ref
+resolved from settings, and this door proves the claim's own CITATIONS resolve: RUFU-355's message cited
+commits `976a2034d`/`59c633591` that answer "Not a valid object name" in every repo and a
+`packages/engine/src/prompts/heartbeat.ts` no ref ever carried, while the card sat `column=todo` with
+`mergeDetails={}`. Door A (`fn_task_done`) only checks existence, because a pre-merge claim legitimately
+cites branch commits that this repo's `git merge --squash` default never makes ancestral; corroboration is
+asked HERE, at the one moment delivery becomes believed, and it is a ladder (ref ancestry -> recorded
+landed commit -> the canonical `Fusion-Task-Id` squash-landing proof plus commit ownership) for exactly
+that reason. Positioned after both neighbours so a card that never actually landed is answered by the
+doors whose class names its recovery owner, and a card that DID land is never re-refused on a later
+re-probe of the same persisted `task.summary`. Refusal is a human WAIT: no `status`, no column move, no
+`mergeDetails` write, and it returns before `cleanupLandedWorktree` destroys the evidence. Workspace cards
+are skipped: the workspace ROOT is not a repository, so probing there is RUFU-425's read of an enclosing
+checkout, and per-sub-repo claim evidence is named follow-up work.
+*/
+import {
+  completionClaimDoorApplies,
+  enforceCompletionClaimEvidence,
+} from "./completion-claim-evidence-guard.js";
 import {
   enforceDefaultBranchLandingProof,
   LANDING_PROOF_UNPROVEN_ERROR_PREFIX,
@@ -1013,6 +1035,42 @@ export async function finalizeProvenAutoMergeTask({
         previousColumn: latest.column,
         reason: landingTruth.refusal,
       };
+    }
+  }
+
+  /*
+  FNXC:CompletionClaimEvidence 2026-12-03-09:23 (RUFU-484):
+  Door B: validate the citations inside the claim this lane is about to believe. The claim text is
+  `task.summary` — whatever the executor's `fn_task_done` summary or the graph's completion projection
+  persisted — and every cited SHA or path is resolved against the integration branch the landing names.
+  The three dispositions match the neighbouring doors so a lane reads one grammar: `held` refuses before
+  any cleanup or terminal move and has already written its History row, bounded audit row, and operator
+  notice inside the guard, so this lane only stops and reports the canonical sentence as its lane reason
+  (the same non-burning `blocked` class as `missing-merge-confirmation`: no `status`, no column move, no
+  `mergeDetails` write, nothing approved or bypassed); `retry` proceeds on today's rules, because a probe
+  this process could not evaluate is not evidence that work is at risk; `inert`/`allow` pass through
+  silently, which is why every existing suite sees byte-identical behavior. `landedSha` and the task
+  identity are forwarded so rung C can still prove the squash landing after branch cleanup.
+  */
+  if (completionClaimDoorApplies(latest, rootDir, landingProofBranch)) {
+    const claimEvidence = await enforceCompletionClaimEvidence({
+      store,
+      task: latest,
+      claimText: latest.summary,
+      repoDir: rootDir as string,
+      integrationRef: landingProofBranch,
+      landedFiles: mergeDetails.landedFiles,
+      landedSha: mergeDetails.commitSha,
+      source: "delivery-finalize",
+      fence,
+      messageStore,
+    });
+    if (claimEvidence.disposition === "held") {
+      await log?.(`Auto-merge finalization refused for ${taskId}: ${claimEvidence.refusal}`);
+      return { outcome: "blocked", task: latest, previousColumn: latest.column, reason: claimEvidence.refusal };
+    }
+    if (claimEvidence.disposition === "retry") {
+      await log?.(`Auto-merge finalization proceeding without a completion-claim probe for ${taskId}: ${claimEvidence.reason}`);
     }
   }
 

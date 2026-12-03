@@ -1,0 +1,755 @@
+/*
+FNXC:CompletionClaimEvidence 2026-12-03-09:05 (RUFU-484):
+A completion claim used to be believed as written. RUFU-355 is the measured fabrication: an inbound
+message announced `DELIVERED (landed on main, card done)`, cited commits `976a2034d` and `59c633591`,
+asserted its artifacts were "present on main" for `packages/engine/src/prompts/heartbeat.ts`, and
+pre-empted verification by warning that a missing-artifact finding "would be a false REVISE because the
+artifacts ARE present on main". Every verifiable particular was false — both SHAs answer
+"Not a valid object name" to `git cat-file -t`, the path exists on no ref, and the card's own row read
+`column=todo`, `mergeDetails={}`, with only `plan-review` ever passing. No lifecycle step resolved a
+single citation, so prose stood in for artifacts and the real defect would have stayed live under a card
+marked done.
+
+Rules this file owns:
+  • **Two doors, two questions.** Door A (`claim-intake`, from `fn_task_done`) asks only "do the cited
+    SHAs exist in this repository?" — a pre-merge claim legitimately cites its own branch commits, and
+    under this repo's squash default those are never ancestors of the integration ref, so demanding
+    reachability there would refuse honest work at every completion. Door B (`delivery-finalize`) asks
+    the corroboration question against the integration ref, because that is the moment delivery is
+    believed.
+  • **Corroboration is a LADDER, never raw ancestry.** This project's default land is
+    `directMergeCommitStrategy: "always-squash"` (`packages/core/src/config/settings-schema.ts`) and both
+    merge lanes run `git merge --squash` (`merger-ai-prompts.ts`). The canonical KTD3 note in
+    `workspace-land-predicate.ts` states the consequence verbatim: the squash commit's parent is the
+    integration tip, NOT the task branch, "so `merge-base --is-ancestor <branch> <integration>` is FALSE
+    even right after a successful land". A door that blocked on raw SHA ancestry would therefore refuse
+    exactly the honest squash-landed card, and — because door B re-runs on every finalize re-probe of the
+    same persisted `task.summary` — would re-refuse it forever. Rung C is the repo's own trailer-based
+    squash proof.
+  • **Rung C reuses the canonical predicates.** `findProvenLandedCommit` owns the merge-base-bounded
+    range, the task-creation-time degraded window (which is exactly finalize-time, after branch cleanup),
+    and the revert-boundary guard; `getCommitTaskOwnership` owns the ownership anchors. A prose mention
+    of a task id is NEVER corroboration — that is the 2026-05-23 misattribution class its docblock
+    records — so only a line-anchored `Fusion-Task-Id` trailer or a conventional-subject anchor counts,
+    and a foreign trailer refuses.
+  • **A refusal is a human WAIT, never a failure.** No `status`, no column move, no `mergeDetails`
+    mutation, nothing is approved, merged, bypassed, or moved backward — the same non-burning class the
+    RUFU-274 zero-commit door uses.
+  • **Fail-open on an unreadable probe.** A repository or ref this process cannot measure yields
+    `retry`, which proceeds on today's rules and records a deferral. A door that wedges every card
+    because git was unreadable is a worse defect than the one it removes.
+  • **Evidence, not content.** Findings carry codes plus the cited SHA/path; the audit row carries ids,
+    counts, fixed enums, capped citation lists and a fingerprint of the claim — never claim prose, diff
+    text, or commit messages.
+*/
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { realpath } from "node:fs/promises";
+import { promisify } from "node:util";
+import {
+  WEDGE_RENOTIFY_COOLDOWN_MS,
+  DASHBOARD_USER_ID,
+  isWorkspaceTask,
+  type MessageStore,
+  type Task,
+  type TaskStore,
+} from "@fusion/core";
+import { emitBoundedRunAudit } from "../util/emit-bounded-run-audit.js";
+import { generateSyntheticRunId, type DatabaseMutationType } from "../util/run-audit.js";
+import { deliverMailboxMessageOnce, type MailboxNoticeOutcome } from "../notification/mailbox-delivery.js";
+import { logDiagnosticOnce } from "../util/durable-diagnostic-log.js";
+import { findProvenLandedCommit } from "./workspace-land-predicate.js";
+import { getCommitTaskOwnership, readCommitOwnershipFacts } from "./already-merged-detector.js";
+import type { MergeWriteFence } from "./merge-write-fence.js";
+
+const execFileAsync = promisify(execFile);
+
+/** The run-audit event this file is the only writer of. */
+export const COMPLETION_CLAIM_EVIDENCE_EVENT = "task:completion-claim-evidence-refused";
+/** Agent-log / refusal-sentence class token, so a History line is greppable by class. */
+export const COMPLETION_CLAIM_EVIDENCE_REFUSAL_PREFIX = "completion-claim-evidence-unproven:";
+/** Synthetic audit identity for the lane that owns the refusal (no real agent runs here). */
+const COMPLETION_CLAIM_AUDIT_AGENT_ID = "completion-claim-evidence-guard";
+/** Per-citation-list cap on the audit row; the row stays bounded whatever a claim cites. */
+const AUDIT_CITATION_LIST_CAP = 10;
+/** Cap on extracted citations per kind, so a pathological claim cannot fork git per token. */
+export const COMPLETION_CLAIM_CITATION_CAP = 20;
+/** Default bound on one git probe. */
+const PROBE_TIMEOUT_MS = 10_000;
+
+/** Where the door was asked. `claim-intake` is existence-only; `delivery-finalize` corroborates. */
+export type CompletionClaimEvidenceSource = "claim-intake" | "delivery-finalize";
+
+export type CompletionClaimFindingCode =
+  /** Rung A: the cited token does not resolve to a commit object in this repository at all. */
+  | "sha-unresolvable"
+  /** Rung C exhausted: a real commit that is not this card's proven landed work. */
+  | "sha-not-on-integration-ref"
+  /** Rung C hit: a real commit whose work reached the ref through the squash landing proof. */
+  | "sha-landed-via-squash"
+  /** Rung B hit: a real commit that is an ancestor of the integration ref. */
+  | "sha-on-integration-ref"
+  /** A cited path is not on the integration ref, not a recorded landed file, and not ignorable. */
+  | "path-not-on-integration-ref";
+
+export interface CompletionClaimFinding {
+  code: CompletionClaimFindingCode;
+  blocking: boolean;
+  sha?: string;
+  path?: string;
+}
+
+export interface CompletionClaimCitations {
+  shas: string[];
+  paths: string[];
+}
+
+/*
+FNXC:CompletionClaimEvidence 2026-12-03-09:05 (RUFU-484):
+The citation windows a SHA keyword may be found in are LINES, not grammatical sentences, and the
+keyword must sit in the SAME line as the hex token. Both halves of that choice are load-bearing:
+  • A path is full of `.` (`packages/engine/src/foo.ts`), so "split on sentence punctuation" cannot be
+    evaluated without first deciding which dots are punctuation — an ambiguity with no correct answer in
+    this text domain.
+  • A claim writes its citations one-per-line or on a lead-in line ("Landed commits: 976a2034d,
+    59c633591"), which is exactly the shape that a sub-line split would cut the keyword away from.
+The residual false positive is a decimal count sharing a line with a commit keyword; that is why a cited
+SHA must additionally carry at least one hex LETTER (see `looksLikeCommitSha`) — an all-digit 7-char
+"insertions 1000000" count is a number far more often than a 1-in-6-million SHA, and the asymmetric cost
+of guessing wrong is a landed card refused at its own finalize door.
+*/
+const COMMIT_CONTEXT_KEYWORD_RE = /\b(?:commits?|shas?|revisions?|landed|merged|pushed|cherry-?pick(?:ed)?|merge-base|on\s+(?:main|master|trunk|integration|refs?\/\S+|fusion\/\S+))\b/i;
+/*
+FNXC:CompletionClaimEvidence 2026-12-03-09:23 (RUFU-484):
+The token boundary excludes a URL segment, a `0x` literal, an issue anchor, and a longer hex run, but a
+sentence-final period must NOT cost the citation: `commit 976a2034d.` is the single most natural way to
+write a claim, and refusing to see it would make the door inert on exactly the fabrication it exists to
+catch (measured: a foreign-commit claim written `Delivered as commit <sha>.` finalized to `done`). A dot
+is therefore allowed only where it ENDS the token — `abc1234.`, not `abc1234.ts`, `1.2.3`, or a path.
+*/
+const HEX_TOKEN_RE = /(?<![0-9a-zA-Z])(?<!0x)(?<![#/._-])([0-9a-f]{7,40})(?![0-9a-zA-Z/_-])(?!\.[0-9a-zA-Z])/gi;
+/** Punctuation stripped from the outside of a citation token; a sentence's own `.` is not part of a path. */
+const TRAILING_CITATION_PUNCTUATION = /[.,;:!?)\]"'`»]+$/;
+const LEADING_CITATION_PUNCTUATION = /^[("'`[\]«]+/;
+/** First segment ending in a TLD means the token is a domain (`example.com/index.html`), not a repo path. */
+const TLD_SUFFIX_RE = /\.(?:com|org|net|io|dev|co|gov|edu|ai|me|app|xyz|info|biz|sh|js|ts|git|cn|de|fr|uk|jp)$/i;
+/** Absolute, home, drive and UNC shapes are never repo-relative and can never exist on the integration ref. */
+const EXTERNAL_PATH_RE = /^(?:\/|~[/\\]|\\\\|[A-Za-z]:[/\\])/;
+
+/** True when a hex token is plausibly a commit object id rather than a decimal measurement. */
+function looksLikeCommitSha(token: string): boolean {
+  return /[a-f]/i.test(token);
+}
+
+/** Normalize a cited path: strip the sentence's punctuation and a `./` prefix that is not part of the path. */
+function normalizeCitedPath(rawToken: string): string {
+  let token = rawToken.replace(LEADING_CITATION_PUNCTUATION, "").replace(TRAILING_CITATION_PUNCTUATION, "");
+  while (token.startsWith("./")) token = token.slice(2);
+  return token;
+}
+
+/** True when the token is a repo-relative file path citation rather than a URL, a domain, or an outside path. */
+function looksLikeCitedPath(rawToken: string): boolean {
+  const token = normalizeCitedPath(rawToken);
+  if (!token || token.includes("://") || token.includes("@")) return false;
+  if (EXTERNAL_PATH_RE.test(token)) return false;
+  const segments = token.split("/");
+  if (segments.length < 2) return false;
+  const last = segments[segments.length - 1] ?? "";
+  // A path citation names a FILE: its last segment carries a `.` plus extension characters.
+  if (!/\.[A-Za-z][A-Za-z0-9]*$/.test(last)) return false;
+  const first = segments[0] ?? "";
+  if (!first || TLD_SUFFIX_RE.test(first)) return false;
+  return true;
+}
+
+/**
+ * Extract the citations a completion claim can be held to. Deterministic and false-positive-averse: a
+ * hex token counts only inside a line that also carries a commit-context keyword, and a path counts only
+ * when it is a repo-relative file path. Order-preserving and deduped, capped per kind.
+ */
+export function extractCompletionClaimCitations(claimText: string): CompletionClaimCitations {
+  const shas: string[] = [];
+  const paths: string[] = [];
+  const seenShas = new Set<string>();
+  const seenPaths = new Set<string>();
+  for (const line of claimText.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const keywordPresent = COMMIT_CONTEXT_KEYWORD_RE.test(trimmed);
+    if (keywordPresent) {
+      for (const match of trimmed.matchAll(HEX_TOKEN_RE)) {
+        const token = match[1];
+        if (!token || !looksLikeCommitSha(token)) continue;
+        const key = token.toLowerCase();
+        if (seenShas.has(key)) continue;
+        seenShas.add(key);
+        shas.push(key);
+        if (shas.length >= COMPLETION_CLAIM_CITATION_CAP) break;
+      }
+    }
+    for (const rawToken of trimmed.split(/\s+/)) {
+      if (!looksLikeCitedPath(rawToken)) continue;
+      const token = normalizeCitedPath(rawToken);
+      if (seenPaths.has(token)) continue;
+      seenPaths.add(token);
+      paths.push(token);
+      if (paths.length >= COMPLETION_CLAIM_CITATION_CAP) break;
+    }
+  }
+  return { shas, paths };
+}
+
+/** What one probe answered: git's verdict, or that git could not be asked at all. */
+type ProbeOutcome =
+  | { kind: "yes" }
+  /** git ran and answered "no" (a numeric exit code below 128, or 128 with a "not found" shape). */
+  | { kind: "no" }
+  /** The probe could not be evaluated: no repository, missing ref, timeout, or a spawn failure. */
+  | { kind: "unavailable"; reason: CompletionClaimProbeReason };
+
+/**
+ * The closed abstention vocabulary. A probe that cannot answer names WHICH bound stopped it, and nothing
+ * else: this value reaches the run-audit row, where an error sentence would put git's prose (and possibly a
+ * path or a credential-bearing remote) into a table readable by anything with query access.
+ */
+export type CompletionClaimProbeReason =
+  | "probe-timeout"
+  | "probe-spawn-failed"
+  | "repository-not-own-toplevel"
+  | "integration-ref-missing"
+  | "probe-unavailable";
+
+interface GitRun {
+  /** git's exit code, or null when the process could not be asked (spawn failure, timeout, signal). */
+  code: number | null;
+  killed: boolean;
+  stdout: string;
+}
+
+/**
+ * Run one fixed-argv git probe. Never throws; a died process is reported, not converted into a verdict.
+ *
+ * FNXC:CompletionClaimEvidence 2026-12-03-09:05 (RUFU-484):
+ * `promisify(execFile)` rejects a NON-ZERO EXIT with `code: <number>, killed: false, signal: null`, so
+ * `signal` is null — not undefined — whenever git actually answered. The first draft asked
+ * `err.signal !== undefined` and therefore read every honest "git says no" (`cat-file -e` on a fabricated
+ * SHA, exit 128; `merge-base --is-ancestor` on a non-ancestral commit, exit 1) as an unevaluable probe,
+ * which resolves to `retry`. The door would have failed open on precisely the fabricated claims it exists
+ * to refuse, silently, with a deferral row instead of a refusal. A died process is therefore signalled by
+ * a string `code` (ENOENT-style spawn failure) or by `killed`/a real signal NAME, and a numeric exit code
+ * is git's own answer.
+ */
+async function gitProbe(repoDir: string, args: string[], timeoutMs: number): Promise<GitRun> {
+  try {
+    const { stdout } = await execFileAsync("git", args, {
+      cwd: repoDir,
+      encoding: "utf-8",
+      timeout: timeoutMs,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    return { code: 0, killed: false, stdout: typeof stdout === "string" ? stdout : "" };
+  } catch (error) {
+    const err = error as { code?: number | string; killed?: boolean; signal?: string | null };
+    if (typeof err.code === "string" || err.code === undefined) {
+      return { code: null, killed: err.killed === true, stdout: "" };
+    }
+    if (err.killed === true || typeof err.signal === "string") {
+      return { code: null, killed: true, stdout: "" };
+    }
+    return { code: Number(err.code), killed: false, stdout: "" };
+  }
+}
+
+/** Exit-code probe: 0 is a yes, any other numeric exit is git answering "no", a died process is unavailable. */
+async function probeBoolean(repoDir: string, args: string[], timeoutMs: number): Promise<ProbeOutcome> {
+  const run = await gitProbe(repoDir, args, timeoutMs);
+  if (run.code === null) {
+    return { kind: "unavailable", reason: run.killed ? "probe-timeout" : "probe-spawn-failed" };
+  }
+  return run.code === 0 ? { kind: "yes" } : { kind: "no" };
+}
+
+/** Read one single-line answer from git: `{ text }` when git answered, `undefined` when it could not be asked. */
+async function probeLine(repoDir: string, args: string[], timeoutMs: number): Promise<string | undefined> {
+  const run = await gitProbe(repoDir, args, timeoutMs);
+  if (run.code !== 0) return undefined;
+  return run.stdout.trim();
+}
+
+/** Prefix-tolerant SHA comparison: a claim may cite 9 chars while the row records 40. */
+function sameSha(a: string | undefined, b: string | undefined): boolean {
+  const left = a?.trim().toLowerCase();
+  const right = b?.trim().toLowerCase();
+  if (!left || !right) return false;
+  return left === right || left.startsWith(right) || right.startsWith(left);
+}
+
+export interface CompletionClaimEvidenceResolution {
+  /** `retry` = a probe could not be evaluated, so nothing was learned and nothing may be refused. */
+  disposition: "resolved" | "retry";
+  findings: CompletionClaimFinding[];
+  /** Why a retry happened; a fixed token, never git stderr. */
+  reason?: CompletionClaimProbeReason;
+  /** Count of cited SHAs corroborated directly on the ref (rung A + rung B). */
+  shaOnIntegrationRefCount: number;
+  /** Count of cited SHAs corroborated only through the squash landing proof (rung C). */
+  squashCorroboratedCount: number;
+}
+
+export interface CompletionClaimEvidenceResolveInput {
+  /** Repository root to resolve citations in. For a workspace card this is a SUB-repo root. */
+  repoDir: string;
+  /**
+   * Integration ref to corroborate against. ABSENT means existence-only (door A): a pre-merge claim
+   * legitimately cites its own branch commits, which a squash land never makes ancestral to the ref.
+   */
+  integrationRef?: string;
+  shas: string[];
+  paths: string[];
+  /** Files this card's landing recorded as delivered (satisfies a path the ref listing cannot see). */
+  landedFiles?: string[];
+  taskId?: string;
+  taskBranch?: string;
+  lineageId?: string;
+  /** The recorded landed commit (`mergeDetails.commitSha`) — rung C's primary proof candidate. */
+  landedSha?: string;
+  /** Card birth, forwarded to the trailer scan so a recycled id cannot borrow an old landing. */
+  taskCreatedAt?: string | number;
+  timeoutMs?: number;
+}
+
+/**
+ * Resolve every citation in a claim against the repository. Findings name only what failed; an
+ * unresolvable SHA and a path that is nowhere on the ref are blocking, while a SHA corroborated through
+ * the squash landing proof is a non-blocking note.
+ */
+export async function resolveCompletionClaimEvidence(
+  input: CompletionClaimEvidenceResolveInput,
+): Promise<CompletionClaimEvidenceResolution> {
+  const timeoutMs = input.timeoutMs ?? PROBE_TIMEOUT_MS;
+  const findings: CompletionClaimFinding[] = [];
+  let shaOnIntegrationRefCount = 0;
+  let squashCorroboratedCount = 0;
+
+  /*
+  FNXC:LaneLegHonesty 2026-12-03-09:05 (RUFU-484, after RUFU-425):
+  Measure the repository, do not assume it. `git` resolves upward, so a probe run at a folder that is not
+  itself a repository still SUCCEEDS and describes the enclosing checkout — the shape that once made a
+  verification gate report a green suite run in an empty directory. A claim-evidence door that inherited
+  that read would answer findings about some other repository, so the ownership of `repoDir` is proven
+  (and the integration ref proven to exist) before a single citation is asked about. Anything the probe
+  cannot answer is `retry`, which proceeds on today's rules instead of refusing over an unmeasurable tree.
+  */
+  const declaredToplevel = await probeLine(input.repoDir, ["rev-parse", "--show-toplevel"], timeoutMs);
+  if (declaredToplevel === undefined) {
+    return {
+      disposition: "retry",
+      findings,
+      reason: "probe-spawn-failed",
+      shaOnIntegrationRefCount,
+      squashCorroboratedCount,
+    };
+  }
+  const [toplevel, toplevelCanonical] = await Promise.all([
+    realpath(input.repoDir).catch(() => null),
+    realpath(declaredToplevel).catch(() => declaredToplevel),
+  ]);
+  if (toplevel === null || toplevelCanonical !== toplevel) {
+    return {
+      disposition: "retry",
+      findings,
+      reason: "repository-not-own-toplevel",
+      shaOnIntegrationRefCount,
+      squashCorroboratedCount,
+    };
+  }
+
+  const intRef = input.integrationRef?.trim();
+  if (intRef) {
+    const refReadable = await probeBoolean(input.repoDir, ["rev-parse", "--verify", `refs/heads/${intRef}`], timeoutMs);
+    if (refReadable.kind === "unavailable") {
+      return {
+        disposition: "retry",
+        findings,
+        reason: refReadable.reason,
+        shaOnIntegrationRefCount,
+        squashCorroboratedCount,
+      };
+    }
+    if (refReadable.kind === "no") {
+      return {
+        disposition: "retry",
+        findings,
+        reason: "integration-ref-missing",
+        shaOnIntegrationRefCount,
+        squashCorroboratedCount,
+      };
+    }
+  }
+
+  const landedFileSet = new Set((input.landedFiles ?? []).map((file) => file.trim()).filter(Boolean));
+
+  /*
+  Rung C is computed ONCE per call: the card's proven landed commit. `findProvenLandedCommit` is the
+  repo's canonical squash landing proof and already owns the merge-base-bounded scan range, the
+  task-creation-time window the scan degrades to once the branch is cleaned up (which is exactly
+  finalize-time), and the revert-boundary guard. Re-implementing a trailer scan here would be a second
+  opinion about the same git fact, which is the disagreement this codebase keeps paying for.
+  */
+  const landedCommit = intRef && input.taskId
+    ? await findProvenLandedCommit(
+        input.repoDir,
+        intRef,
+        input.landedSha,
+        input.taskId,
+        input.taskBranch,
+        undefined,
+        input.taskCreatedAt,
+      ).catch(() => undefined)
+    : undefined;
+
+  for (const sha of input.shas) {
+    // Rung A — existence. A token that names no commit object is a fabricated citation, blocking at both doors.
+    const exists = await probeBoolean(input.repoDir, ["cat-file", "-e", `${sha}^{commit}`], timeoutMs);
+    if (exists.kind === "unavailable") {
+      return {
+        disposition: "retry",
+        findings,
+        reason: exists.reason,
+        shaOnIntegrationRefCount,
+        squashCorroboratedCount,
+      };
+    }
+    if (exists.kind === "no") {
+      findings.push({ code: "sha-unresolvable", blocking: true, sha });
+      continue;
+    }
+    if (!intRef) {
+      // Door A's question stops at existence; reachability is door B's, with the corroboration ladder.
+      shaOnIntegrationRefCount += 1;
+      continue;
+    }
+    // Rung B — direct reachability. FALSE for an honest squash-landed card's own pre-squash commits.
+    const ancestor = await probeBoolean(
+      input.repoDir,
+      ["merge-base", "--is-ancestor", sha, `refs/heads/${intRef}`],
+      timeoutMs,
+    );
+    if (ancestor.kind === "unavailable") {
+      return {
+        disposition: "retry",
+        findings,
+        reason: ancestor.reason,
+        shaOnIntegrationRefCount,
+        squashCorroboratedCount,
+      };
+    }
+    if (ancestor.kind === "yes") {
+      shaOnIntegrationRefCount += 1;
+      findings.push({ code: "sha-on-integration-ref", blocking: false, sha });
+      continue;
+    }
+    // Rung C — the squash landing proof, then this card's ownership of the cited commit.
+    if (!landedCommit) {
+      findings.push({ code: "sha-not-on-integration-ref", blocking: true, sha });
+      continue;
+    }
+    if (sameSha(sha, landedCommit) || sameSha(sha, input.landedSha)) {
+      squashCorroboratedCount += 1;
+      findings.push({ code: "sha-landed-via-squash", blocking: false, sha });
+      continue;
+    }
+    const facts = await readCommitOwnershipFacts(input.repoDir, sha).catch(() => null);
+    if (!facts) {
+      // The commit exists (rung A) but its identity cannot be read: nothing was learned, so refuse nothing.
+      return {
+        disposition: "retry",
+        findings,
+        reason: "probe-spawn-failed",
+        shaOnIntegrationRefCount,
+        squashCorroboratedCount,
+      };
+    }
+    const taskCreatedAtMs = input.taskCreatedAt === undefined
+      ? null
+      : Number(new Date(input.taskCreatedAt).getTime()) || null;
+    const ownership = getCommitTaskOwnership(
+      input.taskId ?? "",
+      input.lineageId,
+      facts.subject,
+      facts.body,
+      { taskCreatedAtMs, committerEpochMs: facts.committerEpochMs },
+    );
+    if (ownership.owned) {
+      squashCorroboratedCount += 1;
+      findings.push({ code: "sha-landed-via-squash", blocking: false, sha });
+    } else {
+      // A foreign trailer or a prose-only mention is NOT corroboration (the 2026-05-23 misattribution class).
+      findings.push({ code: "sha-not-on-integration-ref", blocking: true, sha });
+    }
+  }
+
+  for (const citedPath of input.paths) {
+    /*
+    FNXC:CompletionClaimEvidence 2026-12-03-09:23 (RUFU-484):
+    Paths are door B's question. Without an integration ref there is nothing to check a path AGAINST — the
+    probe would literally ask git for `refs/heads/undefined:<path>`, fail, and refuse an honest
+    `fn_task_done` for naming a file it really did write. Intake therefore answers only "do the cited
+    commits exist?" and leaves the path question to the finalize door, which re-reads the persisted claim.
+    */
+    if (!intRef) continue;
+    const onRef = await probeBoolean(input.repoDir, ["cat-file", "-e", `refs/heads/${intRef}:${citedPath}`], timeoutMs);
+    if (onRef.kind === "unavailable") {
+      return {
+        disposition: "retry",
+        findings,
+        reason: onRef.reason,
+        shaOnIntegrationRefCount,
+        squashCorroboratedCount,
+      };
+    }
+    if (onRef.kind === "yes") continue;
+    // A landed-then-deleted deliverable is corroborated by the landing's own recorded file list.
+    if (landedFileSet.has(citedPath)) continue;
+    /*
+    A forensic deliverable the repository can never carry (`.fusion/tasks/**` evidence files, worktrees,
+    generated dist) cannot be checked on a ref, so the ignore index is asked instead of the ref. Demanding
+    one on `main` would refuse honest claims about exactly the artifacts a card is told to produce.
+    */
+    const ignored = await probeBoolean(input.repoDir, ["check-ignore", "-q", citedPath], timeoutMs);
+    if (ignored.kind === "yes") continue;
+    findings.push({ code: "path-not-on-integration-ref", blocking: true, path: citedPath });
+  }
+
+  return {
+    disposition: "resolved",
+    findings,
+    shaOnIntegrationRefCount,
+    squashCorroboratedCount,
+  };
+}
+
+export type CompletionClaimEvidenceGuardOutcome =
+  /** The claim cites nothing checkable: zero git, zero writes, byte-identical to today. */
+  | { disposition: "inert" }
+  /** Every citation corroborated. Safe to record delivery. */
+  | { disposition: "allow"; findings: CompletionClaimFinding[]; squashCorroboratedCount: number }
+  /** A probe could not be evaluated: proceed on today's rules and record the abstention. */
+  | { disposition: "retry"; reason: CompletionClaimProbeReason }
+  /** A citation failed corroboration. The refusal is recorded; the caller stops and says nothing else. */
+  | { disposition: "held"; findings: CompletionClaimFinding[]; refusal: string; claimFingerprint: string };
+
+export interface CompletionClaimEvidenceGuardInput {
+  store: TaskStore;
+  task: Task;
+  /** The claim text under test: `fn_task_done`'s `params.summary`, or the persisted `task.summary`. */
+  claimText: string | undefined;
+  repoDir: string;
+  /** Absent = existence-only (door A). */
+  integrationRef?: string;
+  landedFiles?: string[];
+  /** `mergeDetails.commitSha` — the landing's own recorded commit, rung C's primary candidate. */
+  landedSha?: string;
+  source: CompletionClaimEvidenceSource;
+  /** The lane's merge-generation fence; a refusal's History row is a row write like any other. */
+  fence?: MergeWriteFence;
+  /** Optional mailbox. A missing or stalling store reports `unavailable` and cannot change the refusal. */
+  messageStore?: Pick<MessageStore, "sendMessageOnce"> | null;
+  timeoutMs?: number;
+  /** Injectable clock so the notice cooldown bucket is testable. */
+  now?: number;
+}
+
+/** First 12 hex chars of the claim's sha256 — the citation-free identity of one claim. */
+export function completionClaimFingerprint(claimText: string): string {
+  return createHash("sha256").update(claimText).digest("hex").slice(0, 12);
+}
+
+/** Count findings per code, with only the nonzero arms written so the audit object is bounded by construction. */
+function countFindingsByCode(findings: CompletionClaimFinding[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const finding of findings) {
+    counts[finding.code] = (counts[finding.code] ?? 0) + 1;
+  }
+  return counts;
+}
+
+/** The refusal sentence: blocking items only, each naming the rung that failed, so a reader can tell "does not exist" from "exists but is not this card's landed work". */
+export function buildCompletionClaimRefusalSentence(findings: CompletionClaimFinding[]): string {
+  const blocking = findings.filter((finding) => finding.blocking);
+  const items = blocking.map((finding) => {
+    if (finding.code === "sha-unresolvable") return `commit ${finding.sha} (does not resolve in this repository)`;
+    if (finding.code === "sha-not-on-integration-ref") {
+      return `commit ${finding.sha} (a real commit, but not on the integration ref and not this card's proven landed work)`;
+    }
+    return `path ${finding.path} (not present on the integration ref, not a recorded landed file, and not an ignorable artifact)`;
+  });
+  return `${COMPLETION_CLAIM_EVIDENCE_REFUSAL_PREFIX} ${items.join("; ")}`;
+}
+
+/** The mailbox key: one notice per (card, claim, cooldown window) — an unchanged refusal is not re-announced per probe. */
+export function completionClaimNoticeKey(taskId: string, claimFingerprint: string, now: number): string {
+  const bucket = Math.floor(now / WEDGE_RENOTIFY_COOLDOWN_MS);
+  return `system:completion-claim-evidence:${taskId}:${claimFingerprint}:${bucket}`;
+}
+
+/**
+ * Validate a completion claim's citations, and make a refusal durable and legible where a human reads it.
+ * Writes NO task status, NO column move, and NO `mergeDetails` mutation on any disposition.
+ */
+export async function enforceCompletionClaimEvidence(
+  input: CompletionClaimEvidenceGuardInput,
+): Promise<CompletionClaimEvidenceGuardOutcome> {
+  const claimText = input.claimText?.trim() ?? "";
+  if (!claimText) return { disposition: "inert" };
+  const { shas, paths } = extractCompletionClaimCitations(claimText);
+  if (shas.length === 0 && paths.length === 0) return { disposition: "inert" };
+
+  const resolution = await resolveCompletionClaimEvidence({
+    repoDir: input.repoDir,
+    ...(input.integrationRef ? { integrationRef: input.integrationRef } : {}),
+    shas,
+    paths,
+    landedFiles: input.landedFiles,
+    taskId: input.task.id,
+    ...(input.task.branch ? { taskBranch: input.task.branch } : {}),
+    ...(input.task.lineageId ? { lineageId: input.task.lineageId } : {}),
+    ...(input.landedSha ? { landedSha: input.landedSha } : {}),
+    taskCreatedAt: input.task.createdAt,
+    ...(input.timeoutMs ? { timeoutMs: input.timeoutMs } : {}),
+  });
+
+  if (resolution.disposition === "retry") {
+    emitCompletionClaimAudit(input.store, input, {
+      outcome: "deferred",
+      findingCounts: {},
+      resolution,
+      citationCounts: { shas: shas.length, paths: paths.length },
+      claimFingerprint: completionClaimFingerprint(claimText),
+      notice: "unavailable",
+    });
+    return { disposition: "retry", reason: resolution.reason ?? "probe-unavailable" };
+  }
+
+  const claimFingerprint = completionClaimFingerprint(claimText);
+  const blocking = resolution.findings.filter((finding) => finding.blocking);
+  if (blocking.length === 0) {
+    return {
+      disposition: "allow",
+      findings: resolution.findings,
+      squashCorroboratedCount: resolution.squashCorroboratedCount,
+    };
+  }
+
+  const refusal = buildCompletionClaimRefusalSentence(resolution.findings);
+  /*
+  FNXC:DiagnosticLogDedupe 2026-12-03-09:23 (RUFU-484):
+  The card's own History is the surface an operator actually reads and the ONLY evidence the stranded-completed
+  provenance reader scans (it reads log actions, never `task.error`), so a refusal that exists solely on an
+  audit row is as unreadable as no refusal — but the card-facing half is window-deduped per (card, claim) while
+  the audit row records EVERY refused attempt. An auto-merge retry loop finalizes on a schedule, and an
+  undeduped sentence per attempt is the RUFU-372 shape (~3/min/card) landing in the card's own history; the
+  aggregate stays countable from the rows. The key carries the claim fingerprint, so a corrected claim that is
+  refused again is a NEW episode and announces itself rather than being swallowed by the previous one.
+  */
+  const writeHistory = () => logDiagnosticOnce(input.store, input.task.id, {
+    action: refusal,
+    dedupeKey: `completion-claim-evidence:${input.task.id}:${claimFingerprint}`,
+    windowMs: WEDGE_RENOTIFY_COOLDOWN_MS,
+    onWarn: () => undefined,
+  }).then(() => undefined);
+  if (input.fence) await input.fence.write("log", writeHistory);
+  else await writeHistory();
+
+  let notice: MailboxNoticeOutcome = "unavailable";
+  if (input.source === "delivery-finalize") {
+    notice = await deliverMailboxMessageOnce(
+      input.messageStore ?? undefined,
+      {
+        fromId: "system",
+        fromType: "system",
+        toId: DASHBOARD_USER_ID,
+        toType: "user",
+        type: "system",
+        content: `A completion claim for ${input.task.id} cites evidence this repository cannot corroborate.`
+          + ` ${refusal.replace(COMPLETION_CLAIM_EVIDENCE_REFUSAL_PREFIX, "The claim states:")}.`
+          + ` The card is held where it is — nothing was merged, closed, or failed — and needs a human decision.`,
+        metadata: {
+          kind: "completion-claim-evidence",
+          taskId: input.task.id,
+          source: input.source,
+          claimFingerprint,
+        },
+      },
+      completionClaimNoticeKey(input.task.id, claimFingerprint, input.now ?? Date.now()),
+    );
+  }
+
+  emitCompletionClaimAudit(input.store, input, {
+    outcome: "refused",
+    findingCounts: countFindingsByCode(resolution.findings),
+    resolution,
+    citationCounts: { shas: shas.length, paths: paths.length },
+    claimFingerprint,
+    notice,
+  });
+
+  return { disposition: "held", findings: resolution.findings, refusal, claimFingerprint };
+}
+
+/** Bounded, ids/counts/enums-only audit row. A hostile or absent sink cannot change the refusal. */
+function emitCompletionClaimAudit(
+  store: TaskStore,
+  input: CompletionClaimEvidenceGuardInput,
+  args: {
+    outcome: "refused" | "deferred";
+    findingCounts: Record<string, number>;
+    resolution: CompletionClaimEvidenceResolution;
+    citationCounts: { shas: number; paths: number };
+    claimFingerprint: string;
+    notice: MailboxNoticeOutcome;
+  },
+): void {
+  const blocking = args.resolution.findings.filter((finding) => finding.blocking);
+  void emitBoundedRunAudit(store, {
+    taskId: input.task.id,
+    agentId: COMPLETION_CLAIM_AUDIT_AGENT_ID,
+    runId: generateSyntheticRunId("completion-claim-evidence", input.task.id),
+    domain: "database",
+    mutationType: COMPLETION_CLAIM_EVIDENCE_EVENT as DatabaseMutationType,
+    target: input.task.id,
+    metadata: {
+      taskId: input.task.id,
+      source: input.source,
+      outcome: args.outcome,
+      claimFingerprint: args.claimFingerprint,
+      citedShaCount: args.citationCounts.shas,
+      citedPathCount: args.citationCounts.paths,
+      shaUnresolvableCount: args.findingCounts["sha-unresolvable"] ?? 0,
+      shaNotOnIntegrationRefCount: args.findingCounts["sha-not-on-integration-ref"] ?? 0,
+      shaLandedViaSquashCount: args.findingCounts["sha-landed-via-squash"] ?? 0,
+      pathNotOnIntegrationRefCount: args.findingCounts["path-not-on-integration-ref"] ?? 0,
+      shaOnIntegrationRefCount: args.resolution.shaOnIntegrationRefCount,
+      squashCorroboratedCount: args.resolution.squashCorroboratedCount,
+      blockingFindingCount: blocking.length,
+      refusedShas: blocking.filter((finding) => finding.sha).map((finding) => finding.sha!).slice(0, AUDIT_CITATION_LIST_CAP),
+      refusedPaths: blocking.filter((finding) => finding.path).map((finding) => finding.path!).slice(0, AUDIT_CITATION_LIST_CAP),
+      ...(input.integrationRef ? { integrationRef: input.integrationRef } : {}),
+      ...(args.outcome === "deferred" ? { reason: args.resolution.reason ?? "probe-unavailable" } : {}),
+      notice: args.notice,
+    },
+  });
+}
+
+/**
+ * Door B's precondition, stated in one place so every finalize lane asks the same question about the same
+ * three facts: a repository root, an integration ref, and a card whose claims are single-repository.
+ *
+ * Workspace cards are skipped deliberately: the workspace ROOT is not a git repository, so a probe there
+ * is the RUFU-425 shape that measures the enclosing checkout, and per-sub-repo claim evidence is named
+ * follow-up work rather than silently guessed at here.
+ */
+export function completionClaimDoorApplies(task: Task, rootDir: string | undefined, integrationRef: string | undefined): boolean {
+  return Boolean(rootDir?.trim() && integrationRef?.trim()) && !isWorkspaceTask(task);
+}
