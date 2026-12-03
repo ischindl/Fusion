@@ -2209,6 +2209,17 @@ export async function applySchemaBaseline(
     the fallback-partition rekey refuses a non-cascading satellite FK. Databases that already stamped 0089
     will never re-run the file, so the FK's update action is part of the drift signal: the widened probe
     re-applies the now-idempotent migration once and the rekey stops being refused.
+
+    FNXC:MigrationRestackSlot 2026-11-12-23:40 (RUFU-615 / measured in RUFU-551): the paragraph above names
+    slot 0089 because that is where this fork had re-issued FN-9429 when the repair was written. The
+    re-stack returned upstream's released slots, so the shipping file is 0086_fn_9429_...sql again and 0089
+    is an unrelated migration (FN-9529's file-scope lease release). The sentence stands as history; what
+    ships is STALE_REVIEW_CALLBACK_WAIVER_RECEIPTS_VERSION = "0086". The reason the slot cannot be the
+    drift key is exactly this card's defect: a marker is a bare number, and its MEANING moved under a
+    database that had already stamped 0086 for some other migration. So the gate below reads the live
+    catalog — relation gone while `project.tasks` exists, RLS/FORCE lost, or the task FK's action is not
+    CASCADE — and re-applies the idempotent DDL on any of them, while `applied.includes("0086")` only ever
+    suppresses work the catalog confirms is already there.
     */
     const staleReviewCallbackWaiverReceiptsMissing = ((await tx.execute(sql`
       SELECT (
@@ -2459,11 +2470,25 @@ export async function applySchemaBaseline(
     (three separate ALTERs, so a crash between the first and the third leaves the relation present with
     two of three columns), which is exactly why this block probes the column rather than trusting the
     marker alone the way the marker-only 0096 block above may.
+
+    FNXC:MigrationProbeAbsentRelation 2026-11-12-23:40 (RUFU-551):
+    The shape above was a single boolean that conflated "the relation is absent" with "the shape is
+    satisfied", and the apply gate OR-ed `!alreadyApplied` in front of it, so an absent relation still
+    reached the DDL: the probe answered "nothing to do", the marker half of the gate ran the file anyway,
+    and `ALTER TABLE project.artifacts` raised 42P01 inside `applySchemaBaseline` — the same boot crash the
+    receipts probe two blocks above exists to prevent, re-introduced by a newer migration. Answering an
+    absent anchor is only honest if the anchor also gates EXECUTION, so the probe now returns the anchor
+    and the column shape as two answers and the gate requires the anchor. An absent anchor defers with the
+    marker UNRECORDED (recording it would report a migration that never ran, the forbidden fix); the next
+    boot that does hold the relation applies the columns normally.
     */
-    const artifactRetractionExists = ((await tx.execute(sql`
+    const artifactRetractionProbe = ((await tx.execute(sql`
       SELECT (
-        to_regclass('project.artifacts') IS NULL
-        OR (
+        to_regclass('project.artifacts') IS NOT NULL
+      ) AS "anchor",
+      (
+        to_regclass('project.artifacts') IS NOT NULL
+        AND (
           EXISTS (
             SELECT 1 FROM information_schema.columns
              WHERE table_schema = 'project' AND table_name = 'artifacts' AND column_name = 'retracted_at'
@@ -2477,9 +2502,9 @@ export async function applySchemaBaseline(
              WHERE table_schema = 'project' AND table_name = 'artifacts' AND column_name = 'retract_reason'
           )
         )
-      ) AS present
-    `)) as unknown as Array<{ present: boolean }>)[0]?.present === true;
-    if (!artifactRetractionAlreadyApplied || !artifactRetractionExists) {
+      ) AS "shape"
+    `)) as unknown as Array<{ anchor: boolean; shape: boolean }>)[0] ?? { anchor: false, shape: false };
+    if (artifactRetractionProbe.anchor && (!artifactRetractionAlreadyApplied || !artifactRetractionProbe.shape)) {
       const migrationSql = await readFile(ARTIFACT_RETRACTION_MIGRATION_PATH, "utf8");
       await tx.execute(sql.raw(migrationSql));
       await tx.execute(sql`INSERT INTO public.${sql.identifier(MIGRATION_BOOKKEEPING_TABLE)} (version) VALUES (${ARTIFACT_RETRACTION_VERSION}) ON CONFLICT (version) DO NOTHING`);

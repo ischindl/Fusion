@@ -287,6 +287,12 @@ describe("schema-applier: immutable migration identities", () => {
 
     FNXC:PlanReviewReplanCap 2026-11-28-10:12 (RUFU-850 AC2): bumped to 0099 with the ceiling, the
     drop of `tasks.plan_review_replan_count`; the scan below is unchanged.
+
+    FNXC:CeilingAssertionLag 2026-11-25-11:05 (RUFU-1015, re-delivering RUFU-551): why such a lag survives
+    at all — a ceiling equality lives in the pg-only suite, so on a host with no reachable PostgreSQL server
+    the whole file skips and the drift rides to `main`. Lint, typecheck and the DB-free
+    `migration-wiring-integrity.test.ts` scan all stay green because that scan compares the constant to the
+    highest bundled FILE, never to this literal, so only an EXECUTED pg run can see this line.
     */
     expect(SCHEMA_BASELINE_VERSION).toBe("0100");
 
@@ -1283,14 +1289,21 @@ pgDescribe("schema-applier: VAL-SCHEMA-001 final-schema parity (table counts)", 
 
   /*
   FNXC:StaleReviewCallbackWaiver 2026-10-04-12:15:
-  Regression for the shape production actually carries. Merge `19814793f4` re-issued FN-9429 as 0089 from an
+  Regression for the shape production actually carries. Merge `19814793f4` re-issued FN-9429 from an
   earlier copy of upstream's migration and dropped `ON UPDATE CASCADE` from the composite task FK, so the
   fallback-partition rekey refused with `unsafe-fk-update-graph:
-  project.stale_review_callback_waiver_receipts -> project.tasks`. That database already stamped 0089, so the
-  migration file never re-runs — the FK's update action is therefore part of the receipt drift probe.
-  Asserted on the exact reported shape: marker present, FK without ON UPDATE CASCADE, one applier pass.
+  project.stale_review_callback_waiver_receipts -> project.tasks`. That database had already stamped the
+  slot the re-issue used, so the migration file never re-ran — the FK's update action is therefore part of
+  the receipt drift probe. Asserted on the exact reported shape: marker present, FK without ON UPDATE
+  CASCADE, one applier pass.
+
+  FNXC:MigrationRestackSlot 2026-11-12-23:40 (RUFU-615 / measured in RUFU-551): that re-issued slot was 0089,
+  and this test's title used to say so. The re-stack returned upstream's released slots, so the shipped file
+  is `0086_fn_9429_stale_review_callback_waiver_receipts.sql` and 0089 now names an unrelated migration; a
+  title naming the retired slot sent the next reader to the wrong file. The fixture and every assertion
+  below are unchanged — what moved is the slot label, not the contract.
   */
-  it("repairs a recorded 0089 receipt FK that does not cascade on update", async () => {
+  it("repairs a recorded receipts task FK that does not cascade on update", async () => {
     ctx = await setupFreshDb();
     await applySchemaBaseline(ctx.db, { pluginHooks: [] });
     await ctx.db.execute(sql.raw(`
@@ -1310,6 +1323,153 @@ pgDescribe("schema-applier: VAL-SCHEMA-001 final-schema parity (table counts)", 
     `)) as unknown as Array<{ update_action: string; delete_action: string }>;
     expect(actions).toEqual([{ update_action: "c", delete_action: "c" }]);
     // Idempotence: the repaired database must not be re-changed on the next boot.
+    expect((await applySchemaBaseline(ctx.db, { pluginHooks: [] })).applied).toBe(false);
+  });
+
+  /*
+  FNXC:MigrationRestackSlot 2026-11-12-23:40 (RUFU-551):
+  The state the re-stack actually leaves on every database this fork deployed: the bookkeeping holds a row
+  for slot 0086, and BEFORE the re-stack that row was stamped for a DIFFERENT migration, so the marker cannot
+  be trusted to mean "the receipts DDL ran here". Measured against the shipped gate `!applied.includes("0086")
+  || <live-catalog drift>`, a marker-only gate silently skips this database forever and the receipts table
+  never returns — the silent-skip class the re-stack exists to remove. The probe's gone-while-anchor-exists
+  condition is what makes the marker's meaning provable, so it is asserted on the exact post-re-stack shape:
+  marker row present, receipts relation absent, `project.tasks` present.
+  */
+  it("recreates the receipts table when the slot it stamped means a different migration after the re-stack", async () => {
+    ctx = await setupFreshDb();
+    await applySchemaBaseline(ctx.db, { pluginHooks: [] });
+    await ctx.db.execute(sql.raw(`
+      DROP TABLE project.stale_review_callback_waiver_receipts;
+    `));
+
+    // The post-re-stack premise: exactly one 0086 row, no receipts relation, anchor still there.
+    const markerRows = (await ctx.db.execute(sql`
+      SELECT count(*)::int AS count FROM public.fusion_schema_migrations
+       WHERE version = ${STALE_REVIEW_CALLBACK_WAIVER_RECEIPTS_VERSION}
+    `)) as unknown as Array<{ count: number }>;
+    expect(markerRows).toEqual([{ count: 1 }]);
+    const shapeBefore = (await ctx.db.execute(sql`
+      SELECT to_regclass('project.stale_review_callback_waiver_receipts') IS NOT NULL AS receipts,
+             to_regclass('project.tasks') IS NOT NULL AS anchor
+    `)) as unknown as Array<{ receipts: boolean; anchor: boolean }>;
+    expect(shapeBefore).toEqual([{ receipts: false, anchor: true }]);
+
+    expect((await applySchemaBaseline(ctx.db, { pluginHooks: [] })).applied).toBe(true);
+
+    const repaired = (await ctx.db.execute(sql`
+      SELECT c.confupdtype::text AS update_action, c.confdeltype::text AS delete_action
+      FROM pg_constraint c
+      WHERE c.conname = 'stale_review_callback_waiver_receipts_task_fk'
+    `)) as unknown as Array<{ update_action: string; delete_action: string }>;
+    expect(repaired).toEqual([{ update_action: "c", delete_action: "c" }]);
+    // The repair records, it never duplicates: the slot stays a single row whatever the marker said before.
+    const markerRowsAfter = (await ctx.db.execute(sql`
+      SELECT count(*)::int AS count FROM public.fusion_schema_migrations
+       WHERE version = ${STALE_REVIEW_CALLBACK_WAIVER_RECEIPTS_VERSION}
+    `)) as unknown as Array<{ count: number }>;
+    expect(markerRowsAfter).toEqual([{ count: 1 }]);
+    expect((await applySchemaBaseline(ctx.db, { pluginHooks: [] })).applied).toBe(false);
+  });
+
+  /*
+  FNXC:MigrationProbeAbsentRelation 2026-11-12-23:40 (RUFU-551):
+  The rekey authority (`rekeyFallbackProjectPartition` in migration-stamping.ts) refuses an FK graph it
+  cannot update safely — that refusal, `unsafe-fk-update-graph`, is the operator-visible symptom this card
+  was filed for. Its rule for a satellite child is: the parent key carries the partition key, the check is
+  not deferrable, and the update action is not CASCADE. Asking that same question of the whole catalog after
+  a plain baseline apply turns one table's repair into a repository-wide invariant, so a future satellite
+  table shipped without `ON UPDATE CASCADE` goes red here instead of refusing somebody's project merge.
+  Asserted together with the receipts FK itself, because an empty result from a broken query would look
+  exactly like this passing.
+  */
+  it("keeps every foreign key into project.tasks inside the rekey authority's update-safe graph", async () => {
+    ctx = await setupBaselinedDb();
+    await applySchemaBaseline(ctx.db, { pluginHooks: [] });
+
+    const updateUnsafe = (await ctx.db.execute(sql`
+      SELECT child_ns.nspname || '.' || child.relname AS child_table, c.conname
+      FROM pg_constraint c
+        JOIN pg_class child ON child.oid = c.conrelid
+        JOIN pg_namespace child_ns ON child_ns.oid = child.relnamespace
+        JOIN pg_class parent ON parent.oid = c.confrelid
+        JOIN pg_namespace parent_ns ON parent_ns.oid = parent.relnamespace
+        JOIN LATERAL unnest(c.confkey) WITH ORDINALITY key(attnum, n) ON true
+        JOIN pg_attribute pa ON pa.attrelid = c.confrelid AND pa.attnum = key.attnum
+      WHERE c.contype = 'f'
+        AND parent_ns.nspname = 'project'
+        AND parent.relname = 'tasks'
+        AND pa.attname = 'project_id'
+        AND NOT c.condeferrable
+        AND c.confupdtype <> 'c'
+      ORDER BY 1, 2
+    `)) as unknown as Array<{ child_table: string; conname: string }>;
+    expect(updateUnsafe).toEqual([]);
+
+    // Non-vacuity: the scanned relation exists and is in the cascade-clean set this card repaired.
+    const receiptsFk = (await ctx.db.execute(sql`
+      SELECT count(*)::int AS cascading
+      FROM pg_constraint c
+        JOIN pg_class parent ON parent.oid = c.confrelid
+        JOIN pg_namespace parent_ns ON parent_ns.oid = parent.relnamespace
+      WHERE c.contype = 'f'
+        AND parent_ns.nspname = 'project'
+        AND parent.relname = 'tasks'
+        AND c.conname = 'stale_review_callback_waiver_receipts_task_fk'
+        AND c.confupdtype = 'c'
+        AND c.confdeltype = 'c'
+    `)) as unknown as Array<{ cascading: number }>;
+    expect(receiptsFk).toEqual([{ cascading: 1 }]);
+  });
+
+  /*
+  FNXC:MigrationProbeAbsentRelation 2026-11-11-11:55 gap, found and fixed in RUFU-551:
+  0097 probed "is the shape satisfied OR is the relation absent" and OR-ed `!alreadyApplied` in front of the
+  answer, so a database that had not stamped 0097 and had no `project.artifacts` at all still received
+  `ALTER TABLE project.artifacts` — a 42P01 thrown inside `applySchemaBaseline`, i.e. a project that cannot
+  boot, the same class as the receipts probe above. Both halves are pinned: an absent anchor defers with the
+  marker UNRECORDED (recording it would report a migration that never ran), and the deferred columns land as
+  soon as a boot holds the relation.
+  */
+  it("defers the artifact tombstone columns while its anchor relation is absent and lands them once it exists", async () => {
+    ctx = await setupFreshDb();
+    await applySchemaBaseline(ctx.db, { pluginHooks: [] });
+    await ctx.db.execute(sql.raw(`
+      DROP TABLE project.artifacts CASCADE;
+      DELETE FROM public.fusion_schema_migrations WHERE version = '${ARTIFACT_RETRACTION_VERSION}';
+    `));
+
+    // Absent anchor: the pass must answer "nothing to do", never execute the ALTER, and never stamp the slot.
+    expect((await applySchemaBaseline(ctx.db, { pluginHooks: [] })).applied).toBe(false);
+    const deferredMarker = (await ctx.db.execute(sql`
+      SELECT count(*)::int AS count FROM public.fusion_schema_migrations
+       WHERE version = ${ARTIFACT_RETRACTION_VERSION}
+    `)) as unknown as Array<{ count: number }>;
+    expect(deferredMarker).toEqual([{ count: 0 }]);
+
+    // The recreate carries 0006's isolation triple (RLS + FORCE + `fusion_project_isolation`) because the
+    // applier's ownership-gap check refuses ANY project table without it; a bare CREATE TABLE would make the
+    // next pass throw for the fixture's shape instead of proving the deferred columns landed.
+    await ctx.db.execute(sql.raw(`
+      CREATE TABLE project.artifacts (
+        project_id text NOT NULL,
+        id text NOT NULL,
+        PRIMARY KEY (project_id, id)
+      );
+      ALTER TABLE project.artifacts ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE project.artifacts FORCE ROW LEVEL SECURITY;
+      CREATE POLICY fusion_project_isolation ON project.artifacts
+        USING (current_setting('fusion.project_bypass', true) = 'on' OR project_id = current_setting('fusion.project_id', true))
+        WITH CHECK (current_setting('fusion.project_bypass', true) = 'on' OR project_id = current_setting('fusion.project_id', true));
+    `));
+    expect((await applySchemaBaseline(ctx.db, { pluginHooks: [] })).applied).toBe(true);
+    const tombstones = (await ctx.db.execute(sql`
+      SELECT column_name FROM information_schema.columns
+       WHERE table_schema = 'project' AND table_name = 'artifacts'
+         AND column_name IN ('retracted_at', 'retracted_by', 'retract_reason')
+       ORDER BY column_name
+    `)) as unknown as Array<{ column_name: string }>;
+    expect(tombstones.map(({ column_name }) => column_name)).toEqual(["retract_reason", "retracted_at", "retracted_by"]);
     expect((await applySchemaBaseline(ctx.db, { pluginHooks: [] })).applied).toBe(false);
   });
 
@@ -2416,6 +2576,15 @@ FILE_SCOPE_LEASE_RELEASE_VERSION,
          0098 is a count assertion about a schema this binary no longer installs. */
       PLAN_REVIEW_REPLAN_COUNT_DROP_VERSION,
       REVIEWER_RUN_ATTRIBUTION_VERSION,
+      /*
+      FNXC:MigrationProbeAbsentRelation 2026-11-25-11:05 (RUFU-1015): RUFU-551's branch expected 0097 to be
+      deliberately ABSENT from this ledger, because on its base `seedVersion0000Automation` hand-built a
+      pre-0000_initial table set with no `project.artifacts`, so the newly gated step answered "nothing to
+      do" and left its marker UNRECORDED. RUFU-585 then added `project.artifacts` to that fixture (real 0000
+      databases carry it from 0000_initial.sql), so the gated probe now reads anchor=true with the tombstone
+      columns missing, the idempotent DDL runs, and the marker IS recorded. That older expectation therefore
+      did not travel: asserting absence here would contradict the fixture as it now stands.
+      */
       /* FNXC:MigrationCollisionRepair 2026-10-05-11:29: this fork records the non-numeric repair
       identity and ORDER BY version is TEXT, so it sorts after every numeric slot. Keep it last. */
       MIXED_0065_REPAIR_VERSION,

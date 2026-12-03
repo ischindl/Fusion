@@ -66,10 +66,26 @@ Adopt the rule that keeps one number meaning one migration in both lineages:
 3. **Leave gaps rather than fill them.** `0089` is unbundled because upstream took it for FN-9529; `0090` is
    left free on the PR branch so the next upstream release lands *below* our tail instead of onto it. A gap
    is harmless — upstream itself ships no file between `0073` and `0084`. A reused number is fatal.
+   *(Updated 2026-11-12, RUFU-551: both halves of this sentence are history, not current fact. Upstream's
+   `0089_fn_9529_file_scope_lease_release.sql` was merged ten days after the restack and is bundled and wired
+   on this line, so `0089` is no longer a gap here — see the `FNXC:MigrationVersionCollision 2026-10-13-07:18`
+   note on `SCHEMA_BASELINE_VERSION` — and `0090` is this fork's owner-FK repair, as point 2 above already
+   says. The rule is unchanged; only the examples moved, which is precisely the failure this document
+   describes: prose that names a slot outlives the slot's meaning.)*
 4. **A slot this line occupied but has now freed gets a live-schema probe.** A fork database recorded `0087`
    for the owner-FK repair; the readiness migration now owns `0087`. The marker check alone would skip it, so
    readiness, recovery disposition, and the task-log projections probe the live column beside the marker, and
    re-apply their idempotent DDL. That converts "the marker is a lie" from a silent skip into a repair.
+   The receipts table is the same shape with a sharper edge: `0086` held this fork's review-lane ledger in
+   every fork database before the restack returned the slot to upstream's FN-9429, so a fork database can hold
+   a marker for the receipts migration and no receipts table at all — and the shape that matters is not only
+   "table exists" but "its composite task FK cascades on update", because the non-cascading version is what
+   `rekeyFallbackProjectPartition` refuses with `unsafe-fk-update-graph`. Its probe therefore reads the live
+   catalog for the relation, the RLS/FORCE flags, and `confupdtype`/`confdeltype`, and the pg case
+   `recreates the receipts table when the slot it stamped means a different migration after the re-stack`
+   holds exactly that state. See
+   [`drift-probe-must-not-name-an-absent-relation.md`](drift-probe-must-not-name-an-absent-relation.md) for
+   why the probe itself must never be able to answer "no rows".
 5. **Slots a fork does not implement stay unbundled, not bundled-unwired.** `0084` re-ships this line's own
    `0075`(+`0077`) overlap-wait schema; `0085` is upstream's feature-reduced-fork cleanup that drops five task
    columns and relocates notes/whiteboards — features this fork implements and serves, and
@@ -96,13 +112,16 @@ select version, applied_at from public.fusion_schema_migrations
 ```
 
 Then compare each row against the shipped file set. A row whose slot belongs to a migration this build does
-**not** bundle (`0089` here, and `0084`/`0085` if upstream's excluded-feature cleanup was ever run) is a
-future silent skip and must be removed **after** the build that stops bundling it is deployed — before that
-deploy, the running build's own probe just re-applies and re-records it:
+**not** bundle (`0084`/`0085`, upstream's excluded-feature cleanup this line refuses; the `0089` that was the
+example here when this was written has since been bundled and must now be **kept**) is a future silent skip and
+must be removed **after** the build that stops bundling it is deployed — before that deploy, the running build's
+own probe just re-applies and re-records it:
 
 ```sql
--- run only against a database opened by a build that no longer bundles 0089
-delete from public.fusion_schema_migrations where version = '0089';
+-- run only against a database opened by a build that does not bundle the slot you name.
+-- 0089 is bundled on this line as of the FN-9529 merge (2026-10-13): deleting it there would
+-- make a wired migration re-run, not rescue one. Verify the shipped file set before deleting.
+delete from public.fusion_schema_migrations where version = '0084';
 ```
 
 Verify afterwards that the recorded numeric set is a superset of the bundled files and contains no row for an
