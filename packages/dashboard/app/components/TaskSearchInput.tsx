@@ -10,6 +10,7 @@ import { Search, Sparkles } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { Task } from "@fusion/core";
 import { useTaskSearch } from "../hooks/useTaskSearch";
+import { findExactTaskIdMatch } from "../utils/taskReveal";
 import { TaskSearchResultsPopover } from "./TaskSearchResultsPopover";
 import "./TaskSearchInput.css";
 
@@ -68,6 +69,17 @@ export interface TaskSearchInputProps {
    * via `onSearchChange("")` : aucun hôte ne reçoit jamais l'identifiant de tâche comme requête.
    */
   onSelectTask?: (task: Task) => void;
+  /**
+   * FNXC:TaskReveal 2026-12-03-19:40:
+   * RUFU-1233 — reveal the card in the lane it really sits in, instead of replacing the board with its
+   * detail page. Answered with whether the card ended up on screen, not with a rich result, on purpose:
+   * the only thing this field can do with the answer is decide whether to keep the search surface open.
+   * Everything operator-facing about a failed reveal (why, what next) belongs to the host that owns the
+   * board, the toast channel, and the task's lane — so it reports there and this field stays presentational.
+   *
+   * Omitted = this host has no board to reveal on, and no locate affordance is rendered anywhere.
+   */
+  onLocateTask?: (task: Task) => boolean | Promise<boolean>;
   onClose?: () => void;
   autoFocus?: boolean;
   inputRef?: Ref<HTMLInputElement>;
@@ -85,6 +97,7 @@ export function TaskSearchInput({
   query,
   onSearchChange,
   onSelectTask,
+  onLocateTask,
   onClose,
   autoFocus,
   inputRef,
@@ -183,6 +196,27 @@ export function TaskSearchInput({
     onSelectTask?.(task);
   }, [closePanel, onSearchChange, onSelectTask]);
 
+  /*
+  FNXC:TaskReveal 2026-12-03-19:40:
+  RUFU-1233 — a successful locate keeps FN-494's shape exactly: close, clear, hand over. Nothing about
+  the existing selection contract changes for anything that is not a reveal.
+
+  A FAILED locate does the opposite and says why by staying put: the field keeps the id and the panel
+  stays open, so the result row — which opens Task Detail — is right there as the way out. Silently
+  clearing the field would throw away the operator's own search to report that the view action failed,
+  which is the same dead end as a button that does nothing.
+  */
+  const locateTask = useCallback(async (task: Task) => {
+    if (!onLocateTask) return;
+    const revealed = await onLocateTask(task);
+    if (!revealed) {
+      setIsOpen(true);
+      return;
+    }
+    closePanel();
+    onSearchChange("");
+  }, [closePanel, onLocateTask, onSearchChange]);
+
   return (
     <div ref={rootRef} className={`task-search-input header-search ${className}`.trim()} data-testid={testId}>
       <Search size={14} className="header-search-icon" aria-hidden="true" />
@@ -222,6 +256,20 @@ export function TaskSearchInput({
             // An IME commit and an auto-repeated key are not an operator pressing Enter.
             if (composingRef.current || event.nativeEvent.isComposing || event.repeat) return;
             event.preventDefault();
+            /*
+            FNXC:TaskReveal 2026-12-03-19:40:
+            RUFU-1233 — Enter splits on exactness, never on closeness: the field's value is a whole task id
+            (compared case-insensitively, because ids render upper-case and operators type lower-case) and
+            that id is among the results the server already returned. Anything else — a title fragment, a
+            bare number that is a prefix of several ids, a query whose id has not arrived yet — runs the AI
+            lane exactly as it has since FN-477. Revealing a card the operator did not name would be worse
+            than not revealing, because the highlight reads as a promise.
+            */
+            const exactMatch = onLocateTask ? findExactTaskIdMatch(query, search.tasks) : null;
+            if (exactMatch) {
+              void locateTask(exactMatch);
+              return;
+            }
             triggerAiSearch();
             return;
           }
@@ -261,6 +309,7 @@ export function TaskSearchInput({
           collectionKey={search.collectionKey}
           onLoadMore={search.loadMore}
           onSelectTask={selectTask}
+          {...(onLocateTask ? { onLocateTask: locateTask } : {})}
           addToast={addToast ?? (() => undefined)}
           {...(projectId ? { projectId } : {})}
         />

@@ -5647,6 +5647,8 @@
     "copyReference": ""
   },
   "header": {
+    "taskRevealNotLoaded": "",
+    "taskRevealNoLane": "",
     "commandCenterView": "",
     "manageScripts": "管理脚本…",
     "openSearch": "打开搜索",
@@ -6683,6 +6685,7 @@
     "selectPlaceholder": "选择模型…"
   },
   "tasks": {
+    "locateOnBoard": "",
     "holdToStartProgress": "继续长按以开始",
     "linkedIssueChipAriaLabel": "关联的 GitHub Issue #{{number}}",
     "modelPlan": "规划",

@@ -614,6 +614,7 @@
     }
   },
   "tasks": {
+    "locateOnBoard": "Show {{id}} on the board",
     "move": "Move",
     "inProgressTime": "In progress {{elapsed}}",
     "humanPlanApproval": {
@@ -9960,6 +9961,8 @@
     "title": "Possible duplicates"
   },
   "header": {
+    "taskRevealNotLoaded": "{{id}} is not in its lane on this board — it may be filtered out, archived, or deleted.",
+    "taskRevealNoLane": "{{id}} cannot be shown on this board. Open it from the search result instead.",
     "insightsView": "Insights",
     "taskSearchEmpty": "No task matches.",
     "engineOptions": "Engine options",

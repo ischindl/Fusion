@@ -2666,3 +2666,69 @@ Les cinq contrôles de carte n'étaient révélés que par `.card:hover`, désor
 /* FNXC:TaskRevert 2026-09-15-10:00: FN-416 removed the reverted card's Delete/Revise control strip
    (`.card-reverted-actions`). A reverted card carries only its badge; restoring the revert is a
    context-menu action, so no card-level container remains to style. */
+/*
+FNXC:TaskReveal 2026-12-03-19:54:
+RUFU-1233 — the locate affordance and its reveal wash.
+
+The button reuses the shared `btn btn-icon btn-sm` primitive, so only its header-line geometry lives
+here: `.card-header` is a non-wrapping flex row whose chips all derive their box from
+`--card-chip-height`, and a control carrying its own height would push the id and the badges onto a
+second row.
+
+The wash animates `box-shadow` and `border-color` only, never `background-color`: `.card` owns its own
+background token, so a keyframe writing the background would be the card's colour for the whole wash and
+then snap. `--focus-ring` -> `--focus-ring-strong` are the repo's existing "this one" geometry tokens, so
+a reveal cannot invent a highlight language divergent from focus.
+
+The JS removes `card--located` after `TASK_REVEAL_HIGHLIGHT_MS`, which mirrors
+`calc(var(--duration-slow) * 5)` = 1.5s. The two must move together: a class pulled earlier cuts the wash
+mid-animation, a class left longer keeps a stale halo sitting on a card behind the operator's next action.
+*/
+.card-locate-button {
+  flex: 0 0 auto;
+  height: var(--card-chip-height);
+  min-height: var(--card-chip-height);
+  color: var(--text-muted);
+}
+
+.card-locate-button:hover,
+.card-locate-button:focus-visible {
+  color: var(--text);
+}
+
+@keyframes card-located-wash {
+  0%,
+  100% {
+    box-shadow: var(--focus-ring);
+    border-color: var(--border);
+  }
+
+  25%,
+  75% {
+    box-shadow: var(--focus-ring-strong), 0 0 0 calc(var(--btn-border-width) * 2) color-mix(in srgb, var(--color-info) 22%, transparent);
+    border-color: var(--color-info);
+  }
+}
+
+/*
+Deliberately no fill mode: when the wash ends the card must return to its own ring, not keep the last
+keyframe. The easing is an explicit keyword because `--transition-*` tokens bundle a duration AND an
+easing pair — putting one in an `animation` shorthand is invalid CSS and the browser resolves the whole
+declaration to `animation: none` with no error (`animation-duration-tokens.css.test.ts` ratchets this).
+*/
+.card--located {
+  animation: card-located-wash calc(var(--duration-slow) * 5) ease-out;
+}
+
+/*
+Reduced motion and coarse pointers keep the same information in a steady form — the same carve-out the
+agent-active halo already uses above, so a phone and an operator who asked the OS for no motion both still
+see which card was located. The class stays time-bounded from JS either way.
+*/
+@media (prefers-reduced-motion: reduce), ((hover: none) and (pointer: coarse)) {
+  .card--located {
+    animation: none;
+    box-shadow: var(--focus-ring-strong), 0 0 0 calc(var(--btn-border-width) * 2) color-mix(in srgb, var(--color-info) 22%, transparent);
+    border-color: var(--color-info);
+  }
+}
