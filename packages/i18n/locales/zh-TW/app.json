@@ -10722,7 +10722,10 @@
       "qmdIsNotInstalledSearchWillUseLocal": "",
       "bytesUpdated": "",
       "backendStash": "",
-      "dreamSchedule": ""
+      "dreamSchedule": "",
+      "stashScopeLabel": "",
+      "stashScopeHelp": "",
+      "stashScopePlaceholder": ""
     },
     "notifications": {
       "agentClarificationEnable": "",

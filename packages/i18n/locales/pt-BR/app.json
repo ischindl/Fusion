@@ -10722,7 +10722,10 @@
       "qmdIsNotInstalledSearchWillUseLocal": " O qmd não está instalado. A busca usará arquivos locais. Instale a recuperação indexada: ",
       "bytesUpdated": " bytes · atualizado ",
       "backendStash": "",
-      "dreamSchedule": "Cronograma de sonhos"
+      "dreamSchedule": "Cronograma de sonhos",
+      "stashScopeLabel": "",
+      "stashScopeHelp": "",
+      "stashScopePlaceholder": ""
     },
     "notifications": {
       "agentClarificationEnable": "Permitir que o planejador faça perguntas",
