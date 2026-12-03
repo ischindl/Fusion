@@ -167,6 +167,19 @@ Two consequences an operator should know:
   undeclared query parameters, and re-measured on 2026-11-19 (RUFU-1008 Step 0) that adding a session or
   folder id to the request changes nothing about what comes back. Fusion therefore sends **no** scope
   parameter: it would advertise an enforcement that does not exist. Filtering happens after the response.
+
+  > **Annotation 2026-12-03 (STAS-494, RUFU-1312).** This bullet's *measurement* stands and its
+  > *conclusion* is falsified for one carrier. It was measured on undeclared **query parameters**, and for
+  > those the conclusion is still true — nothing in this paragraph changes. But the boundary Stash now
+  > sanctions is a **declared header**, `X-Stash-Scope`, and it is not inert: measured on the deployed
+  > build today, `GET :3456/openapi.json` declares `x-stash-scope` on **143 of 327 operations across 281
+  > paths** (image `stash-backend:main-007347cc-pi`). What remains true is the sentence's subject —
+  > *Fusion* still sends no scope header, because the client half (RUFU-1154) has not shipped, so today's
+  > isolation is still Fusion-side filtering. What is no longer true is the reason: enforcement on the way
+  > out now exists, and a per-project machine key minted on its own scope user already gets boundary from
+  > the credential rather than the header. Provisioning that key is an operator procedure and it is
+  > written up in [the Stash project scope runbook](./stash-project-scope-runbook.md), which also names
+  > the two irreversible costs (existing memory does not follow a new scope; `activate` is not idempotent).
 - **Every drop is counted and reported.** Each read classifies its own answer as `all-own`,
   `dropped-foreign`, or `dropped-unidentified` and records the counts per **(Stash server, project)** —
   one dashboard process serves several projects, so a server-keyed counter would show one project's drops

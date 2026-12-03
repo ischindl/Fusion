@@ -13,6 +13,15 @@ const requiredDocs = [
   "docs/research/pi-autoresearch-analysis.md",
   "docs/research/research-hardening-preflight.md",
   "docs/upstream/claude-code-cli-acp-mcp-permission-forwarding.md",
+  /*
+  FNXC:StashScopeRunbookIndex 2026-12-03-12:48 (RUFU-1312):
+  The per-project Stash scope runbook is the only thing standing between an operator and two irreversible
+  mistakes (minting a scope over memory that cannot be moved into it, and shipping a read-only key that
+  quietly stops filing memories under the project). `docs/README.md` is where an operator reading the
+  memory integration page is sent from, so this entry makes the drift guard fail if either the file or its
+  index row disappears.
+  */
+  "docs/stash-project-scope-runbook.md",
 ] as const;
 
 /*

@@ -73,6 +73,7 @@ Planner oversight (FN-7508 → FN-7583) is fully documented in Settings Referenc
 | [Agent Activity Contract](./agent-activity-contract.md) | Canonical wire, cursor, and retention contract for the project-scoped `GET /api/agent-activity` durable activity-history API |
 | [Storage](./storage.md) | PostgreSQL runtime storage, archive, migration compatibility, and file-backed payloads |
 | [Memory Backend Integration](./memory-backend-integration.md) | Stash memory backend persistence: session capture, per-chat transcript backfill, opt-in vector search, and how to tell Fusion's backend apart from a third-party pi memory plugin |
+| [Stash Project Scope Runbook](./stash-project-scope-runbook.md) | Operator-only procedure for provisioning one Stash workspace + full-access machine key per project: the two values it mints, where each belongs in Fusion, and the irreversible costs to read first |
 | [DAG Architecture Deliverables](./dag/) | Milestone A DAG architecture documents plus Milestone B prototype scaffold docs (schema migration plan, DagCoordinator design, implementation checklist) |
 | [Dev Server Module Audit](./dev-server-modules.md) | Analysis of parallel dashboard dev-server module families, production wiring, and consolidation guidance |
 | [Shared Cluster Protocol](./shared-mesh-protocol.md) | Shared PostgreSQL multi-node contract: claims/leases, membership, auth, and retired multi-leader mesh replication |
