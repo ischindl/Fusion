@@ -119,3 +119,36 @@ Sibling importers are the other half of the same lesson: the GitLab importer's `
 fixed in #2843 and the Linear importer — written from the same template — still had it, found only by
 re-grepping an area already declared clean (#2860). When a defect is found in a file that has a
 sibling, the sibling is the next place to look, and no tool will tell you that.
+
+## Addendum 2026-12-02 (RUFU-564): the deferred threading landed on this line, and the lane is real again
+
+Two things changed on the forked product line, and a reader who takes the section above as current
+would get both wrong.
+
+**The lane exists again.** This line had deleted the `archived` lifecycle role (commit `d3204c1eeb`,
+"FN-295: remove task archiving"), which made every sentence about "a renamed archived lane"
+hypothetical here. That removal was a fork mistake: `d3204c1eeb` is not an ancestor of `origin/main`,
+and FN-9187 — the commit the removal note cited as its upstream license — is upstream archive
+*hardening* ("Bound auto-archive failure retries"), the opposite of a removal. RUFU-564 re-adopted
+upstream's role and its single async resolver, so `archived` is again a lane a board declares, renames,
+and moves cards into.
+
+**The threading this document deferred is done.** The four conversions deferred above on the grounds
+that "converting it means threading a resolved archived-lane set through a low-level DB helper and
+every caller of it, which is a design change with a measurable read cost" shipped in that shape:
+`getLiveTaskColumn` takes an optional `historicalSentinelColumns` set and the store-level callers pass
+`await resolveArchivedLanes(store)` — one resolve per operation, not per row — in `audit-ops.ts`,
+`comments-ops.ts` and `task-artifacts-ops.ts`. The genuinely sync caller, `deriveTaskLifecycle` at the
+HTTP projection edge, keeps a labelled legacy-id fallback because a per-row workflow read there is the
+cost this document's own argument names; async callers hand it the resolved set.
+
+What did **not** change is the test this document teaches, and it matters more now that both meanings
+of the literal are live: look at where the compared value came from. `getLiveTaskColumn` still returns
+`"archived"` as one of its documented outcomes, so a later `column === "archived"` is still comparing
+against that function's vocabulary and converting it would still break a renamed board. What the
+threading bought is that the value arriving at that gate is now resolved from the task's own project,
+so a renamed archived lane is recognised on the way in instead of falling through as a live column.
+
+Census consequence for the next reader: the remaining `=== "archived"` sites in
+`async-comments-attachments.ts` carry `DELIBERATE-LITERAL` markers, so they sit in the reviewed bucket
+and a zero-looking count there is reviewed, not unconverted.

@@ -21,6 +21,11 @@ describe("built-in lead-generation workflow IR", () => {
     expect(ir.version).toBe("v2");
     if (ir.version !== "v2") throw new Error("expected v2");
 
+    /*
+    FNXC:ForkedProductLine 2026-11-22-00:34 (RUFU-564): the built-in boards carry the archived lane on
+    upstream; this line's copies lost it with the rest of archiving, so both the id list and the trait list
+    below end in the terminal archived lane.
+    */
     expect(ir.columns.map((column) => column.id)).toEqual([
       "triage",
       "sourcing",
@@ -28,6 +33,7 @@ describe("built-in lead-generation workflow IR", () => {
       "enrichment",
       "outreach",
       "converted",
+      "archived",
     ]);
     expect(ir.columns.map((column) => column.traits.map((trait) => trait.trait))).toEqual([
       ["intake"],
@@ -36,6 +42,7 @@ describe("built-in lead-generation workflow IR", () => {
       ["timing"],
       ["human-review", "stall-detection"],
       ["complete"],
+      ["archived"],
     ]);
 
     expect(ir.columns.filter((column) => column.traits.some((trait) => trait.trait === "intake"))).toHaveLength(1);

@@ -318,3 +318,82 @@ describe("GET /api/tasks/:id single-request decision (RUFU-583)", () => {
     expect(store.getTask).toHaveBeenCalledTimes(1);
   });
 });
+
+/*
+FNXC:ForkedProductLine 2026-12-02-19:05 (RUFU-564):
+The archived ROLE is back on this product line, so the lifecycle stamp now has two answers for one card
+and the difference is what the handler could read. `GET /api/tasks` resolves the project's archived lanes
+once per response and hands them to a stamp that stays synchronous per row; a board whose archive column
+is renamed away from the built-in id is then reported `archived`, while a store whose definitions cannot be
+read falls back to the documented degraded answer (the built-in ids alone). BOTH arms are asserted, because
+the honest contract is "the row states what the resolver could see": a suite that asserted only the
+resolved arm would let the degraded arm claim `live` for retained work unnoticed, and one that asserted
+only the degraded arm would let a resolved read regress to the literal.
+*/
+describe("GET /api/tasks lifecycle projection over a renamed archive lane (RUFU-564)", () => {
+  /* No card carries `archivedAt`, so the answer under test comes from the LANE arm of the derivation. */
+  function vaultBoard(rowCount = 2): Task[] {
+    return [
+      mkTask({ id: "FN-564A", column: "todo" }),
+      mkTask({ id: "FN-564VAULT", column: "vault" as Task["column"] }),
+      ...Array.from({ length: Math.max(0, rowCount - 2) }, (_unused, i) =>
+        mkTask({ id: `FN-564-EXTRA-${i}`, column: "in-progress" as Task["column"] })),
+    ];
+  }
+  /* A v2 board: the column carries its role as a trait entry, and the trait registry — not a `flags`
+     literal — decides what that means. The shape mirrors the other renamed-archive-lane fixtures. */
+  const vaultWorkflow = {
+    ir: {
+      version: "v2", id: "wf-vault", name: "Vault board", nodes: [], edges: [],
+      columns: [
+        { id: "todo", name: "Todo", traits: [{ trait: "intake" }] },
+        { id: "doing", name: "Doing", traits: [{ trait: "wip", config: { limitSetting: "maxConcurrent" } }] },
+        { id: "vault", name: "Vault", traits: [{ trait: "archived" }] },
+      ],
+    },
+  };
+  const rowFor = (body: unknown, id: string): Row | undefined =>
+    rowsOf(body).find((row) => row.id === id);
+
+  it("stamps a card resting in a renamed archive lane as archived", async () => {
+    const store = {
+      ...listStore(vaultBoard()),
+      listWorkflowDefinitions: vi.fn(async () => [vaultWorkflow]),
+    };
+    const response = await performRequest(buildApp({ store }), "GET", "/api/tasks");
+
+    expect(response.status).toBe(200);
+    expect(rowFor(response.body, "FN-564A")?.lifecycle).toBe("live");
+    expect(rowFor(response.body, "FN-564VAULT")?.lifecycle).toBe("archived");
+  });
+
+  it("states the degraded built-in vocabulary, not a false archive, when the definitions cannot be read", async () => {
+    const store = {
+      ...listStore(vaultBoard()),
+      listWorkflowDefinitions: vi.fn(async () => {
+        throw new Error("workflow definitions unreadable");
+      }),
+    };
+    const response = await performRequest(buildApp({ store }), "GET", "/api/tasks");
+
+    expect(response.status).toBe(200);
+    /* A failed vocabulary read must not invent an archive, and must not hide the card either. */
+    expect(rowFor(response.body, "FN-564VAULT")?.lifecycle).toBe("live");
+  });
+
+  it("asks the vocabulary for the response, not once per row", async () => {
+    const small = vi.fn(async () => [vaultWorkflow]);
+    const smallResponse = await performRequest(
+      buildApp({ store: { ...listStore(vaultBoard(2)), listWorkflowDefinitions: small } }), "GET", "/api/tasks");
+    const large = vi.fn(async () => [vaultWorkflow]);
+    const largeResponse = await performRequest(
+      buildApp({ store: { ...listStore(vaultBoard(6)), listWorkflowDefinitions: large } }), "GET", "/api/tasks");
+
+    expect(smallResponse.status).toBe(200);
+    expect(largeResponse.status).toBe(200);
+    /* The stamp is synchronous per row, so a bigger board must not spend more vocabulary reads. */
+    expect(large.mock.calls.length).toBe(small.mock.calls.length);
+    /* And every row of the bigger board still gets the resolved answer. */
+    expect(rowsOf(largeResponse.body).filter((row) => row.lifecycle === "archived")).toHaveLength(1);
+  });
+});

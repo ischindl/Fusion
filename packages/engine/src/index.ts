@@ -178,6 +178,8 @@ export {
   createWorkflowDeleteTool,
   createWorkflowSettingsTool,
   createTraitListTool,
+  createTaskArchiveTool,
+  createTaskUnarchiveTool,
   createTaskDeleteTool,
   createTaskRetryTool,
   createTaskPauseTool,
@@ -1203,6 +1205,14 @@ export {
   type BoardHealthReporterOptions,
 } from "./scheduling/board-health-reporter.js";
 export { StuckTaskDetector, type StuckTaskDetectorOptions, type DisposableSession } from "./healing/stuck-task-detector.js";
+/*
+FNXC:ForkedProductLine 2026-11-21-23:30 (RUFU-564):
+Upstream's baseline archive-disposal installer, re-adopted with the archived lane. The CLI `fn task
+archive` path and the pi extension own a store without constructing an executor, so they must install the
+presence-guarded baseline themselves; an executor may still replace it with its session-aware disposer for
+the same store.
+*/
+export { installBaselineArchiveWorktreeDisposer } from "./healing/archive-worktree-disposer-install.js";
 export { HeartbeatMonitor, HeartbeatTriggerScheduler, type WakeContext, type TimerWakeContext, type TimerWakeDecision } from "./agent-heartbeat.js";
 /*
 FNXC:HeartbeatIdlePreflight 2026-11-01-12:10 (RUFU-268):

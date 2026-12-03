@@ -88,6 +88,36 @@ Columns use a compact header/body rhythm and one subtle elevation without changi
   padding-block: var(--ui-density-2xs);
 }
 
+/*
+FNXC:ForkedProductLine 2026-12-02-07:44 (RUFU-564):
+The archive lane is the board's terminal record: its cards are durable, inert, and can number in the
+thousands, so it reads as a muted container rather than a live column. The `archived` ROLE decides the
+class — never the lane id — because a workflow that renames its archive keeps the treatment.
+The tint is the existing `--status-archived-bg` status token layered over the shared surface so the
+lane keeps the base column background underneath a translucent wash.
+
+The collapsed state is the default: Column renders no body at all (rows are not mounted until the
+operator expands the lane), so the header alone closes the column's bottom padding instead of leaving
+an empty card. Mobile keeps the column's existing compact inline rhythm.
+*/
+.column-archived {
+  background: var(--status-archived-bg), var(--surface);
+}
+
+.column-collapse {
+  flex: 0 0 auto;
+}
+
+.column-collapsed .column-header {
+  padding-block-end: var(--ui-density-md);
+}
+
+@media (max-width: 768px) {
+  .column-collapsed .column-header {
+    padding-inline: var(--ui-density-sm);
+  }
+}
+
 @media (max-width: 768px) {
   .column-header {
     padding-inline: var(--ui-density-sm);

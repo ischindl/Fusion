@@ -16,6 +16,8 @@ import type {
   DriftReport,
   SpecLock,
   TaskRecommendationListItem,
+  /* FNXC:ForkedProductLine 2026-12-02-09:05 (RUFU-564): the archived lane's own two orders; the client validates the same closed pair the store accepts. */
+  ArchiveSortMode,
 } from "@fusion/core";
 import { withTokenHeader } from "../../auth";
 import { api, ApiRequestError, buildApiUrl, proxyApi } from "../client/client.js";
@@ -28,6 +30,39 @@ export interface DeleteTaskOptions {
   removeLineageReferences?: boolean;
   githubIssueAction?: GithubIssueAction;
   allowResurrection?: boolean;
+}
+
+/*
+FNXC:ForkedProductLine 2026-12-02-06:30 (RUFU-564):
+Re-adopted with the archived lane. `removeLineageReferences` is the recovery the store's own refusal
+message advertises: archiving a card that still has live lineage children is refused with
+`TaskHasLineageChildrenError`, and unlinking the children's source-parent references is the only way
+the operator can archive the parent. It is threaded as a query parameter, not a body, matching
+`POST /tasks/:id/archive`.
+*/
+export interface ArchiveTaskOptions {
+  removeLineageReferences?: boolean;
+}
+
+/*
+FNXC:ArchivePagination 2026-07-08-00:00 (upstream FN-7659) / re-adopted 2026-12-02-06:30 (RUFU-564):
+Server-paged read for the Archived board lane. The lane is not part of the live board feed (every
+live read excludes the resolved archived lanes), so the lane needs its own page fetch; `total` and
+`hasMore` come from SQL, never from a client-side slice, so a large archive cannot be pulled into one
+pass. Sort is the lane's own two orders (`ArchiveSortMode`), not the board-wide sort FN-509 removed.
+*/
+export function fetchArchivedTasks(
+  projectId?: string,
+  limit?: number,
+  offset?: number,
+  sortMode: ArchiveSortMode = "completion-date-desc",
+): Promise<{ tasks: Task[]; total: number; hasMore: boolean }> {
+  const search = new URLSearchParams();
+  if (limit !== undefined) search.set("limit", String(limit));
+  if (offset !== undefined) search.set("offset", String(offset));
+  search.set("sort", sortMode);
+  const suffix = search.size > 0 ? `?${search.toString()}` : "";
+  return api<{ tasks: Task[]; total: number; hasMore: boolean }>(withProjectId(`/tasks/archived${suffix}`, projectId));
 }
 
 export interface TaskListPageResponse {

@@ -3300,6 +3300,96 @@ export default function kbExtension(pi: ExtensionAPI) {
     },
   });
 
+  /*
+  FNXC:ForkedProductLine 2026-11-22-03:40 (RUFU-564):
+  `fn_task_archive` / `fn_task_unarchive` return to the agent tool surface. Both are gated like the other
+  destructive task tools, and archive keeps `liveExecutionGuard: "refuse"` — an agent may hide a finished card,
+  never discard a worktree that still carries running work. The lineage-parent recovery parameter stays exposed
+  because the store's refusal message advertises it (FN-7661); an error that names an unreachable option strands
+  the task forever.
+  */
+
+  // ── fn_task_archive ───────────────────────────────────────────────
+
+  pi.registerTool({
+    name: "fn_task_archive",
+    label: "fn: Archive Task",
+    description:
+      "Archive a task from any live column (move to archived). " +
+      "Archived tasks are preserved for historical reference but moved out of the main board view. " +
+      "If the task is still referenced as a lineage parent by another task, archiving is rejected unless removeLineageReferences:true is passed.",
+    promptSnippet: "Archive a Fusion task from any live column (moves to archived column)",
+    promptGuidelines: [
+      "Use to clean up tasks from any live board column when you want them hidden from active views",
+      "Already archived tasks cannot be archived again",
+      "Archived tasks can be unarchived later if needed",
+      "If archiving fails because the task is still referenced as a lineage parent by another task, retry with removeLineageReferences:true to clear that reference and unblock the archive",
+    ],
+    /*
+    FNXC:TaskLifecycleTools 2026-07-07-00:00:
+    fn_task_archive and fn_task_delete both gate on store.TaskHasLineageChildrenError, whose message tells the
+    caller to pass { removeLineageReferences: true } — but neither tool schema exposed that parameter, leaving
+    lineage-parent tasks permanently stuck (FN-7661). Expose it on both tools' Type.Object schema and forward it
+    to the store call so the recovery path the error message advertises is actually reachable by agents. Keep
+    this in sync with store.archiveTask / store.deleteTask option shapes if they change.
+    */
+    parameters: Type.Object({
+      id: Type.String({ description: "Task ID to archive from any live column (e.g. FN-001)." }),
+      removeLineageReferences: Type.Optional(Type.Boolean({ description: "When true, clear incoming lineage-parent references (child sourceParentTaskId) before archiving, so a task still referenced as a lineage parent can be archived." })),
+    }),
+
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      // FNXC:ToolPermissionGates 2026-07-26-13:55: policy-gated for agent principals; operators unaffected.
+      const gated = await applyAgentPolicyGateForExtensionTool("fn_task_archive", params as Record<string, unknown>, ctx as ExtensionCallerContext);
+      if (gated) return gated;
+      const store = await getStore(ctx.cwd);
+      try {
+        const task = await store.archiveTask(params.id, {
+          removeLineageReferences: params.removeLineageReferences === true,
+          liveExecutionGuard: "refuse",
+        });
+        return {
+          content: [{ type: "text", text: `Archived ${task.id} → ${columnLabel(task.column)}` }],
+          details: { taskId: task.id, column: task.column },
+        };
+      } catch (error) {
+        if (error instanceof fusionCore.TaskIsLiveError) {
+          const task = await store.getTask(params.id);
+          return {isError: true, content: [{type: "text", text: fusionCore.describeArchiveLiveness(params.id, {live: true, reasons: error.reasons}, {workspaceWorktreeCount: Object.keys(task?.workspaceWorktrees ?? {}).length})}], details: {taskId: params.id}};
+        }
+        throw error;
+      }
+    },
+  });
+
+  // ── fn_task_unarchive ─────────────────────────────────────────────
+
+  pi.registerTool({
+    name: "fn_task_unarchive",
+    label: "fn: Unarchive Task",
+    description:
+      "Unarchive an archived task (move from archived → its restore column). " +
+      "Restores to the pre-archive column when available, with active execution columns downgraded to todo.",
+    promptSnippet: "Unarchive a Fusion task (restores to its pre-archive column)",
+    promptGuidelines: [
+      "Use to restore an archived task back to its pre-archive column when available",
+      "Only tasks in the 'archived' column can be unarchived",
+    ],
+    parameters: Type.Object({
+      id: Type.String({ description: "Task ID to unarchive (e.g. FN-001). Must be in 'archived' column." }),
+    }),
+
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const store = await getStore(ctx.cwd);
+      const task = await store.unarchiveTask(params.id);
+
+      return {
+        content: [{ type: "text", text: `Unarchived ${task.id} → ${columnLabel(task.column)}` }],
+        details: { taskId: task.id, column: task.column },
+      };
+    },
+  });
+
   // ── fn_task_retry ────────────────────────────────────────────────
 
   pi.registerTool({

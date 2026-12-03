@@ -995,6 +995,19 @@ export interface ReadLiveTaskRowsOptions {
   column?: string;
   columns?: readonly string[];
   excludeColumn?: string;
+  /*
+  FNXC:RestoreArchiving 2026-12-02-14:07 (RUFU-564): THE IMPLICIT CHANNEL, GENERALISED TO A SET.
+  A board read that names no lane excludes the project's archive lane(s) implicitly. `excludeColumn` could
+  only name one, which was the same limitation as the literal it carried: on a board whose archived-role
+  lane is renamed away from `archived`, the implicit exclusion named a lane the board does not have and the
+  filed-away card came back as live work. This is the IMPLICIT channel, not `excludeColumns` below, and the
+  difference is load-bearing (RUFU-583): a forensic read admits `deleted_at IS NOT NULL` past an IMPLICIT
+  exclusion — otherwise the tombstone sits in the very lane being hidden and `includeDeleted` can never
+  reach it — while an EXPLICIT `excludeColumns` stays authoritative and unconditional. Routing a resolved
+  implicit exclusion through `excludeColumns` therefore re-opened the exact tombstone-blindness RUFU-583
+  closed; that is what this arm exists to avoid.
+  */
+  implicitExcludeColumns?: readonly string[];
   excludeColumns?: readonly string[];
   limit?: number;
   offset?: number;
@@ -1103,7 +1116,19 @@ export async function readLiveTaskRows(
           // Forensic read: the implicit sentinel-lane exclusion must not drop the tombstone it asked for.
           ? sql`(${schema.project.tasks.column} IS DISTINCT FROM ${options.excludeColumn} OR ${schema.project.tasks.deletedAt} IS NOT NULL)`
           : sql`${schema.project.tasks.column} IS DISTINCT FROM ${options.excludeColumn}`
-        : options?.excludeColumns?.length
+        /*
+        FNXC:RestoreArchiving 2026-12-02-14:07 (RUFU-564): the multi-lane form of the arm above, with the
+        SAME forensic relaxation — `IS NOT NULL` on the deletion timestamp reaches past the implicit lane set,
+        so a tombstone stamped into any of those lanes stays reachable under `includeDeleted`. A row merely
+        resting in one of them with no deletion timestamp still does not leak, exactly as the single-column
+        arm promises. Ordered ahead of `excludeColumns` because both channels describe the same read and the
+        implicit one is the weaker predicate.
+        */
+        : options?.implicitExcludeColumns?.length
+          ? options.includeDeleted
+            ? sql`(${notInArray(schema.project.tasks.column, [...options.implicitExcludeColumns])} OR ${schema.project.tasks.deletedAt} IS NOT NULL)`
+            : notInArray(schema.project.tasks.column, [...options.implicitExcludeColumns])
+          : options?.excludeColumns?.length
           ? notInArray(schema.project.tasks.column, [...options.excludeColumns])
           : undefined;
   // Mirrors the JS comparator: createdAt ASC, then the numeric suffix of the

@@ -227,6 +227,21 @@ export interface MainContentProps {
   /* FNXC:TaskQueueOrder 2026-09-17-12:07: FN-509's durable move-to-head; see `useTasks.boostTask`. */
   boostTask: (id: string, scope?: { expectedColumn?: string; expectedColumnEntryAt?: string }) => Promise<Task>;
   pauseTask: (id: string) => Promise<Task>;
+  /*
+  FNXC:ForkedProductLine 2026-12-02-07:19 (RUFU-564):
+  The archived lane's operations and its own paged collection, threaded with the other lifecycle ops.
+  The archived rows are a SEPARATE collection rather than extra entries in `tasks`, because every live
+  surface (counts, search, attention ranking, the dock) must keep excluding the archived vocabulary —
+  the server already filters them out of the board feed, and the client must not put them back.
+  */
+  archiveTask: (id: string, options?: { removeLineageReferences?: boolean }) => Promise<Task>;
+  unarchiveTask: (id: string) => Promise<Task>;
+  archivedTasks: Task[];
+  archivedHasMore: boolean;
+  archivedLoadingMore: boolean;
+  /** Fetches the collapsed archived lane's first page, on first expand. */
+  loadArchivedPage: () => Promise<void>;
+  loadMoreArchived: () => Promise<void>;
   openBoardTaskDetail: (task: Task | TaskDetail, initialTab?: DetailTaskTab) => void;
   openTaskDetailInMainPanel: (task: Task | TaskDetail, initialTab?: DetailTaskTab) => void;
   openGroupModalWithNav: (groupId: string) => void;

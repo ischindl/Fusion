@@ -126,6 +126,11 @@ vi.mock("@fusion/core", async (importActual) => {
 
 // Mock @fusion/engine
 vi.mock("@fusion/engine", () => ({
+  // FNXC:ForkedProductLine 2026-11-22-05:10 (RUFU-564): `commands/task.ts` imports the archive worktree-disposer
+  // installer again (the board context installs it for `fn task archive`/`unarchive`), so check-mock-completeness
+  // requires it to be named here. The dispatch cases below never reach the install; the stub keeps the barrel
+  // mock complete rather than standing in for behavior.
+  installBaselineArchiveWorktreeDisposer: vi.fn(),
   aiMergeTask: vi.fn(),
   SelfHealingManager: vi.fn(),
   runAiMerge: vi.fn(),

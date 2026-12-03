@@ -195,6 +195,22 @@ export default defineConfig({
       the two above it do.
       */
       { find: /^@fusion\/core\/task-id-token$/, replacement: resolve(__dirname, "../core/src/tasks/task-id-token.ts") },
+      /*
+      FNXC:CliTests 2026-11-22-04:50 (RUFU-564):
+      The remaining core subpaths that a source checkout cannot resolve without an alias. Each is imported at
+      runtime — `memory-mcp` by `cli/commands/mcp-memory-server.ts`, the two heartbeat leaves by
+      `engine/src/reports-health.ts`, and `agent-cwd-policy`/`chat-liveness` by core's own barrel, which
+      self-references its package exports and therefore lands on `dist/` when the CLI lane aliases only the root.
+      Their `import` conditions point at built dist, so in a checkout with no `core/dist` the failure is
+      `ERR_MODULE_NOT_FOUND` raised during collection: the entire `fn` dispatcher/extension test lane reported
+      zero-ish coverage with an error that named neither the missing alias nor the file that needed it. Aliased
+      to source here, and order still matters — every subpath must precede the `@fusion/core` root alias.
+      */
+      { find: /^@fusion\/core\/memory-mcp$/, replacement: resolve(__dirname, "../core/src/memory/mcp/index.ts") },
+      { find: /^@fusion\/core\/heartbeat-recovery-state$/, replacement: resolve(__dirname, "../core/src/agents/heartbeat-recovery-state.ts") },
+      { find: /^@fusion\/core\/heartbeat-timer-liveness$/, replacement: resolve(__dirname, "../core/src/agents/heartbeat-timer-liveness.ts") },
+      { find: /^@fusion\/core\/agent-cwd-policy$/, replacement: resolve(__dirname, "../core/src/agent-cwd-policy.ts") },
+      { find: /^@fusion\/core\/chat-liveness$/, replacement: resolve(__dirname, "../core/src/chat/chat-liveness.ts") },
       { find: /^@fusion\/core$/, replacement: resolve(__dirname, "../core/src/index.ts") },
       { find: /^@fusion\/dashboard\/planning$/, replacement: resolve(__dirname, "../dashboard/src/planning.ts") },
       { find: /^@fusion\/dashboard$/, replacement: resolve(__dirname, "../dashboard/src/index.ts") },
@@ -263,6 +279,24 @@ export default defineConfig({
       {
         find: /^@fusion-plugin-examples\/omp-runtime$/,
         replacement: resolve(__dirname, "../../plugins/fusion-plugin-omp-runtime/src/index.ts"),
+      },
+      /*
+      FNXC:CliTests 2026-11-22-04:15 (RUFU-564):
+      `engine/src/agents/cli-provider-routing.ts` and the dashboard's provider probes import
+      `@fusion-plugin-examples/antigravity-runtime`, but this file aliased only the Claude, Cursor, Grok and OMP
+      runtimes. In a source checkout with no built plugin dist the CLI test lane therefore died at collection —
+      "Failed to resolve entry for package" — before any test could run or skip, which is how the whole `fn`
+      extension test lane (goal tools, dependency refusal, the restored archive live-guard, …) reported zero tests
+      while looking like an empty lane. Same fix as the entries above: alias the probe subpath first, then the
+      package root.
+      */
+      {
+        find: /^@fusion-plugin-examples\/antigravity-runtime\/probe$/,
+        replacement: resolve(__dirname, "../../plugins/fusion-plugin-antigravity-runtime/src/probe.ts"),
+      },
+      {
+        find: /^@fusion-plugin-examples\/antigravity-runtime$/,
+        replacement: resolve(__dirname, "../../plugins/fusion-plugin-antigravity-runtime/src/index.ts"),
       },
       /*
       FNXC:CliTests 2026-07-18-09:15:

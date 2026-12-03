@@ -229,6 +229,8 @@ export function MainContentListView(props: AppMainPanelTaskDetailMainContentProp
     deleteTask,
     pauseTask,
     unpauseTask,
+    archiveTask,
+    unarchiveTask,
     revertTask,
     restoreTaskRevert,
     mergeTask,
@@ -261,6 +263,8 @@ export function MainContentListView(props: AppMainPanelTaskDetailMainContentProp
         onDeleteTask={deleteTask}
         onPauseTask={pauseTask}
         onUnpauseTask={unpauseTask}
+        onArchiveTask={archiveTask}
+        onUnarchiveTask={unarchiveTask}
         onRevertTask={revertTask}
         onRestoreRevertTask={restoreTaskRevert}
         onMergeTask={mergeTask}
@@ -411,6 +415,8 @@ export function MainContent(props: MainContentProps) {
   devServerEnabled,
   mainPanelDetailTask,
   pauseTask,
+  archiveTask,
+  unarchiveTask,
   openTaskDetailInMainPanel,
   globalPaused,
   updateTask,
@@ -1382,6 +1388,8 @@ export function MainContent(props: MainContentProps) {
               onOpenChatWithPrefill={onOpenChatWithPrefill}
               onPauseTask={pauseTask}
               onUnpauseTask={unpauseTask}
+              onArchiveTask={archiveTask}
+              onUnarchiveTask={unarchiveTask}
             onResetTask={resetTask}
               onDuplicateTask={duplicateTask}
               /* FNXC:Navigation 2026-06-22-09:00: MainPanelTaskDetailHost routes destructive and explicit exits through the same Board navigation owner. */

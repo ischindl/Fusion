@@ -437,7 +437,13 @@ Use this endpoint when a feature's delivery task has already shipped into its wo
 
 - Validates `featureId` and requires a non-empty string `taskId`.
 - Resolves the feature and terminal delivery evidence in the request's scoped PostgreSQL project.
-- Accepts only a live, non-deleted task in a column carrying its workflow's `complete` trait (`done` is the degraded built-in fallback). Deleted and historical rows are never delivery evidence.
+- Accepts a live task in a column carrying its workflow's `complete` trait (`done` is the degraded built-in fallback), **or** a supported archive: a row that carries `deletedAt`, sits in the workflow's `archived`-role column, and has its project-scoped `archived_tasks` cold snapshot. A card merely *resting* live in the archive lane is not delivery evidence — the archive is only proof of delivery once its retained tombstone and snapshot are both present.
+  Both role sets are resolved from the project's own workflow definitions, so a board that renamed `done` or its archive lane is read by role rather than by literal, and an unreadable vocabulary read degrades to the built-in ids instead of widening what is accepted.
+  <!-- FNXC:ForkedProductLine 2026-12-02-18:57 (RUFU-564): restoring the archived role made an archive a
+       second terminal-evidence shape here. Keyed on literals, a retired card on a renamed board fell
+       through to `nonterminal` and this repair refused valid work, and the fork's single
+       `TASK_DELIVERY_DELETED` code had folded a plain deletion together with a malformed archive. -->
+- Terminal evidence answers with one of five kinds, each with its own code: a live card in a resolved complete lane (`done`), a supported archive (`archived`), a non-terminal lane → `TASK_NOT_TERMINAL` naming the column actually found, a deletion or an archive-shaped row without the retained tombstone plus snapshot pair → `TASK_ARCHIVE_INVALID`, and an id no row and no snapshot carries → `TASK_NOT_FOUND`. Only a `done` card is row-locked as a live claim target; a supported archive is proof of past delivery and is not claimable.
 - Atomically validates conflicts, writes the canonical feature→task link, marks the feature `done`, updates the task's reverse mission/slice link, and recomputes slice/milestone rollups. Any validation or write failure rolls back the complete operation.
 - Repeating the same terminal task against the same completed feature is idempotent. A feature linked to another task, or a task linked to another feature, returns `409` without mutation.
 - The repair path never enters ordinary triage/implementation state, changes loop attempts, creates or moves a task, activates/watches the mission, or changes mission `status`, `autopilotEnabled`, or `autoAdvance`.

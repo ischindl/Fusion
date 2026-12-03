@@ -5034,7 +5034,14 @@ describe("ListView - Bulk Selection", () => {
 
     expect(screen.getByRole("button", { name: /^pause selected$/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^unpause selected$/i })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /^archive selected$/i })).not.toBeInTheDocument();
+    /*
+    FNXC:ForkedProductLine 2026-12-02-09:32 (RUFU-564):
+    This line asserted the bulk Archive button was ABSENT, which only encoded the fork's removal of
+    archiving (d3204c1eeb, not an ancestor of origin/main). With the archived lane re-adopted the
+    control is part of the mobile bulk toolbar, so the same query now asserts presence — at the mobile
+    breakpoint, which is the surface the earlier removal left with no archive path at all.
+    */
+    expect(screen.getByRole("button", { name: /^archive selected$/i })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /delete selected/i }));
 
     await waitFor(() => {
@@ -5090,13 +5097,21 @@ describe("ListView - Bulk Selection", () => {
       renderListView({ tasks });
       expect(screen.queryByRole("button", { name: /^pause selected$/i })).toBeNull();
       expect(screen.queryByRole("button", { name: /^unpause selected$/i })).toBeNull();
+      /* FNXC:ForkedProductLine 2026-12-02-09:32 (RUFU-564): the whole toolbar, archive included, is selection-gated. */
+      expect(screen.queryByRole("button", { name: /^archive selected$/i })).toBeNull();
 
       enterBulkEditMode();
       await user.click(screen.getByLabelText("Select FN-001"));
 
       expect(screen.getByRole("button", { name: /^pause selected$/i })).toBeInTheDocument();
       expect(screen.getByRole("button", { name: /^unpause selected$/i })).toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: /^archive selected$/i })).not.toBeInTheDocument();
+      /*
+      FNXC:ForkedProductLine 2026-12-02-09:32 (RUFU-564):
+      Inverted from a presence-absence assertion that encoded the archive removal. The bulk archive
+      control now ships with the re-adopted lane, so the gate this case guards is that it appears WITH
+      a selection and not before one.
+      */
+      expect(screen.getByRole("button", { name: /^archive selected$/i })).toBeInTheDocument();
     });
 
     it("pauses only non-paused selected tasks and clears successful selections", async () => {

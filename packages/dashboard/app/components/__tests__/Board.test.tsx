@@ -114,6 +114,11 @@ vi.mock("../Column", () => ({
             quick-create-{column}
           </button>
         ) : null}
+        {onToggleCollapse ? (
+          <button type="button" data-testid={`mock-toggle-collapse-${column}`} onClick={() => onToggleCollapse()}>
+            toggle-collapse-{column}
+          </button>
+        ) : null}
         {onNewTask ? (
           <button type="button" data-testid={`mock-new-task-${column}`} onClick={() => (onNewTask as () => void)()}>
             new-task-{column}
@@ -169,12 +174,27 @@ vi.mock("../Lane", () => ({
 const DEFAULT_WORKFLOW = {
   id: "builtin:coding",
   name: "Coding",
+  /*
+  FNXC:ForkedProductLine 2026-12-02-07:15 (RUFU-564):
+  This fixture mirrors the built-in Coding workflow's resolved lane set, and that set has an archived
+  lane again — `COLUMNS` and `LIFECYCLE_ROLE_FLAGS` now carry the role, so a fixture that stopped at
+  `done` describes a board the server can no longer produce, and every assertion that walks `COLUMNS`
+  (lane count, direct children of .board, per-lane prop forwarding) reads a missing lane as a bug in
+  Board. The archived lane is the last one, matching the IR's own order.
+
+  FNXC:ArchiveLane 2026-12-02-08:05 (RUFU-564):
+  The flags are the ones `resolveColumnFlags` actually sends: the built-in `archived` trait carries
+  `hiddenFromBoard` alongside `archived`. A fixture that omitted it would let the board pass by
+  rendering a lane the server never marks hidden, and would leave the real rule untested — the archive
+  renders BECAUSE its role is archived, not because a flag says it is board-visible.
+  */
   columns: [
     { id: "triage", name: "Triage", flags: { intake: true } },
     { id: "todo", name: "Todo", flags: { hold: true } },
     { id: "in-progress", name: "In progress", flags: { countsTowardWip: true } },
     { id: "in-review", name: "In review", flags: { mergeBlocker: true } },
     { id: "done", name: "Done", flags: { complete: true } },
+    { id: "archived", name: "Archived", flags: { archived: true, hiddenFromBoard: true } },
   ],
 };
 
@@ -331,6 +351,8 @@ const DEFAULT_LANE_PAYLOAD = {
         { id: "in-progress", name: "In progress", flags: { countsTowardWip: true } },
         { id: "in-review", name: "In review", flags: { mergeBlocker: true } },
         { id: "done", name: "Done", flags: { complete: true } },
+        /* FNXC:ForkedProductLine 2026-12-02-07:15 (RUFU-564): the built-in lane set includes the archived lane; see DEFAULT_WORKFLOW above for why its flags carry `hiddenFromBoard`. */
+        { id: "archived", name: "Archived", flags: { archived: true, hiddenFromBoard: true } },
       ],
     },
   ],
@@ -1910,7 +1932,56 @@ describe("Board", () => {
         "column-in-progress",
         "column-in-review",
         "column-done",
+        /*
+        FNXC:ArchiveLane 2026-12-02-07:16 (RUFU-564):
+        The archived lane belongs to the built-in lane set again, so it is a direct child of the board
+        like every other lane — last, in the IR's own order. It renders collapsed by default; the
+        collapse is a viewing state inside the lane, not a reason to omit the lane from the layout.
+        */
+        "column-archived",
       ]);
+    });
+
+    it("keeps the archived lane collapsed and fetches its first page only on the first expand", async () => {
+      const onLoadArchived = vi.fn();
+      enableFlag({ "FN-1": "builtin:coding" }, [DEFAULT_WORKFLOW, CUSTOM_WORKFLOW]);
+      renderBoard({ tasks: [mkTask({ id: "FN-1" })], onLoadArchived });
+      await waitFor(() => expect(screen.getByRole("main").className).toContain("board-workflow-columns"));
+
+      const archived = screen.getByTestId("column-archived");
+      // Collapsed by default and nothing fetched: an operator who never opens the archive costs zero requests.
+      expect(archived.getAttribute("data-collapsed")).toBe("true");
+      expect(onLoadArchived).not.toHaveBeenCalled();
+
+      fireEvent.click(screen.getByTestId("mock-toggle-collapse-archived"));
+      expect(screen.getByTestId("column-archived").getAttribute("data-collapsed")).toBe("false");
+      expect(onLoadArchived).toHaveBeenCalledTimes(1);
+
+      // Collapse and re-expand: the page is already loaded, so no second request.
+      fireEvent.click(screen.getByTestId("mock-toggle-collapse-archived"));
+      fireEvent.click(screen.getByTestId("mock-toggle-collapse-archived"));
+      expect(onLoadArchived).toHaveBeenCalledTimes(1);
+    });
+
+    /*
+    FNXC:ArchiveLane 2026-12-02-08:05 (RUFU-564):
+    The archive is the one lane the board renders while its trait still says `hiddenFromBoard`. That
+    flag is what keeps the lane out of board counts, quick-create Targets, and the card move menu — it
+    was never meant to hide retained history from the operator. The fixture carries the flag the server
+    actually resolves (`{ archived: true, hiddenFromBoard: true }`), so this pins both halves: the lane
+    IS drawn, and it is NOT a place a new card may be created into.
+    */
+    it("renders the hidden-by-trait archive lane without making it a create target", async () => {
+      enableFlag({ "FN-1": "builtin:coding" }, [DEFAULT_WORKFLOW, CUSTOM_WORKFLOW]);
+      renderBoard({ tasks: [mkTask({ id: "FN-1" })] });
+      await waitFor(() => expect(screen.getByRole("main").className).toContain("board-workflow-columns"));
+
+      const archived = screen.getByTestId("column-archived");
+      expect(archived).toBeDefined();
+      expect(archived.getAttribute("data-has-quick-create")).toBe("no");
+      expect(archived.getAttribute("data-has-new-task")).toBe("no");
+      // The live intake lane keeps the create affordance the archive must not share.
+      expect(screen.getByTestId("column-triage").getAttribute("data-has-quick-create")).toBe("yes");
     });
 
     it("restores safe empty-column descendant panning in selected and All-workflows Boards", async () => {

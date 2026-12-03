@@ -34,6 +34,8 @@ export interface LaneProps {
   showWorktreeGrouping?: boolean;
   onMoveTask: (id: string, column: ColumnId, optionsOrPosition?: { preserveProgress?: boolean; expectedColumn?: string } | number) => Promise<Task>;
   onPauseTask?: (id: string) => Promise<Task>;
+  onArchiveTask?: (id: string, options?: { removeLineageReferences?: boolean }) => Promise<Task>;
+  onUnarchiveTask?: (id: string) => Promise<Task>;
   onOpenDetail: (task: Task | TaskDetail) => void;
   onOpenGroupModal?: (groupId: string) => void;
   addToast: (message: string, type?: ToastType) => void;
@@ -181,6 +183,8 @@ function LaneComponent(props: LaneProps) {
               showWorktreeGrouping={props.showWorktreeGrouping === true}
               onMoveTask={props.onMoveTask}
               onPauseTask={props.onPauseTask}
+              onArchiveTask={props.onArchiveTask}
+              onUnarchiveTask={props.onUnarchiveTask}
               onOpenDetail={props.onOpenDetail}
               onOpenGroupModal={props.onOpenGroupModal}
               addToast={props.addToast}

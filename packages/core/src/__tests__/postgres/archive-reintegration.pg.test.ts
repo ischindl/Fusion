@@ -13,6 +13,63 @@ import {
   upsertArchivedTaskEntry,
 } from "../../task-store/async/async-archive-lineage.js";
 import { projectPartition } from "../../task-store/async/async-lifecycle.js";
+import type { TaskStore } from "../../store.js";
+
+/*
+FNXC:ForkedProductLine 2026-12-02-09:29 (RUFU-564): A BOARD WITH NO ARCHIVE LANE, STATED AS A FIXTURE.
+
+The reintegration drain is now gated on Invariant 1: while the project declares an archived lane it moves
+nothing - on a board that renders an Archived column, an archived row is durable state, not staging state,
+and a start-up drain would empty the lane and drop those rows out of the retention window that bounds hard
+deletion. Everything below except the gate test needs the gate OPEN, and no project setting expresses that
+today: listWorkflowDefinitions unions the built-ins with the stored rows, enabledBuiltinWorkflowIds must
+keep at least one built-in enabled and refuses a deprecated id, and every remaining built-in board declares
+an "archived" column. So the fixture states a lane-free board two ways, and BOTH readers have to see the
+same board:
+
+- the gate reads its vocabulary from the overridden listWorkflowDefinitions, and
+- the move policy resolves the TASK's workflow from a real custom definition (the selection reads answer
+  unset and getDefaultWorkflowId points at it), so a row stranded in the "archived" column is stranded in a
+  column the board does not declare.
+
+The second half is not decoration. An earlier version of this fixture overrode only the vocabulary read,
+and the two readers disagreed: the gate said "no archive lane" while the built-in IR still declared one, so
+the live-row move was refused by the structural deny-list (rule F4, "a terminal-lane card may not move
+backward automatically") and the pass reported 0 for reasons the file never claimed. A fixture that fakes
+one reader of a shared fact tests the fake, not the product.
+
+Delegation is prototype-level (TaskStore holds no private state), so pagination, cursors, restore, and the
+archive-lineage tables all stay real. The reachability limit this encodes - a lane-free board is not
+configurable today - is filed as follow-up work.
+*/
+const LANE_FREE_IR = {
+  version: "v2",
+  name: "Lane-free board",
+  columns: [
+    { id: "todo", name: "Planning", traits: [{ trait: "intake" }, { trait: "hold" }] },
+    { id: "done", name: "Done", traits: [{ trait: "complete" }] },
+  ],
+  nodes: [
+    { id: "start", kind: "start", column: "todo" },
+    { id: "end", kind: "end", column: "done" },
+  ],
+  edges: [{ from: "start", to: "end", condition: "success" }],
+};
+
+async function laneFreeStore(store: TaskStore): Promise<TaskStore> {
+  const definition = await store.createWorkflowDefinition({
+    name: "Lane-free board",
+    ir: LANE_FREE_IR as never,
+  });
+  return Object.create(store, {
+    listWorkflowDefinitions: { value: async () => [{ id: definition.id, kind: "custom", ir: LANE_FREE_IR }] },
+    getDefaultWorkflowId: { value: async () => definition.id },
+    /* Tasks seeded before the fixture exist are pinned to the built-in board they were created on; the
+       lane-free board has to be the one the move policy resolves, so the selection reads answer as if the
+       card had never been selected onto another workflow. */
+    getTaskWorkflowSelectionAsync: { value: async () => undefined },
+  }) as TaskStore;
+}
 
 pgDescribe("archived task startup reintegration", () => {
   const h: SharedPgTaskStoreHarness = createSharedPgTaskStoreTestHarness({
@@ -24,6 +81,59 @@ pgDescribe("archived task startup reintegration", () => {
   beforeEach(h.beforeEach);
   afterEach(h.afterEach);
   afterAll(h.afterAll);
+
+  /*
+  FNXC:ForkedProductLine 2026-12-02-09:29 (RUFU-564): INVARIANT 1 — AN ARCHIVED CARD IS NOT STAGING STATE.
+
+  This is the whole reason the pass is gated. On this line every built-in board carries an archive lane, so
+  an un-gated start-up drain would move every archived card back into Done on the next boot: the Archived
+  lane empties, `GET /api/tasks?archived=true` answers nothing, and the retention window that bounds hard
+  deletion stops covering those rows — because the rows are no longer archived to bound. The card and its
+  retained cold snapshot must both survive untouched.
+
+  DIFFERENTIAL: the same seed, with the built-ins enabled, answers 0 moved and leaves the tombstone in the
+  archive lane; with the board's archive lane removed (the beforeEach above) the very next test in this file
+  moves it and drains the row.
+
+  The read-model half of the claim is the OPPOSITE of the deleted-task case pinned further down in this file:
+  an archived card must still answer `getTask`, because archive is cold storage rather than deletion from the
+  public read model (the archive-snapshot fallback in `getTaskImpl`). A soft delete with no retained snapshot
+  is the shape that 404s. Asserting rejection here would assert the defect this card removed.
+  */
+  it("leaves every archived card alone while the board declares an archived lane", async () => {
+    const store = h.store();
+    await store.updateSettings({ enabledBuiltinWorkflowIds: ["builtin:coding"] });
+    const task = await store.createTaskWithReservedId(
+      { description: "archived on a board that has an archive lane", column: "done" },
+      { taskId: "FN-56401", applyDefaultWorkflowSteps: false },
+    );
+    const archivedAt = "2026-08-30T12:00:00.000Z";
+    const entry = await store.taskToArchiveEntry(task, archivedAt);
+    await upsertArchivedTaskEntry(h.layer().db, entry, h.layer().projectId);
+    await h.layer().db
+      .update(schema.project.tasks)
+      .set({ column: "archived", deletedAt: archivedAt, updatedAt: archivedAt })
+      .where(and(
+        eq(schema.project.tasks.projectId, projectPartition(h.layer().projectId)),
+        eq(schema.project.tasks.id, task.id),
+      ));
+
+    await expect(reintegrateArchivedTasksIntoDoneOnOpen(store)).resolves.toBe(0);
+
+    // Cold storage stays inspectable: the detail read answers from the retained snapshot, not from a resurrection.
+    await expect(store.getTask(task.id)).resolves.toMatchObject({
+      id: task.id,
+      column: "archived",
+      preArchiveColumn: task.column,
+    });
+    const [row] = await h.layer().db
+      .select({ column: schema.project.tasks.column, deletedAt: schema.project.tasks.deletedAt })
+      .from(schema.project.tasks)
+      .where(eq(schema.project.tasks.id, task.id));
+    expect(row).toMatchObject({ column: "archived" });
+    expect(row.deletedAt).not.toBeNull();
+    await expect(findArchivedTaskEntry(h.layer().db, task.id, h.layer().projectId)).resolves.toBeDefined();
+  });
 
   it("restores cold snapshots into Done and drains the archive row", async () => {
     const store = h.store();
@@ -43,7 +153,7 @@ pgDescribe("archived task startup reintegration", () => {
         eq(schema.project.tasks.id, task.id),
       ));
 
-    await expect(reintegrateArchivedTasksIntoDoneOnOpen(store)).resolves.toBe(1);
+    await expect(reintegrateArchivedTasksIntoDoneOnOpen(await laneFreeStore(store))).resolves.toBe(1);
 
     const restored = await store.getTask(task.id);
     expect(restored.column).toBe("done");
@@ -116,7 +226,7 @@ pgDescribe("archived task startup reintegration", () => {
       .where(eq(schema.project.tasks.id, task.id))).resolves.toEqual([]);
 
     await expect(findArchivedTaskEntry(h.layer().db, task.id, h.layer().projectId)).resolves.toMatchObject({ id: task.id });
-    const result = await reconcileArchivedTasksIntoDonePass(store);
+    const result = await reconcileArchivedTasksIntoDonePass(await laneFreeStore(store));
     expect(result).toMatchObject({ restoredCount: 1, outcomes: [{ taskId: task.id, outcome: "restored" }] });
 
     await expect(store.getTask(task.id)).resolves.toMatchObject({
@@ -187,7 +297,7 @@ pgDescribe("archived task startup reintegration", () => {
         eq(schema.project.tasks.id, created.id),
       ))).resolves.toEqual([{ cumulativeActiveMs: 1200 }]);
 
-    await expect(reconcileArchivedTasksIntoDonePass(store)).resolves.toMatchObject({ restoredCount: 1 });
+    await expect(reconcileArchivedTasksIntoDonePass(await laneFreeStore(store))).resolves.toMatchObject({ restoredCount: 1 });
     await expect(store.getTask(created.id)).resolves.toMatchObject({
       column: "done",
       cumulativeActiveMs: 1200,
@@ -237,7 +347,7 @@ pgDescribe("archived task startup reintegration", () => {
       eq(schema.project.tasks.id, created.id),
     ));
 
-    await expect(reconcileArchivedTasksIntoDonePass(store)).resolves.toMatchObject({
+    await expect(reconcileArchivedTasksIntoDonePass(await laneFreeStore(store))).resolves.toMatchObject({
       restoredCount: 0,
       outcomes: [{ taskId: created.id, outcome: "live-won" }],
     });
@@ -342,7 +452,7 @@ pgDescribe("archived task startup reintegration", () => {
       ));
     }
 
-    const result = await reconcileArchivedTasksIntoDonePass(store, { limit: 10 });
+    const result = await reconcileArchivedTasksIntoDonePass(await laneFreeStore(store), { limit: 10 });
 
     expect(result.outcomes).toEqual(expect.arrayContaining([
       { taskId: malformed.id, source: "cold-storage", outcome: "retained", reason: "malformed-snapshot" },
@@ -383,7 +493,7 @@ pgDescribe("archived task startup reintegration", () => {
         eq(schema.project.tasks.id, deleted.id),
       ));
 
-    await expect(reintegrateArchivedTasksIntoDoneOnOpen(store)).resolves.toBe(1);
+    await expect(reintegrateArchivedTasksIntoDoneOnOpen(await laneFreeStore(store))).resolves.toBe(1);
     await expect(store.getTask(stranded.id)).resolves.toEqual(expect.objectContaining({ column: "done" }));
     await expect(store.getTask(deleted.id)).rejects.toThrow();
   });

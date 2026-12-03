@@ -68,6 +68,7 @@ export const LEGACY_COLUMN_IDS_BY_ROLE: Record<string, readonly string[]> = {
   mergeBlocker: ["in-review"],
   humanReview: ["in-review"],
   complete: ["done"],
+  archived: ["archived"],
 };
 
 /**
@@ -175,13 +176,119 @@ export async function resolveProjectColumnsForRoles(
 /** The three traits that all mean "a card is in review"; see `isReviewColumnRole` for why it is a union. */
 export const REVIEW_ROLES = ["mergeOrchestration", "mergeBlocker", "humanReview"] as const;
 
-/** The terminal-success role used for project-wide completed-task reads. */
-export const TERMINAL_ROLES = ["complete"] as const;
+/** "Finished either way" — the pair `resolveTerminalColumns` answers for a single task. */
+export const TERMINAL_ROLES = ["complete", "archived"] as const;
 
 /*
-FNXC:TaskArchiveRemoval 2026-09-04-10:36:
-`"archived"` is no longer a workflow lane or lifecycle role. It remains a stable return sentinel for
-`getLiveTaskColumn` when a parent is soft-deleted, so document and artifact publication gates retain
-one immutable vocabulary without consulting workflow definitions.
+FNXC:ForkedProductLine 2026-11-21-21:12 (RUFU-564):
+RE-ADOPTED FROM UPSTREAM, VERBATIM. This function, its `TERMINAL_ROLES` pair, and the `archived` entry
+in `LEGACY_COLUMN_IDS_BY_ROLE` were deleted on THIS line by d3204c1eeb ("FN-295: remove task
+archiving", 2026-09-05), which is NOT an ancestor of `origin/main` — the removal was our fork's own
+decision, taken by misreading upstream's archive HARDENING work (FN-9187 "Bound auto-archive failure
+retries") as an upstream removal. Upstream kept the lane and kept developing it (FN-9343, FN-9451,
+FN-9466, FN-9468). The text below is upstream's, restored rather than re-authored, including its
+`FNXC:WorkflowLifecycleColumns 2026-07-31-04:10` note, because that note is the reason this is one
+shared helper and not twelve private copies.
+
+The sentinel that replaced it (`ARCHIVED_SENTINEL_LANES = new Set(["archived"])`) is DELETED, and the
+bug it carried is the reason for this card: `getLiveTaskColumn` manufactures the string "archived", and
+every write-refusal gate that compared against a literal-only set answered "not historical" for a board
+whose archived lane is named anything else, so a genuinely live row in a renamed archived lane was
+reported live and the comment, steering, task-document and artifact publication gates opened instead of
+refusing. That is the upstream-fixed bug class this restores, not a compile chore.
 */
-export const ARCHIVED_SENTINEL_LANES: ReadonlySet<string> = new Set(["archived"]);
+export async function resolveArchivedLanes(
+  store: ProjectLaneVocabularyStore,
+): Promise<ReadonlySet<string> | undefined> {
+  try {
+    return await resolveProjectColumnsForRoles(store, ["archived"]);
+  } catch {
+    return undefined;
+  }
+}
+
+/*
+FNXC:ForkedProductLine 2026-11-21-21:12 (RUFU-564):
+DECLARED-ONLY ARCHIVED LANES — the one addition upstream does not need and this line does.
+
+`resolveArchivedLanes` unions `LEGACY_COLUMN_IDS_BY_ROLE.archived`, so its answer is NEVER empty: the
+legacy `"archived"` id is always in it. That is correct for a query (over-inclusion costs one wasted
+read) and wrong for the archive-to-done drain, whose whole question is "may I move this row out of the
+lane it is resting in?". On this line, d3204c1eeb drained every archived card into `done` and deleted
+the lane, so a board that has not re-declared an archived column legitimately has leftover rows under
+the legacy id that must keep being rehomed; a board that DOES declare one (built-in id or a rename such
+as `vault`) must never lose a card to that same drain. Subtracting the legacy ids from the union would
+answer "no lane declared" for the very board whose archived column kept its default name, so the answer
+has to come from the definitions themselves.
+
+This helper reads only what a workflow DECLARES for the `archived` trait and unions nothing, so an empty
+set is a true statement rather than a missing read. It deliberately does not swallow a store failure the
+way its sibling does: a caller deciding whether to MOVE cards must not read an unreadable vocabulary as
+"no board has an archived lane", so this throws and `archive-reintegration.ts` fails closed by skipping
+the pass.
+
+FNXC:ForkedProductLine 2026-12-03-12:40 (RUFU-564, code review round 2):
+AN EMPTY ANSWER MUST BE A TRUE STATEMENT ON EVERY BOARD THAT ACTUALLY HAS THE LANE, WHICH FORCED TWO
+CHANGES TO THIS FUNCTION'S CONTRACT.
+
+1. A MISSING METHOD IS THE UNREADABLE CASE, NOT THE EMPTY ONE. The note above promises "a THROW ... and
+   the caller skips the pass", but `listWorkflowDefinitions` being absent returned an empty set instead,
+   which the drain reads as permission to move. Absent and throwing are now one case, as this interface's
+   own `FNXC:WorkflowLifecycleColumns 2026-08-01-03:10` note already requires. `TaskStore` always has the
+   method, so this arm is reached only by a narrowed store — the one shape that cannot prove the answer.
+
+2. THE THIRD STATE IS CLOSED PER DEFINITION, NOT AT PROJECT SCOPE. `synthesizeDefaultColumns`
+   (`workflow-ir.ts`) upgrades a v1 graph by emitting every default column with `traits: []`, and
+   `DEFAULT_WORKFLOW_COLUMN_IDS` includes `archived` — so a v1-upgraded board HAS an archived column that
+   carries no trait, and `columnsWithFlag` alone answers empty for it. Meanwhile the WRITE-side twin
+   `resolveArchiveTargetForTask` (`workflow-lifecycle-traits.ts`) falls back to the literal `"archived"`
+   whenever the IR answers no trait, so on that same board archiving puts a card in the column and this
+   gate then tells the drain nobody has such a lane: two readers, one column, opposite answers, and the
+   loser is a card moved out of the lane it rests in. `declaresAnyLifecycleTrait` is therefore applied
+   PER DEFINITION (a project-wide flag would leave the mixed project — one traited workflow plus one
+   v1-upgraded board — with the same disagreement), and it protects a column bearing the legacy archive
+   id on any definition that did not resolve the trait. That is the per-role legacy fallback this file
+   already documents at `resolveTerminalColumns`; here it is applied to a project union.
+
+   WHY THE WIDENING IS ONE-WAY. A false "there is an archive lane" costs a pass that moves nothing — the
+   leftover keeps resting in a column the board renders. A false "there is none" moves a card. The gate
+   may only err toward not moving, which is why `resolveProjectColumnsForRoles`' project-level
+   `untraitedProject: "declared-columns"` widening is NOT reused: it admits every declared column, and
+   this helper needs exactly the legacy archive id.
+*/
+
+/** Exported so the refusing producer and the test that asserts the refusal read ONE literal. */
+export const ARCHIVED_LANE_VOCABULARY_UNREADABLE =
+  "resolveDeclaredArchivedLanes: this store cannot list workflow definitions, so it cannot prove the project has no archived lane";
+
+const LEGACY_ARCHIVED_LANE_IDS: readonly string[] = LEGACY_COLUMN_IDS_BY_ROLE.archived ?? [];
+
+export async function resolveDeclaredArchivedLanes(
+  store: ProjectLaneVocabularyStore,
+): Promise<ReadonlySet<string>> {
+  if (typeof store.listWorkflowDefinitions !== "function") {
+    throw new Error(ARCHIVED_LANE_VOCABULARY_UNREADABLE);
+  }
+  const columns = new Set<string>();
+  for (const definition of await store.listWorkflowDefinitions()) {
+    /* Per-definition isolation for the reason measured in `resolveProjectColumnsForRoles`: one
+       malformed row must not erase the project's vocabulary. Absence here is a decision that moves
+       cards, so a THROW (not a bad row) propagates and the caller skips the pass. */
+    try {
+      const ir = typeof definition.ir === "string" ? parseWorkflowIr(definition.ir) : definition.ir;
+      if (!ir) continue;
+      for (const id of columnsWithFlag(ir as never, "archived")) columns.add(id);
+      /* Trait-declared lanes plus a column BEARING the legacy id: `resolveArchiveTargetForTask` can put
+         a card under that id on this very board (its own degraded arm answers the literal on any read
+         failure), so a card resting there is never proven a migration leftover by the absence of a trait. */
+      for (const column of (ir as { columns?: readonly { id?: unknown }[] }).columns ?? []) {
+        if (typeof column?.id === "string" && LEGACY_ARCHIVED_LANE_IDS.includes(column.id)) {
+          columns.add(column.id);
+        }
+      }
+    } catch {
+      continue;
+    }
+  }
+  return columns;
+}

@@ -122,9 +122,10 @@ function rowToArtifact(row: ArtifactRow): Artifact {
  * soft-deleted/pre-reintegration row. Document, comment, log, and artifact writes share this
  * project-scoped gate so deleted history stays read-only.
  *
- * DELIBERATE-LITERAL: the `row.column === "archived"` fallback below is intentional — when the
- * caller does not provide the resolved historical sentinel column set, the built-in `archived`
- * sentinel id is the correct degraded fallback.
+ * DELIBERATE-LITERAL: the historical fallback stays keyed on the persisted `archived` sentinel, but it
+ * is spelled once — in `HISTORICAL_SENTINEL_LANES` behind `isHistoricalSentinel` — rather than as a
+ * lane-name comparison here. When the caller supplies the resolved historical column set that answer
+ * wins; the sentinel set is only the degraded fallback for a caller that could not resolve one.
  */
 export async function getLiveTaskColumn(
   db: AsyncDataLayer["db"] | DbTransaction,
@@ -146,7 +147,13 @@ export async function getLiveTaskColumn(
     .limit(1);
   const row = rows[0];
   if (!row) return null;
-  const historical = historicalSentinelColumns ? historicalSentinelColumns.has(row.column) : row.column === "archived";
+  /*
+  FNXC:ForkedProductLine 2026-12-02-11:05 (RUFU-564):
+  Read through the file's own `isHistoricalSentinel` predicate instead of re-spelling the literal here,
+  so this gate and the sibling guards at every other read in this file cannot disagree about what
+  "historical" means once a caller has resolved a lane set for its board.
+  */
+  const historical = isHistoricalSentinel(row.column, historicalSentinelColumns);
   if (historical || row.deletedAt != null) return "archived";
   return row.column;
 }

@@ -223,17 +223,27 @@ function workspaceTask(workspaceWorktrees: Task["workspaceWorktrees"], extra: Pa
 }
 
 /*
-FNXC:WorkspaceArchiveRestore 2026-11-09-11:15 (RUFU-517):
-The FN-9048 archive → dispose → restore block that used to sit here was DELETED, not repaired.
-FN-295 / FN-9187 retired task archiving — `archiveTaskImpl` and `archiveAllDoneImpl` exist nowhere on
-the store and `registerArchiveWorkspaceWorktreeDisposer` has no definition anywhere in the tree — and
-that removal also dropped this block's imports, leaving `const pgDescribeIfGit = hasGit ? pgDescribe
-: describe.skip` to throw `ReferenceError: pgDescribe is not defined` at MODULE LOAD. Measured
-consequence: no test in this file was collected at all (the whole Phase D U1 reconciler suite, plus
-its neighbours in the selection run), and because `packages/engine/tsconfig.json` excludes the
-package's `src/__tests__` tree, no typecheck noticed. Restoring the import would mean calling APIs that no
-longer exist, so deletion of the dead subject is the honest repair; the live workspace-reclaim
-coverage below is what this file exists for.
+FNXC:WorkspaceArchiveRestore 2026-11-09-11:15 (RUFU-517), premise corrected by RUFU-564 2026-12-02-09:29:
+The FN-9048 archive → dispose → restore block that used to sit here was DELETED, not repaired, and the
+reason recorded at the time was half right.
+
+RIGHT, and the reason the deletion was correct: the removal also dropped this block's imports, leaving
+`const pgDescribeIfGit = hasGit ? pgDescribe : describe.skip` to throw `ReferenceError: pgDescribe is not
+defined` at MODULE LOAD, so no test in this file was collected at all (the whole Phase D U1 reconciler
+suite, plus its neighbours in the selection run), and because `packages/engine/tsconfig.json` excludes the
+package's `src/__tests__` tree, no typecheck noticed.
+
+WRONG, and the reason this note was rewritten rather than inherited: "`archiveTaskImpl` and
+`archiveAllDoneImpl` exist nowhere on the store and `registerArchiveWorkspaceWorktreeDisposer` has no
+definition anywhere in the tree" described FN-295's deletion as if it were upstream's design. It was not —
+FN-9187 is upstream archive HARDENING, and RUFU-564 re-adopted the `archived` role, so all three symbols
+exist on this tree again.
+
+The block therefore did NOT come back HERE: this file reaches no database, and a test file that touches
+PostgreSQL must say so in its name (the `.pg.test.ts` suffix contract, `check-pg-test-naming`). The
+archive → dispose → restore round trip is restored in
+`self-healing-workspace-archive-restore.pg.test.ts`; the core-side disposal and restore coverage is
+`archive-removes-workspace-worktrees.test.ts` plus `archive-restore-workspace-worktrees.pg.test.ts`.
 */
 
 describeIfGit("workspace-aware self-healing (Phase D U1)", () => {

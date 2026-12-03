@@ -38,6 +38,7 @@ import { useTaskDiffStats } from "../hooks/useTaskDiffStats";
 import { useAgentsMapCache } from "../hooks/useAgentsMapCache";
 import { useLiveTimeTicker } from "../hooks/useLiveTimeTicker";
 import {
+  isArchivedColumnRole,
   isCompleteColumnRole,
   isDescriptionEditableColumnRole,
   isPreImplementationColumnRole,
@@ -992,6 +993,8 @@ interface TaskCardProps {
   onRetryTask?: (id: string, options?: { preserveWork?: boolean }) => Promise<Task>;
   onOpenChatWithPrefill?: (prefillText: string) => void;
   onUnpauseTask?: (id: string) => Promise<Task>;
+  onArchiveTask?: (id: string, options?: { removeLineageReferences?: boolean }) => Promise<Task>;
+  onUnarchiveTask?: (id: string) => Promise<Task>;
   onResetTask?: (id: string, options?: { description?: string }) => Promise<Task>;
   onDuplicateTask?: (id: string, options?: { workflowId?: string }) => Promise<Task>;
   onMergeTask?: (id: string) => Promise<MergeResult>;
@@ -1245,6 +1248,8 @@ function areTaskCardPropsEqual(previous: TaskCardProps, next: TaskCardProps): bo
     previous.onRetryTask === next.onRetryTask &&
     previous.onOpenChatWithPrefill === next.onOpenChatWithPrefill &&
     previous.onUnpauseTask === next.onUnpauseTask &&
+    previous.onArchiveTask === next.onArchiveTask &&
+    previous.onUnarchiveTask === next.onUnarchiveTask &&
     previous.onResetTask === next.onResetTask &&
     previous.onDuplicateTask === next.onDuplicateTask &&
     previous.onMergeTask === next.onMergeTask &&
@@ -1402,6 +1407,8 @@ function TaskCardComponent({
   onRetryTask,
   onOpenChatWithPrefill,
   onUnpauseTask,
+  onArchiveTask,
+  onUnarchiveTask,
   onResetTask,
   onDuplicateTask,
   onMergeTask,
@@ -1520,6 +1527,14 @@ function TaskCardComponent({
   const isWipColumn = isWipColumnRole(taskColumnFlags, task.column);
   const isReviewColumn = isReviewColumnRole(taskColumnFlags, task.column);
   const isCompleteColumn = isCompleteColumnRole(taskColumnFlags, task.column);
+  /*
+  FNXC:ArchiveLane 2026-12-02-07:15 (RUFU-564):
+  The card needs the archived answer separately from `isComplete`: a filed card is terminal for
+  Reset/Pause (via `isMutableLiveColumn` in the shared action model) yet is NOT a delivered card, and
+  several card surfaces — the revert affordance and the completion timestamp — must read `archivedAt`
+  rather than treat the card as if it had never finished.
+  */
+  const isArchivedColumn = isArchivedColumnRole(taskColumnFlags, task.column);
   const structuralProjection = deriveTaskCardStructuralProjection(task, {
     isWip: isWipColumn,
     isReview: isReviewColumn,
@@ -2893,7 +2908,7 @@ function TaskCardComponent({
   */
   const startTargetColumn: ColumnId = useMemo(() => {
     const next = taskMoveColumns?.find(
-      (c) => c.id !== task.column && !c.flags?.intake && !c.flags?.hiddenFromBoard,
+      (c) => c.id !== task.column && !c.flags?.intake && !c.flags?.archived && !c.flags?.hiddenFromBoard,
     );
     return (next?.id ?? "todo") as ColumnId;
   }, [taskMoveColumns, task.column]);
@@ -3061,7 +3076,7 @@ function TaskCardComponent({
   time. This mirrors the parent FN-7501 issue's "undo a change" framing: only
   tasks that actually changed the tree are revertable.
   */
-  const isRevertable = isCompleteColumn && Boolean(task.mergeDetails?.commitSha);
+  const isRevertable = (isCompleteColumn || isArchivedColumn) && Boolean(task.mergeDetails?.commitSha);
 
   /*
   FNXC:TaskRevert 2026-07-05-00:00 (FN-7525):
@@ -3386,6 +3401,33 @@ function TaskCardComponent({
     setRefineDialogMode("follow-up");
   }, []);
 
+  /*
+  FNXC:ForkedProductLine 2026-12-02-07:10 (RUFU-564):
+  Per-card archive / un-archive from the card's own action menu. No confirmation dialog: archiving is
+  retention, not deletion — the row, its logs and its artifacts survive, and Un-archive returns the
+  card to the lane its own history resolves. The copy is the pre-existing `tasks.*` keys the removal
+  left behind in the catalogs; this is the caller they were written for.
+  */
+  const handleTaskActionArchive = useCallback(async () => {
+    if (!onArchiveTask) return;
+    try {
+      await onArchiveTask(task.id);
+      addToast(t("tasks.archived", "Archived {{taskId}}", { taskId: task.id }), "success");
+    } catch (error) {
+      addToast(t("tasks.archiveFailed", "Failed to archive {{taskId}}: {{error}}", { taskId: task.id, error: getErrorMessage(error) }), "error");
+    }
+  }, [addToast, onArchiveTask, t, task.id]);
+
+  const handleTaskActionUnarchive = useCallback(async () => {
+    if (!onUnarchiveTask) return;
+    try {
+      await onUnarchiveTask(task.id);
+      addToast(t("tasks.unarchived", "Unarchived {{taskId}}", { taskId: task.id }), "success");
+    } catch (error) {
+      addToast(t("tasks.unarchiveFailed", "Failed to unarchive {{taskId}}: {{error}}", { taskId: task.id, error: getErrorMessage(error) }), "error");
+    }
+  }, [addToast, onUnarchiveTask, t, task.id]);
+
   const handleTaskActionDuplicate = useCallback(async () => {
     if (!onDuplicateTask) return;
     await runDuplicateTaskAction({
@@ -3513,6 +3555,8 @@ function TaskCardComponent({
     onRetry: onRetryTask ? handleTaskActionRetry : undefined,
     onReset: onResetTask ? handleTaskActionReset : undefined,
     onTogglePause: (isPaused ? onUnpauseTask : onPauseTask) ? handleTaskActionTogglePause : undefined,
+    onArchive: onArchiveTask ? handleTaskActionArchive : undefined,
+    onUnarchive: onUnarchiveTask ? handleTaskActionUnarchive : undefined,
     onMerge: onMergeTask ? handleTaskActionMerge : undefined,
     onStartPrReview: () => setIsPrCreateOpen(true),
     onCheckPrStatus: task.prInfo ? handleTaskActionCheckPrStatus : undefined,
@@ -3544,6 +3588,10 @@ function TaskCardComponent({
     handleTaskActionRefine,
     onPauseTask,
     onUnpauseTask,
+    onArchiveTask,
+    onUnarchiveTask,
+    handleTaskActionArchive,
+    handleTaskActionUnarchive,
     task,
     task.assignedAgentId,
     task.column,
@@ -3551,7 +3599,23 @@ function TaskCardComponent({
   ]);
   const contextMenuActions = useMemo<TaskMenuItemDescriptor[]>(() => {
     /* FNXC:TaskRefine 2026-09-14-22:23: FN-400 — Refine is always available on a complete card because the card hosts the dialog itself. */
-    if (!isCompleteColumn && !onDeleteTask && !onRevertTask && !onRestoreRevertTask && !onDuplicateTask && !onRetryTask && !onResetTask && !onPauseTask && !onUnpauseTask && !onMergeTask && !onUpdateTask) {
+    /*
+    FNXC:ArchiveLane 2026-12-02-20:04 (RUFU-564):
+    The archive seam had to be added to this emptiness guard, because Un-archive is the ONE thing an
+    archived card can still do and this guard could hide the only door back out of the lane. The guard
+    suppresses the whole menu when a host wires none of the actions it lists — the read-only-dock shape
+    that `hasContextMenuActions` exists to keep from rendering an empty ⋯ shell. Archive and Un-archive
+    were missing from the list, so a surface that passes only the archive callbacks (a dock or plugin
+    embedding a filed card, or any host that has not wired delete/update) got `[]` and therefore no ⋯
+    button at all: the card was permanently filed with no reachable way back, on every input modality
+    that is not a direct API call.
+
+    Nothing else in this memo rescues the case. The built-in archive lane carries ONLY the `archived`
+    trait — `complete` is absent — so `isCompleteColumn` is false there and the guard's first clause is
+    always true for a filed card: this list, and nothing else, decides whether the door exists. Proven
+    by `archive-lane-browser.test.ts`, which drives a host wiring the archive seam and nothing else.
+    */
+    if (!isCompleteColumn && !onArchiveTask && !onUnarchiveTask && !onDeleteTask && !onRevertTask && !onRestoreRevertTask && !onDuplicateTask && !onRetryTask && !onResetTask && !onPauseTask && !onUnpauseTask && !onMergeTask && !onUpdateTask) {
       return [];
     }
     const actions: TaskMenuItemDescriptor[] = [...taskActionMenuModel.actions];

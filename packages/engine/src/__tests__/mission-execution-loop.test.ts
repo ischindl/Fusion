@@ -3378,6 +3378,57 @@ describe("MissionExecutionLoop", () => {
       expect(createResolvedAgentSession).not.toHaveBeenCalled();
     });
 
+    it("judges a card resting in the task's archived lane as delivered work, not work to redo", async () => {
+      /*
+      FNXC:ForkedProductLine 2026-11-21-23:58 (RUFU-564):
+      Upstream FN-9464's archived arm of the completed-task delivery predicate. A card that was delivered and
+      then put away is still delivered: judging it "not complete" sends the loop to re-validate work that has
+      already landed, and on a board whose archived lane is renamed the literal comparison could not even see
+      the card was archived. The assertion that matters is therefore WHICH branch runs — the completed-task
+      evidence path (no ambient checkout, `fallbackUsed: true` when the evidence is unavailable) rather than
+      the legacy ambient-materialize fallback.
+      */
+      const feature = createMockFeature({ id: "F-ARCHIVED-DELIVERED", taskId: "FN-ARCHIVED-DELIVERED" });
+      const prepare = vi.fn().mockResolvedValue({
+        landedSha: "landed-archived-lane",
+        records: [],
+        unavailable: { source: "repository-checkout", retryable: true, reason: "landed revision checkout is unavailable" },
+      });
+      taskStore._setTask({
+        id: feature.taskId!,
+        title: "Archived feature",
+        column: "attic",
+        mergeDetails: { commitSha: "landed-archived-lane" },
+      } as any);
+      Object.assign(taskStore, {
+        getTaskWorkflowSelection: vi.fn(() => ({ workflowId: "WF-ARCHIVED", stepIds: [] })),
+        getWorkflowDefinition: vi.fn().mockResolvedValue({
+          ir: { version: "v2", name: "Archived-lane workflow", nodes: [], edges: [], columns: [{ id: "attic", name: "Attic", traits: [{ trait: "archived" }] }] },
+        }),
+      });
+      registerBuiltinTraits();
+      await expect(resolveTaskLifecycleColumns(taskStore as any, feature.taskId!)).resolves.toMatchObject({ archived: "attic" });
+      const materialize = vi.fn().mockRejectedValue(new Error("ambient checkout must not be used for delivered work"));
+      loop = new MissionExecutionLoop({
+        taskStore: taskStore as any,
+        missionStore: missionStore as any,
+        rootDir: "/repository-with-archived-workflow",
+        checkoutMaterializer: { materialize, assertSourceClean: vi.fn() },
+        validationEvidenceProvider: { prepare },
+      });
+
+      const execution = await (loop as any).runValidation(feature, makeAssertions(1), { id: "VR-ARCHIVED" }, "feature");
+
+      expect(execution.inspection.landedSha).toBe("landed-archived-lane");
+      expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ landedSha: "landed-archived-lane" }));
+      expect(execution).toMatchObject({
+        result: { status: "inconclusive" },
+        inspection: { evidenceUnavailable: { source: "repository-checkout" }, fallbackUsed: true },
+      });
+      expect(createResolvedAgentSession).not.toHaveBeenCalled();
+    });
+
+
     it("keeps assertions retryable and emits forge-specific metadata without creating remediation", async () => {
       const feature = createMockFeature({ id: "F-FORGE-RECOVERY", taskId: "FN-FORGE-RECOVERY", loopState: "implementing" });
       const assertions = [{

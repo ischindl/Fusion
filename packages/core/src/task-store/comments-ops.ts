@@ -22,7 +22,7 @@ import {__setTaskActivityLogLimitsForTesting, isBootstrapPromptStub} from "../ta
 import {getLiveTaskColumn, upsertTaskDocument as upsertTaskDocumentAsync} from "../task-store/async/async-comments-attachments.js";
 import {resolveWorkflowIrForTask} from "../workflows/workflow-ir-resolver.js";
 import {resolveLifecycleColumns} from "../workflows/workflow-lifecycle-traits.js";
-import { ARCHIVED_SENTINEL_LANES } from "../project-lane-vocabulary.js";
+import { resolveArchivedLanes } from "../project-lane-vocabulary.js";
 
 /*
 FNXC:PostCommentRetriage 2026-07-29-19:30 (U11 lifecycle-column conversion):
@@ -61,7 +61,7 @@ export function resolvePostCommentRetriageDecision(input: {
 export async function addCommentImpl(store: TaskStore, id: string, text: string, author: string = "user", options?: { skipRefinement?: boolean; source?: "user" | "agent" | "github-review" | "github-review-comment"; externalId?: string; reviewState?: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED"; }, runContext?: RunMutationContext,): Promise<Task> {
     {
       const layer = store.asyncLayer!;
-      const state = await getLiveTaskColumn(layer.db, id, layer.projectId, ARCHIVED_SENTINEL_LANES);
+      const state = await getLiveTaskColumn(layer.db, id, layer.projectId, await resolveArchivedLanes(store));
       /*
       FNXC:LifecycleColumnCensus 2026-07-30-21:10 DELIBERATE-LITERAL: a SENTINEL, not a board lane.
       
@@ -357,7 +357,7 @@ export async function upsertTaskDocumentImpl(store: TaskStore, taskId: string, i
     // happen after (best-effort, same as the SQLite path).
         const layer = store.asyncLayer!;
     /* Historical sentinel rows remain read-only until store-open reintegration repairs them. */
-    const document = await upsertTaskDocumentAsync(layer, taskId, input, ARCHIVED_SENTINEL_LANES);
+    const document = await upsertTaskDocumentAsync(layer, taskId, input, await resolveArchivedLanes(store));
     const task = await store.getTask(taskId);
     store.emit("task:updated", task);
     try {

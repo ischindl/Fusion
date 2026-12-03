@@ -21,7 +21,12 @@ describe("builtin coding-ideas workflow ir", () => {
     expect(BUILTIN_CODING_IDEAS_WORKFLOW_IR.name).toBe("builtin-coding-ideas");
   });
 
-  it("declares the five-stage Ideas → Todo → In-progress → In-review → Done board shape", () => {
+  /*
+  FNXC:ForkedProductLine 2026-11-22-00:32 (RUFU-564): the archived lane is part of every built-in board on
+  upstream, and this line's copy lost it with the rest of archiving. Re-adopted, so the declared board shape
+  ends in the terminal archived lane — reached by an archive move, never by a graph edge.
+  */
+  it("declares the five-stage Ideas → Todo → In-progress → In-review → Done board shape plus the archived lane", () => {
     const ir = BUILTIN_CODING_IDEAS_WORKFLOW_IR as WorkflowIrV2;
     expect(ir.columns.map((c) => c.id)).toEqual([
       "ideas",
@@ -29,6 +34,7 @@ describe("builtin coding-ideas workflow ir", () => {
       "in-progress",
       "in-review",
       "done",
+      "archived",
     ]);
   });
 

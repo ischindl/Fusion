@@ -12,7 +12,8 @@ import type {
 } from "@fusion/core";
 import { api } from "../client/client.js";
 import { withProjectId } from "../client/health.js";
-import type { DeleteTaskOptions } from "./tasks.js";
+import type { DeleteTaskOptions, ArchiveTaskOptions } from "./tasks.js";
+import type { ArchiveAllDoneResult } from "@fusion/core";
 
 /**
  * Manually promote a held card out of its hold column (U9).
@@ -415,11 +416,57 @@ export function revertTask(id: string, projectId?: string, body?: RevertTaskOpti
 }
 
 /*
-FNXC:MergeRebuild0919 2026-09-19-21:45:
-Upstream's extended `archiveAllDone` client (archived+skipped result) is intentionally NOT kept:
-this line retired task archiving — the `/tasks/archive-all-done` route 404s here and no dashboard
-caller exists. Do not re-add the client without also restoring the archive feature.
+FNXC:ForkedProductLine 2026-12-02-06:40 (RUFU-564):
+Replaced a note that claimed this client was "intentionally NOT kept" because "this line retired
+task archiving — the `/tasks/archive-all-done` route 404s here and no dashboard caller exists". Both
+halves of that claim were the fork's misreading of upstream's archive HARDENING (FN-9187) as an
+upstream removal (d3204c1eeb is not an ancestor of origin/main): the routes, the store methods, the
+settings, and the i18n strings all stayed on this line, and the CLI documented `fn task archive`.
+The three writes below are the lane's complete client surface, re-adopted in upstream's shape.
 */
+
+/*
+FNXC:ForkedProductLine 2026-12-02-06:40 (RUFU-564):
+Per-card archive. `removeLineageReferences` is sent as a query parameter because the route reads it
+from the query; it is the recovery for `TaskHasLineageChildrenError`, which names unlinking the
+children's source-parent references as the only way to archive a parent that still has live children.
+The transition is NOT a board move: the server refuses a move into an archived lane, so the caller
+must never reach for `moveTask` to emulate it.
+*/
+export function archiveTask(id: string, projectId?: string, options?: ArchiveTaskOptions): Promise<Task> {
+  const search = new URLSearchParams();
+  if (options?.removeLineageReferences) {
+    search.set("removeLineageReferences", "true");
+  }
+
+  const suffix = search.size > 0 ? `?${search.toString()}` : "";
+  return api<Task>(withProjectId(`/tasks/${id}/archive${suffix}`, projectId), { method: "POST" });
+}
+
+/*
+FNXC:ForkedProductLine 2026-12-02-06:40 (RUFU-564):
+Per-card un-archive. The server resolves the destination lane from the card's own history (it never
+lands in a hard-coded "todo") and refuses to resurrect a soft-deleted or hard-archived card.
+*/
+export function unarchiveTask(id: string, projectId?: string): Promise<Task> {
+  return api<Task>(withProjectId(`/tasks/${id}/unarchive`, projectId), { method: "POST" });
+}
+
+/*
+FNXC:ArchiveConfirmGate 2026-07-26-16:30 (upstream) / re-adopted 2026-12-02-06:40 (RUFU-564):
+The bulk archive route requires an explicit `{ confirm: true }` body (400 without it) so non-UI
+callers cannot silently sweep the Done column. The UI's own user-facing confirmation happens before
+this client call; this body is the machine-level ack. The result is `{ archived, skipped }`: a
+skipped card is a card the server refused to archive (live execution, an active checkout, a lineage
+child), and a caller that drops `skipped` would report a partial sweep as a complete one.
+*/
+export function archiveAllDone(projectId?: string): Promise<ArchiveAllDoneResult> {
+  return api<{ archived: Task[]; skipped?: ArchiveAllDoneResult["skipped"] }>(withProjectId("/tasks/archive-all-done", projectId), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ confirm: true }),
+  }).then((response) => ({ archived: response.archived, skipped: response.skipped ?? [] }));
+}
 
 /*
 FNXC:TaskRevert 2026-09-15-10:00 (FN-416):

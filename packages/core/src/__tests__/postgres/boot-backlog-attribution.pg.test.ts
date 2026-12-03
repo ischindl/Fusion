@@ -17,6 +17,16 @@ The shipped contract pinned here: a FULL init keeps naming `log` (host boots kee
 intentionally unchanged), while a LIGHT init ({skipArchiveReintegration, skipPatchnodeReconcile})
 issues no tasks SELECT naming `log` and finishes inside an absolute 20 s ceiling — never a
 timing ratio, which is what makes this fixture CI-stable.
+
+FNXC:ForkedProductLine 2026-12-02-11:36 (RUFU-564):
+Both halves of that sentence now read the same way on THIS board, and the reason is the product
+change, not a lost pin. The only boot phase that ever enumerated the fat column was the archive
+reintegration live page, and that pass is now gated on the board declaring NO archived lane: on a
+board that declares one, an archived row is durable work rather than migration staging, so the pass
+returns before it reads a page. A full init therefore also names no `log` here, and what still
+separates light from full is the forced patchnode reconcile, not the archive backlog. The positive
+wire proof moves to where the column is genuinely pulled — a full-row read of the archived lane — so
+the two negative pins stay non-vacuous instead of pinning an absence nothing contradicts.
 */
 import { expect, it } from "vitest";
 import { drizzle } from "drizzle-orm/postgres-js";
@@ -130,9 +140,13 @@ pgDescribe("store-open boot backlog attribution at saneca scale (RUFU-275)", () 
                       FROM generate_series(1, ${MAX_CARD_ENTRIES}::int) i)
        WHERE id = 'RUFU275-' || lpad(${LIVE_CARDS}::text, 4, '0')
     `;
-    // 25 live `archived`-column cards with fat logs: archive reintegration reads its live page
-    // with slim:false — the FULL row, `log` included — so this is the boot phase that pulls the
-    // heaviest bytes on a board whose archived lane holds completed cards.
+    // 25 cards sitting in the `archived` column with fat logs. Before RUFU-564 these were the
+    // saneca shape the boot paid for: archive reintegration read its live page with slim:false —
+    // the FULL row, `log` included — and moved every one of them to done. After RUFU-564 they are
+    // archived work on a board that declares an archive lane, so the drain must leave them standing
+    // and the boot must not read them at all. The lane's calibre is still what makes the light-boot
+    // ceiling mean something, so the fat logs stay.
+    const ARCHIVED_LANE = "archived";
     await admin`
       INSERT INTO project.tasks (id, project_id, title, description, "column", created_at, updated_at, log)
       SELECT
@@ -174,10 +188,17 @@ pgDescribe("store-open boot backlog attribution at saneca scale (RUFU-275)", () 
     /*
     FNXC:TaskStoreBootAttribution 2026-09-26-20:42 (RUFU-275 merge):
     Calibre gate: the fixture must reproduce the board's weight or the numbers are meaningless.
-    The `archived`-lane count is sampled HERE, before any measurement phase, because phase 5's
-    full `init()` runs archive reintegration, which moves every live `archived`-column card to
-    done. Asserting the seeded sentinel-lane size after that mutating pass asks for the pre-init
-    shape on a post-init board and can only fail; the calibre of a seeded lane belongs with the seed.
+    The `archived`-lane count is sampled HERE, before any measurement phase — the calibre of a
+    seeded lane belongs with the seed. (The original reason was that phase 5's full `init()` used to
+    run archive reintegration and move every `archived`-column card to done, so a post-phase sample
+    could only fail. RUFU-564 removed that mutation on a board with an archive lane; the sample
+    stays where it is and the lane's survival through init is now asserted below, which is the
+    same measurement pointed at the invariant instead of at the seed.)
+
+    FNXC:ForkedProductLine 2026-12-02-11:36 (RUFU-564):
+    The sample also proves the fixture seeds a lane this board actually declares, which is what the
+    drain gate reads: every built-in board carries the `archived` trait, so this project is the
+    lane-BEARING shape and the pass is expected to move nothing.
     */
     const [bytesRow] = await admin`
       SELECT (SELECT sum(octet_length(log::text)) FROM project.tasks) AS live_log_bytes,
@@ -333,19 +354,42 @@ pgDescribe("store-open boot backlog attribution at saneca scale (RUFU-275)", () 
     expect(censusOffTasksSelects.length).toBeGreaterThan(0);
     expect(censusOffTasksSelects.some((statement) => SELECTS_LOG_COLUMN.test(statement))).toBe(false);
 
-    // Wire proof 2: cold init DOES name `log` — the archive-reintegration live page (slim:false)
-    // is the boot phase that pulls the fattest column off the wire.
+    // Wire proof 2: cold init does NOT name `log` any more, and the positive control below is what
+    // keeps that claim honest rather than vacuous.
     const coldInitTasksSelects = issued.filter(
       (statement) => /^\s*SELECT/i.test(statement) && /FROM\s+"?project"?\."?tasks"?/i.test(statement),
     );
     expect(coldInitTasksSelects.length).toBeGreaterThan(0);
     /*
-    FNXC:TaskStoreBootAttribution 2026-09-26-19:24 (Step 1 baseline):
-    A tasks SELECT issued during a FULL cold init names `log` (full-row archived-lane read).
-    This stays TRUE after the fix by design — host-path boots keep the complete backlog; the
-    RUFU-275 light boot is the shape asserted (in phase 7 below) to never name `log`.
+    FNXC:TaskStoreBootAttribution 2026-09-26-19:24 (Step 1 baseline, reversed by RUFU-564):
+    A FULL cold init used to name `log`, because the archive-reintegration live page read the whole
+    archived lane to drain it, and the pin claimed that was TRUE by design. The design it described
+    was the fork's: with `archived` restored as a lifecycle role, that same page read would empty the
+    Archived lane into Done on the next boot, so the pass now resolves the vocabulary first and
+    returns before issuing any task read when the board declares an archive lane. The column is gone
+    from the full boot for the same reason it was never supposed to be on the light one.
+
+    POSITIVE CONTROL (the reason this file keeps a wire capture at all): the note above this block
+    records that an unsatisfiable positive pin made both negative pins vacuously true, so an
+    absence claim here ships paired with a read that provably DOES pull the column — the exact
+    full-row archived-lane read the boot no longer performs. It also measures Invariant 1 at
+    saneca scale: after a full cold init the lane still holds every card it was seeded with.
     */
-    expect(coldInitTasksSelects.some((statement) => SELECTS_LOG_COLUMN.test(statement))).toBe(true);
+    expect(coldInitTasksSelects.some((statement) => SELECTS_LOG_COLUMN.test(statement))).toBe(false);
+
+    issued.length = 0;
+    capturing = true;
+    const archivedLaneRows = await store.listTasks({
+      column: ARCHIVED_LANE,
+      includeArchived: false,
+      includeDeleted: false,
+      slim: false,
+      startupMemo: false,
+    });
+    const archivedLaneSql = issued.splice(0);
+    capturing = false;
+    expect(archivedLaneRows).toHaveLength(LIVE_ARCHIVED_CARDS);
+    expect(archivedLaneSql.some((statement) => SELECTS_LOG_COLUMN.test(statement))).toBe(true);
 
     // 7. Light boot (the shipped RUFU-275 fix shape) on the same board, wire-captured.
     const lightStore = new TaskStore(harness.rootDir, undefined, {

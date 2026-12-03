@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from "vitest";
 import express from "express";
-import { TaskNotFoundError, type TaskStore } from "@fusion/core";
+import { type TaskStore } from "@fusion/core";
 import { registerTaskWorkflowRoutes } from "../register-task-workflow-routes.js";
 import { request } from "../../test-request.js";
 import { ApiError, sendErrorResponse } from "../../api-error.js";
@@ -110,16 +110,45 @@ describe("GET /tasks/done pagination", () => {
     expect(response.body).toMatchObject({ error: "Invalid completed-task cursor" });
   });
 
-  it("does not expose removed archive endpoints", async () => {
+  /*
+  FNXC:ForkedProductLine 2026-12-02-16:41 (RUFU-564):
+  This case asserted 404 for `/tasks/archived`, `/tasks/:id/archive`, `/tasks/:id/unarchive` and
+  `/tasks/archive-all-done`. That was the contract d3204c1eeb created when this line dropped the
+  archived lane by misreading upstream's archive HARDENING (FN-9187) as an upstream removal; RUFU-564
+  re-adopted the lane, so the words "removed archive endpoints" name a contract that no longer exists.
+  Per the rule that a test asserting a deliberately removed contract guards nothing, this case is
+  INVERTED rather than deleted: it now pins the registration invariant in the opposite direction — each
+  archive path is served by its OWN store method, and the 404 catch-all still owns a path nothing
+  registered. The per-endpoint request/response contracts (sort modes, lineage-waiver query, 409 with
+  child ids, confirm gate, skipped list) live in
+  `register-task-workflow-routes.archived-lane.test.ts`; this case deliberately does not duplicate them.
+  */
+  it("serves the archive endpoints from their own store methods", async () => {
+    const listArchivedTasks = vi.fn(async () => ({ tasks: [], total: 0, hasMore: false }));
+    const archiveTask = vi.fn(async (id: string) => ({ id, column: "archived" }));
+    const unarchiveTask = vi.fn(async (id: string) => ({ id, column: "todo" }));
+    const archiveAllDone = vi.fn(async () => ({ archived: ["FN-1"], skipped: [] }));
     const store = {
-      getTask: vi.fn(async (id: string) => { throw new TaskNotFoundError(id); }),
+      listArchivedTasks,
+      archiveTask,
+      unarchiveTask,
+      archiveAllDone,
     } as unknown as TaskStore;
     const app = buildApp(store);
 
-    expect((await request(app, "GET", "/api/tasks/archived")).status).toBe(404);
-    expect((await request(app, "POST", "/api/tasks/FN-1/archive")).status).toBe(404);
-    expect((await request(app, "POST", "/api/tasks/FN-1/unarchive")).status).toBe(404);
-    expect((await request(app, "POST", "/api/tasks/archive-all-done")).status).toBe(404);
+    expect((await request(app, "GET", "/api/tasks/archived")).status).toBe(200);
+    expect((await request(app, "POST", "/api/tasks/FN-1/archive")).status).toBe(200);
+    expect((await request(app, "POST", "/api/tasks/FN-1/unarchive")).status).toBe(200);
+    expect((await request(app, "POST", "/api/tasks/archive-all-done", JSON.stringify({ confirm: true }), { "Content-Type": "application/json" })).status).toBe(200);
+
+    expect(listArchivedTasks).toHaveBeenCalledTimes(1);
+    expect(archiveTask).toHaveBeenCalledTimes(1);
+    expect(unarchiveTask).toHaveBeenCalledTimes(1);
+    expect(archiveAllDone).toHaveBeenCalledTimes(1);
+
+    // The 200s above are handlers answering, not a fallthrough: an unregistered path under the same
+    // prefix still reaches the catch-all the harness installs.
+    expect((await request(app, "GET", "/api/tasks/FN-1/not-a-registered-endpoint")).status).toBe(404);
   });
 });
 

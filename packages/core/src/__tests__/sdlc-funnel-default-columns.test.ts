@@ -45,9 +45,29 @@ describe("the funnel's built-in column fallback tracks the SHIPPED default board
     because it carries the intake trait — the post-U11 merged planning column, which is exactly what
     the legacy fallback could not express. */
     expect(columns.length).toBeGreaterThan(0);
-    for (const column of columns) {
+    /*
+    FNXC:ForkedProductLine 2026-11-22-00:52 (RUFU-564):
+    The archived lane is the ONE column on the shipped board that is deliberately not a funnel stage.
+    The funnel answers "where is work in the flow"; a card that has been put away is out of the flow, so
+    mapping `archived` onto any of triage…done would count put-away work as in-flight. The exception is
+    named rather than a widened assertion, and the paired case below pins that the lane really is the
+    out-of-flow one, so this skip cannot quietly absorb a future in-flow column.
+    */
+    const inFlow = columns.filter((column) => !column.traits.some((trait) => trait.trait === "archived"));
+    expect(inFlow.length).toBe(columns.length - 1);
+    for (const column of inFlow) {
       expect(stageMap.get(column.id)).not.toBe("other");
     }
+  });
+
+  /*
+  FNXC:ForkedProductLine 2026-11-22-00:52 (RUFU-564):
+  The other half of that exception: the archived trait must NOT acquire a stage. Were it ever added to
+  TRAIT_TO_STAGE, put-away cards would start appearing as in-flight work in the funnel, and this case is
+  what notices — the fold-to-OTHER answer is the intended answer for this trait only.
+  */
+  it("keeps the archived lane out of the flow rather than inventing a stage for it", () => {
+    expect(stageForTraits(["archived"])).toBe("other");
   });
 
   it("covers the post-U11 merged planning column, which the legacy constant predates", () => {

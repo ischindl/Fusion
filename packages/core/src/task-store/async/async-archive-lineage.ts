@@ -15,8 +15,10 @@ import { access } from "node:fs/promises";
 import * as schema from "../../postgres/schema/index.js";
 import { projectScopeFor, type AsyncDataLayer, type DbTransaction } from "../../postgres/data-layer.js";
 import { ACTIVE_TASK_FILTER } from "./async-persistence.js";
-import { projectPartition } from "./async-lifecycle.js";
-import { buildTaskInsertValues, insertTaskRowInTransaction, readTaskRowInTransaction } from "./async-persistence.js";
+import { projectPartition, findLiveLineageChildren, removeLineageReferences, type LineageRemovalOutcome } from "./async-lifecycle.js";
+import { assertLineageCandidatesUnchanged } from "../lineage-approval-invalidation.js";
+import { decideArchiveLiveness, type ArchiveLivenessVerdict } from "../../tasks/task-archive-liveness.js";
+import { buildTaskInsertValues, insertTaskRowInTransaction, readTaskRowInTransaction, softDeleteTaskRowInTransaction } from "./async-persistence.js";
 import { acquireTaskAdvisoryXactLock } from "../task-advisory-lock.js";
 import type { ArchivedTaskEntry, Task } from "../../types.js";
 import { ARCHIVE_RESTORABLE_PERSISTENCE_COLUMNS } from "../archive-restoration-contract.js";
@@ -590,4 +592,109 @@ export async function listAllArtifacts(
       projectScopeFor(schema.project.artifacts.projectId, projectId),
     ));
   return rows as unknown as Record<string, unknown>[];
+}
+
+/**
+ * FNXC:TaskStoreArchiveLineage 2026-06-24-07:20:
+ * Archive a parent task atomically: lineage gate, lineage clear, archive
+ * snapshot insert, and soft-delete, all in one transaction. This composes the
+ * async-lifecycle and async-persistence helpers into the archive path.
+ *
+ * Behavioral contract (VAL-CROSS-014 + VAL-CROSS-015):
+ *   1. **Lineage gate** — if the parent has live children and the caller did
+ *      not pass `removeLineageReferences: true`, the archive is rejected
+ *      (throws `TaskHasLineageChildrenError`-equivalent by returning the live
+ *      child ids). Soft-deleted children are excluded by the gate, so a parent
+ *      whose only child was soft-deleted archives immediately (VAL-CROSS-014).
+ *   2. **Lineage clear** — when `removeLineageReferences: true`, the live
+ *      children's `source_parent_task_id` is cleared so they no longer block.
+ *   3. **Archive snapshot** — a cold-storage snapshot is written to
+ *      `archive.archived_tasks` for restore (VAL-CROSS-015).
+ *   4. **Soft-delete** — the project row is soft-deleted (`deleted_at` set,
+ *      `column = 'archived'`). The documents and artifacts rows are retained
+ *      (the FK is ON DELETE CASCADE, and a soft-delete is an UPDATE not a
+ *      DELETE, so the rows survive). They are scoped out of live views because
+ *      the parent task is now archived (VAL-CROSS-015).
+ *
+ * @param layer The async data layer.
+ * @param taskId The task to archive.
+ * @param entry The archive snapshot to write (caller builds this from the task).
+ * @param options Archive options.
+ * @returns The live child ids that blocked the archive (empty if it succeeded),
+ *   or `null` if the archive succeeded.
+ */
+export async function archiveParentTaskWithLineageGate(
+  layer: AsyncDataLayer,
+  taskId: string,
+  entry: ArchivedTaskEntry,
+  options: { removeLineageReferences?: boolean; now?: string; beforeArchive?: (tx: DbTransaction) => Promise<void>; beforeLineageGate?: () => void | Promise<void>; archivedColumns?: ReadonlySet<string>; revalidateAgainst?: readonly string[]; promptByChildId?: ReadonlyMap<string, string>; evidenceTargetVersionForTest?: (childId: string, computed: number, attempt: number) => number; livenessWipLanes?: ReadonlySet<string> } = {},
+
+): Promise<{ archived: true; lineageOutcome?: LineageRemovalOutcome } | { archived: false; liveChildIds: string[] } | { archived: false; liveVerdict: ArchiveLivenessVerdict }> {
+  const now = options.now ?? new Date().toISOString();
+
+  return layer.transactionImmediate(async (tx) => {
+    /*
+    FNXC:WorkflowLifecycle 2026-08-15-06:35:
+    Admission writers take this same advisory key before changing a task's lane. Re-read and decide
+    under it so a CLI archive cannot win a todo-to-WIP race and destroy an executor's live worktree.
+    */
+    /*
+    FNXC:ArchivedRecommendations 2026-09-20-17:23:
+    Archive and recommendation-link writes share this project/task advisory fence even when no
+    liveness predicate is needed. The snapshot is then built or updated from one serialized state.
+    */
+    await acquireTaskAdvisoryXactLock(tx, layer.projectId, taskId);
+    const live = await readTaskRowInTransaction(tx, taskId, { includeDeleted: true }, layer.projectId);
+    if (options.livenessWipLanes) {
+      const verdict = decideArchiveLiveness({column: String(live?.column ?? ""), status: live?.status as string | null | undefined, wipLanes: options.livenessWipLanes});
+      if (verdict.live) return {archived: false as const, liveVerdict: verdict};
+    }
+    // Test-only barrier is before this operation's single in-transaction lineage read.
+    await options.beforeLineageGate?.();
+    // 1. Lineage gate — check for live children inside the transaction.
+    const liveChildIds = await findLiveLineageChildren(tx, taskId, layer.projectId, options.archivedColumns);
+    if (liveChildIds.length > 0 && !options.removeLineageReferences) {
+      return { archived: false as const, liveChildIds };
+    }
+
+    if (options.removeLineageReferences && options.revalidateAgainst !== undefined) assertLineageCandidatesUnchanged(liveChildIds, options.revalidateAgainst);
+    // 2. Lineage clear only for candidates whose planning locks this attempt holds.
+    const lineageOutcome = options.removeLineageReferences
+      ? await removeLineageReferences(tx, taskId, options.revalidateAgainst ?? liveChildIds, now, layer.projectId, options.promptByChildId, options.evidenceTargetVersionForTest)
+      : { clearedChildIds: [], evidenceVersionByChild: new Map<string, number>(), evidenceUnavailableChildIds: [], evidenceInsertAttempts: 0 };
+
+    /*
+    FNXC:MissionLineageBudget 2026-07-22-15:00:
+    Cross-store intervention recording must happen after the lineage gate but
+    before archival clears the task from live mission recovery. It is part of
+    this transaction, so an archive rollback cannot leave a phantom stop.
+    */
+    await options.beforeArchive?.(tx);
+
+    // 3. Archive snapshot to cold storage (VAL-CROSS-015 — preserves for restore).
+    // FNXC:MultiProjectIsolation 2026-07-12: stamped with the bound project.
+    // A link accepted immediately before this lock is durable in the live row; carry it into the
+    // snapshot rather than overwriting it with the caller's pre-lock copy.
+    const lockedEntry = Array.isArray(live?.recommendations)
+      ? { ...entry, recommendations: live.recommendations as ArchivedTaskEntry["recommendations"] }
+      : entry;
+    await upsertArchivedTaskEntry(tx, lockedEntry, layer.projectId);
+
+    // 4. Soft-delete the project row. Documents/artifacts are retained because
+    //    this is an UPDATE, not a DELETE — the ON DELETE CASCADE FK does not
+    //    fire. They are scoped out of live views because the parent is now
+    //    archived (column = 'archived', deleted_at IS NOT NULL).
+    //
+    //    HAZARD FIX (runtime-workflow-async): use softDeleteTaskRowInTransaction(tx)
+    //    so the UPDATE participates in this transaction. The previous call used
+    //    softDeleteTaskRow(layer) which bound layer.db and ran OUTSIDE the txn,
+    //    breaking atomicity (a later rollback left the soft-delete persisted).
+    await softDeleteTaskRowInTransaction(tx, taskId, now, false, layer.projectId);
+
+    // Preserve the public legacy success shape for direct callers; only the serialized boundary
+    // supplies revalidation and needs the actual-clear outcome for post-commit reconciliation.
+    return options.revalidateAgainst === undefined
+      ? { archived: true as const }
+      : { archived: true as const, lineageOutcome };
+  });
 }

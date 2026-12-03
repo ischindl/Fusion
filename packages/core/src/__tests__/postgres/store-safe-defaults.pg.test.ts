@@ -61,13 +61,19 @@ pgDescribe("TaskStore PostgreSQL safe-default removal", () => {
 
         /*
     FNXC:ForkedProductLine 2026-10-05-11:29 (merge origin/main), corrected 2026-10-05-12:37:
-    This line's lane vocabulary has no archived role, so the refusal sentence reads
-    "is deleted or historical - ... read-only" and upstream's `archived.*read-only` pattern cannot
-    match a source line that does not use the word. The alternation keeps asserting the real invariant
-    (the write is refused as read-only) without pinning wording this line may restore: the missing role
-    is a fork decision made in a misunderstanding, not an upstream removal - upstream maintains
-    archiving behind the `autoArchive` setting and hardened it in FN-9187. If the role returns, prefer
-    restoring the sentence over widening this pattern.
+    This line refuses a tombstone write as "is deleted or historical - ... read-only", so upstream's
+    bare `archived.*read-only` pattern cannot match the source line. The alternation asserts the real
+    invariant (the write is refused as read-only) without pinning wording that differs between lines.
+
+    FNXC:ForkedProductLine 2026-12-02-09:29 (RUFU-564): an earlier draft of this note justified the
+    widening by claiming "this line's lane vocabulary has no archived role" and that upstream's pattern
+    would match once the role returned. Both halves were wrong. The role is a maintained upstream
+    feature that this fork deleted by misreading upstream's archive HARDENING (FN-9187) as an upstream
+    removal, and RUFU-564 re-adopted it; the sentence here still says "historical", so the alternation
+    is not a leftover of the removal - it names this line's real wording and keeps upstream's
+    `archived` branch as the portable half. These assertions are about a SOFT-DELETED row (a tombstone),
+    the disposition the restored `archived` lane does NOT cover; an archived-lane write refusal is
+    asserted by `archived-document-lanes.pg.test.ts` and `archive-live-task-fence.pg.test.ts`.
     */
     await expect(store.logEntry(task.id, "must reject")).rejects.toThrow(/(?:archived|historical).*read-only/);
     await expect(store.moveTask(task.id, "todo")).rejects.toThrow(/archived|soft-deleted|not found/);

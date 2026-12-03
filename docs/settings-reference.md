@@ -609,6 +609,21 @@ role settings that remain in the main Settings modal:
 | **Planner oversight** | `plannerOversightLevel` (workflow-native; values: `off`, `observe`, `steer`, `autonomous`); `plannerOversightNotificationLevel` (workflow-native; values: `silent`, `errors`, `important`, `all`); `plannerOverseerExecutorStuckAfterMs` (workflow-native; number, default `7200000` = 2h); `plannerOverseerAdvisorEnabled` (boolean, **default false**); `plannerOverseerAdvisorProvider` / `plannerOverseerAdvisorModelId` (session-advisor model; both required when enabled); `plannerHeartbeatPatrolEnabled` (workflow-native; boolean, default `true`, gates idle/no-task heartbeat patrol task creation) |
 | **Workflow-specific model overrides** | Workflow declarations may provide Planner, Executor, Reviewer, and Merger overrides plus their role-specific fallback, thinking, and credential companions. These values affect only tasks selecting that workflow. Project/global role models remain ordinary project/global settings. Thinking values accept `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`; unset inherits. |
 
+### Archiving has no setting, on purpose
+
+Whether a project can archive a card is **not** a settings key. It is a property of the board definition:
+the project has an archive lane if and only if one of the columns in its selected workflow declares the
+`archived` trait, and the lane's id is whatever that column is called. Nothing in project, workflow, or
+global settings turns the capability on or off, and no resolver unions the built-in `archived` id into a
+vocabulary it did not find declared — a board that never declared the role keeps having no archive lane,
+even though the literal still exists in its schema as the historical delete sentinel.
+
+There is equally **no automatic-archival setting**: no policy key archives cards on a timer or on a stall.
+The engine's meta-task stall sweep and its `metaTaskStallAutoCloseMs` / `metaTaskActiveExecutionGraceMs`
+knobs are soft-delete machinery with no archive counterpart, and duplicate intake flags a near-duplicate for
+a Keep/Delete decision rather than archiving anything. An archive happens when a human, an agent tool call,
+or the bulk route asks for one.
+
 ### Workflow-native triage policy settings
 
 <!--

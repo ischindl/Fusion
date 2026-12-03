@@ -4,7 +4,7 @@ import { useState, useCallback, useMemo, Fragment, useEffect, useLayoutEffect, u
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
-import { ArrowUpDown, ArrowUp, ArrowDown, Link, Columns3, EyeOff, Eye, ChevronRight, Zap, Trash2, Pause, Play, ListChecks, Pencil } from "lucide-react";
+import { ArrowUpDown, ArrowUp, ArrowDown, Link, Columns3, EyeOff, Eye, ChevronRight, Zap, Trash2, Pause, Play, ListChecks, Pencil, Archive } from "lucide-react";
 import { DEFAULT_COLUMN, THINKING_LEVELS, getErrorMessage, isColumn, sortTasksForDisplayColumn, type Task, type TaskDetail, type Column, type ColumnId, type MergeResult, type GithubIssueAction, type PrInfo, type ThinkingLevel } from "@fusion/core";
 import { resolveEffectiveAutoMerge } from "../../../core/src/merge/task-merge";
 import { useColumnLabel } from "../i18n/labels";
@@ -243,6 +243,8 @@ interface ListViewProps {
   }) => Promise<Task>;
   onPauseTask?: (id: string) => Promise<Task>;
   onUnpauseTask?: (id: string) => Promise<Task>;
+  onArchiveTask?: (id: string, options?: { removeLineageReferences?: boolean }) => Promise<Task>;
+  onUnarchiveTask?: (id: string) => Promise<Task>;
   onRevertTask?: (id: string, body?: RevertTaskOptions) => Promise<RevertTaskResult>;
   /* FNXC:TaskRevert 2026-09-15-10:00 (FN-416): restore-the-revert replaces the reverted row's Revise entry. */
   onRestoreRevertTask?: (id: string, body?: RestoreTaskRevertOptions) => Promise<RestoreTaskRevertResult>;
@@ -383,6 +385,8 @@ export function ListView({
   onDeleteTask,
   onPauseTask,
   onUnpauseTask,
+  onArchiveTask,
+  onUnarchiveTask,
   onRevertTask,
   onRestoreRevertTask,
   onMergeTask,
@@ -725,7 +729,7 @@ export function ListView({
    * non-complete lane, then the first lane at all.
    */
   const pickFallbackColumnId = useCallback((columns: readonly BoardWorkflowColumn[]): ColumnId | undefined => {
-    const placeable = columns.filter((column) => !column.flags.hiddenFromBoard);
+    const placeable = columns.filter((column) => !column.flags.hiddenFromBoard && !column.flags.archived);
     return placeable.find((column) => column.flags.intake)?.id
       ?? placeable.find((column) => !column.flags.complete)?.id
       ?? placeable[0]?.id
@@ -1450,6 +1454,73 @@ export function ListView({
     );
   }, [addToast, onPauseTask, selectedTaskIds, tasks]);
 
+  /*
+  FNXC:ForkedProductLine 2026-12-02-07:10 (RUFU-564):
+  Bulk archive over the current selection. The actionable set is DONE cards only — the preserved copy
+  says so twice (`listView.archiveSelectedTitle` "...tasks that are in Done", and
+  `listView.bulkArchiveNoTasks` "(only done tasks)"), and Done is where a sweep is actually safe: a
+  card still in an active lane may hold a checkout, a lease, or a running session, and the store
+  refuses those with reason `executing`.
+  Two refusals are reported separately and both matter: no handler wired (the host cannot serve the
+  action at all) and nothing selectable. Silently doing nothing is what made a bulk control read as
+  broken, so each keeps its own copy.
+  */
+  const handleBulkArchive = useCallback(async () => {
+    if (selectedTaskIds.size === 0) return;
+    if (!onArchiveTask) {
+      addToast(t("listView.archiveUnavailable", "Archive action is unavailable"), "error");
+      return;
+    }
+
+    const selectedTasks = Array.from(selectedTaskIds)
+      .map((id) => tasks.find((task) => task.id === id))
+      .filter((task): task is Task => Boolean(task));
+    const actionableTasks = selectedTasks.filter((task) => isCompleteColumnRole(getTaskColumnFlags(task), task.column));
+    const skippedCount = selectedTasks.length - actionableTasks.length;
+
+    if (actionableTasks.length === 0) {
+      addToast(t("listView.bulkArchiveNoTasks", "No selected tasks can be archived (only done tasks)"), "error");
+      return;
+    }
+
+    const confirmed = await confirm({
+      title: t("listView.bulkArchiveTitle", "Archive Selected Tasks"),
+      message: t("listView.bulkArchiveMessage", "Archive {{count}} selected task(s)?", { count: actionableTasks.length }),
+      danger: true,
+    });
+    if (!confirmed) return;
+
+    setIsApplying(true);
+    const archivedIds: string[] = [];
+    const failedIds: string[] = [];
+
+    try {
+      for (const task of actionableTasks) {
+        try {
+          await onArchiveTask(task.id);
+          archivedIds.push(task.id);
+        } catch {
+          failedIds.push(task.id);
+        }
+      }
+    } finally {
+      setIsApplying(false);
+    }
+
+    if (archivedIds.length > 0) {
+      setSelectedTaskIds((previous) => {
+        const next = new Set(previous);
+        for (const id of archivedIds) next.delete(id);
+        return next;
+      });
+    }
+
+    addToast(
+      t("listView.bulkArchiveSummary", "Archived {{archived}} · {{skipped}} skipped · {{failed}} failed", { archived: archivedIds.length, skipped: skippedCount, failed: failedIds.length }),
+      failedIds.length > 0 ? "error" : "success",
+    );
+  }, [addToast, confirm, getTaskColumnFlags, onArchiveTask, selectedTaskIds, tasks]);
+
   const handleBulkUnpause = useCallback(async () => {
     if (selectedTaskIds.size === 0) return;
     if (!onUnpauseTask) {
@@ -1879,6 +1950,24 @@ export function ListView({
         }
       } : undefined,
       onReset: onResetTask ? () => setResetDialogTask(task) : undefined,
+      onArchive: onArchiveTask ? async () => {
+        if (!onArchiveTask) return;
+        try {
+          await onArchiveTask(task.id);
+          addToast(t("tasks.archived", "Archived {{taskId}}", { taskId: task.id }), "success");
+        } catch (error) {
+          addToast(t("tasks.archiveFailed", "Failed to archive {{taskId}}: {{error}}", { taskId: task.id, error: getErrorMessage(error) }), "error");
+        }
+      } : undefined,
+      onUnarchive: onUnarchiveTask ? async () => {
+        if (!onUnarchiveTask) return;
+        try {
+          await onUnarchiveTask(task.id);
+          addToast(t("tasks.unarchived", "Unarchived {{taskId}}", { taskId: task.id }), "success");
+        } catch (error) {
+          addToast(t("tasks.unarchiveFailed", "Failed to unarchive {{taskId}}: {{error}}", { taskId: task.id, error: getErrorMessage(error) }), "error");
+        }
+      } : undefined,
       onTogglePause: (isTaskPaused ? onUnpauseTask : onPauseTask) ? async () => {
         try {
           if (isTaskPaused) {
@@ -2295,6 +2384,11 @@ export function ListView({
         <button className="btn btn-sm" onClick={handleBulkUnpause} disabled={isApplying} title={t("listView.unpauseSelectedTitle", "Unpause selected tasks that are currently paused")}>
           <Play size={14} />
           {t("listView.unpauseSelected", "Unpause selected")}
+        </button>
+        {/* FNXC:ForkedProductLine 2026-12-02-09:30 (RUFU-564): same slot upstream occupies — after Unpause, before the destructive Delete. */}
+        <button className="btn btn-sm" onClick={handleBulkArchive} disabled={isApplying} title={t("listView.archiveSelectedTitle", "Archive selected tasks that are in Done")}>
+          <Archive size={14} />
+          {t("listView.archiveSelected", "Archive selected")}
         </button>
         <button className="btn btn-danger btn-sm" onClick={handleBulkDelete} disabled={isApplying} title={t("listView.deleteSelectedTitle", "Delete selected tasks")}>
           <Trash2 size={14} />

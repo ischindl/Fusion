@@ -19,9 +19,10 @@ The shape of the fix is a PREDICATE over a resolved set, not a wider set:
     is quoted where it lives; nothing here changes it.
   * `resolveTaskCompleteColumns` is reused, never re-derived: it owns the legacy `done` floor and the never-throws
     contract (RUFU-341), so a degraded board answers the floor rather than "nothing is terminal".
-  * `ARCHIVED_SENTINEL_LANES` is UNIONED, never substituted. `archived` is no longer a lane — it is the
-    soft-delete sentinel whose rows still carry the literal — and dropping it re-strands every wait whose holder
-    was deleted (measured 11).
+  * The archived-lane floor is UNIONED, never substituted. RUFU-564 re-adopted the `archived` role and deleted
+    the fork's `ARCHIVED_SENTINEL_LANES` literal, so the floor is `LEGACY_COLUMN_IDS_BY_ROLE.archived` — the id
+    archived and soft-deleted rows still carry — and dropping it re-strands every wait whose holder was deleted
+    or archived (measured 11).
   * An unreadable column is never terminal, and an unresolvable IR makes only the literal `done` terminal, so a
       custom lane name can never become terminal by absence of knowledge (RUFU-882).
 */

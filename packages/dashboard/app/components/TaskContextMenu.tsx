@@ -19,7 +19,7 @@ file imports the ONE canonical role helper instead of spelling `=== "done"` a fo
 module `useTasks.ts` and `Column.tsx` read from — the three surfaces that decide whether a card is
 terminal must not hold three definitions of it.
 */
-import { isCompleteColumnRole } from "../utils/columnRoles";
+import { isArchivedColumnRole, isCompleteColumnRole } from "../utils/columnRoles";
 
 
 /*
@@ -93,6 +93,13 @@ export interface TaskContextMenuColumnFlags {
   /* FNXC:WorkflowResolvedColumns 2026-07-27-15:30 (U10 / R8): surfaced so column-trait consumers
      can tell an implementation lane from a pre-implementation one without naming `in-progress`. */
   countsTowardWip?: boolean;
+  /*
+  FNXC:ForkedProductLine 2026-12-02-06:54 (RUFU-564):
+  The ARCHIVED trait on the menu host's own flag mirror. The server emits every declared trait, so the
+  bit was already on the wire; without it this menu could not tell an archived card from a live one
+  and would keep offering Retry/Reset/Pause on a card the store treats as inert.
+  */
+  archived?: boolean;
 }
 
 export interface TaskContextMenuColumnMetadata {
@@ -192,6 +199,16 @@ export interface BuildTaskActionMenuModelOptions {
   task-detail actions surface intentionally.
   */
   onBypassReview?: () => void;
+  /*
+  FNXC:ForkedProductLine 2026-12-02-06:54 (RUFU-564):
+  Archive and Un-archive, host-gated like every other operation here: a host that cannot reach
+  `POST /tasks/:id/archive` must not render the row rather than render a dead one. The two are
+  mutually exclusive by lane — a card is either in the archived vocabulary or it is not — so at most
+  one of them is ever pushed, and the server remains the authority (it refuses archiving a card that
+  still has live lineage children and answers 409 with the child ids).
+  */
+  onArchive?: () => void;
+  onUnarchive?: () => void;
 }
 
 export function getTaskPrAutomationLabel(t: TFunction<"app">, status?: string): string | undefined {
@@ -261,7 +278,14 @@ reasoning as `isReviewColumn` above — and the same flagged inversion: `column 
 unconditional disjunct ahead of the trait read.
 */
 function isDoneOrReview(column: string, flags?: TaskContextMenuColumnFlags): boolean {
-  return column === "done" || isReviewColumn(column, flags) || flags?.complete === true;
+  /*
+  FNXC:ForkedProductLine 2026-12-02-07:19 (RUFU-564):
+  Upstream's archived arm re-adopted: a lane may carry `complete` AND `archived` (the built-ins carry
+  `archived` alone, a custom board can carry both), and an archived card is not a Done card — Refine
+  asks for MORE WORK on a delivered card, which is a question a filed card cannot answer. Without the
+  arm, a card in such a lane would be offered Refine while every live-work action stayed hidden.
+  */
+  return column === "done" || isReviewColumn(column, flags) || (flags?.complete === true && flags?.archived !== true);
 }
 
 /*
@@ -270,6 +294,16 @@ Same rule as `isReviewColumn` above: reached when no resolved flags arrive, wher
 "mutable" for a Done card would offer live-work actions on a terminal row.
 */
 function isMutableLiveColumn(column: string, flags?: TaskContextMenuColumnFlags): boolean {
+  /*
+  FNXC:ForkedProductLine 2026-12-02-06:54 (RUFU-564):
+  An ARCHIVED lane is not a mutable live column. Its cards are retained history: hidden from every
+  live read, holding no checkout, and never reached by a lane move. Before the archived lane existed
+  on this line the predicate only had to distinguish `complete`; now a card can sit in a lane that is
+  terminal-but-not-complete, and without this arm Retry, Reset, Pause and the delivery lock would all
+  be offered there. Fixed at this ONE predicate rather than per item, because every live-work item
+  already routes through it — the same reason the terminal arm lives here.
+  */
+  if (isArchivedColumnRole(flags, column)) return false;
   if (flags) return flags.complete !== true;
   return column !== "done";
 }
@@ -398,7 +432,14 @@ export function buildTaskActionMenuModel(options: BuildTaskActionMenuModelOption
     `pnpm test` or `pnpm verify:fast`. This conversion adds no new property and resolves nothing
     synchronously, which is what keeps both at zero here.
     */
-    const isTerminal = isCompleteColumnRole(currentColumnFlags, task.column);
+    /*
+    FNXC:ForkedProductLine 2026-12-02-07:19 (RUFU-564):
+    The archived lane is inert about the delivery lock too. `isCompleteColumnRole` alone does not cover
+    it — the built-in archived lane carries the `archived` trait and NOT `complete`, so the lock would
+    otherwise be the one live-work affordance left on an archived card. The lock answers "may this card
+    be delivered without asking me first", and a filed card has no delivery left to approve.
+    */
+    const isTerminal = isCompleteColumnRole(currentColumnFlags, task.column) || isArchivedColumnRole(currentColumnFlags, task.column);
     if (!deliveryStarted && !isTerminal) {
       const locked = task.humanMergeApproval?.enabled === true;
       actions.push({
@@ -593,6 +634,38 @@ export function buildTaskActionMenuModel(options: BuildTaskActionMenuModelOption
 
   if (isMutableLiveColumn(task.column, currentColumnFlags) && task.paused && task.pausedByAgentId) {
     actions.push({ id: "paused-by-agent", label: t("taskDetail.pause.pausedByAgent", "Paused by agent"), tone: "note", disabled: true });
+  }
+
+  /*
+  FNXC:ForkedProductLine 2026-12-02-06:54 (RUFU-564):
+  The archived lane's ONE live affordance. An archived card offers nothing else that mutates work
+  (`isMutableLiveColumn` answers false for the lane), so Un-archive is the door back: the server
+  resolves the destination from the card's own history and never lands it in a hard-coded lane.
+  */
+  if (isArchivedColumnRole(currentColumnFlags, task.column) && options.onUnarchive) {
+    actions.push({
+      id: "unarchive",
+      label: t("tasks.unarchive", "Unarchive"),
+      testId: "task-action-unarchive",
+      onSelect: options.onUnarchive,
+    });
+  }
+
+  /*
+  FNXC:ForkedProductLine 2026-12-02-07:19 (RUFU-564):
+  Archive is the door a DELIVERED card walks through, which is upstream's gate and the store's own
+  truth: `archiveTaskBackendImpl` runs a live-execution guard that refuses an archive racing a held
+  session or checkout, so an offer on a WIP card would mostly be a refusal. It sits ABOVE the
+  destructive group because it is a reversible retention, not a deletion: the card keeps its row, its
+  logs, and its artifacts, and Un-archive brings it back.
+  */
+  if (options.onArchive && isCompleteColumnRole(currentColumnFlags, task.column) && !isArchivedColumnRole(currentColumnFlags, task.column)) {
+    actions.push({
+      id: "archive",
+      label: t("tasks.archive", "Archive"),
+      testId: "task-action-archive",
+      onSelect: options.onArchive,
+    });
   }
 
   destructiveActions.push({

@@ -462,7 +462,14 @@ export interface EvaluationEvidenceRef {
 
 export interface DeterministicSignals {
   taskId: string;
-  column: "done";
+  /*
+  FNXC:ForkedProductLine 2026-11-22-02:40 (RUFU-564):
+  The union is the field's upstream shape and the collector's archived arm needs it. Narrowing this to
+  `"done"` is what made the removal look structural: the eval record is a two-value field, so a card archived
+  on a renamed lane could only ever be filed as completed work — a mislabelled row in a corpus every later
+  comparison reads.
+  */
+  column: "done" | "archived";
   executionStartedAt?: string;
   executionCompletedAt?: string;
   timedExecutionMs?: number;

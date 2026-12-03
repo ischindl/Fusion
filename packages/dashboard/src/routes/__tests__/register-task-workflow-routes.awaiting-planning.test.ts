@@ -201,14 +201,16 @@ describe("GET /tasks awaitingPlanning enrichment", () => {
   */
   it("enriches a card in a RENAMED hold lane, not only one literally named todo", async () => {
     const task = makeTask({ id: "FN-RENAMED", column: "backlog" as Task["column"], steps: [] });
+    const sibling = makeTask({ id: "FN-RENAMED-2", column: "backlog" as Task["column"], steps: [] });
     await seedTaskDir("FN-RENAMED", REAL_SPEC);
+    await seedTaskDir("FN-RENAMED-2", REAL_SPEC);
 
     const store = {
       getRootDir: vi.fn(() => process.cwd()),
       getProjectScopedPluginMcpServers: vi.fn(async () => []),
       getTaskDir: vi.fn((id: string) => join(tasksRoot, id)),
       getSettingsFast: vi.fn(async () => ({})),
-      listTasks: vi.fn(async () => [task]),
+      listTasks: vi.fn(async () => [task, sibling]),
       listWorkflowDefinitions: vi.fn(async () => [{
         ir: {
           version: "v2", id: "wf-renamed", name: "renamed", nodes: [], edges: [],
@@ -224,9 +226,21 @@ describe("GET /tasks awaitingPlanning enrichment", () => {
 
     expect(res.status).toBe(200);
     const rows = res.body as Array<Record<string, unknown>>;
+    expect(rows).toHaveLength(2);
     expect(rows[0]!.awaitingPlanning).toBe(false);
-    // Flat cost, not per-row: the lane vocabulary is resolved once for the whole board load.
-    expect((store as unknown as { listWorkflowDefinitions: { mock: { calls: unknown[] } } }).listWorkflowDefinitions.mock.calls).toHaveLength(1);
+    expect(rows[1]!.awaitingPlanning).toBe(false);
+    /*
+    FNXC:ForkedProductLine 2026-12-02-16:41 (RUFU-564):
+    Flat cost, not per-row — and the flat number is TWO now that two owners read the same board
+    vocabulary once per response: the awaitingPlanning enrichment resolves the HOLD lane, and the
+    lifecycle stamp resolves the ARCHIVED lane (`resolveArchivedLanes`, resolved once in the /tasks
+    handler so the per-row stamp stays synchronous). Each owner reads `listWorkflowDefinitions` exactly
+    once, so a two-row board and a two-hundred-row board cost the same two reads — that is what this
+    assertion guards, and two rows here is what distinguishes it from a per-row read. Before RUFU-564
+    re-adopted the archived lane the true count was one; recording 1 again would mean deleting a
+    resolution, not restoring an old truth.
+    */
+    expect((store as unknown as { listWorkflowDefinitions: { mock: { calls: unknown[] } } }).listWorkflowDefinitions.mock.calls).toHaveLength(2);
   });
 
   it("still returns the board when the enrichment cannot resolve task directories", async () => {

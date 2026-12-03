@@ -890,6 +890,133 @@ pgTest("MissionStore (PostgreSQL backend mode)", () => {
     expect(await m.getFeature(feature.id)).toEqual(reconciled);
   });
 
+  /*
+  FNXC:ForkedProductLine 2026-12-02-09:29 (RUFU-564): THE POSITIVE ARCHIVED ARM.
+  A card that was delivered and then filed away is delivery evidence. The refusal side of this pair is
+  pinned above (a soft delete with no retained snapshot answers TASK_ARCHIVE_INVALID); nothing on this
+  line credited the accepted side, because the classifier's archived test was the bare `"archived"` id
+  with no resolver arm — so on a board that renamed its archive lane the card fell through to
+  `nonterminal` and mission shipped-delivery repair answered "not finished" for work it had every reason
+  to credit.
+
+  The card is built through the real archive path (tombstone + retained cold snapshot, the pair the
+  classifier requires) and then filed where THIS board's lane actually is, because the archive move
+  itself follows the task's own workflow. A forged column alone would prove nothing about the snapshot.
+
+  DIFFERENTIAL: rename the lane to `vaulted`, which collides with no legacy id. Without the resolver arm
+  this fails with TASK_NOT_TERMINAL naming `vaulted` — the message already knew the column the check
+  could not see.
+
+  The second claim is the durability half: crediting the delivery must not resurrect the card or write a
+  backlink into an archived row, so the row is re-read and required to still be a tombstone in the
+  archive lane.
+  */
+  it("credits a card filed in a renamed archive lane as delivery evidence", async () => {
+    const m = missions();
+    const store = h.store();
+    await store.createWorkflowDefinition({
+      name: "Renamed archive lane",
+      ir: {
+        version: "v2",
+        name: "Renamed archive lane",
+        columns: [
+          { id: "todo", name: "Todo", traits: [{ trait: "intake" }, { trait: "hold" }] },
+          { id: "done", name: "Done", traits: [{ trait: "complete" }] },
+          { id: "vaulted", name: "Vaulted", traits: [{ trait: "archived" }] },
+        ],
+        nodes: [
+          { id: "start", kind: "start", column: "todo" },
+          { id: "end", kind: "end", column: "done" },
+        ],
+        edges: [{ from: "start", to: "end", condition: "success" }],
+      } as never,
+    });
+    const mission = await m.createMission({ title: "Filed delivery" });
+    const milestone = await m.addMilestone(mission.id, { title: "MS" });
+    const slice = await m.addSlice(milestone.id, { title: "SL" });
+    const feature = await m.addFeature(slice.id, { title: "Filed" });
+    const task = await store.createTask({ description: "delivered, then filed away", column: "done" });
+    await store.archiveTask(task.id);
+    await h.layer().db.update(schema.project.tasks).set({ column: "vaulted" })
+      .where(eq(schema.project.tasks.id, task.id));
+
+    const reconciled = await m.reconcileFeatureDoneWithTerminalTask(feature.id, task.id);
+
+    expect(reconciled).toMatchObject({ taskId: task.id, status: "done" });
+    const [row] = await h.layer().db
+      .select({ column: schema.project.tasks.column, deletedAt: schema.project.tasks.deletedAt, missionId: schema.project.tasks.missionId })
+      .from(schema.project.tasks)
+      .where(eq(schema.project.tasks.id, task.id));
+    expect(row).toMatchObject({ column: "vaulted", missionId: null });
+    expect(row.deletedAt).not.toBeNull();
+  });
+
+  /*
+  FNXC:ForkedProductLine 2026-12-02-14:35 (RUFU-564): THE DELETION HALF OF THE SAME CLAIM.
+  `deleteFeature` refuses to drop a feature that is still linked to LIVE work unless `force` is passed.
+  Its live test is `getLiveTaskById(...) && !historicalSentinelLanesFor(taskId).has(column)`, and that lane
+  set used to be the built-in `{ archived }` alone, so a card filed into a RENAMED archive lane read as live:
+  an operator cleaning up a shipped slice had to pass `force` for a feature whose task was already gone from
+  the board, and `force` also clears the mission linkage on the task — an action its guard says is
+  unnecessary there.
+
+  All three arms run on ONE board so the only variable is where the linked card sits: archived-without-
+  force succeeds (the fixed arm), a live link without force still refuses with the same sentence, and a
+  live link with force still detaches. Reverting the resolver to the literal set fails only the first.
+  */
+  it("deletes a feature whose linked card sits in a renamed archive lane without needing force", async () => {
+    const m = missions();
+    const store = h.store();
+    await store.createWorkflowDefinition({
+      name: "Renamed archive lane (feature deletion)",
+      ir: {
+        version: "v2",
+        name: "Renamed archive lane (feature deletion)",
+        columns: [
+          { id: "todo", name: "Todo", traits: [{ trait: "intake" }, { trait: "hold" }] },
+          { id: "done", name: "Done", traits: [{ trait: "complete" }] },
+          { id: "vaulted", name: "Vaulted", traits: [{ trait: "archived" }] },
+        ],
+        nodes: [
+          { id: "start", kind: "start", column: "todo" },
+          { id: "end", kind: "end", column: "done" },
+        ],
+        edges: [{ from: "start", to: "end", condition: "success" }],
+      } as never,
+    });
+    const mission = await m.createMission({ title: "Filed cleanup" });
+    const milestone = await m.addMilestone(mission.id, { title: "MS" });
+    const slice = await m.addSlice(milestone.id, { title: "SL" });
+    const [filed, liveLink] = await Promise.all([
+      m.addFeature(slice.id, { title: "Filed away" }),
+      m.addFeature(slice.id, { title: "Still linked" }),
+    ]);
+    const filedTask = await store.createTask({ description: "shipped then filed", column: "todo" });
+    await m.linkFeatureToTask(filed.id, filedTask.id);
+    /*
+    MOVED into the renamed archive lane, NOT archived through `archiveTask`: that path writes the tombstone,
+    and `getLiveTaskById` answers null for a tombstone, which decides `deleteFeature`'s question one step
+    earlier and leaves the lane comparison untested. A live row parked in the board's archived-role lane is
+    the shape that discriminates, and it is a real state — `archived-document-lanes.pg.test.ts` documents it
+    as what a renamed board actually produces.
+    */
+    await h.layer().db.update(schema.project.tasks).set({ column: "vaulted" })
+      .where(eq(schema.project.tasks.id, filedTask.id));
+    const liveTask = await store.createTask({ description: "still on the board", column: "todo" });
+    await m.linkFeatureToTask(liveLink.id, liveTask.id);
+
+    // The fixed arm: an archived linked card is not live work, so plain delete is allowed.
+    await m.deleteFeature(filed.id);
+    expect(await m.getFeature(filed.id)).toBeUndefined();
+
+    // The guard still guards: a live linked card refuses without force, and detaches with it.
+    await expect(m.deleteFeature(liveLink.id)).rejects.toThrow(/pass force to delete anyway/);
+    expect(await m.getFeature(liveLink.id)).toBeDefined();
+    await m.deleteFeature(liveLink.id, true);
+    expect(await m.getFeature(liveLink.id)).toBeUndefined();
+    expect((await store.getTask(liveTask.id))?.missionId).toBeUndefined();
+  });
+
   it("rejects missing, nonterminal, invalid-deleted, feature mismatch, and duplicate task links without mutation", async () => {
     const m = missions();
     const mission = await m.createMission({ title: "Guarded repair" });
@@ -908,10 +1035,16 @@ pgTest("MissionStore (PostgreSQL backend mode)", () => {
 
     await expect(m.reconcileFeatureDoneWithTerminalTask(feature.id, "FN-MISSING")).rejects.toMatchObject({ code: "TASK_NOT_FOUND" });
     await expect(m.reconcileFeatureDoneWithTerminalTask(feature.id, nonterminal.id)).rejects.toMatchObject({ code: "TASK_NOT_TERMINAL" });
-    /* FNXC:MergeRebuild0919 2026-09-20-00:40: canonical split TASK_DELIVERY_DELETED vs TASK_ARCHIVE_INVALID
-   for archive-provenance of a deleted delivery task. This line retired the archiving lane (FN-9187), so a
-   deleted task uniformly cannot prove delivery — the merged line rejects with TASK_DELIVERY_DELETED. */
-    await expect(m.reconcileFeatureDoneWithTerminalTask(feature.id, invalidDeleted.id)).rejects.toMatchObject({ code: "TASK_DELIVERY_DELETED" });
+    /* FNXC:MergeRebuild0919 2026-09-20-00:40, premise and code corrected by RUFU-564 2026-12-02-09:29:
+   The original note here claimed this line could not make canonical's TASK_DELIVERY_DELETED /
+   TASK_ARCHIVE_INVALID split because "the archiving lane is retired (FN-9187)" — a misreading of upstream's
+   archive HARDENING as an upstream removal. The role is re-adopted and the predicate now resolves the
+   archive lanes, so the split ships and this assertion moves with it: `invalidDeleted` is a plain soft delete
+   with NO retained `archived_tasks` snapshot, so it is still not delivery proof — it simply answers under
+   upstream's code, which names the whole class (deleted, or archived without the tombstone+snapshot pair).
+   The positive arm — a tombstone that DOES carry a retained snapshot — is the `archived` evidence kind: it is
+   accepted as delivery proof while the live-row linkage stays untouched. */
+    await expect(m.reconcileFeatureDoneWithTerminalTask(feature.id, invalidDeleted.id)).rejects.toMatchObject({ code: "TASK_ARCHIVE_INVALID" });
     await expect(m.reconcileFeatureDoneWithTerminalTask(feature.id, linkedTask.id)).rejects.toMatchObject({ code: "TASK_FEATURE_CONFLICT" });
 
     const canonicalTask = await h.store().createTask({ description: "canonical", column: "done" });

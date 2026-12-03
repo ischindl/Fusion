@@ -83,7 +83,7 @@ import {deriveTaskStallReason, type TaskStallReason, type TaskStallReasonContext
 // FNXC:TaskLookup404 2026-07-26-11:20: typed miss signal so API boundaries can
 // answer 404 instead of 500 (see TaskNotFoundError in task-store/errors.ts).
 import {TaskNotFoundError} from "../task-store/errors.js";
-import { ARCHIVED_SENTINEL_LANES, resolveProjectColumnsForRoles } from "../project-lane-vocabulary.js";
+import { resolveArchivedLanes, resolveProjectColumnsForRoles } from "../project-lane-vocabulary.js";
 import { taskProjectScope } from "../postgres/data-layer.js";
 import { taskAttentionPageKey, taskQueuePageKey, type TaskAttentionPageKey, type TaskQueuePageKey } from "./task-queue-order-ops.js";
 import { ATTENTION_TIER_IDLE, type AttentionTier } from "../tasks/task-attention.js";
@@ -591,11 +591,29 @@ export async function getTaskImpl(store: TaskStore, id: string, options?: { acti
       });
       if (!pgRow) {
         /*
+        FNXC:PostgresArchiveReads 2026-07-14-17:09 (re-adopted by RUFU-564):
+        Archive is cold storage, not deletion from the public read model. Task detail falls back to the
+        project-scoped archive snapshot so an archived card stays inspectable after its live row is gone.
+        This line had dropped the arm and let the 404 below answer for a cold card, which is what made an
+        archived card unreadable through the detail route while `includeArchived` list and search still
+        composed it — the pair disagreed about the same card.
+
         FNXC:TaskLookup404 2026-07-26-11:20:
-        Missing and soft-deleted tasks are absent from the live task-detail model. Historical snapshots
-        remain internal migration/forensic records and cannot resurrect a deleted card through getTask.
+        Backend/Postgres miss with no archive snapshot either. Throw the typed TaskNotFoundError (message
+        kept byte-identical to the legacy `Task ${id} not found` string) so route catches can map it to 404.
+        Nothing on this path sets an errno `code`, so the routes' legacy ENOENT check never fired and every
+        unknown task id 500'd. Historical snapshots that belong to no archive table row stay internal
+        migration/forensic records and cannot resurrect a deleted card through getTask.
         */
-        throw new TaskNotFoundError(id);
+        const archived = await getArchivedTask(layer.db, id, layer.projectId);
+        if (!archived) {
+          throw new TaskNotFoundError(id);
+        }
+        const archivedTask = store.archiveEntryToTask(archived, false);
+        return {
+          ...archivedTask,
+          prompt: archived.prompt ?? store.generatePromptFromArchiveEntry(archived),
+        };
       }
       const task = store.rowToTask(store.pgRowToTaskRow(pgRow));
       /*
@@ -1430,12 +1448,26 @@ export async function listTasksImpl(store: TaskStore, options?: ListTasksOptions
     const paginationOffset = Math.max(0, options?.offset ?? 0);
     const paginationLimit = options?.limit !== undefined ? Math.max(0, options.limit) : undefined;
     /*
-    FNXC:TaskArchiveRemoval 2026-09-04-18:25 DELIBERATE-LITERAL:
+    FNXC:ForkedProductLine 2026-11-21-21:21 (RUFU-564):
     Explicit migration/forensic reads compose live rows with cold snapshots before global pagination.
-    A column filter admits cold storage only when it names the historical sentinel; no workflow
-    archive role participates.
+    A column filter admits cold storage only when it names a lane the project actually declares for the
+    `archived` trait, so d3204c1eeb's fixed sentinel is replaced by the resolved answer. Its companion
+    claim ("no workflow archive role participates") was false on the upstream vocabulary and is deleted
+    with it; the legacy id stays the fallback arm inside `resolveArchivedLanes`, so an unreadable
+    vocabulary still answers for migration-era rows.
     */
-    const historicalSentinels = ARCHIVED_SENTINEL_LANES;
+    const historicalSentinels = await resolveArchivedLanes(store);
+    /*
+    FNXC:RestoreArchiving 2026-12-02-14:07 (RUFU-564):
+    The lane set an un-scoped board read must hide, or `undefined` when this read is already column-scoped
+    (an explicit `column`/`columns`/`excludeColumns` selection decides its own scope) or when the caller
+    asked for archived rows. An empty or unresolved vocabulary also yields `undefined`, and the literal
+    fallback at `excludeColumn` answers — the same degraded arm `LEGACY_ARCHIVE_LANES` documents.
+    */
+    const implicitArchiveExclusion = !columnFilter && !options?.columns && !options?.excludeColumns && !includeArchived;
+    const resolvedArchiveExclusion = implicitArchiveExclusion && historicalSentinels && historicalSentinels.size > 0
+      ? historicalSentinels
+      : undefined;
     const columnFilterIsHistorical = columnFilter !== undefined
       && (historicalSentinels && historicalSentinels.size > 0 ? historicalSentinels : LEGACY_ARCHIVE_LANES).has(columnFilter);
     const includeColdStorage = includeArchived && (!columnFilter || columnFilterIsHistorical);
@@ -1505,7 +1537,25 @@ export async function listTasksImpl(store: TaskStore, options?: ListTasksOptions
       includeDeleted: options?.includeDeleted,
       column: columnFilter ?? undefined,
       columns: options?.columns,
-      excludeColumn: !columnFilter && !options?.columns && !options?.excludeColumns && !includeArchived ? "archived" : undefined,
+      /*
+      FNXC:RestoreArchiving 2026-12-02-14:07 (RUFU-564): THE IMPLICIT ARCHIVE EXCLUSION RESOLVES TOO.
+      This was the last literal on the biggest read surface in the product. A board read with no column
+      scope excluded the `archived` column by name, so on the built-in vocabulary a card sitting in the
+      archive lane stayed off the live list — while on a board that renamed that lane the same card was
+      returned as live work, and `deriveTaskLifecycle` (which resolves) called it archived on the same
+      pass. The same read already resolved this vocabulary above (`historicalSentinels`), so this costs no
+      extra workflow read; an unresolved or empty vocabulary keeps the literal, the documented degraded arm.
+
+      FNXC:RestoreArchiving 2026-12-02-14:40 (RUFU-564): the resolved set travels on the IMPLICIT channel.
+      Handing it to `excludeColumns` made an implicit exclusion look EXPLICIT, and the explicit channel is
+      authoritative and unconditional by RUFU-583's contract — so `?includeDeleted=1` lost its tombstones
+      again (4 failures in `task-list-lifecycle-projection.pg.test.ts` + `list-tasks-derive-optout.pg.test.ts`,
+      each a forensic read that no longer saw the row it was asked for). `implicitExcludeColumns` carries the
+      same lanes with the `OR deleted_at IS NOT NULL` relaxation; `excludeColumns` stays exactly what the
+      caller named, so an explicit lane list still wins.
+      */
+      excludeColumn: implicitArchiveExclusion && !resolvedArchiveExclusion ? "archived" : undefined,
+      implicitExcludeColumns: resolvedArchiveExclusion ? [...resolvedArchiveExclusion] : undefined,
       excludeColumns: options?.excludeColumns,
       sort: options?.sort,
       afterCreatedAt: options?.afterCreatedAt,
@@ -2093,14 +2143,22 @@ export async function listCurrentTasksPageImpl(store: TaskStore, options: { limi
     const searchProjection = searchBoardFeed
       ? resolveBoardFeedProjection(TASK_SLIM_PROJECTION, { includeTokenUsage: await resolveBoardFeedCostVisibility(store) })
       : { ...TASK_SLIM_PROJECTION };
+    /*
+    FNXC:ForkedProductLine 2026-11-21-21:21 (RUFU-564):
+    Resolved ONCE here and threaded into both search paths, exactly as upstream's call site did.
+    `resolveArchivedLanes` returns undefined on an unreadable workflow list and `liveSearchPredicate`
+    then falls back to the legacy id, so one failed vocabulary read costs neither the page nor the
+    exclusion — but two resolutions would pay two reads for one answer and could disagree mid-page.
+    */
+    const searchArchivedLanes = await resolveArchivedLanes(store);
     const searchPredicate = and(
       membershipPredicate,
-      liveSearchPredicate(false, layer.projectId, ARCHIVED_SENTINEL_LANES),
+      liveSearchPredicate(false, layer.projectId, searchArchivedLanes),
       buildTaskSearchPageCursorPredicate(cursor),
     );
     const totalPredicate = and(
       membershipPredicate,
-      liveSearchPredicate(false, layer.projectId, ARCHIVED_SENTINEL_LANES),
+      liveSearchPredicate(false, layer.projectId, searchArchivedLanes),
     );
     const [countRows, pageRows] = await Promise.all([
       layer.db.select({ count: sql<number>`count(*)::int` }).from(schema.project.tasks).where(totalPredicate),
@@ -2473,12 +2531,14 @@ export async function listTasksModifiedSinceImpl(store: TaskStore, since: string
     ];
     if (!includeArchived) {
       /*
-      FNXC:TaskArchiveRemoval 2026-09-04-18:25 DELIBERATE-LITERAL:
+      FNXC:ForkedProductLine 2026-11-21-21:21 (RUFU-564):
       This filter backs the SSE watcher and modified-since polling, so it must never publish the
-      historical `archived` sentinel into the dashboard's live task list. Archive is no longer a
-      workflow role; the fixed sentinel exclusion is migration compatibility, not trait resolution.
+      archive lane into the dashboard's live task list while the caller asked for live rows only.
+      d3204c1eeb replaced trait resolution with a fixed sentinel and asserted archive "is no longer a
+      workflow role"; on the upstream vocabulary that assertion is false, so the exclusion resolves from
+      the `archived` trait again and keeps its legacy-id fallback.
       */
-      const historicalSentinels = ARCHIVED_SENTINEL_LANES;
+      const historicalSentinels = await resolveArchivedLanes(store);
       if (historicalSentinels && historicalSentinels.size > 0) {
         conditions.push(notInArray(schema.project.tasks.column, [...historicalSentinels]));
       } else {
@@ -2905,11 +2965,12 @@ export async function searchTasksImpl(store: TaskStore, query: string, options?:
     const sourceLimit = includeArchived ? mergedPrefixLimit : limit;
     const sourceOffset = includeArchived ? 0 : offset;
     /*
-    FNXC:WorkflowResolvedColumns 2026-07-31-23:59:
-    Live search excludes the stable historical sentinel and soft-deleted rows. Internal forensic
-    reads may explicitly compose cold snapshots, but no workflow archive role participates.
+    FNXC:WorkflowResolvedColumns 2026-07-31-23:59 / RUFU-564 2026-11-21-21:21:
+    Live search excludes the project's `archived` lanes and soft-deleted rows. Internal forensic reads
+    may explicitly compose cold snapshots. d3204c1eeb had this read a fixed sentinel; the resolved set is
+    what upstream's own call site used.
     */
-    const searchHistoricalSentinels = ARCHIVED_SENTINEL_LANES;
+    const searchHistoricalSentinels = await resolveArchivedLanes(store);
     let pgRows = await searchTasksTsvector(layer.db, trimmedQuery, {
       limit: sourceLimit,
       offset: sourceOffset,

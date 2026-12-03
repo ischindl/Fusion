@@ -26,7 +26,16 @@ function makeFakeStore() {
     plugin-task-store-gate.ts classifies neither archiveAllDone nor cleanupArchivedTasks
     (and `cleanupArchivedTasks` has no implementation on this line), so the entries were
     inert scaffolding. Dropped with HEAD rather than kept as dead mock surface.
+
+    FNXC:ForkedProductLine 2026-11-22-01:55 (RUFU-564): that note is now false on both counts, and it was
+    the reason two cases sat red. `PLUGIN_DESTRUCTIVE_TASK_STORE_METHODS` DOES name both methods — the loop
+    below iterates it, so each one needs a spy to assert "the gate refused before the store was touched" —
+    and both have real implementations again now that the archive subsystem is re-adopted. Restored, and the
+    assertion is live evidence rather than scaffolding: bulk archive and the hard-removal sweep are exactly
+    the operations a plugin must not reach without `permissions.destructiveTaskOps`.
     */
+    archiveAllDone: vi.fn().mockResolvedValue({ archived: [], skipped: [] }),
+    cleanupArchivedTasks: vi.fn().mockResolvedValue([]),
     getDatabase: vi.fn().mockReturnValue({ raw: "sync-db" }),
     getAsyncLayer: vi.fn().mockReturnValue({ raw: "async-layer" }),
     getTask: vi.fn().mockResolvedValue({ id: "FN-1", column: "todo" }),

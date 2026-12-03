@@ -10,6 +10,7 @@ import type { Task, Column, ColumnId, TaskCreateInput, MergeResult, GithubIssueA
 import { PLANNER_AGENT_ROLE, normalizeColumnId } from "@fusion/core";
 import * as api from "../api";
 import type { TaskResetOptions } from "../api/tasks/tasks-lifecycle";
+import type { ArchiveTaskOptions } from "../api/tasks/tasks.js";
 import { subscribeSse } from "../sse-bus";
 import { clearCache, readCache, readCacheSavedAt, SWR_CACHE_KEYS, SWR_TASKS_MAX_AGE_MS, writeCache } from "../utils/swrCache";
 import { pushTrace } from "../utils/dashboardTraceBuffer";
@@ -942,6 +943,14 @@ export function useTasks(options?: UseTasksOptions) {
     projectChangeRefreshPendingRef.current = true;
   }
 
+  /*
+  FNXC:ArchivePagination 2026-12-02-06:38 (RUFU-564):
+  The archived lane's page loader is declared below `refreshTasks`, so the board refresh reaches it
+  through this ref (the same shape as `refreshTasksRef` above) instead of a dependency-array entry
+  that would read the binding before it is initialized.
+  */
+  const loadArchivedPageRef = useRef<(offset: number) => Promise<void>>(null!);
+
   const VISIBILITY_REFRESH_DEBOUNCE_MS = 1000;
 
   const refreshTasks = useCallback(async (options?: { clearOnError?: boolean; searchQueryOverride?: string; resetCompletedPages?: boolean }) => {
@@ -962,6 +971,11 @@ export function useTasks(options?: UseTasksOptions) {
     const requestProjectId = projectId; // Capture the projectId for this request
     const query = options?.searchQueryOverride ?? searchQueryRef.current;
     try {
+      /*
+      FNXC:ArchivePagination 2026-12-02-06:38 (RUFU-564): the Archived lane rides the same refresh
+      beat as the live lanes but stays a separate collection and a separate failure domain — an
+      archive read that errors leaves the live board exactly as it was.
+      */
       const [currentPageOrSearch, completedPage] = await Promise.all([
         api.fetchTaskPage(requestProjectId, { limit: 100, query: query || undefined, signal: refreshController.signal }),
         query ? Promise.resolve(undefined) : api.fetchCompletedTasks(requestProjectId, 50, undefined, { signal: refreshController.signal }),
@@ -2413,12 +2427,102 @@ export function useTasks(options?: UseTasksOptions) {
     await loadMoreCompletedTasks();
   }, [completedPaginationError, loadMoreCompletedTasks, refreshTasks]);
 
+  /*
+  FNXC:ArchivePagination 2026-07-08-00:00 (upstream FN-7659) / re-adopted 2026-12-02-06:36 (RUFU-564):
+  The Archived lane's own page state. The live board feed excludes the lane (every live read filters
+  the resolved archived vocabulary), so the lane cannot be derived from `tasks`: it is fetched from
+  `GET /tasks/archived`, newest-first, one page at a time. It deliberately does NOT join `tasks` —
+  archived rows must not reach board counts, search results, or attention ranking — so Board renders
+  this collection into the archived lane alone.
+
+  A failed archived page is not a board failure: the fetch is fired off from the board refresh and
+  swallows its own error, because an archive read that fails must not blank the live lanes.
+  */
+  const ARCHIVED_PAGE_SIZE = 50;
+  const [archivedTasks, setArchivedTasks] = useState<Task[]>([]);
+  const [archivedTotal, setArchivedTotal] = useState(0);
+  const [archivedHasMore, setArchivedHasMore] = useState(false);
+  const [archivedLoadingMore, setArchivedLoadingMore] = useState(false);
+  const archivedOffsetRef = useRef(0);
+  const archivedGenerationRef = useRef(0);
+
+  /*
+  FNXC:ArchivePagination 2026-12-02-09:10 (RUFU-564):
+  `offset` defaults to 0 so the exported callable satisfies the zero-argument "fetch the first page"
+  contract every host declares (`MainContentProps.loadArchivedPage`, `Board`'s `onLoadArchived`), while
+  the in-file callers that page forward still pass an explicit offset. A separate 1-arg binding would
+  force every host to wrap it in `() => fn(0)` and would let a caller accidentally page to an offset it
+  never chose.
+  */
+  const loadArchivedPage = useCallback(async (offset = 0): Promise<void> => {
+    const generation = ++archivedGenerationRef.current;
+    const requestProjectId = projectId;
+    if (offset > 0) setArchivedLoadingMore(true);
+    try {
+      const page = await api.fetchArchivedTasks(requestProjectId, ARCHIVED_PAGE_SIZE, offset);
+      if (archivedGenerationRef.current !== generation || (projectId ?? null) !== (requestProjectId ?? null)) return;
+      const normalized = page.tasks.map(normalizeNonBoardTask);
+      setArchivedTasks((previous) => {
+        if (offset === 0) return normalized;
+        const byId = new Map(previous.map((task) => [task.id, task]));
+        for (const task of normalized) byId.set(task.id, task);
+        return [...byId.values()];
+      });
+      archivedOffsetRef.current = offset + normalized.length;
+      setArchivedTotal(page.total);
+      setArchivedHasMore(page.hasMore);
+    } catch {
+      if (archivedGenerationRef.current !== generation) return;
+      if (offset === 0) {
+        setArchivedTasks([]);
+        setArchivedTotal(0);
+        setArchivedHasMore(false);
+      }
+    } finally {
+      if (archivedGenerationRef.current === generation) setArchivedLoadingMore(false);
+    }
+  }, [projectId]);
+
+  loadArchivedPageRef.current = loadArchivedPage;
+
+  const loadMoreArchived = useCallback(async () => {
+    if (archivedLoadingMore || !archivedHasMore) return;
+    await loadArchivedPage(archivedOffsetRef.current);
+  }, [archivedHasMore, archivedLoadingMore, loadArchivedPage]);
+
+  /*
+  FNXC:ForkedProductLine 2026-12-02-06:36 (RUFU-564): per-card archive / un-archive, re-adopted.
+  Neither mutation is a board move: the server refuses a move into or out of an archived lane
+  (`WorkflowPolicyError`) and the transition happens solely by changing the archivedAt stamp, so the
+  client must NOT call moveTask. The mutated row is normalized through `normalizeNonBoardTask` like
+  every other lifecycle op, so a card entering or leaving the archived vocabulary cannot be written
+  back into a live lane by a stale response body.
+  */
+  const archiveTask = useCallback(async (id: string, options?: ArchiveTaskOptions) => {
+    const archived = normalizeNonBoardTask(await api.archiveTask(id, projectId, options));
+    setTasks((previous) => previous.map((task) => (task.id === id ? archived : task)));
+    await refreshTasks();
+    void loadArchivedPage(0);
+    return archived;
+  }, [projectId, refreshTasks, loadArchivedPage]);
+
+  const unarchiveTask = useCallback(async (id: string) => {
+    const restored = normalizeNonBoardTask(await api.unarchiveTask(id, projectId));
+    setTasks((previous) => previous.map((task) => (task.id === id ? restored : task)));
+    await refreshTasks();
+    void loadArchivedPage(0);
+    return restored;
+  }, [projectId, refreshTasks, loadArchivedPage]);
+
+
   return {
     tasks, isStale, isBoardRefreshInFlight, lastRefreshErrorAt, createTask, moveTask, boostTask, pauseTask, unpauseTask, deleteTask, mergeTask, retryTask, bypassReview, resumeWorkflowStep, resetTask, duplicateTask, updateTask, revertTask, restoreTaskRevert,
     loadMoreCurrentTasks, retryCurrentTasksPagination, currentTasksTotal, currentTasksHasMore, currentTasksLoadingMore, currentTasksPaginationError,
     currentTasksProgressKey: `${projectId ?? "default"}:${searchIncarnationRef.current}:${currentTasksProgress}`,
     loadMoreCompletedTasks, retryCompletedTasksPagination, completedTotal, completedCounts, completedHasMore, completedLoadingMore, completedPaginationError,
     completedProgressKey: `${projectId ?? "default"}:${completedRequestGenerationRef.current}:${completedProgress}`,
+    archiveTask, unarchiveTask,
+    archivedTasks, archivedTotal, archivedHasMore, archivedLoadingMore, loadArchivedPage, loadMoreArchived,
     refreshTasks, ingestCreatedTasks, lastFetchTimeMs: lastFetchTimeMs.current,
   };
 }

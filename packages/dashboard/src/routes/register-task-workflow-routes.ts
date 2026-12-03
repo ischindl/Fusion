@@ -27,8 +27,8 @@ a page's total stays tombstone-free by the store's own predicate and this projec
 removes a card. Lowercase render-free helper at module scope (never inline in a handler) so both page
 arms stamp with one definition instead of two copies that can drift.
 */
-function withLifecycleOnPage<P extends { tasks: Task[] }>(page: P): P {
-  return { ...page, tasks: withTaskLifecycleAll(page.tasks) };
+function withLifecycleOnPage<P extends { tasks: Task[] }>(page: P, archivedLanes?: ReadonlySet<string>): P {
+  return { ...page, tasks: withTaskLifecycleAll(page.tasks, archivedLanes) };
 }
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
@@ -201,7 +201,7 @@ import {
 } from "./project-list-coalescer.js";
 import { resolveNativeStructurePreview } from "../native-structure-preview.js";
 import { isBackwardMoveBlockedByOpenPr, PR_OPEN_BLOCKS_MOVE_BACK_MESSAGE } from "./register-pull-requests-routes.js";
-import { allowsAutoMergeProcessing, computePlanApprovalFingerprint, describeCreateTaskTitleRejection, isTaskAwaitingPlanning, isWorkspaceTask, resolveEffectiveAutoMerge, withTaskLifecycle, withTaskLifecycleAll, type RunAuditEventInput } from "@fusion/core";
+import { allowsAutoMergeProcessing, computePlanApprovalFingerprint, describeCreateTaskTitleRejection, isTaskAwaitingPlanning, isWorkspaceTask, resolveArchivedLanes, resolveEffectiveAutoMerge, withTaskLifecycle, withTaskLifecycleAll, type ArchiveSortMode, type RunAuditEventInput } from "@fusion/core";
 import { FUSION_CLIENT_HEADER, resolveHttpDeleteCallerKind, isValidTaskBranchName } from "@fusion/core";
 import { ApiError, badRequest, conflict, notFound } from "../api-error.js";
 /* FNXC:HumanMergeApproval 2026-09-17-18:09: FN-514's operator surface for the per-card delivery lock. */
@@ -1936,7 +1936,13 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       Ordering relative to the enrichments is deliberate: they may omit or add their own keys, but none
       of them may decide lifecycle, so the stamp is the LAST transform before the body is written.
       */
-      res.json(withTaskLifecycleAll(tasks));
+      /*
+      FNXC:ForkedProductLine 2026-12-02-14:07 (RUFU-564):
+      Resolved here, one step before the stamp, so the ordering rule above survives: the lifecycle stamp is
+      still the LAST transform before the body is written. One vocabulary read per response, not per row.
+      */
+      const archivedLanes = await resolveArchivedLanes(scopedStore);
+      res.json(withTaskLifecycleAll(tasks, archivedLanes));
     } catch (err: unknown) {
       if (err instanceof ApiError) {
         throw err;
@@ -1983,6 +1989,16 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       */
       const reviewScopeClaim = req.query.reviewScope === "1";
       if (columns.length > 0 && query) throw badRequest("columns cannot be combined with q");
+      /*
+      FNXC:ForkedProductLine 2026-12-02-14:07 (RUFU-564):
+      Resolve this board's archived lanes ONCE per response, before either page arm stamps. The stamp is
+      synchronous per row (it must stay that way — it runs on every projected row), so the vocabulary is
+      resolved here by the async handler that already owns the scoped store. A card filed into a lane
+      renamed away from `archived` is excluded from the live feed by SQL; without this it came back `live`
+      on any read that did return it, so the two surfaces disagreed about the same card. `resolveArchivedLanes`
+      swallows an unresolvable workflow into `undefined`, which is the documented degraded answer.
+      */
+      const archivedLanes = await resolveArchivedLanes(scopedStore);
       try {
         if (columns.length > 0) {
           res.json(withLifecycleOnPage(await scopedStore.listTaskQueuePage({
@@ -1991,10 +2007,10 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
             ...(cursor ? { cursor } : {}),
             ...(orderParam ? { order: orderParam } : {}),
             ...(reviewScopeClaim ? { reviewScope: true } : {}),
-          })));
+          }), archivedLanes));
           return;
         }
-        res.json(withLifecycleOnPage(await scopedStore.listCurrentTasksPage({ limit, cursor, ...(query ? { query } : {}) })));
+        res.json(withLifecycleOnPage(await scopedStore.listCurrentTasksPage({ limit, cursor, ...(query ? { query } : {}) }), archivedLanes));
       } catch (error) {
         if (error instanceof TypeError && (error.message === "Invalid task list cursor" || error.message === "Invalid task queue cursor")) throw badRequest(error.message);
         throw error;
@@ -2191,6 +2207,49 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       if (err instanceof ApiError) throw err;
       if (err instanceof TypeError && err.message === "Invalid completed-task cursor") {
         throw badRequest(err.message);
+      }
+      rethrowAsApiError(err);
+    }
+  });
+
+  /*
+  FNXC:ArchivePagination 2026-07-08-00:00 (upstream FN-7659) / re-adopted 2026-12-02-06:22 (RUFU-564):
+  Dedicated paged read for the Archived board lane: newest-first by default (`archivedAt DESC`) or
+  numeric task-id order, always selected in SQL before LIMIT/OFFSET so a large archive is never
+  loaded into memory in one pass. The narrow query contract is validated here before the
+  project-scoped store call, and the route stays a literal path ahead of `/tasks/:id`.
+
+  This route is part of the lane this line removed by misreading upstream's archive HARDENING
+  (FN-9187) as an upstream removal (d3204c1eeb, not an ancestor of origin/main). Its shape is
+  upstream's, not a local variant, because `listArchivedTasks` already answers it.
+  */
+  router.get("/tasks/archived", async (req, res) => {
+    try {
+      const { store: scopedStore } = await getProjectContext(req);
+      const limit = typeof req.query.limit === "string" ? Number.parseInt(req.query.limit, 10) : undefined;
+      const offset = typeof req.query.offset === "string" ? Number.parseInt(req.query.offset, 10) : undefined;
+      const rawSort = req.query.sort;
+      if (rawSort !== undefined && (Array.isArray(rawSort) || typeof rawSort !== "string")) {
+        throw badRequest("sort must be one of: completion-date-desc, task-id-desc");
+      }
+      const sortMode = rawSort === undefined ? "completion-date-desc" : rawSort as ArchiveSortMode;
+      if (sortMode !== "completion-date-desc" && sortMode !== "task-id-desc") {
+        throw badRequest("sort must be one of: completion-date-desc, task-id-desc");
+      }
+
+      if (limit !== undefined && (!Number.isFinite(limit) || limit <= 0)) {
+        throw badRequest("limit must be a positive integer");
+      }
+      if (offset !== undefined && (!Number.isFinite(offset) || offset < 0)) {
+        throw badRequest("offset must be a non-negative integer");
+      }
+
+      const { tasks, total, hasMore } = await scopedStore.listArchivedTasks({ limit, offset, slim: true, sort: sortMode });
+
+      res.json({ tasks, total, hasMore });
+    } catch (err: unknown) {
+      if (err instanceof ApiError) {
+        throw err;
       }
       rethrowAsApiError(err);
     }
@@ -2976,16 +3035,27 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
           return new Set(["done"]);
         }
       })();
-      /* FNXC:Merge0921 2026-09-21-10:05: upstream FN-9325 admits cold ARCHIVE snapshots as recommendation
-         sources; task archiving is retired on this line (FN-9187), so the gate stays completed-lane only. */
+      /*
+      FNXC:Merge0921 2026-09-21-10:05: upstream FN-9325 admits cold ARCHIVE snapshots as recommendation sources.
+      FNXC:ForkedProductLine 2026-12-02-08:42 (RUFU-564): the reason first written here ("task archiving is retired
+      on this line") was this fork reading upstream's archive HARDENING (FN-9187) as an upstream removal; RUFU-564
+      re-adopted the `archived` role, so the gate's narrowness now stands on its own scope: this route resolves the
+      parent through `getTask`, which refuses a cold snapshot, so the source stays the live completed lane. The
+      archived-lane surfaces themselves (board, CLI, agent tools) are restored; linking a recommendation from an
+      already-archived card is the one upstream arm not re-adopted, and it is recorded as a gap.
+      */
       if (!completeColumns.has(parent.column)) {
         throw conflict("recommendations are available only on completed tasks");
   /*
   FNXC:MailboxRecommendationCreation 2026-10-04-14:05:
   Upstream (59524b0457) widened this gate with forensic soft-deleted proof for cold archive snapshots.
-  This line retired task archiving (FN-9187), so the widened form has no archive to resolve; keeping it would
-  advertise a lane this product never writes. Deliberate divergence, recorded so the next merge re-adds it on
-  purpose rather than by accident.
+
+  FNXC:ForkedProductLine 2026-12-02-08:42 (RUFU-564):
+  The sentence "this line retired task archiving, so keeping it would advertise a lane this product never writes"
+  was false the moment RUFU-564 restored the lane, so the divergence is restated on its real grounds: the widened
+  form needs upstream's cold-snapshot read plus its soft-deleted proof, and this route reads the parent through
+  `getTask`. The divergence is therefore about the read path, not about the lane existing. Recorded so the next
+  merge re-adds the arm on purpose rather than by accident.
   */
       }
       const recommendation = parent.recommendations?.find((item) => item.id === req.params.recommendationId);
@@ -5353,6 +5423,101 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
   });
 
 
+  // Archive task (any live column → archived)
+  /*
+  FNXC:ForkedProductLine 2026-12-02-06:44 (RUFU-564): re-adopted from upstream with the archived lane.
+  Archive is deliberately NOT a `moveTask`: the move path refuses any transition into or out of an
+  archived lane (`WorkflowPolicyError`), because an archived card's place is decided by its
+  `archivedAt` stamp and nothing else. A lineage-parent refusal is a 409 that carries the child ids —
+  the caller needs them to offer the unlink-and-retry path the store's own message advertises.
+  */
+  router.post("/tasks/:id/archive", async (req, res) => {
+    try {
+      const { store: scopedStore } = await getProjectContext(req);
+      const removeLineageReferences = req.query.removeLineageReferences === "1"
+        || req.query.removeLineageReferences === "true";
+      const task = await scopedStore.archiveTask(req.params.id, {
+        cleanup: true,
+        removeLineageReferences,
+      });
+      res.json(task);
+    } catch (err: unknown) {
+      if (err instanceof ApiError) {
+        throw err;
+      }
+      const isTaskHasLineageChildrenError =
+        err instanceof Error
+        && err.name === "TaskHasLineageChildrenError"
+        && Array.isArray((err as { childIds?: unknown }).childIds);
+
+      if (isTaskHasLineageChildrenError) {
+        const childIds = (err as unknown as { childIds: string[] }).childIds;
+        throw new ApiError(409, err instanceof Error ? err.message : "Task has lineage children", {
+          code: "TASK_HAS_LINEAGE_CHILDREN",
+          taskId: req.params.id,
+          lineageChildIds: childIds,
+        });
+      }
+
+      const message = err instanceof Error ? err.message : String(err);
+      const status = message.includes("must be in") || message.includes("already archived") ? 400 : 500;
+      throw new ApiError(status, message);
+    }
+  });
+
+  // Unarchive task (archived → the lane the card's own history resolves; never a hard-coded todo)
+  router.post("/tasks/:id/unarchive", async (req, res) => {
+    try {
+      const { store: scopedStore } = await getProjectContext(req);
+      const task = await scopedStore.unarchiveTask(req.params.id);
+      res.json(task);
+    } catch (err: unknown) {
+      if (err instanceof ApiError) {
+        throw err;
+      }
+      const status = (err instanceof Error ? err.message : String(err)).includes("must be in") ? 400 : 500;
+      throw new ApiError(status, err instanceof Error ? err.message : String(err));
+    }
+  });
+
+  // Archive all done tasks
+  router.post("/tasks/archive-all-done", async (req, res) => {
+    try {
+      /*
+      FNXC:ArchiveConfirmGate 2026-07-26-16:30 (upstream) / re-adopted 2026-12-02-06:44 (RUFU-564):
+      Bulk archive sweeps every done task in one call, yet had no confirmation while the single-task
+      reset (a comparable board-wide-impact mutation) already requires `{ confirm: true }`. An agent
+      or stray script hitting this route could silently empty the Done column. Require the same
+      explicit `{ confirm: true }` body; the dashboard's "Archive all done" button sends it after its
+      user-facing confirm.
+      */
+      const { confirm: confirmed } = (req.body ?? {}) as { confirm?: boolean };
+      if (confirmed !== true) {
+        throw badRequest(
+          "This operation archives every done task. Pass { \"confirm\": true } in the request body to proceed.",
+        );
+      }
+      const { store: scopedStore } = await getProjectContext(req);
+      const result = await scopedStore.archiveAllDone();
+      /*
+      FNXC:BulkArchiveOrdering 2026-09-05-23:44 (upstream) / re-adopted 2026-12-02-06:44 (RUFU-564):
+      Per-task archive skips are a successful, inspectable sweep result, not a route failure. A
+      caller that received only `archived` would report a partial sweep as a complete one, so the
+      skipped list (with its per-card reason) is returned whenever the store produced one.
+      */
+      const { archived, skipped } = Array.isArray(result)
+        ? { archived: result, skipped: [] }
+        : result;
+      res.json({ archived, skipped });
+    } catch (err: unknown) {
+      if (err instanceof ApiError) {
+        throw err;
+      }
+      rethrowAsApiError(err);
+    }
+  });
+
+
   // Duplicate task
   router.post("/tasks/:id/duplicate", async (req, res) => {
     try {
@@ -6213,7 +6378,15 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       remove the field however it rebuilds the row. It is also the one ordering under which the list,
       page and single routes state lifecycle by the same rule.
       */
-      res.json(withTaskLifecycle(trimTaskDetailActivityLog(enrichedTask)));
+      /*
+      FNXC:ForkedProductLine 2026-12-02-14:07 (RUFU-564):
+      The detail read is the surface where the disagreement was sharpest: a card filed into a lane renamed
+      away from `archived` is excluded from every live feed, so the ONLY payload that ever showed it was
+      this one — stamped `live`. One vocabulary read per response, taken before the final stamp so the
+      ordering rule stated above (outermost transform, after the trim's spread) is unchanged.
+      */
+      const archivedLanes = await resolveArchivedLanes(scopedStore);
+      res.json(withTaskLifecycle(trimTaskDetailActivityLog(enrichedTask), archivedLanes));
     } catch (err: unknown) {
       if (err instanceof ApiError) {
         throw err;

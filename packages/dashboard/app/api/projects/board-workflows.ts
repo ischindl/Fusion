@@ -48,6 +48,16 @@ export interface BoardWorkflowColumnFlags {
   /** Merge/review lane membership used by the shared live-agent predicate. */
   mergeOrchestration?: boolean;
   humanReview?: boolean;
+  /*
+  FNXC:ForkedProductLine 2026-12-02-09:05 (RUFU-564):
+  The ARCHIVED trait, declared rather than left to the index signature below. The server has been
+  emitting it all along (the trait registry produces every declared flag), which is why the lane could
+  be answered server-side while no typed client could ask. Declaring it is what lets `Board.tsx`,
+  `Column.tsx` and the action model read the lane off the same resolved traits the store uses — and it
+  is also what makes the flags object structurally comparable to `ColumnRoleFlags`, whose weak-type
+  check an index-signature-only source does not satisfy.
+  */
+  archived?: boolean;
   [key: string]: boolean | undefined;
 }
 

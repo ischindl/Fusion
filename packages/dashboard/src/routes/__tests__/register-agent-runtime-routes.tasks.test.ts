@@ -8,6 +8,17 @@ import { request } from "../../test-request.js";
 
 const getAgent = vi.fn();
 
+/*
+FNXC:ForkedProductLine 2026-12-02-11:58 (RUFU-564):
+Which column counts as "the archive lane" for this file's store fake. The real `listTasks` no longer
+spells it — it resolves the board's archived-trait column, because a custom workflow may rename the
+lane to anything. An in-memory fake may spell the DEFAULT vocabulary honestly (see AGENTS.md
+"Fake stores may spell the default vocabulary"), but the spelling is now declared in one named place
+rather than buried in a filter, so a test that seeds a renamed archive lane changes exactly this line
+instead of discovering the fake quietly kept its card in the live list.
+*/
+const ARCHIVED_LANE = "archived";
+
 vi.mock("@fusion/core", async () => {
   const actual = await vi.importActual<typeof import("@fusion/core")>("@fusion/core");
   class MockAgentStore {
@@ -43,8 +54,10 @@ function createStore(tasks: Task[]): TaskStore {
     getSettingsByScopeFast: vi.fn().mockResolvedValue({ global: {}, project: {} }),
     getGlobalSettingsStore: vi.fn(),
     getPluginStore: vi.fn().mockReturnValue({ init: vi.fn().mockResolvedValue(undefined), listPlugins: vi.fn().mockResolvedValue([]) }),
+    // Excludes the lane named by ARCHIVED_LANE above, which is where this file's default-vocabulary
+    // spelling lives (see its comment for why the real reader no longer spells it at all).
     listTasks: vi.fn().mockImplementation(async ({ includeArchived }: { includeArchived?: boolean } = {}) => (
-      includeArchived === false ? tasks.filter((candidate) => candidate.column !== "archived") : tasks
+      includeArchived === false ? tasks.filter((candidate) => candidate.column !== ARCHIVED_LANE) : tasks
     )),
     searchTasks: vi.fn().mockResolvedValue([]),
     getAgentLogs: vi.fn().mockResolvedValue([]),

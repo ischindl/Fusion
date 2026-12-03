@@ -10,7 +10,7 @@
  * The plan asks: derive allowed column adjacency from node placement + edges,
  * and for the DEFAULT workflow it MUST reproduce `VALID_TRANSITIONS` exactly.
  * Pure graph-edge derivation CANNOT reproduce it: `VALID_TRANSITIONS` encodes
- * backward/reopen edges (in-review → todo, done → todo, …) and
+ * backward/reopen edges (in-review → todo, done → todo, archived → done, …) and
  * cross edges (in-progress → done) that have no counterpart in the linear
  * execute → review → merge → end pipeline graph. The IR edges describe the
  * forward automation walk; the column adjacency describes legal *board* moves
@@ -87,6 +87,7 @@ neighbor adjacency both DROPS legal moves and INVENTS an illegal one:
   in-progress -> done       DROPPED — the mission-validation cross edge, which is the exact case
                             `custom-review-lane-merge-blocker` covers
   in-review   -> todo       DROPPED — sending review work back to planning
+  todo/done   -> archived   DROPPED — the FN-4892 direct-archival edges
   done        -> in-review  INVENTED — a backward edge into review that no rule ever allowed
 
 So adjacency is derived from lifecycle ROLES instead of column ids. `VALID_TRANSITIONS` is a
@@ -100,20 +101,36 @@ verbatim (asserted). For the merged shape the two roles resolve to the SAME colu
 self-edges collapse and the remaining edges are exactly the legacy ones with `triage` folded in.
 */
 const ROLE_TRANSITIONS: Record<string, string[]> = {
-  intake: ["hold"],
-  hold: ["wip", "intake"],
+  intake: ["hold", "archived"],
+  hold: ["wip", "intake", "archived"],
   wip: ["review", "hold", "intake", "complete"],
   review: ["complete", "wip", "hold", "intake"],
-  complete: ["hold", "intake"],
+  complete: ["hold", "intake", "archived"],
+  archived: ["complete"],
 };
 
 /** Role→column-id for this workflow, or `undefined` when a lifecycle role is missing. */
 function resolveRoleColumns(ir: WorkflowIrV2): Record<string, string> | undefined {
   const lifecycle = resolveLifecycleColumns(ir);
   if (!lifecycle) return undefined;
-  const { intake, hold, wip, review, complete } = lifecycle;
-  // A workflow missing any lifecycle role is a genuinely custom shape; neighbor adjacency is the
-  // honest answer there rather than a half-applied lifecycle.
+  const { intake, hold, wip, review, complete, archived } = lifecycle;
+  /*
+  FNXC:ForkedProductLine 2026-12-02-17:18 (RUFU-564):
+  The required role set is `wip` + `review` + `complete` + a planning role — `archived` is NOT one of
+  them, and asking for it here was a real regression, not a tightening. Restoring the archive role
+  widened `ROLE_TRANSITIONS` with the FN-4892 direct-archival edges, and requiring the role to be
+  present made every board that does not declare an archive lane fall out of role derivation entirely
+  and land on neighbour adjacency — which this file's own header measures as "DROPS legal moves and
+  INVENTS an illegal one". Measured on the restored HEAD: `renamed-board-reopen.pg.test.ts` (intake /
+  hold / wip / review / complete, no archive lane) refused its review→hold reopen with
+  `Invalid transition: 'checking' → 'queued'. Valid targets: building, shipped` while the same file
+  passed at base `b8b1552a6c`. Since most live projects have no archive lane yet, that shape was the
+  common case, not an edge case.
+
+  A board without an archive lane therefore keeps exactly the adjacency it had before archiving came
+  back; a board that declares one gains the archive edges and loses none. `roleDerivedAdjacency`
+  already skips an undefined role on both sides of an edge, so omitting the key here is the whole fix.
+  */
   if (!wip || !review || !complete) return undefined;
   const planning = hold ?? intake;
   if (!planning) return undefined;
@@ -123,6 +140,8 @@ function resolveRoleColumns(ir: WorkflowIrV2): Record<string, string> | undefine
     wip,
     review,
     complete,
+    // Optional by contract — see the RUFU-564 note above.
+    ...(archived ? { archived } : {}),
   };
 }
 

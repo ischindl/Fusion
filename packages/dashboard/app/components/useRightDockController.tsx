@@ -56,6 +56,14 @@ export interface RightDockControllerInput {
   onBoostTask?: (id: string, scope: { expectedColumn: string; expectedColumnEntryAt: string }) => Promise<Task>;
   onPauseTask?: (id: string) => Promise<Task>;
   onUnpauseTask?: (id: string) => Promise<Task>;
+  /*
+  FNXC:ForkedProductLine 2026-12-02-09:05 (RUFU-564):
+  The archived lane's two writes, forwarded like every other lifecycle operation so the right-dock's
+  Task Detail host renders the same Archive / Un-archive affordance the modal and the pop-out hosts do.
+  A host that omits them withholds the row rather than rendering a dead one.
+  */
+  onArchiveTask?: (id: string, options?: { removeLineageReferences?: boolean }) => Promise<Task>;
+  onUnarchiveTask?: (id: string) => Promise<Task>;
   /* FNXC:ReviewLaneBypass 2026-07-09-00:00 (FN-7720): threaded through so the right-dock host renders the same TaskDetailContent bypass affordance as the full modal/floating hosts. */
   onBypassReview?: (id: string, reason: string) => Promise<Task>;
   /* FNXC:WorkflowStepResume 2026-09-20-05:01: pass the same explicit operator recovery through the dock's canonical Task Detail host. */
@@ -307,6 +315,8 @@ export function useRightDockController(input: RightDockControllerInput): RightDo
       onOpenChatWithPrefill={input.onOpenChatWithPrefill}
       onPauseTask={input.onPauseTask}
       onUnpauseTask={input.onUnpauseTask}
+      onArchiveTask={input.onArchiveTask}
+      onUnarchiveTask={input.onUnarchiveTask}
       onBypassReview={input.onBypassReview}
       onResumeWorkflowStep={input.onResumeWorkflowStep}
       onResetTask={input.onResetTask}

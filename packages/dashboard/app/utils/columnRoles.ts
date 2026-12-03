@@ -45,6 +45,15 @@ export interface ColumnRoleFlags {
   editing: it is legal only where no AI has started working from the text.
   */
   readonly manualIntake?: boolean;
+  /*
+  FNXC:ForkedProductLine 2026-12-02-06:52 (RUFU-564):
+  The ARCHIVED trait, re-adopted with the lane. `BoardWorkflowColumnFlags` carries an index
+  signature, so the server's flag already arrived unread by any typed consumer — which is exactly how
+  the client could ask "is this an archived lane?" nowhere while the server answered it. Declaring it
+  here is what lets the menu guards and the lane renderer ask that question off the same resolved
+  traits the store uses.
+  */
+  readonly archived?: boolean;
 }
 
 /**
@@ -100,6 +109,26 @@ export function isPreImplementationColumnRole(flags: ColumnRoleFlags | undefined
  * The Task-Context-Menu twin this note used to name by symbol was deleted with its Plan affordance
  * (FN-417). The asymmetry it illustrated is unchanged and still applies to the helpers in this file.
  */
+/*
+FNXC:ForkedProductLine 2026-12-02-06:52 (RUFU-564):
+Legacy archived id, used only when a column has no resolved traits — the same degraded shape as
+`LEGACY_INTAKE_COLUMN_ID`. `archived` is the id this line's board (and upstream's) uses for the lane.
+*/
+const LEGACY_ARCHIVED_COLUMN_ID = "archived";
+
+/**
+ * Does this column play the ARCHIVED role — a lane whose cards are kept, not worked?
+ *
+ * An archived card is inert by construction: it is hidden from every live read, holds no checkout,
+ * and its place is decided by its `archivedAt` stamp rather than by a lane move. Every affordance
+ * that would mutate live work (Retry, Reset, Pause, delivery approval) must therefore be absent here,
+ * and the lane's own entry point — Un-archive — must be present. This is the client mirror of core's
+ * `isArchivedColumnRole`; traits first, the legacy id only as the no-metadata fallback.
+ */
+export function isArchivedColumnRole(flags: ColumnRoleFlags | undefined, columnId: string): boolean {
+  return flags ? flags.archived === true : columnId === LEGACY_ARCHIVED_COLUMN_ID;
+}
+
 export function isHoldColumnRole(flags: ColumnRoleFlags | undefined, columnId: string): boolean {
   /*
   FNXC:WorkflowLifecycleColumns 2026-07-30-07:25 (U12 — census gate repair) DELIBERATE-LITERAL:

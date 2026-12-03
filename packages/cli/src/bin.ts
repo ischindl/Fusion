@@ -123,8 +123,13 @@ async function loadCommandHandlers() {
   Both lines add `runTaskReconcile` here; only canonical still destructures `runTaskArchive`/`runTaskUnarchive`.
   This line retired task archiving (only `fn goals archive` remains), and `commands/task.ts` exports neither handler,
   so keeping canonical's names would destructure `undefined` and re-add a dead dispatch. Ours + canonical's addition.
+
+  FNXC:ForkedProductLine 2026-11-22-03:15 (RUFU-564):
+  `commands/task.ts` exports both handlers again and `fn task archive`/`fn task unarchive` dispatch to them below,
+  so the two names are live here. The original objection — destructuring `undefined` into a dead dispatch — is the
+  exact failure mode to avoid: a table entry that resolves to undefined fails only when an operator types the command.
   */
-  const {runTaskCreate, runTaskList, runTaskLockCensus, runTaskUntitled, runTaskStaleVerdictCensus, runTaskMove, runTaskCloseOutside, runTaskRename, runTaskMerge, runTaskReconcile, parseTaskReconcileArgs, runTaskUpdate, runTaskDeps, runTaskLog, runTaskLogs, runTaskShow, runTaskAttach, runTaskPause, runTaskUnpause, runTaskImportFromGitHub, runTaskImportFromGitLab, runTaskDuplicate, runTaskRefine, runTaskPlan, runTaskDelete, runTaskRetry, runTaskComment, runTaskComments, runTaskSteer, runTaskSetNode, runTaskClearNode} = await import("./commands/task.js");
+  const {runTaskCreate, runTaskList, runTaskLockCensus, runTaskUntitled, runTaskStaleVerdictCensus, runTaskMove, runTaskCloseOutside, runTaskRename, runTaskMerge, runTaskReconcile, parseTaskReconcileArgs, runTaskUpdate, runTaskDeps, runTaskLog, runTaskLogs, runTaskShow, runTaskAttach, runTaskPause, runTaskUnpause, runTaskImportFromGitHub, runTaskImportFromGitLab, runTaskDuplicate, runTaskArchive, runTaskUnarchive, runTaskRefine, runTaskPlan, runTaskDelete, runTaskRetry, runTaskComment, runTaskComments, runTaskSteer, runTaskSetNode, runTaskClearNode} = await import("./commands/task.js");
   const { runPrCreate, runPrShow, runPrList, runPrRespond, runPrApprove, runPrRetry, runPrMerge, runPrClose, runPrAutomerge, runPrAutomergeCleanup, runPrMergeability } = await import("./commands/pr.js");
   const { runSettingsShow, runSettingsSet } = await import("./commands/settings.js");
   const { runSettingsExport } = await import("./commands/settings-export.js");
@@ -194,6 +199,8 @@ async function loadCommandHandlers() {
     runTaskImportFromGitHub,
     runTaskImportFromGitLab,
     runTaskDuplicate,
+    runTaskArchive,
+    runTaskUnarchive,
     runTaskRefine,
     runTaskPlan,
     runTaskDelete,
@@ -367,6 +374,8 @@ Usage:
   fn task reconcile <id> [--reopen]   Reconcile a proven already-landed review task; --reopen reopens exactly this one card when its own default branch refuses its recorded delivery
   fn task duplicate <id>              Duplicate a task (creates copy in triage)
   fn task refine <id> [opts]          Create a refinement task from done/in-review
+  fn task archive <id> [--force]      Archive a task; --force permits live-worktree removal
+  fn task unarchive <id>              Unarchive an archived task
   fn task delete <id> [--force] [--allow-resurrection]
                                       Delete a task (use --force to skip confirmation; --allow-resurrection permits intentional ID recreation)
   fn task attach <id> <file>          Attach a file to a task
@@ -1162,6 +1171,8 @@ export async function main() {
     runTaskImportFromGitHub,
     runTaskImportFromGitLab,
     runTaskDuplicate,
+    runTaskArchive,
+    runTaskUnarchive,
     runTaskRefine,
     runTaskPlan,
     runTaskDelete,
@@ -1966,6 +1977,24 @@ export async function main() {
               ? args[feedbackIdx + 1]
               : undefined;
             await runTaskRefine(id, feedback, projectName);
+            break;
+          }
+          /*
+          FNXC:ForkedProductLine 2026-11-22-03:20 (RUFU-564):
+          `fn task archive` / `fn task unarchive` return to the dispatcher. `--force` is the operator's explicit
+          waiver for a worktree that still carries live work; without it the command refuses and prints the
+          liveness verdict rather than destroying running work.
+          */
+          case "archive": {
+            const id = args[2];
+            if (!id) { console.error("Usage: fn task archive <id> [--force]"); process.exit(1); }
+            await runTaskArchive(id, projectName, {force: args.includes("--force")});
+            break;
+          }
+          case "unarchive": {
+            const id = args[2];
+            if (!id) { console.error("Usage: fn task unarchive <id>"); process.exit(1); }
+            await runTaskUnarchive(id, projectName);
             break;
           }
           case "delete": {

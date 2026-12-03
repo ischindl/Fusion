@@ -119,6 +119,8 @@ import {
   resolveMcpServersForStore,
   resolveExecutorThinkingLevel,
   wrapToolsWithActionGate,
+  createTaskArchiveTool,
+  createTaskUnarchiveTool,
   createTaskDeleteTool,
   createTaskRetryTool,
   createTaskPauseTool,
@@ -979,6 +981,8 @@ export async function createChatFusionToolset(options: ChatFusionToolsetOptions)
     */
     if (actionGateContext) {
       tools.push(
+        createTaskArchiveTool(taskStore),
+        createTaskUnarchiveTool(taskStore),
         createTaskDeleteTool(taskStore),
         createTaskRetryTool(taskStore, { isMergePending, resetInReviewMergeRetry, rerouteFailedNoVerdictPreMergeReview }),
         createTaskPauseTool(taskStore),

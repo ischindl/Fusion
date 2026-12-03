@@ -33,6 +33,8 @@ interface WorktreeGroupProps {
      so the affordance is not tied to one surface. Omitting it withholds the button. */
   onBoostTask?: (id: string, scope: { expectedColumn: string; expectedColumnEntryAt: string }) => Promise<Task>;
   onPauseTask?: (id: string) => Promise<Task>;
+  onArchiveTask?: (id: string, options?: { removeLineageReferences?: boolean }) => Promise<Task>;
+  onUnarchiveTask?: (id: string) => Promise<Task>;
   onRetryTask?: (id: string) => Promise<Task>;
   onOpenChatWithPrefill?: (prefillText: string) => void;
   onUnpauseTask?: (id: string) => Promise<Task>;
@@ -87,6 +89,8 @@ function WorktreeGroupComponent({
   onUpdateTask,
   onBoostTask,
   onPauseTask,
+  onArchiveTask,
+  onUnarchiveTask,
   onRetryTask,
   onOpenChatWithPrefill,
   onUnpauseTask,
@@ -159,6 +163,8 @@ function WorktreeGroupComponent({
           onUpdateTask={onUpdateTask}
           onBoostTask={onBoostTask}
           onPauseTask={onPauseTask}
+          onArchiveTask={onArchiveTask}
+          onUnarchiveTask={onUnarchiveTask}
           onRetryTask={onRetryTask}
           onOpenChatWithPrefill={onOpenChatWithPrefill}
           onUnpauseTask={onUnpauseTask}
@@ -197,6 +203,8 @@ function WorktreeGroupComponent({
           onUpdateTask={onUpdateTask}
           onBoostTask={onBoostTask}
           onPauseTask={onPauseTask}
+          onArchiveTask={onArchiveTask}
+          onUnarchiveTask={onUnarchiveTask}
           onRetryTask={onRetryTask}
           onOpenChatWithPrefill={onOpenChatWithPrefill}
           onUnpauseTask={onUnpauseTask}

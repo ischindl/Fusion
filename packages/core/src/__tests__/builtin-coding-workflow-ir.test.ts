@@ -102,12 +102,21 @@ describe("builtin coding workflow ir", () => {
     expect("optionalSteps" in BUILTIN_CODING_WORKFLOW_IR).toBe(false);
   });
 
-  it("defines the five active legacy columns in legacy order (KTD-1)", () => {
+  /*
+  FNXC:ForkedProductLine 2026-11-22-00:15 (RUFU-564):
+  THIS TEST ONCE ASSERTED THE ABSENCE OF THE ARCHIVED LANE ("does not expose an archived column or trait"),
+  which is the fork's removal encoded as a contract. RUFU-564 re-adopts upstream's lane, so the assertion
+  is inverted to the restored truth and keeps the shape the removal test had: the lane is declared exactly
+  once, carries the `archived` trait and nothing else, and is reached by an archive MOVE rather than by a
+  graph edge — no built-in edge may target it, because archiving is not a transition the graph drives.
+  Upstream's own copy of this topology test asserts the same six ids and the same single trait.
+  */
+  it("defines the six legacy columns in legacy order (KTD-1)", () => {
     expect(BUILTIN_CODING_WORKFLOW_IR.version).toBe("v2");
     if (BUILTIN_CODING_WORKFLOW_IR.version !== "v2") throw new Error("expected v2");
     const ids = BUILTIN_CODING_WORKFLOW_IR.columns.map((c) => c.id);
     expect(ids).toEqual([...DEFAULT_WORKFLOW_COLUMN_IDS]);
-    expect(ids).toEqual(["triage", "todo", "in-progress", "in-review", "done"]);
+    expect(ids).toEqual(["triage", "todo", "in-progress", "in-review", "done", "archived"]);
   });
 
   it.each([
@@ -117,12 +126,13 @@ describe("builtin coding workflow ir", () => {
     ["pull-request", BUILTIN_PR_WORKFLOW_IR],
     ["marketing", BUILTIN_MARKETING_WORKFLOW_IR],
     ["lead-generation", BUILTIN_LEAD_GENERATION_WORKFLOW_IR],
-  ])("does not expose an archived column or trait in %s", (_name, ir) => {
+  ])("exposes exactly one archived lane, reached by move and not by edge, in %s", (_name, ir) => {
     expect(ir.version).toBe("v2");
     if (ir.version !== "v2") throw new Error("expected v2");
-    expect(ir.columns.some((column) => column.id === "archived")).toBe(false);
-    expect(ir.columns.flatMap((column) => column.traits).some((trait) => trait.trait === "archived")).toBe(false);
-    expect(ir.edges.some((edge) => edge.to === "archived")).toBe(false);
+    const archivedColumns = ir.columns.filter((column) => column.traits.some((trait) => trait.trait === "archived"));
+    expect(archivedColumns).toHaveLength(1);
+    expect(archivedColumns[0]!.traits.map((trait) => trait.trait)).toEqual(["archived"]);
+    expect(ir.edges.some((edge) => edge.to === archivedColumns[0]!.id)).toBe(false);
   });
 
   // FNXC:Workflows 2026-07-05-00:00: FN-7599 — the intake column displays as "Planning" while its id stays "triage" for lifecycle/DB/type stability.

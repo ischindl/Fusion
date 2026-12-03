@@ -21,12 +21,13 @@ import { QuickEntryBox } from "./QuickEntryBox";
 import { PluginSlot } from "./PluginSlot";
 import { groupByWorktree } from "../utils/worktreeGrouping";
 import {
+  isArchivedColumnRole,
   isCompleteColumnRole,
   isWipColumnRole,
 } from "../utils/columnRoles";
 import type { ToastType } from "../hooks/useToast";
 import type { TaskContextMenuColumnMetadata } from "./TaskContextMenu";
-import { History } from "lucide-react";
+import { ChevronDown, ChevronUp, History } from "lucide-react";
 import type { BoardWorkflowDefinition, ModelInfo, BoardWorkflowColumnFlags, RestoreTaskRevertOptions, RestoreTaskRevertResult, RevertTaskOptions, RevertTaskResult } from "../api";
 import type { BlockerFanoutEntry } from "../hooks/useBlockerFanout";
 import "./Column.css";
@@ -329,6 +330,8 @@ interface ColumnProps {
   onBoostTask?: (id: string, scope: { expectedColumn: string; expectedColumnEntryAt: string }) => Promise<Task>;
   onPauseTask?: (id: string) => Promise<Task>;
   onUnpauseTask?: (id: string) => Promise<Task>;
+  onArchiveTask?: (id: string, options?: { removeLineageReferences?: boolean }) => Promise<Task>;
+  onUnarchiveTask?: (id: string) => Promise<Task>;
   onResetTask?: (id: string, options?: { description?: string }) => Promise<Task>;
   onDuplicateTask?: (id: string, options?: { workflowId?: string }) => Promise<Task>;
   onMergeTask?: (id: string) => Promise<MergeResult>;
@@ -385,6 +388,15 @@ interface ColumnProps {
   paginationCollectionKey?: string;
   paginationActive?: boolean;
   onLoadMoreServer?: () => Promise<void>;
+  /*
+  FNXC:ArchiveLane 2026-12-02-07:19 (RUFU-564):
+  The archived lane is COLLAPSED BY DEFAULT and its rows are loaded lazily. Upstream's shape, and for a
+  reason the board's read-cost guard exists to enforce: an archive is the one collection on the board
+  that grows without bound, so a lane that renders it eagerly would pay for every retained card on every
+  board paint. Only the archived lane receives these props; no other lane can collapse.
+  */
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
   onRetryServer?: () => Promise<void>;
   allTasks?: Task[];
   availableModels?: ModelInfo[];
@@ -474,7 +486,7 @@ function renderLaneLoadFailure(
   );
 }
 
-function ColumnComponent({ column, tasks, projectId, maxWorktrees, showWorktreeGrouping, onOpenHistory, onMoveTask, onBoostTask, onPauseTask, onUnpauseTask, onResetTask, onDuplicateTask, onMergeTask, onOpenDetail, onRefinementCreated, onOpenGroupModal, addToast, onQuickCreate, autoMerge, mergeStrategy = "direct", globalPaused, onUpdateTask, onRetryTask, onOpenChatWithPrefill, onRevertTask, onRestoreRevertTask, onDeleteTask, totalTaskCount, serverHasMore, serverLoadingMore, serverPaginationError, serverProgressKey, paginationCollectionKey, paginationActive = true, onLoadMoreServer, onRetryServer, allTasks, availableModels, onPlanningMode, onOpenDetailWithTab, favoriteProviders, favoriteModels, onToggleFavorite, onToggleModelFavorite, isSearchActive, onOpenMission, lastFetchTimeMs, taskCardFieldDefs, taskWorkflowBadges, blockerFanoutMap, prAuthAvailable, holdTaskIds, workflowMode, workflowId, workflowOptions, defaultWorkflowId, columnDisplayName, columnDescription, columnFlags, workflowContextMenuColumns, taskContextMenuColumnsByTaskId }: ColumnProps) {
+function ColumnComponent({ column, tasks, projectId, maxWorktrees, showWorktreeGrouping, onOpenHistory, onMoveTask, onBoostTask, onPauseTask, onUnpauseTask, onArchiveTask, onUnarchiveTask, onResetTask, onDuplicateTask, onMergeTask, onOpenDetail, onRefinementCreated, onOpenGroupModal, addToast, onQuickCreate, autoMerge, mergeStrategy = "direct", globalPaused, onUpdateTask, onRetryTask, onOpenChatWithPrefill, onRevertTask, onRestoreRevertTask, onDeleteTask, totalTaskCount, serverHasMore, serverLoadingMore, serverPaginationError, serverProgressKey, paginationCollectionKey, paginationActive = true, onLoadMoreServer, onRetryServer, collapsed, onToggleCollapse, allTasks, availableModels, onPlanningMode, onOpenDetailWithTab, favoriteProviders, favoriteModels, onToggleFavorite, onToggleModelFavorite, isSearchActive, onOpenMission, lastFetchTimeMs, taskCardFieldDefs, taskWorkflowBadges, blockerFanoutMap, prAuthAvailable, holdTaskIds, workflowMode, workflowId, workflowOptions, defaultWorkflowId, columnDisplayName, columnDescription, columnFlags, workflowContextMenuColumns, taskContextMenuColumnsByTaskId }: ColumnProps) {
   const { t } = useTranslation("app");
   // Anchor the board.rejection.* catalog keys for the i18next extractor (it
   // scopes `t` to the useTranslation binding, so the shared translateRejection
@@ -558,6 +570,13 @@ function ColumnComponent({ column, tasks, projectId, maxWorktrees, showWorktreeG
   from resolved traits, not from a sync resolver, which is why both checks stay at zero on this file.
   */
   const isCompleteColumn = isCompleteColumnRole(columnFlags, column);
+  /*
+  FNXC:ArchiveLane 2026-12-02-07:19 (RUFU-564):
+  Trait-first with the legacy id fallback, the same resolved-role helper the action model and the store
+  use — a renamed archive lane collapses and lazy-loads exactly like the built-in one.
+  */
+  const isArchived = isArchivedColumnRole(columnFlags, column);
+  const isCollapsed = isArchived && collapsed === true;
   const displayedTaskCount = totalTaskCount ?? tasks.length;
   const countFlashing = useFlashOnIncrease(displayedTaskCount);
   const getTaskContextMenuColumns = useCallback((task: Task) => (
@@ -799,7 +818,7 @@ function ColumnComponent({ column, tasks, projectId, maxWorktrees, showWorktreeG
 
   return (
     <UiSurface
-      className="column"
+      className={`column${isArchived ? " column-archived" : ""}${isCollapsed ? " column-collapsed" : ""}`}
       data-column={column}
       /*
       FNXC:TaskReveal 2026-12-03-19:18:
@@ -809,6 +828,8 @@ function ColumnComponent({ column, tasks, projectId, maxWorktrees, showWorktreeG
       An empty string is the honest "no workflow" value — it is never confused with a real id.
       */
       data-workflow-id={workflowId ?? ""}
+      /* FNXC:ArchiveLane 2026-12-02-07:19 (RUFU-564): The archived lane's collapsed state is observable, not merely a class name; only an archived lane renders the attribute. */
+      data-collapsed={isArchived ? String(isCollapsed) : undefined}
     >
       <div className="column-header">
         <div className={`column-dot dot-${column}`} />
@@ -832,6 +853,24 @@ function ColumnComponent({ column, tasks, projectId, maxWorktrees, showWorktreeG
             <History />
           </UiButton>
         )}
+        {/*
+        FNXC:ArchiveLane 2026-12-02-07:19 (RUFU-564):
+        The archived lane's expand/collapse control — re-adopted from upstream on the existing
+        `btn btn-icon btn-sm` primitive, and NOT a column menu: FN-509 deleted this header's "…" menu on
+        this line, and nothing here resurrects a popover. Directional chevrons stay explicit so the
+        collapsed state is legible in a compact header.
+        */}
+        {isArchived && onToggleCollapse && (
+          <UiButton
+            type="button"
+            className="btn btn-icon btn-sm column-collapse"
+            onClick={onToggleCollapse}
+            title={collapsed ? t("column.expandArchivedTitle", "Expand archived tasks") : t("column.collapseArchivedTitle", "Collapse archived tasks")}
+            aria-label={collapsed ? t("column.expandArchivedLabel", "Expand archived tasks") : t("column.collapseArchivedLabel", "Collapse archived tasks")}
+          >
+            {collapsed ? <ChevronDown size={16} /> : <ChevronUp size={16} />}
+          </UiButton>
+        )}
         {/* FNXC:OfficialDashboardDesign 2026-09-13-00:38: The Header owns the sole New Task action, so column headers retain no duplicate button or click shell. */}
         {/*
         FNXC:HumanMergeApproval 2026-09-17-18:09:
@@ -852,9 +891,10 @@ function ColumnComponent({ column, tasks, projectId, maxWorktrees, showWorktreeG
         {/* FNXC:TaskQueueOrder 2026-09-17-12:07: FN-509 removed the column "…" menu. No empty button
             shell, click target, popover container, or aria-label survives it. */}
       </div>
-      {resolvedColumnDescription && (
+      {!isCollapsed && resolvedColumnDescription && (
         <p className="column-desc">{resolvedColumnDescription}</p>
       )}
+      {!isCollapsed && (
       <div className="column-body" ref={columnBodyRef} onScroll={virtualList.onScroll}>
           {canCreateInColumn && (
             <QuickEntryBox 
@@ -919,6 +959,8 @@ function ColumnComponent({ column, tasks, projectId, maxWorktrees, showWorktreeG
                   onRetryTask={onRetryTask}
                   onOpenChatWithPrefill={onOpenChatWithPrefill}
                   onUnpauseTask={onUnpauseTask}
+                  onArchiveTask={onArchiveTask}
+                  onUnarchiveTask={onUnarchiveTask}
                   onResetTask={onResetTask}
                   onDuplicateTask={onDuplicateTask}
                   onMergeTask={onMergeTask}
@@ -965,6 +1007,8 @@ function ColumnComponent({ column, tasks, projectId, maxWorktrees, showWorktreeG
                   onRetryTask={onRetryTask}
                   onOpenChatWithPrefill={onOpenChatWithPrefill}
                   onUnpauseTask={onUnpauseTask}
+                  onArchiveTask={onArchiveTask}
+                  onUnarchiveTask={onUnarchiveTask}
                   onResetTask={onResetTask}
                   onDuplicateTask={onDuplicateTask}
                   onMergeTask={onMergeTask}
@@ -1005,6 +1049,7 @@ function ColumnComponent({ column, tasks, projectId, maxWorktrees, showWorktreeG
           ) : null}
           <PluginSlot slotId="board-column-footer" projectId={projectId} />
         </div>
+      )}
     </UiSurface>
   );
 }

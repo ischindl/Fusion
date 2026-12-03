@@ -2,9 +2,9 @@
   "entries": [
     {
       "file": "packages/core/src/__tests__/plugin-task-store-gate.test.ts",
-      "line": 69,
+      "line": 78,
       "snippet": "expect(() => gated.getDatabase()).toThrow(",
-      "reason": "Negative-path assertion only: the plugin task-store gate must DENY the raw sync getDatabase handle for undeclared plugins; the invocation exists to prove it throws and never reaches a database.",
+      "reason": "Negative-path assertion only: the plugin task-store gate must DENY the raw sync getDatabase handle for undeclared plugins; the invocation exists to prove it throws and never reaches a database. Re-pinned 2026-12-02 from line 69 to 78: RUFU-564's restored archive cases in this file added nine lines above the assertion, and this exemption is invocation-pinned by file+line+snippet, so a shifted line reads as a stale exemption rather than the same call.",
       "allowlistedAt": "2026-07-26T19:10:00.000Z"
     }
   ]

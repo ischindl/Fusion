@@ -49,6 +49,7 @@ function defaultShapedGraph(recovery?: WorkflowColumnRecovery): WorkflowIrV2 {
     { id: "in-progress", name: "in-progress", traits: [] },
     { id: "in-review", name: "in-review", traits: [] },
     { id: "done", name: "done", traits: [] },
+    { id: "archived", name: "archived", traits: [] },
   ];
   return v2(
     columns,

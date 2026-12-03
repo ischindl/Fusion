@@ -25,7 +25,7 @@ import {
   TASK_LIFECYCLE_FIELD,
 } from "../task-store/lifecycle-projection.js";
 import { BOARD_FEED_DROPPED_COLUMNS } from "../postgres/board-feed.js";
-import { ARCHIVED_SENTINEL_LANES } from "../project-lane-vocabulary.js";
+import { LEGACY_COLUMN_IDS_BY_ROLE } from "../project-lane-vocabulary.js";
 import type { Task } from "../types.js";
 
 /** The smallest row that satisfies the Task shape for derivation purposes. */
@@ -70,7 +70,14 @@ describe("deriveTaskLifecycle", () => {
 
   it("answers archived for each admissible archival fact on its own", () => {
     expect(deriveTaskLifecycle(row({ archivedAt: "2026-11-11T10:00:00.000Z" }))).toBe("archived");
-    for (const lane of ARCHIVED_SENTINEL_LANES) {
+    /*
+    FNXC:ForkedProductLine 2026-11-22-01:05 (RUFU-564):
+    This loop iterated `ARCHIVED_SENTINEL_LANES`, the fork's hard-coded literal set that Step 1 of this
+    task deleted. The intent is unchanged — a card resting in a legacy archived lane is archival evidence —
+    so it now reads the role table's archived entry, which is the surviving vocabulary and the same
+    legacy-seed `resolveArchivedLanes()` unions with a board's resolved lanes.
+    */
+    for (const lane of LEGACY_COLUMN_IDS_BY_ROLE.archived) {
       expect(deriveTaskLifecycle(row({ column: lane as Task["column"] }))).toBe("archived");
     }
   });

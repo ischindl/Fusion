@@ -16,6 +16,8 @@ SEMANTICS ARE MIRRORED, NOT INVENTED. The three distinctions below are the ones 
 for the dashboard-side set, restated here deliberately so the two cannot answer the same question
 differently:
 
+  - `isCompleteColumnRole` does NOT count `archived`. An archived card is finished but not
+    *completed*; a throughput surface counting both double-counts it.
   - `isWipColumnRole` keys on `countsTowardWip` — the same flag capacity arithmetic uses, so a board
     cannot have a column that counts toward WIP for capacity but not for this predicate.
   - `isReviewColumnRole` accepts `mergeBlocker` OR `humanReview`. They are separable traits, but
@@ -41,6 +43,12 @@ const LEGACY_PRE_IMPLEMENTATION_COLUMN_IDS: ReadonlySet<string> = new Set(["todo
 const LEGACY_HOLD_COLUMN_ID = "todo";
 const LEGACY_REVIEW_COLUMN_ID = "in-review";
 /*
+FNXC:ForkedProductLine 2026-11-21-21:12 (RUFU-564):
+Restored from upstream. d3204c1eeb deleted the archived id together with the role, which left every
+`isArchivedColumnRole` question answering from a hard-coded literal at its own call site instead.
+ */
+const LEGACY_ARCHIVED_COLUMN_ID = "archived";
+/*
 FNXC:WorkflowResolvedColumns 2026-10-18-18:02 (RUFU-341):
 The complete-lane id is now exported because a second consumer must keep the SAME floor.
 `resolveTaskCompleteColumns` in `workflows/workflow-lifecycle-traits.ts` falls back to it whenever a
@@ -63,7 +71,7 @@ export const LEGACY_WIP_COLUMN_ID = "in-progress";
 /** The subset of resolved trait flags these role questions read. */
 export type ColumnRoleTraitFlags = Pick<
   TraitFlags,
-  "intake" | "hold" | "countsTowardWip" | "mergeBlocker" | "humanReview" | "complete"
+  "intake" | "hold" | "countsTowardWip" | "mergeBlocker" | "humanReview" | "complete" | "archived"
 >;
 
 /** Does this column play the INTAKE role — the lane a card enters before implementation? */
@@ -114,16 +122,29 @@ export function isReviewColumnRole(flags: ColumnRoleTraitFlags | undefined, colu
 /**
  * Is this a terminal-SUCCESS column — work completed, dependencies satisfied?
  *
- * Deleted/historical rows are classified outside workflow role metadata.
+ * Excludes archived: see the header note. Use `isTerminalColumnRole` for "finished either way".
  */
 export function isCompleteColumnRole(flags: ColumnRoleTraitFlags | undefined, columnId: string): boolean {
   return flags ? flags.complete === true : columnId === LEGACY_COMPLETE_COLUMN_ID;
 }
 
+/** Is this column ARCHIVED — globally hidden and out of the lifecycle? */
+export function isArchivedColumnRole(flags: ColumnRoleTraitFlags | undefined, columnId: string): boolean {
+  return flags ? flags.archived === true : columnId === LEGACY_ARCHIVED_COLUMN_ID;
+}
+
 /**
- * Is a card here finished successfully? Task archiving no longer exists, so terminal and complete
- * are the same lifecycle role.
+ * Is a card here FINISHED either way — completed or archived?
+ *
+ * Exists because the pattern `column !== "done" && column !== "archived"` is the single most
+ * repeated shape in the backlog (e.g. `task-merge.ts` dependency/blocker checks). Naming the union
+ * keeps callers from re-deriving it and from accidentally dropping one half.
+ *
+ * FNXC:ForkedProductLine 2026-11-21-21:12 (RUFU-564): the union is restored from upstream. For ~2.5
+ * months this line collapsed it onto `isCompleteColumnRole`, so every "finished either way" consumer
+ * silently stopped recognising the archive half, which is what made the mission delivery predicate and
+ * `mergeTempTerminalColumns` need their own 2026-10-05 refusals.
  */
 export function isTerminalColumnRole(flags: ColumnRoleTraitFlags | undefined, columnId: string): boolean {
-  return isCompleteColumnRole(flags, columnId);
+  return isCompleteColumnRole(flags, columnId) || isArchivedColumnRole(flags, columnId);
 }

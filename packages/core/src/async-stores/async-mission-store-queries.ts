@@ -2287,21 +2287,29 @@ export async function listLiveLinkedTaskIds(handle: QueryHandle, taskIds: string
 FNXC:WorkflowLifecycleColumns 2026-07-31-05:05:
 Terminal evidence carries the actual workflow column. Deleted and historical-sentinel rows have one
 invalid-evidence outcome and can never satisfy delivery reconciliation.
+
+FNXC:ForkedProductLine 2026-12-02-09:29 (RUFU-564): the `archived` arm is re-adopted with the role it
+names. `kind` is what a consumer switches on, so `column` stays free to carry the lane the card ACTUALLY
+reached — pinning the built-in ids in the TYPE is the census-invisible shape that blocks the conversion
+from the other end, because a resolved predicate could not report the real column without a compile error.
 */
 export type TerminalTaskEvidence =
   | { kind: "done"; id: string; column: string }
+  | { kind: "archived"; id: string; column: string }
   | { kind: "nonterminal"; id: string; column: string }
   | { kind: "invalid-deleted"; id: string; column?: string }
   | { kind: "missing" };
 
 /**
  * FNXC:MissionReconciliation 2026-07-20-08:34:
- * Terminal delivery evidence accepts only a live Complete row. Historical or soft-deleted rows remain invalid delivery evidence and are never resurrected into mission state.
+ * Terminal evidence repair must distinguish a supported archive (the retained archived task tombstone plus
+ * its project-scoped cold snapshot) from an arbitrary soft/hard deletion. Read both representations on the
+ * caller's transaction handle so validation and feature linkage share one snapshot.
  */
 export async function getTerminalTaskEvidence(
   handle: QueryHandle,
   taskId: string,
-  terminalColumns?: { complete?: ReadonlySet<string> },
+  terminalColumns?: { complete?: ReadonlySet<string>; archived?: ReadonlySet<string> },
 ): Promise<TerminalTaskEvidence> {
   const taskRows = await handle
     .select({
@@ -2320,17 +2328,29 @@ export async function getTerminalTaskEvidence(
   const task = taskRows[0];
   const hasArchiveSnapshot = archiveRows.length > 0;
 
-  /* Complete is workflow-resolved; the literal fallback is only for degraded built-in reads.
-     DELIBERATE-LITERAL: the `column === "done"` is intentional as the degraded fallback when the
-     workflow column resolver is unavailable — `done` is the built-in Complete column id. */
+  /*
+  FNXC:WorkflowResolvedColumns 2026-12-02-09:29 (RUFU-564): RE-ADOPTED, and the archived half is the point.
+  Both lane sets arrive resolved from the caller; omitted, the built-in ids answer exactly as before —
+  DELIBERATE-LITERAL on purpose, because `terminalColumns` undefined means the caller could not resolve a
+  vocabulary and the legacy id is then the only answer that keeps the query working.
+
+  Before this, the archived test was `column === "archived"` with no fallback arm at all, so on a board that
+  renamed its archive lane a retired card fell through to `nonterminal`: mission shipped-delivery repair
+  answered "not finished" for a card it had every reason to credit, which is a wrong verdict rather than an
+  error. Resolving the lanes is what makes the renamed board answer the same as the built-in one.
+  */
   const isComplete = (column: string) =>
     terminalColumns?.complete ? terminalColumns.complete.has(column) : column === "done";
   /* DELIBERATE-LITERAL — same fallback arm as `isComplete` above; see the note there. */
-  const isHistoricalSentinel = (column: string) => column === "archived";
+  const isArchived = (column: string) =>
+    terminalColumns?.archived ? terminalColumns.archived.has(column) : column === "archived";
 
   if (!task) return hasArchiveSnapshot ? { kind: "invalid-deleted", id: taskId } : { kind: "missing" };
   if (task.deletedAt === null && isComplete(task.column)) return { kind: "done", id: task.id, column: task.column };
-  if (task.deletedAt !== null || isHistoricalSentinel(task.column)) {
+  if (task.deletedAt !== null && isArchived(task.column) && hasArchiveSnapshot) {
+    return { kind: "archived", id: task.id, column: task.column };
+  }
+  if (task.deletedAt !== null || isArchived(task.column)) {
     return { kind: "invalid-deleted", id: task.id, column: task.column };
   }
   return { kind: "nonterminal", id: task.id, column: task.column };

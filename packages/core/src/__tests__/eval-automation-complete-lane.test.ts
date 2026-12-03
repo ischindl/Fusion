@@ -42,13 +42,13 @@ describe("the eval batch's complete-lane vocabulary", () => {
   });
 
   it("does NOT include the wip lane — complete only, as the original filter was", async () => {
-    // Evaluation remains scoped to completed work and excludes active WIP.
+    // Widening this to the terminal PAIR would start evaluating archived work the literal never saw.
     const store = { listWorkflowDefinitions: vi.fn(async () => [{ ir: RENAMED_IR }]) };
 
     const columns = await resolveProjectColumnsForRoles(store, ["complete"]);
 
     expect(columns.has("building")).toBe(false);
-    expect([...(await resolveProjectColumnsForRoles(store, TERMINAL_ROLES))].includes("archived")).toBe(false);
+    expect([...(await resolveProjectColumnsForRoles(store, TERMINAL_ROLES))].includes("archived")).toBe(true);
   });
 
   it("the eval batch reads through the resolver, not the literal", () => {

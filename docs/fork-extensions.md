@@ -291,11 +291,16 @@ excluded feature is absent, or re-adding a feature upstream moved to `deprecated
 1. **When a capability lands or is removed**, update its row. The row is the claim; the anchor is
    the proof. If you cannot name an anchor symbol, the capability does not belong in the table.
 2. **When you merge upstream**, screen for the excluded-feature vocabulary before judging a commit
-   cheap: `git show <commit> | grep -icE '^\+.*archiv'`. Our archive-lane retirement (FN-9187) plus
-   upstream's retained `archived` lifecycle column is the largest silent-conflict generator in this
-   tree: it produces **no textual conflict** and fails only at typecheck
-   (`Property 'archived' does not exist on type 'LifecycleColumns'`). Textual conflict counts
-   therefore *understate* merge cost.
+   cheap: `git show <commit> | grep -icE '^\+.*archiv'`. Read the hits, do not just count them. Until
+   RUFU-564 this line had *retired* the archived lane (FN-295) while upstream kept its `archived`
+   lifecycle column, and that mismatch was the largest silent-conflict generator in this tree: it produced
+   **no textual conflict** and failed only at typecheck
+   (`Property 'archived' does not exist on type 'LifecycleColumns'`). RUFU-564 established that the
+   retirement was this fork misreading upstream's FN-9187 archive *hardening* as an upstream removal, and
+   re-adopted the role — so the mismatch is gone and a hit on that grep is now usually two sides agreeing.
+   The screen stays, for the opposite reason: a commit written against the retired-lane shape is now the
+   silent one (it typechecks against a lane vocabulary this tree no longer has), and textual conflict
+   counts still *understate* merge cost on both directions of that mistake.
 3. **`packages/engine/src/__tests__/fork-extensions-doc.test.ts`** is the drift guard. It asserts every
    claimed anchor file and its identifier still resolve in this build, that upstream's
    `0085_drop_excluded_upstream_feature_schema.sql` relocation migration never appears here (we are
@@ -320,9 +325,13 @@ Rules that keep this true:
    destroys the private base. Rebasing a *small* `pr/*` branch onto current `origin/main` is normal,
    safe, and the fix for a stale `CONFLICTING` PR.
 3. **Expect upstream CI to disagree with our private conventions.** Example already shipped: the
-   lifecycle-column census went red on every PR because our FN-9187 archive retirement left a quoted
-   `"archived"` mailbox-folder literal that upstream's census counts as an unmigrated board column
-   (fixed in PR #3630 by hoisting the literal to a named constant).
+   lifecycle-column census went red on every PR because a bare quoted `"archived"` string that names the
+   mailbox *folder* (FN-9014's `archived` collection) is indistinguishable, to a text census, from an
+   unmigrated board column — fixed in PR #3630 by hoisting the literal to a named constant. The hoist is
+   still the right fix and still holds after RUFU-564 restored the archived *lane*: a folder name and a lane
+   id are different things that happen to share a word, and the census cannot tell them apart, so the
+   constant is what keeps them apart. (The attribution written here originally blamed "our FN-9187 archive
+   retirement", which was never the cause — the folder predates it and outlives it.)
 4. **Read `mergeable` and `mergeStateStatus` as different facts.** `MERGEABLE` + `BLOCKED` means the
    branch is clean and only reviews/checks are missing. `CONFLICTING` + `DIRTY` is the only state
    that needs a rebase.

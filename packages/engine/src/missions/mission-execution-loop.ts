@@ -1038,19 +1038,17 @@ export class MissionExecutionLoop extends EventEmitter {
     // lanes before judging delivery. A renamed complete lane still requires the
     // landed-SHA evidence path and must never fall back to an ambient checkout.
     //
-    // FNXC:MissionValidationEvidence 2026-10-05-01:55:
-    // Fork adaptation on top of upstream FN-9464 (05c7ae51aa). Upstream also
-    // treats its archived lane as terminal for delivery judgement; this build
-    // retired task archiving under FN-9187, so `LifecycleColumns` exposes only
-    // intake/hold/wip/review/complete and `taskLifecycle.archived` does not
-    // typecheck here. No card can ever sit in an archived column, so the clause
-    // is dead weight rather than a lost behaviour — `complete` remains the sole
-    // terminal lane. Keep this single divergence when re-taking FN-9464.
+    // FNXC:ForkedProductLine 2026-11-21-22:45 (RUFU-564):
+    // The archived arm is upstream FN-9464's own clause, restored. 47e0ad07d2 dropped it as a
+    // "divergence to keep" on the premise that no card can ever sit in an archived column here; that
+    // premise died with this card, so delivering a mission must again count an archived card as done
+    // rather than re-running work that was already delivered and then put away.
     const taskLifecycle = task
       ? await resolveTaskLifecycleColumns(this.taskStore, task.id).catch(() => undefined)
       : undefined;
     const completedLinkedTask = task !== null && (
       task.column === (taskLifecycle?.complete ?? "done")
+      || task.column === (taskLifecycle?.archived ?? "archived")
     );
     if (!prepared && completedLinkedTask && landedSha) {
       const evidence = await this.validationEvidenceProvider.prepare({

@@ -50,7 +50,7 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DependencyCycleError, TaskDeletedError, TombstonedTaskResurrectionError, TombstonePurgeUnauditedError, coreLog, detectDependencyCycle, storeLog } from "../store.js";
-import { ARCHIVED_SENTINEL_LANES } from "../project-lane-vocabulary.js";
+import { resolveArchivedLanes } from "../project-lane-vocabulary.js";
 
 export function trackDeferredTaskCreatedWorkImpl(store: TaskStore, work: () => Promise<void>): Promise<void> {
     if (store.closing) return Promise.resolve();
@@ -723,8 +723,7 @@ export function findLiveDependentsImpl(store: TaskStore, id: string): string[] {
 
 export async function findLiveLineageChildrenImpl(store: TaskStore, id: string): Promise<string[]> {
         const layer = store.asyncLayer!;
-    /* FNXC:TaskArchiveRemoval 2026-09-04-18:25 DELIBERATE-LITERAL: historical-sentinel children are not live; archive is not a workflow role. */
-    return findLiveLineageChildrenAsync(layer.db, id, layer.projectId, ARCHIVED_SENTINEL_LANES);
+    return findLiveLineageChildrenAsync(layer.db, id, layer.projectId, await resolveArchivedLanes(store));
 }
 
 export function recordActivityFromListenerImpl(store: TaskStore,

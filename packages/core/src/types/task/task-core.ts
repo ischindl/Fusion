@@ -341,8 +341,14 @@ export interface MergeDetails {
 
   FNXC:MergeRebuild0919 2026-09-19-21:45:
   Both lines declared this identical field; canonical's explanation is the richer one, so it is kept
-  (rule 4) with the archive wording dropped — task archiving is retired on this line (FN-9187), so a
-  delivered blocker is only ever gone by deletion.
+  (rule 4).
+
+  FNXC:ForkedProductLine 2026-12-02-08:42 (RUFU-564):
+  The archive wording is restored to canonical's sentence. The rebuild note here once read "task
+  archiving is retired on this line (FN-9187), so a delivered blocker is only ever gone by deletion";
+  that premise was this fork's own misreading of upstream's archive HARDENING as an upstream removal,
+  and RUFU-564 re-adopted the `archived` lifecycle role. A delivered blocker can now be archived OR
+  deleted, which is exactly why the landed files are snapshotted instead of re-derived.
   */
   workspaceLandedFiles?: Record<string, string[]>;
   /*
@@ -2891,7 +2897,7 @@ export interface Task {
   /** Number of bounded recovery retry attempts for transient executor/triage failures.
    *  Distinct from `mergeRetries` (merge-conflict-specific). Incremented by the
    *  recovery-policy module on each recoverable failure; cleared when work restarts
-   *  cleanly, reaches review/Complete, or becomes a deleted/historical sentinel row. */
+   *  cleanly or reaches a terminal column (in-review, done, archived). */
   recoveryRetryCount?: number;
   /**
    * Structured, privacy-safe recovery state retained after a bounded owner reseeds work.

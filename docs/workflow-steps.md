@@ -257,6 +257,32 @@ For capacity-dispatched custom workflows, author or migrate the workflow as IR v
 
 If you need the full lifecycle behavior, duplicate `builtin:coding` (or another selectable built-in) and edit the copy so its review and completion columns keep their merge/review/completion traits. FN-7190 keeps selectable built-ins on canonical traits; FN-7192 documents and tests the custom-v1 migration boundary.
 
+### The `archived` trait: a renameable lane, not a system column
+
+The `archived` flag is **restricted on who may declare it, not on which column may carry it.** A
+plugin-defined trait may not declare `archived` or `complete`; a custom workflow may put either built-in
+trait on a column of any id. So a board is free to call its archive lane `filed`, `vault`, or anything else,
+and every behavior below follows the trait rather than the built-in id:
+
+- the board renders that lane (collapsed, lazily paged) although the trait carries `hiddenFromBoard`, and
+  excludes it from work-in-progress and flow metrics;
+- writing to a card sitting in it is refused — task logging and task-document publication both reject the
+  archived parent, on a renamed lane exactly as on the built-in one;
+- the store-open archive-reintegration pass **switches itself off** for any project that declares such a
+  lane, because on that board a row resting there is archived work rather than a migration leftover. An
+  unreadable lane vocabulary skips the pass too: the conservative reading of a failed read is "move
+  nothing";
+- mission shipped-delivery evidence credits a card filed in it (with its retained cold snapshot) instead of
+  reporting it as unfinished;
+- branch reclaim, search, analytics, comments re-triage, and the hidden-visibility projection all resolve the
+  same declared set.
+
+The one thing a definition cannot do is *union* the literal. Every resolver above asks what the project's
+workflow definitions declare, and a board that declares no archived role gets none of these behaviors — even
+though the `archived` string remains in its schema as the historical soft-delete sentinel. Code that asks
+`column === "archived"` instead of resolving the role is only correct as an explicitly marked
+DELIBERATE-LITERAL, and the lifecycle-column census counts such sites.
+
 ### Workflow graph integrity validation
 
 <!--

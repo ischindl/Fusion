@@ -563,6 +563,8 @@ export interface TaskDetailModalProps {
   /** Shared lifecycle operations reconcile confirmed rows before detail hosts render their next frame. */
   onPauseTask?: (id: string) => Promise<Task>;
   onUnpauseTask?: (id: string) => Promise<Task>;
+  onArchiveTask?: (id: string, options?: { removeLineageReferences?: boolean }) => Promise<Task>;
+  onUnarchiveTask?: (id: string) => Promise<Task>;
   /*
   FNXC:ReviewLaneBypass 2026-07-09-00:00:
   Operator-only review-lane bypass (FN-7720). Only wired here (Task Detail) so
@@ -1002,6 +1004,8 @@ export function TaskDetailContent({
   onOpenChatWithPrefill,
   onPauseTask,
   onUnpauseTask,
+  onArchiveTask,
+  onUnarchiveTask,
   onBypassReview,
   onResumeWorkflowStep,
   onResetTask,
@@ -1554,8 +1558,14 @@ export function TaskDetailContent({
   const taskOwnedRecommendations = detailSnapshotIsForThisTask
     ? workingTask.recommendations
     : task.recommendations;
-  /* FNXC:Merge0921 2026-09-21-10:10: upstream's archived-snapshot recommendation source is retired
-     on this line (FN-9187) — completed lane only, matching the API gate. */
+  /* FNXC:Merge0921 2026-09-21-10:10, premise corrected by RUFU-564 2026-12-02-09:29:
+     This gate is completed-lane only, matching the API gate in register-task-workflow-routes.ts.
+     The reason originally written here ("upstream's archived-snapshot recommendation source is retired on
+     this line, FN-9187") was this fork reading upstream's archive HARDENING as an upstream removal, and the
+     `archived` role is now re-adopted — so the narrowness has to stand on its own scope, which it does:
+     the route resolves the parent through `getTask`, which refuses a cold snapshot, so linking a
+     recommendation from an already-archived card is the one upstream arm not re-adopted. Rendering the
+     Create-task action here would offer a call the API must refuse. The gap is recorded at the gate, not here. */
   const hasRecommendations = isDoneColumn
     && (taskOwnedRecommendations?.length ?? 0) > 0;
   // Reset planner-chat focus when the operator opens a different task.
@@ -4489,6 +4499,54 @@ export function TaskDetailContent({
     ? t("taskDetail.error.retryHint", "Consider retrying with a different model or node.")
     : null;
 
+  /*
+  FNXC:ForkedProductLine 2026-12-02-07:10 (RUFU-564):
+  Archive / Un-archive from Task Detail. A lineage-parent refusal (409 `TASK_HAS_LINEAGE_CHILDREN`) is
+  answered with the remedy the store's own message advertises: archive anyway by unlinking the
+  children's source-parent references, which is the `removeLineageReferences` option rather than a
+  silent dead end. No confirmation dialog: archiving is
+  retention, not deletion — the row, its logs and its artifacts survive, and Un-archive returns the
+  card to the lane its own history resolves. The copy is the pre-existing `tasks.*` keys the removal
+  left behind in the catalogs; this is the caller they were written for.
+  */
+  const handleArchiveTask = useCallback(async () => {
+    if (!onArchiveTask) return;
+    try {
+      await onArchiveTask(task.id);
+      addToast(t("tasks.archived", "Archived {{taskId}}", { taskId: task.id }), "success");
+    } catch (error) {
+      const message = getErrorMessage(error);
+      if (message.includes("lineage children")) {
+        const unlink = await confirm({
+          title: t("taskDetail.delete.archiveInstead", "Archive Instead"),
+          message: t("taskDetail.delete.archiveUnlinkPrompt", "Archive anyway by unlinking these references first?"),
+          danger: true,
+        });
+        if (unlink) {
+          try {
+            await onArchiveTask(task.id, { removeLineageReferences: true });
+            addToast(t("taskDetail.delete.archivedAfterUnlink", "Archived {{id}} after unlinking lineage references", { id: task.id }), "success");
+            return;
+          } catch (retryError) {
+            addToast(t("tasks.archiveFailed", "Failed to archive {{taskId}}: {{error}}", { taskId: task.id, error: getErrorMessage(retryError) }), "error");
+            return;
+          }
+        }
+      }
+      addToast(t("tasks.archiveFailed", "Failed to archive {{taskId}}: {{error}}", { taskId: task.id, error: message }), "error");
+    }
+  }, [addToast, onArchiveTask, t, task.id]);
+
+  const handleUnarchiveTask = useCallback(async () => {
+    if (!onUnarchiveTask) return;
+    try {
+      await onUnarchiveTask(task.id);
+      addToast(t("tasks.unarchived", "Unarchived {{taskId}}", { taskId: task.id }), "success");
+    } catch (error) {
+      addToast(t("tasks.unarchiveFailed", "Failed to unarchive {{taskId}}: {{error}}", { taskId: task.id, error: getErrorMessage(error) }), "error");
+    }
+  }, [addToast, onUnarchiveTask, t, task.id]);
+
   const taskActionMenuModel = useMemo(() => buildTaskActionMenuModel({
     task,
     t,
@@ -4534,10 +4592,22 @@ export function TaskDetailContent({
     onStartPrReview: handleStartPrReviewMenuItemClick,
     onCheckPrStatus: handleCheckPrStatus,
     onBypassReview: handleBypassReview,
+    /*
+    FNXC:ForkedProductLine 2026-12-02-07:10 (RUFU-564):
+    Task Detail carries the same two operations as the card menus, host-gated the same way. The pair is
+    mutually exclusive by lane — a card is either in the archived vocabulary, where Un-archive is its
+    only mutation, or it is not — and the server stays the authority on both.
+    */
+    onArchive: onArchiveTask ? handleArchiveTask : undefined,
+    onUnarchive: onUnarchiveTask ? handleUnarchiveTask : undefined,
   }), [
     task,
     t,
     workflowMoveMetadata,
+    onArchiveTask,
+    onUnarchiveTask,
+    handleArchiveTask,
+    handleUnarchiveTask,
     onDuplicateTask,
     onRetryTask,
     onResetTask,

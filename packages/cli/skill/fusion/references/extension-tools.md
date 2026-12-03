@@ -106,6 +106,23 @@ Close a card into its own Done lane as delivered outside the Fusion workflow, on
 | `reason` | string | ✓ | Why the card is delivered outside the workflow (commit/PR/task evidence where known). Stored verbatim on the closure record and the card's History line. |
 | `operatorCommentId` | string | — | Id of an operator-authored comment ON THIS CARD that asked for this closure. Optional only because the redeemed approval-request path carries the same authority. |
 
+### fn_task_archive
+
+Archive a task from any live column (move to archived). Archived tasks are preserved for historical reference but moved out of the main board view. If the task is still referenced as a lineage parent by another task, archiving is rejected unless removeLineageReferences:true is passed.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `id` | string | ✓ | Task ID to archive from any live column (e.g. FN-001). |
+| `removeLineageReferences` | boolean | — | When true, clear incoming lineage-parent references (child sourceParentTaskId) before archiving, so a task still referenced as a lineage parent can be archived. |
+
+### fn_task_unarchive
+
+Unarchive an archived task (move from archived → its restore column). Restores to the pre-archive column when available, with active execution columns downgraded to todo.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `id` | string | ✓ | Task ID to unarchive (e.g. FN-001). Must be in 'archived' column. |
+
 ### fn_task_retry
 
 Retry a failed task — clears the error state. Non-review failures move to todo; in-review execution failures move to todo preserving progress; in-review merge failures stay in-place for auto-merge retry. Also reaches a card stranded by a dead workflow gate (a required Plan/Code Review row that failed with no verdict while the card sits in a pre-execution lane with an approved plan) and discharges that gate in place — no move, no discarded plan. It further reaches a card whose PLANNING run itself exhausted (a spec timeout parked as `queued` or `needs-replan` in its own planning lane, which no status gate used to accept) and re-arms it to needs-replan in place, leaving the card's lane, specification, steps and worktree untouched.

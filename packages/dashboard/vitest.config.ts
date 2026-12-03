@@ -467,6 +467,14 @@ const browserTouchTests = [
   once in this lane, self-gating on the presence of a local Chromium.
   */
   "src/__tests__/board-attention-viewport-browser.test.ts",
+  /*
+  FNXC:ArchiveLane 2026-12-02-21:35 (RUFU-564):
+  Whether the restored archive lane folds, whether its rows are unmounted until the first expand, and
+  whether Un-archive is operable at 390px are RENDERED facts: jsdom computes no rectangle and unmounts
+  nothing, so the lane's own acceptance could not be measured there. Collected once in this lane,
+  self-gating on the presence of a local Chromium.
+  */
+  "src/__tests__/archive-lane-browser.test.ts",
 ];
 
 const qualityApiTests = [

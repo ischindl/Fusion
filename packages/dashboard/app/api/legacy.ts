@@ -36,6 +36,8 @@ export {
   fetchTasks,
   fetchTaskPage,
   fetchTaskQueuePage,
+  /* FNXC:ForkedProductLine 2026-12-02-06:41 (RUFU-564): the Archived lane's paged read, re-adopted. */
+  fetchArchivedTasks,
   fetchCompletedTasks,
   fetchTaskRecommendations,
   fetchTaskDetail,
@@ -69,9 +71,11 @@ import type {
   CreateTaskInput,
   RepairOverlapBlockerResult,
   TaskOverlapBlockerReport,
+  ArchiveTaskOptions,
 } from "./tasks/tasks.js";
 export type {
   DeleteTaskOptions,
+  ArchiveTaskOptions,
   CompletedTaskPageResponse,
   TaskRecommendationsResponse,
   TaskRuntimeFallbackResponse,
@@ -123,6 +127,14 @@ export {
   revertTask,
   // FN-416: restore a reverted task's revert.
   restoreTaskRevert,
+  /*
+  FNXC:ForkedProductLine 2026-12-02-06:31 (RUFU-564): the archived lane's write path, re-adopted from
+  upstream with the rest of the lane. `archiveAllDone` is the bulk sweep behind the Done lane's
+  "Archive all done" control and carries the `{ archived, skipped }` result the caller must report.
+  */
+  archiveTask,
+  unarchiveTask,
+  archiveAllDone,
   approvePlan,
   rejectPlan,
 } from "./tasks/tasks-lifecycle.js";

@@ -34,7 +34,7 @@ import {
 } from "./task-log-entries.js";
 import { getLiveTaskColumn } from "./async/async-comments-attachments.js";
 import { acquireTaskAdvisoryXactLock } from "./task-advisory-lock.js";
-import { ARCHIVED_SENTINEL_LANES } from "../project-lane-vocabulary.js";
+import { resolveArchivedLanes } from "../project-lane-vocabulary.js";
 import { buildTaskLogReadOnlyMessage, buildTaskNotFoundMessage } from "./task-log-write-refusal.js";
 import { recordRunAuditEventWithinTransaction } from "../postgres/data-layer.js";
 import * as schema from "../postgres/schema/index.js";
@@ -171,7 +171,7 @@ export async function logEntryOnceImpl(
     need for its log array, so the refusal keeps its exact message while costing one indexed column read.
     The side-table foreign key would also refuse the insert, but with a constraint error nobody reads.
     */
-    const state = await getLiveTaskColumn(tx, id, layer.projectId, ARCHIVED_SENTINEL_LANES);
+    const state = await getLiveTaskColumn(tx, id, layer.projectId, await resolveArchivedLanes(store));
     if (state === null) throw new Error(`Task ${id} not found while logging episode`);
     const appended = await appendTaskLogEntries({
       client: tx,
@@ -460,7 +460,7 @@ export async function logEntryImpl(store: TaskStore, id: string, action: string,
       History must still be told to look), and a returned Task whose `log` carries the new entry.
       */
       if (runContext) {
-        const state = await getLiveTaskColumn(layer.db, id, layer.projectId, ARCHIVED_SENTINEL_LANES);
+        const state = await getLiveTaskColumn(layer.db, id, layer.projectId, await resolveArchivedLanes(store));
         /*
         FNXC:TaskArchiveRemoval 2026-09-04-18:25 DELIBERATE-LITERAL:
         `getLiveTaskColumn` returns `archived` only as the stable deleted/historical sentinel. It is
@@ -480,7 +480,7 @@ export async function logEntryImpl(store: TaskStore, id: string, action: string,
       workflow role; the shared helper owns the refusal literal while this comparison preserves SQL/TypeScript parity
       for migration-era data.
       */
-      const historicalSentinels = ARCHIVED_SENTINEL_LANES;
+      const historicalSentinels = await resolveArchivedLanes(store);
       const rowIsHistoricalSentinel = historicalSentinels
         ? historicalSentinels.has(String(pgRow.column ?? ""))
         /* DELIBERATE-LITERAL — migration fallback for callers without sentinel metadata. */

@@ -1197,6 +1197,9 @@ fn task reconcile FN-001
 fn task reconcile FN-001 --reopen
 fn task duplicate FN-001
 fn task refine FN-001 --feedback "Add rollback handling"
+fn task archive FN-001
+fn task archive FN-001 --force
+fn task unarchive FN-001
 fn task delete FN-001 --force
 ```
 
@@ -1209,6 +1212,9 @@ Notes:
 - `--reopen` is the operator's hand on that measurement and acts on exactly the one named card: it moves a card the repository positively refuses out of its terminal lane and back into its planning lane, records the reopen as an operator decision (run-audit `task:landing-unproven-reopened`, plus a History line naming the branch, sha, and default branch, because the reopen also clears the false delivery record), and leaves the task branch ref in place as the recovery source. A card whose work IS proven, a card that cannot be measured, and a card in any other lane are all left where they are; the flag never sweeps a lane and never re-runs the reconcile fence. Reopening does not auto-approve anything — the card re-enters the ordinary release → execute → review → merge route, which is how its work actually gets onto the default branch.
 - **The card this exists for.** RUFU-294 was finalized `done` on a commit that reached the sibling task branch `fusion/rufu-293` and never reached `main`, and it still sits in the terminal lane, because the census that finds such cards is report-only and a backward move out of a terminal lane is legal only with human attribution. The remediation is one command, run by an operator, and it is deliberately not automated: `fn task reconcile RUFU-294 --reopen`. Nothing in the engine will run it for you, and no automatic path may.
 - Interrupting `fn task merge` aborts its merge and clears its transient merge status: Ctrl-C (`SIGINT`) exits 130, `SIGTERM` exits 143, and a closed terminal (`SIGHUP`) exits 129. Unlike `fn serve`, `fn dashboard`, and the daemon, this one-shot foreground command deliberately does not survive terminal disconnects.
+- `fn task archive <id>` moves a live-board card into the project's archive lane and records the column it came from, so a later restore returns to that lane instead of always assuming Done. It refuses a card sitting in a WIP lane or in the active merge pipeline, because that card's worktrees belong to a process still running; a human operator may pass `--force` to override that destructive guard. `--force` is scoped to this command's own process lifetime — it widens the baseline worktree disposer for the duration of this archive and nothing else, so every other CLI archive stays protective by default.
+- `fn task unarchive <id>` restores the card to its saved pre-archive column, falling back to `done` for archives written before that was recorded.
+- Both commands exist only for a project whose workflow declares an archive lane. On a board with no column carrying the `archived` role there is nothing to move the card into, and Archive is not offered.
 - `fn task retry <id>` releases an engine-authored park, not just a failed status. Besides zeroing the retry counters (stuck-kill, recovery, requeue-loop, and siblings) it lifts the pause for the reasons the engine itself wrote: the review-lane stall deadlock, the two branch-conflict exhaustion reasons, and `STUCK_LOOP_EXHAUSTED` — a planning card the stuck watchdog killed 6/6 times while it was only throttled. That last one previously reset the kill budget and reported success while the card stayed paused, and a paused card is never admitted for planning, so the retry looked like a no-op. An explicit operator pause (`userPaused`) is never lifted by retry; use `fn task unpause`.
 
 ### Branch conflict handling

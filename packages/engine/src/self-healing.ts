@@ -1182,7 +1182,7 @@ looks; inline in the conditional it was attached to the wrong node and scored as
 guards (86 -> 89 on #2883).
 */
 function isDependencySatisfiedWithoutWorkflowMetadata(column: string): boolean {
-  return column === "done" || column === "in-review";
+  return column === "done" || column === "archived" || column === "in-review";
 }
 /*
 DELIBERATE-LITERAL — legacy complete-lane fallback for the FN-9056 orphaned-workspace-worktree
@@ -1391,10 +1391,19 @@ type BranchGroupLandingRecorder = {
 // future caller bypasses that contract (includeDeleted, fixtures, ad-hoc SQL).
 
 /*
-FNXC:CodeOrganization 2026-08-10-03:45:
-Ghost-bug cleanup / autoRecoverWorktreeSessionStartFailure peeled to self-healing/ (U5 wave19).
+FNXC:CodeOrganization 2026-08-10-03:45 / RUFU-564 2026-11-21-23:35:
+Ghost-bug cleanup and autoRecoverWorktreeSessionStartFailure peeled to self-healing/ (U5 wave19).
+d3204c1eeb renamed the archive twin of this sweep to a delete sweep when it retired the archived lane.
+`archiveAsGhostBug` is restored here because upstream's FN-9271 visibility test
+(`__tests__/ghost-bug-archive-visibility.test.ts`) imports that module directly and had been red on this
+line since the merge-rebuild took the test without the source. The triage terminal outcome deliberately
+STAYS `softDeleteAsGhostBug`: FNXC:MergeRebuild0919 2026-09-19-21:45 records that this line diverges from
+upstream on that one clause (`GhostBugDecision.decision` is `"delete" | "pass"`), and flipping a card that
+cited a construct which never existed on main from a reversible archive to a permanent delete is a triage
+policy change, not part of restoring the archived lane.
 */
 export { softDeleteAsGhostBug } from "./self-healing/delete-ghost-bug.js";
+export { archiveAsGhostBug } from "./self-healing/archive-ghost-bug.js";
 export { autoRecoverWorktreeSessionStartFailure } from "./self-healing/auto-recover-worktree-session.js";
 import { autoRecoverWorktreeSessionStartFailure } from "./self-healing/auto-recover-worktree-session.js";
 import {
@@ -3343,14 +3352,22 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   */
   /*
   FNXC:Workspace 2026-08-15-04:11:
-  A soft-deleted owner cannot be running, while this in-memory registry retains a leaked land lease until process exit. Complete and deleted states are resolved once by the async caller; all non-terminal states remain live.
+  Archive is cold storage, but `getTask` serves its snapshot as an archived-column task. An archived
+  or soft-deleted owner cannot be running, while this in-memory registry retains a leaked land lease
+  until process exit. Resolve archive columns with the workflow vocabulary and treat them as terminal;
+  the unchanged age, merge-pending, and executing guards still prevent reclaiming a live land.
+
+  Non-terminal states must continue to read LIVE. The column sets are resolved once by the async
+  caller because this predicate remains synchronous.
   */
   private workspaceOwnerTerminalReason(
     owner: Task | null | undefined,
     completeColumns: ReadonlySet<string>,
-  ): "missing" | "complete" | "deleted" | "failed" | null {
+    archivedColumns: ReadonlySet<string>,
+  ): "missing" | "complete" | "archived" | "deleted" | "failed" | null {
     if (!owner) return "missing";
     if (completeColumns.has(owner.column)) return "complete";
+    if (archivedColumns.has(owner.column)) return "archived";
     if (typeof owner.deletedAt === "string" && owner.deletedAt.length > 0) return "deleted";
     if (owner.status === "failed") return "failed";
     return null;
@@ -3359,8 +3376,9 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   private isWorkspaceOwnerLive(
     owner: Task | null | undefined,
     completeColumns: ReadonlySet<string>,
+    archivedColumns: ReadonlySet<string>,
   ): boolean {
-    return this.workspaceOwnerTerminalReason(owner, completeColumns) === null;
+    return this.workspaceOwnerTerminalReason(owner, completeColumns, archivedColumns) === null;
   }
 
   private async evaluateBackwardMoveTripleProof(
@@ -3805,6 +3823,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         lanes?.hold ?? "todo",
         lanes?.review ?? "in-review",
         lanes?.complete ?? "done",
+        lanes?.archived ?? "archived",
       ]);
       if (
         from === wipLane
@@ -3835,25 +3854,28 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       blockers that make the sync path inert (`sync-workflow-ir-second-blocker.test.ts`).
 
       What this fixes, on every renamed board: a card entering the board's own review lane never had
-      its branch rebound, and a card reaching the board's own Complete lane never ran the
+      its branch rebound, and a card reaching the board's own complete or archive lane never ran the
       completion fan-out — so its worktree was never reclaimed and its dependents kept a `blockedBy`
       pointing at a blocker that had already finished.
       */
       void (async () => {
         /* One await, not three: the fan-out is fire-and-forget, so its deferral is unobservable, but
            there is no reason to add microtasks the resolution does not need. */
-        const [review, complete] = await Promise.all([
+        const [review, complete, archived] = await Promise.all([
           resolveProjectColumnsForRoles(this.store, REVIEW_ROLES),
           resolveProjectColumnsForRoles(this.store, ["complete"]),
+          resolveProjectColumnsForRoles(this.store, ["archived"]),
         ]);
-        const lanes = { review, complete };
+        const lanes = { review, complete, archived };
         if (lanes.review.has(to)) {
           await this.reconcileInReviewBranchRebind({ includeTaskIds: new Set([task.id]) }).catch((err: unknown) => {
             const errorMessage = err instanceof Error ? err.message : String(err);
             log.warn(`[self-healing] task:moved in-review rebind failed for ${task.id}: ${errorMessage}`);
           });
         }
-        const shouldReconcile = lanes.review.has(from) && lanes.complete.has(to);
+        const shouldReconcile =
+          (lanes.review.has(from) && lanes.complete.has(to)) ||
+          (lanes.complete.has(from) && lanes.archived.has(to));
         if (!shouldReconcile) return;
         await this.reconcileCompletedTask(task.id, { worktreeHint: task.worktree ?? undefined }).catch((err: unknown) => {
           const errorMessage = err instanceof Error ? err.message : String(err);
@@ -9178,9 +9200,12 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
 
   async reclaimStaleActiveBranches(): Promise<number> {
     /*
+    FNXC:WorkflowLifecycleColumns 2026-07-31-22:30 (self-healing cluster): an archived card must not have its branch reclaimed, whatever that lane is named. Keyed on the literal this sweep answered "no" for every card on a renamed board.
+
     FNXC:StaleActiveBranchDoneSpam 2026-08-03-01:47:
-    Complete-lane cards used to hit the unique-commit rescue-needed warning every maintenance sweep after squash/AI merge. Resolve complete columns and force-delete their stale branches once the no-worktree and no-session gates pass; keep rescue-needed only for non-terminal columns where unique commits may still be real unmerged work.
+    Complete-lane cards used to hit the unique-commit rescue-needed warn every maintenance sweep after squash/AI merge (feature tip SHAs are not ancestors of main). That spam was not actionable — the work already landed — and left local fusion/* refs forever. Resolve complete columns and force-delete their stale branches once the no-worktree / no-session gates pass; keep rescue-needed only for non-terminal columns where unique commits may still be real unmerged work. Archived still skips entirely (archive cleanup owns those refs).
     */
+    const reclaimArchivedColumns = await resolveProjectColumnsForRoles(this.store, ["archived"]);
     const reclaimCompleteColumns = await resolveProjectColumnsForRoles(this.store, ["complete"]);
     try {
       const settings = await this.store.getSettings();
@@ -9240,7 +9265,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         if (!derivedTaskId) continue;
 
         const task = taskById.get(derivedTaskId.toUpperCase());
-        if (!task || task.checkedOutBy || task.userPaused) continue;
+        if (!task || reclaimArchivedColumns.has(task.column) || task.checkedOutBy || task.userPaused) continue;
         if (task.pausedReason === "worktrunk_operation_failed") {
           log.debug(`[self-healing] skipping worktrunk-paused task ${task.id}`);
           continue;
@@ -9405,7 +9430,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
    *
    * Stale-blocker conditions (clear if ANY apply):
    * 1. Blocker task does not exist (id missing entirely)
-   * 2. Blocker is in its workflow's completion column
+   * 2. Blocker `column === "done"` or `column === "archived"`
    * 3. Blocker `column === "in-review"` and `paused === true`
    * 4. Blocker `column === "in-review"` and `status === "failed"`
    *    and `(mergeRetries ?? 0) >= MAX_AUTO_MERGE_RETRIES`
@@ -9695,9 +9720,11 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       for (const dependent of dependents) {
         try {
           /*
-          This completion fan-out considers Complete plus the bounded review roles accepted by its shared
-          scheduler resolver. Resolution is per dependency because dependencies may use different workflows;
-          degraded metadata falls back to built-in Complete/Review ids.
+          A dependency is SATISFIED once it reaches a complete, review or archived lane — resolved per
+          DEPENDENCY, since a dependency routinely belongs to a different workflow than the card waiting
+          on it (the answer main settled on in branch-group-ops, #2720). Legacy ids unioned, because
+          `resolveWorkflowIrForTask` returns the built-in IR for a missing workflow and without the union
+          a degraded board reads a finished dependency as unmet — the exact stall being cleared here.
           */
           /*
           FNXC:WorkflowResolvedColumns 2026-07-30-21:40 (#2883 review — greptile P1, "overbroad
@@ -11393,7 +11420,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           target: candidate.id,
           metadata: { previousColumn: candidate.previousColumn },
         });
-        log.log(`[self-heal] reconcile-soft-delete-column-drift: ${candidate.id} previous=${candidate.previousColumn} → historical sentinel`);
+        log.log(`[self-heal] reconcile-soft-delete-column-drift: ${candidate.id} previous=${candidate.previousColumn} → archived`);
       });
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
@@ -11746,7 +11773,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       clear.
       */
       const laneIrCache = new Map<string, Awaited<ReturnType<typeof resolveWorkflowIrForTask>>>();
-      const lanesById = new Map<string, { complete: Set<string>; hold: Set<string>; review: Set<string> }>();
+      const lanesById = new Map<string, { complete: Set<string>; archived: Set<string>; hold: Set<string>; review: Set<string> }>();
       const referencedIds = new Set<string>();
       for (const task of candidates.values()) {
         if (task.blockedBy) referencedIds.add(task.blockedBy);
@@ -11759,6 +11786,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       for (const refId of referencedIds) {
         const lanes = {
           complete: new Set<string>(["done"]),
+          archived: new Set<string>(["archived"]),
           hold: new Set<string>(["todo"]),
           review: new Set<string>(["in-review"]),
         };
@@ -11775,7 +11803,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         lanesById.set(refId, lanes);
       }
       const lanesOf = (id: string) => lanesById.get(id) ?? {
-        complete: new Set(["done"]),
+        complete: new Set(["done"]), archived: new Set(["archived"]),
         hold: new Set(["todo"]), review: new Set(["in-review"]),
       };
 
@@ -11788,7 +11816,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           // treated as resolved here by design.
           if (!dep || dep.deletedAt) return false;
           const depLanes = lanesOf(depId);
-          return !depLanes.complete.has(dep.column) && !depLanes.review.has(dep.column);
+          return !depLanes.complete.has(dep.column) && !depLanes.review.has(dep.column) && !depLanes.archived.has(dep.column);
         });
         const observedOverlapBlockerId = task.overlapBlockedBy;
         const freshOverlapBlocker = typeof observedOverlapBlockerId === "string" && observedOverlapBlockerId.trim().length > 0
@@ -11857,6 +11885,9 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           } else if (lanesOf(blocker.id).complete.has(blocker.column)) {
             reasonCode = "blocker-done";
             reason = `blocker ${blockerId} is done`;
+          } else if (lanesOf(blocker.id).archived.has(blocker.column)) {
+            reasonCode = "blocker-archived";
+            reason = `blocker ${blockerId} is archived`;
           } else if (lanesOf(blocker.id).hold.has(blocker.column)) {
             reasonCode = "blocker-moved-todo";
             reason = `blocker ${blockerId} moved to todo`;
@@ -13007,7 +13038,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
 
   /**
    * FN-5092 watchdog: detect and repair tasks left in an impossible state where
-   * a workflow Complete column still carries `status ∈ {merging, merging-pr}`.
+   * `column ∈ {done, archived}` but `status ∈ {merging, merging-pr}`.
    *
    * Cause: a recovery path (FN-4499 misbinding, FN-4500 already-on-main, manual
    * finalization) moved the task to done WITHOUT going through the merger's
@@ -13029,7 +13060,9 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       queue. Two literal reads meant that on a renamed board the stale status was never cleared, so one
       finished card blocked the queue for every task behind it.
 
-      Read every workflow Complete column and dedupe by task id before checking status.
+      ONE union read, not two buckets: unlike the sweeps before it, nothing here treats complete and
+      archived differently — the only filter is on `status` — so splitting them would add a distinction
+      the code does not make. Deduped, because the two roles can share a column (the P1 on #2879).
       */
       const terminalColumns = await resolveProjectColumnsForRoles(this.store, TERMINAL_ROLES);
       const terminalById = new Map<string, Task>();
@@ -13067,7 +13100,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         }
       }
       if (cleared > 0) {
-        log.warn(`Cleared ${cleared} stale merger-status leak${cleared === 1 ? "" : "s"} on completed tasks (FN-5092)`);
+        log.warn(`Cleared ${cleared} stale merger-status leak${cleared === 1 ? "" : "s"} on done/archived tasks (FN-5092)`);
       }
       return cleared;
     } catch (err: unknown) {
@@ -18339,7 +18372,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   is what makes the next unknown strand diagnosable in one query instead of an archaeology session.
 
   A card counts as stalled when ALL hold:
-    - it is outside every workflow Complete column,
+    - it is in a non-terminal column (done/archived are finished, not waiting),
     - nothing is executing it (executing set + executingTaskLock + live session registry),
     - it has no ACTIVE workflow continuation queued to resume it,
     - it is not paused (an operator park is a deliberate wait, not a stall),
@@ -24382,6 +24415,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       /* FNXC:Workspace 2026-08-15-12:00: durable rows must be swept even on a
          node with no local registry entries; local state cannot represent peers. */
       const leaseOwnerCompleteColumns = await resolveProjectColumnsForRoles(this.store, ["complete"]);
+      const leaseOwnerArchivedColumns = await resolveProjectColumnsForRoles(this.store, ["archived"]);
 
       const graceMs = settings.taskStuckTimeoutMs ?? STALE_ACTIVE_BRANCH_EXECUTION_GRACE_MS;
       const staleFloorMs = graceMs * PHANTOM_EXECUTOR_BINDING_AGE_MULTIPLIER;
@@ -24434,9 +24468,9 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
 
           const owner = await this.store.getTask(entry.taskId).catch(() => null);
           const ownerColumn = owner?.column ?? "deleted";
-          const ownerTerminalReason = this.workspaceOwnerTerminalReason(owner, leaseOwnerCompleteColumns);
-          // Only a demonstrably terminal owner's lease is reclaimed.
-          if (this.isWorkspaceOwnerLive(owner, leaseOwnerCompleteColumns)) continue;
+          const ownerTerminalReason = this.workspaceOwnerTerminalReason(owner, leaseOwnerCompleteColumns, leaseOwnerArchivedColumns);
+          // Only a DEMONSTRABLY TERMINAL owner's lease is reclaimed (review C fix).
+          if (this.isWorkspaceOwnerLive(owner, leaseOwnerCompleteColumns, leaseOwnerArchivedColumns)) continue;
 
           activeSessionRegistry.unregisterPath(entry.path);
           const acquire = entry.kind === "workspace-repo-acquire";
@@ -24467,7 +24501,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
   /*
   FNXC:PlanningEvacuation 2026-07-25-23:00 (pre-execution worktree sweep):
   Planning acquires the task's own worktree, so cards that never reach execution would accumulate
-  worktrees on disk: withdrawn to an intake column, soft-deleted from a planner lane, or simply parked.
+  worktrees on disk: withdrawn to an intake column, archived from a planner lane, or simply parked.
   This sweep reclaims them.
 
   Candidates are addressed from task ROWS (never a directory walk — AGENTS.md forbids unbounded temp
@@ -25399,8 +25433,9 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       done card's metadata was never repaired, so a completed task could keep pointing at a commit that
       is not the one that landed.
 
-      Complete-only rows are live board history. Soft-deleted and historical-sentinel rows stay out
-      of merge-metadata recovery.
+      `complete` only, NOT the terminal union: an ARCHIVED card is out of scope here, and widening to
+      TERMINAL_ROLES would start repairing metadata on rows nobody is reading — a behaviour change
+      wearing a conversion's clothes.
       */
       const doneMetaColumns = await resolveProjectColumnsForRoles(this.store, ["complete"]);
       const doneMetaById = new Map<string, Task>();
@@ -32273,18 +32308,26 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
     while archived lanes may do so only after the row carries `archivedAt`.
     */
     /*
-    FNXC:WorktreeCleanup 2026-10-05-09:43 (merge origin/main, upstream temp-registration sweep):
-    Upstream treats a worktree as terminal when it sits in a complete lane OR an archived lane. This
-    line currently has no `archived` lifecycle role in its lane vocabulary, so
-    `resolveProjectColumnsForRoles(store, ["archived"])` does not typecheck and the archived half of
-    that union is dropped rather than adopted, same as in mission-execution-loop.ts.
-    FNXC:ForkedProductLine 2026-10-05-12:37 correction: this vocabulary gap is a FORK decision made in
-    a misunderstanding - archiving was never removed upstream, which keeps it as a maintained feature
-    behind the `autoArchive` setting and hardened it in FN-9187 ("Bound auto-archive failure retries",
-    which even honours renamed archive lanes). Re-adoption is tracked separately; when the archived
-    role returns, add its lane back to this single terminal-column definition.
+    FNXC:WorktreeCleanup 2026-10-05-09:43 / RUFU-564 2026-11-21-23:45:
+    Upstream treats a worktree as terminal when it sits in a complete lane OR an archived lane, and the
+    two are NOT one set: per FNXC:TempWorktreeArchiveProof above, only a row that actually carries
+    `archivedAt` is physical archival proof, because a custom workflow may expose an archived-role lane
+    that its own cards pass through while still live. The 2026-10-05 merge dropped the archived half
+    claiming `resolveProjectColumnsForRoles(store, ["archived"])` did not typecheck; that reading came
+    from the fork's misunderstanding of FN-9187, and the archived half is now re-adopted with upstream's
+    two-variable shape rather than a widened union.
     */
-    const mergeTempTerminalColumns = await resolveProjectColumnsForRoles(this.store, ["complete"]);
+    const mergeTempCompleteColumns = await resolveProjectColumnsForRoles(this.store, ["complete"]);
+    const mergeTempArchivedColumns = await resolveProjectColumnsForRoles(this.store, ["archived"]);
+    /*
+    FNXC:WorktreeCleanup 2026-11-21-23:50 (RUFU-564):
+    The nested-registration pass asks one question — "is this card in a lane whose worktree is never coming
+    back?" — so it takes the UNION of the two terminal roles. Only the main pass below may ask the sharper
+    question, because only it distinguishes a physical archival (proved by `archivedAt`) from a custom
+    workflow's archived-role lane that a live card passes through. Do not collapse the two variables into
+    this one: that is the widening that made an unarchived card's worktree collectable.
+    */
+    const mergeTempTerminalColumns = new Set<string>([...mergeTempCompleteColumns, ...mergeTempArchivedColumns]);
     try {
       const settings = await this.store.getSettings();
       if (settings.worktrunk?.enabled === true) {
@@ -32377,7 +32420,16 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
             if (taskId) {
               try {
                 const task = await this.store.getTask(taskId);
-                if (mergeTempTerminalColumns.has(task.column)) {
+                /*
+                FNXC:TempWorktreeArchiveProof 2026-10-04-15:21 / RUFU-564 2026-11-21-23:45:
+                Upstream's distinction, restored: an archived-role COLUMN only earns the short
+                post-completion grace once the row itself carries `archivedAt`. An archived-role lane with
+                no archival stamp is a live lane on a custom workflow, and reaping its clean-room early
+                would destroy in-flight work.
+                */
+                const physicallyArchived = mergeTempArchivedColumns.has(task.column)
+                  && typeof task.archivedAt === "string";
+                if (mergeTempCompleteColumns.has(task.column) || physicallyArchived) {
                   earlyRelease = true;
                   cleanupReason = "done-task-stale";
                 }
@@ -32567,6 +32619,14 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
   }
 
   private async maintainTaskFts(): Promise<void> {
+    /*
+    FNXC:ForkedProductLine 2026-11-21-23:05 (RUFU-564):
+    Upstream's `maintainArchiveTaskFts` sibling is deliberately NOT re-adopted with the archived lane.
+    Both of its bodies are VAL-REMOVAL-005 no-ops on this line and upstream alike — the SQLite archive
+    full-text index they used to optimize no longer exists, and PostgreSQL keeps its archive tsvector/GIN
+    index sync-on-write. Re-adding a call that logs a debug line and returns would be a dead arm, not a
+    restored behaviour; the archive lane needs no FTS maintenance to be durable.
+    */
     await this.maintainLiveTaskFts();
   }
 

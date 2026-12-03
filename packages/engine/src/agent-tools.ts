@@ -412,10 +412,24 @@ export const taskPromoteParams = Type.Object({
   ),
 });
 
+/*
+FNXC:ForkedProductLine 2026-11-22-03:30 (RUFU-564):
+Archive parameter shapes, re-adopted with the tools. `removeLineageReferences` exists because the archive gate
+refuses a parent while a live child still references it — the same lineage contract `fn_task_delete` carries.
+*/
+export const taskArchiveParams = Type.Object({
+  id: Type.String({ description: "Task ID to archive from any live column (e.g. FN-001)." }),
+  removeLineageReferences: Type.Optional(Type.Boolean({ description: "When true, clear incoming lineage-parent references (child sourceParentTaskId) before archiving, so a task still referenced as a lineage parent can be archived." })),
+});
+
 export const taskDeleteParams = Type.Object({
   id: Type.String({ description: "Task ID to delete (e.g. FN-001)" }),
   allowResurrection: Type.Optional(Type.Boolean({ description: "When true, mark this tombstone as explicitly reusable for future recreation." })),
   removeLineageReferences: Type.Optional(Type.Boolean({ description: "When true, clear incoming lineage-parent references before deleting." })),
+});
+
+export const taskUnarchiveParams = Type.Object({
+  id: Type.String({ description: "Task ID to unarchive (e.g. FN-001). Must be in 'archived' column." }),
 });
 
 export const taskRetryParams = Type.Object({
@@ -1619,21 +1633,18 @@ async function definedFeatureBootstrapInput(store: TaskStore, lineage: MissionLi
   if (!missionStore.claimDefinedFeatureTaskInTransaction || !missionStore.claimDefinedFeatureTask || !missionStore.deleteDefinedFeatureBootstrapDuplicate) {
     throw new Error("Defined-feature bootstrap requires the PostgreSQL mission store; no task was created.");
   }
-  /* Upstream FN-9402 resolves the lane vocabulary before a pool connection is held; our side owns
-     that vocabulary as the historical-sentinel constant, so the caller passes it and never borrows
-     a second connection to ask for it. */
   /*
-  FNXC:MissionAdmission 2026-10-08-04:35 (RUFU-319):
-  The `origin-sync 2026-10-05` merge (9ecab8cae6) kept upstream FN-9402's
-  `resolveWorkflowIrById(store, selectedWorkflowId)` line while taking the fork's constant for its ANSWER,
-  so `pnpm lint` reported `workflow` unused on `main`. The resolution AND its `getDefaultWorkflowId()`
-  lookup are deleted rather than wired back up: re-adding a per-task IR read here would borrow a
-  PostgreSQL connection to ask for a vocabulary this side deliberately owns as `ARCHIVED_SENTINEL_LANES`,
-  which is what the note above refuses. Callers still pass the selection, so the parameter remains on the
-  signature as `_workflowId` — under `args: "after-used"` a plainly-named unused trailing parameter is an
-  error, and the underscore is how the intent survives instead of being silently dropped a second time.
+  FNXC:MissionAdmission 2026-10-08-04:35 (RUFU-319) / RUFU-564 2026-11-21-21:21:
+  The `origin-sync 2026-10-05` merge (9ecab8cae6) kept upstream FN-9402's resolution while taking the
+  fork's constant for its ANSWER. That constant (`ARCHIVED_SENTINEL_LANES`) is deleted, so the answer is
+  resolved here again: `resolveArchivedLanes` reads the project's workflow definitions, not a per-task IR,
+  so the connection it borrows is one vocabulary read for the whole call — and it is still taken BEFORE
+  `afterTaskInsert` opens its transaction, which is the ordering FN-9402's note protects.
+  The `_workflowId` parameter stays on the signature because callers still pass the selection and
+  `args: "after-used"` makes a plainly-named unused trailing parameter an error.
   */
-  const archivedLanes = fusionCore.ARCHIVED_SENTINEL_LANES;
+  const resolvedArchivedLanes = await fusionCore.resolveArchivedLanes(store);
+  const archivedLanes = resolvedArchivedLanes ?? new Set<string>(fusionCore.LEGACY_COLUMN_IDS_BY_ROLE.archived ?? ["archived"]);
   const claim = (taskId: string) => ({ featureId: lineage.featureId, taskId, missionId: lineage.missionId, sliceId: lineage.sliceId });
   return {
     /*
@@ -5183,6 +5194,53 @@ FNXC:ChatTaskMutationTools 2026-07-26-12:00:
 Chat permission-parity (#2376) adds these lifecycle tools so permanent-agent chat can archive/delete/retry/etc under the same task_agent_mutation gate as heartbeat/executor.
 Keep catch blocks typed as unknown (no-explicit-any); their failure text formats through the shared store-result composer, which owns the Error-or-string decision these catches used to repeat.
 */
+
+export function createTaskArchiveTool(store: TaskStore): ToolDefinition {
+  return {
+    name: "fn_task_archive",
+    label: "Archive Task",
+    description:
+      "Archive a task from any live column (move to archived). " +
+      "Archived tasks are preserved for historical reference but moved out of the main board view. " +
+      "If the task is still referenced as a lineage parent by another task, archiving is rejected unless removeLineageReferences:true is passed.",
+    parameters: taskArchiveParams,
+    execute: async (_id: string, params: Static<typeof taskArchiveParams>) => {
+      try {
+        const task = await store.archiveTask(params.id, {
+          removeLineageReferences: params.removeLineageReferences === true,
+        });
+        return {
+          content: [{ type: "text" as const, text: `Archived ${task.id} → ${task.column}` }],
+          details: { taskId: task.id, column: task.column },
+        };
+      } catch (err: unknown) {
+        return storeErrorResult("task archive", err);
+      }
+    },
+  };
+}
+
+export function createTaskUnarchiveTool(store: TaskStore): ToolDefinition {
+  return {
+    name: "fn_task_unarchive",
+    label: "Unarchive Task",
+    description:
+      "Unarchive an archived task (move from archived → its restore column). " +
+      "Restores to the pre-archive column when available, with active execution columns downgraded to todo.",
+    parameters: taskUnarchiveParams,
+    execute: async (_id: string, params: Static<typeof taskUnarchiveParams>) => {
+      try {
+        const task = await store.unarchiveTask(params.id);
+        return {
+          content: [{ type: "text" as const, text: `Unarchived ${task.id} → ${task.column}` }],
+          details: { taskId: task.id, column: task.column },
+        };
+      } catch (err: unknown) {
+        return storeErrorResult("task unarchive", err);
+      }
+    },
+  };
+}
 
 export function createTaskDeleteTool(store: TaskStore): ToolDefinition {
   return {

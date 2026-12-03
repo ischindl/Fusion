@@ -66,6 +66,10 @@ vi.mock("@fusion/dashboard", () => ({
 }));
 
 vi.mock("@fusion/engine", () => ({
+  // FNXC:ForkedProductLine 2026-11-22-05:10 (RUFU-564): `commands/task.ts` imports the archive worktree-disposer
+  // installer again; check-mock-completeness requires every engine import of a mocked module to be named. Uncalled
+  // on this path - the stub exists to keep the barrel mock complete, not to stand in for behavior.
+  installBaselineArchiveWorktreeDisposer: vi.fn(),
   isFailedNoVerdictPreMergeReviewResult: vi.fn(() => false),
   createFnAgent: vi.fn(),
   SelfHealingManager: vi.fn(),

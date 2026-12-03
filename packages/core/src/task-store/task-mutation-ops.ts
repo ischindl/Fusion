@@ -22,7 +22,19 @@ import {TaskDeletedError, TaskNotFoundError} from "./errors.js";
 import type {LegacyAutoMergeStampReconcileResult} from "../store.js";
 import {randomUUID} from "node:crypto";
 import {mkdir, readFile, writeFile, rename, unlink} from "node:fs/promises";
+/*
+FNXC:ForkedProductLine 2026-11-22-01:48 (RUFU-564):
+`existsSync` returns with `cleanupArchivedTasksImpl`, the hard-removal path for rows Fusion itself archived:
+it must prove a task directory is really there before `rm`-ing it, and prove nothing about the ones that
+are not.
+*/
+import {existsSync} from "node:fs";
 import {join} from "node:path";
+import { resolveProjectColumnsForRoles } from "../project-lane-vocabulary.js";
+import { findArchivedTaskEntry, upsertArchivedTaskEntry } from "./async/async-archive-lineage.js";
+import { appendPatchnodeEntry } from "./async/async-patchnode.js";
+import { buildPatchnodeEntryInput } from "../board/patchnode.js";
+import { purgeTaskWorkflowSelectionRowsAsyncImpl } from "./workflow-definitions.js";
 import { getTaskActivityLogEntryLimit } from "./comments.js";
 import type { TaskLogEntry } from "../types.js";
 import type {Task, TaskCreateInput, TaskAttachment, BoardConfig, ActivityLogEntry, ActivityEventType, Artifact, ArtifactCreateInput, RunMutationContext, MergeQueueEntry, BranchGroup, BranchGroupUpdate, CompletionHandoffMarker, WorkflowWorkItem, WorkflowWorkItemKind, PrEntity, PrEntityUpdate, TaskRecommendation, WorkspaceWorktreeEntry, TaskRepositoryScope} from "../types.js";
@@ -52,7 +64,7 @@ import {publishSettingsUpdated} from "./settings-ops.js";
 import {loadWorkspaceConfig} from "../git/git-repository.js";
 import { mergeRestoredProjectSettings } from "../config/settings-schema.js";
 import type {ConfigChangedBy, ConfigurationRevision} from "../types.js";
-import { ARCHIVED_SENTINEL_LANES } from "../project-lane-vocabulary.js";
+import { resolveArchivedLanes } from "../project-lane-vocabulary.js";
 import { invalidateSupersededRepositoryScopeReviews } from "../tasks/repository-scope.js";
 import { TaskAtomicPersistGuardRefusedError, type TaskAtomicPersistFence } from "./project-store-ops.js";
 import { STALE_REVIEW_CALLBACK_WAIVER_ACTOR, STALE_REVIEW_CALLBACK_WAIVER_POLICY_VERSION, STALE_REVIEW_CALLBACK_WAIVER_REASON, type StaleReviewCallbackWaiverReceipt } from "../merge/pre-merge-approval.js";
@@ -911,9 +923,17 @@ export async function linkTaskRecommendationImpl(
       const row = await readTaskRowInTransaction(tx, id, { includeDeleted: true }, layer.projectId);
       if (!row) throw new TaskNotFoundError(id);
 
-      /* FNXC:Merge0921 2026-09-21-10:05: upstream FN-9325 links recommendation children into cold
-         archive snapshots; task archiving is retired on this line (FN-9187) — tombstones stay
-         unactionable via TaskDeletedError and linking targets only retained rows. */
+      /*
+      FNXC:Merge0921 2026-09-21-10:05: upstream FN-9325 links recommendation children into cold archive snapshots.
+
+      FNXC:ForkedProductLine 2026-12-02-08:42 (RUFU-564):
+      The retirement premise first written here ("archiving is retired, FN-9187") was this fork reading upstream's
+      archive HARDENING as an upstream removal; RUFU-564 re-adopted the `archived` role, so the sentence is
+      replaced, not inherited. The kept scope is narrower than upstream on purpose: a recommendation source is a
+      live completed lane, so tombstones stay unactionable via TaskDeletedError and linking targets retained
+      rows. Upstream also reads the cold snapshot and admits "completed OR archived"; that arm is not re-adopted,
+      so a card archived before its recommendation was linked cannot link one after. Known gap, not policy.
+      */
       const current = store.rowToTask(store.pgRowToTaskRow(row));
       if (completeColumns && !completeColumns.has(current.column)) {
         throw new Error("Recommendations are available only on completed tasks");
@@ -1802,6 +1822,98 @@ export async function addAttachmentImpl(store: TaskStore, id: string, filename: 
     return attachmentResult;
   }
 
+export async function cleanupArchivedTasksImpl(store: TaskStore): Promise<string[]> {
+    /*
+    FNXC:PostgresOnlyDataAccess 2026-07-17-15:10:
+    Backend-mode port. `cleanupArchivedTasks` is the hard-removal path for tasks
+    already in the `archived` column (the CLI documents it as such): it snapshots
+    each to cold storage, hard-deletes the live project row, and removes the task
+    directory. In PostgreSQL, archived rows are soft-deleted (`deleted_at` set), so
+    enumeration MUST pass `includeDeleted`. The cold snapshot upsert is idempotent
+    (archive already holds it from archive time); the project-row DELETE fires the
+    ON DELETE CASCADE that purges the task's documents/artifacts, matching the
+    SQLite path's dir removal. Selection rows are purged via the async helper.
+    */
+        const layer = store.asyncLayer!;
+    /*
+    FNXC:PostgresOnlyDataAccess 2026-07-17-17:40:
+    Enumerate the archived rows with an EXPLICIT project predicate. `listTasks()`
+    derives its scope from `taskProjectScope(layer)`, which is a NO-OP when the
+    layer is unbound (projectId absent) — i.e. it would read archived rows across
+    every project, and this destructive sweep (snapshot + dir removal + cache
+    evict) would then touch tasks it must never own. Scoping the read here to the
+    same `projectId` the DELETE below uses keeps enumerate+delete lockstep: a bound
+    store sees only its project, an unbound store only the `__legacy_unscoped__`
+    quarantine partition.
+    */
+    const projectId = layer.projectId?.trim() || "__legacy_unscoped__";
+    /*
+    FNXC:WorkflowResolvedColumns 2026-07-31-23:59 DELIBERATE-LITERAL — STATE MARKER, DO NOT RESOLVE:
+    `"archived"` here is the marker `archiveTask` WROTE, not a board lane. This sweep enumerates rows
+    Fusion itself archived and then REMOVES THEIR DIRECTORIES (`rm` below). Widening it to the
+    resolved archived-lane set would feed cards merely RESTING in a board's archived-trait lane into
+    a filesystem delete — live work, destroyed.
+
+    Marked at the site because the classification previously lived only in
+    `archived-column-gate-parity.test.ts`, and a coordinated three-encoding conversion edits THIS
+    file. A converter working file-by-file would see the same `eq(column, "archived")` shape as the
+    six LANE sites and have nothing here telling them apart.
+
+    The sibling STATE site is `async-self-healing.ts`'s soft-deleted column-drift query; the LANE/
+    STATE split for all eight Drizzle sites is recorded in that parity test.
+    */
+    const archivedRows = await layer.db
+      .select()
+      .from(schema.project.tasks)
+      .where(and(eq(schema.project.tasks.projectId, projectId), eq(schema.project.tasks.column, "archived")));
+    const cleanedUpIds: string[] = [];
+    const { rm } = await import("node:fs/promises");
+    const patchnodeCompleteColumns = await resolveProjectColumnsForRoles(store, ["complete"])
+      .catch(() => new Set<string>());
+
+    for (const row of archivedRows) {
+      const task = store.rowToTask(store.pgRowToTaskRow(row));
+      const dir = store.taskDir(task.id);
+      /*
+      FNXC:PatchnodeLedger 2026-08-28-12:16:
+      A pre-Patchnode archived row reaches its last surviving summary here. Consult the existing cold snapshot before rewriting it, and leave the row intact when capture fails so a later cleanup can retry instead of hard-deleting the only evidence.
+      */
+      const existingEntry = await findArchivedTaskEntry(layer.db, task.id, layer.projectId);
+      if (
+        patchnodeCompleteColumns.has(existingEntry?.preArchiveColumn ?? "")
+        && task.columnMovedAt
+        && Number.isFinite(Date.parse(task.columnMovedAt))
+      ) {
+        try {
+          await appendPatchnodeEntry(layer, buildPatchnodeEntryInput(task, "completed", task.columnMovedAt));
+        } catch (error) {
+          storeLog.warn(`[patchnode] skipping archived cleanup after capture failure for ${task.id}`, {
+            error: error instanceof Error ? error.message : String(error),
+          });
+          continue;
+        }
+      }
+      // Guarantee a cold-storage snapshot before the destructive delete.
+      const entry = await store.taskToArchiveEntry(task, task.deletedAt ?? new Date().toISOString());
+      await upsertArchivedTaskEntry(layer.db, entry, layer.projectId);
+
+      await purgeTaskWorkflowSelectionRowsAsyncImpl(store, task.id);
+      await layer.db
+        .delete(schema.project.tasks)
+        .where(and(eq(schema.project.tasks.projectId, projectId), eq(schema.project.tasks.id, task.id)));
+
+      if (existsSync(dir)) {
+        await rm(dir, { recursive: true, force: true });
+      }
+      if (store.isWatching) {
+        store.taskCache.delete(task.id);
+      }
+      cleanedUpIds.push(task.id);
+    }
+
+    return cleanedUpIds;
+}
+
 /**
  * FNXC:ArtifactRegistry 2026-07-10-00:00:
  * FN-7791 cleanup path: when an attachment is deleted, remove the URI-only
@@ -1892,7 +2004,7 @@ export async function registerArtifactImpl(store: TaskStore, input: ArtifactCrea
         FNXC:SqliteDualPathCleanup 2026-07-26-14:07:
         Artifact row insert is PostgreSQL-only via insertArtifactRowAsync.
         */
-        return insertArtifactRowAsync(store.asyncLayer!, input, stored, ARCHIVED_SENTINEL_LANES);
+        return insertArtifactRowAsync(store.asyncLayer!, input, stored, await resolveArchivedLanes(store));
       } catch (error) {
         if (stored.absolutePath) {
           await unlink(stored.absolutePath).catch(() => undefined);

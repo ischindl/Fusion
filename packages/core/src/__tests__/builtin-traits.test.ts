@@ -16,8 +16,14 @@ function freshRegistry(): TraitRegistry {
 }
 
 describe("built-in traits", () => {
-  it("ships exactly the 13 vocabulary traits", () => {
-    expect(BUILTIN_TRAIT_IDS).toHaveLength(13);
+  /*
+  FNXC:ForkedProductLine 2026-11-21-21:12 (RUFU-564): 13 -> 14 at all three counts in this file.
+  d3204c1eeb deleted the built-in `archived` trait (a restricted flag, upstream-maintained) and lowered
+  every count to 13; this card re-adopts it, so the count assertion states the post-change number 14
+  rather than being weakened. The number is the vocabulary-table size, not a budget.
+  */
+  it("ships exactly the 14 vocabulary traits", () => {
+    expect(BUILTIN_TRAIT_IDS).toHaveLength(14);
     expect(BUILTIN_TRAIT_DEFINITIONS.map((d) => d.id).sort()).toEqual([...BUILTIN_TRAIT_IDS].sort());
   });
 
@@ -28,12 +34,15 @@ describe("built-in traits", () => {
       expect(def, `missing built-in trait ${id}`).toBeDefined();
       expect(def?.builtin).toBe(true);
     }
-    expect(r.listTraits()).toHaveLength(13);
+    // RUFU-564: 14, see the note above.
+    expect(r.listTraits()).toHaveLength(14);
   });
 
   it("only built-in traits carry restricted capabilities", () => {
     const r = freshRegistry();
     expect(r.getTrait("complete")?.flags.complete).toBe(true);
+    // RUFU-564: `archived` is the second RESTRICTED trait flag restored from upstream.
+    expect(r.getTrait("archived")?.flags.archived).toBe(true);
     // Sync guards live only on built-ins (merge-blocker, human-review).
     expect(r.getTrait("merge-blocker")?.hooks?.guard).toBe(true);
     expect(r.getTrait("human-review")?.hooks?.guard).toBe(true);
@@ -72,7 +81,8 @@ describe("built-in traits", () => {
   it("registering built-ins twice into the same registry is idempotent", () => {
     const r = freshRegistry();
     expect(() => registerBuiltinTraits(r)).not.toThrow();
-    expect(r.listTraits()).toHaveLength(13);
+    // RUFU-564: 14, see the note at the top of this file.
+    expect(r.listTraits()).toHaveLength(14);
   });
 });
 

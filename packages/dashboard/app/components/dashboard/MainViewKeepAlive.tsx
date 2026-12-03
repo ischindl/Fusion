@@ -58,6 +58,13 @@ function renderBoardSubtree(
     moveTask,
     boostTask,
     pauseTask,
+    archiveTask,
+    unarchiveTask,
+    archivedTasks,
+    archivedHasMore,
+    archivedLoadingMore,
+    loadArchivedPage,
+    loadMoreArchived,
     openBoardTaskDetail,
     openGroupModalWithNav,
     addToast,
@@ -122,6 +129,13 @@ function renderBoardSubtree(
         showWorktreeGrouping={showWorktreeGrouping}
         onMoveTask={moveTask}
         onPauseTask={pauseTask}
+        onArchiveTask={archiveTask}
+        onUnarchiveTask={unarchiveTask}
+        archivedTasks={archivedTasks}
+        archivedHasMore={archivedHasMore}
+        archivedLoadingMore={archivedLoadingMore}
+        onLoadArchived={() => { void loadArchivedPage(); }}
+        onLoadMoreArchived={loadMoreArchived}
         onOpenDetail={openBoardTaskDetail}
         onRefinementCreated={onRefinementCreated}
         onOpenGroupModal={openGroupModalWithNav}
@@ -193,6 +207,8 @@ function renderListSubtree(
     deleteTask,
     pauseTask,
     unpauseTask,
+    archiveTask,
+    unarchiveTask,
     revertTask,
     restoreTaskRevert,
     mergeTask,
@@ -231,6 +247,8 @@ function renderListSubtree(
         onDeleteTask={deleteTask}
         onPauseTask={pauseTask}
         onUnpauseTask={unpauseTask}
+        onArchiveTask={archiveTask}
+        onUnarchiveTask={unarchiveTask}
         onRevertTask={revertTask}
         onRestoreRevertTask={restoreTaskRevert}
         onMergeTask={mergeTask}

@@ -88,10 +88,16 @@ type MailboxCollection = "inbox" | "outbox" | "completions" | "archived" | "agen
 
 /*
 FNXC:LifecycleColumnCensus 2026-09-17-02:10:
-The mailbox "archived" is a FOLDER name, not a board column (FN-9187 retired the archived lane), but
-the lifecycle-column census regex counts every quoted `=== "archived"` beyond a DELIBERATE-LITERAL
-marker's 12-line window. Hoisting the literal to this named constant keeps folder selection honest
-and the base census green. See the matching constant in MailboxView.tsx.
+The mailbox "archived" is a FOLDER name (FN-9014), not a board column, but the lifecycle-column
+census regex counts every quoted `=== "archived"` beyond a DELIBERATE-LITERAL marker's 12-line
+window. Hoisting the literal to this named constant keeps folder selection honest and the base
+census green. See the matching constant in MailboxView.tsx.
+
+FNXC:ForkedProductLine 2026-12-02-09:29 (RUFU-564):
+This note used to justify the hoist with "(FN-9187 retired the archived lane)". That clause was a
+false fact — FN-9187 is upstream archive HARDENING, and RUFU-564 re-adopted the `archived` lifecycle
+role on this line. The hoist stands for the reason that is true: the mailbox folder is a different
+domain from the lifecycle lane, so the constant names the folder and the census ignores it.
 */
 const ARCHIVED_COLLECTION: MailboxCollection = "archived";
 

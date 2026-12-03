@@ -37,6 +37,8 @@ describe("board", () => {
       // historical deleted snapshots cannot re-enter active work
       expect(canTransition("archived", "in-progress")).toBe(false);
       // triage cannot go directly to done
+      // archived cannot go directly back to in-progress
+      expect(canTransition("archived", "in-progress")).toBe(false);
       expect(canTransition("triage", "done")).toBe(false);
     });
 
@@ -49,9 +51,15 @@ describe("board", () => {
       // so we don't test that case here
     });
 
-    it("rejects moves into the historical archived sentinel", () => {
-      expect(canTransition("triage", "archived")).toBe(false);
-      expect(canTransition("todo", "archived")).toBe(false);
+    /*
+    FNXC:ForkedProductLine 2026-11-22-00:25 (RUFU-564):
+    This case read "rejects moves into the historical archived sentinel" while the lane was deleted on this
+    line. RUFU-564 re-adopts the lane, so the assertion returns to upstream's: intake-side archival is a legal
+    move (FN-4892 lets a cold-intake card be archived before execution ever starts).
+    */
+    it("allows intake-side archival transitions", () => {
+      expect(canTransition("triage", "archived")).toBe(true);
+      expect(canTransition("todo", "archived")).toBe(true);
     });
   });
 
@@ -71,11 +79,11 @@ describe("board", () => {
     });
 
     it("returns correct transitions for triage", () => {
-      expect(getValidTransitions("triage")).toEqual(["todo"]);
+      expect(getValidTransitions("triage")).toEqual(["todo", "archived"]);
     });
 
     it("returns correct transitions for todo", () => {
-      expect(getValidTransitions("todo")).toEqual(["in-progress", "triage"]);
+      expect(getValidTransitions("todo")).toEqual(["in-progress", "triage", "archived"]);
     });
 
     it("returns correct transitions for in-progress", () => {
@@ -87,11 +95,11 @@ describe("board", () => {
     });
 
     it("returns correct transitions for done", () => {
-      expect(getValidTransitions("done")).toEqual(["todo", "triage"]);
+      expect(getValidTransitions("done")).toEqual(["todo", "triage", "archived"]);
     });
 
     it("returns correct transitions for archived", () => {
-      expect(getValidTransitions("archived")).toEqual([]);
+      expect(getValidTransitions("archived")).toEqual(["done"]);
     });
   });
 

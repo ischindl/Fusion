@@ -92,9 +92,16 @@ type MailboxCollection = "inbox" | "outbox" | "archived" | "approvals" | "agents
 FNXC:LifecycleColumnCensus 2026-09-17-02:10:
 The DELIBERATE-LITERAL marker above only exempts sites within 12 lines of it, so the FN-464 loader
 chains (600+ lines below) each counted as un-migrated lifecycle-column guards and the base census
-went red. "archived" here is the mailbox FOLDER name — task archiving is no longer a lifecycle lane
-(FN-9187) — so the literal is hoisted to this named constant: folder selection reads as intent and
-the census regex (which only matches quoted-literal comparisons) stops counting it.
+went red. "archived" here is the mailbox FOLDER name (FN-9014) and nothing to do with a board lane,
+so the literal is hoisted to this named constant: folder selection reads as intent and the census
+regex (which only matches quoted-literal comparisons) stops counting it.
+
+FNXC:ForkedProductLine 2026-12-02-09:29 (RUFU-564):
+This note previously justified the hoist by claiming task archiving "is no longer a lifecycle lane
+(FN-9187)". That sentence was false — FN-9187 was upstream archive HARDENING, and the archived role
+is maintained upstream and restored on this line by RUFU-564. The hoist itself still stands for the
+reason that is actually true: the mailbox folder is a different domain from the lifecycle lane, so
+the constant carries the folder meaning and the census still ignores it.
 */
 const ARCHIVED_COLLECTION: MailboxCollection = "archived";
 

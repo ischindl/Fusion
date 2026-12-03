@@ -37,7 +37,11 @@ The mechanism must ultimately feed these existing bridge and listener surfaces:
 
 The delete writer owns the transactional soft-delete (`deletedAt`) and its one `task:deleted` run-audit row. After commit it also owns the best-effort operator mailbox side effect in `task-delete-notice.ts`. An observing process must **not** invoke either writer-owned operation again. Observers only update their local cache and deliver an explicitly observed lifecycle notification to safe consumers.
 
-`deletedAt` remains the deletion identity: a repeated delete of an already soft-deleted task creates no new lifecycle event. The row's `archived` column value is only a historical persistence sentinel; there is no separate live task-archive flow.
+`deletedAt` remains the deletion identity: a repeated delete of an already soft-deleted task creates no new lifecycle event. A row's `archived` column value carries two possible meanings: the historical persistence sentinel a soft delete stamps, and — since RUFU-564 re-adopted upstream's `archived` lifecycle role on this line — a real workflow lane an operator moves cards into and back out of.
+
+<!-- FNXC:ForkedProductLine 2026-12-02-08:42 (RUFU-564): this paragraph previously ended "the `archived` column value is only a historical persistence sentinel; there is no separate live task-archive flow". That held only while this forked line had deleted the lane; the removal commit d3204c1eeb is not an ancestor of origin/main and RUFU-564 restored the role. Both readings now coexist at one literal, which is the sentinel-vs-lane trap in docs/solutions/architecture-patterns/the-archived-literal-is-usually-a-sentinel-not-a-column.md — ask which vocabulary the value came from before trusting either reading. -->
+
+<!-- FNXC:ForkedProductLine 2026-12-02-08:42 (RUFU-564): the last clause above was true only while this forked line had deleted the lane. RUFU-564 re-adopted upstream's `archived` lifecycle role, so there IS a live task-archive flow: `archived` is a resolved workflow lane an operator moves cards into and back out of, and a soft delete stamps the same id as its historical sentinel. Both readings coexist at one literal, which is exactly the sentinel-vs-lane trap in `docs/solutions/architecture-patterns/the-archived-literal-is-usually-a-sentinel-not-a-column.md`; ask which vocabulary the value came from before trusting either sentence. -->
 
 ## Options considered
 

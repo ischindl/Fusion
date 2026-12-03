@@ -389,6 +389,14 @@ legacyDescribe("fn pi extension (legacy exhaustive suite)", () => {
         "fn_task_import_gitlab_group_issues",
         "fn_task_browse_gitlab_merge_requests",
         "fn_task_import_gitlab_merge_requests",
+        /*
+        FNXC:ForkedProductLine 2026-11-22-03:45 (RUFU-564):
+        `fn_task_archive` / `fn_task_unarchive` are registered extension tools again. The full-surface assertion
+        below is an exact-match census, so a tool that exists but is not listed here fails the suite — which is
+        the mechanism that keeps this list honest when a tool returns.
+        */
+        "fn_task_archive",
+        "fn_task_unarchive",
         "fn_task_delete",
         "fn_task_plan",
         "fn_insight_list",
@@ -437,8 +445,12 @@ legacyDescribe("fn pi extension (legacy exhaustive suite)", () => {
       expect(api.tools.has("fn_task_update_step")).toBe(false);
       expect(api.tools.has("fn_task_log")).toBe(false);
       expect(api.tools.has("fn_task_merge")).toBe(false);
-      expect(api.tools.has("fn_task_archive")).toBe(false);
-      expect(api.tools.has("fn_task_unarchive")).toBe(false);
+      /*
+      FNXC:ForkedProductLine 2026-11-22-03:45 (RUFU-564):
+      fn_task_archive / fn_task_unarchive were listed here while the archive subsystem was deleted, which made
+      the removal look like an intended tool-surface decision. They are registered tools (previous case), gated
+      by policy like fn_task_delete rather than withheld, so asserting their absence pinned the deletion itself.
+      */
     });
 
     it("registers the /fn command", () => {

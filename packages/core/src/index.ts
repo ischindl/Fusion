@@ -777,6 +777,7 @@ export {
   isReviewColumnRole,
   isCompleteColumnRole,
   isTerminalColumnRole,
+  isArchivedColumnRole,
   LEGACY_COMPLETE_COLUMN_ID,
   /* FNXC:WorkflowResolvedColumns 2026-11-04-10:05 (RUFU-469): the WIP legacy floor is a shared floor, not a
      local detail — `resolveTaskWipColumns` falls back to it and the overlap-wait release face refuses on it. */
@@ -887,12 +888,12 @@ export type { ImplementationExit } from "./types/workflow-events.js";
 export type { WorkflowEventBus, WorkflowEventSubscriber, WorkflowEventSubscription } from "./workflow-events.js";
 export { findWorkflowEventShapeViolations, isIdsOnlyWorkflowEvent, MAX_ID_VALUE_LENGTH } from "./types/workflow-events.js";
 export type { WorkflowLifecycleEvent, WorkflowLifecycleEventType, WorkflowLifecycleEventBase, TaskTransitionedEvent, NodeEnteredEvent, NodeCompletedEvent, RunSuspendedEvent, RunResumedEvent, WorkflowEventShapeViolation } from "./types/workflow-events.js";
-export { columnsWithFlag, columnHasFlag, resolveReboundTarget, resolveDependencyReplanTarget, resolveContainedBackwardTarget, resolveCompleteColumn, resolveMergeOrchestrationColumn, resolveLifecycleColumns, resolveTaskLifecycleColumns, declaresAnyLifecycleTrait, resolveReboundTargetForTask, resolveContainedBackwardTargetForTask, resolveReviewColumns, resolveTerminalColumns, resolveWipTargetForTask, toTaskMoveLanes, implementationColumns, resolveTaskImplementationColumns, resolveTaskCompleteColumns, resolveTaskWipColumns, LIFECYCLE_FALLBACK_IMPLEMENTATION_COLUMNS } from "./workflows/workflow-lifecycle-traits.js";
+export { columnsWithFlag, columnHasFlag, resolveReboundTarget, resolveDependencyReplanTarget, resolveContainedBackwardTarget, resolveCompleteColumn, resolveMergeOrchestrationColumn, resolveLifecycleColumns, resolveTaskLifecycleColumns, declaresAnyLifecycleTrait, resolveArchiveTargetForTask, resolveReboundTargetForTask, resolveContainedBackwardTargetForTask, resolveReviewColumns, resolveTerminalColumns, resolveWipTargetForTask, toTaskMoveLanes, implementationColumns, resolveTaskImplementationColumns, resolveTaskCompleteColumns, resolveTaskWipColumns, LIFECYCLE_FALLBACK_IMPLEMENTATION_COLUMNS } from "./workflows/workflow-lifecycle-traits.js";
 export type { LifecycleColumns, TaskMoveLanes } from "./workflows/workflow-lifecycle-traits.js";
 export { TaskLaneCache, type TaskLaneCacheOptions } from "./task-lane-cache.js";
 export { resolveReviewLevelSteps, applyReviewLevelPreset } from "./tasks/review-level-preset.js";
 export { countLiveTasks } from "./task-store/async/async-persistence.js";
-export { resolveProjectColumnsForRoles, ARCHIVED_SENTINEL_LANES, REVIEW_ROLES, TERMINAL_ROLES, LEGACY_COLUMN_IDS_BY_ROLE, type ProjectLaneVocabularyStore, type ProjectLaneResolutionOptions } from "./project-lane-vocabulary.js";
+export { resolveProjectColumnsForRoles, resolveArchivedLanes, resolveDeclaredArchivedLanes, REVIEW_ROLES, TERMINAL_ROLES, LEGACY_COLUMN_IDS_BY_ROLE, type ProjectLaneVocabularyStore, type ProjectLaneResolutionOptions } from "./project-lane-vocabulary.js";
 export {
   LEGACY_STATUS_ADOPTION,
   resolveLegacyStatusAdoption,
@@ -1349,6 +1350,36 @@ export {
   ACTIVE_MERGE_PIPELINE_STATUSES,
   isActiveMergeStatus,
 } from "./merge/active-merge-status.js";
+/*
+FNXC:ForkedProductLine 2026-11-21-23:25 (RUFU-564):
+Upstream's two archive seams, re-adopted verbatim with the archived lifecycle role. The disposer pair is
+the store-keyed DI seam core needs because it cannot import the engine's worktree backend; the liveness
+module is the fail-closed durable-row check that an executor-less archive process can actually evaluate
+(it has no in-session registry to consult).
+*/
+export {
+  registerArchiveWorktreeDisposer,
+  getArchiveWorktreeDisposer,
+  registerArchiveWorkspaceWorktreeDisposer,
+  getArchiveWorkspaceWorktreeDisposer,
+  ArchiveWorkspaceDisposalError,
+  ArchiveWorkspaceDisposalIncompleteError,
+  ArchiveWorkspaceWorktreeDisposerMissingError,
+  type ArchiveWorktreeDisposer,
+  type ArchiveWorkspaceWorktreeDisposer,
+  type WorkspaceDisposalPlanEntry,
+  type ArchiveWorkspaceDisposalResult,
+} from "./db/archive-worktree-disposer.js";
+export {
+  decideArchiveLiveness,
+  resolveArchiveLivenessWipLanes,
+  evaluateArchiveTaskLiveness,
+  describeArchiveLiveness,
+  TaskIsLiveError,
+  LiveTaskWorktreeRemovalRefusedError,
+  type ArchiveLivenessReason,
+  type ArchiveLivenessVerdict,
+} from "./tasks/task-archive-liveness.js";
 export {
   setTaskCreatedHook,
   getTaskCreatedHook,
@@ -1513,14 +1544,32 @@ export {
   type MoveTaskOptions,
   // FNXC:AssigneeTransferAtomicity 2026-09-21-20:36 (RUFU-260): typed ownership-transfer event.
   type TaskAssigneeChangedEvent,
-  /*
-  FNXC:TaskArchiveRemoval 2026-09-19-21:45 (merge rebuild 0919):
-  `ArchiveAllDoneResult` / `ArchiveAllDoneSkip` / `ArchiveAllDoneSkipReason` are deliberately absent.
-  Canonical bulk-archives done cards and re-exported these from `store.js`; this line retired task
-  archiving (FN-9187) — `archiveTaskImpl`/`archiveAllDoneImpl` exist nowhere on it, so the three types
-  have no declaration to re-export and a future port of canonical's archive block must not re-add them.
-  */
 } from "./store.js";
+/*
+FNXC:ForkedProductLine 2026-12-02-06:20 (RUFU-564):
+Re-adopted with the rest of the archive write path. The claim this replaced said these three types
+were "deliberately absent" because `archiveTaskImpl`/`archiveAllDoneImpl` "exist nowhere" on this
+line. That was the fork's misreading of upstream's archive HARDENING (FN-9187) as an upstream removal
+(commit d3204c1eeb, not an ancestor of origin/main), and it was already false when written down again
+after the bulk methods landed. They are re-exported here because the operator surfaces that consume
+the bulk sweep — the dashboard's "Archive all done" action and the CLI — must name the `{ archived,
+skipped }` shape the store returns, and a caller that redeclares it drifts from the store silently.
+Upstream exports the same three from this barrel (via `store.js`); this line declares them in
+`task-store/task-artifacts-ops.js` with the implementations, so that is the module re-exported from.
+*/
+export type {
+  ArchiveAllDoneResult,
+  ArchiveAllDoneSkip,
+  ArchiveAllDoneSkipReason,
+} from "./task-store/task-artifacts-ops.js";
+/*
+FNXC:ForkedProductLine 2026-12-02-06:24 (RUFU-564):
+`ArchiveSortMode` is the archived lane's own two orders (FN-509 deleted the board-wide selectable
+sort but left History's navigation intact). It joins the barrel because `GET /tasks/archived` is the
+lane's server-paginated read and its caller must validate the same closed pair the store accepts;
+a second literal union in the dashboard would drift the moment a third order lands.
+*/
+export type { ArchiveSortMode } from "./async-stores/async-archive-db.js";
 export {
   STOPWORDS,
   tokenize,

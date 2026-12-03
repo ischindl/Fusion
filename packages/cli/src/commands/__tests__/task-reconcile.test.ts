@@ -1,10 +1,14 @@
 /*
 FNXC:MergeRebuild0919 2026-09-19-21:45:
 Both lines added this file with the same three cases; only the mock surface differs, so the merge is a union keyed to
-what the MERGED `../task.js` actually imports. Ours owns the `@fusion/engine` list (canonical still names
-`installBaselineArchiveWorktreeDisposer`, whose call site this line's archive retirement removed), and canonical's
+what the MERGED `../task.js` actually imports. Ours owns the `@fusion/engine` list, and canonical's
 extra module stubs (`createLocalStore` on project-context, `../../output.js`, `../node.js`) stay so module load can
 never reach real output formatting or node-lookup code.
+
+FNXC:ForkedProductLine 2026-12-02-13:25 (RUFU-564):
+Correction to the note above — `installBaselineArchiveWorktreeDisposer` is named again because RUFU-564 re-adopted
+upstream's task archiving (commit d3204c1eeb had removed the call site on this line after misreading upstream's
+FN-9187 archive HARDENING as an upstream removal). The list stays a union over what `../task.js` imports.
 */
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -14,10 +18,33 @@ const close = vi.hoisted(() => vi.fn(async () => undefined));
 vi.mock("@fusion/core", () => ({
   COLUMNS: [], COLUMN_LABELS: {}, MAX_TASK_MESSAGE_LENGTH: 10_000,
   TaskStore: vi.fn(), CentralCore: vi.fn(),
+  /*
+  FNXC:MockSurfaceCompleteness 2026-12-02-13:25 (RUFU-564):
+  `../task.js` evaluates `const liveOperatorChatCarryProbe = { ..., readCarry: readOperatorChatCarry }` at module scope
+  (added by RUFU-1270), so importing the module READS that barrel export and a mock that does not name it throws
+  `No "readOperatorChatCarry" export is defined on the "@fusion/core" mock` — a collection error that leaves the file
+  with zero executed cases (measured red at base b8b1552a6c, before this card's diff). The probe never runs on the
+  reconcile path, so the stub only has to exist.
+  */
+  readOperatorChatCarry: vi.fn(async () => null),
 }));
 vi.mock("@fusion/engine", () => ({
+  // FNXC:ForkedProductLine 2026-11-22-05:10 (RUFU-564): `commands/task.ts` imports the archive worktree-disposer
+  // installer again, and check-mock-completeness requires every engine import of a mocked module to be named. It
+  // is not called on this path; the stub keeps the barrel mock complete.
+  installBaselineArchiveWorktreeDisposer: vi.fn(),
   SelfHealingManager: class {
     reconcileLandedReviewTask = reconcile;
+    /*
+    FNXC:MockSurfaceCompleteness 2026-12-02-13:30 (RUFU-564):
+    `runTaskReconcile` asks the landed-truth question BEFORE reconciling (RUFU-702, `task.ts`: `describeLandedTruth(id)`),
+    and the call site is NOT inside the flag branch, so a mocked manager that only names
+    `reconcileLandedReviewTask` throws `TypeError: manager.describeLandedTruth is not a function` on every case
+    (measured: 11 failed cases at base b8b1552a6c once the barrel mock above is complete). The fake context holds no
+    task row, so the faithful answer is the engine's own "no such card" verdict, `{ state: "not-found" }`, which the
+    command treats as "nothing to disprove" and proceeds to reconcile.
+    */
+    describeLandedTruth = vi.fn(async () => ({ state: "not-found" as const }));
   },
   admitTaskToWip: vi.fn(),
   isFirstPlanningToWipAdmission: vi.fn(),

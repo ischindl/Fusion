@@ -60,7 +60,7 @@ import type { Goal } from "../goals/goal-types.js";
 import {
   deriveMilestoneAcceptanceCriteriaFromFeatures,
 } from "../missions/mission-store.js";
-import { ARCHIVED_SENTINEL_LANES, resolveProjectColumnsForRoles } from "../project-lane-vocabulary.js";
+import { resolveArchivedLanes, resolveProjectColumnsForRoles } from "../project-lane-vocabulary.js";
 import type {
   MissionSummary,
   MissionAssertionBackfillReport,
@@ -210,7 +210,7 @@ export type TerminalTaskReconciliationErrorCode =
   | "FEATURE_NOT_FOUND"
   | "TASK_NOT_FOUND"
   | "TASK_NOT_TERMINAL"
-  | "TASK_DELIVERY_DELETED"
+  | "TASK_ARCHIVE_INVALID"
   | "FEATURE_TASK_CONFLICT"
   | "TASK_FEATURE_CONFLICT";
 
@@ -1274,7 +1274,8 @@ export class AsyncMissionStore extends EventEmitter<MissionStoreEvents> {
   remain linked tasks and are not confused with deletion.
   */
   private async historicalSentinelLanesFor(_taskId: string): Promise<ReadonlySet<string>> {
-    return ARCHIVED_SENTINEL_LANES;
+    const lanes = await resolveArchivedLanes(this.taskStore ?? {});
+    return lanes ?? new Set<string>(["archived"]);
   }
 
   async deleteFeature(id: string, force = false): Promise<void> {
@@ -1343,9 +1344,18 @@ export class AsyncMissionStore extends EventEmitter<MissionStoreEvents> {
       it (`workflow-definitions.ts`). Absent, the resolver is skipped and the legacy ids answer —
       which is what every test that constructs the store without one already relies on.
       */
+      /*
+      FNXC:ForkedProductLine 2026-12-02-09:29 (RUFU-564): the archived lane resolves beside complete.
+      Resolving only `complete` left the predicate's archived half keyed on the built-in literal inside
+      `getTerminalTaskEvidence`, so on a renamed archive lane a retired card fell through to
+      `nonterminal` and this repair answered "not finished" for it. Upstream resolves both roles here;
+      the shape is mirrored, not re-invented, and the fail-soft `.catch(() => undefined)` keeps the
+      degraded built-in answer rather than widening on a failed read.
+      */
       const terminalColumns = this.taskStore
         ? {
             complete: await resolveProjectColumnsForRoles(this.taskStore, ["complete"]).catch(() => undefined),
+            archived: await resolveProjectColumnsForRoles(this.taskStore, ["archived"]).catch(() => undefined),
           }
         : undefined;
       const evidence = await getTerminalTaskEvidence(tx, taskId, terminalColumns);
@@ -1355,13 +1365,20 @@ export class AsyncMissionStore extends EventEmitter<MissionStoreEvents> {
       if (evidence.kind === "nonterminal") {
         throw new TerminalTaskReconciliationError(
           "TASK_NOT_TERMINAL",
-          `Delivery task ${taskId} must be in a workflow Complete column, not ${evidence.column}`,
+          `Delivery task ${taskId} must be in done or supported archived state, not ${evidence.column}`,
         );
       }
+      /*
+      FNXC:ForkedProductLine 2026-12-02-09:29 (RUFU-564): upstream's TASK_ARCHIVE_INVALID replaces this
+      line's TASK_DELIVERY_DELETED, because the arm now covers two different absences of proof — a plain
+      deletion AND an archived-lane row that lacks the retained tombstone + cold snapshot pair. One code
+      for both was only honest while the archived role was deleted from this line. No consumer outside
+      this file reads the code string, so the rename is the whole cost.
+      */
       if (evidence.kind === "invalid-deleted") {
         throw new TerminalTaskReconciliationError(
-          "TASK_DELIVERY_DELETED",
-          `Delivery task ${taskId} is deleted or historical and cannot prove delivery`,
+          "TASK_ARCHIVE_INVALID",
+          `Delivery task ${taskId} is deleted or archived without a valid retained tombstone and archive snapshot`,
         );
       }
 

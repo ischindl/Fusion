@@ -15,11 +15,28 @@ const commandMocks = vi.hoisted(() => ({
 
   runTaskCreate: vi.fn(),
   runTaskList: vi.fn(),
+  /*
+  FNXC:CliDispatcherMock 2026-11-22-04:30 (RUFU-564):
+  `runTaskLockCensus` was missing from BOTH the hoisted spies and the `../commands/task.js` mock, while `bin.ts`
+  destructures it. The mock factory is exhaustive, so the missing key made `loadCommandHandlers()` throw for every
+  case in this file — 72 routing tests red on one absent line, including the archive/unarchive dispatch asserted
+  below. `runTaskArchive`/`runTaskUnarchive` are registered dispatch targets again (RUFU-564), so their spies here
+  are live coverage rather than inert scaffolding.
+  */
+  runTaskLockCensus: vi.fn(),
+  /*
+  FNXC:CliDispatcherMock 2026-11-22-04:40 (RUFU-564):
+  `fn task reconcile` parses its argv through this pure helper before dispatching, so the mock returns the
+  `{ id, reopen }` shape the dispatcher destructures — a bare `vi.fn()` would return undefined and throw at that
+  destructure instead of reaching the routing assertion the case is about. The `../commands/task.js` mock mirrors
+  the same shape with its own pure implementation further down, which is the value production observes there.
+  */
+  parseTaskReconcileArgs: vi.fn(() => ({ id: "FN-1", reopen: false })),
   runTaskMove: vi.fn(),
   runTaskRename: vi.fn(),
   runTaskMerge: vi.fn(),
   runTaskReconcile: vi.fn(),
-  runTaskLockCensus: vi.fn(),
+  // runTaskLockCensus is declared once above (the RUFU-564 note); a second bare key here was a dead duplicate.
   runTaskUntitled: vi.fn(),
   runTaskStaleVerdictCensus: vi.fn(),
   runTaskCloseOutside: vi.fn(),
@@ -224,6 +241,9 @@ vi.mock("../commands/init.js", () => ({ runInit: commandMocks.runInit }));
 vi.mock("../commands/task.js", () => ({
   runTaskCreate: commandMocks.runTaskCreate,
   runTaskList: commandMocks.runTaskList,
+  // RUFU-564 re-added `runTaskLockCensus`/`parseTaskReconcileArgs` here and found both already named further
+  // down (the RUFU-821 block and the pure arg-parser mirror). A last-key-wins duplicate is dead configuration,
+  // so each stays declared exactly once; `bin.ts` destructuring both is covered by the case at the file's end.
   runTaskMove: commandMocks.runTaskMove,
   runTaskRename: commandMocks.runTaskRename,
   runTaskMerge: commandMocks.runTaskMerge,

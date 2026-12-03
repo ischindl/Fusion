@@ -10,7 +10,7 @@ This guide covers task creation, lifecycle behavior, task metadata, and operatio
 
 ## Legacy completed-history reintegration
 
-Fusion drains legacy `archived` carrier rows and cold archive snapshots into each task workflow's `complete` column during store open and self-healing maintenance. Work is processed in bounded pages with an event-loop yield between pages, but one cycle continues until every currently reachable page has been inspected; a history larger than 200 tasks is therefore not truncated.
+Fusion drains legacy `archived` carrier rows and cold archive snapshots into each task workflow's `complete` column during store open and self-healing maintenance — **but only for a project that has no archive lane**. The pass first asks the project's own workflow definitions whether any column declares the `archived` role (`resolveDeclaredArchivedLanes`, declared-only, with no legacy-id union) and does nothing at all when one does, because on such a board a row resting in that lane is archived work rather than a leftover of a migration, and rehoming it to Done on the next store open would silently undo an operator's decision. A vocabulary that cannot be read is treated the same way: the pass is skipped and retried by a later maintenance cycle, since the conservative reading of a failed read is "move nothing". Restoring a cold snapshot into Done is gated by the same answer — it is the same eviction by another route. Work is processed in bounded pages with an event-loop yield between pages, but one cycle continues until every currently reachable page has been inspected; a history larger than 200 tasks is therefore not truncated.
 
 A live task row remains authoritative. Cold evidence may recreate an absent row or fill only missing fields on a soft-deleted row, but it never overwrites a present live value. User-paused tasks and failed candidates remain in their durable carrier with a fixed retained/failure reason so later maintenance can retry without blocking subsequent pages.
 
@@ -951,15 +951,36 @@ The default action preserves lineage references. The opt-in `removeLineageRefere
 
 ### Cleanup behavior
 
-Task archiving is no longer an operator lifecycle. Fusion has no Archived board column, archive/unarchive task routes, tools, CLI commands, or automatic archival settings. Completed history stays in the workflow column carrying the `complete` trait (with `done` as the degraded fallback).
+- Archived entries are persisted as compact snapshots in PostgreSQL cold-storage tables; legacy `archive.db`, in-main-DB `archivedTasks`, and older `.fusion/archive.jsonl` data remain migration inputs only.
+- Cleanup mode can persist compact metadata and remove the task directory (`task.json`, `PROMPT.md`, `agent.log`, attachments).
 
-On store open, Fusion performs a bounded, project-scoped reintegration of legacy archive snapshots and live rows left on the historical `archived` sentinel:
+### Compact archive entry format
 
-- each non-deleted historical task is restored into its selected workflow's Complete column;
-- `done` is used only when workflow metadata cannot provide a Complete column;
-- genuinely soft-deleted rows are never restored;
-- cold-storage snapshots and the `archived` literal remain migration/forensic inputs, not live board states;
-- corrupted historical snapshots fail soft so later pages can still be reconciled.
+Archive entries preserve key metadata needed for restoration, including:
+
+- `id`, `title`, `description`, `priority`, `column`, `preArchiveColumn`
+- `dependencies`, `steps`, `currentStep`
+- `size`, `reviewLevel`, `prInfo` (primary mirror), `prInfos` (canonical linked PR list), `issueInfo`
+- `attachments` metadata
+- task `log`
+- timestamps (`createdAt`, `updatedAt`, `columnMovedAt`, `archivedAt`)
+
+### Projects that have no archive lane
+
+A workflow whose columns declare no `archived` role has no Archive action: completed history stays in the
+column carrying the `complete` trait (with `done` as the degraded fallback), and that history is what the
+reintegration pass above works on. Archive is therefore a property of the board definition, not a global
+product switch, and the `archived` column id is only the built-in spelling of the role — a board may name
+its archive lane anything it likes as long as the column carries the trait.
+
+The store-open reintegration of legacy archive snapshots and live rows left on the historical `archived`
+sentinel runs only for such a project, and it:
+
+- restores each non-deleted historical task into its selected workflow's Complete column;
+- uses `done` only when workflow metadata cannot provide a Complete column;
+- never restores genuinely soft-deleted rows;
+- treats the `archived` literal as a migration/forensic input rather than a live board state;
+- fails soft on corrupted historical snapshots so later pages can still be reconciled.
 
 Done history is available through the normal board and list surfaces. The dashboard fetches 50 completed tasks initially, loads additional server pages explicitly, and displays an exact total that does not depend on how many cards are currently loaded.
 

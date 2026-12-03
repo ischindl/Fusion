@@ -97,6 +97,36 @@ the code names a tombstone and nothing else.
 
 <!-- FNXC:TombstoneLifecycleProjection 2026-11-17-18:06 (RUFU-583): this section's closing sentence ("No public API flag exposes deleted-task forensics today") was falsified by the card that fixed forensic reachability; the flag existed but silently returned nothing, which is the same trap wearing a different name. -->
 
+## Deleted and archived are two different answers
+
+<!--
+FNXC:ForkedProductLine 2026-12-02-18:57 (RUFU-564):
+This row of the matrix went false the moment the `archived` role came back on this product line. While the
+role was deleted, `column: "archived"` meant exactly one thing - a soft-deleted row - so every surface that
+saw that value could treat it as deletion evidence. Restoring the role made the same word carry two
+meanings again, and a consumer that cannot tell them apart either hides live retained work or offers
+"restore" on a tombstone. `deriveTaskLifecycle` settles it in ONE place, by precedence.
+-->
+
+`deriveTaskLifecycle` (`packages/core/src/task-store/lifecycle-projection.ts`) answers in this order, and the order is the contract:
+
+1. `deletedAt` set → `deleted`. A soft delete still stamps `column: "archived"` beside `deletedAt`, so the tombstone is asked about **first**: a card the operator deleted must never read as merely archived, whatever lane it sits in.
+2. `archivedAt` set → `archived`.
+3. the row's column is one of the project's resolved archive lanes → `archived`.
+4. otherwise → `live`.
+
+So `archived` has two shapes and only `deletedAt` separates them:
+
+| Shape | Row | What a consumer may offer |
+|---|---|---|
+| Archived work, retained off-board | live row (`deletedAt` NULL), `archivedAt` stamped, resting in its project's archive lane | **Un-archive** (tool, CLI, board drag-out, detail action) returns it to the column it came from. Document, comment, log and artifact writes still refuse it, because it is retained history. |
+| Tombstone | `deletedAt` set, `column` stamped with the legacy sentinel | No un-archive: it is not archived, it is deleted. Readable only through the forensic `?includeDeleted=1` arm, where it self-marks `deleted`. |
+
+Two consequences for the rows above:
+
+- An `archived` lifecycle value is **not** soft-delete evidence. Anything counting deleted cards asks `deletedAt` or the projected `deleted` state, never the lane.
+- The projection is synchronous at the HTTP boundary and cannot pay a workflow read per row, so it answers with the built-in archive id unless the caller passes the resolved lane set. An async boundary that resolved the vocabulary reports a renamed archive lane as `archived`; a caller that did not can report the same card `live`. Route-level coverage therefore asserts both the resolved and the degraded answer rather than one of them.
+
 ## Out of scope
 
 - Undelete UX / restore-from-trash flow — file a new FN if requested

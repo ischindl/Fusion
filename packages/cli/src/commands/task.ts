@@ -7,9 +7,15 @@ Import union for this line: ours adds `isFollowUpTask`, `resolveWorkflowIrForTas
 `installBaselineArchiveWorktreeDisposer`, whose archive call sites this line retired — canonical still imported them
 but the merged body has no call site, so keeping them would be dead references. Engine side keeps ours
 (`admitTaskToWip`/`isFirstPlanningToWipAdmission`/`planTaskWorktreePath`) and `SelfHealingManager`, which both lines need.
+
+FNXC:ForkedProductLine 2026-11-22-03:05 (RUFU-564):
+The archive call sites exist again — `runTaskArchive`/`runTaskUnarchive` below and the disposer install in
+`getBoardCommandContext` — so the four names above are live imports, not dead references. `fn task archive`
+is an operator-facing surface; archiving without the liveness guard would let the CLI remove a worktree that
+still holds a running session, which is exactly what the trio refuses.
 */
-import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation} from "@fusion/core";
-import { isFailedNoVerdictPreMergeReviewResult, admitTaskToWip, isFirstPlanningToWipAdmission, isInReviewMissingWorktreeSessionStartFailure, planTaskWorktreePath, runAiMerge, landWorkspaceTask, withWorkspaceMergeDispatchLease, clearOwnedMergeStamp, reconcileUnownedStaleMergeStamp, SelfHealingManager, resolveIntegrationBranch, resolveProjectNamespace, readLandedRefVanishedVerdict, type LandedRefVanishedOutcome, type LandedRefVerdictRead, type PreMergeGateApprovalDetail } from "@fusion/engine";
+import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError} from "@fusion/core";
+import {isFailedNoVerdictPreMergeReviewResult, admitTaskToWip, isFirstPlanningToWipAdmission, isInReviewMissingWorktreeSessionStartFailure, planTaskWorktreePath, runAiMerge, landWorkspaceTask, withWorkspaceMergeDispatchLease, clearOwnedMergeStamp, reconcileUnownedStaleMergeStamp, SelfHealingManager, resolveIntegrationBranch, resolveProjectNamespace, readLandedRefVanishedVerdict, type LandedRefVanishedOutcome, type LandedRefVerdictRead, type PreMergeGateApprovalDetail, installBaselineArchiveWorktreeDisposer} from "@fusion/engine";
 /*
 FNXC:SpecLockGuard 2026-11-19-10:15 (RUFU-535): `fn task lock-census` reads through the SAME three core
 seams the approval funnel uses — the probe, the binding derivation, and the spec reader — so a census
@@ -35,6 +41,15 @@ import {
   asLocalProjectContext,
   type ProjectContext,
 } from "../project-context.js";
+/*
+FNXC:CliBoardMutation 2026-08-15-06:35:
+`--force` on `fn task archive` is scoped to this command's process lifetime: the baseline worktree disposer
+reads it through `allowLiveRemoval`, so a forced archive may remove a worktree that still carries live work
+while every other CLI archive stays protective by default. It is module state rather than a parameter because
+the disposer is registered at store-open time, long before the archive call, and it must not leak past the
+command that set it.
+*/
+let archiveForceOverride = false;
 import { promptOutputStream, result as outputResult } from "../output.js";
 /*
 FNXC:ProjectRoutingVisibility 2026-09-22-23:26 (RUFU-269): the card-minting commands must print where a
@@ -263,12 +278,19 @@ async function getBoardCommandContext(projectName?: string): Promise<ProjectCont
   backlog passes belong to long-lived hosts (they also run as engine maintenance); a transient
   `fn task` process pays them on every invocation and on saneca calibre that is the multi-second
   open the extension lane had to bound at 30 s. All three resolution branches opt in together.
+
+  FNXC:ForkedProductLine 2026-11-22-03:05 (RUFU-564):
+  Light boot and the archive disposer install are different costs and both hold. `installBaselineArchiveWorktreeDisposer`
+  registers a closure — it reads no disk and runs no migration — so archiving from a one-shot CLI process still
+  gets a worktree disposer while the store keeps booting light. It is registered on EVERY branch because an
+  archive can be issued against an explicit project, the default project, or an unregistered folder.
   */
   if (projectName) {
     const context = await resolveProject(projectName, process.cwd(), undefined, "light");
     if (!context) {
       throw new Error(`Project ${projectName} not found`);
     }
+    installBaselineArchiveWorktreeDisposer(context.store, {rootDir: context.projectPath, getSettings: () => context.store.getSettings(), allowLiveRemoval: () => archiveForceOverride});
     return context;
   }
 
@@ -277,6 +299,7 @@ async function getBoardCommandContext(projectName?: string): Promise<ProjectCont
     if (!context) {
       throw new Error("No project context");
     }
+    installBaselineArchiveWorktreeDisposer(context.store, {rootDir: context.projectPath, getSettings: () => context.store.getSettings(), allowLiveRemoval: () => archiveForceOverride});
     return context;
   } catch {
     // FNXC:PostgresCutover 2026-07-05-12:00: the cwd fallback must boot through
@@ -295,6 +318,7 @@ async function getBoardCommandContext(projectName?: string): Promise<ProjectCont
     console.error(unregisteredCwdProjectWarning(cwd, cwd));
     const store = await createLocalStore(cwd, undefined, { lightBoot: true });
     const context = asLocalProjectContext(store);
+    installBaselineArchiveWorktreeDisposer(store, {rootDir: context.projectPath, getSettings: () => store.getSettings(), allowLiveRemoval: () => archiveForceOverride});
     return context;
   }
 }
@@ -3099,6 +3123,50 @@ export async function runTaskRefine(id: string, feedbackArg?: string, projectNam
   });
 }
 
+
+export async function runTaskArchive(id: string, projectName?: string, options: {force?: boolean} = {}) {
+  /* FNXC:CliBoardMutation 2026-08-15-06:35: force is scoped to this command's disposer lifetime; every other CLI archive stays protective by default. */
+  archiveForceOverride = options.force === true;
+  try {
+    await withBoardWrite(projectName, { id, action: "archive task" }, async (context) => {
+      // Compatibility test/store doubles may expose archiveTask without the advisory reader.
+      const current = typeof (context.store as unknown as {getTask?: unknown}).getTask === "function" ? await context.store.getTask(id) : undefined;
+      const refuseLiveArchive = async (verdict: Parameters<typeof describeArchiveLiveness>[1]) => {
+        /*
+        FNXC:CliBoardMutation 2026-08-15-07:07:
+        A CLI liveness refusal is an operator-facing safety result, not an uncaught stack trace.
+        Exit through the established board-context path so the command is non-zero while its store closes.
+        */
+        console.error(`\n  ✗ ${describeArchiveLiveness(id, verdict, {workspaceWorktreeCount: Object.keys(current?.workspaceWorktrees ?? {}).length})}\n`);
+        await closeBoardContextAndExit(context, 1);
+      };
+      if (current && !options.force) {
+        const verdict = await evaluateArchiveTaskLiveness(context.store, current);
+        if (verdict.live) await refuseLiveArchive(verdict);
+      }
+      try {
+        const task = await context.store.archiveTask(id, {liveExecutionGuard: options.force ? "off" : "refuse"});
+        console.log();
+        console.log(`  ✓ Archived ${task.id} → ${columnLabel(task.column)}`);
+        console.log();
+      } catch (error) {
+        if (error instanceof TaskIsLiveError) await refuseLiveArchive({live: true, reasons: error.reasons});
+        throw error;
+      }
+    });
+  } finally { archiveForceOverride = false; }
+}
+
+export async function runTaskUnarchive(id: string, projectName?: string) {
+  // FNXC:CliBoardMutation 2026-07-09-00:00 (FN-7734): single board write.
+  await withBoardWrite(projectName, { id, action: "unarchive task" }, async (context) => {
+    const task = await context.store.unarchiveTask(id);
+
+    console.log();
+    console.log(`  ✓ Unarchived ${task.id} → ${columnLabel(task.column)}`);
+    console.log();
+  });
+}
 
 export async function runTaskRetry(id: string, projectName?: string) {
   // FNXC:CliBoardMutation 2026-07-09-00:00 (FN-7734): MULTI-STEP mutation

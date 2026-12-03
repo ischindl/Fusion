@@ -7,6 +7,7 @@ import {
 } from "./async/async-archive-lineage.js";
 import { resolveWorkflowIrForTask } from "../workflows/workflow-ir-resolver.js";
 import { resolveCompleteColumn } from "../workflows/workflow-lifecycle-traits.js";
+import { resolveDeclaredArchivedLanes } from "../project-lane-vocabulary.js";
 import { readTaskRow } from "./async/async-persistence.js";
 
 export const ARCHIVE_REINTEGRATION_PAGE_SIZE = 200;
@@ -153,10 +154,36 @@ async function mirrorReintegratedTask(store: TaskStore, taskId: string): Promise
  * page nor the cold-storage opportunity forever. Failed rows yield after the caller's shared
  * starvation budget, then retry on a later traversal so transient repairs remain recoverable.
  *
- * DELIBERATE-LITERAL: the `archived` literals are intentional here — this pass specifically
- * operates on the historical sentinel column: the `column: "archived"` query filter reads live
- * archived rows, and the `live.column === "archived"` guards ensure the move predicate and
- * survivor counting only apply to rows still in the historical sentinel column.
+ * FNXC:ForkedProductLine 2026-11-21-22:40 (RUFU-564):
+ * THE DRAIN IS GATED ON THE BOARD HAVING NO ARCHIVED LANE AT ALL.
+ *
+ * This pass moves rows out of the `archived` column into the board's Complete lane. That was correct
+ * only while this line had deleted the lane and every row found there was a leftover of the migration.
+ * Once `archived` is a lifecycle role again — under the built-in id or a rename such as `vault` — a row
+ * resting in that lane is not a leftover, it is archived work, and this pass would silently put it in
+ * Done on the next store open. So the pass first asks the project's own workflow definitions
+ * (`resolveDeclaredArchivedLanes`, declared-only, no legacy-id union) and returns an empty result while
+ * any lane declares the trait. An unreadable vocabulary THROWS rather than answering "no lane", because
+ * the conservative reading of a failed read is "do not move cards"; the pass is then simply skipped and
+ * a later maintenance cycle retries. Cold snapshots are gated by the same answer: restoring one into
+ * Done is the same eviction by another route.
+ *
+ * DELIBERATE-LITERAL (RUFU-564, 2026-12-02-08:34): the `column: "archived"` query filter and the two
+ * `column === "archived"` guards below stay keyed on the legacy id on purpose. They are reachable only
+ * after the gate above has proved the project declares NO archived lane, so the rows they name are
+ * exactly the migration-era leftovers this pass exists to rehome. Asking a board that has no archive
+ * lane to resolve the name of its archive lane would answer empty and make the pass move nothing at
+ * all, which is the opposite of what it is for; a renamed lane that DECLARES the trait never reaches
+ * this code path, because the gate returns early on any declared answer.
+ *
+ * FNXC:ForkedProductLine 2026-12-03-12:40 (RUFU-564, code review round 2):
+ * "DECLARES" NOW MEANS "DECLARES THE TRAIT OR OWNS THE LEGACY ID ON A COLUMN", which is what makes the
+ * literal below safe instead of self-contradictory. A v1-upgraded board synthesizes an `archived` column
+ * with `traits: []`, and the write-side `resolveArchiveTargetForTask` still files cards there on that
+ * board; a gate keyed on the trait alone answered "no archived lane" for it and this pass then drained
+ * the lane it had just been given. See the measured note on `resolveDeclaredArchivedLanes` for the
+ * asymmetry (a false lane costs a pass that moves nothing; a false absence moves a card) and for why a
+ * store that cannot list definitions now throws rather than answering empty like the literal above.
  */
 export async function reconcileArchivedTasksIntoDonePass(
   store: TaskStore,
@@ -164,6 +191,22 @@ export async function reconcileArchivedTasksIntoDonePass(
 ): Promise<ArchivedTaskReintegrationResult> {
   const layer = store.asyncLayer;
   if (!layer) throw new Error("Archived task reintegration requires the async task backend");
+  /*
+  FNXC:ForkedProductLine 2026-11-21-22:40 (RUFU-564):
+  Resolve the gate before anything else. Both the throw and the non-empty answer mean "leave every row
+  where it is", and they mean it for the WHOLE pass — live and cold alike.
+  */
+  let declaredArchivedLanes: ReadonlySet<string>;
+  try {
+    declaredArchivedLanes = await resolveDeclaredArchivedLanes(store);
+  } catch (error) {
+    archiveReintegrationLog.warn("Archive reintegration skipped: the archived lane vocabulary is unreadable",
+      { error: error instanceof Error ? error.message : String(error) });
+    return { movedCount: 0, restoredCount: 0, outcomes: [], hasMore: false };
+  }
+  if (declaredArchivedLanes.size > 0) {
+    return { movedCount: 0, restoredCount: 0, outcomes: [], hasMore: false };
+  }
   const limit = Math.min(500, Math.max(1, Math.trunc(options.limit ?? ARCHIVE_REINTEGRATION_PAGE_SIZE) || ARCHIVE_REINTEGRATION_PAGE_SIZE));
   const maxFailureAttempts = Math.max(1, Math.trunc(options.maxFailureAttempts ?? DEFAULT_ARCHIVE_REINTEGRATION_MAX_FAILURE_ATTEMPTS) || DEFAULT_ARCHIVE_REINTEGRATION_MAX_FAILURE_ATTEMPTS);
   const cursor = getArchiveReintegrationCursor(store);

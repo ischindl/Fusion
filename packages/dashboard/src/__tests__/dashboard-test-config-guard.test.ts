@@ -328,4 +328,39 @@ describe("dashboard test config guard", () => {
     // The pan must stay a real gesture: assigning scrollLeft would prove only assignability.
     expect(attentionSpecSource).toContain("Input.dispatchTouchEvent");
   });
+
+  /*
+  FNXC:ArchiveLane 2026-12-02-21:35 (RUFU-564):
+  The restored archive lane's browser proof joins the same lane under the same three contracts: collected
+  exactly once, an OS-selected port, and never the reserved production port. Two more contracts are
+  specific to what this spec is for: it must keep mounting the board fixture (a spec that stopped driving
+  the real `Board` would prove nothing about the lane), and it must keep driving the lane through its
+  real operator affordances — the expand control and the Un-archive menu item — rather than reaching for
+  internal state. Task archiving was deleted from this product line once already by a misread of
+  upstream; the lane's survival claim has to stay an executed one.
+  */
+  it("collects the archived lane browser proof exactly once in the touch lane", () => {
+    const archiveLaneSpec = "src/__tests__/archive-lane-browser.test.ts";
+    const touchProject = dashboardQualityProjectGlobs["dashboard-browser-touch"];
+
+    expect(expandDashboardGlobs(touchProject.include)).toContain(archiveLaneSpec);
+
+    const collectingProjects = Object.entries(dashboardQualityProjectGlobs)
+      .filter(([projectName]) => projectName !== "dashboard-api-quality-backfill")
+      .filter(([, project]) => expandDashboardGlobs(project.include).has(archiveLaneSpec))
+      .filter(([, project]) => !expandDashboardGlobs(project.exclude).has(archiveLaneSpec))
+      .map(([projectName]) => projectName);
+    expect(collectingProjects).toEqual(["dashboard-browser-touch"]);
+    expect(expandProjectFiles("dashboard-api-quality-backfill")).not.toContain(archiveLaneSpec);
+
+    const specSource = readFileSync(join(dashboardRoot, archiveLaneSpec), "utf8");
+    expect(specSource).toContain("port: 0");
+    expect(specSource).not.toContain("4040");
+    // The spec proves the lane renders; without the fixture it mounts nothing but a stub.
+    expect(specSource).toContain("archive-lane-e2e-fixture.html");
+    expect(existsSync(join(dashboardRoot, "app/archive-lane-e2e-fixture.tsx"))).toBe(true);
+    // Both halves of the restored surface must stay driven through the real controls.
+    expect(specSource).toContain("Expand archived tasks");
+    expect(specSource).toContain("task-action-unarchive");
+  });
 });

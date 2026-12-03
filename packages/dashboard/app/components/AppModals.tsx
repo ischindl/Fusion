@@ -123,6 +123,8 @@ interface AppModalsProps {
     retryTask: (taskId: string) => Promise<Task>;
     pauseTask: (taskId: string) => Promise<Task>;
     unpauseTask: (taskId: string) => Promise<Task>;
+    archiveTask: (taskId: string, options?: { removeLineageReferences?: boolean }) => Promise<Task>;
+    unarchiveTask: (taskId: string) => Promise<Task>;
     /* FNXC:ReviewLaneBypass 2026-07-09-00:00 (FN-7720): operator-only review-lane bypass, threaded to TaskDetailModal only. */
     bypassReview?: (taskId: string, reason: string) => Promise<Task>;
     /* FNXC:WorkflowStepResume 2026-09-20-05:01: Task Detail is the sole operator recovery surface, shared by modal, dock, and pop-out hosts. */
@@ -427,6 +429,8 @@ export function AppModals({
             onOpenChatWithPrefill={onOpenChatWithPrefill}
             onPauseTask={taskOperations.pauseTask}
             onUnpauseTask={taskOperations.unpauseTask}
+            onArchiveTask={taskOperations.archiveTask}
+            onUnarchiveTask={taskOperations.unarchiveTask}
             onBypassReview={taskOperations.bypassReview}
             onResumeWorkflowStep={taskOperations.resumeWorkflowStep}
             onResetTask={taskOperations.resetTask}

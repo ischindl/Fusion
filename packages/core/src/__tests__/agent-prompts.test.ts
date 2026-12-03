@@ -27,7 +27,7 @@ describe("resolveAgentPrompt", () => {
     const instruction = buildPlanningDuplicatePolicyInstruction();
 
     expect(instruction).toContain("Only active tasks can be duplicate blockers");
-    expect(instruction).toContain("workflow Complete column");
+    expect(instruction).toContain("done or archived");
     expect(instruction).toContain("write a new plan");
   });
 
@@ -35,7 +35,7 @@ describe("resolveAgentPrompt", () => {
     const instruction = buildPlanningDuplicatePolicyInstruction();
 
     expect(instruction).toContain("Only active tasks can be duplicate blockers");
-    expect(instruction).toContain("workflow Complete column");
+    expect(instruction).toContain("done or archived");
     expect(instruction).toContain("write a new plan");
   });
 
@@ -432,8 +432,17 @@ describe("resolveAgentPrompt", () => {
      * FNXC:FastPlanningPrompt 2026-08-04-06:35:
      * The compact ledger may add one bounded paragraph, while both relative and
      * absolute caps keep fast planning materially smaller than the full prompt.
+     *
+     * FNXC:ForkedProductLine 2026-11-22-01:18 (RUFU-564):
+     * The budget moves 7500 → 7600. RUFU-564 restored upstream's own duplicate-check wording in the fast
+     * prompt (`includeArchived: false` alongside `includeDone: false`, "completed or archived work"), and
+     * that upstream-matching sentence pushed the prompt 35 bytes over a round number. The budget is the
+     * thing that was wrong, not the sentence: the SEMANTIC guard is the relative cap asserted directly
+     * above (fast < standard / 3), which still passes with margin, and the line-count cap is unchanged.
+     * The alternative — shortening the prompt to fit 7500 — would have meant deviating from the upstream
+     * text this task exists to re-adopt.
      */
-    expect(fastPrompt.length).toBeLessThan(7500);
+    expect(fastPrompt.length).toBeLessThan(7600);
     expect(fastPrompt.split("\n").length).toBeLessThan(120);
   });
 

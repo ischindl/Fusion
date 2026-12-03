@@ -27,11 +27,72 @@ import { ALL_WORKFLOWS_BOARD_VIEW_ID } from "../utils/boardWorkflowSelection";
 import type { TaskContextMenuColumnMetadata } from "./TaskContextMenu";
 import { resetBoardColumnsOnArrival } from "../utils/boardScrollSnapshot";
 import { isTaskReverted } from "../utils/taskRevert";
+import { isArchivedColumnRole, type ColumnRoleFlags } from "../utils/columnRoles";
 
 export { resetBoardColumnsOnArrival } from "../utils/boardScrollSnapshot";
 
+/*
+FNXC:ArchiveLane 2026-12-02-07:55 (RUFU-564):
+The archive lane is the only lane whose rows do not come from the grouped live feed. Two reads own it:
+the view's own task scope (a card is archived BY moving its row into the archived lane, so lane
+membership needs no second source of truth) and the dedicated paged read `GET /tasks/archived`, which
+reaches the retained history the live window never carried. Merging by id keeps a card that races
+between the two fetches from rendering twice.
+
+The lane also starts COLLAPSED and empty, and the first page is fetched only when an operator expands
+it — the retention a board archive exists to hold is unbounded, so it must not cost a board load.
+The collapse is Board state, not a column trait, because it is a viewing choice about one lane, and the
+lazy fetch is ref-guarded so repeated expand/collapse cycles cost one request.
+*/
+function resolveArchivedLaneTasks(
+  columnDef: { id: string; flags: ColumnRoleFlags },
+  viewScopeTasks: readonly Task[],
+  archivedTasks: readonly Task[],
+): Task[] {
+  const byId = new Map(
+    viewScopeTasks.filter((task) => task.column === columnDef.id).map((task) => [task.id, task]),
+  );
+  for (const task of archivedTasks) {
+    if (task.column === columnDef.id) byId.set(task.id, task);
+  }
+  return [...byId.values()];
+}
+
+/*
+FNXC:ArchiveLane 2026-12-02-07:55 (RUFU-564):
+The archive is the one lane the board renders WITHOUT it being a live board destination. The built-in
+`archived` trait carries `hiddenFromBoard` — the lane must stay out of board counts, quick-create
+Targets, the card move menu, and the live per-lane fetch — but a lane that is ONLY hidden can never show
+an operator what it retains. So the render list is the live lanes followed by whichever lane's ROLE is
+archived, resolved through `isArchivedColumnRole` so a workflow that renames its archive still gets the
+lane and a lane that merely shares the legacy id does not. Every other consumer keeps reading the
+hidden-filtered list; this helper is for rendering only.
+*/
+function resolveUnrenderedArchiveLanes(
+  liveLanes: readonly { id: string }[],
+  allColumns: readonly { id: string; flags: ColumnRoleFlags }[],
+): { id: string; flags: ColumnRoleFlags }[] {
+  const liveIds = new Set(liveLanes.map((lane) => lane.id));
+  return allColumns.filter(
+    (column) => isArchivedColumnRole(column.flags, column.id) && !liveIds.has(column.id),
+  );
+}
+
 interface BoardProps {
   tasks: Task[];
+  /*
+  FNXC:ArchivePagination 2026-12-02-07:19 (RUFU-564):
+  The Archived lane's own page, fetched from `GET /tasks/archived`. It arrives beside `tasks` rather
+  than inside it: the live feed excludes archived rows server-side, and merging them into `tasks` would
+  put retained history back into board counts, search results, and attention ranking. Only the archived
+  lane reads this collection.
+  */
+  archivedTasks?: Task[];
+  /** Fetches the archived lane's first page; called the first time the collapsed lane is expanded. */
+  onLoadArchived?: () => void;
+  archivedHasMore?: boolean;
+  archivedLoadingMore?: boolean;
+  onLoadMoreArchived?: () => void;
   projectId?: string;
   maxConcurrent: number;
   /** Execution-worktree capacity for the board's Up Next preview. */
@@ -43,6 +104,8 @@ interface BoardProps {
   onBoostTask?: (id: string, scope: { expectedColumn: string; expectedColumnEntryAt: string }) => Promise<Task>;
   onPauseTask?: (id: string) => Promise<Task>;
   onUnpauseTask?: (id: string) => Promise<Task>;
+  onArchiveTask?: (id: string, options?: { removeLineageReferences?: boolean }) => Promise<Task>;
+  onUnarchiveTask?: (id: string) => Promise<Task>;
   onResetTask?: (id: string, options?: { description?: string }) => Promise<Task>;
   onDuplicateTask?: (id: string, options?: { workflowId?: string }) => Promise<Task>;
   onMergeTask?: (id: string) => Promise<MergeResult>;
@@ -194,7 +257,7 @@ function BoardWorkflowSkeleton({ empty = false, t }: { empty?: boolean; t: TFunc
   );
 }
 
-function BoardContent({ tasks: providedTasks, projectId, maxConcurrent, maxWorktrees, showWorktreeGrouping, onMoveTask, onBoostTask, onPauseTask, onUnpauseTask, onResetTask, onDuplicateTask, onMergeTask, onOpenDetail, onRefinementCreated, onOpenGroupModal, addToast, onQuickCreate, onNewTask: _onNewTask, autoMerge, mergeStrategy = "direct", globalPaused, onUpdateTask, onRetryTask, onOpenChatWithPrefill, onRevertTask, onRestoreRevertTask, onDeleteTask, onLoadMoreCurrentTasks, currentTasksTotal: _currentTasksTotal, currentTasksHasMore, currentTasksLoadingMore, currentTasksPaginationError, currentTasksProgressKey, onRetryCurrentTasks, onLoadMoreCompletedTasks, completedCounts, completedHasMore, completedLoadingMore, completedPaginationError, completedProgressKey, onRetryCompletedTasks, searchQuery = "", availableModels, onPlanningMode, onOpenDetailWithTab, favoriteProviders, favoriteModels, onToggleFavorite, onToggleModelFavorite, onOpenMission, staleHighFanoutBlockerAgeThresholdMs, lastFetchTimeMs, prAuthAvailable, workflowControlsInHeader = false, active = true, onOpenHistory }: BoardProps) {
+function BoardContent({ tasks: providedTasks, projectId, maxConcurrent, maxWorktrees, showWorktreeGrouping, onMoveTask, onBoostTask, onPauseTask, onUnpauseTask, onArchiveTask, onUnarchiveTask, onResetTask, onDuplicateTask, onMergeTask, onOpenDetail, onRefinementCreated, onOpenGroupModal, addToast, onQuickCreate, onNewTask: _onNewTask, autoMerge, mergeStrategy = "direct", globalPaused, onUpdateTask, onRetryTask, onOpenChatWithPrefill, onRevertTask, onRestoreRevertTask, onDeleteTask, onLoadMoreCurrentTasks, currentTasksTotal: _currentTasksTotal, currentTasksHasMore, currentTasksLoadingMore, currentTasksPaginationError, currentTasksProgressKey, onRetryCurrentTasks, onLoadMoreCompletedTasks, completedCounts, completedHasMore, completedLoadingMore, completedPaginationError, completedProgressKey, onRetryCompletedTasks, archivedTasks = [], onLoadArchived, archivedHasMore = false, archivedLoadingMore = false, onLoadMoreArchived, searchQuery = "", availableModels, onPlanningMode, onOpenDetailWithTab, favoriteProviders, favoriteModels, onToggleFavorite, onToggleModelFavorite, onOpenMission, staleHighFanoutBlockerAgeThresholdMs, lastFetchTimeMs, prAuthAvailable, workflowControlsInHeader = false, active = true, onOpenHistory }: BoardProps) {
   const { t } = useTranslation("app");
   /*
   FNXC:TaskColumnSorting 2026-08-18-21:24:
@@ -646,6 +709,21 @@ function BoardContent({ tasks: providedTasks, projectId, maxConcurrent, maxWorkt
     return selectedWorkflow.columns.filter((column) => !column.flags.hiddenFromBoard);
   }, [selectedWorkflow]);
 
+  /*
+  FNXC:ArchiveLane 2026-12-02-07:55 (RUFU-564):
+  The selected workflow's RENDER list is its live lanes followed by its archive lane. Everything that
+  decides where a card may GO (quick-create target, context-menu lane list, adjacency) keeps reading
+  `selectedWorkflowColumns`, so appending the archive here cannot turn retained history into a move
+  destination.
+  */
+  const selectedWorkflowRenderColumns = useMemo(() => {
+    if (!selectedWorkflow) return selectedWorkflowColumns;
+    const archive = resolveUnrenderedArchiveLanes(selectedWorkflowColumns, selectedWorkflow.columns);
+    if (archive.length === 0) return selectedWorkflowColumns;
+    const byId = new Map(selectedWorkflow.columns.map((column) => [column.id, column]));
+    return [...selectedWorkflowColumns, ...archive.map((lane) => byId.get(lane.id)!)];
+  }, [selectedWorkflow, selectedWorkflowColumns]);
+
   const selectedWorkflowCreateColumnId = useMemo(() => {
     return selectedWorkflowColumns.find((column) => column.flags.intake)?.id
       ?? selectedWorkflowColumns[0]?.id;
@@ -766,6 +844,17 @@ function BoardContent({ tasks: providedTasks, projectId, maxConcurrent, maxWorkt
     return map;
   }, [cardDefsByWorkflow, getEffectiveTaskWorkflowId, tasks, boardWorkflows]);
 
+  const [archivedCollapsed, setArchivedCollapsed] = useState(true);
+  const archivedLoadedRef = useRef(false);
+  const handleToggleArchivedCollapse = useCallback(() => {
+    const next = !archivedCollapsed;
+    setArchivedCollapsed(next);
+    if (!next && !archivedLoadedRef.current && onLoadArchived) {
+      archivedLoadedRef.current = true;
+      onLoadArchived();
+    }
+  }, [archivedCollapsed, onLoadArchived]);
+
   const workflowIdentityById = useMemo(() => {
     const map = new Map<string, { workflowName: string; workflowIcon?: string }>();
     if (!boardWorkflows) return map;
@@ -829,6 +918,35 @@ function BoardContent({ tasks: providedTasks, projectId, maxConcurrent, maxWorkt
     }
     return [...byId.values()];
   }, [boardWorkflows]);
+
+  /*
+  FNXC:ArchiveLane 2026-12-02-07:55 (RUFU-564):
+  The "All workflows" render list is the live union PLUS the archive lane, which the union itself
+  excluded by trait. The archive is built from the same declaration order the union uses (default
+  workflow first, then payload order) and keeps the first workflow that declares it, so the lane's label
+  and flags are deterministic exactly the way every other aggregate lane's are.
+  */
+  const aggregateRenderedBoardColumns = useMemo<AggregateBoardColumn[]>(() => {
+    if (!boardWorkflows) return aggregateBoardColumns;
+    const defaultWorkflow = boardWorkflows.workflows.find((workflow) => workflow.id === boardWorkflows.defaultWorkflowId);
+    const orderedWorkflows = [
+      ...(defaultWorkflow ? [defaultWorkflow] : []),
+      ...boardWorkflows.workflows.filter((workflow) => workflow.id !== boardWorkflows.defaultWorkflowId),
+    ];
+    const archiveColumns = new Map<string, AggregateBoardColumn>();
+    for (const workflow of orderedWorkflows) {
+      for (const column of resolveUnrenderedArchiveLanes(aggregateBoardColumns, workflow.columns)) {
+        if (archiveColumns.has(column.id)) continue;
+        archiveColumns.set(column.id, {
+          ...(column as BoardWorkflowColumn),
+          flags: { ...(column as BoardWorkflowColumn).flags },
+          sourceWorkflowIds: [workflow.id],
+        });
+      }
+    }
+    if (archiveColumns.size === 0) return aggregateBoardColumns;
+    return [...aggregateBoardColumns, ...archiveColumns.values()];
+  }, [aggregateBoardColumns, boardWorkflows]);
 
   const aggregateQuickCreateTarget = useMemo<AggregateQuickCreateTarget | null>(() => {
     if (!boardWorkflows) return null;
@@ -985,9 +1103,12 @@ function BoardContent({ tasks: providedTasks, projectId, maxConcurrent, maxWorkt
             ref={setBoardRef}
             {...boardMousePanBindings}
           >
-            {aggregateBoardColumns.map((columnDef) => {
+            {aggregateRenderedBoardColumns.map((columnDef) => {
               const isCreateColumn = aggregateQuickCreateTarget?.columnId === columnDef.id;
-              const laneTasks = aggregateTasksByColumn[columnDef.id] ?? [];
+              const isArchiveLane = isArchivedColumnRole(columnDef.flags, columnDef.id);
+              const laneTasks = isArchiveLane
+                ? resolveArchivedLaneTasks(columnDef, tasks, archivedTasks)
+                : aggregateTasksByColumn[columnDef.id] ?? [];
               const completeLaneTotal = completedCounts?.byColumn[columnDef.id];
               const laneBadgeTotal = resolveColumnBadgeTotal({ isSearchActive, isCompleteColumn: Boolean(columnDef.flags.complete), completeLaneTotal, loadedCount: laneTasks.length });
               return (
@@ -998,6 +1119,7 @@ function BoardContent({ tasks: providedTasks, projectId, maxConcurrent, maxWorkt
                   columnDisplayName={columnDef.name}
                   columnDescription={columnDef.description}
                   columnFlags={columnDef.flags}
+                  {...(isArchiveLane ? { collapsed: archivedCollapsed, onToggleCollapse: handleToggleArchivedCollapse, serverHasMore: archivedHasMore, serverLoadingMore: archivedLoadingMore, onLoadMoreServer: onLoadMoreArchived } : {})}
                   onOpenHistory={onOpenHistory}
                   holdTaskIds={holdTaskIds}
                   taskContextMenuColumnsByTaskId={taskContextMenuColumnsByTaskId}
@@ -1010,6 +1132,8 @@ function BoardContent({ tasks: providedTasks, projectId, maxConcurrent, maxWorkt
                   onBoostTask={onBoostTask}
                   onPauseTask={onPauseTask}
                   onUnpauseTask={onUnpauseTask}
+                  onArchiveTask={onArchiveTask}
+                  onUnarchiveTask={onUnarchiveTask}
                   onResetTask={onResetTask}
                   onDuplicateTask={onDuplicateTask}
                   onMergeTask={onMergeTask}
@@ -1067,9 +1191,12 @@ function BoardContent({ tasks: providedTasks, projectId, maxConcurrent, maxWorkt
           ref={setBoardRef}
           {...boardMousePanBindings}
         >
-          {selectedWorkflowColumns.map((columnDef) => {
+          {selectedWorkflowRenderColumns.map((columnDef) => {
             const isCreateColumn = columnDef.id === selectedWorkflowCreateColumnId;
-            const laneTasks = selectedWorkflowTasksByColumn[columnDef.id] ?? [];
+            const isArchiveLane = isArchivedColumnRole(columnDef.flags, columnDef.id);
+            const laneTasks = isArchiveLane
+              ? resolveArchivedLaneTasks(columnDef, selectedWorkflowTasks, archivedTasks)
+              : selectedWorkflowTasksByColumn[columnDef.id] ?? [];
             const completeLaneTotal = completedCounts?.byWorkflow[selectedWorkflow.id]?.[columnDef.id];
             const laneBadgeTotal = resolveColumnBadgeTotal({ isSearchActive, isCompleteColumn: Boolean(columnDef.flags.complete), completeLaneTotal, loadedCount: laneTasks.length });
             return (
@@ -1081,6 +1208,7 @@ function BoardContent({ tasks: providedTasks, projectId, maxConcurrent, maxWorkt
                 columnDisplayName={columnDef.name}
                 columnDescription={columnDef.description}
                 columnFlags={columnDef.flags}
+                {...(isArchiveLane ? { collapsed: archivedCollapsed, onToggleCollapse: handleToggleArchivedCollapse, serverHasMore: archivedHasMore, serverLoadingMore: archivedLoadingMore, onLoadMoreServer: onLoadMoreArchived } : {})}
                 onOpenHistory={onOpenHistory}
                 holdTaskIds={holdTaskIds}
                 workflowContextMenuColumns={selectedWorkflowContextMenuColumns}
@@ -1094,6 +1222,8 @@ function BoardContent({ tasks: providedTasks, projectId, maxConcurrent, maxWorkt
                 onBoostTask={onBoostTask}
                 onPauseTask={onPauseTask}
                 onUnpauseTask={onUnpauseTask}
+                onArchiveTask={onArchiveTask}
+                onUnarchiveTask={onUnarchiveTask}
                   onResetTask={onResetTask}
                 onDuplicateTask={onDuplicateTask}
                 onMergeTask={onMergeTask}
