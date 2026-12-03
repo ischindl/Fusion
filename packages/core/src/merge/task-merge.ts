@@ -593,8 +593,19 @@ export function namesVerdictLessFailedGate(
 ): boolean {
   const gateId = blocker == null ? undefined : parsePreMergeGateApprovalBlocker(blocker);
   if (!gateId) return false;
+  /*
+  FNXC:OwedVerdictSkipSeedable 2026-12-02-08:52 (RUFU-1212):
+  This predicate is the CALLER-side dictionary of the seed lane: the merge queue (project-engine) and the
+  self-healing candidate filter both ask it before they ever reach `rerouteUnrunPreMergeGateToReview`. A
+  seedable class that is admitted inside the lane but not here is inert — the caller never calls — which is
+  precisely the two-dictionaries defect RUFU-641's own card is about. So the owed-verdict `skipped` row
+  joins the family here, and both consumers widen together. The NAME stays (`verdict-less` describes the
+  shared fact: the named gate refused while owing an authored verdict), exactly as `push:origin` keeps its
+  name after the target stopped defaulting to origin.
+  */
   return evaluatePreMergeApprovals(task, options).some(
-    (approval) => approval.workflowStepId === gateId && approval.verdictLessFailed === true,
+    (approval) => approval.workflowStepId === gateId
+      && (approval.verdictLessFailed === true || approval.owedVerdictSkip === true),
   );
 }
 

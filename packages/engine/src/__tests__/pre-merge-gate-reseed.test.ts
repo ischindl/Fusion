@@ -19,13 +19,18 @@ vi.mock("@fusion/core", async (importOriginal) => ({
 }));
 
 import {
+  classifyUnrunGatePark,
+  IN_REVIEW_STALL_DEADLOCK_ERROR_PREFIX,
+  IN_REVIEW_STALL_DEADLOCK_OBSERVATION_CLAUSE,
+  isRecoverableUnrunGatePark,
   MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS,
+  MERGE_GATE_REROUTE_BUDGET_PAUSE_REASON,
   rerouteFailedNoVerdictPreMergeGateToReview,
   rerouteUnrunPreMergeGateToReview,
   verdictlessGateRerunLogMarker,
 } from "../merge/pre-merge-gate-reseed.js";
 // Real core class (the module mock spreads importOriginal), so the throw below is the production error.
-import { TaskNotFoundError } from "@fusion/core";
+import { PRE_MERGE_STEPS_NOT_RUN_BLOCKER, TaskNotFoundError, WORKFLOW_DRIFT_PARK_MESSAGE, MERGE_GATE_REROUTE_EPISODE_METADATA_KEY, type Task } from "@fusion/core";
 
 const singular = { kind: "singular", diff: { state: "fingerprint", fingerprint: "current" } } as any;
 const subject = (overrides: Record<string, unknown> = {}) => ({
@@ -122,6 +127,77 @@ describe("unrun pre-merge gate reseed", () => {
     }), leaseAwareClaimOccupancy);
     expect(fake.moveTask).not.toHaveBeenCalled();
     expect(task).toEqual(before);
+  });
+
+  /*
+  FNXC:OwedVerdictSkipSeedable 2026-12-02-08:52 (RUFU-1212):
+  THE OWNERLESS `skipped` ROW IS NOW SEEDABLE, AND SEEDING IT MUST NOT INVENT AN OPINION.
+  Measured live 2026-12-02T08:44Z: RUFU-641 and RUFU-947 both sat `in-review` with `code-review` =
+  `skipped`, no `bypassedBy`, and no lane able to re-run the gate, because the seedable set admitted only a
+  zero-row gate and a `failed` no-verdict row. This case pins the third arm end-to-end at this seam: the
+  seed is installed for the named gate, the reason names the shape (so the caller's History line cannot say
+  "never ran" about a gate that ran), the card's row is byte-identical afterwards, and no waiver or verdict
+  is authored — the platform asks for a real review instead of waiving one (FN-7720 stays the operator's
+  own lever, not this lane's).
+  */
+  it("seeds a required gate whose only row is an unwaived terminal skipped, authoring no waiver", async () => {
+    core.evaluatePreMergeApprovals.mockReturnValueOnce([
+      { workflowStepId: "security-review", state: "approved" },
+      { workflowStepId: "code-review", state: "not-approved", owedVerdictSkip: true },
+    ]);
+    const task = subject({ workflowStepResults: [
+      { workflowStepId: "plan-review", status: "passed", reviewKind: "plan" },
+      { workflowStepId: "code-review", phase: "pre-merge", status: "skipped", reviewKind: "code" },
+    ] });
+    const before = structuredClone(task);
+    const fake = store();
+
+    await expect(rerouteUnrunPreMergeGateToReview(fake, task, { requiredPreMergeStepIds: required, mergeContent: singular }))
+      .resolves.toMatchObject({ rerouted: true, reason: "owed-verdict-skip-seeded", nodeId: "code-review", workflowStepId: "code-review" });
+    expect(fake.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(expect.objectContaining({
+      taskId: "FN-9243", nodeId: "code-review", state: "runnable",
+    }), leaseAwareClaimOccupancy);
+    // No row rewrite, no waiver, no verdict, no lane move.
+    expect(task).toEqual(before);
+    expect(fake.moveTask).not.toHaveBeenCalled();
+    expect(fake.logEntry).not.toHaveBeenCalledWith(task.id, expect.stringContaining("[verdictless-gate-rerun]"));
+  });
+
+  /*
+  FNXC:OwedVerdictSkipExhaustion 2026-12-02-12:06 (RUFU-641, code-review round 11 finding F2):
+  FOR THIS CLASS THE REGISTER IS THE ONLY BOUND, SO THE CHARGE MUST HAVE A WITNESS. The seed lane may not rewrite
+  a gate result row, and the owed-verdict row carries no counter of its own, so `recordMergeGateRerouteSeed` is
+  the sole durable record that a re-run was ever offered. A test that only asserts the seed resolved proves the
+  card was offered work and never proves anyone counted the offers -- which is precisely how RUFU-588 looped 21
+  times. The field asserted below (`sourceMetadataPatch[mergeGateRerouteEpisode].rerouteCount`) is written by
+  that charge and by nothing else in this path.
+  */
+  it("charges the owed-verdict re-seed into the rolling re-route register", async () => {
+    core.evaluatePreMergeApprovals.mockReturnValueOnce([
+      { workflowStepId: "security-review", state: "approved" },
+      { workflowStepId: "code-review", state: "not-approved", owedVerdictSkip: true },
+    ]);
+    const task = subject({ workflowStepResults: [
+      { workflowStepId: "plan-review", status: "passed", reviewKind: "plan" },
+      { workflowStepId: "code-review", phase: "pre-merge", status: "skipped", reviewKind: "code" },
+    ] });
+    const patches: Array<Record<string, any>> = [];
+    const fake = store();
+    fake.updateTaskAtomic = vi.fn(async (_id: string, mutate: (current: unknown) => unknown) => {
+      const patch = mutate({ id: task.id, deletedAt: null, sourceMetadata: {} });
+      if (patch) patches.push(patch as Record<string, any>);
+      return null;
+    });
+
+    await expect(rerouteUnrunPreMergeGateToReview(fake, task, { requiredPreMergeStepIds: required, mergeContent: singular }))
+      .resolves.toMatchObject({ rerouted: true, reason: "owed-verdict-skip-seeded" });
+
+    expect(fake.updateTaskAtomic).toHaveBeenCalledTimes(1);
+    expect(patches).toHaveLength(1);
+    expect(patches[0].sourceMetadataPatch[MERGE_GATE_REROUTE_EPISODE_METADATA_KEY]).toMatchObject({
+      rerouteCount: 1,
+      lastGateId: "code-review",
+    });
   });
 
   it.each([
@@ -566,5 +642,150 @@ describe("unrun pre-merge gate reseed", () => {
       mergeContent: singular,
       expectedWorkflowSelection: { workflowId: "builtin:coding", stepIds: ["code-review"] },
     })).resolves.toMatchObject({ rerouted: false, reason: "workflow-selection-changed" });
+  });
+});
+
+/*
+FNXC:UnrunGateStallParkAdmission 2026-11-19-19:20 (RUFU-641):
+The never-ran hall held three private answers to one question — "is this pause the engine's own
+watchdog park?": `classifyUnrunGatePark` vetoed every pause, the seed route compared `pausedReason`
+behind `allowDeadlockPark`, and `isRecoverableUnrunGatePark` compared that literal again. A card the
+watchdog parked over a required gate with ZERO result rows was therefore admitted by the seed lane and
+refused by the filter in front of it, so it had no owner at all. This truth table is the agreement
+contract: no card may be admitted by one sentence-reading site and refused by another on the basis of
+the pause alone. The ONE measured exception is `isRecoverableUnrunGatePark`, whose deciding act is a
+live merge-blocker re-proof rather than the persisted sentence and whose population includes the
+`AUTO_MERGE_RETRY_REJECTED:` wrap the canonical predicate refuses by design; it is pinned here so a
+later edit cannot silently re-canonicalize it and strand that class in neither hall.
+*/
+describe("unrun-gate stall-park admission agreement (RUFU-641)", () => {
+  /*
+  FNXC:StallSentenceContract 2026-11-30-02:17 (RUFU-641):
+  The sentence is ASSEMBLED from the two exported production constants and the separator/count the
+  disposition itself composes (`self-healing.ts`: `${PREFIX}${code} — ${count} ${CLAUSE}${reason}`), never
+  hand-typed. RUFU-851 landed the observation clause as a constant precisely because a second copy of the
+  wording is how a fixture silently stops describing the sentence its producer writes; a first draft of this
+  block carried such a copy and had to be replaced before it could rot.
+  */
+  const stallError = (reason: string) =>
+    `${IN_REVIEW_STALL_DEADLOCK_ERROR_PREFIX}merge-blocker \u2014 3 ${IN_REVIEW_STALL_DEADLOCK_OBSERVATION_CLAUSE}${reason}`;
+  const retryWrap = (taskId: string, reason: string) =>
+    `AUTO_MERGE_RETRY_REJECTED: Cannot merge ${taskId}: ${reason}`;
+  const gates = new Set(["plan-review", "code-review"]);
+
+  /** The watchdog-parked card whose SECOND required gate has zero rows: the shape no filter admitted. */
+  function parked(overrides: Record<string, unknown> = {}) {
+    return {
+      id: "RUFU-641",
+      column: "in-review",
+      status: "failed",
+      autoMerge: true,
+      paused: true,
+      pausedReason: "in-review-stall-deadlock",
+      error: stallError(PRE_MERGE_STEPS_NOT_RUN_BLOCKER),
+      enabledWorkflowSteps: ["plan-review", "code-review"],
+      workflowStepResults: [
+        { workflowStepId: "plan-review", status: "failed", verdict: "REVISE", reviewKind: "plan" },
+      ],
+      steps: [],
+      ...overrides,
+    } as unknown as Task;
+  }
+
+  it("classifies the engine's own stall park and names the never-ran gate", () => {
+    expect(classifyUnrunGatePark(parked(), gates))
+      .toEqual({ shape: "raw-blocker", missingGateIds: ["code-review"] });
+  });
+
+  it("keeps the pair control identical: the same card unpaused classifies the same way", () => {
+    expect(classifyUnrunGatePark(parked({ paused: false, pausedReason: undefined }), gates))
+      .toEqual(classifyUnrunGatePark(parked(), gates));
+  });
+
+  it.each([
+    ["an operator pause", { userPaused: true }],
+    ["a soft-deleted card", { deletedAt: "2026-09-01T00:00:00.000Z" }],
+    ["an unrelated automation pause", { pausedReason: "capacity-oversubscribed" }],
+    ["a pause with no reason at all", { pausedReason: undefined }],
+    ["a stall park over a different blocker", { error: stallError("task has incomplete steps") }],
+    ["a park whose error a later failure replaced", { error: retryWrap("RUFU-641", "task is marked 'needs-replan'") }],
+  ])("refuses %s in the sentence-reading classifier", (_name, hold) => {
+    expect(classifyUnrunGatePark(parked(hold), gates)).toBeUndefined();
+  });
+
+  it("seeds the engine's stall park when the caller declares that intent", async () => {
+    core.evaluatePreMergeApprovals.mockReturnValue([{ workflowStepId: "code-review", state: "missing" }]);
+    const fake = store();
+    await expect(rerouteUnrunPreMergeGateToReview(fake, parked(), {
+      requiredPreMergeStepIds: new Set(["code-review"]), mergeContent: singular, allowDeadlockPark: true,
+    })).resolves.toMatchObject({ rerouted: true, reason: "seeded", nodeId: "code-review" });
+    expect(fake.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(
+      expect.objectContaining({ nodeId: "code-review" }), leaseAwareClaimOccupancy);
+  });
+
+  it("still refuses that same park when the caller withholds the deadlock-park intent", async () => {
+    core.evaluatePreMergeApprovals.mockReturnValue([{ workflowStepId: "code-review", state: "missing" }]);
+    const fake = store();
+    await expect(rerouteUnrunPreMergeGateToReview(fake, parked(), {
+      requiredPreMergeStepIds: new Set(["code-review"]), mergeContent: singular,
+    })).resolves.toMatchObject({ rerouted: false, reason: "operator-held" });
+    expect(fake.seedWorkspaceCodeReviewContinuationIfIdle).not.toHaveBeenCalled();
+  });
+
+  it("refuses a deadlock pause whose error a later unrelated failure replaced", async () => {
+    /*
+    The deliberate tightening this card ships. The pause REASON alone used to authorize the seed, so a
+    card whose `error` had since been overwritten by an unrelated terminal was seeded and its recovery
+    cleared the pause, erasing the operator's only view of the newer failure. The canonical predicate
+    requires the watchdog's own sentence on the row, so this row is now `operator-held`.
+    */
+    core.evaluatePreMergeApprovals.mockReturnValue([{ workflowStepId: "code-review", state: "missing" }]);
+    const fake = store();
+    await expect(rerouteUnrunPreMergeGateToReview(fake, parked({ error: retryWrap("RUFU-641", PRE_MERGE_STEPS_NOT_RUN_BLOCKER) }), {
+      requiredPreMergeStepIds: new Set(["code-review"]), mergeContent: singular, allowDeadlockPark: true,
+    })).resolves.toMatchObject({ rerouted: false, reason: "operator-held" });
+    expect(fake.seedWorkspaceCodeReviewContinuationIfIdle).not.toHaveBeenCalled();
+  });
+
+  it("keeps the retry-rejected wrap in the live-re-proof hall and out of the sentence-reading one", () => {
+    const wrapped = parked({ error: retryWrap("RUFU-641", PRE_MERGE_STEPS_NOT_RUN_BLOCKER) });
+    // Hall 1's protected population: a deadlock pause over the wrapped never-ran sentence. The canonical
+    // predicate refuses it by design (it demands the deadlock error PREFIX), so canonicalizing hall 1
+    // would strand the card in neither hall — and because the stall classifier early-returns on a
+    // paused card, that pause could never lift itself.
+    expect(isRecoverableUnrunGatePark(wrapped)).toBe(true);
+    expect(classifyUnrunGatePark(wrapped, gates)).toBeUndefined();
+    // The drift-park sentence is the same hall's and stays admitted - taken from the producer's ONE
+    // spelling (RUFU-1252), not re-typed here, so the matcher and this row cannot drift apart.
+    expect(isRecoverableUnrunGatePark(parked({
+      workflowIrPin: null,
+      error: WORKFLOW_DRIFT_PARK_MESSAGE,
+    }))).toBe(true);
+  });
+
+  /*
+  FNXC:UnrunGateStallParkAdmission 2026-11-30-02:17 (RUFU-641, Step 5 census):
+  RUFU-588 landed a SECOND engine-authored pause in this lane after this card was authored:
+  `MERGE_GATE_REROUTE_BUDGET_PAUSE_REASON`, written when the rolling re-route budget is spent. Widening the
+  classifier's pause half must not silently adopt it - the canonical predicate refuses it, so the card keeps
+  its own named `reroute-budget-parked` refusal and its own operator door (`Retry`), spends no starvation
+  drop here, and never gets a repair that would erase the badge naming the spent budget.
+  */
+  it("leaves the re-route-budget park to its own named refusal and operator door", () => {
+    const budgetParked = parked({ pausedReason: MERGE_GATE_REROUTE_BUDGET_PAUSE_REASON });
+    expect(classifyUnrunGatePark(budgetParked, gates)).toBeUndefined();
+    core.evaluatePreMergeApprovals.mockReturnValue([{ workflowStepId: "code-review", state: "missing" }]);
+    return expect(rerouteUnrunPreMergeGateToReview(store(), budgetParked, {
+      requiredPreMergeStepIds: new Set(["code-review"]), mergeContent: singular, allowDeadlockPark: true,
+    })).resolves.toMatchObject({ rerouted: false, reason: "reroute-budget-parked" });
+  });
+
+  it("refuses operator consent in the live-re-proof hall too, and its sentence arms did not move", () => {
+    expect(isRecoverableUnrunGatePark(parked({ userPaused: true }))).toBe(false);
+    expect(isRecoverableUnrunGatePark(parked({ autoMerge: false }))).toBe(false);
+    expect(isRecoverableUnrunGatePark(parked({ deletedAt: "2026-09-01T00:00:00.000Z" }))).toBe(false);
+    // The content condition is an exact tail match and stays one: a sentence that does not END with the
+    // bare blocker refuses even on a canonical stall park.
+    expect(isRecoverableUnrunGatePark(parked({ error: stallError(`Cannot merge RUFU-641: ${PRE_MERGE_STEPS_NOT_RUN_BLOCKER} (drifted)`) }))).toBe(false);
   });
 });

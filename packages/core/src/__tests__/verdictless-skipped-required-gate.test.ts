@@ -20,6 +20,7 @@ Ownership map this file pins, so a future widening cannot silently steal another
 - `skipped` + nothing that proves a decision        -> THIS card's owed-verdict class
 */
 import {
+  countMergeGateReroutesInWindow,
   countOwedVerdictRequiredGateAttempts,
   evaluatePreMergeApprovals,
   findOwedVerdictRequiredPreMergeGates,
@@ -33,12 +34,16 @@ import {
 import {
   buildPreMergeGateApprovalBlocker,
   getTaskMergeBlocker,
+  namesVerdictLessFailedGate,
   PRE_MERGE_STEPS_NOT_RUN_BLOCKER,
 } from "../merge/task-merge.js";
 import { getInReviewStallReason } from "../tasks/in-review-stall.js";
 import { deriveReviewBypassTarget } from "../merge/review-bypass-target.js";
 import { buildStrandedGateRetryPatch, type StrandedGateRetryTask } from "../tasks/stranded-gate-retry.js";
 import { isWorkflowStepNotRun, WORKFLOW_STEP_NOT_RUN_REASONS } from "../workflows/workflow-step-results.js";
+/* FNXC:OwedVerdictSkipExhaustion 2026-12-02-12:06 (RUFU-641): the register key and the ceiling the classifier
+ * compares against, imported as the same values the engine's re-route bound parks on -- not restated here. */
+import { MAX_MERGE_GATE_REROUTES_PER_WINDOW, MERGE_GATE_REROUTE_EPISODE_METADATA_KEY, MERGE_GATE_REROUTE_WINDOW_MS } from "../types/task/task-core.js";
 import { FAST_MODE_BYPASS_ACTOR } from "../workflows/workflow-fast-lane.js";
 import type { Task, WorkflowStepResult } from "../types.js";
 
@@ -129,7 +134,7 @@ type FixtureTask = Task & Record<string, unknown>;
  * exercised everywhere the row shape alone is not enough to decide.
  */
 function card(
-  overrides: Partial<Pick<Task, "workflowStepResults" | "steps" | "error" | "status" | "mergeRetries">> = {},
+  overrides: Partial<Pick<Task, "workflowStepResults" | "steps" | "error" | "status" | "mergeRetries" | "sourceMetadata">> = {},
   lease: "singular" | "workspace" = "singular",
 ): FixtureTask {
   const base = {
@@ -182,10 +187,20 @@ describe("owed-verdict terminal shape (RUFU-343 / RUFU-366)", () => {
     // never reported. This pair of facts is exactly the seedable set that lane builds, so pinning
     // them pins "the zero-row seed lane never admits this class" (RUFU-657 Step 5).
     expect(findUnrunRequiredPreMergeStepIds(task, { requiredPreMergeStepIds: REQUIRED })).toEqual([]);
+    /*
+    FNXC:OwedVerdictSkipSeedable 2026-12-02-08:52 (RUFU-1212):
+    RUFU-657 Step 5 pinned this pair of empties as proof that "the zero-row seed lane never admits this
+    class" — which stayed true of `findUnrunRequiredPreMergeStepIds` and `findVerdictLessFailedRequiredGates`
+    but stopped being the whole answer: the approval now carries `owedVerdictSkip`, the signal the seed lane
+    builds its third arm from. The door's refusal (`state: "not-approved"`) is unchanged byte-for-byte, and
+    the caller-side dictionary (`namesVerdictLessFailedGate`) is asserted in the same breath because a
+    seedable class the CALLER cannot name is a fix that never runs — the two-dictionaries defect.
+    */
     expect(evaluatePreMergeApprovals(task, { requiredPreMergeStepIds: REQUIRED })).toEqual([
       { workflowStepId: "plan-review", state: "approved" },
-      { workflowStepId: GATE, state: "not-approved" },
+      { workflowStepId: GATE, state: "not-approved", owedVerdictSkip: true },
     ]);
+    expect(namesVerdictLessFailedGate(task, buildPreMergeGateApprovalBlocker(GATE), { requiredPreMergeStepIds: REQUIRED })).toBe(true);
   });
 
   it("names the shape as owed-verdict while keeping every other lane's exclusion intact", () => {
@@ -221,6 +236,123 @@ describe("owed-verdict terminal shape (RUFU-343 / RUFU-366)", () => {
   it("counts attempts from the row itself, so no new counter exists to drift", () => {
     expect(countOwedVerdictRequiredGateAttempts(card(), GATE)).toBe(5);
     expect(OWED_VERDICT_GATE_RERUN_ATTEMPT_LIMIT).toBe(3);
+  });
+
+  /*
+  FNXC:OwedVerdictSkipExhaustion 2026-12-02-13:16 (RUFU-641 review round 12, F1/F2 answered from the live store):
+  THE BOUNDARY THE LIVE CARD STANDS ON. Round 11 argued this class can never carry verdict-less priors, so the
+  row ledger was written off as inert. The shared store says otherwise about the card this class exists to rescue:
+  RUFU-641's `code-review` row, read 2026-12-02T13:14Z, is `skipped`, verdict-less, has no `bypassedBy`, carries
+  `automatedStaleCallbackWaiver`, and holds exactly TWO verdict-less `failed` priors -- the exact shape
+  `issueStaleReviewCallbackWaiverImpl` leaves behind (it pushes the prior verbatim and its own `expectedStatus`
+  vocabulary is `pending | failed`, which is why a `skipped` prior is unproducible and the prior filter is right
+  to read `failed`). Three attempts against a limit of three: this is the minimum row that trips exhaustion, and
+  it trips with NO register written at all. Pinning the boundary at the measured count is what stops a future
+  edit from quietly moving the limit past the population that already sits on it.
+  */
+  const rufu641LiveCodeReview: WorkflowStepResult = {
+    ...rufu343CodeReview,
+    startedAt: "2026-11-30T03:41:20.000Z",
+    completedAt: "2026-11-30T05:25:49.000Z",
+    priorAttempts: [
+      verdictlessAttempt("2026-11-30T03:41:20.000Z"),
+      verdictlessAttempt("2026-11-30T03:32:58.000Z"),
+    ],
+  };
+
+  it("reaches exhaustion on the live card's own row, with no re-route register involved", () => {
+    const task = card({ workflowStepResults: [approvedPlanReview, rufu641LiveCodeReview] });
+    expect(findOwedVerdictRequiredPreMergeGates(task, { requiredPreMergeStepIds: REQUIRED })).toEqual([GATE]);
+    // The measured arithmetic: the row plus its two verdict-less priors, exactly at the limit.
+    expect(countOwedVerdictRequiredGateAttempts(task, GATE)).toBe(OWED_VERDICT_GATE_RERUN_ATTEMPT_LIMIT);
+    // No episode was written, so every claim below rests on the row ledger and not on the register.
+    expect(countMergeGateReroutesInWindow(task, NOW)).toBe(0);
+    const signal = stall(task);
+    expect(signal?.code).toBe("rerun-exhausted");
+    expect(signal?.reason).toContain("bypass");
+  });
+
+  it("holds the boundary one prior below: two attempts is still a re-run that is owed", () => {
+    const onePriorShort: WorkflowStepResult = { ...rufu641LiveCodeReview, priorAttempts: [verdictlessAttempt("2026-11-30T03:41:20.000Z")] };
+    const task = card({ workflowStepResults: [approvedPlanReview, onePriorShort] });
+    expect(countOwedVerdictRequiredGateAttempts(task, GATE)).toBe(2);
+    expect(stall(task)?.code).toBe("rerun-armed");
+  });
+
+  /*
+  FNXC:OwedVerdictSkipExhaustion 2026-12-02-12:06 (RUFU-641, code-review round 11 finding F1):
+  THE LEDGER THAT CLASS DOES NOT HAVE. `priorAttempts` is appended at one site in core (the stale-callback waiver
+  in `task-mutation-ops.ts`) and the seed lane is forbidden from rewriting a gate result row, so the live shape
+  this card exists to rescue -- `code-review` `skipped` with no `bypassedBy`, no `notRunReason`, no archive stamp
+  (RUFU-641 since 2026-11-30T05:25:49Z, RUFU-947 since 2026-11-23T17:02:05Z, both measured off the shared store
+  2026-12-02T08:44Z) -- has no snapshots and reads 1 forever. Asserting that number is what keeps a future reader
+  from re-trusting the row ledger as this class's bound; the register below is the bound.
+  */
+  const unwaivedSkippedCodeReview: WorkflowStepResult = {
+    workflowStepId: GATE,
+    workflowStepName: "Code Review",
+    phase: "pre-merge",
+    status: "skipped",
+    reviewKind: "code",
+    startedAt: "2026-11-30T05:25:49.000Z",
+    completedAt: "2026-11-30T05:25:49.000Z",
+  };
+  const owedVerdictCard = (sourceMetadata?: Record<string, unknown>) => card({
+    workflowStepResults: [approvedPlanReview, unwaivedSkippedCodeReview],
+    ...(sourceMetadata ? { sourceMetadata: sourceMetadata as never } : {}),
+  });
+  const rerouteEpisode = (rerouteCount: number, windowStartedAt: string) => ({
+    [MERGE_GATE_REROUTE_EPISODE_METADATA_KEY]: {
+      windowStartedAt,
+      rerouteCount,
+      lastGateId: GATE,
+      lastRerouteAt: new Date(NOW - 30_000).toISOString(),
+    },
+  });
+
+  it("measures the row ledger at 1 for the unwaived skipped row, which is why the row cannot bound it", () => {
+    const task = owedVerdictCard();
+    expect(findOwedVerdictRequiredPreMergeGates(task, { requiredPreMergeStepIds: REQUIRED })).toEqual([GATE]);
+    expect(countOwedVerdictRequiredGateAttempts(task, GATE)).toBe(1);
+    expect(1).toBeLessThan(OWED_VERDICT_GATE_RERUN_ATTEMPT_LIMIT);
+    // Row evidence alone: a re-run really is owed, and the classifier may not claim otherwise.
+    expect(stall(task)?.code).toBe("rerun-armed");
+  });
+
+  it("names the operator's remedy once the re-route register this class pays into proves the loop", () => {
+    const task = owedVerdictCard(rerouteEpisode(MAX_MERGE_GATE_REROUTES_PER_WINDOW, new Date(NOW - 60_000).toISOString()));
+    expect(countMergeGateReroutesInWindow(task, NOW)).toBe(MAX_MERGE_GATE_REROUTES_PER_WINDOW);
+    const signal = stall(task);
+    expect(signal?.code).toBe("rerun-exhausted");
+    // The sentence must stay honest about WHICH budget ran out: a rolling window, not a lifetime ceiling.
+    expect(signal?.reason).toContain("inside the current window");
+    expect(signal?.reason).toContain("bypass");
+    expect(signal?.reason.toLowerCase()).not.toContain("reviewed");
+  });
+
+  it("releases the exhaustion claim when the window rolls off, so a stopped loop never wears a frozen badge", () => {
+    const rolledOff = new Date(NOW - MERGE_GATE_REROUTE_WINDOW_MS - 1_000).toISOString();
+    const task = owedVerdictCard(rerouteEpisode(MAX_MERGE_GATE_REROUTES_PER_WINDOW, rolledOff));
+    expect(countMergeGateReroutesInWindow(task, NOW)).toBe(0);
+    expect(stall(task)?.code).toBe("rerun-armed");
+  });
+
+  it("reads a malformed or absent register as an unspent budget instead of inventing a freeze", () => {
+    const now = NOW;
+    expect(countMergeGateReroutesInWindow({} as never, now)).toBe(0);
+    expect(countMergeGateReroutesInWindow({ sourceMetadata: null } as never, now)).toBe(0);
+    expect(countMergeGateReroutesInWindow({ sourceMetadata: {} } as never, now)).toBe(0);
+    expect(countMergeGateReroutesInWindow(
+      { sourceMetadata: { [MERGE_GATE_REROUTE_EPISODE_METADATA_KEY]: { rerouteCount: "9", windowStartedAt: new Date(now).toISOString() } } } as never,
+      now,
+    )).toBe(0);
+    expect(countMergeGateReroutesInWindow(
+      { sourceMetadata: { [MERGE_GATE_REROUTE_EPISODE_METADATA_KEY]: { rerouteCount: 9, windowStartedAt: "not-a-date" } } } as never,
+      now,
+    )).toBe(0);
+    // One charge under the ceiling arms a re-run rather than exhausting it.
+    expect(stall(owedVerdictCard(rerouteEpisode(MAX_MERGE_GATE_REROUTES_PER_WINDOW - 1, new Date(NOW - 60_000).toISOString())))?.code)
+      .toBe("rerun-armed");
   });
 
   it("pre-empts the completed-review arm, which is why RUFU-343 wore the wrong badge", () => {

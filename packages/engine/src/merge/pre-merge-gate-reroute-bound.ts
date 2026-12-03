@@ -34,12 +34,17 @@ computed before this lane runs and this module never touches a gate result row),
 in the review lane (no `moveTask`, no `column` write — see the boundary note in `rerouteUnrunPreMergeGateToReview`),
 and every emitted row stays ids/counts/fixed-enums through the FN-9175 bounded seam `emitBoundedRunAudit`.
 The sibling `seedPreMergeReviewIfIdle` lane (verdict-less / failed-no-verdict) keeps its own
-`MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS` episode budget and is NOT folded into this one: those refusals already
-terminate, and folding the two would let one class spend the other's ceiling.
+`MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS` episode budget as a SEPARATE counter: that lane's refusals already
+terminate, and folding the two ceilings together would let one class spend the other's limit. It is NOT
+true that the verdict-less path never touches this register — `rerouteUnrunPreMergeGateToReview` charges
+`recordMergeGateRerouteSeed` for a verdict-less seed too, so a verdict-less card pays both budgets (its
+episode marker and this rolling window). The two counters stay distinct; the seeds are not.
 */
 import {
+  MAX_MERGE_GATE_REROUTES_PER_WINDOW,
   MERGE_GATE_REROUTE_BUDGET_PAUSE_REASON,
   MERGE_GATE_REROUTE_EPISODE_METADATA_KEY,
+  MERGE_GATE_REROUTE_WINDOW_MS,
   findLiveReviewerRunForTask,
   type MergeGateRerouteEpisode,
   type ReviewerRunRow,
@@ -52,17 +57,20 @@ import { createLogger } from "../logger.js";
 
 const log = createLogger("merge");
 
-/** Re-seeds accepted for one card inside one rolling window before the card is parked. */
-export const MAX_MERGE_GATE_REROUTES_PER_WINDOW = 3;
-
-/**
- * The rolling window the budget counts inside. Fifteen minutes is deliberately SHORTER than any legitimate
- * review cycle (a reviewer session runs for many minutes; `REVIEWER_RUN_LIVENESS_FLOOR_MS` is already 30),
- * so the window cannot clip a healthy card: four re-seeds of the SAME gate inside fifteen minutes is the
- * RUFU-588 shape, not a review that is taking its time. The window is the automatic half of the release —
- * a card that stops re-routing is un-bound by time alone — and Retry is the immediate half.
- */
-export const MERGE_GATE_REROUTE_WINDOW_MS = 15 * 60_000;
+/*
+FNXC:OwedVerdictSkipExhaustion 2026-12-02-12:06 (RUFU-641):
+`MAX_MERGE_GATE_REROUTES_PER_WINDOW` and `MERGE_GATE_REROUTE_WINDOW_MS` are RE-EXPORTED from `@fusion/core`
+(`packages/core/src/types/task/task-core.ts`, beside the episode they bound) instead of being declared here. The
+two numbers were engine-only until core's stall classifier needed them: the owed-verdict `skipped` class has no
+row-side ledger for its own re-runs (the seed lane must never rewrite a gate result row), so the only honest
+statement that its bounded re-run is spent reads this register -- and a classifier that could not name the
+ceiling could only ever answer "a re-run is owed", which is what kept RUFU-641 and RUFU-947 in a loop while the
+text telling the operator that a bypass is the remaining remedy stayed unreachable. Mirroring the literals in two
+packages was the alternative and is the drift this repo's RefusalOwnership rule forbids; one home, one spelling.
+Semantics are unchanged: a window shorter than any legitimate review cycle (`REVIEWER_RUN_LIVENESS_FLOOR_MS` is
+already 30 min), released by time alone, with Retry as the immediate half.
+*/
+export { MAX_MERGE_GATE_REROUTES_PER_WINDOW, MERGE_GATE_REROUTE_WINDOW_MS };
 
 /** The park's audit record. Deliberately outside the curated delivery-pipeline catalogue (prose in docs/run-audit.md). */
 export const MERGE_GATE_REROUTE_BUDGET_PARKED_EVENT = "task:merge-gate-reroute-budget-parked";

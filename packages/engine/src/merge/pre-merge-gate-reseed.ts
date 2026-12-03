@@ -23,8 +23,10 @@ continuation never gets doubled), and the RUFU-276 bounded-rerun
 budget. Content kind and workspace membership are NO LONGER guards here — see
 FNXC:NoVerdictWorkspaceSeed below for why this seed never needed them.
 A verdict-less target consumes a per-(task, gate) rerun budget counted from fixed-marker task-log
-entries (see `MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS`); a missing target stays idle-only and unbudgeted
-exactly as FN-9243 shipped it, so that lane's behavior is byte-stable.
+entries (see `MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS`). Every accepted seed — verdict-less, missing, or the
+owed-verdict `skipped` row — ALSO charges the rolling per-card re-route register (RUFU-588,
+`MERGE_GATE_REROUTE_*`); the header used to claim a missing target stayed "unbudgeted" and that sentence
+was stale on the day RUFU-588 landed the charge at the bottom of this function.
 
 FNXC:CommitOwnership 2026-11-19-16:51 (RUFU-394):
 Every `(RUFU-391)` stamp in this file names the id AS WRITTEN on `36a88363e2` + `65b0dec011`, not an
@@ -131,6 +133,16 @@ export function isEngineAuthoredInReviewStallPark(
 export type UnrunPreMergeGateRerouteReason =
   | "seeded"
   | "verdictless-seeded"
+  /*
+  FNXC:OwedVerdictSkipSeedable 2026-12-02-08:52 (RUFU-1212):
+  The gate was re-seeded from the terminal `skipped` shape — the row exists, it just never reported and
+  carries no waiver. Named separately from `seeded` because the History sentence a caller writes must say
+  which shape it re-ran: "a required pre-merge gate that never ran" is false for a card whose gate ran and
+  died as `skipped`, and that distinction is the only thing telling an operator whether the loop is the
+  zero-row class (RUFU-1207) or the ownerless-skip class (RUFU-641 / RUFU-947). Consumers enumerate by
+  comparison, never by an exhaustive switch, so this value is additive.
+  */
+  | "owed-verdict-skip-seeded"
   | "rerun-budget-exhausted"
   | "active-continuation"
   /*
@@ -186,10 +198,13 @@ wanted "the refusal reason" had to re-exclude the two success values or cast —
 where such a cast would smuggle a success value into a refusal row.
 */
 /** Reasons the seed lane can report while NOT seeding. */
-export type UnrunPreMergeGateRefusalReason = Exclude<UnrunPreMergeGateRerouteReason, "seeded" | "verdictless-seeded">;
+export type UnrunPreMergeGateRefusalReason = Exclude<
+  UnrunPreMergeGateRerouteReason,
+  "seeded" | "verdictless-seeded" | "owed-verdict-skip-seeded"
+>;
 
 export type UnrunPreMergeGateRerouteResult =
-  | { rerouted: true; reason: "seeded" | "verdictless-seeded"; nodeId: string; workflowStepId: string }
+  | { rerouted: true; reason: "seeded" | "verdictless-seeded" | "owed-verdict-skip-seeded"; nodeId: string; workflowStepId: string }
   | { rerouted: false; reason: UnrunPreMergeGateRefusalReason; nodeId?: string; workflowStepId?: string };
 
 /*
@@ -212,6 +227,16 @@ census is what makes "a new guard cannot enter the row uncounted" true rather th
  * pin-free instead of being refused on a field its own History line claims was cleared. Cards whose pin
  * survives are a different case and belong to `reconcileWorkflowDriftParks()`, which re-derives the premise
  * from a fresh graph read rather than guessing from a stored sentence.
+ *
+ * FNXC:UnrunGateStallParkAdmission 2026-11-19-20:04 (RUFU-641): this predicate deliberately keeps its own
+ * local `pausedReason` comparison and is NOT routed through `isEngineAuthoredInReviewStallPark`, even
+ * though the two other pause-reading sites in this file now share it. Its population is different: the
+ * error it admits is the `AUTO_MERGE_RETRY_REJECTED: ...` wrap the bounded auto-merge retry seam wrote
+ * OVER the canonical sentence (matched by the `endsWith` arm below), which the canonical predicate refuses
+ * by design because that row carries no deadlock error prefix. Canonicalising it here would strand exactly
+ * the parks this function exists to release, and `getInReviewStallReason` early-returns for paused cards,
+ * so this lane can never reach the stall watchdog's own wording - the two predicates classify different
+ * rows and must stay two predicates. Only this note is new; the logic is byte-identical.
  */
 export function isRecoverableUnrunGatePark(task: Task): boolean {
   return task.status === "failed"
@@ -740,6 +765,16 @@ and clears the park only after the seed lands, so the seed must run while the ca
 an operator hold. The pause REASON must name the deadlock park: any other automation pause, and
 all operator holds (`userPaused`, `deletedAt`, `autoMerge:false`), remain hard `operator-held`
 refusals, so every existing caller's behavior is byte-identical.
+
+FNXC:UnrunGateStallParkAdmission 2026-11-19-20:04 (RUFU-641):
+The pause half of this answer is the canonical `isEngineAuthoredInReviewStallPark`, not a comparison of
+`pausedReason` alone - the same substitution `stale-content-review-reroute.ts` already makes. A reason match
+whose `error` was replaced by a later, unrelated failure is no longer the pause this lane authored, and
+lifting it would erase the operator's only view of the newer failure. `options.allowDeadlockPark === true`
+stays the caller-intent half of the conjunction: the CALLER says it may undo an engine pause, the predicate
+decides whether THIS row really is that pause. Before this note the lane carried a second, looser copy of
+the rule while `classifyUnrunGatePark` vetoed every pause, and the two answers cancelled each other into an
+unrecoverable card (see that function's note).
 */
 export async function rerouteUnrunPreMergeGateToReview(
   store: TaskStore,
@@ -773,8 +808,7 @@ export async function rerouteUnrunPreMergeGateToReview(
   }
   const deadlockParkAdmissible =
     options.allowDeadlockPark === true
-    && task.paused === true
-    && task.pausedReason === IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON;
+    && isEngineAuthoredInReviewStallPark(task);
   if (task.userPaused || task.deletedAt || task.autoMerge === false || (task.paused && !deadlockParkAdmissible)) {
     return { rerouted: false, reason: "operator-held" };
   }
@@ -790,15 +824,27 @@ export async function rerouteUnrunPreMergeGateToReview(
 
   /*
   FNXC:VerdictlessFailedGate 2026-09-14-13:32 (RUFU-217, AC2):
-  Seedable = `missing` (FN-9243) ∪ `verdictLessFailed` (RUFU-217). The class of the EARLIEST
-  seedable gate in IR order decides whether the persistent rerun budget applies: missing targets
-  keep the unbudgeted idle-only semantics, verdict-less targets must leave room for the operator
-  when a gate crashes identically forever.
+  Seedable = `missing` (FN-9243) ∪ `verdictLessFailed` (RUFU-217) ∪ `owedVerdictSkip` (RUFU-1212). The
+  class of the EARLIEST seedable gate in IR order decides which per-gate budget additionally applies:
+  verdict-less targets must leave room for the operator when a gate crashes identically forever, while
+  every accepted seed charges the rolling per-card re-route register (RUFU-588).
+
+  FNXC:OwedVerdictSkipSeedable 2026-12-02-08:52 (RUFU-1212):
+  The third arm is the row that proved nothing: `skipped`, no verdict, no `bypassedBy`, no honest
+  `notRunReason`, no archive stamp — RUFU-657's `isVerdictLessSkippedOwedVerdictRow`, surfaced on the
+  approval as `owedVerdictSkip`. RUFU-657 named that shape for the merge door, the stall classifier and the
+  bypass target but deliberately left the seed lane out, so the class was jointly recognised and jointly
+  unactionable: measured 2026-12-02, RUFU-641 (7 commits ahead) and RUFU-947 (5 ahead) had been refusing
+  for 2 and 9 days with the merge blocker `(gate 'code-review')` and no claimant, and the one lever the
+  platform offered was FN-7720's waiver — which would have landed unreviewed content. Re-running the gate
+  asks for the real verdict instead, which is why this arm joins `missing` in the charged (not unbudgeted)
+  branch: an ownerless row that keeps dying as `skipped` must still reach a stop.
   */
-  const seedable = new Map<string, "missing" | "verdictless">();
+  const seedable = new Map<string, "missing" | "verdictless" | "owed-verdict-skip">();
   for (const approval of evaluatePreMergeApprovals(task, { requiredPreMergeStepIds, mergeContent })) {
     if (approval.state === "missing") seedable.set(approval.workflowStepId, "missing");
     else if (approval.verdictLessFailed === true) seedable.set(approval.workflowStepId, "verdictless");
+    else if (approval.owedVerdictSkip === true) seedable.set(approval.workflowStepId, "owed-verdict-skip");
   }
   if (seedable.size === 0) return { rerouted: false, reason: "no-unrun-gate" };
 
@@ -941,9 +987,37 @@ export async function rerouteUnrunPreMergeGateToReview(
   The `missing` class is the shape RUFU-588 looped on: FN-9243 shipped it deliberately unbudgeted, and an
   unbudgeted idle-only seed is not a bound. The charge lands only after the seed landed, so a refused seed never
   spends the budget — and this is the write that gives the class a stopping condition.
+
+  FNXC:OwedVerdictSkipSeedable 2026-12-02-08:52 (RUFU-1212):
+  The owed-verdict `skipped` class takes this same charged branch and reports its own reason so the caller's
+  History line names the shape it re-ran.
+
+  FNXC:OwedVerdictSkipExhaustion 2026-12-02-12:06 (RUFU-641 review round 11, finding F1):
+  An earlier revision of this note claimed the class needed no marker "because its row IS its own ledger through
+  `countOwedVerdictRequiredGateAttempts`". That claim was false and the review measured it: that ledger grows
+  only from `priorAttempts`, which is written at one site (core's stale-callback waiver) while the seed lane is
+  forbidden from rewriting a gate result row at all. The register below is therefore a budget this class must
+  pay, and core's stall classifier now reads it (`countMergeGateReroutesInWindow`) so its `rerun-exhausted`
+  sentence -- the operator's bypass as the remaining remedy -- can actually be reached. Do not add a second
+  counter here; the ledger lives with the register.
+
+  FNXC:OwedVerdictSkipExhaustion 2026-12-02-13:16 (RUFU-641 round 12, measured correction to "this class is
+  defined by not carrying" that waiver carrier):
+  That clause was wrong and it is what made the register look like the class's ONLY budget. The owed-verdict
+  predicate does not exclude `automatedStaleCallbackWaiver` (core's `isVerdictLessSkippedOwedVerdictRow` says so
+  in its own note), so a row the waiver lane wrote stays in this class WITH its priors. Measured 2026-12-02T13:14Z:
+  RUFU-641's `code-review` row carries the carrier plus two verdict-less `failed` priors, so the row ledger
+  answers 3 -- at the limit -- and the badge arrives from the row; RUFU-947's single prior answers 2 and stays
+  armed. The register is what bounds the waiver-LESS half of the class, where the row has no history to read.
+  Both ledgers stay, and they bind different populations.
   */
   await recordMergeGateRerouteSeed(store, task.id, node.id, now);
-  return { rerouted: true, reason: "seeded", nodeId: node.id, workflowStepId: node.id };
+  return {
+    rerouted: true,
+    reason: targetClass === "owed-verdict-skip" ? "owed-verdict-skip-seeded" : "seeded",
+    nodeId: node.id,
+    workflowStepId: node.id,
+  };
 }
 
 
@@ -1192,9 +1266,10 @@ Conjunction-heavy on purpose, mirroring `classifyStaleContentPark`'s purity: a f
 not-run refusal in the error (wrap-aware, so the queue prefix and the raw blocker both count) AND at
 least one required gate that has produced NO row at all. A `pending` row is PRESENT (FN-8492 owns
 it), a verdict-less or authored row belongs to RUFU-217 / the remediation lane, and a stale-content or
-gate-approval wrap fails the not-run classifier outright. Paused, operator-held, deleted and workspace
-cards are refused here rather than inside the seed, so an inadmissible card never spends a starvation
-attempt. `autoMerge:false` / PR-based holds are refused by the caller's merge admission.
+gate-approval wrap fails the not-run classifier outright. An operator hold, a soft delete, a workspace
+card, and a pause that is NOT the engine's own stall park are refused here rather than inside the seed, so
+an inadmissible card never spends a starvation attempt. `autoMerge:false` / PR-based holds are refused by
+the caller's merge admission.
 */
 /** Which terminal-park producer embedded the not-run refusal. */
 export type UnrunGateParkShape = "retry-rejected" | "raw-blocker";
@@ -1204,7 +1279,21 @@ export function classifyUnrunGatePark(
   requiredPreMergeStepIds: ReadonlySet<string>,
 ): { shape: UnrunGateParkShape; missingGateIds: string[] } | undefined {
   if (task.status !== "failed") return undefined;
-  if (task.paused === true || task.userPaused === true || task.deletedAt) return undefined;
+  if (task.userPaused === true || task.deletedAt) return undefined;
+  /*
+  FNXC:UnrunGateStallParkAdmission 2026-11-19-20:04 (RUFU-641):
+  A bare `paused` veto made this classifier refuse the exact card the seed route two screens above admits,
+  which left the engine's own stall park with no admission path at all: the stall watchdog overwrote
+  `error` with its deadlock sentence and paused the card, so `classifyUnrunGatePark` returned `undefined`
+  and the never-ran gate was never re-seeded - while the same park on a card that had not been paused
+  repaired itself. The pause is now decided by the SAME predicate the seed route and the stale-content hall
+  run, composed as `paused === true && !canonical` in the idiom `staleContentParkReleasePatch` uses, so a
+  card whose pause an operator already cleared stays admitted and only a pause that is not this engine's own
+  live stall park - an unrelated automation reason, or a hold the watchdog wrote over a different failure -
+  still refuses. `userPaused`, `deletedAt` and the sentence-content arms above are unchanged: this is a
+  tightening of the pause half, not a widening of what counts as a never-ran gate.
+  */
+  if (task.paused === true && !isEngineAuthoredInReviewStallPark(task)) return undefined;
   if (isWorkspaceTask(task)) return undefined;
   const error = typeof task.error === "string" && task.error.length > 0 ? task.error : undefined;
   if (error === undefined || !isPreMergeStepsNotRunRefusal(error)) return undefined;

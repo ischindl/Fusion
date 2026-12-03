@@ -46,8 +46,8 @@ const REFUSAL_REASONS = [
   "workflow-selection-changed",
 ] as const;
 
-/** The two success values: both mean the graph was actually re-seeded. */
-const SEED_REASONS = ["seeded", "verdictless-seeded"] as const;
+/** The success values: each means the graph was actually re-seeded. */
+const SEED_REASONS = ["seeded", "verdictless-seeded", "owed-verdict-skip-seeded"] as const;
 
 beforeEach(() => {
   resetFinalizationNoticeState();

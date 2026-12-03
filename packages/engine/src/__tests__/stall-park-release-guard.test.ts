@@ -17,11 +17,13 @@ The stale-content arm additionally pins its deliberate EXEMPTION: RUFU-343's dis
 at a saturated register without a word, because its premise was measured false — releasing it is a
 correction, not one more turn of the loop.
 
-WHY THE `unrun-gate-reroute` CASE ASSERTS ONLY ADMISSION: its sole call site sits behind
-`classifyUnrunGatePark`, which refuses `task.paused === true`, while the guard's first conjunct requires
-exactly that pause. A refusal at that arm is therefore unreachable through today's routing and the guard is
-a defense-in-depth entry check; `stall-park-release-arm-census.test.ts` pins its placement structurally, and
-inventing a fixture that reaches it would mean fabricating a park shape the classifier cannot produce.
+WHY THE `unrun-gate-reroute` ARM NOW PINS BOTH HALVES: RUFU-877 authored it as a defense-in-depth entry
+check, because its call site sat behind `classifyUnrunGatePark`, which refused `task.paused === true` while
+the guard's first conjunct requires exactly that pause - a refusal there was unreachable through routing, and
+inventing a fixture would have meant fabricating a park shape the classifier could not produce. RUFU-641
+retired that pause veto (the two sentence-reading filters were deciding the same pause with two vocabularies),
+so this arm now admits the engine's own stall park and its refusal is reachable: the case below drives it
+through the real sweep at a saturated register.
 */
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -311,9 +313,14 @@ describe("stall-park release bound — withheld at the limit, per guarded arm", 
     const task = stalledCard("RUFU-877RC", {
       error,
       sourceMetadata: sourceMetadata(STALL_PARK_NO_ATTEMPT_PARK_LIMIT),
-      // An AUTHORED verdict: a verdict-less row would also arm the verdict-less recovery, and this case
-      // pins one refusal from one arm, not two refusals from two arms reading the same row.
-      workflowStepResults: [{ workflowStepId: "code-review", status: "failed", verdict: "REVISE" }],
+      // An AUTHORED verdict plus an APPROVED plan gate: a verdict-less row would also arm the verdict-less
+      // recovery, and a zero-row plan gate would also arm the never-ran re-route recovery. RUFU-641 removed
+      // that second hall's pause veto, so this fixture must now leave no gate with zero results to keep
+      // pinning ONE refusal from ONE arm instead of two refusals from two arms reading the same row.
+      workflowStepResults: [
+        { workflowStepId: "plan-review", status: "passed", verdict: "APPROVE", reviewKind: "plan" },
+        { workflowStepId: "code-review", status: "failed", verdict: "REVISE" },
+      ],
     });
     recovery.blocker.mockReturnValue(PRE_MERGE_STEPS_NOT_RUN_BLOCKER);
     const store = sweepStore(task);
@@ -347,6 +354,38 @@ describe("stall-park release bound — withheld at the limit, per guarded arm", 
     expect(store.updateTaskAtomic).not.toHaveBeenCalled();
     expectParkIntact(task, error);
     expectRefusalSurfaces(store, task, "stale-content-reseed", STALL_PARK_NO_ATTEMPT_PARK_LIMIT);
+    manager.stop();
+  });
+
+  it("unrun-gate-reroute: refuses at the limit before its seed writes anything", async () => {
+    /*
+    FNXC:UnrunGateStallParkAdmission 2026-11-30-02:17 (RUFU-641, Step 5 census):
+    The behavioral half of the claim RUFU-877 could only state structurally. The card is RUFU-641's own
+    class - the engine's stall park over a never-ran refusal, plan gate approved, code gate with zero rows -
+    and the live merge door no longer answers the BARE not-run blocker, which is the recoverable-clear arm's
+    own premise. So exactly one arm reaches this row: the never-ran re-route hall, whose classifier admits it
+    since RUFU-641 and whose release the saturated register withholds. `stall-park-release-arm-census.test.ts`
+    keeps the placement (guard before the seed) pinned; this proves the refusal performs no write and still
+    speaks through all three surfaces.
+    */
+    const error = stallSentence(`Cannot merge RUFU-877RER: ${PRE_MERGE_STEPS_NOT_RUN_BLOCKER}`);
+    const task = stalledCard("RUFU-877RER", {
+      error,
+      sourceMetadata: sourceMetadata(STALL_PARK_NO_ATTEMPT_PARK_LIMIT),
+      workflowStepResults: [
+        { workflowStepId: "plan-review", status: "passed", verdict: "APPROVE", reviewKind: "plan" },
+      ],
+    });
+    recovery.blocker.mockReturnValue(`${PRE_MERGE_STEPS_NOT_RUN_BLOCKER} (code-review has no result yet)`);
+    const store = sweepStore(task);
+    const manager = managerFor(store, "/tmp/rufu-877rer");
+
+    await manager.recoverMergeableReviewTasks();
+
+    expect(recovery.unrunSeed).not.toHaveBeenCalled();
+    expect(store.updateTaskAtomic).not.toHaveBeenCalled();
+    expectParkIntact(task, error);
+    expectRefusalSurfaces(store, task, "unrun-gate-reroute", STALL_PARK_NO_ATTEMPT_PARK_LIMIT);
     manager.stop();
   });
 
@@ -479,9 +518,10 @@ describe("stall-park release bound — admitted below the limit and by exemption
 
   it("unrun-gate-reroute admits its own park class at a saturated register — the guard cannot over-arm it", async () => {
     /*
-    The unrun-gate park is never the stall park: `classifyUnrunGatePark` refuses `paused === true`, so
-    conjunct 1 of the shared predicate is false for every card this arm can be handed. This case is the
-    behavioral half of that claim — a saturated register must NOT freeze an unpaused never-ran-gate park.
+    The unpaused never-ran park is not the stall park: conjunct 1 of the shared predicate requires the
+    canonical stall-deadlock pause, so a saturated register must NOT freeze this release. RUFU-641 widened
+    `classifyUnrunGatePark` to ADMIT a canonical stall park (that is the class this card repairs), so the
+    claim this case pins is the pause's absence, not the classifier's old pause veto.
     */
     const task = stalledCard("RUFU-877UG", {
       error: `AUTO_MERGE_RETRY_REJECTED: Cannot merge RUFU-877UG: ${PRE_MERGE_STEPS_NOT_RUN_BLOCKER}`,

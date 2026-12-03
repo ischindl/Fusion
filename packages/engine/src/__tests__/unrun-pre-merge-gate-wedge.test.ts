@@ -1,6 +1,16 @@
 import { leaseAwareClaimOccupancy } from "./claim-occupancy-test-helpers.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { getBuiltinWorkflow, getLatestFailedPreMergeReviewStep, getTaskMergeBlocker, type Task, type TaskDetail } from "@fusion/core";
+import {
+  buildPreMergeGateApprovalBlocker,
+  findUnrunRequiredPreMergeStepIds,
+  getBuiltinWorkflow,
+  getLatestFailedPreMergeReviewStep,
+  getTaskMergeBlocker,
+  isPreMergeStepsNotRunRefusal,
+  PRE_MERGE_STEPS_NOT_RUN_BLOCKER,
+  type Task,
+  type TaskDetail,
+} from "@fusion/core";
 
 import "./executor-test-helpers.js";
 import { TaskExecutor } from "../executor.js";
@@ -8,6 +18,13 @@ import { ProjectEngine } from "../project-engine.js";
 import { SelfHealingManager } from "../self-healing.js";
 import { createWorkflowColumnBoundary } from "../workflows/workflow-column-boundary.js";
 import { rerouteSingularStaleContentToReview } from "../merge/stale-content-review-reroute.js";
+import {
+  classifyUnrunGatePark,
+  IN_REVIEW_STALL_DEADLOCK_ERROR_PREFIX,
+  IN_REVIEW_STALL_DEADLOCK_OBSERVATION_CLAUSE,
+  isEngineAuthoredInReviewStallPark,
+  isRecoverableUnrunGatePark,
+} from "../merge/pre-merge-gate-reseed.js";
 import { createMockStore, resetExecutorMocks } from "./executor-test-helpers.js";
 
 const run = vi.hoisted(() => vi.fn());
@@ -553,5 +570,172 @@ it.each([false, true])("recovers a failed unrun gate after engine stall pause=%s
       blockedReason: "dependency-configuration-blocked",
     });
     expect(handleGraphFailure).not.toHaveBeenCalled();
+  });
+});
+
+/*
+FNXC:UnrunGateStallParkAdmission 2026-11-19-19:55 (RUFU-641, Symptom Verification):
+Original symptom: a card in review whose mandatory pre-merge gate produced ZERO result rows and which the
+engine's own stall watchdog parked stayed unrepairable forever - History showed no repair line, run-audit
+held no `task:merge-unrun-gate-park-repaired` row, and every pass of self-healing left it untouched.
+Exact reproduction: `status: "failed"` carrying the watchdog's own sentence as `error` (deadlock prefix +
+stall code + repetition clause + the canonical never-ran blocker as its tail), `paused: true`,
+`pausedReason: "in-review-stall-deadlock"`, and TWO required gates where the earlier one carries a `failed`
+row with an authored `verdict: "REVISE"` while the later one has zero rows. Assertion it is gone: one pass of
+`recoverMergeableReviewTasks` seeds the zero-row gate, clears the park, and writes the repair record, while
+an unrelated pause reason, an operator pause, a soft delete, `autoMerge: false`, and an error a later failure
+overwrote each stay refused and spend none of the starvation budget.
+
+Why the two-gate fixture is mandatory: the older stall-park hall re-proves the LIVE merge blocker, and with
+only one zero-row gate the bare sentence and the gate-named sentence are the same answer, so that hall
+repairs the card and the handover this block is about never happens. With an earlier gate that is
+not-approved, the live blocker names that gate, the older hall hands the card over, and this hall's own
+classification is the only thing left deciding.
+*/
+describe("stall-parked never-ran gate admission (RUFU-641)", () => {
+  beforeEach(() => resetExecutorMocks());
+
+  const REQUIRED_GATE_IDS = new Set(["plan-review", "code-review"]);
+  const SINGULAR_CONTENT = { kind: "singular", diff: { state: "fingerprint", fingerprint: "current" } } as any;
+  /** The plan-review row that makes the LIVE blocker name a gate instead of answering the bare sentence. */
+  const AUTHORED_REVISE_ROW = { workflowStepId: "plan-review", status: "failed", verdict: "REVISE", reviewKind: "plan" };
+
+  /**
+   * Assembled from the production constants the stall-deadlock disposition itself composes
+   * (`self-healing.ts`: `${IN_REVIEW_STALL_DEADLOCK_ERROR_PREFIX}${signal.code} — ${count}
+   * ${IN_REVIEW_STALL_DEADLOCK_OBSERVATION_CLAUSE}${signal.reason}`), so neither the deadlock prefix nor the
+   * observation clause is a hand-typed copy that can silently retire this fixture when the wording moves
+   * (RUFU-851 exported the clause for exactly that reason).
+   */
+  const stallParkSentence = (reason: string) =>
+    `${IN_REVIEW_STALL_DEADLOCK_ERROR_PREFIX}merge-blocker \u2014 3 ${IN_REVIEW_STALL_DEADLOCK_OBSERVATION_CLAUSE}${reason}`;
+
+  function stallParkedCard(overrides: Partial<Task> = {}): Task {
+    return resultlessReviewTask({
+      status: "failed",
+      mergeRetries: 3,
+      paused: true,
+      pausedReason: "in-review-stall-deadlock",
+      enabledWorkflowSteps: ["plan-review", "code-review"],
+      workflowStepResults: [AUTHORED_REVISE_ROW],
+      error: stallParkSentence(PRE_MERGE_STEPS_NOT_RUN_BLOCKER),
+      ...overrides,
+    });
+  }
+
+  function auditRows(store: any, mutationType: string) {
+    return (store.recordRunAuditEvent.mock.calls as unknown as Array<[Record<string, any>]>)
+      .map(([row]) => row)
+      .filter((row) => row.mutationType === mutationType);
+  }
+
+  function historyLines(store: any): string[] {
+    return (store.logEntry.mock.calls as unknown as Array<[string, string]>).map(([, action]) => action);
+  }
+
+  it("repairs the stall-parked never-ran gate the two filters used to disagree about", async () => {
+    const live = stallParkedCard();
+
+    // Premises, so the failure below can only be the admission decision itself.
+    expect(isPreMergeStepsNotRunRefusal(live.error)).toBe(true);
+    expect(findUnrunRequiredPreMergeStepIds(live, { requiredPreMergeStepIds: REQUIRED_GATE_IDS })).toEqual(["code-review"]);
+    expect(isEngineAuthoredInReviewStallPark(live)).toBe(true);
+    expect(classifyUnrunGatePark(live, REQUIRED_GATE_IDS)).toEqual({ shape: "raw-blocker", missingGateIds: ["code-review"] });
+    // Hall 1 admits this shape through its own dictionary and then hands it over: the LIVE blocker it
+    // re-proves names plan-review, so it is not the bare never-ran sentence it was sent to clear.
+    expect(isRecoverableUnrunGatePark(live)).toBe(true);
+    expect(getTaskMergeBlocker({ ...live, status: undefined, paused: false } as Task, {
+      requiredPreMergeStepIds: REQUIRED_GATE_IDS, mergeContent: SINGULAR_CONTENT,
+    })).toBe(buildPreMergeGateApprovalBlocker("plan-review"));
+
+    const store = recoveryStore(live);
+    const enqueueMerge = vi.fn();
+    await new SelfHealingManager(store, { rootDir: "/tmp/fn-9243-resultless", enqueueMerge } as any).recoverMergeableReviewTasks();
+
+    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(
+      expect.objectContaining({ taskId: live.id, nodeId: "code-review" }), leaseAwareClaimOccupancy);
+    expect(live).toMatchObject({ status: null, error: null, mergeRetries: 0, paused: false, pausedReason: null, column: "in-review" });
+    // The repair re-runs the gate; it invents no approval of anything.
+    expect(live.workflowStepResults).toEqual([AUTHORED_REVISE_ROW]);
+    expect(historyLines(store)).toEqual(expect.arrayContaining([
+      expect.stringContaining("re-seeded the workflow graph at the never-ran pre-merge gate 'code-review'"),
+      expect.stringContaining("Cleared the raw-blocker merge park after re-seeding a fresh run of the never-ran gate 'code-review'"),
+    ]));
+    expect(enqueueMerge).not.toHaveBeenCalled();
+    expect(auditRows(store, "task:merge-unrun-pre-merge-gate-rerouted").map((row) => row.metadata)).toEqual(
+      expect.arrayContaining([expect.objectContaining({
+        taskId: live.id, workflowStepId: "code-review", reason: "seeded", source: "self-healing", missingGateCount: REQUIRED_GATE_IDS.size,
+      })]));
+    const repaired = auditRows(store, "task:merge-unrun-gate-park-repaired");
+    expect(repaired).toHaveLength(1);
+    expect(repaired[0].metadata).toEqual({
+      taskId: live.id, workflowStepId: "code-review", missingGateCount: 1, source: "self-healing", outcome: "repaired",
+    });
+  });
+
+  it("repairs the identical card when nothing paused it (pair control)", async () => {
+    const live = stallParkedCard({ paused: false, pausedReason: undefined });
+    const store = recoveryStore(live);
+
+    await new SelfHealingManager(store, { rootDir: "/tmp/fn-9243-resultless" } as any).recoverMergeableReviewTasks();
+
+    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledWith(
+      expect.objectContaining({ taskId: live.id, nodeId: "code-review" }), leaseAwareClaimOccupancy);
+    expect(live).toMatchObject({ status: null, error: null, mergeRetries: 0 });
+  });
+
+  it("stops re-seeding a repaired card on the next pass", async () => {
+    const live = stallParkedCard();
+    const store = recoveryStore(live);
+    const manager = new SelfHealingManager(store, { rootDir: "/tmp/fn-9243-resultless" } as any);
+
+    await manager.recoverMergeableReviewTasks();
+    const seedCalls = store.seedWorkspaceCodeReviewContinuationIfIdle.mock.calls.length;
+    const writes = store.updateTaskAtomic.mock.calls.length;
+    const audits = store.recordRunAuditEvent.mock.calls.length;
+    expect(seedCalls).toBeGreaterThan(0);
+    expect(writes).toBeGreaterThan(0);
+
+    await manager.recoverMergeableReviewTasks();
+
+    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledTimes(seedCalls);
+    expect(store.updateTaskAtomic).toHaveBeenCalledTimes(writes);
+    expect(store.recordRunAuditEvent).toHaveBeenCalledTimes(audits);
+  });
+
+  it.each([
+    ["an unrelated automation pause", { pausedReason: "external-block" }],
+    ["an operator pause", { userPaused: true }],
+    ["a soft-deleted card", { deletedAt: "2026-09-01T00:00:00.000Z" }],
+    ["auto-merge off", { autoMerge: false }],
+    ["an error a later unrelated failure overwrote", { error: "Unrelated later failure: model unavailable" }],
+  ])("refuses %s without spending a starvation attempt", async (_label, hold) => {
+    const live = stallParkedCard(hold);
+    const store = recoveryStore(live);
+    const manager = new SelfHealingManager(store, { rootDir: "/tmp/fn-9243-resultless" } as any);
+
+    for (let pass = 0; pass < 4; pass++) await manager.recoverMergeableReviewTasks();
+
+    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).not.toHaveBeenCalled();
+    expect(store.updateTaskAtomic).not.toHaveBeenCalled();
+    expect(auditRows(store, "task:merge-unrun-gate-park-repaired")).toHaveLength(0);
+    expect(live).toMatchObject({ status: "failed" });
+    // A refusal is not an attempt: four passes never exhaust the three-drop budget it never spent.
+    expect(historyLines(store).some((line) => line.includes("Stopped never-ran gate park recovery"))).toBe(false);
+  });
+
+  it("spends the three-drop budget on refusals that actually reached the seed lane", async () => {
+    const live = stallParkedCard();
+    const store = recoveryStore(live);
+    store.seedWorkspaceCodeReviewContinuationIfIdle.mockResolvedValue({ seeded: false, reason: "workflow-selection-changed" });
+    const manager = new SelfHealingManager(store, { rootDir: "/tmp/fn-9243-resultless" } as any);
+
+    for (let pass = 0; pass < 3; pass++) await manager.recoverMergeableReviewTasks();
+    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledTimes(3);
+    expect(historyLines(store).some((line) => line.includes("Stopped never-ran gate park recovery after 3 attempts"))).toBe(true);
+
+    await manager.recoverMergeableReviewTasks();
+    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledTimes(3);
+    expect(live).toMatchObject({ status: "failed", paused: true, pausedReason: "in-review-stall-deadlock" });
   });
 });

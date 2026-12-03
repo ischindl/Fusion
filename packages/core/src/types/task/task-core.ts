@@ -1034,6 +1034,31 @@ family as the seed it describes.
 */
 export const MERGE_GATE_REROUTE_EPISODE_METADATA_KEY = "mergeGateRerouteEpisode" as const;
 
+/*
+FNXC:OwedVerdictSkipExhaustion 2026-12-02-12:06 (RUFU-641):
+The ceiling and the window the re-route register above counts inside moved HERE from
+`packages/engine/src/merge/pre-merge-gate-reroute-bound.ts`, which re-exports both names unchanged, joining the
+`MAX_WORKFLOW_DRIFT_PARK_CLEARS` / `WORKFLOW_DRIFT_PARK_CLEAR_WINDOW_MS` pair one screen above: a limit and its
+window belong to the record they bound, not to the lane that first wrote it.
+
+They had to become shared because the owed-verdict `skipped` class has no other ledger. RUFU-657's
+`countOwedVerdictRequiredGateAttempts` derives from the gate row's `priorAttempts`, and that field is written at
+exactly one site -- core's stale-callback waiver in `task-mutation-ops.ts` -- which this class is defined by NOT
+carrying. Measured 2026-12-02 on RunFusion: RUFU-641 (`code-review` `skipped` since 2026-11-30T05:25:49Z) and
+RUFU-947 (since 2026-11-23T17:02:05Z) each counted exactly 1, so the stall classifier answered `rerun-armed`
+forever and the sibling sentence -- the only text in this family that names the operator's audited bypass as the
+remaining remedy -- was unreachable for the very shape RUFU-657 was written to rescue, while the same card was
+being re-seeded at the cadence these constants define.
+
+A cadence, therefore, and not a lifetime budget: the window rolls off on its own stamp, so a card that stops
+re-routing is released by time alone and reads unspent again. `rerun-exhausted` may claim only that the LOOP is
+proven stuck inside one window -- never that a lifetime budget ran out.
+*/
+export const MAX_MERGE_GATE_REROUTES_PER_WINDOW = 3;
+
+/** Rolling window `MAX_MERGE_GATE_REROUTES_PER_WINDOW` counts inside. See the constant above. */
+export const MERGE_GATE_REROUTE_WINDOW_MS = 15 * 60_000;
+
 /**
  * One card's re-route cadence inside one rolling window (RUFU-588). Absent, `null`, or malformed means
  * "no facts" and every reader treats it as an unspent budget — under-arming reproduces the pre-fix

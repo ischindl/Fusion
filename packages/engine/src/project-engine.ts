@@ -4013,7 +4013,11 @@ export class ProjectEngine {
       if (reroute.rerouted) {
         await store.logEntry(task.id, reroute.reason === "verdictless-seeded"
           ? "[pre-merge] The workflow graph was re-seeded at a required pre-merge gate whose last run died without a verdict."
-          : "[pre-merge] The workflow graph was re-seeded at an enabled pre-merge gate that never ran.");
+          // FNXC:OwedVerdictSkipSeedable 2026-12-02-08:52 (RUFU-1212): the skipped row ran and reported
+          // nothing; saying "never ran" here would send the operator looking for a missing row that exists.
+          : reroute.reason === "owed-verdict-skip-seeded"
+            ? "[pre-merge] The workflow graph was re-seeded at a required pre-merge gate whose terminal `skipped` row recorded no verdict and no operator waiver."
+            : "[pre-merge] The workflow graph was re-seeded at an enabled pre-merge gate that never ran.");
       }
       /*
       FNXC:UnrunGateRefusalBounded 2026-11-03-16:08 (RUFU-655):

@@ -20276,7 +20276,10 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
     if (reroute.rerouted) {
       await this.store.logEntry(task.id, reroute.reason === "verdictless-seeded"
         ? "[pre-merge] Self-healing re-seeded the workflow graph at a required pre-merge gate whose last run died without a verdict."
-        : "[pre-merge] Self-healing re-seeded the workflow graph at an enabled pre-merge gate that never ran.");
+        // FNXC:OwedVerdictSkipSeedable 2026-12-02-08:52 (RUFU-1212): honest shape, see the merge-lane twin.
+        : reroute.reason === "owed-verdict-skip-seeded"
+          ? "[pre-merge] Self-healing re-seeded the workflow graph at a required pre-merge gate whose terminal `skipped` row recorded no verdict and no operator waiver."
+          : "[pre-merge] Self-healing re-seeded the workflow graph at an enabled pre-merge gate that never ran.");
       log.warn(`Unrun pre-merge gate for ${task.id} re-seeded at ${reroute.nodeId ?? "unknown"}`);
     }
     const auditKey = `${task.id}:${reroute.reason}:${reroute.nodeId ?? ""}`;
@@ -20404,6 +20407,19 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
   (RUFU-318). Both carry ids/counts/fixed enums only; blocker prose, review findings and errors never
   enter run-audit. Idempotence: after a successful repair the row is no
   longer `status:"failed"`, so the classifier stops admitting it and the budget prunes itself.
+
+  FNXC:UnrunGateStallParkAdmission 2026-11-19-20:04 (RUFU-641):
+  This hall repairs the park the in-review stall watchdog wrote, and that watchdog PAUSES the card it
+  parks, so the seed must be admitted while the pause still stands: the call passes
+  `allowDeadlockPark: true` exactly as the RUFU-217 verdict-less revival above does, and
+  `classifyUnrunGatePark` - now sharing the canonical stall-park predicate with the seed route - is what
+  proves the pause really is the engine's own before either write happens. The release patch clears the
+  pause PAIR beside `status`/`error`/`mergeRetries`, for the reason RUFU-343 measured two halls over: a
+  stall park holds the pause, so clearing only the terminal fields left the card `paused: true` with its
+  watchdog sentence gone - the same deadlock re-armed on the next tick with nothing left to name it, and
+  every classifier that refuses a paused card walking past it. No new budget, counter, threshold or audit
+  event enters this hall: the three-drop starvation budget, the seed row and the repaired/-no-action pair
+  are unchanged, and the repair still enters the gate in place without moving the card.
   */
   private async routeUnrunGateParkBackToReview(
     task: Task,
@@ -20413,16 +20429,25 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
   ): Promise<void> {
     /*
     FNXC:StallParkReleaseBound 2026-11-23-04:05 (RUFU-877):
-    Second guarded arm, same placement as the first. This arm's clear lifts `status`/`error`/
-    `mergeRetries` but not the pause pair, so for a card that carries no canonical stall-deadlock park the
-    admission predicate returns admitted on its first conjunct and this call is a no-op - which is the
-    honest semantics, not a gap: the bound exists for the engine's own stall park, and refusing a release
-    of some other lane's terminal state would be this sweep reaching for a pause it does not own.
+    Second guarded arm, same placement as the first. RUFU-877 authored it as a defense-in-depth entry check:
+    this arm's clear lifted `status`/`error`/`mergeRetries` but not the pause pair, so the admission
+    predicate's first conjunct was false for every card this hall could be handed and the call decided
+    nothing.
+
+    FNXC:UnrunGateStallParkAdmission 2026-11-30-02:17 (RUFU-641):
+    That is no longer true, and the census in `stall-park-release-arm-census.test.ts` now lists this method
+    as a pause-clearing site. This hall admits the engine's own stall park and its release patch clears the
+    pause PAIR beside `status`/`error`/`mergeRetries`, so the call decides a real release: a card whose
+    no-attempt register is saturated keeps its park, performs no seed, and the refusal speaks through the
+    shared three surfaces. An unpaused card of this class is still admitted on the first conjunct, which is
+    the honest semantics RUFU-877 described - the bound exists for the engine's own stall park, and refusing
+    a release of some other lane's terminal state would be this sweep reaching for a pause it does not own.
     */
     if (await this.stallParkReleaseIsWithheld(task, "unrun-gate-reroute")) return;
     const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       requiredPreMergeStepIds: mergeGate.requiredPreMergeStepIds,
       mergeContent,
+      allowDeadlockPark: true,
     }).catch(() => ({
       rerouted: false as const,
       reason: "no-unrun-gate" as const,
@@ -20434,7 +20459,13 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       await this.store.updateTaskAtomic(task.id, (live) => {
         if (classifyUnrunGatePark(live, mergeGate.requiredPreMergeStepIds)?.shape !== park.shape) return null;
         parkCleared = true;
-        return { status: null, error: null, mergeRetries: 0 };
+        return {
+          status: null,
+          error: null,
+          mergeRetries: 0,
+          paused: false,
+          pausedReason: null,
+        };
       });
       const gateId = reroute.workflowStepId ?? park.missingGateIds[0] ?? "unknown";
       await this.store.logEntry(task.id, `[pre-merge] Self-healing re-seeded the workflow graph at the never-ran pre-merge gate '${gateId}' that had parked this card.`);

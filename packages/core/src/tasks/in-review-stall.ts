@@ -7,10 +7,18 @@ copy, so the classifier and the merge door can never disagree about the row shap
 blocker-input parity, applied to a new class).
 */
 import {
+  countMergeGateReroutesInWindow,
   countOwedVerdictRequiredGateAttempts,
   findOwedVerdictRequiredPreMergeGates,
   OWED_VERDICT_GATE_RERUN_ATTEMPT_LIMIT,
 } from "../merge/pre-merge-approval.js";
+/* FNXC:OwedVerdictSkipExhaustion 2026-12-02-12:06 (RUFU-641): the ceiling is the engine's own re-route bound,
+ * owned by core's types so the merge-lane park and this classifier cannot disagree about it. Imported from the
+ * LEAF module, never the `../types.js` barrel: this file's only prior edge to types was `import type`, which
+ * compiles away, and a runtime edge into the barrel makes the barrel re-enter this module mid-initialization --
+ * measured immediately, `DEFAULT_IN_REVIEW_STALL_DEADLOCK_THRESHOLD` arrived `undefined` in `settings-defaults
+ * .test.ts` and three of its cases went red. The ceiling is a constant; it does not earn a cycle. */
+import { MAX_MERGE_GATE_REROUTES_PER_WINDOW } from "../types/task/task-core.js";
 /* FNXC:HumanMergeApproval 2026-09-17-22:32: FN-514's delivery lock is a human WAIT, never a stall. */
 /*
 FNXC:HumanMergeApproval 2026-11-02-10:30 (RUFU-446):
@@ -420,6 +428,10 @@ export function getInReviewStallReason(
     /* FNXC:ZeroCommitWorkspaceDelivery 2026-09-30-20:52 (RUFU-451): forwards the zero-commit delivery
     authorization to the merge authority below so this classifier and the door cannot disagree. */
     & Partial<Pick<Task, "humanMergeApproval" | "noCommitsExpected">>
+    /* FNXC:OwedVerdictSkipExhaustion 2026-12-02-12:06 (RUFU-641): the re-route register the owed-verdict arm
+     * reads below. OPTIONAL on purpose: every existing caller keeps its exact input shape, and a caller that
+     * passes no `sourceMetadata` gets today's row-ledger-only answer rather than a false exhaustion. */
+    & Partial<Pick<Task, "sourceMetadata">>
     & { id?: string },
   context: InReviewStallContext = {},
 ): InReviewStallSignal | undefined {
@@ -667,11 +679,32 @@ export function getInReviewStallReason(
     */
     if (owedVerdictGates.length > 0) {
       const gateId = owedVerdictGates[0]!;
-      const exhausted = countOwedVerdictRequiredGateAttempts(task, gateId) >= OWED_VERDICT_GATE_RERUN_ATTEMPT_LIMIT;
+      /*
+      FNXC:OwedVerdictSkipExhaustion 2026-12-02-12:06 (RUFU-641): TWO ledgers, because a verdict-less gate row can
+      carry its own history only if the waiver lane wrote it. `countOwedVerdictRequiredGateAttempts` grows from
+      `priorAttempts`, which the seed lane never writes (the re-route bound forbids touching a gate result row),
+      so a `skipped` row the waiver never touched answers 1 and would stay `rerun-armed` forever while the engine
+      re-seeded it at the register's cadence. The register is that half's only charge, so exhaustion is proven by
+      EITHER ledger.
+
+      FNXC:OwedVerdictSkipExhaustion 2026-12-02-13:16 (RUFU-641 round 12, measured correction): an earlier draft
+      of this note claimed both live exemplars counted 1 forever, and that was wrong. Measured 2026-12-02T13:14Z:
+      RUFU-641's `code-review` row (skipped, verdict-less, no `bypassedBy`, since 2026-11-30T05:25:49Z) carries an
+      `automatedStaleCallbackWaiver` plus TWO verdict-less `failed` priors, so the row ledger already answers 3,
+      at the limit, and `rerun-exhausted` fires from the row alone; RUFU-947 (since 2026-11-23T17:02:05Z) carries
+      one prior, answers 2, and is correctly `rerun-armed`. The register therefore binds the waiver-less half, not
+      the exemplars. The wording says "budget spent inside the current window" rather than "attempts exhausted"
+      because the window rolls: a card that stops re-routing is released by time, and this arm must never imply a
+      lifetime ceiling ran out.
+      */
+      const rowAttempts = countOwedVerdictRequiredGateAttempts(task, gateId);
+      const reRoutesInWindow = countMergeGateReroutesInWindow(task, now);
+      const exhausted = rowAttempts >= OWED_VERDICT_GATE_RERUN_ATTEMPT_LIMIT
+        || reRoutesInWindow >= MAX_MERGE_GATE_REROUTES_PER_WINDOW;
       return {
         code: exhausted ? "rerun-exhausted" : "rerun-armed",
         reason: exhausted
-          ? `Required pre-merge gate '${gateId}' refused to report a verdict and carries no waiver; its bounded re-run budget is spent — the operator's audited bypass is the remaining remedy`
+          ? `Required pre-merge gate '${gateId}' refused to report a verdict and carries no waiver; its bounded re-run budget is spent (${Math.max(rowAttempts, reRoutesInWindow)} attempts or accepted re-seeds inside the current window) — the operator's audited bypass is the remaining remedy`
           : `Required pre-merge gate '${gateId}' refused to report a verdict and carries no waiver; a bounded re-run of that gate is owed`,
         observedAt,
       };

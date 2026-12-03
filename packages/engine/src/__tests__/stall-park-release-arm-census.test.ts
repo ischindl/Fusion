@@ -78,6 +78,17 @@ const CLEAR_SITE_CENSUS: Record<string, ClearSiteClass> = {
   // Guarded arms (RUFU-877).
   routeVerdictlessGateParkBackToReview: "guarded",
   recoverMergeableReviewTasks: "guarded",
+  /*
+  FNXC:UnrunGateStallParkAdmission 2026-11-30-02:17 (RUFU-641, Step 5 census):
+  This site joins the census because its release patch now clears the pause PAIR, not just
+  `status`/`error`/`mergeRetries`. Before RUFU-641 the arm was listed as guarded while its clear could not
+  touch the pause at all — the pause half of the stall park was lifted by the recoverable-unrun-gate arm
+  beside it, so a repaired card came back `failed` + paused. The guard call already preceded its release
+  effect (RUFU-877 placed it defensively); RUFU-641 is what makes that guard decide a real release, because
+  its classifier now admits the engine's own stall park. `stall-park-release-guard.test.ts` carries the
+  behavioral half.
+  */
+  routeUnrunGateParkBackToReview: "guarded",
   // The stale-content route's release is the shared fence; its seed branch is guarded and its
   // disproven-park branch is exempt, which `stale arm places its guard between the two fence calls` pins.
   staleContentParkReleasePatch: "guarded-at-admission",

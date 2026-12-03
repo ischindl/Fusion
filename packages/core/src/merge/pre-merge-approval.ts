@@ -1,4 +1,9 @@
-import type { Task, WorkflowStepResult } from "../types.js";
+import type { MergeGateRerouteEpisode, Task, WorkflowStepResult } from "../types.js";
+/* FNXC:OwedVerdictSkipExhaustion 2026-12-02-12:06 (RUFU-641): the register key and its window come from the LEAF
+ * types module rather than the `../types.js` barrel. This file's prior edge to types was `import type` (erased);
+ * a runtime edge into the barrel re-enters partially-initialized modules -- measured as `undefined` exports in a
+ * consumer suite one directory away. */
+import { MERGE_GATE_REROUTE_EPISODE_METADATA_KEY, MERGE_GATE_REROUTE_WINDOW_MS } from "../types/task/task-core.js";
 import { evaluateZeroCommitEmptyInputContentProof } from "./zero-commit-landing-proof.js";
 import { isTerminalPlanReviewCloseRow } from "./no-op-completion-marker.js";
 import { PLAN_REVIEW_GROUP_ID } from "../workflows/builtin-plan-review-group.js";
@@ -17,12 +22,28 @@ keyed off `missing` only. `verdictLessFailed` names the row SHAPE on the approva
 refusing; it is a recovery routing signal, never an approval and never a fabricated verdict.
 The field is only ever PRESENT-TRUE: absent keeps every existing approval shape byte-stable.
 */
+/*
+FNXC:OwedVerdictSkipSeedable 2026-12-02-08:52 (RUFU-1212):
+THE THIRD RECOVERY-ROUTING SIGNAL, FOR THE ROW THE FIRST TWO CANNOT NAME.
+
+`verdictLessFailed` requires `status === "failed"` and `missing` requires ZERO rows, so RUFU-657's
+terminal `skipped` required-gate row (no verdict, no `bypassedBy`, no honest `notRunReason`, no archive
+stamp) was named by the merge door, the stall classifier and the bypass target, yet stayed invisible to
+the projection every seed lane builds — an ownerless card by construction. Measured 2026-12-02T08:44Z on
+this board's live store: RUFU-641 and RUFU-947 both sit `in-review` with `code-review` = `skipped`,
+`bypassedBy` absent, merge blocker `…without a current approval (gate 'code-review')`, and no lane able
+to re-run the gate; the only lever the platform offered was FN-7720's waiver, i.e. merging content nobody
+read. `owedVerdictSkip` is the same KIND of signal `verdictLessFailed` is — a routing hint on a refusal:
+it never approves, never fabricates a verdict, and the merge door keeps refusing byte-for-byte.
+PRESENT-TRUE only, so every other approval shape stays exactly as stored.
+*/
 /** Compact compatibility projection consumed by merge and recovery callers. */
 export type PreMergeApproval = {
   workflowStepId: string;
   state: PreMergeApprovalState;
   repositories?: string[];
   verdictLessFailed?: true;
+  owedVerdictSkip?: true;
 };
 
 
@@ -303,9 +324,26 @@ export function findOwedVerdictRequiredPreMergeGates(
 
 /**
  * How many times this gate has already been asked to report: the latest row plus its own verdict-less
- * `priorAttempts`. The row IS the ledger — a re-run appends another attempt, so the bound tightens
- * automatically and no separate budget field can survive a reset it should not survive.
- * Returns 0 for a gate with no row (that gate is the zero-row seed lane's, not this class's).
+ * `priorAttempts`. Returns 0 for a gate with no row (that gate is the zero-row seed lane's, not this class's).
+ *
+ * FNXC:OwedVerdictSkipExhaustion 2026-12-02-12:06 (RUFU-641): this ledger counts a re-run ONLY when the
+ * re-run itself left a verdict-less snapshot, because `priorAttempts` is appended at exactly one site
+ * in core — the stale-callback waiver in `task-mutation-ops.ts`. An earlier note here claimed "the row IS the
+ * ledger, a re-run appends another attempt", which was false: the seed lane never rewrites a gate result row
+ * (the re-route bound forbids it), so the only row carrying its own history is one the waiver lane touched.
+ *
+ * FNXC:OwedVerdictSkipExhaustion 2026-12-02-13:16 (RUFU-641 round 12, measured correction to the note above):
+ * That is TWO halves of this class and the ledger covers exactly one. Measured 2026-12-02T13:14Z on the live
+ * store: RUFU-641's latest `code-review` row is `skipped`, verdict-less, carries no `bypassedBy` and DOES carry
+ * `automatedStaleCallbackWaiver` with two verdict-less `failed` priors, so this function answers 3 — at
+ * `OWED_VERDICT_GATE_RERUN_ATTEMPT_LIMIT` — which makes `rerun-exhausted` reachable from THIS ledger alone. It
+ * is not "1 forever". RUFU-947's row carries one such prior, answers 2, and stays `rerun-armed`. Both rows are
+ * admitted because `automatedStaleCallbackWaiver` is deliberately not an exclusion above. The half this ledger
+ * cannot see is the waiver-less `skipped` row: zero priors, answers 1 forever, bounded only by
+ * `countMergeGateReroutesInWindow` below. Do not close that half by widening the prior filter to the `skipped`
+ * predicate: `issueStaleReviewCallbackWaiver` admits `expectedStatus: "pending" | "failed"` only
+ * (task-mutation-ops.ts:752), so a `skipped` snapshot can never enter `priorAttempts` and the widening would be
+ * inert code sitting beside a real gap.
  */
 export function countOwedVerdictRequiredGateAttempts(
   task: Pick<Task, "workflowStepResults">,
@@ -317,6 +355,34 @@ export function countOwedVerdictRequiredGateAttempts(
     (attempt) => attempt.workflowStepId === workflowStepId && isVerdictLessFailedGateRow(attempt),
   ).length;
   return 1 + verdictlessPriors;
+}
+
+/*
+FNXC:OwedVerdictSkipExhaustion 2026-12-02-12:06 (RUFU-641):
+THE LEDGER THIS CLASS ACTUALLY PAYS INTO. The re-route seed lane charges one accepted re-seed of a required
+pre-merge gate into `sourceMetadata.mergeGateRerouteEpisode` (RUFU-588), and the owed-verdict `skipped` arm
+routes through that same charged branch, so the register — not the gate row — is the only durable trace that a
+re-run was offered and produced nothing. Reading it is what makes the classifier's `rerun-exhausted` sentence,
+the only text in this family that names the operator's audited bypass as the remaining remedy, reachable.
+
+Malformed, absent, or a rolled-off window reads 0 (an unspent budget), the same fail-open rule the engine's
+bound applies: under-arming reproduces "re-seed forever", over-arming invents a freeze the operator never
+chose (RUFU-343 / RUFU-386 / RUFU-504). The age is measured on the episode's own `windowStartedAt`, never
+`task.updatedAt` (RUFU-350: naming a card bumps the shared row clock). Because the window rolls, this number
+proves the LOOP is stuck inside one window, never that a lifetime budget was spent — the reason the
+consumers' wording says "budget spent inside the current window", not "attempts exhausted".
+*/
+/** Accepted gate re-seeds still inside the rolling re-route window; 0 when absent, unreadable, or rolled off. */
+export function countMergeGateReroutesInWindow(
+  task: Pick<Task, "sourceMetadata">,
+  now: number = Date.now(),
+  windowMs: number = MERGE_GATE_REROUTE_WINDOW_MS,
+): number {
+  const raw = task.sourceMetadata?.[MERGE_GATE_REROUTE_EPISODE_METADATA_KEY] as MergeGateRerouteEpisode | undefined;
+  if (!raw || typeof raw.rerouteCount !== "number" || !Number.isFinite(raw.rerouteCount)) return 0;
+  const openedAt = Date.parse(raw.windowStartedAt);
+  if (!Number.isFinite(openedAt) || now - openedAt >= windowMs) return 0;
+  return Math.max(0, Math.floor(raw.rerouteCount));
 }
 
 /*
@@ -789,11 +855,17 @@ function evaluateStep(
       The refusal stays `not-approved` byte-for-byte; the conditional spread adds the recovery
       routing signal only for the verdict-less row shape, so every other not-approved carrier
       (authored REVISE, workspace revision churn, archived carriers) keeps its exact approval shape.
+
+      FNXC:OwedVerdictSkipSeedable 2026-12-02-08:52 (RUFU-1212):
+      The two predicates are disjoint by construction (`failed`-only vs `skipped`-only), so at most one
+      signal can ever sit on one approval; the shapes neither names (archived carriers, authored REVISE,
+      workspace churn) still carry neither, exactly as before.
       */
       return {
         workflowStepId,
         state: "not-approved",
         ...(isVerdictLessFailedGateRow(result) ? { verdictLessFailed: true as const } : {}),
+        ...(isVerdictLessSkippedOwedVerdictRow(result) ? { owedVerdictSkip: true as const } : {}),
       };
     }
     // Plan fingerprints bind plan text rather than source diff and must never be cross-compared.
