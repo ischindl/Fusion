@@ -359,3 +359,60 @@ describe("TaskCard memo comparator", () => {
     )).toBe(false);
   });
 });
+
+/*
+FNXC:TaskReveal 2026-12-03-20:34:
+RUFU-1233 — the per-result locate affordance lives in exactly this mode, where the card's own edit,
+context-menu and live-badge affordances are deliberately absent. Asserted in this file rather than a new
+one so the whole affordance contract of `interactionMode="search-result"` stays in one place.
+
+The invariant is two-sided: a result the host can reveal MUST offer the control (decision 1 of the card:
+an affordance on each result), and any surface the host cannot reveal must render NOTHING — an icon button
+that reveals nothing is the empty-shell defect the card forbids, and a dangling aria-label is its twin.
+*/
+describe("TaskCard search-result mode — locate affordance", () => {
+  it("offers locate on a result, and the press does not also open the detail", () => {
+    const onLocate = vi.fn();
+    const onOpenDetail = vi.fn();
+    render(
+      <TaskCard
+        task={makeTask({ id: "RUFU-1233", column: "todo" })}
+        interactionMode="search-result"
+        onOpenDetail={onOpenDetail}
+        onLocate={onLocate}
+        addToast={noop}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Show RUFU-1233 on the board/i }));
+
+    expect(onLocate).toHaveBeenCalledTimes(1);
+    expect((onLocate.mock.calls[0][0] as Task).id).toBe("RUFU-1233");
+    // A reveal that also opened the detail page would end exactly where this card exists to stop: the
+    // operator looking at a detail sheet instead of the lane the card lives in.
+    expect(onOpenDetail).not.toHaveBeenCalled();
+  });
+
+  it("renders no locate control on a board card, which is already where it lives", () => {
+    const { container } = render(
+      <TaskCard task={makeTask()} onOpenDetail={noop} onLocate={vi.fn()} addToast={noop} />,
+    );
+    expect(container.querySelector(".card-locate-button")).toBeNull();
+  });
+
+  it("renders no empty control shell when the host cannot reveal", () => {
+    const { container } = render(
+      <TaskCard task={makeTask()} interactionMode="search-result" onOpenDetail={noop} addToast={noop} />,
+    );
+    expect(container.querySelector(".card-locate-button")).toBeNull();
+  });
+
+  it("treats a host that withdraws locate as a removed affordance, not a stale one", () => {
+    const task = makeTask();
+    const withLocate = { task, onOpenDetail: noop, addToast: noop, onLocate: noop } as never;
+    const withoutLocate = { task, onOpenDetail: noop, addToast: noop, onLocate: undefined } as never;
+    // The memo comparator must see this difference, or a card reused across surfaces keeps a control its
+    // current host can no longer serve.
+    expect(__test_areTaskCardPropsEqual(withLocate, withoutLocate)).toBe(false);
+  });
+});
