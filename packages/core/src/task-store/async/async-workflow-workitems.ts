@@ -45,7 +45,9 @@ import { isPlanReviewSatisfied } from "../../planner/plan-approval.js";
 // FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6): the one claim-lapse decision an
 // occupancy read may consult. Windows arrive as parameters; core holds no lease policy.
 import type { WorkItemClaimLapseWindows, WorkItemClaimOccupancyReadOptions } from "../../types.js";
-import { isWorkItemClaimProvenNonLive, workItemClaimReadExclusionError } from "../work-item-claim-liveness.js";
+// FNXC:TaskContinuationSlotScope 2026-12-03-11:02 (RUFU-1315): the idle check consumes the SAME kind-and-state
+// scope the unique index enforces — imported, not re-spelled, per RUFU-466.
+import { defendsTaskContinuationSlot, isWorkItemClaimProvenNonLive, workItemClaimReadExclusionError } from "../work-item-claim-liveness.js";
 
 /**
  * FNXC:TaskStoreWorkflowWorkItems 2026-06-24-08:35:
@@ -465,7 +467,18 @@ export function partitionUnclaimedContinuations(
   const unclaimed: UnclaimedClaimRow[] = [];
   for (const row of rows) {
     if (namedPredecessorId && row.id === namedPredecessorId) continue;
-    if (row.kind === "task" && isWorkItemClaimProvenNonLive(row, windows)) {
+    /*
+    FNXC:TaskContinuationSlotScope 2026-12-03-11:02 (RUFU-1315):
+    A foreign row defends this slot only while it asserts a claim (`running`); an unleased `runnable` one
+    neither blocks the seed nor becomes eligible for retirement here. Measured on STAS-511: a `kind='merge'`
+    row in `runnable` with no lease, no retry_after and an unchanged row clock held this seed ~40 h (7 planning
+    runs, 59 stalled release passes) while the index the seed exists to protect is scoped `WHERE kind = 'task'`;
+    board-wide the shape is 38 `merge|runnable` rows, all unleased, oldest 143 d. A `running` foreign occupant
+    still blocks and, once its lease is proven dead, is retired exactly as RUFU-772 clause 6 delivers it. A
+    `runnable` TASK row still blocks as before — the armed front stays counted.
+    */
+    if (!defendsTaskContinuationSlot(row)) continue;
+    if (isWorkItemClaimProvenNonLive(row, windows)) {
       unclaimed.push({ id: row.id, readId });
       continue;
     }

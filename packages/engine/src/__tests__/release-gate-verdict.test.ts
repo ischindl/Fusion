@@ -34,7 +34,10 @@ describe("release-gate verdict", () => {
 
   it("treats a capacity continuation as plan-review readiness", async () => {
     const task = { id: "T-3", description: "real", column: "todo" } as any;
-    const store = { listWorkflowWorkItemsForTask: async () => [{ state: "held", waitReason: "capacity", sourceColumn: "todo" }] } as any;
+    // FNXC:TaskContinuationSlotScope 2026-12-03-11:02 (RUFU-1315): the row now states its kind, because only a
+    // `kind='task'` continuation can grant a hold→WIP release — the read that grants must not be wider than the
+    // read that occupies, or a stranded merge row would release a card whose Plan Review never ran.
+    const store = { listWorkflowWorkItemsForTask: async () => [{ kind: "task", state: "held", waitReason: "capacity", sourceColumn: "todo" }] } as any;
     await expect(evaluateTaskReleaseGate(store, task, { ir: ir() })).resolves.toMatchObject({ promoteBlocked: false, readyAtCapacityBoundary: true });
   });
 });

@@ -42,7 +42,6 @@ import {
   resolveColumnFlags,
   resolveColumnAdjacency,
   PLAN_REVIEW_GROUP_ID,
-  ACTIVE_WORKFLOW_WORK_ITEM_STATES,
   resolveCapacityPoolId,
   isFailedWipPark,
   sortTasksByQueueOrder,
@@ -56,6 +55,8 @@ import {
   PLAN_PREMISE_REJECTION_METADATA_KEY,
   isWorkflowOptionalGroupEnabled,
   isWorkItemClaimProvenNonLive,
+  // FNXC:TaskContinuationSlotScope 2026-12-03-11:02 (RUFU-1315): the one kind-and-state slot predicate.
+  occupiesTaskContinuationSlot,
   resolveEffectiveAutoMerge,
   isTaskBlockedOnApproval,
   isPlanReviewSatisfied,
@@ -846,7 +847,11 @@ async function evaluateUnplannedForExecutionInner(store: TaskStore, task: Task, 
   const humanApprovalArmed = isHumanPlanApprovalEnabled(task);
   if ((!isFastExecutionMode(task) || humanApprovalArmed) && preReleaseReview && enabled && appliesToColumn && !satisfied) {
     if (typeof store.listWorkflowWorkItemsForTask !== "function") return { unplanned: true, reason: "plan-review-pending", readyAtCapacityBoundary, planReview };
-    const active = (await listWorkItemsObs(pass, store, task.id) ?? []).filter((item) => ACTIVE_WORKFLOW_WORK_ITEM_STATES.includes(item.state));
+    // FNXC:TaskContinuationSlotScope 2026-12-03-11:02 (RUFU-1315): this GRANTING read asks the same slot
+    // question as the occupying reads — only a `kind = 'task'` continuation can grant a hold→WIP release, so a
+    // stranded foreign-kind row cannot release a card whose Plan Review was never satisfied. Fail-closed: it
+    // narrows grants, it never widens one.
+    const active = (await listWorkItemsObs(pass, store, task.id) ?? []).filter((item) => occupiesTaskContinuationSlot(item));
     /*
     FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6):
     This is claim read 6 of the census in `workflows/claim-liveness.ts`, and its polarity is the OPPOSITE of

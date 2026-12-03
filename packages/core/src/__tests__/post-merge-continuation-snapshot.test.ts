@@ -32,7 +32,9 @@ describe("post-merge continuation task snapshot fence", () => {
   });
 
   it("still honors an active continuation after a matching task snapshot", async () => {
-    const { layer, tx } = layerWithReads([[{ updatedAt: "before" }], [{ id: "live" }]]);
+    // FNXC:TaskContinuationSlotScope 2026-12-03-11:02 (RUFU-1315): the stub now states what kind of row it
+    // is, because the slot question reads `kind` and `state`; a bare `{ id }` described no row at all.
+    const { layer, tx } = layerWithReads([[{ updatedAt: "before" }], [{ id: "live", kind: "task", state: "running" }]]);
     await expect(seedWorkspaceCodeReviewContinuationIfIdle(layer, input))
       .resolves.toEqual({ seeded: false, reason: "active-continuation" });
     expect(tx.select).toHaveBeenCalledTimes(2);

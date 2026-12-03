@@ -1293,6 +1293,10 @@ export {
   workItemClaimProvenNonLiveSql,
   workItemClaimOccupancyKeepSql,
   isWorkItemClaimProvenNonLive,
+  // FNXC:TaskContinuationSlotScope 2026-12-03-11:02 (RUFU-1315): one kind-and-state slot predicate for every
+  // consumer that asks whether a task already has a live continuation.
+  occupiesTaskContinuationSlot,
+  defendsTaskContinuationSlot,
   resolveWorkItemClaimLapseWindows,
   workItemClaimReadExclusionError,
   parseWorkItemClaimReadExclusion,

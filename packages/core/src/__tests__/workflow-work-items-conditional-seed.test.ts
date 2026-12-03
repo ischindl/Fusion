@@ -8,7 +8,7 @@ import type { WorkItemClaimLapseWindows, WorkflowWorkItemUpsertInput } from "../
 
 const pgTest = pgDescribe;
 
-function continuation(taskId: string, suffix: string, kind: "task" | "workflow-step" = "task") {
+function continuation(taskId: string, suffix: string, kind: "task" | "workflow-step" | "merge" = "task") {
   return {
     runId: `${taskId}:continuation:${suffix}`,
     taskId,
@@ -51,17 +51,31 @@ pgTest("FN-8592 conditional stranded Plan Review seed", () => {
     expect((await store.listWorkflowWorkItemsForTask(task.id)).filter((item) => item.state === "runnable")).toHaveLength(1);
   });
 
-  it("treats task and non-task active continuations as blocking", async () => {
+  it("counts a task continuation as blocking and an unleased foreign row as not", async () => {
+    /*
+    FNXC:TaskContinuationSlotScope 2026-12-03-11:02 (RUFU-1315):
+    This case looped `kind: "workflow-step"` — a string no product path writes into
+    `workflow_work_items.kind` (it is an active-session/steering kind in `wire-executor-lifecycle.ts`) — so it
+    pinned the all-kinds scope with a fiction. Measured 2026-12-03T12:15Z across both projects, the foreign
+    population is 38 `merge|runnable` rows: every one with `lease_owner` AND `retry_after` NULL, oldest 143 d.
+    That is the STAS-511 dust — an unleased `runnable` row whose wait no lease bound could ever reach, because
+    `isWorkItemClaimProvenNonLive` judges only `running` rows. The live-claim half of the rule stays asserted
+    by RUFU-772 clause 6 ("refuses the same seed while that occupant's lease is still live") in this file.
+    */
     const store = h.store();
-    for (const kind of ["task", "workflow-step"] as const) {
-      const task = await store.createTask({ description: `${kind} continuation owner`, column: "todo" });
-      await store.upsertWorkflowWorkItem(continuation(task.id, "active", kind));
 
-      await expect(store.seedStrandedPlanReviewContinuation(continuation(task.id, "repair"))).resolves.toEqual({
-        seeded: false,
-        reason: "active-continuation",
-      });
-    }
+    const taskOwned = await store.createTask({ description: "task continuation owner", column: "todo" });
+    await store.upsertWorkflowWorkItem(continuation(taskOwned.id, "active", "task"));
+    await expect(store.seedStrandedPlanReviewContinuation(continuation(taskOwned.id, "repair"))).resolves.toEqual({
+      seeded: false,
+      reason: "active-continuation",
+    });
+
+    const orphaned = await store.createTask({ description: "merge-orphan owner", column: "todo" });
+    await store.upsertWorkflowWorkItem(continuation(orphaned.id, "merge-orphan", "merge"));
+    await expect(store.seedStrandedPlanReviewContinuation(continuation(orphaned.id, "repair"))).resolves.toMatchObject({
+      seeded: true,
+    });
   });
 
   it("does not seed after the real generic Plan Review pass writer commits first", async () => {
@@ -245,18 +259,49 @@ pgTest("FN-8592 conditional stranded Plan Review seed", () => {
       const store = h.store();
       const task = await store.createTask({ description: "handoff blocked owner", column: "todo" });
       const pred = await store.upsertWorkflowWorkItem(planPredecessor(task.id));
+      /*
+      FNXC:TaskContinuationSlotScope 2026-12-03-11:02 (RUFU-1315):
+      "any other active row" can only ever mean a FOREIGN-kind row here — two active `task` rows for one task
+      are impossible by index (`idx_workflow_work_items_one_active_task_continuation` rejects the insert), which
+      is why this fixture reached for `workflow-step`, a kind no product path writes. The real shape of that
+      fixture is STAS-511's unleased `merge|runnable` orphan (38 board-wide, oldest 143 d), and the seed now
+      proceeds past it instead of stranding the card forever. What this case must keep proving is the
+      retirement SCOPE: exactly the named predecessor, never the bystander.
+      */
       const other = await store.upsertWorkflowWorkItem(continuation(task.id, "other", "workflow-step"));
+
+      await expect(store.seedStrandedPlanReviewContinuation(continuation(task.id, "handoff"), {
+        retirePredecessorId: pred.id,
+      })).resolves.toMatchObject({ seeded: true });
+
+      const rows = await store.listWorkflowWorkItemsForTask(task.id);
+      // The bystander is untouched — the handoff retires the row it was given, and nothing else.
+      expect(rows.find((row) => row.id === other.id)?.state).toBe("runnable");
+      expect(rows.some((row) => row.runId === continuation(task.id, "handoff").runId)).toBe(true);
+      // The named predecessor is retired by the transaction that installs the successor, not laundered on a
+      // refusal path (FNXC:PlanningHandoffAtomicity 2026-08-13-04:20).
+      expect(rows.find((row) => row.id === pred.id)?.state).toBe("succeeded");
+    });
+
+    it("a live (running) foreign occupant still refuses the handoff, and a refused handoff mutates nothing", async () => {
+      /*
+      FNXC:TaskContinuationSlotScope 2026-12-03-11:02 (RUFU-1315), the bail half of the case above:
+      the scope change must not let a seed step over a claim that is asserting liveness. `running` is the state
+      that asserts it, so a running foreign row still refuses — and the refusal still writes nothing.
+      */
+      const store = h.store();
+      const task = await store.createTask({ description: "handoff blocked by live claim", column: "todo" });
+      const pred = await store.upsertWorkflowWorkItem(planPredecessor(task.id));
+      const liveOther = await store.upsertWorkflowWorkItem(continuation(task.id, "live-other", "workflow-step"));
+      await store.transitionWorkflowWorkItem(liveOther.id, "running", { leaseOwner: "reviewer:1", leaseExpiresAt: new Date(Date.now() + 5 * 60_000).toISOString() });
 
       await expect(store.seedStrandedPlanReviewContinuation(continuation(task.id, "handoff"), {
         retirePredecessorId: pred.id,
       })).resolves.toEqual({ seeded: false, reason: "active-continuation" });
 
       const rows = await store.listWorkflowWorkItemsForTask(task.id);
-      expect(rows.find((row) => row.id === other.id)?.state).toBe("runnable");
+      expect(rows.find((row) => row.id === liveOther.id)?.state).toBe("running");
       expect(rows.some((row) => row.runId === continuation(task.id, "handoff").runId)).toBe(false);
-      // FNXC:PlanningHandoffAtomicity 2026-08-13-04:20 (review finding):
-      // A bailed seed must mutate NOTHING — the named predecessor stays running,
-      // it is not laundered to succeeded on the way to a refusal.
       expect(rows.find((row) => row.id === pred.id)?.state).toBe("running");
     });
 

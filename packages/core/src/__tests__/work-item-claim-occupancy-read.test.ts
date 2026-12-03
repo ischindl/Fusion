@@ -204,13 +204,23 @@ describe("the conditional seed's partition: who blocks the seed, who it disposes
     expect(result.unclaimed).toEqual([]);
   });
 
-  it("a row that is not the task continuation this seed is about is never excluded", () => {
+  it("a row outside the task-continuation slot is neither blocker nor retiree", () => {
+    /*
+    FNXC:TaskContinuationSlotScope 2026-12-03-11:02 (RUFU-1315): this case asserted the opposite — that a
+    foreign-kind row blocks the seed. That scope is what locked STAS-511 out of Plan Review for ~40 h on an
+    unleased `runnable` `merge` row the index (`WHERE kind = 'task'`) says cannot occupy the slot, and no
+    lease bound could ever free it. The new truth: a foreign row is not this seed's slot and not its row to
+    retire — retiring a `merge` row stays the merge lane's job.
+    */
     const result = partition([
-      claimed({ id: "plan", kind: "plan", leaseExpiresAt: "2026-11-27T00:00:00.000Z" }),
+      // The measured orphan shape: `runnable`, no lease ever written. A foreign row in `running` still defends
+      // the slot, and that half is asserted in `task-continuation-slot-scope.test.ts`.
+      claimed({ id: "unknown-kind", kind: "plan", state: "runnable", leaseOwner: null, leaseExpiresAt: null, updatedAt: "2026-01-01T00:00:00.000Z" }),
+      claimed({ id: "merge", kind: "merge", state: "runnable", leaseOwner: null, leaseExpiresAt: null, updatedAt: "2026-01-01T00:00:00.000Z" }),
       claimed({ id: "task", leaseExpiresAt: "2026-11-27T00:00:00.000Z" }),
     ]);
     expect(result.unclaimed.map((row) => row.id)).toEqual(["task"]);
-    expect(result.blocking.map((row) => row.id)).toEqual(["plan"]);
+    expect(result.blocking).toEqual([]);
   });
 
   it("several dead claims are excluded at once while live ones keep blocking", () => {

@@ -46,6 +46,7 @@ the writer that already owns retirement, in its own transaction.
 import { sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import type { PgColumn } from "drizzle-orm/pg-core";
+import { ACTIVE_WORKFLOW_WORK_ITEM_STATES } from "../types.js";
 import type { WorkItemClaimLapseWindows } from "../types.js";
 
 /** The state whose rows assert liveness at all. Non-running active rows are due-poll candidates or
@@ -179,6 +180,84 @@ export function isWorkItemClaimProvenNonLive(
   const touchedMs = Date.parse(clockText);
   if (!Number.isFinite(touchedMs)) return false;
   return resolved.nowMs - touchedMs >= resolved.floorMs;
+}
+
+/*
+FNXC:TaskContinuationSlotScope 2026-12-03-11:02 (RUFU-1315):
+"Is a continuation already occupying this task?" was answered from `ACTIVE_WORKFLOW_WORK_ITEM_STATES`
+alone — a STATE scope, while the durable constraint that makes the answer matter is a KIND-and-state scope:
+
+    idx_workflow_work_items_one_active_task_continuation
+      ON workflow_work_items(project_id, task_id)
+      WHERE kind = 'task' AND state IN ('runnable','running','held','retrying')
+
+(migrations/0031_workflow_task_continuations.sql). Every conditional seed exists to avoid colliding with
+that index, so the index is the literal the matcher must consume. It did not: the seed's advisory pre-check,
+the store's in-transaction idle check, and `evaluateStrandedHoldContinuation` all counted ANY active row of
+ANY kind (`task`, `merge`, `retry`, `manual-hold`, `recovery`) as live work.
+
+Measured 2026-12-03T04:00Z on STAS-511 (project stash): one row — `kind='merge'`, `state='runnable'`,
+`run_id = completion-handoff:STAS-511:…`, `lease_owner` / `lease_expires_at` / `retry_after` all NULL and
+`created_at = updated_at = 2026-12-01T11:16:57Z` — held that card for ~40 h. Seven successful `planning`
+runs installed no successor because the seed bailed `active-continuation`, so Plan Review could never be
+armed and every release surface refused `plan-review-pending` (59 stalled passes). No lease ever existed to
+expire, and `isWorkItemClaimProvenNonLive` can only ever judge `running` rows, so no bound on this wait was
+reachable: an unleased foreign-kind row occupied a slot it can never occupy at the database level.
+
+The fix is scope, not polarity. A `runnable` TASK row still occupies exactly as before — the armed front
+stays counted, which is the failure mode the comment above this function refuses to open. A row of another
+kind is simply not this slot: it neither blocks a `kind='task'` continuation nor becomes eligible for
+retirement here (retiring it stays the job of the seam that owns that kind, and
+`cancelActiveWorkflowWorkItemsForTask` already clears stale merge rows at the next hand-off). Callers that
+must know about foreign rows — a merge seam asking about its own kind — keep their own reads.
+*/
+
+/** The `kind` whose active rows the single-active-task-continuation index constrains. */
+const TASK_CONTINUATION_KIND = "task";
+
+/** Mirrors the `state IN (...)` list of the index predicate; built from the shared vocabulary so the two
+ * cannot drift the way two spelled-out literals did. */
+const TASK_CONTINUATION_STATES: ReadonlySet<string> = new Set(ACTIVE_WORKFLOW_WORK_ITEM_STATES);
+
+/**
+ * One row answers "does this row occupy the task-continuation slot?" — the SAME predicate
+ * `idx_workflow_work_items_one_active_task_continuation` enforces in SQL. Proven by
+ * `task-continuation-slot-scope.test.ts` against the migration's own predicate text, so the row predicate
+ * and the durable constraint cannot drift apart the way the string-literal matchers in RUFU-466 did.
+ *
+ * `kind` is typed as `string` because the store's projections read the column as text; a value outside
+ * `WORKFLOW_WORK_ITEM_KINDS` answers false for the same reason a `merge` row does — no kind other than
+ * `'task'` can collide with an index whose predicate is `kind = 'task'`.
+ */
+export function occupiesTaskContinuationSlot(row: { kind: string; state: string }): boolean {
+  return row.kind === TASK_CONTINUATION_KIND && TASK_CONTINUATION_STATES.has(row.state);
+}
+
+/*
+FNXC:TaskContinuationSlotScope 2026-12-03-11:02 (RUFU-1315), second clause — the live-claim exception:
+kind scope alone was too wide. Measured against the live board (2026-12-03T12:15Z, both projects):
+38 `merge|runnable` rows, every one of them with `lease_owner` and `retry_after` NULL and the oldest 143 d —
+the dust class STAS-511 belongs to — and `task|running` rows all carrying leases (0 of 43 unheld). So the
+foreign population that must stop blocking is precisely the unleased one, and a foreign row that IS `running`
+must keep blocking: `post-merge-continuation-snapshot`/RUFU-772 clause 6 prove a seed that stepped over a
+`merge` occupant with a live lease dispossession a claim while the merge lane is mid-flight.
+
+So a foreign row is counted by the ONE polarity this module already owns: `running` is "the state whose rows
+assert liveness at all". A `running` foreign row defends the slot (and, if `isWorkItemClaimProvenNonLive`
+then proves its lease cannot be defending it, it is retired by the seed exactly as RUFU-772 delivered).
+A `runnable`/`held`/`retrying` foreign row asserts nothing, carries no lease that could ever lapse, and
+therefore cannot hold a slot its own kind is excluded from.
+*/
+
+/**
+ * "Does this row defend the task-continuation slot against a conditional seed?" — the question the seed
+ * pre-check, the store's in-transaction idle check, and `evaluateStrandedHoldContinuation` all ask.
+ * Two clauses, one polarity each: a task row in an active state (the index's own scope), or any row that is
+ * asserting a claim right now (`running`). Consumers still apply {@link isWorkItemClaimProvenNonLive} after
+ * this, which is what turns a dead-lease `running` row into the RUFU-772 dispossession rather than a refusal.
+ */
+export function defendsTaskContinuationSlot(row: { kind: string; state: string }): boolean {
+  return occupiesTaskContinuationSlot(row) || row.state === CLAIM_LIVENESS_STATE;
 }
 
 /**
