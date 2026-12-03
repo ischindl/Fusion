@@ -1289,12 +1289,15 @@ ONE exported claim-lapse decision, consumed as SQL where the read is SQL and as 
 consumer holds rows. Windows are parameters: core holds no lease policy, so the engine's
 `workflows/claim-liveness.ts` stays the only place the numbers live.
 */
+// FNXC:TaskContinuationSlotScope 2026-12-03-11:02 (RUFU-1315): one kind-and-state slot predicate for
+// every consumer that asks whether a task already has a live continuation. It sits ABOVE the statement,
+// not inside the braces: the barrel-parity scanner (`gate-barrel-run-audit-parity.test.ts`) splits the
+// export list on commas and keeps each token verbatim, so a comment inside the braces becomes part of the
+// captured symbol name and the two barrels can never compare equal.
 export {
   workItemClaimProvenNonLiveSql,
   workItemClaimOccupancyKeepSql,
   isWorkItemClaimProvenNonLive,
-  // FNXC:TaskContinuationSlotScope 2026-12-03-11:02 (RUFU-1315): one kind-and-state slot predicate for every
-  // consumer that asks whether a task already has a live continuation.
   occupiesTaskContinuationSlot,
   defendsTaskContinuationSlot,
   resolveWorkItemClaimLapseWindows,

@@ -960,10 +960,20 @@ documents.
 Windows stay parameters, never constants here: core holds no lease policy, so the engine's
 `workflows/claim-liveness.ts` remains the only place the numbers live.
 */
+/*
+FNXC:TaskContinuationSlotScope 2026-12-03-19:18 (RUFU-1315):
+`index.ts` grew the two continuation-slot predicates and this file did not, so the engine-core merge-gate
+project — which aliases `@fusion/core` to THIS file — bound the slot predicate to `undefined` at import
+time. Only the barrel-parity family catches that shape, which is why they are mirrored here rather than
+left as a full-barrel-only surface. The note sits ABOVE the statement: the parity scanner splits the export
+list on commas, so a comment inside the braces is captured as part of a symbol name.
+*/
 export {
   workItemClaimProvenNonLiveSql,
   workItemClaimOccupancyKeepSql,
   isWorkItemClaimProvenNonLive,
+  occupiesTaskContinuationSlot,
+  defendsTaskContinuationSlot,
   resolveWorkItemClaimLapseWindows,
   workItemClaimReadExclusionError,
   parseWorkItemClaimReadExclusion,
