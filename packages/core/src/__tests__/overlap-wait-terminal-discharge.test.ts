@@ -1,22 +1,27 @@
 import { describe, expect, it } from "vitest";
 import {
   UNOWNED_OVERLAP_OBSERVATION_HORIZON_MS,
+  OVERLAP_DISCHARGE_PHASES,
   overlapTerminalObligationDischarge,
 } from "../tasks/overlap-wait-release.js";
 
 /*
-FNXC:OverlapWaitRelease 2026-12-02-01:53 (RUFU-1232 — a holder that can never answer a wait must stop being its subject):
+FNXC:OverlapWaitRelease 2026-12-03-16:05 (RUFU-1232 — a holder that can never answer a wait must stop being its subject):
 The invariant is general, not the reported card: for every terminal face crossed with every delivery-evidence
-state, the predicate answers either a discharge phase or a refusal, and it refuses whenever anything still holds a
-claim. Measured need: 66 holders in `done` holding 1031 `observed` waits over 193 cards (oldest observation
-2026-09-12) plus 11 deleted holders, while reconciliation could only cancel a terminal obligation with no delivery
-to name and retire one whose delivery was concrete AND settled — the shapes between those two arms wrote nothing
-at all, so the wait had no possible future writer.
+state and every phase, the predicate answers either a discharge or a refusal, and it refuses whenever anything
+still holds a claim.
 
-The refusal block is the half that matters. A complete-lane holder with a concrete-but-unsettled delivery is
-deliberately NOT discharged here: whether the waiter's own branch predates the landed work is answered by the
-waiter's checkout through real git ancestry at the execution gate (RUFU-1079's `terminalBlockersWithoutEvidence`),
-and this pass has no checkout to probe. Releasing from here would undo what that card bought for 27 cards.
+Measured need: 66 holders in `done` holding 1031 `observed` waits over 193 cards (oldest observation
+2026-09-12), plus 11 deleted holders. Reconciliation could only cancel a terminal obligation with NO delivery to
+name and retire one whose delivery was concrete AND settled, so the middle — a holder whose delivery is concrete
+but unsettled (`landedFilesCaptureFallback: "attribution-failed"` with no landed sha; a workspace card that
+named one repository of two) — wrote nothing on every pass, forever. This predicate is that middle.
+
+This file also records a reversal. An earlier landing of the arm (landed as `ab6a511421`) discharged the
+UNATTRIBUTED-RECEIPT shape and refused the concrete-but-unsettled one — precisely inverted from the card: it
+cancelled the fail-closed case RUFU-469 chose deliberately ("an absence of proof may not become proof of
+absence") and left the measured 66 holders untouched. The `hasConcreteDelivery` conjunct is what separates the
+two now, and the two cases below that pin it are the anti-narrowing witnesses for that decision.
 */
 const terminalHolder = { column: "done", worktree: undefined, workspaceWorktrees: undefined } as never;
 const holderKeepingCheckout = { column: "done", worktree: "/tmp/wt-held", workspaceWorktrees: undefined } as never;
@@ -30,44 +35,58 @@ function decide(over: Partial<Parameters<typeof overlapTerminalObligationDischar
   return overlapTerminalObligationDischarge({
     release: "complete",
     blocker: terminalHolder,
+    phase: "observed",
     hasLiveWorkItem: false,
-    deliveryUnproven: true,
-    hasConcreteDelivery: false,
-    hasUnattributedReceiptProof: false,
-    revalidationRequested: false,
+    hasConcreteDelivery: true,
+    retirementClaimed: false,
     ...over,
   });
 }
 
-describe("terminal-holder discharge — the two forever-pending classes it closes", () => {
-  it("discharges a holder that no longer exists, because no lane can publish its work a second time", () => {
-    expect(decide({ release: "deleted" })).toBe("cancelled");
-    expect(decide({ release: "missing", blocker: undefined })).toBe("cancelled");
+describe("terminal-holder discharge — the forever-pending bucket it closes", () => {
+  it("discharges the measured shape: a complete-lane holder whose delivery is concrete but unsettled", () => {
+    // `attribution-failed` with no landed sha, or a workspace holder that named one of its repositories:
+    // `hasConcreteOverlapDelivery` true beside `overlapDeliveryIsSettled` false. Neither the cancel arm (a
+    // delivery exists) nor the retirement arm (it is not settled) can ever write this row.
+    expect(decide()).toBe("ready");
   });
 
-  it("retains concrete-but-unsettled evidence for a gone holder as `ready`, so a wiped waiter branch still re-arms", () => {
-    expect(decide({ release: "deleted", hasConcreteDelivery: true })).toBe("ready");
-    expect(decide({ release: "missing", blocker: undefined, hasConcreteDelivery: true })).toBe("ready");
+  it("discharges a holder that no longer exists on the same terms — a tombstone cannot publish a second time", () => {
+    expect(decide({ release: "deleted" })).toBe("ready");
+    expect(decide({ release: "missing", blocker: undefined })).toBe("ready");
   });
 
-  it("discharges the complete-lane obligation held open only by an unattributed legacy receipt", () => {
-    // The cancel arm refuses to act on that receipt (it carries no predecessor identity, so it may be neither
-    // attributed nor fabricated into a snapshot) and the retirement arm needs an attributed concrete delivery.
-    // Nothing else in the pass can ever settle it — that is the hole, and `cancelled` is its honest end.
-    expect(decide({ hasUnattributedReceiptProof: true })).toBe("cancelled");
+  it("discharges on both durable phases a terminal wait can rest in, and only those", () => {
+    expect(OVERLAP_DISCHARGE_PHASES).toEqual(["observed", "freshness-pending"]);
+    for (const phase of OVERLAP_DISCHARGE_PHASES) expect(decide({ phase })).toBe("ready");
   });
 
-  it("leaves the complete-lane case the cancel arm already handles to that arm", () => {
-    expect(decide()).toBeUndefined();
+  it("leaves the no-delivery case to the existing cancel vocabulary", () => {
+    // That arm already writes `cancelled` + `releaseReason`; this one never competes with it.
+    expect(decide({ hasConcreteDelivery: false })).toBeUndefined();
   });
 });
 
-describe("terminal-holder discharge — what stays a live claim", () => {
-  it("refuses a complete-lane holder with concrete-but-unsettled evidence: that question needs the waiter's own ancestry", () => {
-    // RUFU-1079 answers it at the execution gate against real git. This pass has no checkout to probe, so a
-    // discharge here would release a waiter whose branch may predate the holder's landed work.
-    expect(decide({ hasConcreteDelivery: true })).toBeUndefined();
-    expect(decide({ hasConcreteDelivery: true, hasUnattributedReceiptProof: true })).toBeUndefined();
+describe("terminal-holder discharge — what stays a live claim or another arm's row", () => {
+  it("refuses a wait whose only proof is an unattributed aggregate receipt: an absence of proof is not proof of absence", () => {
+    // The episode names no predecessor-identified delivery, so the cancel arm may neither attribute it nor
+    // fabricate a snapshot from it — and discharging it would erase RUFU-469's fail-closed choice. This row
+    // stays withheld; that is the deliberate residue, not a bug.
+    expect(decide({ hasConcreteDelivery: false })).toBeUndefined();
+    expect(decide({ release: "deleted", hasConcreteDelivery: false })).toBeUndefined();
+  });
+
+  it("refuses a row the retirement arm already claims, so one write has one cause and one audit population", () => {
+    expect(decide({ retirementClaimed: true })).toBeUndefined();
+    expect(decide({ release: "deleted", retirementClaimed: true })).toBeUndefined();
+  });
+
+  it("refuses every phase outside the discharge pair, however terminal the holder", () => {
+    // `analyzing` is a live claim; `revalidation-pending` / `repair-required` are FN-375's drain, whose row,
+    // revision and owner belong to that drain alone.
+    for (const phase of ["analyzing", "revalidation-pending", "repair-required", "ready", "delivered", "cancelled"]) {
+      expect(decide({ phase }), phase).toBeUndefined();
+    }
   });
 
   it("refuses while the holder has a live work item, so a running card is never discharged from a stale read", () => {
@@ -80,18 +99,11 @@ describe("terminal-holder discharge — what stays a live claim", () => {
     expect(decide({ blocker: holderKeepingWorkspaceCheckout })).toBeUndefined();
   });
 
-  it("refuses while a reviewer revalidation demand is outstanding, because a terminal lane answers no re-check", () => {
-    expect(decide({ release: "deleted", revalidationRequested: true })).toBeUndefined();
-  });
-
-  it("refuses when the delivery is actually settled — that is the existing retirement arm, not this one", () => {
-    expect(decide({ release: "deleted", deliveryUnproven: false })).toBeUndefined();
-    expect(decide({ release: "deleted", deliveryUnproven: false, hasConcreteDelivery: true })).toBeUndefined();
-  });
-
   it("refuses every non-terminal face, including a Reset, which is a new wait rather than a dead one", () => {
+    // `delivered` / `vacant` answer "did it deliver / is its lane vacant", not "can it ever deliver again",
+    // so both keep their own conjuncts and their own vocabulary.
     for (const release of ["reset", "delivered", "vacant", undefined] as const) {
-      expect(decide({ release })).toBeUndefined();
+      expect(decide({ release }), String(release)).toBeUndefined();
     }
   });
 });

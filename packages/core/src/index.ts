@@ -4765,7 +4765,9 @@ export {
 } from "./task-store/lifecycle-outbox.js";
 export type { TaskLifecycleEventInput, TaskEnteredReviewLifecyclePayload } from "./task-store/lifecycle-outbox.js";
 
-export { OVERLAP_DELIVERY_UNAVAILABLE_ERROR, hasConcreteOverlapDelivery, isRecoverableOverlapWaitFailure, overlapDeliveryIsSettled, overlapDeliverySnapshots, describeOverlapWaitUnmet, type OverlapWaitUnmetConjunct } from "./tasks/overlap-wait-release.js";
+export { OVERLAP_DELIVERY_UNAVAILABLE_ERROR, hasConcreteOverlapDelivery, isRecoverableOverlapWaitFailure, overlapDeliveryIsSettled, overlapDeliverySnapshots, describeOverlapWaitUnmet, OVERLAP_TERMINAL_HOLDER_FACES, type OverlapWaitUnmetConjunct } from "./tasks/overlap-wait-release.js";
+// FNXC:OverlapTerminalLane 2026-12-03-16:05 (RUFU-1232): one terminal-lane vocabulary for the release predicate and the execution gate; mirrored in BOTH core barrels because the engine-core gate project aliases @fusion/core to index.gate.ts.
+export { TERMINAL_LANE_FALLBACK, isTerminalLaneColumn, resolveTerminalLaneColumns, type TerminalLaneContext } from "./tasks/overlap-terminal-lane.js";
 
 /*
 FNXC:ExecutionReArmCeiling 2026-11-14-16:20 (RUFU-1028):

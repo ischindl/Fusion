@@ -2732,7 +2732,9 @@ back to the file's own maintenance rule (mirror `index.ts`) rather than widening
 `../types.js` (types) and `./tasks/file-scope-lease.js`, which this barrel already re-exports directly above,
 so no new module enters the gate's import graph and FN-7667's wall-time concern is untouched.
 */
-export { OVERLAP_DELIVERY_UNAVAILABLE_ERROR, hasConcreteOverlapDelivery, isRecoverableOverlapWaitFailure, overlapDeliveryIsSettled, overlapDeliverySnapshots, describeOverlapWaitUnmet, type OverlapWaitUnmetConjunct } from "./tasks/overlap-wait-release.js";
+export { OVERLAP_DELIVERY_UNAVAILABLE_ERROR, hasConcreteOverlapDelivery, isRecoverableOverlapWaitFailure, overlapDeliveryIsSettled, overlapDeliverySnapshots, describeOverlapWaitUnmet, OVERLAP_TERMINAL_HOLDER_FACES, type OverlapWaitUnmetConjunct } from "./tasks/overlap-wait-release.js";
+// FNXC:OverlapTerminalLane 2026-12-03-16:05 (RUFU-1232): one terminal-lane vocabulary for the release predicate and the execution gate; mirrored in BOTH core barrels because the engine-core gate project aliases @fusion/core to index.gate.ts.
+export { TERMINAL_LANE_FALLBACK, isTerminalLaneColumn, resolveTerminalLaneColumns, type TerminalLaneContext } from "./tasks/overlap-terminal-lane.js";
 export type { CheckoutEmptinessProofMap, CheckoutEmptinessVerdict, FileScopeLeaseClassification, FileScopeLeaseKind } from "./tasks/file-scope-lease.js";
 
 // ── Mission Hierarchy Types ────────────────────────────────────────────

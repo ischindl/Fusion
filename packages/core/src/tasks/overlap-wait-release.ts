@@ -13,6 +13,17 @@ export const OVERLAP_DELIVERY_UNAVAILABLE_ERROR = "Delivered file evidence is no
 export type OverlapPredecessorRelease = "reset" | "deleted" | "complete" | "missing" | "delivered" | "vacant";
 
 /*
+FNXC:OverlapWaitRelease 2026-12-03-16:05 (RUFU-1232 — the terminal faces, exported because two writers charge one register):
+`overlapTerminalObligationDischarge` answers for exactly these three faces, and the reconciliation pass also has
+a terminal write that predates it (the no-delivery cancellation). Both must feed the same reporting population,
+so the face list lives here beside the predicate rather than being re-spelled at the call site — a second list
+is a drift, and a drift in this direction silently under-reports a terminal write.
+`delivered` / `vacant` answer "did it deliver / is its lane vacant", not "can it ever deliver again", and
+`reset` is a new wait; none of them belongs to this population.
+*/
+export const OVERLAP_TERMINAL_HOLDER_FACES: readonly OverlapPredecessorRelease[] = ["complete", "deleted", "missing"];
+
+/*
 FNXC:OverlapWaitRelease 2026-11-04-09:55 (RUFU-469):
 The two lane sets the release decision reasons over, passed as ONE bag so a caller cannot supply the
 complete lanes it already had and silently omit the WIP lanes the new face refuses on. Every existing
@@ -346,65 +357,90 @@ export function overlapPredecessorRelease(
 }
 
 /*
-FNXC:OverlapWaitRelease 2026-12-02-01:53 (RUFU-1232 — a terminal holder must stop being something cards wait for):
+FNXC:OverlapWaitRelease 2026-12-03-16:05 (RUFU-1232 — a terminal holder must stop being something cards wait for):
 A file-scope wait is a premise ("do not diverge from work that has not landed yet"), not a lock. When the holder
-cannot answer that premise any more — it is deleted, or its row is gone — the row has no possible future writer
-and every card behind it is frozen by a dead statement. Measured 2026-11-26T15:35Z: 66 holders in `done` holding
-1031 `observed` waits open over 193 cards, oldest observation 2026-09-12, plus 11 holders already deleted.
+can never answer that premise again, the row has no possible future writer and every card behind it is frozen by
+a dead statement. Measured 2026-11-26T15:35Z: 66 holders in `done` holding 1031 `observed` waits open over 193
+cards, oldest observation 2026-09-12, plus 11 holders whose row is already gone.
 
-The reconciliation pass already cancels a terminal holder's obligation when it can name no delivery, and retires
-it (phase `ready`) when the delivery is concrete and settled (RUFU-1132). Two forever-pending shapes sat outside
-both arms, and this predicate names exactly those two — no wider:
-  * A holder that no longer exists (`deleted` / `missing`) with no live work item. Nobody can publish that work a
-    second time: a tombstone is not a future delivery, and a row that is gone describes no claim. Discharging it
-    is the card's own requirement 1 read literally — a terminal holder is not asked for proof of delivery.
-  * A holder in a complete lane that has NO attributed delivery at all, but whose obligation is held open only by
-    a legacy aggregate receipt (delivery proofs without predecessor identity). That receipt is why the cancel arm
-    refuses — it may not be attributed or fabricated into a snapshot — while nothing can ever settle it either.
-    The wait dies with the holder here, to `cancelled`, with the unattributed proof named in the row.
+The reconciliation pass cancels a terminal holder's obligation when it can name no delivery, and retires it
+(phase `ready`) when the delivery is concrete AND settled (RUFU-1132). The measured population sits in the gap
+between those two arms: a holder in a complete lane whose delivery is CONCRETE but unsettled. `mergeDetails`
+with `landedFilesCaptureFallback: "attribution-failed"` and no `commitSha`, or a workspace card that landed one
+repository of two, projects `hasConcreteOverlapDelivery === true` and `overlapDeliveryIsSettled === false` at
+once, so `deliveryUnproven` held the wait open forever while `retire` stayed false and NOTHING was written. That
+no-write bucket is the 66 holders, and a card resting in `done` has no future pass that can ever write it.
 
-What this function refuses is load-bearing and is the reason the wider version of this card would have been a
-regression. A holder resting in a complete lane whose delivery is CONCRETE but unsettled (partial multi-repo
-naming, or evidence-unavailable with a landed sha) is NOT discharged: the waiter's own branch may predate the
-landed work, and the thing that answers that question is the waiter's checkout — real git ancestry — which is
-RUFU-1079's decision at the execution gate (`terminalBlockersWithoutEvidence`). The reconciliation pass has no
-checkout to probe, so releasing there would drop exactly the protection that card bought for 27 cards. Same reason
-a live work item, a retained single OR workspace checkout (the exported checkout authority is the only test), a
-reviewer revalidation demand, a `reset` face, and the `delivered` / `vacant` faces all answer `undefined`: the
-first two are live claims, the third is an unanswered question, the rest belong to other arms.
+So the delivery-proof conjunct applies only to a holder that can still deliver. Four conjuncts, ordered
+fail-closed, and every one of them is a fact this pass can prove from the row and the holder alone:
+  1. The release FACE is `complete` | `deleted` | `missing` — keyed on the face, never on a second lane read,
+     because the face is already trait-resolved above. `reset` is a NEW wait, and `delivered` / `vacant` answer
+     "did it deliver / is its lane vacant", not "can it ever deliver again", so both keep their own conjuncts.
+  2. `phase` is one of `OVERLAP_DISCHARGE_PHASES` (see below) — `analyzing` is a live claim and
+     `revalidation-pending` / `repair-required` are FN-375's drain, neither of which this pass may end.
+  3. `hasConcreteDelivery` is TRUE. This is the only test for "does this wait name files at all", and it is what
+     keeps RUFU-469's fail-closed case fail-closed: an episode whose only proof is a legacy AGGREGATE receipt
+     carries delivery evidence with no predecessor identity, so it may be neither attributed nor fabricated, and
+     discharging it would turn an absence of proof into proof of absence. That row stays withheld — the card's
+     own Do-NOT list, and the reason an earlier landing of this arm (which cancelled exactly that shape) was
+     reversed here.
+  4. `retirementClaimed` is FALSE. RUFU-1132's retirement owns the concrete-and-settled case, and it is a
+     different CAUSE — the wait was spent on a delivery, not killed by a holder that cannot deliver — so the two
+     arms must never both write one row and must never share an audit population.
+  5. No live work item, and no retained single OR workspace checkout (the exported checkout authority is the only
+     test). Either one is a live claim over the files, and the pending row was never what protected them.
 
-Reused vocabulary, no new phase: a discharge that can retain concrete evidence goes to `ready` exactly like a
-retirement (still inside the pending-obligation vocabulary, so a later wiped waiter branch re-arms against the
-retained snapshot); everything else goes to `cancelled` exactly like the no-delivery arm.
+Conjunct 4 is why an unsettled delivery AND a settled delivery behind an undrained reviewer demand both land
+here: the first is the measured 66 holders, the second is a `revalidate` receipt that no drain phase will ever
+clear, and a `done` holder answers neither question in any future pass.
+
+What this replaces in behaviour, stated because it looks like a loosening and is not: a terminal holder's
+unsettled-but-concrete delivery no longer waits for the waiter's own ancestry probe. That probe
+(`terminalBlockersWithoutEvidence` + the local-trunk check, RUFU-1079) is unchanged and still answers the
+question for every holder that is NOT discharged — a `ready` row from this arm is a wait that ended, and a
+waiter whose branch was wiped is still reached by the pending-obligation read, because `ready` lives inside the
+pending vocabulary and retains its snapshot for exactly that re-arm.
 */
-export type OverlapTerminalObligationDischarge = "ready" | "cancelled";
+export type OverlapTerminalObligationDischarge = "ready";
+
+/*
+FNXC:OverlapWaitRelease 2026-12-03-16:05 (RUFU-1232 — the discharge phases, and why `revalidate` no longer blocks):
+`observed` is the never-attempted shape (the 1442 measured rows with no `owner`). `freshness-pending` is what a
+REFUSAL leaves behind — `persist(claims, "freshness-pending", …)` retains the claim's `owner`, which is why the
+restarted cards carry a stale owner — so it is residue, not a claim. A LIVE claim is `analyzing`, and FN-375's
+drain owns `revalidation-pending` / `repair-required`; those three keep their rows, revisions and owners however
+terminal the holder.
+
+Consequence to state plainly: `receipt.decision === "revalidate"` ALONE no longer blocks a discharge on these
+two phases. It used to, because a standing revalidation demand looked like an unanswered question — but the
+demand is answered by the drain phases, and a `revalidate` receipt on an `observed`/`freshness-pending` row
+names a review that already happened, not one still owed. A holder in a real drain phase is excluded by the
+phase pair itself, which is the narrower and honest guard.
+*/
+export type OverlapDischargePhase = "observed" | "freshness-pending";
+export const OVERLAP_DISCHARGE_PHASES: readonly OverlapDischargePhase[] = ["observed", "freshness-pending"];
 
 export function overlapTerminalObligationDischarge(input: {
   release: OverlapPredecessorRelease | undefined;
   blocker: Task | undefined;
+  phase: string;
   hasLiveWorkItem: boolean;
-  deliveryUnproven: boolean;
   hasConcreteDelivery: boolean;
-  /** A legacy aggregate receipt carries proofs with no predecessor identity — the shape the cancel arm may not act on. */
-  hasUnattributedReceiptProof: boolean;
-  revalidationRequested: boolean;
+  /** True when RUFU-1132's retirement arm already claims this row (concrete, settled, no undrained revalidation). */
+  retirementClaimed: boolean;
 }): OverlapTerminalObligationDischarge | undefined {
-  const {
-    release, blocker, hasLiveWorkItem, deliveryUnproven, hasConcreteDelivery,
-    hasUnattributedReceiptProof, revalidationRequested,
-  } = input;
+  const { release, blocker, phase, hasLiveWorkItem, hasConcreteDelivery, retirementClaimed } = input;
   if (release !== "complete" && release !== "deleted" && release !== "missing") return undefined;
-  if (hasLiveWorkItem || !deliveryUnproven || revalidationRequested) return undefined;
+  if (!(OVERLAP_DISCHARGE_PHASES as readonly string[]).includes(phase)) return undefined;
+  // The retirement arm owns the settled case; this arm exists only for the bucket nothing else can settle.
+  if (retirementClaimed) return undefined;
+  // An empty delivery set is never discharged: nothing names the files the wait was standing over.
+  if (!hasConcreteDelivery) return undefined;
+  if (hasLiveWorkItem) return undefined;
   // A readable holder keeping an unmerged checkout is a live claim over its files; the pending row was never what
   // protected them, so discharging here would drop the only guard that holds.
   if (blocker && taskHoldsUnmergedCheckout(blocker)) return undefined;
-  if (release === "complete") {
-    // The complete-lane face discharges only the unattributed-receipt class: with a concrete delivery the decision
-    // needs the waiter's own ancestry (see the block above), and with no evidence at all the cancel arm already acts.
-    if (!hasUnattributedReceiptProof || hasConcreteDelivery) return undefined;
-    return "cancelled";
-  }
-  return hasConcreteDelivery ? "ready" : "cancelled";
+  return "ready";
 }
 
 /*

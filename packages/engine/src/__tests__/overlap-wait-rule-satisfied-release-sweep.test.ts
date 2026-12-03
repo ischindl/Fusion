@@ -253,6 +253,27 @@ The same reporting duty falls on the healing pass. Before this change a card who
 one `log.warn` — and no board surface can read the engine log — so the card looked idle while its own History
 said nothing. The notice is a witness, not a repair: no column, status, pause, or lease moves with it.
 */
+
+/*
+FNXC:OverlapWaitRelease 2026-12-03-16:41 (RUFU-1232 — a fake result must carry the fields the sweep reads):
+The healing pass reads the terminal register (`terminalDischargedEpisodeIds`) off every reconciliation result, so
+the full shape below is what "the pass reconciled a card" MEANS. It lives beside the fake on purpose: the sweep
+reads these fields rather than probing them, and a fixture that quietly omits one does not model a partial
+reconciliation — it models a different contract, and the reader cannot tell which field the sweep would have
+consulted next. RUFU-1232 renamed `dischargedCount` → this pair, and an ad-hoc literal here silently turned a
+green "it stayed silent" case into a TypeError inside the pass's own `catch`, which then narrated a deferral
+that never happened.
+*/
+function reconciledResult(overrides: Record<string, unknown> = {}) {
+  return {
+    cancelledCount: 0, clearedBlockerIds: [], resumed: false,
+    retiredCount: 0, retiredBlockerIds: [],
+    terminalDischargedEpisodeIds: [], terminalDischargedBlockerTaskIds: [],
+    unownedAgedCount: 0, cyclePartnerIds: [],
+    ...overrides,
+  };
+}
+
 describe("the overlap healing pass narrates the cards it could not reconcile", () => {
   function sweepStore(options: { reconcile: () => Promise<unknown> }) {
     const appended: { action: string; dedupeKey: string }[] = [];
@@ -295,9 +316,7 @@ describe("the overlap healing pass narrates the cards it could not reconcile", (
 
   it("stays silent for a card the pass actually reconciled", async () => {
     const { store, appended } = sweepStore({
-      reconcile: async () => ({
-        cancelledCount: 0, clearedBlockerIds: [], resumed: false, retiredCount: 0, retiredBlockerIds: [],
-      }),
+      reconcile: async () => reconciledResult(),
     });
 
     await reconcileReleasedOverlapWaits(store, () => false);

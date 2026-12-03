@@ -156,28 +156,36 @@ export async function reconcileReleasedOverlapWaits(
           && !current.checkedOutBy && !current.paused && !current.userPaused
           && resolveEffectiveAutoMerge(current, settings) !== false && allowsAutoMergeProcessing(current, settings),
       });
-      if (result.cancelledCount || result.resumed || result.clearedBlockerIds.length || result.retiredCount || result.dischargedCount) count++;
+      if (result.cancelledCount || result.resumed || result.clearedBlockerIds.length || result.retiredCount || result.terminalDischargedEpisodeIds.length) count++;
       /*
-      FNXC:OverlapWaitRelease 2026-12-02-01:53 (RUFU-1232 — a discharged terminal holder reports on the same event):
-      A discharge is the terminal-holder sibling of a retirement: the wait ended because its holder can never
-      answer it, not because a delivery landed. Same reasoning RUFU-1132 used for retirement — one event answers
-      "how many waits ended, and by which lane" — and the same rule about metadata: ids, counts and the fixed
-      `source` facet, because this pass ran neither the overlap analysis nor the Git freshness probe. The
-      `phase` facet is the one addition a reader needs here: `ready` retained unsettled delivery evidence, while
-      `cancelled` had nothing concrete to retain.
+      FNXC:OverlapWaitRelease 2026-12-03-16:05 (RUFU-1232 — every terminal write is named by exactly one row):
+      The discharge population is the terminal-holder sibling of a retirement: the wait ended because its holder
+      can never answer it, not because a delivery landed. One emit, gated on `terminalDischargedEpisodeIds` and
+      on NOTHING else — never on `cancelledCount` (which counts every release face, terminal or not) and never
+      reached from `retiredCount` (whose meaning is a delivery that landed and is deliberately not widened).
+      Because the core charges that pair at BOTH terminal write sites — the discharge and a terminal-lane
+      cancellation — one gate covers both arms, so a pass whose only write was a terminal `cancelled` reports
+      exactly one row here instead of none. A pass that both retired and discharged emits TWO rows with distinct
+      `source` values, never a merged count: the two numbers answer different questions.
+
+      Same reasoning RUFU-1132 used for retirement about the metadata: ids, counts, and the fixed `source` facet.
+      This pass ran neither the overlap analysis nor the Git freshness probe, so naming `commonFileCount`,
+      `decision` or `freshness` here would record a measurement that never happened. No new mutation type and no
+      new metadata key — `run-audit-catalogue.test.ts` locks that table.
       */
-      if (result.dischargedCount) void emitBoundedRunAudit(store, {
+      const terminalDischargeCount = result.terminalDischargedEpisodeIds.length;
+      if (terminalDischargeCount) void emitBoundedRunAudit(store, {
         taskId: task.id,
         agentId: "self-healing",
-        runId: `overlap-wait-discharge:${task.id}:${result.dischargedBlockerIds.join(",")}`,
+        runId: `overlap-wait-terminal-holder-discharge:${task.id}:${result.terminalDischargedBlockerTaskIds.join(",")}`,
         domain: "database",
         mutationType: "task:overlap-wait-released",
         target: task.id,
         metadata: {
           taskId: task.id,
-          blockerTaskIds: result.dischargedBlockerIds,
-          episodeCount: result.dischargedCount,
-          source: "terminal-discharge",
+          blockerTaskIds: result.terminalDischargedBlockerTaskIds,
+          episodeCount: terminalDischargeCount,
+          source: "terminal-holder-discharge",
         },
       });
       /*

@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { overlapDeliverySnapshots, overlapDeliveryIsSettled, type OverlapWaitDeliverySnapshot, type OverlapWaitLandedPath } from "@fusion/core";
 import type { Task } from "@fusion/core";
+import type { TerminalLaneContext } from "./overlap-terminal-lane.js";
+import { isTerminalLaneColumn } from "./overlap-terminal-lane.js";
 
 export type LandedPathStatus = OverlapWaitLandedPath["status"];
 /*
@@ -170,22 +172,36 @@ publish another commit, so such an edge has no future in which it is satisfied.
 Terminality is a LANE fact, so it is received as an explicit map here: `mergeDetails IS NULL` proves neither
 liveness nor withdrawal, and a `task.json` mirror is a mirror. Branch presence is never consulted either — a
 landed-and-cleaned-up blocker has no ref left to find.
+
+FNXC:OverlapTerminalLane 2026-12-03-16:05 (RUFU-1232 — the private lane list is gone):
+This file used to own `TERMINAL_BLOCKER_COLUMNS = ["done", "archived"]`, a third spelling of terminality beside
+the two trait resolvers in core. It compared column IDS, so a board whose finished lane is renamed discharged
+its file-scope waits in the reconciliation pass and kept refusing them here — the same card, two answers.
+Terminality now comes from the one shared predicate; the optional `lanes` argument carries the caller's
+resolved `complete` set, and a caller that resolved nothing gets the shared fallback (`done` + the soft-delete
+sentinel), which is exactly what this array used to be. An unreadable lane is never terminal: the predicate
+answers from a named column, never from absence.
 */
-const TERMINAL_BLOCKER_COLUMNS: readonly string[] = ["done", "archived"];
 
 /** Every delivery this analysis still treats as an unknown, settled or not. */
 export function unsettledDeliveries(deliveries: readonly OverlapDeliveryEvidence[]): OverlapDeliveryEvidence[] {
   return deliveries.filter((delivery) => !overlapDeliveryIsSettled(delivery));
 }
 
-/** The subset of unsettled deliveries whose blocker sits in a lane that can no longer publish anything. */
+/**
+ * The subset of unsettled deliveries whose blocker sits in a lane that can no longer publish anything.
+ *
+ * @param lanes The caller's resolved terminal vocabulary. Pass it when the board's `complete` lanes were read;
+ *              omit it only when they were not, which falls back to the legacy id plus the soft-delete sentinel.
+ */
 export function terminalBlockersWithoutEvidence(
   deliveries: readonly OverlapDeliveryEvidence[],
   blockerColumnByTaskId: ReadonlyMap<string, string | undefined>,
+  lanes?: TerminalLaneContext,
 ): OverlapDeliveryEvidence[] {
   return deliveries.filter((delivery) => !delivery.landedSha && !delivery.reconciledSha
     && !overlapDeliveryIsSettled(delivery)
-    && TERMINAL_BLOCKER_COLUMNS.includes(blockerColumnByTaskId.get(delivery.blockerTaskId) ?? ""));
+    && isTerminalLaneColumn(blockerColumnByTaskId.get(delivery.blockerTaskId), lanes));
 }
 
 /**

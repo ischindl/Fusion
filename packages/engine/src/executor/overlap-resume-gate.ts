@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { OVERLAP_DELIVERY_UNAVAILABLE_ERROR } from "@fusion/core";
 import type { OverlapWaitExecutionIdentity, Task, TaskOverlapWait, TaskStore } from "@fusion/core";
 import { analyzeOverlapResume, deliveryEvidenceFromTask, terminalBlockersWithoutEvidence, unsettledDeliveries, type OverlapDeliveryEvidence, type OverlapLandedPath, type OverlapResumeAnalysis } from "../execution/overlap-resume-analysis.js";
+import { resolveTerminalLaneColumns } from "../execution/overlap-terminal-lane.js";
 import { buildOverlapResumeContext } from "../execution/overlap-resume-context.js";
 import { reconcileRewrittenDelivery } from "../execution/rewritten-delivery-reconciliation.js";
 import { emitBoundedRunAudit } from "../util/emit-bounded-run-audit.js";
@@ -128,6 +129,16 @@ async function containsCommitSafely(worktreePath: string, sha: string): Promise<
 async function isDirty(worktreePath: string): Promise<boolean> {
   const { stdout } = await execFileAsync("git", ["status", "--porcelain=v1", "--untracked-files=all"], { cwd: worktreePath });
   return stdout.length > 0;
+}
+
+/*
+FNXC:OverlapTerminalLane 2026-12-03-16:05 (RUFU-1232): the gate's store is typed by WHAT IT CALLS, and
+`resolveTerminalLaneColumns` reads the workflow selection through methods this seam never otherwise needs.
+`resolveTaskCompleteColumns` never throws — a board it cannot read answers the legacy `done` floor — so the
+only extra shape a broken store can produce here is today's behaviour, and nothing is thrown at the caller.
+*/
+async function resolveTerminalColumnsForBoard(store: unknown, taskId: string): Promise<ReadonlySet<string>> {
+  return await resolveTerminalLaneColumns(store as Parameters<typeof resolveTerminalLaneColumns>[0], taskId);
 }
 
 /*
@@ -410,7 +421,17 @@ export async function synchronizeOverlapWaitBeforeExecution(input: {
     for (const blockerTaskId of new Set(unsettled.map((delivery) => delivery.blockerTaskId))) {
       blockerColumns.set(blockerTaskId, (await input.store.getTask(blockerTaskId).catch(() => undefined))?.column);
     }
-    const terminalUnproven = terminalBlockersWithoutEvidence(unsettled, blockerColumns);
+    /*
+    FNXC:OverlapTerminalLane 2026-12-03-16:05 (RUFU-1232 — the gate reads the board's own terminal vocabulary):
+    This arm used to compare against a private `["done", "archived"]` array, so a board whose finished lane is
+    renamed refused here while the reconciliation pass — which resolves the `complete` trait per holder —
+    discharged the same wait. The resolution below is one IR read for the WAITER's board (cached, never throws).
+    Resolving from the waiter rather than per holder is a deliberate, fail-closed narrowing: this arm can only
+    ever RELEASE, and a vocabulary it cannot read answers non-terminal, so the worst it can do is keep today's
+    refusal. Per-holder resolution remains the reconciliation pass's job — it is the pass that writes the row.
+    */
+    const terminalColumns = await resolveTerminalColumnsForBoard(input.store, input.task.id);
+    const terminalUnproven = terminalBlockersWithoutEvidence(unsettled, blockerColumns, { terminalColumns });
     const trunk = unsettled.length > 0 && terminalUnproven.length === unsettled.length
       ? await localTrunkContainedInCheckout(input.worktreePath, input.task.baseBranch)
       : null;

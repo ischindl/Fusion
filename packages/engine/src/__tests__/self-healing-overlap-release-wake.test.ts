@@ -488,13 +488,40 @@ The metadata is the honest subset, deliberately: this pass runs no merge analysi
 measurements (`commonFileCount`, `decision`, `freshness`, fingerprints) must be ABSENT. The release-face reason is
 already persisted on the episode observation, which is where a reader looks for it.
 */
-describe("released-overlap-waits retirement audit", () => {
-  function retiredStore(
-    retiredCount: number,
-    audit?: (event: unknown) => Promise<void>,
-    discharged: { count: number; blockerIds: string[] } = { count: 0, blockerIds: [] },
-  ) {
-    const emits: Array<Record<string, unknown>> = [];
+/*
+FNXC:OverlapWaitRelease 2026-12-03-16:05 (RUFU-1232 — every terminal write is named, by exactly one row):
+The population below `obligation-retirement` is `terminal-holder-discharge`: waits ended because their holder can
+never answer them. Core charges ONE pair (`terminalDischargedEpisodeIds` / `terminalDischargedBlockerTaskIds`) at
+BOTH terminal write sites — the discharge AND a terminal-lane cancellation — and this sweep gates its emit on that
+pair and nothing else. Two shapes the old gate could not express are asserted separately below, because an
+implication between them would let one arm silently stop reporting:
+
+  * a pass whose only write is a terminal-lane `cancelled` — invisible before this pair existed (`cancelledCount`
+    is not a gate, and `retiredCount` never counts it);
+  * a mixed pass, which yields TWO rows with distinct `source` values and never a merged count, because "how many
+    waits ended because work landed" and "how many ended because the holder is terminal" are different questions.
+
+The pass counter gains the same pair: a sweep that only discharged terminal holders used to return 0 and read as
+"nothing happened" to every caller of the return value.
+*/
+describe("released-overlap-waits release-producer audit", () => {
+  interface SweepShape {
+    retiredCount?: number;
+    /** The terminal population, exactly as core answers it: episodes ended, and the holders they named. */
+    terminalEpisodeIds?: string[];
+    terminalBlockerIds?: string[];
+    cancelledCount?: number;
+    resumed?: boolean;
+    clearedBlockerIds?: string[];
+    audit?: (event: unknown) => Promise<void>;
+  }
+
+  function retiredStore(shape: SweepShape = {}) {
+    const {
+      retiredCount = 0, terminalEpisodeIds = [], terminalBlockerIds = [], cancelledCount = 0,
+      resumed = true, clearedBlockerIds = ["RUFU-1008"], audit,
+    } = shape;
+    const emits: Array<Record<unknown, unknown>> = [];
     const waiter = makeTask("RUFU-516", {
       column: "todo",
       status: "failed",
@@ -513,24 +540,28 @@ describe("released-overlap-waits retirement audit", () => {
       getTaskWorkflowSelection: () => null,
       getWorkflowDefinition: async () => null,
       reconcileTaskOverlapWaits: vi.fn(async () => ({
-        cancelledCount: 0,
-        resumed: true,
-        clearedBlockerIds: ["RUFU-1008"],
+        cancelledCount,
+        resumed,
+        clearedBlockerIds,
         retiredCount,
         retiredBlockerIds: retiredCount ? ["RUFU-1008"] : [],
-        dischargedCount: discharged.count,
-        dischargedBlockerIds: discharged.blockerIds,
+        terminalDischargedEpisodeIds: terminalEpisodeIds,
+        terminalDischargedBlockerTaskIds: terminalBlockerIds,
         unownedAgedCount: 0,
         cyclePartnerIds: [],
       })),
       logEntry: vi.fn(async () => undefined),
-      recordRunAuditEvent: vi.fn(audit ?? (async (event: unknown) => { emits.push(event as Record<string, unknown>); })),
+      recordRunAuditEvent: vi.fn(audit ?? (async (event: unknown) => { emits.push(event as Record<unknown, unknown>); })),
     } as unknown as TaskStore;
     return { store, emits };
   }
 
+  /** Rows of one population, so an assertion can say WHICH population it counted rather than how many rows. */
+  const rowsFrom = (emits: Array<Record<unknown, unknown>>, source: string) => emits.filter((event) => (event.metadata as { source?: string })?.source === source);
+  const settle = async () => { await new Promise((resolve) => setTimeout(resolve, 30)); };
+
   it("reports a retired obligation through the reused release event, with no fabricated analysis keys", async () => {
-    const { store, emits } = retiredStore(1);
+    const { store, emits } = retiredStore({ retiredCount: 1 });
     expect(await reconcileReleasedOverlapWaits(store, () => false)).toBe(1);
 
     await vi.waitFor(() => expect(emits).toHaveLength(1));
@@ -548,35 +579,94 @@ describe("released-overlap-waits retirement audit", () => {
     expect(JSON.stringify(event)).not.toMatch(/\b\w+\.tsx?\b/);
   });
 
-  /*
-  FNXC:OverlapWaitRelease 2026-12-02-01:53 (RUFU-1232 — a terminal holder's discharge reports on the same event):
-  The discharge is the terminal-holder sibling of a retirement, so it rides the same event name and the same
-  subset rule: `source` names the lane, and keys this pass never measured (`commonFileCount`, `decision`,
-  `freshness`) stay absent. It is also the only durable trace of a wait that ended because its holder can never
-  answer it — the card keeps the History sentence, the board keeps the row.
-  */
-  it("reports a discharged terminal holder through the same reused release event", async () => {
-    const { store, emits } = retiredStore(0, undefined, { count: 1, blockerIds: ["RUFU-1008"] });
+  it("reports a terminal discharge through the same reused release event, with the same subset rule", async () => {
+    const { store, emits } = retiredStore({ terminalEpisodeIds: ["ep-1"], terminalBlockerIds: ["RUFU-1008"] });
     expect(await reconcileReleasedOverlapWaits(store, () => false)).toBe(1);
 
-    await vi.waitFor(() => expect(emits).toHaveLength(1));
-    const event = emits[0]!;
+    await vi.waitFor(() => expect(rowsFrom(emits, "terminal-holder-discharge")).toHaveLength(1));
+    const event = rowsFrom(emits, "terminal-holder-discharge")[0]!;
     expect(event.mutationType).toBe("task:overlap-wait-released");
     expect(event.metadata).toEqual({
       taskId: "RUFU-516",
       blockerTaskIds: ["RUFU-1008"],
       episodeCount: 1,
-      source: "terminal-discharge",
+      source: "terminal-holder-discharge",
     });
     for (const fabricated of ["commonFileCount", "decision", "freshness", "deliveries"]) {
       expect(event.metadata).not.toHaveProperty(fabricated);
     }
   });
 
-  it("emits nothing when the pass retired and discharged no obligation", async () => {
-    const { store, emits } = retiredStore(0);
+  it("counts and reports a pass whose ONLY terminal write is a terminal-lane cancellation", async () => {
+    // The arm that was invisible before the pair existed: a `cancelled` written by a terminal face bumps
+    // `cancelledCount`, which is deliberately NOT an emit gate (it counts every release face), so the only thing
+    // that makes this pass reportable is that core charged the terminal pair at that write site too.
+    const { store, emits } = retiredStore({
+      cancelledCount: 1, terminalEpisodeIds: ["ep-9"], terminalBlockerIds: ["RUFU-1008"],
+      resumed: false, clearedBlockerIds: [],
+    });
     expect(await reconcileReleasedOverlapWaits(store, () => false)).toBe(1);
-    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    await settle();
+    expect(rowsFrom(emits, "terminal-holder-discharge")).toHaveLength(1);
+    expect(rowsFrom(emits, "obligation-retirement")).toHaveLength(0);
+    expect((rowsFrom(emits, "terminal-holder-discharge")[0]!.metadata as { episodeCount: number }).episodeCount).toBe(1);
+  });
+
+  it("counts a pass whose only work is discharging terminal holders, with no marker clear and no resume", async () => {
+    const { store } = retiredStore({
+      terminalEpisodeIds: ["ep-1"], terminalBlockerIds: ["RUFU-1008"], resumed: false, clearedBlockerIds: [],
+    });
+    expect(await reconcileReleasedOverlapWaits(store, () => false)).toBe(1);
+  });
+
+  it("reports discharges and terminal cancellations as ONE terminal row covering both writes", async () => {
+    const { store, emits } = retiredStore({
+      terminalEpisodeIds: ["ep-discharge", "ep-cancel"], terminalBlockerIds: ["RUFU-1008", "RUFU-777"],
+      cancelledCount: 1, resumed: false, clearedBlockerIds: [],
+    });
+    expect(await reconcileReleasedOverlapWaits(store, () => false)).toBe(1);
+
+    await settle();
+    expect(rowsFrom(emits, "terminal-holder-discharge")).toHaveLength(1);
+    expect(rowsFrom(emits, "obligation-retirement")).toHaveLength(0);
+    expect(rowsFrom(emits, "terminal-holder-discharge")[0]!.metadata).toEqual({
+      taskId: "RUFU-516",
+      // Both holders are named and both episodes are counted: one population, not one per write site.
+      blockerTaskIds: ["RUFU-1008", "RUFU-777"],
+      episodeCount: 2,
+      source: "terminal-holder-discharge",
+    });
+  });
+
+  it("reports a mixed pass as two rows with distinct sources and never a merged count", async () => {
+    const { store, emits } = retiredStore({
+      retiredCount: 1, terminalEpisodeIds: ["ep-1"], terminalBlockerIds: ["RUFU-1008"],
+    });
+    expect(await reconcileReleasedOverlapWaits(store, () => false)).toBe(1);
+
+    await settle();
+    expect(emits).toHaveLength(2);
+    expect(rowsFrom(emits, "obligation-retirement")).toHaveLength(1);
+    expect(rowsFrom(emits, "terminal-holder-discharge")).toHaveLength(1);
+    expect(new Set(emits.map((event) => (event.metadata as { source?: string }).source))).toEqual(
+      new Set(["obligation-retirement", "terminal-holder-discharge"]),
+    );
+  });
+
+  it("emits nothing when the pass retired, discharged and cancelled no obligation", async () => {
+    const { store, emits } = retiredStore({});
+    expect(await reconcileReleasedOverlapWaits(store, () => false)).toBe(1);
+    await settle();
+    expect(emits).toHaveLength(0);
+  });
+
+  it("emits no terminal row for a cancellation no terminal face authored", async () => {
+    // `cancelledCount` alone is not a terminal population: a `delivered`/`vacant`/`reset` face cancels without
+    // anything being terminal, and the terminal row must not claim it.
+    const { store, emits } = retiredStore({ cancelledCount: 1, resumed: false, clearedBlockerIds: [] });
+    expect(await reconcileReleasedOverlapWaits(store, () => false)).toBe(1);
+    await settle();
     expect(emits).toHaveLength(0);
   });
 

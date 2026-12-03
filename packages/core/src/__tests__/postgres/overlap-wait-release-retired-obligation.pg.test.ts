@@ -16,10 +16,11 @@ store's reconciliation seam, and the self-healing sweep — never a private help
     scans behave identically;
   * retires on every CONCRETE delivery form (commit SHA, verified no-Op, landed paths), including the shape
     whose snapshot only exists at reconciliation time, where the capture write and retirement share one write;
-  * fails closed — retirement is never authority to release — for a holder that is not delivered, a holder
-    with a surviving checkout, deliveries captured as evidence-unavailable with no landed SHA, a mixed
-    multi-repository delivery where one repository is unnamed, an outstanding reviewer revalidation demand,
-    and an episode whose only proof is an unattributed aggregate receipt;
+  * fails closed — retirement is never authority to release — for a holder that is not delivered and a holder
+    with a surviving checkout; discharges (RUFU-1232) a terminal holder whose concrete delivery is unsettled,
+    including the workspace shape that named only one of its two repositories, and a `revalidate` receipt left
+    on a phase no drain owns; and keeps writing NOTHING for an episode whose only proof is an unattributed
+    aggregate receipt, which the cancel arm may neither attribute nor fabricate;
   * writes NOTHING on a second pass (same episode revision, same task clock, no second History line);
   * keeps the shared pending-obligation predicate UNWIDENED: a retired episode is still pending by design, so
     executor entry still reaches it to consume or re-arm;
@@ -246,52 +247,67 @@ pgDescribe("a released file-scope wait retires its durable obligation (RUFU-1132
   });
 
   /*
-  FNXC:OverlapWaitRelease 2026-12-02-08:22 (RUFU-1133 — this suite runs, so its table had to meet the current rule):
-  The last row used to belong to the "row survives unchanged" family, and RUFU-1232's terminal-obligation discharge
-  (`ab6a511421`, landed 2026-12-02) removed the subject of that claim: `overlapTerminalObligationDischarge` returns
-  `"cancelled"` for exactly a `complete`-lane holder with NO concrete delivery whose episode carries an unattributed
-  aggregate receipt (`hasUnattributedReceiptProof && !hasConcreteDelivery`). That is this row's shape, so the pass now
-  writes the row instead of withholding it — which is the whole point of that card (66 `done` holders over 1031
-  forever-pending waits, 193 frozen cards).
+  FNXC:OverlapWaitRelease 2026-12-03-16:05 (RUFU-1232 — every holder shape, and which arm writes it):
+  This table is the decision surface of the whole overlap-release family. Three rows moved with the behaviour, and
+  the card's own Do-NOT list is why the rest stay:
 
-  Nothing here weakens the invariant the table owns: the obligation is still NEVER retired (`ready`) on proof the
-  cancel arm may not attribute, and the row is still not deleted. What changed is which terminal vocabulary answers
-  it, so the row now states that truth (`cancelled` + `releaseReason: "complete"` + `dischargedAt`) and cites the
-  pure predicate it came from. The untouched-row clause stays for every row whose release face is genuinely silent —
-  those rows still write nothing, and that is what "retirement is never authority to release" is guarding.
+    * `unavailable-no-sha` and `mixed-workspace` were the MEASURED no-write bucket (66 `done` holders over 1031
+      waits, 193 frozen cards). Concrete delivery, unsettled evidence, terminal face, `observed` phase — the
+      cancellation arm refuses (a delivery exists) and the retirement arm refuses (it is not settled), so nothing
+      was ever written and nothing ever would be. RUFU-1232's discharge answers them: phase `ready`, the snapshot
+      retained (both repositories for the workspace shape — the partial naming is exactly why it is unsettled),
+      `owner` cleared, `releaseReason` + `dischargedAt` stamped.
+    * `revalidate` moved with the PHASE-SCOPE decision: `receipt.decision === "revalidate"` alone no longer blocks
+      a discharge on `observed`/`freshness-pending`, because a live revalidation lives in the
+      `revalidation-pending`/`repair-required` drain phases, which the discharge phase pair excludes. On a phase
+      a refusal left behind, that receipt names a review that already happened, not one still owed.
+    * the unattributed aggregate receipt is back in the "writes nothing" family, and deliberately stays there.
+      RUFU-469 chose fail-closed for proofs with no predecessor identity — they may be neither attributed nor
+      fabricated — and an earlier landing of this arm cancelled exactly that shape. The card names it a
+      never-discharge case, so the row's `phase`/`revision` assertions below are anti-narrowing witnesses: if a
+      future change widens the discharge past a named delivery set, this row goes red.
+    * the two `held: true` rows are untouched: no release face spoke, so the marker stays and the wait is real.
 
-  Measured reason this correction was needed at all: this suite had never been executed. `pgDescribe` SKIPS on a host
-  whose configured PostgreSQL target refuses the handshake (RUFU-601/RUFU-1041), and it skips with exit 0, so the
-  stale expectation shipped green. With `FUSION_PG_TEST_URL_BASE` aimed at a usable server, this file reports
-  18/18 — the one failure was this row and nothing else.
+  What did NOT move: "retirement is never authority to release". A row is only ever written by an arm whose own
+  evidence earned it, and no row is deleted (the count assertion runs on every row).
+
+  Measured reason a table like this must actually be executed: `pgDescribe` SKIPS on a host whose configured
+  PostgreSQL target refuses the handshake (RUFU-601/RUFU-1041), and it skips with exit 0, so stale expectations
+  ship green. Run this file against a usable server (`pnpm pg:test:up`) before trusting any row of it.
   */
   it.each([
-    // A silent release face writes nothing at all: the wait is still owed.
-    { label: "a WIP-lane holder", options: { holderColumn: "in-progress" }, held: true, discharged: false },
-    { label: "a holder that still holds its unmerged checkout", options: { holderColumn: "in-review", worktree: "/checkouts/holder-unmerged" }, held: true, discharged: false },
-    // The face spoke, so the marker is cleared; the obligation still cannot be retired on this proof.
-    { label: "deliveries captured as evidence-unavailable with no landed SHA", options: { delivery: "unavailable-no-sha" as const }, held: false, discharged: false },
-    { label: "a mixed multi-repository delivery with one unnamed repository", options: { delivery: "mixed-workspace" as const }, held: false, discharged: false },
-    { label: "an outstanding reviewer revalidation demand", options: { seedReceipt: "revalidate" as const }, held: false, discharged: false },
-    // RUFU-1232's discharge answers this one, so the row is written and only the `ready` phase is refused.
-    { label: "an episode whose only proof is an unattributed aggregate receipt", options: { delivery: "none" as const, seedReceipt: "legacy-aggregate" as const }, held: false, discharged: true },
-  ])("never retires ahead of its release face: $label", async ({ options, held, discharged }) => {
+    // No release face: the row and the marker both stay.
+    { label: "a WIP-lane holder", options: { holderColumn: "in-progress" }, held: true, outcome: "unchanged" as const },
+    { label: "a holder that still holds its unmerged checkout", options: { holderColumn: "in-review", worktree: "/checkouts/holder-unmerged" }, held: true, outcome: "unchanged" as const },
+    // Terminal face, concrete-but-unsettled evidence: the discharge writes the row and retains the evidence.
+    { label: "deliveries captured as evidence-unavailable with no landed SHA", options: { delivery: "unavailable-no-sha" as const }, held: false, outcome: "discharged" as const, retainedRepositories: 1 },
+    { label: "a mixed multi-repository delivery with one unnamed repository", options: { delivery: "mixed-workspace" as const }, held: false, outcome: "discharged" as const, retainedRepositories: 2 },
+    { label: "an outstanding reviewer revalidation demand on a phase a drain never owns", options: { seedReceipt: "revalidate" as const }, held: false, outcome: "discharged" as const },
+    // Fail-closed residue, on purpose: the episode names no predecessor-identified delivery at all.
+    { label: "an episode whose only proof is an unattributed aggregate receipt", options: { delivery: "none" as const, seedReceipt: "legacy-aggregate" as const }, held: false, outcome: "unchanged" as const },
+  ])("writes exactly the arm its evidence earns: $label", async ({ options, held, outcome, retainedRepositories }) => {
     const { holder, waiter, episodeId } = await seed(options);
     const before = await readEpisode(waiter.id, episodeId);
 
     await heal();
 
     const after = await readEpisode(waiter.id, episodeId);
-    // Retirement is never authority to release, so an unreleased card never gains a retired obligation either.
-    expect(after?.phase).not.toBe("ready");
-    if (discharged) {
-      const observation = (after?.observation ?? {}) as { releaseReason?: string; dischargedAt?: string };
-      expect(after?.phase).toBe("cancelled");
+    if (outcome === "discharged") {
+      const observation = (after?.observation ?? {}) as { releaseReason?: string; dischargedAt?: string; deliveries?: Array<Record<string, unknown>> };
+      // The discharge lands `ready` — the same phase a retirement uses, because both are still owed nothing and
+      // both keep the snapshot readable for a wiped waiter branch.
+      expect(after?.phase).toBe("ready");
       expect(observation.releaseReason).toBe("complete");
       expect(observation.dischargedAt).toBeTruthy();
+      expect(after?.owner ?? null).toBeNull();
+      expect(after?.revision).toBe((before?.revision ?? 0) + 1);
+      if (retainedRepositories !== undefined) {
+        // Discharge is not deletion: every repository the holder named survives in the observation.
+        expect(observation.deliveries).toHaveLength(retainedRepositories);
+      }
     } else {
       expect(after?.phase).toBe(before?.phase);
-      // The row survives unchanged: a refusal is a withheld repair, never a deletion or a cancellation.
+      // The row survives unchanged: a withheld repair is neither a deletion nor a cancellation.
       expect(after?.revision).toBe(before?.revision);
       expect(after?.phase).not.toBe("cancelled");
     }

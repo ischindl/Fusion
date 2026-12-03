@@ -124,9 +124,18 @@ pgDescribe("released predecessor overlap recovery", () => {
     recovery result, so the two keys RUFU-1132 added must be stated rather than silently tolerated —
     `retiredCount` / `retiredBlockerIds` count the obligations reconciled into the terminal `ready` phase.
     Both are zero here because no release face spoke, and a phase that is not `ready` is never counted.
+
+    FNXC:OverlapWaitRelease 2026-12-03-16:41 (RUFU-1232 — the register this seam reports):
+    Three more keys ride the same result and are stated here for the same reason RUFU-1132 gave: `terminalDischarged*`
+    is the terminal-holder population (episodes, and the distinct holders behind them) charged at both terminal write
+    sites, and `unownedAgedCount` counts unclaimed `observed` waits this pass named without releasing. All three are
+    zero for the same reason the retirement pair is: no release face spoke, so no arm wrote anything at all. A
+    `toMatchObject` would let this case pass while the seam grew or renamed a field nobody reads — which is exactly
+    how the earlier shape rotted.
     */
     expect(await h.store().reconcileTaskOverlapWaits(waiting.id, { resumeIf: () => true })).toEqual({
       cancelledCount: 0, clearedBlockerIds: [], resumed: false, retiredCount: 0, retiredBlockerIds: [],
+      terminalDischargedEpisodeIds: [], terminalDischargedBlockerTaskIds: [], unownedAgedCount: 0,
       cyclePartnerIds: [],
     });
     expect((await h.store().listTaskOverlapWaits(waiting.id))[0]?.phase).toBe("observed");

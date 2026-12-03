@@ -55,7 +55,7 @@ function staleCheckout(): string {
 
 afterEach(() => { while (paths.length) rmSync(paths.pop()!, { recursive: true, force: true }); });
 
-async function seed(options: { delivery: "concrete" | "unavailable" }) {
+async function seed(options: { delivery: "concrete" | "unavailable"; holderColumn?: string }) {
   const store = h.store();
   const holder = await store.createTask({ description: "predecessor owning the scope" });
   await store.updateTask(holder.id, {
@@ -66,7 +66,7 @@ async function seed(options: { delivery: "concrete" | "unavailable" }) {
       : { mergeConfirmed: true, landedFiles: ["shared.ts"], landedFilesCaptureFallback: "attribution-failed", mergeTargetBranch: "main" }) as never,
     worktree: null,
   } as never);
-  await h.adminSql`UPDATE project.tasks SET "column"='done' WHERE id=${holder.id}`;
+  await h.adminSql`UPDATE project.tasks SET "column"=${options.holderColumn ?? "done"} WHERE id=${holder.id}`;
 
   const waiter = await store.createTask({ description: "dependent parked behind the lease" });
   await h.adminSql`UPDATE project.tasks SET "column"='in-progress' WHERE id=${waiter.id}`;
@@ -143,9 +143,19 @@ pgDescribe("a retired file-scope obligation authorizes execution entry (RUFU-113
     expect((await store.getTask(waiter.id)).overlapBlockedBy ?? null).toBeNull();
   });
 
-  it("still refuses, and still re-holds, an obligation the release face cannot retire", async () => {
+  /*
+  FNXC:OverlapWaitRelease 2026-12-03-16:05 (RUFU-1232 — the refusing half is re-pointed, never weakened):
+  This case used to seed the SAME holder shape the terminal discharge now ends: a `done` holder with
+  `attribution-failed` evidence and no landed sha. Post-change that card is discharged inside the healing pass,
+  so nothing is left to refuse — keeping the old seed would have asserted a behaviour this card deliberately
+  removed. The seed therefore moves to the shape that IS still owed: a holder standing in a WIP lane, which no
+  release face answers (`acquireTaskCheckout` moves a card into WIP before its checkout row materializes, so a
+  WIP holder is active whatever its pointer says). The refusal, the marker re-write, and the exact reported
+  sentence are asserted unchanged — that is the half of this card that must NOT change.
+  */
+  it("still refuses, and still re-holds, an obligation the release face cannot answer", async () => {
     const store = h.store();
-    const { holder, waiter } = await seed({ delivery: "unavailable" });
+    const { holder, waiter } = await seed({ delivery: "unavailable", holderColumn: "in-progress" });
     const worktreePath = staleCheckout();
 
     await reconcileReleasedOverlapWaits(store, () => false);

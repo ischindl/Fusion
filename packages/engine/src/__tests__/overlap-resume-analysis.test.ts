@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { analyzeOverlapResume, deliveryEvidenceFromTask, parsePlanFileTargets, type OverlapDeliveryEvidence } from "../execution/overlap-resume-analysis.js";
+import { readFileSync } from "node:fs";
+import { analyzeOverlapResume, deliveryEvidenceFromTask, parsePlanFileTargets, terminalBlockersWithoutEvidence, unsettledDeliveries, type OverlapDeliveryEvidence } from "../execution/overlap-resume-analysis.js";
 import { buildOverlapResumeContext } from "../execution/overlap-resume-context.js";
 
 const task = (prompt: string, modifiedFiles: string[] = []) => ({ prompt, modifiedFiles, lineageId: "lineage-b", declaredSymbols: ["sharedApi"] });
@@ -88,5 +89,67 @@ describe("overlap resume analysis", () => {
     expect(parsePlanFileTargets(plan("src/**/*.ts"))).toEqual(["src/**/*.ts"]);
     analyzeOverlapResume({ task: task(plan()), deliveries: [delivery()] });
     expect(model).not.toHaveBeenCalled();
+  });
+});
+
+/*
+FNXC:OverlapTerminalLane 2026-12-03-16:05 (RUFU-1232 — terminality is resolved, never compared to an id):
+This file is the always-running half of the terminal-lane rule: the `engine-core` merge gate runs it on a host
+with no PostgreSQL, where the pg files skip silently. It pins two things the pg lane cannot stand in for:
+
+  * the classifier answers through the shared predicate, so a board whose finished lane is renamed is terminal
+    when the caller resolved that vocabulary and is NOT terminal when it did not — the same answer the
+    reconciliation pass gives for the same board, which the private `TERMINAL_BLOCKER_COLUMNS` array made
+    impossible (it discharged the ledger and kept refusing at the gate);
+  * the deleted array, and the untouched sibling authority, are checked as CODE CONSTRUCTS — a prose comment
+    would satisfy nothing, and `resolveTerminalColumnsFor` answers a different question for 21 call sites.
+*/
+describe("terminal blocker classification through the shared vocabulary", () => {
+  // The shape the classifier actually receives at the gate: an unsettled, sha-less unknown per blocker.
+  const unsettled = [
+    { blockerTaskId: "RENAMED-DONE", repository: ".", evidence: "unavailable" as const },
+    { blockerTaskId: "LIVE", repository: ".", evidence: "unavailable" as const },
+  ];
+  const columns = new Map<string, string | undefined>([["RENAMED-DONE", "shipped"], ["LIVE", "in-progress"]]);
+
+  it("treats a renamed complete lane as terminal when the caller resolved the board vocabulary", () => {
+    const found = terminalBlockersWithoutEvidence(unsettled as never, columns, { terminalColumns: new Set(["shipped", "archived"]) });
+    expect(found.map((row) => row.blockerTaskId)).toEqual(["RENAMED-DONE"]);
+  });
+
+  it("refuses to guess when the caller resolved nothing: only the legacy floor and the sentinel answer", () => {
+    // Absence of knowledge is not a finished card (RUFU-882) — the conservative direction, since this classifier
+    // can only ever authorise a release.
+    expect(terminalBlockersWithoutEvidence(unsettled as never, columns)).toEqual([]);
+    expect(terminalBlockersWithoutEvidence(unsettled as never, new Map([["RENAMED-DONE", "done"], ["LIVE", "in-progress"]]))
+      .map((row) => row.blockerTaskId)).toEqual(["RENAMED-DONE"]);
+    expect(terminalBlockersWithoutEvidence(unsettled as never, new Map([["RENAMED-DONE", undefined]]))).toEqual([]);
+  });
+
+  it("still excludes a delivery that names a sha and a blocker that still lives", () => {
+    const rows = [
+      { blockerTaskId: "RENAMED-DONE", repository: ".", evidence: "unavailable" as const },
+      { blockerTaskId: "RENAMED-DONE-SHA", repository: ".", evidence: "merge-details" as const, landedSha: "cafe" },
+      ...unsettled.slice(1),
+    ];
+    const lanes = { terminalColumns: new Set(["shipped", "archived"]) };
+    expect(unsettledDeliveries(rows as never).map((row) => row.blockerTaskId)).toEqual(["RENAMED-DONE", "LIVE"]);
+    expect(terminalBlockersWithoutEvidence(rows as never, new Map([["RENAMED-DONE", "shipped"], ["RENAMED-DONE-SHA", "shipped"], ["LIVE", "in-progress"]]), lanes)
+      .map((row) => row.blockerTaskId)).toEqual(["RENAMED-DONE"]);
+  });
+
+  /** Code constructs only: documentation legitimately names the array it explains the removal of. */
+  const stripComments = (source: string) => source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+
+  it("leaves no private terminal-lane list behind in the analysis, and does not move the sibling authority", () => {
+    const analysisSource = stripComments(readFileSync(new URL("../execution/overlap-resume-analysis.ts", import.meta.url), "utf8"));
+    expect(analysisSource).not.toMatch(/TERMINAL_BLOCKER_COLUMNS/);
+    expect(analysisSource).toMatch(/isTerminalLaneColumn/);
+    // The engine's other terminal read answers "is this card already finished, so skip parking?" and is
+    // deliberately untouched by this card: same legacy union, no sentinel, same signature.
+    const lifecycleColumns = stripComments(readFileSync(new URL("../executor/lifecycle-columns.ts", import.meta.url), "utf8"));
+    expect(lifecycleColumns).toMatch(/export async function resolveTerminalColumnsFor\(/);
+    expect(lifecycleColumns).toMatch(/LEGACY_TERMINAL_COLUMNS: readonly string\[\] = \["done"\]/);
+    expect(lifecycleColumns).not.toMatch(/ARCHIVED_SENTINEL_LANES/);
   });
 });

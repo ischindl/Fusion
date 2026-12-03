@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { RunMutationContext, Task, TaskStore } from "@fusion/core";
-import { isWorkspaceTask } from "@fusion/core";
+import { isWorkspaceTask, OVERLAP_TERMINAL_HOLDER_FACES } from "@fusion/core";
 import { activeSessionRegistry } from "../agents/active-session-registry.js";
 import { resolveExternalExecutionCheckoutRoute } from "../execution/external-execution-checkout.js";
 import { executorLog } from "../logger.js";
@@ -193,6 +193,14 @@ export type OverlapHoldWrite = "held" | "fallback-terminal";
 /** Why this hold exists; kept in the signature so a typed refusal and a composed cap never share an identity. */
 export type OverlapHoldReason = "typed-refusal" | "cap-composed";
 
+/*
+FNXC:OverlapAcquisitionAttribution 2026-12-03-16:05 (RUFU-1232): the phases that end a durable obligation.
+`ready` is inside the shared pending vocabulary on purpose (a retired or discharged row stays reachable so a
+wiped waiter branch can still be re-armed), which is exactly why the attribution read must consult it: pending
+answers "is this card still reachable", never "is this card still owed".
+*/
+const DISCHARGED_OVERLAP_PHASES: ReadonlySet<string> = new Set(["ready", "delivered", "cancelled"]);
+
 /**
  * Names the predecessors from the episode table, for the arm that carries no typed artifacts.
  *
@@ -212,7 +220,24 @@ export async function attributeOverlapBlockers(
   const blockers = new Set<string>();
   for (const row of rows ?? []) {
     const blocker = (row as { blockerTaskId?: string }).blockerTaskId;
-    if (blocker && blocker !== taskId) blockers.add(blocker);
+    if (!blocker || blocker === taskId) continue;
+    /*
+    FNXC:OverlapAcquisitionAttribution 2026-12-03-16:05 (RUFU-1232 — a hold may not name a wait that already ended):
+    `pendingOnly` INCLUDES the `ready` phase by design (RUFU-1132: a retired obligation is still pending, so a
+    wiped branch is still re-armed), and that is why a holder whose obligation was retired — or discharged
+    because it can never deliver — was still named here, and `holdRefusedAcquisition` then wrote that finished
+    card into `overlapBlockedBy`. A marker naming a card that owes nothing is not an attribution, it is a false
+    premise the planning-lane skip acts on.
+
+    The filter reads the EPISODE, never the task row, and never filters on absence of evidence: only a phase the
+    durable vocabulary already ended, or a stamp naming a terminal release face, removes a blocker from the list.
+    A live holder behind an unreadable row keeps being named exactly as before.
+    */
+    const phase = (row as { phase?: string }).phase;
+    if (phase && DISCHARGED_OVERLAP_PHASES.has(phase)) continue;
+    const releaseReason = (row as { observation?: { releaseReason?: string } }).observation?.releaseReason;
+    if (releaseReason && OVERLAP_TERMINAL_HOLDER_FACES.includes(releaseReason as never)) continue;
+    blockers.add(blocker);
   }
   return [...blockers].sort();
 }
