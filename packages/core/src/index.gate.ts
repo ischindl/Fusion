@@ -961,7 +961,7 @@ Windows stay parameters, never constants here: core holds no lease policy, so th
 `workflows/claim-liveness.ts` remains the only place the numbers live.
 */
 /*
-FNXC:TaskContinuationSlotScope 2026-12-03-19:18 (RUFU-1315):
+FNXC:TaskContinuationSlotScope 2026-12-03-18:18 (RUFU-1315):
 `index.ts` grew the two continuation-slot predicates and this file did not, so the engine-core merge-gate
 project — which aliases `@fusion/core` to THIS file — bound the slot predicate to `undefined` at import
 time. Only the barrel-parity family catches that shape, which is why they are mirrored here rather than
