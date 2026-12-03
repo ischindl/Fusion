@@ -145,6 +145,23 @@ export const memorySearchEntries: SettingsSearchEntry[] = [
     keywords: ["url", "endpoint", "server"],
   },
   /*
+  FNXC:StashSemanticRecallRow 2026-12-03-13:59 (RUFU-1313):
+  The rendered row and this descriptor must agree — the drift guard fails when a rendered descriptor key
+  is missing here, and the help text is what Settings search shows, so it is the same string the row
+  renders. Keywords name the affordance rather than the key: an operator searching "semantic", "vector",
+  "embedding" or "meaning" is looking for this row and will not type `stashVectorSearch`.
+  */
+  {
+    sectionId: "memory",
+    key: "stashVectorSearch",
+    labelKey: "settings.memory.semanticRecall",
+    labelFallback: "Stash semantic recall",
+    helpKey: "settings.memory.semanticRecallHelp",
+    helpFallback:
+      "Ask Stash for meaning-based recall when a search has two or more words; single-word searches stay on the keyword path. If Stash refuses or fails, the keyword result is returned unchanged, and this server is not asked again for one hour after a 401, 403, 404, 405, 501 or 503. Default: disabled.",
+    keywords: ["semantic", "vector", "embedding", "meaning"],
+  },
+  /*
   FNXC:PerTurnMemoryRecall 2026-08-19-15:05:
   (RUFU-120) The per-turn recall rows were rendered with descriptor keys but never
   registered here — the search-index drift guard (settings-search-index.test.ts) fails

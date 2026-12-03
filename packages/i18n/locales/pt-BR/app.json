@@ -10699,6 +10699,8 @@
       "installing": "Instalando…",
       "qmdInstallFailed": "Falha ao instalar o qmd",
       "stashUrlHelp": "",
+      "semanticRecall": "",
+      "semanticRecallHelp": "",
       "periodicallyExtractDurableInsightsFromCompletedTasks": "Periodically extract durable insights/learnings from completed tasks into memory",
       "result": " resultado",
       "02": "0 2 * * *",

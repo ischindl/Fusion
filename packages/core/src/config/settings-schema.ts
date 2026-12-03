@@ -1080,7 +1080,9 @@ export const DEFAULT_PROJECT_SETTINGS = {
   Stash GET /api/v1/me/sessions/events/semantic-search endpoint first and fall
   back byte-identically to the RUFU-121 keyword path on any vector failure
   (see memory-backend-stash.ts search() + docs/research/stash-vector-search-evaluation.md
-  for D1–D5). Schema-only, consistent with stashUrl/stashApiKey (no UI row).
+  for D1–D5). The row itself was schema-only at ship time; it now has a Settings control (Settings →
+  Memory → "Stash semantic recall", Stash-only, RUFU-1313 2026-12-03). `stashUrl` has one; `stashApiKey`
+  still has none — its primary value lives in the global secrets store, never in a settings field.
   */
   stashVectorSearch: false,
   /*

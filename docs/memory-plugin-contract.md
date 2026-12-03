@@ -342,8 +342,10 @@ path>`. Response: the standard `HistoryEventListResponse` envelope
 (`{ events: [...], has_more }`); each event carries `id`, `session_id`,
 `content`/`snippet`, and a `rank` (cosine similarity, 0..1) from Stash.
 
-**Flag (default off).** Per-project `stashVectorSearch` boolean, schema-only
-(no UI row, consistent with `stashUrl`/`stashApiKey`), default `false`. Threaded
+**Flag (schema default off).** Per-project `stashVectorSearch` boolean, default `false`. It has a
+Settings control since RUFU-1313 (2026-12-03): Settings → Memory → "Stash semantic recall", rendered
+only when the backend is Stash. `stashUrl` also has a row; `stashApiKey` still has none (its primary
+value lives in the global secrets store). Threaded
 through `resolveMemoryBackend` into the materialized backend; the shared
 registry default instance always stays off. Default-off = zero behavior
 change until an operator enables it.

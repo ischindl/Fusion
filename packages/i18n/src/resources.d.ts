@@ -7771,6 +7771,8 @@ export default interface Resources {
         "saveMemory": "Save Memory",
         "scheduleCron": "Schedule (cron)",
         "searchMemoryWithQmd": "Search memory with qmd",
+        "semanticRecall": "Stash semantic recall",
+        "semanticRecallHelp": "Ask Stash for meaning-based recall when a search has two or more words; single-word searches stay on the keyword path. If Stash refuses or fails, the keyword result is returned unchanged, and this server is not asked again for one hour after a 401, 403, 404, 405, 501 or 503. Default: disabled.",
         "stashUrlHelp": "Base URL of the Stash server (e.g. http://127.0.0.1:3457). Used only when the backend above is Stash. Default: empty (uses the built-in default Stash URL). The API key lives in the global secrets store, never in settings.",
         "stashUrlLabel": "Stash server URL",
         "stashUrlPlaceholder": "http://127.0.0.1:3457",

@@ -232,6 +232,14 @@ const SETTING_DESCRIPTION_KEYS: Record<string, string> = {
   memoryBackendType: "memory.agentsGetMemorySearchMemoryGetAndMemory",
   stashUrl: "memory.stashUrlHelp",
   /*
+  FNXC:StashSemanticRecallRow 2026-12-03-13:59 (RUFU-1313):
+  Moved OUT of NOT_SURFACED_ALLOWLIST, where it sat as "RUFU-126 schema-only ... no Settings UI row".
+  That reason became false the moment the row rendered, and the map-overlap assertion in this file refuses
+  a key that appears in both maps — so the stale entry had to be deleted in the same change, not just
+  supplemented.
+  */
+  stashVectorSearch: "memory.semanticRecallHelp",
+  /*
   FNXC:StashSessionCapture 2026-08-19-05:09:
   (RUFU-122) Task-terminal transcript upload controls (Stash backend only).
   */
@@ -401,12 +409,17 @@ const NOT_SURFACED_ALLOWLIST: Record<string, string> = {
   (the second entry silently overrode the first); the single remaining entry
   below is the more complete one.
   */
-  // FNXC:StashVectorSearch 2026-08-20-16:32:
-  // (RUFU-126) schema-only vector search toggle with no Settings UI row
-  // (same treatment as stashApiKey below): config-file-managed knob for the
-  // Stash backend, which is inert without a stashUrl anyway. Registered here
-  // so the FN-7505 guard does not flag the RUFU-126 schema addition.
-  stashVectorSearch: "RUFU-126 schema-only Stash vector search toggle; no Settings UI row",
+  /*
+  FNXC:PlanningRecencyAdmissionSettings 2026-12-03-14:05 (RUFU-1168 follow-up):
+  `planningRecencyAdmissionEnabled` / `planningRecencyWindowHours` arrived in DEFAULT_SETTINGS with
+  commit 2491751d50 and no Settings row, so the FN-7505 guard has been red on `main` ever since: every
+  unrelated dashboard run reported two unaccounted keys, which is how a guard stops being trusted.
+  Registered here as the schema-only knobs they are — grep over `packages/dashboard/app` renders
+  neither — which is this file's existing treatment for that shape. Giving them a row is a decision for
+  RUFU-1168's owner, not this commit.
+  */
+  planningRecencyAdmissionEnabled: "RUFU-1168 schema-only planning-recency admission switch; no Settings UI row",
+  planningRecencyWindowHours: "RUFU-1168 schema-only planning-recency window bound; no Settings UI row",
   /*
   FNXC:StashSessionCapture 2026-08-19-05:09:
   (RUFU-122) Schema-only transcript flag: when enabled, status entries are

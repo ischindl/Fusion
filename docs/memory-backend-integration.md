@@ -123,7 +123,13 @@ search response). The last class is why a recall can be **empty while the memory
 keep an unattributable row, so a backend that omits `metadata` yields a counted empty answer rather than
 someone else's notes. Section 4 covers the match rule and where the counts surface.
 
-`stashVectorSearch` (schema-only, no settings row) defaults to **`false`** and stays that way. When it
+`stashVectorSearch` (schema default **`false`**) is controlled in **Settings → Memory → "Stash semantic
+recall"**, rendered only when the project's memory backend is Stash (RUFU-1313, 2026-12-03). Before that
+row existed the flag was reachable only by editing the project settings file, and
+`scripts/deploy-rufu-132-vector-search.mjs` had already set it to `true` on this host's RunFusion project
+— measured `stashVectorSearch = true` on 2026-12-03 by that script's own read-only `--check`. So "the
+deployed configuration is off" is no longer a statement anyone may make without measuring it.
+When it
 is on and the semantic endpoint refuses — for capability reasons or on auth grounds — Fusion suppresses
 further semantic attempts for one cache window instead of burning the request on every turn, while the
 keyword fallback keeps running every turn. A rotated or newly-installed key is therefore re-probed when
@@ -241,8 +247,10 @@ tokenizer (diacritic letters stay inside their word; a hyphen-joined word stays 
 stopwords and tokens under 3 characters are dropped, terms dedupe case-insensitively in the
 focus's own word order, and up to 3 terms (each ≤24 chars) are joined with a single uppercase
 `" OR "` inside a 96-character joined budget — trailing terms are dropped whole, never truncated.
-Why `OR`: with `stashVectorSearch` off (the deployed configuration) the keyword path runs
-`normalizeStashSearchQuery`, which keeps **only the first word token** of a query unless a token
+Why `OR`: on the keyword path — which is what runs whenever `stashVectorSearch` is off, and it is off
+at the schema level (the Settings row added in RUFU-1313 lets any project switch it on, and this host's
+RunFusion project measured `true` on 2026-12-03, so "off" is not a safe assumption either) —
+`normalizeStashSearchQuery` keeps **only the first word token** of a query unless a token
 is literally `OR` — so RUFU-172's raw-phrase lane T collapsed a multi-word focus to one term in
 exactly the configuration operators run. The backend's OR-preserving branch is the sanctioned
 extension point: no Stash change and no change to RUFU-121's normalization contract. The joiner
@@ -272,7 +280,9 @@ diacritic keyword matching is the Stash-side deferred follow-up listed below.
    (RUFU-172 passes none; inventing one would fabricate bias).
 2. Hard `metadata @> topic` filtering — index-backed corpus isolation; regresses recall today
    because no historical events carry topics (RUFU-172 non-goal).
-3. Enabling `stashVectorSearch` — an operator config action, separate from any code change.
+3. Enabling `stashVectorSearch` — an operator decision, not a code action. The control shipped: the row
+   is Settings → Memory → "Stash semantic recall" (RUFU-1313), and the read path has consumed the flag
+   since RUFU-126 (`memory-backend.ts:2095`).
 4. Stash-side raw-query passthrough / unaccent-aware keyword matching (`search_events`
    normalized-query-off or `unaccent`/`pg_trgm` matching) — the durable fix for diacritic
    keyword matching that RUFU-173 cannot deliver from this repo: the keyword normalizer strips

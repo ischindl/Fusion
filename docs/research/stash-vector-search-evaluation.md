@@ -4,6 +4,25 @@
 **Status:** Decision + opt-in prototype delivered. Live-instance rollout is operator-gated (see checklist below).
 **Companion task documents:** `plan` (full spec), `docs` (condensed evidence + upstream handoff + preflight re-verification) in the RUFU-126 task.
 
+> **Status update 2026-12-03 (RUFU-1313).** Sections 1–2 are a 2026-08 snapshot of a prototype; read
+> them as history, not as current state. Three of this document's claims are now false, and the
+> measurements that replace them are named:
+>
+> - **The Settings control exists.** Settings → Memory → "Stash semantic recall", rendered only when the
+>   project's memory backend is Stash. The section-6 line that put that row out of scope is retired.
+> - **The flag is not off on this host.** `scripts/deploy-rufu-132-vector-search.mjs --check` on
+>   2026-12-03 printed `current stashVectorSearch = true` for the RunFusion project — set earlier by that
+>   script's own write mode. Any sentence that asserts "off in the deployed configuration" is stale.
+> - **The route is deployed and auth-gated.** The same `--check` reported the unauthenticated probe via
+>   the :3457 frontend proxy as `HTTP 401 (route exists, auth-gated)`. Checklist item 5 is therefore
+>   reached as far as an unauthenticated probe can reach it, and item 6 is already done.
+>
+> **Still unmeasured, and this document is not evidence for it:** whether meaning-based recall returns
+> hits the keyword path does not (the paired OFF/ON hit-set table with the remote-lane/durable-file-lane
+> split), and whether an *authenticated* semantic probe answers 200. A 401 from an unauthenticated probe
+> proves the route exists, not that the lane works. Corpus embedding coverage could not be read on
+> 2026-12-03 (`psql` to `stash-postgres` unavailable), so coverage stays unverified rather than assumed.
+
 ## Why this evaluation exists
 
 RUFU-121 normalized Stash recall queries to single-keyword / explicit-`OR` ASCII for Postgres
@@ -152,7 +171,8 @@ non-finite `rank` → `1.0` (neutral, never NaN-poisons a sort).
 - `resolveMemoryBackend` stash branch:
   `new StashMemoryBackend({ baseUrl, apiKey, vectorSearch: settings?.["stashVectorSearch"] === true })`.
 - `settings-schema.ts`: `stashVectorSearch: false` immediately after the `stashApiKey: ""`
-  line (schema-only, consistent with `stashUrl`/`stashApiKey` which also lack UI rows).
+  line. (At the time all three Stash keys lacked UI rows; `stashUrl` and — since RUFU-1313,
+  2026-12-03 — `stashVectorSearch` have one each, `stashApiKey` still has none.)
 
 ## 5. Operator rollout checklist (this task does NOT execute any of it)
 
@@ -182,5 +202,6 @@ non-finite `rank` → `1.0` (neutral, never NaN-poisons a sort).
 - Live-instance changes (image rebuild, env, backfill execution, flag enablement) — operator
   task.
 - `mode=vector` param, topic filtering on the vector path, MCP surface, TencentDB port.
-- Settings UI row for `stashVectorSearch` (schema-only, consistent with the other Stash keys).
+- ~~Settings UI row for `stashVectorSearch` (schema-only, consistent with the other Stash keys).~~
+  **Shipped 2026-12-03 by RUFU-1313** — Settings → Memory → "Stash semantic recall", Stash-only.
 - Per-event scores on the keyword `/events/search` endpoint (candidate follow-up; see task).

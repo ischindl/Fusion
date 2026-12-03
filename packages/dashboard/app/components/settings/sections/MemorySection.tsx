@@ -325,6 +325,30 @@ export function MemorySection({ form, setForm, memory }: MemorySectionProps) {
           onChange={(v) => setForm((f) => ({ ...f, stashUrl: v || undefined }))}
         />)}
 
+      {/*
+      FNXC:StashSemanticRecallRow 2026-12-03-13:59 (RUFU-1313):
+      `stashVectorSearch` has been schema-only since RUFU-126: the server read path consumed it
+      (`memory-backend.ts:2095` materializes the Stash backend with `vectorSearch`), but nothing in the
+      product rendered a control, so on a Stash project it stayed at its `false` default forever and the
+      only way to turn it on was to know the key name and edit settings by hand.
+      Stash-only, like `stashUrl`. Deliberately NOT gated on `isMemoryEnabled` the way the transcript rows
+      above are: `memoryEnabled` gates tool exposure and is read nowhere under `packages/core/src/memory/`,
+      so it does not gate the search path this setting configures — gating it would advertise a dependency
+      that does not exist. The help text is bound to the shipped behavior (multi-word-only trigger, byte-
+      identical keyword fallback, the one-hour negative cache with its six status codes); changing that
+      behavior must change this copy in the same commit.
+      */}
+      {form.memoryBackendType === "stash" && (<SettingsToggleRow
+          descriptor={{
+            key: "stashVectorSearch",
+            label: t("settings.memory.semanticRecall", "Stash semantic recall"),
+            help: t("settings.memory.semanticRecallHelp", "Ask Stash for meaning-based recall when a search has two or more words; single-word searches stay on the keyword path. If Stash refuses or fails, the keyword result is returned unchanged, and this server is not asked again for one hour after a 401, 403, 404, 405, 501 or 503. Default: disabled."),
+            scope: "project",
+          }}
+          value={form.stashVectorSearch === true}
+          onChange={(v) => setForm((f) => ({ ...f, stashVectorSearch: v === true }))}
+        />)}
+
       <SettingsToggleRow
         descriptor={{
           key: "memoryAutoSummarizeEnabled",
