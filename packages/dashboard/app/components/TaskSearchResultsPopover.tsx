@@ -42,6 +42,13 @@ export interface TaskSearchResultsPopoverProps {
   projectId?: string;
   panelId: string;
   onSelectTask: (task: Task) => void;
+  /**
+   * FNXC:TaskReveal 2026-12-03-19:36:
+   * RUFU-1233 — optional "show it on the board" per result. Optional rather than required because the
+   * popover is rendered by hosts that have no board to reveal on (a remote node's search proxies another
+   * node's tasks): there the control is absent, not disabled, so no empty icon shell is left behind.
+   */
+  onLocateTask?: (task: Task) => void;
   onLoadMore: () => Promise<void> | void;
   addToast: (message: string, type?: "success" | "error" | "info" | "warning") => void;
   progressKey?: string;
@@ -121,6 +128,7 @@ export function TaskSearchResultsPopover({
   projectId,
   panelId,
   onSelectTask,
+  onLocateTask,
   onLoadMore,
   addToast,
   progressKey,
@@ -356,6 +364,12 @@ export function TaskSearchResultsPopover({
                 projectId={projectId}
                 interactionMode="search-result"
                 onOpenDetail={(selected) => onSelectTask(selected as Task)}
+                /*
+                FNXC:TaskReveal 2026-12-03-19:36:
+                RUFU-1233 — forwarded only when the host can reveal. See the prop's contract: an omitted
+                callback must remove the affordance, not leave a control that does nothing.
+                */
+                {...(onLocateTask ? { onLocate: onLocateTask } : {})}
                 addToast={addToast}
               />
             </div>

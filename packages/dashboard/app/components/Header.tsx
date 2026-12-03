@@ -107,6 +107,15 @@ export interface HeaderProps {
   */
   /** Desktop inline search navigates to Task Detail without changing board filters. */
   onSelectSearchTask?: (task: Task) => void;
+  /**
+   * FNXC:TaskReveal 2026-12-03-19:44:
+   * RUFU-1233 — reveal the card in its real lane instead of opening its detail. Answers with whether the
+   * card ended up on screen, because each host must only collapse its own search surface on success: a
+   * failed reveal leaves the surface and the query in place so the result row that opens Task Detail
+   * remains the operator's way out. Hosts without a board (a remote node's search) omit it and lose the
+   * affordance entirely rather than render one that does nothing.
+   */
+  onLocateSearchTask?: (task: Task) => boolean | Promise<boolean>;
   /** Toast sink handed to the result cards; they are read-only and never raise mutation toasts. */
   addToast?: (message: string, type?: "success" | "error" | "info" | "warning") => void;
   /*
@@ -190,6 +199,7 @@ export function Header({
   searchQuery = "",
   onSearchChange,
   onSelectSearchTask,
+  onLocateSearchTask,
   addToast,
   searchNodeId,
   projects = [],
@@ -816,6 +826,19 @@ export function Header({
                 onSelectSearchTask?.(task);
                 closeInlineSearch({ restoreFocus: false });
               }}
+              /*
+              FNXC:TaskReveal 2026-12-03-19:44:
+              RUFU-1233 — same rule on this host: collapse the inline field only once the card is actually
+              on screen. Closing on failure would take the results panel with it and leave the operator
+              with an empty field and no card, which is the dead end the FN-494 fallback was removed for.
+              */
+              {...(onLocateSearchTask ? {
+                onLocateTask: async (task: Task) => {
+                  const revealed = await onLocateSearchTask(task);
+                  if (revealed) closeInlineSearch({ restoreFocus: false });
+                  return revealed;
+                },
+              } : {})}
               onClose={() => closeInlineSearch()}
               autoFocus
               className="header-search--inline"
@@ -1479,6 +1502,14 @@ export function Header({
             onSelectSearchTask?.(task);
             handleNonMobileSearchClose();
           }}
+          /* FNXC:TaskReveal 2026-12-03-19:44: RUFU-1233 — close this surface only on a reveal that worked. */
+          {...(onLocateSearchTask ? {
+            onLocateTask: async (task: Task) => {
+              const revealed = await onLocateSearchTask(task);
+              if (revealed) handleNonMobileSearchClose();
+              return revealed;
+            },
+          } : {})}
           onClose={handleNonMobileSearchClose}
           autoFocus
           {...(projectId ? { projectId } : {})}
@@ -1499,6 +1530,14 @@ export function Header({
             onSelectSearchTask?.(task);
             handleMobileSearchClose();
           }}
+          /* FNXC:TaskReveal 2026-12-03-19:44: RUFU-1233 — the phone keeps the same rule: surface stays open when nothing was revealed. */
+          {...(onLocateSearchTask ? {
+            onLocateTask: async (task: Task) => {
+              const revealed = await onLocateSearchTask(task);
+              if (revealed) handleMobileSearchClose();
+              return revealed;
+            },
+          } : {})}
           onClose={handleMobileSearchClose}
           autoFocus
           className="mobile-search-expanded"

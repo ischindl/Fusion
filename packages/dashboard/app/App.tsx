@@ -50,6 +50,7 @@ import { useGitHubStarPromptState, markGitHubStarPromptShown, refreshGitHubStarP
 import { useSessionBannersHidden } from "./hooks/useSessionBannerPref";
 import { useTasks } from "./hooks/useTasks";
 import { useBoardWorkflows } from "./hooks/useBoardWorkflows";
+import { useTaskReveal } from "./hooks/useTaskReveal";
 import type { ExecutorColumnFlags } from "./hooks/useExecutorStats";
 import { useProjects } from "./hooks/useProjects";
 import { useAgents } from "./hooks/useAgents";
@@ -770,6 +771,41 @@ function AppInner() {
     if (listDockRouteRef.current?.(newView)) return;
     if (!desktopWindowRouterRef.current(newView)) commitTaskViewChange(newView);
   }, [commitTaskViewChange, openHistoryWithNav]);
+
+  /*
+  FNXC:TaskReveal 2026-12-03-19:48:
+  RUFU-1233 — "I type the number and the board shows me the card in the lane it really sits in."
+  The host owns three things the reveal cannot supply itself: how to get to Board view (nav-consistent,
+  so Back returns where the operator came from), how to clear the Board/List filter (one of the two ways a
+  lane can be hidden), and where to report an honest failure (the toast channel, which the search field
+  does not own).
+
+  Every callback handed to the hook is memoised on purpose: the hook's own callbacks are only as stable as
+  its inputs, and a new identity per render would reach `TaskCard`'s memo comparator and re-render every
+  result card on each keystroke.
+  */
+  const clearBoardFilterForReveal = useCallback(() => { setSearchQuery(""); }, []);
+  const changeToBoardForReveal = useCallback(() => { handleTaskViewChange("board"); }, [handleTaskViewChange]);
+  const translateRevealCopy = useCallback((key: string, fallback: string) => t(key, fallback), [t]);
+  const { revealTask, reportRevealFailure } = useTaskReveal({
+    ...(currentProject?.id ? { projectId: currentProject.id } : {}),
+    taskView,
+    onChangeToBoard: changeToBoardForReveal,
+    onClearFilter: clearBoardFilterForReveal,
+    addToast,
+    translate: translateRevealCopy,
+  });
+  /*
+  The search surface needs a yes/no answer, not an outcome: it keeps its panel open on `false` so the
+  result row that opens Task Detail stays reachable. The explanation goes to the toast, which is why the
+  outcome never leaves this function.
+  */
+  const locateSearchTask = useCallback(async (task: Task) => {
+    const outcome = await revealTask(task);
+    if (outcome === "revealed") return true;
+    reportRevealFailure(task, outcome);
+    return false;
+  }, [reportRevealFailure, revealTask]);
 
   /*
   FNXC:NativeStructureEmbed 2026-07-19-19:30:
@@ -2890,6 +2926,12 @@ const { tasks, isStale, isBoardRefreshInFlight, createTask, moveTask, boostTask,
         result nor a search error can overwrite the board's own data.
         */
         onSelectSearchTask={(task) => { openDetailTask(task); }}
+        /*
+        FNXC:TaskReveal 2026-12-03-19:48:
+        RUFU-1233 — the detail path is deliberately untouched: a card-body click and a non-exact query
+        behave exactly as before. This is one more thing a result can do, not a replacement of what it did.
+        */
+        onLocateSearchTask={locateSearchTask}
         addToast={addToast}
         /* The selected node id is authoritative from the switch, before the node object resolves. */
         {...(currentNodeId ? { searchNodeId: currentNodeId } : {})}

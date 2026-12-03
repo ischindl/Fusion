@@ -5647,6 +5647,8 @@
     "copyReference": ""
   },
   "header": {
+    "taskRevealNotLoaded": "",
+    "taskRevealNoLane": "",
     "commandCenterView": "",
     "manageScripts": "Gérer les scripts…",
     "openSearch": "Ouvrir la recherche",
@@ -6683,6 +6685,7 @@
     "selectPlaceholder": "Sélectionner un modèle…"
   },
   "tasks": {
+    "locateOnBoard": "",
     "holdToStartProgress": "Continuer à maintenir pour démarrer",
     "linkedIssueChipAriaLabel": "Issue GitHub liée #{{number}}",
     "modelPlan": "Planifier",

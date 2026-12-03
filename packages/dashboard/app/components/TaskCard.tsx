@@ -941,6 +941,17 @@ interface TaskCardProps {
    */
   interactionMode?: "board" | "search-result";
   /**
+   * FNXC:TaskReveal 2026-12-03-19:32:
+   * RUFU-1233 — "show this card in the lane it really sits in", offered ONLY on a search result. The
+   * operator's stated gap was that selecting a result replaces the board with the detail page, so they
+   * never learn where the card lives. A board card is already where it lives, so giving it this control
+   * would be a button that does nothing; the affordance is therefore absent rather than disabled.
+   *
+   * Omitting the callback is the supported degradation for surfaces that cannot reveal (a remote-node
+   * result, whose board is not this window's board): no empty icon button, no dangling aria-label.
+   */
+  onLocate?: (task: Task) => void;
+  /**
    * Workflow selection carried by workflow-aware board cards.
    *
    * FNXC:TaskCardPlanning 2026-09-15-10:40:
@@ -1185,6 +1196,13 @@ function areTaskCardPropsEqual(previous: TaskCardProps, next: TaskCardProps): bo
     being reused as a read-only result, retaining subscriptions it no longer owns.
     */
     previous.interactionMode === next.interactionMode &&
+    /*
+    FNXC:TaskReveal 2026-12-03-19:32:
+    RUFU-1233 — the locate control is an affordance the interaction mode alone does not decide: a host
+    that cannot reveal omits `onLocate`, and a memoised card must not keep the control after the host
+    stops offering it, because a button that reveals nothing is exactly the empty shell this card forbids.
+    */
+    previous.onLocate === next.onLocate &&
     previous.globalPaused === next.globalPaused &&
     /*
     FNXC:HumanMergeApproval 2026-09-17-18:09:
@@ -1405,6 +1423,7 @@ function TaskCardComponent({
   cliSessionState,
   nearDuplicateCanonicalInactive,
   interactionMode = "board",
+  onLocate,
 }: TaskCardProps) {
   /*
   FNXC:TaskSearch 2026-09-17-09:41:
@@ -4281,6 +4300,34 @@ function TaskCardComponent({
       */}
       <div className="card-header">
         <span className="card-id">{task.id}</span>
+        {/*
+        FNXC:TaskReveal 2026-12-03-19:32:
+        RUFU-1233 — the per-result locate affordance. It sits beside the id (the row's identity) rather
+        than in a trailing action cluster, because on a search result the trailing cluster is deliberately
+        empty: `interactionMode="search-result"` suppresses editing, the context menu, and live badges.
+
+        It stops propagation on pointer AND keyboard activation on purpose: the card itself is a
+        button-role element whose Enter/Space activation selects the result and opens Task Detail, and a
+        locate press that also opened the detail would defeat the whole feature.
+        */}
+        {isSearchResult && onLocate && (
+          <button
+            type="button"
+            className="btn btn-icon btn-sm card-locate-button"
+            data-testid={`card-locate-${task.id}`}
+            aria-label={t("tasks.locateOnBoard", "Show {{id}} on the board", { id: task.id })}
+            title={t("tasks.locateOnBoard", "Show {{id}} on the board", { id: task.id })}
+            onClick={(event) => {
+              event.stopPropagation();
+              onLocate(task);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" || event.key === " ") event.stopPropagation();
+            }}
+          >
+            <Target size={12} aria-hidden="true" />
+          </button>
+        )}
         {/*
         FNXC:TaskCardLayout 2026-07-17-13:05 (FN-8234):
         The size chip reads immediately after the task id and before the wrapping middle badge group, superseding FN-7846's former last-item placement in the right actions cluster. Preserve FN-7837's non-wrapping outer header: extra status and priority badges wrap only in the middle group.

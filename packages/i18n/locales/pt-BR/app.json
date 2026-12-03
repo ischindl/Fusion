@@ -5647,6 +5647,8 @@
     "copyReference": "Copiar referência do stash"
   },
   "header": {
+    "taskRevealNotLoaded": "",
+    "taskRevealNoLane": "",
     "commandCenterView": "Painel",
     "manageScripts": "Gerenciar scripts...",
     "openSearch": "Abrir busca",
@@ -6683,6 +6685,7 @@
     "selectPlaceholder": "Selecione um modelo…"
   },
   "tasks": {
+    "locateOnBoard": "",
     "holdToStartProgress": "Continue pressionando para iniciar",
     "linkedIssueChipAriaLabel": "Issue do GitHub vinculado #{{number}}",
     "modelPlan": "Planejar",

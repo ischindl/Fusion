@@ -1,6 +1,15 @@
 import { memo, useMemo, useCallback, useRef } from "react";
 import { UiButton, UiSurface } from "./ui";
 import { useAutoPaginationSentinel } from "../hooks/useAutoPaginationSentinel";
+/*
+FNXC:TaskReveal 2026-12-03-19:18:
+RUFU-1233 — the lane answers a "show me this card" request. The lane owns its scroll container and its own
+paging, so the answer lives in a hook that is handed both rather than doing the work here: finding a
+rendered row inside THIS lane's scroller, aligning a loaded-but-unpainted row through the virtualiser, and
+fetching this lane's own next page. Never `scrollIntoView`, which would also move the board and fight the
+phone snap.
+*/
+import { useColumnTaskReveal } from "../hooks/useColumnTaskReveal";
 import { useVirtualizedList } from "../hooks/useVirtualizedList";
 import { useTranslation } from "react-i18next";
 import { useFlashOnIncrease } from "../hooks/useFlashOnIncrease";
@@ -717,6 +726,27 @@ function ColumnComponent({ column, tasks, projectId, maxWorktrees, showWorktreeG
     collectionKey: stableCollectionKey,
   });
   /*
+  FNXC:TaskReveal 2026-12-03-19:26:
+  RUFU-1233 — "locate this card" reaches the lane that owns it. The hook is called here rather than the
+  logic living in this file: Column is effect-free by construction, and the reveal needs a subscription,
+  a pending request and a bounded paging loop.
+  */
+  const loadedTaskIdSet = useMemo(() => new Set(taskById.keys()), [taskById]);
+  useColumnTaskReveal({
+    ...(projectId ? { projectId } : {}),
+    column,
+    ...(workflowId ? { workflowId } : {}),
+    loadedTaskIds: loadedTaskIdSet,
+    scrollerRef: columnBodyRef,
+    // Worktree-grouped mode hands the virtualiser `keys: []`, so it has no row to align to and the
+    // reveal must fall back to its own within-scroller movement instead of a bogus alignment.
+    ...(showWorktreeGroups ? {} : { scrollToKey: virtualList.scrollToKey }),
+    hasMore: Boolean(serverHasMore),
+    loadingMore: Boolean(serverLoadingMore),
+    paginationError: Boolean(serverPaginationError),
+    ...(onLoadMoreServer ? { onLoadMore: onLoadMoreServer } : {}),
+  });
+  /*
   FNXC:WorkflowResolvedColumns 2026-07-30-19:45 (Phase B — third attempt, this time with the
   fixtures migrated instead of the arm defended):
   The `|| column === "triage"` arm was the LEGACY-board path: before workflow lanes, only the
@@ -771,6 +801,14 @@ function ColumnComponent({ column, tasks, projectId, maxWorktrees, showWorktreeG
     <UiSurface
       className="column"
       data-column={column}
+      /*
+      FNXC:TaskReveal 2026-12-03-19:18:
+      RUFU-1233 — in the aggregate workflow view several lanes share one column name, so a reveal cannot
+      address a lane by `data-column` alone: it would grab whichever workflow's lane happens to come
+      first and scroll to the wrong card. The owning workflow is therefore part of the lane's identity.
+      An empty string is the honest "no workflow" value — it is never confused with a real id.
+      */
+      data-workflow-id={workflowId ?? ""}
     >
       <div className="column-header">
         <div className={`column-dot dot-${column}`} />

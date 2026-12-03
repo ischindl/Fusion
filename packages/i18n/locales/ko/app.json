@@ -5647,6 +5647,8 @@
     "copyReference": ""
   },
   "header": {
+    "taskRevealNotLoaded": "",
+    "taskRevealNoLane": "",
     "commandCenterView": "",
     "manageScripts": "스크립트 관리...",
     "openSearch": "검색 열기",
@@ -6683,6 +6685,7 @@
     "selectPlaceholder": "모델 선택…"
   },
   "tasks": {
+    "locateOnBoard": "",
     "holdToStartProgress": "계속 눌러 시작",
     "linkedIssueChipAriaLabel": "연결된 GitHub 이슈 #{{number}}",
     "modelPlan": "계획",
