@@ -530,6 +530,13 @@ export interface HoldReleaseResult {
   skippedConcurrent?: boolean;
   budgetTruncated?: boolean;
   unevaluatedCount?: number;
+  /**
+   * FNXC:HoldReleasePreambleBlindness 2026-12-04-01:05 (RUFU-1311): this pass never read the board, so it
+   * has NO unevaluated count and `unevaluatedCount` is deliberately absent. Callers must not read the absence
+   * as zero: a pass that died in `listTasks` and a pass that found an empty board are different facts, and
+   * the second is the one that has always printed 0.
+   */
+  preambleBeforeBoardRead?: boolean;
   /** Cards moved to the front of this pass because a truncated pass never evaluated them (RUFU-698). */
   rotatedDeferredCount?: number;
   /**
@@ -1880,6 +1887,15 @@ function recordHoldReleasePassAudit(
   });
 }
 
+/**
+ * FNXC:HoldReleasePreambleBlindness 2026-12-04-01:05 (RUFU-1311):
+ * The size of the most recent board this process actually READ, per project. A pass that dies before the
+ * board read has no count of its own to report, and `unevaluated=0` is a false measurement — it is the same
+ * number a genuinely empty board prints. 11 of 37 RunFusion passes in one 3 h window printed exactly that.
+ * The last honest scan is the only number such a pass may quote, and it quotes it as stale.
+ */
+const lastBoardScanByProject = new Map<string, number>();
+
 function createPostLoopBudget(now: () => number): PostLoopBudget {
   const startedMs = now();
   const withheld = new Map<PostLoopPhase, number>();
@@ -2340,6 +2356,7 @@ function sweepSkipsCardBeforeIrResolution(task: Task, nowMs: number): boolean {
 export function resetHoldReleaseInstrumentation(): void {
   heldSince.clear();
   inFlightSweepProjects.clear();
+  lastBoardScanByProject.clear();
   /*
   FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 1):
   Both deferred states are per-process test-isolated state and both are forgotten here. RUFU-698's armed
@@ -2525,7 +2542,7 @@ export async function runHoldReleaseSweep(
     const prefetchStartedMs = sweepStartedMs;
     let prefetchMs = 0;
     let irResolveMs = 0;
-    const logPreambleTruncation = (unevaluatedCount: number): HoldReleaseResult => {
+    const logPreambleTruncation = (unevaluatedCount: number | null): HoldReleaseResult => {
       prefetchMs = deps.now() - prefetchStartedMs;
       const sweepMs = deps.now() - sweepStartedMs;
       /*
@@ -2540,8 +2557,13 @@ export async function runHoldReleaseSweep(
       const queuedCount = releaseQueueFor(projectKey).size;
       if (queuedCount > 0) result.fairnessQueueCount = queuedCount;
       const fairnessFields = queuedCount > 0 ? `, fairness-queue=${queuedCount}, fairness-advanced=0` : "";
-      const summary = `Hold-release sweep: project=${projectKey}: ${sweepMs}ms (prefetch ${prefetchMs}ms, ir-resolve ${irResolveMs}ms, evaluate 0ms over ${unevaluatedCount} tasks${phasesSummary(0)})${slotFields()}${fairnessFields}, released=0, held=0`
-        + `, budget-truncated unevaluated=${unevaluatedCount}`
+      // `null` means the pass died before it read the board, so the count was never measurable.
+      const unevaluatedLabel = unevaluatedCount === null
+        ? `unknown(lastScanned=${lastBoardScanByProject.get(projectKey) ?? "never"})`
+        : String(unevaluatedCount);
+      const summary = `Hold-release sweep: project=${projectKey}: ${sweepMs}ms (prefetch ${prefetchMs}ms, ir-resolve ${irResolveMs}ms, evaluate 0ms over ${unevaluatedLabel} tasks${phasesSummary(0)})${slotFields()}${fairnessFields}, released=0, held=0`
+        + `, budget-truncated unevaluated=${unevaluatedLabel}`
+        + (unevaluatedCount === null ? ", preambleStage=before-board-read" : "")
         + (sweepMs > budgetMs ? `, budgetOverrunMs=${sweepMs - budgetMs}` : "")
         + `, reads(settings=${counters.settings}, tasks=${counters.tasks}, batchSelections=${counters.batchSelections}, selections=${counters.selections}, definitions=${counters.definitions}, handoffMarkers=${counters.handoffMarkers}, prompts=${counters.prompts}, workItems=${counters.workItems}, evalSettings=${counters.evalSettings}), scanned=0, heldCandidates=0`;
       schedulerLog.warn(summary);
@@ -2564,7 +2586,8 @@ export async function runHoldReleaseSweep(
         budgetOverrunMs: Math.max(0, sweepMs - budgetMs),
         budgetTruncated: true,
         truncatedInPreamble: true,
-        unevaluatedCount,
+        // null in the row means "not measurable", never a zero that an empty board also prints.
+        unevaluatedCount: unevaluatedCount ?? null,
         scannedCount: 0,
         heldCandidateCount: 0,
         armedFirstCount: 0,
@@ -2581,7 +2604,13 @@ export async function runHoldReleaseSweep(
         postLoopWriteCount: 0,
         postLoopWithheldCount: 0,
       });
-      return { ...result, budgetTruncated: true, unevaluatedCount, ...(queuedCount > 0 ? { fairnessAdvancedCount: 0 } : {}) };
+      if (unevaluatedCount === null) result.preambleBeforeBoardRead = true;
+      return {
+        ...result,
+        budgetTruncated: true,
+        ...(unevaluatedCount === null ? {} : { unevaluatedCount }),
+        ...(queuedCount > 0 ? { fairnessAdvancedCount: 0 } : {}),
+      };
     };
 
     counters.settings += 1;
@@ -2594,7 +2623,12 @@ export async function runHoldReleaseSweep(
     than from an unset epoch that would force a re-read on every first card.
     */
     pass.settingsCheckedAtMs = deps.now();
-    if (expired()) return logPreambleTruncation(0);
+    /*
+    FNXC:HoldReleasePreambleBlindness 2026-12-04-01:05 (RUFU-1311): this is the site that printed
+    `unevaluated=0` while hundreds of eligible cards stood behind it: the board had not been read yet, so the
+    only honest answer was "unknown, last measured N".
+    */
+    if (expired()) return logPreambleTruncation(null);
     /*
     FNXC:HoldReleaseSingleBoardRead 2026-11-30-16:35 (RUFU-1207 Step 4):
     `boardReadCount` counts board reads THIS pass PAID FOR, so the pre-charge sits with the read that
@@ -2673,6 +2707,8 @@ export async function runHoldReleaseSweep(
     strength of the cache alone.
     */
     const allTasks = deps.tasks ?? await store.listTasks({ includeArchived: false, selectionCache, selectionReadTally, irCache, definitionReadTally, derive: false, excludeLog: true, fields: SWEEP_READ_FIELDS });
+    // The number a later preamble-blind pass may quote as "last measured".
+    lastBoardScanByProject.set(projectKey, allTasks.length);
     counters.batchSelections += selectionReadTally.batched;
     counters.selections += selectionReadTally.singles;
     counters.definitions += definitionReadTally.definitions;

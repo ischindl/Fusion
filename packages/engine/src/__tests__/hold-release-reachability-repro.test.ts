@@ -151,7 +151,7 @@ describe("hold-release reachability for an eligible card", () => {
     expect(unreviewed.column).toBe(HOLD);
   });
 
-  it("P3a a pass that dies before the board read reports that NOTHING was left unevaluated", async () => {
+  it("P3a a pass that dies before the board read refuses to claim a count it never measured", async () => {
     /*
     FNXC:HoldReleaseReachability 2026-12-03-23:58:
     The journal line this pins is the production one:
@@ -174,10 +174,20 @@ describe("hold-release reachability for an eligible card", () => {
       backlogSize: backlog.length,
     });
 
-    // The pass states an empty unevaluated count and touches nobody, despite a 200-card backlog.
-    expect(dead.unevaluatedCount ?? -1).toBe(0);
+    /*
+    FNXC:HoldReleasePreambleBlindness 2026-12-04-01:05 (RUFU-1311): this assertion used to pin `0`, which is
+    the number an EMPTY BOARD prints. 11 of 37 RunFusion passes in one window printed it while 444 eligible
+    cards stood behind them, so the log line could not distinguish "nothing waiting" from "we never looked".
+    The pass now reports the absence (`preambleBeforeBoardRead`) and quotes the last honest scan as stale.
+    */
+    expect(dead).not.toHaveProperty("unevaluatedCount");
+    expect(dead.preambleBeforeBoardRead).toBe(true);
     expect(dead.released).toEqual([]);
     expect(dead.held).toEqual([]);
+    const blindLine = (schedulerLog.warn as unknown as { mock: { calls: unknown[][] } }).mock.calls
+      .map((call) => String(call[0]))
+      .filter((line) => line.includes("budget-truncated"));
+    expect(blindLine[blindLine.length - 1]).toContain("unevaluated=unknown(lastScanned=never)");
   });
 
   it("P3b a saturated lane still gives every eligible card its turn", async () => {
