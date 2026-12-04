@@ -227,17 +227,40 @@ describe("FN-8592 stranded hold continuation recovery", () => {
     expect(evaluateStrandedHoldContinuation({ task, columnFlags: { hold: true }, ir: workflow, continuations: [], stepResults: task.workflowStepResults, effectiveSettings: {}, enginePaused: false, promptContent: "# Task\\n\\n## Steps\\n\\n### Step 0: Real work", live: false, stalenessMs: 120_000, graceMs: 60_000 })).toMatchObject({ candidate: false, reason: "plan-review-passed" });
   });
 
-  it("silently skips a healthy active continuation of a non-task kind", async () => {
-    const task = strandedTask();
-    const store = storeFor(task);
-    store.getTasksDir.mockReturnValue(root);
-    store._items.push({ id: "step", taskId: task.id, kind: "workflow-step", state: "held" } as WorkflowWorkItem);
-    await writePrompt(task.id);
+  /*
+  FNXC:TaskContinuationSlotScope 2026-12-04-00:37 (RUFU-1311, correcting 606809753f / RUFU-1315):
+  This test asserted that a live row of a FOREIGN kind (`workflow-step`, `merge`, …) makes the sweep leave a
+  stranded card alone. `606809753f` removed that contract the same day and deliberately: the guard used a
+  state-only scope, so STAS-511 — whose only active row was an unleased `merge`-kind `runnable` row whose row
+  clock had not moved for ~40 h — was classified `active-continuation` and never seeded by the sweep that
+  exists to seed it. The slot is the unique index, and the index is
+  `WHERE kind = 'task' AND state IN (runnable, running, held, retrying)`: a foreign-kind row neither defends
+  that slot nor conflicts with the row this sweep inserts.
+  That commit left this assertion behind, so `main` carried a red test here and no test anywhere for the new
+  behaviour. Both polarities are pinned now, because the pair IS the contract: a foreign row no longer blocks
+  the seed, a live `task` row still does.
+  */
+  it("seeds a stranded card whose only live row is a foreign kind, and skips one with a live task row", async () => {
+    const foreign = strandedTask({ id: "FN-foreign-kind" });
+    const foreignStore = storeFor(foreign);
+    foreignStore.getTasksDir.mockReturnValue(root);
+    foreignStore._items.push({ id: "step", taskId: foreign.id, kind: "workflow-step", state: "held" } as WorkflowWorkItem);
+    await writePrompt(foreign.id);
 
-    await expect(new SelfHealingManager(store, { rootDir: root }).reconcileStrandedHoldContinuations()).resolves.toBe(0);
-    expect(store.seedStrandedPlanReviewContinuation).not.toHaveBeenCalled();
+    await expect(new SelfHealingManager(foreignStore, { rootDir: root }).reconcileStrandedHoldContinuations()).resolves.toBe(1);
+    expect(foreignStore.seedStrandedPlanReviewContinuation).toHaveBeenCalledTimes(1);
+  });
+
+  it("still leaves a stranded card alone while a live task-kind continuation defends the slot", async () => {
+    const occupied = strandedTask({ id: "FN-task-kind" });
+    const occupiedStore = storeFor(occupied);
+    occupiedStore.getTasksDir.mockReturnValue(root);
+    occupiedStore._items.push({ id: "task-row", taskId: occupied.id, kind: "task", state: "held" } as WorkflowWorkItem);
+    await writePrompt(occupied.id);
+
+    await expect(new SelfHealingManager(occupiedStore, { rootDir: root }).reconcileStrandedHoldContinuations()).resolves.toBe(0);
+    expect(occupiedStore.seedStrandedPlanReviewContinuation).not.toHaveBeenCalled();
     expect(recordRunAuditEventMock).not.toHaveBeenCalled();
-    expect(evaluateStrandedHoldContinuation({ task, columnFlags: { hold: true }, ir: workflow, continuations: store._items, stepResults: [], effectiveSettings: {}, enginePaused: false, promptContent: "real", live: false, stalenessMs: 120_000, graceMs: 60_000 })).toMatchObject({ candidate: false, reason: "active-continuation" });
   });
 
   it("audits but does not repair a globally paused candidate, then recovers once cleared", async () => {
@@ -282,7 +305,13 @@ describe("FN-8592 stranded hold continuation recovery", () => {
     expect(summary).toContain("candidates=0");
     expect(summary).toContain("seeded=0");
     const tally = summary!.slice(summary!.indexOf("silent-bails"));
-    expect(tally).toBe("silent-bails=1 (classifier:prompt-missing=1)");
+    /*
+    FNXC:StrandedHoldScanCost 2026-12-04-00:37 (RUFU-1311): the sweep line grew a scan-progress tail
+    (`truncated= resumedFrom= scanMs=`) because a pass that stops early must say so — 131 truncated passes
+    printed nothing here in 24 h. The assertion meant "the bail tally names exactly this one reason", which
+    `startsWith` states without pinning whatever the progress tail happens to print.
+    */
+    expect(tally.startsWith("silent-bails=1 (classifier:prompt-missing=1)")).toBe(true);
     expect(store.seedStrandedPlanReviewContinuation).not.toHaveBeenCalled();
     expect(recordRunAuditEventMock).not.toHaveBeenCalled();
   });
