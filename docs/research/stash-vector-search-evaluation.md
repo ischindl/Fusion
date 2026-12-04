@@ -93,6 +93,13 @@ operator-gated.
 > not reliably — two queries returned concept-matched events, the rest returned the file lane or the keyword
 > baseline.
 >
+> **Fixed the same day, at the merge (RUFU-1337).** `mergeMemoryFileLayerHits` reserved nothing for the remote
+> lane, so once the durable-file lane filled five slots on score the vector row was cut even when the vector lane
+> had answered — 8 of the 9 usable reads above. It now reserves one slot for the remote lane, mirroring the slot the
+> durable-file lane already had, so a read where Stash returned a usable project-owned row delivers one.
+> This table stays the **pre-fix** measurement and is deliberately not restated; the scope filter's discard
+> (19-30 of 19-30) and therefore the *number* of usable reads are unchanged by the fix.
+>
 > **Residual gap, unchanged from 2026-12-03.** Corpus embedding coverage is still unmeasured (`psql` to
 > `stash-postgres` unavailable on both days), and this instrument cannot separate "the endpoint answered 200
 > with an empty list" from "it answered with rows that the scope filter and hygiene pass discarded", because

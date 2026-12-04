@@ -399,6 +399,25 @@ export function searchesDurableMemoryFileLayer(backendType: string): boolean {
 export const MEMORY_FILE_LAYER_RESERVED_SLOTS = 1;
 
 /**
+ * RUFU-1337: the mirror reservation — one slot the REMOTE lane keeps.
+ *
+ * FNXC:MemoryFileLayerMerge 2026-12-04-11:46 (RUFU-1337):
+ * `MEMORY_FILE_LAYER_RESERVED_SLOTS` fixed the direction this lane was missing: when the remote lane fills the
+ * page, a durable-file row still gets the last slot. The reverse never happened, so a cross-lane sort by raw
+ * score gave every slot to whichever lane happened to score higher — and the two scores are not on one scale
+ * (Stash vector similarity is cosine in 0..1, `memory-backend-stash.ts:1955-1968`; the durable-file scorer
+ * emits BM25-scale numbers). Measured on this host 2026-12-04
+ * (`docs/research/stash-vector-search-evaluation.md`): the Stash lane returned at least one project-owned row on
+ * 9 of 18 recall queries and a `stash://` row reached the caller in 3. Calibrating the two bands would need a
+ * labelled corpus this repo does not have, so the fix is an allocation, not a normalization: when the remote
+ * lane has rows and none of them survived the page, its best row takes the last slot. The two reservations are
+ * mutually exclusive by construction — this arm needs a page with no remote row, the file arm needs a page with
+ * no file row — and `limit: 1` reserves nothing in either direction, so a single-slot page keeps today's
+ * highest-scoring row.
+ */
+export const MEMORY_REMOTE_LAYER_RESERVED_SLOTS = 1;
+
+/**
  * Deterministic two-lane merge for memory search: cap each lane at `limit`, sort by score
  * descending with a stable path-then-lineStart tie-break, slice to `limit`, then apply the
  * one-slot file-layer reservation. Two calls with the same inputs return the same ordering.
@@ -433,6 +452,22 @@ export function mergeMemoryFileLayerHits(
     page.length === boundedLimit
   ) {
     page[page.length - 1] = file[0];
+  }
+  /*
+  FNXC:MemoryFileLayerMerge 2026-12-04-11:46 (RUFU-1337):
+  The other half of the reservation, and the one that was missing. `fileSurvived` is false only when the page is
+  entirely remote rows, and `remoteSurvived` is false only when it is entirely durable-file rows, so at most one
+  of the two arms above and below can fire — the last slot is never fought over twice.
+  */
+  const remoteKeys = new Set(remote.map((h) => `${h.path}\u0000${h.lineStart}`));
+  const remoteSurvived = page.some((h) => remoteKeys.has(`${h.path}\u0000${h.lineStart}`));
+  if (
+    !remoteSurvived &&
+    remote.length > 0 &&
+    boundedLimit >= 1 + MEMORY_REMOTE_LAYER_RESERVED_SLOTS &&
+    page.length === boundedLimit
+  ) {
+    page[page.length - 1] = remote[0]!;
   }
   return page;
 }

@@ -1157,6 +1157,62 @@ describe("RUFU-1010 mergeMemoryFileLayerHits + file-lane predicate", () => {
     // Same inputs twice -> same ordering (the merge is a pure function of its inputs).
     expect(keys(mergeMemoryFileLayerHits(remote, file, 5))).toEqual(keys(merged));
   });
+
+  /*
+  FNXC:MemoryFileLayerMerge 2026-12-04-11:46 (RUFU-1337):
+  These four cases encode a measured failure, not a hypothesis. On 2026-12-04 the Stash lane returned a usable
+  project-owned row on 9 of 18 recall queries and the caller received a `stash://` row in 3; the page shape below
+  (durable-file rows scoring on a BM25-ish band, a vector row on the cosine band) is what those 8 lost reads were.
+  */
+  it("a usable cosine-band remote row survives a page the BM25-band file lane fills (RUFU-1337)", () => {
+    const remote = [hit("stash://session/fusion-task-RUFU-380", 1, 0.41)];
+    const file = [
+      hit(".fusion/memory/2026-10-26.md", 12, 3.4),
+      hit(".fusion/memory/2026-10-26.md", 40, 3.1),
+      hit(".fusion/memory/2026-11-26.md", 8, 2.9),
+      hit(".fusion/memory/2026-07-31.md", 5, 2.6),
+      hit(".fusion/memory/2026-08-30.md", 21, 2.2),
+    ];
+    const merged = mergeMemoryFileLayerHits(remote, file, 5);
+    expect(merged).toHaveLength(5);
+    expect(keys(merged)).toContain("stash://session/fusion-task-RUFU-380:1");
+    // The reservation takes the LAST slot; the four best durable-file rows keep theirs.
+    expect(keys(merged).slice(0, 4)).toEqual(keys(file).slice(0, 4));
+    // Both lanes are represented, which is the whole invariant.
+    expect(merged.filter((r) => r.path.startsWith("stash://"))).toHaveLength(1);
+    expect(merged.filter((r) => !r.path.startsWith("stash://"))).toHaveLength(4);
+  });
+
+  it("an empty remote lane changes nothing: the page is today's file-only page", () => {
+    const file = [
+      hit(".fusion/memory/2026-10-26.md", 12, 3.4),
+      hit(".fusion/memory/2026-10-26.md", 40, 3.1),
+      hit(".fusion/memory/2026-11-26.md", 8, 2.9),
+    ];
+    expect(mergeMemoryFileLayerHits([], file, 5)).toEqual(file);
+  });
+
+  it("limit 1 reserves nothing for the remote lane — the single slot keeps the top-scoring row", () => {
+    const remote = [hit("stash://session/ses-1", 1, 0.9)];
+    const file = [hit(".fusion/memory/MEMORY.md", 617, 4.0)];
+    expect(keys(mergeMemoryFileLayerHits(remote, file, 1))).toEqual([".fusion/memory/MEMORY.md:617"]);
+  });
+
+  it("the two reservations never both fire: a remote-filled page still reserves the file slot", () => {
+    const remote = remoteRows(5, 2.0);
+    const file = [hit(".fusion/memory/MEMORY.md", 617, 1)];
+    const merged = mergeMemoryFileLayerHits(remote, file, 5);
+    // The file arm ran, so a remote row IS on the page and the remote arm must not overwrite that last slot.
+    expect(keys(merged)[4]).toBe(".fusion/memory/MEMORY.md:617");
+    expect(merged.filter((r) => r.path.startsWith("stash://"))).toHaveLength(4);
+  });
+
+  it("a remote row that already survived is left alone — the reservation is not a re-ranking", () => {
+    const remote = [hit("stash://session/ses-1", 1, 5.5), hit("stash://session/ses-2", 1, 0.2)];
+    const file = [hit(".fusion/memory/MEMORY.md", 3, 4.0)];
+    const merged = mergeMemoryFileLayerHits(remote, file, 3);
+    expect(keys(merged)).toEqual(["stash://session/ses-1:1", ".fusion/memory/MEMORY.md:3", "stash://session/ses-2:1"]);
+  });
 });
 
 /*

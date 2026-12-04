@@ -145,6 +145,13 @@ has never fired here for capability reasons, and the reason semantic recall is n
 is not a refusal: it is the scope filter discarding most of each page (19-30 of 19-30 matches) plus the
 five-slot merge into which the durable-file lane scores higher.
 
+Fixed 2026-12-04 (RUFU-1337), at the merge and not at the endpoint: `mergeMemoryFileLayerHits` now reserves one
+slot for the remote lane (`packages/core/src/memory/project-memory.ts`), mirroring the reservation the durable-file
+lane already had, so a read where Stash returned a usable project-owned row delivers one. The two reservations are
+mutually exclusive by construction and `limit: 1` reserves nothing in either direction. The scope filter is
+untouched — most matches belong to other projects and stay discarded by design — so this changes which rows
+survive the page, never how many the endpoint returns.
+
 ## 4. Per-project isolation
 
 Memory events carry a **provenance discriminator** derived from the project root (e.g.
@@ -308,10 +315,11 @@ diacritic keyword matching is the Stash-side deferred follow-up listed below.
    since RUFU-126 (`memory-backend.ts:2095`). **Its effect is measured as of 2026-12-04**
    ([`docs/research/stash-vector-search-evaluation.md`](research/stash-vector-search-evaluation.md)): live
    endpoint, `200` on every authenticated request, and almost never a delivered row — because the scope
-   filter keeps most matches and the `limit: 5` merge keeps the durable-file rows. What is still deferred is
-   making a usable semantic row survive to the operator, and corpus embedding coverage (needs `psql` to
+   filter keeps most matches and the `limit: 5` merge keeps the durable-file rows. **The delivery half landed
+   the same day (RUFU-1337)**: the merge reserves one slot for the remote lane, so a usable row survives the page.
+   What remains deferred is corpus embedding coverage (needs `psql` to
    `stash-postgres`, or an in-process `getStashReadOutcome(baseUrl, "semantic-search")` sample from a lane
-   holding `fn_secret_get`).
+   holding `fn_secret_get`), and any change to how many matches the project scope filter admits.
 4. Stash-side raw-query passthrough / unaccent-aware keyword matching (`search_events`
    normalized-query-off or `unaccent`/`pg_trgm` matching) — the durable fix for diacritic
    keyword matching that RUFU-173 cannot deliver from this repo: the keyword normalizer strips
