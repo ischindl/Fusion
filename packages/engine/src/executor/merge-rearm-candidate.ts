@@ -33,7 +33,7 @@ import {
 } from "@fusion/core";
 import { FILE_SCOPE_HOLD_REASON_PREFIX } from "../workflows/stranded-continuation-reclaim.js";
 /* FNXC:WorkItemClaimLease 2026-11-26-09:31 (RUFU-1222): a `running` row defends itself only through a renewed lease. */
-import { classifyWorkItemClaimLiveness } from "../workflows/claim-liveness.js";
+import { WORK_ITEM_CLAIM_STALE_OCCUPANCY_CODE, classifyWorkItemClaimLiveness } from "../workflows/claim-liveness.js";
 
 /**
  * The node classes that are NOT this seam's because another named owner already re-drives them. A
@@ -107,7 +107,7 @@ export type CandidateReason =
   which verifies it against reality and answers with one of three verdicts. Collapsing the two would make
   the standing wedge indistinguishable from ordinary in-flight work — which is the defect.
   */
-  | "stale-claim"
+  | typeof WORK_ITEM_CLAIM_STALE_OCCUPANCY_CODE
   /** No `failed` row exists at all — there is nothing here to re-enter. */
   | "no-failed-merge-item"
   /** The newest failed row sits on a gate or the step frontier; another seam owns it. */
@@ -178,7 +178,7 @@ function activeHoldReason(active: readonly WorkflowWorkItem[], nowMs?: number): 
   const running = active.filter((row) => row.state === "running");
   if (running.length > 0) {
     return running.every((row) => classifyWorkItemClaimLiveness(row, { now: nowMs }) !== "live")
-      ? "stale-claim"
+      ? WORK_ITEM_CLAIM_STALE_OCCUPANCY_CODE
       : "live-session";
   }
   const reasons = active.map((row) => (row.blockedReason ?? "").trim()).filter(Boolean);

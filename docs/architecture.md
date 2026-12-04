@@ -4614,6 +4614,30 @@ Six rules keep the answer honest:
 because a defended claim is waited out while a lapsed claim has an owner elsewhere. Collapsing the two is
 what made the standing wedge indistinguishable from ordinary in-flight work.
 
+### The lapsed-claim ownership invariant (RUFU-1344)
+
+**One lane discharges a lapsed claim: `reconcile-expired-work-item-claims`.** `merge-rearm` refuses such a card
+and names that lane as the remedy; it must never retire the claim itself, because retirement requires verifying
+the claim against reality (the leg on disk, the branch's delivery status, the recorded gate verdict), and a lane
+whose whole job is to re-enter a node has no business deciding that reality. Both names in that sentence are now
+one exported literal each — `WORK_ITEM_CLAIM_STALE_OCCUPANCY_CODE` and `EXPIRED_CLAIM_SWEEP_NAME`, declared in
+`packages/engine/src/workflows/claim-liveness.ts`, the leaf both lanes already import. Two copies of a refusal
+code, or two spellings of an owner's name, is how a hand-off becomes unreadable and the card between the two
+lanes ends up ownerless by omission.
+
+The second half of the invariant is what makes the first half observable: **the owning lane must provably
+finish.** Its wall bound is now priced per candidate and consulted before the FIRST candidate, and the clock it
+measures against starts at the caller's pass start rather than after the sweep's own setup — because
+`getSettings()` and `resolveIntegrationBranch()` sit on the same three-connection pool the merge and planning
+lanes contend for (RUFU-453 measured 1 993 ms of pure slot-wait for one idle INSERT). Measured read-only before
+this change: 49 hand-backs of `reconcile-expired-work-item-claims` on the batch's 90 s fuse in six hours, on a
+board whose entire lapsed population was 4 claims. A named owner that cannot finish its pass is not an owner.
+
+A candidate whose own proof does not settle inside `EXPIRED_CLAIM_CANDIDATE_BOUND_MS` is abandoned for that pass
+and NOTHING is written for it — no retire, no park, and never a
+`WORK_ITEM_CLAIM_PROOF_UNAVAILABLE` fence. That fence means "git could not be asked", and here git was asked and
+answered too slowly for our budget; authoring it against the card would hand a human a defect they cannot repair.
+
 Documented in [docs/run-audit.md](run-audit.md) → The claim nobody was renewing.
 
 ## PostgreSQL test-naming invariant (RUFU-869)

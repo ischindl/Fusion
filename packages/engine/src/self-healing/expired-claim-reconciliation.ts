@@ -78,6 +78,7 @@ import {
   type WorkflowWorkItem,
 } from "@fusion/core";
 import {
+  EXPIRED_CLAIM_SWEEP_NAME,
   WORK_ITEM_CLAIM_LAPSE_GRACE_MS,
   WORK_ITEM_CLAIM_UNATTRIBUTED_FLOOR_MS,
   classifyWorkItemClaimLiveness,
@@ -90,8 +91,13 @@ import { deliverMailboxMessageOnce } from "../notification/mailbox-delivery.js";
 import { emitBoundedRunAudit } from "../util/emit-bounded-run-audit.js";
 import { generateSyntheticRunId } from "../util/run-audit.js";
 
-/** The sweep name, shared by its registration, its synthetic run id, and its notices. */
-export const EXPIRED_CLAIM_SWEEP_NAME = "reconcile-expired-work-item-claims";
+/*
+FNXC:StaleClaimOwnership 2026-12-04-17:14 (RUFU-1344): the name now lives in the leaf both lanes import
+(`workflows/claim-liveness.ts`) and is re-exported here so every existing importer keeps resolving it. The merge
+re-arm lane states this SAME literal when it names the lane it hands the card to; two copies of an owner's name
+is how a hand-off becomes unreadable, and an unreadable hand-off is an ownerless card.
+*/
+export { EXPIRED_CLAIM_SWEEP_NAME };
 
 /** The park's canonical code. Exported because the matcher that reads the fence back and the writer
  * that authors it must consume ONE literal (AGENTS.md' refusal-ownership rule). */
@@ -114,6 +120,25 @@ bound that aborts the step from outside. Equal values make the internal bound de
 of the 90 s for the batch's own bookkeeping and for the next step's turn.
 */
 export const EXPIRED_CLAIM_SCAN_WALL_BOUND_MS = 60_000;
+
+/*
+FNXC:StaleClaimOwnership 2026-12-04-17:14 (RUFU-1344): one candidate's proof is the unit that must be bounded.
+
+The scan bound alone could not save the pass, because the expensive half of a candidate is a chain: `inspectLaneLegLocal`
+(up to three git reads at `LANE_LEG_GIT_TIMEOUT_MS`) and then the delivery probe. Measured on this board, a single
+leg probe on an unmaterialised workspace lane was the slowest thing in the sweep, and 49 hand-backs of
+`reconcile-expired-work-item-claims` on the batch's 90 s fuse in six hours is what a missing per-candidate bound
+looks like from the outside. 15 s is under three such git timeouts, so the bound is what the pass can actually
+promise, not what it hopes.
+
+The bound EXPIRES the candidate; it does not fence it. `WORK_ITEM_CLAIM_PROOF_UNAVAILABLE` means "git could not
+be asked", and a card whose only defect is that our pass ran out of room must not wear that fence — the card
+cannot repair our budget.
+*/
+export const EXPIRED_CLAIM_CANDIDATE_BOUND_MS = 15_000;
+
+/** How many claim ids one pass report names. Bounded so a report line cannot grow with the backlog. */
+export const EXPIRED_CLAIM_EXAMINED_IDS_REPORT_CAP = 10;
 
 /*
 FNXC:WorkItemClaimProofBudget 2026-11-30-23:38 (RUFU-1256):
@@ -172,6 +197,15 @@ export const CLAIM_RESOLUTION_OUTCOMES = [
   // RUFU-691: retired because its card is deleted/absent. Counts as `resolved`; writes no History line, because
   // a soft-deleted row refuses the write and a vanished row has no card to read it.
   "retired-tombstone",
+  /*
+  FNXC:StaleClaimOwnership 2026-12-04-17:14 (RUFU-1344): the candidate was entered, its card and claim were
+  read, and its PROOF was abandoned because it did not settle inside `EXPIRED_CLAIM_CANDIDATE_BOUND_MS`. It is
+  not `parked` and not a proof-unavailable fence: those say git could not be asked, and here git WAS asked and
+  answered too slowly for THIS pass. Naming it separately is what keeps our own budget from being recorded as an
+  evidence failure — a fence authored against a card whose only defect is a slow probe is a false claim on the
+  card, and the card cannot repair it.
+  */
+  "candidate-unpaid",
 ] as const;
 
 export type ClaimResolutionOutcome = (typeof CLAIM_RESOLUTION_OUTCOMES)[number];
@@ -294,6 +328,21 @@ export interface ReconcileExpiredClaimsDeps {
   scanOffset?: number;
   /** Wall bound for one pass's candidate loop; production reads `EXPIRED_CLAIM_SCAN_WALL_BOUND_MS`. */
   scanWallBoundMs?: number;
+  /*
+  FNXC:StaleClaimOwnership 2026-12-04-17:14 (RUFU-1344): the caller's pass start, captured BEFORE its own
+  pre-scan reads. Without it the sweep's clock starts after `getSettings()` and `resolveIntegrationBranch()`
+  have already run, so the budget reads a shorter elapsed time than the batch experienced — and the batch
+  killed the pass for work the sweep was never told to price. Production passes this; absent, the sweep keeps
+  its own start (tests, and any caller with no pre-scan work).
+  */
+  passStartedAtMs?: number;
+  /** Wall bound for ONE candidate's proof; production reads `EXPIRED_CLAIM_CANDIDATE_BOUND_MS`. */
+  candidateBoundMs?: number;
+  /*
+  Race one candidate's proof against the candidate bound. Injectable so the test asserts the refusal without a
+  timer: production resolves `settled: false` when the bound expires first, and a test resolves it directly.
+  */
+  raceCandidateProof?: <T>(proof: Promise<T>) => Promise<{ settled: true; value: T } | { settled: false }>;
   log?: { info?: (line: string) => void; warn?: (line: string) => void };
 }
 
@@ -309,6 +358,12 @@ export interface ExpiredClaimSweepResult {
    */
   deferred: number;
   outcomes: ClaimResolutionOutcome[];
+  /**
+  Claim ids this pass ENTERED, capped at `EXPIRED_CLAIM_EXAMINED_IDS_REPORT_CAP`. The operator's question on a
+  pass that reports `deferred` is "did the head of the queue move at all", and an id list answers it while a
+  count alone cannot.
+  */
+  examinedClaimIds?: string[];
   /** Candidate offset the next pass should start from (rotates only by what THIS pass examined). */
   nextScanOffset?: number;
   /** True when the pass stopped on its own wall bound rather than on an empty window. */
@@ -428,19 +483,34 @@ export async function reconcileExpiredWorkItemClaims(
   const probe = deps.probeUnmerged ?? createUnmergedCommitProbe(deps.rootDir, deps.baseBranch ?? "main");
   const inspectLeg = deps.inspectLeg ?? inspectLaneLegLocal;
 
-  const scanStartedAtMs = nowMs;
+  const scanStartedAtMs = deps.passStartedAtMs ?? nowMs;
   const scanBoundMs = deps.scanWallBoundMs ?? EXPIRED_CLAIM_SCAN_WALL_BOUND_MS;
+  const candidateBoundMs = deps.candidateBoundMs ?? EXPIRED_CLAIM_CANDIDATE_BOUND_MS;
+  const examinedClaimIds: string[] = [];
+  /*
+  A candidate's WORST case is what the next-candidate check prices, not its average. An average-priced gate
+  admits a candidate that then overruns and the batch fuse kills the pass — the exact failure this card removes
+  — while a worst-case gate costs the pass at most one unused window per pass and provably returns inside the
+  fuse.
+  */
   for (const claim of window) {
     /*
     Checked before the expensive half of a candidate, never after it: stopping mid-evidence would pay the git
-    probe and write nothing. The budget already counted this candidate as deferred, so stopping here drops no
-    work — the next pass meets it at the head of the rotated window.
+    probe and write nothing.
+
+    FNXC:StaleClaimOwnership 2026-12-04-17:14 (RUFU-1344): the `processed > 0` exemption is GONE. It made the
+    FIRST candidate of every pass unbounded, so a pass whose pre-scan reads had already spent the bound still
+    entered a 3-git-read leg probe plus a delivery scan, and the batch then killed a pass whose cost had already
+    been incurred. The first candidate is where the overrun actually happened, so it is the one that most needs
+    the gate.
     */
-    if (processed > 0 && (deps.now?.() ?? Date.now()) - scanStartedAtMs >= scanBoundMs) {
+    const spentMs = (deps.now?.() ?? Date.now()) - scanStartedAtMs;
+    if (spentMs + candidateBoundMs > scanBoundMs) {
       stoppedAtScanBound = true;
       break;
     }
     processed += 1;
+    if (examinedClaimIds.length < EXPIRED_CLAIM_EXAMINED_IDS_REPORT_CAP) examinedClaimIds.push(claim.id);
     const task = await deps.store.getTask(claim.taskId).catch(() => null);
     /*
     FNXC:WorkItemClaimProofBudget 2026-12-03-01:01 (RUFU-691):
@@ -548,7 +618,23 @@ export async function reconcileExpiredWorkItemClaims(
       continue;
     }
 
-    const evidence = await gatherClaimEvidence({ task, claim, inspectLeg, probe });
+    const evidence = await (deps.raceCandidateProof ?? raceWithinCandidateBound(candidateBoundMs))(
+      gatherClaimEvidence({ task, claim, inspectLeg, probe }),
+    ).then((raced) => {
+      if (raced.settled) return raced.value;
+      /*
+      The abandoned proof is caught, not awaited. Its later rejection would otherwise land as an unhandled
+      rejection long after this pass reported the candidate — a slow probe that eventually throws must not
+      become a crash in a pass that already moved on.
+      */
+      outcomes.push("candidate-unpaid");
+      deps.log?.warn?.(
+        `${EXPIRED_CLAIM_SWEEP_NAME}: ${task.id} claim ${claim.id} proof did not settle within `
+        + `${candidateBoundMs}ms — left for the next pass, nothing written.`,
+      );
+      return null;
+    });
+    if (evidence === null) continue;
     const verdict = decideClaimVerdict(evidence);
 
     if (verdict.action === "park") {
@@ -634,13 +720,27 @@ export async function reconcileExpiredWorkItemClaims(
   const tombstoned = outcomes.filter((o) => o === "retired-tombstone").length;
   // Candidates the window never reached — budget, or the pass stopping on its own scan bound.
   const deferred = Math.max(0, claims.length - processed);
-  if (resolved > 0 || parked > 0) {
+  /*
+  FNXC:StaleClaimOwnership 2026-12-04-17:14 (RUFU-1344): the drain is monotone. A pass that stopped on its own
+  bound advances the rotation past the WINDOW it could not pay for, not merely past what it examined. Advancing
+  only by `processed` left the same slow candidate at the head of every subsequent window — a permanent dam —
+  which is how a 29-card backlog produced `deferred` forever for cards ranked behind it. The skipped candidates
+  return after one wrap; the dammed ones never did.
+  */
+  const drainAdvance = stoppedAtScanBound ? window.length : processed;
+  const nextScanOffset = claims.length > 0 ? (rotation + drainAdvance) % claims.length : 0;
+  const unpaid = outcomes.filter((o) => o === "candidate-unpaid").length;
+  if (resolved > 0 || parked > 0 || stoppedAtScanBound || unpaid > 0) {
     deps.log?.info?.(
       `${EXPIRED_CLAIM_SWEEP_NAME}: ${claims.length} candidate(s), ${resolved} retired with proof`
       + ` (${tombstoned} of them for an absent card), ${parked} parked for an operator, `
+      + `${unpaid} abandoned past the ${candidateBoundMs}ms per-candidate bound, `
       + `${deferred} deferred past the per-pass proof budget`
-      + (stoppedAtScanBound ? ` (the pass stopped on its own ${scanBoundMs}ms scan bound, not on the budget)` : "")
-      + `, scan-offset=${rotation}->${claims.length > 0 ? (rotation + processed) % claims.length : 0}`,
+      + (stoppedAtScanBound
+        ? ` (the pass stopped on its own ${scanBoundMs}ms scan bound, priced from the pass start it was given`
+          + ` — ${examinedClaimIds.length} entered: ${examinedClaimIds.join(", ")})`
+        : "")
+      + `, scan-offset=${rotation}->${nextScanOffset}`,
     );
   }
   return {
@@ -649,8 +749,34 @@ export async function reconcileExpiredWorkItemClaims(
     parked,
     deferred,
     outcomes,
-    nextScanOffset: claims.length > 0 ? (rotation + processed) % claims.length : 0,
+    examinedClaimIds,
+    nextScanOffset,
     ...(stoppedAtScanBound ? { stoppedAtScanBound: true } : {}),
+  };
+}
+
+/*
+FNXC:StaleClaimOwnership 2026-12-04-17:14 (RUFU-1344): production's race, kept as a small standalone helper so
+the sweep's loop reads as a decision and the test injects its own verdict instead of a timer. `unref()` so a
+bound timer can never hold the process open, and the cleared handle so a settled proof leaves nothing behind.
+*/
+function raceWithinCandidateBound(
+  boundMs: number,
+): <T>(proof: Promise<T>) => Promise<{ settled: true; value: T } | { settled: false }> {
+  return async <T>(proof: Promise<T>) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const guarded = proof.catch(() => undefined as T | undefined);
+    try {
+      return await Promise.race([
+        guarded.then((value) => ({ settled: true as const, value: value as T })),
+        new Promise<{ settled: false }>((resolve) => {
+          timer = setTimeout(() => resolve({ settled: false }), boundMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   };
 }
 

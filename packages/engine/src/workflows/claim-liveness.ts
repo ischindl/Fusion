@@ -57,6 +57,21 @@ export const WORK_ITEM_CLAIM_LAPSE_GRACE_MS = 5 * 60_000;
  * written before this build ever existed is read as abandoned by the clock alone. */
 export const WORK_ITEM_CLAIM_UNATTRIBUTED_FLOOR_MS = 90 * 60_000;
 
+/*
+FNXC:StaleClaimOwnership 2026-12-04-17:14 (RUFU-1344): one literal per named refusal, declared in the leaf
+both lanes already import.
+
+`stale-claim` is a refusal with two readers and one writer. The merge re-arm classifier authors it, and
+`reconcile-expired-work-item-claims` is the lane named as its remedy. While each side carried its own copy of
+the string, the two could disagree without any check noticing — and a parked card whose refusal the owning
+lane cannot read back has no owner at all (AGENTS.md: "A Refusal Class Must Have an Owner, and the Doc Must
+Match the Code"). The owner's NAME lives here for the same reason: the merge lane states who it is handing
+the card to, and that sentence must be the same literal the owner declares for itself, not a paraphrase.
+*/
+export const WORK_ITEM_CLAIM_STALE_OCCUPANCY_CODE = "stale-claim";
+export const EXPIRED_CLAIM_SWEEP_NAME = "reconcile-expired-work-item-claims";
+
+
 export type WorkItemClaimLiveness = "live" | "lapsed" | "unattributed";
 
 /** The minimum the classifier reads. Kept structural so a caller can pass a full `WorkflowWorkItem`, a

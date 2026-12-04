@@ -28,6 +28,7 @@
  * verdict refuses.
  */
 import type { Task, TaskDetail, TaskStore } from "@fusion/core";
+import { WORK_ITEM_CLAIM_STALE_OCCUPANCY_CODE } from "../workflows/claim-liveness.js";
 import {
   isPlanReviewSatisfied,
   MERGE_REARM_EPISODE_METADATA_KEY,
@@ -160,7 +161,7 @@ export type MergeRarmVerdict =
   the leg on disk, the branch's delivery status, and the recorded gate verdict, then retires it. Once
   retired the row is `failed` and reaches THIS seam as an ordinary candidate.
   */
-  | "stale-claim"
+  | typeof WORK_ITEM_CLAIM_STALE_OCCUPANCY_CODE
   | "no-failed-merge-item"
   | "failure-belongs-to-gate"
   | "gate-not-approved"
@@ -310,7 +311,7 @@ export function classifyInertMergeReentry(input: {
       "not-review-lane": `the card rests in '${task.column}', which its own workflow does not resolve as a review lane`,
       "active-work-exists": "an active continuation already owns this card",
       "live-session": "a claim whose lease is still being renewed, or a live session, owns the card",
-      "stale-claim": "a `running` row whose lease expired without renewal still asserts the card; `reconcile-expired-work-item-claims` verifies it against reality and answers it",
+      [WORK_ITEM_CLAIM_STALE_OCCUPANCY_CODE]: "a `running` row whose lease expired without renewal still asserts the card; `reconcile-expired-work-item-claims` verifies it against reality and answers it",
       "no-failed-merge-item": "no failed work item exists at any node",
       "failure-belongs-to-gate": "the newest failed row belongs to a review gate or the step frontier, which has its own owner",
       "human-merge-hold": "a held row waits on an operator merge decision (`releaseHumanMergeApprovalHolds` owns it)",

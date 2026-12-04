@@ -3470,6 +3470,19 @@ added the fourth; the first three are RUFU-1222's):
   and a vanished card has no reader — so this audit row is the entire trace, and `proof: card-absent` names
   why no History exists.
 
+### What a budget refusal does NOT write (RUFU-1344)
+
+The pass has two ways to stop early and they are deliberately not the same fact. Running out of the per-candidate
+bound (`EXPIRED_CLAIM_CANDIDATE_BOUND_MS`) abandons that candidate's proof and writes nothing at all: no audit
+row, no History line, no fence, no `sourceMetadata`. The pass reports it in its log line as `N abandoned past the
+<candMs>ms per-candidate bound` and, when it stopped on its scan bound, names up to
+`EXPIRED_CLAIM_EXAMINED_IDS_REPORT_CAP` claim ids it actually entered — which is what distinguishes "slow" from
+"never reached" for an operator reading the daemon log. So `candidate-unpaid` is a member of the pass's internal
+`outcomes` list and is NOT a member of this event's `outcome` metadata vocabulary, and a query for
+`task:work-item-claim-reconciled` rows will never show it. That asymmetry is the point: our budget is a property
+of the pass, not a disposition of the claim, and inventing a per-claim row for it would make a slow probe look
+like a verdict about the card.
+
 One row per resolution: `task:work-item-claim-reconciled`. Metadata is ids/counts/fixed enums only —
 `{ taskId, workItemId, nodeId, leaseOutcome, leaseStalenessMs, proof, outcome, source }`. `proof` comes from
 the closed set `delivery-contained | gate-verdict-recorded | lane-leg-clean | unmerged-branch-work |

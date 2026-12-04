@@ -35,7 +35,10 @@ import type { Task, WorkflowWorkItem } from "@fusion/core";
 import { WEDGE_RENOTIFY_COOLDOWN_MS } from "@fusion/core";
 import {
   WORK_ITEM_CLAIM_PROOF_UNAVAILABLE,
+  EXPIRED_CLAIM_CANDIDATE_BOUND_MS,
+  EXPIRED_CLAIM_EXAMINED_IDS_REPORT_CAP,
   EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS,
+  EXPIRED_CLAIM_SCAN_WALL_BOUND_MS,
   decideClaimVerdict,
   reconcileExpiredWorkItemClaims,
   type ClaimEvidence,
@@ -167,8 +170,15 @@ interface SweepArgs {
   nowMs?: number;
   /** Rotation cursor from the previous pass's `nextScanOffset`; omit for the head. */
   scanOffset?: number;
-  /** Internal scan bound; 0 makes the pass stop after its first candidate deterministically. */
+  /** Internal scan bound; 0 makes the pass refuse EVERY candidate, including the first. */
   scanWallBoundMs?: number;
+  /**
+   * The caller's pass start, for the case where the wrapper's own pre-scan reads already consumed the budget.
+   * Omit to let the sweep stamp its own start.
+   */
+  passStartedAtMs?: number;
+  /** Inject an unsatisfiable candidate race: the proof is treated as never settling inside its bound. */
+  proofNeverSettles?: boolean;
   /** Signature memo for the `already-parked` window; pass the SAME Map across passes to test the window. */
   memo?: Map<string, number>;
 }
@@ -186,6 +196,10 @@ async function runSweep(args: SweepArgs): Promise<ExpiredClaimSweepResult> {
     now: () => args.nowMs ?? NOW,
     scanOffset: args.scanOffset,
     scanWallBoundMs: args.scanWallBoundMs,
+    passStartedAtMs: args.passStartedAtMs,
+    ...(args.proofNeverSettles
+      ? { raceCandidateProof: async () => ({ settled: false as const }) }
+      : {}),
     alreadyParkedMemo: args.memo,
     inspectLeg: async () => {
       f.legs.push("leg");
@@ -391,17 +405,89 @@ describe("per-pass proof budget and the zero-cost standing fence (RUFU-1256)", (
     expect(passTwo.deferred).toBe(25 - EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS);
   });
 
-  it("stops its candidate loop on its own scan bound and counts what it left behind", async () => {
+  /*
+  FNXC:StaleClaimOwnership 2026-12-04-17:14 (RUFU-1344): this case used to assert the OPPOSITE — bound 0 meant
+  "one candidate still gets done", because the wall check was exempt for the first candidate. That exemption is
+  the defect: the first candidate is where the pass overruns (leg probe + delivery scan), and the batch fuse then
+  killed a sweep that had already been paid for — 49 hand-backs of `reconcile-expired-work-item-claims` on the
+  largest project in six hours. A bound that cannot pay for one candidate is a REFUSAL, not a partial pass: the
+  pass now enters nothing, says so, and drains its rotation past the unpayable window so the same slow head does
+  not dam the backlog every pass forever.
+  */
+  it("refuses to enter a candidate it cannot pay for — the first one included", async () => {
     const f = fakeStore({ claims: backlog(25) });
-    // Bound 0 with a fixed clock: the check runs before each candidate after the first, so exactly one is done.
-    const result = await runSweep({ store: f, unmerged: 0, scanWallBoundMs: 0 });
+    const result = await runSweep({
+      store: f,
+      unmerged: 0,
+      // One millisecond short of what a single candidate could cost: nothing is affordable.
+      scanWallBoundMs: EXPIRED_CLAIM_CANDIDATE_BOUND_MS - 1,
+    });
 
     expect(result.stoppedAtScanBound).toBe(true);
-    expect(f.calls.retired).toHaveLength(1);
-    // The rest is named as deferred, never silently dropped: the next pass meets it at the window head.
-    expect(result.deferred).toBe(24);
-    expect(result.nextScanOffset).toBe(1);
+    expect(f.calls.retired).toHaveLength(0);
+    // Nothing was touched at all: neither the leg probe nor the delivery probe.
+    expect(f.legs).toHaveLength(0);
+    expect(f.probes).toHaveLength(0);
+    // All 25 remain named, and the window they sit in is drained so the next pass starts behind them.
+    expect(result.deferred).toBe(25);
+    expect(result.examinedClaimIds ?? []).toHaveLength(0);
+    expect(result.nextScanOffset).toBe(EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS);
   });
+
+  /*
+  FNXC:StaleClaimOwnership 2026-12-04-17:14 (RUFU-1344): the budget must be measured from the pass the BATCH
+  started, not from the moment the sweep finished its own setup. `getSettings()` and `resolveIntegrationBranch()`
+  sit on the same three-connection pool the merge and planning lanes contend for (RUFU-453 measured 1 993 ms of
+  pure slot-wait for one idle INSERT), so they were consuming the fuse while the sweep's clock read near zero.
+  */
+  it("counts the caller's pre-scan reads against the budget instead of treating them as free", async () => {
+    const f = fakeStore({ claims: backlog(3) });
+    const result = await runSweep({
+      store: f,
+      unmerged: 0,
+      passStartedAtMs: NOW - EXPIRED_CLAIM_SCAN_WALL_BOUND_MS,
+    });
+
+    expect(result.stoppedAtScanBound).toBe(true);
+    expect(f.calls.retired).toHaveLength(0);
+    expect(f.legs).toHaveLength(0);
+    expect(f.probes).toHaveLength(0);
+  });
+
+  /*
+  FNXC:StaleClaimOwnership 2026-12-04-17:14 (RUFU-1344): a candidate is bounded on its OWN, and running out of
+  our room is not the card's defect. The abandoned proof writes nothing — no retire, no park, and above all no
+  `WORK_ITEM_CLAIM_PROOF_UNAVAILABLE` fence, whose meaning is "git could not be asked". Here git was asked; it
+  answered too slowly for this pass, and fencing a card for our budget would ask a human to repair a probe they
+  cannot see.
+  */
+  it("abandons a candidate whose proof does not settle inside its own bound, writing nothing", async () => {
+    const f = fakeStore({ claims: backlog(2) });
+    const result = await runSweep({ store: f, unmerged: 0, proofNeverSettles: true });
+
+    expect(result.outcomes.filter((o) => o === "candidate-unpaid")).toHaveLength(2);
+    expect(result.parked).toBe(0);
+    expect(result.resolved).toBe(0);
+    expect(f.calls.retired).toHaveLength(0);
+    expect(f.calls.updated).toHaveLength(0);
+    // It was entered, so the report names it: that is what distinguishes "slow" from "never reached".
+    expect(result.examinedClaimIds ?? []).toHaveLength(2);
+  });
+
+  it("names the candidates it entered, capped, so a report cannot grow with the backlog", async () => {
+    const f = fakeStore({ claims: backlog(25) });
+    const result = await runSweep({ store: f, unmerged: 0 });
+
+    expect(result.examinedClaimIds ?? []).toHaveLength(EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS);
+    expect(EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS).toBeLessThanOrEqual(EXPIRED_CLAIM_EXAMINED_IDS_REPORT_CAP);
+  });
+
+  /*
+  The case this heading used to hold ("stops its candidate loop on its own scan bound…", asserting that bound 0
+  still retired ONE candidate) is deleted rather than rewritten: its subject — the `processed > 0` exemption —
+  no longer exists, and the stronger replacement above ("refuses to enter a candidate it cannot pay for — the
+  first one included") asserts the new invariant including that nothing expensive is touched.
+  */
 
   it("examines at most the proof budget per pass and reports the remainder as deferred", async () => {
     const f = fakeStore({ claims: backlog(25) });

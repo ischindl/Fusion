@@ -13667,12 +13667,21 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   async reconcileExpiredWorkItemClaimsForMaintenance(): Promise<ExpiredClaimSweepResult> {
     const none: ExpiredClaimSweepResult = { candidates: 0, resolved: 0, parked: 0, deferred: 0, outcomes: [] };
     try {
+      /*
+      FNXC:StaleClaimOwnership 2026-12-04-17:14 (RUFU-1344): the clock starts HERE, before the wrapper's own
+      reads. `getSettings()` and `resolveIntegrationBranch()` sit on the same pooled connection the merge and
+      planning lanes contend for, so they were consuming the batch's 90 s fuse while the sweep measured its own
+      elapsed time from after them — every budget decision the sweep then made was taken against a clock that
+      had already been quietly spent, and the batch killed passes that had internally used only seconds.
+      */
+      const passStartedAtMs = Date.now();
       const settings = await this.store.getSettings();
       const base = await resolveIntegrationBranch(this.options.rootDir, settings).catch(() => "main");
       const swept = await reconcileExpiredWorkItemClaims({
         store: this.store,
         rootDir: this.options.rootDir,
         baseBranch: base,
+        passStartedAtMs,
         /*
         FNXC:ExpiredClaimScanRotation 2026-12-04-03:35 (RUFU-1298): the cursor is held HERE, not in the sweep,
         because the sweep is a pure function over injected deps and the rotation position is per-process state
