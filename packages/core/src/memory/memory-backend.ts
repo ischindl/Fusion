@@ -2102,7 +2102,14 @@ export function resolveMemoryBackend(settings?: MemorySettings): MemoryBackend {
       */
       const scopeRaw = settings?.["stashScopeUserId"];
       const scopeUserId = typeof scopeRaw === "string" && scopeRaw.trim().length > 0 ? scopeRaw.trim() : undefined;
-      return new StashMemoryBackend({ baseUrl, apiKey, vectorSearch, scopeUserId });
+      /*
+      FNXC:StashDualReadLane 2026-12-04-16:18 (RUFU-1348):
+      Resolved on the same seam that resolves the scope, for the same reason RUFU-1154 resolved the scope
+      here: this is the one place a per-project Stash backend is materialized, and a lane honored on one
+      path and not another would split a project's reads across two stores.
+      */
+      const legacyPersonalLane = settings?.["stashLegacyPersonalReadLane"] !== false;
+      return new StashMemoryBackend({ baseUrl, apiKey, vectorSearch, scopeUserId, legacyPersonalLane });
     }
     return backend;
   }

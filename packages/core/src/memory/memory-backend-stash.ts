@@ -1379,6 +1379,26 @@ export function stashRelevanceScore(
  *   failure, parse error) — NEVER blocks a run.
  * - `capture()/endSession()`: same write path, best-effort and non-blocking.
  */
+/*
+FNXC:StashDualReadLane 2026-12-04-16:18 (RUFU-1348):
+The wall-clock ceiling for the scoped+legacy read pair, measured from the start of the scoped lane.
+The scoped lane may use at most half of it, so the pair cannot exceed one budget where the pre-scope
+shape had one request: per-request timeouts bound each ask individually, but nothing bounded the PAIR,
+and an unbounded pair is a doubled per-turn recall stall on a scoped deployment.
+*/
+export const STASH_DUAL_LANE_BUDGET_MS = 4_000;
+
+/**
+ * FNXC:StashDualReadLane 2026-12-04-16:18 (RUFU-1348):
+ * Identity of one read row across the two lanes. Provisioning can present the same event in both the
+ * scoped and the personal store, and a caller that sees it twice reads it as two memories. Whitespace
+ * is collapsed and the comparison is bounded so a long snippet cannot make the key the size of the row.
+ */
+export function stashDualLaneDedupeKey(row: MemorySearchResult): string {
+  const snippet = row.snippet.replace(/\s+/g, " ").trim().slice(0, 120);
+  return `${row.path}:${row.lineStart}:${snippet}`;
+}
+
 export class StashMemoryBackend implements MemoryBackend {
   readonly type = "stash";
   readonly name = "Stash (personal knowledge-base)";
@@ -1421,6 +1441,8 @@ export class StashMemoryBackend implements MemoryBackend {
    */
   private readonly now: () => number;
   private readonly client: StashHttpClient;
+  /** RUFU-1348: false retires the legacy personal read lane (see `dualLaneActive`). */
+  private readonly legacyPersonalLane: boolean;
 
   constructor(options?: {
     baseUrl?: string;
@@ -1436,11 +1458,18 @@ export class StashMemoryBackend implements MemoryBackend {
      * settings `stashScopeUserId`. Empty/absent keeps requests byte-identical to the pre-scope shape.
      */
     scopeUserId?: string;
+    /**
+     * RUFU-1348: the legacy personal-domain read lane. Defaults to enabled and is the ONLY way the
+     * pre-scope corpus stays reachable once a scope is configured; `false` retires the lane, which is
+     * the operator-owned discharge the card demands of a temporary measure.
+     */
+    legacyPersonalLane?: boolean;
   }) {
     this.baseUrl = (options?.baseUrl ?? DEFAULT_STASH_URL).replace(/\/+$/, "");
     this.apiKey = options?.apiKey ?? "";
     this.scopeConfigured = typeof options?.scopeUserId === "string" && options.scopeUserId.trim().length > 0;
     this.scopeSendable = stashScopeHeaderValue(options?.scopeUserId);
+    this.legacyPersonalLane = options?.legacyPersonalLane !== false;
     this.vectorSearch = options?.vectorSearch === true;
     this.now = options?.now ?? (() => Date.now());
     this.client =
@@ -1667,7 +1696,86 @@ export class StashMemoryBackend implements MemoryBackend {
   surface's own endpoint id down here makes the lane that ran also the lane that is recorded, once,
   with the code the transport actually produced.
   */
+  /*
+  FNXC:StashDualReadLane 2026-12-04-16:18 (RUFU-1348):
+  A project whose scope was switched on keeps its WHOLE pre-scope corpus in the personal domain: every
+  row there hangs on one owner uuid, and the scoped route cannot see it. Reading only the scoped lane
+  therefore answers "nothing was ever stored" for a corpus of millions of rows, which is the exact class
+  RUFU-1008 forbids. This seam asks both lanes and composes one answer, and it is placed here — on the
+  one read path `read()`, `search()`, per-turn recall and the UI surfaces share — rather than in each
+  caller, because a lane one surface forgets is a silent memory loss, not a visible bug.
+
+  Three rules the composition obeys:
+  - The scoped lane runs FIRST and a scope refusal is hard. On `refused-scope` (403, a membership
+    provisioning bug) or `rejected-request` (a scope value the server will not accept) nothing further is
+    asked: a header-less request issued *because the scoped request failed* is the fallback STAS-494
+    forbids, even though it happens to be the lane this card otherwise adds.
+  - The lanes are serial, not parallel, for the same reason: a parallel twin would send the personal
+    request before the refusal was known, and a discarded request to the personal domain after a 403 is
+    the same act wearing a different name. The cost is honest and bounded — 1 request becomes 2, and the
+    pair is capped by `STASH_DUAL_LANE_BUDGET_MS`.
+  - Scoped rows lead, legacy rows fill what is left, deduplicated by
+    {@link stashDualLaneDedupeKey}. The page never grows past the caller's limit, so adding a lane cannot
+    change how much memory reaches a prompt.
+
+  Each lane records its own read outcome (the twin reports `scopeIsolation: "discriminator"` because it
+  genuinely has no scope), so an operator can see which lane contributed. With no scope configured this
+  method is the single-lane path byte-for-byte and sends no second request.
+  */
   private async searchWithOutcome(
+    rootDir: string,
+    options: MemorySearchOptions,
+    endpointOverride?: StashReadEndpoint,
+  ): Promise<{ rows: MemorySearchResult[]; outcome: StashReadOutcomeCode; count: number }> {
+    const startedAt = this.now();
+    const scoped = await this.singleLaneSearch(rootDir, options, endpointOverride);
+    if (!this.dualLaneActive()) return scoped;
+    if (scoped.outcome === "refused-scope" || scoped.outcome === "rejected-request") return scoped;
+    if (this.now() - startedAt > STASH_DUAL_LANE_BUDGET_MS / 2) return scoped;
+    const legacy = await this.legacyLane().singleLaneSearch(rootDir, options, endpointOverride);
+    if (legacy.rows.length === 0) return scoped;
+    const limit = Math.max(1, Math.min(options.limit ?? 5, 20));
+    const seen = new Set(scoped.rows.map(stashDualLaneDedupeKey));
+    const rows = [...scoped.rows, ...legacy.rows.filter((row) => !seen.has(stashDualLaneDedupeKey(row)))].slice(
+      0,
+      limit,
+    );
+    return {
+      rows,
+      outcome: scoped.rows.length > 0 ? scoped.outcome : legacy.outcome,
+      count: rows.length,
+    };
+  }
+
+  /**
+   * FNXC:StashDualReadLane 2026-12-04-16:18 (RUFU-1348):
+   * The legacy lane is active only where a scope actually rides the request. With no scope there is one
+   * store and one lane; with an unsendable scope nothing is asked at all (RUFU-1154 refuses first).
+   */
+  private dualLaneActive(): boolean {
+    return this.legacyPersonalLane && this.scopeConfigured && this.scopeSendable !== undefined;
+  }
+
+  /**
+   * FNXC:StashDualReadLane 2026-12-04-16:18 (RUFU-1348):
+   * The same backend over the same transport with the scope header absent. It is constructed with no
+   * `scopeUserId`, so `dualLaneActive()` is false inside it and the twin cannot recurse.
+   */
+  private legacyLane(): StashMemoryBackend {
+    return new StashMemoryBackend({
+      baseUrl: this.baseUrl,
+      apiKey: this.apiKey,
+      now: this.now,
+      vectorSearch: this.vectorSearch,
+      httpClient: (path, method, payload) => this.client(path, method, payload, undefined),
+    });
+  }
+
+  /*
+  Renamed by RUFU-1348 from `searchWithOutcome`: the method that ran one lane now runs one lane inside
+  the two-lane reader above. Its own contract is unchanged in every other respect.
+  */
+  private async singleLaneSearch(
     rootDir: string,
     options: MemorySearchOptions,
     endpointOverride?: StashReadEndpoint,

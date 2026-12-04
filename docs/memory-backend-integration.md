@@ -251,6 +251,26 @@ first of N is N/N, last is 1/N). Every consumer then prints a sentence naming th
 `(score N)`, and the `fn_memory_search` tool stops re-sorting such a page by path so the order it describes
 is the order it rendered. A page with genuine distinct scores is untouched and unlabelled.
 
+### Two read lanes while the corpus predates the scope (RUFU-1348)
+
+Server-side tenancy costs the project its own history: Stash migrates nothing, so the day a scope is set,
+every answer that predates it moves out of the scoped view. Reading only the scoped lane would report that
+as an empty memory, which is the one confusion RUFU-1008 exists to make impossible. So a scoped read runs
+two lanes through the one seam every read surface shares (`fn_memory_search`, `fn_memory_get`, per-turn
+recall, UI recall): scoped first, then the personal domain, scoped rows leading, cross-lane duplicates
+collapsed, and the page never larger than the caller's `limit`.
+
+The lane's edges are the part worth reading twice. It does not exist when no scope is configured — the wire
+stays byte-identical and one request stays one request. It never carries a write. It cannot answer a scope
+refusal: on `refused-scope`, or on a scope value the server rejects, the personal lane is not even asked,
+because a header-less request issued *because* the scoped request failed is the fallback
+`scope-contract-for-integrators.md` forbids, not a recovery. And it is bounded in wall clock, not only in
+request count: the pair may not exceed `STASH_DUAL_LANE_BUDGET_MS`, with the scoped lane allowed half of it,
+because doubling recall latency on a scoped deployment would trade a memory gap for a per-turn stall.
+Setting `stashLegacyPersonalReadLane` to `false` retires the lane — the discharge is an operator's
+measurement that scoped rows now answer their own questions, and retiring it makes the pre-scope corpus
+invisible again on purpose.
+
 ## 5. Per-conversation memory focus (read-time ranking bias)
 
 Fusion implements **conversation focus** as an opt-in feature. Enable

@@ -23,6 +23,13 @@ import {
  *
  * No sockets: the header is asserted through `stashRequestHeaders`, and the plumbing through the
  * injectable `StashHttpClient`, whose fourth argument is the scope by contract.
+ *
+ * FNXC:StashDualReadLane 2026-12-04-16:18 (RUFU-1348) widened this file's headline claim, and the widening
+ * is stated rather than hidden: "every request carries the scope" was true while a scoped project had one
+ * read path. It is no longer true, because the pre-scope corpus lives in the personal domain and a scoped
+ * read alone answers "nothing was ever stored" about millions of stored rows. What stays absolute, and is
+ * what these tests now pin, is narrower and stronger: writes NEVER travel without the scope, the scoped
+ * lane is asked BEFORE any header-less request exists, and a header-less call is always a read.
  */
 
 const SCOPE = "8f2a1c6e-4f5b-4a3d-9d21-7b0c1e5f6a44";
@@ -82,13 +89,17 @@ describe("the sanctioned scope header is rendered once, byte-exact", () => {
   });
 });
 
-describe("every Stash request a project makes carries its scope", () => {
-  it("passes the scope on the read route", async () => {
+describe("a scoped project's writes always carry its scope, and its reads carry it first", () => {
+  it("passes the scope on the read route, and the only header-less call allowed is the legacy read lane", async () => {
     const { calls, http } = recorder();
     await backendUnder({ http, scopeUserId: SCOPE, baseUrl: "http://stash.read-1" })
       .search("/project", { query: "release checklist", limit: 5 });
     expect(calls.length).toBeGreaterThan(0);
-    expect(calls.every((call) => call.scope === SCOPE)).toBe(true);
+    // RUFU-1348: the scoped lane runs first. A header-less request issued BEFORE it would be the fallback
+    // STAS-494 forbids, so order is part of the assertion rather than an implementation detail.
+    expect(calls[0].scope).toBe(SCOPE);
+    const unscoped = calls.filter((call) => call.scope !== SCOPE);
+    expect(unscoped.every((call) => call.method === "GET")).toBe(true);
   });
 
   it("passes no scope when the setting is unset, byte-identical to the pre-scope seam", async () => {
@@ -99,7 +110,7 @@ describe("every Stash request a project makes carries its scope", () => {
     expect(calls.every((call) => call.scope === undefined)).toBe(true);
   });
 
-  it("carries the SAME scope on the write as on the read of one backend, which is the split-store pin", async () => {
+  it("carries the SAME scope on the write as on the scoped read of one backend, which is the split-store pin", async () => {
     const { calls, http } = recorder();
     const backend = backendUnder({ http, scopeUserId: SCOPE, baseUrl: "http://stash.split" });
     await backend.search("/project", { query: "release checklist", limit: 5 });
@@ -109,8 +120,12 @@ describe("every Stash request a project makes carries its scope", () => {
     const write = calls.find((call) => call.method === "POST");
     expect(read).toBeDefined();
     expect(write).toBeDefined();
-    // Not "both mostly scoped": a single unscoped call is the defect, so the assertion is over every call.
-    expect(calls.filter((call) => call.scope !== SCOPE)).toEqual([]);
+    // Not "both mostly scoped": a single unscoped WRITE is the defect, and RUFU-1348 did not touch it.
+    expect(calls.filter((call) => call.method === "POST" && call.scope !== SCOPE)).toEqual([]);
+    const reads = calls.filter((call) => call.method === "GET");
+    expect(reads[0].scope).toBe(SCOPE);
+    // At most one lane below the scoped one, and it is always a read of the personal domain (RUFU-1348).
+    expect(reads.slice(1).every((call) => call.scope === undefined)).toBe(true);
   });
 
   it("threads the scope through the standalone read and the single-session delete", async () => {

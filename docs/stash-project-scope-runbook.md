@@ -42,8 +42,18 @@ scope*; a personal push and a scoped read are different visibility domains —
 (`/home/schindler/git/stash/backend/tests/test_scope_integrator_contract.py:115`) is that rule as
 executable code. Everything this project's memory accumulated before the scope stays in your personal
 domain: still yours, still searchable by your personal key, **invisible to the project's new view**.
-There is no export/re-file tool on either side. Provision a scope where you want the boundary, accept
+There is no export or re-file tool on either side. Provision a scope where you want the boundary, accept
 that the history does not follow, and never treat `activate` as a recovery call (§ 3 step 1).
+
+**What Fusion does about that cost (RUFU-1348).** The Stash-side rule above is untouched — no migration
+exists and none is requested. On the read side, a scoped project now asks *both* visibility domains: the
+scoped request first, then the personal one, merged with scoped rows leading and deduplicated by row
+identity. What a scope refusal does **not** do is open the personal domain: a `403` (or a scope value the
+server rejects) stays terminal, because a header-less read issued *because* the scoped read failed is the
+fallback this contract forbids. Writes always carry the header, so nothing new lands in the personal
+domain. The lane is retired by setting `stashLegacyPersonalReadLane: false` once scoped rows answer your
+own questions — that is the discharge, and it is a measurement, not a migration: retiring the lane makes
+the pre-scope corpus genuinely invisible again.
 
 **`POST /me/developer/activate` is not idempotent.** Without `workspace_id` it *always* creates a new
 workspace (`scope-contract-for-integrators.md:54-56`). Running it twice because the first attempt seemed

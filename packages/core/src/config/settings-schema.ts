@@ -1131,6 +1131,13 @@ export const DEFAULT_PROJECT_SETTINGS = {
   */
   stashScopeUserId: "",
   /*
+  FNXC:StashDualReadLane 2026-12-04-16:18 (RUFU-1348):
+  Active by default: the second read lane is what the scope switch would otherwise silently cost the
+  operator, so a default that removed it would make the loss of the pre-scope corpus the only observable
+  behaviour. Only an explicit `false` retires the lane.
+  */
+  stashLegacyPersonalReadLane: true,
+  /*
   FNXC:StashSessionCapture 2026-08-19-04:37:
   (RUFU-122) Task-terminal transcript upload defaults. All are inert unless
   memoryBackendType === "stash". executorSessionCaptureEnabled gates ONLY the

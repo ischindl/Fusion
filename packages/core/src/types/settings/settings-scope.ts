@@ -2610,6 +2610,18 @@ export interface ProjectSettings {
   /** Stash workspace UUID sent as `X-Stash-Scope`; empty keeps the shared personal read domain. */
   stashScopeUserId?: string;
   /*
+  FNXC:StashDualReadLane 2026-12-04-16:18 (RUFU-1348):
+  Reading a scoped project through TWO lanes — scoped first, then the personal domain — is what keeps the
+  pre-scope corpus readable after `stashScopeUserId` is set, because STAS-494 section 4 says Stash will
+  not migrate history and none is offered. This key is that lane's discharge door, not its switch: the
+  lane is on whenever a scope is configured, and `false` retires it once the scoped corpus is the corpus.
+  It is deliberately an opt-out with no UI row: an operator who sets it to false has measured that scoped
+  rows answer their own questions, and a default-off door would leave the corpus loss as the only thing an
+  operator can observe.
+  */
+  /** Set to `false` to retire the legacy personal-domain read lane; absent means the lane is active. */
+  stashLegacyPersonalReadLane?: boolean;
+  /*
   FNXC:StashSessionCapture 2026-08-19-04:37:
   (RUFU-122) Task-terminal transcript upload to Stash. On task terminalization
   (done + failed/parked) the engine uploads the task's agent log (agent-log.jsonl)
