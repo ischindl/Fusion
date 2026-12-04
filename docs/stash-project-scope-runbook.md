@@ -147,6 +147,51 @@ What that combination does and does not buy you:
   That measurement (`:166-169`) stands for undeclared *query parameters* and is annotated there as
   falsified for the *header* by STAS-494: the header is declared on 143 deployed operations (§ 1).
 
+### Self-service: let Fusion read the scope out of Stash
+
+The four calls above exist because `scope_user_id` is minted by Stash (`create_workspace` inserts the
+login-less scope user and its `id` becomes `scope_user_id`) and nothing in Fusion could ask for it. Fusion can
+now ask: it already holds the two inputs the lookup needs, `stashUrl` and the resolved key.
+
+```bash
+# read-only report — writes nothing
+curl -sX POST http://127.0.0.1:4040/api/memory/stash/scope \
+  -H "Authorization: Bearer $FUSION_BOARD_TOKEN" -H 'content-type: application/json' -d '{}'
+
+# adopt what it found (only an unambiguous answer is ever written)
+curl ... -d '{"apply":true}'
+
+# create the workspace from inside the product, label is mandatory
+curl ... -d '{"op":"provision","label":"Fusion","apply":true}'
+```
+
+What each leg may and may not do, and why the two verbs are not symmetric:
+
+- **`discover`** sends `GET /api/v1/me/workspaces` with the credential and **no** `X-Stash-Scope` header (a
+  scope header on the membership call is what § 3 makes a hard 403). One workspace → adoptable. Several and
+  one carries the label → adoptable. Several with no label match → reported as candidates, never guessed: a
+  wrong scope is a hard 403 on every later memory request, so ambiguity that gets broken by picking the first
+  row costs more than the typing it saved.
+- **`provision`** is the only leg that may create, and `developer/activate` is not idempotent — no
+  `workspace_id` always means another workspace, and there is no delete for the orphan (§ 2). It therefore
+  requires an explicit `label` and refuses to create when that label already exists, answering
+  `already-provisioned` with the rows to adopt instead. That duplicate check is contract step 4, run
+  automatically instead of by eye.
+- **Nothing is written unless `apply: true`.** The value then goes through the same `updateSettings` seam as
+  any other settings write, so it appears in Settings → Memory and in the settings revision history like a
+  typed value would.
+- **Fusion does not mint the machine key.** `developer/keys` returns a secret and `stashApiKey` has no
+  destination an operator can reach (the bullet above), so a key Fusion minted would exist only in a response
+  body. Isolation does not need it: `activate` adds its creator as the first explicit member in the same
+  transaction (§ 3), so the personal key already carries the header.
+
+Source of the behavior: `discoverStashScopeUserId` (`packages/core/src/memory/stash-scope-discovery.ts`) and
+`provisionStashScope` (`packages/core/src/memory/stash-scope-provision.ts`), mounted at
+`POST /api/memory/stash/scope` (`packages/dashboard/src/routes/register-settings-memory-routes.ts`). The
+read path holding no activation call site is asserted in
+`packages/core/src/memory/__tests__/stash-scope-discovery.test.ts`, and that file also drives the real
+transport to pin "credential sent, scope header absent" on the wire.
+
 ## 6. Deliberately not covered
 
 - Re-filing pre-scope memory into a scope. No Stash-side migration exists (§ 2) and none is requested;

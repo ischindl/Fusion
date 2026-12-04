@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 #
-# Provision a Stash project scope + its machine key, and wire both into Fusion.
+# Provision a Stash project scope and mint its machine key, then say where each value goes.
+#
+# FNXC:StashScopeProvision 2026-12-04-21:36:
+# What still earns this script its place is the machine key (`developer/keys`, access=full): Fusion's own
+# surface (POST /api/memory/stash/scope, documented in docs/stash-project-scope-runbook.md § 5) discovers the
+# scope and can create the workspace, but deliberately does not mint a key it has nowhere to store. So for
+# isolation alone use the route; for a per-project credential run this and be ready to name where the key
+# goes.
 #
 # /*
 # FNXC:StashScopeProvision 2026-12-04-18:10:

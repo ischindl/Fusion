@@ -22,6 +22,12 @@ import {
   getStashReadScope,
   stashProjectIdentityFor,
   stashBaseUrlFromSettings,
+  // FNXC:StashScopeDiscovery 2026-12-04-20:52: the scope reader, the scope provisioner, and the key resolver
+  // that lets the reader authenticate. All three are needed at this one surface: a route that discovered a
+  // scope but could not resolve the key would report `key-unresolved` for a server whose secret is fine.
+  discoverStashScopeUserId,
+  provisionStashScope,
+  resolveStashMemorySettings,
   getMemoryBackendCapabilities,
   // FNXC:MemoryIndexTruth 2026-11-24-10:15 (RUFU-927): the read-only qmd binding verdict this status reports.
   getQmdProjectMemoryIndexStatus,
@@ -1737,6 +1743,99 @@ export function registerSettingsMemoryRoutes(ctx: ApiRoutesContext, deps: Settin
         throw err;
       }
       rethrowAsApiError(err, "Failed to test memory retrieval");
+    }
+  });
+
+  /**
+   * POST /api/memory/stash/scope
+   *
+   * Pull a project's Stash scope out of Stash instead of making the operator run curl and type a UUID.
+   * Fusion already holds both inputs the lookup needs — `stashUrl` and the resolved key — so the only thing
+   * a human had to add was the trip outside the product.
+   *
+   * Body: `{ op?: "discover" | "provision", label?: string, apply?: boolean }`
+   *
+   * Two verbs, deliberately unequal, and the asymmetry is the design (see the module docs in
+   * `packages/core/src/memory/stash-scope-discovery.ts` and `stash-scope-provision.ts`):
+   * - `discover` is a read. It asks `GET /api/v1/me/workspaces` with no scope header and reports what it saw.
+   * - `provision` is the only verb that may create, and creating is NOT idempotent: `developer/activate`
+   *   without `workspace_id` always mints another workspace and the contract documents no delete. It is
+   *   therefore refused without an explicit `label`, and it refuses to create when that label already exists.
+   *
+   * `apply: true` is what writes `stashScopeUserId`, through the same `updateSettings` seam every other
+   * settings write uses. Without it this route changes nothing, so an operator can look before adopting —
+   * and a wrong scope is a hard 403 on every later memory read (contract § 3, no fallback), which is too
+   * expensive a mistake to make on someone else's default.
+   *
+   * The API key is never echoed.
+   */
+  router.post("/memory/stash/scope", async (req, res) => {
+    try {
+      const { store: scopedStore } = await getProjectContext(req);
+      const settings = await scopedStore.getSettings();
+      if (settings?.memoryBackendType !== "stash") {
+        res.status(409).json({
+          outcome: "backend-not-stash",
+          memoryBackendType: settings?.memoryBackendType ?? null,
+        });
+        return;
+      }
+      const baseUrl = stashBaseUrlFromSettings(settings);
+      const resolved = await resolveStashMemorySettings(scopedStore, settings);
+      const apiKey = typeof resolved?.stashApiKey === "string" ? resolved.stashApiKey : "";
+      const label = typeof req.body?.label === "string" ? req.body.label.trim() : "";
+      const apply = req.body?.apply === true;
+      const configured = typeof settings.stashScopeUserId === "string" && settings.stashScopeUserId.trim()
+        ? settings.stashScopeUserId.trim()
+        : null;
+
+      const writeAdopted = async (scopeUserId: string): Promise<boolean> => {
+        if (!apply) return false;
+        await scopedStore.updateSettings({ stashScopeUserId: scopeUserId }, resolveRequestActor(req));
+        return true;
+      };
+
+      if (req.body?.op === "provision") {
+        if (!label) {
+          // A create with a guessed name is how an unrecoverable orphan workspace gets a name nobody chose.
+          res.status(400).json({ outcome: "label-required" });
+          return;
+        }
+        const result = await provisionStashScope({ baseUrl, apiKey, label });
+        if (result.outcome === "already-provisioned") {
+          // The duplicate the contract says to detect; offer the existing rows for adoption instead.
+          const adopted = await writeAdopted(result.candidates?.[0]?.scopeUserId ?? "");
+          res.json({ ...result, appliedToSettings: adopted, currentConfigured: configured });
+          return;
+        }
+        const adopted = result.outcome === "created" && result.scopeUserId
+          ? await writeAdopted(result.scopeUserId)
+          : false;
+        res.json({ ...result, appliedToSettings: adopted, currentConfigured: configured });
+        return;
+      }
+
+      const discovery = await discoverStashScopeUserId({
+        baseUrl,
+        apiKey,
+        label: label || undefined,
+      });
+      const adopted = discovery.outcome === "adopted" && discovery.scopeUserId
+        ? await writeAdopted(discovery.scopeUserId)
+        : false;
+      res.json({
+        ...discovery,
+        appliedToSettings: adopted,
+        currentConfigured: configured,
+        // The value is on the response only while nothing is configured yet or it already matches: a scope
+        // id is not a secret, but surfacing a second one beside a live one invites replacing the first.
+        matchesCurrent: discovery.scopeUserId !== undefined && discovery.scopeUserId === configured,
+      });
+    } catch (err: unknown) {
+      if (err instanceof ApiError) {
+        throw err;
+      }
+      rethrowAsApiError(err, "Failed to resolve the Stash project scope");
     }
   });
 

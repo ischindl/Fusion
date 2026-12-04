@@ -3924,6 +3924,30 @@ export {
   STASH_SECRET_SCOPE,
   resolveStashMemorySettings,
 } from "./memory/stash-settings.js";
+
+/*
+FNXC:StashScopeDiscovery 2026-12-04-20:45:
+The scope reader and the scope provisioner are exported as a pair with their vocabularies, because the
+surface that shows them must be able to name every outcome the modules can produce — an `ambiguous` answer
+rendered as "nothing found" is the failure this split exists to prevent. `decideStashScopeAdoption` is
+exported once, from the module that owns the decision, so no consumer can import a second copy of it from
+the provision side and let the two drift.
+*/
+export {
+  decideStashScopeAdoption,
+  discoverStashScopeUserId,
+  parseStashWorkspaceRows,
+} from "./memory/stash-scope-discovery.js";
+export type {
+  StashScopeDiscovery,
+  StashScopeDiscoveryOutcome,
+  StashWorkspaceCandidate,
+} from "./memory/stash-scope-discovery.js";
+export { provisionStashScope } from "./memory/stash-scope-provision.js";
+export type {
+  StashScopeProvisionOutcome,
+  StashScopeProvisionResult,
+} from "./memory/stash-scope-provision.js";
 export type {
   MemoryBackendSettings,
   StashSecretsReader,
