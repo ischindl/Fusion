@@ -51,6 +51,7 @@ import {
   computeWorkflowIrPin,
   PRE_MERGE_STEPS_NOT_RUN_BLOCKER,
   PLAN_LOCK_UNAVAILABLE_DIAGNOSTIC,
+  describeMergeContentShape,
   evaluatePreMergeApprovals,
   findUnrunRequiredPreMergeStepIds,
   IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON,
@@ -1250,6 +1251,147 @@ export async function rerouteFailedNoVerdictPreMergeGateToReview(
     .filter((result) => isFailedNoVerdictPreMergeReviewResult(result, options.requiredPreMergeStepIds))
     .map((result) => result.workflowStepId));
   return seedPreMergeReviewIfIdle(store, task, options, candidates, "no-failed-no-verdict-gate", "failed-no-verdict-pre-merge-gate");
+}
+
+/*
+FNXC:OwnerlessDeferralEscalation 2026-12-04-07:30 (RUFU-499):
+THE PARK'S OWN SENTENCE, AND THE PREDICATE THAT DECIDES IT HAS BEEN EARNED.
+
+The filed symptom (measured on RUFU-452's disk mirror, 190 log lines, whole history): an `in-review`
+card with `enabledWorkflowSteps` [plan-review, code-review, post-merge-verification], a passed
+`code-review` row and NO `plan-review` row. The merge door refused with `PreMergeStepsNotRunError`,
+the deferral arm wrote ONE log line per attempt and consumed nothing, `classifyUnrunGatePark` refused
+the card on its first guard (`task.status !== "failed"`), and the card sat ownerless from
+2026-10-01T09:46Z past a board check at 11:51Z.
+
+Requirement 2 of that card asks the recovery receiver to cover the `status: null` shape. It is NOT
+answered by widening `classifyUnrunGatePark`: its `status === "failed"` guard is byte-stable (and
+pinned as a plan premise) precisely because a `status` is the ONE field every other lane reads as
+"some lane owns this card's disposition". The answer is to convert the stuck shape INTO the parked
+class at the door, which is what this predicate gates: a card whose automatic recovery rounds are
+provably spent escalates ONCE to a visible failed park whose `error` ENDS with the canonical not-run
+sentence. `isRecoverableUnrunGatePark` (`endsWith`) and `classifyUnrunGatePark` (wrap-aware
+`includes` via `isPreMergeStepsNotRunRefusal`) then admit it under their EXISTING contracts, and the
+shipped withheld-repair notice `notifyUnrunGateParkWithheld` (RUFU-318) reaches the operator through
+self-healing's own pass - by reuse, never by a new notify call from this lane.
+
+Why the durable ledger and not a new counter: RUFU-490 already counts, per (card, gate), the ABANDONED
+holders that refused this lane's seed, read from the card's own persisted History. Its exhaustion
+refusal `continuation-hold-budget-exhausted` writes one patience line and NO status, no error, and no
+notification - which is the gap left open. Asking the same three exported helpers in the same order as
+the seed lane is what makes "provably spent" mean one thing in two places. Per
+`docs/architecture.md` ("two bounds, two failure classes, no mapping between them") this predicate keys
+on the continuation-hold ledger ONLY: never the verdict-less rerun budget (module-private, different
+class), and never the rolling per-card re-route register (RUFU-588), whose own pause is already a
+visible disposition that this escalation must not overwrite - hence the `reroute-budget-parked` refusal.
+
+Every guard below refuses the escalation because some OTHER owner already serves that card, and refusing
+is the safe direction: a card that is workspace-shaped, paused, operator-held, `autoMerge:false`,
+soft-deleted, merge-confirmed, already statused, or whose ledger is merely unspent, holder-less, or
+unreadable keeps today's deferral and stays merge-eligible. A read that cannot answer reports
+`unreadable`; it is never folded into zero strikes.
+*/
+
+/** Prefix the merge door stamps when a spent continuation-hold ledger escalates to a visible park. */
+export const CONTINUATION_HOLD_BUDGET_EXHAUSTED_PREFIX = "CONTINUATION_HOLD_BUDGET_EXHAUSTED: ";
+
+/**
+ * The park's `error` value: this prefix, the canonical blocker, and NOTHING appended.
+ *
+ * The suffix is load-bearing twice. `isRecoverableUnrunGatePark` matches it with `endsWith`, and the
+ * operator's bypass route resolves the gate through the same canonical sentence. A trailing clause
+ * naming the gate would read as better diagnostics and would silently un-recover the park; the gate
+ * id belongs on the History line, where the operator actually reads it.
+ */
+export function buildContinuationHoldBudgetExhaustedError(): string {
+  return `${CONTINUATION_HOLD_BUDGET_EXHAUSTED_PREFIX}${PRE_MERGE_STEPS_NOT_RUN_BLOCKER}`;
+}
+
+/**
+ * Why the door may NOT escalate this deferral. `unreadable` is deliberately its own arm and is never
+ * read as exhaustion: the lane's own posture (RUFU-452) is that a ledger it could not read buys no
+ * refusal, and the door has even less authority to park on a read it could not perform.
+ */
+export type UnrunGateHoldExhaustionRefusal =
+  | "not-singular"
+  | "reroute-budget-parked"
+  | "operator-held"
+  | "already-paused"
+  | "already-statused"
+  | "already-landed"
+  | "no-required-gate"
+  | "no-missing-gate"
+  | "no-holder"
+  | "holder-owned"
+  | "ledger-unspent"
+  | "unreadable";
+
+export type UnrunGateHoldExhaustion =
+  | {
+      exhausted: true;
+      /** The gate whose seed slot is held by an abandoned continuation. */
+      gateId: string;
+      /** The holder the ledger last charged - the same key RUFU-490 strikes on. */
+      holderKey: string;
+      struckHolderCount: number;
+    }
+  | { exhausted: false; reason: UnrunGateHoldExhaustionRefusal };
+
+/**
+ * Has this card's automatic unrun-gate recovery provably run out of rounds, on the ledger the seed
+ * lane itself keeps? Read-only: it writes NOTHING - no strike, no patience line, no status, no column.
+ * The strike ledger belongs to `recordContinuationHoldRefusal`, and a door-side write here would
+ * double-charge a holder the lane has not refused yet.
+ *
+ * The guards mirror `rerouteUnrunPreMergeGateToReview`'s own refusal chain in the same order, so the
+ * door parks exactly the cards the lane has stopped serving and no others. `requiredPreMergeStepIds`
+ * is a parameter rather than a resolution because the gate set has ONE authority per pass - the
+ * caller's - and a second resolver here is a second opinion about which gates the door demands.
+ */
+export async function evaluateUnrunGateHoldExhaustion(
+  store: TaskStore,
+  task: Task,
+  options: { requiredPreMergeStepIds: ReadonlySet<string> },
+): Promise<UnrunGateHoldExhaustion> {
+  const { requiredPreMergeStepIds } = options;
+  if (describeMergeContentShape(task) !== "singular") return { exhausted: false, reason: "not-singular" };
+  if (task.paused === true && task.pausedReason === MERGE_GATE_REROUTE_BUDGET_PAUSE_REASON) {
+    return { exhausted: false, reason: "reroute-budget-parked" };
+  }
+  if (task.userPaused || task.deletedAt || task.autoMerge === false) return { exhausted: false, reason: "operator-held" };
+  if (task.paused === true) return { exhausted: false, reason: "already-paused" };
+  if (task.status !== null && task.status !== undefined) return { exhausted: false, reason: "already-statused" };
+  if (task.mergeDetails?.mergeConfirmed) return { exhausted: false, reason: "already-landed" };
+  if (requiredPreMergeStepIds.size === 0) return { exhausted: false, reason: "no-required-gate" };
+  const missingGateIds = findUnrunRequiredPreMergeStepIds(task, { requiredPreMergeStepIds });
+  if (missingGateIds.length === 0) return { exhausted: false, reason: "no-missing-gate" };
+  // Same earliest-missing-gate resolution the merge door and `classifyUnrunGatePark` use, so the gate
+  // named by the park is the gate the recovery lane will re-seed when an operator Retry re-arms it.
+  const gateId = missingGateIds[0]!;
+  if (typeof store.listWorkflowWorkItemsForTask !== "function") {
+    return { exhausted: false, reason: "unreadable" };
+  }
+  const now = Date.now();
+  try {
+    const items = await store.listWorkflowWorkItemsForTask(task.id);
+    const holder = resolveContinuationHoldHolder(items, gateId);
+    // No active row means the refusal was a pure race, which is transient and charges nothing - the
+    // same rule the seed lane applies before its ledger, and the reason a race cannot become a park.
+    if (!holder) return { exhausted: false, reason: "no-holder" };
+    if (classifyContinuationHolderOwnership(holder, now) === "owned") return { exhausted: false, reason: "holder-owned" };
+    const ledger = await readContinuationHoldLedger(store, task.id, gateId);
+    if (ledger.struckHolderKeys.length < MAX_CONTINUATION_HOLD_GATE_RERUN_ATTEMPTS) {
+      return { exhausted: false, reason: "ledger-unspent" };
+    }
+    return {
+      exhausted: true,
+      gateId,
+      holderKey: continuationHoldHolderKey(holder),
+      struckHolderCount: ledger.struckHolderKeys.length,
+    };
+  } catch {
+    return { exhausted: false, reason: "unreadable" };
+  }
 }
 
 /*

@@ -179,6 +179,7 @@ import {
   rerouteFailedNoVerdictPreMergeGateToReview,
   rerouteUnrunPreMergeGateToReview,
 } from "./merge/pre-merge-gate-reseed.js";
+import { surfaceUnrunGateDeferral } from "./merge/unrun-gate-deferral-escalation.js";
 import { WorkspaceEnvironmentError } from "./merge/workspace-integration-target.js";
 import {
   formatAdmissionCapacityQueuedReason,
@@ -4048,6 +4049,24 @@ export class ProjectEngine {
           metadata: { taskId: task.id, nodeId: reroute.nodeId, workflowStepId: reroute.workflowStepId, reason: reroute.reason, source: "merge-gate", missingGateCount: mergeGate.requiredPreMergeStepIds.size },
         });
       }
+      /*
+      FNXC:OwnerlessDeferralEscalation 2026-12-04-07:30 (RUFU-499):
+      THIS is the arm the measured episode lived in. The drain refuses the card here (`canMergeTask` sees
+      the returned blocker and never dispatches), so no `runAiMerge` call and no typed deferral arm ever
+      ran - the card just stayed `status: null` in review while this lane re-refused it every pass and the
+      seed lane wrote its bounded patience line. Bounded noise was RUFU-490's deliverable; OWNERSHIP was
+      not, and RUFU-452 spent ~29 h with no status, no error, and no notification.
+
+      Escalating here rather than only at the typed door is also the honest ordering: the seed lane's own
+      refusal is already in hand (`reroute.reason`), so the operator-facing line says which recovery gave
+      up, and the escalation re-proves it from live rows before it can park anything.
+      */
+      if (blocker === PRE_MERGE_STEPS_NOT_RUN_BLOCKER) {
+        await surfaceUnrunGateDeferral(store, task.id, {
+          requiredPreMergeStepIds: mergeGate.requiredPreMergeStepIds,
+          seedRefusal: reroute.rerouted ? undefined : reroute.reason,
+        });
+      }
     }
     if (isStaleContentApprovalBlocker(blocker) && mergeContent.kind === "singular") {
       const reroute = await rerouteSingularStaleContentToReview(store, task, {
@@ -6543,15 +6562,33 @@ export class ProjectEngine {
           unrun-gate condition that produced this deferral also refuses the next admission, at every
           door, until the gate actually reports. An earlier version fenced only the quiescent path,
           which left this re-enqueueing every sweep forever.
+
+          FNXC:OwnerlessDeferralEscalation 2026-12-04-07:30 (RUFU-499):
+          "It cannot spin" was true of the RETRY BUDGET and false of OWNERSHIP, and the measured card ran
+          ~29 hours without either an owner or a trace. Two changes here, neither of which touches the
+          not-yet semantics above:
+          1. the per-attempt append becomes ONE bounded durable line per (card, missing-gate-set) episode
+             through `logDiagnosticOnce` - the sentence the operator reads is unchanged in substance and
+             now names the gates, which the parked `error` deliberately cannot;
+          2. when the seed lane's own durable hold ledger is provably spent, the deferral escalates ONCE to
+             a visible failed park ending in the canonical not-run sentence, which is the shape
+             `classifyUnrunGatePark` + `isRecoverableUnrunGatePark` already admit and which the shipped
+             withheld-repair notice then reports. Never on `autoMerge:false`, paused, soft-deleted,
+             workspace-shaped, already-statused, or ledger-unspent cards.
+
+          Why the 2026-10-01T09:50:36Z re-seed never started the gate (measured, not assumed): the seed
+          DID land and installed a `runnable` continuation with no lease, and no lane ever claimed it. The
+          card's own agent log holds its newest 2026-10-01 entry at 03:36:13.570Z (a reviewer `grep`) and
+          its next entry at 2026-10-02T08:58:21.731Z, so no session of any lane ran for the whole window
+          that contains the deferral loop; a claimed row always leaves a session start. A restart is
+          excluded because the seed row and the deferral lines both kept arriving every ~7-9 min after it,
+          and the retry-ladder reading is excluded because the row carried no `retryAfter` - which is
+          precisely the abandoned-holder shape RUFU-490 later measured and bounded, and why THIS arm keys
+          on that ledger rather than on elapsed time. Full evidence and the excluded candidates: the
+          `reseed-diagnosis` document on this card.
           */
           if (err instanceof PreMergeStepsNotRunError) {
-            await store
-              .logEntry(
-                taskId,
-                `Merge deferred: ${PRE_MERGE_STEPS_NOT_RUN_BLOCKER} — waiting for the enabled pre-merge gate(s) to report (no retry consumed)`,
-                "MergeDeferredPendingPreMergeSteps",
-              )
-              .catch(() => undefined);
+            await surfaceUnrunGateDeferral(store, taskId);
             if (hasManualResolver) {
               this.rejectMergeResolvers(taskId, err);
             }
