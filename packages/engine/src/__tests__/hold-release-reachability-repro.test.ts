@@ -180,14 +180,16 @@ describe("hold-release reachability for an eligible card", () => {
     expect(dead.held).toEqual([]);
   });
 
-  it("P3b an ARMED front with a real per-card cost leaves the non-armed tail waiting", async () => {
+  it("P3b a saturated lane still gives every eligible card its turn", async () => {
     /*
-    FNXC:HoldReleaseReachability 2026-12-03-23:58:
-    Production shape, not a hypothetical. The pass partitions armed cards first, and armed means the
-    card has a live `kind = task` continuation — the 81 measured RunFusion cards have none, so they are
-    structurally non-armed and sit behind every armed card in every pass. The clock advances on every
-    read, which stands in for `evaluate 79053ms over 1098 tasks`; the question is only whether the
-    rotation ever brings a non-armed tail card to a decision.
+    FNXC:HoldReleaseReachability 2026-12-04-00:20:
+    The first version of this probe reused ONE store across a calibration loop and the measured run, so the
+    calibration passes released 27 cards into the WIP lane and those cards then left the candidate set. The
+    "27 of 106 never decided" number it printed was therefore an artifact of the harness, not a finding, and
+    it is withdrawn. The honest experiment fixes the variable the production board is actually in: the WIP
+    lane is ALREADY full and stays full (27 occupants, nothing finishes), so no card can ever be released.
+    The only thing the sweep can still do is evaluate a card and tell it `downstream-full`, and the fairness
+    question is whether every eligible card ever gets that turn.
     */
     const armedIds = new Set(["ARM-1", "ARM-2", "ARM-3", "ARM-4", "ARM-5"]);
     const capacityWait = [{ kind: "task", state: "held", waitReason: "capacity", sourceColumn: HOLD, nodeId: "plan-review" }];
@@ -195,13 +197,20 @@ describe("hold-release reachability for an eligible card", () => {
     const armed = [...armedIds].map((id) => card(id));
     const rest = Array.from({ length: 100 }, (_unused, i) =>
       card(`TAIL-${i + 2}`, { createdAt: `2026-11-${String((i % 28) + 1).padStart(2, "0")}T00:00:00.000Z` }));
-    const store = storeWith([target, ...armed, ...rest], (id) => (armedIds.has(id) ? capacityWait : []));
+    // The lane is saturated by cards that are NOT candidates, so no release can ever succeed.
+    const occupants = Array.from({ length: 27 }, (_unused, i) =>
+      card(`SEAT-${i}`, { column: WIP, status: "running" } as Partial<Task>));
+    const backlog = [target, ...armed, ...rest, ...occupants];
 
-    const runPasses = async (budgetMs: number, maxPasses: number) => {
+    // A FRESH store per measurement: the queue is module-global, so the instrumentation reset and the
+    // store must be built together or one run's releases are the next run's candidate set.
+    const measure = async (budgetMs: number, maxPasses: number) => {
+      resetHoldReleaseInstrumentation();
+      const store = storeWith(backlog, (id) => (armedIds.has(id) ? capacityWait : []));
       let calls = 0;
       const now = () => 1_000_000 + (calls += 1) * 5;
-      const perPass: number[] = [];
       const seen = new Set<string>();
+      const perPass: number[] = [];
       let reachedIn: number | null = null;
       let lastQueue = 0;
       for (let pass = 1; pass <= maxPasses; pass += 1) {
@@ -210,45 +219,43 @@ describe("hold-release reachability for an eligible card", () => {
         lastQueue = r.fairnessQueueCount ?? lastQueue;
         for (const id of r.released) seen.add(id);
         for (const h of r.held) seen.add(h.taskId);
-        if (r.released.includes("TAIL-1") || r.held.some((h) => h.taskId === "TAIL-1")) {
-          reachedIn = pass;
-          break;
+        if (reachedIn === null
+          && (r.released.includes("TAIL-1") || r.held.some((h) => h.taskId === "TAIL-1"))) {
+          reachedIn = pass; // record only: the run continues so the rotation can be measured in full
         }
       }
-      return { reachedIn, perPass, lastQueue, seen };
+      return { seen, perPass, reachedIn, lastQueue };
     };
 
-    // Calibrate: find a budget that yields a production-shaped handful of decisions per pass.
-    for (const budgetMs of [200, 500, 2_000, 10_000]) {
-      resetHoldReleaseInstrumentation();
-      const r = await runPasses(budgetMs, 1);
-      report(`P3b-calib-${budgetMs}`, { decisions: r.perPass[0] });
+    // Calibration on its OWN store, so the measured run starts from a full lane and nothing else.
+    let chosen = 2_000;
+    for (const budgetMs of [2_000, 4_000, 8_000]) {
+      const calib = await measure(budgetMs, 1);
+      report(`P3b-calib-${budgetMs}`, { decisions: calib.perPass[0] });
+      if ((calib.perPass[0] ?? 0) >= 8) { chosen = budgetMs; break; }
     }
 
-    resetHoldReleaseInstrumentation();
-    const measured = await runPasses(2_000, 400);
+    const measured = await measure(chosen, 400);
+    const eligible = backlog.length - occupants.length;
     report("P3b", {
+      budgetMs: chosen,
       reachedIn: measured.reachedIn,
       passesRun: measured.perPass.length,
-      decisionsPerPass: measured.perPass.slice(0, 12),
-      totalDecisions: measured.perPass.reduce((a, b) => a + b, 0),
-      fairnessQueue: measured.lastQueue,
+      decisionsPerPass: measured.perPass.slice(0, 8),
       distinctCardsEverDecided: measured.seen.size,
-      neverDecided: 106 - measured.seen.size,
-      backlog: 106,
-      armed: armedIds.size,
-      nonArmed: 101,
+      neverGivenATurn: eligible - measured.seen.size,
+      eligible,
+      fairnessQueue: measured.lastQueue,
     });
 
     /*
-    FNXC:HoldReleaseReachability 2026-12-03-23:58 KNOWN-DEFECT PIN:
-    A fix must make every eligible card reachable, i.e. `distinctCardsEverDecided === 106` and the oldest
-    card named within a few passes. Until then this pins the measured shape: 79 of 106 eligible cards were
-    decided across 400 passes and 27 were never evaluated once, in a board whose WIP cap was not the
-    binding constraint (22 decisions/pass with maxConcurrent 27). Flip BOTH assertions when the fix lands.
+    FNXC:HoldReleaseReachability 2026-12-04-00:20 KNOWN-DEFECT PIN:
+    The fairness contract is that a saturated lane refuses cards in turn, not in place: every eligible card
+    must be evaluated at least once so its refusal is current rather than inherited from a pass it never saw.
+    If this ever fails, the queue head is not rotating and `fairness-advanced` is printing a number that
+    moves without a card being reached.
     */
-    expect(measured.reachedIn).toBeNull();
-    expect(measured.seen.size).toBeLessThan(106);
-    expect(measured.seen.size).toBeGreaterThan(0);
+    expect(measured.reachedIn).not.toBeNull();
+    expect(measured.seen.size).toBe(eligible);
   });
 });
