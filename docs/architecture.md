@@ -2643,7 +2643,7 @@ Limits are controlled by project settings (`maxSpawnedAgentsPerParent`, `maxSpaw
   - timer
   - task assignment
   - on-demand runs
-- Assignment triggers skipped because a heartbeat run is already active are deferred and re-fired from `HeartbeatMonitor.onRunCompleted`, preserving the existing completion recovery path while avoiding timer-dependent stalls.
+- Assignment triggers skipped because a heartbeat run is already active — or, since RUFU-1119, because this process still holds a live session for the agent after the done boundary closed the row — are deferred and re-fired from `HeartbeatMonitor.onRunCompleted`, preserving the existing completion recovery path while avoiding timer-dependent stalls. The re-fire is conditioned on the lane ledger, and the ledger is settled by identity, not by timing: the completion edge hands `drainPendingAssignment` the id of the run it just closed, so the round that finished cannot refuse the drain its own completion fires (it still names the lane at that instant — `onRunCompleted` is `completeRun`'s last statement, while the ledger releases later); a drain refused for an *unrelated* live session is preserved and served by that session's own completion edge, which excludes its own id. See the [Heartbeat admission invariant](#heartbeat-admission-invariant-a-wake-is-admitted-on-two-signals-and-only-one-of-them-survives-the-done-boundary-rufu-1119).
 - FN-7645: `HeartbeatTriggerScheduler.auditTimerRegistrations` (60s cadence) repairs both MISSING timer registrations and "zombie" ones — a timer map entry that stays present after its underlying `setInterval` silently stops firing. When a tickable, heartbeat-managed agent's `lastHeartbeatAt` exceeds the repair-stale threshold (`heartbeatIntervalMs * heartbeatRepairStaleMultiplier`, default 2x) even though a timer entry already exists, the audit clears and re-registers it (phase-aligned via `computeInitialDelayMs`), logging `reason=zombie-timer-rearmed`. This closes the gap where long-interval (~1h) agents could silently drift stale for hours because their sparse cadence meant a single lost tick was never re-armed by the previous missing-registration-only repair; short-interval agents were unaffected because their frequent ticks self-heal within minutes. All existing guards are preserved: pause suppression (`globalPause`/`enginePaused`) still gates dispatch in `onTimerTick`, FN-4119 stale active-run reaping still runs first for agents with a live run, ephemeral/task-worker agents stay excluded via `isTimerEligibleAgent`, and `registrationEpochs` staleness protection is untouched.
 - FN-7939: the FN-7645/FN-7718 repair audit is itself self-supervised. `HeartbeatTriggerScheduler` records audit-loop liveness and runs an independent watchdog that re-arms the 60s audit interval plus immediately executes one audit when the driver is stale for a bounded multiple of the audit cadence, so a dropped auditor cannot strand active agents for hours while timer entries remain present. Repeated `zombie-timer-rearmed` repairs that do not advance `lastHeartbeatAt` are also bounded: after the non-advancing count crosses the scheduler threshold, the repair metadata records the count/escalation and logs the greppable `reason=heartbeat-rearm-nonadvancing-escalated` signal instead of silently churning forever; intentional `globalPause`/`enginePaused` suppression and healthy active runs remain non-escalating.
 - FN-7718: CLI-driven `fn agent stop`/`start` mutate the agent row from a SEPARATE process, so the in-process `agent:updated` listener never fires for those transitions — the 60s audit is the ONLY cross-process reconciliation path. The audit now invalidates a stopped/non-eligible agent's lingering timer entry (state made non-tickable, `runtimeConfig.enabled === false`, or ephemeral/`!isHeartbeatManaged`) instead of bare-`continue`ing past it, so the entry never survives to become an orphaned/"zombie" registration. `syncTimerForAgent` mirrors this for the in-process start seam: an eligible agent whose present timer entry is already stale beyond the same repair threshold is force-cleared and re-armed rather than left in place by the "already ticking" no-op. Net effect: a `stop`/`start` cycle durably clears the zombie-timer condition in one audit cycle instead of deferring repair to the FN-7645 stale-repair path minutes later.
@@ -4654,3 +4654,58 @@ passes (`clear-stale-blocked-by`, `reconcile-released-overlap-waits`,
 `notReached=`, so "the release pass did not run" stays a reading rather than an inference from missing rows.
 A deferred essential (previous copy still past its wall bound) is still deferred — the segment guarantees a
 visit, never two concurrent copies — and never blocks the rotating set behind it.
+
+## Heartbeat admission invariant: a wake is admitted on two signals, and only one of them survives the done boundary (RUFU-1119)
+
+A heartbeat wake — a timer tick or an assignment wake — may be admitted only when BOTH liveness signals
+answer "free": the durable `agent_heartbeat_runs` row (the cross-process authority) and THIS process's lane
+ledgers (`HeartbeatMonitor.trackedAgents` / `pendingHeartbeatRuns`, read through
+`HeartbeatMonitor.hasLiveHeartbeatSession`). The row is still the first question and stays required; what it
+may no longer be is the only one. `fn_heartbeat_done` closing the row at its own tool boundary — the shape
+RUFU-783 shipped — leaves an interval in which a tick asks the row, is answered `null`, and dispatches a
+second concurrent round into a lane whose first session is still alive. `settleAgentStateAfterRunClose`
+announces that interval in prose: "the session that wrote that acknowledgement may still be alive in this
+process, and a tracked session is a lane still working."
+
+Every boundary in that interval, and the guard that owns it:
+
+| Boundary | What it proves | Enforced by |
+| --- | --- | --- |
+| `fn_heartbeat_done` closes the row while the session streams on | the row question now resolves `null` for a busy lane | `onTimerTick` / `fireAssignmentTrigger` / `drainPendingAssignment` each consult `hasLiveHeartbeatSession` beside the row |
+| `startRun` installs the pending fence, before `trackAgent` | the lane is live with no session yet | `hasLiveHeartbeatSession` reads `pendingHeartbeatRuns` as well as `trackedAgents` |
+| `untrackAgent` / the `agentStateUpdate` pause listener releases the ledger | the lane is genuinely free | the same accessor flips to `false`; nothing may cache its answer across ticks |
+| a crash, or a respawn on another host | liveness this process cannot see | the DURABLE row alone — the ledgers are empty in a fresh process, which is why the row question stays mandatory and is never replaced |
+| a wedged session that never releases | liveness that must not be trusted | `checkMissedHeartbeats` → `recoverUnresponsiveAgent`, which disposes the session and untracks at twice `heartbeatTimeoutMs`; that is what bounds how long a refusal can stand |
+| the stale-run reap and the audit timer re-arm | health, not liveness | the RUN-scoped `hasInProcessHeartbeatSession` witness only. A tracked session proves liveness, never health — a wedged session would veto both backstop timers forever, which is RUFU-1261's quarantine-age failure. Neither decision is touched by this invariant. |
+
+Three rules hold the wake half honest:
+
+- **A refusal refuses the wake and nothing else.** `onTimerTick` asks the lane question BEFORE the row is read
+  so no row outcome can make it unreachable, but applies the refusal AFTER the reap branch and BEFORE the
+  wake-suppression gate — withholding the reap would trade a redundant round for a lost crash backstop, and
+  writing `markDeliverySkipped(agent, "wake-suppressed", …)` would record a STAS-300 verdict the tick never
+  reached. Both arms stay green in `heartbeat-admission-live-session.test.ts`.
+- **A wake that is refused is still owed.** `fireAssignmentTrigger` parks into `pendingAssignments` exactly as
+  the active-run arm does, and `drainPendingAssignment` returns before the entry is consumed. An explicit
+  assignment intent that is dropped, or consumed on a refusal, leaves a card waiting on a wake nobody owes
+  any more.
+- **The completion edge serves its own re-fire, by run identity.** `onRunCompleted` is `completeRun`'s last
+  statement, while the round releases its ledger entry only later (outer `finally` → `untrackAgent`), so a
+  drain asking the lane question there would race the round's own release — both orders reachable. The edge
+  therefore carries the closing run's id: `drainPendingAssignment(agentId, settlingRunId)` asks
+  `hasLiveHeartbeatSession(agentId, settlingRunId)`, and an entry naming THAT run is the round that just
+  closed — it never refuses the drain its completion fires, and `withAgentStartLock` keeps whatever the drain
+  dispatches queued until that round fully releases. An entry naming any other run (a next round already
+  tracked, a `startRun` fence under a different id) still refuses, and that refusal has an arriving remedy:
+  the other round's own completion edge drains with its own id. A drain settled by no run at all (a manual
+  call) asks with no exclusion, which is the safe widest answer.
+
+`withAgentStartLock`, `executeHeartbeat`'s entry check, `findDuplicateInFlightRun`, and `wakeGoalClaims` are
+non-boundaries for this invariant: a lane-scoped admission refusal already prevents the wasteful duplicate
+dispatch, and the goal-level race they guard was not what the boundary broke. The scheduler's option defaults
+to never-refusing when unwired, so every non-production construction keeps its existing behaviour; the one
+production construction (`runtimes/in-process-runtime.ts`) wires it to the monitor that owns the ledgers. The
+lane is gated in `engine-core` as `src/__tests__/heartbeat-admission-live-session.test.ts`, with each positive
+case paired to an over-breadth arm — the guard must not refuse, or a lane stalls for the whole recovery cycle.
+The completion-edge race is settled by a real-ordering case (real monitor, real `completeRun`, real drain, the
+finishing round never untracked during the test), not by an injected boolean.

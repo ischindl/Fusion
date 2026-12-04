@@ -368,6 +368,16 @@ export default defineConfig({
             "src/__tests__/triage-preflight.test.ts",
             "src/__tests__/mission-scheduler.test.ts",
             "src/__tests__/heartbeat-monitor.test.ts",
+            /*
+            FNXC:HeartbeatAdmission 2026-12-03-22:00 (RUFU-1119):
+            Admitted because the heartbeat lane is one of the three owners RUFU-783's `fn_heartbeat_done`
+            boundary left standing: the boundary closes the run row, the scheduler owns the next start, and
+            the ledger owns the release. The gate shipped the first and the third and admitted none of the
+            middle, which is how a tick could re-dispatch an agent that was still running and the suite stayed
+            green. The file is 14 deterministic in-process cases (~16 ms measured, 36 ms for the whole
+            heartbeat cluster) and carries the paired over-breadth arms that guard both failure directions.
+            */
+            "src/__tests__/heartbeat-admission-live-session.test.ts",
             "src/__tests__/review-lane-dispatch-sweep.test.ts",
             "src/__tests__/workflow-node-handlers.test.ts",
             "src/__tests__/workflow-policy-ownership-map.test.ts",

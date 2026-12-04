@@ -273,6 +273,23 @@ called or a parameter nobody passed, and each behaved exactly like the feature b
 */
 const UNWIRED_IN_PROCESS_SESSION_GUARD = (): boolean => false;
 
+/*
+FNXC:HeartbeatAdmission 2026-12-03-22:00 (RUFU-1119):
+Same sentinel shape as the reclaim guard above. Unwired it refuses nothing, so every existing construction
+(a hundred-odd test schedulers among them) keeps today's behaviour.
+
+FNXC:HeartbeatAdmission 2026-12-04-05:35 (RUFU-1119, code-review P2):
+The shipped cut deliberately skipped the `start()` warning its sibling earns. A code review of that cut
+retired the reasoning: the card's own test comment names the failure mode an unwired seam leaves open —
+"an unwired seam keeps the guard from firing while the accessor stays in place and the defect keeps
+shipping" — and the guard against it is a source scan of the ONE construction site that exists today. A
+second production construction added later would ship the original defect with a green gate suite and no
+runtime signal at all. A warn per `start()` is the cheap sibling cost: the reclaim sentinel already pays
+it, unwired test constructions only reach a mocked logger, and the line names the option an integrator
+must pass.
+*/
+const UNWIRED_LIVE_SESSION_ADMISSION = (): boolean => false;
+
 /**
  * Move a persisted `running` badge to `active` once the run behind it is closed.
  *
@@ -1587,6 +1604,15 @@ export class HeartbeatMonitor {
   fabricating a run row: the claimant resolves it once `startRun` returns. If the claimant never opens
   a run (it failed before that point), `opened` resolves undefined and the refused wake falls through
   and runs normally — a goal nobody is working on must not be swallowed.
+
+  FNXC:HeartbeatAdmission 2026-12-03-22:00 (RUFU-1119):
+  This claim is one layer of three, and it is not the one that covers a task-less timer tick. Above it, the
+  scheduler's admission guards now refuse a wake while `HeartbeatMonitor.hasLiveHeartbeatSession` names the
+  agent, which is the layer that catches the "row already closed at the done boundary, session not yet
+  released" window; a timer tick carries no wake-goal task id, so neither this map nor `agentStartLocks` says
+  anything about it. Below it, `withAgentStartLock` still serialises starts. Each layer answers a different
+  question — is the lane busy here, is this goal already claimed, may two starts interleave — and no one of
+  them may be read as the reason a duplicate did not happen.
   */
   private wakeGoalClaims: Map<string, HeartbeatWakeClaim> = new Map();
 
@@ -3850,6 +3876,55 @@ export class HeartbeatMonitor {
    */
   hasInProcessHeartbeatRun(agentId: string, runId: string): boolean {
     return this.pendingHeartbeatRuns.get(agentId)?.runId === runId;
+  }
+
+  /**
+   * Does THIS process hold a heartbeat SESSION for this agent, whatever run row it belongs to?
+   *
+   * FNXC:HeartbeatAdmission 2026-12-03-22:00 (RUFU-1119):
+   * The lane-scoped half of the two-signal shape documented in `agents/heartbeat-run-ownership.ts`: the
+   * durable row answers "is this lane open somewhere?" across processes, and these two ledgers answer
+   * "is this lane busy HERE?" and only inside the process that owns the session. A session owned by
+   * another host is invisible here, which is why cross-process liveness stays with
+   * `classifyHeartbeatRunOwner` and never with this predicate.
+   *
+   * It exists because RUFU-783 moved run closure to the accepted `fn_heartbeat_done` boundary: the row is
+   * now terminal while the session that wrote the acknowledgement may still be alive in this process
+   * (`settleAgentStateAfterRunClose` says so outright), so a scheduler admission guard that reads only
+   * `getActiveHeartbeatRun` sees a free lane and dispatches a second round that re-reads the same board.
+   * `hasInProcessHeartbeatRun` cannot answer that question — with the row closed there is no runId left to
+   * compare — hence the agent-scoped form.
+   *
+   * BOTH ledgers count, and neither alone is enough, for the same reason the pause listener at the
+   * `agentUpdatedListener` consults them together: `startRun` installs the pending fence before its next
+   * await, so between durable run creation and `trackAgent` the lane is live and named only by
+   * `pendingHeartbeatRuns`. `getTrackedAgents()` reports the tracked map alone and is therefore the wrong
+   * witness for an admission decision.
+   *
+   * Deliberately NOT a witness for a reclaim. A session is proof of liveness, never of health: a hung
+   * prompt keeps this true forever, which is why `maybeReapStaleActiveRun` asks the run-scoped question it
+   * asks and why `checkMissedHeartbeats` -> `recoverUnresponsiveAgent` remains the owner that disposes the
+   * session and untracks the agent at twice `heartbeatTimeoutMs`. Anything that refuses a wake on this
+   * predicate is bounded by that disposal, never by a new timeout.
+   *
+   * FNXC:HeartbeatAdmission 2026-12-04-05:35 (RUFU-1119, code-review P1):
+   * `exceptRunId` answers the one question the agent-scoped form cannot answer alone: WHOSE completion edge
+   * is asking. `completeRun` fires `onRunCompleted` as its LAST statement, while the round releases its
+   * ledger entry only later (the outer `finally` untracks after one awaited `recordSelfImprove`), so a drain
+   * fired from that edge would otherwise race the round's own ledger release — three store round-trips
+   * inside the drain versus one await outside it, both orderings reachable. Passing the settling run id
+   * makes the answer deterministic: an entry naming THAT run is the round that just closed, and it must not
+   * refuse the very drain its completion fires — that re-fire is what `drainPendingAssignment` exists to
+   * serve, and `withAgentStartLock` still queues any dispatch it makes behind the settling round, so no two
+   * sessions stream into one agent. An entry naming any OTHER run (a next round already tracked, a pending
+   * fence under a different id) still refuses: the exclusion is scoped to the settling round, never to the
+   * lane.
+   */
+  hasLiveHeartbeatSession(agentId: string, exceptRunId?: string): boolean {
+    const tracked = this.trackedAgents.get(agentId);
+    if (tracked && tracked.runId !== exceptRunId) return true;
+    const pending = this.pendingHeartbeatRuns.get(agentId);
+    return !!pending && pending.runId !== exceptRunId;
   }
 
   /**
@@ -7925,6 +8000,13 @@ export class HeartbeatMonitor {
       FNXC:AssigneeTransferAtomicity 2026-09-15-05:05 (RUFU-260):
       Fail-open. A store that cannot answer the active-run question must not cost the agent its wake —
       the pre-existing scheduler guard still defers timer ticks, so the worst case is today's behavior.
+
+      FNXC:HeartbeatAdmission 2026-12-03-22:00 (RUFU-1119):
+      That safety net is now two layers deep and this sentence names both, because the row it just failed to
+      read is the same row the done boundary closes: the scheduler's admission guards also refuse a wake while
+      `HeartbeatMonitor.hasLiveHeartbeatSession` names the agent, and that answer needs no store at all. So a
+      store outage here degrades to "the lane-ledger guard is still deciding", never to "nothing is
+      deciding" — which is why falling through stays safe.
       */
       heartbeatLog.debug(`Heartbeat wake dedupe lookup failed for ${agentId}: ${error instanceof Error ? error.message : String(error)} — proceeding`);
       return undefined;
@@ -8656,6 +8738,13 @@ export class HeartbeatTriggerScheduler {
    */
   private hasInProcessHeartbeatSession: (agentId: string, runId: string) => boolean;
   /**
+   * FNXC:HeartbeatAdmission 2026-12-03-22:00 (RUFU-1119): see the constructor option. Lane-scoped, not
+   * run-scoped, and that distinction is the whole card: with the row closed at the accepted
+   * `fn_heartbeat_done` there is no runId left for `hasInProcessHeartbeatSession` to compare, so a guard
+   * built on the run-scoped witness is unreachable in exactly the window it would need to answer.
+   */
+  private hasLiveHeartbeatSession: (agentId: string, exceptRunId?: string) => boolean;
+  /**
    * FNXC:HeartbeatRunOwnership 2026-11-11-00:07: decides whether THIS process may close a persisted
    * run. A run owned by another live Fusion host is not an orphan, and reaping it is what made two
    * hosts on one database fight over every agent (see the module's own note).
@@ -8806,6 +8895,24 @@ export class HeartbeatTriggerScheduler {
      * seam, which is the failure mode this program has hit five times.
      */
     hasInProcessHeartbeatSession?: (agentId: string, runId: string) => boolean;
+    /**
+     * FNXC:HeartbeatAdmission 2026-12-03-22:00 (RUFU-1119): is this lane busy IN THIS PROCESS, whatever run
+     * row it belongs to? The durable row is the cross-process authority and stays the first question, but it
+     * stopped being the only one: RUFU-783 closes the row at the accepted `fn_heartbeat_done`, and
+     * `settleAgentStateAfterRunClose` says outright that the session which wrote that acknowledgement may
+     * still be alive here. A tick or an assignment wake that asks only the row therefore dispatches a second
+     * round for an agent that is still running. Production wires this to `HeartbeatMonitor
+     * .hasLiveHeartbeatSession`; the answer is never inferred from the row's absence.
+     *
+     * It refuses wakes and nothing else. The reap and the audit timer re-arm keep asking their own
+     * run-scoped question, because a session proves liveness, never health.
+     *
+     * FNXC:HeartbeatAdmission 2026-12-04-05:35 (RUFU-1119, code-review P1): the optional second argument is
+     * the settling run id — the run whose completion edge is asking. `drainPendingAssignment` passes it so a
+     * round never refuses its OWN completion-edge re-fire (the drain would otherwise race the round's ledger
+     * release, whose ordering no store-side guard can settle); see the accessor's JSDoc for the shape.
+     */
+    hasLiveHeartbeatSession?: (agentId: string, exceptRunId?: string) => boolean;
   }) {
     this.store = store;
     this.callback = callback;
@@ -8814,6 +8921,7 @@ export class HeartbeatTriggerScheduler {
     this.isAgentEffectivelyExecuting = options?.isAgentEffectivelyExecuting;
     this.shouldSuppressTimerWake = options?.shouldSuppressTimerWake;
     this.hasInProcessHeartbeatSession = options?.hasInProcessHeartbeatSession ?? UNWIRED_IN_PROCESS_SESSION_GUARD;
+    this.hasLiveHeartbeatSession = options?.hasLiveHeartbeatSession ?? UNWIRED_LIVE_SESSION_ADMISSION;
     this.classifyRunOwner = options?.classifyRunOwner
       ?? ((run) => classifyHeartbeatRunOwner(run, options?.runOwnerDeps));
   }
@@ -8831,6 +8939,17 @@ export class HeartbeatTriggerScheduler {
     if (this.hasInProcessHeartbeatSession === UNWIRED_IN_PROCESS_SESSION_GUARD) {
       heartbeatLog.warn(
         "Heartbeat stale-run concurrency guard unwired reason=no-in-process-session-predicate a reclaim here cannot see a run this process is holding; pass hasInProcessHeartbeatSession",
+      );
+    }
+    /*
+    FNXC:HeartbeatAdmission 2026-12-04-05:35 (RUFU-1119, code-review P2): the admission sentinel announces
+    itself for the reason the card's own wiring test states out loud — a source scan covers the construction
+    site that exists TODAY, and a site added later would ship the second-round defect with a green gate
+    suite and no runtime signal. One warn per start(), the same cost the reclaim sentinel already accepted.
+    */
+    if (this.hasLiveHeartbeatSession === UNWIRED_LIVE_SESSION_ADMISSION) {
+      heartbeatLog.warn(
+        "Heartbeat lane admission unwired reason=no-live-session-predicate a tick here cannot see a session this process is holding after the done boundary closed the row; pass hasLiveHeartbeatSession",
       );
     }
     void this.auditTimerRegistrations("start");
@@ -9388,6 +9507,24 @@ export class HeartbeatTriggerScheduler {
           return;
         }
 
+        /*
+        FNXC:HeartbeatAdmission 2026-12-03-22:00 (RUFU-1119):
+        Same second question as the timer tick, and the row guard above cannot answer it: an explicit
+        assignment event arriving after the done boundary closed the row finds an open lane here while this
+        process still holds the session. The wake is PARKED, never dropped — an assignment is owed work, so
+        it takes exactly the same `pendingAssignments` refuge the active-run arm uses and re-fires from the
+        completion edge that `drainPendingAssignment` serves.
+
+        FNXC:HeartbeatAdmission 2026-12-04-05:35 (RUFU-1119, code-review P1): that re-fire promise is made
+        true by the drain's settling-run exclusion, not assumed: when the live session parked here closes,
+        its completion edge drains with its own run id, so its ledger entry cannot refuse the drain it fired.
+        */
+        if (this.hasLiveHeartbeatSession(agent.id)) {
+          this.pendingAssignments.set(agent.id, { taskId });
+          heartbeatLog.debug(`Assignment trigger skipped for ${agent.id} (live session in this process)`);
+          return;
+        }
+
         // Guard: when parallel execution is disabled, skip if the bound task is
         // actively executing — OR (plan U5, R6, reverse direction) if this agent is
         // the EFFECTIVE column-agent principal of some other actively-executing task
@@ -9537,8 +9674,13 @@ export class HeartbeatTriggerScheduler {
    * the agent already had an active heartbeat run. Transient ineligibility
    * keeps the pending entry so a later completion can retry; terminal
    * ineligibility clears it.
+   *
+   * FNXC:HeartbeatAdmission 2026-12-04-05:35 (RUFU-1119, code-review P1): `settlingRunId` names the run
+   * whose completion fired this drain (the `onRunCompleted` payload). The lane guard below asks it so the
+   * round that just closed cannot refuse the re-fire its own completion edge exists to serve; see the
+   * guard's note for the race it removes.
    */
-  async drainPendingAssignment(agentId: string): Promise<void> {
+  async drainPendingAssignment(agentId: string, settlingRunId?: string): Promise<void> {
     if (!this.running) return;
 
     const pending = this.pendingAssignments.get(agentId);
@@ -9585,6 +9727,32 @@ export class HeartbeatTriggerScheduler {
       const activeRun = await this.store.getActiveHeartbeatRun(agentId);
       if (activeRun) {
         heartbeatLog.log(`Deferred assignment preserved for ${agentId} (active run)`);
+        return;
+      }
+
+      /*
+      FNXC:HeartbeatAdmission 2026-12-03-22:00 (RUFU-1119):
+      The guard the new boundary makes the MOST likely trigger, and the one the original report did not name:
+      `onRunCompleted` drains pending assignments at the instant the run closes, so the drain reads a null row
+      and would re-fire straight into a session that has not yet released its ledger entry. Returning here —
+      before the delta below consumes the entry — is what keeps an owed wake owed: consuming it on a refusal
+      would make a lane that is merely busy look like one that was served.
+
+      FNXC:HeartbeatAdmission 2026-12-04-05:35 (RUFU-1119, code-review P1):
+      Asked without the settling run id, that guard raced the very round whose completion fired it:
+      `completeRun` calls `onRunCompleted` as its LAST statement while the outer round releases the ledger
+      only later (finally -> untrackAgent after one awaited recordSelfImprove), so the drain — three store
+      round-trips to reach this line — could ask while the finishing round still names the lane, and the
+      preserved entry would then wait on a completion edge that already passed. The exclusion settles the
+      ordering by identity instead of by timing: an entry naming `settlingRunId` is the round that just
+      closed, the drain proceeds, and `withAgentStartLock` keeps the dispatch queued until that round fully
+      releases. An entry naming any OTHER run — a next round already tracked, a startRun fence under a
+      different id — still preserves the entry, and that refusal now has a arriving remedy: the other
+      round's own completion edge drains with ITS id, so the wake is served then, never re-refused by the
+      same ledger.
+      */
+      if (this.hasLiveHeartbeatSession(agentId, settlingRunId)) {
+        heartbeatLog.debug(`Deferred assignment preserved for ${agentId} (live session in this process)`);
         return;
       }
 
@@ -10416,6 +10584,17 @@ export class HeartbeatTriggerScheduler {
         return;
       }
 
+      /*
+      FNXC:HeartbeatAdmission 2026-12-03-22:00 (RUFU-1119):
+      The second question admission has to ask, asked BEFORE the row is read so that no row outcome can make
+      it unreachable — that reachability is the defect: a row closed at the accepted `fn_heartbeat_done`
+      never entered the old `if (activeRun)` branch at all, which is where the previous answer lived. The
+      refusal is APPLIED below the row branch on purpose, because the reap behind that branch is not a wake:
+      a live session must never veto a reclaim (see `maybeReapStaleActiveRun`), and refusing the tick early
+      would silently disable the crash backstop RUFU-783 leaned on.
+      */
+      const laneBusyHere = this.hasLiveHeartbeatSession(agentId);
+
       // Check for active runs
       const activeRun = await this.store.getActiveHeartbeatRun(agentId);
       if (activeRun) {
@@ -10428,6 +10607,21 @@ export class HeartbeatTriggerScheduler {
         heartbeatLog.log(
           `Heartbeat tick resumed after stale-run reap reason=tick-proceeded-after-reap agentId=${agentId} runId=${activeRun.id} elapsedMs=${reapResult.elapsedMs} thresholdMs=${reapResult.thresholdMs}`,
         );
+      }
+
+      /*
+      FNXC:HeartbeatAdmission 2026-12-03-22:00 (RUFU-1119):
+      A session of ours is still alive for this agent, so this tick would open a redundant second round that
+      re-reads the same board and re-answers the same delta. Returns BEFORE the wake-suppression gate: STAS-300
+      suppression means "the board said nothing new", and `markDeliverySkipped(agent, "wake-suppressed", …)`
+      would record a verdict this tick never reached. No new skip reason is invented for this refusal either —
+      a lane that is genuinely working needs no health excuse, and `checkMissedHeartbeats` ->
+      `recoverUnresponsiveAgent` disposing and untracking the session at twice `heartbeatTimeoutMs` is what
+      bounds how long this return can ever stand.
+      */
+      if (laneBusyHere) {
+        heartbeatLog.debug(`Timer tick skipped for ${agentId} (live session in this process)`);
+        return;
       }
 
       // Budget enforcement is handled in HeartbeatMonitor.executeHeartbeat() for timer sources.

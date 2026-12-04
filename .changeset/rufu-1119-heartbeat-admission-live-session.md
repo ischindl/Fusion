@@ -1,0 +1,7 @@
+---
+"@runfusion/fusion": patch
+---
+
+summary: An idle-but-running agent no longer gets a second heartbeat round started on top of the one it is still working on.
+category: fix
+dev: The heartbeat scheduler's admission guards (`onTimerTick`, `fireAssignmentTrigger`, `drainPendingAssignment`) now consult a second liveness signal beside the durable run row — `HeartbeatMonitor.hasLiveHeartbeatSession(agentId, exceptRunId?)`, which reads this process's tracked-session and pending-run ledgers. RUFU-783 closed the run row at the accepted `fn_heartbeat_done`, so a row that reads "no run" no longer means "the lane is finished": the tick, the immediate assignment wake, and the completion drain each dispatched a concurrent second round that re-read the same board and re-answered the same delta. The completion edge carries the closing run's id, so a round never refuses the drain its own completion fires (that answer would otherwise race the round's ledger release), while any other live run still refuses. The new scheduler option `hasLiveHeartbeatSession` defaults to never-refusing (and `start()` warns when unwired), so non-production constructions behave exactly as before. The stale-run reap and the audit timer re-arm keep asking their own run-scoped question and are unchanged — a live session must not veto a health backstop. Refused assignment wakes are preserved in `pendingAssignments`, never dropped or consumed. New gated lane: `packages/engine/src/__tests__/heartbeat-admission-live-session.test.ts`.

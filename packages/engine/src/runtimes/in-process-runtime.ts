@@ -2553,13 +2553,22 @@ export class InProcessRuntime
           onTerminated: (agentId, reason) => {
             runtimeLog.warn(`Agent ${agentId} terminated (unresponsive): ${reason}`);
           },
-          onRunCompleted: (agentId) => {
+          onRunCompleted: (agentId, completedRun) => {
             if (this.executor) {
               void this.executor.resumeTaskForAgent(agentId).catch((err) => {
                 runtimeLog.warn(`resumeTaskForAgent failed for ${agentId}: ${err instanceof Error ? err.message : String(err)}`);
               });
             }
-            void this.triggerScheduler?.drainPendingAssignment(agentId).catch((err) => {
+            /*
+             * FNXC:HeartbeatAdmission 2026-12-04-05:35 (RUFU-1119, code-review P1):
+             * The run id travels with the completion edge because this callback fires as completeRun's LAST
+             * statement while the round releases its lane-ledger entry only later (outer finally ->
+             * untrackAgent). A drain that asked "is the lane busy?" here would race that release; carrying
+             * the settling id lets the drain exclude the round that just closed and refuse only an unrelated
+             * live session. withAgentStartLock still queues whatever the drain dispatches behind the
+             * settling round, so the re-fire never overlaps the session that is winding down.
+             */
+            void this.triggerScheduler?.drainPendingAssignment(agentId, completedRun.id).catch((err) => {
               runtimeLog.warn(`drainPendingAssignment failed for ${agentId}: ${err instanceof Error ? err.message : String(err)}`);
             });
           },
@@ -2640,6 +2649,13 @@ export class InProcessRuntime
             Keep this forwarding identical to the dashboard wiring in `commands/dashboard.ts` — the two
             sites are the only paths a timer tick can take, and a ladder wired to one and not the other is
             the divergence this step exists to prevent.
+
+            FNXC:HeartbeatAdmission 2026-12-03-22:00 (RUFU-1119):
+            That second site no longer exists: `new HeartbeatTriggerScheduler` has exactly ONE production
+            construction in the workspace, this one (re-censused on this card; `commands/dashboard.ts` builds
+            no scheduler). The sentence above is kept for its rule — a tick must never be schedulable from a
+            place that skips these options — but the census, not the pair of names, is what an author adding a
+            lane-scoped option must satisfy.
             */
             shouldSuppressTimerWake: async (agent, context) => this.heartbeatMonitor
               ? await this.heartbeatMonitor.decideTimerWake(agent, { source: "timer", intervalMs: context?.intervalMs })
@@ -2654,6 +2670,22 @@ export class InProcessRuntime
             */
             hasInProcessHeartbeatSession: (agentId, runId) =>
               this.heartbeatMonitor?.hasInProcessHeartbeatRun(agentId, runId) ?? false,
+            /*
+            FNXC:HeartbeatAdmission 2026-12-03-22:00 (RUFU-1119):
+            The lane-scoped sibling of the option above, and it is NOT redundant with it: the row-scoped
+            predicate answers only for the runId it is handed, so it goes silent the moment the accepted
+            `fn_heartbeat_done` closes the row — the exact window where a tick or an assignment wake still
+            dispatches a second round into a live session (RUFU-1119). No monitor means no answer, and an
+            unanswered admission question dispatches, matching `shouldSuppressTimerWake` above.
+
+            FNXC:HeartbeatAdmission 2026-12-04-05:35 (RUFU-1119, code-review P1):
+            The optional second argument is the settling run id the completion edge carries, forwarded
+            through so `drainPendingAssignment` can tell "the round that just closed" from "an unrelated
+            live session". A timer tick and an assignment event pass none: no round is settling there, and
+            any ledger entry at all refuses.
+            */
+            hasLiveHeartbeatSession: (agentId, exceptRunId) =>
+              this.heartbeatMonitor?.hasLiveHeartbeatSession(agentId, exceptRunId) ?? false,
           },
         );
         this.laneGate.register({
