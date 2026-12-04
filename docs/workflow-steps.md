@@ -501,6 +501,88 @@ The **step-inversion** track makes task *steps* themselves workflow-modelable. T
 - **The board cannot lag the document.** A prompt replacement re-derives `task.steps` from the submitted bytes in the same transaction: the document chooses which steps exist and in what order, a step that survives by name keeps its status, a step the new document no longer declares is dropped and named in the card's History, and review remediation steps keep their provenance. This store-side derivation is distinct from the `parse-steps` node's wholesale replacement — two actors, two policies, one parser. An `updateTask` call that passes `steps` explicitly is a deliberate list write and is not overridden.
 - **A malformed plan is refused, not repaired.** Unparseable `(depends:)` coordinates or repeated headings refuse the publication rather than persisting a plan that cannot schedule.
 
+#### The persisted step list is a derived projection (RUFU-625)
+
+`Task.steps[]` is not free-standing data. The canonical invariant is:
+
+```
+steps = PROMPT.md headings (parseStepHeadings) + justified duplicate rows
+        (remediation `Fix:` rows, marked replay occurrences, the code-owned remediation verification gate)
+```
+
+Every name in the stored list therefore came from that card's own document, or carries proof it is something
+else: structural provenance on the row, or the one name the code itself appends per review-remediation wave
+(`REMEDIATION_VERIFICATION_STEP_NAME`). Two independent defects broke that on live cards (a step name collapsed
+to the tail of a `(depends:)` annotation — `3)`, `2,3,4)` — and the trailing step duplicated up to 11x), and the
+archive round-trip writer re-materialized both, so drift reproduced itself across re-plans. See
+[`docs/solutions/data-integrity/persisted-steps-drift-from-prompt-md.md`](solutions/data-integrity/persisted-steps-drift-from-prompt-md.md)
+for the proven mechanism.
+
+- **A step name must be persistable and round-trippable.** The one predicate is `classifyStepName` /
+  `isStepNamePersistable` in `packages/core/src/tasks/step-parsers.ts`, exported through every barrel so the
+  parser, the store seam, the engine and the audit scripts share it. It refuses a name matching
+  `^\d+(,\d+)*\)$` — the annotation remnant, which is not a title — and a name that cannot be read back from a
+  `### Step i: <name>` heading: one carrying a literal `(depends:`, a newline, or a leading `### `.
+  `parseStepHeadings` now throws `StepNameValidationError` rather than returning a refused name, so a remnant can
+  never be produced from markdown again. It is deliberately not a `StepDependencyValidationError`: that class
+  means unusable `(depends:)` coordinates and routes to plan repair; a refused *name* is a different authoring
+  defect.
+- **The write guard validates what a write introduces, not the whole list.** Both persist surfaces — the
+  wholesale `steps` patch in `updateTask`, and `updateStep`'s read-modify-write of the entire task — compare the
+  incoming list against the stored one read inside the same locked operation and refuse only a row that *this*
+  write adds or renames. A status transition (`pending → in-progress → done`, `skipped`) is never a delta. The
+  guard is scoped this way on purpose: 59 live cards were measured already carrying a remnant name or an
+  unmarked duplicate, and a whole-list validator would have refused their ordinary progress updates — and the
+  operator's own `fn task step` — over data this card does not repair by default. A drifted card keeps working;
+  the seam adds one deduplicated `[integrity-warning]` History line naming the rows it inherited, and the audit
+  below is what counts them. A genuine whole-list authoring write (an explicit `steps` patch that differs from
+  the stored list, the `parse-steps` node's replacement) is judged outright and refused when it would introduce
+  the violation; the refusal drops the `steps` field, keeps the rest of the patch, and never coerces the caller's
+  data into a canonical form it was not given. `normalizeTaskFromDiskImpl` stays read-tolerant: a guard belongs on
+  a write, never on a read.
+- **A duplicate is justified by the one shared predicate, not by luck.** `isStepDuplicateJustified` is the single
+  answer for all three classes, and every surface that counts or drops a duplicate asks it:
+  - a `Fix:` row carries `TaskStep.remediation`;
+  - a replayed occurrence carries `TaskStep.replay` (`{ occurrence, sourceIndex, appendedAt, authority }`,
+    JSONB-additive, no migration) and inherits the replayed row's `dependsOn` verbatim. `reopenLastStepForRevision`
+    appends a second row for the trailing step *by design* — a completed step is immutable execution history — but
+    it used to write a byte-for-byte copy with no marker, which is why 11 legitimate replays read as corruption.
+    The unaccounted review-bounce arm respects the same `ABSOLUTE_MAX_AUTOMATIC_REVIEW_REVISIONS` ceiling the
+    accounted arm already enforces, and a refused append reports `null` instead of silently claiming a row landed.
+  - a verification occurrence carries the code-owned gate name. `planRemediationPlacement` appends exactly one
+    pending `Testing & Verification` row per remediation wave so a revised card must verify again, and the plan's own
+    trailing verification heading carries that name; the earlier completed occurrences of it are finished history
+    that no writer may renumber or delete. Judging them corruption made every remediated card look drifted.
+  Marking applies to future appends only — pre-existing unmarked copies stay unmarked until an operator repairs them.
+- **The archive round-trip cannot lie about the list it wrote.** `generatePromptFromArchiveEntryImpl` emits one
+  `### Step i: <name>` heading per stored row, in stored order, and re-serializes `(depends: …)` in the coordinate
+  form the parser expects — it used to drop every dependency edge. A stored name the parser would refuse is never
+  emitted as an ambiguous heading: it is replaced by a stable position-derived stand-in and warned. The identity
+  guarantee is proven by reading the generated document back through `parseStepHeadings` — the regenerated list
+  matches the stored rows in length, order and names (asserted in `step-integrity.test.ts`). Step statuses and row
+  provenance are not carried by markdown headings at all: `restoreTaskFromArchive` projects the archived rows
+  unchanged, so a restore never rewrites an archived card's statuses.
+- **Report drift, do not silently rewrite it.** `scripts/audit-step-drift.mjs` is the operator surface:
+
+  ```bash
+  node scripts/audit-step-drift.mjs --project-root <exact-project-root>            # report-only (default)
+  node scripts/audit-step-drift.mjs --project-root <root> --card RUFU-281          # one card
+  node scripts/audit-step-drift.mjs --project-root <root> --apply                  # explicit repair
+  ```
+
+  It reads the raw **authoritative** row through `TaskStore` — never `.fusion/tasks/<ID>/task.json`, which is a
+  compatibility mirror the board does not read, and never a projected read such as `getTask`, which re-derives
+  `steps` from `PROMPT.md` whenever the stored array is empty and would report an unparsed card as perfectly
+  clean. An empty stored array is classified `unparsed`, not drift. A card whose `PROMPT.md` the parser refuses is
+  reported `parser-rejected` rather than guessed past. `--apply` repairs only two provably safe classes — a stub
+  name whose document now parses cleanly, and an unjustified duplicate the canonical list proves wrong — through
+  the guarded store update path (which it reads back to prove landed, because a guard that drops a refused field
+  does not throw), preserves `done`/`skipped` status by index, never deletes a `Fix:` remediation row, never drops
+  a justified verification occurrence, never drops a duplicate that still carries live work, remaps `currentStep`
+  onto the shortened list (and withholds the whole repair rather than leaving the cursor past the end), skips
+  `userPaused` cards with a reason, and writes one audit entry per repaired card. It issues no SQL and writes no
+  task artifact itself. Exit code 0 on findings; non-zero only on a tool failure.
+
 #### `foreach` node — a per-step template region
 
 `foreach` instantiates an inline template subgraph once per planned step. Config:

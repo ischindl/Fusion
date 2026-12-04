@@ -1,13 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Task, WorkflowIr } from "@fusion/core";
 import {
+  ABSOLUTE_MAX_AUTOMATIC_REVIEW_REVISIONS,
   evaluateStepLedgerSeal,
   resolveStepReopenPolicy,
   STEP_LEDGER_REOPEN_MARKER_PREFIX,
 } from "@fusion/core";
 
 import { cleanupMergeStateForReverification } from "../executor/cleanup-merge-state.js";
-import { reopenLastStepForRevision } from "../executor/reopen-last-step-for-revision.js";
+import {
+  reopenLastStepForRevision,
+  STEP_REPLAY_CEILING_MARKER,
+} from "../executor/reopen-last-step-for-revision.js";
 import { sendTaskBackForFix } from "../executor/send-task-back-for-fix.js";
 import { countOptionalStepRevisionAttempts } from "../executor/optional-step-revision.js";
 import { reviewInputSignature } from "../executor/request-pre-merge-optional-step-fix.js";
@@ -85,7 +89,13 @@ describe("FN-180 step reopen single authority", () => {
 
     expect(reopenActions(live)).toHaveLength(1);
     expect(evaluateStepLedgerSeal(live.log).sealed).toBe(false);
-    expect(live.steps.at(-1)).toEqual({ name: "Testing & Verification", status: "pending" });
+    /*
+     * FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625): the appended row is a MARKED replay occurrence.
+     * This assertion used to be a deep equal on `{ name, status }`, i.e. it encoded the unmarked-copy shape
+     * that made 11 identical trailing rows indistinguishable from corruption.
+     */
+    expect(live.steps.at(-1)).toMatchObject({ name: "Testing & Verification", status: "pending" });
+    expect(live.steps.at(-1)!.replay).toMatchObject({ occurrence: 2, sourceIndex: 1, authority: "review-replay" });
   });
 
   it("does not stamp a live implementation session", async () => {
@@ -102,7 +112,8 @@ describe("FN-180 step reopen single authority", () => {
     await reopenLastStepForRevision(store as never, live.id, live);
 
     expect(reopenActions(live)).toEqual([]);
-    expect(live.steps.at(-1)).toEqual({ name: "Implementation", status: "pending" });
+    expect(live.steps.at(-1)).toMatchObject({ name: "Implementation", status: "pending" });
+    expect(live.steps.at(-1)!.replay).toMatchObject({ occurrence: 2, sourceIndex: 0, authority: "review-replay" });
   });
 
   it("does not append or stamp a replay while pending work is already queued", async () => {
@@ -386,5 +397,87 @@ describe("FN-180 step reopen single authority", () => {
       const source = await readFile(new URL(file, import.meta.url), "utf8");
       expect(source).toContain("resolveStepReopenPolicy");
     }
+  });
+
+  /*
+   * FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625):
+   * RUFU-625 Symptom 2: the trailing step duplicated up to 11x with no structural marker, so the board
+   * could not distinguish by-design replay history from corruption, and the unaccounted bounce arm applied
+   * no ceiling at all. These cases pin that a duplicate is now justified by provenance and bounded.
+   */
+  describe("trailing replay provenance and ceiling", () => {
+    function atomicStore(live: Task) {
+      return {
+        updateTaskAtomic: vi.fn(async (_id: string, mutate: (current: Task) => Partial<Task> | null) => {
+          const patch = mutate(live);
+          if (patch) Object.assign(live, patch);
+          return live;
+        }),
+      };
+    }
+
+    it("stamps the appended occurrence with replay provenance and inherited dependsOn", async () => {
+      const live = task([
+        { name: "Preflight", status: "done" },
+        { name: "Documentation & Delivery", status: "done", dependsOn: [0] },
+      ]);
+      live.log = [{ timestamp: "2026-09-01T00:00:00.000Z", action: COMPLETION_MARKER }];
+
+      const replay = await reopenLastStepForRevision(atomicStore(live) as never, live.id, live);
+
+      expect(replay).toEqual({ index: 2, name: "Documentation & Delivery", indexes: [2] });
+      expect(live.steps).toHaveLength(3);
+      const appended = live.steps.at(-1)!;
+      expect(appended.status).toBe("pending");
+      expect(appended.replay).toMatchObject({ occurrence: 2, sourceIndex: 1, authority: "review-replay" });
+      expect(Number.isNaN(Date.parse(appended.replay!.appendedAt))).toBe(false);
+      // Inherits the replayed row's edges verbatim: no renumbering, no new dependency semantics.
+      expect(appended.dependsOn).toEqual([0]);
+    });
+
+    it("adds no second row while a marked replay occurrence is still pending", async () => {
+      const live = task([{ name: "Documentation & Delivery", status: "done" }]);
+      live.log = [{ timestamp: "2026-09-01T00:00:00.000Z", action: COMPLETION_MARKER }];
+      const store = atomicStore(live);
+
+      await expect(reopenLastStepForRevision(store as never, live.id, live)).resolves.toMatchObject({ index: 1 });
+      expect(live.steps).toHaveLength(2);
+      const afterFirst = live.steps;
+
+      await expect(reopenLastStepForRevision(store as never, live.id, live)).resolves.toBeNull();
+      expect(live.steps).toBe(afterFirst);
+      expect(live.steps).toHaveLength(2);
+      expect(live.steps.filter((step) => step.name === "Documentation & Delivery" && step.status === "pending")).toHaveLength(1);
+    });
+
+    it.each([7, 8])("bounds the unaccounted append at the review-revision ceiling (existing replays %i)", async (existingReplays) => {
+      const live = task([
+        { name: "Preflight", status: "done" },
+        ...Array.from({ length: existingReplays + 1 }, () => ({ name: "Documentation & Delivery", status: "done" as const })),
+      ]);
+      live.log = [{ timestamp: "2026-09-01T00:00:00.000Z", action: COMPLETION_MARKER }];
+      const before = live.steps.length;
+
+      const replay = await reopenLastStepForRevision(atomicStore(live) as never, live.id, live);
+
+      if (existingReplays >= ABSOLUTE_MAX_AUTOMATIC_REVIEW_REVISIONS) {
+        expect(replay).toBeNull();
+        expect(live.steps).toHaveLength(before);
+        const refusal = (live.log ?? []).filter((entry) => entry.action.startsWith(STEP_REPLAY_CEILING_MARKER));
+        expect(refusal).toHaveLength(1);
+        // A refused append is not an admitted re-entry, so it must not unseal the completed ledger.
+        expect(reopenActions(live)).toEqual([]);
+        expect(evaluateStepLedgerSeal(live.log).sealed).toBe(true);
+
+        // The refusal is deduplicated while its premise is unchanged.
+        await reopenLastStepForRevision(atomicStore(live) as never, live.id, live);
+        expect((live.log ?? []).filter((entry) => entry.action.startsWith(STEP_REPLAY_CEILING_MARKER))).toHaveLength(1);
+      } else {
+        expect(replay).toMatchObject({ index: before, name: "Documentation & Delivery" });
+        expect(live.steps).toHaveLength(before + 1);
+        expect(live.steps.at(-1)!.replay).toMatchObject({ occurrence: existingReplays + 2 });
+        expect((live.log ?? []).filter((entry) => entry.action.startsWith(STEP_REPLAY_CEILING_MARKER))).toEqual([]);
+      }
+    });
   });
 });

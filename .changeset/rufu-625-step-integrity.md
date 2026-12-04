@@ -1,0 +1,7 @@
+---
+"@runfusion/fusion": patch
+---
+
+summary: Step names no longer save as fragments like `2)`, and the final step no longer duplicates across review revisions.
+category: fix
+dev: Adds an optional `TaskStep.replay` provenance field (`{ occurrence, sourceIndex, appendedAt, authority }`, JSONB-additive, no migration) stamped on every appended trailing-step occurrence, and a delta-scoped write guard in `updateTask`/`updateTaskStep` that refuses only a remnant-shaped or newly duplicated name that *this* write introduces — so the 59 live cards already carrying legacy drift keep accepting ordinary status updates. One shared predicate (`isStepDuplicateJustified`) now accounts a duplicate for all three legitimate classes: remediation provenance, marked replay provenance, and the code-owned remediation verification gate each review wave appends. A patch whose `steps` the guard refuses no longer lands `currentStep` beside the list it did not write. `parseStepHeadings` now throws `StepNameValidationError` instead of returning a refused name, the shared heading matcher is line-bounded, and the archive round-trip writer re-parses its own `## Steps` output before persisting it. New report-only `node scripts/audit-step-drift.mjs --project-root <root>` counts the drift from authoritative rows; `--apply` is the explicit, per-card-audited repair and remaps `currentStep` onto the shortened list instead of leaving it dangling.

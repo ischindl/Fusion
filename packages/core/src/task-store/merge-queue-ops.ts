@@ -20,7 +20,7 @@ import {isFusionDeletableBranch} from "../branch/branch-assignment.js";
 import {acquireMergeQueueLease as acquireMergeQueueLeaseAsync} from "../task-store/async/async-merge-coordination.js";
 import {appendTaskStepReport} from "../workflows/task-step-reports.js";
 import {buildStepLedgerReopenLog, evaluateStepLedgerSeal, STEP_LEDGER_REFUSAL_MARKER_PREFIX} from "./step-ledger-seal.js";
-import {validateStepDependencies} from "../tasks/step-parsers.js";
+import {validateStepDependencies, auditStoredStepListIntegrity, stepIntegrityDriftWarning} from "../tasks/step-parsers.js";
 import {copyPromptSteps, shouldWarnPromptParseFailure} from "./task-artifacts-ops.js";
 import {measureDefaultBranchLandingProofWithRunner, createArgvGitLandingRunner} from "../merge/default-branch-landing-proof-probe.js";
 import {describeDefaultBranchLandingRefusal, LANDING_PROOF_UNPROVEN_ERROR_PREFIX} from "../merge/default-branch-landing-proof.js";
@@ -140,6 +140,24 @@ async function mutateStepImpl(store: TaskStore, id: string, stepIndex: number, s
       // Initialize log array if missing (for legacy tasks)
       if (!task.log) {
         task.log = [];
+      }
+
+      /*
+      FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625):
+      The step-lifecycle persist surface read-modify-writes the WHOLE task, so it is exactly where a
+      whole-list validator would have frozen the 59 measured drifted cards mid-progress: a status
+      transition changes neither `name` nor `remediation`/`replay`, so the delta this write introduces is
+      always empty and the write stays accepted. What the seam owes the operator instead is visibility —
+      one deduplicated warning naming the rows the stored list carries — because the invariant
+      (`steps = PROMPT.md headings + remediation rows + marked replay occurrences`) is otherwise only
+      countable by running the audit by hand.
+      */
+      const stepIntegrity = auditStoredStepListIntegrity(task.steps);
+      if (stepIntegrity.tolerated.length > 0) {
+        const driftAction = stepIntegrityDriftWarning(stepIntegrity.tolerated);
+        if (!task.log.some((entry) => entry.action === driftAction)) {
+          task.log.push({ timestamp: new Date().toISOString(), action: driftAction });
+        }
       }
 
       if (stepIndex < 0 || stepIndex >= task.steps.length) {

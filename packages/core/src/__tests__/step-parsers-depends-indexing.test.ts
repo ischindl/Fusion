@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 
 import {
   StepDependencyValidationError,
+  StepNameValidationError,
+  classifyStepName,
+  isStepNamePersistable,
   matchStepHeadings,
   parseJsonSteps,
   parseStepHeadings,
@@ -215,5 +218,136 @@ describe("step parser dependency indexing", () => {
     const steps = parseStepHeadings("### Step 0: Preflight\n### Step 1: A\n### Step 2 (depends: 2): B");
     expect(steps[2]?.dependsOn).toEqual([1]);
     expect(Array.isArray(steps[2]?.dependsOn)).toBe(true);
+  });
+});
+
+/*
+FNXC:StepNameIntegrity 2026-11-18-14:23 (RUFU-625):
+These cases own the NAME a heading resolves to, which no test owned before. Two board defects came from
+names rather than coordinates: step rows stored as the bare tail of a `(depends: ...)` annotation, and the
+archive round-trip re-materializing them. The shapes below are the literal headings the reporter measured,
+not invented fixtures - RUFU-216's step 5 and RUFU-281's step 3 both collapsed in production, and the
+control cases are what makes the producer provable rather than plausible: the removed fallback branched on
+where the FIRST closing paren sat, so a heading carrying an inner parenthesis pair before its annotation
+collapsed to the annotation tail while a bare heading kept its full text.
+*/
+
+/** The literal heading the reporter measured on RUFU-216 step 5, which stored as `2,3,4)`. */
+const RUFU_216_HEADING = "### Step 5: Cross-lane completeness check (read-only, no drive-by fixes) (depends: 2,3,4)";
+
+describe("RUFU-625: a resolved step name never carries an annotation remnant", () => {
+  it("returns the full title for a suffix heading whose inner parenthesis pair sits before the annotation", () => {
+    const doc = [
+      "### Step 0: Preflight",
+      "### Step 1: One",
+      "### Step 2: Two",
+      "### Step 3: Three",
+      "### Step 4: Four",
+      RUFU_216_HEADING,
+    ].join("\n");
+
+    const steps = parseStepHeadings(doc);
+
+    expect(steps).toHaveLength(6);
+    expect(steps[5]?.name).toBe("Cross-lane completeness check (read-only, no drive-by fixes)");
+    expect(steps[5]?.name).not.toMatch(/^\d+(,\d+)*\)$/);
+    // The annotation is consumed by the parse, never carried into the name.
+    expect(steps[5]?.name).not.toContain("(depends:");
+    expect(steps[5]?.dependsOn).toEqual([2, 3, 4]);
+    expect(steps.every((step) => isStepNamePersistable(step.name))).toBe(true);
+  });
+
+  it("returns the title for every prefix annotated heading that has one", () => {
+    const steps = parseStepHeadings([
+      "### Step 0: Preflight",
+      "### Step 1: Establish the seam",
+      "### Step 2 (depends: 1): Wire the honours set",
+      "### Step 3 (depends: 1): Wire the refuses set",
+    ].join("\n"));
+
+    expect(steps.map((step) => step.name)).toEqual([
+      "Preflight",
+      "Establish the seam",
+      "Wire the honours set",
+      "Wire the refuses set",
+    ]);
+  });
+
+  it("fails closed on a title-less annotated heading and never yields the annotation tail", () => {
+    const doc = ["### Step 0: Preflight", "### Step 1: One", "### Step 2 (depends: 1)"].join("\n");
+
+    // The shared matcher still sees the line as a heading, and its capture is exactly the remnant the
+    // board stored - which is why the refusal has to live in the parser and the write guard, not the matcher.
+    const heading = matchStepHeadings(doc).at(-1);
+    expect(heading?.match).toContain("(depends:");
+
+    let produced: ReturnType<typeof parseStepHeadings> | undefined;
+    let thrown: unknown;
+    try {
+      produced = parseStepHeadings(doc);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown ?? produced).toBeInstanceOf(Error);
+    expect((produced ?? []).map((step) => step.name)).not.toContain("1)");
+  });
+
+  it("refuses a heading whose title is literally an annotation tail", () => {
+    const doc = ["### Step 0: Preflight", "### Step 1: One", "### Step 2: 2)"].join("\n");
+
+    expect(() => parseStepHeadings(doc)).toThrow(StepNameValidationError);
+    expect(() => parseStepHeadings(doc)).toThrow(/only the tail of a/);
+  });
+
+  it("does not let a heading without its own colon swallow the following step headings", () => {
+    const doc = [
+      "### Step 0 Preflight",
+      "guard checklist with no colon",
+      "### Step 1: One",
+      "### Step 2: Two",
+    ].join("\n");
+
+    const matches = matchStepHeadings(doc);
+
+    // The unbounded `[^:]*` class used to run from `### Step 0` across the body line to the first colon
+    // anywhere later, naming step 0 after step 1 and erasing step 1 from the list.
+    expect(matches.map((match) => match.headingNumber)).toEqual([1, 2]);
+    expect(matches.every((match) => !match.match.includes("\n"))).toBe(true);
+
+    expect(parseStepHeadings(doc).map((step) => step.name)).toEqual(["One", "Two"]);
+  });
+});
+
+describe("RUFU-625: the shared step name-shape guard", () => {
+  it("accepts real step titles", () => {
+    for (const name of [
+      "Preflight",
+      "Cross-lane completeness check (read-only, no drive-by fixes)",
+      "Documentation & Delivery",
+      "Add memory_focus column (renumbered 0059) + schema-applier registration",
+    ]) {
+      expect(classifyStepName(name)).toBeUndefined();
+      expect(isStepNamePersistable(name)).toBe(true);
+    }
+  });
+
+  it("rejects every annotation-remnant shape the board stored", () => {
+    for (const name of ["1)", "2)", "3)", "2,3,4)"]) {
+      expect(classifyStepName(name)).toBe("annotation-remnant");
+      expect(isStepNamePersistable(name)).toBe(false);
+    }
+  });
+
+  it("classifies a name that cannot round-trip as a markdown heading", () => {
+    expect(classifyStepName("Wire the seam (depends: 2)")).toBe("not-round-trippable");
+    expect(classifyStepName("Line one\nLine two")).toBe("not-round-trippable");
+    expect(classifyStepName("### Step 9: Impostor")).toBe("not-round-trippable");
+  });
+
+  it("treats a blank name as persistable so an empty list stays an empty list", () => {
+    // The guard guards shape, not presence. "No steps yet" is a different contract, owned by the
+    // empty-array-means-unparsed hybrid rule in task-update.ts.
+    expect(classifyStepName("")).toBeUndefined();
+    expect(classifyStepName(undefined)).toBeUndefined();
   });
 });

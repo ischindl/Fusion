@@ -489,6 +489,16 @@ export async function restoreFromArchiveImpl(
     await store.atomicWriteTaskJson(dir, restoredTask);
 
     // Generate PROMPT.md with preserved steps
+    /*
+    FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625):
+    The entry's own durable prompt always wins; the generator is the fallback for legacy entries that never
+    carried a copy. That ordering is what the generator's own contract has to honour, because the document
+    written here becomes the card's `PROMPT.md` and is therefore the plan every later re-plan parses: an
+    older generator emitted stored names verbatim and dropped `(depends:)`, so a restored card re-ingested
+    its own damaged step list. See `generatePromptFromArchiveEntryImpl`, which now emits one heading per
+    stored row, re-serializes the dependency edges, and refuses to write a name the shared predicate says
+    cannot be read back.
+    */
     const prompt = entry.prompt ?? store.generatePromptFromArchiveEntry(entry);
     const sanitizedPrompt = sanitizeFileScopeInPromptContent(prompt);
     if (sanitizedPrompt.dropped.length > 0) {

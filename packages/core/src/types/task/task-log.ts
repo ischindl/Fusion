@@ -54,6 +54,33 @@ export interface TaskStep {
    * Absence and emptiness are different planner contracts. Absent means unannotated and therefore implicitly depends on the previous step; an explicit empty array means this step has no dependencies and may run as a parallel root.
    */
   dependsOn?: number[];
+  /**
+   * A trailing step re-opened after a review rejection, appended as a fresh pending occurrence instead
+   * of rewriting the completed one. JSONB task steps need no migration for this additive provenance,
+   * exactly as `remediation?` above did.
+   *
+   * FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625):
+   * `reopenLastStepForRevision` appends a second row for the trailing step BY DESIGN — a completed step
+   * is immutable execution history (FNXC:WorkflowStepReopenAuthority 2026-08-28-15:11) — but it wrote a
+   * byte-for-byte copy with no structural marker, so the board could not tell a legitimate replay from
+   * corruption. Measured on RUFU-180: 11 identical `Documentation & Delivery` rows, RUFU-172 16, RUFU-177 8.
+   * The canonical invariant this makes checkable is `steps = parsed PROMPT.md headings + remediation rows
+   * + marked replay occurrences`, which is what the write-side guard and the operator drift audit both apply.
+   *
+   * This marks FUTURE appends only. The pre-existing unmarked duplicates stay unmarked until the operator
+   * runs `scripts/audit-step-drift.mjs --apply`, which is precisely why the write guard validates only what
+   * a write introduces: those ~59 live cards must keep accepting ordinary status updates.
+   */
+  replay?: {
+    /** 1-based ordinal among all rows sharing this name; the replayed original row is occurrence 1. */
+    occurrence: number;
+    /** Persisted index of the row this occurrence replays. Never renumbered by the append. */
+    sourceIndex: number;
+    /** ISO instant of the append. */
+    appendedAt: string;
+    /** Which authority appended the row. Only the review-rejection replay exists today. */
+    authority: "review-replay";
+  };
 }
 
 /** Correlation metadata linking a task mutation to the agent run that caused it. */

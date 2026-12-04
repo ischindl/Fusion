@@ -18,8 +18,10 @@ Two policies, one parser — the shapes differ on purpose and must not be unifie
 
 Rules, in order:
 1. The freshly derived list defines which steps exist, in what order, and which edges they declare.
-2. A step that survives by name keeps its persisted status. Matching is by normalized name, and a
-   repeated name is consumed in document order, because a renamed step is a different step.
+2. A step that survives by name keeps its persisted status AND its structural provenance. Matching is
+   by normalized name, and a repeated name is consumed in document order, because a renamed step is a
+   different step. Provenance here means `remediation` and `replay` — the two fields that say WHY a row
+   exists, as opposed to how far it got (see `stepProvenanceToken` below).
 3. Review remediation steps are kept untouched with their `dependsOn` provenance. Redistributing a
    remediation step's provenance onto a different array position would silently re-aim a reviewer's
    named correction at other work.
@@ -90,9 +92,24 @@ export function mergeReDerivedSteps(
       return dependsOn ? { name: entry.name, status: "pending" as const, dependsOn } : { name: entry.name, status: "pending" as const };
     }
     preservedStepNames.push(entry.name);
-    if (survivor.status === "pending" && !dependsOn) return { name: entry.name, status: survivor.status };
+    /*
+    FNXC:StepNameIntegrity 2026-12-04-02:40 (RUFU-625):
+    The carried row used to be rebuilt as `{ name, status }` plus `dependsOn`, which made this merge a
+    silent stripper of any additive `TaskStep` provenance field. That is not cosmetic here: a replay
+    occurrence stripped of its marker becomes an UNMARKED duplicate, and an unmarked duplicate is exactly
+    the corruption class the write guard refuses and the operator audit counts as drift. So the marker is
+    carried on the row that survives a republish, the same way rule 3 already keeps `remediation`.
+
+    The carried value is the SAME object the row held, never a re-derived one: `occurrence`, `sourceIndex`
+    and `appendedAt` describe the append that already happened, and renumbering them against the new
+    document would restate history the card did not live. An occurrence beyond the heading count is not
+    carried — it matches no derived heading, so rule 4 drops it. That drop is asserted in
+    `step-rederivation.test.ts` rather than left to be discovered, and it stays safe because the guard
+    judges a whole-list replacement, not a status transition.
+    */
     const carried: TaskStep = { name: entry.name, status: survivor.status };
     if (dependsOn) carried.dependsOn = dependsOn;
+    if (survivor.replay) carried.replay = survivor.replay;
     return carried;
   });
 
@@ -130,11 +147,31 @@ export function mergeReDerivedSteps(
   };
 }
 
+/**
+ * Provenance identity of a row: `remediation` and `replay`, serialized for comparison.
+ *
+ * FNXC:StepNameIntegrity 2026-12-04-02:40 (RUFU-625):
+ * `remediation` was compared by reference (`step.remediation === other.remediation`). That holds today
+ * only because every writer here passes the original object along untouched, and a reference test stops
+ * holding silently the moment any writer deep-copies a row — a JSONB round-trip, a structuredClone, a
+ * spread of the nested object — at which point a no-op republish reports "changed" and pays for a write.
+ * Comparing the two provenance fields on content removes that dependency, and it is what now makes the
+ * carried `replay` marker comparable at all: the old expression named only `remediation`, so a list whose
+ * replay provenance differed still read as "unchanged" while the merge dropped the marker.
+ *
+ * The token deliberately parallels `stepIntegrityToken` in `step-parsers.ts` — the two provenance fields,
+ * never `status` and never `name`, which `sameStepList` already compares on its own — because the question
+ * is the same one: is this the same row, with the same reason to exist?
+ */
+function stepProvenanceToken(step: TaskStep): string {
+  return JSON.stringify([step.remediation ?? null, step.replay ?? null]);
+}
+
 function sameStepList(left: readonly TaskStep[], right: readonly TaskStep[]): boolean {
   if (left.length !== right.length) return false;
   return left.every((step, index) => {
     const other = right[index]!;
     const sameEdges = (step.dependsOn ?? []).join(",") === (other.dependsOn ?? []).join(",");
-    return step.name === other.name && step.status === other.status && sameEdges && step.remediation === other.remediation;
+    return step.name === other.name && step.status === other.status && sameEdges && stepProvenanceToken(step) === stepProvenanceToken(other);
   });
 }

@@ -25,6 +25,15 @@ export function buildParseStepsDeps(
       await deps.store.updateTask(task.id, { steps });
     },
     getLiveTask: (taskId) => deps.store.getTask(taskId),
+    /*
+    FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625):
+    The card's History is where a refused plan replacement is readable by the person who wrote the plan, so
+    the parse node's diagnosis is written there as well as to the engine log. Best-effort by design: a
+    History write that fails must not change the node's refusal.
+    */
+    reportStepDrift: async (taskId, detail) => {
+      await deps.store.logEntry(taskId, detail);
+    },
     hasExpandedForeach: async (task): Promise<boolean> => {
       const store = deps.store as unknown as {
         loadWorkflowRunStepInstancesAsync?: (taskId: string, runId: string) => Promise<WorkflowStepInstanceState[]>;

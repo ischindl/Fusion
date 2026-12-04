@@ -23,6 +23,7 @@ import {
   buildStepLedgerReopenLog,
   type RunMutationContext,
   type Task,
+  type TaskStep,
   type TaskStore,
 } from "@fusion/core";
 import {
@@ -46,6 +47,16 @@ export type TrailingReplayAccounting = {
   expectedStatus?: Task["status"];
   runContext?: RunMutationContext;
 };
+
+/**
+ * Durable card-facing sentence naming a refused trailing replay at the review-revision ceiling.
+ *
+ * FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625):
+ * Exported so the audit and tests can recognise the refusal without re-deriving the sentence. It is a
+ * plain History line: it is NOT a `STEP_LEDGER_REOPEN_MARKER_PREFIX` marker, because a refused append is
+ * not an admitted implementation re-entry and must not unseal a completed ledger.
+ */
+export const STEP_REPLAY_CEILING_MARKER = "Step replay ceiling reached";
 
 export type TrailingReplayAccountingOutcome =
   | { kind: "appended"; replay: { index: number; name: string; indexes: number[] } }
@@ -123,6 +134,35 @@ export async function reopenLastStepForRevision(
 
     const trailing = steps.at(-1)!;
     const index = steps.length;
+    /*
+    FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625):
+    Count the rows already sharing the trailing name BEFORE appending, so the new row can say which
+    occurrence it is. The count deliberately includes legacy UNMARKED copies: a card whose earlier copies
+    predate the provenance field must not get another unbounded row, and the ceiling has to measure the
+    list the operator actually sees, not only the subset this build can attribute.
+    */
+    const priorSameName = steps.filter((step) => step.name === trailing.name).length;
+    const replaysSoFar = Math.max(0, priorSameName - 1);
+    if (!accounting && replaysSoFar >= ABSOLUTE_MAX_AUTOMATIC_REVIEW_REVISIONS) {
+      /*
+      FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625):
+      This is the arm `send-task-back-for-fix.ts` reaches when it carries NO replay accounting, i.e. the arm
+      that historically performed no attempt count and no ceiling check at all — the only arm that can
+      explain RUFU-180's 10 appends over an 8-replay ceiling. It now honours the same
+      `ABSOLUTE_MAX_AUTOMATIC_REVIEW_REVISIONS` bound the accounted arm applies.
+
+      The refusal is a refusal to grow the LIST, not to remediate: the bounce keeps running (the caller
+      clears `error`/`status` and schedules the rerun exactly as it does when pending work already blocks an
+      append), and the reason is written durably on the card instead of being swallowed. The sentence is
+      stable while the premise is stable, so the exact-match guard below keeps a repeatedly-bouncing card
+      from re-announcing one refusal per pass.
+      */
+      const refusalAction = `${STEP_REPLAY_CEILING_MARKER} — "${trailing.name}" already holds ${replaysSoFar} replay occurrence(s) (limit ${ABSOLUTE_MAX_AUTOMATIC_REVIEW_REVISIONS}); no further step row was appended`;
+      if ((current.log ?? []).some((entry) => entry.action === refusalAction)) {
+        return null;
+      }
+      return { log: [...(current.log ?? []), { timestamp: new Date().toISOString(), action: refusalAction }] };
+    }
     replay = { index, name: trailing.name, indexes: [index] };
     const attemptCount = accounting
       ? countOptionalStepRevisionAttempts(current, accounting.revisionKey, accounting.stepName)
@@ -142,8 +182,25 @@ export async function reopenLastStepForRevision(
       logWithAttempt,
       `trailing replay step ${index} (${trailing.name}) appended after completion`,
     );
+    /*
+    FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625):
+    The appended row carries provenance instead of being an unmarked copy, and it INHERITS the replayed
+    row's `dependsOn` verbatim — the new row depends on the same steps the original did, so no index is
+    renumbered and the `(depends:)` coordinate system RUFU-545 owns stays untouched.
+    */
+    const replayRow: TaskStep = {
+      name: trailing.name,
+      status: "pending" as const,
+      ...(trailing.dependsOn ? { dependsOn: [...trailing.dependsOn] } : {}),
+      replay: {
+        occurrence: priorSameName + 1,
+        sourceIndex: index - 1,
+        appendedAt: new Date().toISOString(),
+        authority: "review-replay" as const,
+      },
+    };
     return {
-      steps: [...steps, { name: trailing.name, status: "pending" as const }],
+      steps: [...steps, replayRow],
       currentStep: index,
       ...(attemptEntry || log ? { log: log ?? logWithAttempt } : {}),
       ...(accounting ? { postReviewFixCount: (current.postReviewFixCount ?? 0) + 1 } : {}),
@@ -160,6 +217,36 @@ export async function reopenLastStepForRevision(
     return { kind: "appended", replay };
   }
 
-  await store.updateTaskAtomic(taskId, mutate);
+  const published = await store.updateTaskAtomic(taskId, mutate);
+  if (replay && !appendedReplayRowLanded(published, replay)) {
+    /*
+    FNXC:StepNameIntegrity 2026-11-20-23:46 (RUFU-625, review F-2):
+    The guard in `updateTaskUnlockedImpl` DROPS a `steps` field it refuses instead of throwing, so a
+    resolved `updateTaskAtomic` is not proof that the append was accepted — and the arm that gets refused is
+    exactly a card whose trailing row carries a name the shared predicate rejects (a remnant `2)`), i.e. the
+    drifted population this card promises keeps working. Reporting the appended index for a row that does not
+    exist sends the caller off to `updateStep` a range that throws `Step N out of range`, and the fenced
+    accounted arm would go on to hand off a remediation whose step list never changed. Both arms now say the
+    append did not land: the unaccounted caller already ignores the value, and the accounted caller maps
+    `unavailable` to its own refusal without re-deriving the reason.
+    */
+    return accounting ? { kind: "unavailable" } : null;
+  }
   return replay;
+}
+
+/**
+ * Whether the row the append asked for is present in the list the store handed back.
+ *
+ * A store whose reply carries no `steps` array disproves nothing, so the append stands on that reply —
+ * the check exists to catch a refusal the persist seam reported by dropping the field, not to audit a
+ * store that returns nothing.
+ */
+function appendedReplayRowLanded(
+  published: unknown,
+  replay: { index: number; name: string },
+): boolean {
+  const steps = (published as { steps?: unknown } | null | undefined)?.steps;
+  if (!Array.isArray(steps)) return true;
+  return (steps[replay.index] as { name?: unknown } | undefined)?.name === replay.name;
 }

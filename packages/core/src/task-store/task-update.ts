@@ -44,6 +44,16 @@ import {BranchWriteProvenanceError, validateTaskBranchName} from "../branch/bran
 import {withTaskBranchContextInSourceMetadata} from "./branch-context.js";
 import {writePromptFileAtomic, assertNoAuthoritativePromptShrink} from "./prompt-file.js";
 import {assertPromptDocumentPublishable} from "../tasks/prompt-document-integrity.js";
+/*
+FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625): the delta-scoped step-list write guard lives next to the
+parser it validates against, so the persist seam, the parser, the replay append and the operator audit all
+read one predicate.
+*/
+import {
+  auditStepListIntegrity,
+  describeStepIntegrityViolations,
+  stepIntegrityDriftWarning,
+} from "../tasks/step-parsers.js";
 import {mergeReDerivedSteps} from "../tasks/step-rederivation.js";
 import {getStepParser, PROMPT_STEP_PARSER_ID} from "../tasks/step-parsers.js";
 import type { TaskAtomicPersistFence } from "./project-store-ops.js";
@@ -242,6 +252,18 @@ export async function updateTaskUnlockedImpl(store: TaskStore, id: string, updat
         if (selfSpawned) throw new SelfSpawnedDependencyError(id, selfSpawned.dependencyId);
       }
       const wasCheckedOutOnRead = Boolean(task.checkedOutBy);
+      /*
+      FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625): snapshot taken BEFORE any mutation below, so the
+      step-integrity guard below judges the delta this write introduces against what was actually stored,
+      not against a list an earlier branch of the same call already rewrote.
+      */
+      const stepsBeforeWrite = task.steps ?? [];
+      /*
+      FNXC:StepNameIntegrity 2026-11-20-23:46 (RUFU-625, review F-2):
+      Set when the step-list guard below drops `updates.steps`. The cursor branch further down consults it:
+      a `currentStep` that only made sense beside the refused list must not land on its own.
+      */
+      let stepsWriteRefused = false;
       const preUpdateNodeId = task.nodeId;
       const preUpdateEffectiveNodeId = task.effectiveNodeId;
       const preUpdateEffectiveNodeSource = task.effectiveNodeSource;
@@ -519,7 +541,42 @@ export async function updateTaskUnlockedImpl(store: TaskStore, id: string, updat
       re-derive whenever the array is empty, and `updates.steps` is still an explicit list write that
       a prompt replacement does not override.
       */
-      if (updates.steps !== undefined) task.steps = updates.steps;
+      if (updates.steps !== undefined) {
+        /*
+        FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625):
+        This is the wholesale `steps` patch surface, and it is DELTA-scoped by necessity. An ordinary
+        progress write reaches the same array through `mutateStepImpl`'s read-modify-write, and 59 live cards
+        measured at spec time already carry a remnant name or an unmarked duplicate that Step 3 does not mark
+        and the audit does not repair by default. Refusing a whole list would freeze progress on exactly
+        those cards, so only what THIS write introduces can be refused: a new row, or a row whose name or
+        provenance changes.
+
+        The refusal drops the `steps` field and keeps the rest of the patch, which is the shape this store
+        already uses for a write it cannot honour: it never throws a lane down, and it never rewrites the
+        caller's data into a canonical form it was not given. The diagnosis is durable on the card, and
+        `scripts/audit-step-drift.mjs` is the surface that counts what is left.
+        */
+        const verdict = auditStepListIntegrity(updates.steps, stepsBeforeWrite);
+        if (verdict.introduced.length > 0) {
+          const detail = describeStepIntegrityViolations(verdict.introduced);
+          task.log.push({
+            timestamp: new Date().toISOString(),
+            action: `[integrity-error] refused step-list write: ${detail}`,
+            ...(runContext ? { runContext } : {}),
+          });
+          storeLog.warn(`[step-integrity] refused steps write for ${id}: ${detail}`);
+          stepsWriteRefused = true;
+        } else {
+          task.steps = updates.steps;
+          if (verdict.tolerated.length > 0) {
+            const action = stepIntegrityDriftWarning(verdict.tolerated);
+            if (!task.log.some((entry) => entry.action === action)) {
+              task.log.push({ timestamp: new Date().toISOString(), action });
+            }
+            storeLog.warn(`[step-integrity] tolerated drift on ${id}: ${describeStepIntegrityViolations(verdict.tolerated)}`);
+          }
+        }
+      }
       // U11/KTD-13: customFields writes are validated against the task's workflow
       // field schema through the single authority (task-fields.ts). The patch is
       // merged into the existing values (delete-on-null), mirroring
@@ -533,7 +590,28 @@ export async function updateTaskUnlockedImpl(store: TaskStore, id: string, updat
         if (!result.ok) throw new CustomFieldRejectionError(result.rejection);
         task.customFields = store.mergeCustomFieldPatch(task.customFields, result.normalized);
       }
-      if (updates.currentStep !== undefined) task.currentStep = updates.currentStep;
+      if (updates.currentStep !== undefined) {
+        /*
+        FNXC:StepNameIntegrity 2026-11-20-23:46 (RUFU-625, review F-2):
+        A cursor is a position IN the step list, so a cursor this patch could only validate against a
+        `steps` array the guard just refused is a promise the row cannot keep. `reopenLastStepForRevision`
+        and the review-remediation appenders both write `currentStep` beside the list they appended, so
+        before this a refused card sat pointing one row past its stored list and the next `updateStep` threw
+        `Step N out of range`. The refusal is scoped to exactly the refused-list case — a cursor moved on a
+        card whose list this patch did not touch is nobody's business — and is logged, never coerced.
+        */
+        if (stepsWriteRefused && updates.currentStep >= (task.steps?.length ?? 0)) {
+          const detail = `refused currentStep ${updates.currentStep}: its step-list write was refused and the cursor would sit past the ${task.steps?.length ?? 0} stored row(s)`;
+          task.log.push({
+            timestamp: new Date().toISOString(),
+            action: `[integrity-error] ${detail}`,
+            ...(runContext ? { runContext } : {}),
+          });
+          storeLog.warn(`[step-integrity] ${detail} for ${id}`);
+        } else {
+          task.currentStep = updates.currentStep;
+        }
+      }
       if (updates.status === null) {
         task.status = undefined;
       } else if (updates.status !== undefined) {

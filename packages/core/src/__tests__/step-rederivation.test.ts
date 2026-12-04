@@ -14,6 +14,7 @@ let the graph node rewrite remediation status it does not own.
 import { describe, expect, it } from "vitest";
 import type { TaskStep } from "../../types.js";
 import { mergeReDerivedSteps } from "../tasks/step-rederivation.js";
+import { auditStoredStepListIntegrity } from "../tasks/step-parsers.js";
 import type { ParsedStep } from "../tasks/step-parsers.js";
 
 const derived = (...names: string[]): ParsedStep[] => names.map((name) => ({ name }));
@@ -165,5 +166,99 @@ describe("mergeReDerivedSteps — an unschedulable plan is refused", () => {
       [{ name: "Preflight" }, { name: "Implementation", dependsOn: [0] }],
     );
     expect(result.steps[1]).toEqual({ name: "Implementation", status: "pending", dependsOn: [0] });
+  });
+});
+
+/*
+FNXC:StepNameIntegrity 2026-12-04-02:40 (RUFU-625):
+`reopenLastStepForRevision` marks the trailing row it appends (TaskStep.replay) so a legitimate replay is
+distinguishable from corruption. This merge rebuilds every surviving row, so unless it carries that marker
+the next PROMPT.md republish turns a marked occurrence back into an UNMARKED duplicate - the exact class
+the write guard refuses and the operator audit counts as drift. The drop of an occurrence the new document
+does not declare is rule 4's existing contract and is asserted here rather than discovered later.
+*/
+describe("mergeReDerivedSteps - replay provenance survives a republish", () => {
+  const replayOccurrence = (overrides: Partial<NonNullable<TaskStep["replay"]>> = {}) => ({
+    occurrence: 2,
+    sourceIndex: 2,
+    appendedAt: "2026-12-01T10:00:00.000Z",
+    authority: "review-replay" as const,
+    ...overrides,
+  });
+
+  /** The Step 4 predicate, applied to the list this merge would persist. */
+  const introducedViolations = (steps: TaskStep[]) => auditStoredStepListIntegrity(steps).introduced;
+
+  it("carries the replay marker on a row the new document still declares", () => {
+    // The document declares the trailing step twice, so both occurrences survive rule 2's
+    // document-order consumption. Before this change the second row came back as a bare { name, status }.
+    const previous: TaskStep[] = [
+      { name: "Preflight", status: "done" },
+      { name: "Documentation & Delivery", status: "done" },
+      { name: "Documentation & Delivery", status: "pending", replay: replayOccurrence() },
+    ];
+    const result = mergeReDerivedSteps(previous, derived("Preflight", "Documentation & Delivery", "Documentation & Delivery"));
+
+    expect(result.steps.map((step) => step.status)).toEqual(["done", "done", "pending"]);
+    expect(result.steps[2]!.replay).toEqual(replayOccurrence());
+    expect(result.steps[1]!.replay).toBeUndefined();
+    expect(result.droppedStepNames).toEqual([]);
+    expect(introducedViolations(result.steps)).toEqual([]);
+  });
+
+  it("compares carried provenance by value, so a JSONB reread of an unchanged plan is not a write", () => {
+    // Steps live in a JSONB column: a row read back holds equal-but-not-identical provenance objects.
+    // A reference comparison would make every republish of an untouched plan look like a change.
+    const previous: TaskStep[] = [
+      { name: "Testing & Verification", status: "done" },
+      { name: "Testing & Verification", status: "pending", replay: replayOccurrence() },
+    ];
+    const reread = JSON.parse(JSON.stringify(previous)) as TaskStep[];
+    expect(reread[1]!.replay).not.toBe(previous[1]!.replay);
+
+    const result = mergeReDerivedSteps(reread, derived("Testing & Verification", "Testing & Verification"));
+    expect(result.unchanged).toBe(true);
+    expect(result.steps[1]!.replay).toEqual(replayOccurrence());
+  });
+
+  it("asserts rule 4 on a replay occurrence: one heading drops the extra row outright", () => {
+    // Documented behaviour stated as an expectation, not discovered later: the extra occurrence addresses
+    // no heading in the new document, so it is dropped - never silently demoted to an unmarked duplicate.
+    const previous: TaskStep[] = [
+      { name: "Preflight", status: "done" },
+      { name: "Documentation & Delivery", status: "done" },
+      { name: "Documentation & Delivery", status: "pending", replay: replayOccurrence() },
+    ];
+    const result = mergeReDerivedSteps(previous, derived("Preflight", "Documentation & Delivery"));
+
+    expect(result.steps.map((step) => step.name)).toEqual(["Preflight", "Documentation & Delivery"]);
+    expect(result.steps.some((step) => step.replay !== undefined)).toBe(false);
+    // `droppedStepNames` is a NAME-level inventory (its only consumer narrates "dropped N step(s)"), so a
+    // second occurrence of a name the document still declares is dropped without being named there. The
+    // row count is the observable truth: 3 stored rows in, 2 out.
+    expect(result.droppedStepNames).toEqual([]);
+    // A dropped occurrence still leaves a list that satisfies the write predicate.
+    expect(introducedViolations(result.steps)).toEqual([]);
+  });
+
+  it("keeps a marked replay row beside remediation rows without re-aiming either", () => {
+    const previous: TaskStep[] = [
+      { name: "Preflight", status: "done" },
+      { name: "Documentation & Delivery", status: "done" },
+      { name: "Documentation & Delivery", status: "pending", replay: replayOccurrence() },
+      remediation({ dependsOn: [1] }),
+    ];
+    const result = mergeReDerivedSteps(previous, derived("Preflight", "Documentation & Delivery", "Documentation & Delivery"));
+
+    expect(result.steps.map((step) => step.name)).toEqual([
+      "Preflight",
+      "Documentation & Delivery",
+      "Documentation & Delivery",
+      "Fix: portal workflow controls",
+    ]);
+    expect(result.steps[2]!.replay).toEqual(replayOccurrence());
+    expect(result.steps[3]!.remediation?.gateStepId).toBe("code-review");
+    expect(result.steps[3]!.dependsOn).toEqual([1]);
+    expect(introducedViolations(result.steps)).toEqual([]);
   });
 });

@@ -1,4 +1,4 @@
-import { FAST_LANE_STEP_NAME, getStepParser, isFastExecutionMode, isRemediationStep, StepDependencyValidationError, validateStepDependencies } from "@fusion/core";
+import { FAST_LANE_STEP_NAME, auditStepListIntegrity, describeStepIntegrityViolations, getStepParser, isFastExecutionMode, isRemediationStep, StepDependencyValidationError, validateStepDependencies } from "@fusion/core";
 import type { TaskDetail, TaskStep, WorkflowIrNode } from "@fusion/core";
 
 import type { WorkflowNodeHandler, WorkflowNodeResult } from "../workflows/workflow-graph-executor.js";
@@ -23,6 +23,13 @@ export interface ParseStepsHandlerDeps {
   audit?: (reason: string, detail: string) => void;
   /** Re-read live task state before replacement writes can erase concurrently appended work. */
   getLiveTask?: (taskId: string) => Promise<TaskDetail>;
+  /**
+   * FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625):
+   * Writes the refused-list diagnosis onto the card. The engine-log `audit` line above names the node; the
+   * operator reads the card, and a plan whose derived step list cannot be persisted has to say so where the
+   * plan is reviewed. Optional because the in-memory fast-mode deps bag has no store to write through.
+   */
+  reportStepDrift?: (taskId: string, detail: string) => Promise<void> | void;
 }
 
 /*
@@ -211,7 +218,8 @@ export class ParseStepsNodeRunner implements WorkflowNodeRunner {
       }
     }
     try {
-      await this.deps.writeSteps(ctx.task, steps);
+      const refusal = await this.writeGuardedSteps(node, ctx, liveTask, steps);
+      if (refusal) return refusal;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.audit(
@@ -222,6 +230,48 @@ export class ParseStepsNodeRunner implements WorkflowNodeRunner {
     }
 
     return { outcome: "success" };
+  }
+
+  /**
+   * Replace the stored step list, unless the list this node just derived breaks the canonical invariant
+   * (`steps = PROMPT.md headings + remediation rows + marked replay occurrences`) in a way THIS write would
+   * introduce.
+   *
+   * FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625):
+   * The guard is delta-scoped for the same reason the store seam's is: a card whose stored list already
+   * carries a remnant name or an unmarked duplicate must still be re-plannable, and re-derivation is how
+   * such a card gets repaired. What must never happen is the node replacing a healthy list with a corrupted
+   * one — which is precisely how the RUFU-281 shape reached `done` with two identical final steps and a `2)`
+   * heading. The built-in heading parser already refuses remnant names by throwing; this is what closes the
+   * same rule for plugin/JSON parsers that never call it, and for duplicate headings.
+   *
+   * Returns the node's failure result when the write was withheld, or `null` when it went through.
+   */
+  private async writeGuardedSteps(
+    node: WorkflowIrNode,
+    ctx: WorkflowNodeRunnerContext,
+    liveTask: TaskDetail,
+    steps: TaskStep[],
+  ): Promise<WorkflowNodeResult | null> {
+    const verdict = auditStepListIntegrity(steps, liveTask.steps ?? []);
+    if (verdict.introduced.length > 0) {
+      const detail = describeStepIntegrityViolations(verdict.introduced);
+      this.audit(
+        "step-list-drift",
+        `parse-steps node '${node.id}' refused to replace the step list for task ${ctx.task.id}: ${detail}`,
+      );
+      try {
+        await this.deps.reportStepDrift?.(
+          ctx.task.id,
+          `[integrity-error] parse-steps refused to replace the step list: ${detail}`,
+        );
+      } catch {
+        // A diagnosis that cannot be written must not replace the refusal it was reporting.
+      }
+      return { outcome: "failure", value: "parse-error" };
+    }
+    await this.deps.writeSteps(ctx.task, steps);
+    return null;
   }
 
   /**

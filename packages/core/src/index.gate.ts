@@ -665,6 +665,28 @@ export {
   parseStepHeadings,
   matchStepHeadings,
   parseJsonSteps,
+  /* FNXC:StepNameIntegrity 2026-11-18-14:23 (RUFU-625): gate barrel mirror of the root barrel export -
+     the step name-shape rule is one predicate and both barrels must carry it. */
+  classifyStepName,
+  isStepNamePersistable,
+  describeStepNameViolation,
+  StepNameValidationError,
+  stepIntegrityDriftWarning,
+  /* FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625): gate barrel mirror of the root barrel export. */
+  auditStepListIntegrity,
+  /* FNXC:StepNameIntegrity 2026-11-20-16:29 (RUFU-625): gate barrel mirror of the root barrel export - the
+     stored-list drift inventory the operator audit counts must be reachable through both barrels. */
+  auditStoredStepListIntegrity,
+  describeStepIntegrityViolations,
+  hasStepDuplicateProvenance,
+  /* FNXC:StepNameIntegrity 2026-11-20-23:46 (RUFU-625): gate barrel mirror of the root barrel export - the
+     one duplicate rule both barrels must carry. */
+  isStepDuplicateJustified,
+  /* FNXC:StepNameIntegrity 2026-12-04-07:10 (RUFU-625, code review P0): gate barrel mirror of the root barrel
+     export. The remediation verification gate predicate is the delegate behind `isStepDuplicateJustified`
+     and the operator audit calls it by name; a barrel that carries only the delegatee is the half-rule shape
+     that made a remediation wave read as corruption. */
+  isRemediationVerificationGateStep,
   validateStepDependencies,
   StepDependencyValidationError,
   resolveAuthoredStepHeadingOffset,
@@ -683,6 +705,10 @@ export type {
   StepDependencyCoordinate,
   StepDependencyValidationReason,
   StepHeadingLabelFrame,
+  StepNameViolation,
+  StepIntegrityViolation,
+  StepIntegrityViolationKind,
+  StepListIntegrityVerdict,
 } from "./tasks/step-parsers.js";
 export {
   registerDefaultWorkflowHooks,

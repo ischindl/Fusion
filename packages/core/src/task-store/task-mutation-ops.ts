@@ -66,6 +66,12 @@ import { mergeRestoredProjectSettings } from "../config/settings-schema.js";
 import type {ConfigChangedBy, ConfigurationRevision} from "../types.js";
 import { resolveArchivedLanes } from "../project-lane-vocabulary.js";
 import { invalidateSupersededRepositoryScopeReviews } from "../tasks/repository-scope.js";
+/*
+FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625): the archive round-trip writer asks the ONE shared
+name-shape predicate whether a stored name may be re-emitted as a heading; a local second opinion is the
+anti-pattern that produced the first remnant class.
+*/
+import { classifyStepName } from "../tasks/step-parsers.js";
 import { TaskAtomicPersistGuardRefusedError, type TaskAtomicPersistFence } from "./project-store-ops.js";
 import { STALE_REVIEW_CALLBACK_WAIVER_ACTOR, STALE_REVIEW_CALLBACK_WAIVER_POLICY_VERSION, STALE_REVIEW_CALLBACK_WAIVER_REASON, type StaleReviewCallbackWaiverReceipt } from "../merge/pre-merge-approval.js";
 import { deriveStaleReviewCallbackAttemptId } from "../workflows/workflow-step-results.js";
@@ -2089,6 +2095,53 @@ export async function unlinkGithubIssueImpl(store: TaskStore, id: string): Promi
     });
   }
 
+/*
+FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625):
+The inverse half of `parseStepHeadings`. Two rules make the generated `## Steps` section round-trip:
+
+1. A name is emitted only when the ONE shared predicate (`classifyStepName`) says it can be read back
+   unchanged. An unrepresentable name is replaced by a stable position-derived fallback and reported, never
+   emitted verbatim: a heading carrying a literal `(depends:` re-parses as an annotation or throws
+   `malformed`, so writing the stored damage back out is how a restore authored the RUFU-501 class itself.
+2. `(depends:)` is re-serialized from the persisted 0-based `dependsOn`. This document numbers its headings
+   `### Step 0 … n-1`, which `resolveStepHeadingLabelFrame` reads as the canonical zero-based frame, so the
+   stored index IS this document's heading label and no coordinate translation happens here. RUFU-545 owns
+   the label semantics and this writer invents none.
+
+Only edges that are integers strictly before the row's own position survive. An out-of-range or
+forward-pointing reference cannot be represented in this document, and emitting it would make the regenerated
+`PROMPT.md` unparseable, so it is dropped and counted rather than silently rewritten into a different edge.
+*/
+const ROUND_TRIP_STEP_FALLBACK_PREFIX = "Recovered step";
+
+/** Emit a stored step name as a heading title, or its position-derived stand-in when it cannot round-trip. */
+export function renderRoundTripStepName(
+  name: string | undefined | null,
+  position: number,
+): { name: string; repaired: boolean } {
+  const trimmed = (name ?? "").trim();
+  if (!classifyStepName(trimmed)) return { name: trimmed, repaired: false };
+  return {
+    name: `${ROUND_TRIP_STEP_FALLBACK_PREFIX} ${position} (stored name could not round-trip)`,
+    repaired: true,
+  };
+}
+
+/**
+ * Serialize a stored `dependsOn` list back into the heading annotation form. An explicit empty array keeps
+ * its own annotation: `(depends:)` states an independent root, which is a different claim from an
+ * unserialized row, and it is what preserves the completion guard `merge-queue-ops.ts` applies only to rows
+ * whose `dependsOn` is an array.
+ */
+export function renderRoundTripDependencyAnnotation(
+  dependsOn: readonly number[] | undefined,
+  position: number,
+): { annotation: string; dropped: number } {
+  if (!Array.isArray(dependsOn)) return { annotation: "", dropped: 0 };
+  const edges = dependsOn.filter((value) => Number.isInteger(value) && value >= 0 && value < position);
+  return { annotation: ` (depends: ${edges.join(",")})`, dropped: dependsOn.length - edges.length };
+}
+
 export function generatePromptFromArchiveEntryImpl(store: TaskStore, entry: import("../types.js").ArchivedTaskEntry): string {
     const deps =
       entry.dependencies.length > 0
@@ -2098,15 +2151,55 @@ export function generatePromptFromArchiveEntryImpl(store: TaskStore, entry: impo
     const heading = entry.title ? `${entry.id}: ${entry.title}` : entry.id;
 
     // Build steps section from preserved steps
+    /*
+    FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625):
+    This section is the inverse of `parseStepHeadings`, and it was a lossy one in two ways, which is how the
+    card kept re-ingesting its own damage (`"drift sa udrzuje sám"` in the report):
+
+    1. `dependsOn` was never re-serialized, so an archived plan lost every dependency edge and the re-parsed
+       list was structurally shorter than the one written.
+    2. A name the parser itself refuses — the remnant `2)`, or anything carrying a literal `(depends:`, a
+       newline, or a leading `### ` — was emitted verbatim into a `### Step i:` heading. That heading is now
+       a `StepNameValidationError`, so restoring such a card produced a PROMPT.md the parser refuses
+       outright: the RUFU-501 class, authored by our own restore path.
+
+    Names therefore pass through `renderRoundTripStepName`, which keeps a persistable name byte-identical
+    and replaces an unrepresentable one with a stable position-derived fallback. The document numbering
+    frame is 0-based by construction here (`### Step 0 … n-1`), so the persisted 0-based `dependsOn` index
+    is also the heading label this document's annotations name — no coordinate semantics are invented, and
+    RUFU-545's authored-label rule is untouched.
+
+    Step STATUS and row provenance (`remediation`, `replay`) are still not carried by markdown headings: the
+    authoritative row keeps them, and `restoreTaskFromArchive` projects `entry.steps` unchanged, so restoring
+    never rewrites an archived row's statuses. Only the markdown gains the edges and safe names.
+    */
+    const repairedNames: string[] = [];
+    const droppedEdges: string[] = [];
     let stepsSection = "## Steps\n\n";
     if (entry.steps && entry.steps.length > 0) {
       for (let i = 0; i < entry.steps.length; i++) {
         const step = entry.steps[i];
         const status = step.status === "done" ? "[x]" : "[ ]";
-        stepsSection += `### Step ${i}: ${step.name}\n\n- ${status} ${step.name}\n\n`;
+        const { name, repaired } = renderRoundTripStepName(step.name, i);
+        if (repaired) repairedNames.push(`step ${i} ${JSON.stringify(step.name)}`);
+        const edge = renderRoundTripDependencyAnnotation(step.dependsOn, i);
+        if (edge.dropped > 0) {
+          droppedEdges.push(`step ${i} dropped ${edge.dropped} unrepresentable dependency edge(s)`);
+        }
+        stepsSection += `### Step ${i}: ${name}${edge.annotation}\n\n- ${status} ${name}${edge.annotation}\n\n`;
       }
     } else {
       stepsSection += "### Step 0: Preflight\n\n- [ ] Review and verify\n\n";
+    }
+    if (repairedNames.length > 0) {
+      storeLog.warn(
+        `[step-integrity] archive prompt for ${entry.id} repaired unrepresentable step names: ${repairedNames.join(", ")}`,
+      );
+    }
+    if (droppedEdges.length > 0) {
+      storeLog.warn(
+        `[step-integrity] archive prompt for ${entry.id} ${droppedEdges.join(", ")}`,
+      );
     }
 
     return `# ${heading}

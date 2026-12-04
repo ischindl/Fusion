@@ -416,6 +416,30 @@ export type TaskDependencyMutation =
 
 // `parseStepHeadings` re-exported here for back-compat; extracted to step-parsers.ts (KTD-12).
 export { parseStepHeadings } from "./tasks/step-parsers.js";
+/*
+FNXC:StepNameIntegrity 2026-11-18-14:23 (RUFU-625):
+Re-export parity with the parser home. Every consumer that reaches the parser through `store.ts` must see
+the same name-shape predicate, or it will write a step name the parser itself would refuse - the exact
+divergence between `matchStepHeadings` and `parseStepHeadings` that produced the RUFU-625 remnant rows.
+*/
+export {
+  classifyStepName,
+  isStepNamePersistable,
+  describeStepNameViolation,
+  StepNameValidationError,
+  stepIntegrityDriftWarning,
+  auditStepListIntegrity,
+  auditStoredStepListIntegrity,
+  describeStepIntegrityViolations,
+  hasStepDuplicateProvenance,
+  /* FNXC:StepNameIntegrity 2026-11-20-23:46 (RUFU-625): the ONE duplicate rule — provenance-marked rows plus
+     the code-owned remediation verification gate — is consumed by the engine's remediation appenders and by
+     scripts/audit-step-drift.mjs; a surface that re-implements half of it is how a remediation wave reads
+     as corruption (review F-1/F-3). */
+  isStepDuplicateJustified,
+  isRemediationVerificationGateStep,
+} from "./tasks/step-parsers.js";
+export type { StepNameViolation, StepIntegrityViolation, StepIntegrityViolationKind, StepListIntegrityVerdict } from "./tasks/step-parsers.js";
 
 // Re-export extracted symbols (VAL-DECOMPOSE-002: facade preserves every public method signature).
 export {

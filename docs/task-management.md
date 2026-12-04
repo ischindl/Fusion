@@ -16,6 +16,28 @@ A live task row remains authoritative. Cold evidence may recreate an absent row 
 
 For an operator audit or repair, build core and run `node scripts/reconcile-archived-task-history.mjs --project-root <exact-project-root>`. The default is a non-mutating task-history dry-run. Add `--apply` only after reviewing its deterministic JSON report. The tool requires an exact project identity, uses TaskStore's project-scoped transactional primitives, reports Done totals before/after, and lists historical fields for which no durable proof remains.
 
+## Step-list drift audit
+
+<!--
+FNXC:StepNameIntegrity 2026-12-04-02:40 (RUFU-625):
+Registered beside the history-reconciliation command above because it is the same shape: report-only by
+default, exact project identity required, every mutation delegated to a project-scoped TaskStore API. The
+invariant it measures is in docs/workflow-steps.md; the mechanism behind it is in
+docs/solutions/data-integrity/persisted-steps-drift-from-prompt-md.md; cite it by that path, because a
+reference to a sibling category directory is a link that resolves for nobody.
+-->
+
+A card's persisted `steps` list is a derived projection of its own `PROMPT.md` plus rows whose repetition is justified by structure: a `Fix:` remediation row, a marked replay occurrence, or the code-owned remediation verification gate. The write guard refuses only what a write *introduces*, so a card that already holds drifted rows keeps accepting progress writes - which makes the audit, not the write path, the surface that counts what is left.
+
+```bash
+# build core first, then measure; nothing is written
+node scripts/audit-step-drift.mjs --project-root <exact-project-root>
+```
+
+The default run reads the raw authoritative rows and prints one line per inconsistent card plus fleet totals (`drifted`, `unparsed`, `prompt-unavailable`, `parser-rejected`, and the remnant / non-round-trippable / unmarked-duplicate / verification-wave / surplus row counts). Add `--json` for the machine-readable report and `--card <ID>` to restrict the run to one card. Exit code 0 means the tool ran, findings included; a non-zero exit is a tool failure.
+
+`--apply` is the only mutating mode and is an explicit operator action. It repairs exactly two provably safe classes: a stub name the card's own `PROMPT.md` now parses cleanly, and an unprovenanced duplicate the canonical list proves wrong. Repairs derive through the same re-derivation merge the store uses, preserve `done`/`skipped` by index, remap a cursor a shortened list would otherwise strand, never delete a `Fix:` remediation row, never touch a user-paused card, and record an audit entry per repaired card. Nothing repairs by default, in CI, or as part of a task run, and the tool never writes the on-disk compatibility copy or issues SQL: a card whose authoritative row still says `2)` is still drifting however clean its `task.json` looks. **Migration note:** repairing rows written before this invariant existed is a deliberate per-project decision - run report-only first and review every named row.
+
 ## Task Creation Options
 
 ### 1) Quick Entry (dashboard)

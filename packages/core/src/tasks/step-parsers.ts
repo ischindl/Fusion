@@ -21,6 +21,7 @@
  */
 
 import type { TaskStep } from "../types.js";
+import { REMEDIATION_VERIFICATION_STEP_NAME } from "./remediation-step-placement.js";
 import { maskGeneratedOriginalDescription } from "./original-description-region.js";
 
 // ── Parser contract ──────────────────────────────────────────────────────────
@@ -207,6 +208,236 @@ export interface StepHeadingMatch {
   match: string;
 }
 
+/**
+ * The single name-shape rule shared by every surface that persists a step name.
+ *
+ * FNXC:StepNameIntegrity 2026-11-18-14:23 (RUFU-625):
+ * A stored `steps` list is supposed to be a derived projection of the card's own `PROMPT.md`, and two
+ * independent board defects proved it was not: step rows stored under the bare tail of a `(depends: …)`
+ * annotation (`3)`, `2,3,4)`) and the trailing step duplicated up to 11 times. The remnant class had one
+ * proven producer — the malformed-annotation fallback that lived in `parseStepHeadings` from 2026-06-04
+ * until `29d362f9d2` removed it on 2026-09-30, which resolved the name as the text after the first colon
+ * FOLLOWING THE FIRST CLOSING PAREN. Measured 8/8 against the reported headings, including the reporter's
+ * control cases: a heading carrying an inner parenthesis pair before its annotation collapsed, while a
+ * heading with no inner pair kept the full text with the annotation retained. That fallback is dead code
+ * at HEAD, so the shape it wrote survives only as fossilised rows — which is why the rule is enforced at
+ * the write seam and at the parser rather than by "fixing the parser".
+ *
+ * Two shapes are refused, and they are refused together because both break the same guarantee:
+ * - `annotation-remnant`: the name is only an annotation tail, so it says nothing about the work.
+ * - `not-round-trippable`: the name cannot be re-emitted as a `### Step i: <name>` heading and read back
+ *   unchanged — a literal `(depends:` inside the name re-parses as an annotation or throws `malformed`, a
+ *   newline splits one row into two, and a leading `### ` starts a new heading. The archive round-trip
+ *   writer owns that emission, so a name in this class is what makes drift self-perpetuate.
+ *
+ * The predicate is exported ONCE and consumed by the parser, the persist seam, the replay append, and the
+ * operator audit. A second private matcher is the exact anti-pattern that created the first remnant class
+ * (see FNXC:WorkflowSteps 2026-09-05-22:06 above).
+ */
+export type StepNameViolation = "annotation-remnant" | "not-round-trippable";
+
+/** A step name that is nothing but the tail of a `(depends: …)` annotation. */
+const STEP_NAME_REMNANT_PATTERN = /^\d+(,\d+)*\)$/;
+
+/** Classify a step name, or return undefined when the name is safe to persist. */
+export function classifyStepName(name: string | undefined | null): StepNameViolation | undefined {
+  const trimmed = (name ?? "").trim();
+  if (STEP_NAME_REMNANT_PATTERN.test(trimmed)) return "annotation-remnant";
+  if (trimmed.includes("(depends:") || trimmed.includes("\n") || /^\s*###(\s|$)/.test(trimmed)) {
+    return "not-round-trippable";
+  }
+  return undefined;
+}
+
+/** True when a step name may be persisted and re-parsed unchanged. */
+export function isStepNamePersistable(name: string | undefined | null): boolean {
+  return classifyStepName(name) === undefined;
+}
+
+/** The operator-facing sentence naming why a step name is refused. */
+export function describeStepNameViolation(name: string, violation: StepNameViolation): string {
+  const shown = JSON.stringify((name ?? "").trim().slice(0, 80));
+  return violation === "annotation-remnant"
+    ? `Step name ${shown} is only the tail of a \`(depends: ...)\` annotation, not a step title. Write the heading as \`### Step N: <title> (depends: ...)\` or \`### Step N (depends: ...): <title>\`.`
+    : `Step name ${shown} cannot round-trip through a \`### Step i: <name>\` heading, because it carries a literal \`(depends:\`, a newline, or a leading \`### \`.`;
+}
+
+/**
+ * A resolved step heading name that the shared name-shape rule refuses.
+ *
+ * FNXC:StepNameIntegrity 2026-11-18-14:23 (RUFU-625):
+ * This is deliberately NOT a `StepDependencyValidationError`: those refusals are about `(depends:)`
+ * coordinates and RUFU-501 routes them to plan repair by class. A refused NAME is a different authoring
+ * defect, and callers that catch only the dependency class must not mistake it for one. Every consumer
+ * inspected (the parse-steps node runner and triage's admission validation) catches `Error` broadly, so
+ * the diagnostic still surfaces; it is never swallowed.
+ */
+export class StepNameValidationError extends Error {
+  readonly position: number;
+  readonly stepName: string;
+  readonly violation: StepNameViolation;
+
+  constructor(params: { position: number; stepName: string; violation: StepNameViolation }) {
+    super(`Step ${params.position}: ${describeStepNameViolation(params.stepName, params.violation)}`);
+    this.name = "StepNameValidationError";
+    this.position = params.position;
+    this.stepName = params.stepName;
+    this.violation = params.violation;
+  }
+}
+
+/**
+ * The delta-scoped step-list write guard, shared by every surface that persists a `steps` array.
+ *
+ * FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625):
+ * The canonical invariant is `steps = PROMPT.md headings + remediation rows + marked replay occurrences`.
+ * Refusing anything else is only safe because the refusal is DELTA-SCOPED: an ordinary
+ * `store.updateStep(id, i, "done")` read-modify-writes the ENTIRE task, so a validator applied to the whole
+ * incoming array would refuse legitimate progress on the 59 live cards measured to already hold a remnant
+ * name or an unmarked duplicate — the rows Step 3 does not mark and the audit does not repair by default.
+ * A card that is already inconsistent must keep working; the audit, not the write path, is what counts it.
+ *
+ * So a violation is judged by what THIS write does to the row:
+ * - `introduced`: the row is new, or this write changed its name/provenance, and it breaks the invariant.
+ *   The caller refuses.
+ * - `tolerated`: the row already broke the invariant and this write leaves it alone. The caller logs one
+ *   warning and accepts. `normalizeTaskFromDiskImpl` stays read-tolerant for the same reason.
+ *
+ * The integrity-relevant identity of a row is `name` + `remediation` + `replay` ONLY. A status transition
+ * (`pending → in-progress → done/skipped`) is deliberately not a delta, which is what makes a progress
+ * write on a drifted card behave byte-for-byte as it did before this guard existed.
+ *
+ * A duplicate is judged against the FIRST unjustified row carrying that name: justified rows never count as
+ * duplicates of each other and never make a later row a duplicate; any further unjustified copy is the
+ * corruption class. `isStepDuplicateJustified` is the single answer to "justified?" and names the three
+ * classes a duplicated name may belong to.
+ */
+export type StepIntegrityViolationKind = StepNameViolation | "unmarked-duplicate";
+
+export interface StepIntegrityViolation {
+  /** Index of the offending row in the incoming list. */
+  index: number;
+  name: string;
+  kind: StepIntegrityViolationKind;
+}
+
+export interface StepListIntegrityVerdict {
+  /** Violations this write introduces. Refuse the write when non-empty. */
+  introduced: StepIntegrityViolation[];
+  /** Pre-existing violations this write leaves untouched. Log them, never refuse for them. */
+  tolerated: StepIntegrityViolation[];
+}
+
+/** A row whose duplicated name is structurally justified by its own provenance. */
+export function hasStepDuplicateProvenance(step: TaskStep | undefined | null): boolean {
+  return step?.remediation !== undefined || step?.replay !== undefined;
+}
+
+/*
+FNXC:StepNameIntegrity 2026-11-20-23:46 (RUFU-625, code-review F-1/F-3):
+`planRemediationPlacement` (packages/core/src/tasks/remediation-step-placement.ts) appends ONE
+`Testing & Verification` row per review-remediation wave, deliberately unmarked, so that every revision
+carries a fresh verification pass while each completed occurrence stays immutable execution history
+(FNXC:ReviewGatedRemediation 2026-08-28-15:11). The built-in plan template also carries a step of that
+exact name, so a remediated card legitimately holds two or more rows of one name — which the duplicate rule
+as first shipped judged as the corruption class. Measured consequence: the whole-list patch the remediation
+append writes was REFUSED, `updateTaskUnlockedImpl` dropped `steps` while the rest of the same patch
+landed, so a Code Review `REVISE` silently lost its `Fix:` rows, burned a revision attempt, and left
+`currentStep` past the end of the list; the audit meanwhile counted every remediated card as fleet drift.
+
+Why a TITLE may decide here when FNXC:StepRoleVocabulary 2026-11-18-14:53 forbids a title-based role
+verdict: this is not an unanchored substring test over planner prose but exact equality with a
+`REMEDIATION_VERIFICATION_STEP_NAME` constant that only code writes. A planner-authored heading that
+happens to share the name joins the exempt class too, which is the accepted cost — and the exemption is
+only ever a FALSE CLEAN, never a false claim: the audit's repair deletes rows, and deleting a completed
+verification occurrence is the irreversible harm this card exists to prevent. So this class may be
+under-reported and may never be repaired by dropping a row.
+*/
+/** True for the code-owned remediation verification gate row `planRemediationPlacement` appends per wave. */
+export function isRemediationVerificationGateStep(step: TaskStep | undefined | null): boolean {
+  return (step?.name ?? "").trim() === REMEDIATION_VERIFICATION_STEP_NAME;
+}
+
+/**
+ * The single duplicate rule every consumer shares: a duplicated name is justified when the row carries
+ * remediation or replay provenance, or when it IS the code-owned remediation verification gate.
+ */
+export function isStepDuplicateJustified(step: TaskStep | undefined | null): boolean {
+  return hasStepDuplicateProvenance(step) || isRemediationVerificationGateStep(step);
+}
+
+/** Serialize the integrity-relevant half of a row; a status transition must not read as a delta. */
+function stepIntegrityToken(step: TaskStep): string {
+  return JSON.stringify([step.name, step.remediation ?? null, step.replay ?? null]);
+}
+
+/**
+ * Compare an incoming step list against the stored one and classify every invariant break as either
+ * introduced by this write or merely tolerated by it. Pure: no I/O, no mutation of either array.
+ */
+export function auditStepListIntegrity(
+  next: readonly TaskStep[],
+  prior: readonly TaskStep[] | undefined | null,
+): StepListIntegrityVerdict {
+  const previous = prior ?? [];
+  const carried = next.map((step, index) => index < previous.length
+    && stepIntegrityToken(step) === stepIntegrityToken(previous[index]!));
+
+  const introduced: StepIntegrityViolation[] = [];
+  const tolerated: StepIntegrityViolation[] = [];
+  const seenUnjustified = new Map<string, number>();
+
+  next.forEach((step, index) => {
+    const name = (step.name ?? "").trim();
+    const unjustified = !isStepDuplicateJustified(step);
+    const priorOccurrences = unjustified ? (seenUnjustified.get(name) ?? 0) : 0;
+    if (unjustified) seenUnjustified.set(name, priorOccurrences + 1);
+
+    const kind: StepIntegrityViolationKind | undefined = classifyStepName(step.name)
+      ?? (unjustified && priorOccurrences > 0 ? "unmarked-duplicate" : undefined);
+    if (!kind) return;
+    (carried[index] ? tolerated : introduced).push({ index, name, kind });
+  });
+
+  return { introduced, tolerated };
+}
+
+/** One compact, operator-readable sentence naming the findings this guard just judged. */
+export function describeStepIntegrityViolations(
+  violations: readonly StepIntegrityViolation[],
+): string {
+  return violations
+    .slice(0, 8)
+    .map((finding) => `step ${finding.index} "${finding.name.slice(0, 60)}" (${finding.kind})`)
+    .join(", ")
+    + (violations.length > 8 ? `, +${violations.length - 8} more` : "");
+}
+
+/**
+ * Drift inventory for a stored list, with no write to compare it against.
+ *
+ * FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625):
+ * A surface whose own mutation cannot touch a name or its provenance (a status transition in
+ * `mutateStepImpl`) still read-modify-writes the whole task, so it must be able to report drift without
+ * pretending to judge an incoming list. Comparing a list against itself would do that but reads as a bug;
+ * this names the intent: `introduced` is empty by construction and every finding is tolerated.
+ */
+export function auditStoredStepListIntegrity(steps: readonly TaskStep[]): StepListIntegrityVerdict {
+  return auditStepListIntegrity(steps, steps);
+}
+
+/**
+ * The stable History sentence for drift this write merely tolerates.
+ *
+ * FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625):
+ * The sentence is a pure function of the drifted rows, so a caller can deduplicate by exact match and a
+ * card that is polled every few seconds announces its legacy drift once rather than once per write.
+ * `scripts/audit-step-drift.mjs --apply` is what eventually clears it.
+ */
+export function stepIntegrityDriftWarning(tolerated: readonly StepIntegrityViolation[]): string {
+  return `[integrity-warning] stored steps carry legacy drift: ${describeStepIntegrityViolations(tolerated)}`;
+}
+
 /*
 FNXC:WorkflowSteps 2026-09-05-22:06:
 Every consumer deciding whether text is a step heading must use this matcher. A private stricter
@@ -222,10 +453,20 @@ so every `index`/`headingLineEnd` handed back still addresses the caller's own c
 what the per-step session splitter and the review title extractor slice with. Unresolvable regions
 stay unmasked on purpose: the conservative over-read beats silently losing authored steps, and the
 integrity report is what surfaces the ambiguity.
+
+FNXC:StepNameIntegrity 2026-11-18-14:23 (RUFU-625):
+The prefix class is line-bounded (`[^:\n]*`, not `[^:]*`). The old class did not exclude `\n`, so a
+`### Step N` heading written without its own colon kept scanning across line boundaries until it found
+ANY later colon, and then captured that later line's remainder as the step name. Measured on a three-line
+fixture: `### Step 0 Preflight` plus a body line plus `### Step 1: Real first task` yielded ONE match
+named `Real first task`, silently deleting a step and naming it after its successor — the same remnant
+family the report measured, still reachable at HEAD. Line-bounding is strictly narrower for real headings
+(one heading is one line) and it never swallows a neighbour. A heading with no colon of its own now simply
+does not match, which is correct: the legacy contract requires the colon.
 */
 export function matchStepHeadings(content: string): StepHeadingMatch[] {
   const scanned = maskGeneratedOriginalDescription(content);
-  const stepRegex = /^###\s+Step\s+\d+[^:]*:\s*(.+)$/gm;
+  const stepRegex = /^###\s+Step\s+\d+[^:\n]*:\s*(.+)$/gm;
   const matches: StepHeadingMatch[] = [];
   let match: RegExpExecArray | null;
   while ((match = stepRegex.exec(scanned)) !== null) {
@@ -467,8 +708,22 @@ export function parseStepHeadings(content: string): TaskStep[] {
         annotationForm: annotations > 1 ? "multiple" : suffix ? "suffix" : "unreadable",
       });
     }
-    const name = annotated?.[2] ?? suffix?.[1] ?? /^###\s+Step\s+\d+[^:]*:\s*(.+)$/m.exec(entry.match)?.[1] ?? "";
-    steps.push({ name: name.trim(), status: "pending" });
+    const name = annotated?.[2] ?? suffix?.[1] ?? /^###\s+Step\s+\d+[^:\n]*:\s*(.+)$/m.exec(entry.match)?.[1] ?? "";
+    const resolvedName = name.trim();
+    /*
+    FNXC:StepNameIntegrity 2026-11-18-14:23 (RUFU-625):
+    The parser refuses a resolved name the shared rule rejects, so an annotation remnant can never be
+    produced from markdown again. It is a refusal and not a silent coercion: inventing a canonical name here
+    would guess at the author's plan, and the existing `accepted:false` precedent across this store is to
+    report and let the caller decide. Most remnant-producing markdown already throws `malformed` above; what
+    this closes is the residue that does not, a heading whose title literally IS an annotation tail
+    (`### Step 3: 2)`) or that carries a literal `(depends:` inside the title.
+    */
+    const nameViolation = classifyStepName(resolvedName);
+    if (nameViolation) {
+      throw new StepNameValidationError({ position: steps.length + 1, stepName: resolvedName, violation: nameViolation });
+    }
+    steps.push({ name: resolvedName, status: "pending" });
     if (annotated) {
       pendingDependencies.push({ position: steps.length, raw: annotated[1], form: "prefix" });
       if (!tokenBearingAnnotation && annotated[1].trim() !== "") tokenBearingAnnotation = { position: steps.length, raw: annotated[1].trim() };

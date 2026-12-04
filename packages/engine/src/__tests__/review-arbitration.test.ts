@@ -281,10 +281,16 @@ describe("review arbitration fence", () => {
     }, task, "code-review", "Code Review", "feedback", 0, 1)).resolves.toBe("arbitrated");
 
     const live = harness.live();
-    expect(live.steps).toEqual([
-      { name: "Implement fix", status: "done" },
-      { name: "Implement fix", status: "pending" },
+    expect(live.steps.map((step: any) => [step.name, step.status])).toEqual([
+      ["Implement fix", "done"],
+      ["Implement fix", "pending"],
     ]);
+    /*
+     * RUFU-625: this assertion used to deep-equal the whole array, which encoded the unmarked-copy shape
+     * that made a duplicated trailing step indistinguishable from corruption. The appended row now says
+     * which replay occurrence it is, so the shape check is split: names/status first, provenance second.
+     */
+    expect(live.steps[1].replay).toMatchObject({ occurrence: 2, sourceIndex: 0, authority: "review-replay" });
     expect(live.postReviewFixCount).toBe(1);
     expect(live.log.filter((entry) => entry.action.includes("attempt 1/1"))).toHaveLength(1);
     expect(live.log.find((entry) => entry.action.includes("attempt 1/1"))?.outcome).toContain("Workflow revision key: code-review");

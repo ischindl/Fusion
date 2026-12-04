@@ -123,6 +123,15 @@ export async function sendTaskBackForFix(
   // Completed occurrences remain immutable history, and existing pending work prevents duplicate growth.
   const updatedTask = await deps.store.getTask(taskId);
   if (stepReopenPolicy === "reopen-trailing" && !replayAccounting) {
+    /*
+    FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625):
+    This unaccounted arm is the one that historically charged no attempt and checked no ceiling, which is why
+    RUFU-180 could reach 11 copies of its trailing step against `ABSOLUTE_MAX_AUTOMATIC_REVIEW_REVISIONS = 8`.
+    The bound is enforced inside the single reopen authority (`reopenLastStepForRevision`) rather than
+    duplicated here, because FNXC:WorkflowStepReopenAuthority forbids a second authority over this append.
+    A refused append keeps the bounce running — the ceiling bounds the STEP LIST, not the remediation — and
+    the refusal is written to the card's History by that authority, so it is never silent.
+    */
     await deps.reopenLastStepForRevision(taskId, updatedTask);
   }
 

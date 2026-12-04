@@ -803,6 +803,39 @@ export {
   parseStepHeadings,
   matchStepHeadings,
   parseJsonSteps,
+  /* FNXC:StepNameIntegrity 2026-11-18-14:23 (RUFU-625): the name-shape rule is one predicate consumed by
+     the parser, the persist seam, the replay append and the operator audit. A missing export here keeps
+     lint and build green while a caller grows its own copy (the FN-8651 trap). */
+  classifyStepName,
+  isStepNamePersistable,
+  describeStepNameViolation,
+  StepNameValidationError,
+  stepIntegrityDriftWarning,
+  /* FNXC:StepNameIntegrity 2026-11-19-19:34 (RUFU-625): the delta-scoped write guard is one rule shared by
+     every step-list persist surface; a missing barrel export means a caller grows its own copy. */
+  auditStepListIntegrity,
+  /* FNXC:StepNameIntegrity 2026-11-20-16:29 (RUFU-625): the stored-list drift inventory is what the operator
+     audit counts, so it crosses the barrel with its delta-scoped sibling. */
+  auditStoredStepListIntegrity,
+  describeStepIntegrityViolations,
+  hasStepDuplicateProvenance,
+  /* FNXC:StepNameIntegrity 2026-11-20-23:46 (RUFU-625): the ONE duplicate rule (provenance-marked rows plus
+     the code-owned remediation verification gate) is shared by the write guard and the operator audit; a
+     barrel that carries only the provenance half is how a remediation wave started reading as corruption. */
+  isStepDuplicateJustified,
+  /*
+  FNXC:StepNameIntegrity 2026-12-04-07:10 (RUFU-625, code review P0):
+  `isStepDuplicateJustified` delegates to this predicate, and `scripts/audit-step-drift.mjs` calls it directly
+  to bucket the code-owned remediation verification gate separately from provenance-marked rows. The script
+  resolves `core` as `await import(packages/core/dist/index.js)` (scripts/lib/backend-db.mjs), and an ESM
+  re-export must name the symbol literally — `store.ts` carrying it is not enough because the root barrel has
+  no `export *` from `./store.js` or `./tasks/step-parsers.js`. Measured consequence of the missing name here:
+  the FIRST card with a non-empty stored `steps` array threw
+  `TypeError: core.isRemediationVerificationGateStep is not a function`, so the report-only audit printed no
+  report and `--apply` repaired nothing — and only the empty-`steps` cards, the ones needing no audit,
+  survived. Lint, typecheck and build cannot see a dynamic property read in a `.mjs` script.
+  */
+  isRemediationVerificationGateStep,
   /* FNXC:StepDependencyValidation 2026-10-01-15:36 (upstream FN-9435): the engine validates parsed steps through the barrel, so the guard and its error type must be exported from the root barrel, not only from index.gate. */
   validateStepDependencies,
   StepDependencyValidationError,
@@ -826,6 +859,10 @@ export type {
   ParsedStep,
   StepParserRegistrationReason,
   StepHeadingLabelFrame,
+  StepNameViolation,
+  StepIntegrityViolation,
+  StepIntegrityViolationKind,
+  StepListIntegrityVerdict,
 } from "./tasks/step-parsers.js";
 export {
   registerDefaultWorkflowHooks,
