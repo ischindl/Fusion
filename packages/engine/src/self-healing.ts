@@ -980,6 +980,22 @@ delayed to the next hourly window, not lost, and `notReached=` says so on the ba
 letting one unlocalized step hold the release path for 77 minutes — is the state this fuse ends.
 */
 export const MAINTENANCE_STEP_WALL_BOUND_MS = 90_000;
+
+/**
+ * FNXC:StrandedHoldScanCost 2026-12-04-02:45 (RUFU-1311, measured on the deployment that shipped Step 1):
+ * The first draft defaulted this to `MAINTENANCE_STEP_WALL_BOUND_MS`. That made the resume cursor DEAD CODE:
+ * the batch enforces its 90 s bound from OUTSIDE the step, so on equal values the batch always wins the race,
+ * the step is aborted mid-page, and the write that records where the scan stopped is never reached. Measured
+ * on the host 47 min after that deploy: RunFusion still printed no `Stranded-hold sweep:` summary at all,
+ * while 12 hand-backs for `proj_9326d74a133b421a` and 34 across all projects landed under the new pid — the
+ * same silence the change was written to end.
+ *
+ * A step that owns a resume position must stop INSIDE the bound that kills it, with enough room left to write
+ * its summary and unwind. 20 s is that room; the relation is asserted by
+ * `self-healing-stranded-hold-scan-cost.test.ts` so nobody re-inflates it to the batch value and silently
+ * deletes the cursor again.
+ */
+export const STRANDED_HOLD_SCAN_WALL_BOUND_MS = MAINTENANCE_STEP_WALL_BOUND_MS - 20_000;
 export const MAINTENANCE_BATCH_BUDGET_MS = 8 * 60_000;
 
 /*
@@ -15640,7 +15656,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       */
       let offset = this.strandedHoldScanCursor;
       const scanResumedFrom = offset;
-      const scanWallBoundMs = this.options.strandedHoldScanWallBoundMs ?? MAINTENANCE_STEP_WALL_BOUND_MS;
+      const scanWallBoundMs = this.options.strandedHoldScanWallBoundMs ?? STRANDED_HOLD_SCAN_WALL_BOUND_MS;
       // Injectable so a test can make the bound expire on a chosen card instead of racing the wall clock.
       const scanNow = this.options.strandedHoldScanClock ?? Date.now;
       const scanStartedAt = scanNow();

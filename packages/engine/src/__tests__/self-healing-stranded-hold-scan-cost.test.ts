@@ -114,6 +114,19 @@ function storeFor(tasks: Task[], counts: ReadCounts): TaskStore {
 
 const CARD_COUNT = 40;
 
+  /*
+  FNXC:StrandedHoldScanCost 2026-12-04-02:45 (RUFU-1311): the sweep's own bound must expire INSIDE the
+  maintenance batch's, or the batch aborts the step from outside and the resume write is never reached. The
+  first shipped default equalled the batch bound and made the cursor dead code — measured as 12 hand-backs and
+  zero summaries for one project 47 min after that deploy. This guard is a numeric relation, not a comment.
+  */
+  it("bounds its own scan strictly inside the wall bound that aborts it", async () => {
+    const mod = await import("../self-healing.js");
+    expect(mod.STRANDED_HOLD_SCAN_WALL_BOUND_MS).toBeLessThan(mod.MAINTENANCE_STEP_WALL_BOUND_MS);
+    expect(mod.MAINTENANCE_STEP_WALL_BOUND_MS - mod.STRANDED_HOLD_SCAN_WALL_BOUND_MS)
+      .toBeGreaterThanOrEqual(10_000);
+  });
+
 describe("stranded-hold sweep scan cost", () => {
   beforeEach(() => {
     logLines.length = 0;
