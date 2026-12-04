@@ -8,6 +8,7 @@ import { SettingsNumberRow } from "../SettingsNumberRow";
 import { SettingsTextRow } from "../SettingsTextRow";
 import { SettingsSelectRow } from "../SettingsSelectRow";
 import { SettingsHelpTip } from "../SettingsHelpTip";
+import { StashScopeDiscover } from "../StashScopeDiscover";
 import type { SectionBaseProps } from "./context";
 import { LoadingSpinner } from "../../LoadingSpinner";
 const MEMORY_FILE_OPTION_LABEL_MAX_CHARS = 72;
@@ -26,6 +27,8 @@ function formatMemoryFileOptionLabel(file: MemoryFileInfo): string {
 }
 export interface MemorySectionMemoryProps {
     memoryCapabilities: MemoryBackendCapabilities | null;
+    /** Project the Stash scope lookup runs against; the route reads `stashUrl` and the key from it. */
+    projectId?: string;
     memoryBackendStatus: MemoryBackendStatus | null;
     memoryBackendLoading: boolean;
     memoryBackendError: string | null;
@@ -55,7 +58,7 @@ export interface MemorySectionProps extends SectionBaseProps {
 }
 export function MemorySection({ form, setForm, memory }: MemorySectionProps) {
     const { t } = useTranslation("app");
-    const { memoryCapabilities: capabilities, memoryBackendStatus: backendStatus, memoryBackendLoading: backendLoading, memoryBackendError: backendError, memoryFiles, selectedMemoryPath, setSelectedMemoryPath, memoryContent, setMemoryContent, memoryLoading, memoryDirty, setMemoryDirty, memoryTestQuery, setMemoryTestQuery, memoryTestLoading, memoryTestResult, qmdInstallLoading, dreamRunning, memoryCompactLoading, onInstallQmd, onTestMemoryRetrieval, onDreamNow, onCompactMemory, onSaveMemory, } = memory;
+    const { projectId, memoryCapabilities: capabilities, memoryBackendStatus: backendStatus, memoryBackendLoading: backendLoading, memoryBackendError: backendError, memoryFiles, selectedMemoryPath, setSelectedMemoryPath, memoryContent, setMemoryContent, memoryLoading, memoryDirty, setMemoryDirty, memoryTestQuery, setMemoryTestQuery, memoryTestLoading, memoryTestResult, qmdInstallLoading, dreamRunning, memoryCompactLoading, onInstallQmd, onTestMemoryRetrieval, onDreamNow, onCompactMemory, onSaveMemory, } = memory;
     // Determine if editing is allowed
     const isMemoryEnabled = form.memoryEnabled !== false;
     const backendStatusResolved = !backendLoading && backendStatus !== null;
@@ -373,6 +376,22 @@ export function MemorySection({ form, setForm, memory }: MemorySectionProps) {
         value={form.stashScopeUserId ?? ""}
         onChange={(v) => setForm((f) => ({ ...f, stashScopeUserId: v?.trim() || undefined }))}
       />)}
+
+      {/*
+      FNXC:StashScopeDiscoverUI 2026-12-04-21:05 (operator decision, same day):
+      The row above takes a UUID the operator had to obtain outside the product (curl, then paste). This is the
+      read-side affordance that replaces that trip: it asks the project's own Stash for the scope and FILLS the
+      row. The write authority stays with Save on purpose — the operator chose "discover, len doplni pole", and
+      a value that arrives through setForm goes down the same revision-tracked path as one that was typed.
+      Stash-only, matching the row it belongs to: on any other backend there is no scope to look up.
+      */}
+      {form.memoryBackendType === "stash" && (
+        <StashScopeDiscover
+          projectId={projectId}
+          currentScope={form.stashScopeUserId ?? null}
+          onAdopt={(scopeUserId) => setForm((f) => ({ ...f, stashScopeUserId: scopeUserId }))}
+        />
+      )}
 
       <SettingsToggleRow
         descriptor={{

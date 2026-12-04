@@ -4452,6 +4452,14 @@ export function SettingsModal({
             form={form}
             setForm={setForm}
             memory={{
+              /*
+              FNXC:StashScopeDiscoverUI 2026-12-04-21:05 (operator decision, same day):
+              The scope lookup reads the project's own `stashUrl` + resolved key, so the section needs the
+              project the modal is showing — the same `projectId` every other memory request here already carries.
+              Nothing else about persistence moves here: the discovered value lands in `form` and is stored by the
+              modal's Save, like any typed field.
+              */
+              projectId,
               memoryCapabilities,
               memoryBackendStatus,
               memoryBackendLoading,

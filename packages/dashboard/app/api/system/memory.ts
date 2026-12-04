@@ -2,6 +2,7 @@
  * FNXC:CodeOrganization 2026-07-16-20:00:
  * Memory client API peeled from legacy.ts.
  */
+import type { StashScopeDiscovery } from "@fusion/core";
 import { api } from "../client/client.js";
 import { withProjectId } from "../client/health.js";
 
@@ -341,6 +342,36 @@ export function testMemoryRetrieval(query: string, projectId?: string): Promise<
   return api<MemoryRetrievalTestResult>(withProjectId("/memory/test", projectId), {
     method: "POST",
     body: JSON.stringify({ query }),
+  });
+}
+
+/*
+FNXC:StashScopeDiscoverUI 2026-12-04-21:05 (operator decision, same day):
+The client half of the scope lookup the operator asked for ("keby si to furion vedelo samo vytiahnut zo
+stash, ma url ma api key"). The shape of this function IS the safety property: the body can only ever carry
+`label`, never `apply` and never `op`. `apply: true` is what makes the route write `stashScopeUserId`, and
+the operator chose the flow where the button only fills the form field and Save persists it — so a later
+edit that "just passes apply through" would move the settings write out of the revision-tracked Save path.
+`StashScopeDiscover.test.tsx` asserts the serialized body carries neither key.
+*/
+export interface StashScopeDiscoverResponse extends StashScopeDiscovery {
+  /** True only when the route wrote settings — unreachable while this client sends no `apply`. */
+  appliedToSettings: boolean;
+  /** The scope already configured on the project, so the UI can say "unchanged" instead of refilling. */
+  currentConfigured: string | null;
+  /** Set on a discovery answer: the found scope equals the configured one. */
+  matchesCurrent?: boolean;
+}
+
+export function discoverStashScope(
+  options: { label?: string; projectId?: string } = {},
+): Promise<StashScopeDiscoverResponse> {
+  const body: { label?: string } = {};
+  const label = options.label?.trim();
+  if (label) body.label = label;
+  return api<StashScopeDiscoverResponse>(withProjectId("/memory/stash/scope", options.projectId), {
+    method: "POST",
+    body: JSON.stringify(body),
   });
 }
 
