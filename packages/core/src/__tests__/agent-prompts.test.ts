@@ -473,6 +473,14 @@ describe("resolveAgentPrompt", () => {
    * the sibling allowlist, or the non-capturable folder-note form, and fails if the old overstatement
    * comes back. Keep the wording compressed in sync with the fast-prompt size caps rather than raising
    * a cap here.
+   *
+   * FNXC:PlannerDanglingReferenceRule 2026-12-04-01:14 (RUFU-1320): Fact 4 is the one the three sites
+   * never stated. Until RUFU-1320 the checker excused `PROMPT.md` / `task.json` / an `attachments/*` path
+   * by NAME in ANY card's folder, and all three renderings promised the same; the checker now requires the
+   * citing card's own folder, so a prompt that still promises a free cross-card sibling file would send a
+   * planner to write a plan the checker refuses. Token-presence alone could not catch that: the old
+   * sentence kept every token and was still wrong, which is why this guard now also asserts the withdrawn
+   * unconditional phrasing is GONE at each site.
    */
   it("states the dangling-reference contract identically across planner, fast-triage, and Plan Review", () => {
     const sites = {
@@ -491,6 +499,13 @@ describe("resolveAgentPrompt", () => {
       expect(prompt, site).toContain("attachments/");
       // Fact 3: a non-file note about a task folder takes the non-capturable placeholder id.
       expect(prompt, site).toContain("<TARGET_ID>");
+      // Fact 4 (RUFU-1320): the by-name sibling exemption is scoped to the citing card's OWN folder.
+      // Shared verbatim across all three renderings, so a site that reverts to the old cross-card
+      // promise goes red here instead of in a refused plan three sessions later.
+      expect(prompt, site).toContain("own folder");
+      // The withdrawn unconditional phrasing must not return at any site (RUFU-1320).
+      expect(prompt, site).not.toContain("only cross-task allowance");
+      expect(prompt, site).not.toContain("another card's sibling");
       // The withdrawn overstatement must not return: File Scope is an exemption list, never scanned.
       expect(prompt, site).not.toContain("Context, Steps, or File Scope");
     }

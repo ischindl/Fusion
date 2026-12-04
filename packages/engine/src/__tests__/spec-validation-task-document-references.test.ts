@@ -18,14 +18,122 @@ describe("detectDanglingTaskDocReferences", () => {
     ]);
   });
 
-  it("ignores sibling PROMPT.md and task.json references", async () => {
-    const prompt = `## Context to Read First\n- .fusion/tasks/FN-9999/PROMPT.md\n- .fusion/tasks/FN-9999/task.json`;
+  /*
+  FNXC:SpecValidationOwnership 2026-12-03-07:31 (RUFU-1320):
+  This case used to cite FN-9999 while the card under validation was FN-5112, and to assert no refs with
+  existsImpl answering false for everything. That assertion was the defect: it certified that a card name
+  ending in PROMPT.md is exempt from the existence proof no matter whose folder it names, which is how
+  RUFU-1154 got a plan approved whose Step 0 waited on RUFU-1153, a card that answers 404. The tolerated
+  pair is THIS card's own artifacts, so the citation now names FN-5112.
+  */
+  it("ignores the card's OWN sibling PROMPT.md and task.json references without an existence proof", async () => {
+    const prompt = `## Context to Read First\n- .fusion/tasks/FN-5112/PROMPT.md\n- .fusion/tasks/FN-5112/task.json\n- .fusion/tasks/FN-5112/attachments/sketch.png`;
     const refs = await detectDanglingTaskDocReferences(prompt, {
       rootDir: "/tmp/project",
       taskId: "FN-5112",
       existsImpl: async () => false,
     });
     expect(refs).toEqual([]);
+  });
+
+  /*
+  FNXC:SpecValidationOwnership 2026-12-03-07:31 (RUFU-1320) — the exact live shape, in the direction that
+  must now fire: a hard preflight gate on another card's PROMPT.md, where that card has no row and no
+  directory. Before the ownership clause this citation was whitelisted by name and never checked.
+  */
+  it("flags a foreign card's PROMPT.md cited as a preflight gate when that card folder is absent", async () => {
+    const prompt = "## Context to Read First\n- Read `.fusion/tasks/RUFU-1153/PROMPT.md`\n\n## Steps\n### Step 0: Read the other card's answers or stop honestly blocked\n- Read .fusion/tasks/RUFU-1153/PROMPT.md\n";
+    const refs = await detectDanglingTaskDocReferences(prompt, {
+      rootDir: "/tmp/project",
+      taskId: "RUFU-1154",
+      existsImpl: async () => false,
+    });
+    expect(refs).toEqual([
+      {
+        path: ".fusion/tasks/RUFU-1153/PROMPT.md",
+        sections: ["Context to Read First", "Step 0", "Steps"],
+      },
+    ]);
+  });
+
+  /*
+  FNXC:SpecValidationOwnership 2026-12-03-07:31 (RUFU-1320) — the other direction, and the reason this is
+  a narrowing rather than a defanging: citing a sibling card that really is on disk stays legal.
+  */
+  it("still accepts a foreign card's PROMPT.md when that card folder exists", async () => {
+    const prompt = `## Context to Read First\n- .fusion/tasks/RUFU-482/PROMPT.md`;
+    const refs = await detectDanglingTaskDocReferences(prompt, {
+      rootDir: "/tmp/project",
+      taskId: "RUFU-1154",
+      existsImpl: async (absPath: string) => absPath === "/tmp/project/.fusion/tasks/RUFU-482/PROMPT.md",
+    });
+    expect(refs).toEqual([]);
+  });
+
+  /*
+  FNXC:SpecValidationOwnership 2026-12-04-00:52 (RUFU-1320) — coverage for all THREE exempted name shapes,
+  not the two the live defect happened to cite. `attachments/*` was the shape the name-only whitelist
+  excused most loosely (it matched on a substring, so any path containing `/attachments/` in any folder
+  skipped the existence proof), so it is pinned here in both directions alongside the two file names.
+  */
+  const foreignSiblingCite = "## Context to Read First\n- .fusion/tasks/RUFU-4040/PROMPT.md\n- .fusion/tasks/RUFU-4040/task.json\n- .fusion/tasks/RUFU-4040/attachments/sketch.png";
+  const foreignSiblingPaths = [
+    ".fusion/tasks/RUFU-4040/PROMPT.md",
+    ".fusion/tasks/RUFU-4040/attachments/sketch.png",
+    ".fusion/tasks/RUFU-4040/task.json",
+  ];
+
+  it("flags every foreign sibling name shape when that card folder is absent", async () => {
+    const refs = await detectDanglingTaskDocReferences(foreignSiblingCite, {
+      rootDir: "/tmp/project",
+      taskId: "RUFU-4041",
+      existsImpl: async () => false,
+    });
+    // Sorted on both sides: this case is about WHICH citations survive the exemption, not emission order.
+    expect(refs.map((r) => r.path).sort()).toEqual([...foreignSiblingPaths].sort());
+    expect(refs.map((r) => r.sections)).toEqual([
+      ["Context to Read First"],
+      ["Context to Read First"],
+      ["Context to Read First"],
+    ]);
+  });
+
+  it("still accepts every foreign sibling name shape when those paths exist", async () => {
+    const refs = await detectDanglingTaskDocReferences(foreignSiblingCite, {
+      rootDir: "/tmp/project",
+      taskId: "RUFU-4041",
+      existsImpl: async (absPath: string) => foreignSiblingPaths.some((p) => absPath === `/tmp/project/${p}`),
+    });
+    expect(refs).toEqual([]);
+  });
+
+  /*
+  FNXC:SpecValidationOwnership 2026-12-04-00:52 (RUFU-1320) — Symptom Verification, both directions in one
+  pair so the two assertions cannot drift apart. The prompt is the reported shape verbatim: a Step 0 hard
+  gate that reads another card's PROMPT.md. Foreign + absent is what got RUFU-1154 approved and then
+  stranded on its own first step; the own-folder twin under the SAME all-absent probe is the false-refusal
+  guard — a card citing its own sibling artifacts must never be newly refused.
+  */
+  it("refuses a Step 0 gate on an absent foreign card's PROMPT.md and excuses the same gate on the card's own", async () => {
+    const stepZeroGate = (id: string) =>
+      `## Context to Read First\n- Read \`.fusion/tasks/${id}/PROMPT.md\` first\n\n## Steps\n### Step 0: Read the other card's answers or stop honestly blocked\n- Read .fusion/tasks/${id}/PROMPT.md\n`;
+    const absent = async () => false;
+
+    const foreign = await detectDanglingTaskDocReferences(stepZeroGate("RUFU-4040"), {
+      rootDir: "/tmp/project",
+      taskId: "RUFU-4041",
+      existsImpl: absent,
+    });
+    expect(foreign).toEqual([
+      { path: ".fusion/tasks/RUFU-4040/PROMPT.md", sections: ["Context to Read First", "Step 0", "Steps"] },
+    ]);
+
+    const own = await detectDanglingTaskDocReferences(stepZeroGate("RUFU-4041"), {
+      rootDir: "/tmp/project",
+      taskId: "RUFU-4041",
+      existsImpl: absent,
+    });
+    expect(own).toEqual([]);
   });
 
   it("does not flag (new) artifacts", async () => {
@@ -105,7 +213,18 @@ describe("detectDanglingTaskDocReferences — path tail normalization (RUFU-485)
 
   const exists = async (absPath: string): Promise<boolean> => {
     const rel = absPath.replace("/tmp/project/", "");
-    if (rel.endsWith("/")) return rel.slice(0, -1) === ".fusion/tasks/RUFU-482" || rel.slice(0, -1) === ".fusion/tasks/RUFU-485";
+    if (rel.endsWith("/")) {
+      /*
+      FNXC:SpecValidationOwnership 2026-12-03-07:31 (RUFU-1320):
+      A directory citation used to be answered only for the two task folders themselves, which is not how
+      `access()` behaves: a directory exists whenever anything lives under it. The RUFU-482 `attachments/`
+      ellipsis note exposed that gap once the foreign-name whitelist stopped excusing it, so the fake
+      filesystem now derives a directory from its members, as the real one does.
+      */
+      const dir = rel.slice(0, -1);
+      if (dir === ".fusion/tasks/RUFU-482" || dir === ".fusion/tasks/RUFU-485") return true;
+      return Array.from(existingFiles).some((f) => f.startsWith(`${rel}`) || f.startsWith(`${dir}/`));
+    }
     return existingFiles.has(rel);
   };
 

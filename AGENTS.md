@@ -110,7 +110,21 @@ read-only and all five had vanished from disk while their cards reported complet
 
 ### Spec Generation Hygiene
 
-- Do not cite `.fusion/tasks/<id>/<file>` paths in Context/Steps/File Scope unless the file already exists, is explicitly created as a `(new)` Artifact, or is sibling `PROMPT.md`/`task.json`/`attachments/*`.
+<!--
+FNXC:SpecGenerationHygiene 2026-12-04-01:29 (RUFU-1320):
+The bullet below used to read "is sibling `PROMPT.md`/`task.json`/`attachments/*`" with no owner named, and
+that unscoped prose is what licensed a name-only reading in the checker. Measured consequence: RUFU-1154's
+approved plan carried a Step 0 gate "Read RUFU-1153's answers or stop honestly blocked" while the board
+answers 404 for RUFU-1153 and the card has `dependencies: []`, so every replan re-derived the same dead gate.
+The rule is own-folder-only: a file name is not evidence that a path exists. The name predicate (formerly
+`isWhitelistedSiblingArtifact`, now `isSiblingArtifactName`) sits behind the citing card's own
+`.fusion/tasks/<taskId>/` prefix test in `shouldSkipCandidate`, so a path in another card's folder is settled
+by the existence probe like any other citation. The three planner-facing
+renderings in `packages/core/src/agents/agent-prompts.ts` state the same rule and `agent-prompts.test.ts`
+pins it, so prose, prompts, and the checker cannot disagree.
+-->
+
+- Do not cite `.fusion/tasks/<id>/<file>` paths in Context/Steps/File Scope unless the file already exists, is explicitly created as a `(new)` Artifact, or is **this card's own** sibling `PROMPT.md`/`task.json`/`attachments/*`. The sibling exemption is own-folder-only: a task folder belonging to another card is existence-checked like any other citation, so a step may not hard-gate on a card that is not on the board.
 - Dangling task-local file references are a blocking spec REVISE.
 - Save planning scratch and interim notes via `fn_task_document_write` instead of inventing on-disk task-local files.
 - Every generated or hand-authored `PROMPT.md` must place `## What This Delivers` after `## Original Description` and before `## Before → After Transformation`. Use plain product language with no file paths or symbol names so an operator can confirm intent at a glance; Plan Review treats a missing or jargon-only summary as a blocking REVISE.

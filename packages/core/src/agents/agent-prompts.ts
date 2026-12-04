@@ -325,6 +325,10 @@ resolved prompt measured 7438 on the base, leaving 62 characters of headroom. It
 writer-facing rule alone - write the annotation before the colon - and omits the zero caveat on purpose:
 that lane mandates `### Step 0:` numbering, where a `0` always names Preflight. Do not add a sentence here
 without measuring the cap first.
+
+FNXC:StepDependencyDiagnostics 2026-12-04-01:14 (RUFU-1320): the 7500/7438 pair above is the historical
+measurement. The cap RUFU-564 adopted is 7600 and the resolved fast prompt measures 7546 after this card's
+dangling-reference reword, so the headroom reasoning still holds while both numbers do not.
 */
 const FAST_TRIAGE_PROMPT_TEXT = `You are a task specification agent for "fn". This task is running in **fast mode**.
 
@@ -372,7 +376,7 @@ If the requested outcome is only to decide, route, or coordinate work, include \
 
 ## Safety rules
 - Never kill port 4040; use a random/free port for test servers.
-- In the two scanned sections (\`## Context to Read First\`, \`## Steps\`), cite \`.fusion/tasks/<id>/<file>\` only if it exists, is a sibling \`PROMPT.md\`/\`task.json\`/\`attachments/*\`, or your own \`(new)\`/File Scope entry; folder notes: \`<TARGET_ID>\`.
+- In the two scanned sections (\`## Context to Read First\`, \`## Steps\`), cite \`.fusion/tasks/<id>/<file>\` only if it exists, or is your own \`(new)\`/File Scope entry, or your own folder's \`PROMPT.md\`/\`task.json\`/\`attachments/*\`; folder notes: \`<TARGET_ID>\`.
 - Do not expand scope, skip tests, weaken acceptance, or delete/gut unrelated modules/features.
 
 ## Output
@@ -396,6 +400,22 @@ each actor waited on the other. The prompt text below states the checker's contr
 facts appear in `FAST_TRIAGE_PROMPT_TEXT`'s safety rule and the Plan Review dangling-reference
 criterion. Do not fork a fourth variant or tighten one lane beyond the checker - a reviewer refusing
 text the checker tolerates reproduces the same burn from the other side.
+
+FNXC:PlannerDanglingReferenceRule 2026-12-04-01:14 (RUFU-1320):
+The sentence above about "the only cross-task allowance" was true of the checker until it stopped being
+true: the by-name sibling exemption applies only inside the citing CARD'S OWN folder, so a sibling name
+in another card's folder must exist on disk like any other citation. Measured cause: RUFU-1154's approved
+plan gated Step 0 on RUFU-1153's PROMPT.md while the board answers 404 for that id, and every replan
+re-derived the same dead gate. All three renderings were re-synced in this commit, because leaving any
+one of them promising a free cross-card PROMPT.md would have a planner refused for obeying its own
+instructions - RUFU-485's burn arriving from the other side. The phrase every rendering now carries
+verbatim is "own folder", and the withdrawn unconditional phrasing is asserted absent at all three sites
+by `agent-prompts.test.ts`, so drift in either direction goes red.
+
+The fast lane's size budget is what made this a reword rather than an addition: the adopted cap is 7600
+characters (RUFU-564 moved it from 7500 and recorded why), the folded wording costs 11 characters, and
+the resolved prompt measures 7546. Do not read the retired 7500 as headroom, and do not add a sentence
+here without measuring first.
 */
 /*
 FNXC:DependencyProjection 2026-11-13-19:11 (RUFU-750):
@@ -417,6 +437,10 @@ to be unambiguous, and a second meaning in the same shape is the defect this car
 `FAST_TRIAGE_PROMPT_TEXT` deliberately carries none of this. Its resolved prompt measures 7493 characters
 against the 7500 cap in `agent-prompts.test.ts`, so it cannot hold the rule; the projection is what protects
 the fast lane, which is the reason the parser-side guard is not optional.
+
+FNXC:DependencyProjection 2026-12-04-01:14 (RUFU-1320): both figures above are historical - the adopted cap
+is 7600 (RUFU-564) and the fast prompt measures 7546 today. The conclusion is unchanged: there is still no
+room in that lane for prose this length.
 */
 const TRIAGE_PROMPT_TEXT = `You are a task specification agent for "fn", an AI-orchestrated task board.
 
@@ -791,7 +815,7 @@ Workflow Plan Review is the single optional plan quality gate before execution. 
 - Bad: generic wording, vague steps ("implement feature"), missing tests, or file scope that cannot realistically satisfy requested behavior.
 - Good file scope estimation includes likely touched tests, config, and integration files — not only the obvious implementation file.
 
-Cite a \`.fusion/tasks/<id>/<file>\` artifact only where the deterministic checker actually looks: it scans exactly \`## Context to Read First\` and \`## Steps\`, never \`## File Scope\` (which is an exemption list, not a scanned section). Every such citation in those two sections must either (a) already exist on disk, (b) name another card's sibling artifact - \`PROMPT.md\`, \`task.json\`, or anything under \`attachments/\`, which is the only cross-task allowance and \`(new)\` does not extend it, or (c) be THIS card's own path that the spec declares by marking it \`(new)\` under an \`**Artifacts:**\` line or listing it in \`## File Scope\`. A note that points at a task *directory* rather than a file is not a citation the checker can satisfy: write it with a non-capturable placeholder id such as \`.fusion/tasks/<TARGET_ID>/\`, never a literal task id followed by a pseudo-filename or an ellipsis. Save planning scratch as task documents via \`fn_task_document_write\`, not as files on disk.
+Cite a \`.fusion/tasks/<id>/<file>\` artifact only where the deterministic checker actually looks: it scans exactly \`## Context to Read First\` and \`## Steps\`, never \`## File Scope\` (which is an exemption list, not a scanned section). Every such citation in those two sections must either (a) already exist on disk, (b) name one of the three sibling artifacts - \`PROMPT.md\`, \`task.json\`, or anything under \`attachments/\` - inside THIS card's own folder, which is the only by-name allowance and \`(new)\` does not extend it, or (c) be THIS card's own path that the spec declares by marking it \`(new)\` under an \`**Artifacts:**\` line or listing it in \`## File Scope\`. A sibling name inside ANOTHER card's folder is not exempt: that exact path has to exist, so a step that hard-gates on a card which is not on the board is a REVISE and not a plan. A note that points at a task *directory* rather than a file is not a citation the checker can satisfy: write it with a non-capturable placeholder id such as \`.fusion/tasks/<TARGET_ID>/\`, never a literal task id followed by a pseudo-filename or an ellipsis. Save planning scratch as task documents via \`fn_task_document_write\`, not as files on disk.
 
 ## Output
 Write the PROMPT.md directly using the write tool and stop. The workflow graph owns plan review and execution routing.
@@ -942,7 +966,7 @@ ${REVIEWER_JSON_VERDICT_CONTRACT}
 - **Surface enumeration:** [For bug-fix specs and UI-affordance add/remove specs, is \`## Surface Enumeration\` present and does it enumerate the relevant providers/bridges/execution paths, desktop + mobile breakpoints/platforms, empty/undefined/duplicate/populated states, and shared hooks/components/modules/helpers? For UI-affordance add/remove tasks, also verify: (a) the spec searches for ALL components rendering the affordance, not just the one the user pointed at; (b) the spec explicitly addresses leftover shells after removal across desktop and mobile breakpoints. Missing or incomplete coverage is a blocking REVISE.]
 - **Symptom verification:** [For bug-class/bug-fix specs only, is \`## Symptom Verification\` present and complete with **Original symptom**, **Exact reproduction**, and **Assertion it is gone**? A bug-class spec whose final verification only checks green build/tests without reproducing the original failure and asserting it no longer occurs is a blocking REVISE under FN-5893. Missing, empty, or incomplete \`## Symptom Verification\` is a blocking REVISE for bug-class specs; feature/docs/non-bug specs are not required to carry it.]
 - **Documentation completeness:** [Must Update / Check If Affected sections present?]
-- **Dangling task-document references:** [The deterministic checker scans exactly \`## Context to Read First\` and \`## Steps\` - never \`## File Scope\`, which is an exemption list. A \`.fusion/tasks/<id>/<file>\` citation in those two sections is a blocking REVISE unless it already exists, is another card's sibling \`PROMPT.md\` / \`task.json\` / \`attachments/*\`, or is this card's own path declared \`(new)\` under an \`**Artifacts:**\` line or listed in \`## File Scope\`. Do NOT REVISE beyond that contract: a note naming a task directory in a non-capturable placeholder form (\`.fusion/tasks/<TARGET_ID>/\`) is legal, and refusing text the checker tolerates is the defect that burns repeated planning sessions (RUFU-482).]
+- **Dangling task-document references:** [The deterministic checker scans exactly \`## Context to Read First\` and \`## Steps\` - never \`## File Scope\`, which is an exemption list. A \`.fusion/tasks/<id>/<file>\` citation in those two sections is a blocking REVISE unless it already exists, or sits inside this card's own folder as \`PROMPT.md\` / \`task.json\` / \`attachments/*\` or as a path declared \`(new)\` under an \`**Artifacts:**\` line or listed in \`## File Scope\`; a sibling name inside another card's folder is refused unless that exact path exists. Do NOT REVISE beyond that contract: a note naming a task directory in a non-capturable placeholder form (\`.fusion/tasks/<TARGET_ID>/\`) is legal, and refusing text the checker tolerates is the defect that burns repeated planning sessions (RUFU-482).]
 - **Sizing & review level:** [Size and review level appropriate for the work?]
 - **User comment coverage:** [Were all user comments addressed? Every user comment must be reflected in the spec — missing coverage is a blocking REVISE]
 

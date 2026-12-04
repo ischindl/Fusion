@@ -206,14 +206,24 @@ describe("plan-premise authoring surfaces", () => {
       expect(text, `${name} must state the bullets-only rule`).toContain(PLAN_PREMISES_BULLETS_ONLY_RULE);
     }
     /*
-    The fast lane carries none of it and must not: its resolved prompt sits five characters under the 7 500 cap
-    that keeps fast planning from growing back into full planning, so the rule reaches that lane through the
+    The fast lane carries none of it and must not: its resolved prompt sits close to the character budget that
+    keeps fast planning from growing back into full planning, so the rule reaches that lane through the
     refusal channels (`spec-validation/plan-premise-grammar.ts` and the `invalid-plan-premises` write guidance,
     both pinned in `packages/engine/src/__tests__/spec-validation-plan-premise-grammar.test.ts`).
+
+    FNXC:FastPlanningPrompt 2026-12-04-01:14 (RUFU-1320): this guard asserted 7500 while the budget the repo
+    actually adopted is 7600. RUFU-564 moved `agent-prompts.test.ts` to 7600 and recorded the reason (an
+    upstream-matching duplicate-check sentence cost 35 bytes over a round number, and "the budget is the
+    thing that was wrong, not the sentence"), but this second guard of the same quantity was left behind, so
+    it measured RED on `main` at 7535 characters before this card changed anything. Two guards on one
+    quantity disagreeing is the drift, not the prompt: 7500 is corrected to the adopted 7600 here. The
+    semantic cap is untouched and lives next door - `agent-prompts.test.ts` also asserts the fast prompt is
+    under a third of the standard one, which is what actually keeps the lane compact. Measured after
+    RUFU-1320's dangling-reference reword (+11 characters): 7546.
     */
     const fastTriage = BUILTIN_AGENT_PROMPTS.find((template) => template.id === "default-triage-fast");
     expect(fastTriage?.prompt ?? "").not.toContain(PLAN_PREMISES_BULLETS_ONLY_RULE);
-    expect(fastTriage?.prompt.length ?? 0).toBeLessThan(7500);
+    expect(fastTriage?.prompt.length ?? 0).toBeLessThan(7600);
   });
 
   it("enumerate exactly the premise kinds the parser and checker accept", () => {

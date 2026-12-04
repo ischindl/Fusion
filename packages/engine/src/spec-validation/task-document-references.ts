@@ -90,14 +90,55 @@ function collectFileScopePaths(promptContent: string): Set<string> {
   return paths;
 }
 
-function isWhitelistedSiblingArtifact(path: string): boolean {
+/*
+FNXC:SpecValidationPathTail 2026-11-08-03:06 (RUFU-485):
+The name list below (own PROMPT.md, own task.json, anything under attachments/) is what AGENTS.md
+"Spec Generation Hygiene" tolerates without an existence proof, because those three forms are the ones a
+spec legitimately re-reads from its OWN task folder.
+
+FNXC:SpecValidationOwnership 2026-12-03-07:31 (RUFU-1320):
+It used to tolerate those names in ANY card's folder, and that name-only match is what let a plan be
+approved whose Step 0 commanded the executor to stop until a card that does not exist answered. Measured:
+RUFU-1154's spec cited RUFU-1153's PROMPT.md as a hard preflight gate while GET /api/tasks/RUFU-1153
+answers 404 and the card carries dependencies: [], so no structural edge explained the wait. The cited
+name was whitelisted, so the path was never existence-checked at all — the whitelist short-circuited the
+one check that could have caught it, and three planner passes reproduced the same dead gate because the
+approved spec is the input to the next one.
+
+A file name is not evidence that a path exists, and never was. Every exemption in `shouldSkipCandidate`
+below is now behind ONE ownership gate, so a foreign task folder is settled by `existsImpl` like any
+other citation: a reference to a real sibling card still passes (its directory is on disk) while a
+reference to an absent one is refused by the existing REVISE diagnostic before plan review can approve
+it. Deliberately unchanged: `TASK_PATH_REGEX`, the tail normalization, the `(new)` artifact exception
+and the File Scope exception.
+
+FNXC:SpecValidationOwnership 2026-12-04-00:52 (RUFU-1320):
+The predicate used to be called `isWhitelistedSiblingArtifact` and took only a path — a scoping predicate
+that never received the identity it claimed to scope by, which is the tell of this whole defect class.
+The ownership test now lives in the caller, ahead of every exemption, and this function proves only the
+file-name shape. It is deliberately NOT named `isOwnSiblingArtifact`: a name carrying "Own" would
+re-commit the same sin by claiming a fact the function does not check. The doc comment states the
+precondition instead. Behaviour is identical to the ownership-scoped guard it replaces: the `(new)` and
+File Scope exemptions were already behind the same own-folder test, so the ONLY paths whose verdict
+changes are foreign-folder `PROMPT.md`, `task.json`, and `attachments/*` paths, which become
+existence-checked. No board read, task-id resolution, or store call belongs here — `existsImpl` is the
+single source of truth for whether a path is there.
+*/
+
+/**
+ * True when the path has one of the three task-artifact NAME shapes a spec re-reads from its own folder.
+ * Proves nothing about existence and nothing about ownership: it is meaningful only behind the
+ * own-folder gate in {@link shouldSkipCandidate}.
+ */
+function isSiblingArtifactName(path: string): boolean {
   return path.endsWith("/PROMPT.md") || path.endsWith("/task.json") || path.includes("/attachments/");
 }
 
 function shouldSkipCandidate(path: string, taskId: string, producedArtifacts: Set<string>, fileScopePaths: Set<string>): boolean {
-  if (isWhitelistedSiblingArtifact(path)) return true;
   const thisTaskPrefix = `.fusion/tasks/${taskId}/`;
+  // Ownership gate first: no exemption below reaches a path that is not in the citing card's own folder.
   if (!path.startsWith(thisTaskPrefix)) return false;
+  if (isSiblingArtifactName(path)) return true;
   if (producedArtifacts.has(path)) return true;
   if (fileScopePaths.has(path)) return true;
   return false;
