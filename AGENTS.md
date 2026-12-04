@@ -51,6 +51,16 @@ cd ../kb-worktrees/<branch-name>
 - Do all branch-scoped file edits, tests, and commits **inside that worktree**. Report the worktree path in handoffs.
 - Land branch work via PR, `wt merge`, or an explicit operator request — do not move the primary checkout onto the feature branch as the default workflow.
 - If you need a branch and discover you are about to switch the primary tree off `main`, stop and open a worktree instead.
+- **Verify the path answers for itself before measuring it.** A lane folder is not always a repository: a workspace lane's directory owns no git directory of its own, so a git command given that path walks up and answers with the enclosing checkout — the operator's primary checkout, or the workspace root — while looking like a normal result. Run `scripts/lane-root-check.sh <path>` first; it prints which repository will reply and exits non-zero when that repository is not the folder you pointed at. Measured cost of skipping it: a reviewer published another project's dirt as findings against a clean card and had to retract them, and RUFU-390 lost 42 cards to acquisition asking a member directory which repository it belonged to. Geometry and the exit-status contract: [docs/workspaces.md](./docs/workspaces.md#lane-geometry-a-lane-folder-is-not-always-a-repository).
+
+<!-- FNXC:LaneRootOwnership 2026-12-03-23:19 (RUFU-426):
+     This section has demanded since SANE-412 that branch work stay inside its worktree, but the demand was
+     prose and nothing checked it at the invoked command. `git` resolves a path operand by walking up, so a
+     lane directory with no git directory of its own silently answers for the enclosing checkout; measured
+     2026-09-27T02:14:44Z as four rows of an operator's dirt published against an innocent card, and on this
+     board as RUFU-390's 42 acquire failures. The bullet now names the read-only instrument that turns the
+     written rule into a measurable check at the call site. The instrument is consultable only: no wrapper,
+     no alias, no hook, no automatic gate. -->
 
 ### Standing Rule: A Workspace Leg Must Be Its Own Repository Before Anything Measures It (RUFU-425)
 

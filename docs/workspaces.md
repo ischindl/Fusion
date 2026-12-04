@@ -286,6 +286,67 @@ When `worktreesDir` is unset, workspace tasks use `<workspace>/.fusion/worktrees
 
 Fusion writes `.fusion-workspace-root` only while acquiring an external shared root. It rejects a second, different workspace root with the same safe basename rather than sharing the group; configure another root or rename one workspace. The marker never resolves paths and is only a deletion veto. Recorded worktree paths remain authoritative, so existing checkouts are not migrated. Grouped paths are forward-derived and never converted back to a project root by parent trimming. `.ai-merge` remains at the ungrouped configured root. Workspace directory sweeps do not reclaim by walking groups; the self-healing `reconcileOrphanedWorkspaceWorktrees` sweep reclaims recorded member paths addressably.
 
+### Lane geometry: a lane folder is not always a repository
+
+<!-- FNXC:LaneRootOwnership 2026-12-03-22:59 (RUFU-426): two lane shapes share one container and only one
+     of them can answer a git question about itself. Recorded here because the rule was prose and every
+     measurement taken at a flat lane path described a different checkout. -->
+
+Two lane shapes live in the same container and only one of them is a repository. Both were read on this
+host on 2026-12-03, and the distinction is not cosmetic: it decides which checkout a measurement
+describes.
+
+| Shape | What sits at `<container>/<lowercased-task-id>` | What a toplevel query answers there |
+| --- | --- | --- |
+| Singular lane, one repository | the checkout itself. Its `.git` entry is a FILE naming the main store; measured at `.fusion/worktrees/rufu-426/.git` -> `gitdir: <checkout>/.git/worktrees/rufu-426` | the lane, which is correct |
+| Workspace lane, members nested one level down | a plain directory with NO `.git` entry at all. Each member checkout is at `<lane>/<repo>`, the spelling above | the checkout that encloses the container, never the lane |
+
+Git resolves the repository for a path operand by walking **up** from it. A directory that owns no git
+directory therefore has no way to answer for itself: the first ancestor that owns a repository replies,
+and it replies with its own dirt, its own HEAD, and its own refs. The answer is well-formed, so nothing
+in the output says the reply came from somewhere else.
+
+The consequence was measured, not imagined. On 2026-09-27T02:14:44Z a reviewer measured
+`.fusion/worktrees/sane-494` in a workspace project and got the operator's primary checkout back, four
+modified and untracked rows of that checkout's dirt included, and published them as findings against a
+card whose real lane had zero rows; the finding was retracted and a 20-card census had to be re-taken for
+the same reason, because the reported HEAD had been the primary's. The identical mechanism on this board
+is recorded as RUFU-390 in `docs/run-audit.md`: 42 cards carried `Workspace repository preparation failed
+for saneca during acquire` because acquisition asked a member directory which repository it belonged to,
+received the workspace root, and then requested a worktree for a branch that root already had checked
+out. `resolveWorkspaceRootMembership` in `packages/engine/src/worktree/workspace-root-member.ts` is the
+engine-side predicate that refuses that shape, and it is deliberately internal to acquisition.
+
+**Asking which repository will answer.** `scripts/lane-root-check.sh <path>` answers that question before
+a measurement is taken. It is two read-only `rev-parse` calls and a comparison, and it writes nothing.
+
+```sh
+sh scripts/lane-root-check.sh .fusion/worktrees
+```
+
+| Row | Meaning |
+| --- | --- |
+| `requested=` | the physical operand path, after symlink resolution |
+| `toplevel=` | the physical repository root that answered, empty when none did |
+| `git_common_dir=` | the physical shared git store, empty when unreadable |
+| `note=enclosing-checkout` | the operand sits strictly inside the checkout that answered |
+| `note=operand-missing` | the operand is absent or is not a directory |
+| `remedy=` | printed on every non-OWNED run; names a path to re-run against, never a command to run |
+| `verdict=` | last row: `OWNED`, `WALKS-UP(<toplevel>)`, or `NO-REPO` |
+
+Exit status is the machine-readable half: `0` only for `OWNED`, `1` for `WALKS-UP` and for `NO-REPO`, and
+`2` when the operand count is wrong, with `usage:` on stderr, so a caller can tell "you asked the wrong
+question" apart from "this path escapes the lane". A missing operand, a file operand, and a directory
+inside no repository are all `NO-REPO` with `1`, never a crash and never a silent `0`. Run
+`pnpm test:scripts -- scripts/__tests__/lane-root-check.test.mjs` for the fixture that builds both shapes
+in a throwaway directory, proves the instrument mutates nothing, and proves the fixture itself can fail.
+
+The instrument is a **consultable** check and nothing more. It is not a git wrapper, not an alias, not a
+hook, and not an automatic gate, so it cannot intercept an invocation that is already written; the check
+happens only because a card, a gate, or a person runs it first. `AGENTS.md` names it in the worktree
+standing rule for exactly that reason, and `docs/agents.md` governs the agent working-directory contract
+while leaving the `git -C <path>` operand to this page.
+
 ### JIRA-derived branch names
 
 Workspace tasks retain the operator-supplied shared branch-name flow. When JIRA integration is enabled, enter an issue key and choose **Derive** to fill the editable branch field using `feature/{key}-{summary}` by default. Failed lookup or authentication leaves the existing branch untouched, so manual branch naming remains available.
