@@ -66,6 +66,44 @@ describe("self-healing maintenance step visibility", () => {
     expect(seen.some((line) => line.includes('Maintenance batch 1 step "thrower" failed: step died'))).toBe(true);
   });
 
+  /*
+  FNXC:MaintenanceStepCost 2026-12-04-03:05 (RUFU-1298 Step 6):
+  Production printed `9/107 steps in 557346ms, notReached=98, slowest "clear-stale-blocked-by" 90885ms`. One
+  name over a 557 s batch attributes nothing: it cannot distinguish nine 60-second steps from one 500-second
+  step, and it never says WHICH 98 steps the budget withheld — so the next regression still needs journal
+  archaeology, which is the state this card's per-step visibility deliverable exists to remove.
+  */
+  it("breaks the batch cost down by step and names the steps the budget withheld", async () => {
+    const seen: string[] = [];
+    const logSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      seen.push(String(args[0]));
+    });
+
+    const manager = managerFor(root, "proj-test", { maintenanceBatchBudgetMs: 30 });
+    await (manager as never as {
+      runMaintenanceStepList: (label: string, steps: Array<{ name: string; fn: () => Promise<unknown> }>) => Promise<void>;
+    }).runMaintenanceStepList("batch 1", [
+      { name: "alpha", fn: async () => { await sleep(20); return 1; } },
+      { name: "bravo", fn: async () => { await sleep(20); return 2; } },
+      { name: "charlie", fn: async () => { await sleep(20); return 3; } },
+    ]);
+
+    const summary = seen.find((line) => line.includes("Maintenance batch 1 complete")) ?? "";
+    logSpy.mockRestore();
+
+    // Every step that ran is priced, not only the slowest one.
+    expect(summary).toContain(", cost=[");
+    const priced = summary.slice(summary.indexOf(", cost=[") + ", cost=[".length).split("]")[0]!.split(", ");
+    expect(priced.length).toBeGreaterThanOrEqual(1);
+    for (const entry of priced) expect(entry).toMatch(/^[a-z]+-step|^(alpha|bravo|charlie)=\d+ms\*?$/);
+    // The breakdown and the pre-existing field agree about who was slowest, so the line cannot tell two stories.
+    const slowestName = /slowest "([^"]+)"/.exec(summary)?.[1] ?? "";
+    expect(priced.some((entry) => entry.startsWith(`${slowestName}=`))).toBe(true);
+    // A withheld budget names the steps it withheld, in the order the next pass will meet them.
+    expect(summary).toContain("notReached=");
+    expect(summary).toMatch(/withheld=\[[^\]]*charlie/);
+  });
+
   it("names a step that is still in flight past the bound instead of staying silent", async () => {
     const warned: string[] = [];
     const warnSpy = vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => {

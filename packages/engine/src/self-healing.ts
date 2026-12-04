@@ -5399,6 +5399,16 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     let notReached = 0;
     let visited = 0;
     /*
+    FNXC:MaintenanceStepCost 2026-12-04-03:05 (RUFU-1298 Step 6):
+    The completion line named ONE step (`slowest "X" 90476ms`) while batch 2 on this board reported
+    `9/107 steps in 557346ms, notReached=98`. One name cannot attribute a 557 s batch: the reader could not
+    tell whether 9 steps cost 60 s each or one cost 500 s, nor which 98 steps the budget withheld, so every
+    new regression still required journal archaeology across the 60 s stall warns — which is exactly the state
+    this card's "each step's wall time is visible" deliverable exists to remove. Per-run cost is collected
+    here and printed as a bounded top-N below, with the withheld names beside it.
+    */
+    const stepTimings: Array<{ name: string; ms: number; overran: boolean }> = [];
+    /*
     FNXC:MaintenanceEssentialSegment 2026-12-02-21:18 (RUFU-1232):
     The walk is two segments: the essential ones in declaration order, then the rotating set from the
     cursor. Essentials come FIRST, so the budget is necessarily unspent while they run and the budget
@@ -5478,6 +5488,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           );
         }
         const stepMs = Date.now() - stepStartedAt;
+        stepTimings.push({ name: step.name, ms: stepMs, overran: bounded.kind === "timed-out" });
         ran++;
         if (!rotating) essentialRan++;
         if (stepMs > slowestMs) {
@@ -5509,13 +5520,34 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         ? rotatingSteps[(cursor + visited) % rotatingSteps.length]!.name
         : "";
 
+    /*
+    Bounded by construction: five costliest steps and six withheld names, so the line stays one line at any
+    batch size (107 steps would otherwise print a 107-name roster every pass of every project).
+    */
+    const costFragment = stepTimings.length > 0
+      ? `, cost=[${[...stepTimings]
+          .sort((a, b) => b.ms - a.ms)
+          .slice(0, 5)
+          .map((s) => `${s.name}=${s.ms}ms${s.overran ? "*" : ""}`)
+          .join(", ")}]`
+      : "";
+    const withheldFragment = notReached > 0 && rotatingSteps.length > 0
+      ? `, withheld=[${rotatingSteps
+          .slice((cursor + visited) % rotatingSteps.length)
+          .slice(0, 6)
+          .map((s) => s.name)
+          .join(", ")}${notReached > 6 ? `, +${notReached - 6} more` : ""}]`
+      : "";
+
     log.log(
       `Maintenance ${batchLabel} complete (project=${projectId}): ${ran}/${steps.length} steps in ${Date.now() - batchStartedAt}ms, ` +
         `${essentialSteps.length > 0 ? `essential=${essentialRan}/${essentialSteps.length}, ` : ""}` +
         `slowest "${slowestName}" ${slowestMs}ms${failed > 0 ? `, failed=${failed}` : ""}` +
         `${timedOut > 0 ? `, timedOut=${timedOut}` : ""}${deferred > 0 ? `, deferred=${deferred}` : ""}` +
         `${notReached > 0 ? `, notReached=${notReached} (batch budget ${batchBudgetMs}ms spent)` : ""}` +
-        `${resumeName ? `, resume-at="${resumeName}"` : ""}`,
+        `${resumeName ? `, resume-at="${resumeName}"` : ""}` +
+        costFragment +
+        withheldFragment,
     );
     if (loopError) throw loopError;
   }

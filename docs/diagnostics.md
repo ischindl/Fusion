@@ -1029,6 +1029,7 @@ Two lines are now emitted at the always-visible level, per project, per cycle:
 
 ```
 Maintenance batch 1 complete (project=proj_…): 57/57 steps in 214118ms, slowest "reconcile-vanished-task-dirs" 98234ms, failed=2
+Maintenance batch 2 complete (project=proj_…): 9/107 steps in 557346ms, essential=3/3, slowest "clear-stale-blocked-by" 90885ms, timedOut=4, notReached=98 (batch budget 560000ms spent), resume-at="recover-completed-tasks", cost=[clear-stale-blocked-by=90885ms*, recover-landed-review=90512ms*, …], withheld=[recover-completed-tasks, reconcile-absent-branch, … +92 more]
 Maintenance batch 2 step "recover-orphaned-planning" has not completed after 120004ms (project=proj_…)
 ```
 
@@ -1037,6 +1038,15 @@ Maintenance batch 2 step "recover-orphaned-planning" has not completed after 120
 - `slowest "<name>"` — which step owns the cycle's wall clock. A batch that never advances is nearly always
   one step eating it.
 - `failed=N` — steps that threw. Each still logs its own named error line.
+- `cost=[name=ms, …]` — the five costliest steps of that batch, descending, each starred (`*`) if it hit its own
+  wall bound. One name is not an attribution: a batch reporting `9/107 steps in 557346ms` cannot tell a reader
+  whether nine steps cost 60 s each or one cost 500 s, and that distinction is what decides whether the next
+  change is a bound or a batch read. The list is capped at five so a 107-step batch still prints one line.
+- `withheld=[name, …]` — the first six steps the batch budget did not reach, in the order the next pass meets
+  them, with `+N more` when the count is larger. `notReached=98` alone says how many were starved and never
+  which; a named head of the queue is what makes a starved sweep findable without journal archaeology.
+  Names exist only for the rotating segment — an essential step is never withheld, and a step hoisted out of the
+  rotation has no queue position to name.
 - The second line is the stall watchdog. A hung step never returns to be timed, so timing alone cannot report
   one; the in-flight step is recorded **before** it is awaited and a watchdog interval names it once it passes
   the bound. The line is suppressed per `(project, batch, step)` per stall window, so a two-hour hang is a
