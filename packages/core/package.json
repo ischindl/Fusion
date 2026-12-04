@@ -94,7 +94,7 @@
     "test": "vitest run --silent=passed-only --reporter=dot",
     "test:embedded-postgres": "vitest run src/__tests__/postgres/embedded-lifecycle.test.ts --silent=passed-only --reporter=dot",
     "test:pg-gate": "node ../../scripts/assert-pg-gate-executed.mjs src/__tests__/postgres/handoff-to-review-atomicity.pg.test.ts src/__tests__/postgres/review-lane-entry-lifecycle.pg.test.ts src/__tests__/postgres/task-lifecycle-e2e.pg.test.ts",
-    "test:unit-gate": "vitest run src/__tests__/task-merge.test.ts src/__tests__/legacy-adoption.test.ts src/__tests__/no-hardcoded-lifecycle-columns.test.ts src/__tests__/sync-workflow-ir-callsite-allowlist.test.ts src/__tests__/migration-wiring-integrity.test.ts src/__tests__/core-types-browser-leaf.test.ts --silent=passed-only --reporter=dot"
+    "test:unit-gate": "vitest run src/__tests__/task-merge.test.ts src/__tests__/legacy-adoption.test.ts src/__tests__/no-hardcoded-lifecycle-columns.test.ts src/__tests__/sync-workflow-ir-callsite-allowlist.test.ts src/__tests__/migration-wiring-integrity.test.ts src/__tests__/core-types-browser-leaf.test.ts src/__tests__/gate-barrel-import-reachability.test.ts --silent=passed-only --reporter=dot"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.1.0",
