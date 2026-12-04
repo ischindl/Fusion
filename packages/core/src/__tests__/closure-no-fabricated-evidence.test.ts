@@ -272,26 +272,39 @@ describe("closeTaskOutsideWorkflow — discharges, never fabricates", () => {
   The twelve measured cards (`origin:"host-environment"`, `code:"WORK_ITEM_CLAIM_PROOF_UNAVAILABLE"`,
   delivery proven by their own `merge_details.commitSha`) were refused as `operator-held` because the
   ladder asked the mirror who decided. A motor-authored freeze is not a human hold, and closing a
-  DELIVERED card over it destroys nothing — the fence must survive the closure, because it is the
-  evidence that the card was ever frozen.
+  DELIVERED card over it destroys nothing.
+
+  FNXC:OutsideWorkflowClosure 2026-12-04-11:19 (RUFU-1139):
+  This case used to assert that the fence SURVIVES the closure. That half was never reachable for a card
+  that still had to cross: the freeze is a `paused` mirror, `getTaskMergeBlocker` reads `paused` before
+  anything else, and `moveTask(→ done)` refused with `task is paused` — so the fence surviving as evidence
+  was the same fact as the card being unclosable (measured on RUFU-1139 at 11:05Z, and 17 siblings already
+  sit in `done` wearing the fence precisely because nothing could cross them). RUFU-1308's own rule decided
+  the trade: a fix that spares one closure shape leaves a delivered card wearing a `paused` badge forever.
+  The freeze now comes off wholly in both shapes, and what survives as the evidence that the card was ever
+  frozen is the durable closure record, its History line naming the discharged code and origin, and the
+  `task:closed-outside-workflow` row — not a disposition marker on a card that has landed.
   */
-  it("closes a delivered card whose pause is an engine-authored FN-209 freeze, and clears no fence", async () => {
+  it("closes a delivered card whose pause is an engine-authored FN-209 freeze, and discharges that freeze", async () => {
     const fence = { origin: "host-environment", code: "WORK_ITEM_CLAIM_PROOF_UNAVAILABLE", source: "session-failure" };
-    const { store, writes } = buildStore(buildTask({ paused: true, externalBlock: fence }), {});
+    const { store, writes } = buildStore(buildTask({ paused: true, pausedReason: "external-block", externalBlock: fence }), {});
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt());
 
     expect(result.closed).toBe(true);
     const closed = await store.getTask("RUFU-1144");
     expect(closed?.column).toBe("done");
-    // No pause write anywhere in the closure: fence and mirrors stay as they were.
+    // Wholly, per RUFU-648: fence plus its mirrors, so no row lands delivered still wearing a Blocked badge.
+    expect(closed?.externalBlock).toBeNull();
+    expect(closed?.paused).toBe(false);
+    expect(closed?.status).toBeNull();
+    expect(closed?.error).toBeNull();
+    // The operator's own flag is not in the clear, at any shape.
     for (const update of writes.updated ?? []) {
-      expect(Object.keys(update)).not.toContain("paused");
-      expect(Object.keys(update)).not.toContain("externalBlock");
       expect(update).not.toHaveProperty("userPaused");
     }
-    expect(closed?.externalBlock).toEqual(fence);
-    expect(closed?.paused).toBe(true);
+    // Delivery metadata survives the closure: the branch is evidence, not debris.
+    expect(closed?.branch).toBe("fusion/RUFU-1144");
   });
 
   /*

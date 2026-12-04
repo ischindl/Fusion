@@ -525,6 +525,43 @@ export async function closeTaskOutsideWorkflowImpl(
   const operatorClosureClear: Record<string, unknown> = operatorClosureDischarged
     ? { externalBlock: null, paused: false, pausedReason: null, pausedByAgentId: null, status: null, error: null }
     : {};
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-04-11:19 (RUFU-1139):
+  RUFU-1273 widened step 2 to ADMIT an engine-authored freeze (`classifyClosurePauseHold` answers `engine`
+  for any paused row carrying an `externalBlock.origin` that is not `operator-closure`), but it authored no
+  clear, so the ladder granted the closure and the crossing then refused it. Measured on RUFU-1139 at
+  11:05Z: the operator's typed order was admitted, `moveTask(→ done)` threw `Cannot move RUFU-1139 to
+  'done': task is paused` — `getTaskMergeBlocker` reads `paused` first (task-merge.ts) — and the board
+  recorded nothing. The card's work had landed two days earlier (`63cdbc1bfd` is an ancestor of `main`, its
+  branch and worktree are gone, both required pre-merge gates approve), and 17 sibling cards already sit in
+  `done` wearing this same fence, so the population is real and the verb has never once closed one.
+
+  Two operator doors, each naming the other: `moves.ts` clears a fence on a human lane move only for
+  `isOperatorClosureDisposition` (origin `operator-closure`), so dragging this card to `done` answers the
+  same `task is paused`; `fn task unpause` is refused against a standing fence by
+  `unpauseRefusedByOperatorClosure` for the terminal-until-human family this freeze belongs to
+  (expired-claim-reconciliation calls it terminal until an operator clears `externalBlock`). A freeze whose
+  own remedy is "a human closes the card" was unclosable by exactly the verb that says so.
+
+  The discharge is authorized by the same carrier RUFU-1327 admits, and is strictly weaker than what an
+  operator may already do by hand: `classifyClosurePauseHold` answered `engine`, which is the family
+  `unpauseRefusedByOperatorClosure` does NOT refuse (origin-keyed precisely because FN-209's
+  network/credential/billing freezes self-clear and unpause is their documented recovery — RUFU-1004 shows
+  that door: `Task unpaused` then auto-merge-finalization moved it to `done`). What a durable human DECISION
+  on THIS card releases cannot be wider than what that lane's own unpause releases, so the predicate is the
+  SAME authority that admitted it, `pauseHold === "engine"`, and no second origin or reason list is authored
+  here. `userPaused` and a pending human-merge decision stay absolute refusals above this line, and
+  `operator-closure` keeps its own arm; an `unattributed` pause (a fence with no origin) grows no clear.
+
+  The clear must land BEFORE the crossing, unlike the post-crossing follow-up above: the move's refusal is
+  read from the row it is about to mutate, so a freeze cleared after the move is a freeze the move never saw.
+  A pre-clear that throws is warned and the move is attempted anyway, degrading to today's exact refusal
+  rather than inventing a second failure mode; and if the move then fails, the claim row is still live, so
+  the sweep that authored this freeze re-parks the card — the half-clear is self-healing, not orphaned.
+  */
+  const engineFreezeClear: Record<string, unknown> = engineAuthoredFreeze
+    ? { externalBlock: null, paused: false, pausedReason: null, pausedByAgentId: null, status: null, error: null }
+    : {};
   if (humanMergeLocked || task.userPaused === true || (!engineAuthoredFreeze && !engineAuthoredPark && !operatorClosureDischarged && task.paused === true)) {
     const refusal = refuse("operator-held", input.taskId);
     emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: refusal.code, fromColumn: task.column });
@@ -658,17 +695,26 @@ export async function closeTaskOutsideWorkflowImpl(
   runs strictly after the crossing is durable.
   */
   if (recordOnly) {
-    await store.updateTask(input.taskId, { ...engineParkClear, ...operatorClosureClear, sourceMetadataPatch: { [OUTSIDE_WORKFLOW_CLOSURE_KEY]: record } }, input.runContext);
+    await store.updateTask(input.taskId, { ...engineParkClear, ...operatorClosureClear, ...engineFreezeClear, sourceMetadataPatch: { [OUTSIDE_WORKFLOW_CLOSURE_KEY]: record } }, input.runContext);
   } else {
+    if (engineAuthoredFreeze) {
+      try {
+        await store.updateTask(input.taskId, engineFreezeClear, input.runContext);
+        // `task` keeps its pre-clear shape on purpose: the History clause below names the code and origin
+        // of the fence that just came off, and the row no longer carries either.
+      } catch (error) {
+        closureLog.warn(`closeTaskOutsideWorkflow: ${input.taskId} crossing attempted with its engine freeze still standing: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
     await store.moveTask(input.taskId, completeColumn, {
       // A closure is an operator-attributed crossing even when an agent carried it: `moveSource` names
       // the INTENT contract, and the agent's identity is on the record, not in this field.
       moveSource: "user",
       outsideWorkflowClosure: record,
     });
-    if (engineAuthoredPark || operatorClosureDischarged) {
+    if (engineAuthoredPark || operatorClosureDischarged || engineAuthoredFreeze) {
       try {
-        await store.updateTask(input.taskId, { ...engineParkClear, ...operatorClosureClear }, input.runContext);
+        await store.updateTask(input.taskId, { ...engineParkClear, ...operatorClosureClear, ...engineFreezeClear }, input.runContext);
       } catch (error) {
         closureLog.warn(`closeTaskOutsideWorkflow: ${input.taskId} closed while its engine park survived the clear: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -691,7 +737,10 @@ export async function closeTaskOutsideWorkflowImpl(
   // Reason prose lives HERE and on the record, never in run-audit.
   const fenceClause = operatorClosureDischarged
     ? `; discharged this card's own ${OPERATOR_CLOSE_REQUIRED} park, whose stated remedy was a human closure`
-    : "";
+    : engineAuthoredFreeze
+      // The freeze row is evidence a claim sweep wrote, so name that it came off and why it may come back.
+      ? `; discharged this card's engine freeze \`${task.externalBlock?.code ?? "external-block"}\` (origin ${task.externalBlock?.origin}), which this closure's operator authorization releases`
+      : "";
   const historyLine = `Closed as delivered outside the workflow by ${actorLabel}: ${reason} (authorization: ${authorizationRef})${fenceClause}`;
   try {
     await store.logEntryOnce(input.taskId, {
