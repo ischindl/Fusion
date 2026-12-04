@@ -136,6 +136,15 @@ further semantic attempts for one cache window instead of burning the request on
 keyword fallback keeps running every turn. A rotated or newly-installed key is therefore re-probed when
 the window expires, not on the next turn; the keyword lane recovers immediately.
 
+Measured 2026-12-04 (RUFU-1313), with the paired hit-set table in
+[`docs/research/stash-vector-search-evaluation.md`](research/stash-vector-search-evaluation.md): on this host
+the flag is on, `semantic-search` is asked on every multi-token recall and answers `200` (18/18 attributed
+queries, zero refusals in 14 days of run-audit), and it returned ≥1 usable project-owned row on half of them
+— while the caller's five-row page carried a `stash://` row in 3 of 18 reads. So the suppression design above
+has never fired here for capability reasons, and the reason semantic recall is not yet visible to the operator
+is not a refusal: it is the scope filter discarding most of each page (19-30 of 19-30 matches) plus the
+five-slot merge into which the durable-file lane scores higher.
+
 ## 4. Per-project isolation
 
 Memory events carry a **provenance discriminator** derived from the project root (e.g.
@@ -296,7 +305,13 @@ diacritic keyword matching is the Stash-side deferred follow-up listed below.
    because no historical events carry topics (RUFU-172 non-goal).
 3. Enabling `stashVectorSearch` — an operator decision, not a code action. The control shipped: the row
    is Settings → Memory → "Stash semantic recall" (RUFU-1313), and the read path has consumed the flag
-   since RUFU-126 (`memory-backend.ts:2095`).
+   since RUFU-126 (`memory-backend.ts:2095`). **Its effect is measured as of 2026-12-04**
+   ([`docs/research/stash-vector-search-evaluation.md`](research/stash-vector-search-evaluation.md)): live
+   endpoint, `200` on every authenticated request, and almost never a delivered row — because the scope
+   filter keeps most matches and the `limit: 5` merge keeps the durable-file rows. What is still deferred is
+   making a usable semantic row survive to the operator, and corpus embedding coverage (needs `psql` to
+   `stash-postgres`, or an in-process `getStashReadOutcome(baseUrl, "semantic-search")` sample from a lane
+   holding `fn_secret_get`).
 4. Stash-side raw-query passthrough / unaccent-aware keyword matching (`search_events`
    normalized-query-off or `unaccent`/`pg_trgm` matching) — the durable fix for diacritic
    keyword matching that RUFU-173 cannot deliver from this repo: the keyword normalizer strips

@@ -1,7 +1,9 @@
 # Stash vector/semantic search evaluation (RUFU-126)
 
 **Date:** 2026-08-19 (UTC)
-**Status:** Decision + opt-in prototype delivered. Live-instance rollout is operator-gated (see checklist below).
+**Status:** Decision + opt-in prototype delivered. The flag is **on** on this host and the lane's
+end-to-end effect is measured (2026-12-04, banner above); the remaining rollout items below stay
+operator-gated.
 **Companion task documents:** `plan` (full spec), `docs` (condensed evidence + upstream handoff + preflight re-verification) in the RUFU-126 task.
 
 > **Status update 2026-12-03 (RUFU-1313).** Sections 1–2 are a 2026-08 snapshot of a prototype; read
@@ -17,11 +19,86 @@
 >   the :3457 frontend proxy as `HTTP 401 (route exists, auth-gated)`. Checklist item 5 is therefore
 >   reached as far as an unauthenticated probe can reach it, and item 6 is already done.
 >
-> **Still unmeasured, and this document is not evidence for it:** whether meaning-based recall returns
-> hits the keyword path does not (the paired OFF/ON hit-set table with the remote-lane/durable-file-lane
-> split), and whether an *authenticated* semantic probe answers 200. A 401 from an unauthenticated probe
-> proves the route exists, not that the lane works. Corpus embedding coverage could not be read on
-> 2026-12-03 (`psql` to `stash-postgres` unavailable), so coverage stays unverified rather than assumed.
+> **Measured 2026-12-04 (RUFU-1313): the lane is live on every request and it does not widen what the
+> operator sees.** The credential blocker that held this open for a day was itself the mistake — the pair
+> does not need one, and it does not need the setting written.
+>
+> **Instrument.** `POST /api/memory/test` (board :4040) is the operator's own recall probe: it resolves the
+> Stash key server-side, so no key enters the measuring process, and it runs the deployed settings. The
+> Stash backend's own access log (`docker logs --timestamps stash-backend-1`) names the endpoint each read
+> asked with its status. The ON leg is the multi-token query; the OFF leg is the same normalized text asked
+> as a **single token**, which never enters the vector branch (`memory-backend-stash.ts:1860-1872`,
+> RUFU-126 D2) and is therefore byte-identical to `stashVectorSearch: false` on that text
+> (`memory-backend-stash.ts:2031-2036` is the keyword path both legs share). `stashVectorSearch` was never
+> written: `PUT /api/settings` is a last-write-wins whole-object write and the setting belongs to the lane.
+>
+> **Readout.** `vectorSearchHits` returns rows only on 2xx with ≥1 row surviving the project scope filter
+> and the result-hygiene pass (`memory-backend-stash.ts:1913, 1930-1990`); on anything else it returns
+> `null` and the keyword request goes out. So whether a keyword request follows the semantic one *is* the
+> reading of whether the vector lane returned a usable row — nothing to race, nothing to flip.
+>
+> 20 multi-token queries were run; 18 are attributable to an access-log window and 2 are excluded rather
+> than averaged in (a key-prefix bug in the log slicing, not a refused call). Corpus: 11 queries in the
+> project's own vocabulary, 9 chat-shaped queries with weak durable-file overlap, and the 24-hour Stash
+> access log as the seed for their shapes. `stashVectorSearch` measured `true` behaviourally — the semantic
+> request leaves the process on all 18.
+>
+> | Corpus query | `semantic-search` | fell through to keyword | rows the ON leg delivered (`stash://` / durable-file) | keyword-only (flag-off-equivalent) leg on the same normalized text |
+> | --- | --- | --- | --- | --- |
+> | `stashVectorSearch semantic recall negative cache window` | 200 | yes | 0 / 5 | 3: `chat-5a2f1b5c`, `chat-cd341c0f`, `chat-d0bd0b40` |
+> | `StashMemoryBackend dropped-foreign scope discriminator rows` | 200 | yes | 0 / 5 | 4: `chat-5a2f1b5c`, `chat-69942935`, `chat-cd341c0f`, `fusion-task-RUFU-126` |
+> | `reconcile-stranded-hold-continuations seeded plan review` | 200 | yes | 0 / 5 | 4: `fusion-task-RUFU-232`, `-244`, `-251`, `-296` |
+> | `hold-release fairness queue prefetch budget truncated` | 200 | **no** | 0 / 5 | not paired |
+> | `run-audit catalogue prose section deliberately outside curated catalogue` | 200 | **no** | 0 / 5 | not paired |
+> | `agent-store-routing-policy sqlite-migrator test failures quarantine` | 200 | **no** | 0 / 5 | not paired |
+> | `questionAnswer machine send closure carrier operator chat carry` | 200 | yes | 0 / 5 | 0 |
+> | `resolveNoOpFinalizeGateIds required pre-merge gates workflow selection` | 200 | **no** | 0 / 5 | not paired |
+> | `ako som mal operaciu kolena a rehabilitacia` | 200 | **no** | 0 / 5 | not paired |
+> | `dovolenka Taliansko leto s rodinou` | 200 | yes | 0 / 0 | 0 |
+> | `recept na cestu a nakup v obchode` | 200 | **no** | 0 / 5 | not paired |
+> | `zdravie spanok stres a gym tréning` | 200 | yes | 2: `fusion-task-RUFU-1050`, `-377` / 0 | 2: `fusion-task-RUFU-1050`, `-377` |
+> | `deti skola škôlka rano vstávanie` | 200 | **no** | 1: `fusion-task-RUFU-380` / 1 | not paired |
+> | `vianoce darceky rodina sviatky` | 200 | **no** | 0 / 5 | not paired |
+> | `deti skola skolkarnovstavanie rano detom` | 200 | yes | 4: `chat-b6d15db0`, `chat-f9df023b`, `fusion-task-RUFU-278`, `-641` / 1 | 5: `chat-b6d15db0`, `chat-f9df023b`, `fusion-task-RUFU-278`, `-379`, `-760` |
+> | `ak som mal operaciu kolena rehabilitacia` | 200 | **no** | 0 / 5 | 0 |
+> | `vianoce darceky rodina svatky stol` | 200 | yes | 0 / 5 | 0 |
+> | `dovolenka taliansko leto rodina plaz` | 200 | yes | 0 / 5 | 0 |
+>
+> **Aggregate over the 18.** `semantic-search` answered `200` on 18/18 — no 401, 404, 405, 501 or 503, and
+> run-audit records zero `semantic-search` refusals in the 14 days since the flag went on. The vector lane
+> returned ≥1 usable own row on 9 and nothing usable on 9. It reached the caller **once** (`fusion-task-RUFU-380`);
+> in the other 8 of those 9 the delivered page was still the durable-file lane. The ON leg delivered any
+> `stash://` row in 3 of 18 queries; the flag-off-equivalent leg delivered one in 5 of the 10 pairs run. The
+> keyword-only leg surfaced a row the ON leg did not in 4 queries; the ON leg surfaced a row the keyword-only
+> leg did not in 1.
+>
+> **Two confounders, both measured, because either one alone would make this table lie.** (1) In the three
+> project-vocabulary pairs the legs asked the *same* keyword request yet delivered different pages (0 versus
+> 3-4 remote rows): the durable-file lane scores the **raw** query, so a five-word query fills the five slots
+> with `.fusion/memory/*.md` rows and squeezes the identical keyword answer off the page
+> (`project-memory.ts:409-438` sorts both lanes by score into the page; `register-settings-memory-routes.ts:1690`
+> hardcodes `limit: 5`). That difference is the file lane's reaction to query length, not the vector lane's.
+> (2) The page boundary is not stable: `deti` asked three times identically returned three different five-row
+> sets (`fusion-task-RUFU-641`, `-929`, `-379` each took a slot once). Single-shot row-set differences at
+> limit 5 are therefore not lane evidence — which is why the table names rows rather than counts.
+>
+> **What the operator asked, answered.** Switching the row on is not a dead control — the endpoint is asked
+> on every multi-token recall and answers — but on this host today it does not make recall find things it did
+> not: the caller's page went to the durable-file lane in 14 of 18 reads, and where the vector lane was usable
+> the vector row survived the five-slot merge once. The reason is not the endpoint refusing: the scope filter
+> discards the bulk of every page it is given (`memory:stash-read-scope` reads on these queries carry
+> `droppedForeignCount` 19-30 of `matchedCount` 19-30), leaving 0-3 own rows against up to 5 durable-file rows.
+> Checklist item 5 below is now answered by an authenticated probe (200, not 401); item 6 is answered as *no*,
+> not reliably — two queries returned concept-matched events, the rest returned the file lane or the keyword
+> baseline.
+>
+> **Residual gap, unchanged from 2026-12-03.** Corpus embedding coverage is still unmeasured (`psql` to
+> `stash-postgres` unavailable on both days), and this instrument cannot separate "the endpoint answered 200
+> with an empty list" from "it answered with rows that the scope filter and hygiene pass discarded", because
+> both leave the client identically and `memory:stash-read-scope` is read after the merge. The instrument that
+> separates them is in-process — `getStashReadOutcome(baseUrl, "semantic-search")` sampled between the two
+> lanes of one call — which needs the Stash key and so belongs to an agent lane holding `fn_secret_get`, not
+> to a credential-free probe. Coverage stays unverified, not assumed.
 
 ## Why this evaluation exists
 
@@ -191,8 +268,15 @@ non-finite `rank` → `1.0` (neutral, never NaN-poisons a sort).
 5. **Verify endpoint:** `GET http://127.0.0.1:3456/openapi.json` lists
    `/api/v1/me/sessions/events/semantic-search`; smoke-test a query with the project's API key
    (also reachable via the frontend proxy on :3457).
+   **Answered 2026-12-04 (RUFU-1313), authenticated: `200` on 18/18 queries** — see the measured block
+   above. Checklist item 3 (embedder import) rides on that: a 503 from a missing `sentence_transformers`
+   would have shown up as a refusal and the negative-capability cache firing instead.
 6. **Enable flag:** set project setting `stashVectorSearch: true`; verify multi-word recall
    (e.g. `LCM B.1 B.2 priorita plan`) returns concept-matched events.
+   **Answered 2026-12-04 (RUFU-1313): the flag is on and multi-word recall does not reliably return
+   concept-matched events** — 2 of 18 queries returned a concept-matched Stash row to the caller, and the
+   rest returned the durable-file lane or the keyword baseline. The flag was not written by this
+   measurement; it was already `true`.
 7. **Rollback:** client-side kill switch = set `stashVectorSearch: false` (immediate, no server
    change — the keyword baseline resumes). Server-side rollback is independent (redeploy old
    image); the backfilled embeddings are inert unless vector search is used.
