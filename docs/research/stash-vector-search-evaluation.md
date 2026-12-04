@@ -27,15 +27,16 @@ operator-gated.
 > Stash key server-side, so no key enters the measuring process, and it runs the deployed settings. The
 > Stash backend's own access log (`docker logs --timestamps stash-backend-1`) names the endpoint each read
 > asked with its status. The ON leg is the multi-token query; the OFF leg is the same normalized text asked
-> as a **single token**, which never enters the vector branch (`memory-backend-stash.ts:1860-1872`,
+> as a **single token**, which never enters the vector branch (`memory-backend-stash.ts:1691-1699,
 > RUFU-126 D2) and is therefore byte-identical to `stashVectorSearch: false` on that text
-> (`memory-backend-stash.ts:2031-2036` is the keyword path both legs share). `stashVectorSearch` was never
-> written: `PUT /api/settings` is a last-write-wins whole-object write and the setting belongs to the lane.
+> (both legs end in the same keyword path, which begins at `memory-backend-stash.ts:1700`). `stashVectorSearch`
+> was never written: `PUT /api/settings` is a last-write-wins whole-object write and the setting belongs to
+> the lane.
 >
 > **Readout.** `vectorSearchHits` returns rows only on 2xx with ≥1 row surviving the project scope filter
-> and the result-hygiene pass (`memory-backend-stash.ts:1913, 1930-1990`); on anything else it returns
-> `null` and the keyword request goes out. So whether a keyword request follows the semantic one *is* the
-> reading of whether the vector lane returned a usable row — nothing to race, nothing to flip.
+> and the result-hygiene pass (`memory-backend-stash.ts:1913`, returning at `:1984`); on anything else it
+> returns `null` and the keyword request goes out. So whether a keyword request follows the semantic one *is*
+> the reading of whether the vector lane returned a usable row — nothing to race, nothing to flip.
 >
 > 20 multi-token queries were run; 18 are attributable to an access-log window and 2 are excluded rather
 > than averaged in (a key-prefix bug in the log slicing, not a refused call). Corpus: 11 queries in the
@@ -76,7 +77,7 @@ operator-gated.
 > project-vocabulary pairs the legs asked the *same* keyword request yet delivered different pages (0 versus
 > 3-4 remote rows): the durable-file lane scores the **raw** query, so a five-word query fills the five slots
 > with `.fusion/memory/*.md` rows and squeezes the identical keyword answer off the page
-> (`project-memory.ts:409-438` sorts both lanes by score into the page; `register-settings-memory-routes.ts:1690`
+> (`project-memory.ts:409-438` sorts both lanes by score into the page; `register-settings-memory-routes.ts:1691`
 > hardcodes `limit: 5`). That difference is the file lane's reaction to query length, not the vector lane's.
 > (2) The page boundary is not stable: `deti` asked three times identically returned three different five-row
 > sets (`fusion-task-RUFU-641`, `-929`, `-379` each took a slot once). Single-shot row-set differences at
