@@ -1011,6 +1011,30 @@ export const MAINTENANCE_STEP_WALL_BOUND_MS = 90_000;
  * deletes the cursor again.
  */
 export const STRANDED_HOLD_SCAN_WALL_BOUND_MS = MAINTENANCE_STEP_WALL_BOUND_MS - 20_000;
+
+/*
+FNXC:StrandedHoldLaneScan 2026-12-04-14:51 (RUFU-1351):
+WHY A SMALLER PAGE, AND WHY A CHECK BEFORE THE READ. RUFU-1311 gave this sweep a resuming cursor and the
+cursor worked — and the biggest board still reported `examined=0 candidates=0 seeded=0 truncated=true
+scanMs=337164` 4 h later (measured on this host, proj_9326d74a133b421a, 2026-12-04T15:1x CET). The bound
+lived INSIDE the card loop, so it could only ever fire BETWEEN cards: one `listTasks({slim:false,
+limit:500})` page read spends the entire bound and the pass ends having classified nothing. A bound that is
+consulted only between iterations is not a bound on the iteration — the identical shape RUFU-1311 item 1b
+just fixed in the hold/release post-loop slice, one lane over.
+
+Two costs are therefore bounded here, and neither changes a verdict:
+- the PAGE is smaller, so one read is a fraction of the bound instead of all of it;
+- the NEXT read is skipped when the carried duration of the last one would not fit, so a pass that cannot
+  afford another read stops with its cursor intact instead of paying for a read it will not use.
+The carried estimate is the last page's measured duration, never a constant: page cost here is
+pool-acquire wait (RUFU-616's measurement — the SQL is milliseconds, the queue is seconds), which a
+hard-coded budget would silently misprice in the other direction.
+
+The withheld stop is LOUD (`readWithheld=true` on the same summary line), because `examined=0
+truncated=true` printed the same words for "the board is empty" and for "this pass never got a row" — the
+RUFU-1223 promise one clause further than the bails.
+*/
+export const STRANDED_HOLD_SCAN_PAGE_LIMIT = 100;
 export const MAINTENANCE_BATCH_BUDGET_MS = 8 * 60_000;
 
 /*
@@ -1722,6 +1746,19 @@ export interface SelfHealingOptions {
   strandedHoldScanWallBoundMs?: number;
   /** Clock for `strandedHoldScanWallBoundMs`; production reads `Date.now`. */
   strandedHoldScanClock?: () => number;
+  /**
+   * FNXC:StrandedHoldLaneScan 2026-12-04-14:51 (RUFU-1351): rows per page.
+   * Injectable so a test can prove the affordability gate fires on the SECOND page rather than racing a
+   * real 100-row read.
+   */
+  strandedHoldScanPageLimit?: number;
+  /**
+   * FNXC:StrandedHoldLaneScan 2026-12-04-14:51 (RUFU-1351): a SECOND, separate clock for page-read duration.
+   * Deliberately not `strandedHoldScanClock`: the scan clock is the bound's clock, and a test that advances
+   * it per call to expire the bound would otherwise have page reads consume bound-time they did not spend —
+   * which is exactly the conflation that made the first bound unreadable.
+   */
+  strandedHoldPageReadClock?: () => number;
   /**
    * Returns the task ID actively merging in this engine process, if any.
    * Used to avoid clearing a transient merge status mid-merge.
@@ -15949,6 +15986,14 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
    * lost everything it had already examined.
    */
   private strandedHoldScanCursor = 0;
+  /*
+  FNXC:StrandedHoldLaneScan 2026-12-04-14:51 (RUFU-1351): the read shape the cursor was written against.
+  A cursor is a position in an ORDERING. `offset=173` over the hold lanes and `offset=173` over the whole
+  board are different cards, so a pass that scans under one scope and resumes under the other would skip
+  and re-examine arbitrarily. Recording the scope next to the position makes a scope flip rewind the walk
+  instead — losing at most one pass's progress, never silently skipping a card.
+  */
+  private strandedHoldScanScope: "hold" | "none" | null = null;
   /**
    * FNXC:ExpiredClaimScanRotation 2026-12-04-03:35 (RUFU-1298): candidate offset the next
    * `reconcile-expired-work-item-claims` pass starts from. Measured on this board: 51 lapsed candidates
@@ -15992,7 +16037,15 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       // How many cards this pass actually looked at. The resume position advances by THIS, not by the page
       // size: a truncation inside a 500-row page used to lose the position entirely, so the next pass
       // re-paid the same head and the tail of a big board was never reached.
-      let examinedInPass = 0;
+      /*
+      FNXC:StrandedHoldLaneScan 2026-12-04-14:51 (RUFU-1351): the resume position is counted against the page
+      the truncation happened ON, not against the pass. RUFU-1311's cursor was `offset + examinedInPass`, and
+      `offset` is only the start of the CURRENT page — so on a multi-page pass the write double-counted every
+      earlier page and the next pass resumed that many cards late, silently skipping them. On a 500-row page
+      over this board a truncation could skip ~500 cards; shrinking the page made multi-page passes the normal
+      shape, which is why the smaller page arrives WITH this correction, not after it.
+      */
+      let examinedOnPage = 0;
       /*
       FNXC:StrandedHoldContinuationRecovery 2026-11-26-20:41 (RUFU-1223):
       The pass reported only what it FIXED, so on a card that needed it the board was silent either way —
@@ -16041,6 +16094,42 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       pass") at one read per page instead of one per card. The post-decision read under the lifecycle lock is
       deliberately unchanged: it exists to catch a mutation that happened while this pass decided.
       */
+      /*
+      FNXC:StrandedHoldLaneScan 2026-12-04-14:51 (RUFU-1351):
+      SCAN ONLY THE LANES THIS SWEEP CAN ACT ON. The classifier answers `not-hold-column` for every card
+      outside its workflow's hold lane, and a whole-board walk pays a page read, an IR resolution and a
+      per-card bail for each of them. Measured on this host the same pass printed
+      `silent-bails=69 (classifier:not-hold-column=69)` for one project and `examined=0` for another: the
+      sweep spent its bound on cards it was always going to refuse. Filtering by the hold trait moves that
+      filter into the SELECT, where it costs an index condition.
+
+      Resolution is the project union (per-task lanes are resolved per card below and still decide), and an
+      EMPTY or failed resolution lightens NOTHING: scanning the whole board is today's behaviour, while a
+      vocabulary that cannot be read must never quietly turn this sweep into a sweep of zero cards.
+      */
+      let scanLanes: string[] = [];
+      let laneScope: "hold" | "none" = "none";
+      try {
+        const holdColumns = await resolveProjectColumnsForRoles(this.store, ["hold"], {
+          untraitedProject: "declared-columns",
+        });
+        if (holdColumns && holdColumns.size > 0) {
+          scanLanes = [...holdColumns];
+          laneScope = "hold";
+        }
+      } catch {
+        scanLanes = [];
+        laneScope = "none";
+      }
+      if (this.strandedHoldScanScope !== laneScope) {
+        this.strandedHoldScanScope = laneScope;
+        this.strandedHoldScanCursor = 0;
+      }
+      const pageLimit = this.options.strandedHoldScanPageLimit ?? STRANDED_HOLD_SCAN_PAGE_LIMIT;
+      const readNow = this.options.strandedHoldPageReadClock ?? Date.now;
+      // The last page's measured cost, in ms. 0 until a page has actually been read.
+      let lastPageReadMs = 0;
+      let readWithheld = false;
       let sweepSettings = await this.store.getSettings();
       const evaluate = async (task: Task) => {
         /*
@@ -16090,17 +16179,46 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         2,733 live cards (146 MiB stored) on the board this leak was diagnosed on, so a 500-row page
         decoded up to ~28 MiB of JSON the sweep threw away.
         */
-        strandedHoldPages += 1;
+        /*
+        FNXC:StrandedHoldLaneScan 2026-12-04-14:51 (RUFU-1351): the bound is consulted BEFORE the read is
+        issued, priced by the last page's own measured duration. `scanTruncated` keeps its meaning (this pass
+        did not finish the board) and the cursor is NOT advanced, so the withheld pass resumes at the card the
+        next pass would otherwise have skipped past.
+        */
+        if (scanNow() - scanStartedAt + lastPageReadMs >= scanWallBoundMs) {
+          scanTruncated = true;
+          readWithheld = true;
+          /*
+          The cursor is written HERE rather than by the shared tail because this `break` leaves the loop
+          before it. Plain `offset`, not `offset + examined`: `offset` was already advanced past the pages this
+          pass finished, and nothing on the page about to be read was looked at, so this is the first row that
+          is genuinely unexamined.
+          */
+          this.strandedHoldScanCursor = offset;
+          break;
+        }
         // Settings are re-read at a page boundary only (see the StrandedHoldScanCost note above).
         if (offset > 0) sweepSettings = await this.store.getSettings();
-        const tasks = await this.store.listTasks({ slim: false, includeArchived: false, includeDeleted: false, limit: 500, offset, excludeLog: true });
+        strandedHoldPages += 1;
+        const pageReadStartedAt = readNow();
+        const tasks = await this.store.listTasks({
+          slim: false,
+          includeArchived: false,
+          includeDeleted: false,
+          limit: pageLimit,
+          offset,
+          excludeLog: true,
+          ...(laneScope === "hold" ? { columns: scanLanes } : {}),
+        });
+        lastPageReadMs = Math.max(0, readNow() - pageReadStartedAt);
+        examinedOnPage = 0;
         await prefetchWorkflowSelections(this.store, tasks.map((entry) => entry.id), strandedHoldSelectionCache);
         for (const snapshot of tasks) {
           if (scanNow() - scanStartedAt >= scanWallBoundMs) {
             scanTruncated = true;
             break;
           }
-          examinedInPass += 1;
+          examinedOnPage += 1;
           try {
             const initial = await evaluate(snapshot);
             if (!initial) continue;
@@ -16149,11 +16267,11 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         }
         if (scanTruncated) {
           // Resume AFTER the last card this pass examined, wherever inside the page that was.
-          this.strandedHoldScanCursor = offset + examinedInPass;
+          this.strandedHoldScanCursor = offset + examinedOnPage;
           break;
         }
         offset += tasks.length;
-        if (tasks.length < 500) {
+        if (tasks.length < pageLimit) {
           // The board was walked to its end: the next pass starts at the head again.
           this.strandedHoldScanCursor = 0;
           break;
@@ -16165,7 +16283,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         .slice(0, 6)
         .map(([reason, count]) => `${reason}=${count}`)
         .join(", ");
-      log.log(`Stranded-hold sweep: project=${strandedHoldProjectId ?? "unknown"} pages=${strandedHoldPages} examined=${strandedHoldExamined} candidates=${strandedHoldCandidates} seeded=${repaired} silent-bails=${strandedHoldBailTotal}${strandedHoldTopBails ? ` (${strandedHoldTopBails})` : ""} truncated=${scanTruncated ? "true" : "false"} resumedFrom=${scanResumedFrom} scanMs=${Date.now() - scanStartedAt}`);
+      log.log(`Stranded-hold sweep: project=${strandedHoldProjectId ?? "unknown"} pages=${strandedHoldPages} examined=${strandedHoldExamined} candidates=${strandedHoldCandidates} seeded=${repaired} silent-bails=${strandedHoldBailTotal}${strandedHoldTopBails ? ` (${strandedHoldTopBails})` : ""} truncated=${scanTruncated ? "true" : "false"} resumedFrom=${scanResumedFrom} scanMs=${Date.now() - scanStartedAt} laneScope=${laneScope} pageLimit=${pageLimit}${readWithheld ? " readWithheld=true" : ""}`);
       return repaired;
     } catch (error) {
       log.warn(`reconcileStrandedHoldContinuations failed after pages=${strandedHoldPages} examined=${strandedHoldExamined} seeded=${repaired}: ${error instanceof Error ? error.message : String(error)}`);
