@@ -122,11 +122,33 @@ describe("board-shaped engine reads carry the read shape their consumer audit ju
   */
   it("the scheduler's two board reads share one factory, and it keeps both switches off", () => {
     const src = readFileSync(SRC("scheduler.ts"), "utf8");
-    const factoryCalls = src.match(/await this\.store\.listTasks\(schedulerBoardRead\(\)\)/g) ?? [];
+    /*
+    FNXC:TerminalLaneLightRead 2026-12-04-06:50 (RUFU-1311):
+    The tick's two reads now route through one seam that splits them by lane (`readSchedulerBoardRows`),
+    because the terminal lanes are read in a lighter declaration than the live ones. The invariant this
+    guard exists for is unchanged and re-anchored rather than relaxed: both tick reads share ONE shape
+    factory, and neither may grow its own inline board read again. So the count moved up one level — two
+    seam calls, and exactly zero bare `listTasks(schedulerBoardRead())` left anywhere — while the shape
+    assertions below still run against the factory the seam builds both reads from.
+    */
+    const seamCalls = src.match(/await readSchedulerBoardRows\(this\.store\)/g) ?? [];
     expect(
-      factoryCalls.length,
-      "the dispatch sweep and the post-sweep re-read must both read through schedulerBoardRead()",
+      seamCalls.length,
+      "the dispatch sweep and the post-sweep re-read must both read through readSchedulerBoardRows()",
     ).toBe(2);
+    // Exactly one bare factory call may exist, and it must be the seam's own unresolvable-vocabulary arm.
+    const inlineReads = src.match(/listTasks\(schedulerBoardRead\(\)\)/g) ?? [];
+    expect(
+      inlineReads.length,
+      "only the lane-split seam may ask the factory with no lane scope; a tick read may not",
+    ).toBe(1);
+    const seamStart = src.indexOf("export async function readSchedulerBoardRows");
+    const seamBody = seamStart === -1 ? "" : src.slice(seamStart, src.indexOf("\n}\n", seamStart));
+    expect(seamBody, "the lane-split seam must exist").not.toBe("");
+    expect(
+      seamBody.includes("store.listTasks(schedulerBoardRead())"),
+      "the seam's unresolvable-vocabulary arm must reproduce today's single read, not a guessed lane",
+    ).toBe(true);
     const options = returnedObjectAt(SRC("scheduler.ts"), "function schedulerBoardRead()");
     expect(options, "the scheduler board read must stop selecting the log column").toContain("excludeLog: true");
     expect(options, "the scheduler board read reads no derived badge, so derivation stays off").toContain("derive: false");

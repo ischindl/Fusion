@@ -201,7 +201,8 @@ describe("hold-release reachability for an eligible card", () => {
     The only thing the sweep can still do is evaluate a card and tell it `downstream-full`, and the fairness
     question is whether every eligible card ever gets that turn.
     */
-    const armedIds = new Set(["ARM-1", "ARM-2", "ARM-3", "ARM-4", "ARM-5"]);
+    const armedCount = Number(process.env.REPRO_ARMED ?? 5);
+    const armedIds = new Set(Array.from({ length: armedCount }, (_u, i) => `ARM-${i + 1}`));
     const capacityWait = [{ kind: "task", state: "held", waitReason: "capacity", sourceColumn: HOLD, nodeId: "plan-review" }];
     const target = card("TAIL-1", { createdAt: "2026-10-01T00:00:00.000Z", updatedAt: "2026-10-01T00:00:00.000Z" });
     const armed = [...armedIds].map((id) => card(id));
@@ -214,9 +215,12 @@ describe("hold-release reachability for an eligible card", () => {
 
     // A FRESH store per measurement: the queue is module-global, so the instrumentation reset and the
     // store must be built together or one run's releases are the next run's candidate set.
-    const measure = async (budgetMs: number, maxPasses: number) => {
+    const measure = async (budgetMs: number, maxPasses: number, withArmed = true, probe = false) => {
       resetHoldReleaseInstrumentation();
-      const store = storeWith(backlog, (id) => (armedIds.has(id) ? capacityWait : []));
+      const store = storeWith(
+        withArmed ? backlog : [target, ...rest, ...occupants],
+        (id) => (withArmed && armedIds.has(id) ? capacityWait : []),
+      );
       let calls = 0;
       const now = () => 1_000_000 + (calls += 1) * 5;
       const seen = new Set<string>();
@@ -225,6 +229,16 @@ describe("hold-release reachability for an eligible card", () => {
       let lastQueue = 0;
       for (let pass = 1; pass <= maxPasses; pass += 1) {
         const r = await runHoldReleaseSweep(store, { now, budgetMs });
+        if (probe && pass <= 2) {
+          report(`P3b-pass${pass}`, {
+            armedPartition: r.armedPriorityCount ?? 0,
+            rotatedDeferred: r.rotatedDeferredCount ?? 0,
+            fairnessAdvanced: r.fairnessAdvancedCount ?? 0,
+            queue: r.fairnessQueueCount ?? 0,
+            decisions: r.released.length + r.held.length,
+            firstHeld: r.held.slice(0, 3).map((h) => `${h.taskId}:${h.reason}`),
+          });
+        }
         perPass.push(r.released.length + r.held.length);
         lastQueue = r.fairnessQueueCount ?? lastQueue;
         for (const id of r.released) seen.add(id);
@@ -245,8 +259,9 @@ describe("hold-release reachability for an eligible card", () => {
       if ((calib.perPass[0] ?? 0) >= 8) { chosen = budgetMs; break; }
     }
 
-    const measured = await measure(chosen, 400);
+    const measured = await measure(chosen, 400, true, true);
     const eligible = backlog.length - occupants.length;
+    report("P3b-armed", { armedCount });
     report("P3b", {
       budgetMs: chosen,
       reachedIn: measured.reachedIn,
@@ -256,6 +271,25 @@ describe("hold-release reachability for an eligible card", () => {
       neverGivenATurn: eligible - measured.seen.size,
       eligible,
       fairnessQueue: measured.lastQueue,
+    });
+
+    /*
+    FNXC:HoldReleaseReachability 2026-12-04-00:45 (RUFU-1311):
+    The production-shaped run. `heldCandidates=1..3` with `budgetOverrunMs` on every pass is the measured
+    RunFusion shape, so the calibration that matters is the SMALL budget: ~7 decisions per pass against 106
+    eligible cards. If the fairness queue is a real round-robin, every card is reached within
+    ceil(106 / 7) = 16 passes and `seen` reaches the full population; if the head is stuck, `distinct`
+    plateaus and the wait the board prints is permanent.
+    */
+    resetHoldReleaseInstrumentation();
+    const starved = await measure(2_000, 600, true, false);
+    report("P3c-starvedBudget", {
+      reachedIn: starved.reachedIn,
+      decisionsPerPass: starved.perPass.slice(0, 6),
+      distinct: starved.seen.size,
+      eligible,
+      fairnessQueue: starved.lastQueue,
+      passes: starved.perPass.length,
     });
 
     /*

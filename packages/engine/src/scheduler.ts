@@ -55,7 +55,7 @@ import { StaleTaskReporter } from "./healing/stale-task-reporter.js";
 import { BacklogPressureReporter } from "./scheduling/backlog-pressure-reporter.js";
 import { UnlinkedMissionsAdvisoryReporter } from "./missions/unlinked-missions-advisory-reporter.js";
 import { createRunAuditor, generateSyntheticRunId } from "./util/run-audit.js";
-import type { TaskMoveLanes } from "@fusion/core";
+import type { TaskListReadField, TaskMoveLanes } from "@fusion/core";
 import { resolveProjectColumnsForRoles, resolveWorkflowIrForTask, resolveWorkflowIrById, resolveColumnFlags, resolveWorktreeCapacityLimit, resolveMaxConcurrentSetting, resolveLifecycleColumns, isWipColumnRole, isReviewColumnRole, isCompleteColumnRole, isTerminalColumnRole, columnsWithFlag, prefetchWorkflowSelections } from "@fusion/core";
 import type { WorkflowIr, WorkflowIrV2, WorkflowSelectionCache } from "@fusion/core";
 import type { ColumnRoleTraitFlags } from "@fusion/core";
@@ -137,6 +137,91 @@ key (`normalizeTaskListReadFields`), so a different declaration can never be ser
 */
 function schedulerBoardRead(): Parameters<TaskStore["listTasks"]>[0] {
   return { includeArchived: false, startupMemo: false, derive: false, excludeLog: true, fields: SWEEP_READ_FIELDS };
+}
+
+/*
+FNXC:TerminalLaneLightRead 2026-12-04-05:59 (RUFU-1311):
+The board read is the pass's dominant cost, and most of it is bytes this tick cannot read.
+Measured on RunFusion (1 102 live cards) per lane:
+
+  lane          rows   step_results   source_metadata   description   steps
+  done           648      8 603 kB         1 607 kB       2 338 kB    506 kB
+  todo           441      1 125 kB         1 445 kB       1 890 kB    241 kB
+  in-progress      6         61 kB            28 kB          17 kB      4 kB
+  in-review        6         54 kB            18 kB          23 kB      3 kB
+
+The complete-role lane carries 82 % of the step-result bytes and 46 % of the description bytes, and the
+tick's five consumers read from a terminal row only `id`, `column`, `status` and the pause pair — none of
+which is a declarable wide field. So the terminal lanes are read in a declaration that names NOTHING:
+every jsonb column the decoder would otherwise parse is dropped for exactly those rows, and the cards
+the pass may actually move keep today's declared set.
+
+Two guards, both deliberate:
+- A lane is lightened only when it is `complete` and carries no live-work role (`intake`, `hold`,
+  `countsTowardWip`, `humanReview`, `mergeOrchestration`, `mergeBlocker`, `gate`). A board that puts one
+  of those on the same column as `complete` would otherwise have its
+  candidate pool read with the fields the release decisions need removed — the merge of a merged lane
+  must not turn the sweep blind.
+- A vocabulary that cannot be resolved produces an empty set, and an empty set reproduces today's single
+  read byte for byte. A failing lane lookup may cost the optimization, never change a decision.
+*/
+const TERMINAL_READ_FIELDS: readonly TaskListReadField[] = [];
+
+/**
+ * Complete-role lanes that carry no live-work role, or an empty set when the vocabulary is unresolved.
+ * Exported for the same reason core exports `resolveLiveTaskRowProjection` (RUFU-615): the claim is about
+ * the read the tick actually issues, and a test that recomputes the set locally proves nothing about it.
+ */
+export async function resolveTerminalLanesForRead(store: TaskStore): Promise<ReadonlySet<string>> {
+  /*
+  FNXC:TerminalLaneLightRead 2026-12-04-06:12 (RUFU-1311): the readability probe, and why it costs a read.
+  `resolveProjectColumnsForRoles` answers an unreadable vocabulary with the LEGACY ids — `complete` →
+  `done`. Those ids are a claim about the built-in board, not about this one: a project that renamed a
+  live lane to `done` would have its candidate pool read without `workflowStepResults` and
+  `sourceMetadata`, i.e. the optimization would change which cards get released rather than what it costs.
+  A terminal lane may therefore be derived only from definitions the project actually has, so this asks
+  whether the vocabulary is readable BEFORE asking it what the lanes mean. The probe is one read of a
+  table this project holds three rows in; the alternative was to reimplement core's resolver locally and
+  own its drift, which is the worse trade.
+  */
+  if (typeof store.listWorkflowDefinitions !== "function") return new Set<string>();
+  try {
+    await store.listWorkflowDefinitions();
+  } catch {
+    return new Set<string>();
+  }
+  const [complete, live] = await Promise.all([
+    resolveProjectColumnsForRoles(store, ["complete"]),
+    resolveProjectColumnsForRoles(store, [
+      "intake",
+      "hold",
+      "countsTowardWip",
+      "humanReview",
+      "mergeOrchestration",
+      "mergeBlocker",
+      "gate",
+    ]),
+  ]);
+  const terminal = new Set<string>();
+  for (const columnId of complete) {
+    if (!live.has(columnId)) terminal.add(columnId);
+  }
+  return terminal;
+}
+
+/**
+ * The tick's board: live lanes in the declared read shape, terminal lanes in the light one.
+ * Exported so `scheduler-terminal-lane-light-read.test.ts` can assert the executed read shape.
+ */
+export async function readSchedulerBoardRows(store: TaskStore): Promise<Task[]> {
+  const terminalLanes = await resolveTerminalLanesForRead(store);
+  if (terminalLanes.size === 0) return store.listTasks(schedulerBoardRead());
+  const lanes = [...terminalLanes];
+  const [liveRows, terminalRows] = await Promise.all([
+    store.listTasks({ ...schedulerBoardRead(), excludeColumns: lanes }),
+    store.listTasks({ ...schedulerBoardRead(), columns: lanes, fields: TERMINAL_READ_FIELDS }),
+  ]);
+  return [...liveRows, ...terminalRows];
 }
 
 function shouldRunWorkflowColumnScheduler(_settings: Settings): boolean {
@@ -2833,7 +2918,7 @@ export class Scheduler {
       /* FNXC:TaskLogProjections 2026-10-10-20:15 (RUFU-615): the field audit above is the whole
          justification — none of the ten listed fields is `log`, so the dispatch sweep stops selecting
          it. Measured 372 ms → 206 ms median on a 2 417-row board. */
-      let tasks = await this.store.listTasks(schedulerBoardRead());
+      let tasks = await readSchedulerBoardRows(this.store);
       let settings = await this.store.getSettings();
       this.idleSemaphoreLeakCandidateSince = recoverIdleSemaphoreLeak(
         this.options.semaphore,
@@ -2918,7 +3003,7 @@ export class Scheduler {
         this.schedulingPhase = "post-sweep-reread";
         // FNXC:TaskLogProjections 2026-10-10-20:15 (RUFU-615): the post-sweep re-read keeps the SAME
         // read shape as the pass above, so the two comparisons see the same fields.
-        tasks = await this.store.listTasks(schedulerBoardRead());
+        tasks = await readSchedulerBoardRows(this.store);
         tasks = await revalidateFileScopeLeaseReleases(this.store, tasks);
         settings = await this.store.getSettings();
         await this.emitHighOverlapFanoutWarnings(tasks);
