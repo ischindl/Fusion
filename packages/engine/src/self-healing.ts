@@ -1681,6 +1681,16 @@ export interface SelfHealingOptions {
    * active merge session is associated with that task.
    */
   staleMergingStatusMinAgeMs?: number;
+  /*
+  FNXC:StrandedHoldScanCost 2026-12-04-00:37 (RUFU-1311):
+  The scan's own wall bound, defaulted to the maintenance step's bound so the sweep stops ITSELF one step
+  before the batch hands it back. Only then can it record where it stopped and resume there: a pass cancelled
+  from outside leaves no position to resume from, which is why the largest board on this host completed 0 of
+  its 131 passes in 24 h. Overridable so a test can force truncation deterministically.
+  */
+  strandedHoldScanWallBoundMs?: number;
+  /** Clock for `strandedHoldScanWallBoundMs`; production reads `Date.now`. */
+  strandedHoldScanClock?: () => number;
   /**
    * Returns the task ID actively merging in this engine process, if any.
    * Used to avoid clearing a transient merge status mid-merge.
@@ -15594,6 +15604,15 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
    * never force-promote or replace an active continuation. Healthy cards remain
    * silent so run-audit is not flooded by normal graph ownership.
    */
+  /**
+   * FNXC:StrandedHoldScanCost 2026-12-04-00:37 (RUFU-1311): where the last truncated scan stopped.
+   * A card count, not a page count: the truncation usually lands mid-page, and a page-granular position
+   * would restart the whole page and never advance. Process-local like every other sweep cursor in this
+   * file — a restart re-walks from the head, which is honest, because the process that lost the cursor also
+   * lost everything it had already examined.
+   */
+  private strandedHoldScanCursor = 0;
+
   async reconcileStrandedHoldContinuations(): Promise<number> {
     // Declared outside the `try` so the pass-level `catch` can report how far the sweep got: a `let` inside
     // the `try` block is out of scope in its own `catch` clause, which is what made the first draft of this
@@ -15604,7 +15623,32 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     let repaired = 0;
     try {
       const graceMs = 60_000;
-      let offset = 0;
+      /* The post-decision refetch: one read per CANDIDATE, under the lifecycle lock, by design. */
+      const evaluateFresh = async (taskId: string) => {
+        const task = await this.store.getTask(taskId);
+        if (!task) {
+          bumpStrandedHoldBail("task-missing");
+          return null;
+        }
+        return evaluate(task);
+      };
+      /*
+      FNXC:StrandedHoldScanCost 2026-12-04-00:37 (RUFU-1311):
+      A pass that cannot walk its board inside its own bound must RESUME, not restart. The scan began at
+      `offset = 0` every pass, so a truncated pass re-paid the head and never reached the tail — RUFU-1043's
+      rotating-cursor lesson applied to the sweep that owns the largest unowned card class on this board.
+      */
+      let offset = this.strandedHoldScanCursor;
+      const scanResumedFrom = offset;
+      const scanWallBoundMs = this.options.strandedHoldScanWallBoundMs ?? MAINTENANCE_STEP_WALL_BOUND_MS;
+      // Injectable so a test can make the bound expire on a chosen card instead of racing the wall clock.
+      const scanNow = this.options.strandedHoldScanClock ?? Date.now;
+      const scanStartedAt = scanNow();
+      let scanTruncated = false;
+      // How many cards this pass actually looked at. The resume position advances by THIS, not by the page
+      // size: a truncation inside a 500-row page used to lose the position entirely, so the next pass
+      // re-paid the same head and the tail of a big board was never reached.
+      let examinedInPass = 0;
       /*
       FNXC:StrandedHoldContinuationRecovery 2026-11-26-20:41 (RUFU-1223):
       The pass reported only what it FIXED, so on a card that needed it the board was silent either way —
@@ -15642,12 +15686,19 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       */
       const strandedHoldIrCache = new Map<string, WorkflowIr>();
       const strandedHoldSelectionCache: WorkflowSelectionCache = new Map();
-      const evaluate = async (taskId: string) => {
-        const task = await this.store.getTask(taskId);
-        if (!task) {
-          bumpStrandedHoldBail("task-missing");
-          return null;
-        }
+      /*
+      FNXC:StrandedHoldScanCost 2026-12-04-00:37 (RUFU-1311):
+      The pre-decision read used to be `store.getTask(id)` on a row THIS PASS ALREADY HOLDS — the page came
+      back fully hydrated (`slim: false`), so every card was read twice, and `getSettings()` ran inside the
+      same closure, once per card. On the largest board on this host that made this sweep the owner of a class
+      it could never reach: 0 completed passes in 24 h against 131 wall-bound hand-backs, while every smaller
+      project printed its summary. The page row is now the pre-decision read and settings are re-checked at a
+      PAGE boundary, which still honours the author's intent ("a global pause that lands mid-pass must stop the
+      pass") at one read per page instead of one per card. The post-decision read under the lifecycle lock is
+      deliberately unchanged: it exists to catch a mutation that happened while this pass decided.
+      */
+      let sweepSettings = await this.store.getSettings();
+      const evaluate = async (task: Task) => {
         /*
         FNXC:OperatorClosurePark 2026-11-20-23:05 (RUFU-648):
         A terminal-until-human park is not a stranded hold: its continuation is not lost, it is unwanted.
@@ -15658,8 +15709,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         `reconcilePlanningAdmissionStalls`) the question is asked of the fence itself.
         */
         if (isTaskParkedAgainstRediscovery(task)) return null;
-        const freshSettings = await this.store.getSettings();
-        const freshEnginePaused = freshSettings.globalPause === true || freshSettings.enginePaused === true;
+        const freshEnginePaused = sweepSettings.globalPause === true || sweepSettings.enginePaused === true;
         const ir = await resolveWorkflowIrForTask(this.store, task.id, strandedHoldIrCache, strandedHoldSelectionCache);
         if (!("columns" in ir)) {
           bumpStrandedHoldBail("workflow-ir-unreadable");
@@ -15679,7 +15729,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           continuations,
           result: evaluateStrandedHoldContinuation({
             task, columnFlags: resolveColumnFlags(column), ir, continuations,
-            stepResults: task.workflowStepResults, effectiveSettings: { autoMerge: resolveEffectiveAutoMerge(task, freshSettings) },
+            stepResults: task.workflowStepResults, effectiveSettings: { autoMerge: resolveEffectiveAutoMerge(task, sweepSettings) },
             enginePaused: freshEnginePaused, promptContent, live: live(task.id),
             stalenessMs: Date.now() - new Date(task.columnMovedAt ?? task.updatedAt).getTime(), graceMs,
             now: Date.now(),
@@ -15697,11 +15747,18 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         decoded up to ~28 MiB of JSON the sweep threw away.
         */
         strandedHoldPages += 1;
+        // Settings are re-read at a page boundary only (see the StrandedHoldScanCost note above).
+        if (offset > 0) sweepSettings = await this.store.getSettings();
         const tasks = await this.store.listTasks({ slim: false, includeArchived: false, includeDeleted: false, limit: 500, offset, excludeLog: true });
         await prefetchWorkflowSelections(this.store, tasks.map((entry) => entry.id), strandedHoldSelectionCache);
         for (const snapshot of tasks) {
+          if (scanNow() - scanStartedAt >= scanWallBoundMs) {
+            scanTruncated = true;
+            break;
+          }
+          examinedInPass += 1;
           try {
-            const initial = await evaluate(snapshot.id);
+            const initial = await evaluate(snapshot);
             if (!initial) continue;
             strandedHoldExamined += 1;
             if (!initial.result.candidate) {
@@ -15723,7 +15780,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
             // mutation that wins first is therefore visible to this predicate;
             // one that wins second supersedes the continuation after it commits.
             const reconcileUnderLifecycleLock = async () => {
-              const fresh = await evaluate(snapshot.id);
+              const fresh = await evaluateFresh(snapshot.id);
               if (!fresh || !fresh.result.stranded) {
                 if (fresh) await audit("task:reconcile-stranded-hold-continuation-no-action", fresh.result.reason, fresh);
                 return false;
@@ -15746,8 +15803,17 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
             log.warn(`reconcileStrandedHoldContinuations: failed for ${snapshot.id}: ${error instanceof Error ? error.message : String(error)}`);
           }
         }
-        if (tasks.length < 500) break;
+        if (scanTruncated) {
+          // Resume AFTER the last card this pass examined, wherever inside the page that was.
+          this.strandedHoldScanCursor = offset + examinedInPass;
+          break;
+        }
         offset += tasks.length;
+        if (tasks.length < 500) {
+          // The board was walked to its end: the next pass starts at the head again.
+          this.strandedHoldScanCursor = 0;
+          break;
+        }
       }
       const strandedHoldBailTotal = [...strandedHoldBails.values()].reduce((sum, count) => sum + count, 0);
       const strandedHoldTopBails = [...strandedHoldBails.entries()]
@@ -15755,7 +15821,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         .slice(0, 6)
         .map(([reason, count]) => `${reason}=${count}`)
         .join(", ");
-      log.log(`Stranded-hold sweep: project=${strandedHoldProjectId ?? "unknown"} pages=${strandedHoldPages} examined=${strandedHoldExamined} candidates=${strandedHoldCandidates} seeded=${repaired} silent-bails=${strandedHoldBailTotal}${strandedHoldTopBails ? ` (${strandedHoldTopBails})` : ""}`);
+      log.log(`Stranded-hold sweep: project=${strandedHoldProjectId ?? "unknown"} pages=${strandedHoldPages} examined=${strandedHoldExamined} candidates=${strandedHoldCandidates} seeded=${repaired} silent-bails=${strandedHoldBailTotal}${strandedHoldTopBails ? ` (${strandedHoldTopBails})` : ""} truncated=${scanTruncated ? "true" : "false"} resumedFrom=${scanResumedFrom} scanMs=${Date.now() - scanStartedAt}`);
       return repaired;
     } catch (error) {
       log.warn(`reconcileStrandedHoldContinuations failed after pages=${strandedHoldPages} examined=${strandedHoldExamined} seeded=${repaired}: ${error instanceof Error ? error.message : String(error)}`);
