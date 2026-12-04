@@ -28,6 +28,15 @@ owed-verdict `skipped` row — ALSO charges the rolling per-card re-route regist
 `MERGE_GATE_REROUTE_*`); the header used to claim a missing target stayed "unbudgeted" and that sentence
 was stale on the day RUFU-588 landed the charge at the bottom of this function.
 
+FNXC:UnreportedDispatchBudget 2026-11-30-23:48 (RUFU-1258, retiring this file's own claim):
+The sentence that used to close the paragraph above said "a missing target stays idle-only and
+unbudgeted exactly as FN-9243 shipped it". That is no longer what the code does, and the sentence was
+already stale twice over: RUFU-588 (`1e5362bcc3`) added the rolling per-card re-route budget that bounds
+every seedable class by RATE, and this card adds the bound by EVIDENCE. A `missing` target is now
+charged against `MAX_UNREPORTED_PRE_MERGE_GATE_DISPATCHES`, which counts only dispatches this module's
+own seed created that died terminally while the gate authored no report afterwards. See that block for
+why a rate window cannot catch the filed shape and why `state = 'failed'` alone is not evidence.
+
 FNXC:CommitOwnership 2026-11-19-16:51 (RUFU-394):
 Every `(RUFU-391)` stamp in this file names the id AS WRITTEN on `36a88363e2` + `65b0dec011`, not an
 owner. RUFU-394 measured this board's id allocator: the last committed `RUFU` reservation at the first
@@ -177,6 +186,16 @@ export type UnrunPreMergeGateRerouteReason =
   */
   | "reroute-budget-parked"
   /*
+  FNXC:UnreportedDispatchBudget 2026-11-30-23:48 (RUFU-1258):
+  The lane is about to install a continuation for a gate whose previous re-seeded dispatches died without ever
+  reporting, and the per-(task, gate) episode allowance for doing that is spent. It is a CHARGE refusal, not a
+  holder refusal: `active-continuation` and `continuation-hold-budget-exhausted` name a slot somebody else is
+  standing in, while this names deaths of the gate's own runs, so no consumer maps one onto the other. Listed in
+  the `-no-action` refusal census (`notification/unrun-gate-park-notice.ts`) in the same commit — RUFU-318's
+  census is what makes "a new guard cannot enter the row uncounted" true.
+  */
+  | "unreported-dispatch-budget-exhausted"
+  /*
   FNXC:AlreadyLandedSeedRefusal 2026-11-23-02:55 (RUFU-851):
   FN-9442 (`7f111ff3fe`) landed this reason together with the tests that pin it; the merge `4d7efff3bb`
   ("merge: origin/main 59524b0457 (WIP, gates red - do not deploy)") resolved this PRODUCT file to its
@@ -206,7 +225,19 @@ export type UnrunPreMergeGateRefusalReason = Exclude<
 
 export type UnrunPreMergeGateRerouteResult =
   | { rerouted: true; reason: "seeded" | "verdictless-seeded" | "owed-verdict-skip-seeded"; nodeId: string; workflowStepId: string }
-  | { rerouted: false; reason: UnrunPreMergeGateRefusalReason; nodeId?: string; workflowStepId?: string };
+  | {
+    rerouted: false;
+    reason: UnrunPreMergeGateRefusalReason;
+    nodeId?: string;
+    workflowStepId?: string;
+    /*
+    FNXC:UnreportedDispatchBudget 2026-11-30-23:48 (RUFU-1258):
+    How many unreported dispatches the guard counted, written ONLY by `unreported-dispatch-budget-exhausted`.
+    It is the number the operator-facing line has to state — "3 of 3" is only honest if the engine measured it —
+    and it is additive, so every existing consumer that compares `reason` is untouched.
+    */
+    unreportedDispatches?: number;
+  };
 
 /*
 FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
@@ -324,6 +355,169 @@ export async function openVerdictlessGateRerunEpisode(
     opened.push(gateId);
   }
   return opened;
+}
+
+/* ---------------------------------------------------------------------------
+ * FNXC:UnreportedDispatchBudget 2026-11-30-23:48 (RUFU-1258):
+ * The `missing` class had no evidence-keyed bound. RUFU-588 (`1e5362bcc3`) bounded this lane by RATE -
+ * `MAX_MERGE_GATE_REROUTES_PER_WINDOW` accepted re-seeds inside a rolling 15 minutes, then a park - and the
+ * filed shape slips through it: production measured 14 re-seeds of one card's `code-review` gate in three
+ * hours (2026-11-29 15:39-16:36Z), i.e. one every ~13 minutes, so at most TWO accepted seeds ever sit in a
+ * 15-minute window, the register never reaches its ceiling, and a register that has already rolled off is
+ * unspent by definition. Seven `code-review` work items closed `state=failed` /
+ * `last_error=workflow-continuation-failed` / `attempt=0` while the gate held ZERO result rows, each one
+ * writing the same History sentence, while the card also lost a planning slot three times an hour to
+ * `deferred-in-flight-leak`. The bound this class needed is not "how fast is it re-seeding" but "how many of
+ * its own dispatches died without ever answering", counted per operator episode.
+ *
+ * The predicate is imported from RUFU-610's landed post-merge arm (`countUnreportedReseedDispatches`), not
+ * reinvented, because that card already paid for the lesson this charge must not relearn: `workflow-continuation-failed`
+ * is written by `closeContinuation("failed")` for a REPORTING run too - a required REVISE maps to a failed
+ * disposition - and of 205 dispatches on that node, 200 were followed by a real report. A predicate keyed on
+ * `state = 'failed'` would have billed RUFU-286's 49 evidence-producing rechecks and starved it at three. So
+ * a row is chargeable only when ALL of: this engine's own re-seed created it (run-id provenance), it is
+ * terminally `failed` with a death `lastError`, and the gate authored NO report after the row was created.
+ *
+ * What is deliberately NOT charged, named rather than inferred:
+ *  - active rows (`runnable`/`running`/`held`/`retrying`) - work still in flight;
+ *  - `succeeded` / `cancelled` / `manual-required` / `exhausted` - an answer or a deliberate stop, not a death;
+ *  - a `failed` row whose `lastError` is null or outside `PRE_MERGE_DISPATCH_DEATH_LAST_ERRORS`. Notably
+ *    `workflow-graph-node-failed` is the direct-principal close path (a different family) and
+ *    `stale-running-continuation-reclaimed` is a retirement, and a reclaim is not an attempt;
+ *  - any row outside the two re-seed provenances below, including the graph's own
+ *    `<taskId>:<workflowId>:<nodeInstanceId>` family and `<taskId>:restart-stage:<node>:<n>` - dispatches this
+ *    budget does not own;
+ *  - any row created at or before the gate's own last report, which is what makes the charge self-clearing:
+ *    one fresh report retires the whole accumulated debt, so a card waiting on slow hosted-CI evidence is
+ *    never starved by earlier deaths.
+ *
+ * Both re-seed provenances share ONE budget because this file already binds its two lanes together ("total
+ * re-runs of one crashing gate are bounded across both lanes, not 3 + 3", RUFU-449), and a gate can
+ * oscillate between `missing` and `verdict-less failed` while the same dispatch keeps dying. The ENFORCEMENT
+ * sits only on the unrun lane - the verdict-less sibling already terminates on its own marker budget - but
+ * the DEBT is shared, so two lanes cannot each hand the same dying gate three more sessions.
+ *
+ * The bound is an episode, not a lifetime sentence, and the operator's Restart is the boundary: rows created
+ * before the newest `Retry requested from dashboard (` History line are uncharged, the same contract
+ * `openVerdictlessGateRerunEpisode` and `openContinuationHoldRerunEpisode` implement, and the same sentence
+ * `project-engine.ts` already asserts ("an operator click intentionally outranks the automatic budget").
+ * Unlike those two marker-shaped budgets, the COUNT here is not read from the task log, so the 1,000-entry
+ * activity-log eviction RUFU-958 measured cannot launder it: the floor is the only marker-derived number, and
+ * losing that marker makes the bound stricter, never looser.
+ *
+ * No new durable write lives here. The ledger is data the pass already holds (`workflow_work_items` rows plus
+ * the one memoised durable History read RUFU-588 added), so this guard adds zero store writes and zero extra
+ * reads, and the pinned durable-write inventory for this module stays byte-identical. No park, no `paused`,
+ * no `externalBlock`, no mailbox notice: RUFU-610's post-merge terminal notice and RUFU-490's exhaustion
+ * History line are the two existing shapes for "a budget is spent", and this card's own History line - written
+ * by the graph-failure sink that wrote all 14 of the symptom's lines - is the surface the operator reads.
+ * ------------------------------------------------------------------------- */
+
+/** Unreported deaths of one gate's re-seeded dispatches allowed per operator episode before the seed refuses. */
+export const MAX_UNREPORTED_PRE_MERGE_GATE_DISPATCHES = 3;
+
+/**
+ * The `lastError` values that mean "this dispatch died without answering" rather than "it answered negatively".
+ * Mirrored from `POST_MERGE_DISPATCH_DEATH_LAST_ERRORS` and pinned equal to it by a test, so one production
+ * rename in one of the two files cannot silently make the same death chargeable on one side of the merge door
+ * and invisible on the other.
+ */
+export const PRE_MERGE_DISPATCH_DEATH_LAST_ERRORS = [
+  "workflow-continuation-failed",
+  "workflow-continuation-dispatch-failed",
+] as const;
+
+/**
+ * The re-seed provenances whose dispatches this budget owns, spelled once and consumed by the charge only.
+ * The seed sites are `rerouteUnrunPreMergeGateToReview` (`:unrun-pre-merge-gate-reseed:`) and
+ * `seedPreMergeReviewIfIdle` with `runKind: "failed-no-verdict-pre-merge-gate"`; both are this engine
+ * re-seeding one gate, and the graph's own `${taskId}:${workflowId}:${nodeInstanceId}` family plus
+ * `${taskId}:restart-stage:${node}:${n}` are not.
+ */
+export function preMergeGateReseedRunIdPrefixes(taskId: string, gateId: string): readonly string[] {
+  return [
+    `${taskId}:unrun-pre-merge-gate-reseed:${gateId}:`,
+    `${taskId}:failed-no-verdict-pre-merge-gate-reseed:${gateId}:`,
+  ];
+}
+
+/**
+ * The operator-Restart History line this budget resets on. Kept as one exported literal because a matcher whose
+ * literal no producer writes silently becomes a permanent bound, so a source-scan ratchet test asserts the
+ * restart route still writes a line beginning with it.
+ */
+export const OPERATOR_RESTART_HISTORY_LINE_PREFIX = "Retry requested from dashboard (";
+
+/**
+ * The latest instant at which this gate produced a report, or `0` when it holds no row at all.
+ *
+ * Selection mirrors core's ONE latest-row resolution (`latestResultForStep`: filter by id, take the last) so
+ * the charge and the `missing` / `verdictLessFailed` classification that admitted this lane cannot disagree
+ * about which row is live. Three surfaces carry a report and all three are folded with `max`: the terminal
+ * `completedAt`; `startedAt` while the row is still `pending` (a leased attempt proves the gate is alive even
+ * before it answers); and every `priorAttempts[].completedAt`, which is what keeps a card bounded across the
+ * rechecks that each roll the current row forward.
+ *
+ * An absent row is `0`, and that zero IS the proof: for a `missing` target "the gate has reported" is false by
+ * the very classification that routed this pass here, so every dead dispatch of the episode is chargeable.
+ */
+export function preMergeGateReportInstantMs(
+  results: readonly WorkflowStepResult[] | undefined,
+  gateId: string,
+): number {
+  const row = results?.filter((entry) => entry.workflowStepId === gateId).at(-1);
+  if (!row) return 0;
+  const instants = [Date.parse(row.completedAt ?? "")];
+  if (row.status === "pending") instants.push(Date.parse(row.startedAt ?? ""));
+  for (const prior of row.priorAttempts ?? []) instants.push(Date.parse(prior.completedAt ?? ""));
+  return instants.reduce((latest, candidate) => (Number.isFinite(candidate) && candidate > latest ? candidate : latest), 0);
+}
+
+/** The newest operator-Restart History line, or `0` when the card holds none. */
+export function operatorRestartEpisodeFloorMs(log: readonly TaskLogEntry[]): number {
+  for (let index = log.length - 1; index >= 0; index -= 1) {
+    const action = log[index]?.action;
+    if (typeof action !== "string" || !action.startsWith(OPERATOR_RESTART_HISTORY_LINE_PREFIX)) continue;
+    const at = Date.parse(log[index]!.timestamp ?? "");
+    if (Number.isFinite(at)) return at;
+  }
+  return 0;
+}
+
+/**
+ * Count this seam's own dispatches that died without the gate ever answering.
+ *
+ * Pure and read-only over the `items` array the pass already fetched: no store method, no mutation, no clock.
+ * An unparseable `createdAt` is NaN and NaN > x is false, so an unreadable row is uncharged rather than charged.
+ */
+export function countUnreportedPreMergeGateDispatches(
+  items: readonly WorkflowWorkItem[],
+  taskId: string,
+  gateId: string,
+  reportTimeMs: number,
+  sinceMs = 0,
+): number {
+  const provenances = preMergeGateReseedRunIdPrefixes(taskId, gateId);
+  const chargeAfterMs = Math.max(reportTimeMs, sinceMs);
+  return items.filter((item) =>
+    item.kind === "task"
+    && item.nodeId === gateId
+    && item.state === "failed"
+    && (PRE_MERGE_DISPATCH_DEATH_LAST_ERRORS as readonly (string | null)[]).includes(item.lastError)
+    && provenances.some((prefix) => item.runId.startsWith(prefix))
+    && Date.parse(item.createdAt) > chargeAfterMs).length;
+}
+
+/**
+ * The operator-facing sentence the graph-failure sink writes when this budget refuses the seed. It names the
+ * gate, the charged count against the bound, and the one action that reopens the episode, because the refusal
+ * that preceded it read "no further action needed" on a card whose review had just died for the fourth time.
+ */
+export function unreportedDispatchStopLine(gateId: string, chargedDispatches: number): string {
+  return `[unreported-dispatch-budget] pre-merge gate '${gateId}': ${chargedDispatches} of ${MAX_UNREPORTED_PRE_MERGE_GATE_DISPATCHES}`
+    + ` re-seeded review dispatches died before the gate ever reported; automatic re-seeding stopped for this card`
+    + ` - retry the card to reopen one episode, or find why the review run dies before it authors a verdict`
+    + ` (the gate holds no result row either way, so the merge door stays shut)`;
 }
 
 /* ---------------------------------------------------------------------------
@@ -827,8 +1021,9 @@ export async function rerouteUnrunPreMergeGateToReview(
   FNXC:VerdictlessFailedGate 2026-09-14-13:32 (RUFU-217, AC2):
   Seedable = `missing` (FN-9243) ∪ `verdictLessFailed` (RUFU-217) ∪ `owedVerdictSkip` (RUFU-1212). The
   class of the EARLIEST seedable gate in IR order decides which per-gate budget additionally applies:
-  verdict-less targets must leave room for the operator when a gate crashes identically forever, while
-  every accepted seed charges the rolling per-card re-route register (RUFU-588).
+  verdict-less targets must leave room for the operator when a gate crashes identically forever, so only
+  they consume `MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS`, while every accepted seed charges the rolling
+  per-card re-route register (RUFU-588).
 
   FNXC:OwedVerdictSkipSeedable 2026-12-02-08:52 (RUFU-1212):
   The third arm is the row that proved nothing: `skipped`, no verdict, no `bypassedBy`, no honest
@@ -840,6 +1035,13 @@ export async function rerouteUnrunPreMergeGateToReview(
   platform offered was FN-7720's waiver — which would have landed unreviewed content. Re-running the gate
   asks for the real verdict instead, which is why this arm joins `missing` in the charged (not unbudgeted)
   branch: an ownerless row that keeps dying as `skipped` must still reach a stop.
+
+  FNXC:UnreportedDispatchBudget 2026-12-01-01:23 (RUFU-1258): the Seedable paragraph above used to end
+  "missing targets keep the unbudgeted idle-only semantics". That is no longer true and keeping it would
+  contradict the header block of this file: a `missing` target is now bounded by EVIDENCE through
+  `MAX_UNREPORTED_PRE_MERGE_GATE_DISPATCHES`, counted from this module's own dead re-seeded dispatches rather
+  than from a rerun marker. What survives of the original sentence is only the marker claim — a `missing` gate
+  still spends no verdict-less rerun marker, because it has no verdict to be without.
   */
   const seedable = new Map<string, "missing" | "verdictless" | "owed-verdict-skip">();
   for (const approval of evaluatePreMergeApprovals(task, { requiredPreMergeStepIds, mergeContent })) {
@@ -933,6 +1135,38 @@ export async function rerouteUnrunPreMergeGateToReview(
       now,
     });
     return { rerouted: false, reason: "reroute-budget-parked", nodeId: node.id, workflowStepId: node.id };
+  }
+  /*
+  FNXC:UnreportedDispatchBudget 2026-11-30-23:48 (RUFU-1258):
+  GUARD — the per-gate EVIDENCE bound, asked at the same moment the lane is about to install a continuation.
+  It sits AFTER RUFU-588's rate guard on purpose: a hot loop (3 accepted seeds inside 15 minutes) deserves the
+  park, which pauses the card, releases its capacity and is lifted by Retry, while this guard exists for the
+  slow shape the window cannot see (one dead dispatch every ~13 minutes). The report instant is taken from the
+  SAME projection the `missing` / `verdictLessFailed` classification was computed from, so a gate that answered
+  at all answers for the charge too, and a `missing` gate reports `0` because "missing" is itself the proof
+  that no report exists.
+
+  The operator-Restart floor is read LAZILY, only once the unfiltered row count already reaches the bound, so a
+  healthy card pays nothing for a guard that will not fire. The read itself is free even then: `readLog` is the
+  memoised projection of the one durable row RUFU-588's register read already fetched, which is what keeps
+  `continuation-hold-rerun-budget.test.ts`'s one-read-per-pass claim at exactly one. No `.catch`: an unreadable
+  ledger costs this pass a seed, never an unbudgeted one — the same fail-closed posture as both marker budgets.
+  */
+  const reportTimeMs = preMergeGateReportInstantMs(task.workflowStepResults, node.id);
+  let unreportedDispatches = countUnreportedPreMergeGateDispatches(items, task.id, node.id, reportTimeMs);
+  if (unreportedDispatches >= MAX_UNREPORTED_PRE_MERGE_GATE_DISPATCHES) {
+    unreportedDispatches = countUnreportedPreMergeGateDispatches(
+      items, task.id, node.id, reportTimeMs, operatorRestartEpisodeFloorMs(await readLog()),
+    );
+  }
+  if (unreportedDispatches >= MAX_UNREPORTED_PRE_MERGE_GATE_DISPATCHES) {
+    return {
+      rerouted: false,
+      reason: "unreported-dispatch-budget-exhausted",
+      nodeId: node.id,
+      workflowStepId: node.id,
+      unreportedDispatches,
+    };
   }
   const result = await store.seedWorkspaceCodeReviewContinuationIfIdle({
     taskId: task.id,
@@ -1038,6 +1272,14 @@ export type FailedNoVerdictPreMergeGateRerouteReason =
   // for a distinct value.
   | "continuation-hold-budget-exhausted"
   | "rerun-budget-exhausted"
+  /*
+  FNXC:UnreportedDispatchBudget 2026-11-30-23:48 (RUFU-1258):
+  Declared in this union for vocabulary parity, NOT because this lane returns it: the charge's ENFORCEMENT sits
+  on the unrun lane only, while its DEBT is shared across both lanes (both re-seed provenances feed one budget,
+  the same 3-total-not-3+3 rule RUFU-449 set). A consumer that switches on both lanes' refusals therefore sees
+  one vocabulary rather than two, and this value is a charge refusal, never a holder refusal.
+  */
+  | "unreported-dispatch-budget-exhausted"
   | "no-failed-no-verdict-gate"
   | "no-review-route"
   | "not-singular"

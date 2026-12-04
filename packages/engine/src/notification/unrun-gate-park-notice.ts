@@ -75,6 +75,15 @@ export const UNRUN_GATE_PARK_REFUSAL_REASONS = [
   */
   "reviewer-attempt-live",
   "reroute-budget-parked",
+  /*
+  FNXC:UnreportedDispatchBudget 2026-11-30-23:48 (RUFU-1258):
+  The third bound on this lane's seed. It reaches the `-no-action` row the same way RUFU-588's two do: the
+  self-healing park-repair arm forwards the seed lane's refusal verbatim. Named here in the same commit that
+  widened the union. A CHARGE refusal (this gate's own re-seeded dispatches died without reporting), not a
+  holder refusal — and it changes no key of the `-no-action` metadata contract, which stays
+  `taskId`/`workflowStepId`/`missingGateCount`/`notice`/`outcome`/`parkShape`/`refusalReason`/`source`.
+  */
+  "unreported-dispatch-budget-exhausted",
   "workflow-selection-changed",
   "park-signature-drift",
 ] as const satisfies readonly UnrunGateParkRefusalReason[];

@@ -24,6 +24,7 @@ import {
   IN_REVIEW_STALL_DEADLOCK_OBSERVATION_CLAUSE,
   isEngineAuthoredInReviewStallPark,
   isRecoverableUnrunGatePark,
+  MAX_UNREPORTED_PRE_MERGE_GATE_DISPATCHES,
 } from "../merge/pre-merge-gate-reseed.js";
 import { createMockStore, resetExecutorMocks } from "./executor-test-helpers.js";
 
@@ -175,6 +176,51 @@ describe("unrun pre-merge gate wedge regression", () => {
       taskId: live.id, nodeId: "code-review", state: "runnable", sourceColumn: "in-review",
     }), leaseAwareClaimOccupancy);
     expect(store.logEntry).toHaveBeenCalledWith(live.id, expect.stringContaining("re-seeded at unrun pre-merge gate"), undefined, undefined);
+  });
+
+  /*
+  FNXC:UnreportedDispatchBudget 2026-12-01-00:51 (RUFU-1258):
+  The same production sink, one guard later. RUFU-1067's operator read "Workflow graph run ended after task
+  already advanced to 'done' - no further action needed" fourteen times in three hours, because the arm that
+  logs a benign-looking line is the same arm a refused re-seed falls through to. The refusal must therefore be
+  NAMED at the surface the operator already reads, while a genuinely advanced run keeps the old sentence
+  byte-for-byte (`workspace-code-review-revise-remediation.test.ts` pins that line for the run that really did
+  advance, and this case asserts only the new class). No park, no pause, no notice is written here - the
+  sentence is the whole deliverable at this seam.
+  */
+  it("names the spent unreported-dispatch budget at the graph-failure sink instead of claiming nothing happened", async () => {
+    const live = resultlessReviewTask();
+    const store = Object.assign(createMockStore(), recoveryStore(live));
+    store.getTask.mockResolvedValue(live);
+    store.listWorkflowWorkItemsForTask.mockResolvedValue(
+      [0, 1, 2].map((index) => ({
+        id: index + 1,
+        taskId: live.id,
+        nodeId: "code-review",
+        kind: "task",
+        state: "failed",
+        lastError: "workflow-continuation-failed",
+        attempt: 0,
+        runId: `${live.id}:unrun-pre-merge-gate-reseed:code-review:${index}`,
+        createdAt: new Date(Date.parse("2026-11-30T10:00:00.000Z") + index * 60_000).toISOString(),
+      })),
+    );
+    const executor = new TaskExecutor(store, "/tmp/fn-9243-resultless");
+    vi.spyOn(executor as any, "routeRetryableRemediationGraphFailureToPreMergeFix").mockResolvedValue(false);
+    vi.spyOn(executor as any, "routeGraphFailureToExecutionResume").mockResolvedValue(false);
+
+    await (executor as any).handleGraphFailure(live, {
+      disposition: "failed", outcome: "failure", reason: "remediation-not-scheduled", visitedNodeIds: ["code-review"], context: { "node:code-review:outcome": "failure", "node:code-review:value": "remediation-not-scheduled" },
+    });
+
+    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).not.toHaveBeenCalled();
+    const written = store.logEntry.mock.calls.map((call: unknown[]) => String(call[1]));
+    const stopLine = written.find((line: string) => line.includes("automatic re-seeding stopped"));
+    expect(stopLine).toBeDefined();
+    expect(stopLine).toContain("code-review");
+    expect(stopLine).toContain(`${MAX_UNREPORTED_PRE_MERGE_GATE_DISPATCHES} of ${MAX_UNREPORTED_PRE_MERGE_GATE_DISPATCHES}`);
+    // The line that made the loop invisible is no longer what this card's History shows.
+    expect(written.some((line: string) => line.includes("no further action needed"))).toBe(false);
   });
 
   /*

@@ -203,6 +203,14 @@ describe("withheld never-ran gate repair — paired -no-action signal", () => {
       // RUFU-490: the bounded continuation-hold refusal is part of this closed vocabulary. Listed or
       // the census fails — which is the point: a new guard cannot enter the row unlisted.
       "continuation-hold-budget-exhausted",
+      /*
+      FNXC:UnreportedDispatchBudget 2026-12-01-00:51 (RUFU-1258):
+      The third bound on this lane's seed joins the census in the same commit that widened the union, and it
+      reaches the `-no-action` row exactly as RUFU-588's two do — the self-healing park-repair arm forwards the
+      seed lane's refusal verbatim. It is a CHARGE refusal (this gate's own re-seeded dispatches died without
+      ever reporting), never a holder refusal, and it adds no key to the closed metadata set asserted above.
+      */
+      "unreported-dispatch-budget-exhausted",
       "no-unrun-gate",
       "no-review-route",
       "not-singular",

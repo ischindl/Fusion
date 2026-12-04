@@ -52,6 +52,7 @@ import { logOverlapWaitExhaustion } from "./overlap-wait-exhaustion-notice.js";
 import { captureMergeContentDescriptor } from "../merge/merge-content-capture.js";
 import {
   rerouteUnrunPreMergeGateToReview,
+  unreportedDispatchStopLine,
 } from "../merge/pre-merge-gate-reseed.js";
 import { MERGE_BOUNDARY_RECOVERY_VALUE, MERGE_BOUNDARY_UNPROVEN_VALUE } from "../workflows/workflow-merge-nodes.js";
 import { emitMergeBoundaryUnprovenParked } from "./emit-merge-boundary-unproven-audit.js";
@@ -1793,8 +1794,23 @@ export async function handleGraphFailure(
           await deps.store.logEntry(task.id, message, undefined, deps.getRunContextFor(task.id));
           return;
         }
-        const benignMessage = `Workflow graph run ended after task already advanced to '${live.column}' — no further action needed`;
-        executorLog.log(`${task.id}: ${benignMessage}`);
+        /*
+        FNXC:UnreportedDispatchBudget 2026-11-30-23:48 (RUFU-1258):
+        This one line is what the operator of the filed card read fourteen times in three hours: every dead
+        review dispatch ended in a History entry claiming the run had simply advanced and "no further action"
+        was needed, while in fact the seed lane had just refused to re-run a gate whose dispatches keep dying
+        before it speaks. Only the VALUE of `benignMessage` changes for that class - the two `logEntry` call
+        sites below stay byte-identical - and nothing here parks the card, pauses it, or mails the operator:
+        the card's own History is the surface, and RUFU-610's post-merge terminal notice plus RUFU-490's
+        exhaustion line are the existing shapes this deliberately does not extend.
+        */
+        const spentReroute = reroute !== undefined && reroute.rerouted === false
+          && reroute.reason === "unreported-dispatch-budget-exhausted" ? reroute : null;
+        const benignMessage = spentReroute !== null
+          ? unreportedDispatchStopLine(spentReroute.nodeId ?? "unknown", spentReroute.unreportedDispatches ?? 0)
+          : `Workflow graph run ended after task already advanced to '${live.column}' — no further action needed`;
+        if (spentReroute !== null) executorLog.warn(`${task.id}: ${benignMessage}`);
+        else executorLog.log(`${task.id}: ${benignMessage}`);
         await deps.store.logEntry(task.id, benignMessage, undefined, deps.getRunContextFor(task.id));
         return;
       }
