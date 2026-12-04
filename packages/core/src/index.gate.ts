@@ -2054,9 +2054,18 @@ export {
   */
   hasQueuedWaitReceipt,
   isStallStatusOwnedByWriter,
+  /*
+  FNXC:WithheldAdmissionLiveness 2026-12-03-10:32 (RUFU-1203 Step 1):
+  The single liveness decider for all three withheld-admission episodes, exported into the gate barrel for
+  the reason RUFU-807 gives for its own pair: the engine's admission lanes WRITE these episodes and the
+  alert authority in another package READS them, so both must resolve one freshness rule and one floor
+  constant rather than each restating it.
+  */
+  liveWithheldAdmissionEpisode,
+  WITHHELD_ADMISSION_LIVENESS_FLOOR_MS,
 } from "./tasks/task-stall-reason.js";
 export type { QueuedReceiptFacts } from "./tasks/task-stall-reason.js";
-export type { TaskStallReason, TaskStallReasonCode, StallableTask, TaskStallReasonContext, PlanAdmissionStallObservation, HoldReleaseStarvationObservation } from "./tasks/task-stall-reason.js";
+export type { TaskStallReason, TaskStallReasonCode, StallableTask, TaskStallReasonContext, PlanAdmissionStallObservation, HoldReleaseStarvationObservation, WithheldAdmissionEpisodeKind, LiveWithheldAdmissionEpisode } from "./tasks/task-stall-reason.js";
 export {
   readWipAdmissionStallEpisode,
   wipAdmissionStallWrite,

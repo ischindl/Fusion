@@ -3138,6 +3138,95 @@ prefix is also disjoint from every prefix already in use, which is what lets a h
 audit rows for a sweep keep its expectations — RUFU-405 had to annotate exactly such a count (`reclaimRows`)
 because a new row inside `reconcileAbandonedPlanningSessions` renumbered it.
 
+### A board that stopped advancing entirely (RUFU-1203)
+
+`task:board-stagnation-notice` and `task:board-stagnation-quiescent` are the two halves of one question — *did the
+board as a whole stop moving, and what did the operator get told about it?* — and they exist so that question is
+answerable from one query instead of from a human polling the board. Both are authored by the
+`reconcile-board-stagnation` sweep (`SelfHealingManager.reconcileBoardStagnation`, registered in **startup recovery**
+and **maintenance batch 1**) over the FN-9175 bounded seam, under the synthetic `self-healing` agent id, run id
+`generateSyntheticRunId("reconcile-board-stagnation", <event>)`, domain `database`, and the fixed `target`
+sentinel `board-stagnation` (the row is already project-scoped by its own table; repeating the project id would
+name nothing an operator queries on, and the refusal path is precisely where that id is unprovable).
+
+The measured case is **RUFU-408**: a card standing in `todo` with `status: "queued"` and a live
+`wipAdmissionStall` episode that the admission lane re-stamped on every pass, while five commits sat on its branch
+with nothing landing them. Every alert that could have spoken is gated in a way that misses that shape — a wedge
+descriptor needs a card whose own state its classifiers will name (`describeTaskWedge` refuses any card whose status
+is not `failed`; `describeTaskWedgeFromStallReason` refuses any card carrying a status string at all), the standing
+review-stall discovery is review-lane-only by construction, and each of the notification authority's four progress
+legs read `queued` in `todo` as *movement* and cancelled the armed wedge as resolved. The operator-visible output of
+the whole episode was zero, and the card's branch work was invisible from the board.
+
+**What makes a freeze provable, and what makes an idle board silent.** The premise is aggregate, reads only the
+durable per-move `task:move` rows (never `columnMovedAt`, which a same-column metadata rewrite refreshes and which
+every engine-downtime reconciliation bulk-bumps), and is conjunctive over two disjoint destination classes: no move
+into a `complete`-role lane inside the completion window (default 24 h) **and** no move whose destination is neither
+an intake/hold lane nor an already-complete/review lane inside the advance window (default 72 h). Counting an
+arrival into intake or hold would be self-refuting — that arrival *is* the withheld crossing the notice reports, so
+the premise could never fire (the RUFU-898 silent-sweep shape); counting a re-entry into a lane a card already
+occupies would let one occupant's churn mute the freeze of every other card (RUFU-442's "a bound whose key moves
+each cycle is not a bound" in its opposite direction). A third conjunct keeps an idle or empty board quiet: at least
+one card must carry a **live withheld-admission episode**, read through core's single
+`liveWithheldAdmissionEpisode` predicate, so a genuinely empty board answers `no-live-withheld-episode` and says
+nothing. Every card is re-read through `getTask` rather than trusted from a slim list row, because a slim row is not
+guaranteed to carry `sourceMetadata` and an episode read off one would leave the premise inert in production while
+every injected-fake test stayed green.
+
+**Metadata** is ids/counts/fixed enums only. The notice row carries `outcome` (`delivered | suppressed | unavailable | refused`
+— the closed delivery set; `refused` is a blank project id and carries `refusalReason`). `delivered` and `suppressed`
+are two different operator facts, not two spellings of one: they are the `inserted` and `deduped` arms of
+`deliverMailboxMessageOnce` (RUFU-408 widened that seam off the single `delivered` literal precisely so a consumer
+could tell a fresh hand-off from a key it already holds), and mapping `deduped` to `delivered` would make the row
+claim an announcement nobody received — the same lie as RUFU-365's "looked delivered, reached nobody". A seam value
+that names no arm is reported `unavailable`, so an unprovable announcement stays re-deliverable tomorrow rather than
+consuming the day's slot. The mapping is a `Record<MailboxNoticeOutcome, …>`, so a future arm added to the shared
+union is a compile error at this site instead of a silent default. `withheldCount`,
+`withheldTaskIds` (capped at five), `episodeKinds`, `strandedCount`, `strandedTaskIds` (capped at five),
+`completionHours`, `advanceHours`, `longestWaitHours`, `advanceWitnessExcludedCount`, and
+`strandedProbeTruncated`. The `-quiescent` row carries `reason`, `withheldCount`, and
+`advanceWitnessExcludedCount`, where `reason` is the closed vocabulary `advance-window-progress`,
+`complete-window-progress`, `no-live-withheld-episode`, `withheld-population-suppressed`,
+`progress-witness-unavailable`, `lane-vocabulary-unreadable` — the last two being *refusals to conclude*, not
+measurements of health, which is why a pass that could not read its witness never reports a quiet board. Notice
+text, episode payload, card prose, branch names, and error strings never enter either row: the sentences an operator
+acts on live on the Mailbox message and in the engine log.
+
+**The bound is a stable signature, not the metadata.** One row is written per `(event, signature, window)`, where
+the window is RUFU-318's bucket over the shared core `WEDGE_RENOTIFY_COOLDOWN_MS` (never a copied six-hour literal),
+prune-then-check, with per-store state so a restart does not re-open a closed episode. The signature is
+**caller-supplied and built from stable fields only** (outcome/event kind, withheld count, the sorted capped ids,
+episode kinds, stranded count, the two windows). It is not derived from the metadata blob, and that is the whole
+point: the notice row's `longestWaitHours` grows on every pass by construction, so a metadata-derived key would
+make every maintenance pass a first pass and the bound would be inert on its own population — RUFU-442/RUFU-523's
+measured failure is a bound whose key moves each cycle. Suppression is inherited rather than restated: both
+registrations sit behind the `globalPause || enginePaused` gates upstream, so a paused engine emits nothing;
+`autoMerge: false` and operator holds suppress per card through the same
+`evaluateOverseerHumanControl` predicate the overseer withholds itself with (answered as
+`withheld-population-suppressed`, never as a notice row, because nothing was attempted); and the feature ships with
+`boardStagnationAlertingEnabled` **false**, so a default deployment performs no read and writes no row at all.
+
+**The row is not the alert.** The alert is one Mailbox message per project per UTC day, written by
+`createBoardStagnationNoticeSender` (`packages/engine/src/notification/board-stagnation-notice.ts`) calling
+`deliverMailboxMessageOnce` **directly** — never `notifyTaskWedge`, `notifyTaskStallWedge`, or
+`maybeNotifyTaskWedge`, whose `hasProgressed` / `isTaskProgressing` / recovery-owner legs are the four cancellers
+that swallowed the per-card wedge for exactly this population. An aggregate alert routed through that authority
+would have been swallowed by the same legs. Delivery is idempotent on
+`board-stagnation:v1:<projectId>:<YYYY-MM-DD>`, and an outcome of `unavailable` (a mailbox outage) does **not**
+consume the day's slot, because a notice that never arrived and a notice already sent would otherwise look
+identical to the operator the next day. The sweep is report-only: it moves no card, boosts nothing, retries nothing,
+and releases no lease — per-card wedge arming is delegated to `NotificationService`, which remains the sole
+dispatch authority (RUFU-180), and the stranded-delivery line is enrichment computed after the premise has already
+fired, using the tri-state branch-presence leaf plus RUFU-1170's per-branch delivery classifier (a proven `0` is
+**not** stranded — ancestry distance reads a squash-landed branch as forever undelivered — and `unknown` is never
+absence and is skipped).
+
+Both events sit deliberately **outside** the curated delivery-pipeline catalogue that
+`run-audit-catalogue.test.ts` locks table-for-table: a board-wide alert is not a step every card is expected to
+pass through, and a documentation **table row** for it would fail that test — this section is prose for exactly that
+reason, and the exclusion is also stated in the union's own JSDoc (`packages/core/src/types/audit/run-audit.ts`)
+so the omission cannot read as an oversight.
+
 ### The sweep that could not prove its project root (RUFU-804)
 
 `worktree:repo-root-refused` records one self-healing pass that ran **zero** git commands because it could not

@@ -12,7 +12,7 @@ import type {
   Artifact,
 } from "@fusion/core";
 import type { LifecycleColumns, TaskMoveLanes, WorkflowIrResolverStore } from "@fusion/core";
-import { columnsWithFlag, DASHBOARD_USER_ID, isTaskNotFoundError, MAX_TERMINAL_FAILURE_AUTO_RETRIES, NotificationDispatcher, resolveProjectColumnsForRoles, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, WEDGE_RENOTIFY_COOLDOWN_MS } from "@fusion/core";
+import { columnsWithFlag, DASHBOARD_USER_ID, isTaskNotFoundError, MAX_TERMINAL_FAILURE_AUTO_RETRIES, NotificationDispatcher, resolveProjectColumnsForRoles, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, WEDGE_RENOTIFY_COOLDOWN_MS, liveWithheldAdmissionEpisode } from "@fusion/core";
 import { DEFAULT_NTFY_EVENTS, buildNtfyClickUrl, formatTaskIdentifier } from "../util/notifier.js";
 import { schedulerLog } from "../logger.js";
 import { NtfyNotificationProvider } from "./ntfy-provider.js";
@@ -133,6 +133,40 @@ export interface NotificationChatStore {
   on(event: "chat:room:message:added", listener: (message: ChatRoomMessage) => void): void;
   off?(event: "chat:room:message:added", listener: (message: ChatRoomMessage) => void): void;
   getRoom?(id: string): Promise<{ id: string; name: string } | undefined> | { id: string; name: string } | undefined;
+}
+
+/**
+ * FNXC:WithheldAdmissionWedge 2026-12-03-11:05 (RUFU-1203 Step 3):
+ * The ONE veto every wedge-resolution decision composes. Its whole body is "a live withheld-admission episode on
+ * this row vetoes every form of wedge resolution", and it is deliberately that thin: the freshness rule, the
+ * three-episode enumeration and the malformed-payload degradation all belong to core's
+ * `liveWithheldAdmissionEpisode`, so a second opinion here would be the drift this exists to remove.
+ *
+ * Why the veto exists: the incident card (RUFU-408 — the shape this card was specified from, named in this task's
+ * own revision-evidence document and in `docs/architecture.md` § Unclaimed graph work invariant) was `todo` +
+ * `status: "queued"` + a live `wipAdmissionStall` episode, and
+ * `isTaskProgressing` counts `"queued"` as progressing, so all three of the notification authority's progress
+ * decisions read that card as having moved. Each of them then cancelled an armed wedge as resolved (the pending
+ * revalidation also cleared its own hold), which is how the board stayed frozen while the whole frozen
+ * population read as progressing. The consequence is deliberate and total: while a live episode exists NO
+ * wedge-episode resolution runs for that card, whatever class it was armed as, so an armed episode survives until
+ * the withheld episode dies at the move seam (RUFU-258's single clearing site) or the freshness floor lapses - the
+ * withheld cause is the true current cause. The `paused` / `userPaused` / `autoMerge === false` legs stay absolute
+ * vetoes outside this helper: RUFU-393's suppression contract outranks the episode bypass.
+ *
+ * FNXC:WithheldAdmissionVeto 2026-12-03-12:10 (RUFU-1203, this card's own implementation pass): an earlier revision
+ * of this comment attributed the incident to RUFU-1187 and an episode "stamped 68 seconds before the scan". Both
+ * claims were false — RUFU-1187 is the deploy-window engine freeze block and carries none of this shape, and no
+ * landed sweep can produce a 68-second age for this episode family, whose re-announce floor is
+ * `WIP_ADMISSION_STALL_REFRESH_FLOOR_MS` (15 minutes). The mechanism, not an invented number, is what the veto is
+ * written against: the admission lane re-stamps the episode on every pass, so any rule keyed to that episode's own
+ * age silences precisely the card whose release is being withheld.
+ */
+export function withheldAdmissionVetoesResolution(
+  task: Pick<Task, "sourceMetadata">,
+  nowMs: number = Date.now(),
+): boolean {
+  return liveWithheldAdmissionEpisode(task.sourceMetadata, nowMs) !== undefined;
 }
 
 export class NotificationService {
@@ -775,8 +809,28 @@ export class NotificationService {
     */
     const terminalLanes = new Set(await resolveProjectColumnsForRoles(this.store, ["complete"]));
     const liveRowCannotBeWedge = liveTask.deletedAt != null || terminalLanes.has(liveTask.column);
+    /*
+    FNXC:WithheldAdmissionVeto 2026-12-03-10:40 (RUFU-1203 Step 3), incident named 2026-12-03-12:10:
+    RUFU-408 sat in `todo` with a live `wipAdmissionStall` episode and every one of
+    these cancellation expressions answered "it moved". `isTaskProgressing` counts a live `queued` stamp as
+    progress, so a supplied descriptor was dropped here before it could ever be delivered, and the
+    episode-resolution `hasProgressed` below resolved the open episode and deleted the pending notice.
+
+    While an admission lane is re-stamping the card's episode, no PROGRESS leg may cancel a wedge: the card
+    is standing in a hold lane because that lane refused it a crossing, and its status word is a dispatch
+    stamp, not evidence of movement. The veto is keyed on the live episode and never on the lane or the
+    status word, which is RUFU-575's rule for exactly this failure mode.
+
+    The three operator-hold legs stay ungated on purpose. `paused`, `userPaused`, and `autoMerge === false`
+    are not "the card progressed" claims - they are "a human owns this" claims, and an operator hold is the
+    one reason a withheld wait must NOT alert. `notification-service-stall-wedge.test.ts > "clears a held
+    stall hold without delivering when the operator resets the card to todo"` is that contract, and it is
+    preserved byte-for-byte.
+    */
+    const withheldVeto = withheldAdmissionVetoesResolution(liveTask);
     const suppliedDescriptorIsHeldOrProgressing = suppliedDescriptor != null
-      && (liveTask.paused === true || liveTask.userPaused === true || liveTask.autoMerge === false || isTaskProgressing(liveTask));
+      && (liveTask.paused === true || liveTask.userPaused === true || liveTask.autoMerge === false
+        || (!withheldVeto && isTaskProgressing(liveTask)));
     /*
     FNXC:TaskWedgeNotifications 2026-09-03-01:35 (RUFU-180):
     The composed authority keeps the legacy classifier as the first pass and adds the hydrated stall
@@ -829,9 +883,17 @@ export class NotificationService {
       others. Legacy-seeded, so an unconverted board resolves exactly the four ids it used to compare.
       */
       const progressedLanes = new Set(await resolveProjectColumnsForRoles(this.store, ["hold", "countsTowardWip", "complete"]));
-      const hasProgressed = progressedLanes.has(task.column)
+      /*
+      FNXC:WithheldAdmissionVeto 2026-12-03-10:40 (RUFU-1203 Step 3):
+      EVERY leg of this expression is gated by the veto, lane membership included, because the lane leg is
+      the one that fires hardest on this population: a withheld card is held in a hold-role lane, and
+      `hold` is in `progressedLanes` because for every other wedge a card back in a hold lane really has
+      moved on. Gating only the status legs would leave the incident card cancelled anyway. While a live
+      episode stands, nothing here resolves the episode - the wait is still being reported.
+      */
+      const hasProgressed = !withheldVeto && (progressedLanes.has(task.column)
         || (!isActiveSelfHealingNoAction && typeof task.status === "string" && task.status !== "failed")
-        || (isActiveSelfHealingNoAction && ["queued", "planning", "in-progress", "merging", "merging-pr", "merged", "done"].includes(task.status ?? ""));
+        || (isActiveSelfHealingNoAction && ["queued", "planning", "in-progress", "merging", "merging-pr", "merged", "done"].includes(task.status ?? "")));
       if (hasProgressed) {
         await this.clearPendingWedgeNotification(task.id);
         this.activeWedgeReasons.delete(task.id);
@@ -1050,10 +1112,22 @@ export class NotificationService {
       above stays untouched: it only runs when no descriptor exists, and this class always has one.
       */
       const planningStrandedRow = isPlanningStrandedWedgeRow(task);
-      const hasProgressed = (!planningStrandedRow && (progressedLanes.has(task.column)
+      /*
+      FNXC:WithheldAdmissionVeto 2026-12-03-10:40 (RUFU-1203 Step 3), incident named 2026-12-03-12:10:
+      THIS is the expression that killed RUFU-408's alert in production rather than the delivery-site one.
+      `wedgeNotificationSettleMs` defaults to 300 000 ms, so every wedge reaches an operator through here,
+      while every wedge suite passes `0` and drives the immediate branch - which is how the class could be
+      armed and dropped with a green suite. RUFU-575 already recorded that its own two legs fired on a card
+      that had gone nowhere; the withheld-admission population is the second such population, and this is
+      why the veto is applied to the whole expression including both lane legs and the `activeSelfHealing`
+      status leg that sits outside RUFU-575's parentheses.
+      */
+      const withheldVeto = withheldAdmissionVetoesResolution(task);
+      const hasProgressed = !withheldVeto && ((!planningStrandedRow && (progressedLanes.has(task.column)
         || (!activeSelfHealing && typeof task.status === "string" && task.status !== "failed")))
-        || (activeSelfHealing && ["queued", "planning", "in-progress", "merging", "merging-pr", "merged", "done"].includes(task.status ?? ""));
-      const suppliedHeldOrProgressing = source === "supplied" && (task.paused === true || task.userPaused === true || task.autoMerge === false || isTaskProgressing(task));
+        || (activeSelfHealing && ["queued", "planning", "in-progress", "merging", "merging-pr", "merged", "done"].includes(task.status ?? "")));
+      const suppliedHeldOrProgressing = source === "supplied" && (task.paused === true || task.userPaused === true || task.autoMerge === false
+        || (!withheldVeto && isTaskProgressing(task)));
       if (task.deletedAt != null || terminalLanes.has(task.column) || describeTaskRecoveryOwner(task) != null || hasProgressed || suppliedHeldOrProgressing) {
         await this.clearPendingWedgeNotification(taskId);
         return { outcome: "cleared" };

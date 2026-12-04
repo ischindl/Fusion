@@ -1362,6 +1362,63 @@ export interface ProjectSettings {
    * stops the recency rule from becoming the starvation generator it replaces.
    */
   planningRecencyWindowHours?: number;
+  /**
+   * FNXC:BoardStagnationAlert 2026-12-03-10:40 (RUFU-1203 Step 2) — corrected 2026-12-03-12:10 by this card's
+   * own implementation pass: the shipped default is FALSE (the task's hard bound: ship the aggregate premise off,
+   * state the default explicitly), and an earlier revision of this comment claimed "DEFAULT TRUE". A project turns
+   * it on deliberately; absent means off, and the project setting is what turns it on for that project.
+   *
+   * What it raises: ONE Mailbox message per UTC day, per project, when neither premise half saw any recorded
+   * movement in its own window — nothing entered a `complete`-role lane inside the completion window AND nothing
+   * entered any lane that is neither `intake`/`hold` nor already `complete`/review inside the advance window — AND
+   * at least one live withheld-admission episode is present (which is what tells a frozen board apart from an
+   * empty one).
+   *
+   * Why it earns a surface of its own: the measured incident (RUFU-408, 2026-11-24) held 15 release-sweep starvation
+   * records plus a scheduler-seam admission refusal across ~47 hours while five commits sat on `fusion/rufu-408`
+   * zero commits behind `main` and the card rested in `todo`, where no merge lane reads it. Every alert that could
+   * have spoken is gated in a way that misses this shape: a wedge descriptor needs a card whose own state its
+   * classifiers will name (`describeTaskWedge` returns null for a card whose status still reads as progressing, and
+   * a card resting in a hold lane names no alertable stall code), and the standing review-stall discovery is
+   * review-lane-only by construction. A board that stops advancing ENTIRELY is therefore silent by design — the
+   * wedge detector answers "which card is stuck" and says nothing when every card is stuck. Cadence is what makes
+   * this safe where per-card surfaces are not: one message per project per UTC day regardless of how many cards are
+   * frozen. A project that wants no board-wide notice leaves this off and keeps every per-card surface unchanged.
+   */
+  boardStagnationAlertingEnabled?: boolean;
+  /**
+   * FNXC:BoardStagnationAlert 2026-12-03-10:40 (RUFU-1203 Step 2):
+   * How many hours without a recorded DELIVERY (a card reaching a complete-role lane) counts as the
+   * completion half of the stagnation premise. Clamped to 1..168 (one week) at read time; an absent or
+   * unusable value falls back to the code default of 24 rather than to the widest window, per the same
+   * rule as `planningRecencyWindowHours`. Kept STRICTER than the lane-advance window on purpose: work
+   * completing is the stronger signal, so its absence is trusted sooner.
+   *
+   * FNXC:BoardStagnationAlert 2026-12-03-12:10 (RUFU-1203): the defaults (24 h delivery / 72 h lane advance) are
+   * the intervals taken from the measured incident: RUFU-408 sat withheld from 2026-11-22T22:13Z to
+   * 2026-11-24T21:09Z — ~47 hours — so a 72 h movement window would have caught THAT episode only barely, while a
+   * 24 h delivery window caught it on day one. Tightening either default further is safe against notice volume
+   * (at most one message per project per UTC day either way) and is the knob to reach for first if either window
+   * turns out too loose in real use.
+   */
+  boardStagnationCompleteWindowHours?: number;
+  /**
+   * FNXC:BoardStagnationAlert 2026-12-03-10:40 (RUFU-1203 Step 2):
+   * How many hours without a recorded LANE ADVANCE counts as the movement half of the premise. An advance is a
+   * durable per-move row whose DESTINATION is neither an `intake`/`hold` lane (arrival into those is exactly the
+   * withheld crossing this notice reports, so counting it would make the notice permanently unwinnable — the
+   * RUFU-898 silent-sweep shape) nor already `complete`/review (a re-entry into a lane the card already occupies is
+   * churn, not advance; counting it would let an occupant's re-entry mute the freeze of every other card, which is
+   * RUFU-442's "a bound whose key moves each cycle is not a bound" in its opposite direction). The two halves read
+   * DISJOINT destination classes, and the premise is CONJUNCTIVE: progress recorded in either window answers `quiet`
+   * naming that half, so a fired notice always means both windows were silent. Read from the durable
+   * per-move rows and NOT from `columnMovedAt`, which a same-column rewrite refreshes and which every engine-downtime
+   * reconciliation bulk-bumps. Clamped to 1..168 at read time, default 72. Deliberately LOOSER than the completion
+   * window: a healthy project whose lanes churn without shipping for three days is worth one message a day. The
+   * notice body states both windows and the withheld population, because a fired premise always means both were
+   * silent — it never reports one half alone.
+   */
+  boardStagnationAdvanceWindowHours?: number;
   /** Maximum number of live tasks that hold, or are entering, an execution
    *  checkout. This host CPU/RAM/disk limit does not include checkout-free planning. */
   maxWorktrees: number;

@@ -296,6 +296,21 @@ import {
   reconcileOrphanedPreMergeGateRows,
   reconcileReviewLaneMergeQueueGap,
 } from "./self-healing/reconcile-review-lane-delivery-gaps.js";
+import { evaluateOverseerHumanControl } from "./overseer/overseer-human-control-policy.js";
+import {
+  createBoardStagnationNoticeSender,
+  type BoardStagnationNoticeFacts,
+  type BoardStagnationNoticeOutcome,
+} from "./notification/board-stagnation-notice.js";
+import {
+  evaluateBoardStagnationPremise,
+  maxWithheldWaitMs,
+  resolveBoardStagnationPolicy,
+  type BoardStagnationCandidate,
+  type BoardStagnationLaneVocabulary,
+  type BoardStagnationMoveRow,
+} from "./self-healing/board-stagnation.js";
+import { describeWithheldAdmissionWedge } from "./notification/task-wedge-notification.js";
 import { runLongTermMemoryMaintenance, type LongTermMemoryMaintenanceResult } from "./memory/long-term-consolidation.js";
 /*
 FNXC:MemoryBudget 2026-11-23 (RUFU-965):
@@ -4212,6 +4227,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       { name: "reconcile-stale-merger-status", fn: () => this.reconcileStaleMergerStatus().then(() => undefined) },
       { name: "reconcile-stale-duplicate-decision", fn: () => this.reconcileStaleDuplicateDecisionPause().then(() => undefined) },
       { name: "reconcile-pending-wedge-notification", fn: () => this.reconcilePendingWedgeNotifications().then(() => undefined) },
+      { name: "reconcile-board-stagnation", fn: () => this.reconcileBoardStagnation().then(() => undefined) },
       { name: "reconcile-review-stall-notification", fn: () => this.reconcileReviewStallWedgeNotifications().then(() => undefined) },
       { name: "reconcile-externally-merged-pr", fn: () => this.reconcileExternallyMergedPrTasks().then(() => undefined) },
       { name: "recover-already-merged-review", fn: () => this.recoverAlreadyMergedReviewTasks().then(() => undefined) },
@@ -4736,6 +4752,269 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   Scheduled maintenance owns the 14-day core retention window because inactive repositories stop
   sending webhooks. Failures are diagnostic-only and an empty partition is never substituted.
   */
+  /** Window-bucketed emit marks for the board-stagnation audit family (prune-then-check, per store). */
+  private boardStagnationAuditMarks = new Map<string, number>();
+
+  /** Intake + hold-role columns, resolved with the lane vocabulary in the same pass; the stranded probe's eligibility set. */
+  private boardStagnationIntakeOrHold?: ReadonlySet<string>;
+
+  /** Ceiling on the per-pass `task:move` read; hitting it refuses the verdict rather than reading a partial window as quiet. */
+  private static readonly BOARD_STAGNATION_MOVE_READ_LIMIT = 2000;
+
+  /** Ceiling on stranded-delivery git walks per pass; the truncation is recorded as a count, never silently dropped. */
+  private static readonly BOARD_STAGNATION_PROBE_CAP = 20;
+
+  /*
+  FNXC:BoardStagnationAlert 2026-12-03-11:40 (RUFU-1203 Steps 4+5+6):
+  The aggregate stagnation sweep. REPORT-ONLY: it writes no column, status, pause, boost, retry, or lease, and
+  its only outward effects are one Mailbox notice per project per UTC day, two run-audit rows, and per-card
+  wedge arming delegated to NotificationService (RUFU-180: the sweep selects, the service dispatches).
+
+  Suppression it inherits rather than restates: the startup list and the maintenance timer are both gated on
+  `globalPause || enginePaused` upstream, so a paused engine emits nothing and the body carries no pause gate;
+  `autoMerge: false` and operator holds are suppressed per card inside the premise (the same
+  `evaluateOverseerHumanControl` predicate the overseer withholds itself with, not a second opinion); and the
+  setting ships false, so the default deployment performs no read and writes no row at all.
+
+  Every card that is nominated or excluded is RE-READ through `getTask` because a slim list row is not
+  guaranteed to carry `sourceMetadata` (`lane-capability-reconciliation.ts` says so in-source) - an episode
+  read off a slim row would silently nominate nothing and the premise would be inert in production while
+  every injected-fake test stayed green. That is the RUFU-349 unreachable-notice defect in its other
+  direction, and the reason the read-shape is pinned by a test rather than argued.
+  */
+  private async reconcileBoardStagnation(): Promise<{
+    outcome: "stagnant" | "quiet" | "refused";
+    reason?: string;
+    withheldCount?: number;
+    /** The seam's own answer (`suppressed` = the day's mailbox row already existed), never a re-claim of delivery. */
+    notice?: BoardStagnationNoticeOutcome;
+  } | undefined> {
+    const settings = await this.store.getSettings();
+    const policy = resolveBoardStagnationPolicy(settings);
+    if (!policy) return undefined;
+
+    const nowMs = Date.now();
+    const layer = this.store.getAsyncLayer?.() ?? null;
+    const projectId = layer?.projectId?.trim() ?? "";
+    if (!projectId) {
+      await this.emitBoardStagnationAudit("task:board-stagnation-notice", nowMs, {
+        outcome: "refused", withheldCount: 0, withheldTaskIds: [], episodeKinds: [], strandedCount: 0, strandedTaskIds: [],
+        completionHours: policy.completionHours, advanceHours: policy.advanceHours, refusalReason: "project-id-unavailable",
+      }, "refused|project-id-unavailable", true);
+      return { outcome: "refused", reason: "project-id-unavailable" };
+    }
+
+    let lanes: BoardStagnationLaneVocabulary;
+    try {
+      const [complete, wip, review, intakeOrHold] = await Promise.all([
+        resolveProjectColumnsForRoles(this.store, ["complete"]),
+        resolveProjectColumnsForRoles(this.store, ["countsTowardWip"]),
+        resolveProjectColumnsForRoles(this.store, [...REVIEW_ROLES]),
+        resolveProjectColumnsForRoles(this.store, ["intake", "hold"]),
+      ]);
+      lanes = { complete, wipOrReview: new Set([...wip, ...review]) };
+      this.boardStagnationIntakeOrHold = intakeOrHold;
+    } catch {
+      lanes = { complete: null, wipOrReview: null };
+    }
+
+    const startTime = new Date(nowMs - policy.advanceMs).toISOString();
+    const moveLimit = SelfHealingManager.BOARD_STAGNATION_MOVE_READ_LIMIT;
+    let moves: BoardStagnationMoveRow[] | null;
+    try {
+      const rows = await this.store.getRunAuditEventsAsync({ mutationType: "task:move", startTime, limit: moveLimit });
+      /*
+       * The reader is `ORDER BY timestamp DESC` with the LIMIT in SQL, so a full page means the OLDEST part of
+       * the window fell off the read. A row that fell off could have been the one proving progress, and "no
+       * progress" inferred from a half-observed window is exactly the false alert this family exists to avoid,
+       * so a truncated page takes the same named refusal as a throwing read rather than a quieter verdict.
+       */
+      moves = rows.length >= moveLimit ? null : rows.map((row) => {
+        const meta = (row as { metadata?: { from?: unknown; to?: unknown } }).metadata ?? {};
+        return {
+          taskId: (row as { taskId?: string | null }).taskId ?? null,
+          from: typeof meta.from === "string" ? meta.from : undefined,
+          to: typeof meta.to === "string" ? meta.to : undefined,
+          timestamp: (row as { timestamp?: string }).timestamp,
+        };
+      });
+    } catch {
+      moves = null;
+    }
+
+    const retentionDays = Number((settings as Record<string, unknown>).operationalLogRetentionDays ?? 0);
+    const retentionMs = Number.isFinite(retentionDays) && retentionDays > 0 ? retentionDays * 86_400_000 : null;
+
+    const candidates: BoardStagnationCandidate[] = [];
+    const listRows = await this.store.listTasks({ slim: true, includeArchived: false, excludeLog: true });
+    for (const row of listRows) {
+      const task = await this.store.getTask(row.id);
+      if (!task) continue;
+      if (lanes.complete?.has(task.column)) continue;
+      const human = evaluateOverseerHumanControl(task, settings);
+      candidates.push({
+        id: task.id,
+        column: task.column,
+        sourceMetadata: task.sourceMetadata,
+        paused: task.paused,
+        userPaused: task.userPaused,
+        autoMerge: task.autoMerge,
+        humanControlled: human.withhold === true,
+      });
+    }
+
+    const verdict = evaluateBoardStagnationPremise({ policy, nowMs, lanes, moves, candidates, retentionMs });
+    if (verdict.outcome !== "stagnant") {
+      await this.emitBoardStagnationAudit("task:board-stagnation-quiescent", nowMs, {
+        reason: verdict.reason, withheldCount: verdict.withheldCount, advanceWitnessExcludedCount: verdict.advanceWitnessExcludedCount,
+      }, `quiet|${verdict.reason}|${verdict.withheldCount}|${verdict.advanceWitnessExcludedCount}`, true);
+      return { outcome: "refused", reason: verdict.reason, withheldCount: verdict.withheldCount };
+    }
+
+    const stranded = await this.probeBoardStagnationStranded(verdict.withheld, nowMs);
+    const facts: BoardStagnationNoticeFacts = {
+      projectId,
+      nowMs,
+      episodeKinds: verdict.episodeKinds,
+      withheldTaskIds: verdict.withheld.slice(0, 5).map((card) => card.id),
+      withheldCount: verdict.withheld.length,
+      strandedTaskIds: stranded.ids.slice(0, 5),
+      strandedCount: stranded.count,
+      longestWaitHours: maxWithheldWaitMs(verdict.withheld, nowMs) / 3_600_000,
+      completionHours: policy.completionHours,
+      advanceHours: policy.advanceHours,
+    };
+
+    const send = createBoardStagnationNoticeSender(this.options.messageStore);
+    const notice = await send(facts);
+
+    await this.emitBoardStagnationAudit("task:board-stagnation-notice", nowMs, {
+      outcome: notice, withheldCount: facts.withheldCount, withheldTaskIds: facts.withheldTaskIds,
+      episodeKinds: facts.episodeKinds, strandedCount: facts.strandedCount, strandedTaskIds: facts.strandedTaskIds,
+      completionHours: policy.completionHours, advanceHours: policy.advanceHours,
+      longestWaitHours: facts.longestWaitHours,
+      advanceWitnessExcludedCount: verdict.advanceWitnessExcludedCount,
+      strandedProbeTruncated: stranded.truncated,
+      // RUFU-442's rule, restated for this family: a bound whose key moves every cycle is not a bound. The
+      // signature is built from the STABLE fields only — `longestWaitHours` grows every pass by construction, so
+      // folding it (or the whole metadata blob) in would make each maintenance pass a fresh episode and turn one
+      // sustained freeze into a row per pass, which is the flood this family's dedupe exists to prevent.
+    }, [
+      "notice", notice,
+      facts.withheldCount,
+      [...facts.withheldTaskIds].sort().join(","),
+      [...facts.episodeKinds].sort().join(","),
+      facts.strandedCount,
+      policy.completionHours,
+      policy.advanceHours,
+    ].join("|"), notice !== "unavailable");
+
+    // Per-card arming is delegated, and the notifier is resolved lazily so a healthy-board pass touches no
+    // notification surface at all (FN-5284's contract). A wedge dropped upstream changes the card face only.
+    const notifier = verdict.withheld.length > 0 ? getActiveNotificationService() : undefined;
+    if (notifier) {
+      const enabled = settings.boardStagnationAlertingEnabled === true;
+      for (const card of verdict.withheld) {
+        const task = await this.store.getTask(card.id);
+        if (!task) continue;
+        const descriptor = describeWithheldAdmissionWedge(task, { enabled, nowMs });
+        if (!descriptor) continue;
+        try {
+          await notifier.notifyTaskWedge(task, descriptor);
+        } catch {
+          // The aggregate notice already carried this card; a per-card dispatch failure must not undo it.
+        }
+      }
+    }
+    return { outcome: "stagnant", withheldCount: verdict.withheld.length, notice };
+  }
+
+  /**
+   * FNXC:BoardStagnationAlert 2026-12-03-12:10 (RUFU-1203 Step 5):
+   * Enrichment, never a premise gate: cards already proven stagnant get one extra line naming stranded
+   * delivery. Three conditions, all reusing a landed authority rather than restating one:
+   *
+   * - presence comes from the tri-state leaf (`show-ref`-based, via `probeRepoBranch`). `absent` and `unknown`
+   *   are BOTH skipped, because "the delivery count of a ref git cannot read" is not a delivery claim, and the
+   *   `rev-parse` shape the delivery probe uses internally returns 128 for a missing ref and for a
+   *   not-a-repository alike — the distinction this leaf exists to keep.
+   * - liveness comes from the canonical in-process triple (registered active path / `executingTaskLock` /
+   *   `isTaskActive`). A card whose session is live is not stranded; it is in flight, and naming its branch as
+   *   abandoned work would teach the operator to ignore the notice.
+   * - delivery comes from `createUnmergedCommitProbe` (RUFU-1170's per-branch classifier: containment, then
+   *   `git cherry`, then aggregate `patch-id`). A proven `0` is NOT stranded — ancestry distance is what made
+   *   squash-delivered cards look like lost work — and `null` is skipped rather than counted.
+   *
+   * Probes are capped per pass, oldest wait first, and truncation is recorded as a count so a 700-card board
+   * cannot turn the notice pass into 700 git walks while the notice still says it did not look at everything.
+   */
+  private async probeBoardStagnationStranded(
+    withheld: ReadonlyArray<BoardStagnationCandidate>,
+    nowMs: number,
+  ): Promise<{ ids: string[]; count: number; truncated: number }> {
+    const intakeOrHold = this.boardStagnationIntakeOrHold;
+    const eligible = withheld
+      .filter((card) => intakeOrHold === undefined || intakeOrHold.has(card.column))
+      .filter((card) => !activeSessionRegistry.pathsForTask(card.id).some((path) => activeSessionRegistry.isPathActive(path)))
+      .filter((card) => !executingTaskLock.has(card.id))
+      .filter((card) => this.options.isTaskActive?.(card.id) !== true)
+      .sort((a, b) => maxWithheldWaitMs([b], nowMs) - maxWithheldWaitMs([a], nowMs));
+    const cap = SelfHealingManager.BOARD_STAGNATION_PROBE_CAP;
+    const capped = eligible.slice(0, cap);
+    const rootDir = this.options.rootDir ?? process.cwd();
+    const probe = createUnmergedCommitProbe(rootDir);
+    const ids: string[] = [];
+    for (const card of capped) {
+      const branch = `fusion/${card.id.toLowerCase()}`;
+      const presence = await this.probeRepoBranch(rootDir, branch);
+      if (presence !== "present") continue;
+      const count = await probe(branch);
+      if (typeof count === "number" && count > 0) ids.push(card.id);
+    }
+    return { ids, count: ids.length, truncated: Math.max(0, eligible.length - capped.length) };
+  }
+
+  /**
+   * One row per (event, STABLE signature, cooldown window), bucketed by the shared `WEDGE_RENOTIFY_COOLDOWN_MS`
+   * (never a copied 6 h literal), prune-then-check, per-store state — RUFU-318/RUFU-898's shape.
+   *
+   * The caller passes the signature explicitly rather than letting it be derived from `metadata`, because the
+   * RUFU-442/RUFU-523 failure is exactly a bound whose key moves each cycle: this family's metadata carries a
+   * growing wait duration, so a JSON-derived key would make every maintenance pass a first pass and the bound
+   * would be inert on its own population.
+   */
+  private async emitBoardStagnationAudit(
+    mutationType: "task:board-stagnation-notice" | "task:board-stagnation-quiescent",
+    nowMs: number,
+    metadata: Record<string, unknown>,
+    signature: string,
+    allowEmit: boolean,
+  ): Promise<void> {
+    if (!allowEmit) return;
+    const key = `${mutationType}:${signature}`;
+    const bucket = Math.floor(nowMs / WEDGE_RENOTIFY_COOLDOWN_MS);
+    for (const [seenKey, seenBucket] of this.boardStagnationAuditMarks) {
+      if (seenBucket !== bucket) this.boardStagnationAuditMarks.delete(seenKey);
+    }
+    if (this.boardStagnationAuditMarks.get(key) === bucket) return;
+    this.boardStagnationAuditMarks.set(key, bucket);
+    try {
+      await emitBoundedRunAudit(this.store, {
+        agentId: "self-healing",
+        runId: generateSyntheticRunId("reconcile-board-stagnation", mutationType),
+        domain: "database",
+        mutationType,
+        // A fixed sentinel names the subject of a board-wide row, per RUFU-804's `project-repo-root`: the row is
+        // already project-scoped by its own table, so repeating the project id in `target` would add nothing an
+        // operator could query on, and the notice refusal happens precisely when that id is unprovable.
+        target: "board-stagnation",
+        metadata,
+      });
+    } catch {
+      // Telemetry can never alter or delay the alert it reports (FN-9175).
+    }
+  }
+
   private async pruneGitHubCheckStatesForMaintenance(): Promise<void> {
     const layer = this.store.getAsyncLayer();
     const projectId = layer?.projectId?.trim();
@@ -6036,6 +6315,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           { name: "reconcile-stale-merger-status", fn: () => this.reconcileStaleMergerStatus() },
           { name: "reconcile-stale-duplicate-decision", fn: () => this.reconcileStaleDuplicateDecisionPause() },
       { name: "reconcile-pending-wedge-notification", fn: () => this.reconcilePendingWedgeNotifications() },
+      { name: "reconcile-board-stagnation", fn: () => this.reconcileBoardStagnation() },
       { name: "reconcile-review-stall-notification", fn: () => this.reconcileReviewStallWedgeNotifications() },
           // FNXC:OrphanedPendingSteps 2026-07-22-16:35 (FN-8492 review follow-up): also
           // steady-state — a step session can die without an engine restart, and startup-only

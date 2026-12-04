@@ -915,6 +915,155 @@ export function isStallStatusOwnedByWriter(
 }
 
 /*
+FNXC:WithheldAdmissionLiveness 2026-12-03-10:32 (RUFU-1203 Step 1):
+ONE predicate decides whether a persisted admission episode still speaks, and it is the single authority
+for BOTH halves of RUFU-1203: the alert-veto (a live episode forbids every wedge-resolution leg, because a
+card resting in a hold lane has NOT progressed) and the aggregate stagnation premise (a live episode is
+what distinguishes a frozen board from an idle one). A second copy of the freshness rule is how the two
+halves would disagree about the same card, which is the RUFU-1050 dishonesty this repo already removed
+once for the starvation chip.
+
+Three episodes, one enumeration: `wipAdmissionStall` (RUFU-393), `holdReleaseStarvation` (RUFU-807) and
+`planAdmissionStall` (RUFU-273/RUFU-350) are all admitted here, because the ONE-predicate rule is about
+liveness and not about which gate matters. Who each consumer counts is its own closed set: the stagnation
+premise accepts only `{wip-admission, hold-release-starved}` and deliberately excludes `plan-admission`,
+since RUFU-1110/RUFU-826 own planning-drain visibility. That exclusion is asserted in Step 4, not baked
+in here, so this predicate never needs a second opinion to be added elsewhere.
+
+The floor is a SAFETY VALVE, not a wait. Each writer re-stamps `lastAt` at most once per its own 15-minute
+refresh floor, so a lapse of several floors means no writer has touched the episode at all and the lane
+that wrote it is gone; the wedge then resolves again rather than holding an alert forever. It is applied
+to `lastAt` (the writer-liveness clock) and never to `firstAt`, per RUFU-393's `lastAt`-not-`firstAt`
+rule: `firstAt` answers how long the wait has run, `lastAt` answers whether anyone is still reporting it.
+
+Liveness is not nomination. `holdReleaseStarvationIsNominating` and the escalation floors decide who may
+SPEAK on a card face; this answers only whether the episode is alive, so a fresh single refusal is live
+here and silent on the chip, which is exactly what the aggregate premise wants (a board-wide alert must
+not need each card to have crossed its own hour floor first).
+*/
+
+/**
+ * How long an admission episode stays alive after its last writer touch. Deliberately larger than all
+ * three 15-minute refresh floors (`WIP_ADMISSION_STALL_REFRESH_FLOOR_MS`,
+ * `HOLD_RELEASE_STARVATION_REFRESH_FLOOR_MS`, `PLAN_ADMISSION_STALL_REFRESH_FLOOR_MS`) so a live writer
+ * that merely skipped one refresh cannot flicker the alert, and small enough that a dead writer lane
+ * cannot hold a wedge open indefinitely.
+ */
+export const WITHHELD_ADMISSION_LIVENESS_FLOOR_MS = 4 * 60 * 60 * 1_000;
+
+/** Which withheld-admission mechanism wrote the episode. Closed set: the three persisted episodes. */
+export type WithheldAdmissionEpisodeKind = "wip-admission" | "hold-release-starved" | "plan-admission";
+
+/**
+ * A live withheld-admission episode, projected to the fields every consumer needs. `code` stays the
+ * episode's own code union value (a gate name, never a sentence), so a surface can render the canonical
+ * copy without re-deriving anything.
+ */
+export interface LiveWithheldAdmissionEpisode {
+  kind: WithheldAdmissionEpisodeKind;
+  /** The persisted episode's own code, verbatim. Display copy is looked up by the consumer. */
+  code: string;
+  firstAt: string;
+  lastAt: string;
+  /** Elapsed since `firstAt`, measured from the base the episode itself proves (RUFU-273/350's rule). */
+  waitedMs: number;
+  /** How many observations the writer counted; counts, never a rate. */
+  stallCount: number;
+  /** Only `wip-admission` carries a crossing; the others name a gate, not a column boundary. */
+  fromColumn?: string;
+  toColumn?: string;
+}
+
+/**
+ * An ISO-8601 instant with an explicit zone (`Z` or a numeric offset), which is the shape every episode
+ * writer produces via `new Date(...).toISOString()`. Used ONLY to decide whether `firstAt` can be trusted
+ * as the base of an elapsed claim; liveness is decided on `lastAt` through `Date.parse`, which is
+ * deliberately more forgiving there because refusing a live card over a formatting quirk is the worse error.
+ */
+const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+
+/**
+ * Whether this row carries a withheld-admission episode whose writer is still reporting it.
+ *
+ * Returns the OLDEST-`firstAt` live episode when several coexist, because the longest wait is the one an
+ * operator must see, and both RUFU-273 and RUFU-393 preserve `firstAt` across refreshes precisely so the
+ * elapsed claim stays true. Malformed payloads degrade to `undefined`: each reader validates its own
+ * shape structurally (an unknown code or a non-ISO stamp is no episode at all), and this predicate adds
+ * no permissiveness on top of them.
+ *
+ * @param sourceMetadata the row's provenance bag (`task.sourceMetadata`)
+ * @param nowMs injectable clock; every caller passes its own so a test never waits
+ */
+export function liveWithheldAdmissionEpisode(
+  sourceMetadata: Record<string, unknown> | undefined,
+  nowMs: number = Date.now(),
+): LiveWithheldAdmissionEpisode | undefined {
+  if (!sourceMetadata || typeof sourceMetadata !== "object") return undefined;
+
+  const candidates: LiveWithheldAdmissionEpisode[] = [];
+  const isLive = (lastAt: string): boolean => {
+    const lastMs = Date.parse(lastAt);
+    // An unparseable `lastAt` cannot prove liveness, and a future stamp is treated as live (clock skew).
+    if (!Number.isFinite(lastMs)) return false;
+    return nowMs - lastMs <= WITHHELD_ADMISSION_LIVENESS_FLOOR_MS;
+  };
+  const waited = (firstAt: string): number => {
+    // RUFU-350's rule: the elapsed claim is measured from a base the episode itself PROVES. `Date.parse`
+    // is far more forgiving than an ISO instant ("12/12" answers with a 1994 timestamp), and the episode
+    // readers only bound `typeof firstAt === "string"`, so a hand-edited stamp would otherwise inflate the
+    // wait and, through the oldest-firstAt choice, silently outrank a real one. A stamp that is not a
+    // parseable ISO instant proves no base, so the elapsed claim degrades to 0 rather than to a fiction.
+    if (!ISO_INSTANT.test(firstAt)) return 0;
+    const firstMs = Date.parse(firstAt);
+    return Number.isFinite(firstMs) ? Math.max(0, nowMs - firstMs) : 0;
+  };
+
+  const wip = readWipAdmissionStallEpisode(sourceMetadata);
+  if (wip && isLive(wip.lastAt)) {
+    candidates.push({
+      kind: "wip-admission",
+      code: wip.code,
+      firstAt: wip.firstAt,
+      lastAt: wip.lastAt,
+      waitedMs: waited(wip.firstAt),
+      stallCount: wip.stallCount,
+      fromColumn: wip.fromColumn,
+      toColumn: wip.toColumn,
+    });
+  }
+
+  const starved = readHoldReleaseStarvationEpisode(sourceMetadata);
+  if (starved && isLive(starved.lastAt)) {
+    candidates.push({
+      kind: "hold-release-starved",
+      code: starved.code,
+      firstAt: starved.firstAt,
+      lastAt: starved.lastAt,
+      waitedMs: waited(starved.firstAt),
+      stallCount: starved.stallCount,
+    });
+  }
+
+  const planned = readPlanAdmissionStallEpisode(sourceMetadata);
+  if (planned && isLive(planned.lastAt)) {
+    candidates.push({
+      kind: "plan-admission",
+      code: planned.code,
+      firstAt: planned.firstAt,
+      lastAt: planned.lastAt,
+      waitedMs: waited(planned.firstAt),
+      stallCount: planned.stallCount,
+    });
+  }
+
+  if (candidates.length === 0) return undefined;
+  // Oldest wait wins; a tie keeps the earlier-read kind so the answer is deterministic.
+  return candidates.reduce((oldest, candidate) => (
+    candidate.waitedMs > oldest.waitedMs ? candidate : oldest
+  ));
+}
+
+/*
 FNXC:WipAdmissionPark 2026-11-02-07:10 (RUFU-393):
 The execution-lane branch, deliberately THIN: unlike `derivePlanningAdmissionStall` it invents no
 inference of its own and reads exactly one persisted episode. The reason is the failure this task fixes.

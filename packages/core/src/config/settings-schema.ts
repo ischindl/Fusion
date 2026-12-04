@@ -625,6 +625,27 @@ export const DEFAULT_PROJECT_SETTINGS = {
   planningRecencyAdmissionEnabled: false,
   planningRecencyWindowHours: 24,
   /*
+  FNXC:BoardStagnationAlert 2026-12-03-10:40 (RUFU-1203 Step 2) — corrected 2026-12-03-12:10 by this card's own
+  implementation pass: this pair ships INERT, and the earlier revision of this comment claimed the opposite. The
+  shipped default is `false`, exactly as the hard bound on the task requires ("ship with the aggregate premise OFF
+  ... state the default explicitly"), because a premise read from rows whose retention this project configures must
+  not page every project on its first boot. An operator turns it on deliberately; absent means OFF.
+
+  Why the notice exists at all: the measured incident (RUFU-408, 2026-11-24) carried 15 release-sweep starvation
+  records plus a scheduler-seam admission refusal across 2026-11-22T22:13Z to 2026-11-24T21:09Z, with five commits
+  sitting on `fusion/rufu-408` zero commits behind `main` while the card itself rested in `todo`, where no merge lane
+  ever reads it. The operator-visible alert output of all of that was zero, because every alert that could have
+  spoken is gated in a way that misses this shape: a wedge descriptor requires a card its classifiers will name
+  (`describeTaskWedge` returns null while the card's status still reads as progressing, and a card resting in a hold
+  lane names no alertable stall code), and the standing review-stall discovery is review-lane-only by construction. A
+  board that stops advancing ENTIRELY is therefore no one's alarm. This notice is what makes that state speak, and
+  a per-project once-per-UTC-day cadence is what makes it affordable to turn on: the per-card notice storm those
+  surfaces are bounded against is structurally impossible here.
+  */
+  boardStagnationAlertingEnabled: false,
+  boardStagnationCompleteWindowHours: 24,
+  boardStagnationAdvanceWindowHours: 72,
+  /*
   FNXC:VerificationResourceBound 2026-09-10-03:38:
   Resource bounds complement the count cap; undefined means "inherit the machine-wide global value,
   else the resolver's built-in default". 0 is reserved for "operator disabled this bound", so the

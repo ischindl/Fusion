@@ -7,6 +7,15 @@ import {
   // that releases the park all read this one symbol, so the operator notice cannot drift from the remedy.
   STUCK_LOOP_EXHAUSTED_PAUSE_REASON,
   taskCarriesPlanningSpecTimeoutEvidence,
+  /*
+  FNXC:WithheldAdmissionVeto 2026-12-03-10:40 (RUFU-1203 Step 3): imported from core rather than restated.
+  The freshness floor, the three-episode enumeration, and the shape validation are ONE rule there, consumed
+  by this lane's veto and by the engine's aggregate stagnation premise; a local copy would let the per-card
+  veto and the board-wide alert disagree about whether the same episode is alive.
+  */
+  liveWithheldAdmissionEpisode,
+  formatWipAdmissionStallWait,
+  type LiveWithheldAdmissionEpisode,
   type TaskExternalBlockReport,
   type TaskStallReasonCode,
   type TerminalFailureAutoRecoveryDecision,
@@ -692,6 +701,97 @@ export function describeTaskWedgeFromStallReason(task: Task): TaskWedgeDescripto
   return { reasonKey: `stall:${stall.code}`, reason: stall.reason, action };
 }
 
+/*
+FNXC:WithheldAdmissionVeto 2026-12-03-10:40 (RUFU-1203 Step 3); incident named 2026-12-03-12:10:
+The incident card (RUFU-408: `todo`, `status: "queued"`, a live `wipAdmissionStall` episode that the admission lane
+re-stamped every pass — an earlier revision of this comment misattributed it to RUFU-1187 with a 68-second stamp,
+which no landed sweep can produce, the re-announce floor being 15 minutes) was still
+cancelled as "progressed", so its wedge episode was resolved and its pending notification deleted while the
+card was, by the admission sweep's own measurement, frozen. Two things were wrong at once and this pair owns
+both:
+
+1. **The veto.** Every wedge-resolution expression answers "has this card moved on" from a lane or a status
+   word. A card resting in a hold lane has NOT moved on when an admission lane is re-stamping its episode
+   every 15 minutes - that lane wrote the row precisely because the card could not cross. While an episode
+   is live, no progress leg may cancel a wedge.
+2. **The explanation.** A veto is not an alert. The per-card surfaces are quiet by default because a notice
+   per card per wedge is a storm, and a board-wide admission wait is exactly the state that must be described
+   without shouting. So this class names the wait and withholds the ALERT while an episode is live, and
+   becomes alertable when no live episode explains the stall - the shape that proves the writer lane died
+   rather than the card being legitimately held.
+
+The veto keys on the live episode and NEVER on the lane or the status word, which is the rule RUFU-575 wrote
+for the planning-stranded bypass after measuring that a lane-derived leg silenced a real alert in production
+while every suite passed (`wedgeNotificationSettleMs` defaults to 300 s, so every wedge reaches an operator
+through the revalidation this class also gates).
+*/
+
+/** Prefix of the wedge reasonKey this class owns; stable per kind so the durable episode CAS collapses a sustained wait. */
+export const WITHHELD_ADMISSION_WEDGE_REASON_PREFIX = "withheld-admission:";
+
+/** True when `reasonKey` belongs to this class. */
+export function isWithheldAdmissionWedgeReasonKey(reasonKey: string | undefined): boolean {
+  return typeof reasonKey === "string" && reasonKey.startsWith(WITHHELD_ADMISSION_WEDGE_REASON_PREFIX);
+}
+
+/**
+ * The withheld-admission wedge descriptor, or `null`.
+ *
+ * FNXC:WithheldAdmissionWedge 2026-12-03-11:05 (RUFU-1203 Step 3):
+ * This is the alertable class the two superseded notes below said could not exist, and it exists ONLY at the
+ * supplied-descriptor seam: the aggregate board-stagnation pass supplies it after it has PROVEN the board-wide
+ * premise (no recorded entry into any lane inside either window, plus a live withheld-admission episode). That
+ * proof is what the discovery paths do not have, which is why `enabled` is an argument rather than a reading of
+ * global state, and why this function is deliberately NOT composed into `describeTaskWedgeWithStall` below - a
+ * steady discovery pass that produced this descriptor would announce a stalled board from a single held card,
+ * which is the notice storm the two notes below were written to prevent.
+ *
+ * Two of those notes' structural vetoes remain fact and are restated where they sit: there is still no STEADY
+ * discovery path that classifies this population, and a card resting in a hold-role lane still names no alertable
+ * stall code. What this card removes is their conclusion that the population is therefore unalertable.
+ *
+ * `gate` carries the episode's OWN code (`scheduler-seam`, `release-sweep-budget-starved`,
+ * `plan-admission-throttled`): the code is a gate name. The action names observation and operator review only -
+ * never a boost, move, or retry, because a remedy line must not name a door nobody in the loop can open, and the
+ * authority to ACT on a frozen board is a different card (RUFU-1202).
+ */
+export function describeWithheldAdmissionWedge(
+  task: Task,
+  options: { enabled: boolean; nowMs?: number },
+): TaskWedgeDescriptor | null {
+  if (!options.enabled) return null;
+  // RUFU-393's suppression contract outranks the episode: a human owns this card, whatever its admission row says.
+  if (task.paused === true || task.userPaused === true || task.autoMerge === false) return null;
+  const nowMs = options.nowMs ?? Date.now();
+  const episode = liveWithheldAdmissionEpisode(task.sourceMetadata, nowMs);
+  if (!episode) return null;
+  /*
+   * When the episode recorded the columns it was refusing about, the card must still be sitting in one of them.
+   * A card that has since moved on proves the wait was transient, so announcing it would be a false alert; an
+   * episode that recorded NO columns proves nothing about placement and keeps its alert.
+   */
+  const origins = [episode.fromColumn, episode.toColumn].filter((c): c is string => typeof c === "string" && c.length > 0);
+  if (origins.length > 0 && !origins.includes(task.column)) return null;
+  const waited = formatWipAdmissionStallWait(episode.waitedMs);
+  return {
+    reasonKey: `${WITHHELD_ADMISSION_WEDGE_REASON_PREFIX}${episode.kind}`,
+    reason: `The ${episode.code} gate has withheld this card's admission for ${waited}, and no lane advance has been recorded for the board inside the stagnation window.`,
+    action: withheldAdmissionWedgeAction(episode.kind),
+    gate: episode.code,
+  };
+}
+
+/** Per-kind remedy copy. The three kinds wait on three different lanes, so one sentence would name the wrong door. */
+function withheldAdmissionWedgeAction(kind: LiveWithheldAdmissionEpisode["kind"]): string {
+  if (kind === "hold-release-starved") {
+    return "Review the release sweep's per-pass budget and the dispatcher's cadence - the release was armed but never reached. No boost, move, or retry was performed.";
+  }
+  if (kind === "plan-admission") {
+    return "Review planning admission capacity - a planner slot was withheld. No boost, move, or retry was performed.";
+  }
+  return "Review the WIP pool and the release sweep for the column this card is trying to enter. No boost, move, or retry was performed.";
+}
+
 /**
  * The composed wedge authority: legacy classification first, stall reason only for what it misses.
  *
@@ -704,6 +804,12 @@ export function describeTaskWedgeFromStallReason(task: Task): TaskWedgeDescripto
  * the sync classifier on purpose, because "is this a generic terminal failure" must remain
  * failed-only. Stall reasonKeys carry the `stall:` prefix and so can never collide with
  * `terminal-failed`.
+ *
+ * FNXC:WithheldAdmissionWedge 2026-12-03-11:05 (RUFU-1203 Step 3):
+ * The withheld-admission class is deliberately ABSENT from this composition. Discovery has no board-wide
+ * evidence, so a steady pass that classified a single held card as a stalled board would announce a false
+ * aggregate alert from ordinary capacity pressure. `describeWithheldAdmissionWedge` is supplied only by the
+ * stagnation pass after its premise is proven.
  */
 export function describeTaskWedgeWithStall(task: Task): TaskWedgeDescriptor | null {
   return describeTaskWedge(task) ?? describeTaskWedgeFromStallReason(task);

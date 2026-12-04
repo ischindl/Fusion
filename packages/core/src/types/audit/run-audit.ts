@@ -213,6 +213,28 @@ export type RunAuditMutationType =
   */
   | "task:hold-release-starved"
   /*
+  FNXC:BoardStagnationAlert 2026-12-03-10:40 (RUFU-1203 Step 2):
+  The two board-stagnation rows, declared here because this is the union that already declares the withheld-admission
+  starvation row they pair with. `task:board-stagnation-notice` records one aggregate premise pass that reached a
+  delivery decision, and its `outcome` is the closed delivery set `delivered | unavailable | refused` (a blank project
+  id refuses the key and records `refusalReason`); a pass that MEASURED the premise false, or refused to conclude it,
+  is the `-quiescent` row's population, which names the failed conjunct or suppression — a withheld population held
+  by an operator is `withheld-population-suppressed` there, never a notice row, because nothing was attempted.
+  `task:board-stagnation-quiescent` records a pass that measured the premise FALSE or REFUSED to conclude, naming which
+  conjunct failed. The measured incident (RUFU-408: `todo` + `status: "queued"` + a live `wipAdmissionStall` episode,
+  every wedge leg reading the card as having moved) wrote NOTHING an operator could see, so both the healthy refusal
+  and the fired alert must answer to ONE query — a pass
+  that emitted neither row is indistinguishable from a sweep that never ran.
+
+  Both are deliberately OUTSIDE the curated delivery-pipeline catalogue (a board-wide alert is not a delivery-pipeline
+  step), documented as prose in `docs/run-audit.md` in RUFU-898's shape, because `run-audit-catalogue.test.ts` locks
+  that table table-for-table and an unlisted family must say so here or the exclusion reads as an oversight. Metadata
+  is ids/counts/fixed enums only: windows, counts, up to five capped ids, and the failed-conjunct enum. Notice text,
+  episode display copy and error strings live on the Mailbox message and in the engine log, never in `runAuditEvents`.
+  */
+  | "task:board-stagnation-notice"
+  | "task:board-stagnation-quiescent"
+  /*
   FNXC:CommentDelivery 2026-09-27-17:36 (RUFU-259):
   `task:comment-delivery` records one comment's routing attempt and `task:comment-delivery-unowned` the
   one case where no agent could be resolved at all. Before these rows existed a comment could be dropped

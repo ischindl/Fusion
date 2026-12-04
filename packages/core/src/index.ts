@@ -2633,9 +2633,19 @@ export {
   */
   hasQueuedWaitReceipt,
   isStallStatusOwnedByWriter,
+  /*
+  FNXC:WithheldAdmissionLiveness 2026-12-03-10:32 (RUFU-1203 Step 1):
+  The single liveness decider for all three withheld-admission episodes, exported because BOTH halves of
+  RUFU-1203 consume it from DIFFERENT packages (the dashboard lane's notification service and the engine
+  lane's stagnation sweep). A private helper would force each lane to restate the freshness rule, and the
+  two halves disagreeing about whether the same episode is alive is the exact dishonesty the predicate
+  exists to prevent.
+  */
+  liveWithheldAdmissionEpisode,
+  WITHHELD_ADMISSION_LIVENESS_FLOOR_MS,
 } from "./tasks/task-stall-reason.js";
 export type { QueuedReceiptFacts } from "./tasks/task-stall-reason.js";
-export type { TaskStallReason, TaskStallReasonCode, StallableTask, TaskStallReasonContext, PlanAdmissionStallObservation, HoldReleaseStarvationObservation } from "./tasks/task-stall-reason.js";
+export type { TaskStallReason, TaskStallReasonCode, StallableTask, TaskStallReasonContext, PlanAdmissionStallObservation, HoldReleaseStarvationObservation, WithheldAdmissionEpisodeKind, LiveWithheldAdmissionEpisode } from "./tasks/task-stall-reason.js";
 export {
   readWipAdmissionStallEpisode,
   wipAdmissionStallWrite,
