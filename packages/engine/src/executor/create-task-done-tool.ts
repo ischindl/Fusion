@@ -153,7 +153,26 @@ export function createTaskDoneTool(
           id: Type.String(),
           title: Type.String(),
           description: Type.String(),
-          category: Type.Union([Type.Literal("improvement"), Type.Literal("feature"), Type.Literal("bug"), Type.Literal("other")]),
+          /*
+          FNXC:TaskRecommendations 2026-12-04-07:56 (refusal ownership, measured on RUFU-1169):
+          `category` was a Type.Union of four Type.Literal values, which compiles to
+          `anyOf: [{ const: ... }, ...]`. That layer's rejection text -- "must be equal to constant"
+          followed by "must match a schema in anyOf" -- names NO admissible value, so a model that sent
+          a near-miss category had no way to self-correct: the executor on RUFU-1169 resent the same
+          payload four times, was refused four times before `execute` ever ran, and the session died
+          there. The card kept a fully `done` step ledger yet sat in the planning lane with zero
+          pre-merge gate rows, because a schema-level tool error is not a recoverable completion refusal.
+          The refusal therefore moves to `validateCompletionRecommendations`, the one layer that states
+          all four values ("each recommendation category must be improvement, feature, bug, or other")
+          and whose refusal reaches the model as a tool result it can act on. This also makes `category`
+          consistent with its three siblings in this same object, whose constraints (non-empty id/title/
+          description, closed key set) were always enforced there and not in the schema. Safety is
+          unchanged: the store write takes only the validated array, so an unknown category still cannot
+          persist -- only the messenger changes, and the messenger now names the remedy.
+          */
+          category: Type.String({
+            description: "Exactly one of: improvement | feature | bug | other. Any other value is refused and the task is NOT marked done; resend the same item with one of these four values.",
+          }),
         }), { description: "For accepted completed outcomes when capture is enabled: submit at most the project cap of task-ready out-of-scope suggestions with unique stable ids, or [] when none qualify. When requireTaskRecommendations is enabled and the cap is positive, this field is mandatory, but a shorter list or [] is valid when relevance does not support more. At cap 0, omit this field; populated input is rejected. Never send for blocked/refused outcomes or include mandatory fixes, secrets, executable commands, or reasoning." })),
         /*
         FNXC:Lifecycle 2026-07-16-10:20:

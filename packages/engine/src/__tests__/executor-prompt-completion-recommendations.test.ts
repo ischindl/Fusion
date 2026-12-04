@@ -98,4 +98,23 @@ describe("executor prompt: completion recommendations", () => {
     expect(text).not.toContain("at most 0");
   });
 
+  /*
+  FNXC:TaskRecommendations 2026-12-04-07:56 (RUFU-1169):
+  The required branch listed `category` as mandatory while naming none of its four admissible values, and gave
+  no example payload -- while the optional branch gave an example. A model told only "send `category`" guesses
+  (this project has a ten-value insight vocabulary to confabulate from), and the resulting schema-level refusal
+  named no value either, so the executor could not recover. Both capture-enabled branches must now enumerate the
+  set at the point where the model decides what to send.
+  */
+  it.each([
+    ["required", { maxRecommendationsPerTask: 3, requireTaskRecommendations: true }],
+    ["optional", { maxRecommendationsPerTask: 3, requireTaskRecommendations: false }],
+  ])("names every admissible category value in the %s branch so a near-miss is preventable", (_name, settings) => {
+    const text = prompt(settings);
+    for (const value of ["improvement", "feature", "bug", "other"]) {
+      expect(text).toContain(value);
+    }
+    expect(text).toContain("any other value is refused");
+  });
+
 });

@@ -260,3 +260,84 @@ describe("fn_task_done recommendation validation", () => {
     expect(validateCompletionRecommendations(input, maximum)).toContain(expectedError);
   });
 });
+
+/*
+FNXC:TaskRecommendations 2026-12-04-07:56 (fix the invariant, not the repro — FN-5893):
+Every case above calls `validateCompletionRecommendations` or `tool.execute` DIRECTLY. Neither shape can
+observe the JSON-Schema check the runtime applies BEFORE `execute`, and that is the layer that actually
+killed RUFU-1169: a near-miss `category` was refused by the schema with "must be equal to constant" /
+"must match a schema in anyOf" -- a message naming no admissible value -- so the executor resent the same
+payload four times and the session ended with a completed step ledger, zero pre-merge gate rows, and no
+disposition. A test that only proves the good message exists in the validator proves nothing about whether
+a refusal can REACH it. These cases pin the two halves of the invariant:
+  1. the schema must not const-gate `category`, so AJV is never the refuser of a near-miss value;
+  2. the tool surface must refuse it with the message that names all four admissible values.
+*/
+describe("fn_task_done category refusal is recoverable at the tool surface", () => {
+  beforeEach(() => {
+    resetExecutorMocks();
+    vi.spyOn(worktreePool, "isUsableTaskWorktree").mockResolvedValue(true);
+    mockedExecSync.mockImplementation((command: string) => {
+      if (command.includes("rev-parse --show-toplevel")) return Buffer.from("/repo/.worktrees/recommendations\n");
+      if (command.includes("rev-parse --abbrev-ref HEAD")) return Buffer.from("fusion/fn-8829-test\n");
+      if (command.includes("rev-list --count")) return Buffer.from("1\n");
+      if (command.includes("rev-parse HEAD")) return Buffer.from("head-sha\n");
+      return Buffer.from("");
+    });
+  });
+
+  type SchemaNode = Record<string, unknown>;
+
+  /** Drill the declared parameter schema down to `category`. Throws rather than silently passing if the shape moves. */
+  function categorySchema(tool: { parameters: unknown }): SchemaNode {
+    const recommendations = (tool.parameters as SchemaNode).properties as SchemaNode | undefined;
+    const array = recommendations?.recommendations as SchemaNode | undefined;
+    const item = array?.items as SchemaNode | undefined;
+    const category = (item?.properties as SchemaNode | undefined)?.category as SchemaNode | undefined;
+    if (!category) throw new Error("recommendations.items.properties.category is no longer reachable in the fn_task_done parameter schema; update this invariant test deliberately, never by deletion");
+    return category;
+  }
+
+  it("does not let the parameter schema const-gate category, so AJV cannot issue a valueless refusal", () => {
+    const { tool } = createProductionTaskDoneTool(3);
+    const category = categorySchema(tool);
+
+    // A `Type.Union` of `Type.Literal`s compiles to `anyOf: [{ const: ... }]`, whose rejection names no value.
+    expect(category.type).toBe("string");
+    expect(category.const).toBeUndefined();
+    expect(category.enum).toBeUndefined();
+    expect(category.anyOf).toBeUndefined();
+    // The guidance still travels to the model: the admissible set is stated where the model reads it.
+    for (const value of ["improvement", "feature", "bug", "other"]) {
+      expect(String(category.description)).toContain(value);
+    }
+  });
+
+  it("refuses a near-miss category with a message that names all four admissible values, and completes nothing", async () => {
+    const { store, task, tool, onDone } = createProductionTaskDoneTool(3);
+
+    // "performance" is a category this project legitimately uses for insights, which is exactly the confabulation
+    // a model reaches for when the four admissible values are not stated where it decides.
+    const refused = await tool.execute("call-bad-category", {
+      recommendations: [{ ...recommendation, category: "performance" }],
+    });
+    const text = refused.content[0].text;
+
+    expect(text).toContain("category must be improvement, feature, bug, or other");
+    // Recoverability is the point: the refusal states the admissible set rather than a bare constraint violation.
+    for (const value of ["improvement", "feature", "bug", "other"]) {
+      expect(text).toContain(value);
+    }
+    // And an unknown category still cannot persist, nor can it finalize the card.
+    expect((await store.getTask(task.id)).recommendations).toBeUndefined();
+    expect(store.updateTask).not.toHaveBeenCalled();
+    expect(onDone).not.toHaveBeenCalled();
+  });
+
+  it("still accepts an admissible category through the same surface", async () => {
+    const { tool } = createProductionTaskDoneTool(3);
+    const accepted = await tool.execute("call-good-category", { recommendations: [recommendation] });
+
+    expect(accepted.content[0].text ?? "").not.toContain("category must be");
+  });
+});
