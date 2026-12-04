@@ -31,6 +31,7 @@ import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Task, TaskStore } from "@fusion/core";
+import { PLANNING_SESSION_ENDED_BEFORE_COMPLETION_ERROR_MARKER } from "@fusion/core";
 import { registerTaskWorkflowRoutes } from "../register-task-workflow-routes.js";
 import { request as performRequest } from "../../test-request.js";
 import { ApiError, sendErrorResponse } from "../../api-error.js";
@@ -104,7 +105,7 @@ async function specSeed(taskId: string, body: string | null = SPEC_BODY): Promis
   return promptPath;
 }
 
-function buildApp(input: { task: Task; rootDir: string }) {
+function buildApp(input: { task: Task; rootDir: string; workItems?: unknown[] }) {
   // Mirrors the real store's key-level `sourceMetadataPatch` contract (RUFU-246): a null value deletes that
   // one key and the rest of the JSONB carrier survives. A fake that ignored the patch would make every
   // "the register was cleared" assertion below measure the mock's shape instead of the route's write.
@@ -122,12 +123,21 @@ function buildApp(input: { task: Task; rootDir: string }) {
     return input.task;
   });
   const moveTask = vi.fn(async () => input.task);
+  const logEntry = vi.fn(async () => {});
+  /*
+  FNXC:DeadPlanContinuationRetry 2026-12-03-13:35 (RUFU-1255): a SPY, not a stub. RUFU-1232's landed lesson is
+  that a duck-typed feed nobody spies on is an unwired feature that LOOKS wired: a route that never fetched
+  the continuation rows would still answer every accepted case correctly whenever its evidence came from the
+  task row, so the new class would read green before the wiring existed AND after it was broken. The
+  recorded calls are what let the dead-continuation case assert the read HAPPENED, with `kinds: ["task"]`.
+  */
+  const listWorkflowWorkItemsForTask = vi.fn(async () => input.workItems ?? []);
   const store = {
     getTask: async () => input.task,
     getTaskDetail: async () => input.task,
     updateTask,
     moveTask,
-    logEntry: vi.fn(async () => {}),
+    logEntry,
     withPlanningLifecycleLock: async (_taskId: string, work: () => Promise<unknown>) => work(),
     updateTaskAtomic: async (_taskId: string, updater: (current: Task) => Partial<Task> | null | undefined | Promise<Partial<Task> | null | undefined>) => {
       const patch = await updater(structuredClone(input.task));
@@ -140,7 +150,14 @@ function buildApp(input: { task: Task; rootDir: string }) {
       return input.task;
     },
     cancelActiveWorkflowWorkItemsForTask: async () => {},
-    listWorkflowWorkItemsForTask: async () => [],
+    /*
+    FNXC:DeadPlanContinuationRetry 2026-12-03-13:35 (RUFU-1255): a SPY, not a stub. RUFU-1232's landed lesson is
+    that a duck-typed feed nobody spies on is an unwired feature that LOOKS wired: a route that never
+    actually fetched the continuation rows would still answer the accepted cases correctly whenever its
+    evidence came from the task row, and the new class would be green before and dead after. The recorded
+    calls are what let the dead-continuation case below assert the read HAPPENED with `kinds: ["task"]`.
+    */
+    listWorkflowWorkItemsForTask,
     clearWorkflowRunStepInstancesAsync: async () => {},
     getSettings: async () => ({}),
     getSettingsFast: async () => ({}),
@@ -206,7 +223,7 @@ function buildApp(input: { task: Task; rootDir: string }) {
     }
     sendErrorResponse(res, 500, error instanceof Error ? error.message : "Internal server error");
   });
-  return { app, updateTask, moveTask };
+  return { app, updateTask, moveTask, logEntry, listWorkflowWorkItemsForTask };
 }
 
 async function retry(app: express.Express) {
@@ -409,6 +426,116 @@ describe("POST /api/tasks/:id/retry — a card whose graph work nobody will take
     const res = await retry(app);
 
     expect(res.status).toBe(400);
+    expect(existsSync(promptPath)).toBe(true);
+  });
+});
+
+/*
+FNXC:DeadPlanContinuationRetry 2026-12-03-13:35 (RUFU-1255) — the board surface of the dead-plan-row shape.
+
+The population this class exists for: planning lane, `status: null`, `error: null`, no planning-failure
+record, no disposition, no episode — and a `kind: "task"` continuation row on a planning node sitting
+`failed` with no lease and `last_error = 'planning-session-ended-before-completion'`, the residue triage's
+planning `finally` writes when the planner session dies mid-run. 41 such cards sat in one project's `todo`
+refusing Retry on every surface while the planner's own `finally` had already declared that attempt dead.
+
+This is the surface where the refusal was most expensive: Retry on a card in `todo` takes the destructive
+restart branch, which deletes `PROMPT.md` and re-specs the card from its intake stub — so these cards had
+two honest-looking answers, both wrong. The filesystem assertion below is why the accepted case is not
+measured by the status patch alone: on this route “re-armed” and “destroyed” are different branches that
+both end in HTTP 200.
+*/
+describe("POST /api/tasks/:id/retry — a card whose plan continuation died re-arms without losing its spec (RUFU-1255)", () => {
+  /** The residue triage's planning `finally` leaves: a failed task continuation with no lease and the marker. */
+  const DEAD_PLAN_ROW = {
+    kind: "task",
+    nodeId: "plan",
+    state: "failed",
+    leaseOwner: null,
+    leaseExpiresAt: null,
+    lastError: PLANNING_SESSION_ENDED_BEFORE_COMPLETION_ERROR_MARKER,
+  };
+
+  it("re-arms the status-null card whose plan row is dead, and the read that admitted it is proven", async () => {
+    const task = mkTask({ status: null, error: null });
+    const promptPath = await specSeed(task.id);
+    const { app, updateTask, moveTask, logEntry, listWorkflowWorkItemsForTask } = buildApp({
+      task,
+      rootDir: rootDir!,
+      workItems: [DEAD_PLAN_ROW],
+    });
+
+    const res = await retry(app);
+
+    expect(res.status).toBe(200);
+    expect(statusPatchOf(updateTask)).toBe("needs-replan");
+    expect(task.status).toBe("needs-replan");
+    // A re-arm moves nothing and wipes nothing the next planner pass is about to reuse.
+    expect(moveTask).not.toHaveBeenCalled();
+    // The spec survives: this is the branch distinction the status patch alone cannot show.
+    expect(existsSync(promptPath)).toBe(true);
+    expect(await readFile(promptPath, "utf8")).toBe(SPEC_BODY);
+    /*
+    The read is asserted, not assumed (RUFU-1232's landed lesson: a duck-typed feed nobody spies on is an
+    unwired feature that looks wired). `kinds: ["task"]` is the filter that keeps a `kind: "node"` ledger row
+    out of the proof, so the assertion names the argument and not merely that a call occurred. `toContainEqual`
+    rather than an exact array because this handler reaches the same store reader for another lane first —
+    `resumeExternallyBlockedTask` lists the card's continuations unfiltered to find an operator-closure fence —
+    and the claim being measured here is the classification read, which is the one that must carry the filter.
+    */
+    expect(listWorkflowWorkItemsForTask.mock.calls.map((call) => call[1]))
+      .toContainEqual({ kinds: ["task"] });
+    /*
+    The History line says what the row proves. "exhausted" would be a false sentence on this card — no
+    exhaustion evidence exists anywhere on it — and a fabricated History line is the RUFU-1050 defect.
+    */
+    const logged = logEntry.mock.calls.map((call) => String(call[1])).join("\n");
+    expect(logged).toContain("planning session ended before the plan completed in todo");
+    expect(logged).not.toMatch(/exhausted/i);
+  });
+
+  it('refuses the same status-null card when only a `kind: "node"` ledger row carries the marker', async () => {
+    /*
+    The filter control for the case above. A graph-node failure can leave a `node` row with the same nodeId,
+    state and lastError; it is not evidence that a planning session died. Had the read asked for no `kinds`
+    filter, or the predicate dropped `kind === "task"`, this card would be re-armed off a ledger row
+    belonging to a different failure — so this case must stay a 400.
+    */
+    const task = mkTask({ status: null, error: null });
+    const promptPath = await specSeed(task.id);
+    const { app, updateTask } = buildApp({
+      task,
+      rootDir: rootDir!,
+      workItems: [{ ...DEAD_PLAN_ROW, kind: "node" }],
+    });
+
+    const res = await retry(app);
+
+    expect(res.status).toBe(400);
+    expect(updateTask).not.toHaveBeenCalled();
+    expect(existsSync(promptPath)).toBe(true);
+  });
+
+  it("refuses it while a planner still holds the row's lease — the retry must not race a live session", async () => {
+    /*
+    The durable half of the liveness proof, on the surface where racing it does the most damage. A `failed`
+    row still naming a lease owner is owned: re-arming under it starts a second planner on one card
+    (RUFU-299 / RUFU-470). The in-process liveness registry is deliberately consulted nowhere in this
+    classifier, because `fn task retry` runs in a different process from the daemon and would then answer
+    differently from this route on the same card.
+    */
+    const task = mkTask({ status: null, error: null });
+    const promptPath = await specSeed(task.id);
+    const { app, updateTask } = buildApp({
+      task,
+      rootDir: rootDir!,
+      workItems: [{ ...DEAD_PLAN_ROW, leaseOwner: "triage:planner-run-7" }],
+    });
+
+    const res = await retry(app);
+
+    expect(res.status).toBe(400);
+    expect(updateTask).not.toHaveBeenCalled();
     expect(existsSync(promptPath)).toBe(true);
   });
 });

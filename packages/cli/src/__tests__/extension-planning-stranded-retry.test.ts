@@ -8,10 +8,11 @@
  * `queued` and SANE-524 `needs-replan` in their planning lane, each carrying the spec run's terminal
  * error, and both were answered "is not in a retryable state (status: ...)".
  */
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { PLANNING_SESSION_ENDED_BEFORE_COMPLETION_ERROR_MARKER } from "@fusion/core";
 import { pgDescribe } from "../../../core/src/__test-utils__/pg-test-harness.js";
 import { createPgExtensionHarness, createMockApi, registerExtension, requireTool, type ToolExecuteContext } from "./pg-extension-harness.js";
 
@@ -230,5 +231,140 @@ pgTest("fn_task_retry — planning-stranded re-arm", () => {
     const updated = await store.getTask(task.id);
     expect(updated?.status).toBe("queued");
     expect(updated?.error).toBe("maxConcurrent capacity exhausted: used=12/12");
+  });
+
+  /*
+  FNXC:DeadPlanContinuationRetry 2026-12-03-14:01 (RUFU-1255, agent-reachable surface of four):
+  The 41-card population: the planning lane, `status` NULL, `error` NULL, no planning-failure record and no
+  disposition — plus a `kind: "task"` continuation on the `plan` node sitting `failed`, lease cleared, with
+  `last_error = 'planning-session-ended-before-completion'`. That residue is written by triage's own planning
+  `finally` (`packages/engine/src/triage.ts`) the moment the planner session dies, so the DURABLE record
+  already says nobody is running this attempt while every Retry verb answered "is not in a retryable state".
+
+  The seed below authors the residue through the SAME store seam triage uses — `upsertWorkflowWorkItem` then
+  `transitionWorkflowWorkItem` with its lease compare-and-set — rather than a hand-built object, because a
+  predicate written against an imagined row shape is exactly the fixture that passes while production keeps
+  refusing: this also proves the reader's column mapping against a real `workflow_work_items` row.
+  */
+  async function seedDeadPlanCard(over: { state?: "failed" | "running"; leaseOwner?: string | null; kind?: "task" | "node" } = {}) {
+    const store = h.store();
+    const task = await seedStranded({ status: "queued", error: SPEC_TIMEOUT_ERROR });
+    // Reshape to the reported row: no status, no error, no planning bookkeeping, no disposition.
+    await store.updateTask(task.id, {
+      status: null,
+      error: null,
+      recoveryRetryCount: null,
+      nextRecoveryAt: null,
+      recoveryDisposition: null,
+      planningFailure: null,
+    });
+    const leaseOwner = over.leaseOwner === undefined ? "triage:planner-run-7" : over.leaseOwner;
+    const item = await store.upsertWorkflowWorkItem({
+      runId: `plan-run-${task.id}`,
+      taskId: task.id,
+      nodeId: "plan",
+      kind: over.kind ?? "task",
+      state: "running",
+      leaseOwner,
+      leaseExpiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+    });
+    if (over.state !== "running") {
+      // The `finally` half of triage's planning lane: failed, lease nulled, marker written, one CAS.
+      await store.transitionWorkflowWorkItem(item.id, "failed", {
+        expectedState: "running",
+        expectedLeaseOwner: leaseOwner,
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        lastError: PLANNING_SESSION_ENDED_BEFORE_COMPLETION_ERROR_MARKER,
+      });
+    }
+    return task;
+  }
+
+  it("re-arms the card whose plan continuation died, off the dead row alone", async () => {
+    const store = h.store();
+    const task = await seedDeadPlanCard();
+    /*
+    Both reads are SPYED, not stubbed (RUFU-1232's landed lesson: a duck-typed optional call nobody spies on
+    is an unwired feature that looks wired — a surface that never fetched the feed would still print green).
+    The wrapper calls through, so the verdict is still produced by the real reader over a real row.
+    */
+    const readSpy = vi.spyOn(store, "listWorkflowWorkItemsForTask");
+    const logSpy = vi.spyOn(store, "logEntry");
+
+    const result = await requireTool(api, "fn_task_retry").execute(
+      "retry-dead-plan-continuation",
+      { id: task.id },
+      undefined,
+      undefined,
+      ctx(),
+    );
+
+    expect(result.isError).toBeFalsy();
+    expect(result.details?.planningStrandedRetried).toBe(true);
+    // The feed was fetched with the filter that keeps a `kind: "node"` ledger row out of the proof.
+    expect(readSpy.mock.calls.map((call) => call[1])).toContainEqual({ kinds: ["task"] });
+
+    const updated = await store.getTask(task.id);
+    expect(updated?.status).toBe("needs-replan");
+    expect(updated?.error ?? null).toBeNull();
+    // A re-arm re-queues the planner; it discards nothing and moves nothing.
+    expect(updated?.column).toBe("todo");
+    expect(updated?.steps?.map((step) => step.status)).toEqual(["pending"]);
+    expect(updated?.worktree).toBe("/tmp/fusion-rufu-575-ext-worktree");
+    expect(updated?.branch).toBe(`fusion/${task.id}`);
+    // The specification is the thing this retry exists to keep.
+    expect(await readFile(specPath(task.id), "utf-8")).toBe(SPEC_BODY);
+    /*
+    The History line names what the row proves. "exhausted" is a false sentence on this card — nothing on it
+    exhausted, and no `task.error` sentence ever existed — so reusing the old clause would print a failure
+    the row does not carry (the RUFU-1050 false-History defect).
+    */
+    const logged = logSpy.mock.calls.map((call) => String(call[1])).join("\n");
+    expect(logged).toContain("planning session ended before the plan completed in todo");
+    expect(logged).not.toMatch(/exhausted/i);
+  });
+
+  it("refuses the same card while the plan row still carries its lease — the retry must not race a live planner", async () => {
+    // A `running` row with an owner means the session is under way; the durable lease is the proof, because
+    // this process cannot see the daemon's in-process liveness registry and must not answer differently.
+    const store = h.store();
+    const task = await seedDeadPlanCard({ state: "running" });
+
+    const result = await requireTool(api, "fn_task_retry").execute(
+      "retry-live-plan-continuation-control",
+      { id: task.id },
+      undefined,
+      undefined,
+      ctx(),
+    );
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("not in a retryable state");
+    expect(result.details?.planningStrandedRetried ?? null).toBeNull();
+    const updated = await store.getTask(task.id);
+    expect(updated?.status ?? null).toBeNull();
+    expect(await readFile(specPath(task.id), "utf-8")).toBe(SPEC_BODY);
+  });
+
+  it('refuses it when only a `kind: "node"` ledger row carries the marker', async () => {
+    // The filter control: a graph-node ledger row can carry the same nodeId/state/lastError after a node
+    // failure and is not a planning-session death, so admitting it would re-arm off the wrong evidence.
+    const store = h.store();
+    const task = await seedDeadPlanCard({ kind: "node" });
+
+    const result = await requireTool(api, "fn_task_retry").execute(
+      "retry-node-row-control",
+      { id: task.id },
+      undefined,
+      undefined,
+      ctx(),
+    );
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("not in a retryable state");
+    const updated = await store.getTask(task.id);
+    expect(updated?.status ?? null).toBeNull();
+    expect(await readFile(specPath(task.id), "utf-8")).toBe(SPEC_BODY);
   });
 });

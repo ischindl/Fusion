@@ -14,7 +14,7 @@ The archive call sites exist again — `runTaskArchive`/`runTaskUnarchive` below
 is an operator-facing surface; archiving without the liveness guard would let the CLI remove a worktree that
 still holds a running session, which is exactly what the trio refuses.
 */
-import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError} from "@fusion/core";
+import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, readTaskPlanningContinuations, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError} from "@fusion/core";
 import {isFailedNoVerdictPreMergeReviewResult, admitTaskToWip, isFirstPlanningToWipAdmission, isInReviewMissingWorktreeSessionStartFailure, planTaskWorktreePath, runAiMerge, landWorkspaceTask, withWorkspaceMergeDispatchLease, clearOwnedMergeStamp, reconcileUnownedStaleMergeStamp, SelfHealingManager, resolveIntegrationBranch, resolveProjectNamespace, readLandedRefVanishedVerdict, type LandedRefVanishedOutcome, type LandedRefVerdictRead, type PreMergeGateApprovalDetail, installBaselineArchiveWorktreeDisposer} from "@fusion/engine";
 /*
 FNXC:SpecLockGuard 2026-11-19-10:15 (RUFU-535): `fn task lock-census` reads through the SAME three core
@@ -3333,8 +3333,21 @@ export async function runTaskRetry(id: string, projectName?: string) {
     lane, same sentence) got the identical refusal. Core answers the shape identically here, on the
     extension tool, on the chat tool and on the board, so no surface can call the same card
     un-retryable; the refusal below still names the real status for everything the class refuses.
+
+    FNXC:DeadPlanContinuationRetry 2026-12-03-12:18 (RUFU-1255, the feed this line now passes):
+    The third evidence family lives on `workflow_work_items`, not on the task row, so the classifier can
+    only see it if this surface reads the card's own task continuations and hands them over. RUFU-1253 sat
+    in `todo` with its `plan` row `state='failed'` / `last_error='planning-session-ended-before-completion'`
+    and a status-NULL task row, and the sentence below - "is not in a retryable state (status: none)" - was
+    the whole answer an operator got (41 cards in that project, 129 board-wide). The read is the shared
+    core reader, not a local query, because a read copied per surface drifts exactly the way the
+    retryability union this file refuses to re-derive does.
     */
-    const planningStrandedRetry = classifyPlanningStrandedRetry({ task, ir: retryIr });
+    const planningStrandedRetry = classifyPlanningStrandedRetry({
+      task,
+      ir: retryIr,
+      planContinuations: await readTaskPlanningContinuations(context.store, id),
+    });
     const planningStrandedAdmitted = planningStrandedRetry.kind === "planning-stranded";
     /*
     FNXC:NoVerdictReviewRecovery 2026-11-23-01:57 (RUFU-769, the lane binding):

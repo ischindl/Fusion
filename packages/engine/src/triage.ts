@@ -6160,12 +6160,20 @@ export class TriageProcessor {
       if (dropPreHeldExecutorSlot(task.id)) this.options.semaphore?.release();
       if (planningWorkItemLeaseRenewal) clearInterval(planningWorkItemLeaseRenewal);
       if (planningWorkItemId && planningWorkItemLeaseOwner) {
+        /*
+        FNXC:DeadPlanContinuationRetry 2026-12-03-14:01 (RUFU-1255):
+        The literal moves to core's exported constant. `classifyPlanningStrandedRetry` matches this value by
+        EQUALITY, so a producer-side spelling that drifts one character silently un-makes the admission for
+        all four Retry surfaces while every test that only reads this file stays green — the standing rule
+        that a matcher consumes the SAME exported literal its producer writes. Behavior is unchanged: an
+        ended planning session still writes `planning-session-ended-before-completion`.
+        */
         await this.store.transitionWorkflowWorkItem(planningWorkItemId, planningSessionCompleted ? "succeeded" : "failed", {
           expectedState: "running",
           expectedLeaseOwner: planningWorkItemLeaseOwner,
           leaseOwner: null,
           leaseExpiresAt: null,
-          lastError: planningSessionCompleted ? null : "planning-session-ended-before-completion",
+          lastError: planningSessionCompleted ? null : fusionCore.PLANNING_SESSION_ENDED_BEFORE_COMPLETION_ERROR_MARKER,
         }).catch(() => undefined);
       }
       if (workflowCapacityAttemptId) {

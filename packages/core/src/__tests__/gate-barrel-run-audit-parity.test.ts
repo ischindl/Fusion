@@ -63,7 +63,37 @@ const BARREL_PARITY_FAMILIES: BarrelParityFamily[] = [
     matches: (specifier) => specifier === "./task-store/work-item-claim-liveness.js",
     witnesses: ["isWorkItemClaimProvenNonLive", "workItemClaimOccupancyKeepSql"],
   },
+  /*
+  FNXC:DeadPlanContinuationRetry 2026-12-03-13:30 (RUFU-1255):
+  `packages/engine/src/agent-tools.ts` is the chat-tool Retry surface, sits in the curated `engine-core`
+  gate closure, and reaches `readTaskPlanningContinuations` / `classifyPlanningStrandedRetry` by name
+  through `fusionCore`. That is exactly the admission rule this registry states, so the family joins here on
+  the same grounds as RUFU-1222's claim-liveness pair: a one-sided barrel addition would bind the reader to
+  `undefined` inside the gate project while `tsc`, lint, build and every scoped suite stayed green.
+  */
+  {
+    label: "planning-stranded-retry",
+    matches: (specifier) => specifier === "./tasks/planning-stranded-retry.js",
+    witnesses: ["classifyPlanningStrandedRetry", "readTaskPlanningContinuations"],
+  },
 ];
+
+/**
+ * Strip comments from one brace-list's text before reading names out of it.
+ *
+ * FNXC:BarrelParityScan 2026-12-03-16:15 (RUFU-1255, measured on this file's own output):
+ * An `export { … }` brace list legitimately carries FNXC comments between specifiers — RUFU-1315 documented
+ * `occupiesTaskContinuationSlot` that way in `index.ts`. The scanner read the brace text verbatim, so the
+ * comment prose glued itself onto the next identifier and became a FAKE exported name: the guard then reported
+ * `src/index.ts exports "// FNXC:TaskContinuationSlotScope … live continuation.\n  occupiesTaskContinuationSlot"`
+ * as a missing mirror. A name-by-name guard whose own output invents names cannot be trusted to name a real gap,
+ * and the only way to satisfy the fake was to copy the comment byte-for-byte into the other barrel — a comment
+ * returned to shipped source to appease a test. Comments are not names: strip them first, then split.
+ * Safe here because a brace list holds only identifiers, `type`, `as`, and commas; no strings to confuse.
+ */
+function stripBarrelComments(braceText: string): string {
+  return braceText.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+}
 
 /** Exported symbol names per module specifier of one family, read from a barrel's own export declarations. */
 function familyExports(barrel: { url: URL; name: string }, family: BarrelParityFamily): Map<string, Set<string>> {
@@ -72,7 +102,7 @@ function familyExports(barrel: { url: URL; name: string }, family: BarrelParityF
   for (const match of text.matchAll(EXPORT_FROM)) {
     const specifier = match[2] ?? "";
     if (!family.matches(specifier)) continue;
-    const names = (match[1] ?? "")
+    const names = stripBarrelComments(match[1] ?? "")
       .split(",")
       .map((entry) => entry.trim().replace(/^type\s+/, "").split(/\s+as\s+/)[0]?.trim() ?? "")
       .filter((name) => name.length > 0);

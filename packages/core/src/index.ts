@@ -2106,8 +2106,11 @@ export {
   PLANNING_EXHAUSTION_ERROR_MARKERS,
   PLANNING_SPEC_TIMEOUT_ERROR_MARKERS,
   PLANNING_AUTHORING_EXHAUSTION_ERROR_MARKERS,
+  PLANNING_SESSION_ENDED_BEFORE_COMPLETION_ERROR_MARKER,
   taskCarriesPlanningExhaustionEvidence,
   taskCarriesPlanningSpecTimeoutEvidence,
+  hasDeadPlanningContinuation,
+  readTaskPlanningContinuations,
   classifyPlanningStrandedRetry,
   buildPlanningStrandedRetryPatch,
   describePlanningStrandedRetryAdmission,
@@ -2118,6 +2121,8 @@ export type {
   PlanningStrandedRetryRefusal,
   PlanningStrandedRetryTask,
   PlanningStrandedRetryAdmission,
+  PlanningStrandedRetryContinuation,
+  PlanningContinuationReadStore,
   PlanningExhaustionEvidenceTask,
 } from "./tasks/planning-stranded-retry.js";
 export {

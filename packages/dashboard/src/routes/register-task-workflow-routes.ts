@@ -83,6 +83,7 @@ import {
   buildStrandedGateRetryPatch,
   buildPlanningStrandedRetryPatch,
   describePlanningStrandedRetryAdmission,
+  readTaskPlanningContinuations,
   classifyPlanningStrandedRetry,
   classifyStrandedGateRetry,
   reconcileDeterministicDuplicate,
@@ -4420,8 +4421,20 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       what Retry means for one card. It is consulted HERE, before the stage-restart call below, not only
       at the retryability gate: skipping a gate while still entering `restartTaskStage` would leave the
       destructive delete in place and merely rename the refusal that follows it.
+
+      FNXC:DeadPlanContinuationRetry 2026-12-03-12:18 (RUFU-1255, the feed this line now passes):
+      The third evidence family lives on `workflow_work_items`, so this call reads the card's own task
+      continuations through the shared core reader. On this surface the refusal was not even a refusal - a
+      status-NULL card reached the stage-restart planner's lane, whose answer for a planning-column card is
+      to stamp `needs-replan`, empty `steps` and DELETE `PROMPT.md`. A card whose planning session ended
+      before completion is exactly the card that must never have its specification destroyed to arrange a
+      re-plan of the spec a dead session failed to produce.
       */
-      const planningStrandedRetry = classifyPlanningStrandedRetry({ task, ir: workflowIr });
+      const planningStrandedRetry = classifyPlanningStrandedRetry({
+        task,
+        ir: workflowIr,
+        planContinuations: await readTaskPlanningContinuations(scopedStore, task.id),
+      });
       const planningStrandedAdmitted = planningStrandedRetry.kind === "planning-stranded";
       const retrySpecification = retrySpecificationStatus && workflowPlansInColumn(workflowIr, task.column);
       /*

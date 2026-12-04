@@ -7,12 +7,17 @@ import { BUILTIN_CODING_WORKFLOW_IR } from "../workflows/builtin-coding-workflow
 import {
   PLANNING_AUTHORING_EXHAUSTION_ERROR_MARKERS,
   PLANNING_EXHAUSTION_ERROR_MARKERS,
+  PLANNING_SESSION_ENDED_BEFORE_COMPLETION_ERROR_MARKER,
   PLANNING_SPEC_TIMEOUT_ERROR_MARKERS,
   buildPlanningStrandedRetryPatch,
   classifyPlanningStrandedRetry,
   describePlanningStrandedRetryAdmission,
+  hasDeadPlanningContinuation,
+  readTaskPlanningContinuations,
   taskCarriesPlanningExhaustionEvidence,
   taskCarriesPlanningSpecTimeoutEvidence,
+  type PlanningContinuationReadStore,
+  type PlanningStrandedRetryContinuation,
 } from "../tasks/planning-stranded-retry.js";
 
 /*
@@ -433,3 +438,329 @@ describe("classifyPlanningStrandedRetry — the unclaimed-graph-work admission (
     expect(reset.sourceMetadataPatch?.[UNCLAIMED_GRAPH_WORK_EPISODE_METADATA_KEY]).toBeNull();
   });
 });
+
+/*
+FNXC:DeadPlanContinuationRetry 2026-12-03-12:18 (RUFU-1255, measured on RUFU-1253):
+RUFU-1253 sat in `todo` since 14:25:33 with its `plan` continuation row `state='failed'` and
+`last_error='planning-session-ended-before-completion'` while its task row read `status: NULL`,
+`error: NULL`. `fn task retry RUFU-1253` answered "is not in a retryable state (status: none)" and no
+sweep had a claimant; 41 cards in that project (129 board-wide, oldest 2026-09-29) were in the shape.
+
+The weight of these cases sits where RUFU-1050 put it: on the REFUSALS. A dead row is a fact about a
+continuation, but `status: null` in a planning lane is ALSO what a healthy freshly-triaged card looks
+like, so the leg admits only the CONJUNCTION of the two, and every clause of the row proof (`kind`,
+planning-node id, `state`, both lease columns, the exact `lastError`) has its own case below.
+*/
+describe("classifyPlanningStrandedRetry — the dead-plan-continuation admission (RUFU-1255)", () => {
+  /** The verbatim residue triage's planning `finally` writes on the continuation row. */
+  const DEAD_ERROR = PLANNING_SESSION_ENDED_BEFORE_COMPLETION_ERROR_MARKER;
+
+  /** The reported card: planning lane, status NULL, error NULL, empty steps, no episode. */
+  function deadPlanTask(row: Record<string, unknown> = {}): Task {
+    return {
+      id: "RUFU-1253",
+      column: "todo",
+      status: null,
+      error: null,
+      steps: [],
+      ...row,
+    } as unknown as Task;
+  }
+
+  function deadRow(overrides: Partial<PlanningStrandedRetryContinuation> = {}): PlanningStrandedRetryContinuation {
+    return {
+      kind: "task",
+      nodeId: "plan",
+      state: "failed",
+      leaseOwner: null,
+      leaseExpiresAt: null,
+      lastError: DEAD_ERROR,
+      ...overrides,
+    };
+  }
+
+  function classifyWithFeed(task: Task, rows: PlanningStrandedRetryContinuation[] | undefined) {
+    return classifyPlanningStrandedRetry({ task, ir: CODING_IR, planContinuations: rows });
+  }
+
+  it("admits the reported card on the dead row alone and names the new evidence", () => {
+    // AC1's classification half: this verdict is what turns every surface's "not in a retryable state"
+    // into the re-arm. `steps: []` is the reported state, so it must not cost admission — 55 of the 129
+    // cards carry no step results at all and no clause may invent one.
+    expect(classifyWithFeed(deadPlanTask(), [deadRow()]))
+      .toEqual({ kind: "planning-stranded", via: "dead-plan-continuation" });
+  });
+
+  it("admits whatever the planning node is named, from the SHARED planning-node set, not a prefix", () => {
+    for (const nodeId of ["plan", "planning", "plan-review", "plan-replan", "plan-review-step"]) {
+      expect(classifyWithFeed(deadPlanTask(), [deadRow({ nodeId })]), nodeId)
+        .toEqual({ kind: "planning-stranded", via: "dead-plan-continuation" });
+    }
+    // A node id that merely starts with "plan" is NOT planning (greptile #2621's destructive prefix).
+    expect(classifyWithFeed(deadPlanTask(), [deadRow({ nodeId: "plan-execute" })]))
+      .toEqual({ kind: "not-planning-stranded", reason: "no-dead-plan-continuation-evidence" });
+  });
+
+  it("refuses every clause of the liveness proof that is not the durable dead triple", () => {
+    /* Fail-closed against a genuinely live session (RUFU-299 / RUFU-470): the row's own lease columns are
+       the proof, because `fn task retry` is another process and cannot read the liveness registry. */
+    const refused: Array<[string, PlanningStrandedRetryContinuation]> = [
+      ["leaseOwner set", deadRow({ leaseOwner: "planner:run-1" })],
+      ["leaseExpiresAt set", deadRow({ leaseExpiresAt: "2026-12-03T13:00:00.000Z" })],
+      ["state running", deadRow({ state: "running" })],
+      ["state succeeded", deadRow({ state: "succeeded" })],
+      ["kind node", deadRow({ kind: "node" })],
+      ["lastError null", deadRow({ lastError: null })],
+      ["lastError another sentence", deadRow({ lastError: "stuck-agent-session-killed" })],
+      ["lastError a substring only", deadRow({ lastError: `earlier, ${DEAD_ERROR} once appeared` })],
+      ["nodeId outside planning", deadRow({ nodeId: "code-review" })],
+    ];
+    for (const [label, row] of refused) {
+      expect(classifyWithFeed(deadPlanTask(), [row]), label)
+        .toEqual({ kind: "not-planning-stranded", reason: "no-dead-plan-continuation-evidence" });
+      expect(hasDeadPlanningContinuation([row]), label).toBe(false);
+    }
+    expect(hasDeadPlanningContinuation([deadRow()])).toBe(true);
+    expect(hasDeadPlanningContinuation([])).toBe(false);
+    expect(hasDeadPlanningContinuation(undefined)).toBe(false);
+  });
+
+  it("refuses the dead row beside any status that names a lane — the capacity-wait P0 guard", () => {
+    /* Admitting NULL inside `statusIsStrandedPlanningStatus` is the forbidden solution: it would make
+       every unplanned card retryable. The conjunction lives in the classifier, so the same dead row
+       beside a scheduler or planner status must keep a refusal that is NOT an admission. */
+    for (const status of ["planning", "in-progress", "done", "awaiting-approval"]) {
+      expect(classifyWithFeed(deadPlanTask({ status }), [deadRow()]), status)
+        .toEqual({ kind: "not-planning-stranded", reason: "status-owned-by-another-lane" });
+    }
+    /* `queued` and `needs-replan` are the STRANDED statuses, so they pass the status leg and the evidence
+       leg answers. With a feed measured the refusal names the family that was measured — it must not
+       borrow `no-planning-exhaustion-evidence`, or the new class would hide inside the old literal — and
+       a `queued` capacity-waiting card with no row evidence at all keeps its unrenamed literal. */
+    for (const status of ["queued", "needs-replan"]) {
+      expect(classifyWithFeed(deadPlanTask({ status }), [deadRow()]), status)
+        .toEqual({ kind: "not-planning-stranded", reason: "no-dead-plan-continuation-evidence" });
+    }
+    expect(classifyWithFeed(deadPlanTask({ status: "queued" }), []))
+      .toEqual({ kind: "not-planning-stranded", reason: "no-dead-plan-continuation-evidence" });
+    expect(classifyPlanningStrandedRetry({ task: strandedTask({ status: "queued", error: null }), ir: CODING_IR }))
+      .toEqual({ kind: "not-planning-stranded", reason: "no-planning-exhaustion-evidence" });
+  });
+
+  it("still refuses a fresh unplanned card that has no dead row — the board-protection case", () => {
+    // `status: null` + planning lane + NO qualifying row is a healthy card. Retry must not re-plan it.
+    expect(classifyWithFeed(deadPlanTask(), []))
+      .toEqual({ kind: "not-planning-stranded", reason: "no-dead-plan-continuation-evidence" });
+    // An unmeasured feed keeps the pre-RUFU-1255 refusal byte-for-byte.
+    expect(classify(deadPlanTask()))
+      .toEqual({ kind: "not-planning-stranded", reason: "status-owned-by-another-lane" });
+  });
+
+  it("keeps the pause and scheduled-recovery refusals above the new proof", () => {
+    expect(classifyWithFeed(deadPlanTask({ userPaused: true }), [deadRow()]))
+      .toEqual({ kind: "not-planning-stranded", reason: "operator-held" });
+    expect(classifyWithFeed(deadPlanTask({ paused: true }), [deadRow()]))
+      .toEqual({ kind: "not-planning-stranded", reason: "operator-held" });
+    expect(classifyPlanningStrandedRetry({
+      task: deadPlanTask({ nextRecoveryAt: "2026-12-03T12:30:00.000Z" }),
+      ir: CODING_IR,
+      now: Date.parse("2026-12-03T12:00:00.000Z"),
+      planContinuations: [deadRow()],
+    })).toEqual({ kind: "not-planning-stranded", reason: "recovery-scheduled" });
+  });
+
+  it("refuses the dead row outside a planning lane, wherever the row claims to be", () => {
+    for (const column of ["in-progress", "in-review", "done"]) {
+      expect(classifyWithFeed(deadPlanTask({ column }), [deadRow()]), column)
+        .toEqual({ kind: "not-planning-stranded", reason: "not-planning-column" });
+    }
+  });
+
+  it("names a measured negative apart from an unmeasured feed, byte for byte on the old literal", () => {
+    // Three facts, three answers: not measured, measured-and-nothing-qualified, measured-and-qualified.
+    expect(classifyPlanningStrandedRetry({
+      task: strandedTask({ error: null }), ir: CODING_IR,
+    })).toEqual({ kind: "not-planning-stranded", reason: "no-planning-exhaustion-evidence" });
+    expect(classifyPlanningStrandedRetry({
+      task: strandedTask({ error: null }), ir: CODING_IR, planContinuations: null,
+    })).toEqual({ kind: "not-planning-stranded", reason: "no-planning-exhaustion-evidence" });
+    expect(classifyWithFeed(deadPlanTask(), []))
+      .toEqual({ kind: "not-planning-stranded", reason: "no-dead-plan-continuation-evidence" });
+    expect(classifyWithFeed(deadPlanTask(), [deadRow()]).kind).toBe("planning-stranded");
+  });
+
+  it("keeps the older evidence's precedence, so the RUFU-575 and RUFU-1050 pins stay byte-identical", () => {
+    // Exhaustion evidence still answers `via` first even when a dead row rides along.
+    expect(classifyWithFeed(strandedTask(), [deadRow()]))
+      .toEqual({ kind: "planning-stranded", via: "planning-exhaustion-evidence" });
+    // An episode answers second: the RUFU-1050 card whose status is NULL is admitted through ITS door.
+    expect(classifyPlanningStrandedRetry({
+      task: unclaimedTaskWithEpisode(), ir: CODING_IR, planContinuations: [deadRow()],
+    })).toEqual({ kind: "planning-stranded", via: "unclaimed-graph-work-episode" });
+  });
+
+  it("re-arms the new class with the SAME six-key patch and no destructive key", () => {
+    const patch = buildPlanningStrandedRetryPatch({ column: "todo", status: null });
+    expect(Object.keys(patch).sort()).toEqual([
+      "error", "nextRecoveryAt", "planningFailure", "recoveryDisposition", "recoveryRetryCount", "status",
+    ]);
+    expect(patch.status).toBe("needs-replan");
+  });
+
+  it("narrates the new class as an ended session and never as an exhaustion", () => {
+    const clause = describePlanningStrandedRetryAdmission("dead-plan-continuation", "todo");
+    expect(clause).toBe("planning session ended before the plan completed in todo");
+    expect(clause.toLowerCase()).not.toContain("exhausted");
+    // The older two sentences are unchanged, byte for byte.
+    expect(describePlanningStrandedRetryAdmission("planning-exhaustion-evidence", "todo"))
+      .toBe("planning run exhausted in todo");
+    expect(describePlanningStrandedRetryAdmission("unclaimed-graph-work-episode", "todo"))
+      .toBe("graph work waiting on planning in todo was claimed by no consumer");
+  });
+
+  it("cannot be steered by spec content — the new input sees rows, never the spec body", () => {
+    /* Extends the module's load-bearing pin to the RUFU-1255 input: the verdict over the dead-row feed
+       must be identical for a real plan, no file at all, and a seed-only body. */
+    const verdicts = [REAL_PLAN_BODY, undefined, SEED_ONLY_BODY].map((body) => JSON.stringify(
+      classifyWithFeed(deadPlanTask({ promptContent: body }), [deadRow()]),
+    ));
+    expect(new Set(verdicts).size).toBe(1);
+    expect(JSON.parse(verdicts[0])).toEqual({ kind: "planning-stranded", via: "dead-plan-continuation" });
+
+    const refused = [REAL_PLAN_BODY, undefined, SEED_ONLY_BODY].map((body) => JSON.stringify(
+      classifyWithFeed(deadPlanTask({ promptContent: body }), []),
+    ));
+    expect(new Set(refused).size).toBe(1);
+    expect(JSON.parse(refused[0])).toEqual({
+      kind: "not-planning-stranded",
+      reason: "no-dead-plan-continuation-evidence",
+    });
+  });
+
+  it("keeps the work-item marker OUT of the task.error marker families the wedge reads", () => {
+    /* The two-table confusion this card removes: `last_error` lives on workflow_work_items, `error` on
+       tasks. Registering the work-item sentence in the task.error families would (a) never match anything
+       and (b) silently widen the wedge's visibility predicate, alerting on a card whose Retry now works. */
+    expect(PLANNING_EXHAUSTION_ERROR_MARKERS).not.toContain(DEAD_ERROR);
+    expect(PLANNING_SPEC_TIMEOUT_ERROR_MARKERS).not.toContain(DEAD_ERROR);
+    expect(PLANNING_AUTHORING_EXHAUSTION_ERROR_MARKERS).not.toContain(DEAD_ERROR);
+    expect(taskCarriesPlanningExhaustionEvidence({ error: DEAD_ERROR, recoveryDisposition: null })).toBe(false);
+    expect(taskCarriesPlanningSpecTimeoutEvidence({ error: DEAD_ERROR, recoveryDisposition: null })).toBe(false);
+    // And a task.error carrying the sentence with no row proof must not admit on its own.
+    expect(classifyWithFeed(deadPlanTask({ error: DEAD_ERROR }), []))
+      .toEqual({ kind: "not-planning-stranded", reason: "no-dead-plan-continuation-evidence" });
+  });
+});
+
+/*
+FNXC:DeadPlanContinuationRetry 2026-12-03-12:18 (RUFU-1255):
+The READ that feeds the proof is duck-typed, and RUFU-1232's landed lesson is that a duck-typed read
+nobody spies on is an unwired feature that LOOKS wired: a feed that is never actually fetched leaves every
+surface test green while `fn task retry` keeps refusing the card. So the first case below asserts the CALL
+happened with the filter the proof needs, not merely a return shape.
+
+The rest of the block protects the one distinction the classifier cannot recover downstream: `undefined`
+("the feed was not measured") versus `[]` ("the feed was measured and nothing qualified"). A reader that
+turned its own failure into `[]` would make a store under repair report a measured negative, and the refusal
+would name a proof family nobody actually consulted.
+*/
+describe("readTaskPlanningContinuations — the feed the dead-plan proof is measured from", () => {
+  /** The verbatim dead residue, in the shape a store row arrives in. */
+  const DEAD_ROW: PlanningStrandedRetryContinuation = {
+    kind: "task",
+    nodeId: "plan",
+    state: "failed",
+    leaseOwner: null,
+    leaseExpiresAt: null,
+    lastError: PLANNING_SESSION_ENDED_BEFORE_COMPLETION_ERROR_MARKER,
+  };
+
+  function storeWith(reader: unknown): PlanningContinuationReadStore {
+    return { listWorkflowWorkItemsForTask: reader } as unknown as PlanningContinuationReadStore;
+  }
+
+  it("reads THIS card's task continuations with the kinds filter the proof requires", async () => {
+    const calls: Array<{ taskId: string; opts?: unknown }> = [];
+    const store = storeWith(async (taskId: string, opts?: unknown) => {
+      calls.push({ taskId, opts });
+      return [DEAD_ROW];
+    });
+
+    const rows = await readTaskPlanningContinuations(store, "RUFU-1253");
+
+    expect(rows).toEqual([DEAD_ROW]);
+    // RUFU-1232's proof: the read really happened, on this card, with this filter.
+    expect(calls).toEqual([{ taskId: "RUFU-1253", opts: { kinds: ["task"] } }]);
+    // The `kind: "task"` filter is part of the proof, not an optimization: a `kind: "node"` ledger row can
+    // carry a matching nodeId/state/lastError after a graph-node failure, and the predicate refuses it.
+    expect(calls[0]?.opts).toEqual({ kinds: ["task"] });
+  });
+
+  it("reports an unreadable feed as NOT MEASURED, never as an empty feed", async () => {
+    // No reader at all — a store fake that never declared the method, and a missing store.
+    expect(await readTaskPlanningContinuations({}, "X-1")).toBeUndefined();
+    expect(await readTaskPlanningContinuations(null, "X-1")).toBeUndefined();
+    expect(await readTaskPlanningContinuations(undefined, "X-1")).toBeUndefined();
+    // A reader that rejects (a store under repair) or throws before any promise exists.
+    expect(await readTaskPlanningContinuations(storeWith(async () => {
+      throw new Error("connection reset by peer");
+    }), "X-1")).toBeUndefined();
+    expect(await readTaskPlanningContinuations(storeWith(() => {
+      throw new Error("not a promise");
+    }), "X-1")).toBeUndefined();
+    // A reader that answers with something that is not a row list.
+    expect(await readTaskPlanningContinuations(storeWith(async () => ({ bad: true })), "X-1")).toBeUndefined();
+  });
+
+  it("passes an empty read through as a measured negative the classifier names apart", async () => {
+    const rows = await readTaskPlanningContinuations(storeWith(async () => []), "X-1");
+    expect(rows).toEqual([]);
+
+    // Downstream consequence the two literals exist for: a measured empty feed is refused by name, while
+    // the unreadable feed above keeps the pre-RUFU-1255 refusal byte-for-byte.
+    const card = { id: "X-1", column: "todo", status: null, error: null, steps: [] } as unknown as Task;
+    expect(classifyPlanningStrandedRetry({ task: card, ir: CODING_IR, planContinuations: rows }))
+      .toEqual({ kind: "not-planning-stranded", reason: "no-dead-plan-continuation-evidence" });
+    expect(classifyPlanningStrandedRetry({ task: card, ir: CODING_IR, planContinuations: undefined }))
+      .toEqual({ kind: "not-planning-stranded", reason: "status-owned-by-another-lane" });
+  });
+
+  it("keeps a real store's full row shape usable by the proof without a cast at the surface", async () => {
+    /* The store returns full `WorkflowWorkItem` rows, not the narrow structural type. Extra columns must
+       not disturb the proof — the classifier reads six fields and ignores the rest, which is what lets a
+       surface pass `listWorkflowWorkItemsForTask`'s own output straight through. */
+    const fullRow = {
+      id: "WI-1", runId: "RUN-1", taskId: "RUFU-1253", nodeId: "plan", kind: "task", state: "failed",
+      attempt: 3, retryAfter: null, deferredSince: null, leaseOwner: null, leaseExpiresAt: null,
+      lastError: PLANNING_SESSION_ENDED_BEFORE_COMPLETION_ERROR_MARKER, blockedReason: null,
+      stableWorkflowRunId: null, continuationSequence: null, waitReason: null, sourceColumn: "todo",
+      targetColumn: null, irHash: null, principalAgentId: null, workflowRole: "triage",
+      authorityKind: "role-pool", nodeInstanceId: null,
+      createdAt: "2026-12-03T14:25:33.000Z", updatedAt: "2026-12-03T14:31:02.000Z",
+    };
+    const rows = await readTaskPlanningContinuations(storeWith(async () => [fullRow]), "RUFU-1253");
+    expect(classifyPlanningStrandedRetry({
+      task: { id: "RUFU-1253", column: "todo", status: null, error: null, steps: [] } as unknown as Task,
+      ir: CODING_IR,
+      planContinuations: rows,
+    })).toEqual({ kind: "planning-stranded", via: "dead-plan-continuation" });
+  });
+});
+
+function unclaimedTaskWithEpisode(): Task {
+  return {
+    id: "RUFU-1050",
+    column: "todo",
+    status: null,
+    error: null,
+    steps: [],
+    sourceMetadata: {
+      unclaimedGraphWork: {
+        code: "due-unclaimed",
+        firstAt: "2026-12-03T12:00:00.000Z",
+        signature: "unclaimed-graph-work|due-unclaimed|WI-1|runnable|plan-review",
+        redriveCount: 1,
+      },
+    },
+  } as unknown as Task;
+}

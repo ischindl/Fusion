@@ -3549,8 +3549,19 @@ export default function kbExtension(pi: ExtensionAPI) {
       anybody: SANE-282 sat `queued` with `Specification failed after 3 transient errors: Request timed
       out.` and this gate answered "is not in a retryable state (status: queued)". The parity contract of
       the stranded-gate note above now extends to this shape - one card, one answer, on all four surfaces.
+
+      FNXC:DeadPlanContinuationRetry 2026-12-03-12:18 (RUFU-1255, the feed this line now passes):
+      The third evidence family lives on `workflow_work_items`, so this call reads the card's own task
+      continuations through the shared core reader. The card that made it necessary (RUFU-1253) had a
+      `plan` row reading `state='failed'` / `last_error='planning-session-ended-before-completion'` while
+      its task row stayed `status NULL` + `error NULL`, and this gate - the only Retry an agent can reach -
+      was one of the four surfaces refusing it.
       */
-      const planningStrandedRetry = fusionCore.classifyPlanningStrandedRetry({ task, ir: retryIr });
+      const planningStrandedRetry = fusionCore.classifyPlanningStrandedRetry({
+        task,
+        ir: retryIr,
+        planContinuations: await fusionCore.readTaskPlanningContinuations(store, params.id),
+      });
       const planningStrandedAdmitted = planningStrandedRetry.kind === "planning-stranded";
 
       // Validate task is in a retryable state

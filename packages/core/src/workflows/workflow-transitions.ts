@@ -305,8 +305,17 @@ KNOWN LIMIT, stated rather than hidden: a fully bespoke planning node — custom
 no seam and no workflowAction — is still not recognised. That is unknowable without guessing, and the
 failure direction is the safe one: the caller falls back to ordinary execution retry, which PRESERVES
 the specification instead of deleting it, and the card stays retryable.
+
+FNXC:DeadPlanContinuationRetry 2026-12-03-12:18 (RUFU-1255):
+The id set is now EXPORTED rather than module-private, because a second consumer outside this file
+needs the SAME exact vocabulary: `hasDeadPlanningContinuation` in
+`tasks/planning-stranded-retry.ts` decides whether a `workflow_work_items` row is a planning node's
+row before it makes a card Retryable, and a second hand-maintained planning-node list there would let
+the two lists drift — the exact shape this file's `startsWith("plan")` note records as a DESTRUCTIVE
+drift. Exporting the set costs no new authority: the marker-first/id-second recognition below is
+unchanged, and this export is the id backstop only.
 */
-const PLANNING_NODE_IDS = new Set(["plan", "planning", "plan-review", "plan-replan", "plan-review-step"]);
+export const PLANNING_NODE_IDS: ReadonlySet<string> = new Set(["plan", "planning", "plan-review", "plan-replan", "plan-review-step"]);
 const PLANNING_SEAMS = new Set(["planning", "plan-review"]);
 /*
 An EXACT set, never a `startsWith("plan")` prefix (greptile #2621). The prefix matched in the

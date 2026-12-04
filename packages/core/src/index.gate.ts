@@ -1638,13 +1638,31 @@ export {
   PLANNING_EXHAUSTION_ERROR_MARKERS,
   PLANNING_SPEC_TIMEOUT_ERROR_MARKERS,
   PLANNING_AUTHORING_EXHAUSTION_ERROR_MARKERS,
+  PLANNING_SESSION_ENDED_BEFORE_COMPLETION_ERROR_MARKER,
   taskCarriesPlanningExhaustionEvidence,
   taskCarriesPlanningSpecTimeoutEvidence,
+  hasDeadPlanningContinuation,
+  readTaskPlanningContinuations,
   classifyPlanningStrandedRetry,
   buildPlanningStrandedRetryPatch,
   describePlanningStrandedRetryAdmission,
 } from "./tasks/planning-stranded-retry.js";
-export type { PlanningStrandedRetryClassification, PlanningStrandedRetryAdmission } from "./tasks/planning-stranded-retry.js";
+/*
+FNXC:DeadPlanContinuationRetry 2026-12-03-12:18 (RUFU-1255): MIRRORED name-for-name with `index.ts`, and the
+family is registered in `__tests__/gate-barrel-run-audit-parity.test.ts` so a future one-sided addition
+fails a test instead of binding `undefined` inside the engine-core gate — the RUFU-453 / RUFU-1222 shape.
+The agent chat tool (`agent-tools.ts`) is gate-lane production code and imports the reader by name.
+*/
+export type {
+  PlanningStrandedRetryClassification,
+  PlanningStrandedRetryAdmission,
+  PlanningStrandedRetryContinuation,
+  PlanningContinuationReadStore,
+  PlanningStrandedRetryPatch,
+  PlanningStrandedRetryRefusal,
+  PlanningStrandedRetryTask,
+  PlanningExhaustionEvidenceTask,
+} from "./tasks/planning-stranded-retry.js";
 export {
   EXTERNAL_BLOCK_STATUS,
   EXTERNAL_BLOCK_PAUSE_REASON,

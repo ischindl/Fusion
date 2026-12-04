@@ -16,6 +16,11 @@ part core cannot see — that every surface still ASKS it, and that none of them
 next to the shared one. A local `task.status === ...` re-derivation typechecks, passes every behavioural
 test written against the surface it lives on, and re-opens the divergence this task exists to close, so the
 negative half is the point of the file.
+
+FNXC:DeadPlanContinuationRetry 2026-12-03-14:01 (RUFU-1255) widened the same claim one layer down: an
+admission leg that reads a second table is shared only if the READ of that table is shared, so the scan now
+also pins that each surface passes `planContinuations` from core's `readTaskPlanningContinuations` and that
+the marker's producer writes core's exported constant rather than a private spelling of the same words.
 */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -54,6 +59,48 @@ describe("RUFU-1050 — all four Retry surfaces ask core about the unclaimed sha
         /status\s*===?\s*null[\s\S]{0,160}(planning|unclaimed)/i,
       );
     }
+  });
+
+  it("each of them feeds the classifier the continuation read taken through core's shared reader", () => {
+    /*
+    FNXC:DeadPlanContinuationRetry 2026-12-03-14:01 (RUFU-1255): the third admission leg reads a card's
+    `kind: "task"` continuation rows, because the death of a planning session is recorded on
+    `workflow_work_items.last_error` and never on the task row. The leg is only shared if the FEED is shared:
+    a surface that omits `planContinuations` still compiles, still passes every behavior test written for the
+    shapes that carry task-row evidence, and answers "not retryable" for exactly the 41 cards this class
+    exists for — the divergence this file exists to prevent, one layer below the status union it already
+    refuses. The reader lives in core for the same reason the classifier does: written four times it drifts.
+    */
+    for (const surface of RETRY_SURFACES) {
+      const source = readFileSync(resolve(REPO_ROOT, surface.file), "utf8");
+      expect(
+        source,
+        `${surface.file} must pass planContinuations from core's readTaskPlanningContinuations`,
+      ).toMatch(/planContinuations:\s*await\s+(?:fusionCore\.)?readTaskPlanningContinuations\s*\(/);
+      // And it must not hand-roll the query: a private continuation read is a second opinion about the row.
+      expect(source, `${surface.file} must not query the continuation table itself`).not.toMatch(
+        /listWorkflowWorkItemsForTask/,
+      );
+    }
+  });
+
+  it("the dead-plan marker is written by its producer through core's exported constant", () => {
+    /*
+    The admission matches `last_error` by EQUALITY, so this is the pair that must not drift: the engine's
+    planning `finally` is the marker's only author, and a bare string on the producer side would let a
+    one-character change silently un-make the admission for all four surfaces while every test that reads
+    only one side of the pair stayed green. Both spellings are pinned here because no board surface can read
+    run-audit and none of these files can see the other's tests.
+    */
+    const coreModule = readFileSync(resolve(REPO_ROOT, "packages/core/src/tasks/planning-stranded-retry.ts"), "utf8");
+    expect(coreModule).toMatch(
+      /export const PLANNING_SESSION_ENDED_BEFORE_COMPLETION_ERROR_MARKER\s*=\s*"planning-session-ended-before-completion"/,
+    );
+    const producer = readFileSync(resolve(REPO_ROOT, "packages/engine/src/triage.ts"), "utf8");
+    expect(producer, "triage must write the shared constant, not a private spelling of the marker").toMatch(
+      /lastError:[^\n]*fusionCore\.PLANNING_SESSION_ENDED_BEFORE_COMPLETION_ERROR_MARKER/,
+    );
+    expect(producer).not.toMatch(/lastError:[^\n]*"planning-session-ended-before-completion"/);
   });
 
   it("the unclaimed register lives in core, where the shared Retry patch can name it", () => {

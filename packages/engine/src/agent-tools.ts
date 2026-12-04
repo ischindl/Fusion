@@ -5447,8 +5447,19 @@ export function createTaskRetryTool(store: TaskStore, options: TaskRetryToolOpti
         The shape SANE-282 was found in (`queued`, or SANE-524's `needs-replan`) never reached a hatch at
         all: the status gate refused both with "is not in a retryable state" while the spec run's terminal
         error sat on the row.
+
+        FNXC:DeadPlanContinuationRetry 2026-12-03-12:18 (RUFU-1255, the feed this line now passes):
+        The third evidence family sits on `workflow_work_items`, so this call passes the card's own task
+        continuations, read through the same core reader the other three surfaces use. This surface is the
+        one a chat-driven agent reaches, and the reported card (RUFU-1253) was refused here exactly as it
+        was refused by the CLI: a dead `plan` row with a status-NULL task row was invisible to a
+        task-row-only classification.
         */
-        const planningStrandedRetry = fusionCore.classifyPlanningStrandedRetry({ task, ir: retryIr });
+        const planningStrandedRetry = fusionCore.classifyPlanningStrandedRetry({
+          task,
+          ir: retryIr,
+          planContinuations: await fusionCore.readTaskPlanningContinuations(store, params.id),
+        });
         if (planningStrandedRetry.kind === "planning-stranded") {
           await store.updateTask(params.id, {
             /*
