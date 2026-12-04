@@ -5,7 +5,8 @@ credential or a workspace row, and one of them is irreversible.
 **Scope of this document:** how a per-project Stash scope and its machine key are created, which two
 values come out of it, where each belongs in Fusion, and what provisioning costs before you can get it
 back. Fusion sends the scope header **only** when the client half (RUFU-1154) has shipped — see § 5.
-**Review level:** operator runbook. Commands are quoted for reading, not for an agent to execute.
+**Review level:** operator runbook. The commands below are quoted for reading; `scripts/stash-provision.sh`
+is their executable form (it refuses to double-provision and never prints the key it mints).
 
 Every field name, route, and refusal below is cited to either the Stash contract document, its
 executable test, or a measurement taken on this host. Nothing is inferred, and the two things that could
@@ -104,10 +105,10 @@ gains membership — `scope-contract-for-integrators.md:81-90`).
 
 ## 5. Where the two values live in Fusion, and what Fusion does with them today
 
-| Value | Destination | State today (measured 2026-12-03) |
+| Value | Destination | State today (measured 2026-12-04) |
 | --- | --- | --- |
-| `api_key` | per-project override `stashApiKey` (`packages/core/src/config/settings-schema.ts:1072`), or the global `stash-api-key` secret (`STASH_SECRET_KEY`, `STASH_SECRET_SCOPE` at `packages/core/src/memory/stash-settings.ts:53-54`) | live. Resolution order is project override → global secret → empty key, and empty **fails closed** (`resolveStashMemorySettings`, `stash-settings.ts:64`). Never commit either value. |
-| `scope_user_id` | a per-project Stash scope setting owned by **RUFU-1154** | **does not exist yet.** `stashScope` and `X-Stash-Scope` appear nowhere in `packages/core/src/config/settings-schema.ts` or `packages/core/src/memory/` (grep, 2026-12-03), so Fusion sends no header. When RUFU-1154 ships, name this row's destination by the key it actually declares and drop this sentence. |
+| `api_key` | per-project override `stashApiKey` (`packages/core/src/config/settings-schema.ts:1093`), or the global `stash-api-key` secret (`STASH_SECRET_KEY`, `STASH_SECRET_SCOPE` at `packages/core/src/memory/stash-settings.ts:59-60`) | live. Resolution order is project override → global secret → empty key, and empty **fails closed** (`resolveStashMemorySettings`, `stash-settings.ts:70`). Never commit either value. |
+| `scope_user_id` | project setting `stashScopeUserId` (default `packages/core/src/config/settings-schema.ts:1132`, contract prose at `packages/core/src/types/settings/settings-scope.ts:2611`), editable in Settings → Memory (`packages/dashboard/app/components/settings/sections/MemorySection.tsx:364`) or `fn settings set stashScopeUserId <uuid> --project <name>` | **shipped** by RUFU-1154 (`29b58ac1d0`, `652035f8b0`). Empty keeps requests byte-identical to the pre-scope shape; a non-empty value makes every Stash request carry `X-Stash-Scope`. |
 
 What that combination does and does not buy you:
 
@@ -119,13 +120,26 @@ What that combination does and does not buy you:
   another project overrides it with a scope key is not isolated from the scope project — the global key
   authenticates as you, with no scope. Mixing the two modes on one account gives you a boundary that
   depends on which setting a project happens to have. Set both sides or neither.
-- **The header half is inert**, so nothing in Fusion can yet re-file old personal memory into a new
-  scope. § 2's cost is permanent for any project provisioned today.
+- **The key destination in the table above is reachable only globally.** `stashApiKey` is deliberately not
+  rendered as a settings field (`packages/dashboard/app/components/settings/sections/__tests__/settings-default-descriptions.test.tsx:805`
+  records that review) and `fn settings set` refuses every stash key (`VALID_SETTINGS`,
+  `packages/cli/src/commands/settings.ts:18` is a curated 15-key list), so `api_key` can today only be written
+  as the global `stash-api-key` secret. Count what that touches before writing it:
+  `SET search_path TO project,public; SELECT project_id FROM config WHERE settings->>'memoryBackendType'='stash'`
+  returned several rows on this host (measured 2026-12-04) — one secret write moves all of them into one
+  workspace. Provisioning a scope *without* replacing the key is still worth doing: `developer/activate` adds
+  its creator as an explicit member in the same transaction (§ 3), so a header-carrying personal key already
+  gets server-side tenancy. What stays unhardened is the shared secret, not the boundary.
+- **The header is no longer inert, and it still migrates nothing.** With `stashScopeUserId` set, Fusion sends
+  the header on every Stash call; nothing in Fusion can re-file old personal memory into the new scope, so
+  § 2's cost is permanent for any project provisioned today. RUFU-1348's dual-read lane hides that cost while
+  it is on — the lane is on unless `stashLegacyPersonalReadLane` is explicitly `false`, and retiring it makes
+  the pre-scope corpus invisible again rather than moving it.
 - **A `read` key is a trap, not a least-privilege win.** Read keys *are* allowed to push events
   (`POST /api/v1/me/sessions/events` and `/events/batch`), so a read key looks like it works — capture
   keeps returning 201 — while it is refused `403` on
   `POST /api/v1/me/session-folders/get-or-create`, the call Fusion uses to file memory under a project
-  (`memory-backend-stash.ts:1344`, called by `write()` at `:1419` and `capture()` at `:1997`). Fusion
+  (`memory-backend-stash.ts:1525`, called by `write()` at `:1589` and `capture()` at `:2265`). Fusion
   swallows that failure into "no project folder", so memory keeps landing **unfiled** with no error on
   the board. The executable form is `test_read_key_may_push_events_but_not_resolve_folders`
   (`test_scope_integrator_contract.py:163-180`). Use `access: "full"` (§ 3 step 2).
@@ -135,9 +149,10 @@ What that combination does and does not buy you:
 
 ## 6. Deliberately not covered
 
-- Sending the header from Fusion, and the setting that would hold the value: RUFU-1154's lane. A planning
-  lane cannot read the Stash checkout and its refusal is not evidence that an executor cannot — this
-  document was written from it.
+- Re-filing pre-scope memory into a scope. No Stash-side migration exists (§ 2) and none is requested;
+  RUFU-1348 only reads both domains, it never moves a row.
+- Sending the header from Fusion: shipped in RUFU-1154 and measured in § 5. A planning lane cannot read the
+  Stash checkout and its refusal is not evidence that an executor cannot — this document was written from one.
 - Any admin-path workspace (`POST /api/v1/admin/workspaces`): it requires a domain, records no
   `created_by`, and derives membership only from a verified email on that domain, so there is no
   human-side remedy when the email is off-domain or unverified
