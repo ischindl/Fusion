@@ -102,6 +102,20 @@ export const WORK_ITEM_CLAIM_PROOF_UNAVAILABLE = "WORK_ITEM_CLAIM_PROOF_UNAVAILA
 export const EXPIRED_CLAIM_SCAN_LIMIT = 200;
 
 /*
+FNXC:ExpiredClaimScanRotation 2026-12-04-03:35 (RUFU-1298):
+The proof budget bounds how many candidates a pass may look at; it never bounded how LONG it may look, so a
+pass that hit a slow candidate kept the maintenance batch for its whole 90 s wall bound. Measured on this
+board: `reconcile-expired-work-item-claims=90355ms*` on RunFusion against `469ms`–`2737ms` on every smaller
+project, with 51 lapsed candidates standing (45 of them carrying no expiry at all) and a per-pass budget of
+10. Nine seconds of git evidence per candidate is the cost; 51 candidates x 9 s is why the step is pinned.
+
+So the sweep gets its own bound, placed where RUFU-1311's measurement proved it must be: strictly INSIDE the
+bound that aborts the step from outside. Equal values make the internal bound dead code. 60 s leaves the rest
+of the 90 s for the batch's own bookkeeping and for the next step's turn.
+*/
+export const EXPIRED_CLAIM_SCAN_WALL_BOUND_MS = 60_000;
+
+/*
 FNXC:WorkItemClaimProofBudget 2026-11-30-23:38 (RUFU-1256):
 The per-pass bound on the EXPENSIVE half of a pass, required by the cadence this sweep just gained. The scan
 is one indexed query; `gatherClaimEvidence` is the only git-spawning site and costs up to four subprocesses
@@ -270,6 +284,16 @@ export interface ReconcileExpiredClaimsDeps {
   inspectLeg?: (path: string) => Promise<LaneLegLocalState>;
   probeUnmerged?: (branchRef: string) => Promise<number | null>;
   now?: () => number;
+  /**
+   * FNXC:ExpiredClaimScanRotation 2026-12-04-03:35 (RUFU-1298): where the PREVIOUS pass stopped, in candidates.
+   * The examined window is taken from this offset (wrapping), so a candidate the budget passed over is not
+   * re-passed forever by a head that keeps returning. Without rotation, `budget=10` over 51 candidates means
+   * the 11th candidate is never examined by any pass while the first 10 stay lapsed — which is what a fixed
+   * `slice(0, budget)` on a `created_at`-ordered scan guarantees.
+   */
+  scanOffset?: number;
+  /** Wall bound for one pass's candidate loop; production reads `EXPIRED_CLAIM_SCAN_WALL_BOUND_MS`. */
+  scanWallBoundMs?: number;
   log?: { info?: (line: string) => void; warn?: (line: string) => void };
 }
 
@@ -285,6 +309,10 @@ export interface ExpiredClaimSweepResult {
    */
   deferred: number;
   outcomes: ClaimResolutionOutcome[];
+  /** Candidate offset the next pass should start from (rotates only by what THIS pass examined). */
+  nextScanOffset?: number;
+  /** True when the pass stopped on its own wall bound rather than on an empty window. */
+  stoppedAtScanBound?: boolean;
 }
 
 /** The per-UTC-window notice bucket, imported rather than copied so the row and the notice share one clock. */
@@ -375,8 +403,17 @@ export async function reconcileExpiredWorkItemClaims(
   bound the whole per-candidate pass, not just its git half. `candidates` stays the true scanned count so the
   log line names the backlog the pass chose not to look at.
   */
-  const examined = claims.slice(0, EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS);
-  const deferred = Math.max(0, claims.length - examined.length);
+  /*
+  FNXC:ExpiredClaimScanRotation 2026-12-04-03:35 (RUFU-1298): rotate the examined window by the cursor the
+  previous pass left, so the budget moves THROUGH the backlog instead of re-reading its head. Wrapping keeps
+  the window the same size; the offset advances by candidates actually examined, never by the window size, so
+  a pass that stops early resumes where it truly stopped.
+  */
+  const rotation = claims.length > 0 ? Math.max(0, deps.scanOffset ?? 0) % claims.length : 0;
+  const window = [...claims.slice(rotation), ...claims.slice(0, rotation)]
+    .slice(0, EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS);
+  let processed = 0;
+  let stoppedAtScanBound = false;
 
   /*
   FNXC:WorkItemClaimProofBudget 2026-12-03-01:01 (RUFU-691):
@@ -391,7 +428,19 @@ export async function reconcileExpiredWorkItemClaims(
   const probe = deps.probeUnmerged ?? createUnmergedCommitProbe(deps.rootDir, deps.baseBranch ?? "main");
   const inspectLeg = deps.inspectLeg ?? inspectLaneLegLocal;
 
-  for (const claim of examined) {
+  const scanStartedAtMs = nowMs;
+  const scanBoundMs = deps.scanWallBoundMs ?? EXPIRED_CLAIM_SCAN_WALL_BOUND_MS;
+  for (const claim of window) {
+    /*
+    Checked before the expensive half of a candidate, never after it: stopping mid-evidence would pay the git
+    probe and write nothing. The budget already counted this candidate as deferred, so stopping here drops no
+    work — the next pass meets it at the head of the rotated window.
+    */
+    if (processed > 0 && (deps.now?.() ?? Date.now()) - scanStartedAtMs >= scanBoundMs) {
+      stoppedAtScanBound = true;
+      break;
+    }
+    processed += 1;
     const task = await deps.store.getTask(claim.taskId).catch(() => null);
     /*
     FNXC:WorkItemClaimProofBudget 2026-12-03-01:01 (RUFU-691):
@@ -583,14 +632,26 @@ export async function reconcileExpiredWorkItemClaims(
   const resolved = outcomes.filter((o) => o === "retired-clean" || o === "retired-requeued" || o === "retired-tombstone").length;
   const parked = outcomes.filter((o) => o === "parked").length;
   const tombstoned = outcomes.filter((o) => o === "retired-tombstone").length;
+  // Candidates the window never reached — budget, or the pass stopping on its own scan bound.
+  const deferred = Math.max(0, claims.length - processed);
   if (resolved > 0 || parked > 0) {
     deps.log?.info?.(
       `${EXPIRED_CLAIM_SWEEP_NAME}: ${claims.length} candidate(s), ${resolved} retired with proof`
       + ` (${tombstoned} of them for an absent card), ${parked} parked for an operator, `
-      + `${deferred} deferred past the per-pass proof budget`,
+      + `${deferred} deferred past the per-pass proof budget`
+      + (stoppedAtScanBound ? ` (the pass stopped on its own ${scanBoundMs}ms scan bound, not on the budget)` : "")
+      + `, scan-offset=${rotation}->${claims.length > 0 ? (rotation + processed) % claims.length : 0}`,
     );
   }
-  return { candidates: claims.length, resolved, parked, deferred, outcomes };
+  return {
+    candidates: claims.length,
+    resolved,
+    parked,
+    deferred,
+    outcomes,
+    nextScanOffset: claims.length > 0 ? (rotation + processed) % claims.length : 0,
+    ...(stoppedAtScanBound ? { stoppedAtScanBound: true } : {}),
+  };
 }
 
 /*

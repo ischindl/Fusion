@@ -13352,10 +13352,17 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     try {
       const settings = await this.store.getSettings();
       const base = await resolveIntegrationBranch(this.options.rootDir, settings).catch(() => "main");
-      return await reconcileExpiredWorkItemClaims({
+      const swept = await reconcileExpiredWorkItemClaims({
         store: this.store,
         rootDir: this.options.rootDir,
         baseBranch: base,
+        /*
+        FNXC:ExpiredClaimScanRotation 2026-12-04-03:35 (RUFU-1298): the cursor is held HERE, not in the sweep,
+        because the sweep is a pure function over injected deps and the rotation position is per-process state
+        like every other sweep cursor in this file. A restart starts at the head again, which is honest: the
+        process that lost the cursor also lost everything it had already examined.
+        */
+        scanOffset: this.expiredClaimScanCursor,
         messageStore: this.options.messageStore,
         log: { warn: (line) => log.warn(line) },
         isTaskExecutionLive: (taskId) => activeSessionRegistry
@@ -13364,6 +13371,8 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           || executingTaskLock.has(taskId)
           || this.options.isTaskActive?.(taskId) === true,
       });
+      this.expiredClaimScanCursor = swept.nextScanOffset ?? 0;
+      return swept;
     } catch (error) {
       log.warn(`reconcile-expired-work-item-claims failed: ${error instanceof Error ? error.message : String(error)}`);
       return none;
@@ -15660,6 +15669,13 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
    * lost everything it had already examined.
    */
   private strandedHoldScanCursor = 0;
+  /**
+   * FNXC:ExpiredClaimScanRotation 2026-12-04-03:35 (RUFU-1298): candidate offset the next
+   * `reconcile-expired-work-item-claims` pass starts from. Measured on this board: 51 lapsed candidates
+   * (45 with no expiry at all) against a per-pass proof budget of 10, examined as a fixed head window — the
+   * 11th candidate was never examined by any pass while the first ten stayed lapsed.
+   */
+  private expiredClaimScanCursor = 0;
 
   async reconcileStrandedHoldContinuations(): Promise<number> {
     // Declared outside the `try` so the pass-level `catch` can report how far the sweep got: a `let` inside

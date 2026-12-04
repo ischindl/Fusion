@@ -165,6 +165,10 @@ interface SweepArgs {
   globalPause?: boolean;
   /** Clock override for the windowed-re-assert cases; defaults to the file's fixed `NOW`. */
   nowMs?: number;
+  /** Rotation cursor from the previous pass's `nextScanOffset`; omit for the head. */
+  scanOffset?: number;
+  /** Internal scan bound; 0 makes the pass stop after its first candidate deterministically. */
+  scanWallBoundMs?: number;
   /** Signature memo for the `already-parked` window; pass the SAME Map across passes to test the window. */
   memo?: Map<string, number>;
 }
@@ -180,6 +184,8 @@ async function runSweep(args: SweepArgs): Promise<ExpiredClaimSweepResult> {
     messageStore: f.messageStore as never,
     isTaskExecutionLive: () => args.live === true,
     now: () => args.nowMs ?? NOW,
+    scanOffset: args.scanOffset,
+    scanWallBoundMs: args.scanWallBoundMs,
     alreadyParkedMemo: args.memo,
     inspectLeg: async () => {
       f.legs.push("leg");
@@ -360,6 +366,42 @@ describe("per-pass proof budget and the zero-cost standing fence (RUFU-1256)", (
   function backlog(n: number): WorkflowWorkItem[] {
     return Array.from({ length: n }, (_, index) => claim({ id: `wri_rufu_1256_${index}` }));
   }
+
+  /*
+  FNXC:ExpiredClaimScanRotation 2026-12-04-03:35 (RUFU-1298):
+  The proof budget bounded how much a pass could DO and never where in the backlog it sat, so a
+  `created_at`-ordered head window meant candidate #11 of 51 was never examined by ANY pass as long as the
+  first ten stayed lapsed. Rotation is the difference between a backlog that drains and a backlog that is
+  photographed forever.
+  */
+  it("rotates the examined window across passes instead of re-reading the backlog head", async () => {
+    const firstPass = fakeStore({ claims: backlog(25) });
+    const passOne = await runSweep({ store: firstPass, unmerged: 0 });
+    const passOneIds = firstPass.calls.retired.map((call) => call.itemId);
+    expect(passOneIds).toContain("wri_rufu_1256_0");
+
+    const secondPass = fakeStore({ claims: backlog(25) });
+    const passTwo = await runSweep({ store: secondPass, unmerged: 0, scanOffset: passOne.nextScanOffset });
+    const passTwoIds = secondPass.calls.retired.map((call) => call.itemId);
+
+    expect(passTwoIds).not.toContain("wri_rufu_1256_0");
+    expect(passTwoIds).toContain("wri_rufu_1256_19");
+    expect(passTwo.nextScanOffset).toBe(2 * EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS);
+    // Each pass reaches its own budget of candidates: 25 seen, 10 reached, 15 still named as deferred.
+    expect(passTwo.deferred).toBe(25 - EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS);
+  });
+
+  it("stops its candidate loop on its own scan bound and counts what it left behind", async () => {
+    const f = fakeStore({ claims: backlog(25) });
+    // Bound 0 with a fixed clock: the check runs before each candidate after the first, so exactly one is done.
+    const result = await runSweep({ store: f, unmerged: 0, scanWallBoundMs: 0 });
+
+    expect(result.stoppedAtScanBound).toBe(true);
+    expect(f.calls.retired).toHaveLength(1);
+    // The rest is named as deferred, never silently dropped: the next pass meets it at the window head.
+    expect(result.deferred).toBe(24);
+    expect(result.nextScanOffset).toBe(1);
+  });
 
   it("examines at most the proof budget per pass and reports the remainder as deferred", async () => {
     const f = fakeStore({ claims: backlog(25) });
