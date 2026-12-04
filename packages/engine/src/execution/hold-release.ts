@@ -1825,6 +1825,17 @@ interface PostLoopBudget {
   readonly allowanceMs: number;
   /** True once the allowance is spent. A phase that sees it starts no work it could not finish. */
   expired(): boolean;
+  /**
+   * Wall-clock allowance still unspent. Paired with `writesAffordableByAllowance` so a phase can size a
+   * slice by what it can finish rather than discovering the overrun after paying for it.
+   */
+  remainingAllowanceMs(): number;
+  /** The process's carried per-write cost estimate; `Infinity` when no evidence exists yet. */
+  writesAffordableByAllowance(remainingAllowanceMs: number): number;
+  /** Fold one completed slice's cost into the carried estimate. */
+  observeSliceCost(elapsedMs: number, count: number): void;
+  /** The budget's own clock, so a caller can time a slice on the SAME clock the bound reads. */
+  now(): number;
   /** Awaited writes still affordable this pass (0 once the ceiling is reached). */
   remainingWrites(): number;
   /** Charge the writes a phase actually issued. */
@@ -1896,12 +1907,63 @@ function recordHoldReleasePassAudit(
  */
 const lastBoardScanByProject = new Map<string, number>();
 
-function createPostLoopBudget(now: () => number): PostLoopBudget {
+/*
+FNXC:HoldReleasePostLoopFirstSliceBound 2026-12-04-12:55 (RUFU-1311 item 1b):
+The last honest per-write cost this process measured, carried across passes for the same reason
+`lastBoardScanByProject` carries the last honest scan: the FIRST slice of a pass is the one slice no
+in-pass evidence can price, and an allowance that cannot price it does not bound it. Measured on RunFusion
+2026-12-04 over 37 passes: `post-loop-starved` p50 17 007 ms / max 163 705 ms against
+`POST_LOOP_ALLOWANCE_MS = 2 000`, with ZERO `naming degraded` rows (the phase's own 100-write cap never
+reached), and `expired()` only ever consulted BETWEEN slices — so exactly one 4-item slice was always paid
+in full, and on that board four awaited `updateTask` writes cost 17 – 163 s. A bound that bounds the second
+slice onward while the first is unconditional is not a bound; it is a report of what went wrong.
+
+An estimate of zero means "no evidence yet": the first slice of the first pass is then allowed, and that
+is stated in the withheld report rather than hidden. The estimate is an EWMA over whole slices, because a
+slice is the unit this function can actually time.
+*/
+let postLoopWriteCostEwmaMs = 0;
+const POST_LOOP_COST_EWMA_ALPHA = 0.4;
+
+/** The carried per-write estimate, in ms. Zero means no measurement exists yet. */
+export function postLoopObservedWriteCostMs(): number {
+  return postLoopWriteCostEwmaMs;
+}
+
+/** Reset the carried estimate. Called from `resetHoldReleaseInstrumentation()` so one suite's slow fake
+ * store cannot make another suite's pass refuse writes it could afford. */
+export function resetPostLoopWriteCost(): void {
+  postLoopWriteCostEwmaMs = 0;
+}
+
+function observePostLoopSliceCost(elapsedMs: number, count: number): void {
+  if (count <= 0 || elapsedMs < 0) return;
+  const observed = elapsedMs / count;
+  postLoopWriteCostEwmaMs = postLoopWriteCostEwmaMs === 0
+    ? observed
+    : postLoopWriteCostEwmaMs + (observed - postLoopWriteCostEwmaMs) * POST_LOOP_COST_EWMA_ALPHA;
+}
+
+/**
+ * How many writes the remaining allowance can still be believed to pay for. `Infinity` when no evidence
+ * exists yet — the honest "we cannot predict the first slice" answer, which the caller still bounds by
+ * the phase's own cap and by `expired()`.
+ */
+function writesAffordableByAllowance(remainingAllowanceMs: number): number {
+  if (postLoopWriteCostEwmaMs <= 0) return Number.POSITIVE_INFINITY;
+  return Math.floor(remainingAllowanceMs / postLoopWriteCostEwmaMs);
+}
+
+export function createPostLoopBudget(now: () => number): PostLoopBudget {
   const startedMs = now();
   const withheld = new Map<PostLoopPhase, number>();
   let writes = 0;
   return {
     allowanceMs: POST_LOOP_ALLOWANCE_MS,
+    now,
+    remainingAllowanceMs: () => Math.max(0, startedMs + POST_LOOP_ALLOWANCE_MS - now()),
+    observeSliceCost: observePostLoopSliceCost,
+    writesAffordableByAllowance,
     expired: () => now() >= startedMs + POST_LOOP_ALLOWANCE_MS,
     remainingWrites: () => Math.max(0, MAX_POST_LOOP_WRITES_PER_PASS - writes),
     spendWrites: (count: number) => {
@@ -1945,7 +2007,7 @@ export const POST_LOOP_WRITE_CHUNK = 4;
  * number the phase must add to its withheld report, because a phase that silently stopped is the same lie
  * as a phase that never ran.
  */
-async function runPostLoopSlices<T>(
+export async function runPostLoopSlices<T>(
   items: T[],
   postLoop: PostLoopBudget,
   run: (slice: T[]) => Promise<void>,
@@ -1953,8 +2015,21 @@ async function runPostLoopSlices<T>(
   let index = 0;
   while (index < items.length) {
     if (postLoop.expired() || postLoop.remainingWrites() <= 0) break;
-    const slice = items.slice(index, index + POST_LOOP_WRITE_CHUNK);
+    /*
+    FNXC:HoldReleasePostLoopFirstSliceBound 2026-12-04-12:55 (RUFU-1311 item 1b):
+    The slice is sized by what the remaining allowance can pay for under the carried per-write estimate,
+    so the bound is applied BEFORE the work instead of after it. Cheaper is not the only direction: a
+    pass with evidence that writes are cheap still takes its full `POST_LOOP_WRITE_CHUNK`, so this never
+    lowers a phase's documented throughput on healthy stores. When no evidence exists the size stays the
+    chunk, which is the first pass's honest blind spot and is visible in the phase's own cost.
+    */
+    const affordable = postLoop.writesAffordableByAllowance(postLoop.remainingAllowanceMs());
+    const size = Math.max(0, Math.min(POST_LOOP_WRITE_CHUNK, affordable));
+    if (size === 0) break;
+    const slice = items.slice(index, index + size);
+    const startedMs = postLoop.now();
     await run(slice);
+    postLoop.observeSliceCost(postLoop.now() - startedMs, slice.length);
     index += slice.length;
   }
   return { ran: index, withheld: Math.max(0, items.length - index) };
@@ -2357,6 +2432,7 @@ export function resetHoldReleaseInstrumentation(): void {
   heldSince.clear();
   inFlightSweepProjects.clear();
   lastBoardScanByProject.clear();
+  resetPostLoopWriteCost();
   /*
   FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 1):
   Both deferred states are per-process test-isolated state and both are forgotten here. RUFU-698's armed
