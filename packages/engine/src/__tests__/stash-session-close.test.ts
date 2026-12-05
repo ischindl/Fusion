@@ -109,7 +109,7 @@ const uploaded = () =>
   }));
 
 /*
-FNXC:StashSessionClose 2026-12-05-17:55 (RUFU-1361):
+FNXC:StashSessionClose 2026-12-05-16:53 (RUFU-1361):
 Stash's dedup identity for a stored event is `session_id + event_type + created_at + md5(content)`.
 Every case here uploads into one session, so the session id is constant and the three remaining
 columns are what a duplicate would have to repeat. Asserting on this tuple rather than on an event
@@ -166,7 +166,7 @@ describe("AC3: a completed workflow closes the task's Stash session", () => {
 
     const [call] = uploaded();
     /*
-    FNXC:StashSessionClose 2026-12-05-17:55 (RUFU-1361):
+    FNXC:StashSessionClose 2026-12-05-16:53 (RUFU-1361):
     The order is read off the FIXTURE, not off the implementation: ALT6 alternates text/tool
     starting with text, so the four entries past the stored position (2,3,4,5) map to
     assistant_message/tool_use/assistant_message/tool_use, and the close is the ONE event appended
@@ -308,7 +308,7 @@ describe("the close does not disturb the transcript seam's own guarantees", () =
 
     await triggerTaskMemoryCapture(engineProcess(s.store), TASK, "completion");
     /*
-    FNXC:StashSessionClose 2026-12-05-17:55 (RUFU-1361):
+    FNXC:StashSessionClose 2026-12-05-16:53 (RUFU-1361):
     The completion seam's batch is the whole tail plus its own anchor and NOTHING else: the close
     belongs to the completed graph disposition, not to the hand-off to review, because remediation
     keeps appending to this transcript after the anchor. ALT6 yields six transcript events, so the
