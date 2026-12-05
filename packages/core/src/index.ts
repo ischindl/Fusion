@@ -3888,6 +3888,11 @@ export {
   // FNXC:RUFU122ChunkedUpload 2026-08-19-04:30: verified per-POST event cap; the engine
   // transcript builder and the sink share this bound.
   STASH_EVENT_BATCH_CHUNK_SIZE,
+  // FNXC:StashSessionClose 2026-12-05-16:25 (RUFU-1361): the close event type Stash reads
+  // (its `session_service.CLOSE_EVENT_TYPE`) and the `client` identity every Fusion capture
+  // stamps. The engine's task-capture seam imports both and must not spell either literal.
+  STASH_SESSION_END_EVENT_TYPE,
+  STASH_CAPTURE_CLIENT,
   // FNXC:RUFU121CoreExports 2026-08-18-19:53: RUFU-121 recall + delete-sync helpers.
   normalizeStashSearchQuery,
   queryStashEvents,
