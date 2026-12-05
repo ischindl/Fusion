@@ -27836,6 +27836,17 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       const resolvedTaskIds = new Set<string>();
       const observedKeys = new Set<string>();
 
+      /*
+       * FNXC:SweepSelectionBatching 2026-12-05-16:02 (RUFU-1363):
+       * Pass-scoped workflow-selection cache for the gate-count probe in this loop. It is DECLARED here and
+       * filled lazily at the first finding, because the resolver takes the cache as optional: a pass that finds
+       * nothing must read nothing. An eager `newSelectionCache` at the top of the sweep would make a stable
+       * board pay one query every maintenance tick to report zero findings, which is the exact cost this
+       * sweep's own `mergeConfirmed` admission gate was added to remove (RUFU-465). One lazy fill also caps a
+       * pass with many findings at one query instead of one selection SELECT per finding.
+       */
+      let unreportedGateSelectionCache: WorkflowSelectionCache | undefined;
+
       for (const task of tasks) {
         if (!reviewColumns.has(task.column)) continue;
         // A terminal-until-human park is an operator-authored explanation; this pass adds no second opinion.
@@ -27926,7 +27937,14 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
            */
           let unreportedGateCount = 1;
           try {
-            const ir = await resolveWorkflowIrForTask(this.store, task.id);
+            // First finding of the pass pays one batched read for the whole card set; later findings reuse it.
+            unreportedGateSelectionCache ??= await this.newSelectionCache(tasks.map((entry) => entry.id));
+            const ir = await resolveWorkflowIrForTask(
+              this.store,
+              task.id,
+              undefined,
+              unreportedGateSelectionCache,
+            );
             const statuses = getPostMergeEvidenceGateStatuses(task, ir, contract, producerSurface);
             unreportedGateCount = Math.max(1, countUnreportedPostMergeGates(statuses, task.workflowStepResults ?? []));
           } catch {
