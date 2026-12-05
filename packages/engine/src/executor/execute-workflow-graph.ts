@@ -43,6 +43,8 @@ import {
   isWorkflowStepNotRun,
 } from "@fusion/core";
 import { resolveWorkflowGateActivityClaim } from "./workflow-gate-activity.js";
+/* FNXC:StashSessionClose 2026-12-05-16:25 (RUFU-1361): the session close a completed graph run owes Stash. */
+import { triggerTaskMemorySessionClose } from "./memory-capture.js";
 /* FNXC:WorkItemClaimLease 2026-11-26-09:31 (RUFU-1222): the run's claim is defended by a renewable lease, not by the row's state. */
 import { armWorkItemClaimLease, freshWorkItemClaimExpiry, type WorkItemClaimLeaseHandle } from "./work-item-claim-lease.js";
 import type { ImplementationExit } from "./implementation-exit.js";
@@ -1916,6 +1918,26 @@ export async function executeWorkflowGraph(
         if ((live.graphResumeRetryCount ?? 0) !== 0 || (live.sessionContentionHoldCount ?? 0) !== 0 || live.sessionContentionWaitReason != null || (live.consecutiveToolFailureRetryCount ?? 0) !== 0) {
           await deps.store.updateTask(task.id, { graphResumeRetryCount: 0, sessionContentionHoldCount: 0, sessionContentionWaitReason: null, consecutiveToolFailureRetryCount: 0, executorEscalationAttempted: false, toolFailureDetectorLogCursor: null, toolFailureRetryExhaustedAuditEmitted: false }, deps.getRunContextFor(task.id));
         }
+        /*
+        FNXC:StashSessionClose 2026-12-05-16:25 (RUFU-1361) (RUFU-1361 AC3):
+        This disposition is the point where the card's own workflow really ended — the graph owns
+        the review gates and the merge node, so a run that reaches `completed` finished all of them
+        — and it is therefore the only honest place to close the task's Stash session. The
+        long-standing completion anchor is NOT: `signalTaskComplete` fires when the execute node
+        hands the card to review, and review remediation keeps appending to the same transcript.
+        Measured on the founder Stash instance, Fusion had never closed one of these sessions, so
+        732 of 732 `fusion-task-*` sessions were still open, and Stash's curator keeps reconsidering
+        an open session it is told is live.
+
+        The failed dispositions above and below deliberately close nothing: a parked card can be
+        re-dispatched and its work is not over. Close is fire-and-forget like every other capture
+        seam — the trigger never throws, and a memory backend that cannot be reached must not
+        change what this run just decided about the card.
+        */
+        void triggerTaskMemorySessionClose(
+          { store: deps.store, rootDir: deps.store.getRootDir() },
+          (live as TaskDetail) ?? task,
+        ).catch(() => undefined);
       }
       return;
     } finally {

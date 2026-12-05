@@ -23,8 +23,7 @@ import type {
   Task,
   TaskStore,
 } from "@fusion/core";
-import { captureMemory, resolveStashMemorySettings } from "@fusion/core";
-import { basename } from "node:path";
+import { captureMemory, resolveStashMemorySettings, STASH_SESSION_END_EVENT_TYPE } from "@fusion/core";
 import { executorLog } from "../logger.js";
 import {
   memoryCaptureCursorPatch,
@@ -54,34 +53,37 @@ TaskStore.getAgentLogs) is uploaded as an ordered transcript to the per-task
 Stash session fusion-task-<taskId>, in front of the RUFU-068 terminal anchor
 event (task_completion/task_failure). Mapping (operator-settled, do not
 re-litigate): consecutive `text` streamed deltas are glued into ONE
-`assistant_message` event (join with ""; created_at and metadata.line come
-from the run's FIRST entry); `tool` -> `tool_use` (content and tool_name are
-the tool name); `tool_result` -> `tool_result`; `tool_error` -> `tool_error`
-with the content prefixed "ERROR: " so the error marker is visible in stored
-events; `thinking` is always skipped; `status` entries are skipped by default
-and only surface as `status` events when the caller passes includeStatus=true
+`assistant_message` event (join with ""; created_at comes from the run's FIRST
+entry); `tool` -> `tool_use` (content and tool_name are the tool name);
+`tool_result` -> `tool_result`; `tool_error` -> `tool_error` with the content
+prefixed "ERROR: " so the error marker is visible in stored events; `thinking`
+is always skipped; `status` entries are skipped by default and only surface as
+`status` events when the caller passes includeStatus=true
 (executorSessionCaptureIncludeStatus, schema-only setting). Every event:
-content truncated client-side to 4000 chars, created_at = the entry's
-ISO timestamp, metadata = { taskId, status, line, project, project_name }
-where line is the entry's 1-based position in the returned log array
-(getAgentLogs strips lineNo/sourceRef, so the array index IS the log line).
-The builder is pure and deterministic — no I/O, no clock, no settings reads.
+content truncated client-side to 4000 chars and created_at = the entry's ISO
+timestamp. The builder is pure and deterministic — no I/O, no clock, no
+settings reads.
+
+FNXC:StashCaptureMetadata 2026-12-05-16:25 (RUFU-1361):
+Events now carry NO per-event metadata. They used to carry
+{ taskId, status, line, project, project_name } on every one of them, and the
+Stash sink then added `task_id` (the same id, second spelling), a duplicate
+`session_id`, and `project`/`project_name` again. Measured on the founder
+Stash instance that is 4 914 770 stored rows over 971 784 distinct identities
+(5,06x), with one session at 790 200 rows for 5 990 events; each stored copy
+owns its own HNSW embedding, so an unread key is not free. Stash reads only
+`cwd`, `client`, `source` and `keywords` out of metadata; project identity
+lives on the session FOLDER (external_key `fusion-<projectId>` + top-level
+`session_folder_id`) and task identity on the session id `fusion-task-<taskId>`.
+`status` was also the field RUFU-122's review found unreadable (the engine never
+writes "done" onto the row, so a status-derived one was wrong by construction).
+The `line`/`status`/`project` builder parameters are gone with their keys — the
+builder keeps only what it maps.
 */
 export const TRANSCRIPT_CONTENT_MAX_CHARS = 4000;
 
-/** Per-event project identity stamped into transcript + anchor metadata. */
-export type TaskTranscriptProject = {
-  project: string;
-  project_name: string;
-};
-
-export function buildTaskTranscriptEvents(
-  entries: AgentLogEntry[],
-  taskId: string,
-  status: string,
-  project: TaskTranscriptProject,
-): MemoryCaptureEvent[] {
-  return buildTaskTranscriptEventsWithStatus(entries, taskId, status, project, false);
+export function buildTaskTranscriptEvents(entries: AgentLogEntry[]): MemoryCaptureEvent[] {
+  return walkTaskTranscriptEvents(entries, false).map((step) => step.event);
 }
 
 /**
@@ -106,35 +108,27 @@ export type TaskTranscriptWalkStep = {
 
 /**
  * The single walker. Every emitted event carries the entry count it consumed, and the public
- * builder below is a projection over it (`walk.map(w => w.event)`), so there is exactly ONE
+ * builder above is a projection over it (`walk.map(w => w.event)`), so there is exactly ONE
  * mapping rule in this file and the cursor cannot drift from it.
  *
- * `metadata.line` is derived from the FULL-array position (`i + 1`), never from a sliced
- * sub-array, so a capture re-fired after a restart reports the same line numbers for the same
- * entries even though only the tail of the log is being sent.
+ * FNXC:StashCaptureMetadata 2026-12-05-16:25 (RUFU-1361):
+ * `created_at` is a dedup identity column on the Stash side
+ * (`session_id + event_type + created_at + md5(content)`), so it stays the ENTRY's own timestamp
+ * and is never a send-time. Restamping it would make every re-push a fresh identity and raise the
+ * curator ceiling this card exists to lower. Events carry no `metadata`: see the FNXC block on
+ * the module header.
  */
 function walkTaskTranscriptEvents(
   entries: AgentLogEntry[],
-  taskId: string,
-  status: string,
-  project: TaskTranscriptProject,
   includeStatus: boolean,
 ): TaskTranscriptWalkStep[] {
-  const metaFor = (line: number): Record<string, unknown> => ({
-    taskId,
-    status,
-    line,
-    project: project.project,
-    project_name: project.project_name,
-  });
   const steps: TaskTranscriptWalkStep[] = [];
   let i = 0;
   while (i < entries.length) {
     const entry = entries[i];
-    const line = i + 1;
     if (entry.type === "text") {
       // Glue the run of consecutive text deltas into a single assistant message;
-      // the event inherits the run's first entry timestamp/line.
+      // the event inherits the run's first entry timestamp.
       let j = i;
       let joined = "";
       while (j < entries.length && entries[j].type === "text") {
@@ -146,7 +140,6 @@ function walkTaskTranscriptEvents(
           event_type: "assistant_message",
           content: joined.slice(0, TRANSCRIPT_CONTENT_MAX_CHARS),
           created_at: entry.timestamp,
-          metadata: metaFor(line),
         },
         coveredEnd: j,
       });
@@ -159,7 +152,6 @@ function walkTaskTranscriptEvents(
           content: toolName,
           tool_name: toolName,
           created_at: entry.timestamp,
-          metadata: metaFor(line),
         },
         coveredEnd: i + 1,
       });
@@ -170,7 +162,6 @@ function walkTaskTranscriptEvents(
           event_type: "tool_result",
           content: (entry.text ?? "").slice(0, TRANSCRIPT_CONTENT_MAX_CHARS),
           created_at: entry.timestamp,
-          metadata: metaFor(line),
         },
         coveredEnd: i + 1,
       });
@@ -181,7 +172,6 @@ function walkTaskTranscriptEvents(
           event_type: "tool_error",
           content: `ERROR: ${entry.text ?? ""}`.slice(0, TRANSCRIPT_CONTENT_MAX_CHARS),
           created_at: entry.timestamp,
-          metadata: metaFor(line),
         },
         coveredEnd: i + 1,
       });
@@ -192,7 +182,6 @@ function walkTaskTranscriptEvents(
           event_type: "status",
           content: (entry.text ?? "").slice(0, TRANSCRIPT_CONTENT_MAX_CHARS),
           created_at: entry.timestamp,
-          metadata: metaFor(line),
         },
         coveredEnd: i + 1,
       });
@@ -207,26 +196,6 @@ function walkTaskTranscriptEvents(
 }
 
 /**
- * Builder implementation with the `status`-entry flag. The public
- * {@link buildTaskTranscriptEvents} is the spec-fixed default (status entries
- * skipped); the trigger walks directly so inclusion is applied by the caller
- * per executorSessionCaptureIncludeStatus.
- *
- * FNXC:MemoryCaptureCursor 2026-11-24-18:15 (RUFU-978): this is now a projection over the one
- * walker, so the event mapping, arity and truncation rules are unchanged by construction —
- * only the covered-entry count is added, and only for the trigger's cursor arithmetic.
- */
-function buildTaskTranscriptEventsWithStatus(
-  entries: AgentLogEntry[],
-  taskId: string,
-  status: string,
-  project: TaskTranscriptProject,
-  includeStatus: boolean,
-): MemoryCaptureEvent[] {
-  return walkTaskTranscriptEvents(entries, taskId, status, project, includeStatus).map((s) => s.event);
-}
-
-/**
  * FNXC:MemoryCapture 2026-08-13-18:05:
  * Per-task memory capture (task_completion). Completion-gated: runs at most once per task
  * (`capturedMemoryTaskIds`), only when a genuine task record exists, and is best-effort —
@@ -236,21 +205,23 @@ function buildTaskTranscriptEventsWithStatus(
  * (RUFU-122) The capture now uploads the full agent-log transcript (most recent
  * executorSessionCaptureMaxEvents entries, default 20000, capped with a warn
  * log) IN FRONT OF the terminal anchor event in a single captureMemory call:
- * session fusion-task-<taskId>, content = task.title, metadata =
- * { taskId, status, project, project_name }. The anchor kind is passed by the
+ * session fusion-task-<taskId>, content = task.title. The anchor kind is passed by the
  * SEAM, not inferred from task.status: completion seam -> task_completion,
  * terminal-failure seam -> task_failure (see the TaskCaptureAnchorKind note
  * below). The
  * executorSessionCaptureEnabled setting (default true) gates ONLY the
- * transcript — when off, only the anchor is captured. Per-event identity:
- * `project` resolves through the store's duck-typed getWorkflowSettingsProjectId
- * (same pattern as the no-task heartbeat patrol), falling back to "default";
- * `project_name` uses the RUFU-121 runtime identity (deps.projectIdentity)
- * falling back to basename(rootDir) || "project". A missing or pruned
+ * transcript — when off, only the anchor is captured. A missing or pruned
  * agent-log.jsonl degrades to a warn log with an anchor-only capture — never
  * a throw. The captureMemory meta keeps the RUFU-121 folder identity
  * (projectId/projectName forwarded only when explicitly present, so the
  * session folder resolves by external_key exactly as before).
+ *
+ * FNXC:StashCaptureMetadata 2026-12-05-16:25 (RUFU-1361): the per-event project identity this
+ * function used to compute (`project` via getWorkflowSettingsProjectId, `project_name` via
+ * deps.projectIdentity with a basename(rootDir) fallback) is gone: those two keys went onto every
+ * transcript event AND every anchor while the session folder already stated the project. Project
+ * identity stays exactly where the folder resolution reads it — the capture meta below — and the
+ * two store reads that fed the dead keys are no longer performed.
  */
 export type TaskMemoryCaptureDeps = {
   store: TaskStore;
@@ -280,19 +251,41 @@ task_failure / the fresh failed status. Callers pass the kind explicitly.
 */
 export type TaskCaptureAnchorKind = "completion" | "failure";
 
-export async function triggerTaskMemoryCapture(
-  deps: TaskMemoryCaptureDeps,
+/*
+FNXC:StashSessionClose 2026-12-05-16:25 (RUFU-1361):
+Deps for the close seam. Deliberately NOT `TaskMemoryCaptureDeps`: the close has no
+`capturedMemoryTaskIds` gate to consult, and reusing that Set would be wrong twice over. The Set
+exists because the completion seam and the terminal-failure seam can fire for one task in the same
+tick; a close has no rival seam — its concurrency guard is the graph run's own claim (a task has
+one live graph run), and its idempotence guard is durable (`cursor.sessionEnd`), which is the only
+kind that survives the restart where a duplicate close would otherwise be minted.
+*/
+export type TaskMemorySessionCloseDeps = Pick<TaskMemoryCaptureDeps, "store" | "rootDir">;
+
+/** What one capture pass was asked to deliver. Built by the two entry points below, nowhere else. */
+type TaskCaptureDirective = {
+  /** Terminal anchor to offer, or null when this pass carries no anchor at all. */
+  anchorKind: TaskCaptureAnchorKind | null;
+  /** Append the Stash close event after everything else. */
+  closing: boolean;
+  /** Process-local in-flight gate, forwarded only by the seams that share one. */
+  claimed?: Set<string>;
+};
+
+/**
+ * The one capture body: transcript tail + optional terminal anchor + optional Stash close, in a
+ * single `captureMemory` call, over one durable cursor. Both public entry points below are thin
+ * directives over this function so the settings gates, the cursor rules and the position write
+ * cannot drift between the transcript pass and the close pass.
+ */
+async function runTaskCapture(
+  deps: Pick<TaskMemoryCaptureDeps, "store" | "rootDir" | "projectIdentity">,
   task: Task,
-  anchorKind: TaskCaptureAnchorKind = "completion",
+  directive: TaskCaptureDirective,
 ): Promise<void> {
-  const { store, capturedMemoryTaskIds, rootDir } = deps;
+  const { store, rootDir } = deps;
+  const { anchorKind, closing } = directive;
   if (!task || !task.id) return;
-  // Terminal-state label for transcript + anchor metadata. The kind decides it
-  // (see the TaskCaptureAnchorKind FNXC above): completion -> "done" even when
-  // the in-scope row still carries a stale non-done status (the post-completion
-  // non-continuable seam clears the row but passes the pre-clear object); the
-  // failure seam carries the freshly-read "failed" status from the finally.
-  const taskStatus = anchorKind === "failure" ? (task.status ?? "failed") : "done";
   const taskTitle = task.title ?? "";
 
   /*
@@ -305,9 +298,16 @@ export async function triggerTaskMemoryCapture(
   each — the Set answers "is a capture already in flight here", the cursor answers "what has the
   backend confirmed storing" — and the `executor_captured_memory_tasks` retention census keeps
   that meaning.
+
+  FNXC:StashSessionClose 2026-12-05-16:25 (RUFU-1361): the gate is `claimed`-conditional, not
+  unconditional, because the completion seam ALWAYS fills this Set for the task it captures. A
+  close that consulted it would be refused on every healthy run — the transcript pass it is meant
+  to follow always ran first.
   */
-  if (capturedMemoryTaskIds.has(task.id)) return;
-  capturedMemoryTaskIds.add(task.id);
+  if (directive.claimed) {
+    if (directive.claimed.has(task.id)) return;
+    directive.claimed.add(task.id);
+  }
 
   try {
     const settings = await store.getSettings();
@@ -323,25 +323,13 @@ export async function triggerTaskMemoryCapture(
     explicitly provides one — the folder resolves by external_key without a
     name. Mock/test stores may lack getProjectId: the optional call degrades
     to null (no identity, no folder) instead of throwing.
+
+    FNXC:StashCaptureMetadata 2026-12-05-16:25 (RUFU-1361): this is now the ONLY
+    project identity a capture carries, and it is the one that does real work —
+    folder classification. It stays out of event metadata.
     */
     const projectId = deps.projectIdentity?.projectId ?? store.getProjectId?.() ?? null;
     const projectName = deps.projectIdentity?.projectName ?? null;
-
-    /*
-    FNXC:StashSessionCapture 2026-08-19-04:37:
-    (RUFU-122) Per-event project identity for transcript + anchor metadata:
-    `project` via the store's duck-typed getWorkflowSettingsProjectId (the
-    no-task heartbeat patrol pattern — "default" when the store lacks the
-    seam), `project_name` from the RUFU-121 runtime identity with a
-    basename(rootDir) || "project" fallback so every captured event carries a
-    non-empty project_name like chat-captured events do. These feed EVENT
-    metadata only; the folder identity params above stay explicit-or-null so
-    the RUFU-121 session-folder resolution is untouched.
-    */
-    const project = (typeof store.getWorkflowSettingsProjectId === "function"
-      ? store.getWorkflowSettingsProjectId()
-      : undefined) || "default";
-    const projectNameMeta = projectName || basename(rootDir) || "project";
 
     // Transcript gates (operator-fixed setting names). The enabled flag
     // defaults ON; the max keeps the MOST RECENT N transcript events (tail),
@@ -393,13 +381,7 @@ export async function triggerTaskMemoryCapture(
           `${task.id}: agent-log.jsonl missing or pruned; transcript capture no-op (anchor still fires)`,
         );
       } else {
-        const walk = walkTaskTranscriptEvents(
-          entries,
-          task.id,
-          taskStatus,
-          { project, project_name: projectNameMeta },
-          includeStatus,
-        );
+        const walk = walkTaskTranscriptEvents(entries, includeStatus);
         // Everything past the recorded position, and nothing at or before it. Because the filter
         // is on `coveredEnd` (an event boundary), a glued `text` run is either wholly sent or
         // wholly withheld — there is no partial-run shape reachable from a cursor.
@@ -436,8 +418,21 @@ export async function triggerTaskMemoryCapture(
       there is new transcript content, when NO anchor was ever confirmed stored (the terminal
       marker must not be silently lost), or when the log is empty/pruned (today's anchor-only
       path). The anchor kind stays the SEAM's identity, never a task.status read.
+
+    FNXC:StashSessionClose 2026-12-05-16:25 (RUFU-1361): the close pass has its own nothing-to-do
+    test and it is keyed on the CLOSE, not the anchor — a card whose transcript is fully uploaded
+    and whose `task_completion` anchor is confirmed stored is exactly the normal state at graph
+    completion, and that pass still owes Stash one `session_end`. It is spent once: the durable
+    `sessionEnd` flag is what makes the second close impossible rather than unlikely.
     */
-    if (position.anchorKind !== null && selected.length === 0) {
+    if (closing) {
+      if (position.sessionEnd && selected.length === 0) {
+        executorLog.debug(
+          `${task.id}: session already closed at position ${position.entries}; nothing new to upload`,
+        );
+        return;
+      }
+    } else if (position.anchorKind !== null && selected.length === 0) {
       executorLog.debug(
         `${task.id}: memory capture already confirmed at position ${position.entries} with a ${position.anchorKind} anchor; nothing new to upload`,
       );
@@ -446,25 +441,46 @@ export async function triggerTaskMemoryCapture(
 
     /*
     FNXC:StashSessionCapture 2026-08-19-04:37:
-    (RUFU-122) The terminal anchor is the LAST event of the single capture:
-    task_completion from the completion seam, task_failure from the
-    terminal-failure seam (anchorKind — never derived from task.status, which
-    is never "done" on the completion seam; see the TaskCaptureAnchorKind
-    note), content = task.title, metadata = { taskId, status, project,
-    project_name }. The server stamps created_at; the legacy client
-    timestamp field is dropped.
+    (RUFU-122) The terminal anchor sits LAST among the transcript events: task_completion from the
+    completion seam, task_failure from the terminal-failure seam (anchorKind — never derived from
+    task.status, which is never "done" on the completion seam; see the TaskCaptureAnchorKind
+    note), content = task.title. The server stamps created_at; the legacy client timestamp field is
+    dropped.
+
+    FNXC:StashCaptureMetadata 2026-12-05-16:25 (RUFU-1361): the anchor carries no metadata any
+    more. It used to repeat { taskId, status, project, project_name } — the task id a second time
+    beside the session id, a status this seam's own FNXC has always declared unreliable, and the
+    project the session folder already states.
+
+    FNXC:StashSessionClose 2026-12-05-16:25 (RUFU-1361): the close pass offers NO anchor. An
+    earlier transcript pass that could not store one stays without one: `task_completion` is a
+    Fusion-side marker Stash does not read (that is precisely AC3's finding), and this pass is
+    authorised to write the one event Stash DOES read. Its `created_at` is left unset for the same
+    reason the anchor's is — there is no original event time to preserve, only the moment the
+    session was closed — and Stash stamps it on receipt.
     */
-    const anchor: MemoryCaptureEvent = {
-      event_type: anchorKind === "failure" ? "task_failure" : "task_completion",
-      content: taskTitle,
-      metadata: { taskId: task.id, status: taskStatus, project, project_name: projectNameMeta },
-    };
+    const offerAnchor = anchorKind !== null;
+    const events: MemoryCaptureEvent[] = selected.map((step) => step.event);
+    if (offerAnchor) {
+      events.push({
+        event_type: anchorKind === "failure" ? "task_failure" : "task_completion",
+        content: taskTitle,
+      });
+    }
+    if (closing) {
+      events.push({
+        event_type: STASH_SESSION_END_EVENT_TYPE,
+        // Content is the third of Stash's four identity columns, so it is a deterministic
+        // sentence naming the session it closes — never a timestamp, a status, or task prose.
+        content: `session_end: fusion-task-${task.id}`,
+      });
+    }
 
     const result = await captureMemory(
       rootDir,
       resolved,
       `fusion-task-${task.id}`,
-      [...selected.map((step) => step.event), anchor],
+      events,
       {
         taskId: task.id,
         projectRoot: rootDir,
@@ -498,9 +514,11 @@ export async function triggerTaskMemoryCapture(
     */
     let nextEntries = position.entries;
     let nextAnchorKind = position.anchorKind;
+    let nextSessionEnd = position.sessionEnd;
     if (result.ok) {
       if (selected.length > 0) nextEntries = selected[selected.length - 1]!.coveredEnd;
-      nextAnchorKind = anchorKind;
+      if (offerAnchor) nextAnchorKind = anchorKind;
+      if (closing) nextSessionEnd = true;
     } else {
       executorLog.warn(
         `${task.id}: task memory capture incomplete (ok=false, inserted=${result.inserted}, non-blocking)`,
@@ -517,9 +535,14 @@ export async function triggerTaskMemoryCapture(
       // Belt-and-braces on the rule above: no branch of this function may lower the position.
       entries: Math.max(nextEntries, position.entries),
       anchorKind: nextAnchorKind,
+      sessionEnd: nextSessionEnd,
       at: new Date().toISOString(),
     };
-    if (nextCursor.entries !== position.entries || nextCursor.anchorKind !== position.anchorKind) {
+    if (
+      nextCursor.entries !== position.entries
+      || nextCursor.anchorKind !== position.anchorKind
+      || nextCursor.sessionEnd !== position.sessionEnd
+    ) {
       try {
         await store.updateTask?.(task.id, { sourceMetadataPatch: memoryCaptureCursorPatch(nextCursor) });
       } catch (error) {
@@ -533,6 +556,54 @@ export async function triggerTaskMemoryCapture(
       `${task.id}: task memory capture failed (best-effort, non-blocking): ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+}
+
+/**
+ * Per-task transcript + terminal-anchor capture. See {@link runTaskCapture} for the body and the
+ * module header for the mapping contract.
+ */
+export async function triggerTaskMemoryCapture(
+  deps: TaskMemoryCaptureDeps,
+  task: Task,
+  anchorKind: TaskCaptureAnchorKind = "completion",
+): Promise<void> {
+  return runTaskCapture(deps, task, {
+    anchorKind,
+    closing: false,
+    claimed: deps.capturedMemoryTaskIds,
+  });
+}
+
+/*
+FNXC:StashSessionClose 2026-12-05-16:25 (RUFU-1361):
+The close of a task's Stash session, and the ONLY thing that closes one.
+
+Why a close is needed at all: Stash closes a session when it receives an event of
+`session_service.CLOSE_EVENT_TYPE`, and Fusion never sent one — it sent `task_completion` and
+`task_failure`, neither of which Stash reads as a close. Measured on the founder instance: 732 of
+732 `fusion-task-*` sessions open, every one of them a card that finished weeks earlier. An open
+session is not a cosmetic badge; it is a session the curator keeps reconsidering.
+
+Why it may not be forced any other way: Stash migration `0269` refuses a forced close for
+`fusion-task-*` on purpose, so a status write, a delete-and-recreate, or a server-side sweep would
+all be refused or would destroy the transcript. The close is a statement the producer has to make.
+
+Why this is the seam: `executeWorkflowGraph`'s `disposition === "completed"` branch is the point
+where THIS card's own workflow — execute, review gates, merge node included, all of it — finished.
+The completion anchor is NOT that point: `signalTaskComplete` fires when the execute node hands the
+card to review, and remediation waves keep appending to the same agent log after it, so closing
+there would close a session whose transcript was still growing. The failed dispositions stay open
+by design: a parked card can be re-dispatched, and its work is not over.
+
+The pass carries the transcript tail the completion seam could not have known about (review
+sessions ran since), and nothing else. Once `cursor.sessionEnd` is set no later pass emits another
+close, so a re-entry that completes twice for one card costs nothing.
+*/
+export async function triggerTaskMemorySessionClose(
+  deps: TaskMemorySessionCloseDeps,
+  task: Task,
+): Promise<void> {
+  return runTaskCapture(deps, task, { anchorKind: null, closing: true });
 }
 
 /**

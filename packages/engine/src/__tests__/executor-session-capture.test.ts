@@ -49,7 +49,6 @@ re-enters the executor during facade initialization.
 */
 
 const TASK = { id: "FN-99", title: "Ship feature", status: "done" } as any;
-const PROJECT = { project: "proj-123", project_name: "proj-alpha" };
 
 function entry(type: AgentLogEntry["type"], text: string, i: number): AgentLogEntry {
   return {
@@ -62,16 +61,11 @@ function entry(type: AgentLogEntry["type"], text: string, i: number): AgentLogEn
 
 describe("buildTaskTranscriptEvents (pure builder, RUFU-122)", () => {
   it("maps tool / tool_result / tool_error one-to-one with the settled content rules", () => {
-    const events = buildTaskTranscriptEvents(
-      [
-        entry("tool", "fn_task_list", 1),
-        entry("tool_result", "3 tasks found", 2),
-        entry("tool_error", "boom", 3),
-      ],
-      "FN-99",
-      "done",
-      PROJECT,
-    );
+    const events = buildTaskTranscriptEvents([
+      entry("tool", "fn_task_list", 1),
+      entry("tool_result", "3 tasks found", 2),
+      entry("tool_error", "boom", 3),
+    ]);
     expect(events).toHaveLength(3);
     expect(events[0]).toMatchObject({ event_type: "tool_use", content: "fn_task_list", tool_name: "fn_task_list" });
     expect(events[0].created_at).toBe("2026-08-19T04:00:01.000Z");
@@ -81,76 +75,61 @@ describe("buildTaskTranscriptEvents (pure builder, RUFU-122)", () => {
     expect(events[2].created_at).toBe("2026-08-19T04:00:03.000Z");
   });
 
-  it("glues consecutive text deltas into ONE assistant_message (first-entry timestamp/line)", () => {
-    const events = buildTaskTranscriptEvents(
-      [
-        entry("text", "Hello ", 1),
-        entry("text", "world", 2),
-        entry("text", "!", 3),
-        entry("tool", "fn_task_done", 4),
-      ],
-      "FN-99",
-      "done",
-      PROJECT,
-    );
+  /*
+  FNXC:StashCaptureMetadata 2026-12-05-16:25 (RUFU-1361):
+  This case replaces the metadata assertion the builder used to carry
+  (`{ taskId, status, line, project, project_name }` on EVERY event). Those five keys are the
+  duplicate/dead set RUFU-1361 removes, and the entry POSITION they were derived from is no longer
+  sent at all — so what this asserts instead is the thing that actually has to hold: nothing
+  per-event goes out but the mapping itself, and `created_at` is the entry's own timestamp rather
+  than anything computed at send time.
+  */
+  it("glues consecutive text deltas into ONE assistant_message (first-entry timestamp) and carries no per-event metadata", () => {
+    const events = buildTaskTranscriptEvents([
+      entry("text", "Hello ", 1),
+      entry("text", "world", 2),
+      entry("text", "!", 3),
+      entry("tool", "fn_task_done", 4),
+    ]);
     expect(events).toHaveLength(2);
     expect(events[0]).toMatchObject({ event_type: "assistant_message", content: "Hello world!" });
-    // created_at and line come from the RUN'S FIRST entry, not the last.
+    // created_at comes from the RUN'S FIRST entry, not the last and not the clock.
     expect(events[0].created_at).toBe("2026-08-19T04:00:01.000Z");
-    expect(events[0].metadata).toEqual({
-      taskId: "FN-99",
-      status: "done",
-      line: 1,
-      project: "proj-123",
-      project_name: "proj-alpha",
-    });
     expect(events[1]).toMatchObject({ event_type: "tool_use", content: "fn_task_done" });
-    expect(events[1].metadata?.line).toBe(4);
+    expect(events.map((e) => e.metadata)).toEqual([undefined, undefined]);
   });
 
   it("keeps non-adjacent text runs as separate events", () => {
-    const events = buildTaskTranscriptEvents(
-      [
-        entry("text", "A", 1),
-        entry("tool", "read", 2),
-        entry("text", "B", 3),
-        entry("text", "C", 4),
-      ],
-      "FN-99",
-      "failed",
-      PROJECT,
-    );
+    const events = buildTaskTranscriptEvents([
+      entry("text", "A", 1),
+      entry("tool", "read", 2),
+      entry("text", "B", 3),
+      entry("text", "C", 4),
+    ]);
     expect(events.map((e) => e.event_type)).toEqual(["assistant_message", "tool_use", "assistant_message"]);
     expect(events[2]).toMatchObject({ content: "BC" });
     expect(events[2].created_at).toBe("2026-08-19T04:00:03.000Z");
-    // The status parameter flows into every event's metadata.
-    expect(events[0].metadata?.status).toBe("failed");
   });
 
   it("skips thinking entries and (by default) status entries", () => {
-    const events = buildTaskTranscriptEvents(
-      [
-        entry("thinking", "pondering", 1),
-        entry("status", "Step 1 complete", 2),
-        entry("text", "done", 3),
-      ],
-      "FN-99",
-      "done",
-      PROJECT,
-    );
+    const events = buildTaskTranscriptEvents([
+      entry("thinking", "pondering", 1),
+      entry("status", "Step 1 complete", 2),
+      entry("text", "done", 3),
+    ]);
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({ event_type: "assistant_message", content: "done" });
-    expect(events[0].metadata?.line).toBe(3);
+    // The entry's own timestamp is what survives; the skipped entries leave no trace but their
+    // position is still consumed by the walker (asserted by the cursor cases below).
+    expect(events[0].created_at).toBe("2026-08-19T04:00:03.000Z");
   });
 
   it("truncates event content to 4000 chars client-side", () => {
     const long = "x".repeat(TRANSCRIPT_CONTENT_MAX_CHARS + 500);
-    const events = buildTaskTranscriptEvents(
-      [entry("text", long, 1), entry("tool_error", "y".repeat(TRANSCRIPT_CONTENT_MAX_CHARS + 100), 2)],
-      "FN-99",
-      "done",
-      PROJECT,
-    );
+    const events = buildTaskTranscriptEvents([
+      entry("text", long, 1),
+      entry("tool_error", "y".repeat(TRANSCRIPT_CONTENT_MAX_CHARS + 100), 2),
+    ]);
     expect(events[0].content).toHaveLength(TRANSCRIPT_CONTENT_MAX_CHARS);
     // tool_error truncation applies AFTER the "ERROR: " prefix is prepended.
     expect(events[1].content).toHaveLength(TRANSCRIPT_CONTENT_MAX_CHARS);
@@ -196,7 +175,7 @@ describe("triggerTaskMemoryCapture (RUFU-122 transcript + anchor)", () => {
   );
 
   it("uploads the transcript in front of a task_completion anchor in one call", async () => {
-    await runTrigger({}, TEN, TASK, { getWorkflowSettingsProjectId: () => "proj-123" });
+    await runTrigger({}, TEN, TASK);
     expect(mockCaptureMemory).toHaveBeenCalledTimes(1);
     const [, , sessionId, events, meta] = mockCaptureMemory.mock.calls[0];
     expect(sessionId).toBe("fusion-task-FN-99");
@@ -204,24 +183,14 @@ describe("triggerTaskMemoryCapture (RUFU-122 transcript + anchor)", () => {
     expect(events).toHaveLength(11); // 10 transcript + 1 anchor
     expect(events.slice(0, 10).every((e) => ["assistant_message", "tool_use"].includes(e.event_type))).toBe(true);
     // The anchor is LAST.
-    expect(events[10]).toMatchObject({
-      event_type: "task_completion",
-      content: "Ship feature",
-      metadata: {
-        taskId: "FN-99",
-        status: "done",
-        project: "proj-123",
-        project_name: "proj-alpha", // basename(rootDir) fallback
-      },
-    });
-    // Per-event metadata shape + project identity (no runtime identity supplied).
-    expect(events[0].metadata).toEqual({
-      taskId: "FN-99",
-      status: "done",
-      line: 1,
-      project: "proj-123",
-      project_name: "proj-alpha",
-    });
+    expect(events[10]).toMatchObject({ event_type: "task_completion", content: "Ship feature" });
+    /*
+    FNXC:StashCaptureMetadata 2026-12-05-16:25 (RUFU-1361): nothing per-event rides along any
+    more — not on the ten transcript events, not on the anchor. `meta` below is the capture-level
+    context (folder + project resolution), which is where project identity still travels.
+    */
+    expect(events.map((e) => e.metadata)).toEqual(new Array(11).fill(undefined));
+    expect(meta).toMatchObject({ projectRoot: "/home/schindler/git/proj-alpha" });
   });
 
   it("emits a task_failure anchor for a failed task", async () => {
@@ -232,7 +201,6 @@ describe("triggerTaskMemoryCapture (RUFU-122 transcript + anchor)", () => {
     expect(events[events.length - 1]).toMatchObject({
       event_type: "task_failure",
       content: "Ship feature",
-      metadata: { status: "failed" },
     });
   });
 
@@ -273,16 +241,20 @@ describe("triggerTaskMemoryCapture (RUFU-122 transcript + anchor)", () => {
     ]);
     const statusEvents = events.filter((e) => e.event_type === "status");
     expect(statusEvents.map((e) => e.content)).toEqual(["Step 1 done", "Step 2 done"]);
-    expect(statusEvents[0].metadata?.line).toBe(2);
-    expect(statusEvents[1].metadata?.line).toBe(4);
   });
 
   it("max-events cap keeps the MOST RECENT N transcript events (tail) + anchor", async () => {
     await runTrigger({ executorSessionCaptureMaxEvents: 5 }, TEN);
     const events = mockCaptureMemory.mock.calls[0][3];
     expect(events).toHaveLength(6); // 5 transcript (tail) + 1 anchor
-    // The tail is entries 6..10 (1-based lines 6..10).
-    expect(events.slice(0, 5).map((e) => e.metadata?.line)).toEqual([6, 7, 8, 9, 10]);
+    // The tail is entries 6..10, identified by the timestamp each one was written with.
+    expect(events.slice(0, 5).map((e) => e.created_at)).toEqual([
+      "2026-08-19T04:00:06.000Z",
+      "2026-08-19T04:00:07.000Z",
+      "2026-08-19T04:00:08.000Z",
+      "2026-08-19T04:00:09.000Z",
+      "2026-08-19T04:00:10.000Z",
+    ]);
     expect(events[5].event_type).toBe("task_completion");
   });
 
@@ -401,7 +373,6 @@ describe("handleGraphFailure facade terminal-failure seam (RUFU-122)", () => {
     expect(events[events.length - 1]).toMatchObject({
       event_type: "task_failure",
       content: "Ship feature",
-      metadata: { status: "failed" },
     });
 
     // The completion seam fires for the same task id on the SAME gate set the
@@ -562,7 +533,11 @@ describe("durable capture cursor across restarts (RUFU-978)", () => {
     expect(mockCaptureMemory).toHaveBeenCalledTimes(2);
     const events = uploadedEvents()[1];
     expect(events).toHaveLength(3); // 2 new transcript events + the anchor
-    expect(events.slice(0, 2).map((e) => e.metadata?.line)).toEqual([4, 5]);
+    // Which entries they are is answered by their own event times, not by a sent line number.
+    expect(events.slice(0, 2).map((e) => e.created_at)).toEqual([
+      "2026-08-19T04:00:04.000Z",
+      "2026-08-19T04:00:05.000Z",
+    ]);
     expect(events[0].content).toBe("d");
     expect(events[1].content).toBe("e");
     expect(events[2].event_type).toBe("task_completion");
@@ -600,7 +575,7 @@ describe("durable capture cursor across restarts (RUFU-978)", () => {
 
     const events = uploadedEvents()[0];
     expect(events).toHaveLength(2); // only line 3 plus the anchor
-    expect(events[0]).toMatchObject({ event_type: "tool_use", content: "c", metadata: { line: 3 } });
+    expect(events[0]).toMatchObject({ event_type: "tool_use", content: "c" });
     expect(s.cursor()).toMatchObject({ entries: 3, anchorKind: "completion" });
   });
 
@@ -688,7 +663,13 @@ describe("durable capture cursor across restarts (RUFU-978)", () => {
 
     const events = uploadedEvents()[0];
     expect(events).toHaveLength(6); // 5 kept transcript events + anchor
-    expect(events.slice(0, 5).map((e) => e.metadata?.line)).toEqual([6, 7, 8, 9, 10]);
+    expect(events.slice(0, 5).map((e) => e.created_at)).toEqual([
+      "2026-08-19T04:00:06.000Z",
+      "2026-08-19T04:00:07.000Z",
+      "2026-08-19T04:00:08.000Z",
+      "2026-08-19T04:00:09.000Z",
+      "2026-08-19T04:00:10.000Z",
+    ]);
     // Lines 1..5 were deliberately not sent, but they are past-the-cursor content the operator's
     // cap retired; the position covers them so no later capture re-offers them.
     expect(s.cursor().entries).toBe(10);
