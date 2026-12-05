@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import {
   classifyDashboardFatalExit,
+  createDashboardAgentStore,
   hasLiveSupervisingParent,
   resolveDashboardRestartMode,
   resolveSelfRespawnCommand,
@@ -16,6 +19,7 @@ import {
   type SupervisedChildHandle,
 } from "../dashboard.js";
 import { FUSION_NON_RETRYABLE_EXIT_CODE, FUSION_RESTART_EXIT_CODE } from "@fusion/core";
+import type { TaskStore } from "@fusion/core";
 
 /*
 FNXC:SystemPanel 2026-07-12-14:25:
@@ -220,6 +224,49 @@ describe("UI-only host owns no agent runtime", () => {
 
   it("leaves the monitor absent rather than a proxy over an unassigned reference", () => {
     expect(source).toContain("heartbeatMonitor: undefined");
+  });
+});
+
+/*
+FNXC:HeartbeatAgentStoreTaskStore 2026-11-19-19:38 (RUFU-626):
+The 2026-10-10 heartbeat lane failed `fn_task_handoff_to_workflow_executor` twice with
+"TaskStore not configured for task-handoff operations" because its host process had built the
+AgentStore WITHOUT the constructor-only TaskStore mount, stranding an executor-class card that
+could only be released through that lever. The UI-only `HeartbeatMonitor` composition of that
+era was since removed (FNXC:HeartbeatOwnership 2026-11-11-00:07, pinned above), so the
+composition-root invariant now holds at the surviving dashboard root: the process AgentStore
+must be task-capable. A real AgentStore over a fake TaskStore proves the mount took: the
+handoff reaches the PostgreSQL-layer guard and is NEVER refused by the mount guard, which is
+the exact sentence that stranded RUFU-366.
+*/
+describe("dashboard composition root is task-capable", () => {
+  const source = readFileSync(fileURLToPath(new URL("../dashboard.ts", import.meta.url)), "utf8");
+
+  it("constructs the process AgentStore through the task-mounting factory", () => {
+    expect(source).toContain(
+      "createDashboardAgentStore({ rootDir: store.getFusionDir(), asyncLayer: dashboardLayer, taskStore: store })",
+    );
+  });
+
+  it("hands AgentStore a TaskStore mount so the handoff never answers 'TaskStore not configured'", async () => {
+    const rootDir = mkdtempSync(join(tmpdir(), "rufu-626-agentstore-"));
+    try {
+      const fakeTaskStore = { getSettings: async () => ({}) } as unknown as TaskStore;
+      const store = createDashboardAgentStore({
+        rootDir,
+        // The layer stays unmounted on purpose: with the TaskStore mount in place the handoff
+        // must fail one guard DEEPER ("PostgreSQL persistence"), proving the capability guard
+        // itself passed. This mirrors the spec's accepted evidence shape.
+        asyncLayer: undefined as unknown as NonNullable<ReturnType<TaskStore["getAsyncLayer"]>>,
+        taskStore: fakeTaskStore,
+      });
+      expect(store.taskStoreConfigured).toBe(true);
+      await expect(store.handoffTaskToWorkflowExecutor("agent-1", "FN-1")).rejects.toThrow(
+        /TaskStore handoff requires PostgreSQL persistence/,
+      );
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+    }
   });
 });
 

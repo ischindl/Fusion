@@ -1464,6 +1464,22 @@ export async function appendHeartbeatReviewVerdictTool(deps: {
   }
 }
 
+/*
+FNXC:HeartbeatAgentStoreTaskStore 2026-11-19-19:38 (RUFU-626):
+The `AgentStore` task-ownership guards are constructor-mount checks. When a composition root
+built the `AgentStore` without its constructor-only `taskStore`, these throws are an
+environment configuration defect of the host process, not a verdict about the card, and they
+must never surface as an unbounded `tool_error` or an ambiguous auto-claim warning. Measured:
+on 2026-10-10 the heartbeat lane of agent-5683bf15 got
+`{"text":"TaskStore not configured for task-handoff operations"}` twice while card RUFU-366
+sat in `ready_todo` with no executable path. The predicate is the ONE classifier shared by
+the handoff tool and the auto-claim catch; a new guard in this family must be added here, and
+the non-matching errors stay loud (rethrow / plain warning), so a meaningful failure is never
+silenced into "no candidates".
+*/
+const AGENT_STORE_TASK_MOUNT_GUARD =
+  /TaskStore not configured for task-handoff operations|TaskStore not configured for task-claim operations|TaskStore handoff requires PostgreSQL persistence/;
+
 export class HeartbeatMonitor {
   private store: AgentStore;
   private configStore: AgentStore;
@@ -2450,6 +2466,20 @@ export class HeartbeatMonitor {
     if (this.isRunning) return;
 
     this.isRunning = true;
+    /*
+    FNXC:HeartbeatAgentStoreTaskStore 2026-11-19-19:38 (RUFU-626):
+    Fail loudly at the boundary instead of letting the defect surface later as a raw
+    `tool_error` on a lane that has no way to repair it. The monitor can hold a task-capable
+    `taskStore` while the `AgentStore` it was handed was constructed without one (the mount
+    is constructor-only and has no setter), which is exactly the composition-root shape that
+    stranded executor-class cards behind `fn_task_handoff_to_workflow_executor` on 2026-10-10.
+    One warn per start; it names the composition root as the owner of the repair.
+    */
+    if (this.taskStore && (this.store as AgentStore).taskStoreConfigured === false) {
+      heartbeatLog.warn(
+        "HeartbeatMonitor started with a task-capable TaskStore but an AgentStore constructed WITHOUT a TaskStore mount: fn_task_handoff_to_workflow_executor and auto-claim will fail with 'TaskStore not configured…'. This is a composition-root defect — the process that constructed this AgentStore must pass { taskStore } in its constructor (no setter exists).",
+      );
+    }
     const mailboxWakeGeneration = ++this.mailboxWakeGeneration;
     /*
     FNXC:MailboxWakeDeferral 2026-11-11-08:43:
@@ -5120,7 +5150,18 @@ export class HeartbeatMonitor {
               }
             }
           } catch (autoClaimError) {
-            heartbeatLog.warn(`Auto-claim scan failed for ${agentId}: ${autoClaimError instanceof Error ? autoClaimError.message : String(autoClaimError)}`);
+            const autoClaimMessage = autoClaimError instanceof Error ? autoClaimError.message : String(autoClaimError);
+            /*
+            FNXC:HeartbeatAgentStoreTaskStore 2026-11-19-19:38 (RUFU-626):
+            The claim guard throw is the same composition-root class as the handoff tool's;
+            naming it keeps "the host has no TaskStore mount" distinguishable from every
+            other scan error. Non-matching errors keep the exact prior warning shape.
+            */
+            heartbeatLog.warn(
+              AGENT_STORE_TASK_MOUNT_GUARD.test(autoClaimMessage)
+                ? `Auto-claim scan failed for ${agentId}: the AgentStore in this host was constructed without a TaskStore mount (${autoClaimMessage}) — a composition-root configuration error, not a candidate-filter result`
+                : `Auto-claim scan failed for ${agentId}: ${autoClaimMessage}`,
+            );
           }
         }
         if (!taskId) {
@@ -5669,13 +5710,42 @@ export class HeartbeatMonitor {
             description: "Release this queued executor-class task from this durable heartbeat owner so normal Workflow Executor admission can claim it. It never overrides a pause, checkout, reassignment, or active work.",
             parameters: heartbeatHandoffParams,
             execute: async () => {
-              const result = await this.store.handoffTaskToWorkflowExecutor(agentId, handoffTaskId, runContext);
+              /*
+              FNXC:HeartbeatAgentStoreTaskStore 2026-11-19-19:38 (RUFU-626):
+              The guard throws from `handoffTaskToWorkflowExecutor` are environment
+              configuration defects (missing constructor mount), not card-state verdicts, so
+              they are answered as a structured tool error naming the cause instead of
+              escaping as an unbounded `tool_error`. Every other throw keeps its previous
+              loud behavior. The refusal reasons stay distinguishable: `already_released`
+              tells the model the ownership is already gone and admission owns the next
+              step, so a tick never re-presses a released lever.
+              */
+              let result: Awaited<ReturnType<AgentStore["handoffTaskToWorkflowExecutor"]>>;
+              try {
+                result = await this.store.handoffTaskToWorkflowExecutor(agentId, handoffTaskId, runContext);
+              } catch (handoffErr) {
+                const handoffMessage = handoffErr instanceof Error ? handoffErr.message : String(handoffErr);
+                if (AGENT_STORE_TASK_MOUNT_GUARD.test(handoffMessage)) {
+                  heartbeatLog.warn(`fn_task_handoff_to_workflow_executor hit an environment configuration error for ${agentId}/${handoffTaskId} (not a card-state refusal): ${handoffMessage}`);
+                  return {
+                    content: [{ type: "text" as const, text: `Task handoff could not run: the AgentStore in this heartbeat's host process was constructed without a TaskStore mount (${handoffMessage}). This is a host composition error, not a refusal of this card's state, and retrying this tool cannot fix it; the host process must construct AgentStore with { taskStore }.` }],
+                    details: { outcome: "infrastructure_unavailable", cause: handoffMessage },
+                    isError: true,
+                  };
+                }
+                throw handoffErr;
+              }
               if (result.ok) {
                 taskId = undefined;
                 isNoTaskRun = true;
                 return { content: [{ type: "text" as const, text: "Task ownership handed off to the Workflow Executor." }], details: { outcome: "handed_off" } };
               }
-              return { content: [{ type: "text" as const, text: `Task handoff was not applied: ${result.reason}.` }], details: { outcome: "not_applied", reason: result.reason } };
+              const handoffText = result.reason === "already_released"
+                ? "Task handoff was not applied: this card is already released from the heartbeat lane and no agent owns it (already_released). Normal Workflow Executor admission decides its next step; calling this tool again cannot change that."
+                : result.reason === "assigned_to_other"
+                  ? "Task handoff was not applied: another owner now holds this card (assigned_to_other). It is theirs to release, not this lane's."
+                  : `Task handoff was not applied: ${result.reason}.`;
+              return { content: [{ type: "text" as const, text: handoffText }], details: { outcome: "not_applied", reason: result.reason } };
             },
           });
         }

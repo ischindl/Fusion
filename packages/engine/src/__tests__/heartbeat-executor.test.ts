@@ -4735,6 +4735,101 @@ describe("executeHeartbeat", () => {
       expect(store.handoffTaskToWorkflowExecutor).toHaveBeenCalledTimes(1);
       expect(store.handoffTaskToWorkflowExecutor).toHaveBeenCalledWith("agent-001", "FN-001", expect.anything());
     });
+
+    /*
+    FNXC:HeartbeatAgentStoreTaskStore 2026-11-19-19:38 (RUFU-626) — symptom gate:
+    On 2026-10-10 the heartbeat lane of agent-5683bf15 recorded two `tool_error` rows on card
+    RUFU-366 with the text "TaskStore not configured for task-handoff operations": the host's
+    AgentStore was constructed without its constructor-only TaskStore mount, the throw escaped
+    the tool unbounded, and the card kept its `ready_todo` residency with no executable path.
+    These pins hold the repaired boundary in both directions: the mount failure becomes a
+    structured, self-explaining tool error while the tick still completes, and an honest
+    state refusal (`already_released`) names admission as the next owner instead of reading
+    like "call me again". The lane is role `executor` on purpose: a declined binding (e.g. role
+    `engineer`) releases through the seam directly and never opens a session, so it could not
+    reach the tool surface these two cases are about.
+    */
+    it("answers a missing TaskStore mount with a structured tool error while the tick still completes", async () => {
+      const store = createStoreWithAgentForExec();
+      (store.handoffTaskToWorkflowExecutor as ReturnType<typeof vi.fn>).mockRejectedValue(
+        new Error("TaskStore not configured for task-handoff operations"),
+      );
+      let toolResult: any;
+      const mockSession = createMockAgentSession();
+      mockedCreateFnAgent.mockImplementation(async (opts: any) => {
+        const handoff = opts.customTools.find((tool: { name: string }) => tool.name === "fn_task_handoff_to_workflow_executor");
+        expect(handoff).toBeDefined();
+        mockSession.prompt = vi.fn().mockImplementation(async () => {
+          toolResult = await handoff.execute("handoff-infra-1", {});
+        });
+        return { session: mockSession as any };
+      });
+
+      const monitor = new HeartbeatMonitor({ store, taskStore: mockTaskStore, rootDir: "/tmp" });
+      const run = await monitor.executeHeartbeat({ agentId: "agent-001", source: "timer" });
+
+      expect(toolResult.isError).toBe(true);
+      expect(toolResult.content[0].text).toContain("TaskStore not configured for task-handoff operations");
+      expect(toolResult.content[0].text).toMatch(/composition/i);
+      expect(toolResult.details).toMatchObject({ outcome: "infrastructure_unavailable" });
+      expect(heartbeatLog.warn).toHaveBeenCalledWith(expect.stringContaining("environment configuration error"));
+      // The exception must not end the heartbeat run — the tick completes honestly.
+      expect(run.status).toBe("completed");
+    });
+
+    it("tells the lane an already-released card belongs to admission, not to a retry", async () => {
+      const store = createStoreWithAgentForExec();
+      (store.handoffTaskToWorkflowExecutor as ReturnType<typeof vi.fn>).mockResolvedValue({
+        ok: false,
+        reason: "already_released",
+      });
+      let toolResult: any;
+      const mockSession = createMockAgentSession();
+      mockedCreateFnAgent.mockImplementation(async (opts: any) => {
+        const handoff = opts.customTools.find((tool: { name: string }) => tool.name === "fn_task_handoff_to_workflow_executor");
+        mockSession.prompt = vi.fn().mockImplementation(async () => {
+          toolResult = await handoff.execute("handoff-released-1", {});
+        });
+        return { session: mockSession as any };
+      });
+
+      const monitor = new HeartbeatMonitor({ store, taskStore: mockTaskStore, rootDir: "/tmp" });
+      await monitor.executeHeartbeat({ agentId: "agent-001", source: "timer" });
+
+      const text: string = toolResult.content[0].text;
+      expect(text).toContain("already released");
+      expect(text).toContain("admission");
+      // Must not read as "press me again" — the release lever on a released card is a dueling claim.
+      expect(text).not.toMatch(/try again/i);
+      // A state refusal is honest guidance, not an error envelope.
+      expect(toolResult.isError).toBeUndefined();
+    });
+
+    it("warns at start when the handed AgentStore was constructed without a TaskStore mount", () => {
+      const store = createStoreWithAgentForExec();
+      Object.defineProperty(store, "taskStoreConfigured", { value: false, configurable: true });
+      vi.mocked(heartbeatLog.warn).mockClear();
+      const monitor = new HeartbeatMonitor({ store, taskStore: mockTaskStore, rootDir: "/tmp" });
+      monitor.start();
+      try {
+        expect(heartbeatLog.warn).toHaveBeenCalledWith(expect.stringContaining("composition-root defect"));
+      } finally {
+        monitor.stop();
+      }
+    });
+
+    it("stays silent at start when the AgentStore carries its TaskStore mount", () => {
+      const store = createStoreWithAgentForExec();
+      Object.defineProperty(store, "taskStoreConfigured", { value: true, configurable: true });
+      vi.mocked(heartbeatLog.warn).mockClear();
+      const monitor = new HeartbeatMonitor({ store, taskStore: mockTaskStore, rootDir: "/tmp" });
+      monitor.start();
+      try {
+        expect(heartbeatLog.warn).not.toHaveBeenCalledWith(expect.stringContaining("composition-root defect"));
+      } finally {
+        monitor.stop();
+      }
+    });
   });
 
   describe("fn_heartbeat_done tool", () => {

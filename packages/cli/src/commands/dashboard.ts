@@ -844,6 +844,39 @@ async function resolveDashboardAuthToken(opts: { noAuth?: boolean; token?: strin
   return tokenManager.generateToken();
 }
 
+/**
+ * Build the process-long dashboard `AgentStore`.
+ *
+ * FNXC:HeartbeatAgentStoreTaskStore 2026-11-19-19:38 (RUFU-626):
+ * The dashboard AgentStore must carry the project `TaskStore`. Every `AgentStore`
+ * task-ownership operation the heartbeat/tool lanes reach — `handoffTaskToWorkflowExecutor`
+ * (the documented lever that releases an executor-class card bound to a durable heartbeat
+ * session back to Workflow Executor admission) and `claimTaskForAgent` (auto-claim) — is
+ * bound to the constructor-only `taskStore` mount; no setter exists and none may be added.
+ * When a mount is missing, those operations throw "TaskStore not configured for
+ * task-handoff/task-claim operations", which surfaced as a raw `tool_error` on the
+ * 2026-10-10 heartbeat lane while card RUFU-366 sat in `ready_todo` with no executable path.
+ * Measured drift at implementation time: the UI-only `HeartbeatMonitor` composition this
+ * card named as the broken root was since removed by the FNXC:HeartbeatOwnership
+ * 2026-11-11-00:07 process-split rollback (an `--no-engine` host owns no agent runtime), so
+ * the sole production monitor is the engine's, which mounts `taskStore` at its own root.
+ * This factory keeps the invariant at the surviving dashboard root and makes it testable
+ * (`packages/cli/src/commands/__tests__/dashboard-supervise.test.ts`).
+ * Deliberately deferred parity: `claimStore`/`nodeId` (the cross-node checkout mutex) are
+ * NOT mounted here; UI-only node-mutex parity is out of RUFU-626 scope.
+ */
+export function createDashboardAgentStore(options: {
+  rootDir: string;
+  asyncLayer: NonNullable<ReturnType<TaskStore["getAsyncLayer"]>>;
+  taskStore: TaskStore;
+}): AgentStore {
+  return new AgentStore({
+    rootDir: options.rootDir,
+    asyncLayer: options.asyncLayer,
+    taskStore: options.taskStore,
+  });
+}
+
 export async function runDashboard(port: number, opts: { paused?: boolean; dev?: boolean; noEngine?: boolean; interactive?: boolean; open?: boolean; host?: string; noAuth?: boolean; token?: string; lang?: string; portIntent?: PortIntent; noEngineClaim?: boolean; allowMultipleEngines?: boolean; assertPortFreeDeps?: AssertPortFreeDeps; assertInspectorDeps?: AssertInspectorHealthyDeps } = {}) {
   // Default to localhost so the dashboard (and its shell-capable terminal API)
   // is not exposed on the LAN. Pass --host 0.0.0.0 explicitly to opt-in.
@@ -1245,7 +1278,9 @@ export async function runDashboard(port: number, opts: { paused?: boolean; dev?:
   */
   await phaseTime("store.init", () => store.init(), logPhase);
   const pluginStore = store.getPluginStore();
-  agentStore = new AgentStore({ rootDir: store.getFusionDir(), asyncLayer: dashboardLayer });
+  // FNXC:HeartbeatAgentStoreTaskStore 2026-11-19-19:38 (RUFU-626): task-capable by construction;
+  // see `createDashboardAgentStore` for why `taskStore` must be mounted at this root.
+  agentStore = createDashboardAgentStore({ rootDir: store.getFusionDir(), asyncLayer: dashboardLayer, taskStore: store });
   if (tui) tui.setLoadingStatus(DASHBOARD_STARTUP_STATUS.initializingAgentStore);
   await phaseTime("satellites.init", () => Promise.all([
     automationStore.init(),

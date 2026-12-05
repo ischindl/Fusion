@@ -714,6 +714,23 @@ export class AgentStore extends EventEmitter {
   }
 
   /**
+   * Whether this instance was constructed with a `TaskStore` mount.
+   *
+   * FNXC:HeartbeatAgentStoreTaskStore 2026-11-19-19:38 (RUFU-626):
+   * Diagnostic-only capability read, never a lifecycle authority. `taskStore` is accepted
+   * ONLY in the constructor (no setter exists and none may be added), so a composition root
+   * that forgot the mount can only be caught by observation. `handoffTaskToWorkflowExecutor`,
+   * `claimTaskForAgent`, and the checkout/release guards throw "TaskStore not configured…"
+   * when unmounted; on 2026-10-10 that raw throw escaped the heartbeat handoff tool as a
+   * `tool_error` and stranded an executor-class card. `HeartbeatMonitor.start()` reads this
+   * getter once to warn at startup when a root handed it an unmounted store, naming the
+   * composition defect before a lane pays for it.
+   */
+  public get taskStoreConfigured(): boolean {
+    return this.taskStore !== undefined;
+  }
+
+  /**
    * FNXC:WorkflowAgentRouting 2026-08-07-05:52:
    * Workflow capacity is a PostgreSQL lease rather than a process-local count.
    * The project advisory lock serializes project then agent admission across
