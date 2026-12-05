@@ -66,6 +66,8 @@ import {
   resolveLifecycleColumns,
   prefetchWorkflowSelections,
   type WorkflowSelectionCache,
+  type WorkflowSelectionReadTally,
+  type WorkflowDefinitionReadTally,
   resolveWorkflowIrForTaskWithProvenance,
   createWorkflowResolutionPass,
   resolveProjectColumnsForRoles,
@@ -547,6 +549,7 @@ import {
   createWorkflowListTool,
   createWorkflowSelectTool,
   resolveTerminalColumnsForTasks,
+  readBoardTaskRowsForAgent,
 } from "./agent-tools.js";
 import {
   getResearchGuidanceForSurface,
@@ -6236,16 +6239,25 @@ export class TriageProcessor {
         TASK_BOARD_READ_CAVEAT,
       parameters: Type.Object({}),
       execute: async () => {
-        const tasks = await store.listTasks({ slim: true, includeArchived: false });
-        /* FNXC:WorkflowResolvedColumns 2026-07-30-11:30 (batch-engine tail): triage's own copy of the
-           fn_task_list terminal filter — same defect, same helper. Converting one copy and leaving the
-           other is the Surface Enumeration failure this program keeps hitting. */
-        const isTerminal = await resolveTerminalColumnsForTasks(store, tasks);
-        const active = tasks.filter((t) => !isTerminal(t));
+        /*
+        FNXC:BoardReadPerCardCost 2026-12-05-14:49 (RUFU-803 — the two board copies are now one reader):
+        This copy used to own its own `listTasks` option bag and terminal resolution, and it drifted: no field
+        declaration, so it paid the per-card `PROMPT.md` sync that `createTaskListTool` also paid. Both
+        surfaces now call the ONE reader, and each keeps its own formatter and clamp — the printed board is
+        still this surface's to decide. `slim` implies `excludeLog` in the shared bag, which is why the
+        omitted `excludeLog` here was never a real divergence.
+        */
+        const { rows: active, selectionReads, definitionReads } = await readBoardTaskRowsForAgent(store, {
+          includeDone: false,
+        });
+        const readShape = {
+          selectionReads: { ...selectionReads },
+          definitionReads: { ...definitionReads },
+        };
         if (active.length === 0) {
           return {
             content: [{ type: "text" as const, text: "No active tasks." }],
-            details: {},
+            details: { ...readShape },
           };
         }
         const lines = active.map((t) => {
@@ -6269,7 +6281,7 @@ export class TriageProcessor {
         const formatter = resolveTaskListFormatter(fusionCore);
         return {
           content: [{ type: "text" as const, text: formatter(lines, { clamp: fusionCore.clampTaskListText }) }],
-          details: {},
+          details: { ...readShape },
         };
       },
     };
@@ -6293,20 +6305,39 @@ export class TriageProcessor {
             details: {},
           };
         }
+        /* FNXC:BoardReadFieldDeclaration 2026-12-05-14:49 (RUFU-803): triage's own copy of the search read
+           declares the same single wide field as `createTaskSearchTool`. Converting one copy and leaving the
+           other is the Surface Enumeration failure this program keeps hitting. */
         const results = await store.searchTasks(query, {
           slim: true,
           includeArchived: false,
           limit: params.limit ?? 20,
+          fields: ["description"],
         });
         const includeDone = params.includeDone ?? false;
-        const isTerminalResult = includeDone ? undefined : await resolveTerminalColumnsForTasks(store, results);
+        /* FNXC:BoardReadPerCardCost 2026-12-05-14:49: triage's own copy of the search read reports the same
+           read shape as `createTaskSearchTool`. Two copies of a tool, one read shape, one measurement. */
+        const selectionCache: WorkflowSelectionCache = new Map();
+        const selectionReads: WorkflowSelectionReadTally = { batched: 0, singles: 0 };
+        const definitionReads: WorkflowDefinitionReadTally = { definitions: 0 };
+        const isTerminalResult = includeDone
+          ? undefined
+          : await resolveTerminalColumnsForTasks(store, results, {
+            selectionCache,
+            selectionReadTally: selectionReads,
+            definitionReadTally: definitionReads,
+          });
         const filtered = includeDone
           ? results
           : results.filter((t) => !isTerminalResult!(t));
+        const readShape = {
+          selectionReads: { ...selectionReads },
+          definitionReads: { ...definitionReads },
+        };
         if (filtered.length === 0) {
           return {
             content: [{ type: "text" as const, text: "No tasks matched." }],
-            details: {},
+            details: { ...readShape },
           };
         }
         const lines = filtered.map((t) => {
@@ -6319,7 +6350,7 @@ export class TriageProcessor {
         });
         return {
           content: [{ type: "text" as const, text: `Search results for "${query}" (${filtered.length}):\n${lines.join("\n")}` }],
-          details: {},
+          details: { ...readShape },
         };
       },
     };

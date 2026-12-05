@@ -2646,7 +2646,15 @@ export class TaskStore extends EventEmitter<TaskStoreEvents> {
   async getActiveMergingTask(excludeTaskId?: string): Promise<string | undefined> {
     return getActiveMergingTaskImpl(this, excludeTaskId);
   }
-  async searchTasks(query: string, options?: { limit?: number; offset?: number; slim?: boolean; includeArchived?: boolean }): Promise<Task[]> {
+  /*
+  FNXC:BoardReadFieldDeclaration 2026-12-05-14:49 (RUFU-803):
+  `fields` is the SAME declaration `listTasks` takes, over the same closed `TaskListReadField` vocabulary —
+  absent means wide (today's row, byte-for-byte) and `[]` means no wide column at all. It exists here because
+  the search hydrator synced every hit's `PROMPT.md` whether or not the caller could read `steps`, and the
+  agent board read is per-card for it just as the list read was. Nothing else passes it, so nothing else
+  changes: the dashboard search feeds and the near-duplicate probe stay undeclared.
+  */
+  async searchTasks(query: string, options?: { limit?: number; offset?: number; slim?: boolean; includeArchived?: boolean; fields?: ListTasksOptions["fields"]; excludeLog?: boolean }): Promise<Task[]> {
     return searchTasksImpl(this, query, options);
   }
   async findRecentTasksByContentFingerprint( fingerprint: string, options?: { windowMs?: number; includeArchived?: boolean }, ): Promise<Task[]> {

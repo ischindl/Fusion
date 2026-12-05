@@ -98,3 +98,56 @@ describe("RUFU-378 board-read tool descriptions carry the intake-stub caveat", (
     expect(descriptionOf(triageTools(), "fn_task_show")).not.toContain(TASK_BOARD_READ_CAVEAT);
   });
 });
+
+/*
+FNXC:BoardReadPerCardCost 2026-12-05-14:49 (RUFU-803):
+This file owns the board tools' OUTPUT contract, so it owns the moment their `details` grew. The rule is
+additive: `count` is exactly what it was, and the two new keys state the read shape in counted reads rather
+than in an adjective. `count` is asserted with its value, not just its presence — a tool that stopped
+counting rows while gaining a performance field is the failure mode this pins out.
+*/
+describe("RUFU-803 board-read tools report their read shape additively", () => {
+  type Details = Record<string, unknown> & {
+    count?: number;
+    selectionReads?: { batched: number; singles: number };
+    definitionReads?: { definitions: number };
+  };
+
+  const READ_SHAPE = {
+    selectionReads: { batched: 0, singles: 0 },
+    definitionReads: { definitions: 0 },
+  };
+
+  it("agent-tools fn_task_list keeps `count` and adds the counted read shape", async () => {
+    const details = (await createTaskListTool(createStore()).execute("c-list", {} as never))
+      .details as Details;
+    expect(details.count).toBe(0);
+    expect(details).toEqual({ count: 0, ...READ_SHAPE });
+  });
+
+  it("agent-tools fn_task_search keeps `count` and adds the counted read shape", async () => {
+    const details = (await createTaskSearchTool(createStore()).execute("c-search", {
+      query: "nothing",
+    } as never)).details as Details;
+    expect(details.count).toBe(0);
+    expect(details).toEqual({ count: 0, ...READ_SHAPE });
+  });
+
+  it("triage's two copies gained the read shape and never grew a `count` they never had", async () => {
+    const tools = triageTools() as unknown as Array<{
+      name: string;
+      execute: (id: string, params: never) => Promise<{ details: unknown }>;
+    }>;
+    const list = tools.find((tool) => tool.name === "fn_task_list")!;
+    const search = tools.find((tool) => tool.name === "fn_task_search")!;
+
+    const listDetails = (await list.execute("c-triage-list", {} as never)).details as Details;
+    expect(listDetails).toEqual(READ_SHAPE);
+    expect(listDetails).not.toHaveProperty("count");
+
+    const searchDetails = (await search.execute("c-triage-search", { query: "nothing" } as never))
+      .details as Details;
+    expect(searchDetails).toEqual(READ_SHAPE);
+    expect(searchDetails).not.toHaveProperty("count");
+  });
+});

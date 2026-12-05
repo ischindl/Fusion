@@ -493,6 +493,53 @@ reclaim sweep can hold the tree anyway.
 **Invariant:** *evidence about a checkout must not be content of that checkout.* The same discipline that keeps a
 built artifact out of version control keeps a verification transcript out of one.
 
+## An agent board read is proven by counted reads and counted parses
+
+<!-- FNXC:BoardReadTestInvariants 2026-12-05-15:17 (RUFU-803):
+Rule written from a defect that ran 16-25 minutes per board listing and was invisible to every test in the
+repository. `agent-tools-renamed-terminal-columns.test.ts` covered the terminal FILTER and
+`list-tasks-selection-batching.pg.test.ts` covered the STORE's batching, and nothing at all covered the
+shape of the read an AGENT tool performs: the resolver passed only an IR cache into `resolveWorkflowIrForTask`
+so every card issued its own selection SELECT, and an undeclared field set made the same call parse every
+card's `PROMPT.md`. Both were green the whole time. -->
+
+An agent-facing board read (`fn_task_list`, `fn_task_search`) is verified by **counted** workflow-selection
+reads and **counted** `PROMPT.md` parses. Three things follow, and each one closes a hole that this repo has
+already fallen into:
+
+- **Counted, never cache-sized.** `packages/engine/src/execution/hold-release.ts` states the rule: cache-size
+  growth is not evidence. A pass that issues one batch and a pass that issues N singles leave a cache with
+  the same length; only `{ batched, singles }` distinguishes them. No test in this family may assert
+  `cache.size`.
+- **Counted, never timed.** No wall-clock, `sleep`, polling loop, retry, or widened-timeout assertion belongs
+  in these tests. The incident measurement is already on record (960 595 / 1 068 189 / 1 485 897 ms at ~400
+  cards, RUFU-799 rev3), so re-running a 20-minute board adds nothing and a timing assertion becomes next
+  week's flake quarantine candidate.
+- **Flatness is an assertion, not a vibe.** Run the read at two board sizes and `expect(at200).toEqual(at50)`.
+  `O(workflows)` is allowed to be 2 at both sizes; a count that grows with cards is the regression.
+
+The counter lives in the fake store, separated per read kind (`getTaskWorkflowSelectionAsync` singles /
+`getTaskWorkflowSelectionsAsync` batches / `parseStepsFromPrompt` parses), and the tool's self-reported
+`details` must **equal** that counted tally: a read shape the store never performed is worse than no report,
+because the tool record is what an operator reads. See
+`packages/engine/src/__tests__/agent-tools-board-read-read-shape.test.ts`.
+
+Two supporting conventions the counted fake cannot supply on its own:
+
+1. **A declared read must be proven against a real store, not only a fake.** A fake ignores `fields`, so it
+   cannot show that a narrower SELECT still answers the same questions. The column-set and row-value legs
+   live in `postgres/search-tasks-field-declaration.pg.test.ts` and
+   `postgres/list-tasks-selection-batching.pg.test.ts`.
+2. **Write the counted test RED first and keep its counts in the file.** A test authored after the fix cannot
+   describe the failure it was written to prevent; the RED counts in the header are the regression record.
+
+**Surface Enumeration placement:** for a change to a shared read path, the checklist's "data/lane states"
+arm must include an empty board, at least two populated board sizes, a card with no workflow selection, a
+card on each of two workflow definitions, a renamed `complete` lane, and a malformed `PROMPT.md`. Those are
+the states where a read-shape fix and a correctness regression look identical.
+
+Full note: [`docs/solutions/performance/list-tasks-agent-board-read-shape.md`](../solutions/performance/list-tasks-agent-board-read-shape.md).
+
 ## Dynamic-list verification
 
 <!-- FNXC:DynamicListTesting 2026-09-07-17:16: FN-311 makes automatic pagination and bounded rendering one cross-surface contract. Tests must cover the production host, not only the primitive: stable cursor continuation, stale-response fencing, intersection and scroll fallback, variable-height remeasurement, prepend anchoring, unmount cleanup, and a bounded DOM under at least 10,000 logical rows. -->

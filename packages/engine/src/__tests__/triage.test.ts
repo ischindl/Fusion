@@ -8193,6 +8193,9 @@ describe("TriageProcessor delegation tools", () => {
       slim: true,
       includeArchived: false,
       limit: 20,
+      // RUFU-803: the searched row declares the one wide field its listing prints, which is what stops
+      // the hydrator reading every hit's PROMPT.md. Exact match kept: the declaration is contractual now.
+      fields: ["description"],
     });
     expect(text).toContain('Search results for "rebase diff" (1):');
     expect(text).not.toContain("FN-100 (done): Fix rebase merge truncation");
@@ -8350,6 +8353,8 @@ describe("FN-4774 regression: triage duplicate detection over done/archived task
       slim: true,
       includeArchived: false,
       limit: 20,
+      // RUFU-803: same declared read shape.
+      fields: ["description"],
     });
     expect(text).not.toContain("FN-DONE");
   });

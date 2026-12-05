@@ -2170,7 +2170,7 @@ export async function listCurrentTasksPageImpl(store: TaskStore, options: { limi
     ]);
     const hasMore = pageRows.length > limit;
     const selectedRows = pageRows.slice(0, limit);
-    const tasks = await hydrateSearchTaskRows(store, selectedRows, true, true);
+    const tasks = await hydrateSearchTaskRows(store, selectedRows, true, true, true);
     const last = tasks.at(-1);
     return {
       tasks,
@@ -2776,6 +2776,13 @@ async function hydrateSearchTaskRows(
   pgRows: Record<string, unknown>[],
   slim: boolean,
   compactBoardFeed: boolean,
+  /*
+  FNXC:BoardReadFieldDeclaration 2026-12-05-14:49 (RUFU-803): the caller declared `steps`, so the
+  `PROMPT.md` sync below may run. A board read that does not declare it must not reach the tail at all:
+  this hydrator is reached once per row, so the tail was one file read per searched card. The board-feed
+  page reader passes `true` and keeps today's shape exactly.
+  */
+  stepsDeclared: boolean,
 ): Promise<Task[]> {
 const now = Date.now();
 const settings = await store.getSettingsFast();
@@ -2923,6 +2930,10 @@ const logFreeHistory = await gateLogFreeEnvelopeRows(
   if (task.steps.length > 0) {
     return task;
   }
+  // FNXC:BoardReadFieldDeclaration 2026-12-05-14:49 (RUFU-803): undeclared caller, so no PROMPT.md read.
+  if (!stepsDeclared) {
+    return task;
+  }
   // FNXC:TaskDetailPromptResilience 2026-07-10-16:00 (merge port from main):
   // an unreadable PROMPT.md must not reject this Promise.all and 500 the
   // entire search — degrade to the persisted (empty) steps and log.
@@ -2942,7 +2953,7 @@ const logFreeHistory = await gateLogFreeEnvelopeRows(
 
 }
 
-export async function searchTasksImpl(store: TaskStore, query: string, options?: { limit?: number; offset?: number; slim?: boolean; includeArchived?: boolean }): Promise<Task[]> {
+export async function searchTasksImpl(store: TaskStore, query: string, options?: { limit?: number; offset?: number; slim?: boolean; includeArchived?: boolean; fields?: readonly TaskListReadField[]; excludeLog?: boolean }): Promise<Task[]> {
     // FNXC:RuntimePersistenceAsync 2026-06-24-11:00:
     // Backend-mode searchTasks delegates live rows to the generated tsvector
     // index and composes cold-storage matches when requested.
@@ -2951,6 +2962,15 @@ export async function searchTasksImpl(store: TaskStore, query: string, options?:
       return store.listTasks(options);
     }
     const layer = store.asyncLayer!;
+    /*
+    FNXC:BoardReadFieldDeclaration 2026-12-05-14:49 (RUFU-803): the same declaration rule `listTasksImpl`
+    applies to `finalizeSlimListTask`, spelled identically and evaluated once per pass. Absent means wide
+    (today's behavior, byte-for-byte); present without `steps` means this pass reads no `PROMPT.md` at all.
+    The inline hydrator below is the fork's SECOND copy of the step-sync tail (the first is
+    `hydrateSearchTaskRows`); both are gated, because gating one arm and leaving the other is the Surface
+    Enumeration failure this program keeps hitting.
+    */
+    const stepsDeclared = options?.fields === undefined || options.fields.includes("steps");
     const limit = options?.limit;
     const offset = options?.offset ?? 0;
     if (limit !== undefined && Math.max(0, limit) === 0) return [];
@@ -2979,6 +2999,8 @@ export async function searchTasksImpl(store: TaskStore, query: string, options?:
       // FNXC:MultiProjectIsolation 2026-07-10: scope search to the bound project
       // (load-bearing for the CREATE-time near-duplicate check via searchTasks).
       projectId: layer.projectId,
+      // FNXC:BoardReadFieldDeclaration 2026-12-05-14:49 (RUFU-803): forwarded declaration; an undeclared read keeps today's SELECT.
+      ...(options?.fields !== undefined ? { fields: options.fields, excludeLog: options.excludeLog === true } : {}),
     });
     if (pgRows.length === 0 && !isLiteralOnlySearchQuery(trimmedQuery)) {
       /*
@@ -3006,6 +3028,9 @@ export async function searchTasksImpl(store: TaskStore, query: string, options?:
         includeArchived,
         archivedColumns: searchHistoricalSentinels,
         projectId: layer.projectId,
+        // FNXC:BoardReadFieldDeclaration 2026-12-05-14:49 (RUFU-803): the cold-index fallback declares the
+        // same columns as the primary path, or a fallback page would be a wider row than the page it replaced.
+        ...(options?.fields !== undefined ? { fields: options.fields, excludeLog: options.excludeLog === true } : {}),
       });
     }
     const now = Date.now();
@@ -3097,6 +3122,12 @@ export async function searchTasksImpl(store: TaskStore, query: string, options?:
         task.log = [];
       }
       if (task.steps.length > 0) {
+        return task;
+      }
+      // FNXC:BoardReadFieldDeclaration 2026-12-05-14:49 (RUFU-803): undeclared caller — this pass reads no
+      // card's PROMPT.md. The `steps.length > 0` early return and the warn-once `catch` below stay for a
+      // caller that DID declare `steps`; the gate removes the read, not the error handling.
+      if (!stepsDeclared) {
         return task;
       }
       // FNXC:TaskDetailPromptResilience 2026-07-10-16:00 (merge port from main):

@@ -84,6 +84,10 @@ describe("FN-4815 triage duplicate-search regression", () => {
       slim: true,
       includeArchived: false,
       limit: 20,
+      // RUFU-803: the searched row declares the one wide field its listing prints, so the hydrator stops
+      // reading every hit's PROMPT.md. Exact-match assertion kept deliberately — the declaration is part
+      // of the contract now, and a bag that dropped it would silently re-arm the per-card file read.
+      fields: ["description"],
     });
     expect(output).not.toContain(`${scenario.doneTask.id} (done):`);
   });
@@ -119,6 +123,8 @@ describe("FN-4815 triage duplicate-search regression", () => {
       slim: true,
       includeArchived: false,
       limit: 20,
+      // RUFU-803: same declared read shape as the arm above.
+      fields: ["description"],
     });
     expect(output).toContain("FN-4726 (done):");
     expect(output).toContain("(done)");

@@ -26,9 +26,10 @@
  *   PostgreSQL integration tests consume.
  */
 import { and, asc, eq, ne, or, sql, type SQL } from "drizzle-orm";
+import type { PgColumn } from "drizzle-orm/pg-core";
 import * as schema from "../../postgres/schema/index.js";
 import type { AsyncDataLayer, DbTransaction } from "../../postgres/data-layer.js";
-import { ACTIVE_TASK_FILTER } from "./async-persistence.js";
+import { ACTIVE_TASK_FILTER, resolveLiveTaskRowProjection, type TaskListReadField } from "./async-persistence.js";
 
 /**
  * The columns searched by the LIKE fallback. These are the same columns the
@@ -153,6 +154,30 @@ export function buildLikeSearchPredicate(tokens: readonly string[]): SQL | undef
   return or(...perTokenClauses) as SQL;
 }
 
+/*
+FNXC:BoardReadFieldDeclaration 2026-12-05-14:49 (RUFU-803):
+The column set a DECLARED live search read sends. It is the SAME function `readLiveTaskRows` calls, which
+is what makes the declared-search SELECT assertable against a real observable rather than a test-local copy.
+
+Called ONLY on the declared branch, and its signature makes an undeclared call unrepresentable — the
+parameter has no optional `fields`. That is deliberate: the argument for exporting this (the same one
+`resolveLiveTaskRowProjection` carries) is that the acceptance claim is about the EXECUTED SELECT, and a
+test that rebuilds the column set locally proves nothing about what the reader sends.
+
+`resolveLiveTaskRowProjection` answers an undeclared read with
+`TASK_READ_PROJECTION` / `TASK_SLIM_PROJECTION`, and those differ from today's search row in two ways that
+matter here: they omit `searchVector`, and the slim one omits `log`. `log` is what a searched card's
+`timedExecutionMs` is currently computed from, so routing undeclared search callers through the projection
+would silently change the author of an unrelated dashboard field. An undeclared search therefore keeps its
+bare `.select()`, byte-for-byte.
+*/
+export function declaredSearchProjection(options: {
+  fields: readonly TaskListReadField[];
+  excludeLog?: boolean;
+}): Record<string, PgColumn> {
+  return resolveLiveTaskRowProjection({ fields: options.fields, excludeLog: options.excludeLog });
+}
+
 /**
  * FNXC:TaskStoreSearch 2026-06-24-10:50:
  * Search tasks via a LIKE-based fallback query. This is the async equivalent
@@ -172,7 +197,26 @@ export function buildLikeSearchPredicate(tokens: readonly string[]): SQL | undef
 export async function searchTasksLike(
   db: AsyncDataLayer["db"] | DbTransaction,
   query: string,
-  options?: { limit?: number; offset?: number; includeArchived?: boolean; projectId?: string; archivedColumns?: ReadonlySet<string> },
+  options?: {
+    limit?: number;
+    offset?: number;
+    includeArchived?: boolean;
+    projectId?: string;
+    archivedColumns?: ReadonlySet<string>;
+    /*
+    FNXC:BoardReadFieldDeclaration 2026-12-05-14:49 (RUFU-803 — a searched row paid for every wide column):
+    The same field declaration `listTasks` already speaks, over the same `TaskListReadField` vocabulary and
+    the same `resolveLiveTaskRowProjection` the list reader uses, so one declaration cannot be spelled two
+    ways across the two readers.
+
+    Applied ONLY when a caller declares fields. An undeclared search keeps its bare `.select()` byte-for-byte:
+    `TASK_READ_PROJECTION` is every column MINUS `searchVector`, so routing undeclared callers through it
+    would silently narrow an unrelated read. This read serves the dashboard search surface and the
+    near-duplicate probe as well as the agent tool, and only the agent tool asked to be narrowed.
+    */
+    fields?: readonly TaskListReadField[];
+    excludeLog?: boolean;
+  },
 ): Promise<Record<string, unknown>[]> {
   const tokens = sanitizeSearchTokens(query);
   if (tokens.length === 0) return [];
@@ -183,11 +227,17 @@ export async function searchTasksLike(
 
   const conditions = [textPredicate, liveSearchPredicate(includeArchived, options?.projectId, options?.archivedColumns)];
 
-  const baseQuery = db
-    .select()
-    .from(schema.project.tasks)
-    .where(and(...conditions))
-    .orderBy(asc(schema.project.tasks.createdAt));
+  const baseQuery = options?.fields === undefined
+    ? db
+      .select()
+      .from(schema.project.tasks)
+      .where(and(...conditions))
+      .orderBy(asc(schema.project.tasks.createdAt))
+    : db
+      .select(declaredSearchProjection({ fields: options.fields, excludeLog: options.excludeLog }))
+      .from(schema.project.tasks)
+      .where(and(...conditions))
+      .orderBy(asc(schema.project.tasks.createdAt));
 
   const rows = options?.limit && options.limit > 0
     ? await baseQuery.limit(options.limit).offset(options.offset ?? 0)
@@ -595,7 +645,16 @@ export function buildArchiveSearchPredicate(query: string): SQL | undefined {
 export async function searchTasksTsvector(
   db: AsyncDataLayer["db"] | DbTransaction,
   query: string,
-  options?: { limit?: number; offset?: number; includeArchived?: boolean; projectId?: string; archivedColumns?: ReadonlySet<string> },
+  options?: {
+    limit?: number;
+    offset?: number;
+    includeArchived?: boolean;
+    projectId?: string;
+    archivedColumns?: ReadonlySet<string>;
+    /** See `searchTasksLike`: the same declared field set, applied only when declared. */
+    fields?: readonly TaskListReadField[];
+    excludeLog?: boolean;
+  },
 ): Promise<Record<string, unknown>[]> {
   const searchPredicate = buildTaskSearchPredicate(query);
   if (!searchPredicate) return [];
@@ -610,11 +669,17 @@ export async function searchTasksTsvector(
     ? sql`ts_rank(${schema.project.tasks.searchVector}, ${tsquery}) DESC`
     : sql`length(${schema.project.tasks.id}) * 0`;
 
-  const baseQuery = db
-    .select()
-    .from(schema.project.tasks)
-    .where(and(...conditions))
-    .orderBy(rankOrder, asc(schema.project.tasks.createdAt));
+  const baseQuery = options?.fields === undefined
+    ? db
+      .select()
+      .from(schema.project.tasks)
+      .where(and(...conditions))
+      .orderBy(rankOrder, asc(schema.project.tasks.createdAt))
+    : db
+      .select(declaredSearchProjection({ fields: options.fields, excludeLog: options.excludeLog }))
+      .from(schema.project.tasks)
+      .where(and(...conditions))
+      .orderBy(rankOrder, asc(schema.project.tasks.createdAt));
 
   const rows = options?.limit && options.limit > 0
     ? await baseQuery.limit(options.limit).offset(options.offset ?? 0)

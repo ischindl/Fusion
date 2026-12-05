@@ -70,6 +70,52 @@ pgTest("TaskStore list selection batching", () => {
     await expectOneBatch(store, ids, () => store.listTasksModifiedSince("2000-01-01T00:00:00.000Z"));
   });
 
+  /*
+  FNXC:BoardReadPerCardCost 2026-12-05-14:49 (RUFU-803 — the narrowing must cost nothing printable):
+  `fn_task_list` and triage's `fn_task_list` now declare `fields: ["description"]`. A counted fake can prove
+  the read got cheaper; only a real store can prove the cheaper read still answers the same questions. This
+  leg compares the two reads row-for-row and field-for-field over exactly the five values the agent listing
+  renders, so "no field disappears" is a measured claim rather than a restatement of the projection code.
+
+  The read-shape half rides alongside it deliberately: the same call that must return the same rows must
+  also still be ONE batch. Cheap-but-wrong and correct-but-N-plus-1 are both failures.
+  */
+  it("an agent board read costs one batch and loses nothing the listing prints", async () => {
+    const store = h.store();
+    const ids = await seedRows(6);
+
+    const control = await store.listTasks({
+      slim: true, includeArchived: false, excludeLog: true, startupMemo: false,
+    });
+    await expectOneBatch(store, ids, () => store.listTasks({
+      slim: true,
+      includeArchived: false,
+      excludeLog: true,
+      startupMemo: false,
+      fields: ["description"],
+    }));
+    const declared = await store.listTasks({
+      slim: true,
+      includeArchived: false,
+      excludeLog: true,
+      startupMemo: false,
+      fields: ["description"],
+    });
+
+    expect(declared.map((task) => task.id)).toEqual(control.map((task) => task.id));
+    expect(declared.length).toBeGreaterThan(0);
+    for (let index = 0; index < control.length; index += 1) {
+      const wide = control[index]!;
+      const narrow = declared[index]!;
+      // The five values `formatTaskSummaryLine` and triage's inline formatter render.
+      expect(narrow.id).toBe(wide.id);
+      expect(narrow.column).toBe(wide.column);
+      expect(narrow.title).toBe(wide.title);
+      expect(narrow.description).toBe(wide.description);
+      expect(narrow.dependencies).toEqual(wide.dependencies);
+    }
+  });
+
   it("preserves every hydrated badge when the batch reader falls back to singular reads", async () => {
     const store = h.store();
     const ids = await seedRows(3);

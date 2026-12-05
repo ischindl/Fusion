@@ -13,7 +13,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import * as fusionCore from "@fusion/core";
-import type { Agent, AgentState, AgentCapability, AgentUpdateInput, AgentLogEntry, Artifact, ArtifactCreateInput, ArtifactWithTask, Task, TaskDocument, TaskDocumentCreateInput, TaskStore, RunMutationContext, MessageStore, Message, SourceType, Settings, ResearchRun, ResearchRunStatus, TaskCreateInput, ReflectionStore, ApprovalRequestStore, ProjectSettings, ChatStore, WorkflowSettingDefinition, GoalStatus, WorkflowIrNode, IdeationCandidate, MissionWithHierarchy, DbTransaction } from "@fusion/core";
+import type { Agent, AgentState, AgentCapability, AgentUpdateInput, AgentLogEntry, Artifact, ArtifactCreateInput, ArtifactWithTask, Task, TaskDocument, TaskDocumentCreateInput, TaskStore, RunMutationContext, MessageStore, Message, SourceType, Settings, ResearchRun, ResearchRunStatus, TaskCreateInput, ReflectionStore, ApprovalRequestStore, ProjectSettings, ChatStore, WorkflowSettingDefinition, GoalStatus, WorkflowIrNode, IdeationCandidate, MissionWithHierarchy, DbTransaction, WorkflowIr, WorkflowSelection, WorkflowSelectionCache, WorkflowSelectionReadTally, WorkflowDefinitionReadTally } from "@fusion/core";
 import { listTraits, isBuiltinWorkflowId, isTaskNotFoundError, renderTaskCommentSection, renderTaskGateEvidenceSection, AgentStore, validateColumnAgentBindings, ColumnAgentBindingError, stripApprovalBypassFlags, WorkflowSettingRejectionError, resolveEffectiveSettingsById, resolveWorkflowIrById, findOrphanedSettingValues, BUILTIN_WORKFLOW_SETTINGS, MAX_TASK_LIST_TEXT_CHARS, TASK_BOARD_READ_CAVEAT, formatCurrentTaskLine, normalizeWorkflowIcon, parseWorkflowIr, WorkflowIrError, assertColumnTraitsValid, ColumnTraitValidationError, formatAgentTimestamp, formatAgentDiagnosticLines, withAgentPendingApprovalCounts, isArchiveMemoryFileName } from "@fusion/core";
 import type { AgentApprovalCountStore } from "@fusion/core";
 import { promoteHeldTask } from "./execution/hold-release.js";
@@ -1773,17 +1773,67 @@ would go inert.
 
 ONE CACHE per call, so a list spanning three workflows reads three IRs rather than one per task.
 */
+
+/*
+FNXC:BoardReadPerCardCost 2026-12-05-14:49 (RUFU-803 — the resolver WAS the N+1):
+The loop above resolves one workflow per card, and until this change it passed only the IR cache into
+`resolveWorkflowIrForTask`. The third argument is keyed by WORKFLOW id, so it never answers the
+SELECTION lookup, and with no fourth argument the resolver fell through to
+`readSelectionWithCoalescing` — one SELECT per card, awaited serially, each one behind the 16-slot
+`SELECTION_READ_CONCURRENCY` semaphore with no timeout. At ~400 non-archived cards that single stage
+measured 960 595 / 1 068 189 / 1 485 897 ms of `fn_task_list` wall time (RUFU-799 rev3).
+
+The fix is the batch primitive RUFU-312 landed for exactly this shape: ONE
+`prefetchWorkflowSelections` for the whole pass into a caller-visible `WorkflowSelectionCache`, then
+the same loop, now answered from that warm cache. `O(workflows)` definition reads stay; the selection
+reads stop scaling with cards. `resolveWorkflowIrForTask` still receives the selection cache, so an id
+the batch could not return is remembered as absent rather than re-read.
+
+NOT WEAKENED, deliberately: the `"done"` legacy-fallback union, the `complete`-flag membership union,
+and the `catch { degraded: Done only }` branch are byte-identical. A batch that throws leaves the cache
+untouched, so every card falls back to exactly the pre-existing path — the filter degrades, it never
+goes inert. Speed is not worth an agent seeing finished work as outstanding.
+
+The tallies are OUTPUT, not behaviour: a caller that passes none is unaffected, and every pre-existing
+call site keeps its old shape because both caches are allocated locally when absent.
+*/
+export interface BoardTerminalResolutionOptions {
+  /** Pass-scoped selection cache. Allocated locally when absent, so a caller may share one across stages. */
+  selectionCache?: WorkflowSelectionCache;
+  /** Additive tally of the selection reads this resolution performed (`{ batched, singles }`). */
+  selectionReadTally?: WorkflowSelectionReadTally;
+  /** Additive tally of the workflow-DEFINITION reads, which scale with workflow count by design. */
+  definitionReadTally?: WorkflowDefinitionReadTally;
+}
+
 export async function resolveTerminalColumnsForTasks(
   store: TaskStore,
   tasks: readonly Task[],
+  options?: BoardTerminalResolutionOptions,
 ): Promise<(task: Task) => boolean> {
   const cache = new Map<string, Awaited<ReturnType<typeof fusionCore.resolveWorkflowIrForTask>>>();
   const terminalByTaskId = new Map<string, ReadonlySet<string>>();
+  const selectionCache = options?.selectionCache ?? new Map<string, WorkflowSelection>();
+  /*
+  FNXC:BoardReadPerCardCost 2026-12-05-14:49 (RUFU-803):
+  Exactly one batched selection read per resolution pass. A store without `getTaskWorkflowSelectionsAsync`
+  is reported by the primitive as `singles`, which is honest: the loop below then really does issue one
+  read per card, and the tally is what `hold-release.ts` insists on — counted reads, never cache length.
+  */
+  const selectionReads = await fusionCore.prefetchWorkflowSelections(
+    store,
+    tasks.map((task) => task.id),
+    selectionCache,
+  );
+  if (options?.selectionReadTally) {
+    options.selectionReadTally.batched += selectionReads.batched;
+    options.selectionReadTally.singles += selectionReads.singles;
+  }
   for (const task of tasks) {
     if (terminalByTaskId.has(task.id)) continue;
     const columns = new Set<string>(["done"]);
     try {
-      const ir = await fusionCore.resolveWorkflowIrForTask(store, task.id, cache);
+      const ir = await fusionCore.resolveWorkflowIrForTask(store, task.id, cache, selectionCache, options?.definitionReadTally);
       if (ir) {
         for (const id of fusionCore.columnsWithFlag(ir, "complete")) columns.add(id);
       }
@@ -2323,6 +2373,77 @@ function formatTaskSummaryLine(task: { id: string; column: string; title?: strin
  * caller to `fn_task_show` for the full description and PROMPT.md before any duplicate, status, or scope
  * judgement. `packages/engine/src/__tests__/board-read-tool-descriptions.test.ts` owns that contract.
  */
+/*
+FNXC:BoardReadPerCardCost 2026-12-05-14:49 (RUFU-803 — one board reader, and it names its own cost):
+There were TWO board readers, not one: `createTaskListTool` and triage's registered `fn_task_list`, each
+with its own `listTasks` option bag, its own terminal resolution, and its own drifted idea of what to ask
+for. Every future fix had to be made twice, and the FNXC notes at both sites say exactly that. This is the
+single owner of the READ; each surface keeps its own clamp and formatter, so the two printed boards can
+still differ where they deliberately do.
+
+It also STATES its read shape. Before this, "the board read is slow" was not separable into "N selection
+SELECTs" and "N PROMPT.md reads" even from a 20-minute log, because neither number existed anywhere. The
+tallies are counted at the store seam by `prefetchWorkflowSelections` and the IR resolver — never inferred
+from cache size, per the rule `packages/engine/src/execution/hold-release.ts` states: cache-size growth is
+not evidence.
+
+`includeDone: false` is what both board surfaces use: skipping terminal resolution entirely is why an
+opt-in done listing costs zero selection reads. The tallies are returned live and snapshotted by each
+caller on the way out, so no surface hands a caller a mutable accumulator.
+*/
+export interface AgentBoardReadOptions {
+  /** Resolve the Complete lanes at all. `false` filters terminal cards; `true` skips the resolution. */
+  includeDone: boolean;
+}
+
+export interface AgentBoardRead {
+  rows: Task[];
+  selectionReads: WorkflowSelectionReadTally;
+  definitionReads: WorkflowDefinitionReadTally;
+}
+
+export async function readBoardTaskRowsForAgent(
+  store: TaskStore,
+  options: AgentBoardReadOptions,
+): Promise<AgentBoardRead> {
+  /*
+  Pass-scoped, never module-scope: a selection cache or IR map that outlived the call would serve the next
+  board read rows the board no longer has. Selections invalidate lane state, so the next pass must observe
+  them (see the note on `resolveWorkflowIrForTaskWithProvenance`).
+  */
+  const selectionCache: WorkflowSelectionCache = new Map();
+  const irCache = new Map<string, WorkflowIr>();
+  const selectionReads: WorkflowSelectionReadTally = { batched: 0, singles: 0 };
+  const definitionReads: WorkflowDefinitionReadTally = { definitions: 0 };
+  /*
+  FNXC:BoardReadFieldDeclaration 2026-12-05-14:49 (RUFU-803): `description` is the only wide field either
+  board surface prints — `id`, `column`, `title` and `dependencies` are always-selected columns. Declaring
+  it is what makes `stepsDeclared` false and the per-card `PROMPT.md` sync zero.
+  FNXC:BoardReadPerCardCost 2026-12-05-14:49: `slim` already implies `excludeLog`
+  (`effectiveExcludeLog = options?.excludeLog === true || slim`), so naming it here is not a divergence
+  from the copy that omitted it; the two reads were always the same column set.
+  */
+  const tasks = await store.listTasks({
+    slim: true,
+    includeArchived: false,
+    excludeLog: true,
+    fields: ["description"],
+    selectionCache,
+    irCache,
+    selectionReadTally: selectionReads,
+    definitionReadTally: definitionReads,
+  });
+  if (options.includeDone) {
+    return { rows: tasks, selectionReads, definitionReads };
+  }
+  const isTerminal = await resolveTerminalColumnsForTasks(store, tasks, {
+    selectionCache,
+    selectionReadTally: selectionReads,
+    definitionReadTally: definitionReads,
+  });
+  return { rows: tasks.filter((task) => !isTerminal(task)), selectionReads, definitionReads };
+}
+
 export function createTaskListTool(store: TaskStore): ToolDefinition {
   return {
     name: "fn_task_list",
@@ -2333,13 +2454,20 @@ export function createTaskListTool(store: TaskStore): ToolDefinition {
       TASK_BOARD_READ_CAVEAT,
     parameters: taskListParams,
     execute: async () => {
-      const tasks = await store.listTasks({ slim: true, includeArchived: false, excludeLog: true });
-      const isTerminal = await resolveTerminalColumnsForTasks(store, tasks);
-      const active = tasks.filter((task) => !isTerminal(task));
-      const lines = active.map(formatTaskSummaryLine);
+      const { rows, selectionReads, definitionReads } = await readBoardTaskRowsForAgent(store, { includeDone: false });
+      const lines = rows.map(formatTaskSummaryLine);
       return {
         content: [{ type: "text" as const, text: formatTaskReadLines(lines, "No active tasks.") }],
-        details: { count: active.length },
+        /*
+        FNXC:BoardReadPerCardCost 2026-12-05-14:49 (RUFU-803): the read shape travels with the result, so a
+        slow board read is diagnosable from the tool record alone — `singles` growing with the card count is
+        stage 1 coming back, a nonzero parse count would be stage 2. Snapshotted, not the live tally.
+        */
+        details: {
+          count: rows.length,
+          selectionReads: { ...selectionReads },
+          definitionReads: { ...definitionReads },
+        },
       };
     },
   };
@@ -2363,13 +2491,35 @@ export function createTaskSearchTool(store: TaskStore): ToolDefinition {
         };
       }
       const limit = Math.min(50, Math.max(1, Math.floor(params.limit ?? 20)));
+      /*
+      FNXC:BoardReadFieldDeclaration 2026-12-05-14:49 (RUFU-803): the searched row prints the same fields the
+      listed row prints, so it declares the same one wide field. Without the declaration every hit's
+      `PROMPT.md` was read and parsed inside `searchTasksImpl`'s hydrator — the same per-card file cost the
+      list read had, bounded only by this tool's `limit <= 50` clamp.
+      */
       const results = await store.searchTasks(query, {
         slim: true,
         includeArchived: false,
         limit,
+        fields: ["description"],
       });
       const includeDone = params.includeDone ?? false;
-      const isTerminalResult = includeDone ? undefined : await resolveTerminalColumnsForTasks(store, results);
+      /*
+      FNXC:BoardReadPerCardCost 2026-12-05-14:49 (RUFU-803): the search surface reports the same read shape
+      as the list surface. Its `limit <= 50` clamp is what made it the discriminator for this defect
+      (20 371-60 663 ms at 50 rows = 0.4-1.2 s per card, RUFU-801), so the number that proved the diagnosis
+      is now the number the tool publishes. `includeDone: true` skips terminal resolution and reads nothing.
+      */
+      const selectionCache: WorkflowSelectionCache = new Map();
+      const selectionReads: WorkflowSelectionReadTally = { batched: 0, singles: 0 };
+      const definitionReads: WorkflowDefinitionReadTally = { definitions: 0 };
+      const isTerminalResult = includeDone
+        ? undefined
+        : await resolveTerminalColumnsForTasks(store, results, {
+          selectionCache,
+          selectionReadTally: selectionReads,
+          definitionReadTally: definitionReads,
+        });
       const filtered = includeDone ? results : results.filter((task) => !isTerminalResult!(task));
       const lines = filtered.map(formatTaskSummaryLine);
       const text = formatTaskReadLines(
@@ -2378,7 +2528,11 @@ export function createTaskSearchTool(store: TaskStore): ToolDefinition {
       );
       return {
         content: [{ type: "text" as const, text }],
-        details: { count: filtered.length },
+        details: {
+          count: filtered.length,
+          selectionReads: { ...selectionReads },
+          definitionReads: { ...definitionReads },
+        },
       };
     },
   };
