@@ -185,6 +185,22 @@ export class ProjectAdmissionCoordinator {
     };
   }
 
+  /**
+   * Whether this project already holds a pending reservation for exactly this candidate.
+   *
+   * RUFU-879 added this read for the execute lane's carried handoff. A cross-lane admission can give an
+   * execute card capacity that its OWN lane has not spent yet, and the lane then meets that same card in
+   * its next pass. Asking `admitNext` again at that moment is not a harmless double-check: the card's own
+   * outstanding reservation is counted by `occupiedCount`, so the card is refused by the capacity its own
+   * handoff took, and the caller's only options are a self-block or a second permit for one card. This
+   * seam lets the owning lane ASK instead of guessing - it reports the reservation registry `admitNext`
+   * itself writes, so the answer cannot drift from the state that decides admission. It is a query and
+   * takes nothing: no reservation, no host slot, no claim is created here.
+   */
+  hasReservationFor(projectId: string, taskId: string): boolean {
+    return this.reservations.get(projectId)?.has(taskId) === true;
+  }
+
   releaseReservation(taskId: string): void {
     for (const [projectId, tasks] of this.reservations) {
       if (!tasks.delete(taskId)) continue;

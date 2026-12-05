@@ -34,12 +34,15 @@ import {
   recoverIdleSemaphoreLeakCandidate,
   registerPreHeldExecutorSlot,
   resolveAgentCapacityLimit,
+  compareAdmissionCandidates,
+  type AdmissionCandidate,
   type AgentSemaphore,
   type CapacityEmptinessProof,
 } from "./concurrency/concurrency.js";
 import { planTaskWorktreePath, resolveTaskWorkingBranch } from "./worktree/worktree-names.js";
 import { invalidateEmptinessProofsForTask, proveDormantCheckoutEmptiness } from "./worktree/checkout-emptiness.js";
 import { schedulerLog } from "./logger.js";
+import { ExecuteHandoffLedger } from "./scheduler/execute-handoffs.js";
 import { emitBoundedRunAudit } from "./util/emit-bounded-run-audit.js";
 import { createRepeatSuppressedLog } from "./util/repeat-suppressed-log.js";
 import { type PrMonitor, type PrComment } from "./merge/pr-monitor.js";
@@ -1420,6 +1423,36 @@ export function clearBlockedStatusOnly(dependent: Pick<Task, "status">): { statu
   return dependent.status === "queued" || dependent.status == null ? { status: null } : {};
 }
 
+/**
+ * What ONE hold/release pass recorded, kept after the pass ends so the execute lane can answer
+ * cross-lane capacity questions outside a scheduler tick (RUFU-879).
+ *
+ * `capacityDeclined` and `capacityDeclinedCandidates` are the same population seen two ways — the id
+ * list is what a log line and an assertion read, the candidate rows are what the lane view returns —
+ * and both are produced from the same loop so they cannot disagree.
+ */
+export type HoldReleaseSweepPassResult = {
+  released: string[];
+  held: Array<{ taskId: string; reason: string }>;
+  /** Cards that reached `admitNext` this pass and were declined there, in the order they were refused. */
+  capacityDeclined: string[];
+  /** The rows behind `capacityDeclined`, so the durable view needs no second board read to rebuild. */
+  capacityDeclinedCandidates: AdmissionCandidate[];
+  /**
+   * Handoffs this lane still carries, LIVE through the pass that published it (RUFU-879): the array is
+   * the ledger's own, so a claim taken afterwards by another lane's `admitNext` shows up here without any
+   * pass having to run. A `schedule()` pass lists them and then ends them in its own `finally`, so an
+   * empty list after a pass means the belt ran, not that nothing was ever claimed.
+   */
+  pendingReservations: AdmissionCandidate[];
+  /**
+   * Claims the pass-end belt ended because the pass received them and did not dispatch them. Counted
+   * rather than listed because their ownership is gone by the time anyone reads this: the number is the
+   * evidence that a handoff was taken and wasted, which is the fact an operator needs.
+   */
+  retiredReservations: number;
+};
+
 export class Scheduler {
   private running = false;
   /**
@@ -1499,10 +1532,35 @@ export class Scheduler {
   private lastHeartbeatWriteMs = 0;
   private idleSemaphoreLeakCandidateSince: number | null = null;
   private readonly lastHighOverlapFanoutWarningKey = new Map<string, string>();
-  /** Coordinator reservations survive the lane poll that selected them. */
-  private readonly coordinatorAdmittedTaskIds = new Set<string>();
-  /** Durable execute candidates refreshed on each scheduler pass for cross-lane ranking. */
-  private readonly coordinatorReadyTasks = new Map<string, Task>();
+  /**
+   * Outstanding execute-lane handoffs: capacity another lane's admission call took for a card this lane
+   * has not dispatched yet. See `scheduler/execute-handoffs.ts` for what a claim is and why exactly one
+   * module ends one; the scheduler's job is to call `retire` at every place a claim legitimately ends.
+   */
+  private readonly executeHandoffs = new ExecuteHandoffLedger(() => this.options.semaphore?.release());
+  /**
+   * Whether a pause held the board the LAST time this scheduler measured settings, maintained at every
+   * point `schedule()` reads them — including the two pause early returns, which read settings and then
+   * leave before anything else records it.
+   *
+   * The admission provider reads this instead of the store because `admitNext` drains every provider's
+   * refresh inside ONE serialized window: a refresh that performs I/O makes every other lane wait on
+   * this lane's database, and an admission is on the dispatch critical path. One boolean per pass, read
+   * from the pass that was already going to read it, gives the provider the same answer for free. Its
+   * worst staleness is one poll interval, and the two directions of that staleness are not symmetric:
+   * publishing for one interval into a pause lets a declined card take a handoff that the same lane's
+   * next pass ends (the pass-end belt runs on the pause arms too), while suppressing one interval after
+   * a pause lifts withholds a slot from work that is genuinely ready — so keeping the flag fresh is what
+   * the lane cadence already does, and neither direction leaks capacity.
+   */
+  private laneBoardPaused = false;
+  /** Claims the current pass ended at its own `finally`; folded into the pass result and then reset. */
+  private passEndRetiredReservations = 0;
+  /**
+   * What the most recent hold/release pass learned at the admission gate — the execute lane's
+   * durable view for cross-lane arbitration (RUFU-879). `null` only before the first pass.
+   */
+  private sweepResult: HoldReleaseSweepPassResult | null = null;
   private unregisterAdmissionProvider?: () => void;
 
   /**
@@ -1532,29 +1590,28 @@ export class Scheduler {
     FN-8453's union must outlive a single scheduler poll. A temporary provider
     was gone before planning/merge asked for capacity, allowing newer work to
     overtake ready execute work. The refreshed map is the durable lane view.
+
+    FNXC:ConcurrencyAdmission 2026-12-05-01:38 (RUFU-879):
+    That promise had been unkept since U11 (`a2b4ca76ac`) deleted the legacy todo dispatcher, which
+    was the only writer of the map this provider read: the registration stayed, the projection behind
+    it went, and every cross-lane capacity question about the execute lane was answered with "this
+    lane has nothing waiting".
+
+    FNXC:ConcurrencyAdmission 2026-12-05-04:05 (RUFU-879):
+    The restored producer is the hold/release sweep — the pass that already owns execute dispatch and
+    already refuses these cards at the admission gate — but it publishes a PROJECTION that the provider
+    reads, and does not run the sweep on the provider's behalf. That distinction is not stylistic:
+    `admitNext` publishes its `draining` promise before it awaits every provider, so a sweep invoked
+    from inside a refresh asks the same project a question it is already answering, and the call hangs
+    until the test timeout (measured: six handoff cases, all six at 30 s, coordinator parked in
+    `draining`). The provider is therefore silent while a pass owns dispatch, while any pause is active,
+    and while it holds a claim it cannot re-price. `refreshExecuteLaneView` and `sweepResult` carry the
+    whole contract.
     */
     const projectId = this.store.getRootDir();
     this.unregisterAdmissionProvider = projectAdmissionCoordinator.registerProvider(`execute:${projectId}`, {
       projectId,
-      refresh: async () => [...this.coordinatorReadyTasks.values()]
-        .filter((task) => !this.coordinatorAdmittedTaskIds.has(task.id))
-        .map((task) => ({
-          taskId: task.id,
-          projectId,
-          lane: "execute",
-          consumesWorktree: true,
-          createdAt: task.createdAt,
-          // FNXC:TaskQueueOrder 2026-09-17-12:07: Boost scope travels with the candidate.
-          column: task.column,
-          ...(task.columnMovedAt ? { columnMovedAt: task.columnMovedAt } : {}),
-          ...(task.queueBoost ? { queueBoost: task.queueBoost } : {}),
-          reserve: () => registerPreHeldExecutorSlot(task.id, this.options.semaphore !== undefined),
-          start: async () => {
-            this.coordinatorReadyTasks.delete(task.id);
-            this.coordinatorAdmittedTaskIds.add(task.id);
-            this.requestImmediateSchedule();
-          },
-        })),
+      refresh: async () => await this.refreshExecuteLaneView(projectId),
     });
     /**
      * Event-driven scheduling: when a task is created, trigger a scheduling
@@ -2283,6 +2340,92 @@ export class Scheduler {
     return { valid: true };
   }
 
+  /**
+   * The execute lane's durable view, read back from the pass that owns execute dispatch.
+   *
+   * FN-8453 registered `execute:<projectId>` so the execute lane's ready work would still be visible
+   * to a merge or planning admission after the scheduler poll that selected it ended. FN-509 then made
+   * that visibility load-bearing for fairness: `admitNext` ranks every provider's candidates through
+   * `compareAdmissionCandidates` (queue boost, then age) and lets the OLDEST take the handoff, so a
+   * lane that reports nothing cannot be ranked at all — an empty answer is not neutrality, it silently
+   * hands every contested slot to whichever lane happens to describe its work best. Since U11 deleted
+   * the legacy dispatcher nothing wrote this view at all, which is the regression this card fixes.
+   *
+   * The three branches are the whole contract, and each says nothing for a different reason:
+   * 1. Not running, or a pass in flight → `[]`. `reserveSlot` is asking the SAME question for this
+   *    candidate right now, so a nested answer would be a second opinion inside one admission.
+   * 2. A pause held the board at the last measurement → `[]`, because an undispatchable card must not
+   *    spend another lane's slot.
+   * 3. Otherwise → what the last real pass declined at the admission gate, minus any card this lane is
+   *    already carrying a handoff for.
+   *
+   * WHY A PROJECTION AND NOT A LIVE SWEEP. The first draft ran the hold/release sweep here, on the
+   * theory that "produced live" must mean "recomputed now". It cannot, and the reason is a deadlock
+   * rather than a cost: `admitNext` publishes its `draining` promise BEFORE it awaits its providers, so
+   * a sweep run from inside a refresh calls `admitNext` for the same project, which awaits that same
+   * `draining` — and a planning admission that asked the execute lane for candidates waits forever.
+   * Measured on this card's own fixtures: six tests, all six timing out at 30 s with the coordinator
+   * parked in `draining`. So the pass WRITES the view and the provider READS it; freshness is the pass
+   * cadence the lane already runs at, which is what "durable view" means, and the read stays free enough
+   * to sit inside a serialized admission window beside every other lane's chance at the slot.
+   *
+   * A carried handoff is deliberately absent from the published list. `admitNext` acquires a host slot
+   * for whatever it admits BEFORE it calls `start()`, so re-offering a card that already holds a handoff
+   * takes a SECOND slot for one card and nothing ever returns the extra permit — the executor consumes
+   * the pre-held registration exactly once. That is the leak this card's own risk note forbids, so a
+   * carried card stays invisible to admission and visible to the arithmetic instead: `occupiedCount`
+   * counts the reservation it holds, so hiding it from the list cannot over-admit the project. What the
+   * lane is carrying stays visible on the ledger's `pendingReservations`, which is where an operator and
+   * this file's tests can see an outstanding claim.
+   */
+  private async refreshExecuteLaneView(_projectId: string): Promise<AdmissionCandidate[]> {
+    if (!this.running || this.scheduling || this.laneBoardPaused) return [];
+    const published = (this.sweepResult?.capacityDeclinedCandidates ?? [])
+      .filter((candidate) => !this.executeHandoffs.has(candidate.taskId));
+    return [...published].sort(compareAdmissionCandidates);
+  }
+
+  /**
+   * One candidate row for the execute lane's durable view. Boost scope travels with the row
+   * (FN-509/FNXC:TaskQueueOrder), and `start` is where the lane records that a DIFFERENT lane's
+   * admission call just gave this card capacity it has not dispatched yet — the handoff its own pass
+   * must then honour (RUFU-879).
+   */
+  private executeLaneCandidate(projectId: string, task: Task): AdmissionCandidate {
+    const candidate: AdmissionCandidate = {
+      taskId: task.id,
+      projectId,
+      lane: "execute",
+      consumesWorktree: true,
+      createdAt: task.createdAt,
+      // FNXC:TaskQueueOrder 2026-09-17-12:07: Boost scope travels with the candidate.
+      column: task.column,
+      ...(task.columnMovedAt ? { columnMovedAt: task.columnMovedAt } : {}),
+      ...(task.queueBoost ? { queueBoost: task.queueBoost } : {}),
+      reserve: () => registerPreHeldExecutorSlot(task.id, this.options.semaphore !== undefined),
+      start: async () => {
+        /*
+        The coordinator registered the reservation and the pre-held executor slot before calling this;
+        the lane records that it now OWNS a claim it has not dispatched. The card leaves the published
+        view with this: it is no longer work competing for a slot, it is work that already has one, and
+        offering it to another lane would cost a second host slot that nothing would ever return.
+
+        No `requestImmediateSchedule()` here, deliberately, though the earlier shape had one. This
+        `start` runs inside some OTHER lane's `admitNext`, so kicking a pass from here means a planning
+        admission silently launches a full execute pass — unawaited, mid-admission — and on a board big
+        enough for a pass to cost seconds, that is seconds of work triggered by a lane that only wanted
+        an answer. It also made the lane's own behaviour untestable: the kicked pass raced the test's own
+        `schedule()` and lost, so the assertions were reading a pass that was still running. The claim's
+        purpose is to hold this card's place in line until the lane's OWN next pass spends it, and that
+        next pass is already guaranteed by the cadence plus every event-driven wake the lane listens to.
+        */
+        this.executeHandoffs.carry(candidate);
+        return true;
+      },
+    };
+    return candidate;
+  }
+
   start(): void {
     if (this.running) return;
     this.running = true;
@@ -2347,7 +2490,17 @@ export class Scheduler {
     }
     this.unregisterAdmissionProvider?.();
     this.unregisterAdmissionProvider = undefined;
-    this.coordinatorReadyTasks.clear();
+    /*
+    FNXC:ConcurrencyAdmission 2026-12-05-01:38 (RUFU-879):
+    `stop()` has no pass to end a claim, and the pre-held registrations it leaves behind are process
+    state, not instance state: `preHeldExecutorSlots` and the coordinator's reservations outlive this
+    scheduler, so a restarted scheduler in the same process would inherit claims for cards it never
+    selected. The provider is already unregistered above, so nothing can take a new claim after this.
+    */
+    this.executeHandoffs.retireAll("stop");
+    this.passEndRetiredReservations = 0;
+    this.laneBoardPaused = false;
+    this.sweepResult = null;
     this.failedTaskIds.clear();
     this.wasNodeBlocked.clear();
     this.wasNodeDispatchValidationBlocked.clear();
@@ -2920,6 +3073,12 @@ export class Scheduler {
          it. Measured 372 ms → 206 ms median on a 2 417-row board. */
       let tasks = await readSchedulerBoardRows(this.store);
       let settings = await this.store.getSettings();
+      /*
+      FNXC:ConcurrencyAdmission 2026-12-05-01:38 (RUFU-879): recorded here, at the one read every pass
+      path performs, so the pause arms below that return early still leave the flag current for the
+      admission provider. See `laneBoardPaused` for why the provider may not read the store itself.
+      */
+      this.laneBoardPaused = settings.globalPause === true || settings.enginePaused === true;
       this.idleSemaphoreLeakCandidateSince = recoverIdleSemaphoreLeak(
         this.options.semaphore,
         tasks,
@@ -2977,7 +3136,15 @@ export class Scheduler {
       */
       if (shouldRunWorkflowColumnScheduler(settings)) {
         this.schedulingPhase = "hold-release-sweep";
-        await this.runHoldReleaseSweepPass(tasks, settings);
+        const pass = await this.runHoldReleaseSweepPass(tasks, settings);
+        /*
+        FNXC:ConcurrencyAdmission 2026-12-05-01:38 (RUFU-879):
+        The sweep result IS the execute lane's durable view between passes. A pass that died keeps the
+        previous view: "the last sweep crashed" and "no execute work is waiting" are different facts, and
+        overwriting the view with an empty one on a crash is how a lane goes invisible exactly when the
+        operator is most likely to ask.
+        */
+        if (pass) this.sweepResult = pass;
         /*
         FNXC:ListTasksDeriveOptOut 2026-09-08-23:08 (RUFU-201 — post-sweep re-read):
         This re-read feeds only `emitHighOverlapFanoutWarnings` → `computeBlockerFanoutMap`, which reads
@@ -3055,6 +3222,20 @@ export class Scheduler {
       this.schedulingPhase = "idle";
       this.scheduling = false;
       this.schedulingSince = 0;
+      /*
+      FNXC:ConcurrencyAdmission 2026-12-05-01:38 (RUFU-879): the pass-end belt.
+      A handoff this pass did not dispatch ends HERE, in the pass that received it. Sitting anywhere
+      earlier is what makes the difference observable: this `finally` is the one place that runs on the
+      normal path, on both pause early returns, and on a sweep that threw, so "an unused claim returns
+      its reservation and its host slot inside the pass that failed to use it" needs no other owner.
+      It also has to run BEFORE the immediate-schedule drain below, or a claim would be carried into a
+      second pass and the operator would see a card hold capacity across two passes for no reason.
+      */
+      this.passEndRetiredReservations = this.executeHandoffs.retireAll("pass-end");
+      if (this.sweepResult) {
+        this.sweepResult = { ...this.sweepResult, retiredReservations: this.passEndRetiredReservations };
+      }
+      this.passEndRetiredReservations = 0;
       if (passMs >= SLOW_SCHEDULE_PASS_LOG_MS) {
         schedulerLog.log(
           `schedule pass finished in ${Math.round(passMs / 1000)}s (project=${this.store.getRootDir()})`,
@@ -3178,7 +3359,30 @@ export class Scheduler {
     }
   }
 
-  private async runHoldReleaseSweepPass(tasks: Task[], settings: Settings): Promise<void> {
+  private async runHoldReleaseSweepPass(tasks: Task[], settings: Settings): Promise<HoldReleaseSweepPassResult | null> {
+    /*
+    FNXC:ConcurrencyAdmission 2026-12-05-01:38 (RUFU-879):
+    The pass-level record of what the admission gate refused. It is collected HERE rather than inside
+    `runHoldReleaseSweep` because the refusal that defines it lives in this file's `reserveSlot` closure:
+    the sweep's own pre-gates (`downstream-full`, `awaiting-planning`, dependency and pause arms) never
+    ask the coordinator, and a card they turned away is not an admission-gate decliner. Folding that
+    wider population in would advertise cards the pass had not even priced.
+    */
+    const capacityDeclined: string[] = [];
+    const capacityDeclinedCandidates: AdmissionCandidate[] = [];
+    /*
+    FNXC:ConcurrencyAdmission 2026-12-05-01:38 (RUFU-879):
+    Revalidate carried handoffs at the head of the pass, against the board rows this pass already holds
+    — a pass that re-ranks a card it already holds a claim for would take a second host slot for it, and
+    a claim for a card that is gone, parked, or already moved has no chance of being honoured by this
+    pass, so it must stop counting before this pass prices capacity. This is the only place a handoff is
+    revalidated, because it is the only place a board is read for free: the admission provider cannot
+    read the store (`laneBoardPaused` explains why) and a paused board never reaches this line — the two
+    pause arms return first, and their `finally` ends every claim outright, which strictly dominates
+    anything a per-card revalidation could have decided.
+    */
+    // RUFU-879: carried-handoff revalidation moved below the pass's own resolved column predicates.
+    let lastPassResult: HoldReleaseSweepPassResult | null = null;
     try {
       // FNXC:CapacityModel 2026-07-28-11:35: null = worktrees are not a capacity
       // dimension for this project (worktreeLimitEnabled false), NOT unlimited.
@@ -3277,6 +3481,20 @@ export class Scheduler {
         isReviewColumnRole(columnFlagsForTask(task), task.column);
       const isTerminalColumnTask = (task: Task): boolean =>
         isTerminalColumnRole(columnFlagsForTask(task), task.column);
+      /*
+      FNXC:ConcurrencyAdmission 2026-12-05-04:20 (RUFU-879):
+      Carried-handoff revalidation rides the SAME resolved flags as the two lane predicates above, so a
+      renamed board cannot make a card that already reached its WIP lane look still honourable — the hole
+      the 2026-07-30 conversions closed for the file-scope registry, in the same shape. It sits here
+      rather than at the head of the sweep for that reason: the flags map is built a few lines above.
+      */
+      this.executeHandoffs.revalidate(
+        (taskId) => tasks.find((task) => task.id === taskId),
+        (task) => ({
+          alreadyDispatched: isWipColumnTask(task),
+          heldInTerminalLane: isReviewColumnTask(task) || isTerminalColumnTask(task),
+        }),
+      );
       /*
       FNXC:ConcurrencyIndicators 2026-08-01-19:22:
       Failed WIP is not a live holder (isRunningAgentTask). Keep the WIP list aligned so
@@ -4410,7 +4628,46 @@ export class Scheduler {
           `sum(slotChildren)` would exceed `slot`. `obsNet` reports only the coordinator's own drain time,
           which is what makes the two reconcilable and lets Step 3 tell the claim read apart from the drain.
           */
-          const admittedTaskId = await obsNet("slot:admission", () => projectAdmissionCoordinator.admitNext({
+          /*
+          FNXC:ConcurrencyAdmission 2026-12-05-02:58 (RUFU-879): honour a carried handoff BEFORE asking.
+          A cross-lane admission can hand this lane capacity for a card its own pass has not spent yet.
+          When the pass then meets that card, asking `admitNext` again cannot produce an honest answer: the
+          card's own outstanding reservation is counted by `occupiedCount`, so the card would be refused
+          by the very capacity its handoff took — it starves behind itself — while the alternative reading,
+          letting the second admission complete, acquires a SECOND host permit for one card that nothing
+          ever returns. So the lane ASKS the coordinator rather than re-asking it, and spends what it
+          already holds. `hasReservationFor` reads the same registry `admitNext` writes, which is what
+          keeps the answer from ever disagreeing with the state that decides admission.
+
+          Honouring is gated on the one dimension the admitting lane was entitled to skip. A planning
+          admission passes no `worktreeGate` at all, because planning consumes no checkout, so it can
+          grant an execute card a slot this project has no checkout for; spending the handoff then would
+          push the project past its checkout cap. A card with no checkout room therefore does NOT honour:
+          it falls through to the ordinary admission and is declined by the gate exactly as it always was,
+          and the pass-end belt ends the unusable claim at pass end instead of leaving it open.
+          */
+          let handoffHonoured = false;
+          if (
+            this.executeHandoffs.has(task.id)
+            && projectAdmissionCoordinator.hasReservationFor(this.store.getRootDir(), task.id)
+          ) {
+            const checkoutRoom = maxWorktrees === null
+              || (await obs("slot:claim-snapshot", claimsIncludingThisPass)).worktree.count < maxWorktrees;
+            if (checkoutRoom) {
+              handoffHonoured = true;
+              /*
+                The handoff already holds both halves of what a successful admission would have taken — the
+                project reservation and the pre-held executor slot with its host permit — so the pass is
+                marked as owning the slot exactly as `start` below marks it. Nothing is acquired here, and
+                nothing may be released here either: the end of that claim belongs to `retireExecuteHandoff`
+                or to the transfer in the released loop, never to this closure's unwind.
+              */
+              projectSlotReserved = true;
+            }
+          }
+          let admittedTaskId: string | undefined;
+          if (!handoffHonoured) {
+          admittedTaskId = await obsNet("slot:admission", () => projectAdmissionCoordinator.admitNext({
             projectId: this.store.getRootDir(),
             maxConcurrent: activeTaskLimit,
             claimed: async () => (await obs("slot:claim-snapshot", claimsIncludingThisPass)).agent.count,
@@ -4440,8 +4697,25 @@ export class Scheduler {
               },
             }],
           }));
+          }
           if (!projectSlotReserved) {
             releaseReservedScope();
+            /*
+            FNXC:ConcurrencyAdmission 2026-12-05-01:38 (RUFU-879):
+            The ONE point where this pass knows "a ready execute card asked the coordinator for capacity
+            and was told no". Both arms of this branch qualify and both must be recorded: `exhausted` is a
+            full gate, and a card that lost the slot to a higher-priority admission is precisely the card
+            FN-509 exists to protect from being overtaken, so hiding it from the lane view would hide the
+            population the fairness ranking is supposed to serve.
+
+            Recording at the branch head, rather than at the 19 `refuseReservation` call sites above, is
+            deliberate: every one of those sits BEFORE `admitNext`, so a single line here collects exactly
+            the admission-gate population and cannot quietly absorb a new upstream gate later.
+            */
+            if (!capacityDeclined.includes(task.id)) {
+              capacityDeclined.push(task.id);
+              capacityDeclinedCandidates.push(this.executeLaneCandidate(this.store.getRootDir(), task));
+            }
             /*
             FNXC:WorktreeCapacity 2026-08-08-04:17:
             A scheduler candidate can lose one serialized admission pass because a higher-priority
@@ -4520,6 +4794,15 @@ export class Scheduler {
                 SYMBOL_LOCK_LEASE_MS,
               ));
               if (!lockResult.acquired) {
+                /*
+                FNXC:ConcurrencyAdmission 2026-12-05-03:31 (RUFU-879): a handoff refused here still ends here.
+                This arm already returns the host slot and the project reservation, but a carried handoff also
+                owns this lane's ownership marker and its entry in the published outstanding-claims list. Left
+                behind, the marker makes the card look dispatched to every later pass while the view keeps
+                promising a claim that no longer exists — and `retireExecuteHandoff` is idempotent and a no-op
+                when no carry exists, so wiring it on every unwind site costs nothing to the common case.
+                */
+                this.executeHandoffs.retire(task.id, "refused");
                 if (dropPreHeldExecutorSlot(task.id)) sem?.release();
                 releaseReservedScope();
                 const conflict = lockResult.conflicts[0];
@@ -4561,6 +4844,9 @@ export class Scheduler {
               release: () => {
                 if (released) return;
                 released = true;
+                // RUFU-879: same rule as the symbol-contention arm — the end of a claim is one function,
+                // and this handle is one of the places a claim legitimately ends.
+                this.executeHandoffs.retire(task.id, "refused");
                 releaseReservedScope();
                 reservedWorktreeSlots = releaseReservedSlot(reservedWorktreeSlots);
                 reservedConcurrentSlots = releaseReservedSlot(reservedConcurrentSlots);
@@ -4572,6 +4858,14 @@ export class Scheduler {
               },
             };
           } catch (error) {
+            /*
+            FNXC:ConcurrencyAdmission 2026-12-05-03:31 (RUFU-879): the closure's own failure is a fourth end
+            for a claim, and `schedule()`'s belt cannot cover it — a throwing sweep returns no result, so the
+            projection keeps the previous pass's view and the claim would sit in the carry map across passes.
+            The calls below are already idempotent (`dropPreHeldExecutorSlot` reports true only for the call
+            that removed the entry), so ending the claim first cannot double-return a permit.
+            */
+            this.executeHandoffs.retire(task.id, "refused");
             if (dropPreHeldExecutorSlot(task.id)) sem?.release();
             releaseReservedScope();
             if (acquiredSymbols) {
@@ -4584,6 +4878,14 @@ export class Scheduler {
           this.planWorktreePath(task, settings),
       });
       for (const taskId of result.released) {
+        /*
+        FNXC:ConcurrencyAdmission 2026-12-05-01:38 (RUFU-879):
+        A carried handoff whose card this pass actually dispatched: the claim TRANSFERS rather than
+        ends. The host slot belongs to the executor now (`takePreHeldExecutorSlot` runs in its own
+        entry path), so only the ownership marker is dropped — and it must be dropped HERE, because a
+        marker left behind would make the pass-end belt release a slot the running agent is mid-use of.
+        */
+        if (this.executeHandoffs.has(taskId)) this.executeHandoffs.retire(taskId, "dispatched-transfer");
         // The authoritative move has made this task visible to canonical live-task
         // counting; the transient project reservation no longer needs to bridge it.
         projectAdmissionCoordinator.releaseReservation(taskId);
@@ -4678,9 +4980,25 @@ export class Scheduler {
           schedulerLog.error(`Post-release dispatch log failed for ${taskId}:`, error);
         }
       }
+      lastPassResult = {
+        released: result.released,
+        held: result.held,
+        capacityDeclined,
+        capacityDeclinedCandidates,
+        // Anything still carried after this pass is a claim its own `finally` is about to end.
+        pendingReservations: this.executeHandoffs.state.pendingReservations,
+        retiredReservations: 0,
+      };
     } catch (error) {
       schedulerLog.error("Hold/release sweep failed:", error);
     }
+    /*
+    FNXC:ConcurrencyAdmission 2026-12-05-01:38 (RUFU-879):
+    `null` means this pass never completed, so it has NO opinion about the lane's ready work; callers
+    keep the previous view rather than treating a failed sweep as an empty board. A pass that completed
+    and declined nobody publishes an empty list, which is a real answer.
+    */
+    return lastPassResult;
   }
 
   /**
