@@ -1405,4 +1405,159 @@ describe("bin command routing and fallbacks", () => {
     }
     expect(violations).toEqual([]);
   });
+/*
+FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
+Dispatcher-level proofs for the fail-open text intake. Only three cases live here, because every branch belongs
+to `task-text-intake.test.ts`; what only THIS file can prove is that a refusal stops before the handler, i.e.
+before any comment, steering text, inbox row, or agent wake exists, and that an accepted body arrives byte for
+byte. `commands/__tests__/task.test.ts` proves the payload reaches the store unchanged, so neither surface
+substitutes for the other. Three details are asserted on purpose. The refusal names `--body-file`, because a
+refusal printing a stale Usage line teaches the wrong remedy. The handler is never called on a refusal, because
+reaching it would mean the text was already delivered and an agent already woken. And the delivered text equals
+the file bytes UNTRIMMED, because that equality is the RUFU-259 guarantee - the payload below carries an
+apostrophe, a backticked command and a newline, and nothing in it may be interpreted. Each case installs its own
+console.error spy and restores it in a finally: this late in the file the describe-scoped spy is no longer
+attached to console.error, so reading it would assert against an empty list.
+*/
+describe("fn task text commands refuse invalid argv before any write", () => {
+  it("refuses an unknown flag on comment, says nothing was written, and never reaches the handler", async () => {
+    const refusal: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      refusal.push(args.map(String).join(" "));
+    });
+    try {
+      await expect(runBin(["task", "comment", "RUFU-677", "--body", "./notes.md"])).rejects.toThrow("process.exit:1");
+      await expect(runBin(["task", "comment", "--author"])).rejects.toThrow("process.exit:1");
+    } finally {
+      spy.mockRestore();
+    }
+
+    const printed = refusal.join("\n");
+    expect(printed).toContain("--body");
+    expect(printed).toContain("Nothing was written.");
+    expect(printed).toContain("--body-file");
+    expect(commandMocks.runTaskComment).not.toHaveBeenCalled();
+  });
+
+  it("delivers a --body-file comment verbatim: apostrophes, backticks and newlines reach the handler as text", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fn-cli-body-"));
+    const path = join(dir, "note.md");
+    const payload = "It is done - run `pnpm test` and note the fix.\ndruhy riadok s diacritikou\n";
+    writeFileSync(path, payload);
+    const noise: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      noise.push(args.map(String).join(" "));
+    });
+    try {
+      await runBin(["task", "comment", "FN-1", "--body-file", path]);
+    } finally {
+      spy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    expect(commandMocks.runTaskComment).toHaveBeenCalledTimes(1);
+    const [id, text, , , source] = commandMocks.runTaskComment.mock.calls[0];
+    expect(id).toBe("FN-1");
+    expect(text).toBe(payload);
+    expect(source).toContain("--body-file");
+    // Unrelated onboarding noise reaches console.error in this harness, so the assertion names what must be absent.
+    expect(noise.filter((line) => line.includes("Nothing was written."))).toEqual([]);
+  });
+
+  it("refuses a misplaced flag on steer before the steering text exists", async () => {
+    const refusal: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      refusal.push(args.map(String).join(" "));
+    });
+    try {
+      await expect(runBin(["task", "steer", "FN-1", "--feedbaack", "typoed"])).rejects.toThrow("process.exit:1");
+    } finally {
+      spy.mockRestore();
+    }
+
+    const printed = refusal.join("\n");
+    expect(printed).toContain("--feedbaack");
+    expect(printed).toContain("Nothing was written.");
+    expect(commandMocks.runTaskSteer).not.toHaveBeenCalled();
+  });
+
+  /*
+  FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
+  One case for the log/rename pair, which is the whole dispatcher-level budget this card allows itself.
+  `log` had the same fail-open slice as comment and steer, so a misspelt switch became the log entry; `rename`
+  deliberately offers no body source, so its refusal must name the commands that DO take one - that hint is the
+  remedy, without it the operator is left guessing which command they meant. The third block is the RUFU-613
+  non-regression: a value beginning with a hash is a title for a card that has no name, not argv, and strict
+  argv must keep handing it to the handler that refuses markdown headings. The over-limit suffix assertion lives
+  in task-steer.test.ts; `rename` has no body source to name, so its own bound stays described by
+  describeTaskTitleRejection alone and is not duplicated here.
+  */
+  it("guards log and rename: a misplaced switch never becomes the entry, the title, or a silent no-op", async () => {
+    const refusal: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      refusal.push(args.map(String).join(" "));
+    });
+    try {
+      await expect(runBin(["task", "log", "FN-1", "--messge", "typoed"])).rejects.toThrow("process.exit:1");
+      await expect(runBin(["task", "rename", "FN-1", "--body-file", "notes/title.md"])).rejects.toThrow("process.exit:1");
+      await runBin(["task", "rename", "FN-1", "## Fix lockfile drift in plugin workspaces"]);
+    } finally {
+      spy.mockRestore();
+    }
+
+    const printed = refusal.join("\n");
+    expect(printed).toContain("--messge");
+    expect(printed).toContain("Nothing was written.");
+    expect(printed).toContain("fn task comment");
+    expect(commandMocks.runTaskLog).not.toHaveBeenCalled();
+    expect(commandMocks.runTaskRename).toHaveBeenCalledTimes(1);
+    expect(commandMocks.runTaskRename.mock.calls[0][1]).toBe("## Fix lockfile drift in plugin workspaces");
+  });
+
+  /*
+  FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
+  `create`, `plan` and `refine` are the three commands that MINT a card, so a swallowed switch there does not
+  just lose a comment - it authors a permanent artifact out of the typo. RUFU-864 made the first two strict;
+  `refine` kept the `args.indexOf` shape until this card. The accepted half matters equally: `--body-file` is
+  how a multi-line description reaches `create` at all, and those bytes must arrive unmodified.
+  */
+  it("refuses a bad switch on all three card-minting commands and mints nothing", async () => {
+    const refusal: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      refusal.push(args.map(String).join(" "));
+    });
+    try {
+      await expect(runBin(["task", "create", "--descriptio", "typoed"])).rejects.toThrow("process.exit:1");
+      await expect(runBin(["task", "plan", "--base-branch"])).rejects.toThrow("process.exit:1");
+      await expect(runBin(["task", "refine", "FN-1", "--feedbaack", "typoed"])).rejects.toThrow("process.exit:1");
+    } finally {
+      spy.mockRestore();
+    }
+
+    const printed = refusal.join("\n");
+    expect(printed).toContain("--descriptio");
+    expect(printed).toContain("Nothing was written.");
+    expect(commandMocks.runTaskCreate).not.toHaveBeenCalled();
+    expect(commandMocks.runTaskPlan).not.toHaveBeenCalled();
+    expect(commandMocks.runTaskRefine).not.toHaveBeenCalled();
+  });
+
+  it("hands a --body-file payload to create verbatim and keeps refine accepting --feedback", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fn-cli-body-create-"));
+    const path = join(dir, "desc.md");
+    const payload = "Prva veta popisu.\n\nDruha veta s `backtickom` a diacritikou.\n";
+    writeFileSync(path, payload, "utf8");
+    try {
+      await runBin(["task", "create", "--body-file", path]);
+      await runBin(["task", "refine", "FN-9", "--feedback", "Split the migration step"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    expect(commandMocks.runTaskCreate).toHaveBeenCalledTimes(1);
+    expect(commandMocks.runTaskCreate.mock.calls[0][0]).toBe(payload);
+    expect(commandMocks.runTaskRefine).toHaveBeenCalledTimes(1);
+    expect(commandMocks.runTaskRefine.mock.calls[0][1]).toBe("Split the migration step");
+  });
+});
 });

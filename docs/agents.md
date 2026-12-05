@@ -1580,6 +1580,21 @@ task-detail comment box and Activity composer, review-address, PR address-feedba
 - **Text answers state the outcome.** `fn task comment`, `fn task steer`, and Planner Chat steering print the
   agent the body reached, or plainly say nobody was told. "Comment added" is not a delivery claim.
 
+<!--
+FNXC:CliTextIntake 2026-12-05-04:03 (RUFU-780):
+The bullet above is about a body that reached its recipient. This one is about a body that was never the
+sender's: an agent or operator who typed a typoed switch used to have it become the comment text, and the
+command then truthfully reported delivering it. For a lane that reads its own inbox back with
+`fn_task_show commentIds`, a mistranscribed instruction is worse than a failed one, because it looks
+legitimate.
+-->
+- **A body is what was typed, or nothing is.** `fn task comment`, `steer`, `log`, `rename`, `create`, `plan`
+  and `refine` validate their argv before opening a store, so an unknown or misplaced `--switch` exits
+  non-zero naming the flag and ends with `Nothing was written.` — no row, no inbox record, no woken agent.
+  A multi-line body goes through `--body-file <path>` or `--body-stdin`, which hand over the bytes verbatim;
+  passing one through the shell is how backticks and quotes were lost (RUFU-259). See
+  [CLI reference: text from a file or stdin](cli-reference.md#text-from-a-file-or-stdin).
+
 What the woken agent can read back:
 
 - The Wake Delta header `- triggering comments: 2 of 3 readable on this card` separates the count the agent can

@@ -1851,6 +1851,82 @@ describe("project-aware task command behavior", () => {
     expect(getTask).toHaveBeenCalledWith("FN-123");
     expect(addSteeringComment).toHaveBeenCalled();
   });
+  /*
+  FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
+  The RUFU-259 guarantee, asserted at the store boundary. `--body-file` / `--body-stdin` exist because every
+  other way of getting a multi-line body onto a card runs the text through a shell, and RUFU-259 lost an
+  operator's real comment that way: a payload carrying an apostrophe and a backticked command was interpreted
+  instead of stored. bin.test.ts proves the dispatcher hands these bytes over; THIS proves the command does
+  not reshape them on the way in. Interior newline, backtick, apostrophe and Slovak diacritics all survive
+  byte for byte; the only thing that may change is the surrounding whitespace the pre-existing trim removed.
+  */
+  it("stores a CLI body verbatim: no shell interpretation between the operator and the row", async () => {
+    const payload = [
+      "Oprava je hotova - spusti `pnpm test` a over si to.",
+      "Druhy riadok: nesmie sa to rozlozit na dva komentare.",
+      "It is the apostrophe plus the backticks that used to break this.",
+    ].join("\n");
+
+    const addTaskComment = vi.fn().mockResolvedValue(makeTask({ id: "FN-259" }));
+    const addSteeringComment = vi.fn().mockResolvedValue(makeTask({ id: "FN-259" }));
+    const getTask = vi.fn().mockResolvedValue(makeTask({ id: "FN-259" }));
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: { addTaskComment, addSteeringComment, getTask } as unknown as TaskStore,
+    });
+
+    await runTaskComment("FN-259", payload, "oper", "demo-project", "--body-file notes/fix.md");
+    await runTaskSteer("FN-259", payload, "demo-project", "--body-stdin");
+
+    expect(addTaskComment).toHaveBeenCalledWith("FN-259", payload, "oper");
+    expect(addSteeringComment.mock.calls[0][1]).toBe(payload);
+    expect(addSteeringComment.mock.calls[0][1]).toContain("`pnpm test`");
+    expect(addSteeringComment.mock.calls[0][1]).toContain("\nDruhy riadok");
+  });
+
+  /*
+  FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
+  The boundary an operator now reaches by accident: a file body one character long too many. A body exactly
+  AT the shared limit still reaches the store, and the refusal past it names the source and says nothing was
+  written. The suffix is appended, never interpolated, so the sentence pinned elsewhere in this file stays
+  byte-identical when no body source was involved.
+  */
+  it("stores a body exactly at the limit and refuses one character more, naming the source", async () => {
+    const atLimit = "x".repeat(MAX_TASK_MESSAGE_LENGTH);
+    const overLimit = "x".repeat(MAX_TASK_MESSAGE_LENGTH + 1);
+    const addTaskComment = vi.fn().mockResolvedValue(makeTask({ id: "FN-780" }));
+    const getTask = vi.fn().mockResolvedValue(makeTask({ id: "FN-780" }));
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: { addTaskComment, getTask } as unknown as TaskStore,
+    });
+    const printed: string[] = [];
+    const errorSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      printed.push(args.map(String).join(" "));
+    });
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
+      throw new Error(`process.exit:${code}`);
+    }) as (code?: number) => never);
+    try {
+      await runTaskComment("FN-780", atLimit, "oper", "demo-project", "--body-file notes/long.md");
+      await expect(runTaskComment("FN-780", overLimit, "oper", "demo-project", "--body-file notes/long.md")).rejects.toThrow("process.exit:1");
+    } finally {
+      errorSpy.mockRestore();
+      exitSpy.mockRestore();
+    }
+
+    expect(addTaskComment).toHaveBeenCalledWith("FN-780", atLimit, "oper");
+    expect(addTaskComment).toHaveBeenCalledTimes(1);
+    expect(printed).toContain(
+      `Error: Comment must be between 1 and ${MAX_TASK_MESSAGE_LENGTH} characters (source: --body-file notes/long.md) Nothing was written.`,
+    );
+  });
 
   /*
   FNXC:RunAuditSink 2026-11-23-14:20 (RUFU-1093):
@@ -3548,6 +3624,25 @@ describe("runTaskRefine", () => {
     exitSpy.mockRestore();
   });
 
+
+  /*
+  FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
+  `refine` mints a follow-up card, so an over-long feedback read as a bare `too long` is the RUFU-381 shape
+  with a card as collateral. The pre-existing sentence above stays exact when no source was used; a body read
+  from a file is the case that has to say which file overflowed and that no card was created.
+  */
+  it("names the body source and that nothing was written when a file body overflows the feedback limit", async () => {
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => {}) as (code?: number) => never);
+    try {
+      await runTaskRefine("FN-001", "A".repeat(MAX_TASK_MESSAGE_LENGTH + 1), undefined, "--body-file notes/feedback.md");
+      expect(errorSpy).toHaveBeenCalledWith(
+        `Feedback must be ${MAX_TASK_MESSAGE_LENGTH} characters or less (source: --body-file notes/feedback.md) Nothing was written.`,
+      );
+      expect(exitSpy).toHaveBeenCalledWith(1);
+    } finally {
+      exitSpy.mockRestore();
+    }
+  });
   it("exits when feedback exceeds the shared task-message limit", async () => {
     const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => {}) as (code?: number) => never);
 

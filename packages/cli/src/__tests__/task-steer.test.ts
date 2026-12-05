@@ -151,6 +151,29 @@ describe("runTaskSteer", () => {
     exitSpy.mockRestore();
   });
 
+  /*
+  FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
+  The shared limit stays and the source gets named, which is the RUFU-381 shape: a 35 KB body read as `too long`
+  with no indication of where it came from. `--body-file` is what makes a body that size reachable from the shell,
+  so the refusal has to say which source overflowed. The assertion is a whole-sentence equality on purpose: the
+  source is appended as a SUFFIX, so the prefix these tests already depend on stays byte-identical.
+  */
+  it("names the body source in the over-limit refusal without changing the pre-existing sentence", async () => {
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation((code) => {
+      throw new Error(`Process.exit called with ${code}`);
+    });
+
+    const longMessage = "a".repeat(MAX_TASK_MESSAGE_LENGTH + 1);
+    await expect(runTaskSteer("FN-003", longMessage, undefined, "--body-file notes/plan.md")).rejects.toThrow();
+
+    expect(mockConsoleError).toHaveBeenCalledWith(
+      `Error: Message must be between 1 and ${MAX_TASK_MESSAGE_LENGTH} characters (source: --body-file notes/plan.md) Nothing was written.`,
+    );
+    expect(mockAddComment).not.toHaveBeenCalled();
+
+    exitSpy.mockRestore();
+  });
+
   it("rejects empty messages", async () => {
     setupTaskStoreMock();
     const exitSpy = vi.spyOn(process, "exit").mockImplementation((code) => {

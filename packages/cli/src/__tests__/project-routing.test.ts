@@ -222,21 +222,38 @@ describe("fn task create argument parsing", () => {
   into the positional description. The card that proves it (RUFU-863) had to be replaced. These cases
   are the symptom assertion: an unknown flag, a flag with no value, and a switch given a value all
   refuse, and nothing of the kind is ever stored as text.
+
+  FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
+  `--body-file` was this test's example of an unknown flag. It is no longer unknown - RUFU-780 makes it
+  the way an operator supplies a multi-line description verbatim - so the unknown-flag assertion moved
+  to `--description`, which is a real flag on `fn pr create` and still refuses here. What did NOT move:
+  a flag the command does not know refuses and its value never reappears as card text. The paired case
+  below pins the new truth, that a known body flag is CONSUMED and recorded as a source rather than
+  becoming the body.
   */
   it("refuses an unknown flag instead of storing it as the description", async () => {
     const parse = await loadParser();
 
-    expect(() => parse(["--title", "Real title", "--body-file", "/tmp/newcard.md"])).toThrow(/--body-file/);
+    expect(() => parse(["--title", "Real title", "--description", "Some other command's body flag"])).toThrow(/--description/);
     try {
-      parse(["--body-file", "/tmp/newcard.md"]);
+      parse(["--description", "Some other command's body flag"]);
       throw new Error("expected a refusal");
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      expect(message).toContain('--body-file');
+      expect(message).toContain('--description');
       // The remedy is printed beside the refusal, so the caller does not have to guess the real flags.
       expect(message).toContain("--title <value>");
-      expect(message).not.toContain("--body-file /tmp/newcard.md");
+      expect(message).not.toContain("--description Some other command's body flag");
     }
+  });
+
+  it("consumes --body-file as a body source rather than treating its path as the card body", async () => {
+    const parse = await loadParser();
+
+    const args = parse(["--body-file", "notes/newcard.md", "--title", "Real title"]);
+    expect(args.title).toBe("");
+    expect(args.bodySource).toEqual({ kind: "file", value: "notes/newcard.md" });
+    expect(parse(["--body-stdin"]).bodySource).toEqual({ kind: "stdin" });
   });
 
   it("refuses a known value flag that arrives with no value", async () => {
@@ -300,17 +317,28 @@ describe("fn task plan argument parsing", () => {
     const parse = await loadPlanParser();
 
     try {
-      parse(["--body-file", "/tmp/f", "build the thing"]);
+      parse(["--description", "/tmp/f", "build the thing"]);
       throw new Error("expected a refusal");
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      expect(message).toContain("--body-file");
+      // RUFU-780 made --body-file a real flag here too, so this stays honest on a flag still unknown to plan.
+      expect(message).toContain("--description");
       // The refusal names the command whose argv is wrong and prints the flags that exist.
       expect(message).toContain("task plan");
       expect(message).toContain("--base-branch <value>");
       // The defect being removed: the value that followed the flag must not reappear as prompt text.
       expect(message).not.toContain("/tmp/f");
     }
+  });
+
+  it("consumes --body-file on plan as a body source rather than as planning text", async () => {
+    const parse = await loadPlanParser();
+
+    const args = parse(["--body-file", "notes/plan.md", "--base-branch", "release/1.2"]);
+    expect(args.text).toBe("");
+    expect(args.baseBranch).toBe("release/1.2");
+    expect(args.bodySource).toEqual({ kind: "file", value: "notes/plan.md" });
+    expect(parse(["--body-stdin"]).bodySource).toEqual({ kind: "stdin" });
   });
 
   it("keeps flag-free planning text exactly as it was", async () => {

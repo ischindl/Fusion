@@ -277,9 +277,11 @@ fn task create "Bug" --attach screenshot.png --depends FN-002
 `fn task create` also takes `--title <text>` to name the card separately from its body. An unrecognised
 `--flag` is refused with `fn task create does not understand the flag "…"` rather than being swallowed as
 a value; pass `--` to end flag parsing when a description starts with a dash. `fn task plan` parses its
-argv from the same flag table, so `fn task plan --body-file /tmp/x …` no longer seeds a planning session
-with the flag as its idea text, and a `--base-branch` that lost its value refuses instead of planning
-without one. See [CLI reference: card argv is parsed strictly](cli-reference.md#creation-and-planning).
+argv from the same flag table, so a `--base-branch` that lost its value refuses instead of planning
+without one. Since RUFU-780 the strictness covers `comment`, `steer`, `log`, `rename` and `refine` too, and
+`--body-file <path>` / `--body-stdin` are real flags on every text-taking card command — a file or a pipe is
+now the supported way to put a multi-line body on a card, where it used to be the way to lose one to the
+shell. See [CLI reference: card argv is parsed strictly](cli-reference.md#creation-and-planning).
 
 #### Every card arrives with a name (RUFU-864)
 

@@ -15,6 +15,7 @@ is an operator-facing surface; archiving without the liveness guard would let th
 still holds a running session, which is exactly what the trio refuses.
 */
 import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, readTaskPlanningContinuations, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError} from "@fusion/core";
+import { describeBodyRefusalSuffix } from "./task-text-intake.js";
 import {isFailedNoVerdictPreMergeReviewResult, admitTaskToWip, isFirstPlanningToWipAdmission, isInReviewMissingWorktreeSessionStartFailure, planTaskWorktreePath, runAiMerge, landWorkspaceTask, withWorkspaceMergeDispatchLease, clearOwnedMergeStamp, reconcileUnownedStaleMergeStamp, SelfHealingManager, resolveIntegrationBranch, resolveProjectNamespace, readLandedRefVanishedVerdict, type LandedRefVanishedOutcome, type LandedRefVerdictRead, type PreMergeGateApprovalDetail, installBaselineArchiveWorktreeDisposer} from "@fusion/engine";
 /*
 FNXC:SpecLockGuard 2026-11-19-10:15 (RUFU-535): `fn task lock-census` reads through the SAME three core
@@ -3101,7 +3102,7 @@ export async function runTaskDuplicate(id: string, projectName?: string) {
   });
 }
 
-export async function runTaskRefine(id: string, feedbackArg?: string, projectName?: string) {
+export async function runTaskRefine(id: string, feedbackArg?: string, projectName?: string, bodySource?: string) {
   // Get feedback interactively only if not provided (undefined) — BEFORE
   // store resolution, since this is not a board call.
   let feedback = feedbackArg;
@@ -3118,7 +3119,7 @@ export async function runTaskRefine(id: string, feedbackArg?: string, projectNam
 
   const trimmedFeedback = feedback.trim();
   if (trimmedFeedback.length > MAX_TASK_MESSAGE_LENGTH) {
-    console.error(`Feedback must be ${MAX_TASK_MESSAGE_LENGTH} characters or less`);
+    console.error(`Feedback must be ${MAX_TASK_MESSAGE_LENGTH} characters or less${describeBodyRefusalSuffix(bodySource)}`);
     process.exit(1);
   }
 
@@ -4101,7 +4102,7 @@ export async function runTaskImportFromGitLab(
   }
 }
 
-export async function runTaskComment(id: string, message?: string, author = "user", projectName?: string) {
+export async function runTaskComment(id: string, message?: string, author = "user", projectName?: string, bodySource?: string) {
   // Interactive prompt runs BEFORE store resolution (not a board call).
   let text = message;
   if (text === undefined) {
@@ -4117,7 +4118,14 @@ export async function runTaskComment(id: string, message?: string, author = "use
 
   const trimmed = text.trim();
   if (trimmed.length > MAX_TASK_MESSAGE_LENGTH) {
-    console.error(`Error: Comment must be between 1 and ${MAX_TASK_MESSAGE_LENGTH} characters`);
+    /*
+    FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
+    The bound and its sentence are unchanged. This is the RUFU-381 shape that made a 35 KB comment read as `too
+    long` with no source named: the bound stays and the source is now named, as a SUFFIX so the prefix stays
+    byte-identical for assertions elsewhere. `--body-file` is what makes a long body reachable from the shell at
+    all, so the refusal that guards it has to say which source overflowed.
+    */
+    console.error(`Error: Comment must be between 1 and ${MAX_TASK_MESSAGE_LENGTH} characters${describeBodyRefusalSuffix(bodySource)}`);
     process.exit(1);
   }
 
@@ -4182,7 +4190,7 @@ export async function runTaskComments(id: string, projectName?: string) {
   });
 }
 
-export async function runTaskSteer(id: string, message?: string, projectName?: string) {
+export async function runTaskSteer(id: string, message?: string, projectName?: string, bodySource?: string) {
   // Get message interactively if not provided as argument — BEFORE store
   // resolution (not a board call).
   let text = message;
@@ -4200,7 +4208,7 @@ export async function runTaskSteer(id: string, message?: string, projectName?: s
 
   const trimmed = text.trim();
   if (trimmed.length > MAX_TASK_MESSAGE_LENGTH) {
-    console.error(`Error: Message must be between 1 and ${MAX_TASK_MESSAGE_LENGTH} characters`);
+    console.error(`Error: Message must be between 1 and ${MAX_TASK_MESSAGE_LENGTH} characters${describeBodyRefusalSuffix(bodySource)}`);
     process.exit(1);
   }
 

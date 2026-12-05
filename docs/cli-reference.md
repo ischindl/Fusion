@@ -797,12 +797,15 @@ description used to freeze `## Pôvodný popis` — the PROMPT.md section headin
 |---|---|
 | `--title <text>` | Set the card's explicit one-line label. The positional argument stays the description — which is what the duplicate-detection fingerprint is computed from — so `--title` never rewrites it. |
 
+| `--body-file <path>`, `--body-stdin` | Read the card's description from a file or stdin verbatim instead of from argv (RUFU-780). One source per invocation; see [Text from a file or stdin](#text-from-a-file-or-stdin). |
+
 A title is validated on every creation path (CLI, `fn_task_create`, `fn_delegate_task`, the REST routes):
 blank, markdown-heading, multi-line, or over-220-character input is refused with an actionable message
 instead of being silently replaced by a derived label.
 
-**Card argv is parsed strictly, on `create` and on `plan` alike (RUFU-864).** Measured 2026-11-02, an
-unrecognised flag used to become the card's own text: `fn task create --title X --body-file f` stored the
+**Card argv is parsed strictly, on every text-taking `fn task` subcommand (RUFU-864, extended to the rest of
+the family by RUFU-780).** Measured 2026-11-02, an unrecognised flag used to become the card's own text:
+`fn task create --title X --body-file f` stored the
 literal `--body-file /tmp/newcard.md` as the card BODY, and the card created by that typo (RUFU-863) had to
 be replaced by the one that removed the behaviour. So a token beginning with `--` that the command does not
 know is a hard error naming that flag and printing the flags that do exist, and so is:
@@ -815,6 +818,38 @@ A bare `--` ends flag parsing, so a body that genuinely starts with a dash stays
 (`fn task create --title "Label" -- "--body-file is named in this spec"`). Single-dash words are text, not
 flags. `fn task plan` reads the same flag table as `fn task create`, so the two cannot disagree about what
 is a flag.
+
+**The same strictness now covers `comment`, `steer`, `log`, `rename` and `refine` (RUFU-780).** Before this,
+those five knew only their own one or two flags, so any other `--switch` was pushed into the text: a typoed
+`--messge` became the log entry the operator believed they had written, and `fn task comment FN-1 --author`
+consumed the message as the author name and posted the literal `--author`. The guard runs on argv, before the
+command resolves a store or writes anything, so a refused invocation has no side effect at all — no row, no
+inbox message, and therefore no agent woken to read text that was never the operator's. Every such refusal
+names the flag, prints the flags that command accepts, names a sibling command that does accept the flag where
+one exists, and ends with `Nothing was written.`
+
+### Text from a file or stdin
+
+A multi-line body cannot be typed on a command line: it goes through a shell, and a shell interprets backticks
+and quotes (RUFU-259 lost an operator's real comment that way). Both flags are accepted by `comment`, `steer`,
+`log`, `create`, `plan` and `refine`:
+
+```bash
+fn task comment FN-001 --body-file notes/repro.md
+fn task create --body-file notes/spec.md --title "Fix lockfile drift"
+cat notes/spec.md | fn task plan --body-stdin
+```
+
+- The bytes are handed over **verbatim**: no trimming, no newline normalisation, no truncation. Each command
+  keeps its own pre-existing `trim()` and length bound, so a body over `MAX_TASK_MESSAGE_LENGTH` still refuses
+  — and now names the source that overflowed (`... characters (source: --body-file notes/repro.md) Nothing was written.`).
+- One source per invocation. A positional message and a body flag together, or two body flags, are a refusal.
+- `--body-file -` is refused rather than guessed: the stdin convention this CLI has is `--body-stdin`.
+- `--body-stdin` refuses when stdin is an interactive terminal, because the alternative is a command that hangs.
+- A missing, unreadable, or empty (whitespace-only) file refuses and names the exact path.
+- **`fn task rename` is the exception.** A title is one line by contract, so it offers no body source and
+  refuses both flags while naming the commands that do take them; its own bound stays 220 characters and its
+  refusal names both the bound and the offending length.
 
 ### Renaming a card
 
@@ -869,13 +904,16 @@ Planning flow:
 | `--yes` | Skip final confirmation before creating the planned task. |
 | `--base-branch <branch>` | Base branch for the task the session creates. A value is required; a bare `--base-branch` is refused rather than planned with. |
 | `--resume <session-id>` | Reopen an existing planning session (even a validated one whose task exists) to keep refining and create another task. |
+| `--body-file <path>`, `--body-stdin` | Read the idea text from a file or stdin verbatim instead of from argv (RUFU-780). |
 | `--json` | Global output flag; consumed by planning and inert for it — it is never read as the idea text. |
 | `--project <name>`, `-P <name>` | Run planning mode against a specific registered project. |
 
 Planning argv is as strict as `fn task create`'s and shares its flag table (RUFU-864): an unknown `--flag`,
 a value flag with no value, and a switch given `=value` all exit non-zero naming the flag, and a bare `--`
 ends flag parsing. Before this, `fn task plan --body-file /tmp/x build the thing` seeded the session with
-the literal text `--body-file /tmp/x` — the same silent substitution that cost the card RUFU-863.
+the literal text `--body-file /tmp/x` — the same silent substitution that cost the card RUFU-863. As of
+RUFU-780 `--body-file <path>` and `--body-stdin` are real flags here, so the idea behind a planning session
+can be a file rather than a shell-quoted one-liner; the strictness is what makes that addition safe.
 
 Planning session limit: maximum **1000 planning sessions per hour**.
 
@@ -1208,6 +1246,7 @@ Notes:
 ```bash
 fn task comment FN-001 "Needs stricter validation"
 fn task comment FN-001 "Reviewed with QA" --author "alex"
+fn task comment FN-001 --body-file notes/repro.md
 fn task comments FN-001
 fn task steer FN-001 "Reuse existing auth middleware"
 ```
@@ -2109,6 +2148,8 @@ row itself is operator-owned data and is not rewritten by this release.
 | `--github` / `--no-github` | `fn task create` (per-task GitHub issue tracking override; default comes from project/global settings) |
 | `--github-repo` | `fn task create` (`owner/repo` override for the tracking issue) |
 | `--feedback` | `fn task refine` |
+| `--body-file` | `fn task comment`, `steer`, `log`, `create`, `plan`, `refine` — the one way a multi-line body reaches a card without passing through a shell (RUFU-780) |
+| `--body-stdin` | same commands as `--body-file`; refused on an interactive terminal, and `--body-file -` is not an alias for it |
 | `--yes` | confirmation-skipping flows (`task plan`, `settings import`, git pull/push, etc.); card project routing has no prompt to skip since RUFU-572 |
 | `--limit`, `-l` | `fn task import`, `fn task import-gitlab` (default: 30, max: 100), `fn skills search` (default: 10, max: 50) |
 | `--labels`, `-L` | `fn task import`, `fn task import-gitlab` |

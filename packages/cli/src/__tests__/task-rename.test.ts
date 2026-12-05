@@ -112,6 +112,27 @@ pgTest("fn task rename (runTaskRename)", () => {
     expect((await h.store().getTask(task.id)).title).toBe("Authored code-review REVISE park");
   });
 
+  /*
+  FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
+  `rename` is the one guarded command that gets NO body source and NO source suffix on its length refusal, and
+  this case is the proof rather than an omission. The task forbids folding rename into the shared body resolver
+  because a title is one line by contract, so argv rejects `--body-file` before this code runs and there is no
+  source left to name. The refusal also never needed one: describeTaskTitleRejection states its OWN bound and the
+  actual count, which is the fact RUFU-381 was about. Recorded here because the plan asked for a suffix case that
+  cannot exist - a suffix would claim a body source rename deliberately does not have.
+  */
+  it("names its own bound and the offending length when a title is too long, and writes nothing", async () => {
+    const task = await seededTask("Authored code-review REVISE park");
+
+    await expect(runTaskRename(task.id, "x".repeat(240))).rejects.toThrow(
+      "a title must be at most 220 characters (this one is 240): shorten it to one line",
+    );
+    await expect(runTaskRename(task.id, "x".repeat(240))).rejects.not.toThrow(/--body-file|--body-stdin/);
+
+    expect((await h.store().getTask(task.id)).title).toBe("Authored code-review REVISE park");
+  });
+
+
   it("refuses a multi-line title instead of storing a description slice", async () => {
     const task = await seededTask("Merateľná prompt-cache telemetria");
 

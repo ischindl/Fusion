@@ -11,13 +11,33 @@
  * that depend on package.json. All application imports MUST be dynamic
  * (after the env is configured) so they resolve after PI_PACKAGE_DIR is set.
  */
-import { existsSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { performance } from "node:perf_hooks";
 import { Readable } from "node:stream";
 import { readOwnCliVersion } from "./cli-version.js";
+/*
+FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
+Static on purpose, beside the other leaf imports: `task-text-intake.ts` has no imports of its own, so it
+cannot read package.json or pull pi in ahead of `configurePiPackage()`. It is pure argv in, verdict out.
+*/
+import {
+  createCliFlagReader,
+  describeBodySource,
+  parseTaskTextIntake,
+  resolveTaskTextBody,
+  TASK_CREATE_BOOLEAN_FLAGS,
+  TASK_CREATE_VALUE_FLAGS,
+  TASK_PLAN_BOOLEAN_FLAGS,
+  TASK_PLAN_VALUE_FLAGS,
+  type TaskTextBodyIo,
+  type TaskTextCommand,
+  BODY_FILE_FLAG,
+  BODY_STDIN_FLAG,
+  type TaskTextBodySource,
+} from "./commands/task-text-intake.js";
 import { installQuietGate, resolveQuietMode, setQuietMode, uninstallQuietGate } from "./output.js";
 
 // @ts-expect-error -- Bun-only global; undefined in Node
@@ -702,6 +722,8 @@ export interface TaskCreateArgs {
   /** `--node` value. */
   nodeName?: string;
   /** `--no-dedup` was passed. */
+  /* Where `--body-file` / `--body-stdin` say the description bytes come from. */
+  bodySource?: TaskTextBodySource;
   noDedup: boolean;
   /** `--github` / `--no-github`. */
   github?: boolean;
@@ -712,93 +734,16 @@ export interface TaskCreateArgs {
   yes: boolean;
 }
 
-/**
- * Flags `fn task create` consumes as `--flag <value>`.
- *
- * FNXC:TaskCreateArgStrictness 2026-11-25-15:20 (RUFU-864):
- * The allowlist is data, not prose: it is what the loop matches against AND what the unknown-flag
- * refusal prints, so the error a caller reads cannot drift from the flags the parser accepts.
- */
-const TASK_CREATE_VALUE_FLAGS = ["--attach", "--depends", "--node", "--github-repo", "--title"] as const;
-/** Flags `fn task create` consumes as a bare switch. */
-const TASK_CREATE_BOOLEAN_FLAGS = ["--no-dedup", "--github", "--no-github", "--yes"] as const;
-
 /*
-FNXC:TaskPlanArgStrictness 2026-11-25-18:15 (RUFU-864 Code Review P1):
-`fn task plan` mints a card too, and its inline parser kept the shape this card removes: every
-unrecognised token became the planning text. `--project`/`-P` is absent from this table on purpose —
-`extractGlobalProjectFlag` strips it from argv before dispatch, so the plan parser never sees it.
-`--json` IS listed because it is a global output flag that survives into the subcommand argv; it is
-consumed as a no-op here rather than refused (a caller that set it globally must not start failing)
-and certainly not read as prompt text.
+FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
+The flag tables and the strictness machinery that used to live here now sit in
+`./commands/task-text-intake.ts`, which is where the text commands (`comment`, `steer`, `log`, `rename`,
+`refine`) read theirs too. Keeping a second copy of the sentence builder in this file is what let `create`
+gain RUFU-864's fix while `plan` kept swallowing `--body-file` into prompt text, so the one copy is imported
+rather than duplicated: a flag cannot be advertised in a refusal the shared parser would accept. The intake
+module imports nothing at all - the file/stdin seams below are injected into it - which is what lets `bin.ts`
+satisfy its bootstrap rule that an application import must not pull in pi or `@fusion/*` at module scope.
 */
-const TASK_PLAN_VALUE_FLAGS = ["--base-branch", "--resume"] as const;
-const TASK_PLAN_BOOLEAN_FLAGS = ["--yes", "--json"] as const;
-
-/**
- * The flag vocabulary of one argv parser, as data.
- *
- * FNXC:TaskCreateArgStrictness 2026-11-25-18:15 (RUFU-864 Code Review P1):
- * Both card-minting argv parsers (`fn task create` and `fn task plan`) now read their strictness out
- * of ONE table rather than each carrying a copy. The rule is that the refusal a caller reads is built
- * from the SAME list the loop matches against, so a flag can never be advertised in an error the
- * parser would reject, or accepted while its own error says it is unknown. A second copy of the
- * sentence builder is how `create` gained the fix and `plan` kept swallowing `--body-file` into the
- * prompt text — the RUFU-863 defect class on a surface that mints a card.
- */
-interface CliFlagTable {
-  /** Command name interpolated into every refusal, so the message names the command to fix. */
-  command: string;
-  /** Long flags consumed as `--flag <value>` or `--flag=<value>`. */
-  valueFlags: readonly string[];
-  /** Long flags consumed as bare switches. */
-  booleanFlags: readonly string[];
-}
-
-/** One strict long-flag parser built from a {@link CliFlagTable}. */
-interface CliFlagReader {
-  readonly valueFlags: Set<string>;
-  readonly booleanFlags: Set<string>;
-  /** True for a `--`-led token this table does not contain. */
-  isUnknown(flag: string): boolean;
-  /** Refusal naming the unknown flag and printing the flags that do exist. */
-  unknownRefusal(flag: string): string;
-  /** Refusal for a switch given an inline `=value`. */
-  booleanValueRefusal(flag: string, inlineValue: string): string;
-  /** Refusal for a value flag with nothing after it. */
-  missingValueRefusal(flag: string): string;
-}
-
-function createCliFlagReader(table: CliFlagTable): CliFlagReader {
-  const valueFlags = new Set(table.valueFlags);
-  const booleanFlags = new Set(table.booleanFlags);
-  const recognised = [
-    ...table.valueFlags.map((f) => `${f} <value>`),
-    ...table.booleanFlags,
-  ].join(", ");
-  return {
-    valueFlags,
-    booleanFlags,
-    isUnknown: (flag) => !valueFlags.has(flag) && !booleanFlags.has(flag),
-    /*
-    FNXC:TaskCreateArgStrictness 2026-11-25-15:20 (RUFU-864):
-    Measured 2026-11-02, this message is the difference between a typo and a lost card: a second
-    sighting of the same defect recorded in the same hour stored the literal string
-    `--body-file /tmp/newcard.md` as the CARD BODY, because an unrecognised token fell through into
-    the positional description. That card (RUFU-863) had to be replaced by this one. A refusal that
-    names the flag and lists the real ones is the whole remedy; a silent warning is not, because the
-    operator who typed the typo is not reading stderr of a command that appeared to succeed.
-    */
-    unknownRefusal: (flag) =>
-      `fn ${table.command} does not understand the flag "${flag}". `
-      + `Recognised flags: ${recognised}. `
-      + 'Text is positional; pass "--" first to end flag parsing.',
-    booleanValueRefusal: (flag, inlineValue) =>
-      `fn ${table.command}: "${flag}" is a switch and takes no value (got "${inlineValue}"). Drop "=${inlineValue}".`,
-    missingValueRefusal: (flag) =>
-      `fn ${table.command}: "${flag}" requires a value, and none followed it.`,
-  };
-}
 
 const TASK_FLAGS = createCliFlagReader({
   command: "task create",
@@ -810,6 +755,69 @@ const PLAN_FLAGS = createCliFlagReader({
   valueFlags: TASK_PLAN_VALUE_FLAGS,
   booleanFlags: TASK_PLAN_BOOLEAN_FLAGS,
 });
+
+/*
+FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
+`describeUnknownTaskCreateFlag` stays the named seam RUFU-864 left; the sentence itself is built from the
+imported table. Refusals reached from the dispatcher (`comment`, `steer`, `log`, `rename`, `refine`) exit
+non-zero through `console.error` on their own - see the guards in the `case` blocks below - because a text
+command that appears to succeed has already handed its body to the RUFU-259 delivery seam, and the caller must
+be able to tell "the store refused" from "your text was never collected".
+*/
+function refuseTaskTextArgv(error: string): never {
+  console.error(error);
+  process.exit(1);
+}
+
+/**
+ * The filesystem and stdin seams handed to the shared body resolver.
+ *
+ * FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
+ * Built here, at the composition root, so the parser module stays free of `node:fs` and every one of its
+ * branches stays injectable in a unit test. Bytes read through `readFileText` never pass a shell, which is
+ * what makes the file path a security property and not a convenience: before it existed, every caller had to
+ * shell-quote its text, and a comment containing an apostrophe plus backticks was executed instead of stored.
+ * Exported so a test can assert the wiring, not just the resolver it feeds.
+ */
+export const cliTaskTextBodyIo: TaskTextBodyIo = {
+  readFileText: (path) => readFileSync(path, "utf8"),
+  readStdinToEnd: async () => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk as Uint8Array));
+    return Buffer.concat(chunks).toString("utf8");
+  },
+  isTty: () => Boolean(process.stdin.isTTY),
+  assertReadableFile: (path) => {
+    const status = statSync(path);
+    if (status.isDirectory()) {
+      throw Object.assign(new Error(`${path} is a directory`), { code: "EISDIR" });
+    }
+  },
+};
+
+/** Resolve one guarded subcommand's argv into (id, text, extras), refusing before any handler is reached. */
+async function takeTaskTextArgs(sub: TaskTextCommand, argv: string[]): Promise<{
+  id: string | undefined;
+  text: string | undefined;
+  author?: string;
+  bodySource?: string;
+  feedback?: string;
+}> {
+  const intake = parseTaskTextIntake(sub, argv);
+  if ("error" in intake) refuseTaskTextArgv(intake.error);
+  const body = await resolveTaskTextBody(sub, intake.bodySource, cliTaskTextBodyIo);
+  if ("error" in body) refuseTaskTextArgv(body.error);
+  return {
+    id: intake.positionals[0],
+    // A resolved body is passed through as-is; only the positional path keeps the pre-existing `|| undefined`
+    // that lets an empty argument fall through to the interactive prompt.
+    text: body.text ?? (intake.textPositionals.join(" ") || undefined),
+    author: intake.author,
+    bodySource: intake.bodySource ? describeBodySource(intake.bodySource) : undefined,
+    // `--feedback` is refine's own pre-existing flag, named separately so it never overloads `text`.
+    feedback: intake.flagValues["--feedback"],
+  };
+}
 
 /**
  * The refusal sentence for a token `fn task create` does not parse.
@@ -856,6 +864,7 @@ export function parseTaskCreateArgs(createArgs: string[]): TaskCreateArgs {
   let githubRepo: string | undefined;
   let explicitTitle: string | undefined;
   let yes = false;
+  let bodySource: TaskTextBodySource | undefined;
 
   for (let i = 0; i < createArgs.length; i++) {
     const arg = createArgs[i]!;
@@ -923,6 +932,15 @@ export function parseTaskCreateArgs(createArgs: string[]): TaskCreateArgs {
         if (consumed) i++;
         break;
       }
+      case BODY_FILE_FLAG: {
+        const { value, consumed } = takeValue();
+        bodySource = { kind: "file", value };
+        if (consumed) i++;
+        break;
+      }
+      case BODY_STDIN_FLAG:
+        bodySource = { kind: "stdin" };
+        break;
       case "--no-dedup":
         noDedup = true;
         break;
@@ -950,6 +968,7 @@ export function parseTaskCreateArgs(createArgs: string[]): TaskCreateArgs {
     noDedup,
     github,
     githubRepo,
+    ...(bodySource ? { bodySource } : {}),
     yes,
   };
 }
@@ -963,6 +982,8 @@ export interface TaskPlanArgs {
   /** `--base-branch` value. */
   baseBranch?: string;
   /** `--resume` value. */
+  /* Where `--body-file` / `--body-stdin` say the planning text comes from. */
+  bodySource?: TaskTextBodySource;
   resumeSessionId?: string;
 }
 
@@ -986,6 +1007,7 @@ export interface TaskPlanArgs {
 export function parseTaskPlanArgs(planArgs: string[]): TaskPlanArgs {
   const descParts: string[] = [];
   let baseBranch: string | undefined;
+  let bodySource: TaskTextBodySource | undefined;
   let resumeSessionId: string | undefined;
   let yes = false;
 
@@ -1032,6 +1054,15 @@ export function parseTaskPlanArgs(planArgs: string[]): TaskPlanArgs {
         if (consumed) i++;
         break;
       }
+      case BODY_FILE_FLAG: {
+        const { value, consumed } = takeValue();
+        bodySource = { kind: "file", value };
+        if (consumed) i++;
+        break;
+      }
+      case BODY_STDIN_FLAG:
+        bodySource = { kind: "stdin" };
+        break;
       case "--yes":
         yes = true;
         break;
@@ -1049,6 +1080,7 @@ export function parseTaskPlanArgs(planArgs: string[]): TaskPlanArgs {
     yes,
     ...(baseBranch ? { baseBranch } : {}),
     ...(resumeSessionId ? { resumeSessionId } : {}),
+    ...(bodySource ? { bodySource } : {}),
   };
 }
 
@@ -1757,8 +1789,10 @@ export async function main() {
         switch (subcommand) {
           case "create": {
             const create = parseTaskCreateArgs(args.slice(2));
+            const body = await resolveTaskTextBody("create", create.bodySource, cliTaskTextBodyIo);
+            if ("error" in body) refuseTaskTextArgv(body.error);
             await runTaskCreate(
-              create.title || undefined,
+              body.text ?? (create.title || undefined),
               create.attachFiles.length > 0 ? create.attachFiles : undefined,
               create.depends.length > 0 ? create.depends : undefined,
               projectName,
@@ -1775,8 +1809,10 @@ export async function main() {
           case "plan": {
             // RUFU-864 P1: strict argv, shared table with `fn task create` — see parseTaskPlanArgs.
             const plan = parseTaskPlanArgs(args.slice(2));
+            const body = await resolveTaskTextBody("plan", plan.bodySource, cliTaskTextBodyIo);
+            if ("error" in body) refuseTaskTextArgv(body.error);
             await runTaskPlan(
-              plan.text || undefined,
+              body.text ?? (plan.text || undefined),
               plan.yes,
               projectName,
               plan.baseBranch,
@@ -1912,9 +1948,16 @@ export async function main() {
             break;
           }
           case "log": {
-            const id = args[2], message = args.slice(3).join(" ");
-            if (!id || !message) { console.error("Usage: fn task log <id> <message>"); process.exit(1); }
-            await runTaskLog(id, message, undefined, projectName);
+            /*
+            FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
+            Same fail-open shape as comment and steer: `args.slice(3).join(" ")` made every switch a word of the
+            log message, so `fn task task log FN-1 --messge typoed` recorded the misspelt flag as the entry the
+            operator believed they had written. Validated first; a real multi-line entry goes through --body-file
+            or --body-stdin.
+            */
+            const intake = await takeTaskTextArgs("log", args.slice(2));
+            if (!intake.id || !intake.text) { console.error("Usage: fn task log <id> <message> [--body-file <path> | --body-stdin]"); process.exit(1); }
+            await runTaskLog(intake.id, intake.text, undefined, projectName);
             break;
           }
           case "logs": {
@@ -1969,14 +2012,24 @@ export async function main() {
             break;
           }
           case "refine": {
-            const id = args[2];
-            if (!id) { console.error("Usage: fn task refine <id> [--feedback <text>]"); process.exit(1); }
-            // Parse optional --feedback flag
-            const feedbackIdx = args.indexOf("--feedback");
-            const feedback = feedbackIdx !== -1 && feedbackIdx + 1 < args.length
-              ? args[feedbackIdx + 1]
-              : undefined;
-            await runTaskRefine(id, feedback, projectName);
+            /*
+            FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
+            The `args.indexOf("--feedback")` pair-removal arithmetic had the same hole as `comment` did: it knew
+            one flag, so anything ELSE that looked like a switch was pushed into the feedback text and reached the
+            refinement task as operator prose. argv is validated first; `--feedback` keeps working exactly as it
+            did, and the two body sources are what make a multi-line correction reachable at all.
+            */
+            const intake = await takeTaskTextArgs("refine", args.slice(2));
+            if (!intake.id) {
+              console.error("Usage: fn task refine <id> [feedback] [--feedback <text>] [--body-file <path> | --body-stdin]");
+              process.exit(1);
+            }
+            await runTaskRefine(
+              intake.id,
+              intake.text ?? intake.feedback ?? (intake.bodySource ? "" : undefined),
+              projectName,
+              intake.bodySource,
+            );
             break;
           }
           /*
@@ -2027,16 +2080,28 @@ export async function main() {
             break;
           }
           case "comment": {
-            const id = args[2];
-            if (!id) { console.error("Usage: fn task comment <id> [message] [--author <name>]"); process.exit(1); }
-            const authorIdx = args.indexOf("--author");
-            const author = authorIdx !== -1 && authorIdx + 1 < args.length ? args[authorIdx + 1] : undefined;
-            const messageParts = args.slice(3).filter((arg, index) => {
-              const absoluteIndex = index + 3;
-              return absoluteIndex !== authorIdx && absoluteIndex !== authorIdx + 1;
-            });
-            const message = messageParts.join(" ");
-            await runTaskComment(id, message || undefined, author || process.env.USER || "user", projectName);
+            /*
+            FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
+            The `args.indexOf("--author")` arithmetic this case used to carry is gone: it removed one
+            flag/value pair and let everything ELSE that looked like a flag fall through into the comment body,
+            which is how `fn task task comment RUFU-677 --body ./notes.md` published the literal string
+            `--body ./notes.md` as an operator comment, woke an agent through the RUFU-259 delivery seam, and
+            answered `Comment added`. argv is now validated by the shared allow-list before this call, so a
+            misplaced switch cannot reach the store, and a real multi-line body arrives through --body-file or
+            --body-stdin instead of being squeezed onto one shell word.
+            */
+            const intake = await takeTaskTextArgs("comment", args.slice(2));
+            if (!intake.id) {
+              console.error("Usage: fn task comment <id> [message] [--author <name>] [--body-file <path> | --body-stdin]");
+              process.exit(1);
+            }
+            await runTaskComment(
+              intake.id,
+              intake.text,
+              intake.author || process.env.USER || "user",
+              projectName,
+              intake.bodySource,
+            );
             break;
           }
           case "comments": {
@@ -2046,10 +2111,16 @@ export async function main() {
             break;
           }
           case "steer": {
-            const id = args[2];
-            const message = args.slice(3).join(" ");
-            if (!id) { console.error("Usage: fn task steer <id> [message]"); process.exit(1); }
-            await runTaskSteer(id, message || undefined, projectName);
+            /*
+            FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
+            `args.slice(3).join(" ")` gave every misplaced switch the same standing as the message, so
+            `fn task task steer FN-1 --feedbaack ...` delivered a steering comment carrying the misspelt flag and
+            returned `Message queued`. Validated before the store write, because steering text is what wakes a
+            running executor.
+            */
+            const intake = await takeTaskTextArgs("steer", args.slice(2));
+            if (!intake.id) { console.error("Usage: fn task steer <id> [message] [--body-file <path> | --body-stdin]"); process.exit(1); }
+            await runTaskSteer(intake.id, intake.text, projectName, intake.bodySource);
             break;
           }
           case "set-node": {
@@ -2142,13 +2213,21 @@ export async function main() {
             break;
           }
           case "rename": {
-            const id = args[2];
-            const title = args.slice(3).join(" ");
-            if (!id || !title.trim()) {
+            /*
+            FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
+            Guarded for argv only. A title is ONE line by contract, so `rename` deliberately offers no body source
+            and the parser refuses `--body-file` here while naming the commands that do take it. What a title may
+            look like stays `describeTaskTitleRejection`'s alone: a literal `## Heading` passed as the value is
+            refused because it is a markdown heading, not because it looks like argv, and that refusal must not
+            soften now that argv is strict.
+            */
+            const intake = await takeTaskTextArgs("rename", args.slice(2));
+            const title = intake.text;
+            if (!intake.id || !title?.trim()) {
               console.error("Usage: fn task rename <id> \"<one-line title>\"");
               process.exit(1);
             }
-            await runTaskRename(id, title, projectName);
+            await runTaskRename(intake.id, title, projectName);
             break;
           }
           default:
