@@ -216,6 +216,22 @@ export async function refreshReusedWorktreeBase(input: RefreshReusedWorktreeBase
   } catch (error) {
     return { kind: "git-refresh-failed", executionSafe: true, skipped: true, observedHead: originalHead, ...common, detail: error instanceof Error ? error.message : String(error) };
   }
+  /*
+  FNXC:WorktreeBaseRefresh 2026-12-05-22:02:
+  This `reset --hard` is the ONLY writer of a `reset` reflog entry that a lane owner finds inside its own task
+  worktree and cannot explain. Measured 2026-12-05: an audit lane reported two reflog resets at its worktree
+  (onto `0d6be7a0e2` 20:31Z, onto `e9397c5239` 20:49Z), called the cause unmeasured, and the pair looked like
+  foreign tampering. It was this arm firing twice: each entry sits 4-6 minutes behind a new trunk commit, the
+  branch had zero own commits, and the tree was clean. The main checkout's OWN reflog shows those same moments
+  as `commit:` entries, so `git reflog show main` is the discriminator that separates a trunk move from a
+  lane-side base refresh — check that first, before treating a lane reflog as evidence of tampering.
+
+  Attribution rule: a reset landing here is expected, is guarded by `ownCommits === 0`, and is recorded as the
+  `worktree:base-refreshed` audit row with `outcome: "reset-to-base"`. Nothing outside that audit row narrates
+  it on the card, so a lane measuring its own reflog must query the audit event rather than infer intent. Do
+  not "fix" the reflog entry: it is the proof that the base moved, and removing it removes the only trace of
+  which commit the lane was silently moved onto.
+  */
   let kind: "reset-to-base" | "rebased";
   try {
     const ownCommits = await git(worktreePath, `rev-list --count ${quote(`${mergeBase}..HEAD`)}`);
