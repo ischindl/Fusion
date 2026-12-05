@@ -2311,6 +2311,70 @@ than as a table row. It is declared in `@fusion/core`'s `RunAuditMutationType` â
 RUFU-259's dashboard-emitted `task:comment-delivery` pair â€” because the emitter reaches its sink through
 the core seam, not the engine's `DatabaseMutationType`.
 
+### A vitest kill performed while attribution was off (RUFU-1136)
+
+`process:vitest-attribution-unavailable` records one vitest kill in which at least one `SIGKILL` went
+out while the cross-checkout isolation guarantee was NOT in force. RUFU-760 made the vitest probe attribute every candidate by its
+working directory and kept the fail-open direction deliberately: an unreadable cwd is not evidence of
+foreign ownership, so the candidate stays killable, because the alternative disables the kill path on
+every host without a proc table. Where the proc table cannot be read at all (macOS, a restricted
+container, Windows' early return), that same fail-open direction means the set a `SIGKILL` covered is
+the whole machine - the pre-attribution shape. The seam knew this (`scoped:false`, and
+`procTableAvailable:false` from `readProcessCwds()`) and no surface said it, so an operator pressed the
+button unable to tell a scoped kill from a machine-wide one, and afterward nothing anywhere recorded
+which of the two had happened. "How often did we kill machine-wide?" was not a queryable question.
+
+The row is written by `recordVitestKillAttribution()` (`packages/core/src/process/vitest-attribution-audit.ts`)
+from three call sites named by the closed `source` enum: `dashboard-kill` (`POST /api/kill-vitest`),
+`tui-kill` (the terminal dashboard's `[k]` shortcut), and `tui-auto-kill` (the memory-pressure guard,
+which is its own value rather than a flag because it fires with no operator at the keyboard and so
+answers a different question). Each caller passes the inventory the kill itself used, so the row and the
+signal can never disagree about which scan they describe. An `attributed` kill writes NOTHING: the row
+exists only to mark an absent guarantee, and a row per healthy kill would bury the signal it exists to
+carry.
+
+Metadata is exactly five keys - `source`, `state`, `killedCount`, `candidateCount`, `unattributedCount`
+- under a synthetic `agentId: "vitest-attribution"`, `domain: "database"`, `target: "vitest-kill"`, and
+`runId` `process:vitest-attribution-unavailable:<source>:<bucket>`. `state` is the same four-value
+enum every surface renders through `classifyVitestAttribution()` (`attributed` | `partial` |
+`unavailable` | `unscoped`), so the row, the Command Center notice, and the TUI kill line can never
+state different verdicts about one kill. No pids, no cwds, no paths, and no error text: the working
+directory of a spared process is another project's directory, and the audit store is readable by
+anything with query access to it.
+
+The bound is one row per `(source, state)` per 15-minute refresh floor
+(`VITEST_ATTRIBUTION_AUDIT_REFRESH_FLOOR_MS`), first emit unconditional and a changed signature
+immediate, reusing the cadence the other operator-facing stall and ceiling records already use rather
+than inventing a fifth number. Two consequences follow and are intended: the counts describe the FIRST
+kill of the window, not its total, exactly as RUFU-372's capacity row already documents; and the bound
+is **per process**, so the TUI and the dashboard each hold their own window over the same host
+capability, which is how RUFU-462's per-pid writer behaves too. It is a cadence bound, never a gate:
+nothing here suppresses the operator-visible notice, which renders from the payload on every refresh
+regardless of this window.
+
+A **third** thing writes no row, and it is the guard that keeps the count above trustworthy: a degraded
+pass in which nothing was signalled (`killedCount: 0`) writes nothing and - the part that matters -
+**claims no window**. Both surfaces run the probe on every keypress and on every memory-pressure
+sample, and the memory-pressure guard fires on memory pressure rather than on vitest count, so an empty
+`unavailable` scan is the ordinary state of an idle host that happens to have no proc table. Recording
+it, or merely letting it spend the bucket, made the row that follows it come back
+`window-deduplicated`: the first machine-wide `SIGKILL` of a 15-minute stretch persisted nothing, so
+the count this event exists to provide was low by construction on exactly the population whose blast
+radius is the whole machine. A pass whose every signal lost the race to an exiting process is the same
+case with a different cause - nothing died, nothing is recorded. The writer returns `no-impact` for
+both, so a caller can tell "nothing to record" from "a window already covered it". A degraded kill
+whose signals landed IS recorded even when a few of them failed - `killedCount` counts the SIGKILLs
+that were delivered, and one delivered machine-wide signal is the event.
+
+Like RUFU-462's `runtime:heap-ceiling` and RUFU-279's `memory:*` trio, this event is deliberately absent
+from the curated delivery-pipeline catalogue - `run-audit-catalogue.test.ts` scrapes the table rows
+above and locks them table-for-table against `DELIVERY_PIPELINE_RUN_AUDIT_EVENTS`, so a table row for an
+uncatalogued event fails that test, and a host's inability to attribute a process is not a
+delivery-pipeline step. It is declared in `@fusion/core`'s `RunAuditMutationType`, the same placement as
+the heap-ceiling row, because it has dashboard and CLI callers and `@fusion/core` cannot import
+`@fusion/engine`; emission goes through the FN-9177 bounded core seam, so an absent, throwing, rejecting,
+hanging, or late-settling sink cannot alter or delay the kill it is reporting.
+
 ### An embedded cluster stop that the evidence refused (RUFU-929)
 
 `postgres:cluster-stop-declined` records one embedded-PostgreSQL teardown that the stop decision walked away

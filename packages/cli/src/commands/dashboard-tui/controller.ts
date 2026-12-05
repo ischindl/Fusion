@@ -3,11 +3,13 @@ import v8 from "node:v8";
 import { appendFileSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 import {
+  classifyVitestAttribution,
   findVitestProcessInventory,
   getAvailableMemoryBytes,
   getAvailableMemoryInfo,
   resolveWorktreesDirCandidates,
 } from "@fusion/core";
+import type { VitestAttributionAuditRecord, VitestAttributionState, VitestKillAuditSource } from "@fusion/core";
 
 const TUI_DEBUG_LOG = process.env.FUSION_TUI_DEBUG_LOG;
 function tuiDebug(tag: string, data: Record<string, unknown>): void {
@@ -21,6 +23,18 @@ function tuiDebug(tag: string, data: Record<string, unknown>): void {
 }
 import { LogRingBuffer } from "./log-ring-buffer.js";
 import type { LogEntry } from "./log-ring-buffer.js";
+
+import { formatVitestAttributionNote } from "./vitest-attribution-note.js";
+
+/*
+FNXC:VitestKillScopeAttribution 2026-12-04-01:39 (RUFU-1136):
+The wording of the vitest kill-scope clause lives in `vitest-attribution-note.ts`, not here, because the
+`[k]` shortcut and the memory-pressure guard are two separate call sites and a per-site sentence is two
+sentences free to drift apart about one fact. What stays here is where each clause is attached: the
+manual `[k]` branch on EVERY outcome including `No vitest processes found.` (a press always states the
+scope it used), and the unattended `memory-guard` line, which only fires when something actually died and
+is often the only account of an over-broad kill.
+*/
 import type {
   SystemInfo,
   SystemStats,
@@ -334,10 +348,12 @@ export class DashboardTUI {
         // both take a few seconds; firing every 2s would flap.
         if (usedRatio > this.vitestKillThreshold && now - this.lastAutoKillAt > 30_000) {
           this.lastAutoKillAt = now;
-          void this.killVitestProcesses().then((result) => {
+          void this.killVitestProcesses("tui-auto-kill").then((result) => {
             if (result.killed > 0) {
+              // Unattended: nobody pressed anything, so this line is the only account of what the
+              // guard touched, and it names the scope of the set in the same breath as the count.
               this.warn(
-                `Auto-killed ${result.killed} vitest process${result.killed === 1 ? "" : "es"} (system memory at ${Math.round(usedRatio * 100)}%, threshold ${Math.round(this.vitestKillThreshold * 100)}%)`,
+                `Auto-killed ${result.killed} vitest process${result.killed === 1 ? "" : "es"} (system memory at ${Math.round(usedRatio * 100)}%, threshold ${Math.round(this.vitestKillThreshold * 100)}%)${formatVitestAttributionNote(result.attribution, result.unattributedCount) ?? ""}`,
                 "memory-guard",
               );
             }
@@ -387,7 +403,14 @@ export class DashboardTUI {
    * ownership" is not evidence of foreign ownership. Where no proc table exists (macOS) or no root
    * resolved, the inventory reports itself unscoped and behaves exactly as the old probe.
    */
-  async killVitestProcesses(): Promise<{ killed: number; pids: number[] }> {
+  async killVitestProcesses(
+    auditSource: VitestKillAuditSource = "tui-kill",
+  ): Promise<{
+    killed: number;
+    pids: number[];
+    attribution: VitestAttributionState;
+    unattributedCount: number;
+  }> {
     // findVitestProcessInventory is pgrep-based (POSIX-only; no-op on Windows) and uses async
     // execFile so the TUI render loop stays responsive while the process table is walked. Crucially
     // it filters matches to actual node processes: a bare `pgrep -f vitest` also matches wrapper
@@ -415,7 +438,49 @@ export class DashboardTUI {
         // Process already exited or we lack permission — skip.
       }
     }
-    return { killed, pids };
+    /*
+    FNXC:VitestKillScopeAttribution 2026-12-04-01:07 (RUFU-1136):
+    The attribution rides out with the result instead of being re-derived by each caller: both callers
+    hold this exact inventory, and a caller that guessed from `pids.length` would be a second opinion
+    about the scope of a kill that already happened.
+
+    The same inventory also feeds the durable record, so the row and the signal can never describe
+    different scans. The memory-pressure guard names itself a different source, because a kill that
+    fired with no operator at the keyboard is the fact an operator most needs to be able to count.
+    */
+    const attribution = classifyVitestAttribution(inventory);
+    this.recordVitestKillAttribution(auditSource, attribution, killed, inventory.pids.length, inventory.unattributedPids.length);
+    return { killed, pids, attribution, unattributedCount: inventory.unattributedPids.length };
+  }
+
+  /**
+   * Hand the degraded-attribution record to the host's store. Best-effort by contract: the TUI owns
+   * no store, a host may wire no callback, and losing the row must never touch a kill that already
+   * happened or the board that performed it.
+   *
+   * FNXC:VitestKillScopeAttribution 2026-12-05-01:29 (RUFU-1136):
+   * This call is unconditional while the two kill LINES above are gated on `killed`, and the split is
+   * deliberate rather than an oversight (review N1). A line the operator reads must not claim a scope
+   * for a pass that killed nothing, so the sentence is gated where it is written; what deserves an
+   * audit row is decided once, in core, next to the per-`(source, state)` window it would consume — a
+   * scan that signalled nothing returns `no-impact` there and spends no bucket. Gating here too would
+   * put a second opinion about "was this a kill?" one file away from the code that keeps the window.
+   */
+  private recordVitestKillAttribution(
+    source: VitestKillAuditSource,
+    state: VitestAttributionState,
+    killedCount: number,
+    candidateCount: number,
+    unattributedCount: number,
+  ): void {
+    const callback = this.callbacks?.onRecordVitestKillAttribution;
+    if (!callback) return;
+    const record: VitestAttributionAuditRecord = { source, state, killedCount, candidateCount, unattributedCount };
+    void Promise
+      .resolve(callback(record))
+      .catch(() => {
+        // The kill is done; a host that cannot record it reports its own failure, not this one's.
+      });
   }
 
   adjustVitestKillThreshold(deltaPct: number): number {
@@ -716,11 +781,14 @@ export class DashboardTUI {
         break;
       case "k": {
         const result = await this.killVitestProcesses();
+        const scopeNote = formatVitestAttributionNote(result.attribution, result.unattributedCount) ?? "";
         if (result.killed === 0) {
-          this.log("No vitest processes found.", "kill-vitest");
+          // The scope clause is stated on this branch too: a press always says what it looked at, and
+          // "found nothing" on a machine-wide scan must not read like the scoped host's "found nothing".
+          this.log(`No vitest processes found.${scopeNote}`, "kill-vitest");
         } else {
           this.warn(
-            `Killed ${result.killed} vitest process${result.killed === 1 ? "" : "es"}: ${result.pids.join(", ")}`,
+            `Killed ${result.killed} vitest process${result.killed === 1 ? "" : "es"}: ${result.pids.join(", ")}${scopeNote}`,
             "kill-vitest",
           );
         }

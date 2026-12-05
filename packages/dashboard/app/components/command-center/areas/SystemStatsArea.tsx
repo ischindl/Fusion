@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { RefreshCw, ShieldAlert, Skull } from "lucide-react";
+import type { VitestAttributionState } from "@fusion/core";
 import {
   fetchGlobalSettings,
   fetchNodeSystemStats,
@@ -33,6 +34,90 @@ const SYSTEM_STATS_POLL_MS = 5_000;
 const MAX_SYSTEM_SAMPLES = 30;
 const DEFAULT_TASK_COLUMNS = ["triage", "todo", "in-progress", "in-review", "done"];
 const AGENT_STATES = ["idle", "active", "running", "error"] as const;
+
+/*
+FNXC:VitestKillScopeAttribution 2026-12-04-00:45 (RUFU-1136):
+RUFU-760 made the vitest kill checkout-scoped where the process table can be read and, deliberately,
+left it machine-wide where it cannot — macOS, a restricted container, any host without procfs. The
+fail-open direction was the right call (a process whose owner is unknown must not be treated as
+foreign), but both outcomes reached the operator identically: the same number beside the same red
+Kill button, and nothing on the surface saying "this button will signal every vitest on the machine,
+not just this project's". That is the shape of the accident — a memory-pressure auto-kill or an
+operator's click in project A terminating a run in project B while A's board reads as if it acted on
+its own processes.
+
+So the count now carries its attribution state next to it, and the degraded case is stated in words
+where the button is. The wording is deliberately blunt and non-technical ("every vitest on the
+machine", not "proc table"): an operator who cannot tell that a control is broader than it looks does
+not click differently, and the surface that can stop the wrong click is this one.
+
+The notice renders for EVERY state other than `attributed`, INCLUDING an absent field: an older server
+or a remote node that predates the field proves nothing, and absence read as "safe" would put the
+falsely-reassuring label on exactly the oldest hosts.
+*/
+type AttributionCopy = { text: string; title: string };
+
+/** Structural signature of `useTranslation()`'s `t`, so the copy table stays a pure function. */
+type Translate = (key: string, fallback: string, options?: Record<string, unknown>) => string;
+
+/**
+ * Operator-facing copy per attribution state, or `null` when the guarantee is in force.
+ *
+ * Interpolation variables are named rather than `count` on purpose: i18next treats `count` as the
+ * plural selector, and a plural-suffixed key nobody authored would resolve differently per locale
+ * for a sentence that has no plural form.
+ */
+function vitestAttributionCopy(
+  t: Translate,
+  state: VitestAttributionState | null,
+  total: number,
+  unattributedCount: number,
+): AttributionCopy | null {
+  switch (state) {
+    case "attributed":
+      return null;
+    case "partial":
+      return {
+        text: t(
+          "systemStats.attributionPartial",
+          "Partially scoped: {{unattributedCount}} of these could not be attributed to a checkout",
+          { unattributedCount },
+        ),
+        title: t(
+          "systemStats.attributionPartialTitle",
+          "{{unattributedCount}} of the {{total}} processes this button signals has no readable working directory, so its owner is unknown. An unknown owner is not a foreign one: those processes stay killable.",
+          { unattributedCount, total },
+        ),
+      };
+    case "unavailable":
+      return {
+        text: t("systemStats.attributionUnavailable", "Not scoped to this project: this host cannot report process ownership"),
+        title: t(
+          "systemStats.attributionUnavailableTitle",
+          "This host exposes no readable process table (macOS, a restricted container, or Windows), so no process can be attributed to a checkout. This kill signals every vitest process on the machine — {{total}} right now — not only this project's.",
+          { total },
+        ),
+      };
+    case "unscoped":
+      return {
+        text: t("systemStats.attributionUnscoped", "Not scoped to this project: the project checkout could not be resolved"),
+        title: t(
+          "systemStats.attributionUnscopedTitle",
+          "This project's checkout could not be resolved, so the scan ran machine-wide. This kill signals every vitest process on the machine — {{total}} right now — not only this project's.",
+          { total },
+        ),
+      };
+    default:
+      return {
+        text: t("systemStats.attributionUnknown", "Scoping unknown: this host does not report whether the set is this project's"),
+        title: t(
+          "systemStats.attributionUnknownTitle",
+          "This host does not report whether the vitest set is scoped to this project, so it cannot be assumed safe. This kill may signal every vitest process on the machine — {{total}} right now.",
+          { total },
+        ),
+      };
+  }
+}
 
 /*
 FNXC:CommandCenter 2026-06-18-00:00:
@@ -330,6 +415,19 @@ export function SystemStatsArea({ projectId }: { projectId?: string }) {
 
   const vitestProcessCount = stats?.vitestProcessCount;
   const lastAutoKillLabel = formatTimestamp(stats?.vitestLastAutoKillAt, t("systemStats.notYet", "Not yet"));
+  /*
+  FNXC:VitestKillScopeAttribution 2026-12-04-00:45 (RUFU-1136):
+  Read straight off the stats payload and never re-derived here: a surface that recomputed the verdict
+  from `scoped` could not tell `partial` (a few unknowns inside a scoped scan) from `unavailable`
+  (nothing on the host is attributable), and those two carry different operator remedies. The copy
+  table is the ONE name-to-words mapping; the count and the notice share one `title` string so the
+  two surfaces can never state different reasons for the same number.
+  */
+  const vitestAttributionState = stats ? stats.vitestAttribution?.state ?? null : null;
+  const vitestAttributionNotice = stats
+    ? vitestAttributionCopy(t, vitestAttributionState, vitestProcessCount ?? 0, stats.vitestAttribution?.unattributedCount ?? 0)
+    : null;
+  const vitestAttributionDegraded = vitestAttributionNotice !== null;
   const isBackgroundRefreshing = loading && Boolean(stats);
 
   return (
@@ -462,7 +560,19 @@ export function SystemStatsArea({ projectId }: { projectId?: string }) {
         <div className="cc-stat-grid">
           <div className="card cc-stat-card">
             <div className="cc-stat-label">{t("systemStats.vitestProcesses", "Vitest Processes")}</div>
-            <div className="cc-stat-value">{vitestProcessCount ?? "—"}</div>
+            {/*
+            FNXC:VitestKillScopeAttribution 2026-12-04-00:45 (RUFU-1136):
+            The degraded case puts its caution on the number itself, in the same class the CPU and
+            memory rows already use for the same meaning (`cc-system-value--warning`), because the
+            number is what the operator reads and the button is what they press.
+            */}
+            <div
+              className={`cc-stat-value ${vitestAttributionDegraded ? "cc-system-value--warning" : ""}`.trim()}
+              title={vitestAttributionNotice?.title}
+              data-testid="cc-system-vitest-count"
+            >
+              {vitestProcessCount ?? "—"}
+            </div>
           </div>
           <div className="card cc-stat-card">
             <div className="cc-stat-label">{t("systemStats.lastAutoKill", "Last auto-kill: {{time}}", { time: "" }).trim()}</div>
@@ -480,6 +590,23 @@ export function SystemStatsArea({ projectId }: { projectId?: string }) {
             <Skull />
             <span>{confirmKill ? t("systemStats.confirmKill", "Confirm Kill?") : t("systemStats.killVitest", "Kill Vitest Processes")}</span>
           </button>
+
+          {/*
+          FNXC:VitestKillScopeAttribution 2026-12-04-00:45 (RUFU-1136):
+          Rendered INSIDE the vitest card, immediately after the Kill button, so the sentence is
+          beside the control it qualifies rather than in a caption the eye has to travel to. The card
+          already stacks to a full-width column under 768px, so mobile gets the notice in flow with no
+          separate variant, and the notice reuses `.cc-system-note` placement plus one caution modifier.
+          */}
+          {vitestAttributionNotice ? (
+            <p
+              className="cc-system-note cc-system-note--warning"
+              data-testid="cc-system-vitest-attribution"
+              title={vitestAttributionNotice.title}
+            >
+              {vitestAttributionNotice.text}
+            </p>
+          ) : null}
 
           <label className="cc-system-toggle-row">
             <input

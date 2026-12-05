@@ -113,7 +113,7 @@ describe("DashboardTUI.killVitestProcesses — checkout attribution", () => {
 
     const result = await makeController(projectA).killVitestProcesses();
 
-    expect(result).toEqual({ killed: 1, pids: [4101] });
+    expect(result).toEqual({ killed: 1, pids: [4101], attribution: "attributed", unattributedCount: 0 });
     expect(killSpy).toHaveBeenCalledTimes(1);
     expect(killSpy).toHaveBeenCalledWith(4101, "SIGKILL");
     expect(killSpy).not.toHaveBeenCalledWith(4102, "SIGKILL");
@@ -130,7 +130,7 @@ describe("DashboardTUI.killVitestProcesses — checkout attribution", () => {
 
     const result = await controller.killVitestProcesses();
 
-    expect(result).toEqual({ killed: 0, pids: [] });
+    expect(result).toEqual({ killed: 0, pids: [], attribution: "attributed", unattributedCount: 0 });
     expect(killSpy).not.toHaveBeenCalled();
     // A kill that did nothing must say why, or "No vitest processes found." reads like a false claim.
     expect(loggedMessages(controller)).toContain("cwd is outside this project's checkout");
@@ -149,14 +149,14 @@ describe("DashboardTUI.killVitestProcesses — checkout attribution", () => {
     stubProbe([4121]);
     let killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
     const unhosted = await makeController(project).killVitestProcesses();
-    expect(unhosted).toEqual({ killed: 0, pids: [] });
+    expect(unhosted).toEqual({ killed: 0, pids: [], attribution: "attributed", unattributedCount: 0 });
     expect(killSpy).not.toHaveBeenCalled();
     killSpy.mockRestore();
 
     stubProbe([4121]);
     killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
     const hosted = await makeController(project, configuredRoot).killVitestProcesses();
-    expect(hosted).toEqual({ killed: 1, pids: [4121] });
+    expect(hosted).toEqual({ killed: 1, pids: [4121], attribution: "attributed", unattributedCount: 0 });
     expect(killSpy).toHaveBeenCalledWith(4121, "SIGKILL");
     killSpy.mockRestore();
   });
@@ -171,7 +171,7 @@ describe("DashboardTUI.killVitestProcesses — checkout attribution", () => {
 
     const result = await makeController(project).killVitestProcesses();
 
-    expect(result).toEqual({ killed: 1, pids: [4131] });
+    expect(result).toEqual({ killed: 1, pids: [4131], attribution: "attributed", unattributedCount: 0 });
     killSpy.mockRestore();
   });
 
@@ -183,7 +183,13 @@ describe("DashboardTUI.killVitestProcesses — checkout attribution", () => {
 
     const result = await makeController(project).killVitestProcesses();
 
-    expect(result).toEqual({ killed: 1, pids: [4151] });
+    /*
+    FNXC:VitestKillScopeAttribution 2026-12-04-01:07 (RUFU-1136):
+    This is the case whose TRUTH changed, not merely its shape: an unattributable candidate was always
+    killable (unknown is not foreign), and now the result says so instead of leaving the caller to
+    guess. The count and the kill set are byte-identical to the RUFU-760 behaviour.
+    */
+    expect(result).toEqual({ killed: 1, pids: [4151], attribution: "partial", unattributedCount: 1 });
     expect(killSpy).toHaveBeenCalledWith(4151, "SIGKILL");
     killSpy.mockRestore();
   });
@@ -198,7 +204,7 @@ describe("DashboardTUI.killVitestProcesses — checkout attribution", () => {
 
     const result = await makeController(null).killVitestProcesses();
 
-    expect(result).toEqual({ killed: 1, pids: [4161] });
+    expect(result).toEqual({ killed: 1, pids: [4161], attribution: "attributed", unattributedCount: 0 });
     killSpy.mockRestore();
   });
 });

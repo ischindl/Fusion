@@ -19,11 +19,17 @@ vi.mock("@fusion/core", async () => ({
   // the attributed inventory (pids + proved-foreign pids), not the old bare pid list, so this is the
   // seam that must stay stubbed — otherwise a route test in this file would shell out to a real
   // `pgrep -f vitest` on the host.
+  //
+  // FNXC:VitestKillScopeAttribution 2026-12-04-00:11 (RUFU-1136): the stub states WHY it is unscoped
+  // as well as THAT it is. An inventory carrying `scoped:false` and no reason is a shape core cannot
+  // produce, and a fixture in that shape would let a future stats/kill test here read as if
+  // attribution had been measured.
   findVitestProcessInventory: vi.fn().mockResolvedValue({
     pids: [],
     foreignPids: [],
     unattributedPids: [],
     scoped: false,
+    unscopedReason: "scope-roots-unset",
   }),
   findVitestProcessIds: vi.fn().mockResolvedValue([]),
   BACKUP_SCHEDULE_NAME: core.BACKUP_SCHEDULE_NAME,

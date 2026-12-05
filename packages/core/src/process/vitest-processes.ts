@@ -50,6 +50,32 @@ export interface FindVitestProcessIdsOptions {
   procRoot?: string;
 }
 
+/**
+ * Why scoping did not apply to a scan, or `null` when it did. A closed vocabulary: every producer
+ * in {@link findVitestProcessInventory} names one of these two reasons or reports `null`.
+ *
+ * FNXC:VitestKillScopeAttribution 2026-12-04-00:11 (RUFU-1136):
+ * RUFU-760 gave the scan a boolean `scoped` flag, which says THAT attribution did not apply but not
+ * WHY, and "why" is what an operator needs: a host with no proc table cannot attribute anything for
+ * any project, while a caller that passed no scope roots is a configuration the operator can fix.
+ * Collapsing the two into one flag is how a fixable misconfiguration gets reported as a platform
+ * limitation, which is the same two-states-that-read-the-same defect this card exists to remove.
+ */
+export type VitestUnscopedReason = "proc-table-unavailable" | "scope-roots-unset" | null;
+
+/**
+ * The operator-facing attribution state of one inventory: the one name every surface renders.
+ *
+ * - `"attributed"` — scoping applied and every candidate's cwd resolved: the set is this project's.
+ * - `"partial"` — scoping applied, but some candidates' cwds could not be read. Those stay killable,
+ *   so the set is this project's plus a handful of unknowns.
+ * - `"unavailable"` — attribution is impossible on this host (no proc table, or the Windows
+ *   early return that never attempted it). The set is the machine-wide set.
+ * - `"unscoped"` — attribution was possible but the caller supplied no scope roots, so the scan
+ *   deliberately ran machine-wide. The set is the machine-wide set.
+ */
+export type VitestAttributionState = "attributed" | "partial" | "unavailable" | "unscoped";
+
 /** One scoped scan's result: what may be killed, what was proved foreign, and what stayed unknown. */
 export interface VitestProcessInventory {
   /** Candidates that may be counted and signalled: in-scope plus every UNATTRIBUTABLE candidate. */
@@ -60,6 +86,32 @@ export interface VitestProcessInventory {
   unattributedPids: number[];
   /** False when the scan ran machine-wide (no usable scope roots, or no attribution possible). */
   scoped: boolean;
+  /** Why `scoped` is false, or `null` when scoping applied. See {@link VitestUnscopedReason}. */
+  unscopedReason: VitestUnscopedReason;
+}
+
+/**
+ * The single derivation of the attribution state from an inventory.
+ *
+ * FNXC:VitestKillScopeAttribution 2026-12-04-00:11 (RUFU-1136):
+ * Every surface that renders the vitest count or performs a kill reads its verdict through THIS
+ * function. A surface that re-derived it from `scoped` alone could not tell `partial` (a few
+ * unknowns inside a scoped scan) from `unavailable` (nothing on the host is attributable), and the
+ * two carry different operator remedies. Total over every inventory shape: no throwing path, no
+ * input the four states cannot describe.
+ *
+ * The final arm is the one that makes this total rather than merely exhaustive. Every inventory
+ * `findVitestProcessInventory` produces pairs `scoped` and `unscopedReason` consistently, so a
+ * `scoped:false` shape carrying no reason cannot come from core — it comes from a hand-built or
+ * stubbed object, and treating that as `attributed` would let an incomplete fixture advertise a
+ * cross-project isolation guarantee nobody measured. An inconsistent shape therefore reports the
+ * degraded end of the vocabulary, never the safe one.
+ */
+export function classifyVitestAttribution(inventory: VitestProcessInventory): VitestAttributionState {
+  if (inventory.unscopedReason === "proc-table-unavailable") return "unavailable";
+  if (inventory.unscopedReason === "scope-roots-unset") return "unscoped";
+  if (!inventory.scoped) return "unavailable";
+  return inventory.unattributedPids.length > 0 ? "partial" : "attributed";
 }
 
 function execToStdout(
@@ -124,7 +176,14 @@ export async function findVitestProcessInventory(
 ): Promise<VitestProcessInventory> {
   // pgrep/ps are POSIX-only; Windows callers treat this as a no-op.
   if (process.platform === "win32") {
-    return { pids: [], foreignPids: [], unattributedPids: [], scoped: false };
+    /*
+    FNXC:VitestKillScopeAttribution 2026-12-04-00:11 (RUFU-1136):
+    The empty Windows result is `pids: []`, and an empty set is trivially "nothing foreign", so a
+    reader could mistake it for a scan that attributed everything. It attributed NOTHING — the probe
+    returned before any cwd read — so it reports the same reason a host without procfs does. The set
+    itself is unchanged; only its label becomes true.
+    */
+    return { pids: [], foreignPids: [], unattributedPids: [], scoped: false, unscopedReason: "proc-table-unavailable" };
   }
 
   const execFileImpl = options.execFileImpl ?? nodeExecFile;
@@ -144,7 +203,7 @@ export async function findVitestProcessInventory(
         `Vitest probe received ${requested.length} scope root(s) but none was usable; running unscoped (machine-wide) rather than silently killing nothing.`,
       );
     }
-    return { pids: killable, foreignPids: [], unattributedPids: [], scoped: false };
+    return { pids: killable, foreignPids: [], unattributedPids: [], scoped: false, unscopedReason: "scope-roots-unset" };
   }
 
   const table = readProcessCwds(killable, { procRoot: options.procRoot });
@@ -155,7 +214,7 @@ export async function findVitestProcessInventory(
     impossible for EVERY candidate, so reporting the scan as "scoped" would claim a guarantee the
     platform cannot give. The candidate set stays exactly what it was before attribution existed.
     */
-    return { pids: killable, foreignPids: [], unattributedPids: table.unattributedPids, scoped: false };
+    return { pids: killable, foreignPids: [], unattributedPids: table.unattributedPids, scoped: false, unscopedReason: "proc-table-unavailable" };
   }
   const pids: number[] = [];
   const foreignPids: number[] = [];
@@ -169,7 +228,7 @@ export async function findVitestProcessInventory(
     if (isCwdAttributedTo(cwd, scopeRoots)) pids.push(pid);
     else foreignPids.push(pid);
   }
-  return { pids, foreignPids, unattributedPids: table.unattributedPids, scoped: true };
+  return { pids, foreignPids, unattributedPids: table.unattributedPids, scoped: true, unscopedReason: null };
 }
 
 export async function findVitestProcessIds(

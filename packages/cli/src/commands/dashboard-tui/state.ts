@@ -1,4 +1,6 @@
-import type { TraitFlags } from "@fusion/core";
+// The kill-audit callback is typed by the record it hands over, which already carries its own
+// `source`, so `VitestKillAuditSource` is not imported here (RUFU-1136).
+import type { TraitFlags, VitestAttributionAuditRecord } from "@fusion/core";
 import type { LogEntry } from "./log-ring-buffer.js";
 
 // ── Public types shared across the whole dashboard-tui module ─────────────────
@@ -137,6 +139,19 @@ export interface TUICallbacks {
   something the settings panel should start displaying for a kill-scope lookup.
   */
   onResolveWorktreesDir?: (projectPath: string) => Promise<string | undefined>;
+  /*
+  FNXC:VitestKillScopeAttribution 2026-12-04-01:07 (RUFU-1136):
+  A vitest kill that went out while process attribution was NOT in force is a fact worth having after
+  the fact — "how often did the board kill machine-wide?" is unanswerable from a log line that has
+  scrolled away, and the memory-pressure guard fires with nobody at the keyboard to remember it. The
+  durable row needs a store, and the TUI has none, so the host that owns the store records it, exactly
+  as it resolves `worktreesDir` for the same two kill paths.
+
+  Optional for the same reason `onResolveWorktreesDir` is: an unhosted controller (tests, embedded
+  uses) has no audit store to write to, and a missing row is a telemetry gap — never a reason to skip
+  the kill or to fail it.
+  */
+  onRecordVitestKillAttribution?: (record: VitestAttributionAuditRecord) => Promise<void>;
 }
 
 // Slim project shape used by interactive mode

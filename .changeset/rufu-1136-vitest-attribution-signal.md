@@ -1,0 +1,7 @@
+---
+"@runfusion/fusion": minor
+---
+
+summary: Vitest count and Kill now warn when they cover the whole machine, not just this project's test workers.
+category: feature
+dev: `GET /api/system-stats` gains an optional top-level `vitestAttribution: { state, unattributedCount }` published from the same inventory resolution as `vitestProcessCount`, with `state` one of `attributed` | `partial` | `unavailable` | `unscoped`, derived by the single exported `classifyVitestAttribution()` in `@fusion/core`. The Command Center shows one muted warning line in the existing Vitest Controls card whenever the state is not `attributed`, and treats an absent field (an older server or an older remote node) as unknown rather than safe; both terminal-dashboard kill lines append the same fact. The counted set, the killable set, the drop condition, and the `POST /api/kill-vitest` response body are unchanged. A kill performed while attribution was off records one `process:vitest-attribution-unavailable` run-audit row per `(source, state)` per 15-minute window, with counts only, and only for a pass in which a `SIGKILL` was actually delivered - an idle degraded scan records nothing and spends no window, so the durable machine-wide count is not suppressed by it. Tests can prove the degraded branch without a macOS host by pointing `FUSION_PROC_ROOT` at an absent directory. Documented in `docs/solutions/performance/dashboard-process-attribution-runbook.md`.

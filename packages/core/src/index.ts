@@ -2599,9 +2599,21 @@ export {
 export {
   findVitestProcessIds,
   findVitestProcessInventory,
+  classifyVitestAttribution,
   type FindVitestProcessIdsOptions,
   type VitestProcessInventory,
+  type VitestAttributionState,
+  type VitestUnscopedReason,
 } from "./process/vitest-processes.js";
+export {
+  VITEST_ATTRIBUTION_UNAVAILABLE_MUTATION_TYPE,
+  VITEST_ATTRIBUTION_AUDIT_REFRESH_FLOOR_MS,
+  recordVitestKillAttribution,
+  resetVitestAttributionAuditWindows,
+  type VitestAttributionAuditRecord,
+  type VitestAttributionAuditOutcome,
+  type VitestKillAuditSource,
+} from "./process/vitest-attribution-audit.js";
 export {
   FUSION_PROC_ROOT_ENV,
   PROC_CWD_DELETED_SUFFIX,

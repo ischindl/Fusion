@@ -510,9 +510,39 @@ reporting back off so native click-drag text selection works.
 | `r` | Refresh stats (in Utilities tab) |
 | `c` | Clear logs (in Utilities tab) |
 | `t` | Toggle engine pause (in Utilities tab) |
+| `k` | Kill all vitest processes (in Utilities tab) |
+| `v` | Toggle auto-kill vitest on memory pressure (in Utilities tab) |
 | `?` or `h` | Toggle help overlay |
 | `q` | Quit |
 | `Ctrl+C` | Force quit |
+
+<!--
+FNXC:VitestKillScopeAttribution 2026-12-04-01:33 (RUFU-1136):
+The vitest kill keys are documented here because the key now tells the operator something it did not
+before: which machine the SIGKILL covered. RUFU-760 scoped the kill to the project's own checkout and
+managed worktrees by each process's working directory, and kept an unreadable working directory
+killable on purpose, so on a host with no readable process table (macOS, a restricted container) the
+set is every vitest on the machine again. Both kill lines now say which of those two they just did.
+-->
+
+**Vitest kill lines and process attribution:**
+
+Each vitest candidate is attributed to a project by its working directory, and both kill lines report
+whether that attribution could be applied. When it applied and every candidate resolved, the line is
+unchanged. Otherwise the line carries one clause: `partially scoped` when at least one candidate had no
+readable working directory and therefore stayed killable (an unknown owner is not a foreign owner), or
+`NOT scoped to this project` when the host exposes no readable process table or this project's checkout
+could not be resolved, in which case the kill reached every vitest process on the machine and not only
+this project's. `No vitest processes found.` carries the same clause, so a press always states the scope
+it used.
+
+The memory-pressure auto-kill appends the same clause to its `Auto-killed N vitest processes (system
+memory at X%, threshold Y%)` line, because that path fires with nobody at the keyboard and the line it
+writes is the only trace of an over-broad kill. A kill that signalled nothing because every candidate
+provably belonged to another checkout is reported as a spare with the reason, not as a failure. Every
+kill performed while attribution was off records one `process:vitest-attribution-unavailable` audit row
+per 15-minute window (see `docs/run-audit.md`); what the state means for the host you are on is covered
+in `docs/solutions/performance/dashboard-process-attribution-runbook.md`.
 
 **Logs Tab Navigation:**
 

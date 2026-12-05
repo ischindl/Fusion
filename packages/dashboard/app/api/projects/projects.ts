@@ -18,6 +18,7 @@ import type {
   ProjectNodePathMapping,
   ActivityEventType,
   Task,
+  VitestAttributionState,
 } from "@fusion/core";
 import { api, proxyApi } from "../client/client.js";
 import { withProjectId } from "../client/health.js";
@@ -831,6 +832,22 @@ export interface SystemStatsResponse {
   systemStats: SystemStatsSnapshot;
   taskStats: TaskStatsSnapshot;
   vitestProcessCount?: number;
+  /**
+   * Whether the count beside this field describes THIS project's vitest processes or every one on the
+   * host. The vocabulary is imported from `@fusion/core` (`classifyVitestAttribution`) rather than
+   * re-listed here, so the wire mirror cannot drift from the classifier that produces it.
+   *
+   * FNXC:VitestKillScopeAttribution 2026-12-04-00:45 (RUFU-1136):
+   * The optionality is load-bearing, not convenience: a server or a remote node predating this change
+   * omits the field, and an omitted field cannot prove the isolation guarantee — so a consumer must
+   * treat absence as the degraded case, never as "attribution is fine". Rendering absence as safe
+   * would reintroduce the two-states-that-read-the-same ambiguity this field exists to remove, on the
+   * oldest servers most likely to lack it.
+   */
+  vitestAttribution?: {
+    state: VitestAttributionState;
+    unattributedCount: number;
+  };
   vitestLastAutoKillAt?: string | null;
 }
 

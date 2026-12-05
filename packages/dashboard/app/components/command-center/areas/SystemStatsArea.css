@@ -106,6 +106,19 @@ System control cards sit beside chart/stat cards, so FN-6680 gives them the same
   color: var(--color-error);
 }
 
+/*
+FNXC:VitestKillScopeAttribution 2026-12-04-00:45 (RUFU-1136):
+The vitest attribution notice needed a caution colour, and this component already owns the whole
+vocabulary for it: `.cc-system-note` for the note's placement and typography, `.cc-system-value--warning`
+for a number that must read as degraded, and `--color-warning` as the token both already use. So the
+only thing genuinely missing was the caution modifier on the NOTE line — added beside its existing
+`--error` and `--success` siblings rather than forking a parallel vitest-specific notice class, which
+is how a component accumulates three ways to say "caution" and one of them stops matching the others.
+*/
+.cc-system-note--warning {
+  color: var(--color-warning);
+}
+
 .cc-system-value--warning {
   color: var(--color-warning);
 }

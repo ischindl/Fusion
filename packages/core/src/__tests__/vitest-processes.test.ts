@@ -3,7 +3,8 @@ import type { execFile as nodeExecFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { findVitestProcessIds, findVitestProcessInventory } from "../process/vitest-processes.js";
+import { findVitestProcessIds, findVitestProcessInventory, classifyVitestAttribution } from "../process/vitest-processes.js";
+import { classifyVitestAttribution as classifyVitestAttributionGate } from "../index.gate.js";
 import { resolveWorktreesDirCandidates } from "../tasks/worktree-layout.js";
 
 type ExecFileCallback = (err: Error | null, stdout: string, stderr: string) => void;
@@ -286,5 +287,156 @@ describe("findVitestProcessInventory - checkout attribution", () => {
 
     expect(inventory.pids).toEqual([3001]);
     expect(inventory.foreignPids).toEqual([3002]);
+  });
+});
+
+/*
+FNXC:VitestKillScopeAttribution 2026-12-04-00:11 (RUFU-1136):
+The residual risk RUFU-760's review recorded: where the proc table is unreadable in full, EVERY
+candidate is unprovable, so nothing is dropped and the killable set is exactly the pre-attribution
+machine-wide set. The code knew that (`scoped:false`) and no surface said it, so an operator pressed
+the same red button on a host where the isolation guarantee is in force and on one where it is inert.
+These cases pin the state NAME for each host shape, and re-prove in every one of them that the drop
+condition itself was not touched — an unreadable cwd is still killable.
+*/
+describe("classifyVitestAttribution - the operator-facing name of each host shape", () => {
+  it("reports attributed, with no reason, when every candidate resolved inside this project", async () => {
+    const procRoot = makeTempDir("proc-");
+    const project = makeTempDir("checkout-a-");
+    const other = makeTempDir("checkout-b-");
+    linkProcessCwd(procRoot, 4001, project);
+    linkProcessCwd(procRoot, 4002, join(other, "packages", "core"));
+    const { impl } = makeExecFileMock(nodeCandidateOutput([4001, 4002]));
+
+    const inventory = await findVitestProcessInventory({ execFileImpl: impl, scopeRoots: [project], procRoot });
+
+    expect(classifyVitestAttribution(inventory)).toBe("attributed");
+    expect(inventory.unscopedReason).toBeNull();
+    // The foreign candidate is named AND absent from the killable set — the guarantee in force.
+    expect(inventory.foreignPids).toEqual([4002]);
+    expect(inventory.pids).toEqual([4001]);
+  });
+
+  it("reports partial where one cwd is readable and one is not, and the unreadable pid stays killable", async () => {
+    const procRoot = makeTempDir("proc-");
+    const project = makeTempDir("checkout-a-");
+    linkProcessCwd(procRoot, 4001, project);
+    // 4002 has no proc entry: exited mid-scan, or another uid.
+    const { impl } = makeExecFileMock(nodeCandidateOutput([4001, 4002]));
+
+    const inventory = await findVitestProcessInventory({ execFileImpl: impl, scopeRoots: [project], procRoot });
+
+    expect(classifyVitestAttribution(inventory)).toBe("partial");
+    expect(inventory.unscopedReason).toBeNull();
+    expect(inventory.unattributedPids).toEqual([4002]);
+    /*
+    The drop condition this card must NOT "fix": an unattributable candidate is not provably
+    foreign, so it remains in the killable set. Asserting membership here is what proves a later
+    change did not quietly flip the fail-open direction to make `partial` look cleaner.
+    */
+    expect(inventory.pids).toEqual([4001, 4002]);
+  });
+
+  it("reports unavailable where the proc table is absent, and drops nothing (macOS/container shape)", async () => {
+    const project = makeTempDir("checkout-a-");
+    const other = makeTempDir("checkout-b-");
+    // Both cwds WOULD be attributable if the table could be read: the degraded verdict comes from
+    // the absent proc root, never from the candidates.
+    const absentProcRoot = join(REAL_TMP, "fusion-proc-absent-rufu1136");
+    const { impl } = makeExecFileMock(nodeCandidateOutput([4001, 4002]));
+
+    const inventory = await findVitestProcessInventory({
+      execFileImpl: impl,
+      scopeRoots: [project, other],
+      procRoot: absentProcRoot,
+    });
+
+    expect(classifyVitestAttribution(inventory)).toBe("unavailable");
+    expect(inventory.unscopedReason).toBe("proc-table-unavailable");
+    expect(inventory.scoped).toBe(false);
+    // Fail-open preserved: NO candidate is dropped on a host that cannot attribute anything.
+    expect(inventory.pids).toEqual([4001, 4002]);
+    expect(inventory.foreignPids).toEqual([]);
+    expect(inventory.unattributedPids).toEqual([4001, 4002]);
+  });
+
+  it("reports unscoped for an omitted scope list and for an empty one, distinguishing both from unavailable", async () => {
+    const procRoot = makeTempDir("proc-");
+    const { impl: implOmitted } = makeExecFileMock(nodeCandidateOutput([4001]));
+    const omitted = await findVitestProcessInventory({ execFileImpl: implOmitted, procRoot });
+    expect(classifyVitestAttribution(omitted)).toBe("unscoped");
+    expect(omitted.unscopedReason).toBe("scope-roots-unset");
+
+    const { impl: implEmpty } = makeExecFileMock(nodeCandidateOutput([4001]));
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const empty = await findVitestProcessInventory({ execFileImpl: implEmpty, scopeRoots: [], procRoot });
+      expect(classifyVitestAttribution(empty)).toBe("unscoped");
+      expect(empty.unscopedReason).toBe("scope-roots-unset");
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("reports the Windows early return as unavailable, never as attributed on the strength of an empty set", async () => {
+    const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    try {
+      const { impl } = makeExecFileMock(nodeCandidateOutput([4001]));
+      const inventory = await findVitestProcessInventory({
+        execFileImpl: impl,
+        scopeRoots: [makeTempDir("checkout-a-")],
+        procRoot: makeTempDir("proc-"),
+      });
+
+      expect(inventory.pids).toEqual([]);
+      expect(inventory.scoped).toBe(false);
+      // An empty set that never ATTEMPTED attribution is not a proof of scoping.
+      expect(classifyVitestAttribution(inventory)).toBe("unavailable");
+      expect(inventory.unscopedReason).toBe("proc-table-unavailable");
+    } finally {
+      platformSpy.mockRestore();
+    }
+  });
+
+  it("is a pure total function over each inventory shape, claiming nothing about the sets it is handed", () => {
+    const shape = (over: Partial<import("../process/vitest-processes.js").VitestProcessInventory>) => ({
+      pids: [1],
+      foreignPids: [],
+      unattributedPids: [],
+      scoped: true,
+      unscopedReason: null as import("../process/vitest-processes.js").VitestUnscopedReason,
+      ...over,
+    });
+
+    expect(classifyVitestAttribution(shape({}))).toBe("attributed");
+    expect(classifyVitestAttribution(shape({ unattributedPids: [1] }))).toBe("partial");
+    // The reason wins over the sets: a reason-bearing shape never reads as attributed, whatever
+    // its pids look like — that is what keeps an empty degraded set from rendering as safe.
+    expect(classifyVitestAttribution(shape({ scoped: false, unscopedReason: "proc-table-unavailable", pids: [], unattributedPids: [] })))
+      .toBe("unavailable");
+    expect(classifyVitestAttribution(shape({ scoped: false, unscopedReason: "scope-roots-unset", pids: [] }))).toBe("unscoped");
+    /*
+    A `scoped:false` inventory carrying NO reason is not a shape core can produce — it comes from a
+    hand-built or stubbed object. It must land on the degraded end of the vocabulary: an incomplete
+    fixture advertising "attributed" would claim a cross-project isolation guarantee nobody measured.
+    */
+    expect(classifyVitestAttribution(shape({ scoped: false, unscopedReason: null }))).toBe("unavailable");
+    expect(classifyVitestAttribution({ ...shape({}), unscopedReason: undefined as unknown as null, scoped: false })).toBe("unavailable");
+    // Calling it twice cannot change its answer (no hidden state, no clock, no second proc read).
+    const inventory = shape({ unattributedPids: [7, 8] });
+    expect(classifyVitestAttribution(inventory)).toBe(classifyVitestAttribution(inventory));
+  });
+
+  /*
+  FNXC:VitestKillScopeAttribution 2026-12-04-00:11 (RUFU-1136):
+  `index.gate.ts` is the barrel the `engine-core` merge-gate project aliases `@fusion/core` to. A
+  symbol added to `index.ts` only binds `undefined` there, and lint, typecheck, build and every
+  scoped suite stay green — the same family as RUFU-453/RUFU-1222. Pinned by identity, not by text.
+  */
+  it("is exposed from BOTH core barrels (index + index.gate stay in sync)", async () => {
+    const { classifyVitestAttribution: fromFullBarrel } = await import("../index.js");
+    expect(typeof classifyVitestAttributionGate).toBe("function");
+    expect(fromFullBarrel).toBe(classifyVitestAttribution);
+    expect(classifyVitestAttributionGate).toBe(classifyVitestAttribution);
   });
 });

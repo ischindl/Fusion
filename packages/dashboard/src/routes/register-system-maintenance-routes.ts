@@ -1,10 +1,12 @@
 import type { Request } from "express";
 import {
   columnsWithFlag,
+  classifyVitestAttribution,
   createLogger,
   findVitestProcessInventory,
   getAvailableMemoryBytes,
   readProcessCwds,
+  recordVitestKillAttribution,
   resolveWorktreesDirCandidates,
   resolveWorkflowIrForTask,
   type VitestProcessInventory,
@@ -108,6 +110,23 @@ const getVitestProcessInventory = async (req: Request): Promise<VitestProcessInv
   return scopeRoots.length > 0
     ? findVitestProcessInventory({ scopeRoots })
     : findVitestProcessInventory();
+};
+
+/*
+FNXC:VitestKillScopeAttribution 2026-12-04-00:11 (RUFU-1136):
+The audit row for a machine-wide kill needs a store to write to, and the store is the one thing in
+this handler that can fail for reasons nothing to do with the kill has to answer for. Resolving it is
+therefore best-effort and returns null rather than throwing: a route whose project lookup fails still
+kills the set it resolved and still answers 200, exactly as it did before this row existed. A missing
+row is a telemetry gap; a failed kill over a telemetry gap is not a trade anyone signed off on.
+*/
+const resolveVitestAuditHost = async (req: Request): Promise<Parameters<typeof recordVitestKillAttribution>[0]> => {
+  try {
+    const { store: scopedStore } = await getProjectContext(req);
+    return scopedStore as Parameters<typeof recordVitestKillAttribution>[0];
+  } catch {
+    return null;
+  }
 };
 
 const collectSystemStatsResponse = async (req: Request) => {
@@ -237,6 +256,19 @@ const collectSystemStatsResponse = async (req: Request) => {
       agents: agentCounts,
     },
     vitestProcessCount: vitestInventory.pids.length,
+    /*
+    FNXC:VitestKillScopeAttribution 2026-12-04-00:11 (RUFU-1136):
+    The count alone could not say whether the isolation RUFU-760 added was in force on the host being
+    looked at, so a Linux checkout scoped to this project and a macOS host where the set is the whole
+    machine rendered identically beside the same red Kill button. Published FROM THE SAME inventory
+    object on the adjacent line — the RUFU-462 `heapLimitSource` shape — because a separately-resolved
+    second scan could report a set the number does not describe. Observation only: nothing here
+    widens, narrows, or re-derives `vitestProcessCount`.
+    */
+    vitestAttribution: {
+      state: classifyVitestAttribution(vitestInventory),
+      unattributedCount: vitestInventory.unattributedPids.length,
+    },
     vitestLastAutoKillAt,
   };
 };
@@ -316,6 +348,16 @@ router.post("/kill-vitest", async (req, res) => {
       );
     }
 
+    /*
+    FNXC:VitestKillScopeAttribution 2026-12-05-01:29 (RUFU-1136):
+    Resolved BEFORE the SIGKILL loop on purpose (review N3). The store lookup is best-effort and not
+    time-bounded, so awaiting it after the first signal would put an unbounded wait between the impact
+    and the response — the one thing the "telemetry cannot delay the kill" promise below does not cover,
+    since that promise only holds for the emit itself. Reading the store earlier can only delay the
+    kill by work the handler was going to do anyway; reading it later delays nothing but the answer.
+    */
+    const auditHost = await resolveVitestAuditHost(req);
+
     const killedPids: number[] = [];
 
     for (const pid of vitestInventory.pids) {
@@ -326,6 +368,28 @@ router.post("/kill-vitest", async (req, res) => {
         // Process may have exited before kill.
       }
     }
+
+    /*
+    FNXC:VitestKillScopeAttribution 2026-12-04-00:11 (RUFU-1136):
+    Recorded from the SAME inventory that was just signalled, so the row and the signal can never
+    disagree about which scan they describe. Not awaited and structurally unable to reject: the
+    bounded core seam invokes the sink synchronously and swallows every sink failure, so this cannot
+    delay, alter, or fail the response below. An attributed kill writes nothing at all, and so does a
+    scan that signalled nothing — the no-impact drop lives in core, next to the window it protects,
+    so neither surface re-derives what counts as a kill.
+
+    The response body deliberately gained NO attribution field. The Command Center refetches stats
+    after a kill, so a second copy of the same verdict here would be a second truth able to drift from
+    the first — and the per-kill exactness it would have carried is already captured here, measured
+    from the exact set this handler signalled.
+    */
+    void recordVitestKillAttribution(auditHost, {
+      source: "dashboard-kill",
+      state: classifyVitestAttribution(vitestInventory),
+      killedCount: killedPids.length,
+      candidateCount: vitestInventory.pids.length,
+      unattributedCount: vitestInventory.unattributedPids.length,
+    });
 
     res.json({
       killed: killedPids.length,

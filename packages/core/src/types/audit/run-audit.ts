@@ -552,6 +552,38 @@ export type RunAuditMutationType =
   and the non-atomicity trade-off are exactly as documented on `agent:builtin-provisioned` above.
   */
   | "agent:builtin-ownership-repair"
+  /*
+  FNXC:VitestKillScopeAttribution 2026-12-04-00:11 (RUFU-1136):
+  One row for a vitest kill that went out while process attribution was NOT in force. RUFU-760 made
+  the probe drop a candidate only on positive proof of foreignness, and kept the fail-open direction
+  deliberately — an unreadable cwd is not evidence of foreign ownership, so it stays killable. Where
+  the proc table cannot be read at all (no procfs on macOS, a restricted container, Windows' early
+  return) that fail-open direction means the set the SIGKILL covered is the whole machine, the
+  pre-attribution shape. The row makes "how often did we kill machine-wide?" a query instead of a
+  guess, on the only path where the operator has no cheaper way to find out than afterwards.
+
+  Metadata is exactly five keys: `source` (fixed enum `dashboard-kill` | `tui-kill` | `tui-auto-kill`
+  — which surface pressed the button, including the surface that killed with no button pressed at
+  all), `state` (the four-value `VitestAttributionState`, always one of the three degraded values —
+  an attributed kill writes NO row), `killedCount`, `candidateCount`, `unattributedCount`. Counts
+  describe the FIRST kill of a bound window, not a total: folding a fluctuating count into wait
+  identity would make every kill of a sustained episode a new row, the RUFU-442 trap. No pids, no
+  cwds, no paths, no error text — the cwd of a spared process is another project's directory and
+  belongs in the engine log, never in a store readable by anything with query access.
+
+  Bounded to one row per `(source, state)` per 15-minute refresh floor, per process: the TUI and the
+  dashboard each hold their own window, exactly as RUFU-462's per-pid writer does. Emitted through
+  the FN-9177 bounded core seam (core, not engine, because this row has both dashboard and CLI
+  callers and core cannot import engine), so an absent, throwing, rejecting, hanging or
+  late-settling sink cannot alter, delay, or fail the kill it reports.
+
+  Deliberately OUTSIDE the curated delivery-pipeline catalogue, the exclusion
+  `runtime:heap-ceiling` carries: a kill-scope diagnostic is not a delivery-pipeline step, and the
+  curated table is typed against the engine's `DatabaseMutationType`, which a core-emitted
+  diagnostic cannot be declared into. `docs/run-audit.md` therefore carries it as prose, never as a
+  `| \`event\` |` table row — `run-audit-catalogue.test.ts` scrapes exactly that row shape.
+  */
+  | "process:vitest-attribution-unavailable"
   | (string & {});
 
 /** Input for recording a run-audit event. */

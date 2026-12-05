@@ -102,6 +102,14 @@ function baseStats() {
       },
     },
     vitestProcessCount: 2,
+    /*
+    FNXC:VitestKillScopeAttribution 2026-12-04-00:45 (RUFU-1136):
+    The shared fixture states its intent: this is the healthy host, where attribution is in force and
+    no caution is owed. It cannot stay silent about the field, because silence is now the DEGRADED
+    case (an older server omits it), and a default fixture reading as degraded would make every
+    passing screenshot in this file a false alarm.
+    */
+    vitestAttribution: { state: "attributed" as const, unattributedCount: 0 },
     vitestLastAutoKillAt: "2026-04-27T12:00:00.000Z",
   };
 }
@@ -403,5 +411,106 @@ describe("SystemStatsArea", () => {
       await Promise.resolve();
     });
     expect(mockFetchSystemStats).toHaveBeenCalledTimes(2);
+  });
+
+  /*
+  FNXC:VitestKillScopeAttribution 2026-12-04-00:45 (RUFU-1136):
+  The Command Center half of the symptom: before this change a host on which the vitest kill reaches
+  EVERY vitest on the machine looked exactly like one on which it reaches only this project's
+  checkout — same count, same red button. These cases drive the real component with a real stats
+  payload and assert what the operator is shown, never how the state was spelled on the wire.
+  */
+  describe("vitest attribution notice", () => {
+    it("shows no caution when attribution is in force", async () => {
+      render(<SystemStatsArea projectId="proj-1" />);
+
+      await screen.findByTestId("cc-system-vitest-controls");
+
+      expect(screen.queryByTestId("cc-system-vitest-attribution")).toBeNull();
+      expect(screen.getByTestId("cc-system-vitest-count").className).toBe("cc-stat-value");
+    });
+
+    it("states that the set is not this project's when the host cannot attribute anything, and puts the caution on the count", async () => {
+      mockFetchSystemStats.mockResolvedValue(
+        sampleStats({ vitestProcessCount: 7, vitestAttribution: { state: "unavailable", unattributedCount: 7 } }),
+      );
+      render(<SystemStatsArea projectId="proj-1" />);
+
+      const notice = await screen.findByTestId("cc-system-vitest-attribution");
+      expect(notice).toHaveTextContent("Not scoped to this project");
+      expect(notice).toHaveTextContent("this host cannot report process ownership");
+      // The title is the surface that must make "is this the guarantee?" answerable on hover, and
+      // it names the number the button will signal.
+      expect(notice.getAttribute("title")).toMatch(/every vitest process on the machine — 7 right now/);
+      expect(notice.className).toBe("cc-system-note cc-system-note--warning");
+
+      const count = screen.getByTestId("cc-system-vitest-count");
+      expect(count).toHaveTextContent("7");
+      expect(count.className).toContain("cc-system-value--warning");
+      // The same sentence, one source: the number and the notice may not state two reasons.
+      expect(count.getAttribute("title")).toBe(notice.getAttribute("title"));
+    });
+
+    it("names an unscoped checkout distinctly from a host that cannot attribute anything", async () => {
+      // Two different operator remedies (fix the project's checkout resolution vs. accept the
+      // platform limit) must not arrive as one sentence.
+      mockFetchSystemStats.mockResolvedValue(
+        sampleStats({ vitestProcessCount: 3, vitestAttribution: { state: "unscoped", unattributedCount: 0 } }),
+      );
+      render(<SystemStatsArea projectId="proj-1" />);
+
+      const notice = await screen.findByTestId("cc-system-vitest-attribution");
+      expect(notice).toHaveTextContent("the project checkout could not be resolved");
+      expect(notice).not.toHaveTextContent("cannot report process ownership");
+    });
+
+    it("names how many processes stayed unknown on a partially scoped scan", async () => {
+      mockFetchSystemStats.mockResolvedValue(
+        sampleStats({ vitestProcessCount: 4, vitestAttribution: { state: "partial", unattributedCount: 2 } }),
+      );
+      render(<SystemStatsArea projectId="proj-1" />);
+
+      const notice = await screen.findByTestId("cc-system-vitest-attribution");
+      expect(notice).toHaveTextContent("Partially scoped");
+      expect(notice).toHaveTextContent("2 of these could not be attributed");
+      expect(notice.getAttribute("title")).toContain("2 of the 4 processes this button signals");
+    });
+
+    it("treats a server that does not report attribution as degraded rather than safe", async () => {
+      // An older server or remote node omits the field. Omission proves nothing, and a label that
+      // read it as "attributed" would put the reassuring message on the oldest hosts.
+      const withoutField = sampleStats();
+      delete (withoutField as { vitestAttribution?: unknown }).vitestAttribution;
+      mockFetchSystemStats.mockResolvedValue(withoutField);
+      render(<SystemStatsArea projectId="proj-1" />);
+
+      const notice = await screen.findByTestId("cc-system-vitest-attribution");
+      expect(notice).toHaveTextContent("Scoping unknown");
+      expect(screen.getByTestId("cc-system-vitest-count").className).toContain("cc-system-value--warning");
+    });
+
+    it("renders the caution inside the vitest card the mobile layout already stacks", async () => {
+      // No parallel mobile variant exists, so the honest claim is that the notice lives in the one
+      // container the 768px rule already collapses to a full-width column, instead of depending on a
+      // desktop flex row that a narrow viewport would clip.
+      mockFetchSystemStats.mockResolvedValue(
+        sampleStats({ vitestAttribution: { state: "unavailable", unattributedCount: 2 } }),
+      );
+      render(<SystemStatsArea projectId="proj-1" />);
+
+      const notice = await screen.findByTestId("cc-system-vitest-attribution");
+      expect(notice.closest(".cc-system-vitest-card")).not.toBeNull();
+      expect(notice.closest(".cc-system-vitest-card")?.parentElement?.getAttribute("data-testid")).toBe(
+        "cc-system-vitest-controls",
+      );
+
+      const css = readAppFile("components/command-center/areas/SystemStatsArea.css");
+      expect(css).toMatch(/@media \(max-width: 768px\)[\s\S]*\.cc-system-vitest-card[\s\S]*inline-size: 100%/);
+    });
+
+    it("colours the caution from the warning token, not a new hardcoded value", () => {
+      const css = readAppFile("components/command-center/areas/SystemStatsArea.css");
+      expect(css).toMatch(/\.cc-system-note--warning\s*\{\s*color: var\(--color-warning\);\s*\}/);
+    });
   });
 });

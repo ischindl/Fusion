@@ -19,6 +19,7 @@ import {
 import { GitHubClient } from "../github.js";
 import * as resolveDiffBaseModule from "../routes/resolve-diff-base.js";
 import { githubRateLimiter } from "../github-poll.js";
+import { resetVitestAttributionAuditWindows } from "@fusion/core";
 import type { TaskStore, TaskAttachment, Routine, RoutineCreateInput, RoutineUpdateInput, RoutineExecutionResult, ChatSession, ChatMessage } from "@fusion/core";
 import type { TaskDetail } from "@fusion/core";
 import type { AuthStorageLike, ModelRegistryLike } from "../routes.js";
@@ -724,6 +725,14 @@ describe("GET /api/system-stats", () => {
         agents: { idle: 1, active: 0, running: 1, error: 0 },
       },
       vitestProcessCount: 0,
+      /*
+      FNXC:VitestKillScopeAttribution 2026-12-04-00:11 (RUFU-1136):
+      The remote fixture mirrors what a remote node's OWN `/api/system-stats` now answers, so the
+      passthrough assertion below proves the proxy forwards the attribution rather than silently
+      dropping an unknown key. A payload omitting it is also legal (an older node) and the route must
+      pass that through unchanged too — absence means "cannot prove the guarantee", never "safe".
+      */
+      vitestAttribution: { state: "attributed", unattributedCount: 0 },
       vitestLastAutoKillAt: null,
     };
 
@@ -996,6 +1005,247 @@ describe("POST /api/kill-vitest", () => {
 
       killSpy.mockRestore();
       mockExecFile.mockClear();
+    });
+
+    /*
+    FNXC:VitestKillScopeAttribution 2026-12-04-00:11 (RUFU-1136):
+    RUFU-760 made the kill checkout-scoped where the process table can be read and deliberately left
+    it machine-wide where it cannot — macOS, a restricted container, any host without procfs. Those
+    two shipped to the operator identically: the same count beside the same red Kill button, with
+    nothing saying "this set is every vitest on the machine, not this project's". These cases pin the
+    label that separates them, and — because a label on a destructive control that drifts from the
+    set it describes would be worse than no label — that the COUNT AND THE KILL SET are unchanged in
+    every degraded case. Nothing here mocks the attribution decision; the only substituted input is
+    the proc table's location, inherited from the file-wide relocated root above.
+    */
+    describe("attribution visibility", () => {
+      beforeEach(() => {
+        // The audit row is window-bounded per (source, state) in a module-level register. Two
+        // degraded-kill cases in one file share a bucket, so a test that inherits an open window
+        // would see no row and read that as "the route does not record".
+        resetVitestAttributionAuditWindows();
+        vi.spyOn(AgentStore.prototype, "init").mockResolvedValue(undefined);
+        vi.spyOn(AgentStore.prototype, "listAgents").mockResolvedValue([]);
+      });
+
+      /** Run the degraded-host probe with the whole file's relocated proc root moved out of reach. */
+      async function withUnreadableProcRoot<T>(run: () => Promise<T>): Promise<T> {
+        const previous = process.env.FUSION_PROC_ROOT;
+        process.env.FUSION_PROC_ROOT = join(probeProcRoot, "proc-table-does-not-exist");
+        try {
+          return await run();
+        } finally {
+          if (previous === undefined) delete process.env.FUSION_PROC_ROOT;
+          else process.env.FUSION_PROC_ROOT = previous;
+        }
+      }
+
+      it("reports `unavailable` where the process table cannot be read, with the count and kill set unchanged", async () => {
+        const project = makeProbeDir("checkout-a-");
+        linkProbeProcessCwd(3201, project);
+        const store = storeScopedTo(project);
+
+        await withUnreadableProcRoot(async () => {
+          stubVitestProbe([3201, 3202]);
+          const stats = await GET(buildApp(store), "/api/system-stats");
+
+          // The byte-identical-count half of the invariant: the degraded host reports the SAME
+          // machine-wide number it reported before attribution existed. Making a host that cannot
+          // attribute look safer than it is would be the worse failure.
+          expect(stats.body.vitestProcessCount).toBe(2);
+          expect(stats.body.vitestAttribution).toEqual({ state: "unavailable", unattributedCount: 2 });
+
+          stubVitestProbe([3201, 3202]);
+          const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+          const kill = await REQUEST(buildApp(store), "POST", "/api/kill-vitest");
+
+          expect(kill.status).toBe(200);
+          expect(kill.body).toEqual({ killed: 2, pids: [3201, 3202] });
+          killSpy.mockRestore();
+        });
+
+        mockExecFile.mockClear();
+      });
+
+      it("reports `unscoped` when the scan ran machine-wide for want of scope roots, and still kills", async () => {
+        const project = makeProbeDir("checkout-a-");
+        // A store whose settings read fails yields NO scope roots — the caller-side shape, distinct
+        // from the host-side `unavailable` above, and it gets its own name. The failure sits on
+        // `getSettingsFast` rather than `getRootDir` for two reasons: `createApiRoutes` itself reads
+        // `getRootDir` while mounting the integrated-dev-server router, and a blank root still
+        // resolves relative worktree candidates against the process cwd, so only a rejected read
+        // actually reaches the no-roots arm of the route.
+        const store = createMockStore({
+          getRootDir: vi.fn().mockReturnValue(makeProbeDir("checkout-a-")),
+          getSettingsFast: vi.fn().mockRejectedValue(new Error("settings unavailable")),
+          recordRunAuditEvent: vi.fn(),
+        } as unknown as Partial<TaskStore>);
+
+        stubVitestProbe([3211, 3212]);
+        const stats = await GET(buildApp(store), "/api/system-stats");
+
+        expect(stats.body.vitestProcessCount).toBe(2);
+        expect(stats.body.vitestAttribution).toEqual({ state: "unscoped", unattributedCount: 0 });
+
+        stubVitestProbe([3211, 3212]);
+        const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+        const kill = await REQUEST(buildApp(store), "POST", "/api/kill-vitest");
+
+        expect(kill.body).toEqual({ killed: 2, pids: [3211, 3212] });
+        // A fixable misconfiguration is a different fact from a platform limit, and it is recorded
+        // as itself so the two are separable in the audit store.
+        expect((store.recordRunAuditEvent as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]).toMatchObject({
+          mutationType: "process:vitest-attribution-unavailable",
+          metadata: { source: "dashboard-kill", state: "unscoped", killedCount: 2, candidateCount: 2, unattributedCount: 0 },
+        });
+
+        killSpy.mockRestore();
+        mockExecFile.mockClear();
+      });
+
+      /*
+      FNXC:VitestKillScopeAttribution 2026-12-05-01:29 (RUFU-1136):
+      Code review N1 (blocking), driven through the calling seam rather than the writer. The kill handler
+      records on every request, so on a host whose proc table cannot be read a `POST /api/kill-vitest`
+      over an empty process table classified `unavailable` and claimed the per-`(source, state)` bucket.
+      The next request, the one that actually SIGKILLed every vitest on the machine, then came back
+      window-deduplicated and persisted nothing — so the durable count of machine-wide kills was low by
+      construction on precisely the hosts at risk. Red against the pre-fix writer: the idle pass below
+      spends the window there, and the real kill's row disappears.
+      */
+      it("spends no audit window on a degraded scan that killed nothing, so the next machine-wide kill keeps its row", async () => {
+        const project = makeProbeDir("checkout-a-");
+        const record = vi.fn();
+        const store = createMockStore({
+          getRootDir: vi.fn().mockReturnValue(project),
+          getSettingsFast: vi.fn().mockResolvedValue({}),
+          recordRunAuditEvent: record,
+        } as unknown as Partial<TaskStore>);
+
+        await withUnreadableProcRoot(async () => {
+          // The idle shape: pgrep exits 1, nothing is signalled, nothing is recorded.
+          mockExecFile.mockImplementationOnce((...callArgs: unknown[]) => {
+            const cb = callArgs[callArgs.length - 1] as (err: unknown, stdout?: string) => void;
+            cb(Object.assign(new Error("pgrep exited 1"), { code: 1 }));
+          });
+          const idle = await REQUEST(buildApp(store), "POST", "/api/kill-vitest");
+          expect(idle.body).toEqual({ killed: 0, pids: [] });
+          expect(record).not.toHaveBeenCalled();
+
+          // Same degraded host, same (source, state), minutes later: the real machine-wide kill.
+          stubVitestProbe([3241, 3242]);
+          const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+          const kill = await REQUEST(buildApp(store), "POST", "/api/kill-vitest");
+
+          expect(kill.body).toEqual({ killed: 2, pids: [3241, 3242] });
+          expect(killSpy).toHaveBeenCalledTimes(2);
+          killSpy.mockRestore();
+
+          expect(record).toHaveBeenCalledTimes(1);
+          expect(record.mock.calls[0]?.[0]).toMatchObject({
+            mutationType: "process:vitest-attribution-unavailable",
+            metadata: { source: "dashboard-kill", state: "unavailable", killedCount: 2, candidateCount: 2, unattributedCount: 2 },
+          });
+        });
+
+        mockExecFile.mockClear();
+      });
+
+      it("reports `partial` when some candidates carry no readable cwd, and still counts them", async () => {
+        const project = makeProbeDir("checkout-a-");
+        const other = makeProbeDir("checkout-b-");
+        linkProbeProcessCwd(3221, project);
+        // 3223 is proved foreign, so it is dropped; 3222 has no proc entry, so its owner is unknown
+        // and unknown is not foreign — it stays counted and killable.
+        linkProbeProcessCwd(3223, other);
+
+        stubVitestProbe([3221, 3222, 3223]);
+        const stats = await GET(buildApp(storeScopedTo(project)), "/api/system-stats");
+
+        expect(stats.body.vitestProcessCount).toBe(2);
+        expect(stats.body.vitestAttribution).toEqual({ state: "partial", unattributedCount: 1 });
+
+        stubVitestProbe([3221, 3222, 3223]);
+        const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+        const kill = await REQUEST(buildApp(storeScopedTo(project)), "POST", "/api/kill-vitest");
+
+        expect(kill.body).toEqual({ killed: 2, pids: [3221, 3222] });
+        expect(killSpy).not.toHaveBeenCalledWith(3223, "SIGKILL");
+
+        killSpy.mockRestore();
+        mockExecFile.mockClear();
+      });
+
+      it("reports `attributed` only when every candidate carries a readable cwd, and records no audit row", async () => {
+        const project = makeProbeDir("checkout-a-");
+        const other = makeProbeDir("checkout-b-");
+        linkProbeProcessCwd(3231, project);
+        linkProbeProcessCwd(3232, other);
+        const store = storeScopedTo(project);
+        const auditSpy = vi.fn();
+        (store as unknown as { recordRunAuditEvent: unknown }).recordRunAuditEvent = auditSpy;
+
+        stubVitestProbe([3231, 3232]);
+        const stats = await GET(buildApp(store), "/api/system-stats");
+
+        expect(stats.body.vitestProcessCount).toBe(1);
+        expect(stats.body.vitestAttribution).toEqual({ state: "attributed", unattributedCount: 0 });
+
+        stubVitestProbe([3231, 3232]);
+        const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+        const kill = await REQUEST(buildApp(store), "POST", "/api/kill-vitest");
+
+        expect(kill.body).toEqual({ killed: 1, pids: [3231] });
+        // The row marks an ABSENT guarantee, so an attributed kill must write nothing: a row per
+        // healthy kill would bury the handful of rows that mean anything.
+        expect(auditSpy).not.toHaveBeenCalled();
+
+        killSpy.mockRestore();
+        mockExecFile.mockClear();
+      });
+
+      it("answers 200 with the identical body when the audit write itself fails", async () => {
+        const project = makeProbeDir("checkout-a-");
+        const store = storeScopedTo(project);
+        store.recordRunAuditEvent = vi.fn(() => {
+          throw new Error("audit store down");
+        }) as unknown as typeof store.recordRunAuditEvent;
+
+        // No proc entry for 3241 → `partial`, which is the state that earns a row.
+        stubVitestProbe([3241]);
+        const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+        const kill = await REQUEST(buildApp(store), "POST", "/api/kill-vitest");
+
+        expect(kill.status).toBe(200);
+        expect(kill.body).toEqual({ killed: 1, pids: [3241] });
+        expect(killSpy).toHaveBeenCalledWith(3241, "SIGKILL");
+
+        killSpy.mockRestore();
+        mockExecFile.mockClear();
+      });
+
+      it("publishes the attribution for a remote node from the remote payload, untouched", async () => {
+        // The field must be the REMOTE host's verdict. Re-deriving it locally would advertise this
+        // machine's proc table as the reason a remote node's set is machine-wide.
+        const remoteNode = { id: "node-remote", name: "Remote", type: "remote", url: "http://remote.test", apiKey: "secret", status: "online" };
+        mockCentralGetNode.mockResolvedValue(remoteNode);
+        mockFetchFromRemoteNode.mockResolvedValue({
+          systemStats: { rss: 123, heapUsed: 45, heapTotal: 67, heapLimit: 89, external: 10, arrayBuffers: 11, cpuPercent: 12.5, loadAvg: [1, 2, 3], cpuCount: 8, systemTotalMem: 1600, systemFreeMem: 400, pid: 999, nodeVersion: "v26.0.0", platform: "darwin/arm64" },
+          taskStats: { total: 2, byColumn: { triage: 0, todo: 1, "in-progress": 1, "in-review": 0, done: 0 }, active: 1, agents: { idle: 1, active: 0, running: 1, error: 0 } },
+          vitestProcessCount: 3,
+          vitestAttribution: { state: "unavailable", unattributedCount: 3 },
+          vitestLastAutoKillAt: null,
+        });
+
+        const res = await GET(buildApp(createMockStore()), "/api/nodes/node-remote/system-stats");
+
+        expect(res.status).toBe(200);
+        expect(res.body.vitestAttribution).toEqual({ state: "unavailable", unattributedCount: 3 });
+        expect(res.body.vitestProcessCount).toBe(3);
+
+        mockCentralGetNode.mockReset();
+        mockFetchFromRemoteNode.mockReset();
+      });
     });
   });
 });

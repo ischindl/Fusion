@@ -44,6 +44,14 @@ import {
   it is reporting — and so the CLI never hand-rolls an unbounded `store.recordRunAuditEvent` call.
   */
   emitBoundedRunAudit,
+  /*
+  FNXC:VitestKillScopeAttribution 2026-12-04-01:07 (RUFU-1136):
+  The TUI performs vitest kills but owns no store, so the host that opened the store records the
+  degraded-attribution row on its behalf — the same shape as `onResolveWorktreesDir` above. The seam
+  is the bounded FN-9177 one inside core and never rejects, so awaiting it here cannot fail a kill.
+  */
+  recordVitestKillAttribution,
+  type VitestAttributionAuditRecord,
   type WorkflowIr,
 } from "@fusion/core";
 
@@ -1024,6 +1032,18 @@ export async function runDashboard(port: number, opts: { paused?: boolean; dev?:
         }
         if (Object.keys(patch).length === 0) return;
         await store.getGlobalSettingsStore().updateSettings(patch);
+      },
+      /*
+      FNXC:VitestKillScopeAttribution 2026-12-04-01:07 (RUFU-1136):
+      One durable line for a vitest kill that went out while process attribution was unavailable, from
+      either TUI path. The memory-pressure guard is the one that matters: it fires with nobody at the
+      keyboard, so a log line that scrolls away is the only account there would otherwise be. An
+      `attributed` kill writes nothing (the row marks an absent guarantee, not a held one), and no
+      store means no row — a telemetry gap, never a reason to skip or fail the kill.
+      */
+      onRecordVitestKillAttribution: async (record: VitestAttributionAuditRecord) => {
+        if (!store) return;
+        await recordVitestKillAttribution(store, record);
       },
       /*
       FNXC:VitestKillScope 2026-11-21-02:14 (RUFU-760):
