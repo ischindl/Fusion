@@ -99,7 +99,17 @@ export type CompletionClaimFindingCode =
   */
   | "path-landed-via-suffix"
   /** A cited path's suffix matches SEVERAL recorded landed files, so it proves nothing about which one. */
-  | "path-suffix-ambiguous";
+  | "path-suffix-ambiguous"
+  /*
+  FNXC:CompletionClaimEvidence 2026-12-05-18:35 (RUFU-780):
+  Two non-blocking codes reachable ONLY under a landing the merge lane proved to be a no-op, where no per-card
+  file list was ever recorded. `path-landed-via-ref-suffix` = the integration ref's tracked tree names exactly
+  one file at the cited trailing segments, so an abbreviated citation is proven. `path-unmatched-on-noop-landing`
+  = even the ref tree names no such file, so the summary wording said something the repository cannot check.
+  Both stay countable so a wording defect in claims stays visible without parking a delivered card.
+  */
+  | "path-landed-via-ref-suffix"
+  | "path-unmatched-on-noop-landing";
 
 export interface CompletionClaimFinding {
   code: CompletionClaimFindingCode;
@@ -138,8 +148,23 @@ is therefore allowed only where it ENDS the token — `abc1234.`, not `abc1234.t
 */
 const HEX_TOKEN_RE = /(?<![0-9a-zA-Z])(?<!0x)(?<![#/._-])([0-9a-f]{7,40})(?![0-9a-zA-Z/_-])(?!\.[0-9a-zA-Z])/gi;
 /** Punctuation stripped from the outside of a citation token; a sentence's own `.` is not part of a path. */
-const TRAILING_CITATION_PUNCTUATION = /[.,;:!?)\]"'`»]+$/;
-const LEADING_CITATION_PUNCTUATION = /^[("'`[\]«]+/;
+/*
+FNXC:CompletionClaimEvidence 2026-12-05-18:35 (RUFU-780):
+A completion summary is markdown, so a cited path arrives wrapped in the author's emphasis and inline-code
+markers, not only in sentence punctuation. Measured on RUFU-780's claim: the citation reached the door as
+``**`packages/cli/src/commands/task-text-intake.ts`` — a path that IS on `main`, refused because the token
+carried `**` plus a backtick and the old strip class had neither `*` nor an inline-code marker on its leading
+edge. `*` is now stripped from both edges.
+
+The second measured shape is a token harvested out of an argv/array literal in a code span:
+`task","comment","RUFU-677","--body","./notes.md`. The quote is what identifies it — a repo path this tool
+will later hand to git may not carry one. Measured against the tracked set of this repository before writing
+the rule: ZERO tracked paths contain a `"`, a backtick or a comma, so the rejection costs no real citation.
+*/
+const TRAILING_CITATION_PUNCTUATION = /[.,;:!?)\]"'`»*]+$/;
+const LEADING_CITATION_PUNCTUATION = /^[("'`[\]«*]+/;
+/** A token carrying a quote or a comma came from a code literal or prose, never from a file path. */
+const NON_PATH_CHARACTER_RE = /["'`,]/;
 /** First segment ending in a TLD means the token is a domain (`example.com/index.html`), not a repo path. */
 const TLD_SUFFIX_RE = /\.(?:com|org|net|io|dev|co|gov|edu|ai|me|app|xyz|info|biz|sh|js|ts|git|cn|de|fr|uk|jp)$/i;
 /** Absolute, home, drive and UNC shapes are never repo-relative and can never exist on the integration ref. */
@@ -161,6 +186,8 @@ function normalizeCitedPath(rawToken: string): string {
 function looksLikeCitedPath(rawToken: string): boolean {
   const token = normalizeCitedPath(rawToken);
   if (!token || token.includes("://") || token.includes("@")) return false;
+  // A code literal (argv array, quoted list) is not a file citation: no repo path carries these characters.
+  if (NON_PATH_CHARACTER_RE.test(token)) return false;
   if (EXTERNAL_PATH_RE.test(token)) return false;
   const segments = token.split("/");
   if (segments.length < 2) return false;
@@ -308,8 +335,31 @@ function suffixMatchesIn(citedPath: string, candidates: readonly string[]): stri
   return candidates.filter((entry) => entry === citedPath || entry.endsWith(needle));
 }
 
-/** Prefix-tolerant SHA comparison: a claim may cite 9 chars while the row records 40. */
-function sameSha(a: string | undefined, b: string | undefined): boolean {
+/*
+FNXC:CompletionClaimEvidence 2026-12-05-18:35 (RUFU-780):
+Rung 5's proof source, asked lazily and at most once per finalize: it runs only after a citation failed the
+literal ref check, `landedFiles`, the ignorable check and rung 4, and only for a landing the merge lane proved
+into a no-op. A died read reports WHICH bound stopped it, from the existing closed vocabulary, so the caller
+defers instead of refusing; git's prose never travels.
+*/
+async function listTrackedFilesOnRef(
+  repoDir: string,
+  integrationRef: string,
+  timeoutMs: number,
+): Promise<{ files: string[]; unavailable?: CompletionClaimProbeReason }> {
+  const run = await gitProbe(
+    repoDir,
+    ["ls-tree", "-r", "--name-only", "--", `refs/heads/${integrationRef}`],
+    timeoutMs,
+  );
+  if (run.code === null) {
+    return { files: [], unavailable: run.killed ? "probe-timeout" : "probe-spawn-failed" };
+  }
+  if (run.code !== 0) return { files: [], unavailable: "integration-ref-missing" };
+  return { files: run.stdout.split("\n").map((line) => line.trim()).filter(Boolean) };
+}
+
+/** Prefix-tolerant SHA comparison: a claim may cite 9 chars while the row records 40. */function sameSha(a: string | undefined, b: string | undefined): boolean {
   const left = a?.trim().toLowerCase();
   const right = b?.trim().toLowerCase();
   if (!left || !right) return false;
@@ -345,6 +395,26 @@ export interface CompletionClaimEvidenceResolveInput {
   lineageId?: string;
   /** The recorded landed commit (`mergeDetails.commitSha`) — rung C's primary proof candidate. */
   landedSha?: string;
+  /*
+  FNXC:CompletionClaimEvidence 2026-12-05-18:35 (RUFU-780):
+  Set ONLY when the merge lane itself proved the landing to be a no-op: `mergeDetails.noOpMerge === true`
+together with `mergeConfirmed === true`, i.e. git measured the branch's net delta against the integration ref
+as EMPTY. That is already a containment proof — every byte the card would have landed is on the ref — and a
+no-op records neither `commitSha` nor `landedFiles`, so rung 4 has zero proof entries and could corroborate
+nothing for any citation.
+
+  Measured on RUFU-780: landing `{ noOpMerge: true, noOpReason: "no-net-changes", mergeConfirmed: true }`, the
+deliverable `packages/cli/src/commands/task-text-intake.ts` and `.changeset/rufu-780-cli-text-intake.md` both
+on `main`, and the door still refused NINE citations (`merge_retries` 3, re-refused at 17:16Z AFTER the
+RUFU-1345 suffix rung was deployed at 17:07Z). Under this flag the path question resolves against the ref's
+tracked tree (rung 5) and every remaining answer is a non-blocking, countable note; the summary is persisted
+at completion and re-read byte-for-byte on every re-probe, so a blocking refusal over its wording is a wait
+that nobody in the loop can discharge.
+
+  Unreachable for a card that landed nothing: the RUFU-355 fabrication shape (`mergeDetails` absent) is not a
+proven no-op, so an unmatched path there keeps its full blocking force.
+  */
+  landingIsProvenNoOp?: boolean;
   /** Card birth, forwarded to the trailer scan so a recycled id cannot borrow an old landing. */
   taskCreatedAt?: string | number;
   timeoutMs?: number;
@@ -587,6 +657,34 @@ export async function resolveCompletionClaimEvidence(
         continue;
       }
     }
+    /*
+    Rung 5 (RUFU-780): the integration ref's OWN tracked tree, consulted only for a landing the merge lane
+    proved into a no-op. Rung 4's ban on a free-path match over the repository stands for every real landing:
+    there the card's own `landedFiles` is the bound, and a free match would let a citation name another card's
+    file (the RUFU-484 misattribution class). A no-op landing records no such bound while git has already
+    stated the containment verdict, so the only question git can still answer is whether the ref names the
+    cited trailing segments — and whatever it answers is recorded, never refused.
+    */
+    if (input.landingIsProvenNoOp) {
+      const refTree = await listTrackedFilesOnRef(input.repoDir, intRef, timeoutMs);
+      if (refTree.unavailable) {
+        return {
+          disposition: "retry",
+          findings,
+          reason: refTree.unavailable,
+          shaOnIntegrationRefCount,
+          squashCorroboratedCount,
+        };
+      }
+      findings.push({
+        code: suffixMatchesIn(citedPath, refTree.files).length === 1
+          ? "path-landed-via-ref-suffix"
+          : "path-unmatched-on-noop-landing",
+        blocking: false,
+        path: citedPath,
+      });
+      continue;
+    }
     findings.push({ code: "path-not-on-integration-ref", blocking: true, path: citedPath });
   }
 
@@ -619,6 +717,8 @@ export interface CompletionClaimEvidenceGuardInput {
   landedFiles?: string[];
   /** `mergeDetails.commitSha` — the landing's own recorded commit, rung C's primary candidate. */
   landedSha?: string;
+  /** Proven no-op landing (`mergeDetails.noOpMerge` with `mergeConfirmed`) — the only gate on rung 5. */
+  landingIsProvenNoOp?: boolean;
   source: CompletionClaimEvidenceSource;
   /** The lane's merge-generation fence; a refusal's History row is a row write like any other. */
   fence?: MergeWriteFence;
@@ -659,6 +759,20 @@ export function buildCompletionClaimRefusalSentence(findings: CompletionClaimFin
   return `${COMPLETION_CLAIM_EVIDENCE_REFUSAL_PREFIX} ${items.join("; ")}`;
 }
 
+/*
+FNXC:CompletionClaimEvidence 2026-12-05-18:40 (RUFU-780):
+Read from the task row rather than passed by each lane: the verdict is a fact about the landing, and a lane
+that forgot to forward it would put a delivered card back into the refusal loop this rung removes. BOTH keys
+are required — `noOpMerge` alone is a claim that the merge found nothing to do, and `mergeConfirmed` alone is
+a claim that a merge finished; only the pair is git's statement that the card's content is contained on the
+integration ref. `mergeTargetBranch` is the ref the caller corroborates against, so the pair is never read as
+containment in some ref the door is not checking.
+*/
+export function hasProvenNoOpLanding(task: Task): boolean {
+  const details = task.mergeDetails;
+  return details?.noOpMerge === true && details.mergeConfirmed === true;
+}
+
 /** The mailbox key: one notice per (card, claim, cooldown window) — an unchanged refusal is not re-announced per probe. */
 export function completionClaimNoticeKey(taskId: string, claimFingerprint: string, now: number): string {
   const bucket = Math.floor(now / WEDGE_RENOTIFY_COOLDOWN_MS);
@@ -687,6 +801,7 @@ export async function enforceCompletionClaimEvidence(
     ...(input.task.branch ? { taskBranch: input.task.branch } : {}),
     ...(input.task.lineageId ? { lineageId: input.task.lineageId } : {}),
     ...(input.landedSha ? { landedSha: input.landedSha } : {}),
+    landingIsProvenNoOp: input.landingIsProvenNoOp ?? hasProvenNoOpLanding(input.task),
     taskCreatedAt: input.task.createdAt,
     ...(input.timeoutMs ? { timeoutMs: input.timeoutMs } : {}),
   });

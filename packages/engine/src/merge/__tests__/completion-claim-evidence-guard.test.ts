@@ -7,6 +7,7 @@ import type { Task, TaskStore } from "@fusion/core";
 import {
   buildCompletionClaimRefusalSentence,
   completionClaimDoorApplies,
+  hasProvenNoOpLanding,
   completionClaimFingerprint,
   completionClaimNoticeKey,
   enforceCompletionClaimEvidence,
@@ -76,6 +77,26 @@ describe("completion claim citation parser", () => {
       shas: ["976a2034d", "59c633591"],
       paths: ["packages/engine/src/prompts/heartbeat.ts"],
     });
+  });
+
+  /*
+  FNXC:CompletionClaimEvidence 2026-12-05-18:40 (RUFU-780):
+  Measured on the live board: RUFU-780's landing is `{ noOpMerge: true, noOpReason: "no-net-changes",
+  mergeConfirmed: true }` — git proved the branch added nothing to `main`, which is itself a containment proof —
+  and because a no-op records neither `commitSha` nor `landedFiles`, rung 4 had zero proof entries and refused
+  NINE citations, twice, AFTER the RUFU-1345 suffix rung was already deployed (17:16Z refusal against a 17:07Z
+  boot). A completion summary is markdown and is persisted at completion, so two things had to stop happening:
+  a citation wrapped in the author's emphasis markers may not arrive at git still wearing them, and a token
+  harvested out of an argv literal is not a delivery claim.
+  */
+  it("normalizes a markdown-decorated citation and does not harvest an argv array literal", () => {
+    const claim = [
+      "Landed **`packages/cli/src/commands/task-text-intake.ts**` as the typed-description carrier.",
+      'The discarded shape was ["task","comment","RUFU-677","--body","./notes.md"] on main.',
+    ].join("\n");
+    expect(extractCompletionClaimCitations(claim).paths).toEqual([
+      "packages/cli/src/commands/task-text-intake.ts",
+    ]);
   });
 
   it("does not extract an artifact hash whose line carries no commit keyword", () => {
@@ -390,6 +411,66 @@ describeIfGit("completion claim evidence resolver (real git)", () => {
     const withProof = await baseResolve(repo, { paths: ["types/task/task-log.ts"], landedFiles: [], landedSha });
     expect(withProof.findings.filter((f) => f.blocking)).toEqual([]);
     expect(withProof.findings.map((f) => f.code)).toEqual(["path-landed-via-suffix"]);
+  });
+
+  /*
+  FNXC:CompletionClaimEvidence 2026-12-05-18:40 (RUFU-780):
+  A landing the merge lane PROVED to be a no-op is git's own containment statement, and it records no
+  per-card file list — so the path question has to be answered against the integration ref's tracked tree
+  (rung 5) or not at all. Both answers are recorded as notes: the summary is re-read byte-for-byte on every
+  re-probe, so a blocking refusal over its wording is a wait no agent in the loop can discharge.
+  */
+  it("corroborates an abbreviated citation on a proven no-op landing that recorded no landed file list", async () => {
+    const repo = newRepo("rufu780-noop-ref-suffix");
+    commitFile(repo, "packages/cli/src/commands/task-text-intake.ts", "feat(T-1): typed text intake");
+
+    const withoutRung5 = await baseResolve(repo, { paths: ["src/commands/task-text-intake.ts"], landedFiles: [] });
+    expect(withoutRung5.findings.filter((f) => f.blocking).map((f) => f.code)).toEqual([
+      "path-not-on-integration-ref",
+    ]);
+
+    const noOp = await baseResolve(repo, {
+      paths: ["src/commands/task-text-intake.ts"],
+      landedFiles: [],
+      landingIsProvenNoOp: true,
+    });
+    expect(noOp.findings.filter((f) => f.blocking)).toEqual([]);
+    expect(noOp.findings.map((f) => f.code)).toEqual(["path-landed-via-ref-suffix"]);
+  });
+
+  it("records a citation the ref cannot name as a note under a proven no-op, and still refuses it otherwise", async () => {
+    const repo = newRepo("rufu780-noop-unmatched");
+    commitFile(repo, "README.md", "chore: baseline");
+
+    const noOp = await baseResolve(repo, {
+      paths: ["notes/x.md"],
+      landedFiles: [],
+      landingIsProvenNoOp: true,
+    });
+    expect(noOp.findings.filter((f) => f.blocking)).toEqual([]);
+    expect(noOp.findings.map((f) => f.code)).toEqual(["path-unmatched-on-noop-landing"]);
+
+    // Anti-evasion: a landing git did NOT prove to be a no-op keeps the full refusal — RUFU-355's shape.
+    const unproven = await baseResolve(repo, { paths: ["notes/x.md"], landedFiles: [] });
+    expect(unproven.findings.filter((f) => f.blocking).map((f) => f.code)).toEqual([
+      "path-not-on-integration-ref",
+    ]);
+
+    // A fabricated SHA keeps its blocking force even under a proven no-op landing.
+    const fabricated = await baseResolve(repo, {
+      shas: ["deadbeef1"],
+      paths: [],
+      landedFiles: [],
+      landingIsProvenNoOp: true,
+    });
+    expect(fabricated.findings.filter((f) => f.blocking).map((f) => f.code)).toEqual(["sha-unresolvable"]);
+  });
+
+  it("requires BOTH noOpMerge and mergeConfirmed before a landing counts as proven", () => {
+    expect(hasProvenNoOpLanding({ mergeDetails: { noOpMerge: true, mergeConfirmed: true } } as Task)).toBe(true);
+    expect(hasProvenNoOpLanding({ mergeDetails: { noOpMerge: true } } as Task)).toBe(false);
+    expect(hasProvenNoOpLanding({ mergeDetails: { mergeConfirmed: true } } as Task)).toBe(false);
+    expect(hasProvenNoOpLanding({} as Task)).toBe(false);
   });
 
   it("refuses a suffix that matches nothing, a foreign sibling, and an ambiguous suffix", async () => {
