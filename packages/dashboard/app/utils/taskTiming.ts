@@ -119,39 +119,6 @@ export function buildStepDurations(log: TaskLogEntry[] | undefined): {
   };
 }
 
-/*
-FNXC:TaskStepDurations 2026-12-05-19:45 (RUFU-1341 second half):
-The card face needs the START of a running step, not its accumulated duration, so it needs the same
-grammar over the same log. `STEP_TRANSITION_ACTION` above stays the single spelling: a second regex for
-`Step N (…) → status` at a call site is how two surfaces disagree about which transitions exist.
-
-Answers the most RECENT opening stamp, because that is the window the step is in now; an earlier one is
-history. Returns null when the log carries no opening transition for that index+name, which the card
-rendered must read as "no age to show" - never as zero. `packages/core/src/task-store/merge-queue-ops.ts`
-is the sole writer of these lines, and it writes one only when the status actually changes: re-entering a
-step already `in-progress` (the resume path, `startStepImpl` disposition `"resumed"`) writes nothing, so
-this value can be older than the current execution window. Callers must not present it as a per-attempt
-age; measured on BANKS-183 it predates `executionStartedAt` by 57 minutes.
-*/
-export function getStepStartedAtMs(
-  log: TaskLogEntry[] | undefined,
-  stepIndex: number,
-  stepName: string,
-): number | null {
-  let startedMs: number | null = null;
-  for (const entry of log ?? []) {
-    const match = getTaskLogEntryAction(entry).match(STEP_TRANSITION_ACTION);
-    if (!match) continue;
-    if (match[3] !== "in-progress") continue;
-    if (Number.parseInt(match[1] ?? "", 10) !== stepIndex) continue;
-    if ((match[2] ?? "") !== stepName) continue;
-    const timestampMs = parseTimestampToMs(entry.timestamp);
-    if (timestampMs == null) continue;
-    startedMs = timestampMs;
-  }
-  return startedMs;
-}
-
 export function getWorkflowRuntimeMs(results: WorkflowStepResult[] | undefined, nowMs: number): number | null {
   if (!results || results.length === 0) return null;
 

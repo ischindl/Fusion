@@ -1114,10 +1114,6 @@
         "pending": "待處理"
       },
       "completedCount": "已完成 {{count}}/{{total}}",
-      "executionStepsCount": "",
-      "executionStepsTitle": "",
-      "replanned": "",
-      "replannedTitle": "",
       "noSteps": "（未定義步驟）",
       "workflowOrigin": "工作流程關卡",
       "showSteps": "顯示步驟",
@@ -6697,17 +6693,6 @@
     "selectPlaceholder": "選擇模型…"
   },
   "tasks": {
-    "stepProgress": {
-      "basis": "",
-      "replanned": "",
-      "title": {
-        "count": "",
-        "running": "",
-        "noAge": "",
-        "ageFromLog": "",
-        "replanned": ""
-      }
-    },
     "locateOnBoard": "",
     "holdToStartProgress": "繼續長按以開始",
     "linkedIssueChipAriaLabel": "關聯的 GitHub Issue #{{number}}",

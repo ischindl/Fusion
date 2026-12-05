@@ -1114,10 +1114,6 @@
         "pending": "대기 중"
       },
       "completedCount": "{{count}}/{{total}} 완료",
-      "executionStepsCount": "",
-      "executionStepsTitle": "",
-      "replanned": "",
-      "replannedTitle": "",
       "noSteps": "(정의된 단계 없음)",
       "workflowOrigin": "워크플로 게이트",
       "showSteps": "단계 표시",
@@ -6697,17 +6693,6 @@
     "selectPlaceholder": "모델 선택…"
   },
   "tasks": {
-    "stepProgress": {
-      "basis": "",
-      "replanned": "",
-      "title": {
-        "count": "",
-        "running": "",
-        "noAge": "",
-        "ageFromLog": "",
-        "replanned": ""
-      }
-    },
     "locateOnBoard": "",
     "holdToStartProgress": "계속 눌러 시작",
     "linkedIssueChipAriaLabel": "연결된 GitHub 이슈 #{{number}}",

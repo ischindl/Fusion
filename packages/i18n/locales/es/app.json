@@ -1114,10 +1114,6 @@
         "pending": "Pendiente"
       },
       "completedCount": "{{count}}/{{total}} completadas",
-      "executionStepsCount": "",
-      "executionStepsTitle": "",
-      "replanned": "",
-      "replannedTitle": "",
       "noSteps": "(sin pasos definidos)",
       "workflowOrigin": "Control del flujo de trabajo",
       "showSteps": "Mostrar pasos",
@@ -6697,17 +6693,6 @@
     "selectPlaceholder": "Seleccionar un modelo…"
   },
   "tasks": {
-    "stepProgress": {
-      "basis": "",
-      "replanned": "",
-      "title": {
-        "count": "",
-        "running": "",
-        "noAge": "",
-        "ageFromLog": "",
-        "replanned": ""
-      }
-    },
     "locateOnBoard": "",
     "holdToStartProgress": "Mantén pulsado para iniciar",
     "linkedIssueChipAriaLabel": "Issue de GitHub vinculado #{{number}}",

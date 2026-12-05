@@ -4179,16 +4179,8 @@ describe("TaskCard", () => {
     });
   });
 
-  /*
-  FNXC:TaskStepProgress 2026-12-05-19:45 (RUFU-1341 second half):
-  This case used to assert `2/5` — the mixed figure — on the card face. That is the behavior the second
-  half of RUFU-1341 changed on purpose: the face fraction now counts the executor's steps, and the
-  pipeline figure survives where it was always true, on the disclosure that opens all five rows. Both
-  facts are asserted, and the superseded mixed figure is asserted absent so the split cannot silently
-  merge back.
-  */
-  it("splits the executor's fraction from the pipeline row count when a card carries both", () => {
-    const { container } = render(
+  it("renders unified progress counts for task steps + non-lane workflow checks", () => {
+    render(
       <TaskCard
         task={makeTask({
           steps: [
@@ -4214,10 +4206,8 @@ describe("TaskCard", () => {
       />,
     );
 
-    expect(screen.getByText("1/2")).toBeDefined();
-    expect(container.querySelector(".card-step-progress-basis")?.textContent).toBe("execution steps");
+    expect(screen.getByText("2/5")).toBeDefined();
     expect(screen.getByText("5 steps")).toBeDefined();
-    expect(screen.queryByText("2/5")).toBeNull();
   });
 
   /*
@@ -4262,12 +4252,6 @@ describe("TaskCard", () => {
     expect(screen.queryByText("Code Review")).toBeNull();
   });
 
-  /*
-  FNXC:TaskStepProgress 2026-12-05-19:45 (RUFU-1341 second half):
-  The operator's complaint was that a WIP card said `1 active` without saying WHICH. The count is now the
-  step's name, so the name is asserted on the collapsed card and the superseded count is asserted absent.
-  FN-7676's rule is unchanged and still asserted: the breakdown renders once the task is out of Planning.
-  */
   it("surfaces in-progress implementation steps on the collapsed card", () => {
     const { container } = render(
       <TaskCard
@@ -4286,8 +4270,7 @@ describe("TaskCard", () => {
     );
 
     expect(screen.getByText("1/3")).toBeDefined();
-    expect(container.querySelector('[data-testid="card-step-progress-running"]')?.textContent).toBe("Step 1");
-    expect(screen.queryByText("1 active")).toBeNull();
+    expect(screen.getByText("1 active")).toBeDefined();
     expect(screen.getByText("active")).toBeDefined();
     expect(container.querySelector(".card-step-name.active")?.textContent).toBe("Step 1");
     // FN-7676: the steps breakdown must still render once a task is out of Planning (`in-progress`/`executing`).
@@ -4295,87 +4278,6 @@ describe("TaskCard", () => {
     expect(container.querySelector(".card-progress")).not.toBeNull();
   });
 
-  /*
-  FNXC:TaskStepProgress 2026-12-05-19:45 (RUFU-1341 second half):
-  The step projection has nothing honest to say about a card with no `steps`, so such a card keeps the
-  counter and the active chip it always had. This is the branch the replacement above deliberately left.
-  */
-  it("keeps the pipeline counter and active chip for a card whose progress comes only from workflow checks", () => {
-    const { container } = render(
-      <TaskCard
-        task={makeTask({
-          column: "in-progress",
-          status: "executing" as any,
-          steps: [],
-          enabledWorkflowSteps: ["WS-001"],
-          workflowStepResults: [
-            {
-              workflowStepId: "WS-001",
-              workflowStepName: "Frontend UX Design",
-              status: "pending",
-              startedAt: "2026-12-05T10:00:00.000Z",
-            },
-          ],
-        })}
-        onOpenDetail={noop}
-        addToast={noop}
-      />,
-    );
-
-    expect(screen.getByText("0/1")).toBeDefined();
-    expect(screen.getByText("1 active")).toBeDefined();
-    expect(container.querySelector('[data-testid="card-step-progress"]')).toBeNull();
-    expect(container.querySelector(".card-progress")).not.toBeNull();
-  });
-
-  /*
-  FNXC:TaskStepProgress 2026-12-05-19:45 (RUFU-1341 second half):
-  Acceptance criterion 1's second half: a card with no steps must get nothing at all - no empty shell, no
-  free click target, no dangling aria-label. The card face is one component serving six hosts at every
-  breakpoint, so the check is on the rendered card rather than on the strip in isolation: the strip must be
-  absent for a stepless card, and when it DOES render it must contribute no button and no aria-label of its
-  own, because an affordance with no action is how the badge-wrap and empty-shell defects reached this card
-  before.
-  */
-  it("renders no step shell, click target, or aria-label for a WIP card that has no steps", () => {
-    const { container } = render(
-      <TaskCard
-        task={makeTask({
-          column: "in-progress",
-          status: "executing" as any,
-          steps: [],
-        })}
-        onOpenDetail={noop}
-        addToast={noop}
-      />,
-    );
-
-    expect(container.querySelector('[data-testid="card-step-progress"]')).toBeNull();
-    expect(container.querySelector(".card-step-progress")).toBeNull();
-    expect(container.querySelector(".card-step-progress-running")).toBeNull();
-    expect(container.querySelector('.card-step-progress [aria-label]')).toBeNull();
-  });
-
-  it("gives the step line no click target and no aria-label of its own", () => {
-    const { container } = render(
-      <TaskCard
-        task={makeTask({
-          column: "in-progress",
-          status: "executing" as any,
-          steps: [
-            { name: "Step 0", status: "done" },
-            { name: "Step 1", status: "in-progress" },
-          ],
-        })}
-        onOpenDetail={noop}
-        addToast={noop}
-      />,
-    );
-
-    const strip = container.querySelector('[data-testid="card-step-progress"]');
-    expect(strip).not.toBeNull();
-    expect(strip?.querySelector("button, [role='button'], a, [aria-label]")).toBeNull();
-  });
   it("hides the steps breakdown while the task is still in triage, even with a running Plan Review", () => {
     const { container } = render(
       <TaskCard
