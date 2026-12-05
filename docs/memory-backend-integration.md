@@ -540,3 +540,92 @@ still the bound that describes this failure *shape* — one memory file grown wi
 where the same shape arrives as `memory:long-term-over-budget` instead of a silent success message. If an
 integration needs to *split* content, splitting stays a deliberate, human-visible act on the pack — not
 something the save path does silently to make a write fit.
+## 8. The qmd-to-Stash cutover contract (operator requirement 2026-12-05)
+
+The requirement in the operator's words: memory must be **stored at a location inside the directory that
+search reads**, and the store must **not collide with the curator**. That sentence is a design constraint,
+not a preference, and the measurement below is why it is needed: as wired today, the setting does the
+opposite of it.
+
+### 8.1 What `memoryBackendType = "stash"` actually swaps (verified in this checkout)
+
+| | `qmd` (current default) | `stash` |
+|---|---|---|
+| write | `QmdMemoryBackend.write` delegates to `FileMemoryBackend.write` and only then calls `scheduleQmdProjectMemoryRefresh` (`memory-backend.ts:554, 570-584`) | `StashMemoryBackend.write` POSTs one `memory` event and **never touches the filesystem** (`memory-backend-stash.ts:1610-1646`) |
+| what the index covers | `<rootDir>/.fusion/memory`, mask `**/*.md` (`memoryWorkspacePath`, `buildQmdCollectionAddArgs`) | events under one session per project root (`stashSessionIdFor`) |
+| read | the file, then the index, then the deterministic file scorer as the fallback lane | `read()` renders the last 10 recalled rows as pseudo-markdown (`memory-backend-stash.ts:1571-1597`) |
+| `get(path)` | `getMemoryFile(...)` — real path, real lines | returns `content: ""`, `totalLines: 0`: *"Not file-path oriented — fails closed"* (`memory-backend-stash.ts:1647-1657`) |
+
+So the setting is not a search upgrade; it is a **store swap**, and the swap has a casualty list. Nothing
+writes `.fusion/memory/**` under `stash`, therefore the curator loses its subject: `memory-dreams.ts`
+replaces a processed daily file with a one-line stub (`memory-dreams.ts:158, 221`), the long-term budget
+maintenance collapses exact duplicate sections and retires the oldest whole sections verbatim into
+`ARCHIVE-YYYY-MM-DD.md`, the memory backup is what every maintenance write must first succeed against,
+`fn_memory_get` and the Memory view read those same paths, and `MEMORY_LONG_TERM_WRITE_CEILING_BYTES`
+refuses an oversized long-term append and lands the note in the dated daily layer
+(`packages/engine/src/memory/memory-budget.ts:116-118`). All of them address `.fusion/memory/**`. A
+cutover that skips §8.2 does not move memory to Stash; it deletes the tier the curator exists to protect.
+
+### 8.2 The invariant this contract asks to be approved
+
+**Files under `.fusion/memory/` stay the only writable store. Stash becomes a derived, disposable index
+over exactly the directory `qmd` indexes today.** Three testable edges, none of them prose:
+
+1. No memory write path may write to Stash without the file write having succeeded first. (The reverse —
+   Stash-first, file as projection — is what collides with the curator: a section collapse would have to be
+   applied twice, once by the curator and once by whoever replays events.)
+2. Nothing may read Stash in order to decide what to write to disk. The curator is a **file-only**
+   consumer and producer; if it reads the index, a collapse and a re-post double-apply and the corpus
+   silently halves.
+3. The index must survive deletion: drop every row, rebuild from the files alone, and reach the same row
+   count per file. An index that cannot be thrown away is a second source of truth wearing a different
+   name.
+
+### 8.3 The identity that makes the curator non-colliding
+
+Today every memory event of a project lands in **one** session (`session_id` derived from the root), and
+the delete lever this file documents is a session-row delete (`DELETE /api/v1/me/sessions/<row-uuid>` →
+204); `POST /api/v1/me/batch/delete` was verified page/file-only against Stash `origin/main` tip
+`c56f81c9` (§RUFU-131 note in `memory-backend-stash.ts:2563`). Consequence: a rewritten file cannot be
+re-indexed incrementally, so the curator's collapse/roll-up leaves stale rows that nothing can remove short
+of destroying the project's whole memory session.
+
+The cutover therefore changes the unit of identity:
+
+- **one Stash session per (project root, memory file)** — e.g. `fusion-mem:<rootHash>:<file-slug>` — so a
+  rewrite rebuilds *that file*: delete one session, re-POST its sections in
+  `STASH_EVENT_BATCH_CHUNK_SIZE` (100) chunks.
+- every event carries `metadata.source_path`, `metadata.heading`, `metadata.line_start` / `line_end`,
+  `metadata.content_sha256`, `metadata.tier` (`hot` | `cold`), `indexed_at`, and keeps the existing
+  `metadata.discriminator` so `scopeItemsToProject()` (§4) attributes rows unchanged.
+- `tier: cold` marks rows derived from `ARCHIVE-*.md`. Cold rows stay searchable through
+  `fn_memory_search`/`fn_memory_get` and are **never** prompt-injected — the same contract the cold file
+  already has on disk, now honoured by the index too.
+- re-posting an unchanged file is a **no-op**, decided by `content_sha256` in a local index manifest, so a
+  curator rewrite cannot multiply rows and a daemon restart cannot re-push the corpus.
+
+Path-and-line metadata is not decoration: it is what makes `get()` answerable again (8.1) and what makes a
+"the register only, bodies elsewhere" contract (RUFU-1347) checkable, because a row that names `path` and
+a line window can be verified against disk.
+
+### 8.4 Every writer owes a rebuild of its own file
+
+`memory-dreams.ts:158, 221` (daily file replaced by a stub), the long-term budget maintenance (collapse
++ roll-up into `ARCHIVE-YYYY-MM-DD.md`), and `fn_memory_append` including its ceiling refusal, which writes
+the caller's markdown into the dated daily layer instead of the budgeted file
+(`packages/engine/src/memory/memory-budget.ts:116-118`). The rebuild
+triggers **after an accepted write to that file**, never on a timer alone — a refresh that only some write
+paths perform is exactly how RUFU-1010 measured that "the Stash index never received the durable layered
+memory corpus (write paths refresh only qmd)" (`memory-backend.ts:1195-1200`).
+
+### 8.5 The order that flips the switch, and what gates each step
+
+1. Index, per-file session identity, manifest, `tier` (this section).
+2. **Parity by count per file**, sections on disk vs. rows returned, reported as a measurement — and a file
+   whose rows are missing is red, never an empty answer (RUFU-994: a refused read is not an empty memory).
+3. The A/B that decides the switch (RUFU-996) runs on that corpus. It has never run, so until step 2 lands
+   there is no measurement to argue with, only preference.
+4. Only then `memoryBackendType`, and only then `stashLegacyPersonalReadLane = false`: that lane exists to
+   cover a corpus that predates the scope (§4); an index that covers the corpus removes its reason.
+5. `qmd` stays wired as the file-index fallback until the A/B says otherwise. One knob, `memoryBackendType`,
+   and `resolveMemoryBackend` stays the only resolver.
