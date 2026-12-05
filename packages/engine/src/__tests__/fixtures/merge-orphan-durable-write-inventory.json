@@ -574,8 +574,6 @@
     "retireLapsedWorkItemClaim",
     "retractArtifact",
     "revokeCliAutonomy",
-    "rewriteBlockedByResidueDependentsForRemoval",
-    "rewriteDependentsForRemoval",
     "rewriteLineageChildrenForRemoval",
     "rollbackConfiguration",
     "runPluginColumnTransitionHooks",
@@ -2994,16 +2992,6 @@
     },
     {
       "method": "revokeCliAutonomy",
-      "kind": "writer",
-      "reason": "persists or mutates TaskStore state"
-    },
-    {
-      "method": "rewriteBlockedByResidueDependentsForRemoval",
-      "kind": "writer",
-      "reason": "persists or mutates TaskStore state"
-    },
-    {
-      "method": "rewriteDependentsForRemoval",
       "kind": "writer",
       "reason": "persists or mutates TaskStore state"
     },

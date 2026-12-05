@@ -2,6 +2,14 @@ import { sql } from "drizzle-orm";
 import { coerceTaskLogArray } from "../../db/db-helpers.js";
 import { createLogger } from "../../process/logger.js";
 import type { TaskStore } from "../../store.js";
+/*
+FNXC:TaskLogProjections 2026-12-05-01:59 (RUFU-638):
+Value imports of the two public derivation helpers. `task-log-projections.ts` imports neither `store.ts`
+nor this barrel, so this is not the cycle the FNXC note below forbids - that note is about a value import
+BACK from `store.ts`. Both helpers are called, not one, so the envelope this heal authors is byte-for-byte
+what every other author writes and no second arithmetic lives here.
+*/
+import { deriveTaskLogProjections, serializeTaskLogRecent } from "../task-log-projections.js";
 
 /*
 FNXC:TaskLogShape 2026-11-02-19:10 (RUFU-858):
@@ -42,6 +50,9 @@ Decisions encoded here:
 - `updated_at` is deliberately NOT bumped. It is the anchor for dwell, stall and admission-age measurements
   (RUFU-273 measured that an unconditional bump made a sweep retract its own finding), so a storage-shape
   repair must not move the clock the product measures.
+- The heal writes its projections. A repair that rewrote `log` and left `timing_total_ms` / `log_recent` /
+  `log_projection_at` alone produced a card whose badge disagreed with the history underneath it; see the
+  FNXC block at the write for why the authorship stamp rides along while `updated_at` does not (RUFU-638).
 - No run-audit emission: this emits nothing rather than emitting an event whose synthetic run id would be
   invented at boot. The durable record is the warn log plus the return value the caller can surface.
 */
@@ -65,19 +76,48 @@ export async function repairDoubleEncodedTaskLogsAsync(
   const result: TaskLogShapeRepairResult = { repaired: [], unrepairable: [] };
   for (const row of rows) {
     let healed: string | null = null;
+    // Hoisted out of the `try` so the write below can derive from the SAME proven array it just stored.
+    let entries: unknown[] | null = null;
     try {
-      const entries = coerceTaskLogArray(row.raw);
-      if (entries.length > 0) healed = JSON.stringify(entries);
+      const parsed = coerceTaskLogArray(row.raw);
+      if (parsed.length > 0) {
+        entries = parsed;
+        healed = JSON.stringify(parsed);
+      }
     } catch {
       healed = null;
+      entries = null;
     }
-    if (healed === null) {
+    if (healed === null || entries === null) {
       result.unrepairable.push(row.id);
       continue;
     }
+    /*
+    FNXC:TaskLogProjections 2026-12-05-01:59 (RUFU-638):
+    THE HEAL AUTHORS ITS OWN PROJECTIONS. RUFU-615's invariant is that no statement writes `tasks.log`
+    without writing `timing_total_ms`, `log_recent` and the `log_projection_at` authorship stamp in the SAME
+    statement, because the columns answer for the log on every read that does not load it. This statement was
+    the one LIVE offender: it is a raw SQL string, so the pairing guard's drizzle-shaped scan could not see
+    it (RUFU-638 extended that scan, and the extended scan named this line). Before the fix the heal rewrote
+    a poisoned `log` and the badge kept answering from the envelope derived from the poisoned copy - the card
+    healed and its visible timing/recent-activity summary stayed wrong.
+
+    Why the stamp belongs here even though RUFU-858's `updated_at` rule does not: `log_projection_at` is the
+    witness `pickTaskLogEnvelope` compares against `task_log_rollup.computed_at`, and this write genuinely
+    re-authored the row's own envelope - which is precisely what the column documents. Omitting it would not
+    keep the heal neutral, it would hand the reader the rollup's answer for a log the rollup never saw.
+    `updated_at` still stays untouched for RUFU-858's reason: it anchors dwell, stall and admission-age.
+
+    Derivation is from the in-memory `entries`, never SQL-side: per-row jsonb expansion in the UPDATE is the
+    shape RUFU-615 measured at 4.5-11.5 s of CPU and rejected permanently.
+    */
+    const projectionStamp = new Date().toISOString();
     await layer.db.execute(sql`
       UPDATE project.tasks
-         SET log = ${healed}::jsonb
+         SET log = ${healed}::jsonb,
+             timing_total_ms = ${deriveTaskLogProjections(entries).timingTotalMs},
+             log_recent = ${serializeTaskLogRecent(entries)}::jsonb,
+             log_projection_at = ${projectionStamp}
        WHERE id = ${row.id}
          AND jsonb_typeof(log) = 'string'
     `);

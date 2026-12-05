@@ -191,6 +191,22 @@ const DELETED_SYMBOLS: Array<{ symbol: string; why: string }> = [
   refusal policy, so it is tombstoned rather than merely deleted.
   */
   { symbol: "StaleBinarySchemaError", why: "RUFU-480: warn-only since 2026-10-05; the refusal class and its brew-upgrade retry advice must not return" },
+  /*
+  FNXC:TaskLogProjections 2026-12-05-01:29 (RUFU-638):
+  The two sync dependency-rewrite arms that sat behind the throwing `store.db` getter. Each opened with
+  `store.readTaskFromDb`, and `dbImpl` (task-store/task-id-integrity.ts) throws unconditionally in backend
+  mode, so every possible call of either public method threw; neither had a caller anywhere in the
+  repository. Both also rewrote `tasks.log` with raw prepared SQL that carried none of the log
+  projections, the invariant RUFU-615 exists to hold. RUFU-638 extended that guard's scan to raw
+  `UPDATE [schema.]tasks SET` literals, which is what made the two statements visible — and deletion, not
+  projection plumbing, is the honest retirement: values no test can ever execute are dead code wearing a
+  fix (the `applyTaskPatchImpl` removal in task-id-integrity.ts is the precedent). Re-adding either name
+  would re-open an unreachable lane whose log writes the pairing guard would have to grandfather again.
+  Substring matching covers the `Impl` twins. The sibling `rewriteLineageChildrenForRemoval` is NOT
+  tombstoned: it is still live and never writes the log column.
+  */
+  { symbol: "rewriteDependentsForRemoval", why: "RUFU-638: store.db throws unconditionally in backend mode and the method had zero callers; its raw UPDATE wrote tasks.log with no projections" },
+  { symbol: "rewriteBlockedByResidueDependentsForRemoval", why: "RUFU-638: same throwing store.db lane, zero callers, and a raw UPDATE that rewrote tasks.log unpaired" },
 ];
 
 /** Strip block and line comments so an explanatory tombstone note is not read as a live reference. */

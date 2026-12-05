@@ -41,7 +41,7 @@ import type {Task, TaskCreateInput, TaskAttachment, BoardConfig, ActivityLogEntr
 import { CONFIG_CHANGED_BY_SYSTEM } from "../types.js";
 import {validateSettingValuePatch, WorkflowSettingRejectionError} from "../workflows/workflow-settings.js";
 import "../builtin-traits.js";
-import {toJson, toJsonArray} from "../db/db.js";
+import {toJsonArray} from "../db/db.js";
 import {resolveSameAgentDuplicateIntake} from "./task-creation.js";
 import {type TaskRow, TASK_COLUMN_DESCRIPTORS} from "../task-store/persistence.js";
 import {__setTaskActivityLogLimitsForTesting} from "../task-store/comments.js";
@@ -1653,54 +1653,6 @@ export async function recoverExpiredMergeQueueLeasesImpl(store: TaskStore, now: 
         const layer = store.asyncLayer!;
     return recoverExpiredMergeQueueLeasesAsync(layer, now);
 }
-
-export function rewriteDependentsForRemovalImpl(store: TaskStore, taskId: string, dependentIds: string[]): Task[] {
-    const rewrittenDependents: Task[] = [];
-
-    for (const dependentId of dependentIds) {
-      const dependentTask = store.readTaskFromDb(dependentId);
-      if (!dependentTask) continue;
-
-      const nextDependencies = dependentTask.dependencies.filter((dependencyId) => dependencyId !== taskId);
-      const clearsBlockedBy = dependentTask.blockedBy === taskId;
-      if (nextDependencies.length === dependentTask.dependencies.length && !clearsBlockedBy) {
-        continue;
-      }
-
-      const updatedLog = clearsBlockedBy
-        ? [
-          ...(dependentTask.log ?? []),
-          {
-            timestamp: new Date().toISOString(),
-            action: `Auto-unblocked: blocker ${taskId} was soft-deleted`,
-          },
-        ]
-        : dependentTask.log;
-      const updatedDependent: Task = {
-        ...dependentTask,
-        dependencies: nextDependencies,
-        blockedBy: clearsBlockedBy ? undefined : dependentTask.blockedBy,
-        status: clearsBlockedBy ? undefined : dependentTask.status,
-        log: updatedLog,
-        updatedAt: new Date().toISOString(),
-      };
-
-      store.db.prepare("UPDATE tasks SET dependencies = ?, blockedBy = ?, status = ?, log = ?, updatedAt = ? WHERE id = ?").run(
-        toJson(updatedDependent.dependencies),
-        updatedDependent.blockedBy ?? null,
-        updatedDependent.status ?? null,
-        toJsonArray(updatedDependent.log),
-        updatedDependent.updatedAt,
-        updatedDependent.id,
-      );
-      if (store.isWatching) {
-        store.taskCache.set(updatedDependent.id, updatedDependent);
-      }
-      rewrittenDependents.push(updatedDependent);
-    }
-
-    return rewrittenDependents;
-  }
 
 export async function cleanupBranchForTaskImpl(store: TaskStore, task: Task): Promise<string[]> {
     const branches = new Set<string>();

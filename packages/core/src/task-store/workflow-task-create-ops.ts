@@ -28,7 +28,6 @@ import {validateCustomFieldPatch, applyFieldDefaults, reconcileFieldsOnWorkflowC
 import "../builtin-traits.js";
 import type {StoredWorkflowRow, WorkflowDefinition} from "../workflows/workflow-definition-types.js";
 import {resolveDefaultOnOptionalGroupIds} from "../workflows/workflow-optional-steps.js";
-import {toJson} from "../db/db.js";
 import {GoalStore} from "../goals/goal-store.js";
 import {AsyncGoalStore} from "../async-stores/async-goal-store.js";
 import {AsyncNoteStore} from "../async-stores/async-note-store.js";
@@ -604,46 +603,6 @@ export async function listDueWorkflowWorkItemsImpl(store: TaskStore, filter: Wor
         const layer = store.asyncLayer!;
     return listDueWorkflowWorkItemsAsync(layer.db, filter);
 }
-
-export function rewriteBlockedByResidueDependentsForRemovalImpl(store: TaskStore, taskId: string, excludedDependentIds: Set<string>): Task[] {
-    const rewrittenDependents: Task[] = [];
-    const candidates = store.db
-      .prepare(`SELECT id FROM tasks WHERE ${TaskStore.ACTIVE_TASKS_WHERE} AND blockedBy = ?`)
-      .all(taskId) as Array<{ id: string }>;
-
-    for (const candidate of candidates) {
-      if (excludedDependentIds.has(candidate.id)) continue;
-      const dependentTask = store.readTaskFromDb(candidate.id);
-      if (!dependentTask || dependentTask.blockedBy !== taskId) continue;
-
-      const updatedDependent: Task = {
-        ...dependentTask,
-        blockedBy: undefined,
-        status: undefined,
-        log: [
-          ...(dependentTask.log ?? []),
-          {
-            timestamp: new Date().toISOString(),
-            action: `Auto-unblocked: blocker ${taskId} was soft-deleted`,
-          },
-        ],
-        updatedAt: new Date().toISOString(),
-      };
-
-      store.db.prepare("UPDATE tasks SET blockedBy = NULL, status = NULL, log = ?, updatedAt = ? WHERE id = ?").run(
-        toJson(updatedDependent.log ?? []),
-        updatedDependent.updatedAt,
-        updatedDependent.id,
-      );
-
-      if (store.isWatching) {
-        store.taskCache.set(updatedDependent.id, updatedDependent);
-      }
-      rewrittenDependents.push(updatedDependent);
-    }
-
-    return rewrittenDependents;
-  }
 
 export async function getAllDocumentsImpl(store: TaskStore, options?: { searchQuery?: string; limit?: number; offset?: number; }): Promise<TaskDocumentWithTask[]> {
     // FNXC:Documents 2026-06-27-12:15:
