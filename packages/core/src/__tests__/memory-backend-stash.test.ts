@@ -349,8 +349,18 @@ describe("StashMemoryBackend", () => {
       expect(payload.events).toHaveLength(1);
       expect(payload.events[0].event_type).toBe("message");
       expect(payload.events[0].metadata.discriminator).toContain("projectA");
-      expect(payload.events[0].metadata.session_id).toBe("fusion-123-abc");
-      expect(payload.events[0].metadata.task_id).toBe("123");
+      /*
+      FNXC:StashCaptureMetadata 2026-12-05-16:25 (RUFU-1361):
+      `metadata.session_id` and `metadata.task_id` are no longer written. The first was a copy of
+      the required top-level `session_id` on every event; the second was a second spelling of the
+      task id the session id already is (`fusion-task-123`). In their place Stash now receives the
+      two keys it actually reads — `cwd` and `client` — which is what populates the `sessions.cwd`
+      column that was NULL on every fusion session.
+      */
+      expect(payload.events[0].metadata.cwd).toBe("/repos/projectA");
+      expect(payload.events[0].metadata.client).toBe("fusion");
+      expect("session_id" in payload.events[0].metadata).toBe(false);
+      expect("task_id" in payload.events[0].metadata).toBe(false);
       // FNXC:StashEventShape 2026-08-07-10:39: stash requires top-level
       // agent_name + session_id on every event or it returns 422. Keep both
       // surfaced at the top level, not merely inside metadata.

@@ -131,13 +131,20 @@ describe("StashMemoryBackend session-folder auto-assignment (RUFU-121 Step 1)", 
     expect(events[1].session_folder_id).toBe("folder-1");
     expect(events[1].agent_name).toBe("claude");
 
-    // Identity metadata enrichment (RUFU-121).
-    expect(events[0].metadata).toMatchObject({
-      project: "proj_1",
-      project_name: "Demo",
-      chat_title: "Chat title",
-      session_id: "ses-1",
-    });
+    /*
+    FNXC:StashCaptureMetadata 2026-12-05-16:25 (RUFU-1361):
+    What the identity does now is FILING, not per-event repetition: the folder is resolved by the
+    stable external_key and stamped top-level. `project` / `project_name` / `session_id` used to be
+    pasted onto every event beside it, and Stash reads none of them out of metadata — the session
+    row's own `session_id` is the top-level one. `chat_title` stays: it is the one enrichment with
+    a reader (the chat transcript surface labels the session with it).
+    */
+    expect(events[0].metadata).toMatchObject({ chat_title: "Chat title" });
+    expect(events[0].metadata).not.toHaveProperty("project");
+    expect(events[0].metadata).not.toHaveProperty("project_name");
+    expect(events[0].metadata).not.toHaveProperty("session_id");
+    // What Stash actually reads and had never been sent: where the session ran, and who ran it.
+    expect(events[0].metadata).toMatchObject({ cwd: "/proj/demo", client: "fusion" });
   });
 
   it("uses the cached folder id within the TTL (no second get-or-create)", async () => {
@@ -213,7 +220,14 @@ describe("StashMemoryBackend session-folder auto-assignment (RUFU-121 Step 1)", 
     expect("chat_title" in event.metadata).toBe(false);
   });
 
-  it("enriches metadata keys conditionally — only when the value is present", async () => {
+  /*
+  FNXC:StashCaptureMetadata 2026-12-05-16:25 (RUFU-1361):
+  This case used to pin `project` / `project_name` onto metadata conditionally. Those keys are
+  gone (AC4: no reader on either side, and the session folder already says which project a session
+  belongs to), so what is still conditional — and still worth a guard — is `cwd`: a capture with no
+  project root must not invent a working directory.
+  */
+  it("sends cwd only when a project root is known, and always names the client", async () => {
     const fake = makeFakeHttp((path) => {
       if (path === "/api/v1/me/session-folders/get-or-create") return { id: "folder-9" };
       if (path === "/api/v1/me/sessions/events/batch") return [];
@@ -221,21 +235,20 @@ describe("StashMemoryBackend session-folder auto-assignment (RUFU-121 Step 1)", 
     });
     const backend = new StashMemoryBackend({ baseUrl: "http://stash.test", httpClient: fake.client });
 
-    // projectId only: project present, project_name/chat_title absent.
     await backend.capture("ses-1", [{ event_type: "user_message", content: "a" }], { projectId: "proj_9" });
-    const metaOnlyId = fake.batchCalls()[0].payload.events[0].metadata as Record<string, unknown>;
-    expect("project" in metaOnlyId).toBe(true);
-    expect("project_name" in metaOnlyId).toBe(false);
-    expect("chat_title" in metaOnlyId).toBe(false);
+    const noRoot = fake.batchCalls()[0].payload.events[0].metadata as Record<string, unknown>;
+    expect("cwd" in noRoot).toBe(false);
+    expect(noRoot.client).toBe("fusion");
+    expect("project" in noRoot).toBe(false);
+    expect("task_id" in noRoot).toBe(false);
 
-    // project + title, no name.
     await backend.capture("ses-1", [{ event_type: "user_message", content: "b" }], {
       projectId: "proj_9",
+      projectRoot: "/repos/app",
       chatTitle: "My Chat",
     });
-    const metaWithTitle = fake.batchCalls()[1].payload.events[0].metadata as Record<string, unknown>;
-    expect(metaWithTitle).toMatchObject({ project: "proj_9", chat_title: "My Chat" });
-    expect("project_name" in metaWithTitle).toBe(false);
+    const withRoot = fake.batchCalls()[1].payload.events[0].metadata as Record<string, unknown>;
+    expect(withRoot).toMatchObject({ cwd: "/repos/app", client: "fusion", chat_title: "My Chat" });
   });
 
   it("falls back to the bare `Fusion` folder name when the project name is missing or blank", async () => {

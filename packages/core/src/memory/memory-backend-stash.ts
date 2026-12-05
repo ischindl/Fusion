@@ -344,6 +344,27 @@ terminal transcript, up to 20000 events) is split, never silently truncated.
 */
 export const STASH_EVENT_BATCH_CHUNK_SIZE = 100;
 
+/*
+FNXC:StashCaptureMetadata 2026-12-05-16:25 (RUFU-1361):
+`client` is one of the four metadata keys Stash actually reads (`cwd`, `client`, `source`,
+`keywords`), and it is the one that says WHO produced the session. Sent as a constant because
+every capture lane here is Fusion's own engine/dashboard writer — Stash's session list already
+holds foreign `pi`-plugin and claude-code clients under the same owner, and `sessions.client` is
+how an operator tells them apart without parsing session ids.
+*/
+export const STASH_CAPTURE_CLIENT = "fusion";
+
+/*
+FNXC:StashSessionClose 2026-12-05-16:25 (RUFU-1361):
+The literal Stash's `session_service.CLOSE_EVENT_TYPE` recognises as a session close. Fusion
+emitted only `task_completion` / `task_failure` for a terminal task, and Stash reads neither as a
+close, so every `fusion-task-*` session stayed open forever (732/732 measured on the founder
+instance). This is the ONLY permitted close: Stash migration `0269` explicitly refuses a forced
+close for `fusion-task-*`, so no status write, no delete-and-recreate, and no server-side sweep
+may stand in for an event of this type.
+*/
+export const STASH_SESSION_END_EVENT_TYPE = "session_end";
+
 /**
  * FNXC:RUFU121FolderCache 2026-08-18-19:53:
  * RUFU-121 per-process session-folder cache. Key `${baseUrl}::${projectId}`
@@ -2266,6 +2287,13 @@ export class StashMemoryBackend implements MemoryBackend {
     sessionId: string,
     events: MemoryCaptureEvent[],
     metadata?: {
+      /**
+       * FNXC:StashCaptureMetadata 2026-12-05-16:25 (RUFU-1361):
+       * Accepted for interface stability, no longer written. Stash reads only `cwd`, `client`,
+       * `source` and `keywords` out of event metadata, and the task identity already rides the
+       * top-level `session_id` (`fusion-task-<id>`); `metadata.task_id` beside the engine's
+       * `metadata.taskId` was one duplicate copy of that id on every event.
+       */
       taskId?: string;
       projectRoot?: string;
       topic?: string;
@@ -2276,7 +2304,6 @@ export class StashMemoryBackend implements MemoryBackend {
     },
   ): Promise<MemoryCaptureResult> {
     const rootDir = metadata?.projectRoot;
-    const taskId = metadata?.taskId;
     const topic = metadata?.topic;
     // FNXC:RUFU121CaptureIdentity 2026-08-18-19:53: RUFU-121 optional identity.
     const projectId = metadata?.projectId;
@@ -2297,20 +2324,34 @@ export class StashMemoryBackend implements MemoryBackend {
       agent_name: e.agent_name ?? "fusion",
       session_id: (e as StashEvent).session_id ?? sessionId,
       ...(sessionFolderId ? { session_folder_id: sessionFolderId } : {}),
+      /*
+      FNXC:StashCaptureMetadata 2026-12-05-16:25 (RUFU-1361):
+      The metadata key set is now exactly what a reader consumes. Measured on the founder Stash
+      instance, `sessions.cwd` was NULL on 732/732 fusion sessions because nothing ever sent it,
+      while every event carried `task_id` + `taskId` (one id, two spellings), a duplicate
+      `session_id`, and `project`/`project_name` that the RUFU-121 session FOLDER already carries
+      (`external_key = fusion-<projectId>` + top-level `session_folder_id`). Stash reads only
+      `cwd`, `client`, `source` and `keywords` out of metadata; the four removed keys were
+      storage and embedding weight with no reader on either side.
+
+      `discriminator` is the one key the card listed as dead that STAYS, because its reader is
+      Fusion, not Stash: `stashRowIsOwn` (RUFU-1008) attributes a search row to this project by
+      `metadata.discriminator` equality, falling back to the top-level `session_id` that
+      free-text `write()` derives — which never equals `fusion-task-<taskId>`. Dropping it would
+      silently drop every task-transcript row from recall on an unscoped deployment. See
+      RUFU-1361's handoff; if the card's letter is to be followed literally, that read path must
+      be re-attributed first, in the same change.
+      */
       metadata: {
         ...(e.metadata ?? {}),
         discriminator,
-        task_id: taskId,
-        session_id: sessionId,
+        // The working directory the transcript was produced in. Stash stores it on the session.
+        ...(rootDir ? { cwd: rootDir } : {}),
+        client: STASH_CAPTURE_CLIENT,
         // RUFU-035: capture stays topic-agnostic for write — every session is
         // still captured. The active topic is only recorded as session metadata
         // so a topic-aware search route can filter on it.
         ...(topic ? { topic } : {}),
-        // FNXC:RUFU121MetadataEnrichment 2026-08-18-19:53:
-        // RUFU-121 identity enrichment — keys appear only when the value is
-        // present (never `undefined` spam).
-        ...(projectId ? { project: projectId } : {}),
-        ...(projectName ? { project_name: projectName } : {}),
         ...(chatTitle ? { chat_title: chatTitle } : {}),
       },
     }));

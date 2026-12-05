@@ -58,6 +58,15 @@ export const MEMORY_CAPTURE_CURSOR_METADATA_KEY = "memoryCaptureCursor";
 export type TaskMemoryCaptureCursor = {
   entries: number;
   anchorKind: "completion" | "failure" | null;
+  /**
+   * FNXC:StashSessionClose 2026-12-05-16:25 (RUFU-1361):
+   * Whether Stash has confirmed storing this session's `session_end` close event. It lives on
+   * this record rather than beside it because it is the same fact in the same tense — "the backend
+   * confirmed storing this" — and RUFU-978's premise was that this seam needs ONE position record,
+   * not two that can disagree. False is the only safe reading of an absent value: a close that
+   * cannot be proven stored is re-offered, and Stash's identity upsert absorbs the copy.
+   */
+  sessionEnd: boolean;
   at: string;
 };
 
@@ -78,7 +87,7 @@ export function readMemoryCaptureCursor(
 ): TaskMemoryCaptureCursor {
   const raw = sourceMetadata?.[MEMORY_CAPTURE_CURSOR_METADATA_KEY];
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return { entries: 0, anchorKind: null, at: "" };
+    return { entries: 0, anchorKind: null, sessionEnd: false, at: "" };
   }
   const candidate = raw as Partial<TaskMemoryCaptureCursor>;
   const entries =
@@ -89,7 +98,14 @@ export function readMemoryCaptureCursor(
     typeof candidate.anchorKind === "string" && (ANCHOR_KINDS as readonly string[]).includes(candidate.anchorKind)
       ? (candidate.anchorKind as "completion" | "failure")
       : null;
-  return { entries, anchorKind, at: typeof candidate.at === "string" ? candidate.at : "" };
+  return {
+    entries,
+    anchorKind,
+    // A close claim is only honoured when the row states a boolean; anything else reads as "not
+    // stored", which costs one re-offered close and never a silently unlosed session.
+    sessionEnd: candidate.sessionEnd === true,
+    at: typeof candidate.at === "string" ? candidate.at : "",
+  };
 }
 
 /**
@@ -108,6 +124,13 @@ export function mergeMemoryCaptureCursor(
 ): TaskMemoryCaptureCursor {
   if (a.entries !== b.entries) return a.entries > b.entries ? a : b;
   if (a.anchorKind !== b.anchorKind) return a.anchorKind !== null ? a : b;
+  /*
+  FNXC:StashSessionClose 2026-12-05-16:25 (RUFU-1361): same tie-break as the anchor, same reason.
+  The close pass reads the in-scope task snapshot and the live row, and the snapshot it holds can
+  predate the close write; losing the stored-close claim on a tie would re-offer a close Stash
+  already accepted.
+  */
+  if (a.sessionEnd !== b.sessionEnd) return a.sessionEnd ? a : b;
   return a;
 }
 

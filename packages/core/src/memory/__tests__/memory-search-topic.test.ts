@@ -230,7 +230,14 @@ describe("memory focus/topic search seam (RUFU-068)", () => {
       const payload = JSON.parse(req!.body ?? "{}");
       expect(payload.events[0].metadata.topic).toBe("stash lcm");
       expect(payload.events[0].metadata.discriminator).toContain("projectA");
-      expect(payload.events[0].metadata.session_id).toBe("fusion-1-a");
+      /*
+      FNXC:StashCaptureMetadata 2026-12-05-16:25 (RUFU-1361): the duplicated top-level `session_id`
+      is gone from metadata; `cwd` is what the session needs instead (NULL on every fusion session
+      until this change). Asserted here so the topic case cannot silently re-authorise the copy.
+      */
+      expect(payload.events[0].metadata.cwd).toBe("/repos/projectA");
+      expect(payload.events[0].metadata.client).toBe("fusion");
+      expect("session_id" in payload.events[0].metadata).toBe(false);
     });
 
     it("records no topic tag when none is active (capture stays topic-agnostic for write)", async () => {
