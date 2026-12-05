@@ -260,6 +260,24 @@ describe("POST /api/tasks/:id/reconcile-landed-review", () => {
   });
 
   /*
+  FNXC:LandedReviewReconcile 2026-12-04-06:50 (RUFU-653):
+  RUFU-653 added a new ineligible reason (`task-not-found`: the fence re-read the row and it was gone, a
+  delete landing between the route's read and the fence's). The route's only obligation in that class is to
+  NOT decide — its own `notFound` guard measures an earlier read and cannot cover this race, so the refusal
+  the operator gets must be the fence's own words. Pinned as a read-only passthrough: no rewrite to 404, no
+  collapse to a generic reason, no move.
+  */
+  it("passes the fence's task-not-found refusal through unchanged", async () => {
+    const reconcileLandedReviewTask = vi.fn().mockResolvedValue({ outcome: "ineligible", reason: "task-not-found" });
+    const { app } = buildApp({ task: mkMergeTask({ id: "RUFU-653", status: null }), reconcileLandedReviewTask });
+
+    const res = await performRequest(app, "POST", "/api/tasks/RUFU-653/reconcile-landed-review", "{}", { "content-type": "application/json" });
+
+    expect(res.status).toBe(409);
+    expect(res.body).toEqual({ outcome: "ineligible", reason: "task-not-found" });
+  });
+
+  /*
   FNXC:WorkspaceLandedReconcile 2026-11-01-08:27 (RUFU-357):
   The commit-free workspace discharge COMPLETES the card, so it joins the 200 list; and the widened
   refusal must relay the fence's structured per-repo `repos` detail verbatim — the route adds no

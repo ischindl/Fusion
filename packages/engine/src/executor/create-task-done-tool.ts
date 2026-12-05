@@ -32,6 +32,14 @@ import {
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { ReviewVerdict } from "../execution/reviewer.js";
 import { guardBoundWriteTarget } from "../task-write-target.js";
+// FNXC:WorkspaceFinalization 2026-12-04-05:00 (RUFU-653): durable recording of an already-landed
+// workspace main checkout (episode + History line), kept in its own module so the wording is testable
+// without driving a whole completion run.
+import { recordMainCheckoutLanded } from "./record-main-checkout-landed.js";
+// FNXC:WorkspaceFinalization 2026-12-04-05:05 (RUFU-653): the dep bag previously restated the invariant
+// result inline, so a widening of the accepted arm (`mainCheckoutLanded`) had to be edited in two places
+// and silently could not. It now names the one type the implementation returns.
+import type { WorktreeInvariantResult } from "./worktree-verify-invariants.js";
 /*
 FNXC:CompletionClaimEvidence 2026-12-03-09:23 (RUFU-484):
 Door A: the completion claim's first contact with the repository. It asks ONE question — do the cited
@@ -93,10 +101,7 @@ export type CreateTaskDoneToolDeps = {
     worktreePathOverride?: string,
     allowReanchor?: boolean,
     options?: { noOpCompletion?: boolean; noOpCompletionReason?: string },
-  ) => Promise<
-    | { ok: true }
-    | { ok: false; reason: string; observed: string; expected: string; repo?: string }
-  >;
+  ) => Promise<WorktreeInvariantResult>;
   evaluateTaskDoneScopeLeak: (
     task: Task,
     worktreePath: string,
@@ -667,6 +672,29 @@ export function createTaskDoneTool(
               error: refusalMessage,
             },
           };
+        }
+
+        /*
+        FNXC:WorkspaceFinalization 2026-12-04-04:50 (RUFU-653):
+        The executor that OBSERVED the already-landed proof is the one that records it. The guard proves
+        containment and the invariant check accepts on that proof, but neither leaves a durable fact a
+        human can read later: the audit row is counts-only and no board surface reads run-audit. So one
+        key-level episode and one History line are written here, immediately after the generic refusal gate
+        and BEFORE anything downstream can fail, because an already-landed finding that a later invariant
+        refuses still has to explain itself on the card.
+
+        What is deliberately NOT written is landing provenance. `entry.landedSha`,
+        `mergeDetails.workspaceLandedShas` and `mergeDetails.commitSha` belong to the merge lane, and
+        recording a squash merge here that has not happened would outlive the guard that measured it - the
+        next reader would take a containment measurement for a delivery record. Nor is this a delivery
+        verdict: the reconcile-side discharge (`evaluateWorkspaceReconcileDischarge`) stays the only
+        predicate allowed to settle a card's delivery, and it re-measures git for itself.
+        */
+        if (invariantCheck.mainCheckoutLanded) {
+          await recordMainCheckoutLanded({
+            store, taskId, task, proof: invariantCheck.mainCheckoutLanded,
+            runContext: deps.getRunContextFor(task.id),
+          });
         }
 
         const taskDoneRefusal = evaluateTaskDoneRefusal(task, params, codeReviewVerdicts);

@@ -24,6 +24,8 @@ import { attachBareOriginAndPush, createWorkspaceFixture, hasGit, type Workspace
 
 const describeIfGit = hasGit ? describe : describe.skip;
 const settings = {} as Settings;
+/** Correlation keys `createRunAuditor` injects into every row's metadata jsonb, not this emitter's. */
+const AUDIT_ENVELOPE_KEYS = new Set(["phase", "source", "taskLineageId"]);
 
 /*
 FNXC:WorkspaceFinalization 2026-11-18-13:57:
@@ -363,7 +365,10 @@ describeIfGit("workspace main-checkout guard", () => {
     writeFileSync(path.join(fixture.repoPath("repo-a"), "operator-draft.ts"), "export const operatorDraft = true;\n");
 
     const evidence = await detectWorkspaceMainCheckoutWork({ rootDir: fixture.rootDir, settings }, activeTask, fixture.repos, []);
-    expect(evidence).toEqual({ violations: [], warnings: [], skipped: ["repo-a"] });
+    // FNXC:WorkspaceFinalization 2026-12-04-04:45 (RUFU-653): the result gained a fourth channel
+    // (`landed`, the already-landed proof) alongside the three original ones. `skipped` is unchanged:
+    // a member whose configured path IS one of the card's recorded worktrees is never inspected.
+    expect(evidence).toEqual({ violations: [], warnings: [], skipped: ["repo-a"], landed: [] });
   });
 
   it("classifies task-era deletions from their parent directory mtime", async () => {
@@ -511,5 +516,67 @@ describeIfGit("workspace main-checkout guard", () => {
     const evidence = await detectWorkspaceMainCheckoutWork({ rootDir: fixture.rootDir, settings }, activeTask, fixture.repos, []);
     expect(evidence.violations).toEqual([]);
     expect(evidence.warnings.filter((warning) => warning.commits.includes(committed))).toEqual([]);
+  });
+
+  /*
+  FNXC:WorkspaceFinalization 2026-12-04-05:20 (RUFU-653):
+  The fourth outcome of `worktree:workspace-main-checkout-edit` gets the same row/behaviour agreement
+  RUFU-594 demanded of the third: an already-landed card must produce exactly one `already-landed` row
+  and no `blocked` row, and the row's metadata must stay inside the family's closed set — ids, counts,
+  fixed enums. The tips the containment was measured against and the checkout path belong to the card's
+  History line, never to this row (AGENTS.md § FN-9058: "never paths, file content, or commit prose"),
+  so the assertion is on the KEY SET, not just on the values that happen to be present.
+  */
+  it("emits the closed-value-set already-landed row and no blocked row for a landed member", async () => {
+    fixture = await createWorkspaceFixture(["repo-a"]);
+    const baseCommitSha = fixture.git("repo-a", "git rev-parse HEAD");
+    const worktreePath = path.join(fixture.repoPath("repo-a"), ".worktrees", "fn-1001");
+    fixture.git("repo-a", `git worktree add -b fusion/fn-1001 '${worktreePath}' HEAD`);
+    writeFileSync(path.join(worktreePath, "delivery.ts"), "export const delivered = true;\n");
+    execSync('git add delivery.ts && git commit -m "fix(FN-1001): deliver in the acquired worktree"', { cwd: worktreePath });
+    // The member's main checkout merges the branch, attributed in subject position, and the branch
+    // catches up to the merge commit — SANE-400's on-disk shape, with no remote attached.
+    fixture.git("repo-a", "git merge --no-ff fusion/fn-1001 -m 'fix(FN-1001): merge the delivery'");
+    const mergedSha = fixture.git("repo-a", "git rev-parse HEAD");
+    fixture.git("repo-a", `git -C '${worktreePath}' merge --ff-only ${mergedSha}`);
+
+    const activeTask = task({ workspaceWorktrees: { "repo-a": { worktreePath, baseCommitSha, branch: "fusion/fn-1001" } } });
+    const auditEvents = vi.fn().mockResolvedValue(undefined);
+    const deps = invariantDeps(fixture, [], {
+      recordRunAuditEvent: auditEvents,
+      runContext: { runId: "run-fn-1001", agentId: "agent-fn-1001", taskId: activeTask.id },
+    });
+
+    const landedRows = () => auditEvents.mock.calls
+      .map(([event]) => event as { mutationType: string; metadata: Record<string, unknown> })
+      .filter((event) => event.mutationType === "worktree:workspace-main-checkout-edit" && event.metadata.outcome === "already-landed");
+
+    // Each attributed commit is one landed finding, so the row is per-commit: the merge commit and the
+    // content commit it brought in are both contained in the branch tip and in this checkout's HEAD.
+    expect(await verifyWorktreeInvariants(deps, activeTask)).toMatchObject({
+      ok: true,
+      mainCheckoutLanded: { repos: ["repo-a"], repoCount: 1, commitCount: 2, checkoutSource: "workspace-root-join" },
+    });
+    const rows = landedRows();
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.metadata).toEqual(expect.objectContaining({
+        taskId: "FN-1001", repo: "repo-a", commitCount: 1, outcome: "already-landed", checkoutSource: "workspace-root-join",
+      }));
+      // `createRunAuditor` stamps its own correlation envelope (phase/source/taskLineageId) onto every
+      // row, so the closed-set claim is about the keys THIS emitter authors.
+      const authored = Object.keys(row.metadata).filter((key) => !AUDIT_ENVELOPE_KEYS.has(key)).sort();
+      expect(authored).toEqual(
+        ["checkoutSource", "commitCount", "fileCount", "outcome", "repo", "taskId", "taskDoneRetryCount"].sort(),
+      );
+    }
+    // No commit sha and no checkout path may reach the row; the History line is where those belong.
+    const serialized = JSON.stringify(rows.map((row) => row.metadata));
+    expect(serialized).not.toContain(fixture.repoPath("repo-a"));
+    expect(serialized).not.toContain(fixture.git("repo-a", "git rev-parse HEAD"));
+    expect(auditEvents).not.toHaveBeenCalledWith(expect.objectContaining({
+      mutationType: "worktree:workspace-main-checkout-edit",
+      metadata: expect.objectContaining({ outcome: "blocked" }),
+    }));
   });
 });

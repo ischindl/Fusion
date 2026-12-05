@@ -13,6 +13,7 @@ import {
   isInsideWorktreesDir,
 } from "../worktree/worktree-pool.js";
 import { resolveWorktreesDir } from "../worktree/worktree-paths.js";
+import type { MainCheckoutResolutionSource } from "../worktree/workspace-main-checkout-resolution.js";
 import {
   canonicalFusionBranchName,
   resolveTaskWorkingBranch,
@@ -25,12 +26,80 @@ import { classifyWorkspaceZeroAcquire } from "./workspace-zero-acquire.js";
 import { evaluatePromptDerivedNoCommitEligibility } from "./prompt-derived-eligibility.js";
 import { getNoCommitEligibilityReason } from "./no-commit-eligibility.js";
 import { resolveAuthoritativeExternalExecutionRoute } from "./resolve-authoritative-external-execution-route.js";
-import { detectWorkspaceMainCheckoutWork } from "./workspace-main-checkout-guard.js";
+import { detectWorkspaceMainCheckoutWork, type MainCheckoutFinding } from "./workspace-main-checkout-guard.js";
 
 const execAsync = promisify(exec);
 
+/** One member of a landed proof: the commits, the two tips they were measured against, the checkout. */
+export type MainCheckoutLandedMember = {
+  repo: string;
+  commits: string[];
+  branchTip: string | null;
+  mainHead: string | null;
+  checkoutSource: MainCheckoutResolutionSource;
+  checkoutPath: string | null;
+};
+
+/**
+ * Durable-enough proof that an attributed main-checkout commit was ALREADY landed, carried on the
+ * accepted arm so `fn_task_done` can record it exactly once.
+ *
+ * FNXC:WorkspaceFinalization 2026-12-04-04:35 (RUFU-653):
+ * The serialized episode keeps the family's shape - counts and a source label only, never shas and never
+ * a path - because that row is telemetry. `members` exists for the OTHER surface: the card's History line
+ * has to name both tips and say where the checkout was found, and a sentence like "the commit was
+ * already contained in `fusion/sane-400` at 1c356855 and main at 1c356855, found via git registration" is
+ * what makes the acceptance checkable by a human. Paths and shas are legal there and forbidden in the
+ * audit row, so the two surfaces are built from the same measurement but carry different detail.
+ *
+ * This object is NOT landing provenance: it deliberately carries no `landedSha`, no
+ * `workspaceLandedShas`, and no `mergeDetails.commitSha`, because the merge lane owns those fields and a
+ * squash merge recorded here that has not happened would outlive the guard that guessed it. It is also
+ * never a second delivery predicate - the reconcile-side discharge
+ * (`evaluateWorkspaceReconcileDischarge`) stays the only authority that may settle a card's delivery.
+ */
+export type MainCheckoutLandedProof = {
+  repos: string[];
+  repoCount: number;
+  commitCount: number;
+  checkoutSource: MainCheckoutResolutionSource;
+  /** Per-member detail for the History line; deliberately excluded from the durable episode and the audit row. */
+  members: MainCheckoutLandedMember[];
+};
+
+/** Build the accepted-arm proof from the guard's landed findings, or return undefined when there are none. */
+export function buildMainCheckoutLandedProof(
+  findings: readonly MainCheckoutFinding[],
+): MainCheckoutLandedProof | undefined {
+  if (!findings.length) return undefined;
+  const byRepo = new Map<string, MainCheckoutLandedMember>();
+  for (const finding of findings) {
+    const existing = byRepo.get(finding.repo);
+    const commits = [...(existing?.commits ?? []), ...finding.commits];
+    byRepo.set(finding.repo, {
+      repo: finding.repo,
+      commits,
+      branchTip: finding.branchTip ?? existing?.branchTip ?? null,
+      mainHead: finding.mainHead ?? existing?.mainHead ?? null,
+      checkoutSource: finding.checkoutSource ?? existing?.checkoutSource ?? "workspace-root-join",
+      checkoutPath: finding.checkoutPath ?? existing?.checkoutPath ?? null,
+    });
+  }
+  const members = [...byRepo.values()].sort((a, b) => a.repo.localeCompare(b.repo));
+  const sources = new Set(members.map((member) => member.checkoutSource));
+  return {
+    repos: members.map((member) => member.repo),
+    repoCount: members.length,
+    commitCount: members.reduce((total, member) => total + member.commits.length, 0),
+    // A mixed set collapses to the conservative label: registration proving SOME member's checkout must
+    // not be reported as though it proved it for all of them.
+    checkoutSource: sources.size === 1 ? members[0]!.checkoutSource : "workspace-root-join",
+    members,
+  };
+}
+
 export type WorktreeInvariantResult =
-  | { ok: true }
+  | { ok: true; mainCheckoutLanded?: MainCheckoutLandedProof }
   | { ok: false; reason: "wrong_toplevel" | "wrong_branch" | "no_commits" | "main_checkout_edit"; observed: string; expected: string; repo?: string };
 
 export type WorktreeInvariantDeps = {
@@ -98,6 +167,23 @@ export async function verifyWorktreeInvariants(
       } });
     }
     const firstMainCheckoutViolation = mainCheckout.violations[0];
+    /*
+    FNXC:WorkspaceFinalization 2026-12-04-04:35 (RUFU-653):
+    The fourth delivery proof gets its own audit outcome, and it is recorded WHETHER OR NOT the card
+    finally completes: an already-landed finding that is later refused by another invariant still has to
+    be visible, or the next debugging pass re-asks "did the guard ever see that commit?" with no answer.
+    Metadata keeps the family's shape exactly - ids, counts, fixed enums - so no commit sha or checkout
+    path enters the row; the tips the containment was measured against ride the card's History line.
+    */
+    const mainCheckoutLanded = buildMainCheckoutLandedProof(mainCheckout.landed);
+    for (const finding of mainCheckout.landed) {
+      executorLog.log(`${task.id}: workspace main-checkout guard landed repo=${finding.repo} commits=${finding.commits.length} checkoutSource=${finding.checkoutSource ?? "workspace-root-join"}`);
+      await auditor.git({ type: "worktree:workspace-main-checkout-edit", target: finding.repo, metadata: {
+        taskId: task.id, repo: finding.repo, fileCount: finding.files.length, commitCount: finding.commits.length,
+        checkoutSource: finding.checkoutSource ?? "workspace-root-join",
+        taskDoneRetryCount: task.taskDoneRetryCount ?? 0, outcome: "already-landed",
+      } });
+    }
     if (firstMainCheckoutViolation) {
       await auditor.git({ type: "worktree:workspace-main-checkout-edit", target: firstMainCheckoutViolation.repo, metadata: {
         taskId: task.id, repo: firstMainCheckoutViolation.repo, fileCount: firstMainCheckoutViolation.files.length,
@@ -121,7 +207,8 @@ export async function verifyWorktreeInvariants(
     });
     if (zeroAcquire.kind === "commit-free-eligible") {
       executorLog.debug(`${task.id}: workspace fn_task_done zero-acquire accepted (${zeroAcquire.reason})`);
-      return { ok: true };
+      // FNXC:WorkspaceFinalization 2026-12-04-04:35 (RUFU-653): the accepted arm carries the proof.
+      return { ok: true, ...(mainCheckoutLanded ? { mainCheckoutLanded } : {}) };
     }
     if (zeroAcquire.kind === "unproven") {
       return {
@@ -147,6 +234,11 @@ export async function verifyWorktreeInvariants(
     // FNXC:Workspace 2026-06-21-15:00: F6 — iterate sorted repo keys so the FIRST failing repo
     // returned here is deterministic across runs/rehydrate (the value is surfaced to the operator).
     const commitCounts: string[] = [];
+    // Repositories whose worktree measured zero commits relative to its recorded base. A landed card
+    // whose branch was synchronized onto the merged main checkout measures exactly zero everywhere, so
+    // the task-wide refusal below has to know WHICH repos were zero to decide whether the landing proof
+    // covers all of them.
+    const zeroCommitRepos: string[] = [];
     let totalCommitCount = 0;
     for (const repoRel of Object.keys(workspaceWorktrees).sort()) {
       const repo = workspaceWorktrees[repoRel];
@@ -245,6 +337,7 @@ export async function verifyWorktreeInvariants(
               };
             }
             commitCounts.push(`${repoRel}=${count}`);
+            if (count === 0) zeroCommitRepos.push(repoRel);
             totalCommitCount += count;
           } catch (error) {
             return {
@@ -266,9 +359,26 @@ export async function verifyWorktreeInvariants(
     invariant is task-wide, because rejecting the first empty repository blocked committed work (issue #3435).
     */
     if (!workspaceNoCommitEligibilityReason && commitCounts.length > 0 && totalCommitCount === 0) {
+      /*
+      FNXC:WorkspaceFinalization 2026-12-04-04:35 (RUFU-653):
+      A workspace card whose work was merged INTO the member main checkout and whose branch was then
+      brought onto that commit measures zero commits against its own recorded base in every repository,
+      because the base and the branch tip are the same commit. That is SANE-400's shape one stage past
+      the guard, and `no_commits` named a remedy ("make commits") that git says is already satisfied.
+      So the refusal converts to accepted-with-proof only when EVERY repository that measured zero is
+      covered by the landed proof; one uncovered zero leaves the refusal byte-identical, and an unproven
+      landing never reaches this arm at all because the guard refused earlier.
+      */
+      const uncovered = zeroCommitRepos.filter((repo) => !mainCheckoutLanded?.repos.includes(repo));
+      if (mainCheckoutLanded && uncovered.length === 0) {
+        executorLog.log(`${task.id}: workspace no_commits converted to already-landed proof (${mainCheckoutLanded.repoCount} repos, ${mainCheckoutLanded.commitCount} commits, source=${mainCheckoutLanded.checkoutSource})`);
+        return { ok: true, mainCheckoutLanded };
+      }
       return { ok: false, reason: "no_commits", observed: commitCounts.join(", "), expected: "> 0" };
     }
-    return { ok: true };
+    // FNXC:WorkspaceFinalization 2026-12-04-04:35 (RUFU-653): every workspace acceptance carries the
+    // proof when one exists, so the recorder downstream never has to re-derive it from git.
+    return { ok: true, ...(mainCheckoutLanded ? { mainCheckoutLanded } : {}) };
   }
   /*
   FNXC:ExternalExecutionCheckout 2026-08-09-23:53:

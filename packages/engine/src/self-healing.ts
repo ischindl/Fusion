@@ -2388,7 +2388,19 @@ export type LandedReviewReconcileResult =
   landed-truth census names. Without this reason the arm would have had to report `raced` or `not-landed`
   for a refusal whose cause it actually knows.
   */
-  | { outcome: "ineligible"; reason: "workspace" | "not-in-review" | "complete-lane-gate-evidence" | "paused" | "user-paused" | "executing" | "live-session" | "checkout-leased" | "auto-merge-off" | "no-branch-recorded" | "branch-present" | "branch-has-unlanded-content" | "foreign-ownership" | "workflow-approval-blocked" | "engine-paused" | "post-merge-evidence-pending" | "awaiting-finalization" | "workspace-scope-unresolved" | "workspace-obligations-empty" | "workspace-obligation-free-unproven" | "workspace-probe-unavailable" | "workspace-base-unresolvable" | "shared-branch-group" | "landing-proof-unproven"; repos?: LandedReviewWorkspaceRepoDetail[]; approvalDetail?: PreMergeGateApprovalDetail };
+  /*
+  FNXC:LandedReviewReconcile 2026-12-04-06:35 (RUFU-653):
+  `task-not-found` retires the first `not-in-review` this fence ever emitted: the arm one line under the
+  `getTask` read, for a card that resolves on NO board read at all. `not-in-review` was already wrong for a
+  card sitting in its board's review lane (RUFU-349 measured 21 such cards in `done`), and for a missing row
+  it is not merely imprecise, it asserts the card exists somewhere else. `fn task reconcile <MISSING>` printed
+  `Refusing: not-in-review` and exited 1 (measured against RUFU-653, whose own reconcile answered that way
+  after its card was deleted on another board), so the operator's only answer about a card that may still
+  hold unmerged work claimed a lane. The spelling matches the vocabulary the sibling seams already use
+  (`execution/hold-release.ts`, `merge/auto-merge-finalization.ts`); the two `not-in-review` arms BELOW stay
+  untouched — they describe a row that exists in a lane this fence does not own.
+  */
+  | { outcome: "ineligible"; reason: "task-not-found" | "workspace" | "not-in-review" | "complete-lane-gate-evidence" | "paused" | "user-paused" | "executing" | "live-session" | "checkout-leased" | "auto-merge-off" | "no-branch-recorded" | "branch-present" | "branch-has-unlanded-content" | "foreign-ownership" | "workflow-approval-blocked" | "engine-paused" | "post-merge-evidence-pending" | "awaiting-finalization" | "workspace-scope-unresolved" | "workspace-obligations-empty" | "workspace-obligation-free-unproven" | "workspace-probe-unavailable" | "workspace-base-unresolvable" | "shared-branch-group" | "landing-proof-unproven"; repos?: LandedReviewWorkspaceRepoDetail[]; approvalDetail?: PreMergeGateApprovalDetail };
 
 /*
 FNXC:LandedTruthReopen 2026-11-06-10:05 (RUFU-702):
@@ -28189,8 +28201,13 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
     taskId: string,
     options: { source: "self-healing" | "manual"; requireAutoMergeEligible?: boolean },
   ): Promise<LandedReviewReconcileResult> {
+    /*
+    FNXC:LandedReviewReconcile 2026-12-04-06:35 (RUFU-653):
+    A row that resolves nowhere is its own answer now (`task-not-found`, see the union). This arm reads no
+    git and holds nothing back, so the refusal names what the read proved instead of borrowing a lane word.
+    */
     const task = await this.store.getTask(taskId).catch(() => null);
-    if (!task) return { outcome: "ineligible", reason: "not-in-review" };
+    if (!task) return { outcome: "ineligible", reason: "task-not-found" };
     const settings = await this.store.getSettings();
     if (settings.globalPause || settings.enginePaused) return { outcome: "ineligible", reason: "engine-paused" };
     /*

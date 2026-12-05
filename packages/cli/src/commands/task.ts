@@ -2489,6 +2489,21 @@ export async function runTaskReconcile(id: string, projectName?: string, options
         await closeBoardContextAndExit(context, 1);
         return;
       }
+      /*
+      FNXC:LandedReviewReconcile 2026-12-04-06:40 (RUFU-653):
+      A card that resolves on no board read used to print `Cannot reconcile <id>: not-in-review.` — a sentence
+      about a lane, for a row that is not anywhere. Naming a lane is worse than useless here: it sends the
+      operator to look for the card on the board instead of at the one question that matters, which of the two
+      happened to it. The remedy is the reconcile-side question RUFU-283's sweep exists to answer — is this
+      card's work still unmerged — so the sentence names where that answer is recorded, and deliberately
+      names no command: the census is an operator surface, not something this loop can run, and RUFU-540's
+      rule is that an agent-facing line pointing at an action nobody in the loop can perform is a loop.
+      */
+      if (result.reason === "task-not-found") {
+        console.error(`Cannot reconcile ${id}: no task row exists for this id on this board, so there is no lane to reconcile it from. Nothing was moved or written. If this card was deleted, its branch and any unmerged commits on it are reported by the landed-truth census (board: Diagnostics → landed-truth reconciliation); check there before concluding the work was delivered.`);
+        await closeBoardContextAndExit(context, 1);
+        return;
+      }
       console.error(`Cannot reconcile ${id}: ${result.reason}${repoClause}${live ? "; something is still working on this task" : ""}.`);
     }
     await closeBoardContextAndExit(context, 1);

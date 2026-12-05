@@ -724,4 +724,82 @@ describe("reconcileLandedReviewTask obligation-free and proven-absent arms (RUFU
     // Fully acquired: the ancestry sentence, byte-identically to RUFU-357's Case A.
     expect(store.row.mergeDetails?.noOpReason).toBe(COMMIT_FREE_DELIVERY_REASON);
   });
+
+  /*
+  FNXC:WorkspaceMainCheckoutLanded 2026-12-04-06:20 (RUFU-653):
+  RUFU-357's discharge arm is already shipped, so this case RE-PINS it on SANE-400's own shape rather than
+  re-authoring it: every member measures `zero-ahead` (branch tip contained in its own integration branch,
+  `measureAhead === 0`) and NO member carries a recorded landing sha — SANE-400's delivery was a local
+  merge commit that the repository never pushed, which is why none of the three pre-existing proofs reached
+  it. What is new here is the thing this card adds: the completion guard now records a
+  `sourceMetadata.mainCheckoutLanded` episode, and an episode is a statement that the GUARD measured
+  containment, never a landing. Left unguarded, the cheapest way to make this card discharge would have been
+  to read that episode as a landing sha and skip the probe — which is exactly how a measurement becomes a
+  delivery record that outlives the measurement. So the case pins both halves: the card discharges on git
+  evidence the fence itself took (basis `zero-ahead`, no `landed` basis, no `workspaceLandedShas`), and the
+  episode survives the discharge unchanged because nothing in this lane reads or rewrites it.
+  */
+  it("Case A2 discharges SANE-400's zero-ahead shape on git evidence alone, never on the guard's landed episode", async () => {
+    createWorkspaceRoot();
+    scriptRepo("saneca", { tip: "a11d1111a11d1111", ancestor: true, ahead: 0, membership: "workspace-root-repository" });
+    scriptRepo("lager-manager", { tip: "b22c2222b22c2222", ancestor: true, ahead: 0, membership: "own-repository" });
+    scriptRepo("lager-2026", { tip: "c33c3333c33c3333", ancestor: true, ahead: 0, membership: "own-repository" });
+    const episode = {
+      repos: ["lager-2026"], repoCount: 1, commitCount: 1, checkoutSource: "git-registration",
+      firstAt: new Date(Date.now() - 60_000).toISOString(), lastAt: new Date().toISOString(), count: 1,
+    };
+    const store = storeFor(parkedWorkspaceCard({
+      sourceMetadata: { mainCheckoutLanded: episode },
+    } as Partial<Task>));
+
+    const result = await reconcile(makeManager(store));
+
+    expect(result).toMatchObject({ outcome: "workspace-discharged", repoCount: 3, dischargedCount: 3 });
+    // Every repository discharged on the probe's own containment + canonical zero count.
+    expect(store.row.mergeDetails?.workspaceCommitFreeBasis).toEqual({
+      saneca: "zero-ahead", "lager-manager": "zero-ahead", "lager-2026": "zero-ahead",
+    });
+    // The episode is not a landing: no `landed` basis and no landing sha appears anywhere in the record.
+    expect(store.row.mergeDetails?.workspaceLandedShas).toBeUndefined();
+    const rows = store.auditRows.filter((row) => row.mutationType === "task:reconcile-workspace-landed-review");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.metadata).toMatchObject({
+      basisSource: "probed",
+      repoBasis: { saneca: "zero-ahead", "lager-manager": "zero-ahead", "lager-2026": "zero-ahead" },
+    });
+    // And the guard's episode is left byte-identical: this lane neither consumes nor restates it.
+    expect((store.row.sourceMetadata as Record<string, unknown>)?.mainCheckoutLanded).toEqual(episode);
+  });
+
+  /*
+  FNXC:WorkspaceMainCheckoutLanded 2026-12-04-07:15 (RUFU-653):
+  The other half of RUFU-653's non-collapse rule, measured at the fence instead of at the guard. One member
+  is fully contained in its integration branch while another still carries commits the integration branch
+  never received, so the card is NOT discharged and the mixed card must never be rescued by calling the
+  ahead repository `absent`: `absent` is a different fact (a declared-but-unacquired member proven gone,
+  and it needs zeroCommitAuthorized), and mis-filing work that exists as work that does not is the shape
+  that finalizes a card whose content never landed. The unique-commit count is required here because it is
+  the difference between "git counted this work" and "git could not read it".
+  */
+  it("Case A3 refuses a mixed card on the ahead member and never files its work as absent", async () => {
+    createWorkspaceRoot();
+    scriptRepo("saneca", { tip: "a11d1111a11d1111", ancestor: true, ahead: 0, membership: "workspace-root-repository" });
+    scriptRepo("lager-manager", { tip: "b22c2222b22c2222", ancestor: true, ahead: 0, membership: "own-repository" });
+    // lager-2026 landed nowhere: its branch still carries two commits the integration branch lacks.
+    scriptRepo("lager-2026", { tip: "f66f6666f66f6666", ancestor: false, ahead: 2, membership: "own-repository" });
+    const store = storeFor(parkedWorkspaceCard({
+      sourceMetadata: { mainCheckoutLanded: { repos: ["lager-2026"], repoCount: 1, commitCount: 1, checkoutSource: "git-registration", firstAt: new Date().toISOString(), lastAt: new Date().toISOString(), count: 1 } },
+    } as Partial<Task>));
+
+    const result = await reconcile(makeManager(store));
+
+    expect(result).toMatchObject({ outcome: "ineligible", reason: "workspace" });
+    const repos = (result as Extract<typeof result, { repos?: unknown }>).repos as Array<{ repo: string; basis: string; uniqueCommitCount: number | null }>;
+    expect(repos.find((row) => row.repo === "lager-2026")).toEqual({ repo: "lager-2026", basis: "ahead", uniqueCommitCount: 2 });
+    // Nothing on this card is filed as an absence, and the guard's episode grants no discharge.
+    expect(repos.some((row) => row.basis === "absent")).toBe(false);
+    expect(store.row.mergeDetails?.workspaceLandedShas).toBeUndefined();
+    expect(store.updateTaskAtomic).not.toHaveBeenCalled();
+    expect(store.auditRows.filter((row) => row.mutationType === "task:reconcile-workspace-landed-review")).toEqual([]);
+  });
 });

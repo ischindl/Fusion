@@ -163,4 +163,46 @@ describe("FN-4851 reliability interactions: task-done refusals x invariant", () 
     expect(store.updateTask).toHaveBeenCalledWith("FN-4851", expect.objectContaining({ status: "failed" }));
     expect(store.moveTask).not.toHaveBeenCalledWith("FN-4851", "in-review");
   });
+
+  /*
+  FNXC:WorkspaceFinalization 2026-12-04-05:55 (RUFU-653):
+  The already-landed proof is an OBSERVATION, not a verdict, and this is the interaction that proves it.
+  SANE-400's fix must not become a new way to complete a card that has unfinished steps: the episode is
+  recorded for what git measured, and every structural refusal class still runs and still owns the
+  status/error write. The other half of the pin is that the episode is written exactly once per accepted
+  invariant check, so a retry storm cannot accumulate landed "proofs" on one card.
+  */
+  it("records an already-landed acceptance without suppressing a structural refusal", async () => {
+    const proof = {
+      repos: ["lager-2026"], repoCount: 1, commitCount: 1, checkoutSource: "git-registration",
+      members: [{
+        repo: "lager-2026", commits: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        branchTip: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", mainHead: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        checkoutSource: "git-registration", checkoutPath: "/ws/lager-2026",
+      }],
+    };
+    const invariantSpy = vi.spyOn(TaskExecutor.prototype as any, "verifyWorktreeInvariants")
+      .mockResolvedValue({ ok: true, mainCheckoutLanded: proof });
+    const { doneTool, store, getTask } = await setup({ steps: [{ name: "S1", status: "in-progress" }, { name: "S2", status: "pending" }] });
+    getTask().taskDoneRetryCount = 0;
+    store._setRow("FN-4851", { steps: [{ name: "S1", status: "in-progress" }, { name: "S2", status: "pending" }] });
+
+    const result = await doneTool.execute("done", { summary: "The main checkout already holds the delivery." });
+
+    // The refusal class is unchanged by the proof: landing is not step completion.
+    expect(result.details.refusalClass).toBe("bulk-step-completion-without-review");
+    const landedWrites = store.updateTask.mock.calls
+      .filter(([, patch]) => (patch as Record<string, unknown>).sourceMetadataPatch);
+    expect(landedWrites).toHaveLength(1);
+    expect((landedWrites[0]![1] as Record<string, unknown>).sourceMetadataPatch).toEqual({
+      mainCheckoutLanded: expect.objectContaining({ repos: ["lager-2026"], commitCount: 1, checkoutSource: "git-registration" }),
+    });
+    // The refusal arm still owns the lifecycle write; the episode never carries one.
+    for (const [, patch] of landedWrites) {
+      expect((patch as Record<string, unknown>).status).toBeUndefined();
+      expect((patch as Record<string, unknown>).column).toBeUndefined();
+    }
+    expect(store.updateTask).toHaveBeenCalledWith("FN-4851", expect.objectContaining({ status: "queued" }));
+    invariantSpy.mockRestore();
+  });
 });

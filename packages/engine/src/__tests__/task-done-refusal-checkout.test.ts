@@ -73,3 +73,132 @@ describe("completion refusal preserves recoverable checkout", () => {
     expect(task.error).toContain("bulk-step-completion-without-review");
   });
 });
+
+/*
+FNXC:WorkspaceFinalization 2026-12-04-05:40 (RUFU-653):
+SANE-400's other half lives here. The guard proving containment is worth nothing if the completion tool
+still parks the card, and the acceptance is worth nothing if a human cannot see afterward WHY a commit in
+the shared main checkout was let through. So this pins three things at the one surface that writes them:
+- an already-landed proof ACCEPTS: no `status:"failed"`, no `error`, and the episode + History line are
+  the only new writes (`blocked.reason` stays the refusal arm's producer surface, RUFU-450's rule);
+- the proof never smuggles landing provenance: no `landedSha`, no `mergeDetails`, no `workspaceLandedShas`
+  leaves this tool, because the merge lane owns those and the reconcile fence reads them as delivery;
+- the refusal that was the bug is not weakened: a `main_checkout_edit` answer still writes exactly the
+  old status/error pair and no episode of any kind.
+*/
+describe("already-landed main checkout is accepted and recorded", () => {
+  const proof = {
+    repos: ["lager-2026"],
+    repoCount: 1,
+    commitCount: 2,
+    checkoutSource: "git-registration" as const,
+    members: [{
+      repo: "lager-2026",
+      commits: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+      branchTip: "cccccccccccccccccccccccccccccccccccccccc",
+      mainHead: "cccccccccccccccccccccccccccccccccccccccc",
+      checkoutSource: "git-registration" as const,
+      checkoutPath: "/ws/lager-2026",
+    }],
+  };
+
+  function acceptedDeps(task: Task) {
+    const store = {
+      getTask: vi.fn(async () => task),
+      updateTask: vi.fn(async (_id: string, patch: Partial<Task>) => Object.assign(task, patch)),
+      logEntry: vi.fn(async () => undefined),
+      logEntryOnce: vi.fn(async () => true),
+      moveTask: vi.fn(async () => undefined),
+      getSettings: vi.fn(async () => ({})),
+      getProject: vi.fn(async () => ({})),
+      getTaskWorkflowSelection: vi.fn(async () => undefined),
+      getWorkflowSettingValues: vi.fn(async () => new Map()),
+    } as unknown as TaskStore;
+    const deps = {
+      store, getRunContextFor: () => undefined, persistTokenUsage: vi.fn(),
+      markGraphExecuteSelfRequeued: vi.fn(), deleteActiveSession: vi.fn(), clearTokenUsageBaseline: vi.fn(),
+      workflowLifecycleMovesInFlight: new Set<string>(), getTaskCompletionBlocker: async () => undefined,
+      evaluateTaskVerdictProviders: async () => ({ ok: true as const }),
+      evaluateTaskDoneScopeLeak: async () => ({ blocked: false as const }),
+      scheduleCompletedTaskWatchdog: vi.fn(), finalizeAcceptedNoOpCompletion: vi.fn(),
+    };
+    return { store, deps };
+  }
+
+  function landedTask() {
+    return {
+      id: "SANE-400", column: "in-progress", taskDoneRetryCount: 0,
+      worktree: "/ws/.fusion/worktrees/sane-400/lager-2026", branch: "fusion/sane-400",
+      workspaceWorktrees: { "lager-2026": { worktreePath: "/ws/.fusion/worktrees/sane-400/lager-2026", branch: "fusion/sane-400", baseCommitSha: "dddddddddddddddddddddddddddddddddddddddd" } },
+      steps: [{ name: "Implementation", status: "done" as const }],
+    } as Task;
+  }
+
+  it("accepts a landed-only guard, records one episode and one History line, and writes no provenance", async () => {
+    const task = landedTask();
+    const { store, deps } = acceptedDeps(task);
+    (deps as { verifyWorktreeInvariants?: unknown }).verifyWorktreeInvariants = async () => ({ ok: true as const, mainCheckoutLanded: proof });
+    const onDone = vi.fn();
+    const tool = createTaskDoneTool(deps as never, task.id, task.worktree!, "", new Map(), onDone);
+
+    const result = await tool.execute("done", { summary: "Work is already on the branch and in main." });
+
+    expect(result.details?.error).toBeUndefined();
+    expect(task.status).not.toBe("failed");
+    expect(task.error).toBeFalsy();
+
+    const writes = store.updateTask.mock.calls.map(([, patch]) => patch as Record<string, unknown>);
+    const episodes = writes.filter((patch) => (patch.sourceMetadataPatch as Record<string, unknown> | undefined)?.mainCheckoutLanded);
+    expect(episodes).toHaveLength(1);
+    expect(episodes[0]!.sourceMetadataPatch).toEqual({
+      mainCheckoutLanded: expect.objectContaining({
+        repos: ["lager-2026"], repoCount: 1, commitCount: 2, checkoutSource: "git-registration",
+        // An episode with no author cannot be attributed later; this token is how a reader tells the guard's
+        // containment measurement apart from a landing the merge lane recorded.
+        source: "main_checkout_landed",
+      }),
+    });
+    // An episode that reaches for the merge lane's fields would read as a delivery the merge lane never made.
+    for (const patch of writes) {
+      expect(patch.landedSha).toBeUndefined();
+      expect(patch.mergeDetails).toBeUndefined();
+      expect(patch.column).toBeUndefined();
+      expect(patch.paused).not.toBe(true);
+    }
+    // Whole-object sourceMetadata writes would clobber other lanes' episodes: only the key-level patch shape.
+    expect(writes.some((patch) => "sourceMetadata" in patch)).toBe(false);
+
+    // The History seam prefers the deduped once-capable writer, so the narration is counted across both.
+    const narrated = [
+      ...store.logEntry.mock.calls.map(([message]) => String(message)),
+      ...(store as unknown as { logEntryOnce: { mock: { calls: unknown[][] } } }).logEntryOnce.mock.calls
+        .map(([, options]) => String((options as { action?: string })?.action ?? "")),
+    ].filter((message) => message.includes("already held this delivery"));
+    expect(narrated).toHaveLength(1);
+    expect(narrated[0]).toContain("lager-2026");
+    expect(narrated[0]).toContain("git's registered main checkout");
+  });
+
+  it("still writes the byte-identical refusal for a bypass, with no landed episode beside it", async () => {
+    const task = landedTask();
+    const { store, deps } = acceptedDeps(task);
+    (deps as { verifyWorktreeInvariants?: unknown }).verifyWorktreeInvariants = async () => ({
+      ok: false as const,
+      reason: "main_checkout_edit" as const,
+      observed: "task-attributed-commit: aaaaaaaaaaaa",
+      expected: "no task-attributed commit in the lager-2026 main checkout",
+      repo: "lager-2026",
+    });
+    const onDone = vi.fn();
+    const tool = createTaskDoneTool(deps as never, task.id, task.worktree!, "", new Map(), onDone);
+
+    const result = await tool.execute("done", { summary: "Done." });
+
+    expect(String(result.content[0].text)).toContain("main_checkout_edit");
+    expect(task.status).toBe("failed");
+    expect(task.error).toContain("main_checkout_edit");
+    const writes = store.updateTask.mock.calls.map(([, patch]) => patch as Record<string, unknown>);
+    expect(writes.some((patch) => (patch.sourceMetadataPatch as Record<string, unknown> | undefined)?.mainCheckoutLanded)).toBe(false);
+    expect(onDone).not.toHaveBeenCalled();
+  });
+});

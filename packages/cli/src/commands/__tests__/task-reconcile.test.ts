@@ -197,6 +197,27 @@ describe("runTaskReconcile", () => {
     expect(close).toHaveBeenCalled();
   });
 
+  /*
+  FNXC:LandedReviewReconcile 2026-12-04-06:55 (RUFU-653):
+  `fn task reconcile <id>` on an id no board read resolves used to fall to the generic ineligible tail and
+  print the word `not-in-review` — a sentence about a lane, for a row that exists nowhere, and often the
+  operator's only answer about a possibly-deleted card. The named arm says which of the two happened (no row)
+  and where the surviving question is answered; the guard rails below keep it from becoming a second success
+  arm: exit 1, nothing on stdout, and the lane token gone from this class.
+  */
+  it("names a missing card as missing instead of claiming it sits in a lane", async () => {
+    reconcile.mockResolvedValue({ outcome: "ineligible", reason: "task-not-found" });
+
+    await expect(runTaskReconcile("RUFU-653", "project")).rejects.toThrow("exit:1");
+
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("no task row exists for this id"));
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("Nothing was moved or written"));
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("RUFU-653"));
+    expect(error).not.toHaveBeenCalledWith(expect.stringContaining("not-in-review"));
+    expect(log).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalled();
+  });
+
   it.each([
     [{ outcome: "not-landed", baseBranch: "main" }, "never fabricates an approval"],
     [{ outcome: "raced", reason: "task-state-changed" }, "changed while reconciling"],

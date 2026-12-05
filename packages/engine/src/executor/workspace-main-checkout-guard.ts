@@ -27,18 +27,39 @@
  * subject named a *different* card and whose prose merely cross-referenced this one, and the
  * published-to-remote delivery proof is what lets an already-shipped commit out of the refusal.
  * See `commitMessageAttributesTask` and the decision site in the commit loop below.
+ *
+ * FNXC:WorkspaceFinalization 2026-12-04-04:20 (RUFU-653):
+ * A structurally attributed main-checkout commit now has FOUR ways out of the refusal, tried cheapest
+ * first: a recorded landing (`landedSha` / `workspaceLandedShas` / `mergeDetails.commitSha`), ancestry of
+ * the recorded acquisition baseline, containment in a remote-tracking ref, and - new here - containment in
+ * BOTH the acquired `fusion/<id>` tip and this checkout's HEAD. The fourth is what SANE-400 needed: a
+ * local merge commit in a repository that was never pushed anywhere, where the refusal's remedy was
+ * already satisfied and partly operator-only.
+ *
+ * Two rules hold the narrowing shut, and both are asserted in
+ * `__tests__/workspace-main-checkout-landed.test.ts`:
+ * - a commit on `main` that is NOT on the task branch is a real bypass and still produces the
+ *   byte-identical `main_checkout_edit` violation (that guard's whole purpose, AGENTS.md § FN-9058);
+ * - any probe that cannot answer is `unproven` and still refuses. Landed is a measurement, never a
+ *   default.
+ * The main checkout whose HEAD is measured is RESOLVED through
+ * `worktree/workspace-main-checkout-resolution.ts` rather than joined, so proving a landing does not
+ * depend on where the checkout physically lives.
  */
 import { exec } from "node:child_process";
 import { existsSync, promises as fs } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { Settings, Task } from "@fusion/core";
+import { createLogger } from "../logger.js";
 import { normalizeRepoRelPath, resolveRepoDeclaredScope } from "../worktree/workspace-paths.js";
 import { resolveWorktreesDir } from "../worktree/worktree-paths.js";
+import { resolveWorkspaceMainCheckout, type MainCheckoutResolutionSource } from "../worktree/workspace-main-checkout-resolution.js";
 import { isAlwaysAllowedScopeLeakPath, workflowPathMatchesDeclaredScope } from "./workflow-feedback-paths.js";
 
 const execAsync = promisify(exec);
 const probeOptions = { encoding: "utf-8" as const, timeout: 10_000, maxBuffer: 1024 * 1024 };
+const guardLog = createLogger("workspace-main-checkout-guard");
 export type MainCheckoutEvidence = "task-era-change" | "declared-scope-change" | "task-attributed-commit" | "post-anchor-commit";
 /**
  * `uncommitted-only`: task-era or in-scope status entries with no commit behind them (2026-08-27).
@@ -46,10 +67,40 @@ export type MainCheckoutEvidence = "task-era-change" | "declared-scope-change" |
  * a remote-tracking ref — refusing cannot recover it, so it warns (2026-11-18).
  */
 export type MainCheckoutWarningReason = "pre-existing-dirt" | "anchor-unresolved" | "commit-scan-unavailable" | "uncommitted-only" | "published-to-remote";
-export type MainCheckoutFinding = { repo: string; files: string[]; commits: string[]; evidence: MainCheckoutEvidence };
+export type MainCheckoutFinding = {
+  repo: string;
+  files: string[];
+  commits: string[];
+  evidence: MainCheckoutEvidence;
+  /*
+  FNXC:WorkspaceFinalization 2026-12-04-04:20 (RUFU-653):
+  The three fields below are populated ONLY on a `landed` finding, and they are what make that finding
+  self-attesting: the two tips the containment was proven against and how the checkout was located. They
+  ride the card's History line ("contained in fusion/<id> at abc1234 and main at def5678"), never an
+  audit row - `worktree:workspace-main-checkout-edit` metadata carries counts and fixed enums only.
+  */
+  /** Acquired-branch tip the commit was proven an ancestor of (`git merge-base --is-ancestor`). */
+  branchTip?: string;
+  /** Member main-checkout HEAD the commit was proven an ancestor of. */
+  mainHead?: string;
+  /** How this member's main checkout was located: the configured join, or git's own registration. */
+  checkoutSource?: MainCheckoutResolutionSource;
+  /** Absolute path that was measured, so the History line can say where the checkout was found. */
+  checkoutPath?: string;
+};
 /** `evidence` is retained on downgraded findings so telemetry keeps the classification it had. */
 export type MainCheckoutWarning = { repo: string; files: string[]; commits: string[]; reason: MainCheckoutWarningReason; evidence?: MainCheckoutEvidence };
-export type MainCheckoutGuardResult = { violations: MainCheckoutFinding[]; warnings: MainCheckoutWarning[]; skipped: string[] };
+/**
+ * `landed` is the fourth delivery proof and is ADDITIVE: `violations`, `warnings` and `skipped` are
+ * byte-identical in meaning, and a commit appears in `landed` only when it would otherwise have been
+ * pushed into `violations` (FNXC above, RUFU-653).
+ */
+export type MainCheckoutGuardResult = {
+  violations: MainCheckoutFinding[];
+  warnings: MainCheckoutWarning[];
+  skipped: string[];
+  landed: MainCheckoutFinding[];
+};
 
 /** Earliest durable attempt timestamp, with a small filesystem clock tolerance. */
 export function workspaceExecutionAnchor(task: Task): number | null {
@@ -184,6 +235,104 @@ export async function commitPublishedToRemote(sha: string, cwd: string): Promise
   }
 }
 
+/** Tri-state answer of "is `sha` an ancestor of `ref`", with the third state kept separate on purpose. */
+export type ContainmentAnswer = "ancestor" | "no" | "unproven";
+
+/**
+ * Ref names are passed to git as arguments, so only a conservative branch/ref shape is ever sent.
+ * Anything with a leading dash, whitespace, a control character, a `..` or a git-forbidden character is
+ * refused as `unproven` rather than interpolated.
+ *
+ * FNXC:WorkspaceFinalization 2026-12-05-02:45 (RUFU-653 review F5):
+ * Git's own refname rules are conservative about REFS, not about the SHELL, and both callers of this
+ * helper (`commitContainedInRef`, `gitRevParse`) interpolate `${ref}` into a single-quoted argument
+ * string handed to `promisify(exec)`. A ref that git happily accepts - git permits an apostrophe, a
+ * comma and `#` in a ref name - would therefore close the quote and the rest of the name would be
+ * parsed by the shell. So the shell's quoting/control metacharacters are refused here too, on top of
+ * git's set, and the refusal lands in the same `unproven` channel as any other unreadable ref: a
+ * board-generated `fusion/<id>` branch name never trips either set, so this costs nothing in practice
+ * and removes the one shape where a stored value could reach the shell as syntax. The stricter
+ * alternative (execFile with an argv array) was not taken because this module's other probes all share
+ * the single `execAsync`+`probeOptions` idiom and a mixed invocation style is its own drift risk.
+ */
+function isProbeableRef(ref: string): boolean {
+  return ref.length > 0
+    && ref.length <= 255
+    && !ref.startsWith("-")
+    && !/[\s~^:?*[\\\x00-\x1f\x7f]/.test(ref)
+    // Shell metacharacters: single-quote escape plus command/background/pipe/subshell/redirection
+    // forms. Whitespace needs no entry here - the git-rule line above already refuses it via `\s`.
+    && !/['"`;$&|()<>#]/.test(ref)
+    && !ref.includes("..")
+    && !ref.includes("//")
+    && !ref.endsWith("/")
+    && !ref.endsWith(".lock");
+}
+
+/**
+ * Fourth delivery proof (RUFU-653): the commit is an ancestor of a ref measured IN THIS CHECKOUT.
+ *
+ * FNXC:WorkspaceFinalization 2026-12-04-04:20 (RUFU-653):
+ * `commitPublishedToRemote` deliberately cannot answer this: it scans `refs/remotes/` ONLY, because for
+ * a scan rooted at the main checkout's own HEAD local ancestry is trivially true. That is right for a
+ * published-work proof and fatal for a local landing, which is the case SANE-400 was - a repository
+ * with no remote at all whose member main checkout held an attributed merge commit already contained in
+ * the acquired branch. So this probe is the local complement, and it is tri-state because the two
+ * negatives are not the same fact: exit 1 is git answering "no" (a real bypass, which must still
+ * refuse), while exit 128 / a timeout / a spawn failure is git unable to be asked, which is `unproven`
+ * and must still refuse. Keying the distinction on `signal` would fail OPEN on every negative answer
+ * (RUFU-484 measured exactly that one lane over), so the numeric exit `code` decides.
+ *
+ * Exported so the error contract is testable directly against a fixture git cannot answer for.
+ */
+export async function commitContainedInRef(cwd: string, sha: string, ref: string): Promise<ContainmentAnswer> {
+  if (!/^[0-9a-f]{7,64}$/i.test(sha) || !isProbeableRef(ref)) return "unproven";
+  try {
+    await execAsync(`git merge-base --is-ancestor '${sha}' '${ref}'`, { ...probeOptions, cwd });
+    return "ancestor";
+  } catch (err: unknown) {
+    const code = (err as { code?: unknown } | null)?.code;
+    return code === 1 ? "no" : "unproven";
+  }
+}
+
+/**
+ * Already-landed verdict: a commit is landed for this card only when it is contained in BOTH the
+ * acquired task branch tip AND the member main checkout's HEAD. Either answer short-circuits; an
+ * `unproven` on either side is `unproven`, never landed.
+ *
+ * Both probes are run even though the second is implied by the scan window (`git log … HEAD`): the
+ * finding must attest containment measured at decision time, not "the commit appeared in a log", and a
+ * branch that has since moved off the merge commit must be caught here rather than by the scan.
+ */
+export async function proveMainCheckoutLanded(
+  cwd: string,
+  sha: string,
+  branchRef: string | null,
+): Promise<{ answer: "landed" | "no" | "unproven"; branchTip?: string; mainHead?: string }> {
+  if (!branchRef) return { answer: "unproven" };
+  const mainHead = await gitRevParse(cwd, "HEAD");
+  const branchTip = await gitRevParse(cwd, branchRef);
+  if (!mainHead || !branchTip) return { answer: "unproven" };
+  const inBranch = await commitContainedInRef(cwd, sha, branchRef);
+  if (inBranch !== "ancestor") return { answer: inBranch };
+  const inMain = await commitContainedInRef(cwd, sha, "HEAD");
+  if (inMain !== "ancestor") return { answer: inMain };
+  return { answer: "landed", branchTip, mainHead };
+}
+
+/** Resolve one rev to a commit sha, or null when it cannot be resolved in this checkout. */
+async function gitRevParse(cwd: string, ref: string): Promise<string | null> {
+  if (!isProbeableRef(ref)) return null;
+  try {
+    const { stdout } = await execAsync(`git rev-parse --verify '${ref}^{commit}'`, { ...probeOptions, cwd });
+    const sha = stdout.trim();
+    return /^[0-9a-f]{40,64}$/i.test(sha) ? sha : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Read-only evidence collector for task-era writes in configured workspace main checkouts.
  * It intentionally scans status with untracked files and a bounded HEAD window rather than a
@@ -198,12 +347,40 @@ export async function detectWorkspaceMainCheckoutWork(
   const violations: MainCheckoutFinding[] = [];
   const warnings: MainCheckoutWarning[] = [];
   const skipped: string[] = [];
+  const landed: MainCheckoutFinding[] = [];
   const anchor = workspaceExecutionAnchor(task);
   const workspaceWorktrees = task.workspaceWorktrees ?? {};
   const repoKeys = [...new Set([...repos, ...Object.keys(workspaceWorktrees)])].map(normalizeRepoRelPath).filter(Boolean).sort();
   const recordedPaths = Object.values(workspaceWorktrees).map((entry) => path.resolve(entry.worktreePath));
   for (const repo of repoKeys) {
-    const checkout = path.resolve(deps.rootDir, repo);
+    const configured = path.resolve(deps.rootDir, repo);
+    // A configured path that IS one of the card's own acquired worktrees is never inspected as a main
+    // checkout, whether or not registration agrees. RUFU-390's root-member reuse repoints a member at
+    // the registered worktree already holding `fusion/<id>`, so this equality is the card's own lane.
+    if (recordedPaths.some((candidate) => candidate === configured)) { skipped.push(repo); continue; }
+    /*
+    FNXC:WorkspaceFinalization 2026-12-04-04:20 (RUFU-653):
+    The checkout is RESOLVED, never assumed from `<rootDir>/<repo>`, because proving a landing must not
+    depend on where a main checkout physically lives: RUFU-390 legitimately repoints a member at a
+    registered worktree, and AGENTS.md (RUFU-425) records a folder under `task.workspaceWorktrees` that
+    owns no repository at all. The join is still what is measured when the member is its own repository;
+    only a member that resolves to an enclosing repository consults git's registration. A resolution
+    that cannot prove anything falls back to the join WITH a warning - never to "this member has no main
+    checkout", which would skip the inspection and hide a real bypass.
+    */
+    const resolution = await resolveWorkspaceMainCheckout({
+      rootDir: deps.rootDir,
+      repo,
+      entry: workspaceWorktrees[repo] ? { worktreePath: workspaceWorktrees[repo]!.worktreePath } : null,
+      settings: deps.settings,
+      excludedPaths: recordedPaths,
+    });
+    const checkout = resolution.checkout;
+    if (resolution.inventoryUnreadable) {
+      // Recorded as a warning rather than a refusal: an unreadable registration changes what can be
+      // PROVEN about a landing, never what is safe to refuse, so the guard keeps its old verdicts.
+      guardLog.warn(`[${task.id}] workspace member "${repo}": registered main checkout could not be read; measuring the configured join ${checkout} unproven`);
+    }
     if (!existsSync(checkout) || recordedPaths.some((candidate) => candidate === checkout)) { skipped.push(repo); continue; }
     try {
       const { stdout: insideWorkTree } = await execAsync("git rev-parse --is-inside-work-tree", { ...probeOptions, cwd: checkout });
@@ -297,9 +474,44 @@ export async function detectWorkspaceMainCheckoutWork(
           warnings.push({ repo, files: [], commits: [commit.sha], reason: "published-to-remote", evidence: "task-attributed-commit" });
           continue;
         }
+        /*
+        FNXC:WorkspaceFinalization 2026-12-04-04:20 (RUFU-653):
+        Fourth delivery proof, reached at the LAST position a refusal could occupy: an attributed,
+        post-anchor, otherwise-undelivered commit that git proves is an ancestor of BOTH the acquired
+        `fusion/<id>` tip and this checkout's HEAD is already landed, and the refusal offered below
+        demands a remedy that is already satisfied ("move it onto the acquired branch") plus one the
+        agent cannot perform ("restore the main checkout"). AGENTS.md forbids a refusal whose only
+        remedy is an operator action addressed to the agent, which is why `uncommitted-only` refusals
+        were removed; this arm removes the remaining instance of that shape.
+
+        It sits STRICTLY between the published-to-remote warning and the violation for two reasons.
+        The cheaper remote proof wins when both are true, so a pushed commit keeps producing exactly one
+        `published-to-remote` warning and never a second finding from here; and a commit that is NOT
+        contained in the branch - a genuine bypass that never reached the reviewable branch - falls
+        straight through to the byte-identical violation. An `unproven` containment (branch ref gone,
+        git unconsultable) also falls through: absence of proof is never proof of landing.
+        */
+        const landing = await proveMainCheckoutLanded(
+          checkout,
+          commit.sha,
+          workspaceWorktrees[repo]?.branch ?? task.branch ?? null,
+        );
+        if (landing.answer === "landed") {
+          landed.push({
+            repo,
+            files: [],
+            commits: [commit.sha],
+            evidence: "task-attributed-commit",
+            branchTip: landing.branchTip,
+            mainHead: landing.mainHead,
+            checkoutSource: resolution.source,
+            checkoutPath: checkout,
+          });
+          continue;
+        }
         violations.push({ repo, files: [], commits: [commit.sha], evidence: "task-attributed-commit" });
       }
     } catch { warnings.push({ repo, files: [], commits: [], reason: "commit-scan-unavailable" }); }
   }
-  return { violations, warnings, skipped };
+  return { violations, warnings, skipped, landed };
 }
