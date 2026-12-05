@@ -53,6 +53,15 @@ describe("FN-4815 triage duplicate-search regression", () => {
     expect(TRIAGE_POLICY_PROMPT).toContain("Duplicate check");
     expect(TRIAGE_POLICY_PROMPT).toContain("fn_task_search");
     expect(TRIAGE_POLICY_PROMPT).toContain("includeDone: false");
+    /*
+     * FNXC:TriageDuplicateSearch 2026-12-05-16:14 (RUFU-1364):
+     * This token ban is not stylistic. `fn_task_search`'s schema declares `includeDone` only
+     * (packages/engine/src/agent-tools.ts:211) and the tool hardcodes `includeArchived: false` at its own
+     * store call (:2428), so a prompt that TOLD the agent to pass `includeArchived` asked it to set a
+     * property the schema refuses, with a value code had already fixed. RUFU-564's archiving re-adoption
+     * added that clause without reading this contract. Keep the ban: archived exclusion is enforced in
+     * code, and the prompt must not imply the agent can widen duplicate search to archived work.
+     */
     expect(TRIAGE_POLICY_PROMPT).not.toContain("includeArchived");
     expect(/Duplicate check[\s\S]{0,700}(done|completed)/i.test(TRIAGE_POLICY_PROMPT)).toBe(true);
   });

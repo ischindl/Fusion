@@ -8311,6 +8311,8 @@ describe("FN-4774 regression: triage duplicate detection over done/archived task
     // Standard prompt mentions fn_task_search in duplicate-check guidance
     expect(TRIAGE_POLICY_PROMPT).toContain("fn_task_search");
     expect(TRIAGE_POLICY_PROMPT).toContain("includeDone: false");
+    // Rationale for the ban (schema exposes includeDone only; the tool hardcodes archived exclusion):
+    // triage-duplicate-search-regression.test.ts, FNXC:TriageDuplicateSearch 2026-12-05-16:14 (RUFU-1364).
     expect(TRIAGE_POLICY_PROMPT).not.toContain("includeArchived");
     expect(/Duplicate check[\s\S]{0,600}fn_task_search[\s\S]{0,400}(done|completed)/i.test(TRIAGE_POLICY_PROMPT)).toBe(true);
   });
