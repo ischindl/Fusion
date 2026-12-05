@@ -504,6 +504,16 @@ export const RETENTION_INVENTORY = [
     ]
   },
   {
+    "file": "packages/dashboard/src/merge/mergeProgress.ts",
+    "name": "NON_TERMINATING_PHASES",
+    "kind": "Set",
+    "classification": "fixed-key-set",
+    "sources": [],
+    "ceilingConstant": null,
+    "justification": "two members of the closed `MergeProgressPhaseId` vocabulary, written as literals and never grown at runtime",
+    "expiryEvidence": []
+  },
+  {
     "file": "packages/dashboard/src/metrics/route-cost.ts",
     "name": "routes",
     "kind": "Map",

@@ -37,6 +37,9 @@ import { getFreshBatchData } from "../hooks/useBatchBadgeFetch";
 import { useTaskDiffStats } from "../hooks/useTaskDiffStats";
 import { useAgentsMapCache } from "../hooks/useAgentsMapCache";
 import { useLiveTimeTicker } from "../hooks/useLiveTimeTicker";
+import { useMergePhaseBadge } from "../hooks/useMergeProgressFanout";
+import { PHASE_LABEL_KEYS } from "./MergeProgressPanel";
+import { formatDurationMs } from "../utils/taskTiming";
 import {
   isArchivedColumnRole,
   isCompleteColumnRole,
@@ -2545,6 +2548,29 @@ function TaskCardComponent({
   const timeIndicatorNowMs = useLiveTimeTicker(wantsLiveTimeIndicator);
 
   /*
+  FNXC:MergeProgressRead 2026-12-05-12:07 (RUFU-1341):
+  The lane indicator reads the shared store; it never fetches. `TaskCard` renders from six hosts —
+  `Column` (every board lane), `dashboard/MainContent`, `DockTaskList`, `TaskSearchResultsPopover`,
+  `WorktreeGroup` and `useRightDockController` — so a prop-threaded badge would let any one of those
+  surfaces silently omit it; the store is the only shape where "every card face" is one rule.
+  The open-phase age rides the same visibility-gated singleton ticker the runtime chip uses, so adding
+  this indicator cannot introduce a second cadence.
+  */
+  const mergeProgressBadge = useMergePhaseBadge(task.id, projectId);
+  const mergePhaseNowMs = useLiveTimeTicker(
+    Boolean(mergeProgressBadge?.phases.some((phase) => phase.endedAt === null)),
+  );
+  const mergeProgressOnFace =
+    !isDoneColumn &&
+    Boolean(mergeProgressBadge) &&
+    ((mergeProgressBadge?.phases.length ?? 0) > 0 || (mergeProgressBadge?.rebuilds.count ?? 0) > 0)
+      ? mergeProgressBadge
+      : null;
+  const mergeProgressOpenPhase = mergeProgressOnFace?.currentPhaseId
+    ? mergeProgressOnFace.phases.find((phase) => phase.phaseId === mergeProgressOnFace.currentPhaseId) ?? null
+    : null;
+
+  /*
   FNXC:TaskCardRuntimeChip 2026-09-16-06:16:
   FN-457 — ONE computation for every lane, plus a three-line hover detail.
 
@@ -4830,6 +4856,63 @@ function TaskCardComponent({
           {stalledReview.reason}
         </div>
       )}
+      {/*
+      FNXC:MergeProgressRead 2026-12-05-12:07 (RUFU-1341):
+      Directly beneath the stall copy, so one card reads "the merge lane refuses this" over "which merge
+      phase it is in and how long it has stood there". Only phase + elapsed + the discard count are
+      shown: the task ID, column, workflow name, status badge, branch and timestamp all already live on
+      the card face, and repeating any of them here is the drift this card forbids. A tip drift moves the
+      accent to the error token, because an approval measured against a different tip is not the same
+      claim. When nothing has been read yet (no merge activity, or the read has not landed) this renders
+      nothing at all — no empty shell, no zero badge. The tooltip is where the compact face cannot fit
+      the answer: it decodes `⟳N` into "Review discarded ×N" and states the phase with its age, so the
+      two glyphs on the card are never the only place that meaning exists.
+      */}
+      {mergeProgressOnFace ? (
+        <div
+          className={`card-merge-progress${mergeProgressOnFace.tip.tipMovedAfterReview ? " card-merge-progress--drift" : ""}`}
+          data-testid="card-merge-progress"
+          data-tip-drifted={mergeProgressOnFace.tip.tipMovedAfterReview || undefined}
+          title={[
+            mergeProgressOpenPhase
+              ? t("mergeProgress.card.phaseAge", "{{phase}} · {{age}}", {
+                  phase: t(
+                    PHASE_LABEL_KEYS[mergeProgressOpenPhase.phaseId].key,
+                    PHASE_LABEL_KEYS[mergeProgressOpenPhase.phaseId].fallback,
+                  ),
+                  age: formatDurationMs(Math.max(0, mergePhaseNowMs - Date.parse(mergeProgressOpenPhase.firstAt))),
+                })
+              : t("mergeProgress.card.label", "Merge progress"),
+            (mergeProgressOnFace.rebuilds.count ?? 0) > 0
+              ? t("mergeProgress.rebuildCount", "Review discarded ×{{times}}", {
+                  times: mergeProgressOnFace.rebuilds.count,
+                })
+              : null,
+            mergeProgressOnFace.tip.tipMovedAfterReview
+              ? t("mergeProgress.tipDrifted", "The tip moved after the review ran — this approval is against a different tip.")
+              : null,
+          ].filter(Boolean).join(" — ")}
+        >
+          <span className="card-merge-progress-phase">
+            {mergeProgressOpenPhase
+              ? t(
+                  PHASE_LABEL_KEYS[mergeProgressOpenPhase.phaseId].key,
+                  PHASE_LABEL_KEYS[mergeProgressOpenPhase.phaseId].fallback,
+                )
+              : t("mergeProgress.card.label", "Merge progress")}
+          </span>
+          {mergeProgressOpenPhase ? (
+            <span className="card-merge-progress-age">
+              {formatDurationMs(Math.max(0, mergePhaseNowMs - Date.parse(mergeProgressOpenPhase.firstAt)))}
+            </span>
+          ) : null}
+          {(mergeProgressOnFace.rebuilds.count ?? 0) > 0 ? (
+            <span className="card-merge-progress-rebuilds" data-rebuild-count={mergeProgressOnFace.rebuilds.count}>
+              {t("mergeProgress.card.rebuilds", "⟳{{times}}", { times: mergeProgressOnFace.rebuilds.count })}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
       {isFailed && task.error && (
         <div className="card-error" title={task.error}>
           <span className="card-error-icon">⚠</span>

@@ -60,6 +60,32 @@ Selectable built-in workflows must share the canonical dispatch traits: their he
 
 Fusion workflows define the task lifecycle policy that moves work from an idea to delivery. The default coding path is **Plan/Triage → Execute → graph-native optional gates → Review → Merge**, but that path is now represented as a workflow selection rather than only as fixed engine behavior. `builtin:coding` remains the catalog default; when project enablement excludes it, unselected/new work and dashboard defaults use the first enabled normal built-in in catalog order. An explicitly selected existing built-in remains resolvable even when it is disabled for new selection, while an explicit missing/corrupt custom workflow fails closed instead of silently falling back.
 
+### Merge phases are not workflow gates
+
+<!--
+FNXC:MergeProgressRead 2026-12-05-13:16 (RUFU-1341):
+The dashboard now renders merge *phases* (clean room, dependency sync, AI review, tip rebuild, ref
+advance, landing, cleanup) with durations, and the words look like gate names. They name different things
+with different authorities, and an operator reading a green phase as an approval is the confusion this
+section exists to prevent.
+-->
+
+A **workflow gate** is a required pre-merge step whose approved row is what opens the merge door
+(`resolveRequiredPreMergeStepIds`, `getTaskMergeBlocker`). A **merge phase** is one of the
+`run_audit_events` rows the merge lane already writes, projected by `GET /api/tasks/:id/merge-progress`
+into the Merge progress panel and the lane indicator. The two never substitute for each other:
+
+- A phase is a projection of rows that already exist. It writes nothing, gates nothing, and can neither
+  approve nor block a card.
+- A phase reaching `AI review` or `Landed` says nothing about whether Code Review approved. Only a gate
+  row with an approving verdict (or an audited operator waiver) does, and a card can display a long,
+  healthy-looking phase history while its required gate is still `pending` or `REVISE`.
+- Conversely the gate list cannot tell an operator *where in the merge* a card is or that a tip rebuild
+  threw away an in-flight review — which is the only thing the phase projection claims.
+
+See *Merge progress on a card that is merging* in the dashboard guide for the phase vocabulary and the
+exact definition of "the tip moved".
+
 ### Selecting workflows
 
 <!--

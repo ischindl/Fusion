@@ -178,6 +178,15 @@ The named process by which fusion acts on review feedback arriving on a PR entit
 ### Verdict surface
 The affordance that lets a reviewer turn its analysis into a gate row: the `fn_record_review_verdict` tool on a task-scoped heartbeat wake. Its **candidacy** is decided by one classifier, not by the lane that offers it, and it is deliberately separate from the **dispatch** question of whom to wake — the two answering differently is how a woken reviewer ends up holding no tool and delivering prose instead of a verdict. Candidacy is keyed on the live pre-merge `code-review` row's shape (pending, verdict-less `failed`, or an owed-verdict `skipped` whose terminal rewrites all left it verdict-less) and on the card's own exclusion contract, never on a review-level number. A withheld surface is not silent: it names its class and its owning lane on the card's History and in run-audit, except for the exclusions whose absence is already correct by contract.
 
+### Merge phase
+One named stage of the Merge Lane's own pass over a Task — queued, worktree state, clean room, dependency sync, local sync, review, tip rebuild, ref advance, landed, cleanup. A Merge phase is a read-only projection over the audit rows the lane already writes, ordered by their timestamps; no phase, duration, or progress column is stored. Because a phase is a projection, it carries no verdict authority: reaching the review or landed phase says nothing about whether a required pre-merge gate approved.
+
+### Tip rebuild
+The merge lane throwing away an in-flight review candidate and rebuilding it because the Integration branch tip moved underneath it mid-pass. Each Tip rebuild is discarded work, not a retry: it is counted and timed per Task so a pass that lost two review sessions is visible as two losses. A Tip rebuild never ends the phase it interrupted — the review it carried is still the phase owed.
+
+### Tip drift
+The state where a review's verdict was measured against a different Integration branch tip than the one standing now: a Tip rebuild row is newer than the newest review verdict row. Tip drift is derived only from those two row families, and with no verdict row at all it is reported as unmeasured rather than assumed absent.
+
 ## Branching & diff attribution
 
 ### Integration branch

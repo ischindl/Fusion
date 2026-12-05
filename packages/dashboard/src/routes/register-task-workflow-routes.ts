@@ -205,6 +205,7 @@ import { isBackwardMoveBlockedByOpenPr, PR_OPEN_BLOCKS_MOVE_BACK_MESSAGE } from 
 import { allowsAutoMergeProcessing, computePlanApprovalFingerprint, describeCreateTaskTitleRejection, isTaskAwaitingPlanning, isWorkspaceTask, resolveArchivedLanes, resolveEffectiveAutoMerge, withTaskLifecycle, withTaskLifecycleAll, type ArchiveSortMode, type RunAuditEventInput } from "@fusion/core";
 import { FUSION_CLIENT_HEADER, resolveHttpDeleteCallerKind, isValidTaskBranchName } from "@fusion/core";
 import { ApiError, badRequest, conflict, notFound } from "../api-error.js";
+import { readTaskMergeProgress } from "../merge/mergeProgress.js";
 /* FNXC:HumanMergeApproval 2026-09-17-18:09: FN-514's operator surface for the per-card delivery lock. */
 import { registerTaskMergeApprovalRoutes } from "./task-merge-approval.js";
 import { registerTaskPlanningLockRoutes, mapPlanningLifecycleLockError } from "./task-planning-lock.js";
@@ -6083,6 +6084,41 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       const { store: scopedStore } = await getProjectContext(req);
       const task = await scopedStore.getTask(req.params.id);
       res.json(task.workflowStepResults || []);
+    } catch (err: unknown) {
+      if (err instanceof ApiError) {
+        throw err;
+      }
+      if (isTaskLookupMiss(err)) {
+        throw notFound(`Task ${req.params.id} not found`);
+      } else {
+        rethrowAsApiError(err, "Internal server error");
+      }
+    }
+  });
+
+  /*
+  FNXC:MergeProgressRead 2026-12-05-12:07 (RUFU-1341):
+  `GET /api/tasks/:id/merge-progress` — a read-only projection over the run-audit rows the merge lane
+  already writes (phase, duration, the tip a review actually ran against, and the rebuilds that threw
+  away in-flight review work). Pure read: no write path, no new token, no bypass of the auth middleware
+  that answers JSON 401 on `/api/*`.
+
+  Two rules this route owns:
+  1. It never becomes a second source of merge truth. `Task.mergeDetails` stays the record of what
+     landed; this answers only "where is the merge now, and what did it cost".
+  2. An unreadable audit store is a 200 carrying `availability: "audit-store-unavailable"`, not a 200
+     with empty phases and not a 500. "Cannot read" and "nothing happened" must stay two sentences on
+     the card, and a 500 would render as neither.
+
+  The one-segment `/tasks/merge-advance-events` project banner above stays untouched: it reports ref
+  moves across the project, and turning it into a per-card source would give one question two answers.
+  */
+  router.get("/tasks/:id/merge-progress", async (req, res) => {
+    try {
+      const { store: scopedStore } = await getProjectContext(req);
+      const task = await scopedStore.getTask(req.params.id);
+      if (!task) throw notFound(`Task ${req.params.id} not found`);
+      res.json(await readTaskMergeProgress(scopedStore, req.params.id));
     } catch (err: unknown) {
       if (err instanceof ApiError) {
         throw err;

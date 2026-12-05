@@ -423,6 +423,136 @@ export interface BatchStatusResponse {
   results: BatchStatusResult;
 }
 
+/*
+FNXC:MergeProgressRead 2026-12-05-12:07 (RUFU-1341):
+Response types for `GET /api/tasks/:id/merge-progress`, declared here rather than in the dashboard
+because the server projection and the browser client must agree on one shape (the `BatchStatusResult`
+precedent directly above). Type-only and purely additive: no column, no migration, no writer.
+
+Every value is a PROJECTION of rows already in `project.run_audit_events` — the card's merge phase, the
+tip a review actually ran against, and the rebuilds that discarded in-flight review work. Nothing here
+is authoritative for the merge itself: `Task.mergeDetails` stays the sole record of what landed, and a
+null here means "no row carried it", never "zero" or a guess.
+*/
+
+/**
+ * Closed vocabulary of merge phases. Derivable only from a `mutationType` that carries a `taskId`,
+ * which is why there is no `evidence` member: `merge:post-merge-evidence-contract` is emitted per
+ * (project root, reason) with no `taskId`, so rendering it per card would claim an attribution the
+ * row cannot support.
+ */
+export type MergeProgressPhaseId =
+  | "queued"
+  | "worktree-state"
+  | "clean-room"
+  | "deps-sync"
+  | "local-sync"
+  | "review"
+  | "tip-rebuild"
+  | "ref-advance"
+  | "landed"
+  | "cleanup";
+
+/** One phase, with the span its rows actually cover. */
+export interface MergeProgressPhase {
+  phaseId: MergeProgressPhaseId;
+  /** Timestamp of this phase's earliest row. */
+  firstAt: string;
+  /** Timestamp of this phase's newest row. */
+  lastAt: string;
+  /**
+   * Start of the earliest FOLLOWING phase that is not `tip-rebuild` or `cleanup`, or null when there
+   * is none — null is the statement "the card is in this phase right now", which is what lets the UI
+   * age it against a live clock instead of freezing a number.
+   */
+  endedAt: string | null;
+  /** Rows seen for this phase in the window; more than one is normal (a re-seeded gate, several cleanup legs). */
+  rowCount: number;
+}
+
+/** One discarded review pass: the integration tip moved and the in-flight candidate was rebuilt. */
+export interface MergeProgressRebuild {
+  at: string;
+  priorTipSha: string | null;
+  liveTipSha: string | null;
+  /** The merge lane's own episode counter as the row carried it; null when the row carried none. */
+  rebuildCount: number | null;
+  /** Fixed `reason` enum from the row (`tip-advanced` | `ceiling-reached`), null when absent. */
+  reason: string | null;
+  /** Fixed `outcome` enum from the row (`episode-carried` | `parked`), null when absent. */
+  outcome: string | null;
+}
+
+/**
+ * Which rows the tip comparison could actually be made from. `no-verdict-row` is the honest
+ * "nothing was guessed" arm: with no `merge:ai-review-verdict` row there is no reference point, so
+ * `tipMovedAfterReview` is false by declaration rather than by measurement.
+ */
+export type MergeProgressTipBasis =
+  | "verdict-and-tip-advance-row"
+  | "no-verdict-row"
+  | "no-tip-advance-row"
+  | "no-merge-rows";
+
+export interface MergeProgressTip {
+  basis: MergeProgressTipBasis;
+  /** `tipSha` of the newest `merge:ai-clean-room` row — the tip the candidate was built on. */
+  reviewRanAgainstSha: string | null;
+  /** `squashSha` of the newest `merge:ai-review-verdict` row — what the verdict actually reviewed. */
+  reviewedCandidateSha: string | null;
+  /** `priorTipSha` of the newest `merge:ai-tip-advance-rebuild` row. */
+  priorTipSha: string | null;
+  /** `liveTipSha` of the newest `merge:ai-tip-advance-rebuild` row — the tip the card must rebase onto. */
+  liveTipSha: string | null;
+  /** True only when a tip-advance row is NEWER than the newest verdict row. */
+  tipMovedAfterReview: boolean;
+}
+
+/** An approval that aged out against current content and has to be re-run. */
+export interface MergeProgressReviewInvalidation {
+  at: string;
+  /** Fixed `reason` code from the row, null when the row carried none. */
+  reason: string | null;
+  workflowStepId: string | null;
+  nodeId: string | null;
+}
+
+export interface MergeProgressLanding {
+  at: string;
+  /** `landedSha` when the `merge:ai-landed` row carried one. */
+  landedSha: string | null;
+}
+
+/**
+ * `audit-store-unavailable` covers both a store with no async audit reader and a reader that threw.
+ * It is deliberately not an empty `phases` array: "could not read" and "nothing happened" are
+ * different sentences to an operator and must not collapse into one render.
+ */
+export type MergeProgressAvailability = "available" | "audit-store-unavailable";
+
+/**
+ * How the read window was chosen. `row-limit` says the earliest rows may have been cut — either
+ * because no `mergeQueue:enqueue` row anchored the window, or because the phase read returned a full
+ * page. Silence about truncation is what would make a 40-minute window look complete.
+ */
+export type MergeProgressWindowBasis = "enqueue-row" | "row-limit";
+
+export interface TaskMergeProgress {
+  taskId: string;
+  availability: MergeProgressAvailability;
+  windowBasis: MergeProgressWindowBasis;
+  /** The `mergeQueue:enqueue` timestamp the window was anchored to; null when nothing anchored it. */
+  windowStartedAt: string | null;
+  /** Ascending by `firstAt`. */
+  phases: MergeProgressPhase[];
+  /** Phase of the newest mapped row — the one whose `endedAt` is null. */
+  currentPhaseId: MergeProgressPhaseId | null;
+  tip: MergeProgressTip;
+  rebuilds: { count: number; entries: MergeProgressRebuild[] };
+  reviewInvalidations: MergeProgressReviewInvalidation[];
+  landed: MergeProgressLanding | null;
+}
+
 // ── task-log ──────────────────────────────────────────────────────────
 // FNXC:CodeOrganization 2026-07-22-14:00: Peels live in types/task-log.ts
 

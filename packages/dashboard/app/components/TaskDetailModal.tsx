@@ -84,6 +84,11 @@ import { TaskChangesTab } from "./TaskChangesTab";
 import { TaskSummaryTab } from "./TaskSummaryTab";
 import { TaskRecommendationsTab } from "./TaskRecommendationsTab";
 import { MergeDetails } from "./MergeDetails";
+import { MergeProgressPanel } from "./MergeProgressPanel";
+import { useTaskMergeProgress } from "../hooks/useTaskMergeProgress";
+import { parseTimestampToMs } from "../utils/taskTiming";
+// Browser-safe core leaf: the client bundle aliases `@fusion/core` to the types-only module.
+import { isActiveMergeStatus } from "../../../core/src/merge/active-merge-status";
 import { TaskCostTab } from "./TaskCostTab";
 import { WorkspaceWorktreesSummary, isWorkspaceTask } from "./WorkspaceWorktreesSummary";
 import { TaskForm, type PendingImage } from "./TaskForm";
@@ -1512,6 +1517,20 @@ export function TaskDetailContent({
   const isDoneColumn = isCompleteColumnRole(detailColumnFlags, task.column);
   const isWipColumn = isWipColumnRole(detailColumnFlags, task.column);
   const isReviewColumn = isReviewColumnRole(detailColumnFlags, task.column);
+  /*
+  FNXC:MergeProgressRead 2026-12-05-12:07 (RUFU-1341):
+  The merge-progress read is gated at the FETCH, not merely at the render: a card that is not standing
+  in a review-role lane, or that already landed (where `MergeDetails` owns the record and re-showing the
+  `landed` phase would be the duplicate this card forbids), issues no request at all. `task.updatedAt`
+  is the host's own row stamp — when the board revalidates this card, the panel follows, which is why no
+  subscription of its own is opened here.
+  */
+  const mergeProgressEnabled = !isDoneColumn && (isReviewColumn || isActiveMergeStatus(task.status));
+  const { progress: mergeProgress } = useTaskMergeProgress(task.id, {
+    projectId,
+    enabled: mergeProgressEnabled,
+    dataAsOfMs: parseTimestampToMs(task.updatedAt) ?? undefined,
+  });
   // FNXC:WorkflowLifecycle 2026-08-31-07:33: DELIBERATE-LITERAL — absent detail workflow flags require the legacy mutable-column fallback.
   const isMutableLiveColumn = detailColumnFlags
     ? detailColumnFlags.complete !== true
@@ -6216,6 +6235,7 @@ export function TaskDetailContent({
                   />
                 </section>
               )}
+              <MergeProgressPanel progress={mergeProgress} />
               <MergeDetails task={workingTask} columnFlags={detailColumnFlags} />
             </div>
           ) : activeTab === "planner-chat" ? (

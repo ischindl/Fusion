@@ -12102,5 +12102,39 @@
     "title": "",
     "truncated": "",
     "viewTask": ""
+  },
+  "mergeProgress": {
+    "title": "",
+    "unreadable": "",
+    "windowTrimmed": "",
+    "phasesTrimmed": "",
+    "noOpenPhase": "",
+    "unknownDuration": "",
+    "reviewRanAgainst": "",
+    "currentTip": "",
+    "tipDrifted": "",
+    "noVerdict": "",
+    "rebuildCount": "",
+    "rebuildWhy": "",
+    "rebuildEntry": "",
+    "invalidated": "",
+    "unknownGate": "",
+    "phase": {
+      "queued": "",
+      "worktree-state": "",
+      "clean-room": "",
+      "deps-sync": "",
+      "local-sync": "",
+      "review": "",
+      "tip-rebuild": "",
+      "ref-advance": "",
+      "landed": "",
+      "cleanup": ""
+    },
+    "card": {
+      "label": "",
+      "phaseAge": "",
+      "rebuilds": ""
+    }
   }
 }

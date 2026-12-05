@@ -7,3 +7,4 @@ export * from "./tasks-lifecycle.js";
 export * from "./task-content.js";
 export * from "./task-diff.js";
 export * from "./task-steer.js";
+export * from "./merge-progress.js";

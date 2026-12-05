@@ -12103,5 +12103,39 @@
     "errorInitializingChat": "Failed to initialize chat",
     "errorRefreshingSessions": "Failed to refresh chat sessions",
     "errorStartingNewChat": "Failed to start a new chat"
+  },
+  "mergeProgress": {
+    "title": "Merge progress",
+    "unreadable": "Merge activity cannot be read right now — this is not a report that nothing is happening.",
+    "windowTrimmed": "The start of this merge may be trimmed — the record was read from a limited window.",
+    "phasesTrimmed": "Phases are outside the window that could be read.",
+    "noOpenPhase": "No phase is still open — every recorded phase has a successor.",
+    "unknownDuration": "—",
+    "reviewRanAgainst": "Review ran against",
+    "currentTip": "Current tip",
+    "tipDrifted": "The tip moved after the review ran — this approval is against a different tip.",
+    "noVerdict": "No review verdict recorded yet, so tip drift is not measured.",
+    "rebuildCount": "Review discarded ×{{times}}",
+    "rebuildWhy": "the integration tip moved underneath it",
+    "rebuildEntry": "{{when}} — review redone against {{tip}}",
+    "invalidated": "Approval aged out against newer content",
+    "unknownGate": "gate",
+    "phase": {
+      "queued": "Queued for merge",
+      "worktree-state": "Checked the working copy",
+      "clean-room": "Built the clean room",
+      "deps-sync": "Installed dependencies",
+      "local-sync": "Synced the candidate",
+      "review": "AI review",
+      "tip-rebuild": "Rebuilt on the new tip",
+      "ref-advance": "Advanced the integration ref",
+      "landed": "Landed",
+      "cleanup": "Cleaned up the merge workspace"
+    },
+    "card": {
+      "label": "Merge progress",
+      "phaseAge": "{{phase}} · {{age}}",
+      "rebuilds": "⟳{{times}}"
+    }
   }
 }

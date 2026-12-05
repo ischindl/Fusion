@@ -11,6 +11,7 @@ import type { TFunction } from "i18next";
 import { createPortal } from "react-dom";
 import { type ModelInfo, type BoardWorkflowsPayload, type BoardWorkflowColumn, type RestoreTaskRevertOptions, type RestoreTaskRevertResult, type RevertTaskOptions, type RevertTaskResult } from "../api";
 import { useBlockerFanout, type BlockerFanoutColumnFlags } from "../hooks/useBlockerFanout";
+import { useMergeProgressFanout } from "../hooks/useMergeProgressFanout";
 import { useColumnScrollSnap } from "../hooks/useColumnScrollSnap";
 import { useBoardMousePan } from "../hooks/useBoardMousePan";
 import { MOBILE_MEDIA_QUERY } from "../hooks/useViewportMode";
@@ -573,6 +574,22 @@ function BoardContent({ tasks: providedTasks, projectId, maxConcurrent, maxWorkt
     columnFlagsByTaskId: blockerFanoutColumnFlagsByTaskId,
   });
 
+  /*
+  FNXC:MergeProgressRead 2026-12-05-12:47 (RUFU-1341):
+  ONE fanout owner for the lane merge indicator, mounted here rather than per card. `TaskCard` renders
+  from six hosts — `Column` (which this component lays out), `dashboard/MainContent`, `DockTaskList`,
+  `TaskSearchResultsPopover`, `WorktreeGroup` and `useRightDockController` — so a prop-threaded badge
+  would be correct only on the surfaces someone remembered to thread, the failure this replaces. The
+  candidate set reuses the SAME per-task column traits `useBlockerFanout` already resolved through each
+  card's own workflow, because a second flag resolution would be a second answer to "which lane is
+  this". The reads it drives are three `run_audit_events` queries per card against `DEFAULT_POOL_MAX`
+  = 3, so the set stays merge-active cards in review-role lanes, hard-capped per refresh.
+  */
+  useMergeProgressFanout(tasks, {
+    projectId,
+    columnFlagsByTaskId: blockerFanoutColumnFlagsByTaskId,
+    enabled: active,
+  });
 
 
   const workflowStatusCounts = useMemo(() => {

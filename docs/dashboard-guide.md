@@ -1844,6 +1844,129 @@ Mutating actions such as staging, committing, checkout, stash, pull, push, fetch
 
 ![Git Manager](./screenshots/git-manager.png)
 
+## Merge progress on a card that is merging
+
+<!--
+FNXC:MergeProgressRead 2026-12-05-13:16 (RUFU-1341):
+A median merge pass on this board is ~58 minutes, and 82 % of that wall clock is one AI review
+session. Before this the dashboard showed none of it: `MergeDetails` renders only after landing, the
+History tab deliberately renders Plan/Code/Review from workflow step results, and Merge Advance Notice
+is a project-level ref banner. A card whose merge had run for an hour looked exactly like a card where
+nothing was running. The phases already existed as `run_audit_events` rows; the only thing missing was
+a reader. No column, no event, no write path was added — this is a projection.
+-->
+
+A card the merge lane owns now says where it is, twice: `MergeProgressPanel` inside Task Detail, and a
+compact indicator on the lane card. Both render **one** read-only projection of the rows the merge lane
+already writes, so there is no second record of the merge that could disagree with the lane.
+
+### What each phase means
+
+Phases are derived from `mutationType` and ordered by the rows' own timestamps — never by a stored
+sequence, because none was added:
+
+| Displayed phase | Row it is built from |
+| --- | --- |
+| Queued for merge | `mergeQueue:enqueue` |
+| Checked the working copy | `merge:integration-worktree-state` |
+| Built the clean room | `merge:ai-clean-room` |
+| Installed dependencies | `merge:ai-deps-sync` |
+| Synced the candidate | `merge:ai-local-sync` |
+| AI review | `merge:ai-review-verdict` (every verdict of one pass is one phase, shown `×N`) |
+| Rebuilt on the new tip | `merge:ai-tip-advance-rebuild` |
+| Advanced the integration ref | `merge:integration-ref-advance` |
+| Landed | `merge:ai-landed` |
+| Cleaned up the merge workspace | `merge:ai-worktree-cleanup` |
+
+A finished phase shows the span from its **earliest** row to the first row of the phase that actually
+followed it. A phase with no such successor is still open, and its number ages against the shared
+visibility-gated live clock rather than freezing. `Rebuilt on the new tip` and `Cleaned up the merge
+workspace` never close a phase: a rebuild loops back into the review it carried, and cleanup runs after
+landing inside the same pass, so treating either as a terminator would report a card as past review while
+it is still standing in it.
+
+The post-merge evidence contract is deliberately **absent**. `merge:post-merge-evidence-contract` is
+emitted once per (project root, reason) and carries no task id, so a per-card dot for it would claim an
+attribution the row cannot support.
+
+### What "the tip moved" means, exactly
+
+The two numbers are displayed separately and are never merged into one:
+
+- **Review ran against** — the `tipSha` of the newest `merge:ai-clean-room` row: the tip the candidate
+  was actually built on.
+- **Current tip** — the `liveTipSha` of the newest `merge:ai-tip-advance-rebuild` row: the tip the card
+  now has to be rebuilt onto.
+- **Drift** (`tipMovedAfterReview`) — there is a `merge:ai-tip-advance-rebuild` row **newer** than the
+  newest `merge:ai-review-verdict` row. That is the whole definition, and it is derived only from those
+  two row families.
+
+With no verdict row there is no reference point, so drift reports `false` and the panel states that drift
+is not measured (`basis: "no-verdict-row"`). A missing value stays missing and says so; it is never
+rendered as `0`, as a guess, or as "up to date".
+
+A tip rebuild is rendered as **work that was thrown away** — a count (`Review discarded ×2`) plus one
+timed row per loss showing `prior → live` tip — on the warning accent, not as another neutral History
+bullet. A review invalidation (`task:merge-stale-content-review-rerouted`) is a different category and is
+labelled as an approval that aged out against newer content.
+
+### The indicator on the lane card
+
+The lane card reads a module-level store; the fetch is owned by **one** fanout mounted by `Board`. The
+card itself takes no merge prop, because `TaskCard` renders from six hosts (`Column`,
+`dashboard/MainContent`, `DockTaskList`, `TaskSearchResultsPopover`, `WorktreeGroup`,
+`useRightDockController`) and a prop-threaded badge would be correct only on the ones someone remembered
+to forward it to.
+
+The lane root a card renders under is `.column[data-column="<column id>"]`. In the aggregate
+**All workflows** view several lanes share one column name, so a lane is addressed by the pair
+(`data-column`, `data-workflow-id`) — a lane-scoped selector that reads only `data-column` will grab
+whichever workflow's lane comes first.
+
+- **When it appears:** only for a card in a review-role lane that the merge lane currently owns, that a
+  merge-family stall names, or whose merge rows were already read this session. A card that never merged
+  issues **zero** requests and renders nothing — it looks exactly as it did before this existed. That
+  restriction is not cosmetic: each card read is three `run_audit_events` queries, and the audit store
+  pool is 3 connections.
+- **What it shows:** phase, how long that phase has been open, and `⟳N` when N review passes were
+  discarded. The hover text decodes the compact glyphs ("Rebuilt on the new tip · 12m 30s — Review
+  discarded ×2").
+- **Where it sits:** directly beneath the stall copy, spending the same line box as `.card-stall-reason`,
+  so a card reporting both a refusal and a phase stays inside the height budget the board's virtual rows
+  measure and neither message displaces the other. It is one non-wrapping line with an ellipsis, so a
+  long phase label cannot widen a fixed-width lane or move mobile card geometry. A tip drift moves the
+  left accent to the error token.
+- **Boundary:** the fanout runs with the board. A surface that draws cards while no board is mounted
+  (a plugin view using `renderTaskCard`, list rows) shows the indicator once the board has read that card;
+  the detail panel, which fetches for itself, is unaffected.
+
+### What the panel says when it cannot see
+
+- `windowBasis: "row-limit"` — no `mergeQueue:enqueue` row anchored the window, or the read returned a
+  full page. The panel states the start may be trimmed instead of presenting a cut record as complete.
+- `availability: "audit-store-unavailable"` — the audit rows could not be read. The panel says the
+  activity is unreadable. It never says "no merge activity": an unreadable store and an un-merged card
+  are two different sentences to an operator, and collapsing them is how a stalled board reads as idle.
+- No rows at all — no panel. There is no empty frame and no `0 min`.
+
+### What it deliberately does not duplicate
+
+- `MergeDetails` keeps the landed record. The panel renders no commit sha, no shortstat, and no publish
+  fact, and it is not fetched at all for a card already in a complete lane.
+- The **History** tab stays Plan/Code/Review from workflow step results. No merge phase is copied into it,
+  and a merge phase is not a gate verdict — see *Merge phases are not workflow gates* in the workflow-steps
+  guide.
+- **Merge Advance Notice** and `GET /api/tasks/merge-advance-events` remain the project-level ref-move
+  banner. They were not widened into a per-card source.
+
+### Styling contract for these files
+
+`MergeProgressPanel.css` and the `.card-merge-progress*` rules in `TaskCard.css` use design tokens only —
+`--space-*`, `--radius-*`, `--font-*`, `--duration-*`, `--transition-*` and semantic colour tokens. No
+hex, no `rgba()`, no literal `px`; the 2px loss accent is `--space-3xs` so it matches the stall reason's
+accent under every theme, and translucency is `color-mix()`. The loss vocabulary (warning/error accent,
+never a neutral bullet) is deliberate: a discarded review is work that was lost.
+
 ## Merge Advance Notice
 
 Merge Advance Notice is a global banner (`MergeAdvanceNotice`) mounted in the main app chrome that appears when the integration branch advances.

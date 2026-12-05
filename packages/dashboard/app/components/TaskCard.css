@@ -2732,3 +2732,60 @@ see which card was located. The class stays time-bounded from JS either way.
     border-color: var(--color-info);
   }
 }
+
+/*
+FNXC:MergeProgressRead 2026-12-05-12:50 (RUFU-1341):
+The lane card's merge indicator. It spends the SAME line box `.card-stall-reason` spends and sits
+directly beneath that copy, so a card that reports both a merge phase and a stall stays inside the
+height budget the board's virtual rows measure, and neither message has to displace the other.
+
+One line, `nowrap` + ellipsis, no wrap: the lane column is a fixed width (`column-fixed-width`) and
+the mobile board measures card height, so an indicator that could wrap would change card geometry for
+cards that happen to be merging. Long phase labels ellipsis instead of reflowing the card.
+
+Tokens only, including the 2px accent drawn as `--space-3xs`, so the loss bar matches the stall reason
+under every theme. The drift arm switches the accent to the error token: an approval measured against a
+different tip is a different claim from a wait.
+*/
+/*
+  The lane card spends the same line box `.card-stall-reason` spends, so adding the indicator below the
+  stall copy cannot grow the card beyond the height budgets the board's virtual rows measure.
+*/
+.card-merge-progress {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-xs);
+  margin-top: var(--space-xs);
+  padding-left: var(--space-xs);
+  border-left: var(--space-3xs) solid color-mix(in srgb, var(--color-warning) 45%, transparent);
+  font-size: var(--font-size-2xs);
+  line-height: var(--line-height-normal);
+  color: var(--text-muted);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.card-merge-progress--drift {
+  border-left-color: var(--color-error);
+  color: var(--color-error);
+}
+
+.card-merge-progress-phase {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.card-merge-progress-age {
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  color: var(--text-dim);
+}
+
+.card-merge-progress-rebuilds {
+  flex: 0 0 auto;
+  font-weight: 700;
+  color: var(--color-warning);
+}
