@@ -3861,6 +3861,21 @@ La progression de Définition est une liste lisible plutôt qu’une rangée de 
   font-size: var(--font-size-xs);
 }
 
+/*
+FNXC:TaskStepProgress 2026-12-05-19:45 (RUFU-1341 second half):
+Two additions to the detail's Progress counter: the executor-only subtotal, which appears only when the
+mixed figure beside it counts gate rows too, and the re-plan notice. Both sit on the base label's rhythm
+and take the warning token, the same one the card face uses, so one state looks one way across surfaces.
+*/
+.step-progress-label--execution {
+  color: var(--text-dim);
+}
+
+.step-progress-label--replanned {
+  color: var(--color-warning);
+  font-weight: var(--font-weight-semibold);
+}
+
 .detail-step-origin {
   padding: calc(var(--space-xs) / 2) var(--space-sm);
   border-radius: var(--radius-pill);

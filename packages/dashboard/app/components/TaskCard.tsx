@@ -37,6 +37,8 @@ import { getFreshBatchData } from "../hooks/useBatchBadgeFetch";
 import { useTaskDiffStats } from "../hooks/useTaskDiffStats";
 import { useAgentsMapCache } from "../hooks/useAgentsMapCache";
 import { useLiveTimeTicker } from "../hooks/useLiveTimeTicker";
+import { TaskStepProgress } from "./TaskStepProgress";
+import { observeStepReplan, projectTaskStepProgress } from "../utils/taskStepProgress";
 import { useMergePhaseBadge } from "../hooks/useMergeProgressFanout";
 import { PHASE_LABEL_KEYS } from "./MergeProgressPanel";
 import { formatDurationMs } from "../utils/taskTiming";
@@ -2434,6 +2436,26 @@ function TaskCardComponent({
   const activeProgressCount = useMemo(
     () => unifiedProgress.items.filter((item) => item.status === "in-progress" || item.status === "running").length,
     [unifiedProgress.items],
+  );
+  /*
+  FNXC:TaskStepProgress 2026-12-05-19:45 (RUFU-1341 second half):
+  The executor's own ledger, counted apart from the pipeline above. `unifiedProgress` is the right model
+  for the bar and the expanded list and the wrong one for the fraction: it concatenates `steps`,
+  `enabledWorkflowSteps` and recorded graph nodes, so its denominator grows by every gate a workflow
+  enables. The operator's question on a WIP card - which step is open, how many are finished - has one
+  answer only over `task.steps`.
+
+  `observeStepReplan` writes a per-card observation cache keyed by task id. Idempotent per step list, so a
+  re-render or a StrictMode double render cannot invent a second replan, and a virtualised remount does not
+  forget the one already made.
+  */
+  const stepProgress = useMemo(
+    () => projectTaskStepProgress(task),
+    [task.steps, task.log],
+  );
+  const stepReplan = useMemo(
+    () => observeStepReplan(task.id, task, stepProgress),
+    [task.id, task.steps, task.stepReports, stepProgress],
   );
   /*
   FNXC:TaskCardWorkflowProgress 2026-07-08-hh:mm:
@@ -5020,7 +5042,20 @@ function TaskCardComponent({
         </div>
       )}
       {showProgressSection && (() => {
-        const progressPercent = (unifiedProgress.completed / unifiedProgress.total) * 100;
+        /*
+        FNXC:TaskStepProgress 2026-12-05-19:45 (RUFU-1341 second half):
+        ONE basis per progress row. When the card has executor steps, the bar, the fraction and the step
+        name all read that ledger; a card whose progress comes only from workflow gates (zero `steps`)
+        keeps today's untagged `completed/total` and its `N active` chip, because the step projection has
+        nothing honest to say about a gate. Two numbers with two meanings on one card is the drift this
+        replaces; a bar disagreeing with the number beside it is the same defect in the other direction.
+        Measured 2026-12-05, every live `in-progress` card contributes zero gate rows to the mixed
+        denominator, so the two bases coincide today and the row is unchanged in practice.
+        */
+        const executorBasis = stepProgress.show;
+        const completedCount = executorBasis ? stepProgress.doneCount : unifiedProgress.completed;
+        const totalCount = executorBasis ? stepProgress.total : unifiedProgress.total;
+        const progressPercent = totalCount > 0 ? (completedCount / totalCount) * 100 : 0;
         return (
           <>
             <div className="card-progress">
@@ -5035,11 +5070,21 @@ function TaskCardComponent({
                   }}
                 />
               </div>
-              <span className="card-progress-label">{unifiedProgress.completed}/{unifiedProgress.total}</span>
-              {activeProgressCount > 0 && (
-                <span className="card-progress-active">
-                  {t("tasks.activeStepCount", "{{count}} active", { count: activeProgressCount })}
-                </span>
+              {executorBasis ? (
+                <TaskStepProgress
+                  progress={stepProgress}
+                  replanned={stepReplan.replanned}
+                  replannedBasis={stepReplan.basis}
+                />
+              ) : (
+                <>
+                  <span className="card-progress-label">{unifiedProgress.completed}/{unifiedProgress.total}</span>
+                  {activeProgressCount > 0 && (
+                    <span className="card-progress-active">
+                      {t("tasks.activeStepCount", "{{count}} active", { count: activeProgressCount })}
+                    </span>
+                  )}
+                </>
               )}
             </div>
             <UiButton

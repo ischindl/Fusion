@@ -114,6 +114,7 @@ import type { TFunction } from "i18next";
 import { linkifyFilePaths, linkifyReactChildren } from "../utils/filePathLinkify";
 import { getInReviewStallCopy, shouldShowInReviewStallBadge } from "../utils/inReviewStallCopy";
 import { getUnifiedTaskProgress } from "../utils/taskProgress";
+import { observeStepReplan, projectTaskStepProgress } from "../utils/taskStepProgress";
 import { getStalePausedReviewCopy, shouldShowStalePausedReviewBadge } from "../utils/stalePausedReviewCopy";
 import { getTaskAgeStalenessCopy } from "../utils/taskAgeStalenessCopy";
 import { resolveStallReason, stallReasonVisibleOnFace } from "../utils/stallReason";
@@ -1317,6 +1318,24 @@ export function TaskDetailContent({
   const unifiedProgress = useMemo(
     () => getUnifiedTaskProgress(workingTask),
     [workingTask.steps, workingTask.enabledWorkflowSteps, workingTask.workflowStepResults],
+  );
+  /*
+  FNXC:TaskStepProgress 2026-12-05-19:45 (RUFU-1341 second half):
+  The detail's step list already names each row's origin ("Workflow gate" / "Implementation"), so no
+  second list belongs here - a duplicate list is the drift this card forbids. What the counter above it
+  cannot say is which set it counted, so the executor-only subtotal is stated where it would disagree:
+  only when gates actually contribute to the mixed denominator. Equal numbers, one line, as today.
+
+  This is also where the durable replan proof is readable: a full task read carries `stepReports`, the
+  append-only ledger that survives every re-plan, which the board feed drops from a lane card.
+  */
+  const executionStepProgress = useMemo(
+    () => projectTaskStepProgress(workingTask),
+    [workingTask.steps],
+  );
+  const executionStepReplan = useMemo(
+    () => observeStepReplan(workingTask.id, workingTask, executionStepProgress),
+    [workingTask.id, workingTask.steps, workingTask.stepReports, executionStepProgress],
   );
   /*
   FNXC:TaskDetailDefinition 2026-09-14-19:50:
@@ -7334,7 +7353,7 @@ export function TaskDetailContent({
                    the FULL technical PROMPT.md is always one click away and never replaced.
               */}
               <section className="detail-section detail-step-progress" aria-labelledby={`${workingTask.id}-progress-heading`}>
-                <div className="detail-progress-heading"><h4 id={`${workingTask.id}-progress-heading`}>{t("taskDetail.progress.heading", "Progress")}</h4><span className="step-progress-label">{t("taskDetail.progress.completedCount", "{{count}}/{{total}} completed", { count: unifiedProgress.completed, total: unifiedProgress.total })}</span></div>
+                <div className="detail-progress-heading"><h4 id={`${workingTask.id}-progress-heading`}>{t("taskDetail.progress.heading", "Progress")}</h4><span className="step-progress-label">{t("taskDetail.progress.completedCount", "{{count}}/{{total}} completed", { count: unifiedProgress.completed, total: unifiedProgress.total })}</span>{executionStepProgress.show && executionStepProgress.total !== unifiedProgress.total ? <span className="step-progress-label step-progress-label--execution" data-testid="detail-execution-step-count" title={t("taskDetail.progress.executionStepsTitle", "Review gates are counted in the figure beside this one, not here.")}>{t("taskDetail.progress.executionStepsCount", "{{done}} of {{total}} execution steps", { done: executionStepProgress.doneCount, total: executionStepProgress.total })}</span> : null}{executionStepReplan.replanned ? <span className="step-progress-label step-progress-label--replanned" data-testid="detail-step-replan" title={t("taskDetail.progress.replannedTitle", "The plan was re-planned, so steps completed under the previous plan are not shown as a smaller number.")}>{t("taskDetail.progress.replanned", "Steps re-planned")}</span> : null}</div>
                 {unifiedProgress.total > 0 ? <>
                   {/*
                   FNXC:TaskDetailDefinition 2026-09-14-19:50:

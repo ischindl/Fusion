@@ -86,6 +86,25 @@ into the Merge progress panel and the lane indicator. The two never substitute f
 See *Merge progress on a card that is merging* in the dashboard guide for the phase vocabulary and the
 exact definition of "the tip moved".
 
+### Execution steps are not workflow gates either
+
+<!--
+FNXC:TaskStepProgress 2026-12-05-19:45 (RUFU-1341 second half):
+The same word "step" names two things on one card, and the WIP card face now prints a number for exactly
+one of them. A card can show `1/3 execution steps` while its Code Review gate has never run, and it can
+show every execution step done while a required gate is still `pending`.
+-->
+
+An **execution step** is a row of `task.steps[]` — the plan the executor works through, parsed from the
+card's plan artifact. Re-planning replaces that list wholesale and resets every status to `pending`, so
+its length and its completed count change during the card's life; the dashboard labels that event
+*Steps re-planned* rather than letting the count fall silently. A **gate** is `enabledWorkflowSteps` plus
+its `workflowStepResults` rows, and it is the only thing that can open the merge door.
+
+The WIP card's step line counts `task.steps[]` only and says "execution steps" while doing it. Gates appear
+on the pipeline figure behind the `N steps` disclosure, on the detail's per-row origin tag, and on the
+review-lane running-gate badge. See *Step progress on a card in a WIP column* in the dashboard guide.
+
 ### Selecting workflows
 
 <!--

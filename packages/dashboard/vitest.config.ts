@@ -196,6 +196,7 @@ const qualityAppComponentTests = [
   "TaskDocumentsTab",
   "TaskFieldsSection",
   "TaskReviewTab",
+  "TaskStepProgress",
   "TaskForm",
   "TaskIdIntegrityBanner",
   "TrackingRepoSelect",

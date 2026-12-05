@@ -614,6 +614,17 @@
     }
   },
   "tasks": {
+    "stepProgress": {
+      "basis": "execution steps",
+      "replanned": "Steps re-planned",
+      "title": {
+        "count": "{{done}} of {{total}} execution steps done — review gates are not counted here.",
+        "running": "Running now: {{step}}",
+        "noAge": "No proven start time for this step, so no age is shown.",
+        "ageFromLog": "Age measured from the step's recorded start.",
+        "replanned": "The plan was re-planned, so earlier completed steps are not shown as a smaller number."
+      }
+    },
     "locateOnBoard": "Show {{id}} on the board",
     "move": "Move",
     "inProgressTime": "In progress {{elapsed}}",
@@ -5677,6 +5688,10 @@
     },
     "progress": {
       "completedCount": "{{count}}/{{total}} completed",
+      "executionStepsCount": "{{done}} of {{total}} execution steps",
+      "executionStepsTitle": "Review gates are counted in the figure beside this one, not here.",
+      "replanned": "Steps re-planned",
+      "replannedTitle": "The plan was re-planned, so steps completed under the previous plan are not shown as a smaller number.",
       "showSteps": "Show steps",
       "workflowOrigin": "Workflow gate",
       "stepCount_other": "{{count}}/{{total}} steps",
