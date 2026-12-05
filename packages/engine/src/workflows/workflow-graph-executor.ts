@@ -2846,6 +2846,14 @@ export class WorkflowGraphExecutor {
             outcome: "failure",
             value: WORKSPACE_PREPARATION_FAILURE_HOLD_VALUE,
             contextPatch: {
+              /*
+              FNXC:ErrorThrowSite 2026-12-05-00:52 (RUFU-772):
+              Declared message-only exemption, reason class TYPED OPERATOR-ACTIONABLE REFUSAL (unlike the two
+              returned-string seams in `executor/run-graph-custom-node.ts`, an `Error` object IS in hand here):
+              appending frames would name engine internals above a refusal whose remedy is a git action the
+              operator can perform, and the typed `value` plus the `workspacePreparation` payload already carry
+              the repository/stage/cause that diagnosis needs. Tests assert the typed `value`, not this text.
+              */
               [`node:${node.id}:error`]: error.message,
               [`node:${node.id}:workspacePreparation`]: {
                 repository: error.repoRelPath,
@@ -2871,6 +2879,12 @@ export class WorkflowGraphExecutor {
             outcome: "failure",
             value: OVERLAP_WAIT_HOLD_VALUE,
             contextPatch: {
+              /*
+              FNXC:ErrorThrowSite 2026-12-05-00:52 (RUFU-772):
+              Declared message-only exemption, same TYPED OPERATOR-ACTIONABLE REFUSAL class as the two arms it
+              mirrors: this is a pre-session wait on git state, the blocker task ids it publishes ARE the
+              diagnosis, and frames would point at engine internals instead of the dependency to wait on.
+              */
               [`node:${node.id}:error`]: error.artifacts.blockerTaskIds.length
                 ? `${error.message}: waiting on ${error.artifacts.blockerTaskIds.join(", ")}`
                 : error.message,
@@ -2888,6 +2902,12 @@ export class WorkflowGraphExecutor {
             outcome: "failure",
             value: error.refresh.kind,
             contextPatch: {
+              /*
+              FNXC:ErrorThrowSite 2026-12-05-00:52 (RUFU-772):
+              Declared message-only exemption, TYPED OPERATOR-ACTIONABLE REFUSAL: `refresh.kind`/`refresh.detail`
+              already name the actionable refresh refusal (the `detail` is the operator-facing remedy), so frames
+              would only add engine call sites to a refusal raised before any session was dispatched.
+              */
               [`node:${node.id}:error`]: error.refresh.detail ? `${error.message}: ${error.refresh.detail}` : error.message,
               [`node:${node.id}:baseRefresh`]: error.refresh.kind,
             },

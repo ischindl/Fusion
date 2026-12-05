@@ -23,6 +23,7 @@ import {
   type CodeNodeResult,
 } from "../execution/code-node-runner.js";
 import { FOREACH_ACTIVE_CONTEXT_KEY } from "../workflows/workflow-node-handlers.js";
+import { MAX_THROW_SITE_FRAMES } from "../workflows/error-throw-site.js";
 
 const RESULT_BEGIN = "__FUSION_CODE_NODE_RESULT_BEGIN__";
 const RESULT_END = "__FUSION_CODE_NODE_RESULT_END__";
@@ -225,6 +226,45 @@ describe("createCodeNodeRunner result mapping (U14, seam-injected)", () => {
     const captured = String(result.contextPatch?.["node:code1:stderr"]);
     expect(captured.length).toBeLessThan(big.length);
     expect(captured).toContain("[truncated]");
+  });
+
+  /*
+  FNXC:ErrorThrowSite 2026-12-05-00:52 (RUFU-772):
+  The `type: "code"` runner catch is the fourth frame-capable write site. It called the helper from day one
+  but no test read `node:code1:error`, so a regression to message-only text there would have shipped green.
+  Measured shape of this seam (asserted rather than assumed): `runCodeNode` classifies a spawnRunner throw
+  and WRAPS it, so the text the catch enriches is the CodeNodeError's own message, not the child's raw
+  message — a numeric `code` (the harness's caught-throw sentinel, 7) is what routes it to `runtime-throw`.
+  The frames are the real ones from inside `runCodeNode`, so this asserts prefix + presence + the bound
+  ceiling; the exact-bound case is pinned by the synthetic 7-frame stack in
+  `workflow-node-handler-extensions.test.ts` and by `error-throw-site.test.ts`.
+  */
+  it("names the throw site in the published node error text while keeping the audit line message-only", async () => {
+    // This is the message `runCodeNode` composes for the numeric-code (harness throw) arm.
+    const MESSAGE = "code node threw at runtime: child died";
+    const { deps, audits } = runnerDeps({
+      spawnRunner: async () => {
+        throw Object.assign(new Error("child died"), { code: 7, stderr: "child died" });
+      },
+    });
+    const runner = createCodeNodeRunner(deps);
+    const result = await runner(codeNode("x"), task(), {});
+
+    expect(result.outcome).toBe("failure");
+    expect(result.value).toBe("runtime-throw");
+
+    const published = String(result.contextPatch?.["node:code1:error"]);
+    // Message is an EXACT prefix, then a real frame marker.
+    expect(published.startsWith(MESSAGE)).toBe(true);
+    expect(published).toMatch(/^code node threw at runtime: child died \| at /);
+    // At least one frame exists and the published set never exceeds the exported bound.
+    const frameCount = published.slice(MESSAGE.length).split(" | at ").length - 1;
+    expect(frameCount).toBeGreaterThan(0);
+    expect(frameCount).toBeLessThanOrEqual(MAX_THROW_SITE_FRAMES);
+
+    // The audit sink is run-audit-shaped metadata: reason + message only, never frame paths.
+    expect(audits.some((a) => a.reason === "runtime-throw")).toBe(true);
+    expect(audits.every((a) => !a.detail.includes(" | at "))).toBe(true);
   });
 });
 

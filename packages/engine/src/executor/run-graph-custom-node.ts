@@ -948,6 +948,14 @@ export async function runGraphCustomNode(
         advisory (non-blocking) CLI failure is unchanged: it records `passed`, so its text is not a
         no-verdict diagnostic and must not grow an error key.
         */
+        /*
+        FNXC:ErrorThrowSite 2026-12-05-00:52 (RUFU-772):
+        This seam is a DECLARED message-only exemption from `errorTextWithThrowSite`. `out` is the awaited
+        return value of `deps.runRawCliCommand(...)` and `out.error` is a plain string field, so NO `Error`
+        instance exists here and there is no `stack` to append — any frame written at this site would name a
+        call stack that never happened. The census and reason classes are pinned by
+        `__tests__/error-throw-site-ratchet.test.ts`; do not "fix" this line by adding frames.
+        */
         const cliErrorText = !out.success && blocking && typeof out.error === "string" && out.error.trim()
           ? out.error.trim()
           : undefined;
@@ -998,6 +1006,14 @@ export async function runGraphCustomNode(
         outcome: "failure",
         value: workflowMetadataInvalidValue(READONLY_MCP_SERVERS_FIELD, readonlyMcpParse.rejectedCount),
         contextPatch: {
+          /*
+          FNXC:ErrorThrowSite 2026-12-05-00:52 (RUFU-772):
+          Second DECLARED message-only exemption in this file, and a typed operator-actionable refusal: the
+          sentence is authored from `parseTrimmedStringList`'s counts, not from a caught value, so there is no
+          `Error` in hand to read a stack from, and frames would name engine internals where the actionable
+          remedy is already in the text (which metadata field, how many elements). The typed `value` from
+          `workflowMetadataInvalidValue` is what the lanes route on.
+          */
           [`node:${node.id}:error`]: `Workflow node ${node.id} refused: metadata field ${READONLY_MCP_SERVERS_FIELD} carries ${readonlyMcpParse.rejectedCount} element(s) that are not strings; a read-only reviewer cannot run on an allowlist that lost entries`,
         },
       };
@@ -1406,6 +1422,14 @@ export async function runGraphCustomNode(
     IS contention, or a really unusable worktree, routes to that self-recovering lane instead of the
     terminal park — which is exactly what those classifiers exist to decide and what dropping the text
     made impossible. Graph EDGE routing (the `outcome`/`value` pair below) is untouched.
+    */
+    /*
+    FNXC:ErrorThrowSite 2026-12-05-00:52 (RUFU-772):
+    Declared message-only exemption, same reason class as the raw-CLI gate arm above: `outcome` is the step
+    session's RETURNED result and `outcome.error` is its string field, so no `Error` instance exists at this
+    seam and no stack can be read — the published text is exactly what the session reported. The block above
+    records the routing posture (this key already carries arbitrary session text from the throw sites);
+    this note records only why the exemption is honest rather than an oversight.
     */
     if (!outcome.success && typeof outcome.error === "string" && outcome.error.trim()) {
       const nodeErrorKey = `node:${node.id}:error`;

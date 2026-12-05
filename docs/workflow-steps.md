@@ -1673,6 +1673,54 @@ Reliability invariants preserved under authoritative mode:
 
 The interaction backstop lives in `packages/engine/src/__tests__/reliability-interactions/workflow-interpreter-cutover.test.ts`.
 
+### Published node error text
+
+<!--
+FNXC:ErrorThrowSite 2026-12-05-01:49:
+RUFU-772 (implementation RUFU-773). A deployment recorded 75 cards failing Plan Review whose only
+surviving record was `Plan Review failed before producing a verdict: Cannot read properties of
+undefined (reading 'trim')` — 30 hours of container log held no stack frame, so no file or line could
+be named and the cards were retried with no visible bound. The contract below is what makes "where did
+it crash" answerable from the card, and `packages/engine/src/__tests__/error-throw-site-ratchet.test.ts`
+is what stops the next `node:<id>:error` writer from quietly publishing a bare message again.
+-->
+
+When a graph node fails on a thrown value, the text it publishes on `node:<id>:error` is the original
+`error.message` as an **exact prefix**, followed by a **bounded throw site** when one is available:
+the first 4 `at ` frames of `Error.stack` (`MAX_THROW_SITE_FRAMES`), joined on one line with ` | `.
+Composed by `errorTextWithThrowSite()` in `packages/engine/src/workflows/error-throw-site.ts`.
+
+- The message must stay a prefix because this text is **classifier input**, not only display text:
+  `failureValue` routing, `isSessionContentionError`, and the missing-worktree session-start
+  extraction all pattern-match it, and the History action string `[pre-merge] Workflow step failed:
+  <step>` is matched elsewhere in code. A message owned by one of those two exclusions is returned
+  byte-identical with no frames appended.
+- Where it surfaces: the step output, the card's History body, and `task.error`. The terminal
+  diagnostic (`graph-failure-pure.ts`) whitespace-normalizes and truncates to
+  `MAX_VISIBLE_GRAPH_NODE_ERROR_LENGTH` (1 000 characters), which is the existing bound — the helper
+  itself never truncates.
+- Where it must never appear: **run-audit metadata**, which carries ids, counts, and fixed enums by
+  repo rule. That containment is pinned from the writer side — exactly the two modules that build
+  frame-bearing node error text (`workflows/workflow-graph-executor.ts`,
+  `execution/code-node-runner.ts`) may import the helper, and the ratchet fails if a third does.
+
+Six publishers are **declared message-only exemptions**, each carrying its reason at its site and an
+entry in the ratchet's allowlist. The reason classes are different and matter:
+
+| Site | Reason class |
+|---|---|
+| `executor/run-graph-custom-node.ts`, raw-CLI gate arm (`cliErrorText`) | returned string from the CLI runner — no `Error` instance exists, so any frame written here would name a call stack that never happened |
+| `executor/run-graph-custom-node.ts`, prompt/script mapping (`outcome.error`) | returned string from the step session — same reason |
+| `executor/run-graph-custom-node.ts`, read-only-MCP metadata refusal | authored refusal sentence, not a caught value — no `Error` in hand, and the actionable remedy is already in the text |
+| `workflows/workflow-graph-executor.ts`, `WorkspacePreparationError` hold | typed operator-actionable refusal — frames would name engine internals above a refusal whose remedy is a git action; the typed `value` plus the `workspacePreparation` payload carry the diagnosis |
+| `workflows/workflow-graph-executor.ts`, `OverlapResumeSynchronizationError` hold | typed operator-actionable refusal — the published blocker task ids *are* the diagnosis |
+| `workflows/workflow-graph-executor.ts`, `WorktreeBaseRefreshError` hold | typed operator-actionable refusal — `refresh.kind`/`refresh.detail` already name the actionable refusal |
+
+The four frame-capable publishers are the post-loop node failure result, the completion-summary
+degrade arm, the non-degradable `node-handler` extension catch, and the `type: "code"` runner catch;
+each is asserted by a test that reads the published text and checks both the exact prefix and the
+bounded frame count.
+
 ## Workflow Step APIs
 
 <!--
