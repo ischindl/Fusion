@@ -10736,6 +10736,8 @@
       "dreamSchedule": "",
       "stashScopeLabel": "",
       "stashScopeHelp": "",
+      "stashLegacyLaneLabel": "",
+      "stashLegacyLaneHelp": "",
       "scopeDiscoverButton": "",
       "scopeDiscoverFilled": "",
       "scopeDiscoverAlreadyCurrent": "",

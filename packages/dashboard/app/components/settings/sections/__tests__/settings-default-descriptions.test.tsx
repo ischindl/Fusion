@@ -242,6 +242,9 @@ const SETTING_DESCRIPTION_KEYS: Record<string, string> = {
   // RUFU-1154: rendered row in Settings → Memory, so it maps to its own help key rather than being
   // allowlisted — the row exists precisely so the operator can read the cost before turning isolation on.
   stashScopeUserId: "memory.stashScopeHelp",
+  // RUFU-1352: the dual-read-lane discharge row. The key was schema-and-runtime only (memory-backend.ts:2111)
+  // with zero dashboard files, so the temporary lane RUFU-1348 shipped had no operator door to retire it.
+  stashLegacyPersonalReadLane: "memory.stashLegacyLaneHelp",
   /*
   FNXC:StashSessionCapture 2026-08-19-05:09:
   (RUFU-122) Task-terminal transcript upload controls (Stash backend only).
@@ -382,6 +385,21 @@ const SETTING_DESCRIPTION_KEYS: Record<string, string> = {
 
 /** Setting keys intentionally not surfaced as a plain Settings UI description field, with reasons. */
 const NOT_SURFACED_ALLOWLIST: Record<string, string> = {
+  /*
+  FNXC:BoardStagnationAlerting 2026-12-05-21:25 (RUFU-1203 aftermath):
+  RUFU-1203 landed the alertable board-stagnation authority (`23c7612024`) as three settings keys in
+  `settings-schema.ts` and an engine-side notifier, and mapped none of them here, so
+  "every DEFAULT_SETTINGS key is either mapped or allowlisted" has been RED on `main` since that merge —
+  invisible to the CI Gate because the curated `engine-core` allow-list does not run this dashboard guard.
+  They are allowlisted, not mapped, because nothing renders them: `grep boardStagnation
+  packages/dashboard/app` answers zero non-test files, so there is no row whose help text could state a
+  default. Giving a threshold an invisible knob is RUFU-1203's own objection, so whether these three belong
+  in Settings is an open operator question, not a decision this entry makes; this entry only stops a landed
+  change from keeping the guard red.
+  */
+  boardStagnationAlertingEnabled: "schema-and-notifier only since RUFU-1203; no rendered Settings field exists",
+  boardStagnationCompleteWindowHours: "schema-and-notifier only since RUFU-1203; no rendered Settings field exists",
+  boardStagnationAdvanceWindowHours: "schema-and-notifier only since RUFU-1203; no rendered Settings field exists",
   // FNXC:TaskOutputLanguage 2026-08-19-14:56: Legacy compatibility remains persisted but hidden behind the three-mode selector.
   taskDefinitionInInputLanguage: "legacy task-output-language compatibility flag, not a rendered Settings field",
   // FNXC:GitHubStarPrompt 2026-08-24-00:34: Internal dismissal timestamp written by useGitHubStarPrompt when the operator dismisses the star ask; runtime bookkeeping state, not a user-editable Settings field.

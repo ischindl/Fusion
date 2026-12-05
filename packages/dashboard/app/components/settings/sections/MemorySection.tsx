@@ -393,6 +393,37 @@ export function MemorySection({ form, setForm, memory }: MemorySectionProps) {
         />
       )}
 
+      {/*
+      FNXC:StashLegacyReadLaneRow 2026-12-05-20:21 (RUFU-1352):
+      RUFU-1348 gave the temporary dual-read lane a discharge condition — "code-determined completion, or a
+      flag an operator flips, never a quiet permanent state" — and shipped only the flag half:
+      `stashLegacyPersonalReadLane` was read at `memory-backend.ts:2111` and declared in the schema, while
+      `grep stashLegacyPersonalReadLane packages/dashboard` answered zero files. The only way to flip it was a
+      whole-settings-object write, which is the very last-write-wins footgun the operator is warned about
+      elsewhere in this section. This is the missing half, on the same per-key path `stashVectorSearch` uses.
+
+      The row binds to the RESOLVED value (`!== false`), not to the presence of a stored override, and that
+      inversion is the deliverable: the schema default is `true`, so a row reading `form.x === true` would
+      render unchecked on an unset project and advertise an off lane that is in fact serving every request —
+      the operator would believe the personal domain is retired while two Stash requests still run per search.
+      Visibility matches the sibling scope rows (Stash-only): outside Stash there is no lane to retire.
+      The help text is bound to shipped behavior (`dualLaneActive()` at memory-backend-stash.ts:1777 and the
+      merge/timeout path at :1752-1768); changing that behavior must change this copy in the same commit.
+      */}
+      {form.memoryBackendType === "stash" && (<SettingsToggleRow
+          descriptor={{
+            key: "stashLegacyPersonalReadLane",
+            label: t("settings.memory.stashLegacyLaneLabel", "Stash legacy personal read lane"),
+            help: t(
+              "settings.memory.stashLegacyLaneHelp",
+              "While a project scope is set, every Stash search asks twice: once with the scope header and once without it, and the two answers are merged and deduplicated, so memory saved before the scope existed keeps appearing. Turn this off to retire the second request; from then on only rows inside the scope are readable. With no scope configured this changes nothing — there is one store and one request. The merged answer falls back to the scoped half alone when the first request took more than half of the 4-second dual-lane budget. Default: enabled.",
+            ),
+            scope: "project",
+          }}
+          value={form.stashLegacyPersonalReadLane !== false}
+          onChange={(v) => setForm((f) => ({ ...f, stashLegacyPersonalReadLane: v === true }))}
+        />)}
+
       <SettingsToggleRow
         descriptor={{
           key: "memoryAutoSummarizeEnabled",

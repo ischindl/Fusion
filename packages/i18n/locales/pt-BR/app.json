@@ -10736,6 +10736,8 @@
       "dreamSchedule": "Cronograma de sonhos",
       "stashScopeLabel": "",
       "stashScopeHelp": "",
+      "stashLegacyLaneLabel": "",
+      "stashLegacyLaneHelp": "",
       "scopeDiscoverButton": "",
       "scopeDiscoverFilled": "",
       "scopeDiscoverAlreadyCurrent": "",
