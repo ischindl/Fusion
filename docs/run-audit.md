@@ -3938,6 +3938,36 @@ refused for the shape of its own landing:
    `mergeDetails.landedFiles`, then the ignore index, because a card instructed to write a forensic artifact
    under `.fusion/tasks/**` can never have that path on `main`.
 
+A path citation is the one rung whose input is prose, so it is the rung that refuses honest claims. A summary
+names a file the way an author reads it in an editor — the trailing segments, without the package prefix — and
+it is markdown, so the citation can arrive wrapped in emphasis or inline-code markers. Two widenings landed
+against measured wedges, and neither weakens the fabrication door:
+
+- **Suffix against the landing's own proof** (RUFU-1345, measured on RUFU-625 and RUFU-653): exactly one entry
+  of `mergeDetails.landedFiles`, or of the recorded landed commit's file list, ending with the cited segments at
+  a path boundary corroborates as `path-landed-via-suffix` (non-blocking). Several matches is
+  `path-suffix-ambiguous` and refuses, because the claim then names no single file. The match is bound to the
+  landing's proof and never to the repository at large — a free-path match would let a citation name another
+  card's file, the RUFU-484 misattribution class in a new costume.
+- **A landing git proved to be a no-op** (RUFU-780, measured at `merge_retries` 3, re-refused twice after the
+  rung above was already deployed): `mergeDetails.noOpMerge` with `mergeConfirmed` is git's own statement that
+  the branch added nothing to the integration ref, and such a landing records NEITHER `commitSha` NOR
+  `landedFiles` — so there is no per-card proof to match against and every citation refuses forever, on a
+  summary that is persisted at completion and re-read byte-for-byte on every re-probe. The citation is therefore
+  corroborated against the integration ref's tracked tree (`ls-tree -r --name-only`, asked lazily, once per
+  finalize): a unique segment-boundary match is `path-landed-via-ref-suffix`, and what the tree cannot name is
+  `path-unmatched-on-noop-landing`. Both are non-blocking and countable, because the delivery verdict for a
+  no-op landing comes from containment, which the merge lane already proved, and an unmatched path there is a
+  defect in the summary's wording rather than evidence of an undelivered card.
+
+A landing git did NOT prove to be a no-op keeps the full refusal (`path-not-on-integration-ref`), the RUFU-355
+shape — a summary citing commits and a path with no merge record behind it — is not a proven no-op, and a
+fabricated SHA keeps blocking force under every landing shape. Citation hygiene is part of the same honesty:
+markdown emphasis and inline-code markers are stripped from token edges (RUFU-780 reached git as
+``**`packages/cli/src/commands/task-text-intake.ts``), and a token carrying a quote or a comma is not treated as
+a path at all — an argv literal like `["task","comment","--body","./notes.md"]` is a code sample, and no tracked
+path in this repository contains either character.
+
 **What a refusal is, and is not.** It is a **human wait**, the same disposition the neighbouring zero-commit
 and landing-truth doors produce: `blocked` out of the finalize primitive, the tool's in-place refusal shape at
 intake. It writes **no `status`, no `column`, no `mergeDetails`**, merges nothing, approves nothing, bypasses
