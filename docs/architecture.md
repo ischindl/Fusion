@@ -2205,7 +2205,21 @@ pass, and `EXTENSION_STORE_BOOT_TIMEOUT_MS` (30 000 ms) bounds only the awaited 
 RUFU-388's doc-parity guard could not see this because it compares the four stage names and their order,
 not the prose of the bullet around them. Rewritten to sit on the shipped lines; the surrounding bullets
 were already true and stay byte-identical.
+
+FNXC:TaskStoreBootDeadline 2026-12-05-20:43 (CEO heartbeat; measurement input for RUFU-1196 step 0):
+Three lanes exhausted the caller budget on 2026-12-05 with a stage record that names no failure at all:
+`applySchema` spanning 32 606 ms (this session, three calls) and 82912 ms (a reviewer lane at 20:11Z)
+against the 30 000 ms budget, with no `FAILED` marker and no advisory-lock sentence. That is a third
+budget-exhaustion shape, and it is not the two shapes below wearing a hat: the two rejection shapes and
+the ordering sentence stay byte-identical (the ordering is machine-checked, the doc-parity guard
+enumerates its four stage names). The new shape is what RUFU-1235's own plan predicted and what
+`SCHEMA_MUTATION_LOCK_TIMEOUT_MS` warns about in words - "raising it converts this bug into a slower
+boot" - now measured from the caller's side: the raised bound landed merged on 2026-12-02
+(`b8d24733f973db8711e50e3883648a57c49759d1`), and by 2026-12-05 `applySchema` alone routinely exceeds
+the budget it was raised to avoid hitting, so the outcome for a lane is the same as before the fix.
+Recorded here because a lane that cannot name this shape does the one useless thing: it re-polls.
 -->
+
 Every extension tool resolves its store through one `getStore(projectRoot)` seam, so the boot cost
 and its deadline are shared by all of them rather than paid per surface:
 
@@ -2271,6 +2285,36 @@ and its deadline are shared by all of them rather than paid per surface:
   arriving inside the backoff learns where the abandoned attempt stalled instead of only that it
   stalled. That text is credential-safe by construction: phase labels and durations, never SQL text,
   bound parameters, connection URLs, or a driver's `detail`.
+
+- **A stage can SUCCEED past the budget (the third budget-exhaustion shape, measured 2026-12-05).** The
+  same answer text (`fn extension TaskStore boot timed out after 30000ms`) now arrives with three
+  mutually exclusive stage readings, and only the first two were ever documented:
+  1. `lock-wait-failed` - `applySchema FAILED after 20 004-20 535 ms` plus the sentence naming the
+     `fusion:sqlite-migration-state` advisory lock. The server set its own ~20 s bound and the stage
+     died there. Documented and fixed (`docs/solutions/reliability/boot-advisory-lock-fanout-shared-per-boot-burst.md`,
+     merged as RUFU-1235).
+  2. `stalled` - a bare budget expiry with no stage completing at all: the shape RUFU-377 could not
+     attribute, and still the hardest one, because nothing in the stage record finished.
+  3. `slow-success` (new) - `applySchema` reports its own duration ABOVE the caller budget with no
+     failure marker and no lock sentence. Nothing is wrong with the database; the stage is simply slower
+     than the 30 s the caller is allowed to wait, so the caller dies first while the work keeps running.
+     Measured census of `applySchema` on 2026-12-05, one host, budget 30 000 ms: 21 209, 21 517, 22 746,
+     27 698, 28 491, 32 606, 35 628, 40 147, 78 306, 82 912 ms - so the stage exceeds the budget on its
+     own, before any stall is needed, against a cold-boot baseline of 226-229 ms (RUFU-377).
+  Three consequences bind any classifier and any lane reading this line. **(a)** A `slow-success` answer
+  is not a database outage and must not be reported as one: `/api/health` on the same host answered
+  `status: ok` with `database: healthy` in under a second at 12:34Z while `store-open` spent 78 306 ms in
+  the schema pass, so availability and boot cost are different measurements (RUFU-462's lesson restated
+  for this seam). **(b)** Re-polling cannot repair it. An identical `applySchema` value repeated across
+  calls with a growing `elapsed` is the fingerprint of the SAME abandoned in-flight boot, not of several
+  independent failures - measured as 32 606 ms held constant while `elapsed` went 283 163 -> 325 196 ->
+  365 878 ms across three refused writes. Each re-poll re-arms the 5 000 ms cooldown, so the retry
+  instruction that STAS-299 ships is satisfiable only once the abandoned boot finishes, measured 425-588
+  s after its start: the hint is a latency statement, not a completion statement. **(c)** The healthy
+  reading is a fourth state, not the absence of a row: a boot whose stages all finish inside the budget
+  is the only sample that may be called healthy, and a `slow-success` sample may not be folded into it
+  just because no stage reported `FAILED`.
+
 - **A query failure names its table and SQLSTATE (STAS-335).** A board read that *errored* after a
   successful boot never reached the boot seam, so its only report was Drizzle's wrapper — the whole
   statement re-printed, with the SQLSTATE buried in the `cause`. `describeStoreQueryFailure` now
