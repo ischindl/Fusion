@@ -90,7 +90,16 @@ export type CompletionClaimFindingCode =
   /** Rung B hit: a real commit that is an ancestor of the integration ref. */
   | "sha-on-integration-ref"
   /** A cited path is not on the integration ref, not a recorded landed file, and not ignorable. */
-  | "path-not-on-integration-ref";
+  | "path-not-on-integration-ref"
+  /*
+  FNXC:CompletionClaimEvidence 2026-12-05-14:40 (RUFU-1345):
+  A package-relative citation corroborated by the landing's OWN recorded file list. Non-blocking and
+  countable, so "the claim abbreviated its path and the door proved it" stays distinguishable from a
+  citation that named the root-relative path outright (`path-not-on-integration-ref` never fired).
+  */
+  | "path-landed-via-suffix"
+  /** A cited path's suffix matches SEVERAL recorded landed files, so it proves nothing about which one. */
+  | "path-suffix-ambiguous";
 
 export interface CompletionClaimFinding {
   code: CompletionClaimFindingCode;
@@ -277,6 +286,28 @@ async function probeLine(repoDir: string, args: string[], timeoutMs: number): Pr
   return run.stdout.trim();
 }
 
+/*
+FNXC:CompletionClaimEvidence 2026-12-05-14:40 (RUFU-1345):
+A completion summary names the file it changed the way an author reads it in an editor — the trailing
+segments, without the package prefix. Measured twice on this board: RUFU-625 cited
+`types/task/task-log.ts` while its squash `bd79f6d0` carries `packages/core/src/types/task/task-log.ts`,
+and RUFU-653 cited `executor/record-main-checkout-landed.ts` while its recorded `landedFiles` list carries
+`packages/engine/src/executor/record-main-checkout-landed.ts`. Both landings are git-proven deliveries
+(`mergeConfirmed: true`, the commit on `main`), and both cards were refused at their own finalize door and
+re-refused on every re-probe of the same persisted summary (RUFU-653: 11 refusals, `merge_retries` 3).
+
+Corroboration therefore accepts a segment-boundary suffix — but ONLY against the landing's own proofs
+(`mergeDetails.landedFiles`, and the file list of the recorded landed commit), never against the whole
+repository. A free-path suffix match over the tree would let a citation name some other card's file, which
+is the RUFU-484 misattribution class in a new costume. Uniqueness is the whole safety property: exactly one
+proof entry may end with the cited segments, and two matches refuse because the claim then names no file.
+*/
+/** Segment-boundary suffix match: `executor/foo.ts` names `packages/engine/src/executor/foo.ts`, never `myexecutor/foo.ts`. */
+function suffixMatchesIn(citedPath: string, candidates: readonly string[]): string[] {
+  const needle = `/${citedPath}`;
+  return candidates.filter((entry) => entry === citedPath || entry.endsWith(needle));
+}
+
 /** Prefix-tolerant SHA comparison: a claim may cite 9 chars while the row records 40. */
 function sameSha(a: string | undefined, b: string | undefined): boolean {
   const left = a?.trim().toLowerCase();
@@ -389,6 +420,26 @@ export async function resolveCompletionClaimEvidence(
   }
 
   const landedFileSet = new Set((input.landedFiles ?? []).map((file) => file.trim()).filter(Boolean));
+
+  /*
+  FNXC:CompletionClaimEvidence 2026-12-05-14:40 (RUFU-1345):
+  The second proof source is the recorded landed commit's OWN file list, so a recovery pass that calls the
+  door with `landedFiles: []` but a real `mergeDetails.commitSha` can still corroborate a package-relative
+  citation. Lazy and asked once per resolution: a pass whose citations all match literally never pays the
+  subprocess, and an absent `landedSha` never forks one at all.
+  */
+  let landedCommitFiles: Promise<string[]> | undefined;
+  const readLandedCommitFiles = (): Promise<string[]> => {
+    if (!input.landedSha) return Promise.resolve([]);
+    if (!landedCommitFiles) {
+      landedCommitFiles = probeLine(
+        input.repoDir,
+        ["show", "--name-only", "--format=", input.landedSha],
+        timeoutMs,
+      ).then((out) => (out ? out.split("\n").map((line) => line.trim()).filter(Boolean) : []));
+    }
+    return landedCommitFiles;
+  };
 
   /*
   Rung C is computed ONCE per call: the card's proven landed commit. `findProvenLandedCommit` is the
@@ -519,6 +570,23 @@ export async function resolveCompletionClaimEvidence(
     */
     const ignored = await probeBoolean(input.repoDir, ["check-ignore", "-q", citedPath], timeoutMs);
     if (ignored.kind === "yes") continue;
+    /*
+    Rung 4 (RUFU-1345): the landing's own recorded proof, matched by segment-boundary suffix. `landedFiles`
+    and the landed commit's file list are both statements about THIS card's delivery, so a unique match here
+    corroborates without ever asking the repository what files it happens to contain.
+    */
+    const proofEntries = [...landedFileSet, ...await readLandedCommitFiles()];
+    if (proofEntries.length > 0) {
+      const matches = suffixMatchesIn(citedPath, proofEntries);
+      if (matches.length === 1) {
+        findings.push({ code: "path-landed-via-suffix", blocking: false, path: citedPath });
+        continue;
+      }
+      if (matches.length > 1) {
+        findings.push({ code: "path-suffix-ambiguous", blocking: true, path: citedPath });
+        continue;
+      }
+    }
     findings.push({ code: "path-not-on-integration-ref", blocking: true, path: citedPath });
   }
 
@@ -582,6 +650,9 @@ export function buildCompletionClaimRefusalSentence(findings: CompletionClaimFin
     if (finding.code === "sha-unresolvable") return `commit ${finding.sha} (does not resolve in this repository)`;
     if (finding.code === "sha-not-on-integration-ref") {
       return `commit ${finding.sha} (a real commit, but not on the integration ref and not this card's proven landed work)`;
+    }
+    if (finding.code === "path-suffix-ambiguous") {
+      return `path ${finding.path} (its trailing segments match several files this card landed, so the claim names no single file — cite the full repository-relative path)`;
     }
     return `path ${finding.path} (not present on the integration ref, not a recorded landed file, and not an ignorable artifact)`;
   });

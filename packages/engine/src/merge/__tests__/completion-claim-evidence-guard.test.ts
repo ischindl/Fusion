@@ -359,6 +359,57 @@ describeIfGit("completion claim evidence resolver (real git)", () => {
     expect(result.findings.map((f) => f.path)).toEqual(["not/landed/either.ts"]);
   });
 
+  /*
+  FNXC:CompletionClaimEvidence 2026-12-05-14:40 (RUFU-1345):
+  The two measured wedges, both landed and both refused at their own finalize door: RUFU-625 cited
+  `types/task/task-log.ts` for `packages/core/src/types/task/task-log.ts` (squash `bd79f6d0`), and RUFU-653
+  cited `executor/record-main-checkout-landed.ts` for `packages/engine/src/executor/record-main-checkout-landed.ts`
+  (squash `eddbfe5830`, 11 refusals, `merge_retries` 3). A completion summary names a file the way an author
+  reads it in an editor; the door accepts that only against the landing's own recorded proof.
+  */
+  it("corroborates a package-relative citation against the landing's own recorded file list", async () => {
+    const repo = newRepo("rufu1345-suffix-landedfiles");
+    commitFile(repo, "README.md", "chore: baseline");
+    const result = await baseResolve(repo, {
+      paths: ["executor/record-main-checkout-landed.ts"],
+      landedFiles: [
+        "packages/engine/src/executor/record-main-checkout-landed.ts",
+        "packages/engine/src/merge/other.ts",
+      ],
+    });
+    expect(result.findings.filter((f) => f.blocking)).toEqual([]);
+    expect(result.findings.map((f) => f.code)).toEqual(["path-landed-via-suffix"]);
+  });
+
+  it("corroborates a suffix from the recorded landed commit when the pass carries no landed list", async () => {
+    const repo = newRepo("rufu1345-suffix-commit");
+    const landedSha = commitFile(repo, "packages/core/src/types/task/task-log.ts", "feat(T-1): land the nested file");
+    const withoutProof = await baseResolve(repo, { paths: ["types/task/task-log.ts"], landedFiles: [] });
+    expect(withoutProof.findings.filter((f) => f.blocking).map((f) => f.code)).toEqual(["path-not-on-integration-ref"]);
+
+    const withProof = await baseResolve(repo, { paths: ["types/task/task-log.ts"], landedFiles: [], landedSha });
+    expect(withProof.findings.filter((f) => f.blocking)).toEqual([]);
+    expect(withProof.findings.map((f) => f.code)).toEqual(["path-landed-via-suffix"]);
+  });
+
+  it("refuses a suffix that matches nothing, a foreign sibling, and an ambiguous suffix", async () => {
+    const repo = newRepo("rufu1345-suffix-refusals");
+    commitFile(repo, "README.md", "chore: baseline");
+
+    const absent = await baseResolve(repo, { paths: ["packages/core/src/definitely/not/real.ts"], landedFiles: [] });
+    expect(absent.findings.filter((f) => f.blocking).map((f) => f.code)).toEqual(["path-not-on-integration-ref"]);
+
+    const foreign = await baseResolve(repo, { paths: ["executor/a.ts"], landedFiles: ["packages/other/myexecutor/a.ts"] });
+    expect(foreign.findings.filter((f) => f.blocking).map((f) => f.code)).toEqual(["path-not-on-integration-ref"]);
+
+    const ambiguous = await baseResolve(repo, {
+      paths: ["src/dup.ts"],
+      landedFiles: ["packages/a/src/dup.ts", "packages/b/src/dup.ts"],
+    });
+    expect(ambiguous.findings.filter((f) => f.blocking).map((f) => f.code)).toEqual(["path-suffix-ambiguous"]);
+    expect(buildCompletionClaimRefusalSentence(ambiguous.findings)).toContain("several files this card landed");
+  });
+
   it("reports retry, never a finding, when the repository or the ref cannot be measured", async () => {
     const missing = await resolveCompletionClaimEvidence({
       repoDir: join(tmpdir(), "rufu484-directory-that-does-not-exist"),
