@@ -72,6 +72,25 @@ afterEach(() => {
 });
 
 describe("completion claim citation parser", () => {
+  /*
+  FNXC:CompletionClaimEvidence 2026-12-05-18:40 (RUFU-780):
+  Full replay of RUFU-780's persisted summary, the exact nine citations the live door refused at 17:16Z.
+  */
+  it("replays RUFU-780's own refused claim without the argv literal and the markdown wrapper", () => {
+    const claim = [
+      "Landed **`packages/cli/src/commands/task-text-intake.ts**` as the typed-description carrier.",
+      'The CLI array was ["task","comment","RUFU-677","--body","./notes.md"] and the example used --body-file notes/x.md.',
+      "Verified with pnpm --filter @runfusion/fusion exec vitest run src/__tests__/task-text-intake.test.ts src/__tests__/bin.test.ts src/commands/__tests__/task.test.ts.",
+    ].join("\n");
+    expect(extractCompletionClaimCitations(claim).paths).toEqual([
+      "packages/cli/src/commands/task-text-intake.ts",
+      "notes/x.md",
+      "src/__tests__/task-text-intake.test.ts",
+      "src/__tests__/bin.test.ts",
+      "src/commands/__tests__/task.test.ts",
+    ]);
+  });
+
   it("replays RUFU-355's claim and extracts exactly the two SHAs and the one path", () => {
     expect(extractCompletionClaimCitations(RUFU_355_CLAIM_TEXT)).toEqual({
       shas: ["976a2034d", "59c633591"],
