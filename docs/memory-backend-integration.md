@@ -554,17 +554,34 @@ opposite of it.
 | write | `QmdMemoryBackend.write` delegates to `FileMemoryBackend.write` and only then calls `scheduleQmdProjectMemoryRefresh` (`memory-backend.ts:554, 570-584`) | `StashMemoryBackend.write` POSTs one `memory` event and **never touches the filesystem** (`memory-backend-stash.ts:1610-1646`) |
 | what the index covers | `<rootDir>/.fusion/memory`, mask `**/*.md` (`memoryWorkspacePath`, `buildQmdCollectionAddArgs`) | events under one session per project root (`stashSessionIdFor`) |
 | read | the file, then the index, then the deterministic file scorer as the fallback lane | `read()` renders the last 10 recalled rows as pseudo-markdown (`memory-backend-stash.ts:1571-1597`) |
+| who writes the durable files | `FileMemoryBackend` and every direct writer | the SAME writers: `fn_memory_append` calls `appendFile` unconditionally (`agent-tools.ts:7400, 7443`) |
+| what keeps the index current | every write path refreshes, behind `resolveMemoryBackend(settings).type === "qmd"` (`agent-tools.ts:7444-7446`) | nothing refreshes anything: the guard reads false and Stash indexes captures, not files |
 | `get(path)` | `getMemoryFile(...)` — real path, real lines | returns `content: ""`, `totalLines: 0`: *"Not file-path oriented — fails closed"* (`memory-backend-stash.ts:1647-1657`) |
 
-So the setting is not a search upgrade; it is a **store swap**, and the swap has a casualty list. Nothing
-writes `.fusion/memory/**` under `stash`, therefore the curator loses its subject: `memory-dreams.ts`
-replaces a processed daily file with a one-line stub (`memory-dreams.ts:158, 221`), the long-term budget
-maintenance collapses exact duplicate sections and retires the oldest whole sections verbatim into
-`ARCHIVE-YYYY-MM-DD.md`, the memory backup is what every maintenance write must first succeed against,
-`fn_memory_get` and the Memory view read those same paths, and `MEMORY_LONG_TERM_WRITE_CEILING_BYTES`
-refuses an oversized long-term append and lands the note in the dated daily layer
-(`packages/engine/src/memory/memory-budget.ts:116-118`). All of them address `.fusion/memory/**`. A
-cutover that skips §8.2 does not move memory to Stash; it deletes the tier the curator exists to protect.
+**This section's first draft was wrong, and the correction is the finding.** It claimed nothing writes
+`.fusion/memory/**` under `stash`. Files keep being written: `fn_memory_append` appends with `appendFile`
+(`agent-tools.ts:7400, 7443`), `memory-dreams.ts` writes its stub with `writeFile` (`memory-dreams.ts:158,
+221`), the budget maintenance and memory backup write paths, the Memory view's file API
+(`writeProjectMemoryFile`). The claim was checked against the backend interface instead of against the
+callers, which is how a wrong sentence gets into a document that exists to be trusted. What `stash` removes
+is narrower and harder to notice:
+
+1. **The index is abandoned, not the file.** Both qmd refresh calls in the append tool sit behind
+   `if (resolveMemoryBackend(settings).type === "qmd")`, so on a `stash` project nothing refreshes any index
+   over `.fusion/memory/**`, while Stash indexes chat/task *captures* instead of the durable corpus. Recall
+   then answers from the deterministic term scorer over raw files (`searchMemoryFiles`) plus Stash rows —
+   `searchesDurableMemoryFileLayer()` returns true for exactly this backend (`project-memory.ts:388-390`),
+   and the reserved-slot merge of RUFU-1337 exists because those two lanes do not share a score scale.
+2. **A save through the UI loses content.** `PUT /api/memory` is backend-aware
+   (`register-settings-memory-routes.ts:1425`), so under `stash` it becomes a single event whose body is cut
+   by `content.substring(0, 4000)` (`memory-backend-stash.ts:1620`) while the 36 KiB `MEMORY.md` on disk keeps
+   its previous bytes. The route answers success for content that landed nowhere readable.
+3. **Nothing connects a recalled row to a place.** Stash rows carry no `source_path`, so `get()` fails closed
+   and `fn_memory_get` cannot resolve them (the RUFU-1135 class).
+
+So the setting is not a search upgrade; it is a **store split**: the durable corpus stays in files that stop
+being indexed, the captures live in Stash without a path, and the two share no identity. A cutover that
+skips §8.2 does not fix that by picking a winner — it needs the identity in §8.3 either way.
 
 ### 8.2 The invariant this contract asks to be approved
 
