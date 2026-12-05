@@ -635,6 +635,49 @@ triggers **after an accepted write to that file**, never on a timer alone — a 
 paths perform is exactly how RUFU-1010 measured that "the Stash index never received the durable layered
 memory corpus (write paths refresh only qmd)" (`memory-backend.ts:1195-1200`).
 
+### 8.6 What the Stash Claude plugin actually does with memory (read at the source, 2026-12-05)
+
+Read in the Stash checkout at `plugins/claude-plugin/` and `stashai/plugin/` (tip `48f177971`), because
+"how does Stash do memory" is the question that decides §8.2, and the answer is not what the naming suggests.
+
+**Write path: five hooks, four event types, no distillation.** The plugin is five thin Claude hook scripts
+(`on_session_start.py`, `on_prompt.py` on UserPromptSubmit, `on_tool_use.py` on PostToolUse, `on_stop.py`
+per turn, `on_session_end.py`) over one shared library. That library pushes exactly four event types —
+`user_message`, `tool_use`, `assistant_message`, `session_end` (`stashai/plugin/hooks.py:331, 373, 406,
+537`) — through one call, `client.push_event(agent_name, event_type, content, session_id, metadata,
+client)`. The whole plugin library touches six endpoints: `/api/v1/users/me`, `/me/sessions`,
+`/me/sessions/events`, `/me/history-events`, `/me/transcripts`, `/me/sessions/{id}/artifacts`. Every stream
+function ends in `except Exception: pass`, so capture can never break the session it records. SessionStart
+additionally spawns a transcript watcher (client-side gzip, then `POST /me/transcripts`) and a skills sync.
+
+**Read path: there is no recall hook.** Grepping `recall`, `capture` and `memory` across `stashai/plugin/*.py`
+returns nothing, and neither `/api/v1/recall` nor `/api/v1/extraction` is called by any plugin. What
+SessionStart injects is not recalled content but a briefing that memory is a *filesystem the agent queries*:
+the `CONTEXT` block in `plugins/claude-plugin/scripts/on_session_start.py:29-49` tells the agent to run
+`stash ls`, `stash search "<query>"`, `stash vfs ls /me`, `stash vfs "rg \"query\" /me"`, and to read
+`/me/sessions/_index.jsonl`. Retrieval is therefore **pull, agent-driven, federated**:
+`/api/v1/me/sources/search` (with `--source files|sessions|gmail|jira|…`), `/api/v1/me/vfs/searches`,
+`/api/v1/me/vfs/wiki-search`, and event search under `/me/sessions/events/search`.
+
+**Distillation is server-side and is a second curator.** Stash runs its own curators that need a model key:
+"the workspace curator, which reads this workspace's own memory, and the shared-wiki curator, which reads
+material mixed from every end user" (`stash/docs/running-stash.md:103-108`), with a wiki-writing phase that
+advances in daily passes (`:197`).
+
+**What this decides, and what it does not.** Two things are worth copying verbatim: append-only ingest with
+a small closed event-type vocabulary, and a capture path that cannot break the session. One thing must not be
+copied: pull-only recall over a CLI. Fusion's lanes receive recall cues injected per turn
+(`buildProactiveMemoryCueBlock`, `buildPerTurnMemoryRecallCue`) and RUFU-122 measured what a broken injected
+page costs, so a Stash-backed Fusion memory must keep the injected page even if Stash itself never injects
+anything. And the §8.2 collision now has a name on both sides: if Fusion pushed memory into Stash,
+Fusion's curator (files, tiers, backup, `fn_memory_get`) and Stash's workspace/wiki curator would distill the
+same corpus twice.
+
+A third shape surfaced while reading and is **not** verified for this repo: Stash presents `/me` as a virtual
+filesystem, so "the directory search reads" could be Stash's own VFS (`/me/files`, `/api/v1/me/vfs/searches`)
+rather than a local path. Untested here: whether a workspace can write `.md` there, and what the auth and
+latency look like from the daemon's loop. It is listed so it is not mistaken for a recommendation.
+
 ### 8.5 The order that flips the switch, and what gates each step
 
 1. Index, per-file session identity, manifest, `tier` (this section).
