@@ -68,6 +68,36 @@ describe("getTaskMergeBlocker — the missing-gate arm is the only thing a closu
     expect(getTaskMergeBlocker(reviewTask({ record: noReference }), REQUIRED_GATE)).toBe(PRE_MERGE_STEPS_NOT_RUN_BLOCKER);
   });
 
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-05-00:37 (RUFU-499):
+  The record validator's carrier list must be the SAME closed set the closure ladder admits. RUFU-1270
+  added the operator's chat message as a third carrier (`OutsideWorkflowClosureAuthorization`) and
+  `closure-ops.ts:581` accepts it, so a chat-ordered closure wrote a record naming `msg-…` — while
+  `isValidClosureRecord` still recognised only a comment or an approval request and returned null. Every
+  production classifier reads the disposition through that one reader, so a chat-carried closure discharged
+  NOTHING: measured on RUFU-499 (work landed as `6f8f71d6f7`, `code-review` zero rows, card in Review) the
+  ladder passed its own authorization, pause and delivery legs, stamped the record on the move draft, and
+  the move still threw `task has enabled pre-merge workflow steps that never ran`. Three already-closed
+  cards (RUFU-1348/1351/1344) carried the same unreadable record and only escaped it because their source
+  lane carries no merge-blocker trait, so the door never asked.
+  */
+  it("clears the same arm for a record carried by the operator's chat message", () => {
+    const chatCarried = { ...RECORD, authorization: { operatorChatMessageId: "msg-d4d65b9b" } };
+
+    expect(getTaskMergeBlocker(reviewTask({ record: chatCarried }), REQUIRED_GATE)).toBeUndefined();
+  });
+
+  it("still refuses an answered gate when the record is chat-carried", () => {
+    const task = reviewTask({
+      record: { ...RECORD, authorization: { operatorChatMessageId: "msg-d4d65b9b" } },
+      rows: [{ workflowStepId: "code-review", status: "failed", verdict: "REVISE", at: "2026-12-05T00:37:00.000Z" }],
+    });
+    const blocker = getTaskMergeBlocker(task, REQUIRED_GATE);
+
+    expect(blocker).toBeDefined();
+    expect(blocker).not.toBe(PRE_MERGE_STEPS_NOT_RUN_BLOCKER);
+  });
+
   it("keeps every non-gate arm in force over a closed card", () => {
     const dirtyHold = reviewTask({ record: RECORD });
     dirtyHold.mergeDetails = { mergeConfirmed: false } as unknown as Task["mergeDetails"];

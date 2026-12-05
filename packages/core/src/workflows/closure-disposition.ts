@@ -232,7 +232,25 @@ function isValidClosureRecord(value: unknown): value is OutsideWorkflowClosureRe
   if (!authorization || typeof authorization !== "object") return false;
   const hasReference =
     (typeof authorization.operatorCommentId === "string" && authorization.operatorCommentId.length > 0) ||
-    (typeof authorization.approvalRequestId === "string" && authorization.approvalRequestId.length > 0);
+    (typeof authorization.approvalRequestId === "string" && authorization.approvalRequestId.length > 0) ||
+    /*
+    FNXC:OutsideWorkflowClosure 2026-12-05-00:37 (RUFU-499):
+    The THIRD carrier, and its absence here was a silent one-sided edit. RUFU-1270 added
+    `authorization.operatorChatMessageId` to the interface and to the ladder (`closure-ops.ts:581` admits it,
+    `:734` names it on the History line), but this validator — reached through `readOutsideWorkflowClosure`,
+    the ONLY reader production classifiers may consult — kept answering null for a chat-carried record. The
+    consequence is not a cosmetic one: the record is what discharges the merge door's `missing`-gate arm, so
+    a closure ordered from chat could never close a card sitting in a merge-blocker lane with an unrun gate.
+    Measured on RUFU-499: ladder passed authorization, pause discharge and the delivery leg, stamped the
+    record on the move draft, and `moveTask` still threw
+    `task has enabled pre-merge workflow steps that never ran`.
+    This is not a weakening: the carrier is proven before a record is ever built —
+    `tasks/operator-chat-carry.ts` requires a human send in a session bound to the acting agent, naming THIS
+    card, carrying a closure verb, inside the age window — so the validator is a shape guard against a
+    hand-written `sourceMetadata` field, not a second opinion about consent. An empty `authorization` object
+    still fails, which keeps `no fabricated evidence` in force.
+    */
+    (typeof authorization.operatorChatMessageId === "string" && authorization.operatorChatMessageId.length > 0);
   if (!hasReference) return false;
   if (record.proof !== undefined && !Array.isArray(record.proof)) return false;
   return true;
