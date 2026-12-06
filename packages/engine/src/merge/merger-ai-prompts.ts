@@ -283,7 +283,8 @@ export function buildMergeSystemPrompt(
     "  - The commit BODY must include:",
     "      1) one short narrative summary line,",
     "      2) a bullet list of key changes, and",
-    "      3) a `Files changed:` section populated from `git diff --stat`.",
+    "      3) a `Files changed:` section populated from `git diff --cached --stat`\n    " +
+    "         (the STAGED squash; a bare `git diff --stat` compares worktree to index and is empty here).",
     "  - Include the task-id prefix and the trailer lines EXACTLY as given in the",
     "    task instructions (they associate the commit with the board task).",
   ]
@@ -291,6 +292,18 @@ export function buildMergeSystemPrompt(
     .join("\n");
 }
 
+/*
+FNXC:MergeBodyEvidence 2026-12-06-19:55:
+The `Files changed:` section of a squash-merge body must come from the STAGED delta (`git diff --cached --stat`),
+not from a bare `git diff --stat`. Step 3 runs after `git merge --squash` has staged the result and before the
+commit, where a bare worktree-vs-index diff measures nothing: reproduced in a throwaway repository, the bare form
+printed 0 bytes while `--cached` printed the real 2-file delta. An agent handed an empty measurement fills the
+section in by improvising another command, and the instrument it reaches for (`git diff --stat main..HEAD`, a
+two-dot tip-to-tip range) misreports files the integration branch added after the merge base as deletions - the
+false finding agent-3ac88b82 measured against RUFU-1380 on 2026-12-06. `computeActualMergeCommitContext` already
+authors the deterministic body from the staged delta; the prompt must not ask for a weaker instrument than the
+code uses. The load-bearing assertion is in `merger-ai.test.ts` (it pinned `git diff --stat` before this change).
+*/
 export function buildMergePrompt(input: {
   taskId: string;
   branch: string;
@@ -322,7 +335,7 @@ export function buildMergePrompt(input: {
     "  3. Build a merge body from the staged squash diff:",
     "       - one short narrative summary line",
     "       - bullet list of key changes",
-    "       - `Files changed:` + the output of `git diff --stat`",
+    "       - `Files changed:` + the output of `git diff --cached --stat` (staged vs HEAD; a bare `git diff --stat` is empty after `merge --squash`)",
     "  4. Commit the staged result as a SINGLE commit whose subject summarizes the",
     `     actual changes${
       input.taskTitle

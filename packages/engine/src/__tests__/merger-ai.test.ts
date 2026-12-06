@@ -331,7 +331,11 @@ describe("parseReviewVerdict", () => {
     expect(prompt).toMatch(/Build a merge body from the staged squash diff/i);
     expect(prompt).toMatch(/bullet list of key changes/i);
     expect(prompt).toMatch(/Files changed:/i);
-    expect(prompt).toMatch(/git diff --stat/i);
+    // The staged delta is the only instrument that answers at step 3: after `merge --squash` the whole delta is
+    // staged, so a bare `git diff --stat` (worktree vs index) prints nothing and the body section gets improvised.
+    // Reproduced 2026-12-06: bare form = 0 bytes, `--cached` = the real delta. See FNXC:MergeBodyEvidence.
+    expect(prompt).toMatch(/git diff --cached --stat/i);
+    expect(prompt).not.toMatch(/output of `git diff --stat`/);
     expect(prompt).toMatch(/git commit -m "FN-1: <concise imperative summary of the squashed changes>" -m/i);
   });
 });
