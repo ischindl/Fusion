@@ -117,6 +117,58 @@ export type StashMemoryIndexPublishResult =
   | { status: "rejected"; failureCode: string }
   | { status: "unavailable" };
 
+/** Page-body ceiling for one wiki hit; over it the hit is returned truncated AND flagged. */
+export const STASH_WIKI_PAGE_CHAR_CAP = 6000;
+
+/** Pages per wiki query when the caller asks for none. */
+export const STASH_WIKI_DEFAULT_LIMIT = 5;
+
+/** The server's own `le=100` (`routers/files_tree.py:965`). */
+export const STASH_WIKI_MAX_LIMIT = 100;
+
+/** One curator-written wiki page, as the search answered it. NOT a memory-file coordinate. */
+export interface StashWikiPageHit {
+  readonly pageId: string;
+  readonly name: string;
+  /** Page body, HTML stripped to text when the page is `content_type: "html"`. */
+  readonly content: string;
+  readonly contentType: string;
+  readonly updatedAt: string;
+  /** `ts_rank` when the server supplied a finite one, else 1.0 (the RUFU-133 residual rule). */
+  readonly score: number;
+  /** True when `content` was cut at {@link STASH_WIKI_PAGE_CHAR_CAP}. */
+  readonly truncated: boolean;
+}
+
+/** Closed wiki-lane outcome. `rejected` is a refusal to ask; `unavailable` is a transport that could not answer. */
+export type StashWikiSearchResult =
+  | { status: "matched"; pages: readonly StashWikiPageHit[] }
+  | { status: "no-match" }
+  | { status: "rejected"; failureCode: string }
+  | { status: "unavailable"; failureCode: string };
+
+function toWikiPageHit(item: unknown): StashWikiPageHit | undefined {
+  if (!item || typeof item !== "object") return undefined;
+  const row = item as Record<string, unknown>;
+  const pageId = row.id === undefined ? "" : String(row.id);
+  if (pageId === "") return undefined;
+  const isHtml = row.content_type === "html";
+  const raw = isHtml ? row.content_html : row.content_markdown;
+  // HTML tags become spaces the way the server's own search vector does, and the page body is trimmed: a
+  // leading blank would ride into an injected recall page as noise, and trimming is not a silent loss.
+  const text = (typeof raw === "string" ? (isHtml ? raw.replace(/<[^>]+>/g, " ") : raw) : "").trim();
+  const rank = typeof row.rank === "number" && Number.isFinite(row.rank) ? row.rank : 1.0;
+  return {
+    pageId,
+    name: typeof row.name === "string" ? row.name : "",
+    content: text.slice(0, STASH_WIKI_PAGE_CHAR_CAP),
+    contentType: typeof row.content_type === "string" ? row.content_type : "markdown",
+    updatedAt: typeof row.updated_at === "string" ? row.updated_at : "",
+    score: rank,
+    truncated: text.length > STASH_WIKI_PAGE_CHAR_CAP,
+  };
+}
+
 interface StashSearchResultItem {
   id?: string | number;
   content?: string;
@@ -1761,6 +1813,71 @@ export class StashMemoryBackend implements MemoryBackend {
       published += chunk.length;
     }
     return { status: "indexed", eventCount: published };
+  }
+
+  // ── wiki read ───────────────────────────────────────────────────
+
+  /**
+   * Search the wiki the Stash curators WRITE (`GET /api/v1/me/pages/search`), not the raw events Fusion
+   * publishes.
+   *
+   * FNXC:StashWikiRead 2026-12-06-02:35 (operator direction, `docs/memory-backend-integration.md` §8.10):
+   * "začni vyhľadávať vo wiki, ktorú tvoria stash kuratori, nie v surových dátach". Reading the Stash source
+   * says this lane is a different corpus from `search()`, reachable by a different door, and it answers a
+   * different question:
+   *
+   * - The curators write `pages` (`services/scoped_curation_service.py:660`, `files_tree_service.py:713`) from
+   *   a feed over `history_events` (`services/curation_service.py:2217`). Published index rows ARE feed-eligible
+   *   for the owner's own wiki: `_feed_conditions` filters only curator-run sessions and owner
+   *   (`services/curation_service.py:1775-1809`, `_CURATOR_FEED_ELIGIBILITY` at :1674), so no event-type
+   *   allowlist excludes `memory_index`. Folder-scoped passes however require a `sessions` row carrying that
+   *   folder (`_folder_event_scope`, :1757), and `push_events_batch` creates none — so a Fusion event is
+   *   readable by the workspace-wide pass and structurally invisible to a folder-scoped one.
+   * - `/me/vfs/wiki-search` is NOT this door: it needs a developer workspace and an end-user identity
+   *   (`routers/vfs.py:103-116`, 400 "Indexed wiki search requires a developer workspace") and gates shared
+   *   pages on a privacy-review row. `/me/pages/search` searches the owner's own pages under `X-Stash-Scope`
+   *   (`routers/files_tree.py:965-975`), which is the shape Fusion already sends.
+   * - Its answer carries the whole page body (`files_tree_service.py:1735` selects `content_markdown`), so the
+   *   lane needs a ceiling: `STASH_WIKI_PAGE_CHAR_CAP` truncates WITH a flag, because silent truncation is the
+   *   §8.1 defect this cutover exists to stop repeating.
+   *
+   * What a wiki hit is NOT: it is not a memory file coordinate. `pages` rows carry no path and no line numbers,
+   * so they must never be handed to `fn_memory_get`'s path/line contract — that is the pathless-row defect
+   * RUFU-996 exists for. This method therefore returns its own hit type instead of `MemorySearchResult`, and
+   * merging wiki hits into an injected recall page is a later, explicit decision. The server itself calls its
+   * own answer candidates, not evidence: the VFS sibling's response ships `coverage`: "Ranked wiki candidates
+   * only; files, transcripts and connected sources are not searched."
+   *
+   * Fails closed and never throws. The refusal vocabulary is this lane's own and is deliberately outside the
+   * RUFU-1152 read-outcome registry (`StashReadEndpoint`): extending that closed enum is a documented
+   * follow-up, and a wiki refusal must not be recorded as a memory read, because then "the wiki is empty"
+   * would pollute the counts that answer "is durable memory missing?".
+   */
+  async searchWikiPages(
+    rootDir: string,
+    options: { query: string; limit?: number },
+  ): Promise<StashWikiSearchResult> {
+    const query = options.query.trim();
+    if (query === "") return { status: "rejected", failureCode: "empty-query" };
+    if (this.scopeUnusable()) return { status: "rejected", failureCode: "scope-unusable" };
+    const limit = Math.min(Math.max(Math.floor(options.limit ?? STASH_WIKI_DEFAULT_LIMIT), 1), STASH_WIKI_MAX_LIMIT);
+    const path = `/api/v1/me/pages/search?q=${encodeURIComponent(query)}&limit=${limit}`;
+    let resp: unknown;
+    try {
+      resp = await this.client(path, "GET", undefined, this.scopeSendable);
+    } catch (err) {
+      return { status: "unavailable", failureCode: this.readFailureCode(err) };
+    }
+    const items = (resp as { pages?: unknown } | null)?.pages;
+    // A body without a `pages` array is a broken ANSWER, never "the wiki holds nothing" (RUFU-1152's rule).
+    if (!Array.isArray(items)) return { status: "rejected", failureCode: "malformed-answer" };
+    const pages: StashWikiPageHit[] = [];
+    for (const item of items) {
+      const hit = toWikiPageHit(item);
+      if (hit) pages.push(hit);
+    }
+    if (pages.length === 0) return { status: "no-match" };
+    return { status: "matched", pages };
   }
 
   // ── get ────────────────────────────────────────────────────────────

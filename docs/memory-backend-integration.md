@@ -793,3 +793,54 @@ The publish result is a closed union and only `indexed` entitles the caller to m
 caller that caught a thrown error and marked rows sent anyway would make a memory file permanently
 unsearchable with no error anywhere — which is why the method answers `{status:"rejected", failureCode}` (and
 `scope-unusable` with zero requests) instead of throwing, on the same contract `write()` already keeps.
+
+## 8.10 Search starts in the wiki the curators write, not in the events Fusion publishes (2026-12-06)
+
+Operator direction: *"začni vyhľadávať vo wiki, ktorú tvoria stash kuratori, nie v surových dátach, ktoré
+stash ukladá."* Read at the Stash source (`/home/schindler/git/stash`, tip `48f177971`; note the checkout also
+holds `.worktrees/` copies of older revisions, so every path below was measured in `backend/` itself), this is
+a different corpus, a different door, and a different kind of answer.
+
+**The wiki is `pages`, and the curators are what write it.** `services/scoped_curation_service.py:660` and
+`services/files_tree_service.py:713` INSERT into `pages`; the curator's feed is a query over `history_events`
+(`services/curation_service.py:2217`). So the two layers are one chain, not two stores: events in, distilled
+pages out, searchable separately.
+
+**Fusion's published rows are feed-eligible for the owner's own wiki, and structurally invisible to a
+folder-scoped curator.** `_feed_conditions` (`services/curation_service.py:1775-1809`) adds only owner scope,
+the curator-run exclusion (`_CURATOR_FEED_ELIGIBILITY`, :1674) and the sharing scope; for the owner's internal
+wiki `_wiki_event_scope` (:1744) returns an empty clause. There is **no event-type allowlist**, which is why
+`memory_index` rows are curable at all. But `_folder_event_scope` (:1757) is an `EXISTS` over `sessions` by
+`session_id`, and `push_events_batch` creates no `sessions` row — so a folder-scoped pass can never read a
+Fusion event. Naming this now matters: if Fusion's memory ever has to reach a *folder*-scoped or *external*
+wiki, Fusion must create session rows (`write()` already resolves a `session_folder_id`, RUFU-121) and opt
+that folder into wiki sharing. Reaching the owner's own wiki needs nothing more.
+
+**The door is `/me/pages/search`, not `/me/vfs/wiki-search`.** The VFS route needs a developer workspace and
+an end-user identity (`routers/vfs.py:103-116`, 400 "Indexed wiki search requires a developer workspace") and
+gates shared pages on a `shared_wiki_reviews` row matching the page's exact name and body under the current
+policy version. `/api/v1/me/pages/search` (`routers/files_tree.py:965-975`) searches the owner's own pages
+under the same `X-Stash-Scope` header Fusion already sends, and a vector sibling exists at
+`/me/pages/semantic-search` (:940, 503 when embeddings are unconfigured).
+
+**The answer is a candidate, and the server says so itself.** The VFS sibling ships its own caveats in the
+body: `coverage`: "Ranked wiki candidates only; files, transcripts and connected sources are not searched."
+and a `guidance` sentence ending "an empty candidate list does not prove absence". Fusion must carry that
+honesty into whatever consumes the lane: a wiki hit is distilled by a model from events, so it can be stale,
+merged, or wrong, and §8.2 keeps the authority where it is — the file. A wiki hit may point a lane at a
+memory; it may not be quoted as the memory.
+
+**Two shape rules landed with the transport** (`StashMemoryBackend.searchWikiPages`, plus
+`STASH_WIKI_PAGE_CHAR_CAP` / `_DEFAULT_LIMIT` / `_MAX_LIMIT` exported):
+
+1. A wiki hit is its own type, never a `MemorySearchResult`. Pages carry no path and no line numbers, and the
+   file layer's path/line contract is exactly what a pathless row breaks (RUFU-996). Merging wiki hits into the
+   injected recall page is a separate decision with that constraint in front of it.
+2. A page body is never truncated silently. The route returns whole `content_markdown`
+   (`services/files_tree_service.py:1735`), so the lane applies a ceiling and returns `truncated: true`
+   beside it — the silent 4000-character substring of §8.1 finding 2 is not repeated here.
+
+`matched` / `no-match` / `rejected` / `unavailable` are four states, and this lane keeps them apart for the
+same reason the memory reads do: an empty wiki and a wiki nobody could ask are different facts. The refusal
+vocabulary is deliberately this lane's own for now; folding it into the RUFU-1152 read-outcome registry would
+make "the wiki was unreachable" pollute the counts that answer "is durable memory missing?".

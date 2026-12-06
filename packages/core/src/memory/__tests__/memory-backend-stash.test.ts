@@ -1542,3 +1542,125 @@ describe("StashMemoryBackend indexMemoryFileSections (derived file index)", () =
     expect(fake.batchCalls()).toHaveLength(0);
   });
 });
+
+/*
+FNXC:StashWikiRead 2026-12-06-02:35 (operator direction, docs/memory-backend-integration.md section 8.10):
+Search must start in the wiki the Stash curators write, not in the raw events Fusion publishes. These cases
+pin the difference between "the wiki answered", "the wiki holds nothing", and "nobody could ask the wiki" -
+the three states a memory surface must never collapse - plus the two rules the file index already learned:
+a page body is never truncated silently, and a malformed answer is never recorded as an empty corpus.
+*/
+describe("StashMemoryBackend searchWikiPages (curator-written wiki)", () => {
+  const wikiPath = "/api/v1/me/pages/search";
+  const backendWith = (handler: (path: string) => unknown, opts: Record<string, unknown> = {}) => {
+    const fake = makeFakeHttp(handler);
+    const backend = new StashMemoryBackend({
+      baseUrl: "http://stash.test",
+      apiKey: "k",
+      httpClient: fake.client,
+      ...opts,
+    });
+    return { fake, backend };
+  };
+
+  it("maps answered pages into hits that are not file coordinates", async () => {
+    const { backend } = backendWith((path) =>
+      path.startsWith(wikiPath)
+        ? {
+            pages: [
+              {
+                id: "p1",
+                name: "Lockfile drift",
+                content_type: "markdown",
+                content_markdown: "## Fix\nUse the shared factory.",
+                rank: 0.25,
+                updated_at: "2026-12-06T02:00:00Z",
+              },
+            ],
+          }
+        : null,
+    );
+
+    const result = await backend.searchWikiPages("/proj/demo", { query: "lockfile drift" });
+    expect(result.status).toBe("matched");
+    if (result.status !== "matched") return;
+    expect(result.pages[0]).toEqual({
+      pageId: "p1",
+      name: "Lockfile drift",
+      content: "## Fix\nUse the shared factory.",
+      contentType: "markdown",
+      updatedAt: "2026-12-06T02:00:00Z",
+      score: 0.25,
+      truncated: false,
+    });
+  });
+
+  it("reads an html page as text and flags a body past the ceiling", async () => {
+    const { backend } = backendWith((path) =>
+      path.startsWith(wikiPath)
+        ? {
+            pages: [
+              { id: "h1", name: "Html", content_type: "html", content_html: "<p>Distilled <b>text</b> here.</p>" },
+              { id: "h2", name: "Long", content_type: "markdown", content_markdown: "x".repeat(7000) },
+            ],
+          }
+        : null,
+    );
+
+    const result = await backend.searchWikiPages("/proj/demo", { query: "anything" });
+    if (result.status !== "matched") throw new Error(`unexpected ${result.status}`);
+    expect(result.pages[0].content).toBe("Distilled  text  here.");
+    expect(result.pages[0].truncated).toBe(false);
+    expect(result.pages[1].content.length).toBe(6000);
+    expect(result.pages[1].truncated).toBe(true);
+    // A missing rank is not a zero score: 1.0 is the residual rule this file already keeps.
+    expect(result.pages[1].score).toBe(1.0);
+  });
+
+  it("answers no-match for an empty page list and malformed-answer for a body without one", async () => {
+    const empty = backendWith((path) => (path.startsWith(wikiPath) ? { pages: [] } : null));
+    expect((await empty.backend.searchWikiPages("/proj/demo", { query: "q" })).status).toBe("no-match");
+
+    const malformed = backendWith((path) => (path.startsWith(wikiPath) ? { unexpected: true } : null));
+    expect(await malformed.backend.searchWikiPages("/proj/demo", { query: "q" })).toEqual({
+      status: "rejected",
+      failureCode: "malformed-answer",
+    });
+  });
+
+  it("asks nothing when the query is whitespace, which the server would only answer 422 to", async () => {
+    const { fake, backend } = backendWith(() => null);
+    expect(await backend.searchWikiPages("/proj/demo", { query: "   " })).toEqual({
+      status: "rejected",
+      failureCode: "empty-query",
+    });
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it("clamps the limit into the server's own 1..100 window", async () => {
+    const { fake, backend } = backendWith(() => ({ pages: [] }));
+    await backend.searchWikiPages("/proj/demo", { query: "q", limit: 500 });
+    await backend.searchWikiPages("/proj/demo", { query: "q", limit: 0 });
+    await backend.searchWikiPages("/proj/demo", { query: "q" });
+    const limits = fake.calls.map((call) => new URL(`http://x${call.path}`).searchParams.get("limit"));
+    expect(limits).toEqual(["100", "1", "5"]);
+  });
+
+  it("reports an unavailable wiki without throwing", async () => {
+    const { backend } = backendWith(() => {
+      throw new Error("socket hang up");
+    });
+    const result = await backend.searchWikiPages("/proj/demo", { query: "q" });
+    expect(result.status).toBe("unavailable");
+    expect("pages" in result).toBe(false);
+  });
+
+  it("refuses to ask through a scope it cannot send", async () => {
+    const { fake, backend } = backendWith(() => null, { scopeUserId: "bad\nscope" });
+    expect(await backend.searchWikiPages("/proj/demo", { query: "q" })).toEqual({
+      status: "rejected",
+      failureCode: "scope-unusable",
+    });
+    expect(fake.calls).toHaveLength(0);
+  });
+});

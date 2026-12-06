@@ -3918,6 +3918,11 @@ export {
   // identity or guessing the batch ceiling.
   STASH_MEMORY_INDEX_EVENT_TYPE,
   STASH_MEMORY_INDEX_BATCH_LIMIT,
+  // FNXC:StashWikiRead 2026-12-06-02:35: the curator-written wiki lane, so a search surface can start there
+  // instead of in raw events and can state the page-body ceiling it applied.
+  STASH_WIKI_PAGE_CHAR_CAP,
+  STASH_WIKI_DEFAULT_LIMIT,
+  STASH_WIKI_MAX_LIMIT,
 } from "./memory/memory-backend-stash.js";
 export type {
   StashEvent,
@@ -3940,6 +3945,11 @@ export type {
   // FNXC:StashMemoryIndex 2026-12-06-01:55: structural row + closed publish outcome for the file index.
   StashMemoryIndexSection,
   StashMemoryIndexPublishResult,
+  // FNXC:StashWikiRead 2026-12-06-02:35: a wiki hit is deliberately its own type, never a MemorySearchResult:
+  // wiki pages carry no path and no line numbers, and the file layer's path/line contract (RUFU-996) cannot
+  // resolve them.
+  StashWikiPageHit,
+  StashWikiSearchResult,
 } from "./memory/memory-backend-stash.js";
 
 // FNXC:RUFU121StashSettingsInCore 2026-08-18-19:53: (RUFU-121) Stash settings/secret
