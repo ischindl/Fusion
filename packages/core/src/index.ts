@@ -3860,6 +3860,8 @@ export {
   getMemoryBackend,
   listMemoryBackendTypes,
   resolveMemoryBackend,
+  // FNXC:StashMemoryIndex 2026-12-06-03:45: the Stash-narrowed resolution the derived file index publishes through.
+  resolveStashMemoryBackend,
   getMemoryBackendCapabilities,
   readMemory,
   writeMemory,

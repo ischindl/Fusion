@@ -25,6 +25,7 @@ import { HEARTBEAT_REVIEW_VERDICTS, recordHeartbeatReviewVerdict, type Heartbeat
 import { emitBoundedRunAudit } from "./util/emit-bounded-run-audit.js";
 import { STORE_RETRY_GUIDANCE, dependencyDomainRefusal, dependencyRefusalResult, recordDependencyRefusal, stepLifecycleNoopResult, storeErrorResult, storeWriteFailure } from "./tool-store-errors.js";
 import { computeCrossParentDiagnosticClaim, computeCrossParentDiagnosticClaimId, computeParentIntentClaimId, DASHBOARD_USER_ID, dailyMemoryPath, describeMemoryProjectLaneVerdict, ensureOpenClawMemoryFiles, evaluateImplementationTaskBind, extractAgentProvisioningRequest, findSameAgentDuplicates, getMemoryBackendCapabilities, getProjectMemory, isEphemeralAgent, memoryLongTermPath, normalizeMessageParticipant, reconcileDeterministicDuplicate, resolveAgentProvisioningPolicy, resolveMemoryBackend, resolveMemorySearchTopic, resolveResearchSettings, resolveTaskGithubTracking, runDeterministicDuplicateGuard, scheduleQmdProjectMemoryRefresh, searchProjectMemory, shouldSkipBackgroundQmdRefresh, stashPageOrderNote, type MemoryProjectLaneVerdict, type StashSecretsReader, AgentTextCharsetError, assertAgentTextAllowed, describeCreateTaskTitleRejection, isDuplicatedPromptSectionError, isPromptDocumentUnpublishableError, isPromptShrinkRejectedError, PLAN_PREMISES_BULLETS_ONLY_RULE, largestPriorPromptBytes, MEMORY_SNIPPET_STRIDE_LINES, MEMORY_SNIPPET_WINDOW_LINES, countMemoryTermMatches, deriveMemoryQueryTerms, dropLineOverlappingMemoryHits, hasProjectMemoryContent, MemoryBackendError } from "@fusion/core";
+import { scheduleStashMemoryFileIndexRefresh } from "./memory/stash-file-index-refresh.js";
 import { formatLongTermMemoryAppendReport, formatMemorySize, measureLongTermMemory, evaluateLongTermMemoryWrite, formatLongTermMemoryWriteRefusal, type LongTermMemoryScope, type LongTermMemoryWriteDecision } from "./memory/memory-budget.js";
 /*
 FNXC:MemoryInlineClamp 2026-11-21-06:49 (RUFU-824): this module previously kept its own private
@@ -7436,6 +7437,12 @@ export function createMemoryAppendTool(rootDir: string, settings?: MemoryToolSet
             if (resolveMemoryBackend(settings).type === "qmd") {
               scheduleQmdProjectMemoryRefresh(rootDir);
             }
+            // FNXC:StashMemoryIndex 2026-12-06-03:50: a rescued note is memory too — the landing file gained
+            // a section, so the derived index must learn about it on the same terms as an accepted append.
+            scheduleStashMemoryFileIndexRefresh(
+              { rootDir, filePath: dailyMemoryPath(rootDir, landingClock), settings, secretsReader: options?.secretsReader },
+              (message) => log.warn(message),
+            );
           },
         });
         if (ceilingRefusal) return ceilingRefusal;
@@ -7444,6 +7451,19 @@ export function createMemoryAppendTool(rootDir: string, settings?: MemoryToolSet
       if (resolveMemoryBackend(settings).type === "qmd") {
         scheduleQmdProjectMemoryRefresh(rootDir);
       }
+      /*
+      FNXC:StashMemoryIndex 2026-12-06-03:50 (step 3 wiring, the seam the flip was blocked on):
+      The qmd refresh above is gated `=== "qmd"`, and nothing indexed files under a Stash backend at all — the
+      cutover's real cost, measured and written down in docs/memory-backend-integration.md 8.1 before any of it
+      was shipped ("files keep being written but the INDEX is abandoned"). This is the branch that ends that
+      sentence for the project lane. Fire-and-forget on the same terms as `scheduleQmdProjectMemoryRefresh`:
+      an index that Stash refused costs a warn line, never an append the agent was told succeeded, because the
+      file is the store and it already holds the bytes.
+      */
+      scheduleStashMemoryFileIndexRefresh(
+        { rootDir, filePath: targetPath, settings, secretsReader: options?.secretsReader },
+        (message) => log.warn(message),
+      );
       return {
         content: [{
           type: "text" as const,

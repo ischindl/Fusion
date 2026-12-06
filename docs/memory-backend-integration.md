@@ -939,3 +939,56 @@ manifest is keyed on content identity — an unchanged file plans zero events. S
 re-publish, priced as one append of the corpus (§8.8 baseline: 147 files / 1269 sections), not as a metadata
 update. And the structured `queryStashEvents` lane is **not** folder-gated yet; the gate lives in the recall
 lane (`singleLaneSearch`), which is where `searchWithOutcome` and therefore this method run.
+
+## 8.13 Step 3: the append tool now indexes into Stash, and the index cannot lie about what was sent (2026-12-06)
+
+Steps 1–2 landed a builder (`stash-file-index.ts`) and a transport (`indexMemoryFileSections`) that **nothing
+called**. This is the wiring: `packages/engine/src/memory/stash-file-index-refresh.ts`, scheduled from both
+project-lane sites in `fn_memory_append` (`agent-tools.ts`, the accepted append and the ceiling-refused note
+that lands in the previous day's file — a rescued note is memory too).
+
+The contract, in one sentence: **an append Stash could not index is still an accepted append.** Fire-and-forget
+like `scheduleQmdProjectMemoryRefresh`, every failure ends in a returned outcome plus a warn line, never in a
+thrown error, and the tool's confirmation text is untouched.
+
+What the layer owns, and what its tests assert:
+
+- **The manifest is installed only after the server accepted.** `planStashFileIndexPublish` returns the entry
+  that becomes true *if* the publish lands. Installing it first records sections as `sent` that were never
+  stored — and because publication plans `live − sent`, an unstored section would never be re-sent: the file
+  goes permanently unsearchable with no error anywhere. The refused-publish case asserts both halves: no
+  manifest write, and the same sections publishable on the next pass.
+- **`live − sent` is the whole cost model.** An unchanged file costs zero requests (a daemon restart asks
+  nothing), an appended section costs one — with the measured wrinkle pinned: an append that starts with a
+  **blank line** also changes the preceding section's body, so that append legitimately costs two events. The
+  bounded-growth claim is about edits, and this is what an edit is.
+- **The 4000-character decision (70 rows on this corpus) is skip-and-count, not split.** A split row's content
+  is not any live section's content, so its hash would sit in no `live` set and `isMemoryIndexRowCurrent`
+  would read it stale forever. Over-cap rows stay in `live` (they are on disk) and are stripped back out of
+  `sent`, because recording an unaccepted section as sent is how a permanent hole gets made to look published.
+- **One refresh per file in process.** Two appends to the same daily file would otherwise share one
+  pre-append manifest and publish the same section twice.
+- **The manifest lives at `.fusion/memory-index/manifest.json`, not in the corpus.** The corpus count (147,
+  §8.8) is a baseline that any new resident of `.fusion/memory/` would silently change, and that directory is
+  what the curator rewrites and the budget sweep measures.
+- **Unreadable manifest bytes answer empty, never a throw** — priced honestly: an empty manifest plans
+  `live − {}`, i.e. one full re-append of that file into an append-only store. Duplicates of identical hashes
+  are what read-time currency already tolerates; refusing would lose the file's index instead.
+- **Project identity is read from the checkout.** `resolveProjectFolderId` has needed `projectId` since
+  RUFU-121, and a grep of every `backend.write` call site in both packages found **no caller that ever passed
+  `meta`** — the identity was threaded through core and supplied by nobody, so every published row landed in
+  the Default folder and the folder-scoped door of §8.12 could not see it. The refresh lane now resolves
+  `.fusion/project.json` itself. Absence still publishes folder-less (core's fail-open), but the absence is a
+  looked-up fact rather than an unnoticed default.
+
+**Scope of this slice, stated:** the two **project** sites are wired; the agent-scope sites are not. The index
+layer's `sourcePath` is relative to `.fusion/memory/`, so an agent file resolves to `../agent-memory/<id>/…`
+and a row carrying that path would be resolved by the read lane against a corpus the curator does not own. The
+refresh layer therefore refuses any path that escapes the memory directory — and the agent lane keeps its own
+qmd collection until a separate decision gives it a path vocabulary of its own.
+
+**Also not in this slice:** the curator/consolidation rewrite path does not refresh the index. After a
+whole-file curation the manifest's `fileSha256` names the pre-curation generation and the sections whose text
+changed will be re-published on the next append to that file, not on the curation itself — which is correct-by-
+staleness (read-time currency drops the superseded rows) but leaves a window in which a curated file's newest
+rows are not in the index until something else touches the file.

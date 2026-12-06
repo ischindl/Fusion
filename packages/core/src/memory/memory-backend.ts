@@ -2127,6 +2127,21 @@ export function resolveMemoryBackend(settings?: MemorySettings): MemoryBackend {
 }
 
 /**
+ * The same resolution as `resolveMemoryBackend`, narrowed to the Stash instance or nothing.
+ *
+ * FNXC:StashMemoryIndex 2026-12-06-03:45: the derived file index (`indexMemoryFileSections`) is a Stash-only
+ * surface, and a caller that cast the resolved `MemoryBackend` to reach it would be asserting a type the
+ * settings never proved. This is the one place that question is answered, and it goes through the SAME
+ * resolution so the scope, the API key, the vector flag and the legacy read lane can never disagree with what
+ * reads and writes use — a second resolution path is how a project's memory gets split across two stores
+ * (RUFU-1154 named this seam for exactly that reason).
+ */
+export function resolveStashMemoryBackend(settings?: MemorySettings): StashMemoryBackend | undefined {
+  const backend = resolveMemoryBackend(settings);
+  return backend instanceof StashMemoryBackend ? backend : undefined;
+}
+
+/**
  * Get memory backend capabilities based on settings.
  *
  * @param settings - Project settings object
