@@ -132,11 +132,42 @@ The delta was appended 2026-12-06T13:40Z. Read-only at `main` = `c249603357`:
 | split the refusal into "not in landedFiles" vs "not on the integration ref" | OPEN | one code carries both states: `path-not-on-integration-ref` declared at `:93`, pushed once at `:698` |
 | count the suffix rung's two outcomes | OPEN | `pathSuffixAmbiguousCount` / `pathLandedViaSuffixCount` do not exist; the metadata block at `:919-936` counts only the three sha counts, `pathNotOnIntegrationRefCount`, and `blockingFindingCount`, so after a fix there is nothing to measure |
 | exclude a path that sits in a prose command line | HALF OPEN | the shipped exclusion rejects only code-literal characters (`NON_PATH_CHARACTER_RE` at `:170`), but harvesting splits the line on whitespace at `:227`, so `vitest run packages/core/src/x.ts` still yields the bare token `packages/core/src/x.ts` as a citation |
-| exclude a three-dot abbreviation | OPEN | `docs/solutions/reliability/...md` passes the file test at `:193`, because `...md` matches `/\.[A-Za-z][A-Za-z0-9]*$/` |
+| exclude an abbreviated path | OPEN | TWO ellipsis shapes survive, not one, and the extension regex is not the reason. Executed against the shipped artifact: `docs/solutions/reliability/...md` and `.../docs/x.md` are both harvested; a bare `...md` is NOT. Mechanism: `looksLikeCitedPath` rejects at `:193` on `segments.length < 2`, so the surviving shapes survive by carrying a slash, and the first-segment gate at `:198` only rejects an EMPTY first segment or a TLD, of which `...` is neither. See the subsection below. |
 
 Reconciling first is what keeps the surviving half credible: four of the six prescriptions above are dead and
 two and a half are real, and a delta that buries real gaps under delivered ones gets the whole thing REVISEd
 or none of it.
+
+### Executed, not read: the abbreviation row was imprecise in BOTH directions
+
+A follow-up reading claimed this record's example was wrong because a bare `...md` fails the gate. It is
+right about that shape and wrong about the conclusion, and reading the source was how both sides talked past
+each other. The predicate was therefore EXECUTED against the built artifact, which answers for the shipped
+behaviour rather than for anyone's parse of the code:
+
+```bash
+node --input-type=module -e '
+import { extractCompletionClaimCitations } from "./packages/engine/dist/merge/completion-claim-evidence-guard.js";
+for (const s of ["docs/solutions/reliability/...md","...md",".../docs/x.md","vitest run packages/core/src/x.ts"])
+  console.log(JSON.stringify(s), "->", JSON.stringify(extractCompletionClaimCitations(s).paths));
+'
+```
+
+| cited shape | harvested | why |
+| --- | --- | --- |
+| `docs/solutions/reliability/...md` | yes | survives; `...md` satisfies the extension test AND the `>= 2` segment gate |
+| `...md` (bare) | **no** | rejected at `:193`, one segment only - the follow-up reading's true observation, and it does not rescue the rule |
+| `.../docs/x.md` | yes | survives; `:198` rejects only an EMPTY first segment or a TLD, and `...` is neither |
+| `vitest run packages/core/src/x.ts` | yes | harvesting splits the line on whitespace at `:227`, so the bare path token is a citation |
+
+The remedy is therefore narrower and better aimed than "tighten the extension regex": a surviving ellipsis
+citation is produced by the SEGMENT gates (`:193` and `:198`) accepting a non-empty, non-TLD first segment
+and by whitespace tokenisation at `:227`, never by the extension test alone. A fix that edits `/\.[A-Za-z][A-Za-z0-9]*$/` would leave
+both surviving shapes harvested and could still be green, because neither shape depends on that regex.
+
+Durable method, generalized from this exchange: when a lane and I disagree about what a guard does, the
+arbiter is the exported predicate run over the disputed shapes, not a second reading of the source. Where the
+built artifact exists, import it and print the verdict.
 
 ### The clock trap that hid this for one full review pass
 
