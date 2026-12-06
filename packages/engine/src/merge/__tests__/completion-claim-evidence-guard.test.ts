@@ -433,6 +433,65 @@ describeIfGit("completion claim evidence resolver (real git)", () => {
   });
 
   /*
+  FNXC:CompletionClaimEvidence 2026-12-06-12:33 (RUFU-1345):
+  Rung 4's two proof sources are ONE statement on every real finalize: the door forwards BOTH
+  `mergeDetails.landedFiles` and `mergeDetails.commitSha`, and the landed squash commit's file list IS the
+  recorded list (measured on RUFU-528 after its 11:08Z land: both 28 paths, byte-identical). A union that
+  does not deduplicate then reports TWO matches for a citation that names exactly ONE file, and two matches
+  is the blocking `path-suffix-ambiguous` arm — so the rung RUFU-1345 landed to excuse package-relative
+  citations manufactured a refusal for them on the one shape neither of its own tests drew (both passed
+  `landedFiles` with no `landedSha`, which leaves the second source empty). Six of RUFU-528's ten refused
+  citations were this shape, e.g. `core/src/__tests__/workspace-root-shape.test.ts` for the single landed
+  file `packages/core/src/__tests__/workspace-root-shape.test.ts`.
+  */
+  it("does not read one landed file recorded by BOTH proof sources as several files", async () => {
+    const repo = newRepo("rufu1345-rung4-union");
+    commitFile(repo, "README.md", "chore: baseline");
+    git(repo.dir, "git branch fusion/T-1");
+    git(repo.dir, "git checkout -q fusion/T-1");
+    commitFile(repo, "packages/core/src/__tests__/workspace-root-shape.test.ts", "test(T-1): root shape");
+    commitFile(repo, "packages/dashboard/src/routes/register-git-github.ts", "feat(T-1): refusal route");
+    git(repo.dir, "git checkout -q main");
+    git(repo.dir, "git merge --squash fusion/T-1");
+    git(repo.dir, 'git commit -q -m "feat(T-1): squash land" -m "Fusion-Task-Id: T-1"');
+    const landedSha = git(repo.dir, "git rev-parse HEAD");
+    const landedFiles = git(repo.dir, `git show --name-only --format= ${landedSha}`)
+      .split("\n").map((line) => line.trim()).filter(Boolean);
+    // The precondition the live door actually arrives with: both sources, carrying the same paths.
+    expect(landedFiles.length).toBe(2);
+
+    const result = await baseResolve(repo, {
+      paths: ["__tests__/workspace-root-shape.test.ts", "src/routes/register-git-github.ts"],
+      landedFiles,
+      landedSha,
+    });
+
+    expect(result.findings.filter((f) => f.blocking)).toEqual([]);
+    expect(result.findings.map((f) => f.code)).toEqual(["path-landed-via-suffix", "path-landed-via-suffix"]);
+  });
+
+  /*
+  FNXC:CompletionClaimEvidence 2026-12-06-12:33 (RUFU-1345):
+  The defense the dedupe must not cost: a citation whose trailing segments name two DISTINCT landed files
+  proves nothing about which one the claim meant, and stays blocking.
+  */
+  it("still refuses a citation whose suffix names two distinct landed files", async () => {
+    const repo = newRepo("rufu1345-rung4-ambiguous");
+    commitFile(repo, "README.md", "chore: baseline");
+    const landedFiles = [
+      "packages/core/src/lib/util.ts",
+      "packages/dashboard/src/lib/util.ts",
+    ];
+    landedFiles.forEach((rel, index) => commitFile(repo, rel, `feat(T-1): sibling copy ${index}`));
+    const landedSha = git(repo.dir, "git rev-parse HEAD");
+
+    const result = await baseResolve(repo, { paths: ["src/lib/util.ts"], landedFiles, landedSha });
+
+    expect(result.findings.filter((f) => f.blocking).map((f) => f.code)).toEqual(["path-suffix-ambiguous"]);
+    expect(buildCompletionClaimRefusalSentence(result.findings)).toContain("several files this card landed");
+  });
+
+  /*
   FNXC:CompletionClaimEvidence 2026-12-05-18:40 (RUFU-780):
   A landing the merge lane PROVED to be a no-op is git's own containment statement, and it records no
   per-card file list — so the path question has to be answered against the integration ref's tracked tree

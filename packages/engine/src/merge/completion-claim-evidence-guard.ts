@@ -98,7 +98,7 @@ export type CompletionClaimFindingCode =
   citation that named the root-relative path outright (`path-not-on-integration-ref` never fired).
   */
   | "path-landed-via-suffix"
-  /** A cited path's suffix matches SEVERAL recorded landed files, so it proves nothing about which one. */
+  /** A cited path's suffix matches SEVERAL DISTINCT recorded landed files, so it proves nothing about which one. */
   | "path-suffix-ambiguous"
   /*
   FNXC:CompletionClaimEvidence 2026-12-05-18:35 (RUFU-780):
@@ -644,8 +644,18 @@ export async function resolveCompletionClaimEvidence(
     Rung 4 (RUFU-1345): the landing's own recorded proof, matched by segment-boundary suffix. `landedFiles`
     and the landed commit's file list are both statements about THIS card's delivery, so a unique match here
     corroborates without ever asking the repository what files it happens to contain.
+
+    FNXC:CompletionClaimEvidence 2026-12-06-12:33 (RUFU-1345):
+    The union is DEDUPLICATED, and the count it feeds is a count of DISTINCT files. The finalize door always
+    forwards both sources (`mergeDetails.landedFiles` and `mergeDetails.commitSha`), and for a real land those
+    two lists are the same paths — measured on RUFU-528 after its 11:08Z squash (`git show --name-only
+    7910a3ca3a` vs the recorded `landedFiles`: 28 paths, byte-identical). A concatenated list therefore held
+    every deliverable exactly twice, `matches.length > 1` fired for a citation naming exactly one file, and
+    rung 4's own excuse became the blocking `path-suffix-ambiguous` refusal it was authored to remove — six
+    of RUFU-528's ten refused citations were that shape. Ambiguity means two different files, so set
+    semantics are the fix, never a widened threshold.
     */
-    const proofEntries = [...landedFileSet, ...await readLandedCommitFiles()];
+    const proofEntries = Array.from(new Set([...landedFileSet, ...await readLandedCommitFiles()]));
     if (proofEntries.length > 0) {
       const matches = suffixMatchesIn(citedPath, proofEntries);
       if (matches.length === 1) {

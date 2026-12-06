@@ -3946,9 +3946,13 @@ it is markdown, so the citation can arrive wrapped in emphasis or inline-code ma
 against measured wedges, and neither weakens the fabrication door:
 
 - **Suffix against the landing's own proof** (RUFU-1345, measured on RUFU-625 and RUFU-653): exactly one entry
-  of `mergeDetails.landedFiles`, or of the recorded landed commit's file list, ending with the cited segments at
-  a path boundary corroborates as `path-landed-via-suffix` (non-blocking). Several matches is
-  `path-suffix-ambiguous` and refuses, because the claim then names no single file. The match is bound to the
+  of the DEDUPLICATED union of `mergeDetails.landedFiles` and the recorded landed commit's file list, ending
+  with the cited segments at a path boundary, corroborates as `path-landed-via-suffix` (non-blocking). Several
+  DISTINCT entries is `path-suffix-ambiguous` and refuses, because the claim then names no single file. The two
+  lists are the same paths on a real land (`git show --name-only <landedSha>` matched the recorded
+  `landedFiles` byte-for-byte on RUFU-528's 28-file squash), so an un-deduplicated union counted every
+  deliverable twice and turned the citation this rung exists to excuse into the blocking arm — measured
+  2026-12-06 on RUFU-528, six of ten refused citations. The match is bound to the
   landing's proof and never to the repository at large — a free-path match would let a citation name another
   card's file, the RUFU-484 misattribution class in a new costume.
 - **A landing git proved to be a no-op** (RUFU-780, measured at `merge_retries` 3, re-refused twice after the
