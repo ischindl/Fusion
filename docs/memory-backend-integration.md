@@ -992,3 +992,34 @@ whole-file curation the manifest's `fileSha256` names the pre-curation generatio
 changed will be re-published on the next append to that file, not on the curation itself — which is correct-by-
 staleness (read-time currency drops the superseded rows) but leaves a window in which a curated file's newest
 rows are not in the index until something else touches the file.
+
+## 8.14 The flip happened before this document said it could (measured 2026-12-06)
+
+§8.5 and the §8.11 table both describe `memoryBackendType` as the LAST lever, pulled only after step 3
+shipped and after a parity gate. That order is what this document claimed; it is not what the board did.
+
+Measured at 2026-12-06T09:28Z over `project.config.settings` (recipe: `docker exec fusion_pg psql -U
+postgres -d fusion`, table `project.config`, column `settings` jsonb, one row per `project_id` —
+`central.projects.settings` holds none of these keys and reading it answers "unset" for every project,
+which is how a prior claim in this section went wrong):
+
+- 11 of 17 projects carry `memoryBackendType = "stash"`, 5 carry `"qmd"`, the rest have the key absent.
+- `proj_9326d74a133b421a` (RunFusion): `stash`, `stashUrl = http://localhost:3456`,
+  `stashScopeUserId = bd1f4b68-9661-4f58-ab9c-051bc9633cbe`, `updated_at 2026-12-06T09:26:00.755Z`.
+- Port 3456 answers: an unauthenticated `GET /api/v1/me/sessions` returns 401, so a server is there;
+  this is a different port than the `127.0.0.1:3457` instance measured in §8.6.
+
+**What the early flip actually cost, and what it did not.** The deployed artifact is older than the index
+writer (`packages/cli/dist/bin.js` mtime 2026-12-04 22:17 +0100, board process started 00:50:52 +0100), so
+on these projects an append writes the file (`agent-tools.ts:7401`, `:7450`), the qmd refresh is skipped
+(gated `=== "qmd"`), and no Stash publish exists yet. Proof the writer is not live: `.fusion/memory-index/`
+is absent from disk. What did NOT happen is recall going blind: `searchDurableMemoryFileLayer`
+(`packages/core/src/memory/project-memory.ts:511`) is a lane, not a failure fallback, and it scores the
+layered files whether the remote lane answered or refused. So the corpus is still searchable; what is
+lost is everything the remote lane is for — curation, ranking, the wiki — and it stays lost until the
+build carrying `014a27a5b0` runs.
+
+**Consequence for the plan above:** step 6 was executed by an operator on live projects, so the remaining
+work is no longer "flip after parity" but "make the flipped state coherent": deploy the index writer, then
+run the parity gate against the corpus the flip is now reading. Anyone writing "the flip is pending
+operator decision" here is writing about a state that ended at 09:26Z.
