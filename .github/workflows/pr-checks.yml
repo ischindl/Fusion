@@ -120,8 +120,19 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      # FNXC:TestGateCoverage 2026-12-05-03:02 (RUFU-825):
+      # A full history, not the default depth-1 single commit. The Changed test-file typecheck
+      # step below has to name the commit this run is checked against, and it proves a candidate
+      # base by asking git for a merge-base with it. At depth 1 the base object is not in the
+      # clone, so every candidate is unprovable, the change set cannot be computed, and the step
+      # refuses (exit 1) rather than report a change set of zero files -- which would have made
+      # the gate green-by-blindness on every pull request. Local main here runs ~1500 commits
+      # ahead of origin/main, so a shallow clone of the trunk would also measure a change set
+      # that is mostly other people's work: depth is what makes the number mean anything.
       - name: Checkout
         uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js and pnpm
         uses: ./.github/actions/setup-node-pnpm
@@ -144,6 +155,8 @@ jobs:
             packages/dashboard/dist/.tsbuildinfo-app
             packages/dashboard/dist/.tsbuildinfo-test-check
             plugins/*/dist/.tsbuildinfo
+            packages/*/dist/.tsbuildinfo-test-check-changed
+            plugins/*/dist/.tsbuildinfo-test-check-changed
           key: typecheck-tsbuildinfo-${{ runner.os }}-${{ github.sha }}
           restore-keys: |
             typecheck-tsbuildinfo-${{ runner.os }}-
@@ -186,6 +199,39 @@ jobs:
       # warm and this step's position after it is unchanged.
       - name: Dashboard test-file typecheck
         run: pnpm check:dashboard-test-check-budget
+
+      # FNXC:TestGateCoverage 2026-12-05-03:02 (RUFU-825):
+      # The diff-scoped half of the same hole the step above covers for one package. Every
+      # `pnpm --filter <pkg> typecheck` that this job runs EXCLUDES test files (26 of the 27
+      # tsconfig.json files that exist ship a test-shaped exclude pattern; packages/plugin-sdk is
+      # the exception), so a type error that exists only in a test file used to reach main and
+      # only surface in the non-blocking full-suite run. This step compiles the changed test
+      # files in each package's OWN dialect and blocks on an error inside one of them.
+      #
+      # Two properties keep it honest, and both are tested by
+      # scripts/__tests__/check-changed-test-types.test.mjs:
+      #   - it blocks the PR that touched a red test file and stays green for a red file it did
+      #     not touch, which is the behaviour RUFU-813 asked for and RUFU-446 is repairing;
+      #   - a change set of zero test files is a claim, not a default: it is only reported when a
+      #     comparison base was proven with `git merge-base`, and a run that proves none refuses.
+      #
+      # It runs AFTER the full typecheck and after the dashboard budget step (and so after the
+      # buildinfo restore above), because it reuses the buildinfo each package's own run just
+      # wrote; running it first would pay for every program cold. Cost is bounded by how many
+      # packages a change set touches: measured 15 s for one small package and ~60 s for the
+      # whole 21-file sample across 16 packages warm.
+      #
+      # FUSION_CHANGED_TEST_TYPES_REQUIRE_BASE is what makes this step blocking rather than decorative.
+      # Without it a run that resolves no comparison base reports `coverage-degraded` and exits 0 -- the
+      # green gate that checked nothing, which is the failure this card exists to remove. Measured on a
+      # `git clone --depth 1` of this very checkout: with the flag unset the step printed
+      # `verdict=coverage-degraded` and exited 0; with it set the same run exits 1 naming the base it
+      # tried and the remedy. Locally the flag stays off so a developer on a shallow or detached clone
+      # gets a loud warning instead of a refused command.
+      - name: Changed test-file typecheck
+        env:
+          FUSION_CHANGED_TEST_TYPES_REQUIRE_BASE: "1"
+        run: pnpm check:changed-test-types
 
   build:
     name: Build

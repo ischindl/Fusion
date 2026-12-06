@@ -505,6 +505,8 @@ jobs:
             packages/dashboard/dist/.tsbuildinfo-app
             packages/dashboard/dist/.tsbuildinfo-test-check
             plugins/*/dist/.tsbuildinfo
+            packages/*/dist/.tsbuildinfo-test-check-changed
+            plugins/*/dist/.tsbuildinfo-test-check-changed
           key: typecheck-tsbuildinfo-${{ runner.os }}-${{ github.sha }}
           restore-keys: |
             typecheck-tsbuildinfo-${{ runner.os }}-

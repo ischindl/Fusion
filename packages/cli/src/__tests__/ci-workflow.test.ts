@@ -3,6 +3,19 @@ import { readFileSync, accessSync, constants, existsSync, readdirSync, mkdtempSy
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { parse } from "yaml";
+/*
+FNXC:TestGateCoverage 2026-12-05-03:50 (RUFU-825):
+`scripts/assert-pg-gate-executed.mjs` ships no declaration file, so a program that includes this test
+file reports TS7016 ("implicitly has an 'any' type") at the import — the same untyped-`.mjs` class
+RUFU-446's red census lists for `agent-browser-lifecycle.test.ts` and the dashboard's
+`run-quality-tests.test.ts`. This file is now compiled by `pnpm check:changed-test-types`, whose rule is
+that an error inside a CHANGED test file blocks the PR that changed it, so the file this card edits owes
+its own errors fixed. The suppression is local and self-policing rather than a program-wide `allowJs`
+(measured: `allowJs: true` clears TS7016 and replaces it with four TS2322 fixture-shape errors, which is
+a different project's work), and it becomes a loud "unused directive" error the day the module gains real
+types — which is the outcome that should retire this line.
+*/
+// @ts-expect-error -- scripts/*.mjs carries no declaration file; the guard's shape is exercised at run time
 import { runPgLaneAssertion } from "../../../../scripts/assert-pg-gate-executed.mjs";
 
 const workspaceRoot = join(import.meta.dirname!, "..", "..", "..", "..");
@@ -380,7 +393,17 @@ describe("Merge gate (.github/workflows/pr-checks.yml)", () => {
         env: {},
         reportPath: join(reportDir, "report.json"),
         spawnImpl: (_command: string, args: string[]) => {
-          const outputFile = args.find((arg) => arg.startsWith("--outputFile=")).slice("--outputFile=".length);
+          /*
+          FNXC:TestGateCoverage 2026-12-05-03:50 (RUFU-825): `Array.prototype.find` answers `string | undefined`,
+          so the old one-liner dereferenced a possibly-undefined value (TS2532) as soon as this file was
+          compiled at all. The named failure keeps the fixture's intent — a missing `--outputFile=` is a
+          broken harness, and it must say so instead of throwing `undefined.slice`.
+          */
+          const outputArg = args.find((arg) => arg.startsWith("--outputFile="));
+          if (!outputArg) {
+            throw new Error("fixture: vitest invocation carried no --outputFile= argument");
+          }
+          const outputFile = outputArg.slice("--outputFile=".length);
           writeFileSync(outputFile, fixtureText);
           return { status: 0 };
         },
@@ -630,6 +653,69 @@ describe("Merge gate (.github/workflows/pr-checks.yml)", () => {
     );
   });
 
+  /*
+  FNXC:TestGateCoverage 2026-12-05-04:45 (RUFU-825):
+  Every package tsconfig.json in this repository (26 of the 27 that exist) excludes its own test files,
+  so the blocking `Typecheck` job never compiled one of the 2 759 test files on main: a type error that
+  existed only in a test file reached main and surfaced, if at all, in the NON-blocking full-suite run
+  (RUFU-446 found five deterministically red ones that way; RUFU-813 proved a red file can sit unnoticed
+  and then block every PR that touches it). `pnpm check:changed-test-types` closes that by compiling the
+  changed test files in each package's own dialect and blocking on an error inside one of them.
+
+  Pinned as code constructs, in the shape the surrounding tests use: the checkout must fetch full history
+  (the checker proves its comparison base with `git merge-base`, and at the default depth-1 the base
+  object is not in the clone -- so the step would refuse on every PR rather than pass blind); the root
+  script must exist and name the validator; the step must be ORDERED after the buildinfo restore and
+  after the full typecheck, since it reuses the buildinfo those wrote; and the overlay's own buildinfo
+  path must be in the cached path list, which is what keeps a warm run at seconds instead of minutes.
+  */
+  it("typecheck job gates changed test files with a full-history checkout and cached overlay buildinfo", () => {
+    const typecheckSteps = workflow.jobs?.typecheck?.steps ?? [];
+
+    const checkoutStep = typecheckSteps.find((step: any) => typeof step.uses === "string" && step.uses.startsWith("actions/checkout"));
+    expect(checkoutStep, "Typecheck job must check out the repository").toBeDefined();
+    // YAML parses `fetch-depth: 0` as the number 0; the string form would be a different value to git.
+    expect(checkoutStep.with?.["fetch-depth"]).toBe(0);
+
+    const changedStep = typecheckSteps.find(
+      (step: any) => typeof step.run === "string" && step.run.includes("check:changed-test-types"),
+    );
+    expect(changedStep, "Typecheck job must run the changed test-file typecheck").toBeDefined();
+    /*
+    The single property that decides whether this step can ever pass while checking nothing. With the
+    flag unset, a run that resolves no comparison base reports `coverage-degraded` and exits 0; measured
+    on a `git clone --depth 1` of this checkout, unset exited 0 and set exited 1 naming the remedy. The
+    flag lives in the CI step precisely so a local developer on a shallow clone still gets a warning
+    rather than a refused command.
+    */
+    expect(changedStep.env?.FUSION_CHANGED_TEST_TYPES_REQUIRE_BASE).toBe("1");
+
+    // The root script the step calls must exist and name the validator, or the step is a green no-op.
+    expect(typeof rootPackageJson?.scripts?.["check:changed-test-types"]).toBe("string");
+    expect(rootPackageJson.scripts["check:changed-test-types"]).toContain("scripts/check-changed-test-types.mjs");
+    expect(existsSync(join(workspaceRoot, "scripts", "check-changed-test-types.mjs"))).toBe(true);
+
+    const cacheStep = typecheckSteps.find(
+      (step: any) => typeof step.uses === "string" && step.uses.startsWith("actions/cache"),
+    );
+    expect(typecheckSteps.indexOf(changedStep)).toBeGreaterThan(typecheckSteps.indexOf(cacheStep));
+    expect(typecheckSteps.indexOf(changedStep)).toBeGreaterThan(
+      typecheckSteps.findIndex((step: any) => typeof step.run === "string" && step.run.includes("pnpm typecheck")),
+    ); // after the full typecheck, so it inherits the buildinfo that run just wrote
+    // The overlay writes a DISTINCT buildinfo; caching it is what makes the step seconds and not minutes.
+    expect(cacheStep.with?.path).toContain("packages/*/dist/.tsbuildinfo-test-check-changed");
+    expect(cacheStep.with?.path).toContain("plugins/*/dist/.tsbuildinfo-test-check-changed");
+
+    /*
+    The validator must still be diff-scoped and still refuse a blind run, checked in its source because
+    both properties are invisible from the YAML: a step that silently checked nothing would look exactly
+    like this one. The refusal literal is the one the step prints on an unresolvable base.
+    */
+    const validatorSource = readFileSync(join(workspaceRoot, "scripts", "check-changed-test-types.mjs"), "utf-8");
+    expect(validatorSource).toContain("base-unresolvable");
+    expect(validatorSource).toContain("merge-base");
+  });
+
   it("keeps contributing docs aligned with the gate contract", () => {
     expect(contributingContent).toContain("pnpm test:full` must be runnable in a clean worktree without requiring a prior `pnpm build`.");
     expect(contributingContent).toContain("`pnpm test:gate` is the merge gate");
@@ -758,6 +844,15 @@ describe("Full suite workflow (.github/workflows/full-suite.yml)", () => {
     const prCheckPaths = buildinfoPathsFor("pr-checks.yml");
     expect(fullSuitePaths).toContain("packages/dashboard/dist/.tsbuildinfo-test-check");
     expect(prCheckPaths).toContain("packages/dashboard/dist/.tsbuildinfo-test-check");
+    /*
+    FNXC:TestGateCoverage 2026-12-05-04:50 (RUFU-825): the changed test-file typecheck writes its own
+    per-package overlay buildinfo; cached here, a warm run re-checks only the changed files instead of
+    building every touched program cold (measured ~60 s warm for 21 files across 16 packages).
+    */
+    expect(prCheckPaths).toContain("packages/*/dist/.tsbuildinfo-test-check-changed");
+    expect(fullSuitePaths).toContain("packages/*/dist/.tsbuildinfo-test-check-changed");
+    expect(prCheckPaths).toContain("plugins/*/dist/.tsbuildinfo-test-check-changed");
+    expect(fullSuitePaths).toContain("plugins/*/dist/.tsbuildinfo-test-check-changed");
     expect(fullSuitePaths, "cache path lists must stay byte-identical or every PR goes cold").toBe(prCheckPaths);
   });
 

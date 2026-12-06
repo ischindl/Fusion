@@ -326,7 +326,7 @@ neither `check:changesets` nor the schema applier can see it. It then bootstraps
 <!-- FNXC:TestFixtureDuplicateKeys 2026-11-24-22:09 (RUFU-932): records the authority boundary and the measured blind spots of the duplicate-object-key guard in prose, because someone deciding whether to trust or extend the guard needs both and an anchor-block comment buried in a validator list is a poor place to state a scope claim. The tsc numbers are written down so the next author neither re-measures them nor assumes the type checker covers the area. -->
 `node scripts/check-no-duplicate-test-object-keys.mjs` refuses an object literal in test code that declares the same key twice. Its authority boundary is narrow and stated: it reads exactly what `git ls-files -- packages plugins` reports whose path is a `.test.*`/`.spec.*` file or sits under a `__tests__` directory, transforms each file with the same esbuild vitest uses to run it, and reports a file it cannot parse as a finding rather than as a pass, because unreadability hides exactly this class. Waivers live in `scripts/lib/duplicate-test-object-keys-allowlist.json` — key-level by design, with a whole-file waiver honoured only on the parse-error branch so a readable file cannot waive a real double; a missing file is honest absence, a malformed one throws, and the shipped file carries no entries because every finding measured on RUFU-932 was dead code that could be collapsed.
 
-Neither existing layer reaches this area, measured rather than assumed. ESLint global-ignores the dashboard-excluded test and spec patterns plus every `__tests__` directory on purpose, and `no-dupe-keys` is configured nowhere. `tsc` does diagnose the class as TS1117 and names the same surviving line esbuild does: re-running the three affected packages' own tsconfigs with only `exclude` cleared produced 30 TS1117 errors over the nine files RUFU-932 collapsed (13 dashboard, 12 cli, 5 engine), all of which vanish on collapse while every other error signature stays identical. No shipped program reads those files — engine's tsconfig drops everything under `src/__tests__`, and cli and dashboard drop every `.test.ts`/`.test.tsx` file plus everything under a `__tests__` directory. RUFU-825's changed-files typecheck overlay will bring `.test.ts` files under TS1117, but the non-test fixture helpers under `__tests__` stay outside it, so this guard remains the only reader of those. Its blind spots are locked by named cases in `scripts/__tests__/check-no-duplicate-test-object-keys.test.mjs`: a key overridden by a later spread of a constant, numeric and computed keys, merges performed at runtime by `Object.assign`, and duplicate class members, which are out of scope by decision.
+Neither existing layer reaches this area, measured rather than assumed. ESLint global-ignores the dashboard-excluded test and spec patterns plus every `__tests__` directory on purpose, and `no-dupe-keys` is configured nowhere. `tsc` does diagnose the class as TS1117 and names the same surviving line esbuild does: re-running the three affected packages' own tsconfigs with only `exclude` cleared produced 30 TS1117 errors over the nine files RUFU-932 collapsed (13 dashboard, 12 cli, 5 engine), all of which vanish on collapse while every other error signature stays identical. No shipped program reads those files — engine's tsconfig drops everything under `src/__tests__`, and cli and dashboard drop every `.test.ts`/`.test.tsx` file plus everything under a `__tests__` directory. RUFU-825's changed-files typecheck overlay (`pnpm check:changed-test-types`, see "Changed test files are inside a blocking typecheck gate" below) now brings a `.test.ts` file under TS1117 as soon as a PR touches it, but the non-test fixture helpers under `__tests__` stay outside it unless a changed test file imports them, so this guard remains the only reader of those. Its blind spots are locked by named cases in `scripts/__tests__/check-no-duplicate-test-object-keys.test.mjs`: a key overridden by a later spread of a constant, numeric and computed keys, merges performed at runtime by `Object.assign`, and duplicate class members, which are out of scope by decision.
 
 <!-- FNXC:SchemaAssetPairing 2026-11-17-16:28 (RUFU-548): documents the built-artifact half of the migration integrity invariant. RUFU-548 measured same-named dists in sibling worktrees declaring SCHEMA_BASELINE_VERSION 0089 with assets stopping at 0087 (the primary checkout: 0087 over assets ending at 0073) because bare tsc never copies .sql; every lane stayed green while operators watched every store boot refuse to start. -->
 `node scripts/check-dist-migration-assets.mjs` (the `verify:fast` step `dist-migration-assets`, run after every build and before boot smoke; also invocable directly, with `--root <dir>` to name a specific checkout) answers one question per built package pair: does the emitted JS that declares `SCHEMA_BASELINE_VERSION` carry every registry-referenced `.sql` at or below that ceiling physically inside the SAME package's built migrations directory (`packages/core/dist/postgres/migrations`, `packages/cli/dist/migrations`)? It is **value-agnostic** (no hardcoded ceiling; the claim is read from the emitted artifact, so the check does not rot when the ceiling advances), **registry-referenced** (only versions a registry constant actually names are required; abandoned slot numbers are not failures), and it **never reads `src/`** - the src-side invariant stays with `packages/core/src/__tests__/migration-wiring-integrity.test.ts`, which now also carries the built-artifact half DB-free by spawning this same script against synthetic drift/correct trees in the merge-gate lane. A refusal names the package, the inspected tree (the `root` line, so a healthy checkout can never vouch for a broken sibling worktree), the ceiling, the highest present asset, and every missing version with its referencing file; a package whose dist was never built is a named SKIP with a counted `skipped-not-built`, never a silent pass. `@fusion/core`'s build now stages its migrations itself (`tsc && scripts/lib/stage-postgres-migrations.mjs`, a remove-before-copy whole-directory mirror shared with `scripts/lib/backend-db.mjs`), and `dist/postgres/migrations/0000_initial.sql` is a registered required output so the warm-build skip cache can never certify a migration-less `dist` as fresh - a correct build is correct by construction, and this validator proves it.
@@ -413,8 +413,10 @@ A directory path is not a wider version of the file list. `vitest run src/__test
 <!-- FNXC:DashboardTestCheckBudget 2026-12-01-23:25 (RUFU-1085): the required Typecheck job ran the dashboard test-file program while its step comment claimed it was green, at a moment when it reported 624 errors. A number no check holds is not a budget, so this section states the measured figure, what the gate enforces, and what it does not claim. -->
 ### The dashboard test-file typecheck budget is a ceiling, not a claim of green (RUFU-1085)
 
-`packages/dashboard/tsconfig.test-check.json` is the repo's only typecheck program that includes
-dashboard test files. Measured on **2026-12-01 at sha `28b849e85ee9eabeb4c7d3acdefcda3deb3f2594`**
+`packages/dashboard/tsconfig.test-check.json` is the standing program that includes **every**
+dashboard test file. Until RUFU-825 it was the repo's only test-including typecheck program of any kind;
+`pnpm check:changed-test-types` now adds a diff-scoped one over every package, and its dashboard-app
+profile extends this same config rather than forking a second dialect. Measured on **2026-12-01 at sha `28b849e85ee9eabeb4c7d3acdefcda3deb3f2594`**
 it reports **624 errors across 159 files**. Two independent counters agreed exactly - a `grep -c
 "error TS"` of raw output, and a diagnostic parser that ignores indented elaborations and pnpm
 wrapper noise - and a warm run off the Actions buildinfo reported the identical 624, so the figure
@@ -459,6 +461,77 @@ count assertion into the config guard: it would make a weakening failure and a r
 indistinguishable, and it would need a `tsc` spawn, which that file's own header rules out.
 Behavioural coverage is `scripts/__tests__/dashboard-test-check-budget.test.mjs` - 30 cases, no
 compiler spawn, ~100 ms.
+
+<!-- FNXC:TestGateCoverage 2026-12-05-05:20 (RUFU-825):
+Every package tsconfig.json in this repository - 26 of the 27 that exist - excludes its own test files,
+so the blocking `Typecheck` PR job compiled none of the 2 759 test files on `main`. RUFU-446 found five
+deterministically red ones; RUFU-813 showed the other failure direction, a red test file sitting
+unnoticed until it blocked every PR that touched it. This section records what the new gate does, what it
+does not do, and the numbers it was measured at, so nobody has to re-derive the covered set from the
+source table. -->
+
+### Changed test files are inside a blocking typecheck gate (RUFU-825)
+
+`pnpm check:changed-test-types` is a blocking step of the `Typecheck` PR job, running after
+`Typecheck` and after the dashboard budget step. It compiles the test files **your change touches**, in
+each package's own dialect, and fails the PR on a type error inside one of them.
+
+**Why it exists.** `pnpm typecheck` is not a test-file check: each package's `tsconfig.json` carries
+`"exclude": ["src/**/*.test.ts", "src/**/__tests__/**"]`-shaped patterns, so `tsc` never opened those
+files. The consequence was not hypothetical - five test files sat deterministically red on `main` while
+the blocking lane was green (RUFU-446), and a red test file turns into a gate that refuses everyone
+who edits near it (RUFU-813).
+
+**How it reads a change set.** The comparison base is resolved from, in order: the `pull_request`
+payload's `base.sha`, then `GITHUB_BASE_REF`, then the local trunk names `main`/`master`, then the
+remote-named ones. Every candidate must *prove* itself with `git merge-base` - a name is not freshness,
+and on this host local `main` holds 1556 commits that `origin/main` never received, so a change set
+measured against the remote lands on `eb7eef49d5` (2026-10-26) and names 5647 files where local `main`
+named 6. Nothing resolves means the step refuses with `base-unresolvable` and prints the candidates it
+probed, because a check that saw no diff and
+printed a plain pass is the failure mode this gate was built to remove. That is also why the `Typecheck`
+checkout runs `fetch-depth: 0`: at the default depth-1 the base object is not in the clone. Measured on
+a `git clone --depth 1` of this checkout, with the step's
+`FUSION_CHANGED_TEST_TYPES_REQUIRE_BASE=1` unset the run exited **0** on `verdict=coverage-degraded`;
+with it set the same run exited **1** naming the remedy. Locally the flag stays off, so a shallow or
+detached clone gets a loud warning instead of a refused command; point it at a real base with
+`FUSION_CHANGED_TEST_TYPES_BASE` or `FUSION_CHANGED_TEST_TYPES_BASE_BRANCH`.
+
+**What it compiles.** `scripts/check-changed-test-types.mjs` derives coverage from the configs instead
+of trusting prose: it reads each package's `exclude` list, and a package that hides nothing test-shaped
+is already inside the blocking program. Measured on this repository: **34 packages discovered, 17 with a
+proven profile, 15 already inside `pnpm typecheck`, and exactly 2 named gaps** - `packages/desktop` and
+`packages/mobile`, both filtered out of `pnpm typecheck` itself, so there is no blocking program there
+to be missing test files from. A package with an unparseable `tsconfig.json`, or with test code and no
+tsconfig at all, is reported as a named gap rather than assumed covered. An unprofiled package is
+reported too - that is how `plugins/fusion-plugin-roadmap` was found missing from the table.
+
+**The rule, stated exactly.** An error *inside a changed test file* blocks the PR. An error elsewhere is
+reported as context and does not: a red file you did not touch cannot hold your PR hostage, which is the
+RUFU-813 shape. The corollary is deliberate and it applies to this card's own PR - if you edit a file
+that already carries type errors, you fix them in that PR. Repairing the pre-existing red census is
+RUFU-446's work; this gate only makes new damage stop at the boundary.
+
+**Cost.** Measured warm: 0.8 s for one file, 2.7 s for two files across two packages, about 60 s for a
+21-file sample spanning 16 packages, and 543.7 s for a 13-package sweep over the whole tree - 2 657
+changed test files over 24 profiles, which is what an un-scoped check would cost on every PR and is
+why the diff is the scope. A normal PR pays the first number, not the last. The step runs after the
+full typecheck because it
+reuses the buildinfo that run wrote, and its own per-package overlay buildinfo
+(`packages/*/dist/.tsbuildinfo-test-check-changed`, `plugins/*/dist/.tsbuildinfo-test-check-changed`) is
+in the Actions cache path list of both workflow files.
+
+**Run it before you push.** `pnpm check:changed-test-types` reads the same diff CI will read. To check a
+file that is not yet in a diff - or to measure a profile the way the table's `proof` sentences were
+measured - set `FUSION_CHANGED_TEST_TYPES_PATHS` to a comma-separated file list. `--json` prints the
+machine-readable verdict, including `base`, `baseSha`, `candidatesTried`, per-package seconds, and the
+three diagnostic buckets. No package `tsconfig.json` was edited to build this: `pnpm typecheck` behaves
+exactly as before, and the overlay is a generated file that is deleted on every exit path.
+
+Behavioural coverage is `scripts/__tests__/check-changed-test-types.test.mjs` - 44 cases, four of which
+spawn the real compiler over a throwaway fixture package (clean file green, planted error blocks, an
+untouched red file never compiled, a red imported helper held as context), and the CI wiring is pinned by
+`packages/cli/src/__tests__/ci-workflow.test.ts`.
 
 ## Bounded run evidence lives outside every working tree
 
