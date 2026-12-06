@@ -80,11 +80,15 @@ function PhasePointRow({ point }: PhasePointRowProps) {
           {t("mergeProgress.card.rebuilds", "⟳{{times}}", { times: point.runs })}
         </span>
       ) : null}
-      /*
+      {/*
+      FNXC:MergeProgressUI 2026-12-06-17:55:
       The span is this phase's own first record to its last record. It is never "worked for": a phase
       that wrote one row has no visible length, which is what the em dash says, and the row count is
       beside it because rows are not repeats either (`cleanup` writes three rows per teardown).
-      */
+      Braces are load-bearing here: a bare block comment sits in JSX CHILD position, where React renders
+      it as text, so this sentence appeared once per phase row on every merging card (measured on RUFU-215
+      with 6 phases) while lint, typecheck and build stayed green.
+      */}
       <span
         className="merge-phase-span"
         title={t(
@@ -175,11 +179,23 @@ export function TaskMergePhasePoints({ progress, nowMs }: TaskMergePhasePointsPr
         <span className="merge-phase-bar" aria-hidden="true">
           <span className="merge-phase-fill" style={{ width: `${view.percent}%` }} />
         </span>
-        <span className="merge-phase-count" data-completed={view.completedCount} data-pipeline={view.pipelineCount}>
+        {/*
+        FNXC:MergeProgressUI 2026-12-06-18:05 (RUFU-1387, operator request):
+        "phases this merge has written" was removed from the card face — it restated what the count and the bar
+        already say, and this strip is where board space is scarcest. The number stays; the sentence moved into
+        the count's accessible name, which costs no pixels and keeps the count from reading as a bare "5/6".
+        Braced: a bare block comment here is a JSX CHILD and React renders it as text (the bug this card fixes).
+        */}
+        <span
+          className="merge-phase-count"
+          data-completed={view.completedCount}
+          data-pipeline={view.pipelineCount}
+          aria-label={t("mergeProgress.phaseCountAria", "{{completed}} of {{pipeline}} merge phases written", {
+            completed: view.completedCount,
+            pipeline: view.pipelineCount,
+          })}
+        >
           {view.completedCount}/{view.pipelineCount}
-        </span>
-        <span className="merge-phase-count-hint">
-          {t("mergeProgress.phaseCountHint", "phases this merge has written")}
         </span>
         <UiButton
           type="button"

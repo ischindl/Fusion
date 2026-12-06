@@ -4538,7 +4538,7 @@ export default interface Resources {
         "tip-rebuild": "Rebuilt on the new tip",
         "worktree-state": "Checked the working copy"
       },
-      "phaseCountHint": "phases this merge has written",
+      "phaseCountAria": "{{completed}} of {{pipeline}} merge phases written"
       "phaseRecordSpan": "Record span {{span}} over {{rows}} rows — a window between records, not work time",
       "phasesTrimmed": "Phases are outside the window that could be read.",
       "ranAgain": "Ran {{times}} times after the tip moved underneath it",

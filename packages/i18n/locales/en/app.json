@@ -12111,7 +12111,7 @@
     "title": "Merge progress",
     "unreadable": "Merge activity cannot be read right now — this is not a report that nothing is happening.",
     "windowTrimmed": "The start of this merge may be trimmed — the record was read from a limited window.",
-    "phaseCountHint": "phases this merge has written",
+    "phaseCountAria": "{{completed}} of {{pipeline}} merge phases written",
     "showPhases": "Show merge phases",
     "hidePhases": "Hide merge phases",
     "ranAgain": "Ran {{times}} times after the tip moved underneath it",

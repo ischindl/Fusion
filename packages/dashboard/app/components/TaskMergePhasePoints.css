@@ -61,15 +61,6 @@ for work that had to be run again, `--color-error` for an approval measured agai
   color: var(--text);
 }
 
-.merge-phase-count-hint {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  color: var(--text-dim);
-}
-
 .merge-phase-toggle {
   flex: 0 0 auto;
   padding: 0;

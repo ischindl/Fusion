@@ -278,4 +278,31 @@ describe("the phase-points stylesheet", () => {
     expect(css).not.toMatch(/rgba?\(/);
     expect(css).not.toMatch(/:\s*\d+px/);
   });
+
+  it("renders no text node that is not a labelled field, so source prose cannot reach the board", () => {
+    /*
+    FNXC:MergeProgressUI 2026-12-06-17:58 (RUFU-1341 follow-up):
+    A block comment written in JSX CHILD position is legal TSX and React renders it as visible text. That put
+    a five-line JSDoc sentence about record spans onto every phase row of every merging card (measured on
+    RUFU-215, six rows), while lint, typecheck, build and this file's own assertions stayed green — they read
+    data attributes and element counts, and never looked at what a row says out loud.
+    So the invariant is structural and general: a phase row's children are elements, or whitespace. Any future
+    bare comment, stray string, or forgotten `{expression}` in this component's JSX is caught here regardless
+    of which phase it lands in, and the assertion is over every row, not over the one that broke.
+    */
+    const { container } = renderProgress(RUFU_780_ROWS);
+    const phaseRows = rows(container);
+    expect(phaseRows.length).toBeGreaterThan(1);
+
+    const strayText = phaseRows.flatMap((li) =>
+      [...li.childNodes]
+        .filter((node) => node.nodeType === Node.TEXT_NODE && (node.textContent ?? "").trim() !== "")
+        .map((node) => (node.textContent ?? "").trim()),
+    );
+    expect(strayText).toEqual([]);
+
+    // Defence in depth for the same class one level out: no comment marker or prose leaks anywhere in the panel.
+    expect(container.textContent).not.toContain("*/");
+    expect(container.textContent).not.toMatch(/worked for/);
+  });
 });
