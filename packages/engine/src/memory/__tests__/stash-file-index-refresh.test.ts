@@ -51,7 +51,16 @@ function publishRecorder(result: StashMemoryIndexPublishResult = { status: "inde
       meta: { projectId?: string | null; projectName?: string | null },
     ): Promise<StashMemoryIndexPublishResult> => {
       calls.push({ sections, meta });
-      return { ...result, eventCount: result.status === "indexed" ? sections.length : 0 };
+      /*
+      FNXC:StashMemoryIndexTypes 2026-12-06-10:22:
+      `eventCount` is declared on the `indexed` member ONLY (core `memory-backend-stash.ts:116`), so spreading it
+      over a `rejected`/`unavailable` result is TS2322 and the engine `tsc` build fails for all five packages —
+      which is how production went eight hours without a deploy: the watchdog stages on a green build, got
+      `build-failed`, and left product on the pre-existing dist. Attaching it only on the indexed branch is
+      behavior-identical: the product reads `result.eventCount` at `stash-file-index-refresh.ts:230`, which sits
+      strictly after the `status !== "indexed"` early return, so a non-indexed fake's count was never read.
+      */
+      return result.status === "indexed" ? { status: "indexed", eventCount: sections.length } : result;
     },
   };
 }
