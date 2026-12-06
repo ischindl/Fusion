@@ -844,3 +844,60 @@ memory; it may not be quoted as the memory.
 same reason the memory reads do: an empty wiki and a wiki nobody could ask are different facts. The refusal
 vocabulary is deliberately this lane's own for now; folding it into the RUFU-1152 read-outcome registry would
 make "the wiki was unreachable" pollute the counts that answer "is durable memory missing?".
+
+## 8.11 What "search only this project" still needs (2026-12-06)
+
+Operator question: what is missing before search really returns only what THIS project solved, via
+`folder_id`. The short answer: `folder_id` can narrow a query inside one owner, it cannot isolate projects, and
+two more links in the chain are unproven. Measured at `stash/backend` tip `48f177971`.
+
+**Where `folder_id` actually bites.** `push_events_batch` upserts a `sessions` row per distinct `session_id` and
+reads `session_folder_id` off the event (`services/memory_service.py:373`, `_upsert_sessions_for_events` body
+:455-500, `upsert_session(session_folder_id=…)` :497). That is what `_folder_event_scope`
+(`services/curation_service.py:1757`) matches, so folder placement decides **which curator passes may read a
+row** — and it costs one field on the publish call. This corrects §8.10's first draft, which claimed the batch
+path creates no sessions row: that was read off the `INSERT INTO history_events` at :344 alone, one function
+short of the upsert the same function calls. `indexMemoryFileSections` now stamps the folder exactly as
+`write()` has since RUFU-121 (:1712), same fail-open contract — an unresolved folder publishes folder-less,
+it never refuses an index.
+
+**Where `folder_id` cannot bite: every search door.** `/me/events/search` declares only `q` and `limit`;
+`/me/sources/search` declares `q`, `source`, `include_sources`, `exclude_sources`, `limit`, and a time window
+— no folder (`routers/sources.py:185-195`); `/me/pages/search` declares `q` and `limit`
+(`routers/files_tree.py:965`). And a folder param on a Stash search route is not merely absent but inert:
+measured 2026-11-19 that `session_folder_id` and a garbage param both returned a byte-identical id list
+(§8 in this file, recorded at `memory-backend-stash.ts:1159-1165`). The only door that can carry the folder is
+therefore the **answer**: `search_pages_fts` selects `folder_id` (`services/files_tree_service.py:1735`), so
+Fusion filters client-side, over-fetching first (`limit × 4`, capped at the server's own 100) and reporting
+`filteredOutCount`, because "this folder has nothing", "the wiki has nothing" and "other folders crowded out
+the window" are three different facts.
+
+**What a page's folder is NOT.** The curator writes `INSERT INTO pages (owner_user_id, folder_id, …)` bound to
+`self.destination` (`services/scoped_curation_service.py:660-670`), and destinations are shaped as
+`workspaces.external_wiki_folder_id` and `end_users.wiki_folder_id` (:304, :455-472, :744-778) — workspace and
+end-user units, not Fusion projects. The isolation dimension in Stash is `owner_user_id` under
+`X-Stash-Scope`; `folder_id` is a tag inside one owner. Two consequences: a folder-scoped answer is only as
+good as where the curator filed the page, and **real cross-tenant isolation would mean one scope user (or one
+workspace) per project**, which is the provisioning decision that is currently blocked — not a code gap.
+
+**The link that breaks attribution, found while answering this question.** The curator's feed projects
+`he.session_id, he.agent_name, he.event_type, he.content, he.created_at`
+(`services/curation_service.py:2209-2211`) — **no `metadata`**. Everything Fusion stamps for identity
+(`discriminator`, `project`, `source_path`, the line coordinates) lives in `metadata` and therefore never
+reaches a curator's eyes. A wiki page distilled from a Fusion row can only carry what is inside `content`. So a
+wiki hit cannot currently be traced back to a project or to the file it came from, and no client-side filter
+can invent that link after the fact.
+
+**The checklist, in dependency order.**
+
+| # | What is missing | Who can do it |
+|---|---|---|
+| 1 | A caller: `searchWikiPages` has no consumer yet, and the publish is not called from the write path | Fusion code (the step-3 wiring this card already planned) |
+| 2 | The folder id must be knowable on the READ side. `resolveProjectFolderId` is private, write-time, and cached per `baseUrl::projectId`; no read entry holds it (:1188-1190) | Fusion code: persist the resolved folder id per project (settings row, like `stashScopeUserId`) or expose a resolver |
+| 3 | Project identity **inside `content`** of an index row, so a distilled page can be attributed | Fusion code, with a stated cost: content hashes change, so the 1269 published rows get one re-publish (append-only, nothing is deleted) |
+| 4 | Proof that a folder-scoped curator pass files pages into the Fusion project folder | Measurement on the live server after the first publish — `_folder_event_scope` implies such passes exist; that they file into that folder is NOT proven |
+| 5 | A folder filter on a search route, or `folder_id`/`session_folder_id` on items | Upstream Stash ask; client-side narrowing stands until then |
+| 6 | Parity gate (147 files / 1269 sections) then the `memoryBackendType` flip | Fusion, in that order |
+
+Items 1-3 are the honest gap; item 4 is a measurement this card owes before promising folder-scoped wiki
+answers; item 5 belongs upstream; item 6 was already the gate.

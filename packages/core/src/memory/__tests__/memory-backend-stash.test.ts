@@ -1575,6 +1575,7 @@ describe("StashMemoryBackend searchWikiPages (curator-written wiki)", () => {
                 content_markdown: "## Fix\nUse the shared factory.",
                 rank: 0.25,
                 updated_at: "2026-12-06T02:00:00Z",
+                folder_id: "folder-a",
               },
             ],
           }
@@ -1590,6 +1591,7 @@ describe("StashMemoryBackend searchWikiPages (curator-written wiki)", () => {
       content: "## Fix\nUse the shared factory.",
       contentType: "markdown",
       updatedAt: "2026-12-06T02:00:00Z",
+      folderId: "folder-a",
       score: 0.25,
       truncated: false,
     });
@@ -1662,5 +1664,127 @@ describe("StashMemoryBackend searchWikiPages (curator-written wiki)", () => {
       failureCode: "scope-unusable",
     });
     expect(fake.calls).toHaveLength(0);
+  });
+});
+
+/*
+FNXC:StashFolderScope 2026-12-06-02:55: "search only what THIS project solves" has to be enforced by Fusion,
+because the folder param on a Stash search route is provably inert (measured 2026-11-19, the RUFU-121 precedent
+recorded at memory-backend-stash.ts:1159-1165) and /me/pages/search declares only q + limit. These cases pin the
+client-side narrowing, the over-fetch that makes it honest, and the three different answers a folder query must
+be able to give: a hit in the folder, nothing in the folder while other folders answered, and a page that names
+no folder at all.
+*/
+describe("StashMemoryBackend searchWikiPages folder narrowing", () => {
+  const wikiPath = "/api/v1/me/pages/search";
+  const page = (id: string, folderId?: string) => ({
+    id,
+    name: `page ${id}`,
+    content_type: "markdown",
+    content_markdown: `body ${id}`,
+    rank: 0.5,
+    ...(folderId === undefined ? {} : { folder_id: folderId }),
+  });
+  const backendWith = (handler: (path: string) => unknown) => {
+    const fake = makeFakeHttp(handler);
+    const backend = new StashMemoryBackend({
+      baseUrl: "http://stash.test",
+      apiKey: "k",
+      httpClient: fake.client,
+    });
+    return { fake, backend };
+  };
+
+  it("over-fetches when narrowing, then returns the requested limit and counts what it dropped", async () => {
+    const { fake, backend } = backendWith(() => ({
+      pages: [page("o1", "other"), page("m1", "mine"), page("o2", "other"), page("m2", "mine")],
+    }));
+    const result = await backend.searchWikiPages("/proj/demo", { query: "q", limit: 1, folderId: "mine" });
+    if (result.status !== "matched") throw new Error(`unexpected ${result.status}`);
+    expect(result.pages.map((h) => h.pageId)).toEqual(["m1"]);
+    expect(result.filteredOutCount).toBe(3);
+    // limit 1 with a folder narrowing asks the server for 4 (limit*4, capped at its own 100).
+    expect(new URL(`http://x${fake.calls[0]!.path}`).searchParams.get("limit")).toBe("4");
+  });
+
+  it("says no-match WITH the count that was excluded, not an empty wiki", async () => {
+    const { backend } = backendWith(() => ({ pages: [page("o1", "other"), page("o2", "other")] }));
+    expect(await backend.searchWikiPages("/proj/demo", { query: "q", folderId: "mine" })).toEqual({
+      status: "no-match",
+      filteredOutCount: 2,
+    });
+  });
+
+  it("excludes a page that names no folder rather than trusting it into the folder", async () => {
+    const { backend } = backendWith(() => ({ pages: [page("nofolder"), page("m1", "mine")] }));
+    const result = await backend.searchWikiPages("/proj/demo", { query: "q", folderId: "mine" });
+    if (result.status !== "matched") throw new Error(`unexpected ${result.status}`);
+    expect(result.pages.map((h) => h.pageId)).toEqual(["m1"]);
+    expect(result.filteredOutCount).toBe(1);
+  });
+
+  it("asks for exactly the requested limit when no folder is given", async () => {
+    const { fake, backend } = backendWith(() => ({ pages: [] }));
+    await backend.searchWikiPages("/proj/demo", { query: "q", limit: 7 });
+    expect(new URL(`http://x${fake.calls[0]!.path}`).searchParams.get("limit")).toBe("7");
+  });
+});
+
+/*
+FNXC:StashFolderScope 2026-12-06-02:55: which curator passes may read an index row is decided by the folder its
+session lands in, and the batch push honors a per-event `session_folder_id` (`memory_service.py:373`, :481, :497).
+Two cases: a resolved folder rides on every event of the publish, and an unresolved folder proceeds folder-less
+(the fail-open contract `write()` and `capture()` already keep) rather than refusing to publish an index.
+*/
+describe("StashMemoryBackend indexMemoryFileSections folder placement", () => {
+  const section = (over: Record<string, unknown> = {}): any => ({
+    sessionId: "fusion-mem:Demo-abcdef0123:memory-md:0123456789",
+    content: "## Rule\nBody.",
+    sourcePath: "MEMORY.md",
+    heading: "Rule",
+    lineStart: 5,
+    lineEnd: 6,
+    contentSha256: "c0ffee",
+    fileSha256: "beef00",
+    tier: "hot",
+    ...over,
+  });
+
+  it("places the rows in the project folder and names the project in metadata", async () => {
+    const fake = makeFakeHttp((path) =>
+      path === "/api/v1/me/session-folders/get-or-create"
+        ? { id: "folder-uuid-1" }
+        : path === "/api/v1/me/sessions/events/batch"
+          ? [{ id: "e1" }]
+          : null,
+    );
+    const backend = new StashMemoryBackend({ baseUrl: "http://stash.test", apiKey: "k", httpClient: fake.client });
+
+    expect(await backend.indexMemoryFileSections("/proj/demo", [section()], { projectId: "p-77", projectName: "Demo" })).toEqual(
+      { status: "indexed", eventCount: 1 },
+    );
+
+    const [folderCall] = fake.calls.filter((call) => call.path === "/api/v1/me/session-folders/get-or-create");
+    expect((folderCall.payload as { external_key: string }).external_key).toBe("fusion-p-77");
+    const [event] = fake.batchCalls()[0].payload.events;
+    expect(event.session_folder_id).toBe("folder-uuid-1");
+    expect(event.metadata).toMatchObject({ project: "p-77", project_name: "Demo" });
+  });
+
+  it("proceeds folder-less when the folder cannot be resolved, and never grows an absent key", async () => {
+    const fake = makeFakeHttp((path) => (path === "/api/v1/me/sessions/events/batch" ? [{ id: "e1" }] : null));
+    const backend = new StashMemoryBackend({ baseUrl: "http://stash.test", apiKey: "k", httpClient: fake.client });
+
+    // A distinct projectId: `stashFolderCache` is module-level and keyed baseUrl::projectId, so reusing "p-77"
+    // here would resolve from the previous test's cache and prove nothing about an unresolved folder.
+    expect(await backend.indexMemoryFileSections("/proj/demo", [section()], { projectId: "p-78" })).toEqual({
+      status: "indexed",
+      eventCount: 1,
+    });
+    const [event] = fake.batchCalls()[0].payload.events;
+    // Only the FOLDER placement is fail-open. The project tag always rides: it is the identity every read
+    // verifies (RUFU-1008), and it has nothing to do with whether a folder could be resolved.
+    expect("session_folder_id" in event).toBe(false);
+    expect(event.metadata.project).toBe("p-78");
   });
 });

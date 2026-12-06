@@ -134,6 +134,10 @@ export interface StashWikiPageHit {
   readonly content: string;
   readonly contentType: string;
   readonly updatedAt: string;
+  /** Folder the page lives in, as the server reported it (`search_pages_fts` selects `folder_id`). Empty when
+   *  the answer omitted it -- and an empty value can never match a requested `folderId`, so a page that does not
+   *  name its folder is filtered OUT of a folder-scoped query rather than trusted into it. */
+  readonly folderId: string;
   /** `ts_rank` when the server supplied a finite one, else 1.0 (the RUFU-133 residual rule). */
   readonly score: number;
   /** True when `content` was cut at {@link STASH_WIKI_PAGE_CHAR_CAP}. */
@@ -142,8 +146,11 @@ export interface StashWikiPageHit {
 
 /** Closed wiki-lane outcome. `rejected` is a refusal to ask; `unavailable` is a transport that could not answer. */
 export type StashWikiSearchResult =
-  | { status: "matched"; pages: readonly StashWikiPageHit[] }
-  | { status: "no-match" }
+  /** `filteredOutCount`: hits the answer carried that this call's `folderId` excluded, plus any past the
+   *  requested `limit`. It is what keeps "this folder has nothing" distinguishable from "the wiki has nothing"
+   *  and from "the answer was crowded by other folders". */
+  | { status: "matched"; pages: readonly StashWikiPageHit[]; filteredOutCount: number }
+  | { status: "no-match"; filteredOutCount: number }
   | { status: "rejected"; failureCode: string }
   | { status: "unavailable"; failureCode: string };
 
@@ -164,6 +171,7 @@ function toWikiPageHit(item: unknown): StashWikiPageHit | undefined {
     content: text.slice(0, STASH_WIKI_PAGE_CHAR_CAP),
     contentType: typeof row.content_type === "string" ? row.content_type : "markdown",
     updatedAt: typeof row.updated_at === "string" ? row.updated_at : "",
+    folderId: row.folder_id === undefined || row.folder_id === null ? "" : String(row.folder_id),
     score: rank,
     truncated: text.length > STASH_WIKI_PAGE_CHAR_CAP,
   };
@@ -1780,19 +1788,38 @@ export class StashMemoryBackend implements MemoryBackend {
   async indexMemoryFileSections(
     rootDir: string,
     sections: readonly StashMemoryIndexSection[],
+    meta?: MemoryWriteIdentity,
   ): Promise<StashMemoryIndexPublishResult> {
     if (sections.length === 0) return { status: "indexed", eventCount: 0 };
     if (this.scopeUnusable()) return { status: "rejected", failureCode: "scope-unusable" };
     const discriminator = this.discriminatorFor(rootDir);
+    const projectId = meta?.projectId ?? null;
+    const projectName = meta?.projectName ?? null;
+    /*
+    FNXC:StashFolderScope 2026-12-06-02:55: the folder a memory row lives in decides WHICH curator passes can
+    read it. `_folder_event_scope` (`stash/backend/services/curation_service.py:1757`) is an `EXISTS` over
+    `sessions` by `session_id`, and `push_events_batch` DOES build those rows -- `_upsert_sessions_for_events`
+    (`stash/backend/services/memory_service.py:373`, body :455-500) upserts one per distinct `session_id` and
+    reads `session_folder_id` off the event (:481) into `upsert_session(session_folder_id=...)` (:497). This
+    corrects the sentence committed an hour ago claiming the batch path creates no sessions row: it was read off
+    the INSERT at :344 alone, one function short. So placement in the project's folder is ONE field on this
+    call, and without it every index row lands in the Default folder -- the same shape `write()` avoided since
+    RUFU-121 (:1712). Same fail-open contract as `write()` and `capture()`: an unresolved folder proceeds
+    folder-less, it never refuses the publish.
+    */
+    const sessionFolderId = projectId ? await this.resolveProjectFolderId(projectId, projectName ?? undefined) : undefined;
     const events: StashEvent[] = sections.map((section) => ({
       event_type: STASH_MEMORY_INDEX_EVENT_TYPE,
       content: section.content,
       // Stash rejects an event without both top-level fields with 422 (StashEventShape above).
       agent_name: "fusion",
       session_id: section.sessionId,
+      ...(sessionFolderId ? { session_folder_id: sessionFolderId } : {}),
       metadata: {
         // The identity every read verifies (RUFU-1008) — without it these rows are invisible to this project.
         discriminator,
+        ...(projectId ? { project: projectId } : {}),
+        ...(projectName ? { project_name: projectName } : {}),
         source_path: section.sourcePath,
         heading: section.heading,
         line_start: section.lineStart,
@@ -1830,9 +1857,10 @@ export class StashMemoryBackend implements MemoryBackend {
    *   a feed over `history_events` (`services/curation_service.py:2217`). Published index rows ARE feed-eligible
    *   for the owner's own wiki: `_feed_conditions` filters only curator-run sessions and owner
    *   (`services/curation_service.py:1775-1809`, `_CURATOR_FEED_ELIGIBILITY` at :1674), so no event-type
-   *   allowlist excludes `memory_index`. Folder-scoped passes however require a `sessions` row carrying that
-   *   folder (`_folder_event_scope`, :1757), and `push_events_batch` creates none — so a Fusion event is
-   *   readable by the workspace-wide pass and structurally invisible to a folder-scoped one.
+   *   allowlist excludes `memory_index`. Folder-scoped passes require a `sessions` row carrying that folder
+   *   (`_folder_event_scope`, :1757), and the batch push DOES create sessions rows with a per-event
+   *   `session_folder_id` (`services/memory_service.py:373`, :481, :497) — so reaching a folder-scoped curator
+   *   is one field on the publish call (see `indexMemoryFileSections` above), not a missing server feature.
    * - `/me/vfs/wiki-search` is NOT this door: it needs a developer workspace and an end-user identity
    *   (`routers/vfs.py:103-116`, 400 "Indexed wiki search requires a developer workspace") and gates shared
    *   pages on a privacy-review row. `/me/pages/search` searches the owner's own pages under `X-Stash-Scope`
@@ -1855,13 +1883,31 @@ export class StashMemoryBackend implements MemoryBackend {
    */
   async searchWikiPages(
     rootDir: string,
-    options: { query: string; limit?: number },
+    options: { query: string; limit?: number; folderId?: string },
   ): Promise<StashWikiSearchResult> {
     const query = options.query.trim();
     if (query === "") return { status: "rejected", failureCode: "empty-query" };
     if (this.scopeUnusable()) return { status: "rejected", failureCode: "scope-unusable" };
     const limit = Math.min(Math.max(Math.floor(options.limit ?? STASH_WIKI_DEFAULT_LIMIT), 1), STASH_WIKI_MAX_LIMIT);
-    const path = `/api/v1/me/pages/search?q=${encodeURIComponent(query)}&limit=${limit}`;
+    /*
+    FNXC:StashFolderScope 2026-12-06-02:55: the folder narrows HERE, in the client, because no server door
+    narrows it. `/me/pages/search` declares exactly `q` and `limit` (`stash/backend/routers/files_tree.py:965`),
+    and a folder param on a Stash search route is not merely absent but PROVABLY INERT: measured 2026-11-19 that
+    `session_folder_id` and a garbage param both returned a byte-identical id list on the events route (:1159-1165,
+    RUFU-121's inert-param precedent). So a `folderId` that arrives must be applied after the answer, which means
+    over-fetching -- otherwise `limit` is spent on other folders' pages and this folder's best hit never reaches
+    the window. The multiplier is 4 and the ceiling is the server's own 100; when a folder holds more than that
+    share of the ranked set, a filtered answer is short, and `filteredOutCount` says so rather than reading as an
+    empty wiki.
+    What this tag IS NOT: an isolation boundary. A page's `folder_id` is the destination folder the curator was
+    run against -- `INSERT INTO pages (owner_user_id, folder_id, ...)` binds `self.destination`
+    (`stash/backend/services/scoped_curation_service.py:660-670`) and destinations are shaped as
+    `workspaces.external_wiki_folder_id` / `end_users.wiki_folder_id` (:304, :455-472, :744-778), not as Fusion
+    projects. The boundary stays `owner_user_id` under `X-Stash-Scope`; this filter narrows within one owner.
+    */
+    const folderId = options.folderId?.trim() || undefined;
+    const askLimit = folderId ? Math.min(STASH_WIKI_MAX_LIMIT, Math.max(limit * 4, limit)) : limit;
+    const path = `/api/v1/me/pages/search?q=${encodeURIComponent(query)}&limit=${askLimit}`;
     let resp: unknown;
     try {
       resp = await this.client(path, "GET", undefined, this.scopeSendable);
@@ -1872,12 +1918,21 @@ export class StashMemoryBackend implements MemoryBackend {
     // A body without a `pages` array is a broken ANSWER, never "the wiki holds nothing" (RUFU-1152's rule).
     if (!Array.isArray(items)) return { status: "rejected", failureCode: "malformed-answer" };
     const pages: StashWikiPageHit[] = [];
+    let filteredOutCount = 0;
     for (const item of items) {
       const hit = toWikiPageHit(item);
-      if (hit) pages.push(hit);
+      if (!hit) continue;
+      if (folderId && hit.folderId !== folderId) {
+        filteredOutCount++;
+        continue;
+      }
+      pages.push(hit);
     }
-    if (pages.length === 0) return { status: "no-match" };
-    return { status: "matched", pages };
+    // Truncated to the requested limit AFTER filtering: `limit` is what the caller asked to see.
+    const shown = pages.slice(0, limit);
+    filteredOutCount += pages.length - shown.length;
+    if (shown.length === 0) return { status: "no-match", filteredOutCount };
+    return { status: "matched", pages: shown, filteredOutCount };
   }
 
   // ── get ────────────────────────────────────────────────────────────
