@@ -9,13 +9,27 @@ is what decides `terminal` again). A Retry surface that clears only one half is 
 all — clearing the pause alone releases the card visually and re-parks it on the next refusal, because
 the surviving count still says the budget is spent.
 
-All three surfaces reach the lift through `buildManualRetryResetPatch` / `buildManualRetryResetPatchIfCurrent`,
+All surfaces reach the lift through `buildManualRetryResetPatch` / `buildManualRetryResetPatchIfCurrent`,
 and core's own suite (`packages/core/src/__tests__/manual-retry-reset.test.ts`) pins that the builder
 empties both halves. What that cannot catch is a surface that stops using the builder: a hand-rolled
 `{ recoveryRetryCount: 0, paused: false }` at a call site typechecks, passes every other test, and
 leaves a park that only looks liftable. This scan is the structural guard for exactly that — a
-behavioral test cannot cover three transports and a dashboard route without three harnesses, and the
+behavioral test cannot cover four transports without four harnesses, and the
 invariant is genuinely structural: one shared patch builder, no local reimplementations.
+
+FNXC:ChatRetryPauseLift 2026-12-05-10:59 (RUFU-654) — the enumeration must be as wide as the product.
+The wedge descriptor for `branch-conflict-recovery-exhausted` tells its reader "Resolve the conflict,
+then retry or reset to todo.", so every surface that answers the word "retry" owes that lift. This list
+counted three, and the fourth — the engine's in-process chat tool, `createTaskRetryTool` — was outside
+it while its generic arm was still writing a bare `{ status: null, error: null }`. RUFU-432 had already
+admitted the pause reason to core's allowlist and RUFU-395 had already nulled the register, so the advice
+was true on three doors and a dead end on the one an agent follows mid-conversation: the card came back
+`paused: true` with the exhausted reason standing and the scheduler still classifying it `engine-paused`
+(RUFU-378 / RUFU-391 measured the same seam on 2026-10-13; RUFU-1195 on its stuck-loop sibling). The
+product and `docs/architecture.md` ("all four retry surfaces") had grown to four surfaces while this
+enumeration stayed at three, and that gap is the whole defect: a guard that scans fewer surfaces than the
+product has is green about a dead end. Widen this list the day a fifth surface appears; narrowing it is
+legitimate only when the surface itself leaves the product.
 */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -30,6 +44,13 @@ const RETRY_SURFACES: Array<{ label: string; file: string }> = [
   { label: "fn task retry (CLI)", file: "packages/cli/src/commands/task.ts" },
   { label: "agent task retry tool (pi extension)", file: "packages/cli/src/extension.ts" },
   { label: "dashboard Retry route", file: "packages/dashboard/src/routes/register-task-workflow-routes.ts" },
+  /*
+  FNXC:ChatRetryPauseLift 2026-12-05-10:59 (RUFU-654): the fourth surface, the one the wedge sentence
+  addressed and this list did not scan. Reading a repo-root-relative file outside the CLI package follows
+  this file's own precedent — the "no engine lane zeroes the register by hand" case below already reads
+  `packages/engine/src/self-healing.ts` — so the guard reaches as far as the invariant it is named for.
+  */
+  { label: "agent task retry tool (chat lane)", file: "packages/engine/src/agent-tools.ts" },
 ];
 
 describe("RUFU-395 — every Retry surface lifts through the one shared patch builder", () => {
