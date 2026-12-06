@@ -24,6 +24,53 @@ is a drift, and a drift in this direction silently under-reports a terminal writ
 export const OVERLAP_TERMINAL_HOLDER_FACES: readonly OverlapPredecessorRelease[] = ["complete", "deleted", "missing"];
 
 /*
+FNXC:OverlapWaitRelease 2026-12-06-16:01 (CEO, declared-dependency retention):
+This file's own header has required since 2026-09-17 that "Explicit task.dependencies remain operator intent;
+only stale scheduling indicators are cleared", but the exemption was implemented for the `reset` face alone, so
+the `vacant` face (RUFU-1043: holder in a lane that cannot deliver, no checkout, no live work item) erased a
+declared dependency exactly like a stale lease.
+
+Measured on RunFusion (proj_9326d74a133b421a) 2026-12-06, twelve cards stuck since 2026-09-28…2026-11-11
+(RUFU-399/407/409/440/458/550/574/577/589/590/611/961). RUFU-577's History is one period of the loop:
+`11:28:27 Cleared obsolete overlap/dependency indicators (RUFU-559)` → `14:29:14 [recovery] workflow continuation
+re-queued — plan-review was stranded in 'held' (stale-dependency-hold)` → `20:11:38 queued — unmet dependencies:
+RUFU-559`. Three authorities, one card, every pass:
+  1. This pass nulls `blockedBy` on the `vacant` face — the holder is idle, so the FILE-SCOPE premise is spent.
+  2. The executor pre-dispatch dependency gate re-authors the wait a moment later, because `dependencies` still
+     names RUFU-559 and RUFU-559 is not done. A declared dependency is not a checkout lease; idleness does not
+     satisfy it.
+  3. `stranded-continuation-reclaim` proves the wait is stale by comparing the row's `dependency:<id>` reason
+     against `task.blockedBy`, which step 1 just nulled, so it re-queues and announces.
+Step 1 is the author: the other two are its consequence, and the twelve cards each burned the planning window
+head with it (`task:planning-window-outcome` reported `dispatchedCount: 0` with `capacityDeferredCount` 15–19).
+
+The faces that may NOT clear a declared dependency are `reset` (a NEW wait, already exempt) and `vacant` (a
+holder that is merely idle — by definition it has not satisfied the dependency). `complete` / `deleted` /
+`missing` are terminal: nothing further is owed. `delivered` carries concrete delivery proof, which is the
+satisfaction an explicit dependency asks for. The list is exported and consumed by the single clear site, per
+"A Refusal Class Must Have an Owner": a re-spelled literal at the call site is the drift that orphans the class.
+*/
+export const OVERLAP_DECLARED_DEPENDENCY_RETAINED_FACES: readonly OverlapPredecessorRelease[] = ["reset", "vacant"];
+
+/**
+ * Whether a release face may clear the `blockedBy` indicator of a card that DECLARES that blocker in
+ * `task.dependencies`. True means the obligation is still owed, so the indicator stays and the dependency wait
+ * keeps its proof instead of being re-authored and re-declared stale every pass.
+ *
+ * Narrow by construction: the file-scope indicator (`overlapBlockedBy`) answers a checkout-lease premise and is
+ * released by every face this predicate knows; only the dependency key of a declared edge is retained.
+ */
+export function declaredDependencyIndicatorIsOwed(input: {
+  key: "overlapBlockedBy" | "blockedBy";
+  /** The reconciliation's released-answer map is stringly typed, so the face arrives as a plain string. */
+  face: string | undefined;
+  declared: boolean;
+}): boolean {
+  if (input.key !== "blockedBy" || !input.declared || input.face === undefined) return false;
+  return OVERLAP_DECLARED_DEPENDENCY_RETAINED_FACES.some((retained) => retained === input.face);
+}
+
+/*
 FNXC:OverlapWaitRelease 2026-11-04-09:55 (RUFU-469):
 The two lane sets the release decision reasons over, passed as ONE bag so a caller cannot supply the
 complete lanes it already had and silently omit the WIP lanes the new face refuses on. Every existing

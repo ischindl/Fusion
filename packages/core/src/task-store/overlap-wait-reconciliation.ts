@@ -8,7 +8,7 @@ import { resolveTaskCompleteColumns, resolveTaskWipColumns, resolveTaskLifecycle
 import { acquireTaskAdvisoryXactLock } from "./task-advisory-lock.js";
 import { readTaskRowInTransaction } from "./async/async-persistence.js";
 import { getTaskActivityLogEntryLimit, truncateTaskLogOutcome } from "./comments.js";
-import { hasConcreteOverlapDelivery, observedOverlapDeliveries, overlapDeliveryIsSettled, overlapDeliverySnapshots, overlapPredecessorRelease, isRecoverableOverlapWaitFailure, overlapTerminalObligationDischarge, OVERLAP_TERMINAL_HOLDER_FACES, UNOWNED_OVERLAP_OBSERVATION_HORIZON_MS } from "../tasks/overlap-wait-release.js";
+import { hasConcreteOverlapDelivery, observedOverlapDeliveries, overlapDeliveryIsSettled, overlapDeliverySnapshots, overlapPredecessorRelease, isRecoverableOverlapWaitFailure, overlapTerminalObligationDischarge, OVERLAP_TERMINAL_HOLDER_FACES, declaredDependencyIndicatorIsOwed, UNOWNED_OVERLAP_OBSERVATION_HORIZON_MS } from "../tasks/overlap-wait-release.js";
 import { findOverlapWaitCyclePartners, liveOverlapWaitBlockers, overlapWaitCycleNotice } from "./overlap-wait-cycle.js";
 
 export interface OverlapWaitReconciliationOptions {
@@ -421,8 +421,23 @@ export async function reconcileTaskOverlapWaitsImpl(
         wipColumns: wipById.get(id) ?? emptyLanes,
       } : undefined, { hasLiveWorkItem: liveWorkItemBlockerIds.has(id),
         holderLaneCannotDeliver: blocker ? holderLaneCannotDeliver(id, blocker.column) : false });
-      // A declared dependency on a reset task is still real work, not a file-scope lease.
-      if (ownComplete || (reason && !(key === "blockedBy" && reason === "reset" && current.dependencies?.includes(id)))) {
+      /*
+      FNXC:OverlapWaitRelease 2026-12-06-16:01 (CEO, declared-dependency retention):
+      The exemption is no longer keyed on `reset` alone. The `vacant` face nulls `blockedBy` because the holder
+      looks idle, and the executor pre-dispatch dependency gate re-authors the very same wait one pass later
+      because `task.dependencies` still names that holder; `stranded-continuation-reclaim` then reads the
+      nulled indicator against the row's `dependency:<id>` reason, calls the wait stale, and re-queues. That
+      three-seam loop is measured on twelve cards (RUFU-577 one period: clear 11:28:27 → re-queue 14:29:14 →
+      unmet dependencies 20:11:38) and it is what starved the planning window to `dispatchedCount: 0`.
+      The retained-face set is the exported literal, never a re-spelled string here.
+      */
+      const owedDeclaredDependency = declaredDependencyIndicatorIsOwed({
+        key,
+        face: reason,
+        declared: current.dependencies?.includes(id) === true,
+      });
+      // A declared dependency is operator intent: an idle or reset holder has not satisfied it, only a terminal or delivered one has.
+      if (ownComplete || (reason && !owedDeclaredDependency)) {
         values[key] = null;
         if (!result.clearedBlockerIds.includes(id)) result.clearedBlockerIds.push(id);
       }
