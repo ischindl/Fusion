@@ -4222,6 +4222,61 @@ BEFORE-the-park shape; this line records the one owner that was missing — the 
 already terminalized over a never-ran gate — so a future reader greps `stall:pre-merge-gate-pending`
 and finds the retry seam, the repair loop, the stall projection, and the notification arm in one hop.
 -->
+- **One absolute re-seed floor per (card, gate), shared by every class and every seam (RUFU-958).** A required
+  pre-merge gate with zero result rows is the FN-9243 `missing` class, and on this base NOTHING bounded it:
+  RUFU-588's `MergeGateRerouteEpisode` counts re-seeds **inside a rolling window** and opens a new window with
+  `rerouteCount: 1` once the window lapses, so a gate re-seeded every ~16 minutes never accumulates three in
+  one window and the bound never fires; RUFU-490 bounds abandoned holders, not gate deaths; RUFU-1258 bounds
+  dispatches that authored no report; and RUFU-449/452's per-gate ceiling sat behind
+  `targetClass === "verdictless"`, which a `missing` gate cannot satisfy. The invariant is now: **the ceiling is
+  one durable card-side register, read by both seed seams for both classes, and its count survives a window
+  rolling off, an activity-log trim, and a process restart.** `packages/core/src/tasks/pre-merge-gate-reseed-budget.ts`
+  owns the arithmetic and the metadata key; the engine owns only the store-shaped reads
+  (`merge/gate-reseed-budget-park.ts`). Three decisions are load-bearing and each refuses a plausible alternative:
+  **GREATEST, never SUM** — the register counts every seedable class while the legacy
+  `[verdictless-gate-rerun]` marker is written by one lane, so the populations overlap without adding up and
+  summing would double-charge a card whose gate died once. **A FLOOR at the announce site, not a second
+  increment** — the seam burns the attempt when a seed lands; each of the three announce sites
+  (`handle-graph-failure.ts`'s two sinks, `project-engine.ts`'s merge door) then asserts
+  "the register is at least N", which writes nothing in the normal case and repairs the count when the seam's
+  fenced write declined. One loop pass therefore raises the register by exactly one at any poll cadence, and a
+  dedupe key (which would itself have to survive a restart, becoming a second budget with a different name) is
+  unnecessary. **The register, not a new History marker, carries cross-lane sharing** — the durable register is
+  written by both seams, so a seed from either lane is the other lane's next attempt, and one lane's existing
+  test forbids an extra marker line in the `missing` arm.
+  Where the floor sits is a measured correction, not a placement preference: the inherited plan named
+  `run-suspended-notice.ts`'s in-process notice Map as the loop's per-wait bound, but
+  `noteWorkflowRunSuspended` fires only on a SUSPENDED disposition (capacity, the principal-hold sentinel, the
+  structural `hold` barrier). A re-seed pass never suspends — the seed installs a `runnable` continuation, the
+  gate node then FAILS, and the pass announces itself through `store.logEntry`. Stamping the floor there would
+  have been inert for this loop and, where it did fire, a FALSE charge: a capacity or hold wait has nothing to
+  do with gate re-seeding. `run-suspended-notice.ts` is therefore unedited, its Map and its dead
+  `resetWorkflowRunSuspendedNoticeState` (zero production callers) stay as found, and its bound remains what
+  `types/task/task-core.ts`'s `FNXC:WipAdmissionPark` block already says it is — an in-process throttle that is
+  never a budget store and never read as one.
+  **A re-arm is operator-initiated only.** `gateReseedReArmPatch` clears the register AND writes
+  `sourceMetadata.preMergeGateReseedReArm`, an episode boundary the log scan treats as the start of a fresh
+  episode. Both halves in one key-level patch, because clearing the register alone is undone on the next pass by
+  the retained strikes (RUFU-395: "a park that reads a number Retry cannot reset has no door") while a boundary
+  alone leaves the card-side count standing for the life of the card. It is opt-in —
+  `buildManualRetryResetPatch({ reopenGateReseedEpisode: true })` — and `gate-reseed-budget-ratchet.test.ts`
+  scans every production call site of that patch and fails on any that omits the flag, because the false default
+  is otherwise invisible at runtime: the surface would zero the merge budget, leave the card re-parked on the
+  same count, and report success. No self-healing, scheduler, merge-retry-router, or graph-failure lane passes
+  it; a restarted process cannot refill a budget by failing.
+  **Exhaustion parks with an operator-actionable reason and its own alert key.** The park writes `status` +
+  `error` only (no column move, no pause, no backward transition — FN-207/FN-217) and the wedge descriptor keys
+  it `pre-merge-gate-reseed-budget-exhausted`, neither `stall:pre-merge-gate-pending` (a gate merely waiting)
+  nor `terminal-failed` (which hands ownership to an automatic recovery that can only re-refuse the card and
+  then withholds the one alert naming the fix). Its sentence is a contract: the wedge arm parses the gate id and
+  the count out of it, and the ratchet test fails if the sentence and that regex ever disagree.
+  Pinned by `packages/core/src/__tests__/pre-merge-gate-reseed-budget.test.ts`,
+  `packages/engine/src/__tests__/pre-merge-gate-reseed.test.ts` (both classes, both seams),
+  `unrun-pre-merge-gate-wedge.test.ts` (the sink park, and a failed store read reported rather than swallowed),
+  `gate-reseed-budget-ratchet.test.ts`, and `notification/__tests__/task-wedge-reseed-budget.test.ts`
+  (delivery through the real `NotificationService`, plus the negative controls that keep a genuine terminal
+  failure on the generic key).
+
 - **A card terminalized over a never-ran gate has a repair owner (RUFU-276):** the not-run class was a legitimate wait before the merge door ever fired, but a card the pre-fix bounded retry seam had already terminalized over it owned nothing — invisible to FN-9243's lane (which admits only `status: null`), to retry-clearance sweeps (null-status only), and to the RUFU-180 notifier (withheld as a generic terminal failure). Three authorities now own the lifecycle, sharing one classifier and one reason key: (1) the bounded auto-merge retry seam defers instead of parking when the refusal embeds the canonical never-ran sentence — wrap-aware `isPreMergeStepsNotRunRefusal` is the sole classifier, the deferral writes no `status`/`error`/`mergeRetries` and burns no retry budget (`task:merge-unrun-gate-retry-deferred`, `outcome: deferred`, is the only durable trace); (2) self-healing's review-lane loop `routeUnrunGateParkBackToReview`, admitted by the pure core classifier `classifyUnrunGatePark` (failed status + not-run refusal + a required gate holding zero result rows + the pause decided by the canonical `isEngineAuthoredInReviewStallPark`, RUFU-641), clears the park in place — no backward move — re-seeds the earliest zero-result gate through FN-9243's idle-seed call, and records `task:merge-unrun-gate-park-repaired` (`outcome: repaired`, success only since RUFU-318); it defers to every earlier owner (live session, user pause, workspace, `autoMerge: false`, non-workflow provenance, spent starvation budget) and re-entry proves the persisted retry-park signature, so one repair is consumed per card per deploy. (3) If the seed is refused the card keeps refusing: the stall authority projects the composed park as `pre-merge-gate-pending` with the canonical gate sentence (never the raw park prose, never the generic `merge-blocker` — stale-content and generic refusals keep their codes), and `describeTaskWedge` emits the identical `stall:pre-merge-gate-pending` reason key, so the RUFU-180 discovery sweep announces the episode exactly once across the repair→refusal transition instead of silently classifying the card as a terminal failure whose recovery owner is the operator. All emissions are ids/counts/fixed-enums only through the FN-9175 bounded seam. **A withheld repair is its own signal (RUFU-318).** With the outcome split, a refusal — the seed refused, or the fenced clear saw the live row drift — records `task:merge-unrun-gate-park-no-action` naming the refusing guard (`refusalReason`) and the park's durable age (`withheldAgeMs`), writes a `[unrun-gate-park-withheld]` History line through the store's windowed once-seam, and delivers one mailbox notice per 6 h window; the card keeps its park, its verdict rows, and its lane untouched. The refusal is no longer survivable as an absence: it survived as a single `-repaired` row deduped on an unbucketed in-process key, which is one row per engine lifetime next to a seed-attempt row that reports the attempt whatever its outcome. A candidate-loop skip upstream of the arm (`live-session`, `operator-held`, `workspace-task`, `non-workflow-provenance`, `budget`) stays out of this pair — it is the RUFU-283/RUFU-273 territory of cards the enumeration never admits, and RUFU-225 itself proved that boundary: its id resolved on no board read at all, so no refusal of either kind was ever recorded about it. Pinned by `packages/engine/src/__tests__/merge-not-run-gate-wedge.test.ts` (symptom, deferral, repair, notification legs) and the negative controls in `reliability-interactions/merge-retry-rejection-parks-task.test.ts` / `stale-content-park-recovery.test.ts`. **One pause dictionary, at both sentence sites (RUFU-641).** The stall watchdog *pauses* the card it parks, and this hall decided that pause twice in two private vocabularies: `classifyUnrunGatePark` vetoed any `paused === true` outright, and the seed route `rerouteUnrunPreMergeGateToReview` admitted the deadlock pause only behind `allowDeadlockPark` plus raw `pausedReason` equality - a flag this hall never passed - while the seed lane beneath them was already written to admit exactly this pause through the canonical predicate (RUFU-343's `allowDeadlockPark`). The class was born unreachable: both filters discarded the card before the one seed that can lift the pause ran. Both sentence-reading sites now ask the canonical predicate, the hall passes `allowDeadlockPark: true` as the verdict-less hall does, and the release patch clears `paused`/`pausedReason` beside `status`/`error`/`mergeRetries` - clearing the terminal fields alone leaves the card `paused: true` with its watchdog sentence gone, a zombie every paused-refusing classifier walks past, the shape RUFU-343 measured two halls earlier. What did not widen: `isRecoverableUnrunGatePark` keeps its own pause arm, because its population includes parks worded through the `AUTO_MERGE_RETRY_REJECTED:` wrapper that the canonical predicate refuses by design and no other owner repairs; RUFU-588's `MERGE_GATE_REROUTE_BUDGET_PAUSE_REASON` stays outside the class and keeps its own `reroute-budget-parked` refusal plus its operator Retry door, rather than being adopted by a predicate whose contract is the stall park; and no new budget, counter, threshold or audit event enters the hall - the three-drop starvation budget, the release bound's register, and the repaired/-no-action pair are unchanged. Pinned by `unrun-pre-merge-gate-wedge.test.ts` (symptom through the real sweep, its pair control, the negative half, the three-drop budget control) and the classifier truth table in `pre-merge-gate-reseed.test.ts`. Full record, including when a shared pause predicate must **not** be adopted and how to prove a two-hall symptom fixture is discriminating: [engine stall-park never-ran gate admission](./solutions/logic-errors/engine-stall-park-never-ran-gate-admission.md).
 
 - **In-place backward review-gate entry (FN-9243):** Graph routing has no backward lifecycle authority. When a review-gate node (`optional-group` or `step-review`) is authored in a lower-ranked column than a card already in review, the boundary enters the node in place rather than moving the card backward. No `ENGINE_BACKWARD_MOVE_REASONS` entry was added: `workflow-graph-node-column` remains without backward authority.

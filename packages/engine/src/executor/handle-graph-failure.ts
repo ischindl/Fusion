@@ -52,8 +52,16 @@ import { logOverlapWaitExhaustion } from "./overlap-wait-exhaustion-notice.js";
 import { captureMergeContentDescriptor } from "../merge/merge-content-capture.js";
 import {
   rerouteUnrunPreMergeGateToReview,
+  stampGateReseedAnnouncedPass,
   unreportedDispatchStopLine,
 } from "../merge/pre-merge-gate-reseed.js";
+/*
+FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+The exhaustion disposition this sink owns. The sentence and its classifier are core's, so the producer here,
+`isPreMergeGateReseedBudgetExhaustedPark`, and the wedge descriptor in
+`notification/task-wedge-notification.ts` cannot drift apart by a reworded clause.
+*/
+import { authorGateReseedExhaustionPark } from "../merge/gate-reseed-budget-park.js";
 import { MERGE_BOUNDARY_RECOVERY_VALUE, MERGE_BOUNDARY_UNPROVEN_VALUE } from "../workflows/workflow-merge-nodes.js";
 import { emitMergeBoundaryUnprovenParked } from "./emit-merge-boundary-unproven-audit.js";
 import { PAUSE_ABORT_PARK_ERROR_MARKER, PAUSE_ABORT_PARK_OPERATOR_MARKER } from "../self-healing.js";
@@ -196,6 +204,83 @@ A failed pre-merge step that never acquired its checkout has no reviewer verdict
 bypass. Surface its reservation location so operators repair infrastructure rather
 than treating the failure as review feedback.
 */
+/*
+FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+Step 5 — a read that throws on the unrun-gate failure path used to be indistinguishable from "there is no
+unrun gate". This reports it instead: an engine-log error carrying the cause, one bounded run-audit row, and
+one card History line naming the stage that failed. It writes no `status`, no `column` and no pause — this is
+a report, not a disposition, and the run it describes is already dead. Metadata is ids/counts/fixed enums
+through the FN-9175 bounded seam, so a hostile sink cannot alter the failure it describes. Only the error's
+CONSTRUCTOR NAME is recorded, never its message: a store error can carry a connection string.
+*/
+async function reportUnrunGateSinkFailure(
+  deps: HandleGraphFailureDeps,
+  taskId: string,
+  error: unknown,
+  stage: "workflow-ir-read" | "unrun-gate-reroute",
+): Promise<void> {
+  const reason = error instanceof Error ? error.constructor.name : typeof error;
+  executorLog.error(`${taskId}: unrun pre-merge gate recovery could not complete (stage=${stage}, cause=${reason})`);
+  await deps.store.logEntry(
+    taskId,
+    `[gate-reseed-read-failed] ${stage} could not be evaluated, so this pass seeded nothing and counted no attempt`
+      + ` — the engine could not read the evidence this lane decides from (cause: ${reason}).`
+      + ` Retry the task once the store is healthy, or bypass the named gate if its review is known to be non-blocking.`,
+    undefined,
+    deps.getRunContextFor(taskId),
+  ).catch(() => undefined);
+  await emitBoundedRunAudit(deps.store, {
+    taskId,
+    agentId: "graph-failure",
+    runId: deps.getRunContextFor(taskId)?.runId ?? generateSyntheticRunId("graph-failure", taskId),
+    domain: "database",
+    // The paired `-no-action` shape of the re-route event: the pass examined a card and seeded nothing.
+    mutationType: "task:merge-unrun-pre-merge-gate-rerouted-no-action",
+    target: taskId,
+    metadata: {
+      taskId,
+      reason: "read-failed",
+      source: "graph-failure",
+      stage,
+      errorClass: reason,
+    },
+  });
+}
+
+/*
+FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+The precondition of the "already advanced" sentence, measured at the moment the sentence is WRITTEN rather
+than inherited from a snapshot taken before a long run. Returns the column only when the DURABLE row still
+sits outside the implementation lane; `null` covers both "the card came back" and "the row could not be
+read", which are the two states where claiming it advanced would be a false sentence. A failed read is never
+confirmation — RUFU-425's rule that a read which cannot answer must not be reported as a verdict.
+*/
+async function readAdvanceProof(
+  deps: HandleGraphFailureDeps,
+  taskId: string,
+  wipColumn: string | undefined,
+  reviewColumn: string | undefined,
+): Promise<{ column: string } | null> {
+  if (wipColumn === undefined) return null;
+  try {
+    const row = await deps.store.getTask(taskId);
+    if (!row) return null;
+    if (row.column === wipColumn) return null;
+    /*
+    FNXC:GateReseedAbsoluteFloor 2026-12-06-01:20 (RUFU-958):
+    "Advanced" means the card left the lane this sink could still act in — and the review lane is exactly
+    where the unrun-gate producer was just refused. Comparing against WIP alone let a card sitting in
+    `in-review` with zero gate rows read "already advanced to 'in-review' - no further action needed", which
+    is the same false sentence measured fourteen times in RUFU-1258's window, one lane over. A card that
+    never left review has not advanced; it is stuck.
+    */
+    if (reviewColumn !== undefined && row.column === reviewColumn) return null;
+    return { column: row.column };
+  } catch {
+    return null;
+  }
+}
+
 function isWorktreeAcquisitionFailure(step: { output?: string; error?: string; notes?: string }): boolean {
   const detail = [step.output, step.error, step.notes].filter((value): value is string => typeof value === "string").join("\n");
   return /\b(?:failed|could not|unable) to acquire (?:a |the )?(?:task )?worktree\b/i.test(detail)
@@ -1654,7 +1739,22 @@ export async function handleGraphFailure(
           blocking failed gate, use the same producer that live review uses; Code Review's fallback
           guarantees a malformed REVISE still has one executable Fix step rather than a dead card.
           */
-          const workflowIr = await resolveWorkflowIrForTask(deps.store, task.id).catch(() => undefined);
+          /*
+          FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+          Step 5, the intake's item 4. This read used to end `.catch(() => undefined)`, so an infrastructure
+          failure produced the same `workflowIr` as a card with no workflow — and `undefined` here feeds
+          `resolveStepReopenPolicy`, whose default answer is "nothing is pending", which is exactly the
+          judgement that lets a dead gate look like no gate. The swallow is replaced by the reported failure
+          the sibling `lifecycleIr` read at the top of this handler already practises; the value stays
+          `undefined` for the downstream default, but the pass no longer passes silently, and the History line
+          says which read failed rather than leaving the operator to guess.
+          */
+          let workflowIr: Awaited<ReturnType<typeof resolveWorkflowIrForTask>> | undefined;
+          try {
+            workflowIr = await resolveWorkflowIrForTask(deps.store, task.id);
+          } catch (error) {
+            await reportUnrunGateSinkFailure(deps, task.id, error, "workflow-ir-read");
+          }
           const stepReopenPolicy = resolveStepReopenPolicy(workflowIr);
           /*
           FNXC:VerdictlessFailedGate 2026-09-14-13:32 (RUFU-217, AC1 — graph-failure sink, hazard-3):
@@ -1688,6 +1788,7 @@ export async function handleGraphFailure(
               reroute = await rerouteUnrunPreMergeGateToReview(deps.store, live, {
                 requiredPreMergeStepIds: gate.requiredPreMergeStepIds,
                 mergeContent,
+                reseedLane: "graph-failure-verdictless-sink",
               });
             } catch {
               reroute = undefined;
@@ -1704,7 +1805,37 @@ export async function handleGraphFailure(
               const message = `Workflow graph re-seeded for a re-run of pre-merge gate '${reroute.nodeId ?? "unknown"}' whose last run died without a verdict`;
               executorLog.warn(`${task.id}: ${message}`);
               await deps.store.logEntry(task.id, message, undefined, deps.getRunContextFor(task.id));
+              // FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958): the second announce site; the stamp
+              // is idempotent, so this pass still counts exactly one attempt.
+              if (reroute.nodeId) {
+                await stampGateReseedAnnouncedPass({
+                  store: deps.store,
+                  taskId: task.id,
+                  gateId: reroute.nodeId,
+                  lane: "graph-failure-verdictless-sink",
+                  attempt: reroute.reseedAttempt,
+                });
+              }
               return;
+            }
+            /*
+            FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+            Step 3's mirrored arm. This sink already narrates every other decline through the "remediation
+            was not scheduled" park below it, so an exhausted budget must not join that crowd: the sentence
+            below names a revision to run, and there is no revision to run when the gate's own re-seed budget
+            is spent. Parking here keeps ONE meaning for one card state across both sinks and both classes.
+            */
+            if (reroute && !reroute.rerouted && reroute.reason === "rerun-budget-exhausted" && reroute.nodeId) {
+              const parked = await authorGateReseedExhaustionPark({
+                store: deps.store,
+                task: live,
+                gateId: reroute.nodeId,
+                attempts: reroute.reseedAttempts ?? 0,
+                nodeId: reroute.nodeId,
+                missingGateCount: resolvedGateCount,
+                runContext: deps.getRunContextFor(task.id),
+              });
+              if (parked !== "declined") return;
             }
             verdictlessRerunDeclined = true;
           }
@@ -1779,19 +1910,83 @@ export async function handleGraphFailure(
           return;
         }
         // FN-9243: failure after crossing into review must leave a producer for genuinely unrun gates.
-        const reroute = await (async () => {
+        /*
+        FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+        The blanket `.catch(() => undefined)` is gone. It made three different facts indistinguishable — a
+        read that threw, a seed that threw, and a budget refusal — and every one of them then fell through to
+        the "already advanced" sentence below. Now: a failed resolution is REPORTED (an error line plus a
+        bounded audit row, Step 5) and the budget refusal parks (Step 3). The `.catch` survives only as a
+        NARROW one that keeps the refusal visible, because a throw must not escape a failure handler that is
+        already the last resort for a dead run.
+        */
+        let reroute: Awaited<ReturnType<typeof rerouteUnrunPreMergeGateToReview>> | undefined;
+        let resolvedUnrunGateCount: number | undefined;
+        try {
           const gate = await resolvePreMergeGateForTask(deps.store, live.id, live.enabledWorkflowSteps, live);
+          resolvedUnrunGateCount = gate.requiredPreMergeStepIds.size;
           const settings = await deps.store.getSettings();
           const mergeContent = await captureMergeContentDescriptor(live, { workspaceRootDir: deps.rootDir, settings });
-          return rerouteUnrunPreMergeGateToReview(deps.store, live, {
+          reroute = await rerouteUnrunPreMergeGateToReview(deps.store, live, {
             requiredPreMergeStepIds: gate.requiredPreMergeStepIds,
             mergeContent,
+            reseedLane: "graph-failure-unrun-sink",
           });
-        })().catch(() => undefined);
+        } catch (error) {
+          await reportUnrunGateSinkFailure(deps, task.id, error, "unrun-gate-reroute");
+        }
         if (reroute?.rerouted) {
           const message = `Workflow graph re-seeded at unrun pre-merge gate '${reroute.nodeId ?? "unknown"}' after review-lane failure`;
           executorLog.warn(`${task.id}: ${message}`);
           await deps.store.logEntry(task.id, message, undefined, deps.getRunContextFor(task.id));
+          /*
+          FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+          This is one of the two sites where a re-seed pass ANNOUNCES itself, so it is where the durable floor
+          is asserted. Idempotent by construction: the seam already charged this attempt, so the normal case
+          writes NOTHING and one loop pass still raises the register by exactly one. It repairs the count when
+          the seam's fenced write declined, which is the only reason a restarted process cannot simply forget
+          the loop.
+          */
+          if (reroute.nodeId) {
+            await stampGateReseedAnnouncedPass({
+              store: deps.store,
+              taskId: task.id,
+              gateId: reroute.nodeId,
+              lane: "graph-failure-unrun-sink",
+              attempt: reroute.reseedAttempt,
+            });
+          }
+          return;
+        }
+        /*
+        FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+        Step 3 — the exhaustion park. Before this arm the class had NO disposition here: the seam refused,
+        this sink ignored the refusal, and the card fell through to a sentence claiming it had advanced.
+        The park writes `status` + `error` ONLY — no column move, no pause, no backward transition
+        (lifecycle containment FN-207/FN-217) — and names the gate, the exhausted count and both remedies.
+        It names a gate only when the refusal carried one; a node name is never invented here (RUFU-961 owns
+        the sentinel class, and a fabricated gate id would send the operator to bypass a gate that does not
+        exist).
+        */
+        if (reroute && !reroute.rerouted && reroute.reason === "rerun-budget-exhausted") {
+          const gateId = reroute.nodeId;
+          const attempts = reroute.reseedAttempts ?? 0;
+          if (gateId) {
+            const parked = await authorGateReseedExhaustionPark({
+              store: deps.store,
+              task: live,
+              gateId,
+              attempts,
+              nodeId: gateId,
+              missingGateCount: resolvedUnrunGateCount,
+              runContext: deps.getRunContextFor(task.id),
+            });
+            if (parked !== "declined") return;
+          }
+          const unowned = `Workflow graph run ended with re-seed budget exhausted for required pre-merge gate `
+            + `${attempts} attempts and no gate id reported — automatic re-seeding is stopped; retry the task to ` 
+            + `re-arm the budget or bypass the named gate.`;
+          executorLog.warn(`${task.id}: ${unowned}`);
+          await deps.store.logEntry(task.id, unowned, undefined, deps.getRunContextFor(task.id));
           return;
         }
         /*
@@ -1804,12 +1999,33 @@ export async function handleGraphFailure(
         the card's own History is the surface, and RUFU-610's post-merge terminal notice plus RUFU-490's
         exhaustion line are the existing shapes this deliberately does not extend.
         */
+        /*
+        FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+        Step 5 — the "already advanced" sentence is now gated on its actual precondition, RE-READ from the
+        store, instead of on the `live` snapshot this handler captured before a long run. The sentence is only
+        honest if the card is STILL out of the implementation lane at the moment the sentence is written; a
+        row that has come back since is a card that has not advanced at all, and telling the operator "no
+        further action needed" about a card whose gate is still unrun is how a dead loop reads as a normal
+        close. A re-read that fails is NOT treated as confirmation — an unreadable row cannot prove a claim
+        about the row.
+
+        RUFU-1258 already gated this sentence for its own class (`spentReroute === null`) and already gave
+        `unreported-dispatch-budget-exhausted` its own stop line; that half of Step 5 was true on this base
+        before this card opened and is deliberately not re-implemented here.
+        */
         const spentReroute = reroute !== undefined && reroute.rerouted === false
           && reroute.reason === "unreported-dispatch-budget-exhausted" ? reroute : null;
+        const advanceProof = spentReroute === null
+          ? await readAdvanceProof(deps, task.id, wipColumn, failureLanes.review)
+          : null;
         const benignMessage = spentReroute !== null
           ? unreportedDispatchStopLine(spentReroute.nodeId ?? "unknown", spentReroute.unreportedDispatches ?? 0)
-          : `Workflow graph run ended after task already advanced to '${live.column}' — no further action needed`;
-        if (spentReroute !== null) executorLog.warn(`${task.id}: ${benignMessage}`);
+          : advanceProof
+            ? `Workflow graph run ended after task already advanced to '${advanceProof.column}' — no further action needed`
+            : `Workflow graph run ended in an unresolved state for a task whose run failed after crossing into review `
+              + `— the unrun-gate producer declined to re-seed (${reroute ? `reason ${reroute.reason}` : "the gate read failed, see the engine log"}). `
+              + `Inspect the required pre-merge gates for this card; retry it to re-run the gate, or bypass the named gate when its review is known to be non-blocking.`;
+        if (spentReroute !== null || !advanceProof) executorLog.warn(`${task.id}: ${benignMessage}`);
         else executorLog.log(`${task.id}: ${benignMessage}`);
         await deps.store.logEntry(task.id, benignMessage, undefined, deps.getRunContextFor(task.id));
         return;

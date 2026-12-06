@@ -3672,7 +3672,7 @@ export default function kbExtension(pi: ExtensionAPI) {
       */
       if (planningStrandedAdmitted) {
         await applyRetryReset({
-          ...buildManualRetryResetPatch({ resetMergeRetries: true }),
+          ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
           ...fusionCore.buildPlanningStrandedRetryPatch(task),
         });
         await store.logEntry(
@@ -3696,7 +3696,7 @@ export default function kbExtension(pi: ExtensionAPI) {
           branch: null, branchWriteOrigin: "engine" as const,
           sessionFile: null,
           ...autoPauseClearPatch,
-          ...buildManualRetryResetPatch({ resetMergeRetries: true }),
+          ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
         });
         await store.logEntry(params.id, `Retry requested via Fusion extension (unusable worktree session-start recovery → todo, preserving progress${retryLogSuffix})`);
         /* FNXC:WorkflowResolvedColumns 2026-07-30-22:20: census-invisible moveTask DESTINATION — a call argument, not a comparison. This is an OPERATOR-triggered Retry: on a board that does not declare `todo` the move is REJECTED and the retry fails in the operator's face. The reply text below uses the SAME resolved value so it cannot name a lane the card did not go to. */
@@ -3718,7 +3718,7 @@ export default function kbExtension(pi: ExtensionAPI) {
             error: null,
             ...autoPauseClearPatch,
             ...driftRetryPinClear,
-            ...buildManualRetryResetPatch(),
+            ...buildManualRetryResetPatch({ reopenGateReseedEpisode: true }),
           });
           await store.logEntry(
             params.id,
@@ -3751,7 +3751,7 @@ export default function kbExtension(pi: ExtensionAPI) {
           error: null,
           ...autoPauseClearPatch,
           ...driftRetryPinClear,
-          ...buildManualRetryResetPatch({ resetMergeRetries: true }),
+          ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
         });
         await store.logEntry(params.id, `Retry requested via Fusion extension (in-review merge retry, mergeRetries reset${retryLogSuffix})`);
         return {
@@ -3765,7 +3765,7 @@ export default function kbExtension(pi: ExtensionAPI) {
         status: null,
         error: null,
         ...autoPauseClearPatch,
-        ...buildManualRetryResetPatch({ resetMergeRetries: true }),
+        ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
       });
       
       /*

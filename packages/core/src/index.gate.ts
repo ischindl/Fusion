@@ -1596,6 +1596,33 @@ export {
   buildAutoPauseClearPatch,
   buildManualRetryResetPatch,
 } from "./tasks/manual-retry-reset.js";
+/* FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958): mirrored in BOTH barrels for the reason RUFU-547
+states above - the engine writes this register and core's operator-reset patch clears it. */
+export {
+  GATE_RESEED_REGISTER_METADATA_KEY,
+  GATE_RESEED_REARM_METADATA_KEY,
+  MAX_PRE_MERGE_GATE_RESEED_ATTEMPTS,
+  PRE_MERGE_GATE_RESEED_BUDGET_EXHAUSTED_PREFIX,
+  PRE_MERGE_GATE_RESEED_BUDGET_WEDGE_REASON_KEY,
+  countGateReseedStrikesInLog,
+  gateReseedRegisterFloorPatch,
+  gateReseedRegisterIncrementPatch,
+  gateReseedRegisteredGateIds,
+  gateReseedReArmPatch,
+  isGateReseedBudgetExhausted,
+  isPreMergeGateReseedBudgetExhaustedPark,
+  preMergeGateReseedBudgetHistoryLine,
+  preMergeGateReseedBudgetParkError,
+  readGateReseedAttempts,
+  readGateReseedReArmFloorMs,
+  readGateReseedRegister,
+  readGateReseedRegisterAttempts,
+} from "./tasks/pre-merge-gate-reseed-budget.js";
+export type {
+  GateReseedGateRecord,
+  GateReseedReArm,
+  GateReseedRegister,
+} from "./tasks/pre-merge-gate-reseed-budget.js";
 export {
   RESTART_STAGE_FENCE_REASON,
   planTaskColumnRestart,

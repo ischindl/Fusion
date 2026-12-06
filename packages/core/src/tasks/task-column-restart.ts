@@ -153,7 +153,15 @@ export function planTaskColumnRestart(input: {
   }
   const now = input.now ?? new Date().toISOString();
   const patch: ManualRetryResetPatch = {
-    ...buildManualRetryResetPatch({ resetMergeRetries: true }),
+    /*
+    FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+    The locked column restart is the board's Retry button, i.e. the most operator-authored write this family
+    has. It re-arms the gate-reseed budget for the same reason RUFU-395 gives for the branch-conflict
+    register: the restart already discards the gate's rows (making the gate `missing` again, which is
+    exactly the class this budget bounds), so a restart that left the register spent would re-seed nothing
+    and explain nothing.
+    */
+    ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
     status: null as unknown as Task["status"],
     error: null as unknown as Task["error"],
     pausedByAgentId: null as unknown as Task["pausedByAgentId"],

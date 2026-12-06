@@ -1,7 +1,9 @@
 import {
   buildTaskExternalBlockReport,
   classifyTerminalFailureAutoRecovery,
+  isPreMergeGateReseedBudgetExhaustedPark,
   isPreMergeStepsNotRunRefusal,
+  PRE_MERGE_GATE_RESEED_BUDGET_WEDGE_REASON_KEY,
   PRE_MERGE_STEPS_NOT_RUN_BLOCKER,
   // FNXC:TriageStuckKill 2026-11-11-01:35 (RUFU-562): the descriptor key, the park writer, and the Retry allow-list
   // that releases the park all read this one symbol, so the operator notice cannot drift from the remedy.
@@ -503,6 +505,39 @@ export function describeTaskWedge(task: Task): TaskWedgeDescriptor | null {
   a genuinely scheduled retry stays silent. The action copy is shared with `STALL_WEDGE_ACTIONS` so
   the board chip, the menu, and this alert never disagree.
   */
+  /*
+  FNXC:GateReseedAbsoluteFloor 2026-12-06-00:23 (RUFU-958):
+  The re-seed-budget exhaustion park gets its own key, and its placement is the whole reason it works. It
+  sits BESIDE RUFU-276's not-run arm and therefore ABOVE the generic `terminal-failed` fallback, because the
+  two costs every sibling arm in this family measured apply unchanged here: the operator reading the generic
+  copy is told "inspect the task error" for a condition whose entire remedy is one Retry press, and
+  `classifyTerminalFailureAutoRecoveryForTask` derives `isGenericTerminalFailure` from exactly this reason
+  key — so the generic key would hand automatic recovery a card it can only re-refuse, and
+  `shouldWithholdWedgeAlertForAutoRecovery` would then mute the one alert that names the fix.
+
+  It is ALSO above the trailing `/review.*retry.*exhaust/i` regex arm on purpose: this park's own sentence
+  contains "code-review", "Retry" and "EXHAUSTED", so a later position would let that regex claim the class
+  and report "review retries exhausted" for a gate budget. Deriving from the PARK SHAPE
+  (`isPreMergeGateReseedBudgetExhaustedPark`) rather than from prose is what makes that ordering question
+  moot for any future rewording — the rule RUFU-288 and RUFU-485 both state.
+
+  Deliberately NOT folded into `stall:pre-merge-gate-pending`: that key describes a gate that is merely
+  waiting, its cooldown belongs to the stall classifier, and merging two waits is how one wedge's cooldown
+  silently silences the other. The recovery-owner veto is identical to the fence and spec arms above.
+  */
+  if (isPreMergeGateReseedBudgetExhaustedPark(task)) {
+    if (describeTaskRecoveryOwner(task)) return null;
+    const gateMatch = /required pre-merge gate '([^']*)' was re-seeded (\d+) of (\d+)/.exec(error);
+    return {
+      reasonKey: PRE_MERGE_GATE_RESEED_BUDGET_WEDGE_REASON_KEY,
+      reason: gateMatch
+        ? `The unrun-gate re-seed lane stopped: required pre-merge gate '${gateMatch[1]}' was re-seeded ${gateMatch[2]} of ${gateMatch[3]} allowed attempts and produced no gate result.`
+        : "The unrun-gate re-seed lane stopped after exhausting this gate's re-seed budget with no gate result.",
+      gate: gateMatch?.[1],
+      action: "Retry the task to re-arm this gate's re-seed budget and run the real gate again, or bypass the named gate "
+        + "(fn_task_bypass_review) when its review is known to be non-blocking. Re-seeding cannot fix a gate whose own runs keep dying.",
+    };
+  }
   if (isPreMergeStepsNotRunRefusal(error)) {
     if (describeTaskRecoveryOwner(task)) return null;
     return {

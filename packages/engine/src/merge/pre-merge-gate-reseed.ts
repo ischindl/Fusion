@@ -37,6 +37,19 @@ charged against `MAX_UNREPORTED_PRE_MERGE_GATE_DISPATCHES`, which counts only di
 own seed created that died terminally while the gate authored no report afterwards. See that block for
 why a rate window cannot catch the filed shape and why `state = 'failed'` alone is not evidence.
 
+FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958, closing the claim for good):
+The sentence RUFU-1258 left standing was still only two-thirds true. RATE and EVIDENCE are both conditional
+bounds, and a `missing` gate could still walk past them forever: RUFU-588's window resets once its first seed
+ages out, so a gate re-seeded every ~16 minutes never accumulates 3 in one window and never parks (measured
+by reading `mergeGateRerouteSeedPatch` and `evaluateMergeGateRerouteBudget` on 331a0e143b — the episode
+carries NO absolute total), and RUFU-1258's evidence bound counts only dispatches that authored no report,
+so a gate that dies after writing a verdict-less row is outside its population. `missing` now also pays
+`MAX_PRE_MERGE_GATE_RESEED_ATTEMPTS`, an absolute per-(card, gate) ceiling that survives a rolling window, a
+trimmed log window and a process restart, and that BOTH seedable classes pay through ONE counter. Where that
+bound refuses, the graph-failure sink parks the card on an operator-actionable sentence instead of falling
+through to "no further action needed". No sentence in this file may claim a seedable class is unbudgeted
+again; if a fourth bound is ever added, correct this paragraph rather than adding a fifth caveat elsewhere.
+
 FNXC:CommitOwnership 2026-11-19-16:51 (RUFU-394):
 Every `(RUFU-391)` stamp in this file names the id AS WRITTEN on `36a88363e2` + `65b0dec011`, not an
 owner. RUFU-394 measured this board's id allocator: the last committed `RUFU` reservation at the first
@@ -99,6 +112,21 @@ import {
   type LiveReviewerAttemptReader,
 } from "./pre-merge-gate-reroute-bound.js";
 export { MERGE_GATE_REROUTE_BUDGET_PAUSE_REASON, MERGE_GATE_REROUTE_WINDOW_MS } from "./pre-merge-gate-reroute-bound.js";
+/*
+FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+One absolute ceiling, shared by every seedable class and every caller. The arithmetic is core's
+(`packages/core/src/tasks/pre-merge-gate-reseed-budget.ts`) because core owns the operator door over the same
+metadata key; the store-shaped reads are this glue. The marker VOCABULARY is passed in from here rather than
+re-spelled there, because a marker's spelling belongs to its producer - a second copy is how a tally stops
+matching the lines it counts (the Standing Rule on refusal literals, applied before the fact).
+*/
+import {
+  chargeGateReseedSeed,
+  evaluateGateReseedBudget,
+  type GateReseedLane,
+  type GateReseedMarkerVocabulary,
+} from "./gate-reseed-budget-park.js";
+export { stampGateReseedAnnouncedPass } from "./gate-reseed-budget-park.js";
 import { AUTO_MERGE_RETRY_REJECTED_PREFIX } from "./stale-content-park.js";
 
 /**
@@ -224,7 +252,20 @@ export type UnrunPreMergeGateRefusalReason = Exclude<
 >;
 
 export type UnrunPreMergeGateRerouteResult =
-  | { rerouted: true; reason: "seeded" | "verdictless-seeded" | "owed-verdict-skip-seeded"; nodeId: string; workflowStepId: string }
+  | {
+    rerouted: true;
+    reason: "seeded" | "verdictless-seeded" | "owed-verdict-skip-seeded";
+    nodeId: string;
+    workflowStepId: string;
+    /*
+    FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+    The ordinal this pass holds in the gate's absolute budget (1-based). An announce site feeds it straight
+    back to `stampGateReseedAnnouncedPass` as the FLOOR to assert, which is why one loop pass raises the
+    register by exactly one attempt even where a seam charge and an announce stamp both fire: a floor
+    assertion cannot double-count. Additive; no existing consumer reads it.
+    */
+    reseedAttempt: number;
+  }
   | {
     rerouted: false;
     reason: UnrunPreMergeGateRefusalReason;
@@ -237,6 +278,14 @@ export type UnrunPreMergeGateRerouteResult =
     and it is additive, so every existing consumer that compares `reason` is untouched.
     */
     unreportedDispatches?: number;
+    /*
+    FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+    How many attempts this gate's absolute budget already held at the moment of the refusal, written by
+    `rerun-budget-exhausted` only. The park sentence has to state the exhausted count, and "3 of 3" is only
+    honest if the engine measured it — the same reason RUFU-1258 added `unreportedDispatches`. Additive: every
+    existing consumer compares `reason`, never the shape of the refusal arm.
+    */
+    reseedAttempts?: number;
   };
 
 /*
@@ -293,6 +342,19 @@ export const MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS = 3;
 /** Fixed per-gate marker prefix; the quoted gate id carries no apostrophes (gate ids cannot). */
 export function verdictlessGateRerunLogMarker(gateId: string): string {
   return `[verdictless-gate-rerun] gate '${gateId}'`;
+}
+
+/*
+FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+The scan vocabulary the shared ceiling tallies, built from the markers THIS file produces. `gate-reseed-budget-park.ts`
+never re-spells a marker: the tally itself is core's, the literals are the producer's, and the pair is what
+keeps a budget from silently stopping counting the lines it is supposed to count.
+*/
+export function gateReseedMarkerVocabulary(gateId: string): GateReseedMarkerVocabulary {
+  return {
+    strikeMarkers: [verdictlessGateRerunLogMarker(gateId)],
+    episodeMarkers: [verdictlessGateEpisodeResetMarker(gateId)],
+  };
 }
 
 /*
@@ -986,9 +1048,22 @@ export async function rerouteUnrunPreMergeGateToReview(
     (the rolling budget stays the bound), which is the honest third state — see `LiveReviewerAttemptReader`.
     */
     liveReviewerAttempt?: LiveReviewerAttemptReader;
+    /*
+    FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+    Which lane the register should name as having recorded the charge. Evidence for the reader only — never a
+    decision input, and never a per-lane budget: every value pays the SAME ceiling.
+    */
+    reseedLane?: GateReseedLane;
+    /*
+    FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+    Test seam for the absolute ceiling's clock, mirroring `now`'s role in the RUFU-588 bound. Not a knob for
+    production callers: every production call site leaves it unset.
+    */
+    reseedNow?: number;
   },
 ): Promise<UnrunPreMergeGateRerouteResult> {
   const { mergeContent, requiredPreMergeStepIds, expectedWorkflowSelection } = options;
+  const reseedLane: GateReseedLane = options.reseedLane ?? "seed-seam";
   if (mergeContent.kind !== "singular" || task.workspaceWorktrees !== undefined) return { rerouted: false, reason: "not-singular" };
   /*
   FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
@@ -1020,10 +1095,19 @@ export async function rerouteUnrunPreMergeGateToReview(
   /*
   FNXC:VerdictlessFailedGate 2026-09-14-13:32 (RUFU-217, AC2):
   Seedable = `missing` (FN-9243) ∪ `verdictLessFailed` (RUFU-217) ∪ `owedVerdictSkip` (RUFU-1212). The
-  class of the EARLIEST seedable gate in IR order decides which per-gate budget additionally applies:
-  verdict-less targets must leave room for the operator when a gate crashes identically forever, so only
-  they consume `MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS`, while every accepted seed charges the rolling
-  per-card re-route register (RUFU-588).
+  class of the EARLIEST seedable gate in IR order decides which per-gate marker budget additionally applies:
+  a verdict-less target also leaves the `[verdictless-gate-rerun]` strike line that `MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS`
+  tallies, because a gate that crashes identically forever must leave room for the operator. That marker is
+  now an AUTHORITY inside one shared absolute ceiling rather than the ceiling itself — every seedable class
+  pays `MAX_PRE_MERGE_GATE_RESEED_ATTEMPTS` (RUFU-958) and every accepted seed additionally charges the
+  rolling per-card re-route register (RUFU-588).
+
+  FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958): the sentence above used to read "so only they
+  consume MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS", and the code enforced it — the count was computed behind
+  `targetClass === "verdictless"`, so a `missing` gate was charged hard-zero and its ceiling was never
+  consulted. A gate with ZERO result rows is by definition `missing`, which is the class that re-seeded 122
+  times in one day on the card this spec came from. Keeping the marker claim and dropping the exclusivity is
+  the fix; the marker budget's own semantics are unchanged.
 
   FNXC:OwedVerdictSkipSeedable 2026-12-02-08:52 (RUFU-1212):
   The third arm is the row that proved nothing: `skipped`, no verdict, no `bypassedBy`, no honest
@@ -1079,12 +1163,47 @@ export async function rerouteUnrunPreMergeGateToReview(
   if (isLiveReviewerAttempt(liveAttempt)) {
     return { rerouted: false, reason: "reviewer-attempt-live", nodeId: node.id, workflowStepId: node.id };
   }
-  const rerunAttempts = targetClass === "verdictless"
+  /*
+  FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+  GUARD — the absolute per-(card, gate) ceiling, now asked for EVERY seedable class. This is the defect this
+  card exists for: the guard below used to read
+
+    const rerunAttempts = targetClass === "verdictless" ? await countVerdictlessGateRerunAttempts(...) : 0;
+    if (targetClass === "verdictless" && rerunAttempts >= MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS) { … }
+
+  so a `missing` gate was charged hard-zero and its ceiling was never consulted — while a gate with ZERO
+  result rows is by definition `missing`, which is precisely the class that looped 122 times in a day on the
+  card this spec came from. The verdict-less tally is kept as an AUTHORITY inside the shared verdict rather
+  than replaced, so the shipped ceiling still bites for a card this module has never written.
+
+  The `reviewer-attempt-live` guard above stays in front of this one and burns nothing: an in-flight review
+  is not a loop, so it must not spend a budget it never used (RUFU-588's discipline, unchanged).
+  */
+  const legacyRerunAttempts = targetClass === "verdictless"
     ? await countVerdictlessGateRerunAttempts(store, task, node.id, readLog)
     : 0;
-  if (targetClass === "verdictless" && rerunAttempts >= MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS) {
-    return { rerouted: false, reason: "rerun-budget-exhausted", nodeId: node.id, workflowStepId: node.id };
+  const reseedBudget = await evaluateGateReseedBudget({
+    readRow,
+    taskId: task.id,
+    gateId: node.id,
+    markers: gateReseedMarkerVocabulary(node.id),
+    legacyVerdictlessStrikes: legacyRerunAttempts,
+  });
+  if (reseedBudget.exhausted) {
+    return {
+      rerouted: false,
+      reason: "rerun-budget-exhausted",
+      nodeId: node.id,
+      workflowStepId: node.id,
+      reseedAttempts: reseedBudget.attempts,
+    };
   }
+  /*
+  The ordinal this pass holds in the gate's budget. Derived from the SHARED authority rather than from the
+  register alone, so a card whose earlier attempts live only in the legacy log ledger continues to read the
+  numbers the shipped marker wrote — `(rerun N of 3)` keeps its meaning across the change.
+  */
+  const reseedPassAttempt = reseedBudget.attempts + 1;
 
   const items = await store.listWorkflowWorkItemsForTask(task.id);
   /*
@@ -1212,10 +1331,23 @@ export async function rerouteUnrunPreMergeGateToReview(
     await store.logEntry(
       task.id,
       `${verdictlessGateRerunLogMarker(node.id)} verdict-less failure, re-seeded in place for a fresh run`
-        + ` (rerun ${rerunAttempts + 1} of ${MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS})`,
+        + ` (rerun ${reseedPassAttempt} of ${MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS})`,
     );
+    /*
+    FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+    The legacy marker line above stays byte-identical and is counted as one AUTHORITY; the register below is
+    the authority both seedable classes pay. No third line per seed is written here or in the `missing` arm —
+    see the core module's cross-lane paragraph for why the register carries the sharing.
+    */
+    await chargeGateReseedSeed({ store, taskId: task.id, gateId: node.id, lane: reseedLane, now: options.reseedNow ?? now });
     await recordMergeGateRerouteSeed(store, task.id, node.id, now);
-    return { rerouted: true, reason: "verdictless-seeded", nodeId: node.id, workflowStepId: node.id };
+    return {
+      rerouted: true,
+      reason: "verdictless-seeded",
+      nodeId: node.id,
+      workflowStepId: node.id,
+      reseedAttempt: reseedPassAttempt,
+    };
   }
   /*
   FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
@@ -1247,11 +1379,22 @@ export async function rerouteUnrunPreMergeGateToReview(
   Both ledgers stay, and they bind different populations.
   */
   await recordMergeGateRerouteSeed(store, task.id, node.id, now);
+  /*
+  FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+  The `missing` and owed-verdict-`skipped` classes pay the absolute ceiling here. Until this line they paid
+  no count-based bound at any seam: RUFU-588's register bounds them by RATE inside a rolling window, and a
+  gate re-seeded every ~16 minutes never accumulates three seeds in one window, so its loop was unbounded.
+  Charged only after the seed landed, exactly like the verdict-less marker, so a refused seed never spends
+  the budget — `active-continuation`, `continuation-hold-budget-exhausted`, `operator-held`, `no-unrun-gate`,
+  `not-singular`, `workflow-selection-changed`, `reviewer-attempt-live` and a throwing seed all burn zero.
+  */
+  await chargeGateReseedSeed({ store, taskId: task.id, gateId: node.id, lane: reseedLane, now: options.reseedNow ?? now });
   return {
     rerouted: true,
     reason: targetClass === "owed-verdict-skip" ? "owed-verdict-skip-seeded" : "seeded",
     nodeId: node.id,
     workflowStepId: node.id,
+    reseedAttempt: reseedPassAttempt,
   };
 }
 
@@ -1294,6 +1437,8 @@ type ReseedOptions = {
   requiredPreMergeStepIds: ReadonlySet<string>;
   mergeContent: MergeContentDescriptor;
   expectedWorkflowSelection?: { workflowId: string; stepIds: string[] } | null;
+  /** FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958): register evidence only, never a per-lane budget. */
+  reseedLane?: GateReseedLane;
 };
 
 type ReseedResult<Reason extends string> = {
@@ -1301,6 +1446,10 @@ type ReseedResult<Reason extends string> = {
   reason: Reason;
   nodeId?: string;
   workflowStepId?: string;
+  /** FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958): the ordinal this pass holds in the gate's budget. */
+  reseedAttempt?: number;
+  /** FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958): the exhausted count behind a `rerun-budget-exhausted` refusal. */
+  reseedAttempts?: number;
 };
 
 async function seedPreMergeReviewIfIdle<Reason extends "no-unrun-gate" | "no-failed-no-verdict-gate">(
@@ -1372,12 +1521,41 @@ async function seedPreMergeReviewIfIdle<Reason extends "no-unrun-gate" | "no-fai
   "an operator click intentionally outranks the automatic budget" true without letting any automatic
   lane open an episode for itself.
   */
-  const readLog = createGateLogReader(store, task.id);
+  /*
+  FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+  The row reader replaces this lane's log-only reader, exactly as RUFU-588 did in the unrun lane: the log
+  projection is derived from the SAME single durable read, so the absolute ceiling's register costs no extra
+  query (`readGateLogLedger` and `createGateRowReader` are both one memoised `getTask`). Un-caught for the
+  reasons RUFU-452 states: a rejected read costs this pass a seed, never an unbudgeted one.
+  */
+  const readRow = createGateRowReader(store, task.id);
+  const readLog = gateLogReaderFrom(readRow);
   const now = Date.now();
-  const rerunAttempts = await countVerdictlessGateRerunAttempts(store, task, node.id, readLog);
-  if (rerunAttempts >= MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS) {
-    return { rerouted: false, reason: "rerun-budget-exhausted", nodeId: node.id, workflowStepId: node.id };
+  const legacyRerunAttempts = await countVerdictlessGateRerunAttempts(store, task, node.id, readLog);
+  /*
+  FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+  The second of the two seams the spec named. This lane's refusals already terminate, so it needed the shared
+  ceiling for a different reason than the unrun lane: it writes the SAME legacy marker, and if only one lane
+  paid the absolute budget a card could take 3 seeds from each. One counter, both lanes — the deliberate
+  alternative to 3 + 3 that FNXC:NoVerdictRerunBudget already chose for the marker budget.
+  */
+  const reseedBudget = await evaluateGateReseedBudget({
+    readRow,
+    taskId: task.id,
+    gateId: node.id,
+    markers: gateReseedMarkerVocabulary(node.id),
+    legacyVerdictlessStrikes: legacyRerunAttempts,
+  });
+  if (reseedBudget.exhausted) {
+    return {
+      rerouted: false,
+      reason: "rerun-budget-exhausted",
+      nodeId: node.id,
+      workflowStepId: node.id,
+      reseedAttempts: reseedBudget.attempts,
+    };
   }
+  const reseedPassAttempt = reseedBudget.attempts + 1;
 
   const items = await store.listWorkflowWorkItemsForTask(task.id);
   /*
@@ -1420,9 +1598,20 @@ async function seedPreMergeReviewIfIdle<Reason extends "no-unrun-gate" | "no-fai
     await store.logEntry(
       task.id,
       `${verdictlessGateRerunLogMarker(node.id)} ${runKind}, re-seeded in place for a fresh run`
-        + ` (rerun ${rerunAttempts + 1} of ${MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS})`,
+        + ` (rerun ${reseedPassAttempt} of ${MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS})`,
     );
-    return { rerouted: true, reason: "seeded", nodeId: node.id, workflowStepId: node.id };
+    /*
+    FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+    No extra marker line in this lane either: the register below is the shared cross-lane authority, and the
+    legacy marker line above keeps its exact text so the shipped tally keeps reading it.
+    */
+    await chargeGateReseedSeed({
+      store,
+      taskId: task.id,
+      gateId: node.id,
+      lane: options.reseedLane ?? "seed-seam",
+    });
+    return { rerouted: true, reason: "seeded", nodeId: node.id, workflowStepId: node.id, reseedAttempt: reseedPassAttempt };
   }
   if (result.reason === "workflow-selection-changed") {
     return { rerouted: false, reason: "workflow-selection-changed", nodeId: node.id, workflowStepId: node.id };

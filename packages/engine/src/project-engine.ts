@@ -178,6 +178,7 @@ import { rerouteSingularStaleContentToReview } from "./merge/stale-content-revie
 import {
   rerouteFailedNoVerdictPreMergeGateToReview,
   rerouteUnrunPreMergeGateToReview,
+  stampGateReseedAnnouncedPass,
 } from "./merge/pre-merge-gate-reseed.js";
 import { surfaceUnrunGateDeferral } from "./merge/unrun-gate-deferral-escalation.js";
 import { WorkspaceEnvironmentError } from "./merge/workspace-integration-target.js";
@@ -1568,7 +1569,7 @@ export class ProjectEngine {
               ? await resolveWorkflowDriftGraph(store, task.id).catch(() => undefined)
               : undefined,
           ),
-          ...buildManualRetryResetPatch({ resetMergeRetries: true }),
+          ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
         };
       });
       return outcome;
@@ -4018,6 +4019,7 @@ export class ProjectEngine {
       const reroute = await rerouteUnrunPreMergeGateToReview(store, task, {
         requiredPreMergeStepIds: mergeGate.requiredPreMergeStepIds,
         mergeContent,
+        reseedLane: "merge-door",
       }).catch(() => ({ rerouted: false, reason: "no-unrun-gate" as const, nodeId: undefined, workflowStepId: undefined }));
       if (reroute.rerouted) {
         await store.logEntry(task.id, reroute.reason === "verdictless-seeded"
@@ -4027,6 +4029,20 @@ export class ProjectEngine {
           : reroute.reason === "owed-verdict-skip-seeded"
             ? "[pre-merge] The workflow graph was re-seeded at a required pre-merge gate whose terminal `skipped` row recorded no verdict and no operator waiver."
             : "[pre-merge] The workflow graph was re-seeded at an enabled pre-merge gate that never ran.");
+        /*
+        FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+        The third and last site where a re-seed pass announces itself with a History line, so the third floor
+        stamp. Idempotent: the seam already charged the attempt, so this write is normally nothing.
+        */
+        if (reroute.nodeId) {
+          await stampGateReseedAnnouncedPass({
+            store,
+            taskId: task.id,
+            gateId: reroute.nodeId,
+            lane: "merge-door",
+            attempt: reroute.reseedAttempt,
+          });
+        }
       }
       /*
       FNXC:UnrunGateRefusalBounded 2026-11-03-16:08 (RUFU-655):

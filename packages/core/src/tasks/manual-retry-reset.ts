@@ -1,4 +1,16 @@
 import { BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, PROMPT_WRITE_OUTPUT_BUDGET_METADATA_KEY, MERGE_GATE_REROUTE_EPISODE_METADATA_KEY, EXECUTION_REARM_EPISODE_METADATA_KEY, HOLD_RELEASE_STARVATION_METADATA_KEY, MERGE_REARM_EPISODE_METADATA_KEY, PLAN_ADMISSION_STALL_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, STALL_PARK_EPISODE_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, UNCLAIMED_GRAPH_WORK_EPISODE_METADATA_KEY, WORKSPACE_TEARDOWN_NOTICE_METADATA_KEY, WORKSPACE_TEARDOWN_STALL_METADATA_KEY, type Task } from "../types.js";
+/*
+FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+The re-seed budget's operator door. Unlike every other key this builder nulls, the gate-reseed clear is
+OPT-IN (`reopenGateReseedEpisode`), and the reason is a difference in what the two kinds of key are.
+Everything else nulled here is an episode a lane RE-WRITES honestly on its next pass, so clearing it costs
+at most one truthful repeat. The re-seed register is a SPEND ledger, and opening its episode boundary also
+excuses every retained `[verdictless-gate-rerun]` strike - so a builder that cleared it by default would
+hand a fresh review-run budget to whichever lane called it, and RUFU-452's rule is that no automatic lane
+may open an episode in this family. Default `false` keeps that structural rather than advisory;
+`__tests__/gate-reseed-rearm-surface-ratchet.test.ts` asserts the split at the call sites.
+*/
+import { gateReseedReArmPatch } from "./pre-merge-gate-reseed-budget.js";
 import { isOperatorClosureDisposition } from "./task-external-block.js";
 import type { TaskStore } from "../store.js";
 
@@ -168,7 +180,7 @@ export function buildManualRetryResetPatchIfCurrent(
  */
 export type ManualRetryResetPatch = Partial<Task> & { sourceMetadataPatch?: Record<string, unknown> | null };
 
-export function buildManualRetryResetPatch(options?: { resetMergeRetries?: boolean }): ManualRetryResetPatch {
+export function buildManualRetryResetPatch(options?: { resetMergeRetries?: boolean; reopenGateReseedEpisode?: boolean }): ManualRetryResetPatch {
   const patch: ManualRetryResetPatch = {
     /*
     FNXC:PlanPremises 2026-09-16-04:08:
@@ -342,6 +354,21 @@ export function buildManualRetryResetPatch(options?: { resetMergeRetries?: boole
 
   for (const key of MANUAL_RETRY_RESET_COUNTER_KEYS) {
     patch[key] = 0;
+  }
+
+  /*
+  FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+  The opt-in half of the door, and it is applied AFTER the unconditional clears so the default patch is
+  byte-identical to the one this card inherited - a surface that does not ask for the re-arm writes neither
+  key and leaves a spent register standing. Both keys land in the SAME statement as the rest, because the
+  acceptance rule this family repeats (RUFU-395, RUFU-1027, RUFU-1050) is that after ONE Retry a real
+  failure can consume the full budget again, and that only holds if every number the park reads is reset
+  together. See `gateReseedReArmPatch` for why clearing the register without writing the boundary is a
+  no-op and why writing the boundary without clearing the register is a life sentence.
+  */
+  if (options?.reopenGateReseedEpisode) {
+    const reArmPatch = gateReseedReArmPatch().sourceMetadataPatch;
+    patch.sourceMetadataPatch = { ...(patch.sourceMetadataPatch ?? {}), ...reArmPatch };
   }
 
   if (options?.resetMergeRetries) {

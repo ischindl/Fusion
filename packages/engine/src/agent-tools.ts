@@ -5626,7 +5626,7 @@ export function createTaskRetryTool(store: TaskStore, options: TaskRetryToolOpti
             plain `store.updateTask`, so the lift must be stated here or it happens nowhere.
             */
             ...fusionCore.buildAutoPauseClearPatch(task),
-            ...fusionCore.buildManualRetryResetPatch({ resetMergeRetries: true }),
+            ...fusionCore.buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
             ...fusionCore.buildPlanningStrandedRetryPatch(task),
           });
           await store.logEntry(
@@ -5700,7 +5700,7 @@ export function createTaskRetryTool(store: TaskStore, options: TaskRetryToolOpti
           status: null,
           error: null,
           ...fusionCore.buildAutoPauseClearPatch(task),
-          ...fusionCore.buildManualRetryResetPatch({ resetMergeRetries: true }),
+          ...fusionCore.buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
         });
         /*
         FNXC:TaskRetry 2026-07-31-23:59 (review finding on #3152 — the move resolved, the REPORT did not):

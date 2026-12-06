@@ -118,7 +118,16 @@ export function buildStrandedGateRetryPatch(
     (result) => !(gateIdSet.has(result.workflowStepId) && isVerdictLessFailedGateRow(result)),
   );
   return {
-    ...buildManualRetryResetPatch({ resetMergeRetries: true }),
+    /*
+    FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+    This patch IS the agent Retry tool's write (`fn_task_retry` in `agent-tools.ts`, the CLI's stranded-gate
+    arm and the dashboard route all reach the budget through this builder), so it is an operator/agent
+    surface by construction and re-arms the gate-reseed budget here rather than at every caller. Without it
+    an agent Retry would clear the `failed` badge and leave the register spent, and the next merge pass
+    would refuse the seed again on the number the Retry was supposed to reset - RUFU-395's doorless park,
+    eighth sighting.
+    */
+    ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
     status: null as unknown as Task["status"],
     error: null as unknown as Task["error"],
     workflowStepResults,

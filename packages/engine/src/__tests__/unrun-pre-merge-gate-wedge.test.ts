@@ -2,6 +2,7 @@ import { leaseAwareClaimOccupancy } from "./claim-occupancy-test-helpers.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   buildPreMergeGateApprovalBlocker,
+  GATE_RESEED_REGISTER_METADATA_KEY,
   findUnrunRequiredPreMergeStepIds,
   getBuiltinWorkflow,
   getLatestFailedPreMergeReviewStep,
@@ -264,11 +265,18 @@ describe("unrun pre-merge gate wedge regression", () => {
 
   /*
   FNXC:VerdictlessFailedGate 2026-09-14-13:32 (RUFU-217, AC3):
-  Exhaustion must still park with the operator-actionable message. With the persisted rerun budget
-  already spent (three fixed-marker log entries), the sink declines to re-seed and lands on the
-  pre-existing "remediation was not scheduled" park — byte-identical to what an authored REVISE
-  whose remediation was declined sees below. The budget is the difference between the two cards;
-  the park text must not be.
+  Exhaustion must still park with an operator-actionable message. With the persisted rerun budget already
+  spent (three fixed-marker log entries), the sink declines to re-seed and the card parks.
+
+  FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958): the paragraph below this block used to end
+  "byte-identical to what an authored REVISE whose remediation was declined sees below. The budget is the
+  difference between the two cards; the park text must not be." That parity claim is now deliberately broken,
+  and breaking it IS Step 3: the two cards need different doors. An authored REVISE whose remediation was
+  declined waits for a revision — the right sentence names remediation. A card whose re-seed budget is spent
+  has no revision pending at all; telling it to await remediation is what let it sit unreadable, so its
+  sentence names the gate, the count the budget spent, and the two actions that remain (Retry re-arms, bypass
+  the named gate). The parity that DOES still hold, and what the control below pins, is that an authored
+  verdict keeps its remediation attempt and lands on the original park untouched.
 
   FNXC:NoVerdictRerunBudget 2026-10-01-04:20 (RUFU-452):
   The strikes live only on the durable row and the caller hands a slim projection (`log: []`) —
@@ -279,7 +287,7 @@ describe("unrun pre-merge gate wedge regression", () => {
   and this file owns the reachability claim: the cap bites through `handleGraphFailure`, not only
   through a direct helper call.
   */
-  it("parks a verdict-less gate with the pre-existing message once the re-run budget is spent", async () => {
+  it("parks a verdict-less gate naming the gate, the exhausted count and both remedies once the budget is spent", async () => {
     const rerunMarkers = Array.from({ length: 3 }, () => ({
       timestamp: "2026-09-14T00:00:00.000Z",
       action: "[verdictless-gate-rerun] gate 'code-review'",
@@ -293,6 +301,17 @@ describe("unrun pre-merge gate wedge regression", () => {
     });
     const store = Object.assign(createMockStore(), recoveryStore(live));
     store.getTask.mockResolvedValue(live);
+    /*
+    FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+    Record the park's own fenced write by running its mutator against the live row, so the assertions below
+    describe what would land on the board rather than what a helper was called with.
+    */
+    const parkPatches: Array<Record<string, unknown> | null> = [];
+    const innerUpdateTaskAtomic = store.updateTaskAtomic.bind(store);
+    store.updateTaskAtomic = vi.fn(async (id: string, mutate: (current: unknown) => unknown) => {
+      parkPatches.push((mutate({ ...live, deletedAt: null }) ?? null) as Record<string, unknown> | null);
+      return innerUpdateTaskAtomic(id, mutate);
+    }) as never;
     const executor = new TaskExecutor(store, "/tmp/fn-9243-resultless");
     vi.spyOn(executor as any, "routeRetryableRemediationGraphFailureToPreMergeFix").mockResolvedValue(false);
     vi.spyOn(executor as any, "routeGraphFailureToExecutionResume").mockResolvedValue(false);
@@ -304,7 +323,48 @@ describe("unrun pre-merge gate wedge regression", () => {
 
     expect(store.seedWorkspaceCodeReviewContinuationIfIdle).not.toHaveBeenCalled();
     expect(fixSpy).not.toHaveBeenCalled();
-    expect(store.logEntry).toHaveBeenCalledWith(live.id, expect.stringContaining("remediation was not scheduled"), expect.any(String), undefined);
+    /*
+    FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+    This assertion used to require the generic "remediation was not scheduled" park. That fall-through was
+    Step 3's target: an exhausted RE-SEED budget is not a declined remediation, and the sentence below it
+    tells the operator to await a revision that will never be scheduled. The card now parks on its own
+    disposition, which names the gate, the count the budget actually spent, and the two doors that remain.
+    Lifecycle containment holds: `status` + `error` only, no column move, no pause, no backward transition.
+    The "no remediation was requested" claim above is unchanged, and the authored-REVISE control below still
+    lands on the old sentence — the two classes now say different things on purpose.
+    */
+    expect(store.logEntry).toHaveBeenCalledWith(
+      live.id,
+      expect.stringContaining("[gate-reseed-budget] required pre-merge gate 'code-review' re-seeded 3 of 3"),
+      undefined,
+      undefined,
+    );
+    const parkedPatch = parkPatches.find((patch) => typeof patch?.error === "string") as { status?: string; error?: string } | undefined;
+    /*
+    FNXC:GateReseedAbsoluteFloor 2026-12-06-00:40 (RUFU-958):
+    The exhaustion row must stay inside the six keys docs/run-audit.md documents for this event — RUFU-217 and
+    RUFU-490 each widened only the `reason` enum and each states "no metadata keys were added". A seventh key
+    is drift every existing query of this event would have to absorb.
+    */
+    const exhaustionRow = (store.recordRunAuditEvent.mock.calls as unknown as Array<[Record<string, any>]>)
+      .map((call) => call[0])
+      .find((row) => row?.mutationType === "task:merge-unrun-pre-merge-gate-rerouted"
+        && (row.metadata as Record<string, unknown>)?.reason === "rerun-budget-exhausted");
+    expect(exhaustionRow).toBeDefined();
+    expect(Object.keys(exhaustionRow!.metadata as object).sort()).toEqual(
+      ["missingGateCount", "nodeId", "reason", "source", "taskId", "workflowStepId"],
+    );
+    expect(exhaustionRow!.target).toBe(live.id);
+    expect(JSON.stringify(exhaustionRow!.metadata)).not.toContain("PRE_MERGE_GATE_RESEED_BUDGET_EXHAUSTED");
+
+    expect(parkedPatch?.status).toBe("failed");
+    expect(parkedPatch?.error).toContain("PRE_MERGE_GATE_RESEED_BUDGET_EXHAUSTED:");
+    expect(parkedPatch?.error).toContain("'code-review'");
+    expect(parkedPatch?.error).toContain("Retry the task");
+    expect(parkedPatch?.error).toContain("fn_task_bypass_review");
+    // Lifecycle containment: the park owns exactly two columns and never a lane move.
+    expect(Object.keys(parkedPatch ?? {})).toEqual(["status", "error"]);
+    expect(store.moveTask).not.toHaveBeenCalled();
     expect(store.recordRunAuditEvent).toHaveBeenCalledWith(expect.objectContaining({
       mutationType: "task:merge-unrun-pre-merge-gate-rerouted",
       metadata: expect.objectContaining({ taskId: live.id, reason: "rerun-budget-exhausted", source: "graph-failure" }),
@@ -783,5 +843,85 @@ describe("stall-parked never-ran gate admission (RUFU-641)", () => {
     await manager.recoverMergeableReviewTasks();
     expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledTimes(3);
     expect(live).toMatchObject({ status: "failed", paused: true, pausedReason: "in-review-stall-deadlock" });
+  });
+});
+
+/*
+FNXC:GateReseedAbsoluteFloor 2026-12-06-01:05 (RUFU-958 Step 5):
+The two swallows this step removes were the reason the class was invisible, not merely ugly.
+
+(1) `resolveWorkflowIrForTask(...).catch(() => undefined)` made a failed store read indistinguishable from
+"this workflow has no unrun gate", so the pass reached the benign fall-through sentence for a card that had
+not advanced. The reproduction is the ORIGINAL incident shape, not the reported one: this project lands by
+squash by default, so a card with nothing left to seed and a store that cannot answer read as "already
+advanced - no further action needed" while it sat in review with zero gate rows.
+
+(2) The FN-9243 sink's blanket `.catch(() => undefined)` on the whole IIFE folded THREE different facts — a
+read that threw, a seed that threw, and a budget refusal — into one silence. The refusal is the one that must
+never be silent, and it now parks. A read failure still degrades, but it degrades LOUDLY: an error line, a
+card line naming the failed stage, and an audit row, and it never reaches the advanced sentence.
+*/
+describe("the unrun-gate sink reports what it could not read", () => {
+  beforeEach(() => resetExecutorMocks());
+
+  it("reports a throwing workflow-definition read instead of claiming the card advanced", async () => {
+    const live = resultlessReviewTask();
+    const store = Object.assign(createMockStore(), recoveryStore(live));
+    store.getTask.mockResolvedValue(live);
+    /*
+    The reproduction: a store read inside the FN-9243 sink's own try dies mid-pass, exactly as a contended
+    store does under load. Whichever leg of the gate resolution refuses — the settings read here is the one
+    this block awaits before the seed — the pass must REPORT the failure, because before this step the whole
+    IIFE ended `.catch(() => undefined)` and every read failure looked like "nothing to seed".
+    */
+    store.getSettings.mockRejectedValue(new Error("connection terminated"));
+    const executor = new TaskExecutor(store, "/tmp/rufu-958-swallow");
+    vi.spyOn(executor as any, "routeRetryableRemediationGraphFailureToPreMergeFix").mockResolvedValue(false);
+    vi.spyOn(executor as any, "routeGraphFailureToExecutionResume").mockResolvedValue(false);
+
+    await (executor as any).handleGraphFailure(live, {
+      disposition: "failed", outcome: "failure", reason: "remediation-not-scheduled", visitedNodeIds: ["code-review"],
+      context: { "node:code-review:outcome": "failure", "node:code-review:value": "remediation-not-scheduled" },
+    });
+
+    const lines = (store.logEntry.mock.calls as unknown as Array<[string, string]>).map((call) => call[1]);
+
+    // The card is NOT advanced: it still sits in review with no gate row, so the old sentence is a lie.
+    expect(lines.some((line) => line.includes("already advanced"))).toBe(false);
+    expect(lines.some((line) => line.includes("[gate-reseed-read-failed]"))).toBe(true);
+    const refusalRow = (store.recordRunAuditEvent.mock.calls as unknown as Array<[Record<string, any>]>)
+      .map((call) => call[0])
+      .find((row) => row?.mutationType === "task:merge-unrun-pre-merge-gate-rerouted-no-action");
+    expect(refusalRow?.metadata).toEqual(expect.objectContaining({ reason: "read-failed", source: "graph-failure" }));
+    // A read failure is not an attempt: nothing was seeded and no disposition was written.
+    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).not.toHaveBeenCalled();
+    expect(live.status).not.toBe("failed");
+  });
+
+  it("parks rather than falling through when the budget refusal arrives through the sink", async () => {
+    const live = resultlessReviewTask({
+      sourceMetadata: {
+        [GATE_RESEED_REGISTER_METADATA_KEY]: {
+          gates: { "code-review": { attempts: 3, lane: "graph-failure-unrun-sink", lastAt: "2026-12-05T00:00:00.000Z" } },
+        },
+      },
+    });
+    const store = Object.assign(createMockStore(), recoveryStore(live));
+    store.getTask.mockResolvedValue(live);
+    const executor = new TaskExecutor(store, "/tmp/rufu-958-refusal");
+    vi.spyOn(executor as any, "routeRetryableRemediationGraphFailureToPreMergeFix").mockResolvedValue(false);
+    vi.spyOn(executor as any, "routeGraphFailureToExecutionResume").mockResolvedValue(false);
+
+    await (executor as any).handleGraphFailure(live, {
+      disposition: "failed", outcome: "failure", reason: "remediation-not-scheduled", visitedNodeIds: ["code-review"],
+      context: { "node:code-review:outcome": "failure", "node:code-review:value": "remediation-not-scheduled" },
+    });
+
+    const lines = (store.logEntry.mock.calls as unknown as Array<[string, string]>).map((call) => call[1]);
+    // Before this step the budget refusal was swallowed and this exact card read "already advanced".
+    expect(lines.some((line) => line.includes("already advanced"))).toBe(false);
+    expect(live.error).toContain("PRE_MERGE_GATE_RESEED_BUDGET_EXHAUSTED");
+    expect(live.error).toContain("'code-review'");
+    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).not.toHaveBeenCalled();
   });
 });

@@ -4750,7 +4750,7 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       */
       if (planningStrandedAdmitted) {
         await applyRetryReset({
-          ...buildManualRetryResetPatch({ resetMergeRetries: true }),
+          ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
           ...buildPlanningStrandedRetryPatch(task),
         });
         await scopedStore.logEntry(
@@ -4777,7 +4777,7 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
           branchWriteOrigin: "engine",
           sessionFile: null,
           ...autoPauseClearPatch,
-          ...buildManualRetryResetPatch({ resetMergeRetries: true }),
+          ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
         });
         await scopedStore.logEntry(req.params.id, `Retry requested from dashboard (unusable worktree session-start recovery → ${reboundColumn}, preserving progress${retryLogSuffix})`);
         const updated = await scopedStore.moveTask(req.params.id, reboundColumn, { preserveProgress: true });
@@ -4805,7 +4805,7 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
             error: null,
             ...autoPauseClearPatch,
             ...driftRetryPinClear,
-            ...buildManualRetryResetPatch(),
+            ...buildManualRetryResetPatch({ reopenGateReseedEpisode: true }),
           });
           await scopedStore.logEntry(
             req.params.id,
@@ -4823,7 +4823,7 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
           error: null,
           ...autoPauseClearPatch,
           ...driftRetryPinClear,
-          ...buildManualRetryResetPatch({ resetMergeRetries: true }),
+          ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
         });
         await scopedStore.logEntry(req.params.id, `Retry requested from dashboard (in-review merge retry, mergeRetries reset${retryLogSuffix})`);
 
@@ -4867,7 +4867,7 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
         baseBranch: null,
         baseCommitSha: null,
         ...autoPauseClearPatch,
-        ...buildManualRetryResetPatch({ resetMergeRetries: true }),
+        ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
       });
 
       if (retrySpecification) {

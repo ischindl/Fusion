@@ -30,7 +30,7 @@ import {
   verdictlessGateRerunLogMarker,
 } from "../merge/pre-merge-gate-reseed.js";
 // Real core class (the module mock spreads importOriginal), so the throw below is the production error.
-import { PRE_MERGE_STEPS_NOT_RUN_BLOCKER, TaskNotFoundError, WORKFLOW_DRIFT_PARK_MESSAGE, MERGE_GATE_REROUTE_EPISODE_METADATA_KEY, type Task } from "@fusion/core";
+import { PRE_MERGE_STEPS_NOT_RUN_BLOCKER, TaskNotFoundError, WORKFLOW_DRIFT_PARK_MESSAGE, MERGE_GATE_REROUTE_EPISODE_METADATA_KEY, MAX_PRE_MERGE_GATE_RESEED_ATTEMPTS, buildManualRetryResetPatch, type Task } from "@fusion/core";
 
 const singular = { kind: "singular", diff: { state: "fingerprint", fingerprint: "current" } } as any;
 const subject = (overrides: Record<string, unknown> = {}) => ({
@@ -58,6 +58,30 @@ function store(seeded = true) {
     logEntry: vi.fn(async () => undefined),
     moveTask: vi.fn(),
   } as any;
+}
+
+/*
+FNXC:GateReseedAbsoluteFloor 2026-12-06-01:35 (RUFU-958):
+A TaskStore double that HONOURS the key-level `sourceMetadataPatch` contract the real store implements: each
+patched key is merged into `sourceMetadata` (a `null` value deletes it) and the durable row read back carries
+the merged result. Any budget that claims to survive between passes can only be tested against a double that
+does this — a fake that merely records the patch makes every pass read an empty register, so an unbounded loop
+and a bounded one are indistinguishable and the test is green over the bug it was written for.
+*/
+function patchAwareStore(task: { id: string }, metadata: Record<string, unknown>) {
+  const fake = store();
+  fake.getTask = vi.fn(async () => ({ ...task, sourceMetadata: metadata }));
+  fake.updateTaskAtomic = vi.fn(async (_id: string, mutate: (current: unknown) => unknown) => {
+    const patch = mutate({ id: task.id, deletedAt: null, sourceMetadata: metadata }) as Record<string, unknown> | null;
+    if (!patch) return null;
+    const keyed = (patch as { sourceMetadataPatch?: Record<string, unknown> }).sourceMetadataPatch ?? {};
+    for (const [key, value] of Object.entries(keyed)) {
+      if (value === null) delete metadata[key];
+      else metadata[key] = value;
+    }
+    return { ...task, sourceMetadata: metadata };
+  });
+  return fake;
 }
 
 const required = new Set(["security-review", "code-review"]);
@@ -192,12 +216,92 @@ describe("unrun pre-merge gate reseed", () => {
     await expect(rerouteUnrunPreMergeGateToReview(fake, task, { requiredPreMergeStepIds: required, mergeContent: singular }))
       .resolves.toMatchObject({ rerouted: true, reason: "owed-verdict-skip-seeded" });
 
-    expect(fake.updateTaskAtomic).toHaveBeenCalledTimes(1);
-    expect(patches).toHaveLength(1);
-    expect(patches[0].sourceMetadataPatch[MERGE_GATE_REROUTE_EPISODE_METADATA_KEY]).toMatchObject({
+    /*
+    FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+    This assertion used to be `toHaveBeenCalledTimes(1)`. A landed seed now pays TWO durable registers and
+    each is its own key-level patch: RUFU-588's rolling re-route episode (rate) and this card's absolute
+    per-gate ceiling (count). Both writes stay key-level, so the assertion below names each charge by the key
+    it writes rather than by a call count — which is the stronger form: a call count says "two writes
+    happened", the keyed assertions say "these two budgets were charged and nothing else was touched".
+    */
+    expect(fake.updateTaskAtomic).toHaveBeenCalledTimes(2);
+    expect(patches).toHaveLength(2);
+    const chargedKeys = patches.flatMap((patch) => Object.keys(patch.sourceMetadataPatch ?? {}));
+    expect(chargedKeys).toContain(MERGE_GATE_REROUTE_EPISODE_METADATA_KEY);
+    expect(chargedKeys).toContain("preMergeGateReseedRegister");
+    expect(patches.find((patch) => patch.sourceMetadataPatch[MERGE_GATE_REROUTE_EPISODE_METADATA_KEY])!.sourceMetadataPatch[MERGE_GATE_REROUTE_EPISODE_METADATA_KEY]).toMatchObject({
       rerouteCount: 1,
       lastGateId: "code-review",
     });
+    expect(patches.find((patch) => patch.sourceMetadataPatch.preMergeGateReseedRegister)!.sourceMetadataPatch.preMergeGateReseedRegister).toMatchObject({
+      gates: { "code-review": { attempts: 1, lastLane: "seed-seam" } },
+    });
+  });
+
+  /*
+  FNXC:GateReseedAbsoluteFloor 2026-12-06-01:35 (RUFU-958):
+  THE HEADLINE SYMPTOM, END TO END. A required gate with ZERO result rows is the `missing` class, and on the
+  pre-fix base NO seam bounded it: RUFU-588's register counts re-seeds inside a rolling window and opens a new
+  window once the old one lapses, so a gate re-seeded every ~16 minutes never accumulates three in one window
+  and its park never fires; RUFU-449/452's per-gate ceiling sat behind `targetClass === "verdictless"`, which a
+  `missing` gate cannot satisfy. Measured on the card this spec came from: 122 re-seed lines in one day, one
+  every 4-6 minutes, each costing a full reviewer session over an empty diff.
+
+  So the loop is run here as it actually runs — the same card, the same zero-row gate, `MAX + 2` passes — and
+  the store applies key-level `sourceMetadataPatch` the way the real TaskStore does, because the whole claim is
+  that the count survives between passes. A fake that dropped the patch would make every pass look like attempt
+  one and this case would pass against the unfixed code.
+  */
+  it("stops seeding a missing gate at the absolute ceiling instead of re-seeding forever", async () => {
+    const task = subject();
+    const metadata: Record<string, unknown> = {};
+    const fake = patchAwareStore(task, metadata);
+
+    const outcomes: string[] = [];
+    for (let pass = 0; pass < MAX_PRE_MERGE_GATE_RESEED_ATTEMPTS + 2; pass += 1) {
+      const result = await rerouteUnrunPreMergeGateToReview(fake, task, { requiredPreMergeStepIds: required, mergeContent: singular });
+      outcomes.push(result.rerouted ? "seeded" : String(result.reason));
+    }
+
+    expect(outcomes).toEqual([
+      "seeded", "seeded", "seeded",
+      // Passes 4 and 5: the ceiling is spent, and it STAYS spent — a re-arm is the operator's door alone.
+      "rerun-budget-exhausted", "rerun-budget-exhausted",
+    ]);
+    expect(fake.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledTimes(MAX_PRE_MERGE_GATE_RESEED_ATTEMPTS);
+    expect(metadata.preMergeGateReseedRegister).toMatchObject({
+      gates: { "security-review": { attempts: MAX_PRE_MERGE_GATE_RESEED_ATTEMPTS } },
+    });
+    // The ceiling refuses; it never moves the card or rewrites a gate row.
+    expect(fake.moveTask).not.toHaveBeenCalled();
+  });
+
+  /*
+  FNXC:GateReseedAbsoluteFloor 2026-12-06-01:35 (RUFU-958):
+  The pair control that makes the case above non-vacuous: the SAME loop with the operator's re-arm applied
+  between rounds must keep seeding, because a bound with no door is a dead end, not a budget. This is
+  RUFU-395's rule in its third form — "a park which reads a number Retry cannot reset has no door" — and the
+  re-arm used here is the real `buildManualRetryResetPatch`, the same primitive the CLI, the agent Retry tool
+  and the dashboard route funnel through, not a hand-written metadata wipe.
+  */
+  it("keeps seeding after an operator re-arm, so the ceiling has a door", async () => {
+    const task = subject();
+    const metadata: Record<string, unknown> = {};
+    const fake = patchAwareStore(task, metadata);
+
+    for (let pass = 0; pass < MAX_PRE_MERGE_GATE_RESEED_ATTEMPTS; pass += 1) {
+      expect((await rerouteUnrunPreMergeGateToReview(fake, task, { requiredPreMergeStepIds: required, mergeContent: singular })).rerouted).toBe(true);
+    }
+    expect((await rerouteUnrunPreMergeGateToReview(fake, task, { requiredPreMergeStepIds: required, mergeContent: singular })).rerouted).toBe(false);
+
+    const reArm = buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true });
+    for (const [key, value] of Object.entries(reArm.sourceMetadataPatch ?? {})) {
+      if (value === null) delete metadata[key];
+      else metadata[key] = value;
+    }
+
+    expect((await rerouteUnrunPreMergeGateToReview(fake, task, { requiredPreMergeStepIds: required, mergeContent: singular })).rerouted).toBe(true);
+    expect(fake.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledTimes(MAX_PRE_MERGE_GATE_RESEED_ATTEMPTS + 1);
   });
 
   it.each([

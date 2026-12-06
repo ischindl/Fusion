@@ -451,12 +451,12 @@ describe("workspace Code Review REVISE symptom", () => {
 });
 
 describe("graph failure visibility after review advancement", () => {
-  function advancedTask(withFailedReview: boolean): Task {
+  function advancedTask(withFailedReview: boolean, column = "in-review"): Task {
     return {
       id: "FN-231-graph",
       title: "Graph failure visibility",
       description: "Keep rejected review visible",
-      column: "in-review",
+      column,
       status: null,
       dependencies: [],
       steps: [{ name: "Implement", status: "done" }],
@@ -507,9 +507,18 @@ describe("graph failure visibility after review advancement", () => {
     expect(store.logEntry.mock.calls.some((call) => String(call[1]).includes("no further action needed"))).toBe(false);
   });
 
+  /*
+  FNXC:GateReseedAbsoluteFloor 2026-12-06-01:20 (RUFU-958):
+  This case always meant "the card really did advance, so the run ending is benign" — and the fixture said
+  `column: "in-review"` while asserting the sentence `already advanced to 'in-review'`. That reading was
+  available only because the sentence was never re-read against its own precondition: a card in the review
+  lane has not advanced out of anything, it is sitting in the lane the unrun-gate producer just declined to
+  re-seed. So the FIXTURE is what changes, to state the intent the case always had — a card that landed in a
+  complete lane. The sentence for that card is asserted byte-for-byte, unchanged.
+  */
   it("keeps the existing benign message when no failed pre-merge step remains", async () => {
     const store = createMockStore();
-    const live = advancedTask(false);
+    const live = advancedTask(false, "done");
     store.getTask.mockResolvedValue(live);
     const executor = new TaskExecutor(store, "/tmp/fn-231");
     vi.spyOn(executor as any, "routeRetryableRemediationGraphFailureToPreMergeFix").mockResolvedValue(false);
@@ -519,9 +528,33 @@ describe("graph failure visibility after review advancement", () => {
 
     expect(store.logEntry).toHaveBeenCalledWith(
       live.id,
-      "Workflow graph run ended after task already advanced to 'in-review' — no further action needed",
+      "Workflow graph run ended after task already advanced to 'done' — no further action needed",
       undefined,
       undefined,
     );
+  });
+
+  /*
+  FNXC:GateReseedAbsoluteFloor 2026-12-06-01:20 (RUFU-958):
+  The pair control above. Same run, same absence of a failed step, one difference: the card is still in
+  review. It has not advanced, so the sentence must say what is unresolved and name the two doors that
+  remain. This is the shape RUFU-1258 measured as fourteen operator readings of "already advanced" on cards
+  that were stuck, and the precondition is now re-read from the durable row at the moment the sentence is
+  written rather than inherited from a snapshot taken before a long run.
+  */
+  it("names the unresolved state instead of claiming advancement for a card still in review", async () => {
+    const store = createMockStore();
+    const live = advancedTask(false);
+    store.getTask.mockResolvedValue(live);
+    const executor = new TaskExecutor(store, "/tmp/fn-231");
+    vi.spyOn(executor as any, "routeRetryableRemediationGraphFailureToPreMergeFix").mockResolvedValue(false);
+    vi.spyOn(executor as any, "routeGraphFailureToExecutionResume").mockResolvedValue(false);
+
+    await (executor as any).handleGraphFailure(live, graphFailure);
+
+    const lines = store.logEntry.mock.calls.map((call) => String(call[1]));
+    expect(lines.some((line) => line.includes("no further action needed"))).toBe(false);
+    expect(lines.some((line) => line.includes("unresolved state"))).toBe(true);
+    expect(lines.some((line) => line.includes("bypass the named gate"))).toBe(true);
   });
 });

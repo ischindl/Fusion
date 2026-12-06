@@ -3492,7 +3492,7 @@ export async function runTaskRetry(id: string, projectName?: string) {
     */
     if (planningStrandedAdmitted) {
       await retryBoardCall(context, id, "update task", () => applyRetryReset({
-        ...buildManualRetryResetPatch({ resetMergeRetries: true }),
+        ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
         ...buildPlanningStrandedRetryPatch(task),
       }));
       await retryBoardCall(context, id, "log entry", () => context.store.logEntry(
@@ -3529,7 +3529,7 @@ export async function runTaskRetry(id: string, projectName?: string) {
         branch: null, branchWriteOrigin: "engine" as const,
         sessionFile: null,
         ...autoPauseClearPatch,
-        ...buildManualRetryResetPatch({ resetMergeRetries: true }),
+        ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
       }));
       await retryBoardCall(context, id, "move task", () => context.store.moveTask(id, retryHoldColumn as never, { preserveProgress: true }));
       await retryBoardCall(context, id, "log entry", () => context.store.logEntry(id, `Retry requested from CLI (unusable worktree session-start recovery → todo, preserving progress${retryLogSuffix})`));
@@ -3556,7 +3556,7 @@ export async function runTaskRetry(id: string, projectName?: string) {
           error: null,
           ...autoPauseClearPatch,
           ...driftRetryPinClear,
-          ...buildManualRetryResetPatch({ resetMergeRetries: isDeadlockAutoPauseRecovery }),
+          ...buildManualRetryResetPatch({ resetMergeRetries: isDeadlockAutoPauseRecovery, reopenGateReseedEpisode: true }),
         }));
         await retryBoardCall(context, id, "log entry", () => context.store.logEntry(
           id,
@@ -3576,7 +3576,7 @@ export async function runTaskRetry(id: string, projectName?: string) {
         error: null,
         ...autoPauseClearPatch,
         ...driftRetryPinClear,
-        ...buildManualRetryResetPatch({ resetMergeRetries: true }),
+        ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
       }));
       await retryBoardCall(context, id, "log entry", () => context.store.logEntry(id, `Retry requested from CLI (in-review merge retry, mergeRetries reset${retryLogSuffix})`));
 
@@ -3610,7 +3610,7 @@ export async function runTaskRetry(id: string, projectName?: string) {
       baseBranch: null,
       baseCommitSha: null,
       ...autoPauseClearPatch,
-      ...buildManualRetryResetPatch({ resetMergeRetries: true }),
+      ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
     }));
 
     // Log the retry action

@@ -2072,6 +2072,38 @@ export {
   buildManualRetryResetPatch,
   buildManualRetryResetPatchIfCurrent,
 } from "./tasks/manual-retry-reset.js";
+/*
+FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
+The durable absolute floor for the unrun-pre-merge-gate re-seed lane. Exported from BOTH core barrels for
+the reason RUFU-547 states for `STRANDED_CONTINUATION_RECLAIM_METADATA_KEY`: the engine writes the register
+and core's operator-reset patch clears it, so a gate lane that could not name the key would persist
+`undefined` as a literal property while `buildManualRetryResetPatch` nulled the real one.
+*/
+export {
+  GATE_RESEED_REGISTER_METADATA_KEY,
+  GATE_RESEED_REARM_METADATA_KEY,
+  MAX_PRE_MERGE_GATE_RESEED_ATTEMPTS,
+  PRE_MERGE_GATE_RESEED_BUDGET_EXHAUSTED_PREFIX,
+  PRE_MERGE_GATE_RESEED_BUDGET_WEDGE_REASON_KEY,
+  countGateReseedStrikesInLog,
+  gateReseedRegisterFloorPatch,
+  gateReseedRegisterIncrementPatch,
+  gateReseedRegisteredGateIds,
+  gateReseedReArmPatch,
+  isGateReseedBudgetExhausted,
+  isPreMergeGateReseedBudgetExhaustedPark,
+  preMergeGateReseedBudgetHistoryLine,
+  preMergeGateReseedBudgetParkError,
+  readGateReseedAttempts,
+  readGateReseedReArmFloorMs,
+  readGateReseedRegister,
+  readGateReseedRegisterAttempts,
+} from "./tasks/pre-merge-gate-reseed-budget.js";
+export type {
+  GateReseedGateRecord,
+  GateReseedReArm,
+  GateReseedRegister,
+} from "./tasks/pre-merge-gate-reseed-budget.js";
 export {
   RESTART_STAGE_FENCE_REASON,
   planTaskColumnRestart,
