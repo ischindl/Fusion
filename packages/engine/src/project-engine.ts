@@ -17,8 +17,10 @@ import type {
   PlannerInterventionSourceLink,
   PlannerOversightStage,
   TaskListReadField,
+  AgentLogLane,
 } from "@fusion/core";
 import {
+  agentLogRowCreditsTaskLane,
   deriveRequiredPreMergeStepIds,
   computeWorkflowIrPin,
   resolveProjectColumnsForRoles,
@@ -2726,11 +2728,24 @@ export class ProjectEngine {
    * FNXC:PlannerOversight 2026-07-13-23:05:
    * Feed executor agent-log entries into the session advisor (AgentLogger hook).
    * Fail-soft; never throws into the logger.
+   *
+   * FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+   * This is a live ingest seam, and a live ingest seam may not ACCEPT the row at all: a heartbeat row reaching
+   * the advisor runtime would grow its feed cursor and land in the rendered delta before any filter downstream
+   * could undo the fact that it was consumed. So the row is refused HERE, before the advisor runtime's own
+   * cursor advances, rather than filtered after. `hasRepetitiveToolPattern` reads the advisor's feed, so a
+   * poll accepted here reads as a repetitive executor pattern to the advisor there.
+   *
+   * The parameter type widens `lane` as an optional field rather than narrowing the signature, so an existing
+   * caller that passes no lane keeps its behavior: an unattributed row is not a heartbeat row.
    */
-  notifySessionAdvisorLogDelta(taskId: string, entries: Array<{ type?: string; text?: string; detail?: string; agent?: string }>): void {
+  notifySessionAdvisorLogDelta(taskId: string, entries: Array<{ type?: string; text?: string; detail?: string; agent?: string; lane?: AgentLogLane }>): void {
     try {
+      const taskLaneEntries = entries.filter((entry) => agentLogRowCreditsTaskLane(entry));
+      // Nothing of the card's own lane arrived: the advisor must not be woken, and its cursor must not move.
+      if (entries.length > 0 && taskLaneEntries.length === 0) return;
       // FNXC:PlannerOversight 2026-07-14-14:00: CodeRabbit — attach .catch so async rejections cannot become unhandled rejections (sync try/catch is not enough).
-      void this.sessionAdvisor?.onExecutorLogDelta(taskId, entries)?.catch((err) => {
+      void this.sessionAdvisor?.onExecutorLogDelta(taskId, taskLaneEntries)?.catch((err) => {
         runtimeLog.warn(
           `session advisor log-delta notification failed for ${taskId}: ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -4999,6 +5014,19 @@ export class ProjectEngine {
   /**
    * FNXC:PlannerOversight 2026-07-13-23:05:
    * Poll-backed log cursor: push only new agent-log rows into the session advisor.
+   *
+   * FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+   * This is a durable position over the log, so the heartbeat must be excluded from BOTH halves of the pair —
+   * the count that advances the cursor and the page that is fed — or the cursor advances past rows the advisor
+   * was never shown and silently skips the executor rows that sat behind them. Measured shape: 34,200
+   * heartbeat rows in a 12 h window against 626 executor rows, so the `limit: need` page below could be filled
+   * entirely by polls while the advisor sat watching what it believed was current activity.
+   *
+   * The exclusion may not be retrofitted by widening the page. `cursor` is a count of rows in ONE row set; the
+   * only safe change is to name that set — `excludeLane` on the count and on the read, one vocabulary — so
+   * cursor arithmetic and page slicing stay over the same rows. A cursor's durable position is only ever
+   * re-seeded or excluded, never widened, exactly because a widened cursor silently skips the rows that sat
+   * behind the ones it started counting.
    */
   private async feedSessionAdvisorFromAgentLogs(store: TaskStore, task: Task): Promise<void> {
     if (!this.sessionAdvisor) return;
@@ -5011,7 +5039,7 @@ export class ProjectEngine {
       // new rows and never reverse/replay a sliding window incorrectly.
       const total =
         typeof store.getAgentLogCount === "function"
-          ? await store.getAgentLogCount(task.id).catch(() => 0)
+          ? await store.getAgentLogCount(task.id, { excludeLane: "heartbeat" }).catch(() => 0)
           : 0;
       if (!Number.isFinite(total) || total <= 0) return;
 
@@ -5024,7 +5052,7 @@ export class ProjectEngine {
       if (total <= cursor) return;
 
       const need = Math.min(80, total - cursor);
-      const logs = await store.getAgentLogs(task.id, { limit: need }).catch(() => [] as Array<{ type?: string; text?: string; detail?: string; agent?: string }>);
+      const logs = await store.getAgentLogs(task.id, { limit: need, excludeLane: "heartbeat" }).catch(() => [] as Array<{ type?: string; text?: string; detail?: string; agent?: string }>);
       if (!Array.isArray(logs) || logs.length === 0) {
         this.sessionAdvisorLogCursor.set(task.id, total);
         return;

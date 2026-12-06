@@ -1,4 +1,5 @@
-import { assertAgentLogTaskId, classifyWorkflowGateReadFailure, createIngestedCheckResolver, createLogger, DuplicateWorkflowSelectionError, isCurrentSpecDriftReport, MAX_TASK_MESSAGE_LENGTH, resolveRequiredCheckNames, isFollowUpIneligibleError, isOperatorClosureDisposition, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION } from "@fusion/core";
+import { agentLogRowCreditsForLane, AGENT_LOG_LANES, assertAgentLogTaskId, classifyWorkflowGateReadFailure, createIngestedCheckResolver, createLogger, DuplicateWorkflowSelectionError, isCurrentSpecDriftReport, MAX_TASK_MESSAGE_LENGTH, resolveRequiredCheckNames, isFollowUpIneligibleError, isOperatorClosureDisposition, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION } from "@fusion/core";
+import type { AgentLogEntry, AgentLogLane } from "@fusion/core";
 import type { Request, Response } from "express";
 
 const severityAuditLog = createLogger("dashboard-register-task-workflow-routes");
@@ -1223,6 +1224,23 @@ function buildDirectReviewSummary(items: TaskReviewItem[]): TaskReviewSummary | 
     : null;
 }
 
+/**
+ * The reviewer-role text a direct-mode review is built from, out of an already-lane-excluded log read.
+ *
+ * FNXC:AgentLogLaneAttribution 2026-12-06-00:40 (RUFU-215):
+ * Split out of `buildDirectTaskReviewData` so the Step-4 compatibility characterization can drive it with a
+ * legacy+heartbeat corpus: this text feeds review addressing, so "a pre-attribution reviewer row still builds
+ * the same review items" and "a heartbeat row never does" are both load-bearing claims about a function that
+ * was otherwise unreachable behind a store read and a route handler. The caller still owns the read and its
+ * `excludeLane: "heartbeat"`; this function is the row-level rule only.
+ */
+export function selectReviewerAgentLogText(entries: readonly AgentLogEntry[]): string {
+  return entries
+    .filter((entry) => agentLogRowCreditsForLane(entry, "reviewer") && entry.type === "text")
+    .map((entry) => entry.text)
+    .join("\n");
+}
+
 async function buildDirectTaskReviewData(task: Task, store: TaskStore): Promise<TaskReviewData> {
   const structuredItems = await buildWorkflowReviewItems(task, store);
   if (structuredItems.length > 0) {
@@ -1235,8 +1253,21 @@ async function buildDirectTaskReviewData(task: Task, store: TaskStore): Promise<
     };
   }
 
-  const agentLogs = await store.getAgentLogs(task.id);
-  const reviewerText = agentLogs.filter((entry) => entry.agent === "reviewer" && entry.type === "text").map((entry) => entry.text).join("\n");
+  /*
+  FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+  The reviewer-agent review text is extracted from the log by role match plus a content regex, and that
+  combination is precisely what heartbeat contamination defeats: `REVIEW_BLOCK_RE` scans TEXT, so any
+  reviewer-shaped text in the log becomes review feedback addressed back to the card. Two filters compose here
+  — the read excludes the lane, and the row test asks the shared predicate rather than `entry.agent ===
+  "reviewer"`, because `agent` is the logger constructor's role and a heartbeat row can carry it.
+
+  The composition is mandatory, not belt-and-braces: this feeds review addressing, so an unfiltered row could
+  later be selected as a review item and applied to the card. All three call sites (`GET` review, review
+  refresh, and canonical revision validation) reach this one read, so the exclusion cannot be skipped by
+  choosing a different route.
+  */
+  const agentLogs = await store.getAgentLogs(task.id, { excludeLane: "heartbeat" });
+  const reviewerText = selectReviewerAgentLogText(agentLogs);
   const fallbackLogs = (task.log ?? []).filter((entry) => REVIEW_STEP_RE.test(entry.action));
 
   const items: TaskReviewItem[] = [];
@@ -6042,18 +6073,45 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
         ? Number.parseInt(req.query.offset, 10)
         : undefined;
 
+      /*
+      FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+      `exclude_lane` mirrors the `exclude_lane` parameter of the agent/operator log read tool on the route the
+      dashboard's log viewer uses. It is an EXCLUSION and defaults to omitting nothing, so an operator
+      diagnosing heartbeat contamination still sees every row by default; a caller that wants only the card's
+      own session activity asks for it.
+
+      The exclusion is applied to the COUNT as well as the page. `X-Total-Count` and `X-Has-More` are read as
+      the card's whole log; a page filtered over an unfiltered total would tell the client there are more
+      rows when the filtered set is exhausted, which is the same one-row-set rule the advisor cursor and the
+      executor failure detector obey.
+
+      An unknown lane name is a 400, not a silently-dropped filter. This parameter exists only to subtract, so
+      a misspelt lane that were ignored would return the very rows the caller asked to have removed and still
+      answer 200 — the caller cannot tell "filtered" from "your filter was thrown away". Same refusal posture as
+      `fn task logs --exclude-lane`, and the vocabulary is core's, imported, never restated here.
+      */
+      const requestedExcludeLane = req.query.exclude_lane;
+      if (requestedExcludeLane !== undefined && !(AGENT_LOG_LANES as readonly string[]).includes(String(requestedExcludeLane))) {
+        throw badRequest(`invalid exclude_lane "${String(requestedExcludeLane)}". Valid lanes: ${AGENT_LOG_LANES.join(", ")}`);
+      }
+      const excludeLane = (AGENT_LOG_LANES as readonly string[]).includes(String(requestedExcludeLane ?? ""))
+        ? (requestedExcludeLane as AgentLogLane)
+        : undefined;
+
       // Only include options object when we have explicit parameters
-      const options: { limit?: number; offset?: number } | undefined =
+      const options: { limit?: number; offset?: number; excludeLane?: AgentLogLane } | undefined =
         limit !== undefined && Number.isFinite(limit)
-          ? { limit, ...(offset !== undefined && Number.isFinite(offset) ? { offset } : {}) }
-          : undefined;
+          ? { limit, ...(offset !== undefined && Number.isFinite(offset) ? { offset } : {}), ...(excludeLane ? { excludeLane } : {}) }
+          : excludeLane
+            ? { excludeLane }
+            : undefined;
 
       const logs = await scopedStore.getAgentLogs(req.params.id, options);
 
       // Include pagination headers for bounded reads, including the initial page.
       // This enables the frontend to show Load More before an offset is present.
       if (limit !== undefined && Number.isFinite(limit)) {
-        const total = await scopedStore.getAgentLogCount(req.params.id);
+        const total = await scopedStore.getAgentLogCount(req.params.id, excludeLane ? { excludeLane } : undefined);
         res.setHeader("X-Total-Count", String(total));
 
         const effectiveOffset = offset !== undefined && Number.isFinite(offset) ? offset : 0;

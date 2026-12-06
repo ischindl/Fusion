@@ -29,6 +29,7 @@ author's output budget refused the write — and no other lane's counter is read
 */
 import {
   PROMPT_WRITE_OUTPUT_BUDGET_METADATA_KEY,
+  agentLogRowCreditsTaskLane,
   type AgentLogEntry,
   type Task,
   type TaskPromptWriteOutputBudgetEpisode,
@@ -140,12 +141,23 @@ export async function detectPromptWriteOutputBudgetAttempt(
     rows = await reader.call(store as TaskStore, taskId, {
       type: "tool_error",
       limit: PROMPT_WRITE_OUTPUT_BUDGET_SCAN_ROWS,
+      /*
+      FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+      A `limit: 400` window over the log is the shape the heartbeat defeats: the poll writes task-bound rows
+      into the bound card's log, so the window can fill with polls and push the planning attempt's own refused
+      rows out before the needle is ever tested. The exclusion is therefore placed HERE, inside the windowed
+      request, not after the page was cut — a filter applied to the returned page cannot recover rows the limit
+      already dropped. The count loop below composes the same lane test, so a reader that cannot honour the
+      option still cannot charge another lane's rows.
+      */
+      excludeLane: "heartbeat",
     });
   } catch {
     return { hit: false, rowCount: 0 };
   }
   let rowCount = 0;
   for (const row of rows ?? []) {
+    if (!agentLogRowCreditsTaskLane(row)) continue;
     if (!isPromptWriteOutputBudgetRow(row)) continue;
     if (Number.isFinite(sinceMs)) {
       const at = Date.parse(row.timestamp);

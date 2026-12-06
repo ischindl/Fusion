@@ -1,7 +1,64 @@
 import { ApiError, badRequest, notFound } from "../api-error.js";
 import type { ApiRoutesContext } from "./types.js";
 import { requireAsyncLayer } from "../require-async-layer.js";
-import { resolveTaskLifecycleColumns } from "@fusion/core";
+import { resolveTaskLifecycleColumns, agentLogRowCreditsTaskLane } from "@fusion/core";
+
+/**
+ * Split a windowed agent-log read into the three statements a run's log volume can make.
+ *
+ * FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+ * `heartbeat` counts rows the poll produced, `taskLane` counts rows crediting one of the card's own session
+ * lanes, and `unattributed` counts rows written before attribution existed. The buckets are exhaustive and
+ * mutually exclusive by construction: `lane === undefined` is the only unattributed shape, so a legacy
+ * transcript's numbers land in `unattributed` and every pre-existing total stays the same — the split adds a
+ * statement, it never moves a row out of `logEntries`.
+ *
+ * Exported so the classification is testable at its seam rather than only through an HTTP round trip.
+ */
+export function countAgentLogEntriesByLane(
+  entries: ReadonlyArray<Pick<import("@fusion/core").AgentLogEntry, "lane">>,
+): { heartbeat: number; taskLane: number; unattributed: number } {
+  let heartbeat = 0;
+  let taskLane = 0;
+  let unattributed = 0;
+  for (const entry of entries) {
+    if (entry.lane === undefined) {
+      unattributed += 1;
+    } else if (agentLogRowCreditsTaskLane(entry)) {
+      taskLane += 1;
+    } else {
+      heartbeat += 1;
+    }
+  }
+  return { heartbeat, taskLane, unattributed };
+}
+
+/**
+ * Rows that credit ONE OF THE CARD'S OWN session lanes — the population `counts.logEntries` is allowed to
+ * speak for.
+ *
+ * FNXC:AgentLogLaneAttribution 2026-12-05-23:55 (RUFU-215):
+ * The spec's shape was `getAgentLogsByTimeRange(..., { excludeLane: "heartbeat" })` for the count plus a
+ * second all-lanes read for the timeline. This route had already been collapsed to ONE windowed read (it ran
+ * twice before, and the two numbers disagreed about which rows existed), so re-splitting the reads would
+ * re-open that. The read stays single and all-lanes; the count is taken through
+ * {@link agentLogRowCreditsTaskLane} over that same window. A heartbeat row therefore no longer inflates a
+ * run's reported session volume, while the timeline keeps every lane because an operator diagnosing
+ * contamination has to SEE the poll rows. An unattributed row credits a lane, so for any log written before
+ * attribution existed this count equals the old `windowLogs.length` exactly — the number moves only where a
+ * heartbeat row was actually present.
+ *
+ * Exported for the same reason as {@link countAgentLogEntriesByLane}: classifiable at its seam.
+ */
+export function countTaskLaneAgentLogEntries(
+  entries: ReadonlyArray<Pick<import("@fusion/core").AgentLogEntry, "lane">>,
+): number {
+  let credited = 0;
+  for (const entry of entries) {
+    if (agentLogRowCreditsTaskLane(entry)) credited += 1;
+  }
+  return credited;
+}
 /*
 FNXC:HeartbeatOwnership 2026-11-11-00:07: a run row names the process that opened it. Two dashboard
 routes used to write "terminated" (or write a fresh "active") against a run this process cannot drive,
@@ -1689,16 +1746,31 @@ export function registerAgentRuntimeRoutes(ctx: ApiRoutesContext, deps: AgentRun
       }
 
       // Add agent logs to timeline if requested and we have a task ID
+      /*
+      FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+      One windowed read now feeds BOTH the timeline and the counts. It used to run twice — once for the
+      timeline and once for `counts.logEntries` — so the two numbers could disagree about which rows existed,
+      and neither said which lane they belonged to. The timeline keeps EVERY lane on purpose: an operator
+      opening a run timeline to diagnose contamination has to see the poll rows, so this is the one surface
+      where excluding them would destroy the evidence.
+
+      FNXC:AgentLogLaneAttribution 2026-12-05-23:55 (RUFU-215):
+      The COUNTS no longer ride that all-lanes population. `counts.logEntries` is the task-lane count, so the
+      number beside a run states what that run's own sessions wrote; `logEntriesByLane` still publishes the
+      full exhaustive composition, so the poll rows an operator needs to see stay counted — they are just no
+      longer credited to the run.
+      */
+      let windowLogs: import("@fusion/core").AgentLogEntry[] = [];
       if (includeLogs && run.startedAt) {
         const taskId = auditTaskId;
         if (taskId) {
-          const logs = await scopedStore.getAgentLogsByTimeRange(
+          windowLogs = await scopedStore.getAgentLogsByTimeRange(
             taskId,
             run.startedAt,
             run.endedAt,
           );
 
-          for (const log of logs) {
+          for (const log of windowLogs) {
             timelineEntries.push(logEntryToTimelineEntry(log));
           }
         }
@@ -1719,11 +1791,8 @@ export function registerAgentRuntimeRoutes(ctx: ApiRoutesContext, deps: AgentRun
         auditByDomain,
         counts: {
           auditEvents: normalizedAuditEvents.length,
-          logEntries: includeLogs && auditTaskId ? (await scopedStore.getAgentLogsByTimeRange(
-            auditTaskId,
-            run.startedAt,
-            run.endedAt,
-          )).length : 0,
+          logEntries: countTaskLaneAgentLogEntries(windowLogs),
+          logEntriesByLane: countAgentLogEntriesByLane(windowLogs),
         },
         timeline: timelineEntries,
       };

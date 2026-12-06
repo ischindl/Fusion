@@ -54,6 +54,7 @@ import type { PrInfo } from "@fusion/core";
 import { TaskExecutor, type TaskExecutorOptions } from "../executor.js";
 import { buildPrNodeDeps } from "../merge/pr-nodes.js";
 import { isExperimentalFeatureEnabled } from "@fusion/core";
+import { createAgentLogLaneActivityReader } from "../agents/agent-log-lane-activity-reader.js";
 import { createCliAgentRuntime, type BootstrappedCliAgentRuntime } from "../cli-agent/runtime.js";
 import { detectGitRepository, type GitRepoDetection } from "../worktree/worktree-pool.js";
 import type { PlanningHandoffOutcome } from "../triage.js";
@@ -2973,17 +2974,16 @@ export class InProcessRuntime
         releaseAbandonedPlanningClaim: (taskId, deps) =>
           this.triageProcessor?.releaseAbandonedPlanningClaim(taskId, deps)
             ?? Promise.resolve({ verdict: "retained-live", reason: "abort-unproven" } as const),
-        getPlanningSessionLastActivityAt: async (taskId: string) => {
-          const rows = await this.taskStore.getAgentLogs(taskId, { limit: 200 }).catch(() => null);
-          if (!rows || rows.length === 0) return undefined;
-          for (let index = rows.length - 1; index >= 0; index -= 1) {
-            const row = rows[index]!;
-            if (row.agent !== "triage") continue;
-            const at = Date.parse(row.timestamp);
-            return Number.isFinite(at) ? at : undefined;
-          }
-          return undefined;
-        },
+        /*
+        FNXC:AgentLogLaneAttribution 2026-12-05-23:55 (RUFU-215):
+        The silence gate is now BUILT from the production reader rather than inlined at this wiring site, so
+        the consumer test injects the real scan over its fake store instead of a hand-rolled role match — the
+        `row.agent !== "triage"` shape this card removes. The reader carries both fixes (`excludeLane:
+        "heartbeat"` at the read, the shared lane predicate in place of the role match) and keeps the verdict
+        contract this wiring site depends on: `undefined` = UNPROVABLE, which the sweep refuses rather than
+        reclaims.
+        */
+        getPlanningSessionLastActivityAt: createAgentLogLaneActivityReader(this.taskStore, "triage"),
         enqueueMerge: this.mergeEnqueuer ? (taskId: string) => this.mergeEnqueuer?.(taskId) ?? false : undefined,
         requeueForAutoMerge: this.mergeEnqueuer ? (taskId: string) => this.mergeEnqueuer?.(taskId) ?? false : undefined,
         isTaskActive: (taskId: string) => this.executor.isTaskActive(taskId),

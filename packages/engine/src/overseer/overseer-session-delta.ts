@@ -6,12 +6,24 @@
  * review its own advice. Pure, never throws.
  */
 
-/** Minimal agent-log entry shape the delta renderer needs. */
+import type { AgentLogLane } from "@fusion/core";
+
+/**
+ * Minimal agent-log entry shape the delta renderer needs.
+ *
+ * FNXC:AgentLogLaneAttribution 2026-12-05-23:55 (RUFU-215):
+ * `lane` is carried here because this module defines the row shape BOTH advisor ingest seams hand to
+ * {@link OverseerAdvisorRuntime}, and the runtime cannot refuse a heartbeat row it cannot see. Without the
+ * field, an ingest seam that forwards a persisted row would erase the attribution between the store and the
+ * cursor, and the advisor prompt would again be assembled from rows it cannot classify. `lane` is optional:
+ * a row written before attribution existed (or a test fixture) keeps today's exact behavior.
+ */
 export interface OverseerLogEntry {
   type?: string;
   text?: string;
   detail?: string;
   agent?: string;
+  lane?: AgentLogLane;
   timestamp?: string | number;
 }
 
@@ -83,7 +95,15 @@ export function formatOverseerSessionDelta(entries: ReadonlyArray<OverseerLogEnt
       if (entry.agent === "overseer" || entry.agent === "advisor") continue;
 
       const agent = typeof entry.agent === "string" && entry.agent ? entry.agent : "agent";
-      lines.push(`#### ${agent} · ${type}\n\n${combined.trim()}`);
+      /*
+      FNXC:AgentLogLaneAttribution 2026-12-05-23:55 (RUFU-215):
+      The lane is APPENDED beside the role, never substituted for it: `agent` is the logger constructor's
+      role and stays the label it has always been, while `lane` says which session actually wrote the row.
+      A heartbeat row reaching the advisor is labelled `heartbeat` here rather than presented as the card's
+      own session output under a task-lane role name. An unattributed row renders byte-identically to today.
+      */
+      const laneSuffix = typeof entry.lane === "string" && entry.lane ? ` · ${entry.lane}` : "";
+      lines.push(`#### ${agent} · ${type}${laneSuffix}\n\n${combined.trim()}`);
     }
 
     if (lines.length === 0) return null;

@@ -802,6 +802,37 @@ describe("GET /tasks/:id", () => {
     expect(store.getAgentLogs).toHaveBeenCalledTimes(1);
     expect(store.getAgentLogs).toHaveBeenCalledWith("FN-DOES-NOT-EXIST", undefined);
   });
+
+  /*
+  FNXC:AgentLogLaneAttribution 2026-12-06-01:55 (RUFU-215): RUFU-215 Step 5, the API half of read usability.
+  Two claims: the lane exclusion reaches the store as a store-level filter (so paging and the totals describe
+  the FILTERED population rather than a filtered page over an unfiltered total), and a lane name that is not a
+  lane is refused rather than quietly dropped — a filter parameter that answers 200 while returning the rows it
+  was asked to remove is indistinguishable from a filter that never ran.
+  */
+  it("passes exclude_lane to the store so the page and its totals describe one population", async () => {
+    (store.getAgentLogs as ReturnType<typeof vi.fn>).mockClear();
+    (store.getAgentLogs as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (store.getAgentLogCount as ReturnType<typeof vi.fn> | undefined)?.mockClear?.();
+
+    const res = await GET(buildApp(), "/api/tasks/FN-001/logs?exclude_lane=heartbeat&limit=5");
+
+    expect(res.status).toBe(200);
+    expect(store.getAgentLogs).toHaveBeenCalledWith("FN-001", {
+      limit: 5,
+      excludeLane: "heartbeat",
+    });
+  });
+
+  it("refuses an unknown exclude_lane with 400 and never answers 200 with the rows it was told to remove", async () => {
+    (store.getAgentLogs as ReturnType<typeof vi.fn>).mockClear();
+
+    const res = await GET(buildApp(), "/api/tasks/FN-001/logs?exclude_lane=heatbeat");
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toContain("exclude_lane");
+    expect(store.getAgentLogs).not.toHaveBeenCalled();
+  });
 });
 
 describe("POST /tasks", () => {
@@ -2296,7 +2327,14 @@ describe("POST /tasks/:id/review/address", () => {
       verdict: "RETHINK",
       reviewType: "plan",
     })]);
-    expect(store.getAgentLogs).toHaveBeenCalledWith("FN-010");
+    /*
+    FNXC:AgentLogLaneAttribution 2026-12-06-02:05 (RUFU-215): the direct-review read now asks for the card's own
+    session activity, so the call carries the lane exclusion. Asserting the exact call is the point of this line
+    (the review text must not be assembled from poll rows), so the update states the new truth rather than
+    loosening the matcher: a reviewer-item title/body derived from a heartbeat row would be another card's noise
+    presented as this card's review.
+    */
+    expect(store.getAgentLogs).toHaveBeenCalledWith("FN-010", { excludeLane: "heartbeat" });
   });
 
   it("resumes reviewer-agent in-review tasks using canonical log-derived review ids when reviewState is absent", async () => {

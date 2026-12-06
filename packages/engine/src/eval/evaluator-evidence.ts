@@ -114,7 +114,7 @@ FN-253 makes tool detail default-persisted, and this evidence feeds an evaluator
 500-character excerpt clamp applies after text-plus-detail construction, so text-first ordering keeps
 the identifying tool name when a large detail is truncated and the fixed 25-row cap stays comparable.
 */
-function collectAgentLogEvidence(taskId: string, runId: string, entries: AgentLogEntry[]): TaskEvaluationEvidenceBundle["agentLogs"] {
+export function collectAgentLogEvidence(taskId: string, runId: string, entries: AgentLogEntry[]): TaskEvaluationEvidenceBundle["agentLogs"] {
   return entries
     .map((entry, index) => {
       const text = `${entry.text}${entry.detail ? ` — ${entry.detail}` : ""}`;
@@ -122,12 +122,21 @@ function collectAgentLogEvidence(taskId: string, runId: string, entries: AgentLo
       return {
         id: `agent-log-${index + 1}`,
         source: "agentLogs" as const,
-        label: entry.type,
+        /*
+        FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+        The row KEEPS its lane rather than being filtered out: an evaluator scoring a card must be able to see
+        that a burst of rows came from an idle poll, and deleting the row would hide the very contamination
+        being diagnosed. What changes is that the row now says who wrote it — `lane` beside `agentId`, plus a
+        lane suffix on `label`, which is the field the evaluator prompt reads first. An unattributed row keeps
+        its bare `type` label, so a pre-attribution evaluation's evidence text is unchanged.
+        */
+        label: entry.lane !== undefined ? `${entry.type} [lane:${entry.lane}]` : entry.type,
         taskId,
         runId,
         timestamp: entry.timestamp,
         logType: entry.type,
         agentId: entry.agent,
+        lane: entry.lane,
         excerpt,
         truncated,
       };

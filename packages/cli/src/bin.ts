@@ -19,6 +19,11 @@ import { performance } from "node:perf_hooks";
 import { Readable } from "node:stream";
 import { readOwnCliVersion } from "./cli-version.js";
 /*
+FNXC:AgentLogLaneAttribution 2026-12-06-01:55 (RUFU-215): the lane vocabulary is imported, never restated, so
+`fn task logs --exclude-lane` cannot accept a lane the store would not.
+*/
+import { AGENT_LOG_LANES, type AgentLogLane } from "@fusion/core";
+/*
 FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
 Static on purpose, beside the other leaf imports: `task-text-intake.ts` has no imports of its own, so it
 cannot read package.json or pull pi in ahead of `configurePiPackage()`. It is pure argv in, verdict out.
@@ -383,7 +388,7 @@ Usage:
   fn task untitled [--fix] [--json] [--all]
                                       Count and list cards whose title column is blank; --fix names each one from its own body (exit 1 while any remain; --all includes deleted and archived cards)
   fn task show <id>                   Show task details, steps, log
-  fn task logs <id> [--follow] [--limit <n>] [--type <type>]
+  fn task logs <id> [--follow] [--limit <n>] [--type <type>] [--exclude-lane <lane>]
                                       Show task agent execution logs
   fn task move <id> <col>             Move a task to a column
   fn task rename <id> <title>         Rename a card's title (one line; markdown headings and multi-line text are refused)
@@ -1962,7 +1967,7 @@ export async function main() {
           }
           case "logs": {
             const id = args[2];
-            if (!id) { console.error("Usage: fn task logs <id> [--follow] [--limit <n>] [--type <type>]"); process.exit(1); }
+            if (!id) { console.error("Usage: fn task logs <id> [--follow] [--limit <n>] [--type <type>] [--exclude-lane <lane>]"); process.exit(1); }
             
             // Parse flags
             const follow = args.includes("--follow");
@@ -1981,8 +1986,36 @@ export async function main() {
             if (typeIdx !== -1 && typeIdx + 1 < args.length) {
               type = args[typeIdx + 1];
             }
+
+            /*
+            FNXC:AgentLogLaneAttribution 2026-12-06-01:55 (RUFU-215): `--exclude-lane <lane>` is the operator
+            counterpart of `exclude_lane` on `fn_task_logs_read`. A bad lane name is a REFUSAL, not a silent
+            ignore: this flag exists only to subtract, so an accepted typo would print the very rows the
+            operator asked to have removed while looking like it had filtered them. The vocabulary comes from
+            core, so the CLI can never accept a lane the store would refuse.
             
-            await runTaskLogs(id, { follow, limit, type: type as "text" | "thinking" | "tool" | "tool_result" | "tool_error" | undefined }, projectName);
+            To keep this lane flag honest it is read as exact-lane equality, never as the crediting predicate:
+            an UNATTRIBUTED row stays in the output under any exclusion, so no lane filter can empty a card whose
+            logs were written before attribution existed.
+            */
+            let excludeLane: AgentLogLane | undefined;
+            const excludeLaneIdx = args.indexOf("--exclude-lane");
+            if (excludeLaneIdx !== -1) {
+              const rawLane = args[excludeLaneIdx + 1];
+              if (!rawLane || rawLane.startsWith("--")) {
+                console.error(`--exclude-lane needs a lane value. Valid lanes: ${AGENT_LOG_LANES.join(", ")}`);
+                process.exit(1);
+                break;
+              }
+              if (!(AGENT_LOG_LANES as readonly string[]).includes(rawLane)) {
+                console.error(`Unknown lane "${rawLane}". Valid lanes: ${AGENT_LOG_LANES.join(", ")}`);
+                process.exit(1);
+                break;
+              }
+              excludeLane = rawLane as AgentLogLane;
+            }
+            
+            await runTaskLogs(id, { follow, limit, type: type as "text" | "thinking" | "tool" | "tool_result" | "tool_error" | undefined, excludeLane }, projectName);
             break;
           }
           case "merge": {

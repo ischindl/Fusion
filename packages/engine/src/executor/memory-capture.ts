@@ -23,7 +23,12 @@ import type {
   Task,
   TaskStore,
 } from "@fusion/core";
-import { captureMemory, resolveStashMemorySettings, STASH_SESSION_END_EVENT_TYPE } from "@fusion/core";
+import {
+  agentLogRowCreditsTaskLane,
+  captureMemory,
+  resolveStashMemorySettings,
+  STASH_SESSION_END_EVENT_TYPE,
+} from "@fusion/core";
 import { executorLog } from "../logger.js";
 import {
   memoryCaptureCursorPatch,
@@ -126,12 +131,29 @@ function walkTaskTranscriptEvents(
   let i = 0;
   while (i < entries.length) {
     const entry = entries[i];
+    /*
+     * FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+     * A heartbeat row is consumed exactly the way a `thinking` row already is: never uploaded, still counted.
+     * That is the ONLY legal placement of this exclusion, because `coveredEnd` is an index into this full
+     * array, so consuming-without-emitting leaves the cursor's meaning byte-identical — no re-upload (the
+     * position still names the same index), no shrink, and no advance past an unconfirmed anchor. Filtering
+     * the ARRAY before the walk would renumber every index the durable cursor is written in, which is
+     * RUFU-978's duplicate-upload bug rebuilt from the other side, and is why the exclusion is in the walk
+     * source and not in the request that fetched these rows.
+     *
+     * The same predicate also bounds the text-run glue below: without it a heartbeat's `text` deltas would be
+     * absorbed into an executor run and uploaded as that lane's assistant message.
+     */
+    if (!agentLogRowCreditsTaskLane(entry)) {
+      i += 1;
+      continue;
+    }
     if (entry.type === "text") {
       // Glue the run of consecutive text deltas into a single assistant message;
       // the event inherits the run's first entry timestamp.
       let j = i;
       let joined = "";
-      while (j < entries.length && entries[j].type === "text") {
+      while (j < entries.length && entries[j].type === "text" && agentLogRowCreditsTaskLane(entries[j])) {
         joined += entries[j].text ?? "";
         j += 1;
       }
@@ -187,8 +209,12 @@ function walkTaskTranscriptEvents(
       });
       i += 1;
     } else {
-      // `thinking` (and any unrecognized type): never uploaded, but still CONSUMED — the
-      // next emitted event's coveredEnd counts it, so a cursor may advance past it.
+      /*
+       * `thinking` (and any unrecognized type): never uploaded, but still CONSUMED — the
+       * next emitted event's coveredEnd counts it, so a cursor may advance past it.
+       * A heartbeat row reaching here is impossible (the walk-source guard above consumes it first);
+       * the branch keeps its original meaning and nothing else about the walk changes.
+       */
       i += 1;
     }
   }

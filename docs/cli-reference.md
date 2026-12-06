@@ -926,9 +926,12 @@ fn task stale-verdict-census [--json]
 fn task untitled [--fix] [--json] [--all]
 fn task show FN-001
 fn task logs FN-001 --follow --limit 50 --type tool
+fn task logs FN-001 --exclude-lane heartbeat
 ```
 
-`fn task logs` exposes full agent-log content for each entry type. Tool argument rows, successful `tool_result` rows, and `tool_error` rows preserve complete bounded detail, including stderr and stack details. Short single-line values stay inline beside the tool name; longer or multiline values render as an indented block under the same CLI log entry.
+`fn task logs` exposes full agent-log content for each entry type. Tool argument rows, successful `tool_result` rows, and `tool_error` rows preserve complete bounded detail, including stderr and stack details. Short single-line values stay inline beside the tool name; longer or multiline values render as an indented block under the same CLI log entry. Each row also carries a dim lane label after the agent name when the stored row records one (`[EXECUTOR]`, `[HEARTBEAT]`, …), so an idle heartbeat poll appended into the card's log is distinguishable from the lane's own work; rows written before lane attribution existed carry no label and render as they did before.
+
+`--exclude-lane <lane>` removes one session lane's rows from the read, and `--follow` applies the same rule to the rows it tails after attaching, so a poll that starts printing later cannot slip back in under the exclusion. Valid lanes are `executor`, `triage`, `reviewer`, `merger`, `heartbeat`, and `validation`; a missing value or an unknown lane is refused with the valid list and exit 1 rather than being read as "no filter". Matching is exact-lane equality, so a row with no `lane` - every row written before attribution existed - stays in the output under **any** exclusion: `--exclude-lane heartbeat` cannot empty a legacy card. See [storage](storage.md) for what `lane` means on a stored row.
 
 `fn task show <id>` includes routing and provenance context when available:
 - task node override

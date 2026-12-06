@@ -32,6 +32,10 @@ vi.mock("@fusion/core", async (importOriginal) => ({
 
 import { SelfHealingManager, type SelfHealingOptions } from "../self-healing.js";
 import { TriageProcessor } from "../triage.js";
+import {
+  createAgentLogLaneActivityReader,
+  type AgentLogLaneActivityStore,
+} from "../agents/agent-log-lane-activity-reader.js";
 
 const HOUR = 60 * 60_000;
 
@@ -76,6 +80,16 @@ interface HarnessOptions {
   claimAgeMs?: number;
   /** How long the planner-lane agent log has been silent. */
   sessionSilenceMs?: number;
+  /**
+   * The card's agent-log rows, oldest first, in place of the default single planner row.
+   *
+   * FNXC:AgentLogLaneAttribution 2026-12-05-23:55 (RUFU-215): table-driven rows exist so the LANE of a row is
+   * what a case varies. The default row states `agent: "triage", lane: "triage"` because that is what a real
+   * planner session writes (`triage.ts` builds its `AgentLogger` with `agent: "triage"`, and the lane falls
+   * out of the role), so a case that adds a heartbeat row is adding the row a bound durable agent really
+   * appends — not an invented shape.
+   */
+  logRows?: AgentLogEntry[];
   /** Replace the last-activity reader entirely (null = the seam is unwired). */
   lastActivityReader?: (() => Promise<number | undefined>) | null;
   releaseImpl?: (taskId: string) => Promise<unknown>;
@@ -100,7 +114,7 @@ function harness(opts: HarnessOptions = {}) {
   const {
     claimAgeMs = 70 * MINUTE_SILENCE, sessionSilenceMs = 65 * MINUTE_SILENCE,
     lastActivityReader, releaseImpl, noClaim = false, noRelease = false,
-    taskOverrides = {}, items = [], settings = {},
+    taskOverrides = {}, items = [], settings = {}, logRows,
     ir = HOLD_IR, isTaskActive, siblingColumns = [],
   } = opts;
   const task = {
@@ -126,6 +140,14 @@ function harness(opts: HarnessOptions = {}) {
     : new Map(allIds.map((id) => [id, Date.now() - claimAgeMs]));
   const planningIds = noClaim ? new Set<string>() : new Set(allIds);
 
+  /** The rows a card's log holds by default: one aged planner row, attributed the way production attributes it. */
+  const defaultLogRows = [
+    {
+      taskId: task.id, agent: "triage", lane: "triage", timestamp: iso(sessionSilenceMs),
+      type: "tool_result", toolName: "task_document_read",
+    },
+  ] as unknown as AgentLogEntry[];
+
   const store = {
     getSettings: vi.fn(async () => ({ globalPause: false, enginePaused: false, autoMerge: true, ...settings } as Settings)),
     listTasks: vi.fn(async () => rows),
@@ -137,9 +159,21 @@ function harness(opts: HarnessOptions = {}) {
     listWorkflowWorkItemsForTask: vi.fn(async () => items),
     logEntry: vi.fn(async () => undefined),
     getTaskWorkflowSelection: vi.fn(async () => null),
-    getAgentLogs: vi.fn(async (id: string) => [
-      { taskId: id, agentId: "planner", timestamp: iso(sessionSilenceMs), type: "tool_result", toolName: "task_document_read" },
-    ] as AgentLogEntry[]),
+    /*
+    FNXC:AgentLogLaneAttribution 2026-12-05-23:55 (RUFU-215): the fake honours the two options the production
+    lane reader actually passes — `excludeLane` drops rows BEFORE the `limit` window, in that order, because
+    that ordering is the whole reason the exclusion is passed to the read instead of applied afterwards. A
+    fake that ignored `excludeLane` would let a case pass whose production read had already lost the
+    planner's row to a poll-saturated window.
+    */
+    getAgentLogs: vi.fn(async (id: string, options?: { limit?: number; excludeLane?: string }) => {
+      let entries = logRows ?? defaultLogRows;
+      if (options?.excludeLane != null) {
+        entries = entries.filter((entry) => (entry as { lane?: string }).lane !== options.excludeLane);
+      }
+      if (options?.limit != null) entries = entries.slice(-options.limit);
+      return entries.map((entry) => ({ ...entry, taskId: id }));
+    }),
     recordRunAuditEvent: vi.fn(async (row: Record<string, unknown>) => { auditRows.push(row); }),
     withPlanningLifecycleLock: vi.fn(async (_id: string, callback: () => Promise<unknown>) => callback()),
     // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
@@ -162,11 +196,17 @@ function harness(opts: HarnessOptions = {}) {
     });
   }
   if (lastActivityReader !== null) {
+    /*
+    FNXC:AgentLogLaneAttribution 2026-12-05-23:55 (RUFU-215):
+    The default reader is the PRODUCTION one, built over the fake store. It used to be a hand-rolled
+    `rows[rows.length - 1]` parse in this file, which meant the one test that claims to cover the
+    abandoned-planning silence clock was covering its own reimplementation: the lane rule it is supposed to
+    pin could change in production and this suite would stay green. `createAgentLogLaneActivityReader` is the
+    same factory `runtimes/in-process-runtime.ts` wires, so the consumer leg is now measured through the code
+    that ships.
+    */
     options.getPlanningSessionLastActivityAt = lastActivityReader
-      ?? (async (id: string) => {
-        const rows = (await store.getAgentLogs(id, { tail: 5_000 })) as AgentLogEntry[];
-        return rows.length ? Date.parse(rows[rows.length - 1].timestamp as string) : undefined;
-      });
+      ?? createAgentLogLaneActivityReader(store as unknown as AgentLogLaneActivityStore, "triage");
   }
 
   return {
@@ -446,6 +486,76 @@ describe("reconcileAbandonedPlanningSessions — declines, pauses, and cadence",
 
     expect(store.updateTask).not.toHaveBeenCalled();
     expect((reclaimRows(auditRows)[0]!.metadata as Record<string, unknown>).reason).toBe("premise-held");
+  });
+
+  /*
+  FNXC:AgentLogLaneAttribution 2026-12-05-23:55 (RUFU-215): the consumer leg of RUFU-215's symptom check.
+  These three cases run the PRODUCTION reader over the fake store, so what is being measured is the clock the
+  engine actually wires — not a copy of its rule. Together they are the three row shapes the lane attribute
+  distinguishes, and each one fails against the pre-RUFU-215 role match:
+
+  - a heartbeat row NEWER than the planner's own row used to read as "the planner is still streaming", so an
+    abandoned turn was never pinned and the card sat in `status:"planning"` while its poll ticked;
+  - a log whose only rows are heartbeat writes used to answer "silent for 65 minutes" from rows the planner
+    never wrote — the mirror-image error, reclaiming on evidence another session produced;
+  - a legacy unattributed planner row must keep answering exactly as before, because nothing backfills it.
+  */
+  it("measures silence from the planner's own row when a newer heartbeat row fills the log", async () => {
+    const { manager, store, auditRows } = harness({
+      logRows: [
+        {
+          taskId: "RUFU-470", agent: "triage", lane: "triage", timestamp: iso(65 * MINUTE_SILENCE),
+          type: "tool_result", toolName: "task_document_read",
+        },
+        // The bound durable agent's poll, written 64 minutes AFTER the planner went quiet.
+        {
+          taskId: "RUFU-470", agent: "triage", lane: "heartbeat", timestamp: iso(MINUTE_SILENCE),
+          type: "text", text: "heartbeat: no action",
+        },
+      ] as unknown as AgentLogEntry[],
+    });
+
+    await expect(manager.reconcileAbandonedPlanningSessions()).resolves.toBe(1);
+
+    // The reclaim happened, and the silence it reports names the PLANNER's row, not the poll's.
+    const metadata = reclaimRows(auditRows)[0]!.metadata as Record<string, unknown>;
+    expect(metadata.outcome).toBe("reclaimed");
+    expect(metadata.sessionSilenceMs).toBeGreaterThanOrEqual(64 * MINUTE_SILENCE);
+    expect(metadata.sessionSilenceMs).toBeLessThan(2 * HOUR);
+    expect(store.updateTask.mock.calls[0]![1]).toEqual({ status: "needs-replan" });
+  });
+
+  it("refuses when the log holds ONLY heartbeat writes — an unattributable window is UNPROVABLE, not silence", async () => {
+    const { manager, store, auditRows } = harness({
+      logRows: [
+        {
+          taskId: "RUFU-470", agent: "triage", lane: "heartbeat", timestamp: iso(65 * MINUTE_SILENCE),
+          type: "text", text: "heartbeat: no action",
+        },
+      ] as unknown as AgentLogEntry[],
+    });
+
+    await expect(manager.reconcileAbandonedPlanningSessions()).resolves.toBe(0);
+
+    expect(store.updateTask).not.toHaveBeenCalled();
+    expect((reclaimRows(auditRows)[0]!.metadata as Record<string, unknown>).reason).toBe("premise-held");
+  });
+
+  it("still measures a legacy unattributed planner row, because nothing backfills the rows already on disk", async () => {
+    const { manager, auditRows } = harness({
+      logRows: [
+        {
+          taskId: "RUFU-470", agent: "triage", timestamp: iso(65 * MINUTE_SILENCE),
+          type: "tool_result", toolName: "task_document_read",
+        },
+      ] as unknown as AgentLogEntry[],
+    });
+
+    await expect(manager.reconcileAbandonedPlanningSessions()).resolves.toBe(1);
+
+    const metadata = reclaimRows(auditRows)[0]!.metadata as Record<string, unknown>;
+    expect(metadata.outcome).toBe("reclaimed");
+    expect(metadata.sessionSilenceMs).toBeGreaterThanOrEqual(64 * MINUTE_SILENCE);
   });
 
   it("skips entirely under global or engine pause", async () => {

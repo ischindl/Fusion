@@ -205,7 +205,17 @@ export interface AgentLogEvidence extends TaskEvidenceEntryBase {
   taskId: string;
   runId: string;
   logType?: string;
+  /** The logger constructor's role — NOT attribution. Read `lane` for who actually wrote the row. */
   agentId?: string;
+  /*
+   * FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+   * The evidence bundle feeds an evaluator model a 25-row tail of the card's log. Rows are kept across every
+   * lane on purpose — an evaluator diagnosing heartbeat contamination has to see the poll rows — but each row
+   * must say which session produced it, or `agentId` (the logger's role, not the writer) reads as attribution
+   * and an evaluator scores a card on lines its own sessions never wrote. `undefined` is an unattributed
+   * pre-attribution row, not a heartbeat row.
+   */
+  lane?: string;
 }
 
 export interface RunAuditEvidence extends TaskEvidenceEntryBase {

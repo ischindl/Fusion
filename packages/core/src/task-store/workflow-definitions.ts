@@ -68,6 +68,7 @@ export async function getAgentLogsByTimeRangeImpl(store: TaskStore,
     taskId: string,
     startIso: string,
     endIso: string | null,
+    options?: { excludeLane?: AgentLogEntry["lane"] },
   ): Promise<AgentLogEntry[]> {
     // Ensure buffered entries are visible before reading.
     store.flushAgentLogBuffer();
@@ -75,7 +76,14 @@ export async function getAgentLogsByTimeRangeImpl(store: TaskStore,
       return [];
     }
     const end = endIso ?? new Date().toISOString();
-    return readAgentLogEntriesByTimeRange(store.taskDir(taskId), startIso, end).map(
+    /*
+     * FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+     * The window and the lane exclusion are independent axes applied in one pass. A run transcript render
+     * passes nothing (an operator diagnosing heartbeat contamination must still SEE the rows); a run's
+     * reported log volume passes `excludeLane: "heartbeat"` so "how many rows did this run produce" names the
+     * run's own lane rather than every poll that happened to tick inside the window.
+     */
+    return readAgentLogEntriesByTimeRange(store.taskDir(taskId), startIso, end, { excludeLane: options?.excludeLane }).map(
       ({ lineNo: _lineNo, sourceRef: _sourceRef, ...entry }) => entry,
     );
 }

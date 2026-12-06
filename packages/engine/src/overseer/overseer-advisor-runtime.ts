@@ -11,6 +11,7 @@
  */
 
 import { createLogger, type Logger } from "../logger.js";
+import { agentLogRowCreditsTaskLane } from "@fusion/core";
 import { formatOverseerSessionDelta, type OverseerLogEntry } from "./overseer-session-delta.js";
 
 const runtimeLog = createLogger("overseer-advisor-runtime");
@@ -49,10 +50,39 @@ function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/*
+FNXC:AgentLogLaneAttribution 2026-12-05-23:55 (RUFU-215):
+ONE rule, applied at every entry point of this runtime, because the runtime is the seam that OWNS the feed
+cursor and it is fed from two independent producers: the poll-backed `feedSessionAdvisorFromAgentLogs` and
+the live `notifySessionAdvisorLogDelta` reached from the executor's `AgentLogger.onEntriesFlushed`. Filtering
+above the runtime (at a producer or at the service fan-out) leaves `#latestEntries` holding rows the cursor
+claims to have consumed, so the next `#renderDelta` either clamps and silently re-primes or skips real rows.
+
+The rule: a row whose persisted `lane` is `heartbeat` credits no session of this card, so it neither enters
+`#latestEntries` nor `#pending`, nor advances `#lastCount`, nor renders into the delta the planner-oversight
+prompt is built from. An UNATTRIBUTED row (every row written before attribution existed) is kept exactly as
+today — {@link agentLogRowCreditsTaskLane} clause 3 — so no legacy transcript loses advisor coverage.
+
+The observable consequence this closes: an idle heartbeat ticking between two polls used to (a) replace the
+card's session output with the poll's own meta-reasoning, labelled by `entry.agent` as if it were the lane's
+work, and (b) consume both cursors past the card's real rows so those rows were never rendered at all — and
+this advisor's output is the input to FN-7512/FN-7513 steering, retry, and confirmation decisions.
+*/
+function laneEligibleEntries(entries: ReadonlyArray<OverseerLogEntry>): OverseerLogEntry[] {
+  const eligible: OverseerLogEntry[] = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    if (!agentLogRowCreditsTaskLane(entry)) continue;
+    eligible.push(entry);
+  }
+  return eligible;
+}
+
 /**
  * FNXC:PlannerOversight 2026-07-13-22:50:
- * Per-task session advisor drain loop. Cursor tracks how many log entries
- * have been rendered; seedTo jumps the cursor when advising enables mid-task.
+ * Per-task session advisor drain loop. Cursor tracks how many LANE-ELIGIBLE log entries have been
+ * rendered (see {@link laneEligibleEntries}: a heartbeat row is never counted); seedTo jumps the cursor when
+ * advising enables mid-task.
  */
 export class OverseerAdvisorRuntime {
   #agent: OverseerAdvisorAgent;
@@ -90,11 +120,15 @@ export class OverseerAdvisorRuntime {
   /**
    * Notify that the executor log grew. Pass the full entry list (or a
    * snapshot); only entries after the internal cursor are rendered.
+   *
+   * FNXC:AgentLogLaneAttribution 2026-12-05-23:55 (RUFU-215): the snapshot is normalized to lane-eligible
+   * rows BEFORE it is stored, so `#latestEntries` and `#lastCount` measure ONE population — the parity
+   * `seedTo()` relies on. A snapshot of heartbeat rows renders nothing and moves nothing.
    */
   onLogSnapshot(entries: ReadonlyArray<OverseerLogEntry>): void {
     if (this.disposed) return;
     try {
-      this.#latestEntries = [...entries];
+      this.#latestEntries = laneEligibleEntries(entries);
       const render = this.#renderDelta(this.#latestEntries);
       if (render) {
         this.#pending.push({ text: render, turns: 1 });
@@ -110,13 +144,22 @@ export class OverseerAdvisorRuntime {
    * Append-only convenience: notify with only the new entries since last call
    * when the host cannot provide a full list. Advances the cursor by the
    * number of entries provided.
+   *
+   * FNXC:AgentLogLaneAttribution 2026-12-05-23:55 (RUFU-215):
+   * The existing stamp below — "Advance cursor even when render is null (all filtered) so we don't
+   * reprocess" — is correct but was measured over EVERY row handed in, which is how a heartbeat burst
+   * consumed the cursor past the card's own work. Refusal now happens BEFORE that stamp: a batch with
+   * nothing lane-eligible in it returns here, so `#lastCount`, `#latestEntries`, `#pending`, and `backlog`
+   * all stay where they were and the next task-work row still renders exactly once.
    */
   onLogDelta(newEntries: ReadonlyArray<OverseerLogEntry>): void {
     if (this.disposed) return;
     try {
       if (!newEntries || newEntries.length === 0) return;
-      this.#latestEntries = this.#latestEntries.concat(newEntries);
-      const render = formatOverseerSessionDelta(newEntries);
+      const eligible = laneEligibleEntries(newEntries);
+      if (eligible.length === 0) return;
+      this.#latestEntries = this.#latestEntries.concat(eligible);
+      const render = formatOverseerSessionDelta(eligible);
       // Advance cursor even when render is null (all filtered) so we don't reprocess.
       this.#lastCount = this.#latestEntries.length;
       if (render) {
@@ -132,6 +175,10 @@ export class OverseerAdvisorRuntime {
   /**
    * Seed the cursor to the current transcript length when advising is enabled
    * mid-session — avoid replaying the entire history on the first update.
+   *
+   * FNXC:AgentLogLaneAttribution 2026-12-05-23:55 (RUFU-215): callers seed from a lane-excluded log count
+   * (`getAgentLogCount(taskId, { excludeLane: "heartbeat" })`), which is now the SAME population `#lastCount`
+   * measures, so a mid-task enable neither replays history nor skips live rows.
    */
   seedTo(count: number): void {
     this.#lastCount = Math.max(0, count);
@@ -178,12 +225,14 @@ export class OverseerAdvisorRuntime {
   }
 
   #renderDelta(all: ReadonlyArray<OverseerLogEntry>): string | null {
-    if (all.length < this.#lastCount) {
-      this.#lastCount = all.length;
+    // Normalized here too so the clamp and the slice below compare one population to `#lastCount`.
+    const eligible = laneEligibleEntries(all);
+    if (eligible.length < this.#lastCount) {
+      this.#lastCount = eligible.length;
       return null;
     }
-    const delta = all.slice(this.#lastCount);
-    this.#lastCount = all.length;
+    const delta = eligible.slice(this.#lastCount);
+    this.#lastCount = eligible.length;
     if (delta.length === 0) return null;
     return formatOverseerSessionDelta(delta);
   }

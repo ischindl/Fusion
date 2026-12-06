@@ -18,7 +18,7 @@ import type { ToastType } from "../hooks/useToast";
 import { getErrorMessage } from "@fusion/core";
 // FNXC:WorkflowLifecycleColumns 2026-07-30-11:50: these are AGENT ROLE comparisons, not
 // column guards — the planner LANE keeps the name `triage`; U11 removed only the COLUMN.
-import { PLANNER_AGENT_ROLE } from "@fusion/core";
+import { PLANNER_AGENT_ROLE, agentLogRowCreditsForLane } from "@fusion/core";
 import { linkifyFilePaths } from "../utils/filePathLinkify";
 import { formatRelativeTimeAgo } from "../utils/relativeTimeAgo";
 import { ProviderIcon } from "./ProviderIcon";
@@ -144,10 +144,24 @@ function getExplicitModelForRole(task: Task | TaskDetail, role: AgentLogRole): T
   return null;
 }
 
-function getRuntimeModelForRole(entries: readonly AgentLogEntry[], role: AgentLogRole): TaskChatModelInfo | null {
+/*
+FNXC:AgentLogLaneAttribution 2026-12-06-00:40 (RUFU-215):
+Exported for the Step-4 compatibility characterization (`TaskChatTab.runtime-model-lane.test.ts`): this scan is
+one of the lane consumers, and a consumer whose rule cannot be driven with a corpus is a consumer whose
+legacy-compatibility claim is unverified. Behavior is unchanged by the export.
+*/
+export function getRuntimeModelForRole(entries: readonly AgentLogEntry[], role: AgentLogRole): TaskChatModelInfo | null {
+  if (!role) return null;
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index];
-    if (entry.agent !== role) continue;
+    /*
+    FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+    A role→marker mapping in a client consumer, so the lane test composes with the role match: `entry.agent` is
+    the logger constructor's role, and a heartbeat row written under that role carrying a marker-shaped line
+    would otherwise be read back here as "the model this lane is running", newest-first — meaning the most
+    recent poll wins. Clause 3 of the predicate keeps every pre-attribution row resolving as it does today.
+    */
+    if (!agentLogRowCreditsForLane(entry, role)) continue;
     const parsed = parseModelMarker(entry);
     if (parsed) return parsed;
   }

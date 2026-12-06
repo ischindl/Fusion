@@ -85,7 +85,14 @@ export async function markLegacyAutoMergeStampsOnceImpl(store: TaskStore): Promi
     });
   }
 
-export async function appendAgentLogImpl(store: TaskStore, taskId: string, text: string, type: AgentLogEntry["type"], detail?: string, agent?: AgentLogEntry["agent"], timing?: Pick<AgentLogEntry, "durationMs" | "timeToFirstTokenMs">,): Promise<void> {
+/*
+FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+`lane` arrives as its OWN trailing parameter rather than inside `timing`: the two answer different questions
+(which session produced this row vs how long it took), and widening `timing`'s Pick would let a caller that
+only means to report a duration silently relabel the row's lane. Additive position, so every existing
+call site keeps working byte-identically.
+*/
+export async function appendAgentLogImpl(store: TaskStore, taskId: string, text: string, type: AgentLogEntry["type"], detail?: string, agent?: AgentLogEntry["agent"], timing?: Pick<AgentLogEntry, "durationMs" | "timeToFirstTokenMs">, lane?: AgentLogEntry["lane"]): Promise<void> {
     const timestamp = new Date().toISOString();
     /*
     FNXC:AgentLogDetailSpill 2026-11-06-00:46 (RUFU-340):
@@ -107,6 +114,7 @@ export async function appendAgentLogImpl(store: TaskStore, taskId: string, text:
       ...(normalizedDetail !== undefined && { detail: normalizedDetail }),
       ...(spill !== undefined && { detailSpill: spill }),
       ...(agent !== undefined && { agent }),
+      ...(lane !== undefined && { lane }),
       ...(timing?.durationMs !== undefined && { durationMs: timing.durationMs }),
       ...(timing?.timeToFirstTokenMs !== undefined && { timeToFirstTokenMs: timing.timeToFirstTokenMs }),
     };
@@ -135,6 +143,9 @@ export async function appendAgentLogImpl(store: TaskStore, taskId: string, text:
       detail: normalizedDetail ?? null,
       ...(spill !== undefined && { detailSpill: spill }),
       agent: agent ?? null,
+      // Buffered row must carry the lane the emitted frame and the disk row carry, or the flush writes
+      // an unattributed line for a row every live subscriber saw attributed (RUFU-215).
+      ...(lane !== undefined && { lane }),
       /*
       FNXC:AgentLogTiming 2026-11-06-00:46 (RUFU-340, observed not fixed):
       The push literal hardcodes `null` for both timing fields while the entry emitted one line below carries

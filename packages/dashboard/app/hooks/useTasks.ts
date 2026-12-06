@@ -7,7 +7,7 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import type { Task, Column, ColumnId, TaskCreateInput, MergeResult, GithubIssueAction, AgentLogEntry } from "@fusion/core";
 // FNXC:WorkflowLifecycleColumns 2026-07-30-11:50: these are AGENT ROLE comparisons, not
 // column guards — the planner LANE keeps the name `triage`; U11 removed only the COLUMN.
-import { PLANNER_AGENT_ROLE, normalizeColumnId } from "@fusion/core";
+import { PLANNER_AGENT_ROLE, agentLogRowCreditsTaskLane, normalizeColumnId } from "@fusion/core";
 import * as api from "../api";
 import type { TaskResetOptions } from "../api/tasks/tasks-lifecycle";
 import type { ArchiveTaskOptions } from "../api/tasks/tasks.js";
@@ -137,10 +137,30 @@ function filterActiveTasks(tasks: Task[]): Task[] {
   return tasks.filter((task) => !isSoftDeleted(task));
 }
 
-type AgentLogActivityEvent = Pick<AgentLogEntry, "taskId" | "timestamp" | "type" | "agent">;
+type AgentLogActivityEvent = Pick<AgentLogEntry, "taskId" | "timestamp" | "type" | "agent" | "lane">;
 
-function hasFreshAgentLog(task: Task, entry: AgentLogActivityEvent): boolean {
+/**
+ * FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+ * Exported as a pure predicate, in the pattern of this file's other exported helpers, so the heartbeat rule
+ * is testable at its seam: a heartbeat row that refreshes `updatedAt` and says nothing must leave both the
+ * stall badge and the live "thinking" chip exactly where they were.
+ */
+export function hasFreshAgentLog(task: Task, entry: AgentLogActivityEvent): boolean {
   if (task.id !== entry.taskId) return false;
+  /*
+  FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+  THE client half of the freshness predicate, so the lane exclusion sits here and reaches every consumer at
+  once — the stall-badge clear (`clearInReviewStallForFreshAgentLog`) and the Planning-card "thinking now"
+  signal both call it. A heartbeat row credits no lane, so it never clears a stall badge and never lights the
+  pulsing badge. Measured on this board: one board-wide `task:updated` in 12 h against 34,200 heartbeat rows,
+  so an in-flight heartbeat is the NORM, not a race; without this line a card with a live heartbeat could sit
+  with its stall badge cleared forever while its card face stayed frozen (`TaskDetailModal` refetches on
+  `task:updated`/`task:move` only).
+
+  An UNATTRIBUTED row stays fresh — {@link agentLogRowCreditsTaskLane} clause 3 — because that is every row
+  written before attribution existed, and a pre-attribution card must keep the badge behavior it has today.
+  */
+  if (!agentLogRowCreditsTaskLane(entry)) return false;
   const logTimestampMs = Date.parse(entry.timestamp);
   const taskUpdatedAtMs = Date.parse(task.updatedAt);
   return Number.isFinite(logTimestampMs)

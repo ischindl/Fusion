@@ -47,6 +47,15 @@ Why this exists: browsers have limited HTTP/1.1 per-origin connection slots (com
 4. reconnect + heartbeat liveness
 5. unload/bfcache cleanup
 
+### The `agent:log` frame is a whitelist, not a passthrough (`sse.ts`)
+
+`agent:log` on `/api/events` is rebuilt field by field: `taskId`, `timestamp`, `type`, `agent`, `lane`. A row field that is not listed there never reaches a browser, so the live frame and the persisted row can disagree about attribution purely because somebody edited one side.
+
+- `lane` is on the list (RUFU-215) because it is the only field that says *which session* wrote the row; `agent` is the logger constructor's role and cannot answer that. Without `lane` in the payload, a client guard over live frames is unreachable dead code while the Activity tab and the transcript keep disagreeing about which lane spoke.
+- `detail` is deliberately **not** on the list: it can carry tool output, and a live classification frame does not need it. Full detail arrives through the task-log read routes and the dedicated `/api/tasks/:id/logs/stream` tail, which writes the row raw.
+
+The client guard lives in `useTasks.ts`; a client-side-only test can pass with the server whitelist missing the field, so the server-side assertion is `packages/dashboard/src/__tests__/sse-agent-log-lane.test.ts`.
+
 ### URL identity and scoping
 
 Channel identity is URL-based. These are distinct channels:

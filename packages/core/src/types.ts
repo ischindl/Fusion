@@ -560,12 +560,22 @@ export interface TaskMergeProgress {
 // planner AGENT ROLE name, so role comparisons stop reading as column guards.
 export { PLANNER_AGENT_ROLE } from "./types/task/task-log.js";
 
+/*
+FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+VALUES, not just types: the two lane predicates are the single attribution rule every consumer of agent-log
+content must call. Exported as values so a dashboard module or CLI can import the same function the engine
+calls instead of hand-rolling role matching that mis-scores every unattributed legacy row.
+*/
+export { AGENT_LOG_LANES, agentLogRowCreditsForLane, agentLogRowCreditsTaskLane, agentLogLaneForAgentRole } from "./types/task/task-log.js";
+
 import type {
   StepStatus,
   WorkflowTransitionNotificationKind,
   ActivityEventType,
   AgentRole,
   AgentLogType,
+  AgentLogLane,
+  TaskAgentLogLane,
   ArchiveAgentLogMode,
   TaskStep,
   TaskStepReport,
@@ -586,6 +596,8 @@ export type {
   ActivityEventType,
   AgentRole,
   AgentLogType,
+  AgentLogLane,
+  TaskAgentLogLane,
   ArchiveAgentLogMode,
   TaskStep,
   TaskStepReport,

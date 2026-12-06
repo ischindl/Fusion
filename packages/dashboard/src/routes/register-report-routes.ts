@@ -67,7 +67,13 @@ async function gatherReportContext(store: Awaited<ReturnType<Parameters<ApiRoute
   if (!input.contextRefs?.taskId) return context;
   const task = await store.getTask(input.contextRefs.taskId).catch(() => null);
   if (!task) return context;
-  const logs = await store.getAgentLogs(task.id, { limit: 10 }).catch(() => []);
+  /*
+  FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+  `recentLogs` is the report's statement of what happened on THIS card, and a heartbeat bound to the card
+  appends into the same file. Reading the last 10 rows unfiltered therefore reports a poll's reasoning as the
+  card's recent activity, in text a human or a GitHub issue then reads as the task's own record.
+  */
+  const logs = await store.getAgentLogs(task.id, { limit: 10, excludeLane: "heartbeat" }).catch(() => []);
   context.task = { id: task.id, title: task.title, column: task.column, status: task.status, error: task.error, assignedAgentId: task.assignedAgentId };
   context.recentLogs = logs.map((entry) => entry.text ?? JSON.stringify(entry)).slice(-10);
   return context;

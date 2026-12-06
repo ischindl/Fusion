@@ -1,9 +1,10 @@
 import type { Agent, AgentLogEntry, ResolvedModelSelection, Settings, Task, TaskDetail } from "@fusion/core";
+import type { AgentLogLane } from "@fusion/core";
 import { isWipColumnRole } from "../utils/columnRoles";
 // FNXC:WorkflowLifecycleColumns 2026-07-30-11:50: these are AGENT ROLE comparisons, not
 // column guards — the planner LANE keeps the name `triage`; U11 removed only the COLUMN.
 import type { ModelThinkingPhase } from "@fusion/core";
-import { PLANNER_AGENT_ROLE, resolvePhaseThinkingLevel, resolveProjectDefaultModel, resolveTaskExecutionModel, resolveTaskPlanningModel, resolveTaskValidatorModel } from "@fusion/core";
+import { PLANNER_AGENT_ROLE, agentLogRowCreditsForLane, resolvePhaseThinkingLevel, resolveProjectDefaultModel, resolveTaskExecutionModel, resolveTaskPlanningModel, resolveTaskValidatorModel } from "@fusion/core";
 import { ACTIVE_STATUSES } from "../utils/taskActivity";
 
 export type ModelSelection = ResolvedModelSelection;
@@ -96,7 +97,15 @@ export function extractThinkingLevelFromLog(
   if (!markerRole || !agentRole) return undefined;
   let result: string | undefined;
   entries.forEach((entry) => {
-    if (entry.agent !== agentRole || !isEngineMarkerEntryType(entry.type)) return;
+    /*
+    FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+    A role-matched marker scan is not exempt from lane attribution. The marker text is matched on `text`, which
+    says nothing about WHO wrote the row, and `entry.agent` is the logger constructor's role — not the writing
+    session — so a heartbeat row carrying that role and a marker-shaped line would set the displayed thinking
+    level. `agentLogRowCreditsForLane` composes the lane test with the role match and keeps clause 3, so every
+    pre-attribution marker row still resolves exactly as it does today.
+    */
+    if (!agentLogRowCreditsForLane(entry, agentRole as AgentLogLane) || !isEngineMarkerEntryType(entry.type)) return;
     const level = parseRuntimeModelMarkerThinkingLevel(entry.text, markerRole);
     if (level) {
       result = level;
@@ -141,7 +150,7 @@ export function resolveEffectiveThinkingLevel(
 export function extractExecutorModelFromLog(entries: AgentLogEntry[]): { provider: string; modelId: string } | null {
   let result: { provider: string; modelId: string } | null = null;
   entries.forEach((entry) => {
-    if (entry.agent !== "executor" || !isEngineMarkerEntryType(entry.type)) return;
+    if (!agentLogRowCreditsForLane(entry, "executor") || !isEngineMarkerEntryType(entry.type)) return;
     const match = parseRuntimeModelMarker(entry.text, "Executor");
     if (match) {
       result = match;
@@ -153,7 +162,7 @@ export function extractExecutorModelFromLog(entries: AgentLogEntry[]): { provide
 export function extractReviewerModelFromLog(entries: AgentLogEntry[]): { provider: string; modelId: string } | null {
   let result: { provider: string; modelId: string } | null = null;
   entries.forEach((entry) => {
-    if (entry.agent !== "reviewer" || !isEngineMarkerEntryType(entry.type)) return;
+    if (!agentLogRowCreditsForLane(entry, "reviewer") || !isEngineMarkerEntryType(entry.type)) return;
     const match = parseRuntimeModelMarker(entry.text, "Reviewer");
     if (match) {
       result = match;
@@ -266,7 +275,7 @@ export function resolveEffectiveValidator(
 export function extractPlanningModelFromLog(entries: AgentLogEntry[]): { provider: string; modelId: string } | null {
   let result: { provider: string; modelId: string } | null = null;
   entries.forEach((entry) => {
-    if (entry.agent !== PLANNER_AGENT_ROLE || !isEngineMarkerEntryType(entry.type)) return;
+    if (!agentLogRowCreditsForLane(entry, PLANNER_AGENT_ROLE as AgentLogLane) || !isEngineMarkerEntryType(entry.type)) return;
     const match = parseRuntimeModelMarker(entry.text, "Planning");
     if (match) {
       result = match;

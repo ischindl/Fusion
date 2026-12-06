@@ -68,6 +68,15 @@ describe("summarizeToolArgs", () => {
 
 // ── AgentLogger tests ────────────────────────────────────────────────
 
+/*
+FNXC:AgentLogLaneAttribution 2026-12-06-06:41 (RUFU-215):
+`store.appendAgentLog` now takes a trailing `lane` as its 7th positional argument, so EVERY positional
+assertion below names the lane the row speaks for: a logger built with no `lane` falls back to the role
+mapping (`executor`/`triage`/`reviewer`/`merger` rows carry that lane, anything else carries none) and a
+logger built with an explicit lane carries it whatever its role is. The explicit-lane case is pinned in
+`agent-log-heartbeat-liveness-invariant.test.ts`; these fixtures state the fallback so a drift in that
+fallback cannot silently relabel a card's transcript.
+*/
 function createMockStore(withBatch = false) {
   return {
     appendAgentLog: vi.fn().mockResolvedValue(undefined),
@@ -143,7 +152,7 @@ describe("AgentLogger", () => {
     logger.onText("worldextra");
     // Allow async flush
     await vi.advanceTimersByTimeAsync(0);
-    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-001", "helloworldextra", "text", undefined, undefined, { durationMs: undefined, timeToFirstTokenMs: 0 });
+    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-001", "helloworldextra", "text", undefined, undefined, { durationMs: undefined, timeToFirstTokenMs: 0 }, undefined);
   });
 
   it("flushes on timer when under size threshold", async () => {
@@ -159,7 +168,7 @@ describe("AgentLogger", () => {
     expect(store.appendAgentLog).not.toHaveBeenCalled();
 
     await vi.advanceTimersByTimeAsync(500);
-    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-002", "small", "text", undefined, undefined, { durationMs: undefined, timeToFirstTokenMs: 0 });
+    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-002", "small", "text", undefined, undefined, { durationMs: undefined, timeToFirstTokenMs: 0 }, undefined);
   });
 
   it("flushes text before logging tool start", async () => {
@@ -178,9 +187,9 @@ describe("AgentLogger", () => {
     const calls = (store.appendAgentLog as ReturnType<typeof vi.fn>).mock.calls;
     expect(calls.length).toBe(2);
     // Text flushed first
-    expect(calls[0]).toEqual(["FN-003", "pending text", "text", undefined, undefined, { durationMs: undefined, timeToFirstTokenMs: 0 }]);
+    expect(calls[0]).toEqual(["FN-003", "pending text", "text", undefined, undefined, { durationMs: undefined, timeToFirstTokenMs: 0 }, undefined]);
     // Tool logged second without detail by default.
-    expect(calls[1]).toEqual(["FN-003", "Bash", "tool", undefined, undefined]);
+    expect(calls[1]).toEqual(["FN-003", "Bash", "tool", undefined, undefined, undefined, undefined]);
   });
 
   it("omits tool and successful result detail by default when persistAgentToolOutput is unset", async () => {
@@ -192,9 +201,9 @@ describe("AgentLogger", () => {
     logger.onToolEnd("Read", true, "err");
     await vi.advanceTimersByTimeAsync(0);
 
-    expect(store.appendAgentLog).toHaveBeenNthCalledWith(1, "FN-004", "Read", "tool", undefined, undefined);
-    expect(store.appendAgentLog).toHaveBeenNthCalledWith(2, "FN-004", "Read", "tool_result", undefined, undefined, { durationMs: 0, timeToFirstTokenMs: undefined });
-    expect(store.appendAgentLog).toHaveBeenNthCalledWith(3, "FN-004", "Read", "tool_error", "err", undefined);
+    expect(store.appendAgentLog).toHaveBeenNthCalledWith(1, "FN-004", "Read", "tool", undefined, undefined, undefined, undefined);
+    expect(store.appendAgentLog).toHaveBeenNthCalledWith(2, "FN-004", "Read", "tool_result", undefined, undefined, { durationMs: 0, timeToFirstTokenMs: undefined }, undefined);
+    expect(store.appendAgentLog).toHaveBeenNthCalledWith(3, "FN-004", "Read", "tool_error", "err", undefined, undefined, undefined);
   });
 
   it("logs complete tool detail using summarizeToolArgs when explicitly enabled", async () => {
@@ -287,6 +296,8 @@ describe("AgentLogger", () => {
       "tool",
       "command=pnpm lint, allowFullSuite=false",
       undefined,
+      undefined,
+      undefined,
     );
     expect(store.appendAgentLog).toHaveBeenNthCalledWith(
       2,
@@ -296,6 +307,7 @@ describe("AgentLogger", () => {
       "ok",
       undefined,
       { durationMs: 0, timeToFirstTokenMs: undefined },
+      undefined,
     );
   });
 
@@ -312,9 +324,9 @@ describe("AgentLogger", () => {
     logger.onToolEnd("Read", true, "err");
     await vi.advanceTimersByTimeAsync(0);
 
-    expect(store.appendAgentLog).toHaveBeenNthCalledWith(1, "FN-004B", "Read", "tool", undefined, undefined);
-    expect(store.appendAgentLog).toHaveBeenNthCalledWith(2, "FN-004B", "Read", "tool_result", undefined, undefined, { durationMs: 0, timeToFirstTokenMs: undefined });
-    expect(store.appendAgentLog).toHaveBeenNthCalledWith(3, "FN-004B", "Read", "tool_error", "err", undefined);
+    expect(store.appendAgentLog).toHaveBeenNthCalledWith(1, "FN-004B", "Read", "tool", undefined, undefined, undefined, undefined);
+    expect(store.appendAgentLog).toHaveBeenNthCalledWith(2, "FN-004B", "Read", "tool_result", undefined, undefined, { durationMs: 0, timeToFirstTokenMs: undefined }, undefined);
+    expect(store.appendAgentLog).toHaveBeenNthCalledWith(3, "FN-004B", "Read", "tool_error", "err", undefined, undefined, undefined);
   });
 
   it("hands long error detail to the sink intact for the spill seam", async () => {
@@ -329,9 +341,9 @@ describe("AgentLogger", () => {
     await logger.flush();
 
     const calls = (store.appendAgentLog as ReturnType<typeof vi.fn>).mock.calls;
-    expect(calls[0]).toEqual(["FN-7995", "edit", "tool", undefined, undefined]);
+    expect(calls[0]).toEqual(["FN-7995", "edit", "tool", undefined, undefined, undefined, undefined]);
     expect(calls[1]?.slice(0, 5)).toEqual(["FN-7995", "edit", "tool_error", "edit failed: replacement text did not match", undefined]);
-    expect(calls[2]).toEqual(["FN-7995", "Bash", "tool", undefined, undefined]);
+    expect(calls[2]).toEqual(["FN-7995", "Bash", "tool", undefined, undefined, undefined, undefined]);
     expect(calls[3]?.[2]).toBe("tool_error");
     /*
      * FNXC:AgentLogDetailSpill 2026-11-06-00:46 (RUFU-340):
@@ -353,8 +365,8 @@ describe("AgentLogger", () => {
     logger.onToolEnd("unknown_tool", true, "");
     await logger.flush();
 
-    expect(store.appendAgentLog).toHaveBeenNthCalledWith(1, "FN-7995-EMPTY", "Write", "tool_error", undefined, undefined);
-    expect(store.appendAgentLog).toHaveBeenNthCalledWith(2, "FN-7995-EMPTY", "unknown_tool", "tool_error", "", undefined);
+    expect(store.appendAgentLog).toHaveBeenNthCalledWith(1, "FN-7995-EMPTY", "Write", "tool_error", undefined, undefined, undefined, undefined);
+    expect(store.appendAgentLog).toHaveBeenNthCalledWith(2, "FN-7995-EMPTY", "unknown_tool", "tool_error", "", undefined, undefined, undefined);
   });
 
   it("logs tool with undefined detail for unknown args", async () => {
@@ -364,7 +376,7 @@ describe("AgentLogger", () => {
     logger.onToolStart("fn_task_done", { count: 42 });
     await vi.advanceTimersByTimeAsync(0);
 
-    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-005", "fn_task_done", "tool", undefined, undefined);
+    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-005", "fn_task_done", "tool", undefined, undefined, undefined, undefined);
   });
 
   it("flush() clears timer and writes remaining text", async () => {
@@ -379,7 +391,7 @@ describe("AgentLogger", () => {
     logger.onText("remaining");
     await logger.flush();
 
-    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-006", "remaining", "text", undefined, undefined, { durationMs: undefined, timeToFirstTokenMs: 0 });
+    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-006", "remaining", "text", undefined, undefined, { durationMs: undefined, timeToFirstTokenMs: 0 }, undefined);
   });
 
   it("flush() is safe to call when buffer is empty", async () => {
@@ -426,7 +438,7 @@ describe("AgentLogger", () => {
 
     // All text should be flushed in a single call
     expect(store.appendAgentLog).toHaveBeenCalledTimes(1);
-    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-009", "abc", "text", undefined, undefined, { durationMs: undefined, timeToFirstTokenMs: 0 });
+    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-009", "abc", "text", undefined, undefined, { durationMs: undefined, timeToFirstTokenMs: 0 }, undefined);
   });
 
   // ── Timing metadata ──────────────────────────────────────────────
@@ -454,8 +466,9 @@ describe("AgentLogger", () => {
       undefined,
       undefined,
       { durationMs: undefined, timeToFirstTokenMs: 125 },
+      undefined,
     );
-    expect(store.appendAgentLog).toHaveBeenNthCalledWith(2, "FN-TTFT-1", " second", "text", undefined, undefined);
+    expect(store.appendAgentLog).toHaveBeenNthCalledWith(2, "FN-TTFT-1", " second", "text", undefined, undefined, undefined, undefined);
   });
 
   it("records TTFT on persisted thinking when thinking is first visible output", async () => {
@@ -483,8 +496,9 @@ describe("AgentLogger", () => {
       undefined,
       "executor",
       { durationMs: undefined, timeToFirstTokenMs: 75 },
+      "executor",
     );
-    expect(store.appendAgentLog).toHaveBeenNthCalledWith(2, "FN-TTFT-THINKING", "answer", "text", undefined, "executor");
+    expect(store.appendAgentLog).toHaveBeenNthCalledWith(2, "FN-TTFT-THINKING", "answer", "text", undefined, "executor", undefined, "executor");
   });
 
   it("records tool duration on success and error without leaking payload into timing", async () => {
@@ -499,9 +513,10 @@ describe("AgentLogger", () => {
     logger.onToolEnd("Read", true, "secret-error");
     await vi.advanceTimersByTimeAsync(0);
 
-    expect(store.appendAgentLog).toHaveBeenNthCalledWith(2, "FN-DURATION", "Bash", "tool_result", "secret-output", "executor", { durationMs: 842, timeToFirstTokenMs: undefined });
-    expect(store.appendAgentLog).toHaveBeenNthCalledWith(4, "FN-DURATION", "Read", "tool_error", "secret-error", "executor", { durationMs: 13, timeToFirstTokenMs: undefined });
-    const timingPayload = JSON.stringify((store.appendAgentLog as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[6]));
+    expect(store.appendAgentLog).toHaveBeenNthCalledWith(2, "FN-DURATION", "Bash", "tool_result", "secret-output", "executor", { durationMs: 842, timeToFirstTokenMs: undefined }, "executor");
+    expect(store.appendAgentLog).toHaveBeenNthCalledWith(4, "FN-DURATION", "Read", "tool_error", "secret-error", "executor", { durationMs: 13, timeToFirstTokenMs: undefined }, "executor");
+    // Index 5 is the `timing` argument; 6 is RUFU-215's `lane`. Reading 6 here asserted nothing about timing.
+    const timingPayload = JSON.stringify((store.appendAgentLog as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[5]));
     expect(timingPayload).not.toContain("secret-output");
     expect(timingPayload).not.toContain("secret-args");
   });
@@ -519,8 +534,8 @@ describe("AgentLogger", () => {
     logger.onToolEnd("Bash", false, "second done");
     await vi.advanceTimersByTimeAsync(0);
 
-    expect(store.appendAgentLog).toHaveBeenNthCalledWith(3, "FN-DUP-TOOLS", "Bash", "tool_result", undefined, "executor", { durationMs: 30, timeToFirstTokenMs: undefined });
-    expect(store.appendAgentLog).toHaveBeenNthCalledWith(4, "FN-DUP-TOOLS", "Bash", "tool_result", undefined, "executor", { durationMs: 25, timeToFirstTokenMs: undefined });
+    expect(store.appendAgentLog).toHaveBeenNthCalledWith(3, "FN-DUP-TOOLS", "Bash", "tool_result", undefined, "executor", { durationMs: 30, timeToFirstTokenMs: undefined }, "executor");
+    expect(store.appendAgentLog).toHaveBeenNthCalledWith(4, "FN-DUP-TOOLS", "Bash", "tool_result", undefined, "executor", { durationMs: 25, timeToFirstTokenMs: undefined }, "executor");
   });
 
   // ── Agent field propagation ──────────────────────────────────────
@@ -537,13 +552,13 @@ describe("AgentLogger", () => {
     // Text flush
     logger.onText("hello world");
     await vi.advanceTimersByTimeAsync(0);
-    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-010", "hello world", "text", undefined, "executor", { durationMs: undefined, timeToFirstTokenMs: 0 });
+    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-010", "hello world", "text", undefined, "executor", { durationMs: undefined, timeToFirstTokenMs: 0 }, "executor");
 
     // Tool start
     (store.appendAgentLog as ReturnType<typeof vi.fn>).mockClear();
     logger.onToolStart("Bash", { command: "ls" });
     await vi.advanceTimersByTimeAsync(0);
-    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-010", "Bash", "tool", undefined, "executor");
+    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-010", "Bash", "tool", undefined, "executor", undefined, "executor");
   });
 
   // ── Thinking buffer/flush ────────────────────────────────────────
@@ -596,7 +611,7 @@ describe("AgentLogger", () => {
     expect(store.appendAgentLog).not.toHaveBeenCalled();
 
     await vi.advanceTimersByTimeAsync(500);
-    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-011A", "thought 1 thought 2", "thinking", undefined, "executor", { durationMs: undefined, timeToFirstTokenMs: 0 });
+    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-011A", "thought 1 thought 2", "thinking", undefined, "executor", { durationMs: undefined, timeToFirstTokenMs: 0 }, "executor");
   });
 
   it("flushes thinking on size threshold", async () => {
@@ -614,7 +629,7 @@ describe("AgentLogger", () => {
 
     logger.onThinking("enough to flush");
     await vi.advanceTimersByTimeAsync(0);
-    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-012", "shortenough to flush", "thinking", undefined, "triage", { durationMs: undefined, timeToFirstTokenMs: 0 });
+    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-012", "shortenough to flush", "thinking", undefined, "triage", { durationMs: undefined, timeToFirstTokenMs: 0 }, "triage");
   });
 
   it("flushes thinking buffer on flush()", async () => {
@@ -629,7 +644,7 @@ describe("AgentLogger", () => {
 
     logger.onThinking("remaining thinking");
     await logger.flush();
-    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-013", "remaining thinking", "thinking", undefined, "reviewer", { durationMs: undefined, timeToFirstTokenMs: 0 });
+    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-013", "remaining thinking", "thinking", undefined, "reviewer", { durationMs: undefined, timeToFirstTokenMs: 0 }, "reviewer");
   });
 
   it("flushes thinking buffer before tool start", async () => {
@@ -648,8 +663,8 @@ describe("AgentLogger", () => {
 
     await vi.advanceTimersByTimeAsync(0);
     const calls = (store.appendAgentLog as ReturnType<typeof vi.fn>).mock.calls;
-    expect(calls[0]).toEqual(["FN-014", "pre-tool thought", "thinking", undefined, "executor", { durationMs: undefined, timeToFirstTokenMs: 0 }]);
-    expect(calls[1]).toEqual(["FN-014", "Read", "tool", "file.ts", "executor"]);
+    expect(calls[0]).toEqual(["FN-014", "pre-tool thought", "thinking", undefined, "executor", { durationMs: undefined, timeToFirstTokenMs: 0 }, "executor"]);
+    expect(calls[1]).toEqual(["FN-014", "Read", "tool", "file.ts", "executor", undefined, "executor"]);
   });
 
   // ── onToolEnd ────────────────────────────────────────────────────
@@ -665,7 +680,7 @@ describe("AgentLogger", () => {
 
     logger.onToolEnd("Bash", false, "command output");
     await vi.advanceTimersByTimeAsync(0);
-    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-015", "Bash", "tool_result", "command output", "executor");
+    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-015", "Bash", "tool_result", "command output", "executor", undefined, "executor");
   });
 
   it("logs tool_error on failed tool end", async () => {
@@ -679,7 +694,7 @@ describe("AgentLogger", () => {
 
     logger.onToolEnd("Read", true, "file not found");
     await vi.advanceTimersByTimeAsync(0);
-    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-016", "Read", "tool_error", "file not found", "executor");
+    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-016", "Read", "tool_error", "file not found", "executor", undefined, "executor");
   });
 
   it("preserves long tool errors without truncation", async () => {
@@ -805,7 +820,7 @@ describe("AgentLogger", () => {
 
     logger.onToolEnd("Bash", false);
     await vi.advanceTimersByTimeAsync(0);
-    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-018", "Bash", "tool_result", undefined, "merger");
+    expect(store.appendAgentLog).toHaveBeenCalledWith("FN-018", "Bash", "tool_result", undefined, "merger", undefined, "merger");
   });
 
   describe("persistence failure observability", () => {

@@ -857,8 +857,17 @@ export async function executeWorkflowGraph(
        * "is not a function" and still records a durable detector boundary when updateTask exists.
        */
       if (resolveMaxConsecutiveToolFailureRetries(settings) > 0) {
+        /*
+         * FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+         * The durable cursor's SEED, and it must name the same row set the delta read names. Both sides take
+         * `excludeLane: "heartbeat"`; the safe change to a cursor's durable position is to re-seed or exclude,
+         * never to widen the page. Seeded over one row set while `hasTrailingConsecutiveToolFailures` reads a
+         * delta over another would make `currentCount - cursor` a difference of two different populations,
+         * which slices a log window that matches nothing (and under a heartbeat-heavy stream could seed
+         * `currentCount <= cursor` forever, so the detector never asks its question at all).
+         */
         const cursor = typeof deps.store.getAgentLogCount === "function"
-          ? await deps.store.getAgentLogCount(task.id).catch(() => 0)
+          ? await deps.store.getAgentLogCount(task.id, { excludeLane: "heartbeat" }).catch(() => 0)
           : 0;
         deps.graphToolFailureRunCursors.set(task.id, cursor);
         if (typeof deps.store.updateTask === "function") {

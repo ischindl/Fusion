@@ -2815,6 +2815,7 @@ The **Feed** is the task's activity journal. It refreshes when it becomes visibl
 The **Raw Logs** segment is designed for debugging long-running and tool-heavy sessions, while legacy links that requested the former top-level Logs tab land on Activity → Feed:
 
 - Full `thinking`, `tool_result`, and `tool_error` payloads are shown without entry-content truncation.
+- A row whose stored record names the session that wrote it shows that lane as a chip beside the role badge (`executor`, `heartbeat`, …), and a lane change starts a new group and a new badge row. The role badge names the writer's **role**; the chip names the **session**, which is the difference between an executor-role agent's idle heartbeat poll and that lane's own work on the card. Heartbeat rows stay visible — they are labeled, not hidden — and rows written before lane attribution existed show no chip and group as they did before (RUFU-215).
 - Raw tool output is rendered as multiline blocks, preserving line breaks and indentation.
 - The Feed and Raw Logs segments show loading indicators while their first async history/detail request is pending, so empty states only appear after the relevant fetch completes.
 - The initial load fetches a recent page, then **Load More** progressively prepends older history.

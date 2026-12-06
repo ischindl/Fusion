@@ -1,5 +1,6 @@
 import { resumeMissingPostMergeGate } from "./merge/post-merge-gate-reseed.js";
-import { EpochedWorkflowIrCache, EpochedWorkflowSelectionCache, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY } from "@fusion/core";
+import { EpochedWorkflowIrCache, EpochedWorkflowSelectionCache, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, agentLogRowCreditsTaskLane } from "@fusion/core";
+import { createAgentLogLaneActivityReader } from "./agents/agent-log-lane-activity-reader.js";
 import type { CheckoutEmptinessProver } from "./worktree/checkout-emptiness.js";
 import type { WorkflowWorkItem } from "@fusion/core";
 /*
@@ -5095,21 +5096,37 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   FNXC:MergeQueue 2026-07-15-09:50:
   Do not use task.updatedAt as the sole stall clock for an in-flight merge. Overseer "progressing" lines and other logEntry writes refresh updatedAt while the merger agent is completely wedged (e.g. hung fn_task_show), so age gates never fire. Prefer last merger agent-log timestamp, then active-merge claim wall clock, then updatedAt only as last resort.
   */
+  /*
+  FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+  A role-matched marker scan is NOT exempt from lane attribution just because its marker is role-named: the
+  lane filter COMPOSES with the role match, so this reads through the shared predicate instead of
+  `entry.agent !== "merger"`. The predicate's clause 3 keeps a legacy unattributed merger row answering
+  exactly as before, while a heartbeat row written with `agent: "merger"` — reachable because the task tools
+  are shared into the heartbeat lane — credits nothing.
+
+  The `excludeLane` request is the second half of the fix and is not redundant with the filter: this reads the
+  LAST 80 rows, so heartbeat traffic evicts the merger's own rows from the window before any filter runs. A
+  clock whose window is full of polls measures silence it cannot attribute and would report the fallback clock
+  while a merger was mid-transaction.
+
+  FNXC:AgentLogLaneAttribution 2026-12-05-23:55 (RUFU-215):
+  The scan is the shared production reader, so both silence clocks (this one and the abandoned-planning
+  ceiling) walk the tail under ONE newest-first rule instead of two private copies that can drift. The
+  alignment that costs a behavior: an unparseable or missing newest timestamp now yields UNPROVABLE and falls
+  back to the active-merge claim clock, where this clock previously kept walking to an OLDER merger row and
+  reported that as the last activity. An older row's time is not a measurement of recency — it inflates the
+  silence and moves a reclaim the evidence does not support, which is the direction RUFU-144/RUFU-350 forbid.
+  `null` keeps meaning UNPROVABLE for this caller.
+  */
   private async getLastMergerAgentActivityMs(taskId: string): Promise<number | null> {
-    if (typeof this.store.getAgentLogs !== "function") return null;
-    try {
-      const logs = await this.store.getAgentLogs(taskId, { limit: 80 });
-      if (!Array.isArray(logs) || logs.length === 0) return null;
-      for (let i = logs.length - 1; i >= 0; i--) {
-        const entry = logs[i] as { agent?: string; timestamp?: string };
-        if (entry.agent !== "merger" || !entry.timestamp) continue;
-        const ms = Date.parse(entry.timestamp);
-        if (Number.isFinite(ms) && ms > 0) return ms;
-      }
-      return null;
-    } catch {
-      return null;
-    }
+    /** Rows read from the end of the card log — unchanged from the pre-RUFU-215 window. */
+    const mergerLaneActivityWindowRows = 80;
+    const at = await createAgentLogLaneActivityReader(
+      this.store,
+      "merger",
+      mergerLaneActivityWindowRows,
+    )(taskId);
+    return at ?? null;
   }
 
   private async measureActiveMergeSilenceMs(taskId: string): Promise<number | null> {
@@ -26929,10 +26946,17 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
           recovery is owned by reconcileWorkspacePartialLands. Skip it here.
           */
           if (isWorkspaceTask(task)) continue;
+          /*
+          FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+          Content marker (`tool_error` naming `declaredScope:` / `stagedFiles:`) AND the lane filter together,
+          never the marker alone: a content test cannot say which session wrote the row, and a `limit: 50`
+          window saturated by polls would hide the merger's own violation row before the marker is ever tested.
+          */
           const recentLogs = "getAgentLogs" in this.store && typeof this.store.getAgentLogs === "function"
-            ? await this.store.getAgentLogs(task.id, { limit: 50 })
+            ? await this.store.getAgentLogs(task.id, { limit: 50, excludeLane: "heartbeat" })
             : [];
           const scopeViolationLog = recentLogs.find((entry) =>
+            agentLogRowCreditsTaskLane(entry) &&
             entry.type === "tool_error" &&
             entry.detail?.includes("declaredScope:") &&
             entry.detail?.includes("stagedFiles:"),

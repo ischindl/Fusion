@@ -1394,7 +1394,7 @@ Issue #2149 requires read-only type filtering to reach the file store before pag
 */
 export async function getAgentLogsImpl(store: TaskStore,
     taskId: string,
-    options?: { limit?: number; offset?: number; type?: AgentLogEntry["type"] },
+    options?: { limit?: number; offset?: number; type?: AgentLogEntry["type"]; excludeLane?: AgentLogEntry["lane"] },
   ): Promise<AgentLogEntry[]> {
     // RUFU-204: refuse an id that cannot name a card directory before any path join or buffer flush.
     assertAgentLogTaskId(taskId);
@@ -1412,7 +1412,7 @@ export async function getAgentLogsImpl(store: TaskStore,
 
     if (limit === 0) return [];
 
-    return readAgentLogEntries(store.taskDir(taskId), { limit, offset, type: options?.type }).map(
+    return readAgentLogEntries(store.taskDir(taskId), { limit, offset, type: options?.type, excludeLane: options?.excludeLane }).map(
       ({ lineNo: _lineNo, sourceRef: _sourceRef, ...entry }) => entry,
     );
 }
@@ -1420,7 +1420,7 @@ export async function getAgentLogsImpl(store: TaskStore,
 export async function getAgentLogCountImpl(
   store: TaskStore,
   taskId: string,
-  options?: { type?: AgentLogEntry["type"] },
+  options?: { type?: AgentLogEntry["type"]; excludeLane?: AgentLogEntry["lane"] },
 ): Promise<number> {
     // RUFU-204: refuse an id that cannot name a card directory before any path join or buffer flush.
     assertAgentLogTaskId(taskId);
@@ -1430,7 +1430,7 @@ export async function getAgentLogCountImpl(
     // is read from the file system regardless; the deleted-task check is a
     // best-effort optimization that is not critical for the archive path.
     
-    return countAgentLogEntries(store.taskDir(taskId), { type: options?.type });
+    return countAgentLogEntries(store.taskDir(taskId), { type: options?.type, excludeLane: options?.excludeLane });
 }
 
 export type ArchiveAllDoneSkipReason =

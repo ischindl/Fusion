@@ -235,6 +235,26 @@ Agent-log timing labels are metadata, not timestamps. Keep TTFT and duration com
   background: var(--bg-secondary);
 }
 
+/*
+FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+The session-lane chip beside the role badge. It reuses the timing-label pill rather than forking a new chip
+style, and stays visually quieter than the role badge: the lane qualifies the row, it does not replace the
+role an operator scans for.
+*/
+.agent-log-lane-badge {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  padding: 0 var(--space-xs);
+  margin-inline-end: var(--space-xs);
+  background: var(--bg-secondary);
+  color: var(--text-muted);
+  font-size: var(--font-size-xs);
+  text-transform: lowercase;
+  white-space: nowrap;
+}
+
 .agent-log-tool-detail-wrapper {
   margin-top: var(--space-xs);
 }

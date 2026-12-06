@@ -5952,6 +5952,16 @@ export class HeartbeatMonitor {
           agentLogger = new AgentLogger({
             appendLog: (entry) => this.store.appendRunLog(agentId, run.id, entry),
             agent: agent.role as AgentRole,
+            /*
+            FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+            `heartbeat` is declared HERE, at the call site, and never inferred. The line above passes
+            `agent.role as AgentRole`, so an executor-role durable agent's idle poll would otherwise arrive at
+            the bound card's log labelled `executor` — and every liveness, silence, and cursor reader would
+            credit a heartbeat tick as that lane's work while the card's own session sat dead. The run-log-only
+            sink is off-board (no task row to fool) but is labelled identically so one tick never produces two
+            different truths about itself.
+            */
+            lane: "heartbeat",
             persistAgentToolOutput: memorySettings?.persistAgentToolOutput,
             persistAgentThinkingLog: resolvePersistAgentThinkingLog(memorySettings, { ephemeral: isAgentEphemeral }),
           });
@@ -5961,6 +5971,9 @@ export class HeartbeatMonitor {
             store: taskStore,
             taskId,
             agent: agent.role as AgentRole,
+            // Task-bound heartbeat: the row's `taskId` is correct-as-input, its LANE is `heartbeat`. See the
+            // no-task sink above for why the label is declared here rather than derived from `agent.role`.
+            lane: "heartbeat",
             appendLog: (entry) => this.store.appendRunLog(agentId, run.id, entry),
             persistAgentToolOutput: memorySettings?.persistAgentToolOutput,
             persistAgentThinkingLog: resolvePersistAgentThinkingLog(memorySettings, { ephemeral: isAgentEphemeral }),
@@ -7887,7 +7900,15 @@ export class HeartbeatMonitor {
     tools.push(trackedCreateTool);
 
     // fn_task_log tool (with run context for mutation correlation)
-    tools.push(createTaskLogToolWithContext(taskStore, taskId, runContext));
+    /*
+    FNXC:HeartbeatWriteTarget 2026-12-06-00:15 (RUFU-215):
+    The lane is DECLARED here, beside the run context, exactly as the heartbeat's `AgentLogger` declares its
+    lane above. Without it this tool resolves its target with the executor's cross-card write authority, so a
+    timer tick could append a History line to any card the model names — the write-side twin of a heartbeat
+    row answering a task-lane question. Refusing keeps the heartbeat's own card writable (omit `task_id`, or
+    name this card) and leaves the executor lane's legitimate cross-card annotation untouched.
+    */
+    tools.push(createTaskLogToolWithContext(taskStore, taskId, runContext, { lane: "heartbeat" }));
     // Task-scoped only: no-task heartbeat runs have no safe agent-log target.
     tools.push(createTaskLogsReadTool(taskStore, taskId));
 

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import type { TaskStore, AgentLogEntry, AgentRole } from "@fusion/core";
-import { categorizeToolName, redactSecrets } from "@fusion/core";
+import type { TaskStore, AgentLogEntry, AgentRole, AgentLogLane } from "@fusion/core";
+import { agentLogLaneForAgentRole, categorizeToolName, redactSecrets } from "@fusion/core";
 import { createLogger } from "../logger.js";
 
 /**
@@ -305,6 +305,16 @@ export interface AgentLoggerOptions {
   appendLog?: (entry: AgentLogEntry) => Promise<void>;
   /** Which agent role is producing log entries (persisted on every entry). */
   agent?: AgentRole;
+  /*
+  FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+  The session lane stamped on every row this logger writes. Declare it when the construction site knows its
+  own lane — a heartbeat MUST pass `"heartbeat"`, because its durable agent may be resolved with a task-lane
+  ROLE (`agent.role as AgentRole`) and a role-derived label would then certify an idle poll as that lane's
+  work, which is the exact defect this field exists to kill. Omitted, the lane falls back to
+  {@link agentLogLaneForAgentRole}, which names a task lane only for the four board roles and leaves every
+  other role tag unattributed so legacy role-matching keeps working.
+  */
+  lane?: AgentLogLane | null;
   /** Optional callback invoked alongside text logging (e.g. for SSE streaming). */
   onAgentText?: (taskId: string, delta: string) => void;
   /**
@@ -370,6 +380,8 @@ export class AgentLogger {
   private readonly taskId: string;
   private readonly appendLogCb?: (entry: AgentLogEntry) => Promise<void>;
   private readonly agent?: AgentRole;
+  /** Stamped on every persisted row; see {@link AgentLoggerOptions.lane}. */
+  private readonly lane?: AgentLogLane;
   private readonly externalTextCb?: (taskId: string, delta: string) => void;
   private readonly externalToolCb?: (taskId: string, toolName: string, detail?: string) => void;
   private readonly onEntriesFlushedCb?: (taskId: string, entries: AgentLogEntry[]) => void | Promise<void>;
@@ -403,6 +415,14 @@ export class AgentLogger {
     this.taskId = options.taskId ?? "";
     this.appendLogCb = options.appendLog;
     this.agent = options.agent;
+    /*
+    FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+    An explicit `null` is a deliberate "stay unattributed", distinct from omitting the option, so the two are
+    not collapsed by a `??`: only an omitted lane consults the role fallback.
+    */
+    this.lane = options.lane === undefined
+      ? agentLogLaneForAgentRole(options.agent)
+      : (options.lane ?? undefined);
     this.externalTextCb = options.onAgentText;
     this.externalToolCb = options.onAgentTool;
     this.onEntriesFlushedCb = options.onEntriesFlushed;
@@ -638,6 +658,8 @@ export class AgentLogger {
       type,
       ...(persistedDetail !== undefined && { detail: persistedDetail }),
       ...(this.agent !== undefined && { agent: this.agent }),
+      // Lane rides every row this logger builds, so a reader never has to guess the writer's session.
+      ...(this.lane !== undefined && { lane: this.lane }),
       ...(timing?.durationMs !== undefined && { durationMs: timing.durationMs }),
       ...(timing?.timeToFirstTokenMs !== undefined && { timeToFirstTokenMs: timing.timeToFirstTokenMs }),
     };
@@ -751,6 +773,7 @@ export class AgentLogger {
               detail: entry.detail,
               ...(entry.detailSpill !== undefined && { detailSpill: entry.detailSpill }),
               agent: entry.agent,
+              ...(entry.lane !== undefined && { lane: entry.lane }),
               ...(entry.durationMs !== undefined && { durationMs: entry.durationMs }),
               ...(entry.timeToFirstTokenMs !== undefined && { timeToFirstTokenMs: entry.timeToFirstTokenMs }),
             })),
@@ -772,8 +795,8 @@ export class AgentLogger {
               ? { durationMs: entry.durationMs, timeToFirstTokenMs: entry.timeToFirstTokenMs }
               : undefined;
             const write = timing === undefined
-              ? this.store!.appendAgentLog(entry.taskId, entry.text, entry.type, entry.detail, entry.agent)
-              : this.store!.appendAgentLog(entry.taskId, entry.text, entry.type, entry.detail, entry.agent, timing);
+              ? this.store!.appendAgentLog(entry.taskId, entry.text, entry.type, entry.detail, entry.agent, undefined, entry.lane)
+              : this.store!.appendAgentLog(entry.taskId, entry.text, entry.type, entry.detail, entry.agent, timing, entry.lane);
             return write.catch((err) => {
               this.log.warn(`Failed to flush agent log entry for ${this.taskId}: ${err instanceof Error ? err.message : String(err)}`);
             });

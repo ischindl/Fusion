@@ -2,7 +2,8 @@ import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, 
 import type { Stats } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 
-import type { AgentLogDetailSpill, AgentLogEntry } from "../types.js";
+import type { AgentLogDetailSpill, AgentLogEntry, AgentLogLane } from "../types.js";
+import { agentLogRowCreditsTaskLane } from "../types.js";
 import {
   AGENT_LOG_FILENAME,
   buildAgentLogSourceRef,
@@ -33,6 +34,18 @@ export interface AgentLogFileStoreReadOptions {
   type?: AgentLogEntry["type"];
   startTime?: string;
   endTime?: string | null;
+  /**
+   * Drop rows whose lane is this value BEFORE pagination and before any count.
+   *
+   * FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+   * Callers pass `"heartbeat"` so an idle poll stops occupying another lane's window. Placement at this one
+   * seam is what makes the exclusion correct rather than cosmetic: a filter applied AFTER the page was cut
+   * would return a short page while claiming the window was full, and a filter applied only in the read
+   * would leave `getAgentLogCount` charging a caller a position the reader never showed. A window
+   * consumed entirely by heartbeat rows answers EMPTY, which is the honest answer, not a widened window.
+   * An unattributed row is never dropped by this option — absence of a lane is not a heartbeat lane.
+   */
+  excludeLane?: AgentLogLane;
 }
 
 export interface AgentLogFileAppendInput {
@@ -49,6 +62,13 @@ export interface AgentLogFileAppendInput {
    */
   detailSpill?: AgentLogDetailSpill;
   agent?: AgentLogEntry["agent"] | null;
+  /**
+   * FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+   * Present on the APPEND input for the same reason `detailSpill` is: a field that exists only on the row
+   * type dies at the serialize boundary, and here the cost of dropping it is every reader concluding a
+   * heartbeat row was task work. Null/absent means an unattributed (legacy-shaped) row.
+   */
+  lane?: AgentLogLane | null;
   durationMs?: number | null;
   timeToFirstTokenMs?: number | null;
 }
@@ -62,6 +82,8 @@ interface AgentLogJsonlRow {
   /** Persisted pointer shape (RUFU-340). The resolved body is never a persisted field. */
   detailSpill?: AgentLogDetailSpill;
   agent?: AgentLogEntry["agent"];
+  /** Persisted lane (RUFU-215). Absent on every row written before lane attribution landed. */
+  lane?: AgentLogLane;
   durationMs?: number;
   timeToFirstTokenMs?: number;
 }
@@ -147,6 +169,75 @@ export function readAgentLogEntries(
   return resolveAgentLogDetailsForRead(window);
 }
 
+/** Tail window a liveness read parses. Same order of magnitude as {@link AGENT_LOG_TAIL_WINDOW_BYTES}. */
+const AGENT_LOG_ACTIVITY_TAIL_BYTES = 256 * 1024;
+
+/**
+ * The newest agent-log row that credits a task lane, as epoch milliseconds — or `null` when the parsed tail
+ * holds none.
+ *
+ * FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+ * This replaces the answer "the log file's `stat().mtimeMs`". mtime cannot distinguish a heartbeat tick from a
+ * real activity row — and a heartbeat tick into a bound card's log is the common case (measured: 2,278 rows in
+ * 30 minutes on an `in-progress` card against 2 `task:updated` events, and one board-wide `task:updated` in 12
+ * h against 34,200 heartbeat rows). The file's mtime was therefore permanently "now" and every clock reading it
+ * saw a live card, while `TaskDetailModal` re-fetches on `task:updated`/`task:move` only — so the frozen card
+ * face and the hot clock disagreed while each told the truth.
+ *
+ * Cost stays bounded: the row's own `timestamp` is what answers, so the file is only opened and its last
+ * {@link AGENT_LOG_ACTIVITY_TAIL_BYTES} parsed, never streamed. `stat` remains the cheap gate that says whether
+ * there is anything to read and where the window starts — it is never the returned answer.
+ *
+ * A `null` from a PARTIAL window (the file is larger than the window and no qualifying row sits inside it) is a
+ * bounded claim — "no task-lane row in the last N bytes", i.e. no recent activity — which is precisely the
+ * verdict a silence/liveness clock wants once heartbeat noise has buried the card's own last row. A `null` from
+ * a FULL read is stronger: the log holds no task-lane row at all. Legacy unattributed rows credit every lane
+ * ({@link agentLogRowCreditsTaskLane} clause 3), so a pre-attribution log answers about as it did when mtime
+ * was the source.
+ */
+export function readLatestTaskLaneActivityMs(taskDir: string): number | null {
+  const filePath = resolve(getAgentLogFilePath(taskDir));
+  let fd: number;
+  try {
+    fd = openSync(filePath, "r");
+  } catch (error) {
+    if (isMissingFileError(error)) return null;
+    throw error;
+  }
+
+  try {
+    const stat = fstatSync(fd);
+    if (stat.size === 0) return null;
+    const windowStart = Math.max(0, stat.size - AGENT_LOG_ACTIVITY_TAIL_BYTES);
+    const window = Buffer.alloc(stat.size - windowStart);
+    const filled = readBufferAt(fd, window, windowStart);
+    if (filled === 0) return null;
+
+    // Newest-first: walk lines backwards so the FIRST qualifying row is the answer.
+    let cursor = filled;
+    while (cursor > 0) {
+      const nl = window.lastIndexOf(NEWLINE_BYTE, cursor - 1);
+      const lineStart = nl + 1;
+      if (lineStart < cursor) {
+        const raw = window.subarray(lineStart, cursor).toString("utf8");
+        let row: Partial<AgentLogJsonlRow> | undefined;
+        try {
+          row = JSON.parse(raw) as Partial<AgentLogJsonlRow>;
+        } catch {
+          row = undefined; // A malformed line credits nothing and costs one iteration.
+        }
+        const timestampMs = typeof row?.timestamp === "string" ? Date.parse(row.timestamp) : Number.NaN;
+        if (Number.isFinite(timestampMs) && agentLogRowCreditsTaskLane(row!)) return timestampMs;
+      }
+      if (nl < 0) break;
+      cursor = nl;
+    }
+    return null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function countAgentLogEntries(
   taskDir: string,
   options: Omit<AgentLogFileStoreReadOptions, "limit" | "offset"> = {},
@@ -205,6 +296,19 @@ function readAllAgentLogEntries(
         throw new Error("missing required agent-log fields");
       }
       const entry = materializeEntry(parsed as AgentLogFileAppendInput, lineNo);
+      /*
+       * FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+       * The lane exclusion sits here, beside the type and window filters, BEFORE any pagination is applied
+       * downstream and BEFORE `countAgentLogEntries` takes `.length` — the two placements that make the
+       * exclusion honest. Excluded after the page was cut, a caller would get a short page while the count
+       * still claimed a full window; excluded only in the read and not in the count, a cursor reader would be
+       * charged positions the reader never showed it. A row with NO `lane` is never dropped: absence names a
+       * legacy row, not a heartbeat row, and a legacy transcript's count and window must be byte-for-byte the
+       * numbers today's code computes.
+       */
+      if (options.excludeLane != null && entry.lane === options.excludeLane) {
+        continue;
+      }
       if (options.type != null && entry.type !== options.type) {
         continue;
       }
@@ -270,6 +374,7 @@ function serializeEntry(entry: AgentLogFileAppendInput): string {
     ...(entry.detail !== undefined && entry.detail !== null && { detail: entry.detail }),
     ...(entry.detailSpill !== undefined && { detailSpill: entry.detailSpill }),
     ...(entry.agent != null && { agent: entry.agent }),
+    ...(entry.lane != null && { lane: entry.lane }),
     ...(durationMs !== undefined && { durationMs }),
     ...(timeToFirstTokenMs !== undefined && { timeToFirstTokenMs }),
   };
@@ -287,6 +392,7 @@ function materializeEntry(entry: AgentLogFileAppendInput, lineNo: number): Store
     ...(entry.detail !== undefined && entry.detail !== null && { detail: entry.detail }),
     ...(entry.detailSpill !== undefined && { detailSpill: entry.detailSpill }),
     ...(entry.agent != null && { agent: entry.agent }),
+    ...(entry.lane != null && { lane: entry.lane }),
     ...(durationMs !== undefined && { durationMs }),
     ...(timeToFirstTokenMs !== undefined && { timeToFirstTokenMs }),
     lineNo,

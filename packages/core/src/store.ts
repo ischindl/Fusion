@@ -1082,6 +1082,14 @@ export class TaskStore extends EventEmitter<TaskStoreEvents> {
      * carrier is non-lossy exactly because the field exists.
      */
     detailSpill?: AgentLogDetailSpill;
+    /*
+    FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+    Same non-lossy reason as `detailSpill` above: this is an inline element type and `flushAgentLogBufferImpl`
+    hands buffered objects over BY IDENTITY, so a lane not declared here is dropped before the row reaches
+    disk — the emit would carry a lane the persisted row lacks. Absent means unattributed (a legacy or
+    engine-side write), never "heartbeat".
+    */
+    lane?: AgentLogEntry["lane"];
     agent: AgentLogEntry["agent"] | null;
     durationMs: number | null;
     timeToFirstTokenMs: number | null;
@@ -4826,8 +4834,14 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
   async deleteAttachment(id: string, filename: string): Promise<Task> {
     return deleteAttachmentImpl(this, id, filename);
   }
-  async appendAgentLog( taskId: string, text: string, type: AgentLogEntry["type"], detail?: string, agent?: AgentLogEntry["agent"], timing?: Pick<AgentLogEntry, "durationMs" | "timeToFirstTokenMs">, ): Promise<void> {
-    return appendAgentLogImpl(this, taskId, text, type, detail, agent, timing);
+  /*
+  FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+  `lane` is a trailing additive parameter naming the session that produced the row (see `AgentLogEntry.lane`).
+  It is deliberately NOT folded into `timing`: a caller that only means to report a duration must not be able
+  to relabel which lane a row speaks for by filling in the same object.
+  */
+  async appendAgentLog( taskId: string, text: string, type: AgentLogEntry["type"], detail?: string, agent?: AgentLogEntry["agent"], timing?: Pick<AgentLogEntry, "durationMs" | "timeToFirstTokenMs">, lane?: AgentLogEntry["lane"], ): Promise<void> {
+    return appendAgentLogImpl(this, taskId, text, type, detail, agent, timing, lane);
   }
 
 /** Append a normalized telemetry row to `usage_events` (tool calls, messages, */
@@ -4840,7 +4854,8 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
   public flushAgentLogBuffer(): void {
     flushAgentLogBufferImpl(this);
   }
-  async appendAgentLogBatch( entries: Array<{ taskId: string; text: string; type: AgentLogEntry["type"]; detail?: string; agent?: AgentLogEntry["agent"]; durationMs?: number; timeToFirstTokenMs?: number }>, ): Promise<void> {
+  /* FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215): batch items carry `lane` — AgentLogger's production path. */
+  async appendAgentLogBatch( entries: Array<{ taskId: string; text: string; type: AgentLogEntry["type"]; detail?: string; agent?: AgentLogEntry["agent"]; lane?: AgentLogEntry["lane"]; durationMs?: number; timeToFirstTokenMs?: number }>, ): Promise<void> {
     return appendAgentLogBatchImpl(this, entries);
   }
 
@@ -5003,16 +5018,19 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
 FNXC:AgentLogRead 2026-07-16-00:00:
 Issue #2149 requires read-only type filtering to occur in the file-store before pagination, so a task-chat agent receives a coherent page and a filtered total rather than post-pagination results.
 */
-  async getAgentLogs( taskId: string, options?: { limit?: number; offset?: number; type?: AgentLogEntry["type"] }, ): Promise<AgentLogEntry[]> {
+  /* FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215): `excludeLane` drops a lane's rows BEFORE pagination and before any count; an unattributed row is never dropped. */
+  async getAgentLogs( taskId: string, options?: { limit?: number; offset?: number; type?: AgentLogEntry["type"]; excludeLane?: AgentLogEntry["lane"] }, ): Promise<AgentLogEntry[]> {
     return getAgentLogsImpl(this, taskId, options);
   }
-  async getAgentLogCount(taskId: string, options?: { type?: AgentLogEntry["type"] }): Promise<number> {
+  /* FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215): the count accepts the SAME `excludeLane` as the read, so a cursor is always a count over the population its reader consumes. */
+  async getAgentLogCount(taskId: string, options?: { type?: AgentLogEntry["type"]; excludeLane?: AgentLogEntry["lane"] }): Promise<number> {
     return getAgentLogCountImpl(this, taskId, options);
   }
 
 /** Get persisted agent log entries for a task filtered by an inclusive time range. */
-  async getAgentLogsByTimeRange( taskId: string, startIso: string, endIso: string | null, ): Promise<AgentLogEntry[]> {
-    return getAgentLogsByTimeRangeImpl(this, taskId, startIso, endIso);
+  /* FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215): the window filter and the lane exclusion are independent axes; a run's reported volume passes `excludeLane: "heartbeat"` while its transcript passes nothing. */
+  async getAgentLogsByTimeRange( taskId: string, startIso: string, endIso: string | null, options?: { excludeLane?: AgentLogEntry["lane"] }, ): Promise<AgentLogEntry[]> {
+    return getAgentLogsByTimeRangeImpl(this, taskId, startIso, endIso, options);
   }
   async importLegacyAgentLogs(): Promise<number> {
     return importLegacyAgentLogsImpl(this);

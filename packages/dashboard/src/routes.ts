@@ -746,6 +746,20 @@ export interface RunTimelineResponse {
   counts: {
     auditEvents: number;
     logEntries: number;
+    /*
+    FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+    A run's reported log volume has to NAME the lane it measured. `logEntries` stays the whole-window count so
+    an operator diagnosing heartbeat contamination still sees the total (the timeline below deliberately keeps
+    every lane's rows for exactly that reason); `logEntriesByLane` is what makes the number mean something —
+    `heartbeat` is the poll traffic that ticked inside the window, `taskLane` is the card's own session, and
+    `unattributed` is every row written before attribution existed. Without the split, "412 log entries" for a
+    30-second run was a count of polls that said nothing about the run.
+    */
+    logEntriesByLane: {
+      heartbeat: number;
+      taskLane: number;
+      unattributed: number;
+    };
   };
   /** Merged and deterministically sorted timeline */
   timeline: TimelineEntry[];

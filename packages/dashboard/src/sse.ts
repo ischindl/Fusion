@@ -958,6 +958,14 @@ export function createSSE(
         timestamp: entry.timestamp,
         type: entry.type,
         agent: entry.agent,
+        /*
+        FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+        The whitelist must list `lane` or the attribution never crosses the wire: the persisted row and the
+        Activity tab would disagree about which session spoke, and a client could only fall back to `agent` —
+        the constructor's role — which is the field this change stops treating as attribution. `detail` stays
+        out: it can carry tool output, and the live frame needs only the classification.
+        */
+        lane: entry.lane,
       };
       sendTaskEvent("agent:log", payload, (value) => value);
     };

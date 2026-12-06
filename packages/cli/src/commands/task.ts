@@ -14,7 +14,7 @@ The archive call sites exist again — `runTaskArchive`/`runTaskUnarchive` below
 is an operator-facing surface; archiving without the liveness guard would let the CLI remove a worktree that
 still holds a running session, which is exactly what the trio refuses.
 */
-import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, readTaskPlanningContinuations, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError} from "@fusion/core";
+import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, readTaskPlanningContinuations, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type AgentLogLane, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError} from "@fusion/core";
 import { describeBodyRefusalSuffix } from "./task-text-intake.js";
 import {isFailedNoVerdictPreMergeReviewResult, admitTaskToWip, isFirstPlanningToWipAdmission, isInReviewMissingWorktreeSessionStartFailure, planTaskWorktreePath, runAiMerge, landWorkspaceTask, withWorkspaceMergeDispatchLease, clearOwnedMergeStamp, reconcileUnownedStaleMergeStamp, SelfHealingManager, resolveIntegrationBranch, resolveProjectNamespace, readLandedRefVanishedVerdict, type LandedRefVanishedOutcome, type LandedRefVerdictRead, type PreMergeGateApprovalDetail, installBaselineArchiveWorktreeDisposer} from "@fusion/engine";
 /*
@@ -1852,6 +1852,13 @@ export interface LogsOptions {
   follow?: boolean;
   limit?: number;
   type?: AgentLogType;
+  /**
+   * FNXC:AgentLogLaneAttribution 2026-12-06-01:55 (RUFU-215): drop one lane's rows from the read, the CLI
+   * mirror of `exclude_lane` on `fn_task_logs_read` and `?exclude_lane=` on the API. An UNATTRIBUTED row is
+   * never dropped by it (core's rule), so this cannot empty a card whose logs predate attribution. Default
+   * unset keeps printing every lane: the flag is a lens, not a new default.
+   */
+  excludeLane?: AgentLogLane;
 }
 
 // ANSI color codes for terminal output
@@ -1893,24 +1900,37 @@ FNXC:CliTaskLogs 2026-08-29-04:55:
 FN-253 makes tool arguments and results default-persisted. Keep short single-line details inline,
 but render longer or multiline payloads as one indented, dimmed block so each log entry remains one
 console.log call while terminal readers can scan the complete bounded durable payload.
+
+FNXC:AgentLogLaneAttribution 2026-12-06-00:40 (RUFU-215):
+Exported so the Step-4 compatibility characterization can drive this renderer with a legacy+heartbeat corpus:
+the claim "a row written before attribution renders byte-for-byte as before" is only evidence if something runs
+the row through the renderer. Exporting changes no behavior.
 */
-function formatLogEntry(entry: AgentLogEntry): string {
+export function formatLogEntry(entry: AgentLogEntry): string {
   const ts = formatTimestamp(entry.timestamp);
+  /*
+  FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+  `[EXECUTOR]` here is the logger's ROLE, and this line is the one surface where an operator most often asks
+  "was this card actually working?". The lane is appended when the row carries one, so a heartbeat row rendered
+  under an executor-role agent reads as a poll rather than as the executor's own output. A row with no lane —
+  every entry written before attribution — renders byte-for-byte as before.
+  */
   const agent = entry.agent ? `[${entry.agent.toUpperCase()}] ` : "";
+  const lane = entry.lane ? `${ANSI.dim}[${entry.lane.toUpperCase()}]${ANSI.reset} ` : "";
 
   switch (entry.type) {
     case "text":
-      return `  ${ts} ${agent}${entry.text}`;
+      return `  ${ts} ${agent}${lane}${entry.text}`;
     case "thinking":
-      return `${ANSI.dim}${ANSI.gray}  ${ts} ${agent}[THINK] ${entry.text}${ANSI.reset}`;
+      return `${ANSI.dim}${ANSI.gray}  ${ts} ${agent}${lane}[THINK] ${entry.text}${ANSI.reset}`;
     case "tool":
-      return `  ${ts} ${agent}[TOOL] ${entry.text}${formatToolDetail(entry.detail)}`;
+      return `  ${ts} ${agent}${lane}[TOOL] ${entry.text}${formatToolDetail(entry.detail)}`;
     case "tool_result":
-      return `  ${ts} ${agent}[RESULT] ${entry.text}${formatToolDetail(entry.detail)}`;
+      return `  ${ts} ${agent}${lane}[RESULT] ${entry.text}${formatToolDetail(entry.detail)}`;
     case "tool_error":
-      return `${ANSI.red}  ${ts} ${agent}[ERROR] ${entry.text}${formatToolDetail(entry.detail)}${ANSI.reset}`;
+      return `${ANSI.red}  ${ts} ${agent}${lane}[ERROR] ${entry.text}${formatToolDetail(entry.detail)}${ANSI.reset}`;
     default:
-      return `  ${ts} ${agent}${entry.text}`;
+      return `  ${ts} ${agent}${lane}${entry.text}`;
   }
 }
 
@@ -1926,6 +1946,23 @@ function printEntries(entries: AgentLogEntry[]): void {
 /**
  * Filter and limit entries based on options
  */
+/**
+ * The CLI's lane-exclusion rule, shared by the initial read's caller and the `--follow` tail.
+ *
+ * FNXC:AgentLogLaneAttribution 2026-12-06-01:55 (RUFU-215):
+ * Exact-lane equality, mirroring core's file-store filter (`entry.lane === excludeLane`) and deliberately NOT
+ * the crediting predicate: an UNATTRIBUTED row is never dropped by a lane exclusion, so no `--exclude-lane`
+ * value can empty a card whose logs predate attribution — the same backfill-free rule every other surface
+ * obeys. Extracted (not inlined) so the rule that decides what an operator sees in a long-lived tail is a
+ * function a test can drive rather than a condition inside a file-watcher callback.
+ */
+export function agentLogLaneExcluded(
+  entry: Pick<AgentLogEntry, "lane">,
+  excludeLane: AgentLogLane | undefined,
+): boolean {
+  return excludeLane !== undefined && entry.lane === excludeLane;
+}
+
 function filterEntries(entries: AgentLogEntry[], options: LogsOptions): AgentLogEntry[] {
   let result = entries;
 
@@ -1962,7 +1999,7 @@ export async function runTaskLogs(id: string, options: LogsOptions = {}, project
       } catch {
         throw new Error(`Task ${id} not found`);
       }
-      return context.store.getAgentLogs(id);
+      return context.store.getAgentLogs(id, options.excludeLane ? { excludeLane: options.excludeLane } : undefined);
     });
   } catch (error) {
     await closeProjectStore(context).catch(() => {});
@@ -2048,8 +2085,15 @@ export async function runTaskLogs(id: string, options: LogsOptions = {}, project
             if (!line.trim()) continue;
             try {
               const entry = JSON.parse(line) as AgentLogEntry;
+              /*
+              FNXC:AgentLogLaneAttribution 2026-12-06-01:55 (RUFU-215): the tail follows the SAME exclusion rule
+              as the initial read (exact lane equality, never an unattributed row), because `--follow`
+              `--exclude-lane heartbeat` that started printing polls the moment it caught up would be a filter
+              that quietly turns back off.
+              */
+              const laneExcluded = agentLogLaneExcluded(entry, options.excludeLane);
               // Apply type filter if specified
-              if (!options.type || entry.type === options.type) {
+              if (!laneExcluded && (!options.type || entry.type === options.type)) {
                 console.log(formatLogEntry(entry));
               }
             } catch {

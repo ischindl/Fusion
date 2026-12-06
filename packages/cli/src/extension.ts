@@ -2945,13 +2945,24 @@ export default function kbExtension(pi: ExtensionAPI) {
       detail: Type.Optional(Type.Union([
         Type.Literal("preview"), Type.Literal("full"),
       ], { description: "Tool-detail mode. Preview (default) bounds each detail row; full lifts that row preview while the whole response remains bounded." })),
+      /*
+      FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+      Same optional lane exclusion as the engine registrations, so no surface forces a reader to ingest an
+      idle agent's poll rows in order to read a card's own activity — and no surface hides them either: the
+      default returns every lane and each row is labelled with its own.
+      */
+      exclude_lane: Type.Optional(Type.Union([
+        Type.Literal("executor"), Type.Literal("triage"), Type.Literal("reviewer"),
+        Type.Literal("merger"), Type.Literal("heartbeat"), Type.Literal("validation"),
+      ], { description: "Drop rows attributed to this session lane before paging and counting. Omit to return every lane (default)." })),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const store = await getStore(ctx.cwd);
       const { limit, offset } = normalizeAgentLogPaging(params.limit, params.offset);
+      const excludeLane = params.exclude_lane as "executor" | "triage" | "reviewer" | "merger" | "heartbeat" | "validation" | undefined;
       const [entries, total] = await Promise.all([
-        store.getAgentLogs(params.id, { limit, offset, type: params.type }),
-        store.getAgentLogCount(params.id, { type: params.type }),
+        store.getAgentLogs(params.id, { limit, offset, type: params.type, ...(excludeLane ? { excludeLane } : {}) }),
+        store.getAgentLogCount(params.id, { type: params.type, ...(excludeLane ? { excludeLane } : {}) }),
       ]);
       return {
         content: [{ type: "text", text: buildTaskAgentLogReadText(entries, {
@@ -2961,8 +2972,9 @@ export default function kbExtension(pi: ExtensionAPI) {
           offset,
           type: params.type,
           detail: params.detail,
+          ...(excludeLane ? { excludeLane } : {}),
         }) }],
-        details: { taskId: params.id, total, limit, offset, type: params.type },
+        details: { taskId: params.id, total, limit, offset, type: params.type, ...(excludeLane ? { excludeLane } : {}) },
       };
     },
   });

@@ -14,6 +14,12 @@ import {
   type PlannerOversightLevel,
   type Task,
   type Settings,
+  /*
+  FNXC:AgentLogLaneAttribution 2026-12-06-00:15 (RUFU-215): the store port below names the lane it excludes, so
+  the lane vocabulary travels with the port declaration. It comes from `@fusion/core`, the owner of the
+  vocabulary, not from the prompt-rendering module that only borrows it.
+  */
+  type AgentLogLane,
 } from "@fusion/core";
 import { createLogger } from "../logger.js";
 import { emitBoundedRunAudit } from "../util/emit-bounded-run-audit.js";
@@ -44,7 +50,13 @@ export interface OverseerAdvisorServiceStore {
   getSettings?(): Promise<Settings | undefined>;
   recordRunAuditEvent?(input: unknown): unknown;
   getRunAuditEvents?(options?: unknown): unknown[];
-  getAgentLogs?(taskId: string, opts?: { limit?: number }): Promise<OverseerLogEntry[]>;
+  /*
+  FNXC:AgentLogLaneAttribution 2026-12-05-23:55 (RUFU-215):
+  The port widens with the store rather than staying `{ limit }`: the advisor's feed cursor is a count over
+  the SAME row set its reader consumes (`excludeLane: "heartbeat"`), and a port that could not express the
+  exclusion would make any future read through this seam silently all-lanes again.
+  */
+  getAgentLogs?(taskId: string, opts?: { limit?: number; excludeLane?: AgentLogLane }): Promise<OverseerLogEntry[]>;
 }
 
 export type OverseerAdvisorAgentFactory = (ctx: {

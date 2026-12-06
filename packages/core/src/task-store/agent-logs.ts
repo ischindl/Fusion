@@ -116,7 +116,7 @@ export function flushAgentLogBufferImpl(store: TaskStore): void {
     }
   }
 
-export async function appendAgentLogBatchImpl(store: TaskStore, entries: Array<{ taskId: string; text: string; type: AgentLogEntry["type"]; detail?: string; detailSpill?: AgentLogEntry["detailSpill"]; agent?: AgentLogEntry["agent"]; durationMs?: number; timeToFirstTokenMs?: number }>,): Promise<void> {
+export async function appendAgentLogBatchImpl(store: TaskStore, entries: Array<{ taskId: string; text: string; type: AgentLogEntry["type"]; detail?: string; detailSpill?: AgentLogEntry["detailSpill"]; agent?: AgentLogEntry["agent"]; lane?: AgentLogEntry["lane"]; durationMs?: number; timeToFirstTokenMs?: number }>,): Promise<void> {
     /*
     FNXC:AgentLogging 2026-08-29-04:26:
     AgentLogger uses this batch path in production, so fields dropped here disappear from durable logs,
@@ -181,6 +181,8 @@ export async function appendAgentLogBatchImpl(store: TaskStore, entries: Array<{
           // The hand-written literal is where a field physically dies between buffer and disk.
           ...(entry.detailSpill !== undefined && { detailSpill: entry.detailSpill }),
           agent: entry.agent ?? null,
+          // The hand-written literal is where a field physically dies between buffer and disk.
+          ...(entry.lane != null && { lane: entry.lane }),
           durationMs: entry.durationMs ?? null,
           timeToFirstTokenMs: entry.timeToFirstTokenMs ?? null,
         })),
@@ -236,6 +238,13 @@ export async function appendAgentLogBatchImpl(store: TaskStore, entries: Array<{
         ...(entry.detail !== undefined && { detail: entry.detail }),
         ...(entry.detailSpill !== undefined && { detailSpill: entry.detailSpill }),
         ...(entry.agent !== undefined && { agent: entry.agent }),
+        /*
+        FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+        Same hand-picked key list, same failure mode: this emit is the production path AgentLogger takes, so a
+        lane omitted HERE reaches every live subscriber without attribution even though disk has it — the
+        exact inversion this card exists to close. Listed explicitly, never spread.
+        */
+        ...(entry.lane !== undefined && { lane: entry.lane }),
         ...(entry.durationMs !== undefined && { durationMs: entry.durationMs }),
         ...(entry.timeToFirstTokenMs !== undefined && { timeToFirstTokenMs: entry.timeToFirstTokenMs }),
       });

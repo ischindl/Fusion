@@ -13,7 +13,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import * as fusionCore from "@fusion/core";
-import type { Agent, AgentState, AgentCapability, AgentUpdateInput, AgentLogEntry, Artifact, ArtifactCreateInput, ArtifactWithTask, Task, TaskDocument, TaskDocumentCreateInput, TaskStore, RunMutationContext, MessageStore, Message, SourceType, Settings, ResearchRun, ResearchRunStatus, TaskCreateInput, ReflectionStore, ApprovalRequestStore, ProjectSettings, ChatStore, WorkflowSettingDefinition, GoalStatus, WorkflowIrNode, IdeationCandidate, MissionWithHierarchy, DbTransaction, WorkflowIr, WorkflowSelection, WorkflowSelectionCache, WorkflowSelectionReadTally, WorkflowDefinitionReadTally } from "@fusion/core";
+import type { Agent, AgentState, AgentCapability, AgentUpdateInput, AgentLogEntry, AgentLogLane, Artifact, ArtifactCreateInput, ArtifactWithTask, Task, TaskDocument, TaskDocumentCreateInput, TaskStore, RunMutationContext, MessageStore, Message, SourceType, Settings, ResearchRun, ResearchRunStatus, TaskCreateInput, ReflectionStore, ApprovalRequestStore, ProjectSettings, ChatStore, WorkflowSettingDefinition, GoalStatus, WorkflowIrNode, IdeationCandidate, MissionWithHierarchy, DbTransaction, WorkflowIr, WorkflowSelection, WorkflowSelectionCache, WorkflowSelectionReadTally, WorkflowDefinitionReadTally } from "@fusion/core";
 import { listTraits, isBuiltinWorkflowId, isTaskNotFoundError, renderTaskCommentSection, renderTaskGateEvidenceSection, AgentStore, validateColumnAgentBindings, ColumnAgentBindingError, stripApprovalBypassFlags, WorkflowSettingRejectionError, resolveEffectiveSettingsById, resolveWorkflowIrById, findOrphanedSettingValues, BUILTIN_WORKFLOW_SETTINGS, MAX_TASK_LIST_TEXT_CHARS, TASK_BOARD_READ_CAVEAT, formatCurrentTaskLine, normalizeWorkflowIcon, parseWorkflowIr, WorkflowIrError, assertColumnTraitsValid, ColumnTraitValidationError, formatAgentTimestamp, formatAgentDiagnosticLines, withAgentPendingApprovalCounts, isArchiveMemoryFileName } from "@fusion/core";
 import type { AgentApprovalCountStore } from "@fusion/core";
 import { promoteHeldTask } from "./execution/hold-release.js";
@@ -66,6 +66,7 @@ freeze, so one query over `task:external-block-parked` finds a frozen card which
 */
 import { generateSyntheticRunId } from "./util/run-audit.js";
 import { guardBoundWriteTarget, isBlankSuppliedTargetId, resolveWriteTarget, writeTargetErrorResult } from "./task-write-target.js";
+import { resolveHeartbeatWriteTarget } from "./agents/heartbeat-task-write-target-guard.js";
 import { computeApprovalDedupeKey } from "./agents/agent-action-gate.js";
 import { MessageDeliveryAutoRecoveryHandler } from "./auto-recovery-handlers/message-delivery.js";
 import { emitGoalRetrievalAudit } from "./goals/goal-anchoring-audit.js";
@@ -164,6 +165,28 @@ const agentLogDetailModeParams = Type.Union([
   description: "Tool-detail mode. Preview (default) bounds each detail row; full lifts that row preview while the whole response remains bounded.",
 });
 
+/**
+ * Optional lane filter for `fn_task_logs_read`.
+ *
+ * FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+ * The filter is expressed as an EXCLUSION, not a selection, and it defaults to omitting nothing. A caller
+ * diagnosing heartbeat contamination has to be able to SEE the poll rows, so the default read shows every lane
+ * and labels each row with its own; a caller that wants the card's own activity says `exclude_lane: "heartbeat"`.
+ * Excluding one named lane is also exactly what the store read op can honour inside the bounded window
+ * (`excludeLane`), which is where it must happen: filtering rows after the page is returned would break the
+ * `total`/offset contract the same read advertises.
+ */
+const agentLogLaneParams = Type.Union([
+  Type.Literal("executor"),
+  Type.Literal("triage"),
+  Type.Literal("reviewer"),
+  Type.Literal("merger"),
+  Type.Literal("heartbeat"),
+  Type.Literal("validation"),
+], {
+  description: "Drop rows attributed to this session lane before paging and counting. Omit to return every lane (default) — the row label names each row's lane, so contamination stays visible.",
+});
+
 /*
 FNXC:TaskLogsRead 2026-09-09-15:19:
 RUFU-204: the task-bound registration previously exposed no target field and its execute discarded caller
@@ -180,6 +203,7 @@ export const taskLogsReadParams = Type.Object({
   offset: Type.Optional(Type.Number({ description: "Number of matching entries to skip from the newest entry (default 0)." })),
   type: Type.Optional(agentLogTypeParams),
   detail: Type.Optional(agentLogDetailModeParams),
+  exclude_lane: Type.Optional(agentLogLaneParams),
 });
 
 export const chatTaskLogsReadParams = Type.Object({
@@ -188,6 +212,7 @@ export const chatTaskLogsReadParams = Type.Object({
   offset: Type.Optional(Type.Number({ description: "Number of matching entries to skip from the newest entry (default 0)." })),
   type: Type.Optional(agentLogTypeParams),
   detail: Type.Optional(agentLogDetailModeParams),
+  exclude_lane: Type.Optional(agentLogLaneParams),
 });
 
 export const taskListParams = Type.Object({});
@@ -2784,9 +2809,17 @@ export function createTaskLogTool(store: TaskStore, taskId: string): ToolDefinit
  * @param store - TaskStore for task persistence
  * @param taskId - The task ID to log entries against
  * @param runContext - Optional run context for mutation correlation
+ * @param options - `lane`: the session lane this write executes under. Its only production value today is
+ *                  `"heartbeat"`, passed by `agent-heartbeat.ts` — see the call-site note in `execute`.
  * @returns ToolDefinition for the `fn_task_log` tool
  */
-export function createTaskLogToolWithContext(store: TaskStore, taskId: string, runContext?: RunMutationContext): ToolDefinition {
+export function createTaskLogToolWithContext(
+  store: TaskStore,
+  taskId: string,
+  runContext?: RunMutationContext,
+  options?: { lane?: AgentLogLane },
+): ToolDefinition {
+  const writeLane = options?.lane;
   return {
     name: "fn_task_log",
     label: "Log Entry",
@@ -2797,7 +2830,18 @@ export function createTaskLogToolWithContext(store: TaskStore, taskId: string, r
     execute: async (_id: string, params: Static<typeof taskLogParams>) => {
       // FNXC:CrossCardWriteAuth 2026-09-23-22:56: RUFU-281 — same target resolution as the plain variant;
       // the run context still attributes the write to this session's run, which is the writer's identity.
-      const target = resolveWriteTarget(taskId, params, { toolName: "fn_task_log", disposition: "honours" });
+      /*
+      FNXC:HeartbeatWriteTarget 2026-12-06-00:15 (RUFU-215):
+      The two variants STOP sharing the target decision, because sharing it is what handed the heartbeat lane
+      authority it was never granted. `honours` is RUFU-281's authority for an EXECUTOR that legitimately
+      annotates another card, and this factory is mounted only by `agent-heartbeat.ts`, so a timer tick could
+      open any card's History tab and append a line to it. A heartbeat-lane write now resolves through
+      `resolveHeartbeatWriteTarget`, which keeps every canonical refusal of the shared seam and drops the
+      cross-card arm; the executor-facing plain factory is untouched.
+      */
+      const target = writeLane === "heartbeat"
+        ? resolveHeartbeatWriteTarget(taskId, params, { toolName: "fn_task_log" })
+        : resolveWriteTarget(taskId, params, { toolName: "fn_task_log", disposition: "honours" });
       if (!target.ok) return writeTargetErrorResult(target.refusal);
       /*
       FNXC:AgentTextCharset 2026-11-04-12:08 (RUFU-307): the mounted variant needs the same guard as its
@@ -2871,10 +2915,17 @@ export function renderAgentLogEntries(entries: AgentLogEntry[], options?: Render
 
 function formatAgentLogBlock(entry: AgentLogEntry, text: string, detailPreviewMax?: number): string {
   const agent = entry.agent ? ` (${entry.agent})` : "";
+  /*
+  FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+  `( executor )` in a row header is the LOGGED ROLE, not attribution — the same conflation that let an idle poll
+  pass as a lane's own output in a model's own reading of a card. The lane is appended only when the row carries
+  one, so a pre-attribution row renders byte-for-byte as it does today (this string is a tested contract).
+  */
+  const lane = entry.lane ? ` [lane:${entry.lane}]` : "";
   const detail = entry.detail !== undefined
     ? `\nDetail:\n${buildAgentLogDetailPreview(entry.detail, detailPreviewMax)}`
     : "";
-  return `[${entry.timestamp}] ${entry.type}${agent}\n${text}${detail}`;
+  return `[${entry.timestamp}] ${entry.type}${agent}${lane}\n${text}${detail}`;
 }
 
 export type AgentLogReadDetailMode = "preview" | "full";
@@ -2887,6 +2938,12 @@ export interface TaskAgentLogReadTextOptions {
   offset: number;
   type?: AgentLogEntry["type"];
   detail?: AgentLogReadDetailMode;
+  /**
+   * FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215): when a lane was excluded, the header says so.
+   * `total` is the count of the rows the filter left, and a reader who does not know a filter ran reads that
+   * number as the card's whole log — the same misreading that made an 80-row window look like an idle card.
+   */
+  excludeLane?: AgentLogEntry["lane"];
 }
 
 /*
@@ -2902,7 +2959,8 @@ is the single producer of the header line across all three registrations — no 
 */
 export function buildTaskAgentLogReadText(entries: AgentLogEntry[], options: TaskAgentLogReadTextOptions): string {
   const filter = options.type ? `, type=${options.type}` : "";
-  const header = `Agent log (${options.taskId}): ${entries.length}/${options.total} entries (limit=${options.limit}, offset=${options.offset}${filter})`;
+  const laneFilter = options.excludeLane ? `, exclude_lane=${options.excludeLane}` : "";
+  const header = `Agent log (${options.taskId}): ${entries.length}/${options.total} entries (limit=${options.limit}, offset=${options.offset}${filter}${laneFilter})`;
   /*
    * FNXC:AgentLogDetailSpill 2026-11-06-00:46 (RUFU-340):
    * `detail: "full"` is now a promise the storage layer can keep, so the pre-existing whole-response budget
@@ -2974,13 +3032,14 @@ genuine typed miss or an empty result stays an informative success text.
 async function readTaskAgentLogs(
   store: TaskStore,
   taskId: string,
-  params: { limit?: unknown; offset?: unknown; type?: AgentLogEntry["type"]; detail?: AgentLogReadDetailMode },
+  params: { limit?: unknown; offset?: unknown; type?: AgentLogEntry["type"]; detail?: AgentLogReadDetailMode; exclude_lane?: AgentLogEntry["lane"] },
 ) {
   const { limit, offset } = normalizeAgentLogPaging(params.limit, params.offset);
+  const excludeLane = params.exclude_lane;
   try {
     const [entries, total] = await Promise.all([
-      store.getAgentLogs(taskId, { limit, offset, type: params.type }),
-      store.getAgentLogCount(taskId, { type: params.type }),
+      store.getAgentLogs(taskId, { limit, offset, type: params.type, ...(excludeLane ? { excludeLane } : {}) }),
+      store.getAgentLogCount(taskId, { type: params.type, ...(excludeLane ? { excludeLane } : {}) }),
     ]);
     return {
       content: [{ type: "text" as const, text: buildTaskAgentLogReadText(entries, {
@@ -2990,8 +3049,9 @@ async function readTaskAgentLogs(
         offset,
         type: params.type,
         detail: params.detail,
+        ...(excludeLane ? { excludeLane } : {}),
       }) }],
-      details: { taskId, total, limit, offset, type: params.type },
+      details: { taskId, total, limit, offset, type: params.type, ...(excludeLane ? { excludeLane } : {}) },
     };
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   } catch (err: any) {

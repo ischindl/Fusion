@@ -12,8 +12,15 @@ import { recordReadCall } from "./read-attribution.js";
 import { shouldWarnPromptParseFailure } from "./task-artifacts-ops.js";
 import {readFile} from "node:fs/promises";
 import {join} from "node:path";
-import {existsSync, statSync} from "node:fs";
+import {existsSync} from "node:fs";
 import type {Task, TaskDetail, ColumnId, ArchivedTaskEntry, TaskVerificationRequest, TaskVerificationResultSummary, TaskVerificationStatus, TaskRecommendation, TaskRecommendationListItem, TaskRecommendationListPage, Settings, TaskLogEntry} from "../types.js";
+/*
+FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+THE clause-3 home. A stall/clock reader in this file asks the shared predicate whether a row credits a lane;
+it never hand-rolls `entry.agent === role` or `entry.lane === "heartbeat"`, because the unattributed-row
+fallback that keeps a legacy log's liveness unchanged lives in that one function and nowhere else.
+*/
+import {agentLogRowCreditsTaskLane} from "../types.js";
 import * as schema from "../postgres/schema/index.js";
 // `getTableColumns` is deliberately absent: the searched board page used to project the whole row that way,
 // which is the 25 MB `log` column riding along with every card (RUFU-312 step 2 — see listCurrentTasksPage).
@@ -21,7 +28,7 @@ import { and, desc, eq, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-
 import "../builtin-traits.js";
 import {allowsAutoMergeProcessing} from "../merge/task-merge.js";
 import {getInReviewStallReason, DEFAULT_STALE_MERGING_MIN_AGE_MS, type InReviewStallContext} from "../tasks/in-review-stall.js";
-import {getAgentLogFilePath} from "../agents/agent-log-file-store.js";
+import {getAgentLogFilePath, readLatestTaskLaneActivityMs} from "../agents/agent-log-file-store.js";
 import {DEFAULT_IN_REVIEW_STALLED_THRESHOLD_MS, getInReviewStalledSignal, type InReviewStalledContext} from "../tasks/in-review-stalled.js";
 import {getStalePausedReviewSignal, type StalePausedReviewContext} from "../tasks/stale-paused-review.js";
 import {getStalePausedTodoSignal} from "../tasks/stale-paused-todo.js";
@@ -98,15 +105,31 @@ function mergePrimaryById<T extends { id: string }>(primary: T[], secondary: T[]
 }
 
 /**
- * Latest agent-log activity for a task: newest matching in-memory buffer entry
- * or the on-disk agent-log.jsonl mtime, whichever is fresher. Mirrors main's
- * TaskStore.getLatestAgentLogActivityMs (FNXC:WorkflowLifecycle 2026-07-01-23:27).
+ * Latest agent-log activity that credits a TASK LANE: newest matching in-memory buffer row that is not a
+ * heartbeat write, or the newest non-heartbeat row on disk, whichever is fresher.
+ *
+ * FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+ * This is the single read that fed six stall-badge sites (`hasFreshAgentLogActivitySinceTaskUpdate` at six
+ * call sites) and it used to answer from the log file's `mtimeMs`, which a heartbeat tick into the bound card's
+ * log resets as surely as a real activity row. The predicate's clause 3 lives in
+ * {@link agentLogRowCreditsTaskLane}: a row with no `lane` is activity exactly as before, so this change
+ * removes heartbeat credit and changes nothing else. `stat` stays the cheap "does the file exist" gate and is
+ * never the returned answer; the disk half parses a bounded tail and returns the ROW's own timestamp.
+ *
+ * Deliberately un-exposed as a public store method, per the file-surface inventory rule: the one read path
+ * that needs to know whether a card's own lane was active is this helper, used only from within this file.
  */
 function getLatestAgentLogActivityMs(store: TaskStore, taskId: string): number | undefined {
   let latest = Number.NEGATIVE_INFINITY;
+  /*
+   * Newest-first, and a heartbeat row is SKIPPED rather than terminating the scan: the newest row for this
+   * card is very often the poll that just ticked, and `break`ing on it would report the heartbeat's timestamp
+   * as activity — the exact defect being removed. Keep walking until a row credits a task lane.
+   */
   for (let index = store.agentLogBuffer.length - 1; index >= 0; index -= 1) {
     const entry = store.agentLogBuffer[index];
     if (entry?.taskId !== taskId) continue;
+    if (!agentLogRowCreditsTaskLane(entry)) continue;
     const parsed = Date.parse(entry.timestamp);
     if (Number.isFinite(parsed)) {
       latest = Math.max(latest, parsed);
@@ -117,9 +140,9 @@ function getLatestAgentLogActivityMs(store: TaskStore, taskId: string): number |
   try {
     const filePath = getAgentLogFilePath(store.taskDir(taskId));
     if (existsSync(filePath)) {
-      const fileMtimeMs = statSync(filePath).mtimeMs;
-      if (Number.isFinite(fileMtimeMs)) {
-        latest = Math.max(latest, fileMtimeMs);
+      const taskLaneActivityMs = readLatestTaskLaneActivityMs(store.taskDir(taskId));
+      if (taskLaneActivityMs !== null && Number.isFinite(taskLaneActivityMs)) {
+        latest = Math.max(latest, taskLaneActivityMs);
       }
     }
   } catch (error) {

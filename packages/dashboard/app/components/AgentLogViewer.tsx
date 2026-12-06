@@ -238,7 +238,17 @@ function CollapsibleToolDetail({ detail, type = "tool_result" }: CollapsibleTool
 function shouldShowBadge(entry: AgentLogEntry, previousEntry?: AgentLogEntry): boolean {
   if (!entry.agent) return false;
   if (isToolLikeType(entry.type)) return true;
-  return !previousEntry || previousEntry.agent !== entry.agent || previousEntry.type !== entry.type;
+  /*
+  FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+  A lane change is a badge boundary. Rows from two sessions of the SAME role can interleave — an idle poll
+  writes between an executor's rows — and without this the second row's badge is suppressed, so the poll line
+  renders with no attribution at all inside the executor's block. Legacy rows have no lane, so nothing changes
+  for a pre-attribution log.
+  */
+  return !previousEntry
+    || previousEntry.agent !== entry.agent
+    || previousEntry.type !== entry.type
+    || previousEntry.lane !== entry.lane;
 }
 
 interface RenderEntry {
@@ -280,6 +290,13 @@ function buildRenderGroups(renderEntries: RenderEntry[], entryKeys: string[]): A
         if (
           nextEntry.type !== entry.type
           || nextEntry.agent !== entry.agent
+          /*
+          FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+          Text/thinking runs glue only within one lane. Rows are grouped by role and type to render one block,
+          and this viewer is what an operator reads to decide what a lane actually said — a heartbeat line
+          spliced into the middle of an executor's streamed text is a sentence the executor never wrote.
+          */
+          || nextEntry.lane !== entry.lane
           || next.hiddenToolBoundaryId !== hiddenToolBoundaryId
         ) {
           break;
@@ -781,6 +798,16 @@ export function AgentLogViewer({
           const agentBadge = group.showBadge ? (
             <span className="agent-log-badge-row">
               <span className="agent-log-agent-badge">[{getAgentDisplayName(firstEntry.agent!, t as TFunction<"app">)}]</span>
+              {/*
+              FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+              The badge above shows the agent's ROLE; this chip shows the session that wrote the row. They are
+              different facts and the badge alone cannot express them — an executor-role durable agent's idle
+              poll and its assigned card's work both read `[Executor]` otherwise. Rendered only when the row
+              carries attribution, so a pre-attribution log is unchanged.
+              */}
+              {firstEntry.lane ? (
+                <span className="agent-log-lane-badge" data-testid="agent-log-lane-badge">{firstEntry.lane}</span>
+              ) : null}
               {timestampSpan}
               {preciseTimestamp}
             </span>

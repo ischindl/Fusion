@@ -4,6 +4,13 @@
  */
 
 import type { ColumnId } from "../board/board.js";
+/*
+FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+Imported for the parity assertion ONLY, never re-exported under a second name: `AgentLogLane` must stay the
+one vocabulary a log row speaks, and this leaf module (it imports nothing) is the core-side mirror of the
+engine's `SessionPurpose`. A type-only import keeps the emitted module graph unchanged.
+*/
+import type { MockSessionPurpose } from "../../ai/mock-provider-constants.js";
 
 export type StepStatus = "pending" | "in-progress" | "done" | "skipped";
 
@@ -153,6 +160,132 @@ export interface ActivityLogEntry {
 export type AgentRole = "triage" | "executor" | "reviewer" | "merger";
 
 /*
+FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+The persisted agent log is ONE per-card stream that a heartbeat session already writes into beside the lane
+doing the card's work: durable-agent.ts publishes the shared task-prompt fingerprint into every lane's tool
+list, so `fn_task_update`/`fn_task_log`/`fn_task_done`/`fn_task_document_*` are callable from a heartbeat
+turn. Before this type the only attribution on a row was `agent`, written by the logger's constructor rather
+than by the session producing the row, so every consumer asking "is this row the task's own activity?" had
+no fact to read. A heartbeat poll every few seconds therefore kept a dead executor looking alive to every
+liveness, silence, and activity clock while the card face stayed frozen, because `TaskDetailModal` re-fetches
+on `task:updated`/`task:move` only and a heartbeat writes neither.
+
+The lane is NOT a role. `AgentRole` is the four board roles and carries none of `heartbeat`, `validation`,
+`engineer`, `scheduler`, or `custom`, so an idle poll taken by an executor-tagged durable agent is
+unspeakable on the role axis. Never widen `AgentRole` to carry a lane, and never derive a lane from a role:
+`engineer`, `scheduler`, and `custom` are durable-agent role tags that are not session purposes at all, so a
+role-derived default must never name a task lane for them.
+*/
+
+/**
+ * The session lane that produced a persisted agent-log row. Members are EXACTLY the runtime-resolution
+ * session-purpose vocabulary (`SessionPurpose` in the engine, `MockSessionPurpose` in core). Declared here
+ * because `AgentLogEntry` lives in core and core cannot import the engine's type; the parity assertion
+ * below turns a divergence into a build failure instead of a silently seventh value.
+ */
+export type AgentLogLane =
+  | "executor"
+  | "triage"
+  | "reviewer"
+  | "merger"
+  | "heartbeat"
+  | "validation";
+
+/** The lanes that name task-lane work — everything the heartbeat poll is not. */
+export type TaskAgentLogLane = Exclude<AgentLogLane, "heartbeat">;
+
+/*
+FNXC:AgentLogLaneAttribution 2026-12-05-18:44 (RUFU-215):
+The closed value set behind {@link AgentLogLane}, for every surface that must VALIDATE an incoming lane
+(a tool parameter, a query string) rather than merely type it. A literal list repeated at each validation
+site is how a vocabulary drifts: the type would gain a seventh member while the parameter still refused it.
+Ordered to match the union so a diff against it is readable.
+*/
+export const AGENT_LOG_LANES: readonly AgentLogLane[] = [
+  "executor",
+  "triage",
+  "reviewer",
+  "merger",
+  "heartbeat",
+  "validation",
+];
+
+/** Compile-time parity: the lane union and the session-purpose vocabulary are one six-member set. */
+export type AgentLogLaneSessionPurposeParity = AssertSameStringSet<AgentLogLane, MockSessionPurpose>;
+
+/*
+FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+A conditional TYPE alias resolves to its error branch without failing compilation, so the alias above is only a
+promise someone must cash. This value declaration is the cashing site: if the two vocabularies ever diverge,
+`AgentLogLaneSessionPurposeParity` resolves to an object type and this assignment stops the build. Deleting it
+would leave the parity assertion as a comment that claims a gate it does not have.
+*/
+export const AGENT_LOG_LANE_SESSION_PURPOSE_PARITY: AgentLogLaneSessionPurposeParity = true;
+
+type AssertSameStringSet<A extends string, B extends string> =
+  [A] extends [B]
+    ? [B] extends [A]
+      ? true
+      : { error: "AgentLogLane and MockSessionPurpose diverged"; laneHas: Exclude<A, B>; sessionPurposeHas: Exclude<B, A> }
+    : { error: "AgentLogLane and MockSessionPurpose diverged"; laneHas: Exclude<A, B>; sessionPurposeHas: Exclude<B, A> };
+
+/**
+ * Does this row speak for `lane`? THE predicate every consumer of agent-log content calls.
+ *
+ * FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+ * Three clauses, in this order, and the order is the contract:
+ *  1. an explicit `heartbeat` lane credits NO lane, whatever `agent` says — this is the whole point;
+ *  2. an explicit task lane credits exactly that lane, because the label is the write site's own statement
+ *     and outranks the constructor's role (a `custom`-role session that labeled itself `heartbeat` still
+ *     credits nothing, and one that labels itself `executor` is trusted over its role tag);
+ *  3. an UNATTRIBUTED row — every row written before this change — falls back to role matching, the
+ *     behavior every reader had before, so a legacy log's liveness and silence are unchanged.
+ * A reader that hand-rolls `entry.agent === "reviewer"` or `entry.lane === "heartbeat"` skips clause 3 and
+ * mis-scores every legacy row. `agent-log-lane-reader-ratchet.test.ts` is what stops a new reader from
+ * starting its own rule: every agent-log read or ingest site must appear in its classification table.
+ */
+export function agentLogRowCreditsForLane(
+  row: Pick<AgentLogEntry, "lane" | "agent">,
+  lane: AgentLogLane,
+): boolean {
+  if (row.lane === "heartbeat") return false;
+  if (row.lane !== undefined) return row.lane === lane;
+  return row.agent === lane;
+}
+
+/**
+ * Does this row credit ANY task lane — is it the card's own work rather than an idle poll?
+ *
+ * FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+ * The liveness/silence form of {@link agentLogRowCreditsForLane}, for the clocks that ask "did this card do
+ * anything recently" without naming a role. Clause 3 of its sibling applies here too: an unattributed row
+ * is activity exactly as it was before attribution existed, so no legacy card loses liveness or gains a
+ * false silence. That clause lives in this file and nowhere else.
+ */
+export function agentLogRowCreditsTaskLane(row: Pick<AgentLogEntry, "lane">): boolean {
+  return row.lane !== "heartbeat";
+}
+
+/** The four lanes a board role may name. `heartbeat` and `validation` are never reachable from a role. */
+const TASK_LANES_BY_AGENT_ROLE: ReadonlySet<string> = new Set(["executor", "triage", "reviewer", "merger"]);
+
+/**
+ * The lane a writer's own `agent` role implies, or `undefined` when the role names no task lane.
+ *
+ * FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
+ * This is the FALLBACK a construction site consults when it has no lane of its own to declare — it is never
+ * the answer for a heartbeat, which labels itself `heartbeat` at its call site precisely because the same
+ * durable agent can be resolved with a task-lane role. The whitelist is the closed set, so the durable-agent
+ * role tags `engineer`, `scheduler`, and `custom` (which `AgentRole` does not carry but a cast can still put
+ * on the field) derive NO lane and leave the row unattributed — legacy role-matching behavior — rather than
+ * silently naming a lane whose session never ran. Returning `undefined` instead of a best guess is what keeps
+ * clause 3 of {@link agentLogRowCreditsForLane} true for those rows.
+ */
+export function agentLogLaneForAgentRole(role: string | null | undefined): AgentLogLane | undefined {
+  return typeof role === "string" && TASK_LANES_BY_AGENT_ROLE.has(role) ? (role as AgentLogLane) : undefined;
+}
+
+/*
 FNXC:WorkflowLifecycleColumns 2026-07-30-10:55 (Phase C convergence — vocabulary hygiene):
 
 A ROLE IS NOT A COLUMN, and the string `"triage"` names both. The planning LANE — the engine
@@ -192,6 +325,14 @@ export interface AgentLogEntry {
   text: string;
   /** The kind of entry — streamed text delta, standalone engine status message, tool invocation marker, thinking block, tool result, or tool error. */
   type: AgentLogType;
+  /**
+   * Which session lane produced this row. Optional and ABSENT for every row written before attribution
+   * landed: absence means a legacy row, never a heartbeat row, and it must keep its prior meaning at every
+   * reader. Resolve it through `agentLogRowCreditsForLane` / `agentLogRowCreditsTaskLane`, never by hand.
+   *
+   * FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215).
+   */
+  lane?: AgentLogLane;
   /**
    * For `tool`: human-readable argument summary (for example a file path or command).
    * `tool` and successful `tool_result` detail are persisted by default; an explicit
