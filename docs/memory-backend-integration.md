@@ -598,6 +598,13 @@ over exactly the directory `qmd` indexes today.** Three testable edges, none of 
    count per file. An index that cannot be thrown away is a second source of truth wearing a different
    name.
 
+**Decision recorded 2026-12-06: approved in this shape.** The operator reached the same conclusion from the
+plugin reading and stated it as: "stash vobec nezasahuje do pamate agenta ale je len jeho search memory"
+(Stash does not touch the agent's memory at all; it is only its search). The sentence names exactly the
+edges above, and one clarification belongs beside it: it describes the **target**, not today. Today the
+`memoryBackendType` switch *does* intervene in memory — it moves writes off the filesystem, stops the qmd
+refresh, and truncates a UI save to 4000 characters (§8.1). Removing that intervention is the work.
+
 ### 8.3 The identity that makes the curator non-colliding
 
 Today every memory event of a project lands in **one** session (`session_id` derived from the root), and
@@ -634,6 +641,18 @@ the caller's markdown into the dated daily layer instead of the budgeted file
 triggers **after an accepted write to that file**, never on a timer alone — a refresh that only some write
 paths perform is exactly how RUFU-1010 measured that "the Stash index never received the durable layered
 memory corpus (write paths refresh only qmd)" (`memory-backend.ts:1195-1200`).
+
+### 8.5 The order that flips the switch, and what gates each step
+
+1. Index, per-file session identity, manifest, `tier` (this section).
+2. **Parity by count per file**, sections on disk vs. rows returned, reported as a measurement — and a file
+   whose rows are missing is red, never an empty answer (RUFU-994: a refused read is not an empty memory).
+3. The A/B that decides the switch (RUFU-996) runs on that corpus. It has never run, so until step 2 lands
+   there is no measurement to argue with, only preference.
+4. Only then `memoryBackendType`, and only then `stashLegacyPersonalReadLane = false`: that lane exists to
+   cover a corpus that predates the scope (§4); an index that covers the corpus removes its reason.
+5. `qmd` stays wired as the file-index fallback until the A/B says otherwise. One knob, `memoryBackendType`,
+   and `resolveMemoryBackend` stays the only resolver.
 
 ### 8.6 What the Stash Claude plugin actually does with memory (read at the source, 2026-12-05)
 
@@ -678,14 +697,19 @@ filesystem, so "the directory search reads" could be Stash's own VFS (`/me/files
 rather than a local path. Untested here: whether a workspace can write `.md` there, and what the auth and
 latency look like from the daemon's loop. It is listed so it is not mistaken for a recommendation.
 
-### 8.5 The order that flips the switch, and what gates each step
+### 8.7 The seams the change touches (every anchor verified in this checkout)
 
-1. Index, per-file session identity, manifest, `tier` (this section).
-2. **Parity by count per file**, sections on disk vs. rows returned, reported as a measurement — and a file
-   whose rows are missing is red, never an empty answer (RUFU-994: a refused read is not an empty memory).
-3. The A/B that decides the switch (RUFU-996) runs on that corpus. It has never run, so until step 2 lands
-   there is no measurement to argue with, only preference.
-4. Only then `memoryBackendType`, and only then `stashLegacyPersonalReadLane = false`: that lane exists to
-   cover a corpus that predates the scope (§4); an index that covers the corpus removes its reason.
-5. `qmd` stays wired as the file-index fallback until the A/B says otherwise. One knob, `memoryBackendType`,
-   and `resolveMemoryBackend` stays the only resolver.
+The invariant of §8.2 is implemented at six places, and nothing else may move:
+
+| seam | file:symbol | what changes |
+|---|---|---|
+| write stays file-first | `packages/engine/src/agent-tools.ts:7400, 7443` (`appendFile`) | unchanged; it is already the only durable write |
+| refresh gate | `agent-tools.ts:7444` (`if (resolveMemoryBackend(settings).type === "qmd")`) | the guard must stop meaning "only qmd projects index"; a per-file Stash rebuild runs on the same accepted-write edge |
+| refresh entry point to mirror | `packages/core/src/memory/memory-backend.ts:1849` `scheduleQmdProjectMemoryRefresh` | gets a Stash sibling with the same fire-and-forget contract |
+| index identity | `packages/core/src/memory/memory-backend-stash.ts:1105` `stashSessionIdFor(rootDir)` | from one session per root to one session per file (§8.3) |
+| index row shape | `memory-backend-stash.ts:1694` `search`, `:1571` `read`, `:1648` `get` | carry `source_path`/`heading`/`line_start`/`line_end`/`content_sha256`/`tier`, which is what makes `get(path)` answer instead of failing closed |
+| dual-lane read | `packages/core/src/memory/project-memory.ts:388` `searchesDurableMemoryFileLayer` | becomes the migration scaffold: on while parity is unproven, retired after the A/B |
+
+`capture` (`memory-backend-stash.ts:2286`) is deliberately absent from this table. It is the Stash-plugin
+shape — activity events — and it stays exactly as it is: it is a second, independent body of material, not
+the durable memory corpus, and conflating them is how a transcript would become a project decision.
