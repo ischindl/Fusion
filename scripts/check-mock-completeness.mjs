@@ -23,6 +23,25 @@ import { readFileSync, readdirSync, statSync, existsSync } from "node:fs";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+/*
+ * FNXC:TestInfrastructure 2026-12-06-13:06 (RUFU-1286):
+ * The module docstring above scopes this checker to BARREL specifiers (`@fusion/*`). That docstring
+ * was the reason a real regression stayed invisible: the drift that darkened 76 of 84 CLI routing
+ * tests was a RELATIVE mock, and the run loop below skips any test whose `vi.mock` target is not a
+ * configured barrel. `bin.ts` reaches 43 command modules through `const { ... } = await
+ * import("./commands/x.js")` while `bin.test.ts` mocks the same modules as `vi.mock("../commands/x.js",
+ * () => ({ ... }))`. A name added to the destructure and not to the factory throws
+ * `[vitest] No "X" export is defined on the "../commands/task.js" mock` inside `loadCommandHandlers`,
+ * so every test in the file dies together with the in-file guard that was written to announce exactly
+ * this (RUFU-821's case at `bin.test.ts:1296`). Measured 2026-12-06: the barrel arm does not report
+ * `bin.test.ts` at all, and adding `@fusion/core` to BARRELS instead flags 10 test files whose suites
+ * pass today, because the static source graph over-approximates what a test actually loads. So the
+ * fix is a narrower arm, not a wider barrel list: a validator that cries wolf gets loosened.
+ *
+ * The arm below proves only what it can read from the two files it opens, and it never loads the
+ * module, so "one name is missing" is answerable separately from "dispatch is broken".
+ */
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = resolve(__dirname, "..");
 
@@ -283,6 +302,73 @@ for (const cfg of BARRELS) {
     totalErrors += errors.length;
   } else {
     console.log(`✅ ${cfg.moduleName} mock completeness: all hardcoded mocks cover source imports.`);
+  }
+}
+
+// ── Arm 2: relative command-module mocks (dynamic destructure vs mock factory) ────────────
+
+const RELATIVE_MOCK_PAIRS = [
+  {
+    sourcePath: join(root, "packages/cli/src/bin.ts"),
+    testPath: join(root, "packages/cli/src/__tests__/bin.test.ts"),
+    // `bin.ts` sits beside `__tests__/`, so its "./commands/x.js" is "../commands/x.js" in the test.
+    mockSpecifier: (spec) => spec.replace(/^\.\//, "../"),
+  },
+];
+
+const DESTRUCTURED_DYNAMIC_RE =
+  /const\s*\{([^}]+)\}\s*=\s*(?:await\s+)?import\(\s*"(\.\/commands\/[^"]+\.js)"\s*\)/g;
+
+/** The key a mock factory must define is the IMPORTED name, not the local binding. */
+function extractDestructuredNames(destructureBody) {
+  const names = new Set();
+  for (let raw of destructureBody.split(",")) {
+    raw = raw.trim();
+    if (!raw || raw.startsWith("type ")) continue;
+    const imported = raw.split(/\s+as\s+|\s*:\s*/)[0].trim();
+    if (imported && /^[A-Za-z_$][\w$]*$/.test(imported)) names.add(imported);
+  }
+  return names;
+}
+
+for (const pair of RELATIVE_MOCK_PAIRS) {
+  if (!existsSync(pair.sourcePath) || !existsSync(pair.testPath)) continue;
+  const sourceSrc = readFileSync(pair.sourcePath, "utf8");
+  const testSrc = readFileSync(pair.testPath, "utf8");
+  const relErrors = [];
+  const relLabel = pair.testPath.replace(root + "/", "");
+  const srcLabel = pair.sourcePath.replace(root + "/", "");
+
+  let dm;
+  DESTRUCTURED_DYNAMIC_RE.lastIndex = 0;
+  while ((dm = DESTRUCTURED_DYNAMIC_RE.exec(sourceSrc)) !== null) {
+    const [destructureBody, spec] = [dm[1], dm[2]];
+    const mockSpec = pair.mockSpecifier(spec);
+    // null means auto-spread or no hardcoded factory for this module: there is nothing to drift.
+    const mockKeys = extractMockKeys(testSrc, mockSpec, pair.testPath);
+    if (mockKeys === null) continue;
+    const missing = [...extractDestructuredNames(destructureBody)].filter((n) => !mockKeys.has(n));
+    if (missing.length > 0) {
+      relErrors.push(
+        `  ${relLabel} mocks "${mockSpec}"\n` +
+          `    missing: ${missing.map((m) => `"${m}"`).join(", ")}` +
+          `\n    (destructured from "${spec}" in ${srcLabel}, absent from the vi.mock factory)`,
+      );
+    }
+  }
+
+  if (relErrors.length > 0) {
+    console.error(
+      `\n❌ relative mock completeness check failed for ${relLabel} (${relErrors.length} module${relErrors.length > 1 ? "s" : ""}):\n`,
+    );
+    for (const e of relErrors) console.error(e + "\n");
+    console.error(
+      `Fix: name every symbol ${srcLabel} destructures in the vi.mock factory.\n` +
+        `A name absent here throws inside loadCommandHandlers, so every test in the file dies with it.`,
+    );
+    totalErrors += relErrors.length;
+  } else {
+    console.log(`✅ relative mock completeness: ${relLabel} factories name every destructured symbol.`);
   }
 }
 
