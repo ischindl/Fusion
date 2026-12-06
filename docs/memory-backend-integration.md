@@ -713,3 +713,40 @@ The invariant of §8.2 is implemented at six places, and nothing else may move:
 `capture` (`memory-backend-stash.ts:2286`) is deliberately absent from this table. It is the Stash-plugin
 shape — activity events — and it stays exactly as it is: it is a second, independent body of material, not
 the durable memory corpus, and conflating them is how a transcript would become a project decision.
+
+
+## 8.8 Measured baseline of the file index (2026-12-06)
+
+The pure layer is landed in `packages/engine/src/memory/stash-file-index.ts` (rows, per-file session labels,
+manifest currency, parity verdict), and its unit tests need no server. These are the numbers the splitter
+produces on this project's real corpus, counted with the same section rule `parseMemoryFile` uses:
+
+| measure | value |
+|---|---|
+| files in index scope | 147 |
+| rows (one `## ` section each) | 1269 |
+| cold rows, from 12 `ARCHIVE-*` files | 310 |
+| hot rows | 959 |
+| rows past the 4000-character event cap | 70, in 23 files |
+| `MEMORY.md` rows | 29 |
+
+**A correction that must be written down, because the claim was made on this board.** Earlier today I
+reported "the index reports 146, the disk holds 151, and nobody reports the gap". The numbers were compared
+across two different predicates: `find` counted hidden `.md` files, `ls | wc -l` counted every visible
+directory entry, and neither is what qmd counts. Re-measured with one predicate: qmd indexes **147** files and
+the directory holds **147** visible `.md` files plus **5** hidden `.bak-MEMORY-*.md` backups it does not index.
+There was no staleness gap. The real finding underneath it is different and it is now encoded as
+`isMemoryFileIndexScope()`: hidden backup copies are out of the indexed corpus, and one of them carries 569
+superseded `MEMORY.md` sections — if such copies were indexed, a stale copy would outrank the live file, which
+is the exact failure the index exists to remove. The parity gate requires this predicate spelled out, or it
+reports permanent drift over files nothing will ever index.
+
+Two consequences for the next slice, both forced by the measurements above:
+
+1. **The 4000-character cap needs a real policy, not a substring.** 70 in-scope rows exceed it. `write()`
+   today answers `content.substring(0, 4000)` and that is §8.1's finding 2; the builder therefore carries
+   `exceedsContentCap` and uploads nothing silently. The upload side must split the section on its own line
+   boundaries or skip-and-report, and the choice has to be visible in the parity count.
+2. **Parity counts rows, not files.** §8.5's step-2 gate is per-file row count (`countMemoryIndexRowsByPath`
+   against `evaluateStashIndexParity`), and this table is the disk side of that comparison the first time it
+   runs against a real Stash index.
