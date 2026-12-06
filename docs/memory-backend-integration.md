@@ -901,3 +901,41 @@ can invent that link after the fact.
 
 Items 1-3 are the honest gap; item 4 is a measurement this card owes before promising folder-scoped wiki
 answers; item 5 belongs upstream; item 6 was already the gate.
+
+## 8.12 The folder IS the project key, and that is what makes a scoped search possible (2026-12-06)
+
+Operator correction: *"folder_id je nase `fusion-proj_xxxxx` a na zaklade toho sa musi dat hladat"* — the
+folder is not some curator-chosen location, it is the one Fusion created under
+`external_key = fusion-<projectId>` (RUFU-121), so it must be the basis of the search. It is, and the door is
+three requests, all server-side:
+
+1. **Folder by machine key.** `GET /api/v1/me/session-folders` is unpaginated and its projection carries
+   `external_key` (`stash/backend/routers/session_folders.py:123-137`,
+   `services/session_folder_service.py:26`). Resolution is read-only on purpose — a read path must not create
+   the folder as a side effect, so this does NOT use the get-or-create call `write()` uses.
+2. **Sessions of that folder, in SQL.** `GET /api/v1/me/sessions?folder_id=&limit=&offset=` filters in the
+   database (`routers/sessions.py:152`, `le=200` at :155) and answers `{sessions, has_more}` (:269). This is
+   the only route in the whole backend that accepts a folder filter — one `folder_id` Query parameter across
+   every router.
+3. **Intersect.** The search route still takes only `q` and `limit` (:1159-1165), so the folder narrows the
+   *answer*: keep items whose `session_id` is one of the folder's sessions.
+
+`StashMemoryBackend.searchWithinProjectFolder(rootDir, { query, projectId, projectName?, limit? })` implements
+exactly that and returns `matched | no-match | refused | unavailable`, with `folderId`, `sessionCount`,
+`sessionsTruncated` and — in `no-match` — `searched`. The last field is the whole point of the shape: a folder
+holding **no sessions** means this project's rows were never *filed*, which is a different fact from "nothing
+matches", and reporting the two alike would tell an operator their memory is empty when their publish simply
+predates the folder stamp. A row carrying no `session_id` is dropped, not trusted.
+
+Three refusals are terminal and send no search request: whitespace query, unsendable scope, and
+`folder-unresolved`. The third is the fail-closed half of the operator's requirement: an unresolved folder does
+**not** degrade to the unscoped lane, because the caller asked for a scope and silently widening it is the
+defect this whole seam is about.
+
+**What this door costs, stated before it is discovered.** Rows published before the folder stamp landed
+(commit `227693d495`) sit in no folder, so this door will not find them; their own session labels are
+untouched and the ordinary scoped `search()` still returns them. A folder re-stamp means a re-publish, and the
+manifest is keyed on content identity — an unchanged file plans zero events. So the migration is a forced
+re-publish, priced as one append of the corpus (§8.8 baseline: 147 files / 1269 sections), not as a metadata
+update. And the structured `queryStashEvents` lane is **not** folder-gated yet; the gate lives in the recall
+lane (`singleLaneSearch`), which is where `searchWithOutcome` and therefore this method run.

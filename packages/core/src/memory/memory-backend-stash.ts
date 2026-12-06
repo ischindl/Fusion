@@ -117,6 +117,51 @@ export type StashMemoryIndexPublishResult =
   | { status: "rejected"; failureCode: string }
   | { status: "unavailable" };
 
+/*
+FNXC:StashFolderScope 2026-12-06-03:20 (operator requirement 2026-12-06: "folder_id je nase fusion-proj_x a na
+zaklade toho sa musi dat hladat"). The project's folder is a machine-identifiable object: `write()` has created
+it under `external_key = fusion-<projectId>` since RUFU-121, `GET /api/v1/me/session-folders` lists folders
+with their `external_key` (`stash/backend/routers/session_folders.py:123-137`, projection
+`services/session_folder_service.py:26`), and `GET /api/v1/me/sessions` filters by `folder_id` in SQL
+(`stash/backend/routers/sessions.py:152`, response `{sessions, has_more}` at :269). So "search what this
+project solved" is reachable by asking the server which sessions live in OUR folder and keeping only rows from
+them -- the search route itself still takes only q and limit (:1159-1165 measured a folder param there to be
+inert), which is why the narrowing is an intersection and not a query parameter.
+*/
+/** `GET /me/sessions` declares `le=200` (`routers/sessions.py:155`). */
+export const STASH_FOLDER_SESSION_PAGE_LIMIT = 200;
+
+/** Pagination bound for one folder-scoped read: 3 pages, so a folder-scoped search cannot fan out unbounded. */
+export const STASH_FOLDER_SESSION_MAX_ROWS = 600;
+
+/** A folder-scoped search answer, with what the narrowing cost visible. */
+export type StashFolderSearchResult =
+  | {
+      status: "matched";
+      rows: readonly MemorySearchResult[];
+      /** The folder the server was asked about (its UUID; `external_key` was `fusion-<projectId>`). */
+      folderId: string;
+      /** Sessions the folder holds, as counted within the pagination bound. */
+      sessionCount: number;
+      /** True when the bound above was hit, so the folder holds more sessions than were read. */
+      sessionsTruncated: boolean;
+    }
+  | {
+      status: "no-match";
+      rows: readonly never[];
+      folderId: string;
+      sessionCount: number;
+      sessionsTruncated: boolean;
+      /**
+       * False when the folder held no sessions at all: then nothing was asked and the empty answer is about
+       * PLACEMENT (this project's rows were never published into its folder), not about content. Collapsing
+       * the two would report "nothing matches this query" for what is really "nothing here was ever filed".
+       */
+      searched: boolean;
+    }
+  | { status: "refused"; failureCode: "empty-query" | "scope-unusable" | "folder-unresolved" }
+  | { status: "unavailable"; failureCode: string };
+
 /** Page-body ceiling for one wiki hit; over it the hit is returned truncated AND flagged. */
 export const STASH_WIKI_PAGE_CHAR_CAP = 6000;
 
@@ -1842,6 +1887,108 @@ export class StashMemoryBackend implements MemoryBackend {
     return { status: "indexed", eventCount: published };
   }
 
+  /**
+   * Search inside the Stash session folder this project owns, so an answer is narrowed by server-measured
+   * placement rather than only by the writer's tag. See the FNXC block on `STASH_FOLDER_SESSION_PAGE_LIMIT`.
+   *
+   * FNXC:StashFolderScope 2026-12-06-03:20 (operator requirement): three requests, in this order -- folder by
+   * `external_key`, sessions of that folder, then the ordinary keyword search whose items are intersected with
+   * the folder's session set. Fail-closed at every step: an unresolved folder REFUSES the answer (it does not
+   * degrade to the unscoped lane, because the caller asked for a scope and an unscoped answer would silently
+   * widen it), and a row without a `session_id` is dropped rather than trusted.
+   */
+  async searchWithinProjectFolder(
+    rootDir: string,
+    options: { query: string; projectId: string; projectName?: string; limit?: number },
+  ): Promise<StashFolderSearchResult> {
+    const query = options.query.trim();
+    if (query === "") return { status: "refused", failureCode: "empty-query" };
+    if (this.scopeUnusable()) return { status: "refused", failureCode: "scope-unusable" };
+    const externalKey = `fusion-${options.projectId}`;
+    let folderId: string | undefined;
+    let sessionSet: { sessionIds: Set<string>; truncated: boolean } | undefined;
+    try {
+      folderId = await this.resolveFolderIdByExternalKey(externalKey);
+      if (!folderId) {
+        this.noteReadOutcome("keyword-search", "refused-scope", 0);
+        return { status: "refused", failureCode: "folder-unresolved" };
+      }
+      sessionSet = await this.listFolderSessionIds(folderId);
+    } catch (err) {
+      return { status: "unavailable", failureCode: this.readFailureCode(err) };
+    }
+    const base = {
+      folderId,
+      sessionCount: sessionSet.sessionIds.size,
+      sessionsTruncated: sessionSet.truncated,
+    };
+    // An empty folder is not an empty answer to the query: nothing was asked, so say which of the two it is.
+    if (sessionSet.sessionIds.size === 0) return { status: "no-match", rows: [], ...base, searched: false };
+    const { rows, outcome } = await this.searchWithOutcome(rootDir, {
+      query,
+      limit: options.limit,
+      folderSessionIds: sessionSet.sessionIds,
+    });
+    if (rows.length === 0) return { status: "no-match", rows: [], ...base, searched: outcome !== "rejected-request" };
+    return { status: "matched", rows, ...base };
+  }
+
+  /**
+   * Resolve a project's folder WITHOUT creating it: a read path must not have a write as a side effect. The
+   * list route is unpaginated and carries `external_key` (`routers/session_folders.py:123`,
+   * `services/session_folder_service.py:26`), so the machine key `fusion-<projectId>` is matched client-side.
+   * Successes are cached under the same TTL as the get-or-create path; failures are not, and never are.
+   */
+  private async resolveFolderIdByExternalKey(externalKey: string): Promise<string | undefined> {
+    const cacheKey = `${this.baseUrl}::key::${externalKey}`;
+    const now = this.now();
+    const cached = stashFolderCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) return cached.folderId;
+    const resp = (await this.client("/api/v1/me/session-folders", "GET", undefined, this.scopeSendable)) as
+      | { folders?: unknown }
+      | null;
+    const folders = resp?.folders;
+    if (!Array.isArray(folders)) return undefined;
+    for (const folder of folders) {
+      if (!folder || typeof folder !== "object") continue;
+      const row = folder as Record<string, unknown>;
+      if (row.external_key !== externalKey) continue;
+      const id = typeof row.id === "string" ? row.id : typeof row.id === "number" ? String(row.id) : undefined;
+      if (!id) continue;
+      stashFolderCache.set(cacheKey, { folderId: id, expiresAt: now + STASH_FOLDER_CACHE_TTL_MS });
+      return id;
+    }
+    return undefined;
+  }
+
+  /** The session ids one folder holds, asked of the server in SQL (`GET /me/sessions?folder_id=`), paged to a
+   *  bound. `truncated` is honest about the bound: a folder-scoped answer over 600 sessions does not exist. */
+  private async listFolderSessionIds(
+    folderId: string,
+  ): Promise<{ sessionIds: Set<string>; truncated: boolean }> {
+    const sessionIds = new Set<string>();
+    let truncated = false;
+    for (let offset = 0; offset < STASH_FOLDER_SESSION_MAX_ROWS; offset += STASH_FOLDER_SESSION_PAGE_LIMIT) {
+      const resp = (await this.client(
+        `/api/v1/me/sessions?folder_id=${encodeURIComponent(folderId)}&limit=${STASH_FOLDER_SESSION_PAGE_LIMIT}&offset=${offset}`,
+        "GET",
+        undefined,
+        this.scopeSendable,
+      )) as { sessions?: unknown; has_more?: unknown } | null;
+      const page = resp?.sessions;
+      if (!Array.isArray(page)) break;
+      for (const item of page) {
+        if (!item || typeof item !== "object") continue;
+        const sessionId = (item as Record<string, unknown>).session_id;
+        if (typeof sessionId === "string" && sessionId !== "") sessionIds.add(sessionId);
+      }
+      if (resp?.has_more !== true) break;
+      if (page.length < STASH_FOLDER_SESSION_PAGE_LIMIT) break;
+      truncated = offset + STASH_FOLDER_SESSION_PAGE_LIMIT >= STASH_FOLDER_SESSION_MAX_ROWS;
+    }
+    return { sessionIds, truncated };
+  }
+
   // ── wiki read ───────────────────────────────────────────────────
 
   /**
@@ -2235,7 +2382,20 @@ export class StashMemoryBackend implements MemoryBackend {
       the answer contributed nothing. A page shortened by this is the honest answer, recorded as
       `no-match` when it empties and never padded back up.
       */
-      const filtered = hygieneStashItems(scoped, limit);
+      /*
+      FNXC:StashFolderScope 2026-12-06-03:20 (operator requirement): when the caller named the project's
+      folder, keep only items whose session the SERVER placed in that folder. It sits after
+      `scopeItemsToProject` because the writer's tag is still the first door (a row that cannot prove the
+      project must not be examined at all), and before hygiene because the per-session cap has to choose
+      across the sessions that survive, not across the ones already excluded. A row with no `session_id` is
+      dropped, never trusted: an unattributable row is exactly what this narrowing exists to exclude.
+      */
+      const folderGated = options.folderSessionIds
+        ? scoped.filter(
+            (item) => typeof item.session_id === "string" && options.folderSessionIds!.has(item.session_id),
+          )
+        : scoped;
+      const filtered = hygieneStashItems(folderGated, limit);
       // FNXC:RUFU133StashScore 2026-08-25-20:17:
       // RUFU-133: maxRank = the max usable rank across ALL surviving items
       // (0 when none), computed BEFORE the map — ts_rank is only meaningful

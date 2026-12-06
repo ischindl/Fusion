@@ -3952,6 +3952,10 @@ export {
   STASH_MEMORY_INDEX_BATCH_LIMIT,
   // FNXC:StashWikiRead 2026-12-06-02:35: the curator-written wiki lane, so a search surface can start there
   // instead of in raw events and can state the page-body ceiling it applied.
+  // FNXC:StashFolderScope 2026-12-06-03:20: the folder-scoped door (folder by external_key, its sessions,
+  // then the intersection), with the pagination bound a caller must know it paid.
+  STASH_FOLDER_SESSION_PAGE_LIMIT,
+  STASH_FOLDER_SESSION_MAX_ROWS,
   STASH_WIKI_PAGE_CHAR_CAP,
   STASH_WIKI_DEFAULT_LIMIT,
   STASH_WIKI_MAX_LIMIT,
@@ -3980,6 +3984,7 @@ export type {
   // FNXC:StashWikiRead 2026-12-06-02:35: a wiki hit is deliberately its own type, never a MemorySearchResult:
   // wiki pages carry no path and no line numbers, and the file layer's path/line contract (RUFU-996) cannot
   // resolve them.
+  StashFolderSearchResult,
   StashWikiPageHit,
   StashWikiSearchResult,
 } from "./memory/memory-backend-stash.js";

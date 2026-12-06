@@ -1788,3 +1788,126 @@ describe("StashMemoryBackend indexMemoryFileSections folder placement", () => {
     expect(event.metadata.project).toBe("p-78");
   });
 });
+
+/*
+FNXC:StashFolderScope 2026-12-06-03:20 (operator requirement: "folder_id je nase fusion-proj_x a na zaklade toho
+sa musi dat hladat"). The folder is machine-identifiable (`external_key = fusion-<projectId>`, RUFU-121) and the
+server filters sessions by `folder_id` in SQL, so the folder-scoped lane is: folder by key, sessions of that
+folder, then the keyword answer intersected with them. These cases pin the three refusals that must NOT be
+reported as an empty wiki: no folder under our key, a folder holding nothing, and a search transport failure.
+*/
+describe("StashMemoryBackend searchWithinProjectFolder (folder-scoped recall)", () => {
+  const folderPath = "/api/v1/me/session-folders";
+  const sessionsPath = "/api/v1/me/sessions?folder_id=";
+  const searchPath = "/api/v1/me/sessions/events/search";
+
+  const backendWith = (handler: (path: string) => unknown) => {
+    const fake = makeFakeHttp(handler);
+    const backend = new StashMemoryBackend({ baseUrl: "http://stash.test", apiKey: "k", httpClient: fake.client });
+    return { fake, backend };
+  };
+  const folders = (list: Array<{ id: string; external_key: string | null }>) => ({ folders: list });
+
+  beforeEach(() => __resetStashFolderCacheForTests());
+
+  it("keeps only rows whose session the server filed in our folder", async () => {
+    const { fake, backend } = backendWith((path) => {
+      if (path === folderPath) return folders([{ id: "fold-1", external_key: "fusion-p-9" }]);
+      if (path.startsWith(sessionsPath)) return { sessions: [{ session_id: "fusion-mem:own" }], has_more: false };
+      if (path.startsWith(searchPath)) {
+        // `answersAs` is the shared fixture factory that stamps the project's discriminator onto every row
+        // (RUFU-1008); a hand-built results body without it is correctly dropped by the read-side scoping,
+        // which is the behavior the scoping suite pins, not what this case means to exercise.
+        return answersAs("/proj/demo", {
+          results: [
+            { id: "r1", content: "ours is the lockfile rule for plugin workspaces", session_id: "fusion-mem:own" },
+            { id: "r2", content: "elsewhere lives another project note entirely", session_id: "fusion-task-RUFU-1" },
+            // A row that names no session is dropped, never trusted into the folder.
+            { id: "r3", content: "unattributed row that names no session at all" },
+          ],
+        });
+      }
+      return null;
+    });
+
+    const result = await backend.searchWithinProjectFolder("/proj/demo", { query: "ours", projectId: "p-9" });
+    if (result.status !== "matched") throw new Error(`unexpected ${result.status}`);
+    expect(result.folderId).toBe("fold-1");
+    expect(result.sessionCount).toBe(1);
+    expect(result.sessionsTruncated).toBe(false);
+    expect(result.rows).toHaveLength(1);
+    // The folder key the operator named is the key we ask by.
+    const [folderCall] = fake.calls.filter((call) => call.path === folderPath);
+    expect(folderCall).toBeDefined();
+    expect(fake.calls.some((call) => call.path.startsWith(sessionsPath) && call.path.includes("folder_id=fold-1"))).toBe(true);
+  });
+
+  it("refuses when no folder carries our project key, instead of falling back to the unscoped lane", async () => {
+    const { fake, backend } = backendWith((path) =>
+      path === folderPath ? folders([{ id: "fold-1", external_key: "fusion-other" }]) : null,
+    );
+    expect(await backend.searchWithinProjectFolder("/proj/demo", { query: "q", projectId: "p-9" })).toEqual({
+      status: "refused",
+      failureCode: "folder-unresolved",
+    });
+    expect(fake.calls.some((call) => call.path.startsWith(searchPath))).toBe(false);
+  });
+
+  it("says nothing was ever filed, not that nothing matches, when the folder holds no sessions", async () => {
+    const { fake, backend } = backendWith((path) => {
+      if (path === folderPath) return folders([{ id: "fold-1", external_key: "fusion-p-9" }]);
+      if (path.startsWith(sessionsPath)) return { sessions: [], has_more: false };
+      return null;
+    });
+    const result = await backend.searchWithinProjectFolder("/proj/demo", { query: "q", projectId: "p-9" });
+    expect(result).toEqual({
+      status: "no-match",
+      rows: [],
+      folderId: "fold-1",
+      sessionCount: 0,
+      sessionsTruncated: false,
+      searched: false,
+    });
+    expect(fake.calls.some((call) => call.path.startsWith(searchPath))).toBe(false);
+  });
+
+  it("pages the folder's sessions and names the bound instead of assuming one page is all", async () => {
+    const pageOf = (offset: number, count: number, hasMore: boolean) => ({
+      sessions: Array.from({ length: count }, (_, i) => ({ session_id: `s-${offset + i}` })),
+      has_more: hasMore,
+    });
+    const { fake, backend } = backendWith((path) => {
+      if (path === folderPath) return folders([{ id: "fold-1", external_key: "fusion-p-9" }]);
+      if (path.startsWith(`${sessionsPath}fold-1&limit=200&offset=0`)) return pageOf(0, 200, true);
+      if (path.startsWith(`${sessionsPath}fold-1&limit=200&offset=200`)) return pageOf(200, 200, true);
+      if (path.startsWith(`${sessionsPath}fold-1&limit=200&offset=400`)) return pageOf(400, 200, true);
+      if (path.startsWith(sessionsPath)) return pageOf(0, 0, false);
+      if (path.startsWith(searchPath)) return answersAs("/proj/demo", { results: [{ id: "r1", content: "hit content about lockfile drift in workspaces", session_id: "s-3" }] });
+      return null;
+    });
+
+    const result = await backend.searchWithinProjectFolder("/proj/demo", { query: "q", projectId: "p-9" });
+    if (result.status !== "matched") throw new Error(`unexpected ${result.status}`);
+    expect(result.sessionCount).toBe(600);
+    expect(result.sessionsTruncated).toBe(true);
+    expect(result.rows).toHaveLength(1);
+    expect(fake.calls.filter((call) => call.path.startsWith(sessionsPath))).toHaveLength(3);
+  });
+
+  it("reports an unavailable folder read without throwing", async () => {
+    const { backend } = backendWith(() => {
+      throw new Error("socket hang up");
+    });
+    const result = await backend.searchWithinProjectFolder("/proj/demo", { query: "q", projectId: "p-9" });
+    expect(result.status).toBe("unavailable");
+  });
+
+  it("asks nothing when the query is whitespace", async () => {
+    const { fake, backend } = backendWith(() => null);
+    expect(await backend.searchWithinProjectFolder("/proj/demo", { query: "  ", projectId: "p-9" })).toEqual({
+      status: "refused",
+      failureCode: "empty-query",
+    });
+    expect(fake.calls).toHaveLength(0);
+  });
+});

@@ -155,6 +155,15 @@ export interface MemorySearchOptions {
   query: string;
   limit?: number;
   /**
+   * FNXC:StashFolderScope 2026-12-06-03:20 (operator requirement 2026-12-06): the caller has established
+   * which Stash session folder this project owns (`external_key = fusion-<projectId>`) and hands down the
+   * session ids that folder holds, as the server answered them. When present the Stash backend keeps ONLY
+   * items whose `session_id` is in this set, applied after the project-identity scoping and before hygiene,
+   * so the page is narrowed by a server-measured placement fact and not only by a tag the writer chose.
+   * Absent at every existing call site, which keeps those paths byte-identical and sends zero extra requests.
+   */
+  folderSessionIds?: ReadonlySet<string>;
+  /**
    * FNXC:MemoryFocus 2026-08-08-00:00:
    * (RUFU-035/RUFU-068) optional read-time focus/topic. Backends that support
    * topic scoping push `options.topic` down to their search transport;
