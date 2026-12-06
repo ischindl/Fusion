@@ -750,3 +750,46 @@ Two consequences for the next slice, both forced by the measurements above:
 2. **Parity counts rows, not files.** §8.5's step-2 gate is per-file row count (`countMemoryIndexRowsByPath`
    against `evaluateStashIndexParity`), and this table is the disk side of that comparison the first time it
    runs against a real Stash index.
+
+## 8.9 The publish transport, and the four server facts that shaped it (2026-12-06)
+
+`StashMemoryBackend.indexMemoryFileSections()` (`packages/core/src/memory/memory-backend-stash.ts`) is the
+transport half of the approved invariant. It takes rows the caller already cut and split, and it never reads,
+rewrites, or decides anything about the memory files. Section cutting stays in engine because the curator's
+parser lives there and core may not import engine — the same circularity `setCreateFnAgent` exists for.
+
+Four facts read off the Stash server source (`/home/schindler/git/stash/backend`, tip `48f177971`) each kill a
+plausible alternative design:
+
+1. **No delete lever exists for these rows.** `push_events_batch` inserts into `history_events` only
+   (`services/memory_service.py:344`) and creates no `sessions` row, while every session delete route takes a
+   UUID row id (`routers/sessions.py:457`, `session_row_id: UUID`, soft delete; `/purge` requires the trash
+   state). A `fusion-mem:…` label is unaddressable by any delete route. So publication is append-only and
+   currency is enforced at read time — a design fact, not a shortcut.
+2. **`memory_index` had to sit outside `_TITLE_EVENT_TYPES`.** That set is `{user_message, user_prompt,
+   prompt, assistant_message, session_end}` (`routers/memory.py:25`), and any such event carrying a
+   `session_id` enqueues `generate_session_title` plus a `first_day_curator_tick` **per distinct session**
+   (`routers/memory.py:74-81`). Publishing 147 per-file sessions under one of those types would enqueue 147
+   title jobs and wake Stash's own curator over Fusion's memory corpus — the second-curator collision §8.2
+   forbids, arriving as a side effect of an event-type choice.
+3. **The search route filters on nothing but `q` and `limit` ≤ 200** (`routers/memory.py:147-152`). The reader
+   cannot ask the server for "this file" or "index rows only", so superseded generations stay inside the
+   ranking window and compete with live rows on near-identical text. Two consequences: the reader must
+   over-fetch and drop what the manifest does not name live, and publication must send only section hashes
+   never sent before — which is why the manifest carries two sets instead of one file hash.
+4. **A batch asserting two different users for one session is refused whole**
+   (`services/memory_service.py:386` `reject_cross_user_sessions`). This transport sends no `user_id`, so a
+   file's events assert one identity consistently; it must stay that way because the refusal costs the whole
+   batch, which would silently drop a file's entire index.
+
+The manifest entry is therefore `{ fileSha256, indexedAt, live, sent }` (`packages/engine/src/memory/stash-file-index.ts`):
+`live` is the section set the current parse produces (liveness plus coordinates, because a curator rewrite
+moves a section's lines while its text and hash survive), and `sent` is what Stash confirmed. Publishing plans
+`live − sent`, so a daemon restart costs zero requests for an unchanged file and an append costs exactly one
+event. Superseded rows accumulate server-side and are filtered out at read time; that accumulation is bounded
+by edits, the strongest statement available without a delete route.
+
+The publish result is a closed union and only `indexed` entitles the caller to move hashes into `sent`. A
+caller that caught a thrown error and marked rows sent anyway would make a memory file permanently
+unsearchable with no error anywhere — which is why the method answers `{status:"rejected", failureCode}` (and
+`scope-unusable` with zero requests) instead of throwing, on the same contract `write()` already keeps.

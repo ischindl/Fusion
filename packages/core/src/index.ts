@@ -3913,6 +3913,11 @@ export {
   stashProjectIdentityFor,
   reportStashReadScope,
   STASH_READ_SCOPE_MUTATION_TYPE,
+  // FNXC:StashMemoryIndex 2026-12-06-01:55: the derived file-index transport, exported so engine (which owns
+  // the curator's section parser and may not be imported by core) can publish rows without restamping the
+  // identity or guessing the batch ceiling.
+  STASH_MEMORY_INDEX_EVENT_TYPE,
+  STASH_MEMORY_INDEX_BATCH_LIMIT,
 } from "./memory/memory-backend-stash.js";
 export type {
   StashEvent,
@@ -3932,6 +3937,9 @@ export type {
   StashProjectIdentity,
   StashReadScope,
   StashReadScopeOutcomeCode,
+  // FNXC:StashMemoryIndex 2026-12-06-01:55: structural row + closed publish outcome for the file index.
+  StashMemoryIndexSection,
+  StashMemoryIndexPublishResult,
 } from "./memory/memory-backend-stash.js";
 
 // FNXC:RUFU121StashSettingsInCore 2026-08-18-19:53: (RUFU-121) Stash settings/secret

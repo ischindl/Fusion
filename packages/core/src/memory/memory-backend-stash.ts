@@ -72,6 +72,51 @@ export interface StashEvent extends MemoryCaptureEvent {
   session_folder_id?: string;
 }
 
+/**
+ * FNXC:StashMemoryIndex 2026-12-06-01:55: the event type Fusion's derived memory FILE index is published
+ * under. Distinct from `"memory"` (the free-text `write()` capture) for two reasons, both stated above on
+ * `indexMemoryFileSections`: it keeps the rows outside `_TITLE_EVENT_TYPES` so publishing cannot wake
+ * Stash's curator, and it gives the read side a way to prefer index rows over older free-text captures.
+ */
+export const STASH_MEMORY_INDEX_EVENT_TYPE = "memory_index";
+
+/**
+ * Events per POST. The server has no declared batch ceiling (`routers/memory.py:85` pushes the whole list in
+ * one UNNEST), so this mirrors the 100-per-batch cadence the Stash Claude plugin ships and keeps one memory
+ * file's rebuild inside one request for every file measured on this board (largest in-scope file: 29 rows).
+ */
+export const STASH_MEMORY_INDEX_BATCH_LIMIT = 100;
+
+/** One derived index row, already split to the event ceiling by the caller. Structural: engine builds it. */
+export interface StashMemoryIndexSection {
+  /** Per-file session label (`fusion-mem:<disc>:<slug>:<hash>`), the addressable unit of the index. */
+  readonly sessionId: string;
+  /** Section text, at or below the 4000-character event ceiling. */
+  readonly content: string;
+  /** Path relative to the memory directory. */
+  readonly sourcePath: string;
+  /** `## ` heading text; empty for a file's preamble row. */
+  readonly heading: string;
+  readonly lineStart: number;
+  readonly lineEnd: number;
+  /** sha256 of `content` — the key the caller's manifest uses to decide liveness and re-publication. */
+  readonly contentSha256: string;
+  /** sha256 of the whole file this row came from. */
+  readonly fileSha256: string;
+  /** `cold` for retired `ARCHIVE-*` material: findable, never prompt-injected. */
+  readonly tier: string;
+}
+
+/**
+ * Closed publish outcome. Only `indexed` entitles the caller to record section hashes as sent — `rejected`
+ * and `unavailable` both mean Stash holds nothing for these rows, and marking them sent would make the file
+ * permanently unsearchable with no error anywhere.
+ */
+export type StashMemoryIndexPublishResult =
+  | { status: "indexed"; eventCount: number }
+  | { status: "rejected"; failureCode: string }
+  | { status: "unavailable" };
+
 interface StashSearchResultItem {
   id?: string | number;
   content?: string;
@@ -1638,6 +1683,84 @@ export class StashMemoryBackend implements MemoryBackend {
     } catch {
       return { success: false, backend: this.type };
     }
+  }
+
+  /**
+   * Publish one memory FILE's derived index rows (`event_type: "memory_index"`).
+   *
+   * FNXC:StashMemoryIndex 2026-12-06-01:55 (operator invariant, `docs/memory-backend-integration.md` §8.2):
+   * Files under `.fusion/memory/` stay the only writable store and Stash holds a derived, disposable index
+   * over them. This is the transport half of that: it takes rows the caller already built and split to the
+   * 4000-character event ceiling, and it never reads, rewrites, or decides anything about the files. The
+   * caller (engine) owns section boundaries because the curator's parser lives in engine and core may not
+   * import engine — the same circularity `setCreateFnAgent` exists for.
+   *
+   * Four facts read off the Stash server source (`/home/schindler/git/stash/backend`, tip 48f177971) shape
+   * this method, and each one is a reason a plausible alternative is wrong:
+   *
+   * 1. **No delete lever exists for these rows, so publish is append-only and currency is read-side.**
+   *    `push_events_batch` inserts into `history_events` only (`services/memory_service.py:344`) — it creates
+   *    no `sessions` row — while the only session delete routes take a UUID row id
+   *    (`routers/sessions.py:457`, `session_row_id: UUID`, soft delete; `/purge` needs the trash state).
+   *    A `fusion-mem:…` label is therefore unaddressable by any delete route, which is why the caller keeps a
+   *    manifest of live section hashes and filters at read time instead of deleting.
+   * 2. **`"memory_index"` must not be a title event type.** `_TITLE_EVENT_TYPES = {user_message, user_prompt,
+   *    prompt, assistant_message, session_end}` (`routers/memory.py:25`); any event of one of those types
+   *    carrying a `session_id` enqueues `generate_session_title` and a `first_day_curator_tick` PER DISTINCT
+   *    SESSION (`routers/memory.py:74-81`). Publishing 147 per-file sessions under such a type would enqueue
+   *    147 title jobs and wake Stash's own curator over Fusion's memory corpus — the second-curator collision
+   *    §8.2 forbids. A distinct type keeps the write path curator-silent and lets the read side prefer index
+   *    rows over the older free-text captures.
+   * 3. **The search route filters on nothing but `q` and `limit` ≤ 200** (`routers/memory.py:147-152`), so the
+   *    read side cannot ask the server for "this file" or "index rows only". Superseded generations stay
+   *    inside the server's ranking window and compete with live ones on near-identical text, so the reader
+   *    must over-fetch and drop anything the manifest does not name as live. That is why the caller publishes
+   *    only section hashes it has never published: growth is bounded by actual edits, not by rebuilds.
+   * 4. **A batch whose events assert two different users for one session is refused whole**
+   *    (`services/memory_service.py:386` `reject_cross_user_sessions`). This method sends no `user_id`, so one
+   *    file's events assert one identity consistently; the reason it must stay that way is that the refusal is
+   *    the whole batch, so a mixed batch would silently drop the file's whole index.
+   *
+   * Contract mirrors `write()`: never throws. `{status:"indexed"}` means the server accepted every chunk, and
+   * is the ONLY answer that entitles the caller to mark section hashes as sent; `{status:"rejected"}` and
+   * `{status:"unavailable"}` mean the manifest must keep saying those sections are unpublished.
+   */
+  async indexMemoryFileSections(
+    rootDir: string,
+    sections: readonly StashMemoryIndexSection[],
+  ): Promise<StashMemoryIndexPublishResult> {
+    if (sections.length === 0) return { status: "indexed", eventCount: 0 };
+    if (this.scopeUnusable()) return { status: "rejected", failureCode: "scope-unusable" };
+    const discriminator = this.discriminatorFor(rootDir);
+    const events: StashEvent[] = sections.map((section) => ({
+      event_type: STASH_MEMORY_INDEX_EVENT_TYPE,
+      content: section.content,
+      // Stash rejects an event without both top-level fields with 422 (StashEventShape above).
+      agent_name: "fusion",
+      session_id: section.sessionId,
+      metadata: {
+        // The identity every read verifies (RUFU-1008) — without it these rows are invisible to this project.
+        discriminator,
+        source_path: section.sourcePath,
+        heading: section.heading,
+        line_start: section.lineStart,
+        line_end: section.lineEnd,
+        content_sha256: section.contentSha256,
+        file_sha256: section.fileSha256,
+        tier: section.tier,
+      },
+    }));
+    let published = 0;
+    for (let offset = 0; offset < events.length; offset += STASH_MEMORY_INDEX_BATCH_LIMIT) {
+      const chunk = events.slice(offset, offset + STASH_MEMORY_INDEX_BATCH_LIMIT);
+      try {
+        await this.batchUpload(discriminator, chunk);
+      } catch (err) {
+        return { status: "rejected", failureCode: this.readFailureCode(err) };
+      }
+      published += chunk.length;
+    }
+    return { status: "indexed", eventCount: published };
   }
 
   // ── get ────────────────────────────────────────────────────────────

@@ -75,14 +75,37 @@ export type MemoryIndexRow = {
   readonly exceedsContentCap: boolean;
 };
 
-/** What the manifest remembers about one indexed file. */
+/** Where one live section sits in the file right now. */
+export type StashFileIndexSectionRecord = {
+  readonly heading: string;
+  readonly lineStart: number;
+  readonly lineEnd: number;
+};
+
+/*
+FNXC:StashMemoryIndex 2026-12-06-01:55:
+The entry carries TWO sets, not one hash, because the delete lever does not exist (see
+`indexMemoryFileSections` in core for the server-side proof) and therefore growth is the only cost Fusion
+can actually control. A whole-file hash would answer "did the file change" but would force re-publishing
+every section of a file on every append — a daily memory file grows one section per append yet would cost
+its whole row count each time. So:
+- `live` — the section hashes the CURRENT parse produces, with their coordinates. This is the liveness set
+  (a row is current iff its own hash is in here) and the coordinate source, because a curator rewrite moves
+  a section's line numbers while its text — and so its hash — survives.
+- `sent` — section hashes Stash has ACCEPTED. Publication is planned as `live - sent`, so an unchanged file
+  publishes nothing (a daemon restart costs zero requests) and a changed file publishes only what it edited.
+Superseded rows accumulate server-side and are dropped at read time; that accumulation is bounded by edits,
+which is the strongest statement available without a delete route.
+*/
 export type StashFileIndexEntry = {
-  /** sha256 of the file bytes that produced the rows currently considered live. */
-  readonly sha256: string;
-  /** Row count that build produced, the unit the parity gate counts. */
-  readonly rowCount: number;
-  /** ISO-8601 instant of the rebuild. Informational; nothing derives from it. */
+  /** sha256 of the whole file bytes this entry was built from. */
+  readonly fileSha256: string;
+  /** ISO-8601 instant of the last rebuild that reached this entry. */
   readonly indexedAt: string;
+  /** Live sections by `content_sha256`; a repeated identical section keeps its first coordinates. */
+  readonly live: Readonly<Record<string, StashFileIndexSectionRecord>>;
+  /** `content_sha256` values Stash confirmed it accepted. */
+  readonly sent: readonly string[];
 };
 
 /** Key-level manifest: one entry per file, never a merged blob an unrelated write could clobber. */
@@ -263,7 +286,61 @@ export function withoutStashFileIndexEntry(
  */
 export function isMemoryIndexRowCurrent(row: MemoryIndexRow, manifest: StashFileIndexManifest): boolean {
   const entry = manifest.files[row.sourcePath];
-  return entry !== undefined && entry.sha256 === row.fileSha256;
+  return entry !== undefined && entry.live[row.contentSha256] !== undefined;
+}
+
+/**
+ * What one rebuild must send: live sections Stash has never accepted, in file order, each content hash at
+ * most once. Returns the entry that becomes true IF the publish succeeds — the caller must not install it
+ * before `indexMemoryFileSections` answers `indexed`, because a sent-but-not-stored section is a row that
+ * will never be re-published and the file goes permanently unsearchable with no error anywhere.
+ */
+export function planStashFileIndexPublish(input: {
+  manifest: StashFileIndexManifest;
+  rows: readonly MemoryIndexRow[];
+  indexedAt: string;
+}): { entry: StashFileIndexEntry; publish: readonly MemoryIndexRow[] } | undefined {
+  const { manifest, rows, indexedAt } = input;
+  const first = rows[0];
+  if (!first) return undefined;
+  const relPath = first.sourcePath;
+  const prior = manifest.files[relPath];
+  const sent = new Set(prior?.sent ?? []);
+  const live: Record<string, StashFileIndexSectionRecord> = {};
+  const publish: MemoryIndexRow[] = [];
+  for (const row of rows) {
+    if (live[row.contentSha256] === undefined) {
+      live[row.contentSha256] = {
+        heading: row.heading,
+        lineStart: row.lineStart,
+        lineEnd: row.lineEnd,
+      };
+    }
+    if (!sent.has(row.contentSha256)) {
+      sent.add(row.contentSha256);
+      publish.push(row);
+    }
+  }
+  const entry: StashFileIndexEntry = {
+    fileSha256: first.fileSha256,
+    indexedAt,
+    live,
+    sent: [...sent],
+  };
+  return { entry, publish };
+}
+
+/** Distinct live section hashes per path — the unit the parity gate counts on the index side. */
+export function countDistinctIndexSectionsByPath(
+  rows: readonly MemoryIndexRow[],
+): Readonly<Record<string, number>> {
+  const seen: Record<string, Set<string>> = {};
+  for (const row of rows) {
+    (seen[row.sourcePath] ??= new Set<string>()).add(row.contentSha256);
+  }
+  const counts: Record<string, number> = {};
+  for (const [path, hashes] of Object.entries(seen)) counts[path] = hashes.size;
+  return counts;
 }
 
 /** Rows per path, the count the parity gate compares against the disk. */

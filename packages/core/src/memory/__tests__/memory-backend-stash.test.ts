@@ -1442,3 +1442,103 @@ describe("bulkDeleteStashChatSessions (RUFU-125 Step 1)", () => {
     expect(blanks.calls).toHaveLength(0);
   });
 });
+
+/*
+FNXC:StashMemoryIndex 2026-12-06-01:55 (operator invariant, docs/memory-backend-integration.md section 8.2):
+`indexMemoryFileSections` is the transport half of the approved shape: files stay the only writable store and
+Stash holds a derived index over them. These cases pin what the caller's manifest correctness depends on —
+the event type that keeps Stash's own curator asleep, the per-file `session_id` that makes a file's rows one
+addressable set, the metadata the read side needs to answer "which section, which lines, which generation",
+the batch ceiling, and above all that a refused publish ANSWERS instead of throwing, because a caller that
+caught an exception and still marked its rows sent would make a memory file permanently unsearchable with no
+error anywhere.
+*/
+describe("StashMemoryBackend indexMemoryFileSections (derived file index)", () => {
+  const section = (over: Record<string, unknown> = {}): any => ({
+    sessionId: "fusion-mem:Demo-abcdef0123:memory-md:0123456789",
+    content: "## Rule\nBody.",
+    sourcePath: "MEMORY.md",
+    heading: "Rule",
+    lineStart: 5,
+    lineEnd: 6,
+    contentSha256: "c0ffee",
+    fileSha256: "beef00",
+    tier: "hot",
+    ...over,
+  });
+
+  it("publishes under the memory_index type with per-file session id and row metadata", async () => {
+    const fake = makeFakeHttp((path) => (path === "/api/v1/me/sessions/events/batch" ? [{ id: "e1" }] : null));
+    const backend = new StashMemoryBackend({ baseUrl: "http://stash.test", apiKey: "k", httpClient: fake.client });
+
+    const result = await backend.indexMemoryFileSections("/proj/demo", [section()]);
+
+    expect(result).toEqual({ status: "indexed", eventCount: 1 });
+    const calls = fake.batchCalls();
+    expect(calls).toHaveLength(1);
+    const [event] = calls[0].payload.events;
+    expect(event.event_type).toBe("memory_index");
+    expect(event.agent_name).toBe("fusion");
+    expect(event.session_id).toBe("fusion-mem:Demo-abcdef0123:memory-md:0123456789");
+    expect(event.metadata).toMatchObject({
+      discriminator: stashProjectIdentityFor("/proj/demo").discriminator,
+      source_path: "MEMORY.md",
+      heading: "Rule",
+      line_start: 5,
+      line_end: 6,
+      content_sha256: "c0ffee",
+      file_sha256: "beef00",
+      tier: "hot",
+    });
+  });
+
+  it("asks the server for nothing when a file has no sections to send", async () => {
+    const fake = makeFakeHttp(() => null);
+    const backend = new StashMemoryBackend({ baseUrl: "http://stash.test", apiKey: "k", httpClient: fake.client });
+
+    expect(await backend.indexMemoryFileSections("/proj/demo", [])).toEqual({
+      status: "indexed",
+      eventCount: 0,
+    });
+    expect(fake.batchCalls()).toHaveLength(0);
+  });
+
+  it("sends at most 100 events per request", async () => {
+    const fake = makeFakeHttp((path) => (path === "/api/v1/me/sessions/events/batch" ? [] : null));
+    const backend = new StashMemoryBackend({ baseUrl: "http://stash.test", apiKey: "k", httpClient: fake.client });
+    const rows = Array.from({ length: 150 }, (_, i) => section({ contentSha256: `h${i}` }));
+
+    expect(await backend.indexMemoryFileSections("/proj/demo", rows)).toEqual({
+      status: "indexed",
+      eventCount: 150,
+    });
+    expect(fake.batchCalls().map((call) => call.payload.events.length)).toEqual([100, 50]);
+  });
+
+  it("reports a refused publish instead of throwing, so the manifest keeps the rows unsent", async () => {
+    const fake = makeFakeHttp(() => {
+      throw new Error("ECONNREFUSED");
+    });
+    const backend = new StashMemoryBackend({ baseUrl: "http://stash.test", apiKey: "k", httpClient: fake.client });
+
+    const result = await backend.indexMemoryFileSections("/proj/demo", [section()]);
+    expect(result.status).toBe("rejected");
+    expect("eventCount" in result).toBe(false);
+  });
+
+  it("refuses to publish into a scope it cannot send, with zero requests", async () => {
+    const fake = makeFakeHttp(() => null);
+    const backend = new StashMemoryBackend({
+      baseUrl: "http://stash.test",
+      apiKey: "k",
+      scopeUserId: "bad\nscope",
+      httpClient: fake.client,
+    });
+
+    expect(await backend.indexMemoryFileSections("/proj/demo", [section()])).toEqual({
+      status: "rejected",
+      failureCode: "scope-unusable",
+    });
+    expect(fake.batchCalls()).toHaveLength(0);
+  });
+});

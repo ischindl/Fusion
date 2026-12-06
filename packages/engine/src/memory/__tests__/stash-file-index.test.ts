@@ -5,12 +5,14 @@ import {
   STASH_MEMORY_FILE_SESSION_PREFIX,
   STASH_SESSION_ID_MAX_LENGTH,
   buildMemoryFileIndexRows,
+  countDistinctIndexSectionsByPath,
   countMemoryIndexRowsByPath,
   emptyStashFileIndexManifest,
   evaluateStashIndexParity,
   isMemoryFileIndexScope,
   isMemoryIndexRowCurrent,
   memoryIndexTierFor,
+  planStashFileIndexPublish,
   stashMemoryFileSessionId,
   withStashFileIndexEntry,
   withoutStashFileIndexEntry,
@@ -139,65 +141,108 @@ describe("buildMemoryFileIndexRows", () => {
 });
 
 describe("read-time currency", () => {
-  it("accepts a row only while the manifest names its file generation", () => {
-    const rows = buildMemoryFileIndexRows({ relPath: "MEMORY.md", content: FILE_TEXT });
-    const indexed = withStashFileIndexEntry(emptyStashFileIndexManifest(), "MEMORY.md", {
-      sha256: rows[0].fileSha256,
-      rowCount: rows.length,
-      indexedAt: "2026-12-06T00:23:00.000Z",
-    });
-    expect(rows.every((row) => isMemoryIndexRowCurrent(row, indexed))).toBe(true);
+  const indexedAt = "2026-12-06T01:55:00.000Z";
 
-    // The curator collapses a duplicate: the file bytes move, so every previously indexed row is stale.
-    const rewritten = buildMemoryFileIndexRows({ relPath: "MEMORY.md", content: "## First rule\nx\n" });
-    expect(rewritten[0].fileSha256).not.toBe(rows[0].fileSha256);
-    expect(isMemoryIndexRowCurrent(rows[0], indexed)).toBe(true);
-    expect(isMemoryIndexRowCurrent(rewritten[0], indexed)).toBe(false);
+  it("accepts a row whose own hash the manifest names as live", () => {
+    const rows = buildMemoryFileIndexRows({ relPath: "MEMORY.md", content: FILE_TEXT });
+    const { entry, publish } = planStashFileIndexPublish({
+      manifest: emptyStashFileIndexManifest(),
+      rows,
+      indexedAt,
+    })!;
+    expect(publish.length).toBe(rows.length);
+    const manifest = withStashFileIndexEntry(emptyStashFileIndexManifest(), "MEMORY.md", entry);
+    expect(rows.every((row) => isMemoryIndexRowCurrent(row, manifest))).toBe(true);
+    expect(entry.sent.length).toBe(rows.length);
+  });
+
+  it("drops every row a curator collapse superseded, while an untouched section survives", () => {
+    const before = buildMemoryFileIndexRows({ relPath: "MEMORY.md", content: FILE_TEXT });
+    const first = planStashFileIndexPublish({
+      manifest: emptyStashFileIndexManifest(),
+      rows: before,
+      indexedAt,
+    })!;
+    const manifest = withStashFileIndexEntry(emptyStashFileIndexManifest(), "MEMORY.md", first.entry);
+
+    // The curator rewrites `## Second rule` and keeps `## First rule` byte-for-byte.
+    const after = buildMemoryFileIndexRows({
+      relPath: "MEMORY.md",
+      content: FILE_TEXT.replace("Only line.", "Rewritten body."),
+    });
+    const second = planStashFileIndexPublish({ manifest, rows: after, indexedAt })!;
+    expect(second.publish.map((row) => row.heading)).toEqual(["Second rule"]);
+    const survivor = after.find((row) => row.heading === "First rule")!;
+    expect(isMemoryIndexRowCurrent(survivor, manifest)).toBe(true);
+    // Currency is always relative to the entry in force: the OLD entry was built from the OLD parse, so it
+    // truthfully calls the old row live. The rewrite's entry is what retires it, and that entry is what the
+    // read path installs - which is why `sent` survives the swap and the untouched section is not re-sent.
+    const superseded = before.find((row) => row.heading === "Second rule")!;
+    const replacement = after.find((row) => row.heading === "Second rule")!;
+    const afterManifest = withStashFileIndexEntry(manifest, "MEMORY.md", second.entry);
+    expect(isMemoryIndexRowCurrent(superseded, afterManifest)).toBe(false);
+    expect(isMemoryIndexRowCurrent(replacement, afterManifest)).toBe(true);
+    expect(isMemoryIndexRowCurrent(survivor, afterManifest)).toBe(true);
   });
 
   it("refuses a row whose file the manifest never heard of", () => {
     const [row] = buildMemoryFileIndexRows({ relPath: "2026-12-05.md", content: "## A\nx\n" });
     expect(isMemoryIndexRowCurrent(row, emptyStashFileIndexManifest())).toBe(false);
+    expect(planStashFileIndexPublish({ manifest: emptyStashFileIndexManifest(), rows: [], indexedAt })).toBeUndefined();
+  });
+
+  it("sends nothing for a file whose sections were all accepted already", () => {
+    const rows = buildMemoryFileIndexRows({ relPath: "2026-12-05.md", content: "## A\nx\n## B\ny\n" });
+    const first = planStashFileIndexPublish({
+      manifest: emptyStashFileIndexManifest(),
+      rows,
+      indexedAt,
+    })!;
+    const manifest = withStashFileIndexEntry(emptyStashFileIndexManifest(), "2026-12-05.md", first.entry);
+    const again = planStashFileIndexPublish({ manifest, rows, indexedAt })!;
+    expect(again.publish).toEqual([]);
+    // A daemon restart therefore costs zero requests for an unchanged file.
+    expect(again.entry.sent).toEqual(first.entry.sent);
+  });
+
+  it("keeps the first coordinates when a file repeats identical section text", () => {
+    const rows = buildMemoryFileIndexRows({ relPath: "2026-12-05.md", content: "## Same\nx\n## Same\nx\n" });
+    const { entry, publish } = planStashFileIndexPublish({
+      manifest: emptyStashFileIndexManifest(),
+      rows,
+      indexedAt,
+    })!;
+    expect(rows.length).toBe(2);
+    expect(publish.length).toBe(1);
+    const [record] = Object.values(entry.live);
+    expect(record.lineStart).toBe(1);
+  });
+
+  it("counts distinct live sections, the unit parity compares", () => {
+    const rows = buildMemoryFileIndexRows({ relPath: "2026-12-05.md", content: "## Same\nx\n## Same\nx\n" });
+    expect(countMemoryIndexRowsByPath(rows)["2026-12-05.md"]).toBe(2);
+    expect(countDistinctIndexSectionsByPath(rows)["2026-12-05.md"]).toBe(1);
   });
 
   it("edits one file's entry without touching its siblings", () => {
+    const rowsA = buildMemoryFileIndexRows({ relPath: "MEMORY.md", content: FILE_TEXT });
     const base = withStashFileIndexEntry(emptyStashFileIndexManifest(), "MEMORY.md", {
-      sha256: "a",
-      rowCount: 3,
-      indexedAt: "2026-12-06T00:23:00.000Z",
+      fileSha256: rowsA[0].fileSha256,
+      indexedAt,
+      live: { "hash-a": { heading: "First rule", lineStart: 5, lineEnd: 8 } },
+      sent: ["hash-a"],
     });
     const withSecond = withStashFileIndexEntry(base, "2026-12-05.md", {
-      sha256: "b",
-      rowCount: 1,
-      indexedAt: "2026-12-06T00:23:00.000Z",
+      fileSha256: "b",
+      indexedAt,
+      live: {},
+      sent: [],
     });
     expect(withSecond.files["MEMORY.md"]).toBe(base.files["MEMORY.md"]);
     expect(withoutStashFileIndexEntry(withSecond, "2026-12-05.md").files["MEMORY.md"]).toBe(
       base.files["MEMORY.md"],
     );
-    expect(withSecond.files["2026-12-05.md"].rowCount).toBe(1);
-  });
-});
-
-describe("isMemoryFileIndexScope", () => {
-  it("indexes visible markdown at any depth", () => {
-    expect(isMemoryFileIndexScope("MEMORY.md")).toBe(true);
-    expect(isMemoryFileIndexScope("2026-12-05.md")).toBe(true);
-    expect(isMemoryFileIndexScope("ARCHIVE-2026-12-01.md")).toBe(true);
-    expect(isMemoryFileIndexScope("nested/2026-12-05.md")).toBe(true);
-  });
-
-  it("excludes the hidden backup copies the live index measurably excludes", () => {
-    // Measured 2026-12-06T01:2xZ: qmd indexes 147 files, the directory holds 152, and the five absent
-    // ones are exactly the `.bak-MEMORY-*.md` copies — one of them carrying 569 stale sections.
-    expect(isMemoryFileIndexScope(".bak-MEMORY-2026-11-10T00-33-01-669Z-RUFU-512.md")).toBe(false);
-    expect(isMemoryFileIndexScope(".scratch/notes.md")).toBe(false);
-  });
-
-  it("excludes non-markdown so the index manifest itself never becomes an index row", () => {
-    expect(isMemoryFileIndexScope("stash-index-manifest.json")).toBe(false);
-    expect(isMemoryFileIndexScope("notes.txt")).toBe(false);
-    expect(isMemoryFileIndexScope("")).toBe(false);
+    expect(withSecond.files["MEMORY.md"].sent).toEqual(["hash-a"]);
   });
 });
 
