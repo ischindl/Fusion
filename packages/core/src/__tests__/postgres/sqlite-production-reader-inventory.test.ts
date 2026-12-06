@@ -187,6 +187,7 @@ describe("incomplete PG sync-reader stubs (shipped helpers)", () => {
         healthy: true,
         corruptionDetected: false,
         corruptionErrors: [],
+        probeMiss: null,
         lastCheckedAt: null,
       }),
       ...overrides,
@@ -233,6 +234,7 @@ describe("incomplete PG sync-reader stubs (shipped helpers)", () => {
         healthy: false,
         corruptionDetected: true,
         corruptionErrors: ["PostgreSQL backend unreachable: boom"],
+        probeMiss: null,
         lastCheckedAt: new Date("2026-07-26T00:00:00.000Z"),
       },
       getDatabaseHealth: undefined as never,
@@ -248,21 +250,28 @@ describe("incomplete PG sync-reader stubs (shipped helpers)", () => {
         healthy: false,
         corruptionDetected: true,
         corruptionErrors: ["unreachable"],
+        probeMiss: null,
         lastCheckedAt: checkedAt,
       },
     }));
     /*
     FNXC:PostgresHealth 2026-11-18-02:22 (RUFU-681):
-    Exact-shape lock: the cached snapshot has exactly the four measured members.
+    Exact-shape lock: the cached snapshot has exactly the measured members.
     It used to carry a fifth, `isRunning`, which RUFU-302 deleted from the
     published contract and RUFU-681 deleted from the internal snapshot after a
     census proved nothing read it. `toEqual` (not `toMatchObject`) is what makes
     a reintroduced liveness key fail here, so do not weaken it.
+
+    FNXC:PostgresHealthProbeTriState 2026-12-06-11:35 (RUFU-1370):
+    `probeMiss` is the member this card adds: the stage that produced no verdict,
+    with its numbers. It belongs in the snapshot because a reader must be able to
+    tell "checked, found nothing" from "could not check" without a corruption claim.
     */
     expect(health).toEqual({
       healthy: false,
       corruptionDetected: true,
       corruptionErrors: ["unreachable"],
+      probeMiss: null,
       lastCheckedAt: checkedAt,
     });
   });

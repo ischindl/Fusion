@@ -27,6 +27,7 @@ import { SecretsStore } from "../secrets/secrets-store.js";
 import { createAsyncDistributedTaskIdAllocator } from "./async/async-allocator.js";
 import { getWorkflowRow, listWorkflowIdsAcrossProjects, listWorkflowRows } from "../async-stores/async-workflow-store.js";
 import { isPostgresUniqueError } from "../db/postgres-errors.js";
+import type { HealthProbeMiss } from "../postgres/health-probe-budget.js";
 import {resolveColumnCapacity, resolveCapacityPoolId} from "../workflows/workflow-capacity.js";
 import {readTaskRow as readTaskRowAsync} from "./async/async-persistence.js";
 import { projectOwnershipPartition, projectScopeFor, taskProjectScope } from "../postgres/data-layer.js";
@@ -1075,6 +1076,7 @@ export function getDatabaseHealthImpl(store: TaskStore): {
     healthy: boolean;
     corruptionDetected: boolean;
     corruptionErrors: string[];
+    probeMiss: HealthProbeMiss | null;
     lastCheckedAt: Date | null;
   } {
     /*
@@ -1088,12 +1090,20 @@ export function getDatabaseHealthImpl(store: TaskStore): {
     liveness verdict while proving nothing. RUFU-681 removed the flag from the
     whole snapshot, so this fallback is what a reader sees during a very first
     probe (the async refresher no longer pre-writes the snapshot) and it returns
-    exactly the four measured members.
+    exactly the measured members.
+
+    FNXC:PostgresHealthProbeTriState 2026-12-06-11:31 (RUFU-1370):
+    `probeMiss: null` in the never-probed fallback does NOT claim a completed
+    probe — no stage ran, so there is no elapsed time and no budget to report, and
+    inventing either would be a fabricated measurement. `lastCheckedAt: null` is
+    the never-measured marker (pre-existing contract); `probeMiss` names a stage
+    that was attempted and could not be measured, which this state is not.
     */
         return store.postgresHealthSnapshot ?? {
       healthy: true,
       corruptionDetected: false,
       corruptionErrors: [],
+      probeMiss: null,
       lastCheckedAt: null,
     };
 }

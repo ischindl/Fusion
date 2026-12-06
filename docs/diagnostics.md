@@ -475,7 +475,16 @@ failure rather than a host condition, and `TMPDIR` is the documented escape that
 
 Hold-release summaries include prefetch, IR-resolution, and evaluation accumulators; measured sweep-attributable read counts; scanned-task and held-candidate counts; released/held totals; `unevaluatedCount`; and `budgetOverrunMs`. A budget-truncated sweep warns even when it stops in the preamble. Resolver reads are measured by a delegating counting facade (and direct sweep reads at their call sites), not cache-size inference. PostgreSQL health probes return a degraded timeout reason when the pool is saturated. Migration-state probe timeouts remain advisory after database and task-ID integrity checks succeed.
 
-A probe that runs out of budget names the stage it died in (`PostgreSQL health probe did not complete within its …` vs `PostgreSQL task-ID integrity probe did not complete within its …`, each with elapsed against the total probe budget), because a single undifferentiated timeout sentence cannot tell an operator whether connectivity or the integrity read is the sick one. The dedicated `max: 1` health session also cancels its own over-run statements server-side, so a timeout leaves nothing executing on that session; the failure is reported as an unmeasured integrity result (`taskIdIntegrity.status: "error"`, `failure: "incomplete"`) and never as a clean `corruptionDetected: false`.
+A probe that runs out of budget names the stage it died in (`PostgreSQL health probe did not complete within its …` vs `PostgreSQL task-ID integrity probe did not complete within its …`, each with elapsed against the total probe budget), because a single undifferentiated timeout sentence cannot tell an operator whether connectivity or the integrity read is the sick one. The label appears **once** per sentence: the stage runner composes it and call sites publish the message unchanged (RUFU-1370 removed the double prefix that made production read `PostgreSQL task-ID integrity probe PostgreSQL task-ID integrity probe did not complete …`). The dedicated `max: 1` health session also cancels its own over-run statements server-side, so a timeout leaves nothing executing on that session; the failure is reported as an unmeasured integrity result (`taskIdIntegrity.status: "error"`, `failure: "incomplete"`) with its numbers in `database.probeMiss` — never as corruption, and never as a clean verdict either (RUFU-1370).
+
+<!--
+FNXC:PostgresHealthProbeTriState 2026-12-06-11:35 (RUFU-1370):
+The stage-budget miss was published as `corruptionDetected: true` (measured 2026-12-05:
+3954 ms stage budget, 4030 ms elapsed, on a board whose twin answered `status: "ok"` the
+same minute). "Not a clean result" and "not corruption" are both true of a missed stage,
+which is why the diagnostic is a record with `elapsedMs`/`budgetMs` rather than a wordier
+sentence — an operator and a monitor both need the numbers, not prose.
+-->
 
 <!--
 FNXC:PostgresHealthTransport 2026-09-26-03:15 (RUFU-301):

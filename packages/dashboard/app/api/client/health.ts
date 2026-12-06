@@ -73,18 +73,35 @@ export interface DashboardHealthResponse {
     healthy: boolean;
     /*
     FNXC:TaskIdIntegrityCanary 2026-09-26-01:53 (RUFU-301):
-    Pair invariant, stable wire contract: `corruptionDetected: false` means a
-    completed integrity measurement found nothing, and the server guarantees it
-    never coexists with a non-empty `corruptionErrors` or `healthy: false`. A probe
-    that could not finish fails closed to `true`, because a corruption canary that
-    cannot verify must not advertise itself as clean — and this field stays a
-    boolean precisely so `if (corruptionDetected)` consumers keep failing closed
-    (a nullable "unknown" would read as falsy-clean at those call sites).
-    Read `taskIdIntegrity.status` to tell measured-corruption apart from
-    not-measured; `failure` names the evidence class of an unfinished probe.
+    Pair invariant: `corruptionDetected` is never published true-clean next to a
+    MEASURED blocking error — a non-empty `corruptionErrors` or `healthy: false`
+    always travels with `true`.
+
+    FNXC:PostgresHealthProbeTriState 2026-12-06-11:35 (RUFU-1370):
+    The second half of RUFU-301's rule is corrected here: a probe that could not
+    finish no longer fails closed to `true`. Three outcomes, three states —
+    corruption (`true`, loud), clean (`false` with no `probeMiss`), and NOT-MEASURED
+    (`false` plus `probeMiss`). `corruptionDetected` stays a boolean because every
+    consumer truthiness-checks it; the third state is its own field, and it is what
+    tells `if (corruptionDetected)` readers that the false they just saw is an
+    unmeasured canary rather than a verified-clean one. Never treat `false` alone as
+    "checked and fine": read `probeMiss` and `taskIdIntegrity.status` too.
     */
     corruptionDetected: boolean;
     corruptionErrors: string[];
+    /**
+     * The probe stage that produced no verdict, with the numbers that show it
+     * (`elapsedMs` against `budgetMs`, within `probeBudgetMs`). Optional so a
+     * consumer must optional-chain, like every other non-boot-window field; the
+     * server publishes it on every measured payload, `null` when nothing missed.
+     */
+    probeMiss?: {
+      stage: "connectivity" | "server-health" | "task-id-integrity";
+      reason: "stage-budget" | "probe-aborted";
+      elapsedMs: number;
+      budgetMs: number;
+      probeBudgetMs?: number;
+    } | null;
     lastCheckedAt: string | null;
     /*
     FNXC:PostgresHealth 2026-10-15-13:28 (RUFU-302):

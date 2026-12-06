@@ -113,6 +113,7 @@ export const WORKFLOW_COMPILED_STEP_TEMPLATE_PREFIX = "workflow:";
 import { GlobalSettingsStore } from "./config/global-settings.js";
 import { Database } from "./db/db.js";
 import { projectScopeFor, type AsyncDataLayer, type DbTransaction } from "./postgres/data-layer.js";
+import type { HealthProbeMiss } from "./postgres/health-probe-budget.js";
 import { appendPlanEvidenceInTransaction } from "./task-store/plan-evidence.js";
 import { planningLifecycleLockTransportAvailability, withPlanningLifecycleAdvisoryLock, withPlanningLifecycleAdvisoryLocks, diagnosePlanningLifecycleAdvisoryKey, listPlanningLifecycleHolderSessions, releasePlanningLifecycleAdvisoryKey, OPERATOR_PLANNING_LIFECYCLE_LOCK_TIMEOUT_MS } from "./postgres/advisory-locks.js";
 import type { PlanningLifecycleHolderPopulation, PlanningLifecycleLockDiagnosis, PlanningLifecycleLockOptions, PlanningLifecycleReleaseGuards, PlanningLifecycleReleaseReport } from "./postgres/advisory-locks.js";
@@ -945,12 +946,21 @@ export class TaskStore extends EventEmitter<TaskStoreEvents> {
   published twin from the `/api/health` `database` section after the RUFU-301
   incident read `database.isRunning:false` as proof the database was dead. The
   field is removed here so the internal shape can never be republished as a
-  liveness claim; the four members below are the whole snapshot.
+  liveness claim; the members below are the whole snapshot.
+
+  FNXC:PostgresHealthProbeTriState 2026-12-06-11:31 (RUFU-1370):
+  `probeMiss` is part of the snapshot because the reader must be able to tell "the
+  canary found nothing" from "the canary never finished". Both booleans report
+  measured findings only, so a missed stage reads `healthy: true` /
+  `corruptionDetected: false` WITH a non-null `probeMiss` — which is exactly the
+  pair `surfaceDbCorruption` and every other consumer must not turn into a
+  corruption alarm.
   */
   public postgresHealthSnapshot: {
     healthy: boolean;
     corruptionDetected: boolean;
     corruptionErrors: string[];
+    probeMiss: HealthProbeMiss | null;
     lastCheckedAt: Date | null;
   } | null = null;
   /*
@@ -5466,6 +5476,8 @@ Issue #2149 requires read-only type filtering to occur in the file-store before 
     healthy: boolean;
     corruptionDetected: boolean;
     corruptionErrors: string[];
+    /** The stage that produced no verdict, or null. See `TaskStore["postgresHealthSnapshot"]`. */
+    probeMiss: HealthProbeMiss | null;
     lastCheckedAt: Date | null;
   } {
     return getDatabaseHealthImpl(this);

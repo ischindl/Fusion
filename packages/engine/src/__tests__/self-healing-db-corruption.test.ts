@@ -32,6 +32,7 @@ function createMockStore(overrides: Record<string, unknown> = {}): TaskStore & E
       healthy: true,
       corruptionDetected: false,
       corruptionErrors: [],
+      probeMiss: null,
       lastCheckedAt: null,
     }),
     recordRunAuditEvent: vi.fn().mockResolvedValue(undefined),
@@ -246,6 +247,53 @@ describe("FN-5284: self-healing DB corruption surfacing", () => {
         }),
       }),
     );
+  });
+
+  /*
+  FNXC:PostgresHealthProbeTriState 2026-12-06-11:35 (RUFU-1370):
+  This alert is the loudest consumer of the health snapshot, and it is where the
+  reported defect reached a human: a probe stage that missed its budget by tens of
+  milliseconds (4122 ms elapsed against a 3556 ms stage budget, `anomalies: []`)
+  arrived as `corruptionDetected: true` and paged an operator about corruption on a
+  healthy database. A not-measured verdict is inert here — no notification, no audit
+  row — while a measured finding keeps dispatching exactly as before.
+  */
+  it("does not alert when the probe could not be measured", async () => {
+    const dispatch = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(notifierModule, "getActiveNotificationService").mockReturnValue({ dispatch } as unknown as NotificationService);
+    const store = createMockStore({
+      getDatabaseHealth: vi.fn().mockReturnValue({
+        healthy: true,
+        corruptionDetected: false,
+        corruptionErrors: [],
+        probeMiss: {
+          stage: "task-id-integrity",
+          reason: "stage-budget",
+          elapsedMs: 4122,
+          budgetMs: 3556,
+          probeBudgetMs: 5000,
+        },
+        lastCheckedAt: new Date("2026-05-20T00:05:00.000Z"),
+      }),
+    });
+    const manager = new SelfHealingManager(store, { rootDir: "/tmp/test-project" });
+    stubMaintenance(manager);
+
+    await (manager as any).runMaintenance();
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(notifierModule.sendNtfyNotification).not.toHaveBeenCalled();
+    // Scoped to THIS sweep's mutation type on purpose: this file's thin store fake
+    // makes several unrelated maintenance steps fail, and RUFU-898's sweep-failure
+    // audit rows land on `recordRunAuditEvent` too — a blanket
+    // `not.toHaveBeenCalled()` there is red on this file for reasons that are not
+    // the corruption alert (measured on this branch: 3 pre-existing failures in
+    // exactly that assertion), and a test that inherits that red proves nothing.
+    const auditCalls = (store.recordRunAuditEvent as unknown as ReturnType<typeof vi.fn>).mock.calls;
+    const corruptionRows = auditCalls.filter(
+      (call: unknown[]) => (call[0] as { mutationType?: string })?.mutationType === "task:auto-db-corruption-detected",
+    );
+    expect(corruptionRows).toEqual([]);
   });
 
   it("uses SQLite corruption wording for the fallback ntfy notification", async () => {

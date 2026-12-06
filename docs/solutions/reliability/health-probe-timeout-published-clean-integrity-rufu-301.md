@@ -109,14 +109,32 @@ The boolean was chosen deliberately over tri-state `corruptionDetected: null`, b
 consumer truthiness-checks it — `null` would have read as falsy-clean, the same blindness in a
 new costume. Instead:
 
-- `/api/health` enforces a pair invariant at publication: any blocking condition (non-empty
-  `corruptionErrors`, `healthy: false`, or `taskIdIntegrity.status: "error"`) forces
-  `corruptionDetected: true`. A builder that drifts back to `false` cannot ship a clean-looking
-  degraded payload.
+<!--
+FNXC:PostgresHealthProbeTriState 2026-12-06-11:35 (RUFU-1370):
+SUPERSEDED IN PART, and this note is load-bearing: read the bullet below as half a fix.
+Keeping the boolean non-nullable was right; failing EVERY unfinished measurement closed to
+`true` was the over-correction. Measured 2026-12-05, `/api/health` answered
+`corruptionDetected: true` on a `did not complete within its 3954ms stage budget
+(4030ms elapsed of a 5000ms probe)` sentence while a second board on the SAME database
+answered `status: "ok"` in the same minute, and 2026-12-06T09:49:43Z repeated it with
+`anomalies: []`. Nothing was corrupted; the probe was slow, and the payload had nowhere to
+put "slow". RUFU-1370 keeps this card's diagnosis and its fail-closed DETECTOR, and moves
+the unfinished-measurement state into its own published field, `database.probeMiss`
+(`stage`, `reason`, `elapsedMs`, `budgetMs`, `probeBudgetMs`). See the state table below,
+which is updated, and `docs/architecture.md` → Health and monitoring endpoints.
+-->
+
+- `/api/health` enforces a pair invariant at publication: any MEASURED blocking condition
+  (non-empty `corruptionErrors`, `healthy: false`) forces `corruptionDetected: true`, as does
+  an integrity error that arrives with no `probeMiss` evidence at all. A builder that drifts
+  back to `false` cannot ship a clean-looking degraded payload. An unfinished measurement with
+  its own `probeMiss` record publishes `false` — a canary that could not look does not claim
+  corruption either.
 - NOT-VERIFIED travels in `taskIdIntegrity.status: "error"` plus a `failure` class —
   `unconfigured` | `unreachable` | `incomplete` — so the three causes stay distinguishable after
   the boolean collapses them. `incomplete` means "PostgreSQL answered, the measurement did not",
-  which is why its recommended action says to retry rather than to restore connectivity.
+  which is why its recommended action says to retry rather than to restore connectivity, and it
+  is the class that carries `database.probeMiss`.
 - the detector now rejects a cancelled/failed measurement (`TaskIdIntegrityMeasurementError`)
   instead of resolving an empty report, so "unmeasured" cannot be recorded as "clean".
 - the banner cluster shows exactly one banner per failure: an `incomplete` integrity result
@@ -128,9 +146,10 @@ new costume. Instead:
 
 | payload | meaning |
 | --- | --- |
-| `corruptionDetected: false`, `taskIdIntegrity.status: "ok"`, `corruptionErrors: []` | completed clean — the only shape that claims clean |
+| `corruptionDetected: false`, `taskIdIntegrity.status: "ok"`, `corruptionErrors: []`, `probeMiss: null` | completed clean — the only shape that claims clean |
 | `taskIdIntegrity.status: "anomaly"` + `anomalies[]` | measured and sick: allocator regression, investigate |
-| `taskIdIntegrity.status: "error"` + `failure` class, `corruptionDetected: true` | not verified: retry the probe; do not read this as clean or as corruption |
+| `corruptionDetected: true`, `corruptionErrors[]` non-empty, `probeMiss: null` | measured and broken: connectivity or a refusing database — restore connectivity / check the backend |
+| `taskIdIntegrity.status: "error"`, `failure: "incomplete"`, `corruptionDetected: false`, `database.probeMiss` non-null | not verified: the stage missed its budget or its read was cancelled. Retry the probe; look for locks or long statements on the task tables. This is neither clean nor corruption (RUFU-1370) |
 
 ## Reachability boundary
 

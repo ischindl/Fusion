@@ -232,6 +232,7 @@ export {
   vacuumAnalyze,
   EXPECTED_PROJECT_COLUMNS,
   type PostgresHealthSnapshot,
+  type PostgresHealthVerdict,
   type SchemaDriftFinding,
   type SchemaValidationReport,
   type VacuumAnalyzeStats,
@@ -256,11 +257,20 @@ export {
 FNXC:TaskIdIntegrityCanary 2026-09-26-01:15 (RUFU-301):
 The probe budget is shared across packages so the transport's server-side
 statement cap and the probe's client-side deadline cannot drift apart.
+
+FNXC:PostgresHealthProbeTriState 2026-12-06-11:31 (RUFU-1370):
+The miss record travels with these constants because it is the budget's other
+half: the constants say how long a stage had, `HealthProbeMiss` says that it ran
+out and by how much. The dashboard publishes the record verbatim, so the shape is
+owned here rather than copied.
 */
 export {
   DEFAULT_HEALTH_PROBE_BUDGET_MS,
   HEALTH_SESSION_STATEMENT_SAFETY_MARGIN_MS,
   healthSessionStatementTimeoutMs,
+  type HealthProbeMiss,
+  type HealthProbeMissReason,
+  type HealthProbeStage,
 } from "./health-probe-budget.js";
 
 /**

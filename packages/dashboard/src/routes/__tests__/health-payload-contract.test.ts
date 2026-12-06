@@ -32,17 +32,25 @@ vi.mock("@fusion/core", async (importOriginal) => ({
 const { createServer } = await import("../../server.js");
 const { request } = await import("../../test-request.js");
 
-/** The exact published key set RUFU-302 locks. Any added/removed key fails. */
+/**
+ * The exact published key set RUFU-302 locks. Any added/removed key fails.
+ *
+ * FNXC:PostgresHealthProbeTriState 2026-12-06-11:35 (RUFU-1370):
+ * `probeMiss` is the member this card adds, and it is published on every payload
+ * (`null` when every stage answered) so the key set stays closed and stable — a
+ * consumer never has to guess whether an absent key means clean or unmeasured.
+ */
 const PUBLISHED_DATABASE_KEYS = [
   "corruptionDetected",
   "corruptionErrors",
   "healthy",
   "lastCheckedAt",
+  "probeMiss",
 ];
 
 /** A healthy measurement: connectivity probe clean, integrity clean, no migration marker. */
 function mockHealthy(): void {
-  healthMocks.checkPostgresHealth.mockResolvedValue([]);
+  healthMocks.checkPostgresHealth.mockResolvedValue({ findings: [], miss: null });
   healthMocks.detectTaskIdIntegrityAnomaliesAsync.mockResolvedValue({
     status: "ok",
     checkedAt: "2026-10-15T13:28:00.000Z",
@@ -52,18 +60,35 @@ function mockHealthy(): void {
 }
 
 /**
- * A dead backend: `checkPostgresHealth` RESOLVES a non-empty verdict list (its
+ * A dead backend: `checkPostgresHealth` RESOLVES a non-empty finding list (its
  * real contract) rather than rejecting, which the evaluator classifies as an
  * `unreachable` connectivity failure and surfaces as degraded health.
  */
 function mockUnreachable(): void {
-  healthMocks.checkPostgresHealth.mockResolvedValue([
-    "PostgreSQL backend unreachable: connect ECONNREFUSED 127.0.0.1:5432",
-  ]);
+  healthMocks.checkPostgresHealth.mockResolvedValue({
+    findings: ["PostgreSQL backend unreachable: connect ECONNREFUSED 127.0.0.1:5432"],
+    miss: null,
+  });
   healthMocks.detectTaskIdIntegrityAnomaliesAsync.mockResolvedValue({
     status: "ok",
     checkedAt: "2026-10-15T13:28:00.000Z",
     anomalies: [],
+  });
+  healthMocks.getSqliteMigrationState.mockResolvedValue(null);
+}
+
+/*
+FNXC:PostgresHealthProbeTriState 2026-12-06-11:35 (RUFU-1370):
+The third state driven through the REAL route: core's probe reports a read the
+server cancelled at its own cap, which is a stage that produced no verdict. This is
+the payload that answered `corruptionDetected: true` on 2026-12-05 while a second
+board on the same database answered `ok` in the same minute.
+*/
+/** A measurement that could not be completed: no findings, and a cancelled stage. */
+function mockProbeMiss(): void {
+  healthMocks.checkPostgresHealth.mockResolvedValue({
+    findings: [],
+    miss: { stage: "server-health", reason: "probe-aborted", elapsedMs: 4122, budgetMs: 4750 },
   });
   healthMocks.getSqliteMigrationState.mockResolvedValue(null);
 }
@@ -134,6 +159,38 @@ describe("published health payload database contract (RUFU-302)", () => {
         expect(healthMocks.checkPostgresHealth).toHaveBeenCalled();
         expect(body.database).not.toHaveProperty("isRunning");
         expect(Object.keys(body.database).sort()).toEqual(PUBLISHED_DATABASE_KEYS);
+        // A measured finding stays loud.
+        expect(body.database.corruptionDetected).toBe(true);
+        expect(body.database.probeMiss).toBeNull();
+      });
+
+      /*
+      FNXC:PostgresHealthProbeTriState 2026-12-06-11:35 (RUFU-1370):
+      The served-body version of the reported symptom: an unfinishable stage must
+      publish a miss record with its numbers and must NOT claim corruption, while
+      the top-level status still says the board is not healthy-looking. Asserted on
+      the wire, not on a builder return value, so no route can reopen the seam.
+      */
+      it("serves a missed probe stage as not-measured with its numbers, never as corruption", async () => {
+        mockProbeMiss();
+        const res = await request(createApp(new MockStore()), route.method, route.path);
+
+        expect(res.status).toBe(200);
+        const body = res.body as {
+          status: string;
+          database: Record<string, unknown>;
+          taskIdIntegrity: Record<string, unknown>;
+        };
+        expect(body.status).toBe("degraded");
+        expect(body.database.corruptionDetected).toBe(false);
+        expect(body.database.corruptionErrors).toEqual([]);
+        expect(body.database.probeMiss).toMatchObject({
+          stage: "server-health",
+          reason: "probe-aborted",
+          elapsedMs: 4122,
+          budgetMs: 4750,
+        });
+        expect(body.taskIdIntegrity).toMatchObject({ status: "error", failure: "incomplete" });
       });
     });
   }

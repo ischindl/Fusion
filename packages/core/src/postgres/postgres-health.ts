@@ -25,10 +25,25 @@
  * The task-ID integrity detector is preserved (VAL-HEALTH-003) and lives in
  * `async-task-id-integrity.ts`; this module provides the database-health and
  * compaction surfaces.
+ *
+ * FNXC:PostgresHealthProbeTriState 2026-12-06-11:31 (RUFU-1370):
+ * "Could not be measured" is a third outcome and is no longer expressed as corruption.
+ * `checkPostgresHealth` returns its negative findings separately from the stage that
+ * produced no verdict (`PostgresHealthVerdict`), and the store snapshot carries that
+ * miss as `probeMiss` with its `elapsedMs`/`budgetMs`. Requirement: a probe stage that
+ * ran out of budget on a loaded host was publishing `corruptionDetected: true` about a
+ * database with zero anomalies, so a miss must be reportable without either silencing
+ * a real finding or claiming one.
  */
 
 import { sql } from "drizzle-orm";
 import type { AsyncDataLayer, DrizzleDb } from "./data-layer.js";
+import {
+  healthSessionStatementTimeoutMs,
+  isHealthProbeCancellation,
+  type HealthProbeMiss,
+  type HealthProbeStage,
+} from "./health-probe-budget.js";
 import { ARCHIVE_SCHEMA, PROJECT_SCHEMA } from "./schema/_shared.js";
 import { projectTableNames } from "./schema/project.js";
 
@@ -43,6 +58,16 @@ import { projectTableNames } from "./schema/project.js";
  * banner per VAL-HEALTH-002). `corruptionErrors` lists up to 5 diagnostic
  * messages for the banner.
  *
+ * FNXC:PostgresHealthProbeTriState 2026-12-06-11:31 (RUFU-1370):
+ * A probe that could not COMPLETE is a third state and `probeMiss` is that state.
+ * The two booleans above report measured findings only: `corruptionDetected` is
+ * true because a check ran and reported corruption or an unreachable backend,
+ * never because a read ran out of budget. So on a miss `healthy` stays true (a
+ * missed measurement is not a negative finding) and `probeMiss` carries the stage,
+ * the elapsed time, and the budget that was missed. `healthy: true` beside a
+ * non-null `probeMiss` therefore does not claim a completed probe: it claims only
+ * that nothing negative was measured.
+ *
  * FNXC:PostgresHealth 2026-11-18-02:22 (RUFU-681):
  * This snapshot is INTERNAL store bookkeeping and must never gain a published
  * liveness field. RUFU-302 removed `database.isRunning` from the published
@@ -52,7 +77,7 @@ import { projectTableNames } from "./schema/project.js";
  * proved that copy was write-only: the async refresher flipped it true/false
  * around each probe, no code ever read it to debounce a concurrent refresh, and
  * the type had zero importers. It is deleted here so a reader can never again
- * mistake it for a DB-liveness measurement. The four members below are the
+ * mistake it for a DB-liveness measurement. The members below are the
  * closed measured set; the published `database` key set stays locked by
  * `packages/dashboard/src/routes/__tests__/health-payload-contract.test.ts`.
  */
@@ -63,10 +88,59 @@ export interface PostgresHealthSnapshot {
   corruptionDetected: boolean;
   /** Up to 5 diagnostic error strings (for the corruption banner list). */
   corruptionErrors: string[];
+  /**
+   * The stage that produced no verdict, or null when every stage that ran
+   * answered. Non-null here means "no verdict was measured", and it never
+   * travels with `corruptionDetected: true`.
+   */
+  probeMiss: HealthProbeMiss | null;
   /** ISO-8601 timestamp of the last health check, or null if never checked. */
   lastCheckedAt: string | null;
   /** Backend descriptor for operator display (e.g. "external" / "embedded"). */
   backendMode: string | null;
+}
+
+/*
+FNXC:PostgresHealthProbeTriState 2026-12-06-11:31 (RUFU-1370):
+The verdict `checkPostgresHealth` returns used to be a bare `string[]`, and that one
+array was the whole defect: `corruptionDetected: errors.length > 0` could not tell a
+server-cancelled statement (`PostgreSQL health query failed: canceling statement due
+to statement timeout`) from an unreachable backend, so a busy host produced a
+`db-corruption-detected` operator alert out of a read that never finished. Splitting
+the array into findings and a miss is what makes the caller's arithmetic honest — the
+formula does not need to grow a smarter rule, because the two classes no longer share
+a container.
+*/
+/**
+ * The result of one PostgreSQL connectivity/health probe, separated into what
+ * was measured and what could not be measured.
+ */
+export interface PostgresHealthVerdict {
+  /**
+   * Negative findings the probe actually measured (unreachable backend, a failed
+   * health query, `datallowconn = false`). Non-empty is corruption-banner
+   * evidence (VAL-HEALTH-002) and must stay loud.
+   */
+  findings: string[];
+  /** The stage that produced no verdict, or null when every stage answered. */
+  miss: HealthProbeMiss | null;
+}
+
+/**
+ * Build the miss record for a read the database stopped before it answered.
+ *
+ * `budgetMs` is the health session's own server-side statement cap — the deadline
+ * PostgreSQL actually enforced for this statement — and `elapsedMs` is the
+ * wall-clock time the stage ran. No probe-level budget is claimed here, because
+ * this probe does not enforce one; the dashboard caller that does adds its own.
+ */
+function probeAbortMiss(stage: HealthProbeStage, startedAt: number): HealthProbeMiss {
+  return {
+    stage,
+    reason: "probe-aborted",
+    elapsedMs: Math.max(0, Date.now() - startedAt),
+    budgetMs: healthSessionStatementTimeoutMs(),
+  };
 }
 
 /**
@@ -265,23 +339,29 @@ const TYPE_TO_DDL: Record<string, string> = {
  * the server must respond to a trivial query).
  *
  * @param layer The async data layer to probe.
- * @returns A list of error strings (empty = healthy). A non-empty list means
- *          the backend is unreachable or reporting problems.
+ * @returns A separated verdict: negative findings (empty = every stage that ran
+ *          answered cleanly) and the stage that produced no verdict, if any. A
+ *          non-empty `findings` list means the backend is unreachable or
+ *          reporting problems; a non-null `miss` means NO verdict was measured
+ *          and must never be reported as corruption.
  */
-export async function checkPostgresHealth(layer: AsyncDataLayer): Promise<string[]> {
-  const errors: string[] = [];
+export async function checkPostgresHealth(layer: AsyncDataLayer): Promise<PostgresHealthVerdict> {
+  const connectivityStartedAt = Date.now();
   try {
     await layer.ping();
   } catch (error) {
+    if (isHealthProbeCancellation(error)) {
+      return { findings: [], miss: probeAbortMiss("connectivity", connectivityStartedAt) };
+    }
     const msg = error instanceof Error ? error.message : String(error);
-    errors.push(`PostgreSQL backend unreachable: ${msg}`);
-    return errors;
+    return { findings: [`PostgreSQL backend unreachable: ${msg}`], miss: null };
   }
 
   // If ping succeeded, the server is reachable. Query pg_stat_database for
   // the project database's health indicator. This catches cases where the
   // server is up but the target database is in a bad state (e.g. waiting for
   // recovery, connection refused at the DB level).
+  const healthQueryStartedAt = Date.now();
   try {
     const db = layer.healthDb;
     const rows = (await db.execute(
@@ -293,15 +373,23 @@ export async function checkPostgresHealth(layer: AsyncDataLayer): Promise<string
       `),
     )) as unknown as Array<{ datallowconn: boolean }>;
     if (rows.length > 0 && !rows[0].datallowconn) {
-      errors.push("PostgreSQL database is not accepting connections (datallowconn = false)");
+      return {
+        findings: ["PostgreSQL database is not accepting connections (datallowconn = false)"],
+        miss: null,
+      };
     }
   } catch (error) {
-    // The ping succeeded but the health query failed — treat as degraded.
+    // The ping succeeded but the health query could not be measured. A
+    // server-side cancellation of this read is a missed measurement; any other
+    // failure is a real problem the caller must still see (VAL-HEALTH-002).
+    if (isHealthProbeCancellation(error)) {
+      return { findings: [], miss: probeAbortMiss("server-health", healthQueryStartedAt) };
+    }
     const msg = error instanceof Error ? error.message : String(error);
-    errors.push(`PostgreSQL health query failed: ${msg}`);
+    return { findings: [`PostgreSQL health query failed: ${msg}`], miss: null };
   }
 
-  return errors;
+  return { findings: [], miss: null };
 }
 
 /**

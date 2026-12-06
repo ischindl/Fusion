@@ -1,6 +1,7 @@
 /**
  * RUFU-301: `/api/health` may never publish "no corruption" about a check that
- * produced blocking evidence.
+ * produced blocking evidence — and RUFU-1370: it may never publish CORRUPTION about
+ * a check that produced no evidence at all.
  *
  * FNXC:TaskIdIntegrityCanary 2026-09-26-02:13 (RUFU-301):
  * The canary's blindness lived at the publication seam: `corruptionDetected:
@@ -10,9 +11,19 @@
  * pin the gate itself — including a deliberately contradictory upstream input —
  * and keep the anomaly case's pre-existing contract (the anomaly banner owns that
  * state, the generic corruption canary stays false) visible rather than accidental.
+ *
+ * FNXC:PostgresHealthProbeTriState 2026-12-06-11:35 (RUFU-1370):
+ * RUFU-301's one-arm gate then failed in the other direction: it folded "the stage
+ * never finished" into the same fail-closed `true` as "the backend is down", so a
+ * 566 ms overshoot of a task-ID budget published CORRUPTION over a database with
+ * zero anomalies (measured 2026-12-05 and 2026-12-06T09:49:43Z). The gate now
+ * decides three ways — measured corruption → true, an explicit `probeMiss` → false,
+ * any other integrity error → true — and the three states must stay distinguishable
+ * at this seam, which is where they are published.
  */
 
 import { describe, expect, expectTypeOf, it } from "vitest";
+import type { HealthProbeMiss } from "@fusion/core";
 import { buildHealthPayload } from "../server.js";
 import type {
   DashboardDatabaseHealth,
@@ -26,10 +37,23 @@ function database(overrides: Partial<DashboardDatabaseHealth> = {}): DashboardDa
     healthy: true,
     corruptionDetected: false,
     corruptionErrors: [],
+    probeMiss: null,
     lastCheckedAt: CHECKED_AT,
     ...overrides,
   };
 }
+
+/** The evidence a missed stage carries: which stage, how long, against what budget. */
+const BUDGET_MISS: HealthProbeMiss = {
+  stage: "task-id-integrity",
+  reason: "stage-budget",
+  elapsedMs: 4122,
+  budgetMs: 3556,
+  probeBudgetMs: 5000,
+};
+
+const MISS_SENTENCE =
+  "PostgreSQL task-ID integrity probe did not complete within its 3556ms stage budget (4122ms elapsed of a 5000ms probe)";
 
 const CLEAN_INTEGRITY: DashboardTaskIdIntegrityHealth = {
   status: "ok",
@@ -69,13 +93,18 @@ describe("buildHealthPayload pair invariant", () => {
   it("never publishes a blocking error alongside a false-clean canary", () => {
     const cases: Array<{ name: string; database: DashboardDatabaseHealth; integrity: DashboardTaskIdIntegrityHealth }> = [
       {
-        name: "integrity stage timed out",
+        name: "integrity stage stopped but published no miss evidence",
         database: database({
           healthy: false,
           corruptionDetected: false,
-          corruptionErrors: ["PostgreSQL task-ID integrity probe did not complete within its 4750ms stage budget"],
+          corruptionErrors: [MISS_SENTENCE],
         }),
-        integrity: errorIntegrity("incomplete", "PostgreSQL task-ID integrity probe did not complete"),
+        integrity: errorIntegrity("incomplete", MISS_SENTENCE),
+      },
+      {
+        name: "integrity errored with no miss record while the database object claims clean",
+        database: database(),
+        integrity: errorIntegrity("incomplete", MISS_SENTENCE),
       },
       {
         name: "no layer configured",
@@ -108,6 +137,67 @@ describe("buildHealthPayload pair invariant", () => {
       expect(result.database.corruptionDetected, testCase.name).toBe(true);
       expect(result.status, testCase.name).toBe("degraded");
     }
+  });
+
+  /*
+  FNXC:PostgresHealthProbeTriState 2026-12-06-11:35 (RUFU-1370):
+  The state this card exists for. A stage that could not be measured publishes
+  `corruptionDetected: false` beside its own numeric record — the exact payload that
+  reported `corruptionDetected: true` on 2026-12-05 with zero anomalies — and stays
+  `degraded`, so the miss is never presented as a healthy board either.
+  */
+  it("publishes a missed probe stage as not-measured, not as corruption", () => {
+    const result = payload(
+      database({ probeMiss: BUDGET_MISS }),
+      errorIntegrity("incomplete", MISS_SENTENCE),
+    );
+
+    expect(result.database.corruptionDetected).toBe(false);
+    expect(result.database.corruptionErrors).toEqual([]);
+    expect(result.database.probeMiss).toEqual(BUDGET_MISS);
+    // The numbers survive onto the wire as numbers, not only inside the sentence.
+    expect(result.database.probeMiss).toMatchObject({ elapsedMs: 4122, budgetMs: 3556, probeBudgetMs: 5000 });
+    expect(result.taskIdIntegrity).toMatchObject({ status: "error", failure: "incomplete" });
+    expect(result.status).toBe("degraded");
+  });
+
+  it("lets a measured finding outrank a miss, so absence of evidence never erases evidence", () => {
+    // A probe that found corruption AND had a stage stall must stay loud: the miss
+    // explains what is unknown, it cannot cancel what was measured.
+    const result = payload(
+      database({ corruptionDetected: true, corruptionErrors: ["corruptionDetails: duplicate task id FN-1"], probeMiss: BUDGET_MISS }),
+      errorIntegrity("incomplete", MISS_SENTENCE),
+    );
+
+    expect(result.database.corruptionDetected).toBe(true);
+    expect(result.status).toBe("degraded");
+  });
+
+  it("publishes clean, corrupt, and not-measured as three distinct states", () => {
+    const clean = payload(database(), CLEAN_INTEGRITY);
+    const corrupt = payload(
+      database({ healthy: false, corruptionDetected: true, corruptionErrors: ["PostgreSQL backend unreachable"] }),
+      errorIntegrity("unreachable", "PostgreSQL backend unreachable"),
+    );
+    const notMeasured = payload(
+      database({ probeMiss: BUDGET_MISS }),
+      errorIntegrity("incomplete", MISS_SENTENCE),
+    );
+
+    // No two outcomes may share the published triple that a consumer reads.
+    const published = (payloadValue: typeof clean) =>
+      JSON.stringify([payloadValue.database.corruptionDetected, payloadValue.database.probeMiss, payloadValue.taskIdIntegrity.status]);
+    expect(new Set([published(clean), published(corrupt), published(notMeasured)]).size).toBe(3);
+
+    expect(clean.status).toBe("ok");
+    expect(corrupt.status).toBe("degraded");
+    expect(notMeasured.status).toBe("degraded");
+    // Corrupt and not-measured both degrade, so the fields — not `status` — are what
+    // tell them apart. That is the invariant this card was filed for.
+    expect(corrupt.database.corruptionDetected).toBe(true);
+    expect(notMeasured.database.corruptionDetected).toBe(false);
+    expect(clean.database.probeMiss).toBeNull();
+    expect(notMeasured.database.probeMiss).not.toBeNull();
   });
 
   it("keeps a measured anomaly on the integrity banner without flipping the generic canary", () => {
@@ -145,10 +235,14 @@ describe("buildHealthPayload pair invariant", () => {
     // canary boolean only has two values. Measured-clean and unmeasured share
     // `status: "degraded"`-free or degraded wording, so the machine-readable pair
     // (`status` + `failure`) is what the banner keys on.
+    //
+    // FNXC:PostgresHealthProbeTriState 2026-12-06-11:35 (RUFU-1370): the unmeasured
+    // fixture now carries the shape the producer actually publishes — a `probeMiss`
+    // record, no corruption sentence in `corruptionErrors`, and `healthy` un-flipped.
     const clean = payload(database(), CLEAN_INTEGRITY);
     const unmeasured = payload(
-      database({ healthy: false, corruptionErrors: ["measurement cancelled"] }),
-      errorIntegrity("incomplete", "measurement cancelled"),
+      database({ probeMiss: BUDGET_MISS }),
+      errorIntegrity("incomplete", MISS_SENTENCE),
     );
     const corrupt = payload(database(), {
       status: "anomaly",
@@ -158,7 +252,9 @@ describe("buildHealthPayload pair invariant", () => {
 
     expect(clean.taskIdIntegrity).not.toHaveProperty("failure");
     expect(clean.taskIdIntegrity.status).toBe("ok");
+    expect(clean.database.probeMiss).toBeNull();
     expect(unmeasured.taskIdIntegrity).toMatchObject({ status: "error", failure: "incomplete" });
+    expect(unmeasured.database.probeMiss).not.toBeNull();
     expect(corrupt.taskIdIntegrity.status).toBe("anomaly");
     expect(corrupt.taskIdIntegrity).not.toHaveProperty("failure");
   });
@@ -170,6 +266,12 @@ describe("buildHealthPayload pair invariant", () => {
     every consumer truthiness-checks a corruption canary, so `null` would read as
     falsy-clean and relocate the blindness instead of removing it. Compile-time
     pin — a nullable wire field fails typecheck, not this test body.
+
+    FNXC:PostgresHealthProbeTriState 2026-12-06-11:35 (RUFU-1370):
+    That rejection still holds, and it is why RUFU-1370 does not widen this field.
+    The third state gets its OWN field (`probeMiss`), so `if (corruptionDetected)`
+    consumers keep working while a careful reader can still tell "verified clean"
+    from "not measured".
     */
     const published = payload(database(), CLEAN_INTEGRITY);
 
@@ -178,7 +280,7 @@ describe("buildHealthPayload pair invariant", () => {
     expect(typeof published.database.corruptionDetected).toBe("boolean");
   });
 
-  it("publishes only the four measured database fields and cannot carry isRunning", () => {
+  it("publishes only the measured database fields and cannot carry isRunning", () => {
     /*
     FNXC:PostgresHealth 2026-10-15-13:28 (RUFU-302):
     The published shape used to be `ReturnType<TaskStore["getDatabaseHealth"]>`, so
@@ -189,11 +291,16 @@ describe("buildHealthPayload pair invariant", () => {
     pin a single removed member while the open-derivation leak stayed open. Adding
     any store member to `DashboardDatabaseHealth` fails typecheck here; the
     runtime assertion is the belt-and-suspenders over the served payload.
+
+    FNXC:PostgresHealthProbeTriState 2026-12-06-11:35 (RUFU-1370):
+    `probeMiss` is the one member this card added, and it is a measurement record
+    (stage, elapsed, budget) rather than store bookkeeping — which is what keeps it
+    inside the closed set RUFU-302 enumerated instead of reopening that leak.
     */
     const published = payload(database(), CLEAN_INTEGRITY);
 
     expectTypeOf<keyof DashboardDatabaseHealth>().toEqualTypeOf<
-      "healthy" | "corruptionDetected" | "corruptionErrors" | "lastCheckedAt"
+      "healthy" | "corruptionDetected" | "corruptionErrors" | "probeMiss" | "lastCheckedAt"
     >();
     expect(published.database).not.toHaveProperty("isRunning");
     expect(Object.keys(published.database).sort()).toEqual([
@@ -201,6 +308,7 @@ describe("buildHealthPayload pair invariant", () => {
       "corruptionErrors",
       "healthy",
       "lastCheckedAt",
+      "probeMiss",
     ]);
   });
 });

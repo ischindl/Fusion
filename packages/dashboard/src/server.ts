@@ -192,20 +192,38 @@ export function buildHealthPayload(args: {
   const taskIdIntegrity = buildTaskIdIntegrityHealth(args.taskIdIntegrityReport);
   /*
    * FNXC:TaskIdIntegrityCanary 2026-09-26-01:52 (RUFU-301):
-   * Publication gate for the pair invariant: a blocking error and
-   * `corruptionDetected: false` must never leave this function together. `false`
-   * asserts a completed measurement that found nothing, so whenever the probe
-   * reported errors, said the database is unhealthy, or never produced an
-   * integrity verdict at all, the published field fails closed to `true`. An
-   * unmeasured canary is then indistinguishable-from-worse-than corruption for
-   * every boolean consumer, which is the safe direction for a security check,
-   * while `taskIdIntegrity.status` says which of the two it actually is.
+   * Publication gate for the pair invariant: a MEASURED blocking error and
+   * `corruptionDetected: false` must never leave this function together.
+   *
+   * FNXC:PostgresHealthProbeTriState 2026-12-06-11:35 (RUFU-1370):
+   * The gate had one arm and it was too wide: it folded "the probe never
+   * finished" into the same fail-closed `true` as "the probe found a down
+   * database", so a stage that missed its budget by tens of milliseconds published
+   * CORRUPTION (measured 2026-12-05: `:4041` degraded with `corruptionDetected:
+   * true` and a stage-budget sentence while `:4040` answered `ok` against the same
+   * database; again 2026-12-06T09:49:43Z with `anomalies: []`). Three outcomes now
+   * publish as three states, decided in this order:
+   *
+   * 1. Measured corruption or unreachability (a finding, an error sentence, or
+   *    `healthy: false`) → `true`. Still loud, and it outranks a miss: evidence is
+   *    never overwritten by the absence of evidence.
+   * 2. An explicit `probeMiss` record and no finding → `false`, with the miss
+   *    published beside it. This is "we could not measure", which is neither.
+   * 3. Any other integrity error with no miss record → `true`, keeping RUFU-301's
+   *    protection against a builder that stops short of publishing evidence.
+   *
+   * The boolean stays a boolean: consumers truthiness-check it, and the third state
+   * is carried by its own field rather than by a nullable verdict.
    */
-  const blockingErrors =
-    database.corruptionErrors.length > 0
-    || !database.healthy
-    || taskIdIntegrity.status === "error";
-  const corruptionDetected = blockingErrors ? true : database.corruptionDetected;
+  const measuredCorruption =
+    database.corruptionDetected
+    || database.corruptionErrors.length > 0
+    || !database.healthy;
+  const corruptionDetected = measuredCorruption
+    ? true
+    : database.probeMiss
+      ? false
+      : taskIdIntegrity.status === "error";
   const heapCeiling = args.heapCeiling ?? getBootHeapCeiling();
   return {
     // Durable running/failed migration markers must never be hidden behind ok health.
@@ -220,13 +238,20 @@ export function buildHealthPayload(args: {
      * measured fields means a future store member cannot leak onto the wire without
      * a deliberate edit here (the route-level key-set assertion in
      * `health-payload-contract.test.ts` is the enforcement).
+     *
+     * FNXC:PostgresHealthProbeTriState 2026-12-06-11:35 (RUFU-1370):
+     * `probeMiss` is enumerated here because it is a measurement record (which stage
+     * stopped, how long it ran, what it was allowed), not store bookkeeping. It is
+     * published on every payload — `null` when every stage answered — so the key set
+     * stays stable and a consumer never has to guess whether absent means clean.
      */
     database: {
       healthy: database.healthy,
-      // Pair invariant: a blocking error can never travel with a clean-canary
-      // claim, and an unmeasured canary can never claim to be clean.
+      // Three states: measured corruption → true; measured clean → false;
+      // not measured → false, with `probeMiss` carrying the evidence.
       corruptionDetected,
       corruptionErrors: database.corruptionErrors,
+      probeMiss: database.probeMiss,
       lastCheckedAt: database.lastCheckedAt,
     },
     version: cliPackageVersion,

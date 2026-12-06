@@ -83,8 +83,10 @@ pgDescribe("PostgreSQL health checks (U8) — VAL-HEALTH-001/002", () => {
 
   it("VAL-HEALTH-001: healthy PostgreSQL backend reports green health (no errors)", async () => {
     ctx = await setupCtx();
-    const errors = await checkPostgresHealth(ctx.layer);
-    expect(errors).toEqual([]);
+    // FNXC:PostgresHealthProbeTriState 2026-12-06-11:35 (RUFU-1370): the probe
+    // returns findings and a miss separately now; a clean scan answers both ways.
+    const verdict = await checkPostgresHealth(ctx.layer);
+    expect(verdict).toEqual({ findings: [], miss: null });
   });
 
   it("keeps health and integrity reads available while runtime capacity is held", async () => {
@@ -96,7 +98,7 @@ pgDescribe("PostgreSQL health checks (U8) — VAL-HEALTH-001/002", () => {
     try {
       const heldRuntime = connections.runtime.execute("SELECT pg_sleep(0.2)");
       await new Promise((resolve) => setTimeout(resolve, 25));
-      await expect(checkPostgresHealth(isolatedLayer)).resolves.toEqual([]);
+      await expect(checkPostgresHealth(isolatedLayer)).resolves.toEqual({ findings: [], miss: null });
       await expect(detectTaskIdIntegrityAnomaliesAsync(isolatedLayer.healthDb)).resolves.toMatchObject({
         status: "ok",
         anomalies: [],
@@ -121,9 +123,11 @@ pgDescribe("PostgreSQL health checks (U8) — VAL-HEALTH-001/002", () => {
     });
     const badLayer = createAsyncDataLayer(badConnections);
     try {
-      const errors = await checkPostgresHealth(badLayer);
-      expect(errors.length).toBeGreaterThan(0);
-      expect(errors[0]).toMatch(/unreachable|failed|error/i);
+      const verdict = await checkPostgresHealth(badLayer);
+      // A refused connection is a measured finding, never a missed measurement.
+      expect(verdict.miss).toBeNull();
+      expect(verdict.findings.length).toBeGreaterThan(0);
+      expect(verdict.findings[0]).toMatch(/unreachable|failed|error/i);
     } finally {
       await badLayer.close().catch(() => {});
     }

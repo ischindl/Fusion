@@ -508,7 +508,7 @@ FNXC:PostgresHealth 2026-11-18-02:22 (RUFU-681):
 This is the ONLY writer of the snapshot, and it used to pre-write the whole
 snapshot just to flip the transient `isRunning: true` flag before awaiting the
 probe. RUFU-681's census found no reader of that flag, so the pre-write is
-deleted rather than trimmed: it re-stated the four measured fields from the
+deleted rather than trimmed: it re-stated the measured fields from the
 existing snapshot unchanged, which means during a probe readers observe either
 the previous snapshot or, on a very first probe, `null`. `getDatabaseHealthImpl`
 answers `null` with the same four optimistic values the pre-write published, so
@@ -526,12 +526,26 @@ export async function refreshDatabaseHealthAsyncImpl(store: TaskStore): Promise<
       return store.getDatabaseHealth();
     }
     const { checkPostgresHealth } = await import("../postgres/postgres-health.js");
-    const errors = await checkPostgresHealth(store.asyncLayer);
+    /*
+    FNXC:PostgresHealthProbeTriState 2026-12-06-11:31 (RUFU-1370):
+    The probe no longer hands back one array for two different facts. `findings` is
+    what the probe MEASURED (unreachable backend, failed health query, a database
+    that is not accepting connections); `miss` is a stage it could not measure, and
+    it used to arrive in the same array — which is how a statement the health
+    session cancelled at its own cap (`canceling statement due to statement
+    timeout`) became `corruptionDetected: true` and a `db-corruption-detected`
+    operator alert about a busy host. The two boolean formulas below are unchanged
+    on purpose: they are correct now precisely because a miss can no longer be
+    counted as a finding. `healthy` stays true on a miss because a missed
+    measurement is not a negative finding; `probeMiss` is where the miss lives.
+    */
+    const { findings, miss } = await checkPostgresHealth(store.asyncLayer);
     const now = new Date();
     store.postgresHealthSnapshot = {
-      healthy: errors.length === 0,
-      corruptionDetected: errors.length > 0,
-      corruptionErrors: errors.slice(0, 5),
+      healthy: findings.length === 0,
+      corruptionDetected: findings.length > 0,
+      corruptionErrors: findings.slice(0, 5),
+      probeMiss: miss,
       lastCheckedAt: now,
     };
     return store.postgresHealthSnapshot;
