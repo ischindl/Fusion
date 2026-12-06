@@ -109,6 +109,48 @@ Structural attribution on the main checkout is exactly the shape the workspace c
 (`worktree:workspace-main-checkout-edit`), so stamping this record to a card id would put this commit in a
 later card's way. The absence is a decision, not an omission.
 
+## Second shape: the delta was stale the minute it was written (no approval to compare against)
+
+The discriminator above needs `plan-review completedAt`. A card whose gate has **zero result rows** has no
+approval timestamp, so the documented check cannot even run, and the reader concludes "nothing happened to
+this card yet". That is the wrong reading. The supersession can sit *inside the planning input itself*: a
+plan delta authored at `T_delta` that prescribes a remedy which landed at `T_land < T_delta`. There is no
+race to adjudicate, because the prescription was born redundant. Planning such a delta manufactures a card
+whose own acceptance step cannot be satisfied honestly: a step that demands mutation proof ("show the new
+assertions are unsatisfiable before the fix") is green before the work starts, so proving it would require
+reverting code `main` already carries. Plan Review must REVISE that, not approve it, and the delta must be
+reconciled **before** planning rather than paid for afterwards in a REVISE cycle.
+
+### Measured instance: RUFU-1345 (2026-12-06)
+
+The delta was appended 2026-12-06T13:40Z. Read-only at `main` = `c249603357`:
+
+| delta prescription | verdict | proof |
+| --- | --- | --- |
+| dedup the proof list before the suffix rung uses it | **DELIVERED** | `f7f794953c` "fix(RUFU-1345): count distinct landed files in the completion-claim suffix rung", `merge-base --is-ancestor` exit 0, shipped at `packages/engine/src/merge/completion-claim-evidence-guard.ts:658` as `Array.from(new Set([...landedFileSet, ...await readLandedCommitFiles()]))`, i.e. the delta's own prescription verbatim, with the delta's own RUFU-528 measurement (six of ten refused citations) inside its FNXC note |
+| add the suffix rung at all | **DELIVERED** | `6428558c2c` "...corroborate a path citation that names a file by its trailing segments", ancestor of `main`, dated 2026-12-05 |
+| split the refusal into "not in landedFiles" vs "not on the integration ref" | OPEN | one code carries both states: `path-not-on-integration-ref` declared at `:93`, pushed once at `:698` |
+| count the suffix rung's two outcomes | OPEN | `pathSuffixAmbiguousCount` / `pathLandedViaSuffixCount` do not exist; the metadata block at `:919-936` counts only the three sha counts, `pathNotOnIntegrationRefCount`, and `blockingFindingCount`, so after a fix there is nothing to measure |
+| exclude a path that sits in a prose command line | HALF OPEN | the shipped exclusion rejects only code-literal characters (`NON_PATH_CHARACTER_RE` at `:170`), but harvesting splits the line on whitespace at `:227`, so `vitest run packages/core/src/x.ts` still yields the bare token `packages/core/src/x.ts` as a citation |
+| exclude a three-dot abbreviation | OPEN | `docs/solutions/reliability/...md` passes the file test at `:193`, because `...md` matches `/\.[A-Za-z][A-Za-z0-9]*$/` |
+
+Reconciling first is what keeps the surviving half credible: four of the six prescriptions above are dead and
+two and a half are real, and a delta that buries real gaps under delivered ones gets the whole thing REVISEd
+or none of it.
+
+### The clock trap that hid this for one full review pass
+
+`git log --format='%aI'` answers in the *author's* offset. `f7f794953c` reports `2026-12-06T13:37:14+01:00`,
+which is `12:37:14Z`. Read against the delta's `13:40Z` stamp, the delivered fix looked three minutes old and
+therefore concurrent; it was 63 minutes old and therefore prior. Never do that arithmetic. Containment is the
+discriminator and it is binary:
+
+```bash
+git merge-base --is-ancestor <sha> main && echo "already delivered"   # exit 0 = delivered
+```
+
+Dates are narrative after a positive containment, never the test.
+
 ## What to do on sighting
 
 1. Read `plan-review completedAt` off the candidate card.
@@ -118,3 +160,12 @@ later card's way. The absence is a decision, not an omission.
    closure with both clock readings and the call-site path in the reason.
 4. Record the class once here. A family whose remedy is "one operator closure click" should be closed by
    family, not by card.
+5. When the candidate's gate has zero result rows, skip step 1 (there is no approval to compare against) and
+   adjudicate the delta instead: for each prescription, resolve the named call site in shipped source and ask
+   whether the shipped line already *is* the fix. Use `merge-base --is-ancestor` for containment, never offset
+   arithmetic.
+6. Strike the delivered prescriptions from the planning input before the planner reads it, and keep the open
+   ones in the same edit so the survivor set stays credible. An artifact that merely disclaims a delta is
+   evidence, not contract: the planner reads the card description, so the strike has to reach the description.
+   When the store refuses that write, name in the handoff which numbered items are dead, because a planner
+   that is not told will re-derive them.
