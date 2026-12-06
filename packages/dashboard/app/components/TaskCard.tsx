@@ -38,6 +38,7 @@ import { useTaskDiffStats } from "../hooks/useTaskDiffStats";
 import { useAgentsMapCache } from "../hooks/useAgentsMapCache";
 import { useLiveTimeTicker } from "../hooks/useLiveTimeTicker";
 import { useMergePhaseBadge } from "../hooks/useMergeProgressFanout";
+import { TaskMergePhasePoints } from "./TaskMergePhasePoints";
 import { PHASE_LABEL_KEYS } from "./MergeProgressPanel";
 import { formatDurationMs } from "../utils/taskTiming";
 import {
@@ -2557,8 +2558,18 @@ function TaskCardComponent({
   this indicator cannot introduce a second cadence.
   */
   const mergeProgressBadge = useMergePhaseBadge(task.id, projectId);
+  /*
+  FNXC:MergePhasePoints 2026-12-06-00:32 (RUFU-1341):
+  The phase age advances for an open phase AND for a card the merge lane owns right now. The second arm
+  is not a new cadence — `wantsLiveTimeIndicator` already subscribes every `ACTIVE_MERGE_STATUSES` card
+  for the runtime chip — it is the acknowledgement that a card which bounced back into a phase whose
+  window already closed (clean-room after a tip advance) has no open phase left to age against, while
+  its in-flight time is exactly what the operator is asking about.
+  */
   const mergePhaseNowMs = useLiveTimeTicker(
-    Boolean(mergeProgressBadge?.phases.some((phase) => phase.endedAt === null)),
+    Boolean(mergeProgressBadge) &&
+      (mergeProgressBadge?.phases.some((phase) => phase.endedAt === null) === true ||
+        (task.status != null && ACTIVE_MERGE_STATUSES.has(task.status))),
   );
   const mergeProgressOnFace =
     !isDoneColumn &&
@@ -4912,6 +4923,18 @@ function TaskCardComponent({
             </span>
           ) : null}
         </div>
+      ) : null}
+      {/*
+      FNXC:MergePhasePoints 2026-12-06-00:32 (RUFU-1341 third half):
+      The In Review lane's phase points, directly under the half-1 strip so one card reads "which phase,
+      how old, how many discards" and then "how far through its pipeline, what each phase cost, what a
+      move of main would throw away". It is gated to the review-role lane — strictly narrower than the
+      strip above it — because the In Progress lane's step affordance (`unifiedProgress` behind
+      `showProgressSection`) is a different question and was not to be touched: a card in In Progress
+      cannot gain a row from this change even when a merge projection happens to be cached for it.
+      */}
+      {isReviewColumn && mergeProgressOnFace ? (
+        <TaskMergePhasePoints progress={mergeProgressOnFace} nowMs={mergePhaseNowMs} />
       ) : null}
       {isFailed && task.error && (
         <div className="card-error" title={task.error}>

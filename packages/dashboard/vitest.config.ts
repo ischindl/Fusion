@@ -145,6 +145,7 @@ const qualityAppComponentTests = [
   "MemoryView",
   "MergeAdvanceNotice",
   "MergeProgressPanel",
+  "TaskMergePhasePoints",
   "MessageComposer",
   "navigation-history",
   "MessageComposer.autosize",

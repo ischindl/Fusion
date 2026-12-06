@@ -1940,6 +1940,86 @@ whichever workflow's lane comes first.
   (a plugin view using `renderTaskCard`, list rows) shows the indicator once the board has read that card;
   the detail panel, which fetches for itself, is unaffected.
 
+### The phase points in the In Review lane
+
+<!--
+FNXC:MergePhasePoints 2026-12-06-01:37 (RUFU-1341 third half):
+The ask was shape-parity with In Progress, in the operator's words: which phase is it in, which ones are
+done and how long did they take, and when the pass bounced, as many repeats as the phases it repeated --
+the same thing the In Progress lane already does for executor steps. Plus an equally-weighted second
+question the merge lane had never answered: how exposed is this card to someone moving the integration
+branch, or does that cost nothing now. `4e273916e6` answered it by changing the In Progress fraction and
+was reverted by `331a0e143b`: the two lanes answer different questions, and each keeps its own affordance.
+-->
+
+`TaskMergePhasePoints` renders directly under the strip, **in a review-role lane only**, from the payload the
+strip already reads -- no second fetch, no new route:
+
+- **`k/M`** with a bar. M is the number of phases **this card's merge has written**, and the block says so
+  in words ("phases this merge has written"), because `worktree-state`, `deps-sync` and `local-sync` are
+  conditional. A fixed denominator would have a card that never needed them sitting at 0 % of a pipeline it
+  was never in.
+- **One row per written phase**, ordered as the rows place them, each carrying its state
+  (`current` / `finished` / `open`), its record span, and its row count in the tooltip.
+- **Record span** -- that phase's own earliest row to its own latest row. It is a window between records and
+  is never printed as "worked for": RUFU-780's whole pass ran 400 min, its review phase wrote two verdicts
+  47 min apart, and `deps-sync` wrote one row 2 min 52 s after `clean-room` while the review agents then took
+  two hours. Three honest numbers exist for one phase on one card, so only the narrowest is shown and the
+  tooltip names what it is. A phase with a single row shows an em dash: that is "we cannot see its length",
+  not "it was instant".
+- **`Rebuilt on the new tip` / repeats per phase** -- a phase counts one repeat per `merge:ai-tip-advance-rebuild`
+  row whose own timestamp falls inside that phase's window, NOT per `rowCount`. `merge:ai-worktree-cleanup`
+  writes one row per teardown sub-step, so RUFU-1104's 11 cleanup rows are 4 teardowns; a row-count marker
+  would announce x11 losses on a card that bounced 3 times. It is a lower bound by construction -- a re-run
+  that wrote no row is invisible -- which is why the strip's whole-pass `Rebuild discarded xN` stays beside it.
+- **`Review ran against` / `Current tip`** -- the two SHAs, still never merged into one value.
+- **The sensitivity line** -- what a move of the integration branch would cost right now. See below.
+
+A card with no merge rows renders **nothing**: no frame, no toggle, no dangling label, on desktop and mobile
+alike, because the absence is a render-time decision rather than a media query. The stylesheet
+(`TaskMergePhasePoints.css`) declares no colour literal -- spacing, radius, shadow, duration and colour all
+come from the design tokens, the drift accent reuses the error token the strip already moves to, and the
+phase rows reuse the lane's existing card geometry instead of adding a second card shape.
+
+### How tip sensitivity is computed, and when it refuses to print
+
+It is arithmetic over a measured cadence, and the cadence is a code constant with its provenance beside it
+(`MAIN_TIP_CADENCE` in `packages/dashboard/app/utils/mergePhaseProgress.ts`): over 400 consecutive commit
+gaps of `main`, measured 2026-12-06T00:08Z, the median gap is 56.4 min and the fastest quartile is 27.2 min
+(0.69 commit/h). A constant rather than a live `git` read, because a lane card must not shell out to git on a
+poll, and the number's only job is converting a duration into "how many moves could fit inside it".
+
+- **Exposure** is how long the card's current run has been standing, aged from the return that restarted it.
+  A card that bounced back into `clean-room` is therefore aged from the bounce, not from that phase's first row.
+- Only phases a bounce actually re-runs can be exposed. Measured over the 54 board cards carrying a rebuild
+  row, the phases written again on BOTH sides of the first bounce are `clean-room` (49/54), `deps-sync`
+  (49/54) and `review` (22/54); `local-sync`, `ref-advance` and `landed` are 0/54 -- they belong to the single
+  landing burst after the final approval. So a card standing in `ref-advance` is told "no merge work in flight
+  to lose" rather than being handed a number for work no move can destroy.
+- What is printed is **how many moves fit in the window already spent** -- `~0.8` at the median for a
+  47-minute review, `~1.6` for a 90-minute one. One decimal is all the number can claim.
+- It is deliberately **not** a remaining-time estimate. The payload carries no per-phase expected duration and
+  the merge lane records no ETA, so a remaining-time figure would be an invented number on the one surface
+  whose purpose is to stop inventing them. A card whose phase clock cannot be read, whose phases are empty,
+  or whose audit store was unreadable gets the refusal and its reason, not a zero.
+- A **landed** card is the single case with a provable answer: `0`, because nothing recorded after landing can
+  discard the review. That is arithmetic on a fact, not a forecast.
+- The median hides exactly the burst that destroys work, so the tooltip carries the fast quartile too: a
+  quarter of `main`'s commits land within 27 minutes of the previous one.
+
+### Lane precedence on the card face
+
+| Lane | What claims the space under the title | Source |
+| --- | --- | --- |
+| In Progress | `N/M` executor steps, the running step's name, its live time | `unifiedProgress` behind `showProgressSection` |
+| In Review | the merge strip, then the phase points | the merge-progress payload |
+| any lane | nothing at all when that lane's own source is empty | -- |
+
+The In Progress fraction is byte-identical to what it rendered before this block existed, and a card in In
+Progress renders no phase markup even when a merge projection for it happens to be cached. Both directions
+are held by assertion in `TaskCard.merge-progress.test.tsx`, not by a comment, because the reverted attempt
+failed precisely there.
+
 ### What the panel says when it cannot see
 
 - `windowBasis: "row-limit"` — no `mergeQueue:enqueue` row anchored the window, or the read returned a

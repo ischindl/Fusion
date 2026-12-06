@@ -1,0 +1,206 @@
+/*
+FNXC:MergePhasePoints 2026-12-06-00:32 (RUFU-1341 third half):
+The In Review lane's merge phase points: a bar and a `k/M` count, one row per phase with its record
+span and a repeat marker, the two tip values, and the sensitivity line.
+
+Geometry contract with the lane. The board's columns are a fixed width (`column-fixed-width`) and the
+mobile board MEASURES card height, so this block may only grow downward, never sideways: every row is
+`nowrap` with an ellipsis or a `min-width: 0` flex child, and the list is the same vertical stack the
+WIP lane's `.card-steps-list` already spends for executing cards. Nothing here is display-state dependent
+per breakpoint — a card with no merge rows renders no element at all, so there is no empty shell to hide.
+
+Tokens only. The bar is `--space-xs` tall with a `--radius-pill` fill, the dots are `--space-sm` squares
+rounded to a pill, and the loss accents reuse the two states the lane already means: `--color-warning`
+for work that had to be run again, `--color-error` for an approval measured against a moved tip.
+*/
+.card-merge-phases {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3xs);
+  margin-top: var(--space-xs);
+  padding-left: var(--space-xs);
+  border-left: var(--space-3xs) solid color-mix(in srgb, var(--accent) 35%, transparent);
+  font-size: var(--font-size-2xs);
+  line-height: var(--line-height-normal);
+  color: var(--text-muted);
+  min-width: 0;
+}
+
+/* A moved tip turns the whole block's rail to the loss token: this card's approval is not the same claim. */
+.card-merge-phases[data-tip-drifted="true"] {
+  border-left-color: color-mix(in srgb, var(--color-error) 60%, transparent);
+}
+
+.merge-phase-count-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  min-width: 0;
+}
+
+.merge-phase-bar {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: var(--space-xs);
+  border-radius: var(--radius-pill);
+  background: var(--border);
+  overflow: hidden;
+}
+
+.merge-phase-fill {
+  display: block;
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  transition: width var(--transition-fast);
+}
+
+.merge-phase-count {
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  color: var(--text);
+}
+
+.merge-phase-count-hint {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text-dim);
+}
+
+.merge-phase-toggle {
+  flex: 0 0 auto;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--text-dim);
+  line-height: 0;
+}
+
+.merge-phase-toggle-icon {
+  transition: transform var(--transition-fast);
+}
+
+.merge-phase-toggle-icon.expanded {
+  transform: rotate(180deg);
+}
+
+.merge-phase-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3xs);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.merge-phase-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-xs);
+  min-width: 0;
+}
+
+.merge-phase-dot {
+  flex: 0 0 auto;
+  width: var(--space-sm);
+  height: var(--space-sm);
+  border-radius: var(--radius-pill);
+  background: var(--border);
+}
+
+.merge-phase-row[data-state="finished"] .merge-phase-dot {
+  background: var(--color-success);
+}
+
+.merge-phase-row[data-state="open"] .merge-phase-dot,
+.merge-phase-row[data-state="current"] .merge-phase-dot {
+  background: var(--todo);
+}
+
+.merge-phase-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.merge-phase-row[data-state="current"] .merge-phase-name {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.merge-phase-repeat {
+  flex: 0 0 auto;
+  font-weight: 700;
+  color: var(--color-warning);
+}
+
+.merge-phase-span {
+  flex: 0 0 auto;
+  margin-left: auto;
+  font-family: var(--font-mono);
+  color: var(--text-dim);
+}
+
+.merge-phase-live {
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  color: var(--text);
+}
+
+.merge-phase-tip-pair {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-3xs) var(--space-xs);
+  margin: 0;
+  color: var(--text-dim);
+}
+
+.merge-phase-tip-label {
+  white-space: nowrap;
+}
+
+.merge-phase-sha {
+  font-family: var(--font-mono);
+  color: var(--text);
+}
+
+.merge-phase-tip-unknown {
+  font-style: italic;
+}
+
+/*
+One line, ellipsised: the sensitivity sentence is the "can someone still move main" answer, and on a
+lane card it must not become a paragraph. The full basis — the measured cadence and the fast quartile —
+rides its `title`, and the detail panel spells it out.
+*/
+.merge-phase-sensitivity {
+  margin: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text-muted);
+}
+
+.merge-phase-sensitivity[data-sensitivity="exposed"] {
+  color: var(--color-warning);
+}
+
+.merge-phase-sensitivity[data-sensitivity="settled"] {
+  color: var(--text-dim);
+}
+
+.card-merge-phases[data-tip-drifted="true"] .merge-phase-sensitivity {
+  color: var(--color-error);
+}
+
+.merge-phase-note {
+  margin: 0;
+  font-style: italic;
+  color: var(--text-dim);
+}

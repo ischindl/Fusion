@@ -62,6 +62,7 @@ vi.mock("../../hooks/useAgentsMapCache", () => ({
 }));
 
 import { TaskCard } from "../TaskCard";
+import { projectMergePhaseProgress } from "../../utils/mergePhaseProgress";
 import {
   isMergeProgressCandidate,
   useMergeProgressFanout,
@@ -75,7 +76,15 @@ import {
 
 const REVIEW_FLAGS: MergeProgressColumnFlags = { humanReview: true, mergeBlocker: true };
 const PROGRESS_FLAGS: MergeProgressColumnFlags = { mergeOrchestration: true };
-const TODO_FLAGS: MergeProgressColumnFlags = { countsTowardWip: true };
+/**
+ * A resolved lane that plays NO merge role. Presence of the object is what says "the traits resolved";
+ * its emptiness is what says "this lane is not review and orchestrates no merge" — the three members
+ * `isMergeProgressCandidate` actually consults are `humanReview`, `mergeBlocker` and `mergeOrchestration`.
+ * This fixture used to read `{ countsTowardWip: true }`, a trait the fanout never reads, which was also a
+ * TS2353 in the `tsconfig.test-check.json` program (that program is invisible to the app `tsc` run and to
+ * `pnpm test`, and OOMs at the default 4 GiB heap on this host, so it sat unnoticed since the first half).
+ */
+const NON_MERGE_LANE_FLAGS: MergeProgressColumnFlags = {};
 
 /** The frozen wall clock: 14 minutes after the review verdict was recorded. */
 const CLOCK_AT = "2026-12-04T14:00:00.000Z";
@@ -189,7 +198,7 @@ describe("merge progress lane fanout", () => {
       ["RUFU-ONE", REVIEW_FLAGS],
       ["RUFU-TWO", REVIEW_FLAGS],
       ["RUFU-THREE", REVIEW_FLAGS],
-      ["RUFU-FOUR", TODO_FLAGS],
+      ["RUFU-FOUR", NON_MERGE_LANE_FLAGS],
     ]);
 
     render(<FanoutHarness tasks={tasks} flags={flags} />);
@@ -198,7 +207,7 @@ describe("merge progress lane fanout", () => {
     expect(requestedIds()).toEqual(["RUFU-ONE", "RUFU-TWO"]);
     // Every non-candidate issues ZERO requests: a never-merged card costs the audit pool nothing.
     expect(isMergeProgressCandidate(idleInReview, REVIEW_FLAGS, "proj-1")).toBe(false);
-    expect(isMergeProgressCandidate(mergingButNotInReview, TODO_FLAGS, "proj-1")).toBe(false);
+    expect(isMergeProgressCandidate(mergingButNotInReview, NON_MERGE_LANE_FLAGS, "proj-1")).toBe(false);
   });
 
   it("bounds one refresh to the declared card ceiling", async () => {
@@ -220,7 +229,9 @@ describe("merge progress lane fanout", () => {
     // A lane carrying any of the three review roles qualifies; an execution lane does not.
     expect(isMergeProgressCandidate(merging, REVIEW_FLAGS)).toBe(true);
     expect(isMergeProgressCandidate(merging, PROGRESS_FLAGS)).toBe(true);
-    expect(isMergeProgressCandidate(merging, TODO_FLAGS)).toBe(false);
+    // An empty-but-present flags object is "resolved, and no merge trait": narrower than `undefined`,
+    // which is the unresolved case and keeps the legacy column-literal answer.
+    expect(isMergeProgressCandidate(merging, NON_MERGE_LANE_FLAGS)).toBe(false);
     // With no resolved traits the card keeps the legacy lane answer rather than a fabricated role.
     expect(isMergeProgressCandidate(merging, undefined)).toBe(true);
     expect(isMergeProgressCandidate(makeTask({ column: "in-progress" }), undefined)).toBe(false);
@@ -302,5 +313,132 @@ describe("merge progress lane indicator", () => {
     );
 
     expect(container.querySelector("[data-testid='card-merge-progress']")).toBeNull();
+  });
+});
+
+/*
+FNXC:MergePhasePoints 2026-12-06-00:55 (RUFU-1341 third half):
+The lane precedence, asserted rather than commented. Three affordances can claim a card face — the WIP
+lane's step progress, the half-1 merge strip, and the new review-lane phase points — and the rule is:
+In Progress shows the card's own steps, In Review shows the merge phases, and neither lane shows the
+other's. A regression here is the exact failure the operator rejected once already (`4e273916e6`,
+reverted by `331a0e143b`): the In Progress fraction changed while the In Review lane stayed silent.
+*/
+describe("lane precedence between step progress and merge phases", () => {
+  const WIP_STEPS = [
+    { name: "Read the context", status: "done" },
+    { name: "Implement the reader", status: "in-progress" },
+    { name: "Verify", status: "pending" },
+    { name: "Document", status: "pending" },
+  ];
+
+  /** Primes the store and returns the payload it now holds, so a test can predict the render. */
+  async function prime(taskId: string, rows: RunAuditEvent[]) {
+    const progress = projectTaskMergeProgress(rows, { taskId });
+    fetchMergeProgressMock.mockResolvedValue(progress);
+    await act(async () => {
+      await refreshMergeProgress([taskId], "proj-1");
+    });
+    return progress;
+  }
+
+  /*
+  FNXC:MergePhasePoints 2026-12-06-01:35 (RUFU-1341 third half):
+  This case is named "both reading one projection", so it derives every number from
+  `projectMergePhaseProgress` — the same function the component calls — and asserts the DOM agrees.
+  Literal counts are NOT available here: the first draft of this test pinned `0/2` and two rows against
+  a smaller fixture, and when the fixture grew the assertion went red while both surfaces stayed right.
+  Hand-copied expectations make a fixture edit and a projection bug indistinguishable, which is the one
+  thing this pairing exists to detect. What literals DO belong are the non-vacuity guards below: a
+  fixture that projected to `0/0`, `N/N`, or all-zero repeats would satisfy a derived assertion against
+  anything, including a component that prints a constant, so the fixture must be proved mid-pass first.
+  */
+  it("adds the phase points under the strip in the review lane, with both reading one projection", async () => {
+    const progress = await prime("RUFU-1104", REVIEW_OPEN_ROWS);
+    const view = projectMergePhaseProgress(progress, Date.parse(CLOCK_AT));
+    expect(view).not.toBeNull();
+    const expected = view!;
+
+    // Non-vacuity: mid-pass with work already behind it and work still open ahead of it.
+    expect(expected.pipelineCount).toBeGreaterThan(1);
+    expect(expected.completedCount).toBeGreaterThan(0);
+    expect(expected.completedCount).toBeLessThan(expected.pipelineCount);
+    // Exactly one phase is still open, and it is the one the newest merge row names.
+    expect(expected.phases.filter((phase) => phase.running).map((phase) => phase.phaseId)).toEqual(["review"]);
+    expect(expected.currentPhase?.phaseId).toBe("review");
+    // The fixture must actually carry a discarded phase, or the repeat assertion below reads zeros.
+    expect(expected.phases.some((phase) => phase.repeatCount > 0)).toBe(true);
+
+    const { container } = render(
+      <TaskCard task={makeTask({ column: "in-review" })} projectId="proj-1" onOpenDetail={vi.fn()} addToast={vi.fn()} />,
+    );
+
+    // The strip keeps the one-line state sentence over the phase the projection says is open.
+    const strip = container.querySelector<HTMLElement>("[data-testid='card-merge-progress']");
+    expect(strip?.querySelector(".card-merge-progress-phase")?.textContent).toBe("AI review");
+    // ...and the points add the count, the per-phase rows and the sensitivity line from that one reading.
+    const points = container.querySelector<HTMLElement>("[data-testid='card-merge-phase-points']");
+    expect(points).toBeTruthy();
+    expect(points!.querySelector(".merge-phase-count")!.textContent).toBe(`${expected.completedCount}/${expected.pipelineCount}`);
+    expect(points!.querySelector(".merge-phase-count")!.getAttribute("data-completed")).toBe(String(expected.completedCount));
+    expect(points!.querySelectorAll(".merge-phase-row")).toHaveLength(expected.phases.length);
+    // Same order, same identity, same per-phase repeat account — not a second reading of the rows.
+    expect([...points!.querySelectorAll(".merge-phase-row")].map((row) => row.getAttribute("data-phase-id"))).toEqual(
+      expected.phases.map((phase) => phase.phaseId),
+    );
+    expect([...points!.querySelectorAll(".merge-phase-row")].map((row) => Number(row.getAttribute("data-repeat-count")))).toEqual(
+      expected.phases.map((phase) => phase.repeatCount),
+    );
+    expect(
+      points!.querySelector("[data-testid='merge-phase-sensitivity']")!.getAttribute("data-sensitivity"),
+    ).toBe(expected.sensitivity.kind);
+    // `review` re-runs after a bounce, so a card standing in it is exposed, not merely unmeasurable.
+    expect(expected.sensitivity.kind).toBe("exposed");
+    // The strip's discard count is not restated inside the points as a second headline.
+    expect(points!.querySelector(".card-merge-progress-rebuilds")).toBeNull();
+  });
+
+  it("leaves the In Progress fraction exactly as it was, with no merge face at all", async () => {
+    // A cached merge projection IS present, so this asserts the lane gate rather than an empty store.
+    await prime("RUFU-1104", REVIEW_OPEN_ROWS);
+
+    const { container } = render(
+      <TaskCard
+        task={makeTask({ column: "in-progress", status: "executing" as Task["status"], steps: WIP_STEPS as Task["steps"] })}
+        projectId="proj-1"
+        onOpenDetail={vi.fn()}
+        addToast={vi.fn()}
+      />,
+    );
+
+    // The WIP affordance keeps its own denominator: four executor steps, one of them done.
+    expect(container.querySelector(".card-progress-label")?.textContent).toBe("1/4");
+    expect(container.querySelector(".card-progress-active")?.textContent).toBe("1 active");
+    expect(container.querySelector(".card-steps-toggle")).toBeTruthy();
+    // No merge phase markup, at any depth.
+    expect(container.querySelector("[data-testid='card-merge-phase-points']")).toBeNull();
+    expect(container.querySelectorAll(".merge-phase-row, .merge-phase-count, .merge-phase-sensitivity")).toHaveLength(0);
+  });
+
+  it("shows a card that is not merging exactly as it did before the points existed", async () => {
+    fetchMergeProgressMock.mockResolvedValue(projectTaskMergeProgress([], { taskId: "RUFU-1104" }));
+    await act(async () => {
+      await refreshMergeProgress(["RUFU-1104"], "proj-1");
+    });
+
+    const { container } = render(
+      <TaskCard
+        task={makeTask({ column: "in-progress", status: "executing" as Task["status"], steps: WIP_STEPS as Task["steps"] })}
+        projectId="proj-1"
+        onOpenDetail={vi.fn()}
+        addToast={vi.fn()}
+      />,
+    );
+
+    expect(container.querySelector(".card-progress-label")?.textContent).toBe("1/4");
+    expect(container.querySelectorAll(".merge-phase-row")).toHaveLength(0);
+    // No shell, no orphan click target, no dangling label anywhere in the merge surfaces.
+    expect(container.querySelector("[data-testid='card-merge-progress']")).toBeNull();
+    expect(container.querySelector("[data-testid='card-merge-phase-points']")).toBeNull();
   });
 });

@@ -187,6 +187,15 @@ The merge lane throwing away an in-flight review candidate and rebuilding it bec
 ### Tip drift
 The state where a review's verdict was measured against a different Integration branch tip than the one standing now: a Tip rebuild row is newer than the newest review verdict row. Tip drift is derived only from those two row families, and with no verdict row at all it is reported as unmeasured rather than assumed absent.
 
+### Phase repeat
+That a Merge phase had to start again inside one Merge pass. The account is Tip rebuild rows whose own timestamp falls inside that phase's record window, never the phase's row count: one phase writes several rows per run (worktree cleanup writes one per teardown sub-step), so a row count over-reports losses. A Phase repeat is a lower bound -- a re-run that wrote no row is invisible to the projection -- so the whole-pass discard count stays displayed beside it.
+
+### Record span
+The window between a Merge phase's earliest and its latest own audit row on one Task. It is a window between records, not work time: a phase that wrote a single row has no visible span and is shown as unknown rather than as zero, and the phase's live in-flight time is aged from the Phase repeat that restarted it rather than from its first row.
+
+### Tip sensitivity
+How much of a Task's merge work a move of the Integration branch would discard right now, stated as the number of moves a measured commit cadence fits into the time the current run has already stood. Only phases a Tip rebuild actually re-runs (clean room, dependency sync, review) can be exposed; a Task standing in a phase that never recurs is told there is nothing in flight to lose, and a landed Task is the one case with a provable zero. Tip sensitivity is never a remaining-time estimate -- the Merge Lane records no ETA, so a remaining-time figure has no source.
+
 ## Branching & diff attribution
 
 ### Integration branch
