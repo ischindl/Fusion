@@ -477,6 +477,7 @@ One shared observation seam for every sweep that catches its own exception, so a
 is distinguishable from a healthy pass that found no work without opening the daemon console.
 */
 import { emitSweepFailureAudit } from "./self-healing/sweep-failure-audit.js";
+import { backfillStashMemoryFileIndex } from "./memory/stash-file-index-refresh.js";
 /*
 FNXC:ReviewLaneDispatch 2026-11-30-01:50 (stranded-reap-noaction):
 The stranded-reviewer-reap pass reports the arms where it examined nothing, through the same window-bounded
@@ -4357,6 +4358,11 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
          memory file has just been injected into every lane's context for the first time; this pass
          measures it and collapses exact duplicates behind a backup, with no runtime toggle to enable. */
       { name: "reconcile-long-term-memory-budget", fn: () => this.reconcileLongTermMemoryBudget().then(() => undefined) },
+      /* FNXC:MaintenanceStepWallBound 2026-12-06-17:05 (RUFU-1298's lesson, applied before the first sighting):
+         `reconcile-stash-memory-index-coverage` is registered in maintenance batch 1 and DELIBERATELY NOT here.
+         Its visible predecessor in this list ran 731 366 ms in production while the same project's scheduler pass
+         starved, and this step's cost is HTTP to an external server — the least predictable wall clock in the
+         engine. One bounded pass per maintenance interval fills the corpus within an hour and cannot delay a boot. */
       /* FNXC:OrphanedGitChildren 2026-09-12-09:20 (RUFU-210): an engine restart is exactly when
          last run's reparented git children become provably orphaned; the sweep signals processes
          only and makes no task/worktree/lifecycle mutation, so it stays safe at startup. */
@@ -6104,6 +6110,14 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
              the over-budget audit rate limit is what keeps a 15-minute cadence from repeating itself. */
           name: "reconcile-long-term-memory-budget",
           fn: () => this.reconcileLongTermMemoryBudget(),
+        },
+        {
+          /* FNXC:StashMemoryIndex 2026-12-06-15:59: the append path indexes one file per append, so a corpus
+             written before the flip stays unindexed forever unless a pass walks it. The manifest is the progress
+             state, so this pass is a reconciler: re-running it once coverage is reached costs one settings read,
+             one directory walk, one manifest read, and zero publishes. */
+          name: "reconcile-stash-memory-index-coverage",
+          fn: () => this.reconcileStashMemoryIndexCoverage().then(() => undefined),
         },
         {
           name: "cleanup-old-mail",
@@ -12514,6 +12528,64 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       await yieldEventLoop();
     }
     return result;
+  }
+
+  /**
+   * FNXC:StashMemoryIndex 2026-12-06-15:59 (operator decision 15:57Z: "backfill pas teraz"):
+   * Publish the memory-corpus sections the Stash index has never seen. Measured on this project one pass after
+   * the index writer was deployed: 148 in-scope files / 1132 sections on disk, 1 file / 20 sections in the
+   * manifest — 1,8 %. The append-driven writer could not close that gap by construction, because the 147 files
+   * that predate the backend flip will never receive another append.
+   *
+   * Boundaries, each load-bearing:
+   * - A project whose backend is not Stash costs one settings read and ZERO requests. The pass must not become
+   *   a Stash dependency for the qmd/file/readonly lanes, and `resolveStashMemoryBackend` is the single gate.
+   * - One pass attempts at most `STASH_FILE_INDEX_BACKFILL_FILES_PER_PASS` files and stops at the first
+   *   transport `unavailable`, so a stopped Stash server costs one request per pass, not one hundred forty-eight.
+   * - Every publish goes through `refreshStashMemoryFileIndex`, so the honesty rule (the manifest entry is
+   *   installed only after the server accepted) has exactly ONE implementation. A second copy here would be a
+   *   second answer, and the failure mode of that answer is a permanently unsearchable file.
+   * - No lifecycle, task, worktree, or memory-file mutation happens here. A pass that throws writes a
+   *   `sweep:pass-failure` row and returns; it may not take anything down with it.
+   */
+  async reconcileStashMemoryIndexCoverage(): Promise<void> {
+    const rootDir = this.options.rootDir;
+    if (!rootDir) return;
+
+    let settings;
+    try {
+      settings = await this.store.getSettings();
+    } catch {
+      // Unreadable settings mean the backend cannot be resolved, which is a pass that does nothing, not a failure.
+      return;
+    }
+
+    try {
+      const summary = await backfillStashMemoryFileIndex({
+        rootDir,
+        ...(settings ? { settings } : {}),
+        secretsReader: this.store,
+      });
+      if (summary.backend === "not-stash" || summary.inScopeTotal === 0) return;
+      const line = `Stash memory index coverage: in-scope=${summary.inScopeTotal} candidates=${summary.candidates} ` +
+        `attempted=${summary.attempted} published=${summary.published} unchanged=${summary.unchanged} ` +
+        `not-published=${summary.notPublished} over-cap-skipped=${summary.overCapSkipped} ` +
+        `uncovered-after=${summary.uncoveredAfter}` +
+        `${summary.stoppedOnTransport ? " stopped-on-transport" : ""}` +
+        `${summary.stoppedOnWallBudget ? " stopped-on-wall-budget" : ""}`;
+      // A healthy covered corpus logs nothing; anything the operator would act on is a warn or a debug line.
+      if (summary.notPublished > 0 || summary.stoppedOnTransport || summary.stoppedOnWallBudget) log.warn(line);
+      else if (summary.attempted > 0) log.debug(line);
+    } catch (err: unknown) {
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      log.warn(`Stash memory index coverage pass failed: ${errorMessage}`);
+      await emitSweepFailureAudit({
+        sweep: "reconcile-stash-memory-index-coverage",
+        error: err,
+        store: this.store,
+        memo: this.sweepFailureAuditMemo,
+      });
+    }
   }
 
   /**

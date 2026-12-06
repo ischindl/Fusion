@@ -1,4 +1,5 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import type { Dirent } from "node:fs";
+import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   memoryWorkspacePath,
@@ -295,7 +296,7 @@ function resolveProjectId(params: StashFileIndexRefreshParams): string | null {
 }
 
 async function resolvePublishFn(
-  params: StashFileIndexRefreshParams,
+  params: Pick<StashFileIndexRefreshParams, "publish" | "settings" | "secretsReader">,
 ): Promise<NonNullable<StashFileIndexRefreshParams["publish"]> | undefined> {
   if (params.publish) return params.publish;
   let settings = params.settings;
@@ -330,6 +331,205 @@ export async function readStashFileIndexManifest(rootDir: string): Promise<Stash
   } catch {
     return emptyStashFileIndexManifest();
   }
+}
+
+/*
+FNXC:StashMemoryIndex 2026-12-06-15:59 (the coverage gap the append-only writer left, operator decision 15:57Z):
+Step 3 wired the publish into the APPEND path only, so the index grows one file at a time, forever. Measured on
+this project after that slice was deployed: the corpus is 148 in-scope files / 1132 sections, and the manifest
+held 1 file / 20 sections — 1,8 %. Everything written before the flip is invisible to the remote lane while the
+files stay perfectly readable, which is exactly the shape this board keeps filing as "a lane that exists but is
+never invoked". The operator chose the one-time-plus-repair backfill pass over leaving the index append-driven.
+
+Two properties make this a reconciler rather than a loop over files:
+
+1. THE MANIFEST IS THE ONLY PROGRESS STATE. A candidate is an in-scope file the manifest does not describe —
+   no entry at all, or an entry whose `fileSha256` is not the bytes on disk. No marker file, no counter, no
+   "did we already backfill" flag: the coverage question and the progress question are the same question, and
+   a second answer to it is a second answer that can disagree. Deriving candidates from the entry's generation
+   hash is also what closes the curator/consolidation gap for free — a whole-file rewrite by curation changes
+   `fileSha256` with no append and therefore never reached the append-gated refresh.
+2. A DEAD TRANSPORT COSTS ONE PASS, NOT ONE HUNDRED FORTY-EIGHT REQUESTS. The first `unavailable` from the
+   backend stops the pass. A refused (`rejected`) file is charged but does not stop the pass, because a
+   per-file rejection is about that file (an over-cap content, a scope refusal) and the remaining 147 files
+   are innocent of it.
+
+The price of candidate detection is stated rather than hidden: the pass reads every in-scope file to hash it
+(this corpus is ~1 MB across 148 files) before it decides to send anything. It cannot be avoided from the
+manifest side, because the manifest records what was SENT, not what is on disk, and comparing against a
+recorded generation would re-send every file whose lines merely shifted.
+*/
+
+/** Files one backfill pass will attempt. Bounds the requests a maintenance cadence can spend. */
+export const STASH_FILE_INDEX_BACKFILL_FILES_PER_PASS = 40;
+
+/*
+FNXC:MaintenanceStepWallBound 2026-12-06-17:05 (RUFU-1298, applied before the first sighting):
+A file-count bound is not a wall bound when each unit is an HTTP round trip. RUFU-1298 measured a maintenance
+step holding the process for 731 366 ms while the project's scheduler pass starved, and this pass's unit of
+work is a request to a server Fusion does not own. The deadline is checked BEFORE each attempt, so the worst
+overrun is one in-flight publish, never a queue of them.
+*/
+export const STASH_FILE_INDEX_BACKFILL_WALL_BUDGET_MS = 30_000;
+
+/** Ceiling on the enumeration walk, so a memory directory that grew a tree cannot make this unbounded. */
+const BACKFILL_MAX_ENTRIES_SCANNED = 2000;
+const BACKFILL_MAX_DEPTH = 4;
+
+export type StashFileIndexBackfillParams = {
+  rootDir: string;
+  settings?: MemoryBackendSettings;
+  secretsReader?: StashSecretsReader;
+  projectId?: string | null;
+  projectName?: string | null;
+  filesPerPass?: number;
+  /** Wall budget for the whole pass. Zero means "attempt nothing", which is how the bound is tested. */
+  wallBudgetMs?: number;
+  readManifest?: (rootDir: string) => Promise<StashFileIndexManifest>;
+  writeManifest?: (rootDir: string, manifest: StashFileIndexManifest) => Promise<void>;
+  now?: () => Date;
+  publish?: StashFileIndexRefreshParams["publish"];
+};
+
+/**
+ * What one backfill pass measured. `uncoveredAfter` deliberately counts files a publish CAN NOT cover (an
+ * empty or whitespace-only file has no rows and no generation), so the number can legitimately stay above
+ * zero on a healthy corpus; `stoppedOnTransport` is the only value that says "this pass ended early, and the
+ * reason was the server, not the corpus".
+ */
+export type StashFileIndexBackfillSummary = {
+  backend: "stash" | "not-stash";
+  inScopeTotal: number;
+  candidates: number;
+  attempted: number;
+  published: number;
+  unchanged: number;
+  notPublished: number;
+  overCapSkipped: number;
+  uncoveredAfter: number;
+  stoppedOnTransport: boolean;
+  stoppedOnWallBudget: boolean;
+};
+
+/**
+ * Every visible `.md` under the memory directory that the index may own, as relPaths. `MEMORY.md` leads: it is
+ * the file every recall path weights highest, so a pass that gets cut off by its own bound still improved the
+ * answers an agent sees. Rest is name-ordered, which is deterministic and therefore re-runnable.
+ */
+export async function listMemoryFileIndexScope(rootDir: string): Promise<string[]> {
+  const memoryDir = memoryWorkspacePath(rootDir);
+  const found: string[] = [];
+  let scanned = 0;
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    if (depth > BACKFILL_MAX_DEPTH || scanned >= BACKFILL_MAX_ENTRIES_SCANNED) return;
+    let entries: Dirent[];
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return; // A memory directory that cannot be listed has no files to index; the caller reports 0.
+    }
+    for (const entry of entries) {
+      if (scanned++ >= BACKFILL_MAX_ENTRIES_SCANNED) return;
+      if (entry.name.startsWith(".")) continue; // Hidden files are out of scope AND out of the walk.
+      const abs = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(abs, depth + 1);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const relPath = path.relative(memoryDir, abs);
+      if (isMemoryFileIndexScope(relPath)) found.push(relPath);
+    }
+  };
+  await walk(memoryDir, 0);
+  return found.sort((a, b) => (a === "MEMORY.md" ? -1 : b === "MEMORY.md" ? 1 : a.localeCompare(b)));
+}
+
+/**
+ * Publish the parts of the file corpus the manifest does not vouch for. Reuses the per-file refresh for every
+ * publish so the honesty rule (install the entry only after Stash accepted) cannot be implemented twice and
+ * drift. Not-stash backends cost one settings read and zero requests.
+ */
+export async function backfillStashMemoryFileIndex(
+  params: StashFileIndexBackfillParams,
+): Promise<StashFileIndexBackfillSummary> {
+  const { rootDir } = params;
+  const empty: StashFileIndexBackfillSummary = {
+    backend: "stash",
+    inScopeTotal: 0,
+    candidates: 0,
+    attempted: 0,
+    published: 0,
+    unchanged: 0,
+    notPublished: 0,
+    overCapSkipped: 0,
+    uncoveredAfter: 0,
+    stoppedOnTransport: false,
+    stoppedOnWallBudget: false,
+  };
+
+  const publishFn = await resolvePublishFn(params);
+  if (!publishFn) return { ...empty, backend: "not-stash" };
+
+  const readManifest = params.readManifest ?? readStashFileIndexManifest;
+  const inScope = await listMemoryFileIndexScope(rootDir);
+  const manifest = await readManifest(rootDir);
+
+  const candidates: string[] = [];
+  for (const relPath of inScope) {
+    let content: string;
+    try {
+      content = await readFile(path.join(memoryWorkspacePath(rootDir), relPath), "utf-8");
+    } catch {
+      continue; // Vanished between listing and reading: not a candidate, not an error.
+    }
+    const rows = buildMemoryFileIndexRows({ relPath, content });
+    if (rows.length === 0) continue; // No rows, nothing publishable, nothing to reconcile.
+    const entry = manifest.files[relPath];
+    if (entry && entry.fileSha256 === rows[0]!.fileSha256) continue; // The manifest already vouches for these bytes.
+    candidates.push(relPath);
+  }
+
+  const filesPerPass = Math.max(1, params.filesPerPass ?? STASH_FILE_INDEX_BACKFILL_FILES_PER_PASS);
+  const deadlineAt = Date.now() + Math.max(0, params.wallBudgetMs ?? STASH_FILE_INDEX_BACKFILL_WALL_BUDGET_MS);
+  const summary: StashFileIndexBackfillSummary = {
+    ...empty,
+    inScopeTotal: inScope.length,
+    candidates: candidates.length,
+  };
+
+  for (const relPath of candidates.slice(0, filesPerPass)) {
+    if (Date.now() >= deadlineAt) {
+      summary.stoppedOnWallBudget = true;
+      break;
+    }
+    const outcome = await refreshStashMemoryFileIndex({
+      rootDir,
+      filePath: path.join(memoryWorkspacePath(rootDir), relPath),
+      ...(params.settings ? { settings: params.settings } : {}),
+      ...(params.secretsReader ? { secretsReader: params.secretsReader } : {}),
+      ...(params.projectId !== undefined ? { projectId: params.projectId } : {}),
+      ...(params.projectName !== undefined ? { projectName: params.projectName } : {}),
+      ...(params.readManifest ? { readManifest: params.readManifest } : {}),
+      ...(params.writeManifest ? { writeManifest: params.writeManifest } : {}),
+      ...(params.now ? { now: params.now } : {}),
+      publish: publishFn,
+    });
+    summary.attempted += 1;
+    summary.overCapSkipped += outcome.status === "skipped" ? 0 : outcome.overCapSkipped;
+    if (outcome.status === "published") summary.published += 1;
+    else if (outcome.status === "unchanged") summary.unchanged += 1;
+    else if (outcome.status === "not-published") {
+      summary.notPublished += 1;
+      if (outcome.reason === "unavailable") {
+        summary.stoppedOnTransport = true;
+        break;
+      }
+    }
+  }
+
+  summary.uncoveredAfter = Math.max(0, summary.candidates - summary.published - summary.unchanged);
+  return summary;
 }
 
 /** Atomic write: a torn manifest is the shape the reader above would read as "nothing has ever been sent". */

@@ -67,6 +67,14 @@ export const SWEEP_FAILURE_SWEEPS = [
   tell that the pass reading it never ran.
   */
   "reconcile-stranded-workflow-continuations",
+  /*
+  FNXC:SweepFailureAudit 2026-12-06-15:59:
+  Added at the sweep's own creation, not after a silence: this pass reads the whole memory directory, reads and
+  writes a manifest, and talks HTTP to an external server — three ways to throw that a maintenance pass has no
+  business surviving invisibly. Its only other signal is one engine-log line, which is precisely the surface
+  RUFU-898 measured as unreadable.
+  */
+  "reconcile-stash-memory-index-coverage",
 ] as const;
 
 /** Which pass aborted. Closed enum; the census test fails if an arm names a sweep that is not listed. */

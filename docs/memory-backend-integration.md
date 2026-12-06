@@ -1023,3 +1023,43 @@ build carrying `014a27a5b0` runs.
 work is no longer "flip after parity" but "make the flipped state coherent": deploy the index writer, then
 run the parity gate against the corpus the flip is now reading. Anyone writing "the flip is pending
 operator decision" here is writing about a state that ended at 09:26Z.
+
+## 8.15 The index had a writer and no reader of the corpus (backfill pass, 2026-12-06)
+
+Measured on this project after the step-3 writer was deployed (build 13:06:44, board 13:18:25): the corpus is
+148 in-scope `.md` files carrying 1132 `## ` sections (310 of them in the `ARCHIVE-*` cold tier), and
+`.fusion/memory-index/manifest.json` held **1 file / 20 sections** — 1,8 %. The writer was healthy; it simply
+had nothing to write, because it is gated on an append and the 147 files that predate the backend flip will
+never receive one.
+
+Operator decision at 15:57Z was the backfill pass rather than leaving the index append-driven.
+
+**The shape that shipped, and why it has no new state.** `backfillStashMemoryFileIndex`
+(`packages/engine/src/memory/stash-file-index-refresh.ts`) treats the manifest as the only progress record: a
+candidate is an in-scope file the manifest does not vouch for — no entry, or an entry whose `fileSha256` is
+not the bytes on disk. The coverage question and the progress question are therefore one question, and a
+second answer (a marker file, a "already backfilled" flag) would be a second answer able to disagree. Keying
+on the entry's generation hash also closes the curator-rewrite gap for free: a whole-file curation rewrite
+changes `fileSha256` with no append and so never reached the append-gated refresh. The price of that check is
+one read of every in-scope file per pass (this corpus is ~1 MB); it cannot be avoided from the manifest side,
+which records what was SENT rather than what is on disk.
+
+**Bounds, each one bought with a measured failure:**
+- 40 files per pass, and every publish goes through `refreshStashMemoryFileIndex`, so the rule "the manifest
+  entry is installed only after Stash accepted" has exactly one implementation.
+- 30 000 ms wall budget, checked BEFORE each attempt (`STASH_FILE_INDEX_BACKFILL_WALL_BUDGET_MS`). A file
+  count is not a wall bound when each unit is an HTTP round trip: RUFU-1298 measured a maintenance step
+  holding the process 731 366 ms while the same project's scheduler starved.
+- The first transport `unavailable` ends the pass, so a stopped Stash costs one request per pass instead of
+  one hundred forty-eight. A per-file `rejected` does NOT end it: one file's refusal is not the corpus's verdict.
+- Registered in maintenance batch 1 and deliberately NOT at startup, for the same RUFU-1298 reason.
+- A project whose backend is not Stash costs one settings read and zero requests.
+
+At the shipped default cadence (`maintenanceIntervalMs` 15 min) the 148 files fill in about four passes,
+roughly an hour, with zero operator action.
+
+**What this pass still does not do.** There is no delete lever, so a rewritten section's old rows stay in the
+append-only store and are excluded at read time by manifest currency, not removed. Agent memory
+(`.fusion/agent-memory/<id>/MEMORY.md`) is still out of scope — its `sourcePath` would escape the corpus.
+And `searchWikiPages` still has no production caller, so curator-written pages remain unread by Fusion until
+a consumer is wired.

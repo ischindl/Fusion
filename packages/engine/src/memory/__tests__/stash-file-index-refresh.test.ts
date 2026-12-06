@@ -4,6 +4,8 @@ import path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { StashMemoryIndexPublishResult, StashMemoryIndexSection } from "@fusion/core";
 import {
+  backfillStashMemoryFileIndex,
+  listMemoryFileIndexScope,
   readStashFileIndexManifest,
   refreshStashMemoryFileIndex,
   stashMemoryIndexManifestPath,
@@ -252,5 +254,122 @@ describe("refreshStashMemoryFileIndex (step 3 wiring)", () => {
     }));
     expect(JSON.parse(await readFile(stashMemoryIndexManifestPath(rootDir), "utf-8")).files["MEMORY.md"].sent)
       .toEqual(["h1"]);
+  });
+});
+
+/*
+FNXC:StashMemoryIndex 2026-12-06-16:05 (the coverage pass, operator decision "backfill pas teraz"):
+Measured on this project after step 3 deployed: 148 in-scope files / 1132 sections on disk against 1 file /
+20 sections in the manifest. The append-gated writer cannot close that gap, so these cases pin the pass that
+can — and they pin it on the two ways a reconciler lies: it claims work it did not send, or it keeps asking a
+dead server for the same hundred forty-eight publishes. Both are asserted against the manifest and the publish
+list together, never against a log line.
+*/
+
+describe("backfillStashMemoryFileIndex (coverage pass)", () => {
+  let rootDir = "";
+  beforeEach(async () => {
+    if (rootDir) await rm(rootDir, { recursive: true, force: true });
+  });
+
+  async function corpusRoot(): Promise<string> {
+    rootDir = await mkdtemp(path.join(tmpdir(), "fusion-stash-backfill-"));
+    const dir = path.join(rootDir, ".fusion", "memory");
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, "MEMORY.md"), FIRST, "utf-8");
+    await writeFile(path.join(dir, "2026-12-01.md"), `## Alpha rule\nAlpha body text that is long enough to be a row.\n`, "utf-8");
+    await writeFile(path.join(dir, "2026-12-02.md"), `## Beta rule\nBeta body text that is long enough to be a row.\n`, "utf-8");
+    await writeFile(path.join(dir, "ARCHIVE-2026-12-06.md"), `## Old rule\nRetired section body that still has to be findable.\n`, "utf-8");
+    await writeFile(path.join(dir, ".bak-MEMORY-2026-11-10.md"), `## Hidden\nMust never be indexed.\n`, "utf-8");
+    await writeFile(path.join(dir, "notes.txt"), `## Not markdown\n`, "utf-8");
+    return rootDir;
+  }
+
+  it("lists only visible markdown, with MEMORY.md first so a cut-off pass still helped recall", async () => {
+    rootDir = await corpusRoot();
+    const scope = await listMemoryFileIndexScope(rootDir);
+    expect(scope).toEqual(["MEMORY.md", "2026-12-01.md", "2026-12-02.md", "ARCHIVE-2026-12-06.md"]);
+  });
+
+  it("publishes every file the manifest does not vouch for, then sends nothing on the next pass", async () => {
+    rootDir = await corpusRoot();
+    const recorder = publishRecorder();
+    const first = await backfillStashMemoryFileIndex({ rootDir, publish: recorder.publish });
+    expect(first).toMatchObject({ backend: "stash", inScopeTotal: 4, candidates: 4, attempted: 4, published: 4, uncoveredAfter: 0 });
+    // One publish per file, and every publish carried at least one section — the count of rows per file is the
+    // builder's contract (preamble or no preamble), asserted where it is owned, not duplicated here.
+    expect(recorder.calls).toHaveLength(4);
+    expect(recorder.calls.every((call) => call.sections.length >= 1)).toBe(true);
+
+    const second = await backfillStashMemoryFileIndex({ rootDir, publish: recorder.publish });
+    expect(second).toMatchObject({ candidates: 0, attempted: 0, published: 0, uncoveredAfter: 0 });
+    expect(recorder.calls).toHaveLength(4);
+  });
+
+  it("stops the pass at the first transport failure so a dead Stash costs one request, not one hundred forty-eight", async () => {
+    rootDir = await corpusRoot();
+    const recorder = publishRecorder({ status: "unavailable" });
+    const summary = await backfillStashMemoryFileIndex({ rootDir, publish: recorder.publish });
+    expect(summary).toMatchObject({ attempted: 1, notPublished: 1, stoppedOnTransport: true, published: 0 });
+    expect(recorder.calls).toHaveLength(1);
+    // And nothing was recorded as sent: a failed publish may not leave a manifest entry behind.
+    expect(await readStashFileIndexManifest(rootDir)).toEqual(emptyStashFileIndexManifest());
+  });
+
+  it("keeps going past a per-file rejection, because one file's refusal is not the corpus's verdict", async () => {
+    rootDir = await corpusRoot();
+    const seen: string[] = [];
+    const summary = await backfillStashMemoryFileIndex({
+      rootDir,
+      publish: async (_root, sections): Promise<StashMemoryIndexPublishResult> => {
+        seen.push(sections[0]?.sourcePath ?? "");
+        if (seen.length === 1) return { status: "rejected", failureCode: "refused-scope" };
+        return { status: "indexed", eventCount: sections.length };
+      },
+    });
+    expect(summary).toMatchObject({ attempted: 4, notPublished: 1, published: 3, stoppedOnTransport: false });
+  });
+
+  it("honours its per-pass bound and reports the rest as still uncovered", async () => {
+    rootDir = await corpusRoot();
+    const recorder = publishRecorder();
+    const summary = await backfillStashMemoryFileIndex({ rootDir, publish: recorder.publish, filesPerPass: 2 });
+    expect(summary).toMatchObject({ candidates: 4, attempted: 2, published: 2, uncoveredAfter: 2 });
+  });
+
+  it("treats a whole-file rewrite with no append as uncovered work, which is the curation gap closed for free", async () => {
+    rootDir = await corpusRoot();
+    const recorder = publishRecorder();
+    await backfillStashMemoryFileIndex({ rootDir, publish: recorder.publish });
+    expect(recorder.calls).toHaveLength(4);
+
+    // A curator rewrite adds a section and changes the file generation; no append tool ever ran.
+    await writeFile(path.join(rootDir, ".fusion", "memory", "MEMORY.md"), SECOND, "utf-8");
+    const after = await backfillStashMemoryFileIndex({ rootDir, publish: recorder.publish });
+    expect(after).toMatchObject({ candidates: 1, attempted: 1, published: 1 });
+    expect(recorder.calls[4]?.sections.map((section) => section.heading)).toEqual(["Changeset format"]);
+  });
+
+  it("costs zero requests for a project whose backend is not Stash", async () => {
+    rootDir = await corpusRoot();
+    const summary = await backfillStashMemoryFileIndex({
+      rootDir,
+      settings: { memoryBackendType: "qmd" } as never,
+    });
+    expect(summary).toMatchObject({ backend: "not-stash", inScopeTotal: 0, candidates: 0, attempted: 0 });
+  });
+
+  it("gives up the pass on its wall budget instead of holding the maintenance step", async () => {
+    /*
+    FNXC:MaintenanceStepWallBound 2026-12-06-17:05: asserted as a COUNT, never as elapsed time, because a test
+    that waits out a real budget is the slow-test class this repo forbids. A zero budget means the bound is
+    already passed when the first candidate is about to be attempted, so the pass must send nothing at all.
+    */
+    rootDir = await corpusRoot();
+    const recorder = publishRecorder();
+    const summary = await backfillStashMemoryFileIndex({ rootDir, publish: recorder.publish, wallBudgetMs: 0 });
+    expect(summary).toMatchObject({ candidates: 4, attempted: 0, published: 0, stoppedOnWallBudget: true });
+    expect(recorder.calls).toHaveLength(0);
+    expect(await readStashFileIndexManifest(rootDir)).toEqual(emptyStashFileIndexManifest());
   });
 });
