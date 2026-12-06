@@ -70,6 +70,8 @@ import {
   updatePiExtensionDisabledIds,
   detectWorkspaceRepos,
   loadWorkspaceConfig,
+  isWorkspaceRootGitRepository,
+  WORKSPACE_ROOT_GIT_REPOSITORY_REFUSAL,
 } from "@fusion/core";
 import {
   buildSessionSkillContextSync,
@@ -866,6 +868,18 @@ export function registerSettingsMemoryRoutes(ctx: ApiRoutesContext, deps: Settin
         const currentSettings = await scopedStore.getSettings();
         const existing = await loadWorkspaceConfig(scopedStore.rootDir);
         if (currentSettings.workspaceMode !== true && !existing?.repos.length) {
+          /*
+          FNXC:Workspace 2026-12-05-13:15 (RUFU-528):
+          The same root-shape invariant the core writer enforces: a workspace is a plain parent
+          directory whose children are repositories, so an enable on a Git-rooted project is refused
+          with the core-owned sentence — a locally reworded copy of that string is exactly the defect
+          this card removes. The guard sits INSIDE the existing enable-transition condition, so a save
+          on an already-enabled project (including one saved before this invariant existed) is never
+          refused here, and the pre-existing empty-workspace message stays byte-identical.
+          */
+          if (await isWorkspaceRootGitRepository(scopedStore.rootDir)) {
+            throw badRequest(WORKSPACE_ROOT_GIT_REPOSITORY_REFUSAL);
+          }
           const repos = await detectWorkspaceRepos(scopedStore.rootDir);
           if (repos.length === 0) {
             throw badRequest(`Workspace mode requires at least one git sub-repository under project root ${scopedStore.rootDir}`);

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
-import { mkdtemp, open, readFile, rm, writeFile, lstat } from "node:fs/promises";
+import { mkdtemp, open, readFile, realpath, rm, writeFile, lstat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -333,6 +333,61 @@ async function isInsideGitWorkTree(
   }
 }
 
+/**
+ * Answers whether `rootDir` is ITSELF a Git work tree (a repository root, a linked work
+ * tree, or a superproject), as opposed to merely sitting somewhere inside one.
+ *
+ * FNXC:Workspace 2026-12-05-11:57 (RUFU-528):
+ * `docs/workspaces.md` declares a workspace root is **not** a Git repository and lands each
+ * member with a per-repository loop, so the model has no root land step at all and a
+ * Git-rooted or superproject-shaped workspace was never a supported variant. It was, however,
+ * accepted everywhere and diagnosed nowhere, which is how a git root with declared submodules
+ * was registered and then surfaced days later as unrelated-looking cards (empty member
+ * directories, member evidence probed in the wrong object store). This probe is the single
+ * measurement every write boundary that creates or grows a workspace configuration asks.
+ *
+ * Two facts are deliberately kept apart: `--is-inside-work-tree` walks UP, so a plain parent
+ * directory that merely happens to sit inside someone else's repository answers `true` while
+ * belonging to no repository of its own. Demanding that answer alone would refuse the one
+ * supported layout this invariant protects. The ownership comparison (`--show-toplevel` equals
+ * the recorded path, realpath-compared because Git prints the physical path while callers may
+ * pass a symlinked one) is what makes the answer mean "this directory is the work tree".
+ * The probe never reads `.gitmodules` and never walks the tree: superproject-shaped roots are
+ * refused by the same ownership fact, so no submodule model is required to refuse them.
+ */
+export async function isWorkspaceRootGitRepository(
+  rootDir: string,
+  runner: GitRepositoryCommandRunner = runGitCommand,
+  timeout: number = DEFAULT_GIT_TIMEOUT_MS,
+): Promise<boolean> {
+  if (!(await isInsideGitWorkTree(rootDir, runner, timeout))) return false;
+  try {
+    const result = await runner("git", ["-C", rootDir, "rev-parse", "--show-toplevel"], { timeout });
+    const toplevel = result.stdout.trim();
+    if (!toplevel) return false;
+    const [realToplevel, realRoot] = await Promise.all([
+      realpath(toplevel).catch(() => resolve(toplevel)),
+      realpath(rootDir).catch(() => resolve(rootDir)),
+    ]);
+    return realToplevel === realRoot;
+  } catch {
+    return false;
+  }
+}
+
+/** Reason code shared by every surface that refuses a Git-rooted workspace. */
+export const WORKSPACE_ROOT_GIT_REPOSITORY_REASON = "root-is-git-repository" as const;
+
+/**
+ * FNXC:Workspace 2026-12-05-11:57 (RUFU-528):
+ * This sentence is the operator's ONLY explanation at write time, so it must always name both
+ * the supported shape and the remedy. It is defined once here because the mode toggle, the
+ * membership validator, the dashboard route mapping, the settings card, and the docs all quote it;
+ * a second copy is how a refusal starts disagreeing with its own documentation.
+ */
+export const WORKSPACE_ROOT_GIT_REPOSITORY_REFUSAL =
+  'Workspace mode requires a project root that is not itself a Git repository: a workspace is a plain parent directory whose direct children are independent Git repositories. Move the project root up to that parent directory (or remove the root\'s stray ".git"), then add the members again. See docs/workspaces.md.';
+
 async function runGitCommand(
   command: string,
   args: string[],
@@ -455,11 +510,18 @@ export type WorkspaceRepoValidationReason =
   | "not-direct-child"
   | "excluded-name"
   | "missing"
-  | "not-a-git-work-tree";
+  | "not-a-git-work-tree"
+  | typeof WORKSPACE_ROOT_GIT_REPOSITORY_REASON;
 
 export class WorkspaceRepoValidationError extends Error {
   constructor(readonly reason: WorkspaceRepoValidationReason) {
-    super(`Workspace repository validation failed: ${reason}`);
+    super(
+      // The root-shape refusal carries the operator sentence verbatim; every other reason keeps
+      // its existing byte-identical code sentence (RUFU-528).
+      reason === WORKSPACE_ROOT_GIT_REPOSITORY_REASON
+        ? WORKSPACE_ROOT_GIT_REPOSITORY_REFUSAL
+        : `Workspace repository validation failed: ${reason}`,
+    );
     this.name = "WorkspaceRepoValidationError";
   }
 }
@@ -611,6 +673,7 @@ export async function addWorkspaceRepo(
   if (EXCLUDED_WORKSPACE_ENTRIES.has(normalized)) {
     throw new WorkspaceRepoValidationError("excluded-name");
   }
+  const runner = options.runner ?? runGitCommand;
   const childPath = pathMod.join(rootDir, normalized);
   try {
     if (!(await stat(childPath)).isDirectory()) throw new WorkspaceRepoValidationError("missing");
@@ -618,13 +681,23 @@ export async function addWorkspaceRepo(
     if (error instanceof WorkspaceRepoValidationError) throw error;
     throw new WorkspaceRepoValidationError("missing");
   }
-  const runner = options.runner ?? runGitCommand;
   if (!(await isInsideGitWorkTree(childPath, runner, options.timeout ?? DEFAULT_GIT_TIMEOUT_MS))) {
     throw new WorkspaceRepoValidationError("not-a-git-work-tree");
   }
   return withWorkspaceModeLock(rootDir, async () => {
     const config = await loadWorkspaceConfig(rootDir);
     if (!config) throw new WorkspaceRepoValidationError("not-a-workspace");
+    /*
+    FNXC:Workspace 2026-12-05-11:57 (RUFU-528):
+    Membership may not be grown on a root that is itself a Git work tree. The probe sits inside the
+    mode lock, after `not-a-workspace` (a project that never configured a workspace keeps its
+    pre-existing answer) and BEFORE the idempotent `already-member` short-circuit: a nonconforming
+    root cannot be grown by any write, not even one that would leave the list unchanged, so an
+    operator cannot confirm an unsupported membership list back into existence.
+    */
+    if (await isWorkspaceRootGitRepository(rootDir, runner, options.timeout ?? DEFAULT_GIT_TIMEOUT_MS)) {
+      throw new WorkspaceRepoValidationError(WORKSPACE_ROOT_GIT_REPOSITORY_REASON);
+    }
     if (config.repos.includes(normalized)) return { outcome: "already-member", repos: config.repos };
     const repos = [...config.repos, normalized].sort();
     await saveWorkspaceConfig(rootDir, { ...config, repos });
@@ -675,6 +748,12 @@ export interface WorkspaceModeToggleOps {
   setWorkspaceModeInConfig: (rootDir: string, enabled: boolean) => Promise<void>;
   detectWorkspaceRepos: typeof detectWorkspaceRepos;
   removeWorkspaceConfig: (rootDir: string) => Promise<boolean>;
+  /**
+   * Optional so every existing injected ops literal and the testing seam keep compiling
+   * (RUFU-528); the production default is the real probe. An ops bag may replace it to drive
+   * the refusal without a real repository, never to make the check skippable in production.
+   */
+  isWorkspaceRootGitRepository?: typeof isWorkspaceRootGitRepository;
 }
 
 export type WorkspaceModeToggleResult = {
@@ -723,8 +802,16 @@ export async function applyWorkspaceModeToggle(
     setWorkspaceModeInConfig,
     detectWorkspaceRepos,
     removeWorkspaceConfig,
+    isWorkspaceRootGitRepository,
     ...options.ops,
   };
+  /*
+  FNXC:Workspace 2026-12-05-15:22 (RUFU-528):
+  The root-shape member is optional on the ops bag so injected test literals keep compiling, which
+  makes `ops.isWorkspaceRootGitRepository` a possibly-undefined value to TypeScript (TS2722). Resolve
+  it to the real probe once here: the seam may REPLACE the probe, never remove the check.
+  */
+  const rootShapeProbe = ops.isWorkspaceRootGitRepository ?? isWorkspaceRootGitRepository;
   const run = async (): Promise<WorkspaceModeToggleResult> => {
     let failureReason: string | undefined;
     let mirrorValue: boolean | undefined;
@@ -739,6 +826,20 @@ export async function applyWorkspaceModeToggle(
           repos = existing.repos;
           await ops.setWorkspaceModeInConfig(rootDir, true);
           mirrorValue = true;
+        } else if (await rootShapeProbe(rootDir)) {
+          /*
+          FNXC:Workspace 2026-12-05-11:57 (RUFU-528):
+          Enabling workspace mode on a root that is itself a Git work tree is refused and writes
+          NOTHING: no workspace.json, no config.json mirror. The refusal takes the same shape as the
+          existing `no-sub-repositories` refusal (a failureReason, no mirror write, and the achieved
+          state read back from disk below), so the mirrorDivergent contract is untouched.
+
+          The probe runs only on this create path. An already-persisted nonconforming config keeps
+          its existing reconciliation byte-for-byte, because refusing it here would take the whole
+          board down (settings publish, acquisition, and landing all read that file) instead of
+          naming the shape; already-saved state gets its visibility in the settings surface.
+          */
+          failureReason = WORKSPACE_ROOT_GIT_REPOSITORY_REASON;
         } else {
           repos = await ops.detectWorkspaceRepos(rootDir);
           if (repos.length === 0) {

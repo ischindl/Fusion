@@ -11077,6 +11077,7 @@
       "reportTargetHelp": "Cible facultative Issue ou Discussion. Si elle n’est pas définie, les retours et l’aide utilisent les Discussions, tandis que les bugs et idées utilisent les Issues.",
       "reportTargetByActionHelp": "",
       "trackingIssuesUseThisTaskAposSTitle": "",
+      "workspaceRootRepositoryWarning": "La racine de ce projet est elle-même un dépôt Git, ce qui n'est pas une forme prise en charge pour un espace de travail. Un espace de travail est un simple répertoire parent dont les sous-répertoires sont des dépôts Git distincts. Remontez la racine du projet sur ce répertoire parent, puis ajoutez de nouveau les membres.",
       "workspaceRepos": "Workspace repositories",
       "maxRecommendationsPerTask": "",
       "updating": "",

@@ -63,10 +63,18 @@ export interface AgentPromptSizePoint {
   totalChars: number;
 }
 
-/** Fetch workspace sub-repos for a project. Existing callers keep the no-options shape. */
-export function fetchWorkspaceRepos(projectId?: string, options?: { includeAvailable?: boolean }): Promise<{ repos: string[]; available?: string[] }> {
+/**
+ * Fetch workspace sub-repos for a project. Existing callers keep the no-options shape.
+ *
+ * FNXC:Workspace 2026-12-05-13:40 (RUFU-528):
+ * `rootRepository` is present only when the saved workspace sits on a root that is itself a Git
+ * repository, carrying the core-owned sentence that names the supported shape and the remedy. A
+ * conforming project's payload carries neither key, so callers must treat absence as "nothing to
+ * warn about" rather than as a negative measurement.
+ */
+export function fetchWorkspaceRepos(projectId?: string, options?: { includeAvailable?: boolean }): Promise<{ repos: string[]; available?: string[]; rootRepository?: boolean; rootRepositoryReason?: string }> {
   const suffix = options?.includeAvailable ? "?includeAvailable=1" : "";
-  return api<{ repos: string[]; available?: string[] }>(withProjectId(`/git/workspace-repos${suffix}`, projectId));
+  return api<{ repos: string[]; available?: string[]; rootRepository?: boolean; rootRepositoryReason?: string }>(withProjectId(`/git/workspace-repos${suffix}`, projectId));
 }
 
 export function addWorkspaceRepo(repo: string, projectId?: string): Promise<{ repos: string[]; outcome: "added" | "already-member" }> {

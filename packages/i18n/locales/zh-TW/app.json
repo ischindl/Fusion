@@ -11077,6 +11077,7 @@
       "reportTargetHelp": "可選的議題或討論目標。未設定時，回饋和說明使用討論，錯誤和想法使用議題。",
       "reportTargetByActionHelp": "",
       "trackingIssuesUseThisTaskAposSTitle": "",
+      "workspaceRootRepositoryWarning": "此專案根目錄本身就是一個 Git 倉儲，這不是受支援的工作區形態。工作區應該是一個一般父目錄，其直接子目錄各自為獨立的 Git 倉儲。請將專案根目錄上移至該父目錄，然後重新新增成員。",
       "workspaceRepos": "Workspace repositories",
       "maxRecommendationsPerTask": "",
       "updating": "",

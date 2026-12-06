@@ -703,6 +703,7 @@ export {
   GitRepositoryInitializationError,
   WorkspaceRepoValidationError,
   detectWorkspaceRepos,
+  isWorkspaceRootGitRepository,
   addWorkspaceRepo,
   loadWorkspaceConfig,
   saveWorkspaceConfig,
@@ -710,6 +711,8 @@ export {
   setWorkspaceModeInConfig,
   applyWorkspaceModeToggle,
   withWorkspaceModeLock,
+  WORKSPACE_ROOT_GIT_REPOSITORY_REASON,
+  WORKSPACE_ROOT_GIT_REPOSITORY_REFUSAL,
 } from "./git/git-repository.js";
 export type {
   GitRepositoryCommandResult,

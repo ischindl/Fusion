@@ -11077,6 +11077,7 @@
       "reportTargetHelp": "可选的议题或讨论目标。未设置时，反馈和帮助使用讨论，缺陷和想法使用议题。",
       "reportTargetByActionHelp": "",
       "trackingIssuesUseThisTaskAposSTitle": "",
+      "workspaceRootRepositoryWarning": "该项目根目录本身就是一个 Git 仓库，这不是受支持的工作区形态。工作区应是一个普通父目录，其直接子目录各自是独立的 Git 仓库。请将项目根上移到该父目录，然后重新添加成员。",
       "workspaceRepos": "Workspace repositories",
       "maxRecommendationsPerTask": "",
       "updating": "",

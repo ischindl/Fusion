@@ -4058,6 +4058,39 @@ An AI empty-merge finalization refusal now persists a hard blocking failed statu
 
 The review-gated coding workflow preserves implementation steps across review rejection. Its replay authority is appended remediation provenance, not step-name matching. A Code Review `REVISE` produces that remediation before any review-to-WIP move: malformed or out-of-scope reviewer findings receive one deterministic executor Fix step rather than leaving the card blocked in review. Self-healing claims keyable review episodes before budget consumption and narration, fencing the claim by step id, input signature, and owner so concurrent or stale runners cannot duplicate or erase a newer remediation attempt. Zero-diff finalization recognizes legacy verification names, structurally marked remediation steps, and required gate results so a missing or failed Verification cannot be finalized as a no-op.
 
+## Workspace root shape invariant (RUFU-528)
+
+A workspace root is not itself a Git repository. `docs/workspaces.md` defines a workspace as one project
+whose root directory is non-Git and whose direct children are independent repositories, and because
+landing is a per-repository loop with per-repository recovery proof, the model has no root land step at
+all — a Git-rooted or superproject-shaped root is therefore not a supported variant awaiting support.
+The invariant is enforced at every boundary that creates or grows `.fusion/workspace.json`: the mode
+toggle (`applyWorkspaceModeToggle`), the membership validator (`addWorkspaceRepo`, including the
+idempotent already-member path), the settings-publication preflight, the membership POST, and project
+registration. All of them report one reason code (`root-is-git-repository`) and one sentence
+(`WORKSPACE_ROOT_GIT_REPOSITORY_REFUSAL`) naming the supported shape and the remedy, so a refusal, the
+settings card, and the documentation cannot disagree.
+
+The measurement is `isWorkspaceRootGitRepository`, and it demands two facts, never one: the root answers
+`--is-inside-work-tree`, AND `--show-toplevel` resolves to the root itself (realpath-compared, because
+Git prints the physical path). The first answer alone walks **up**, so a plain parent directory that
+merely sits inside an unrelated repository would be refused — which is the one layout the invariant
+exists to protect; the same upward-resolution class is what RUFU-390 and RUFU-425 measured. Ownership, not
+existence, is the test. The probe never reads `.gitmodules` and never walks the tree, so no submodule
+model is required to refuse superproject-shaped roots.
+
+Two refusals are deliberately absent. A root-shape refusal does not fire on the *disable* path or on an
+already-persisted configuration: refusing there would take the board down (settings publication,
+acquisition, and landing all read that file) instead of naming the shape, so an already-saved
+nonconforming project keeps loading and gets read-side visibility instead — the members GET reports
+`rootRepository` with the same sentence and **Settings → General → Workspace repositories** renders it.
+And nothing automatic deletes a root `.git`: that is discarding a repository, which is an operator
+decision. See `docs/solutions/architecture/workspace-root-is-not-a-git-repository-and-the-unreachable-gitlink-guard.md`
+for the invariant as delivered, and
+`docs/solutions/reliability/legacy-merge-lane-gitlink-guard-unreachable.md` for the measured merge-lane
+asymmetry this card records without changing: the product's only `160000` filter sits in the
+soft-deprecated legacy `aiMergeTask` body, while the live lane carries no gitlink handling at all.
+
 ## Lane-leg measurement invariant (RUFU-425)
 
 A workspace card's execution folder is not a repository. Each declared member leg under

@@ -11077,6 +11077,7 @@
       "reportTargetHelp": "Destino opcional de incidencia o discusión. Si no se configura, Comentarios y Ayuda usan Discusiones, mientras que Error e Idea usan Incidencias.",
       "reportTargetByActionHelp": "",
       "trackingIssuesUseThisTaskAposSTitle": "",
+      "workspaceRootRepositoryWarning": "La raíz de este proyecto es en sí un repositorio de Git, lo cual no es una forma compatible con un espacio de trabajo. Un espacio de trabajo es un directorio padre simple cuyos subdirectorios son repositorios de Git independientes. Mueve la raíz del proyecto a ese directorio padre y vuelve a añadir los miembros.",
       "workspaceRepos": "Workspace repositories",
       "maxRecommendationsPerTask": "",
       "updating": "",

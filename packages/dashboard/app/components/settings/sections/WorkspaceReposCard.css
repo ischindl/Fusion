@@ -3,4 +3,13 @@
 .workspace-repos-card__controls { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .workspace-repos-card__controls .input { flex: 1 1 auto; }
 .workspace-repos-card__error { color: var(--color-error); }
+/* FNXC:Workspace 2026-12-05-13:40 (RUFU-528): The root-shape notice is advisory, not a failed action, so it carries the warning token rather than the error token, and stays inside this component's stylesheet using existing tokens. */
+.workspace-repos-card__warning {
+  color: var(--color-warning);
+  background: color-mix(in srgb, var(--color-warning) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--color-warning) 35%, transparent);
+  border-radius: var(--radius-sm);
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--font-size-sm);
+}
 @media (max-width: 768px) { .workspace-repos-card__controls { align-items: stretch; } }

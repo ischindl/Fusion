@@ -14,11 +14,21 @@ export function WorkspaceReposCard({ projectId }: { projectId?: string }) {
   const [available, setAvailable] = useState<string[]>([]);
   const [value, setValue] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [rootWarning, setRootWarning] = useState<string | null>(null);
   const load = async () => {
     try {
       const result = await fetchWorkspaceRepos(projectId, { includeAvailable: true });
       setRepos(result.repos);
       setAvailable(result.available ?? []);
+      /*
+      FNXC:Workspace 2026-12-05-13:40 (RUFU-528):
+      A workspace saved on a root that is itself a Git repository keeps failing per-member
+      acquisition and root refresh with a root-level git error, and a refusal only reaches writers,
+      so this read is the only place the operator can learn the shape. The server sentence is
+      quoted verbatim (it is the one core-owned string naming the supported shape and the remedy);
+      the translated fallback exists only for a server that reports the flag without the sentence.
+      */
+      setRootWarning(result.rootRepository ? (result.rootRepositoryReason ?? t("settings.general.workspaceRootRepositoryWarning", "This project root is itself a Git repository, which is not a supported workspace shape. A workspace is a plain parent directory whose children are separate Git repositories. Move the project root up to that parent directory, then add the members again.")) : null);
     } catch { setRepos(null); }
   };
   useEffect(() => { void load(); }, [projectId]);
@@ -35,6 +45,7 @@ export function WorkspaceReposCard({ projectId }: { projectId?: string }) {
   };
   return <section className="workspace-repos-card card" data-testid="workspace-repos-card">
     <h3>{t("settings.general.workspaceRepos", "Workspace repositories")}</h3>
+    {rootWarning && <p className="workspace-repos-card__warning" role="status" data-testid="workspace-root-repository-warning">{rootWarning}</p>}
     <ul>{repos.map((repo) => <li key={repo}>{repo}</li>)}</ul>
     <div className="workspace-repos-card__controls">
       <input className="input" list="workspace-repo-candidates" value={value} onChange={(event) => setValue(event.target.value)} placeholder={t("settings.general.workspaceReposPlaceholder", "Repository directory")} />

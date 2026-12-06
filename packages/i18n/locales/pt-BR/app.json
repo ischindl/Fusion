@@ -11018,6 +11018,7 @@
       "reportTargetHelp": "Destino opcional de Issue ou Discussão. Se não definido, Feedback e Ajuda usam Discussões, enquanto Bug e Ideia usam Issues. Sem padrão — não definido.",
       "reportTargetByActionHelp": "Substituição opcional por ação do destino padrão do relatório para bug, feedback, ideia ou ajuda. Sem padrão — ações não definidas herdam reportTarget / os padrões da ação.",
       "trackingIssuesUseThisTaskAposSTitle": " As issues de rastreamento usam o título desta tarefa. Se uma tarefa ainda não tiver título, o Fusion pode resumir sua descrição usando o modelo de sumarização de título em Modelos do Projeto. ",
+      "workspaceRootRepositoryWarning": "A raiz deste projeto é, ela mesma, um repositório Git, o que não é um formato compatível de workspace. Um workspace é um diretório pai simples cujos subdiretórios são repositórios Git independentes. Mova a raiz do projeto para esse diretório pai e adicione os membros novamente.",
       "workspaceRepos": "Workspace repositories",
       "maxRecommendationsPerTask": "Máximo de recomendações por tarefa",
       "updating": "Atualizando…",

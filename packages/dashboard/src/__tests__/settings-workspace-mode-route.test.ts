@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFile } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, existsSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -21,7 +21,7 @@ vi.mock("../../../core/src/task-store/async-stores/async-configuration-revision-
 });
 import { TaskStore } from "../../../core/src/store.js";
 import { __setWorkspaceModeOpsForTesting } from "../../../core/src/task-store/settings-ops.js";
-import { loadWorkspaceConfig } from "../../../core/src/git/git-repository.js";
+import { loadWorkspaceConfig, WORKSPACE_ROOT_GIT_REPOSITORY_REFUSAL } from "../../../core/src/git/git-repository.js";
 import { registerSettingsMemoryRoutes } from "../routes/register-settings-memory-routes.js";
 
 const execFileAsync = promisify(execFile);
@@ -38,10 +38,18 @@ async function addRepository(rootDir: string, name: string): Promise<void> {
 }
 
 function createProductionStore(rootDir: string): TaskStore {
+  /*
+  FNXC:SettingsWriteSeam 2026-12-05-13:10:
+  Every settings writer acquires the project-configuration advisory lock inside its transaction
+  (`acquireProjectConfigurationMutationLock`), so this harness has to answer `tx.execute`; without
+  it the route test dies before the disk reconciliation it exists to prove. Production discards the
+  lock's result set, so the fake answers empty and asserts nothing about it.
+  */
   const layer = {
     projectId: "workspace-route-test",
     transactionImmediate: async (fn: (tx: unknown) => Promise<unknown>) => fn({
       insert: () => ({ values: async () => undefined }),
+      execute: async () => [],
     }),
   };
   const store = new TaskStore(rootDir, undefined, { asyncLayer: layer as never });
@@ -143,6 +151,58 @@ describe("PUT /settings workspace mode", () => {
     expect((await loadWorkspaceConfig(rootDir))?.repos).toEqual(["repo-a"]);
     expect(JSON.parse(readFileSync(join(rootDir, ".fusion", "config.json"), "utf8"))).toMatchObject({
       settings: { workspaceMode: true },
+    });
+  });
+
+  /*
+  FNXC:Workspace 2026-12-05-13:20 (RUFU-528):
+  The preflight must speak the core sentence, not a local paraphrase: the shared constant is the
+  operator's only statement of the supported shape (plain parent directory) and the remedy, and a
+  reworded copy here is the drift this card removes.
+  */
+  it("refuses enabling on a project root that is itself a Git repository, quoting the core sentence", async () => {
+    const rootDir = root();
+    await git(rootDir, ["init", "-b", "main"]);
+    await addRepository(rootDir, "repo-a");
+    const { put } = setup(rootDir);
+
+    await expect(put({ body: { workspaceMode: true } }, { json: vi.fn() })).rejects.toMatchObject({
+      statusCode: 400,
+      message: WORKSPACE_ROOT_GIT_REPOSITORY_REFUSAL,
+    });
+
+    // Nothing may be persisted for a refused shape: neither the settings row nor either disk file.
+    expect(persistence.write).not.toHaveBeenCalled();
+    expect(persistence.settings.workspaceMode).toBeUndefined();
+    expect(await loadWorkspaceConfig(rootDir)).toBeNull();
+    expect(existsSync(join(rootDir, ".fusion", "workspace.json"))).toBe(false);
+  });
+
+  it("does not refuse an unrelated save on an already-enabled nonconforming project", async () => {
+    const rootDir = root();
+    await git(rootDir, ["init", "-b", "main"]);
+    mkdirSync(join(rootDir, ".fusion"), { recursive: true });
+    writeFileSync(join(rootDir, ".fusion", "workspace.json"), JSON.stringify({ repos: ["repo-a"] }));
+    persistence.settings = { workspaceMode: true };
+    const { put } = setup(rootDir);
+    const json = vi.fn();
+
+    // Saved before the invariant existed: the settings surface must stay usable (its warning is
+    // the read side), otherwise the operator could never repair the project deliberately.
+    await put({ body: { workspaceMode: true, taskPrefix: "ABC" } }, { json });
+
+    expect((json.mock.calls[0]![0] as { workspaceMode: boolean }).workspaceMode).toBe(true);
+    expect(persistence.settings.workspaceMode).toBe(true);
+    expect((await loadWorkspaceConfig(rootDir))?.repos).toEqual(["repo-a"]);
+  });
+
+  it("keeps the pre-existing empty-workspace refusal message byte-identical", async () => {
+    const rootDir = root();
+    const { put } = setup(rootDir);
+
+    await expect(put({ body: { workspaceMode: true } }, { json: vi.fn() })).rejects.toMatchObject({
+      statusCode: 400,
+      message: `Workspace mode requires at least one git sub-repository under project root ${rootDir}`,
     });
   });
 });

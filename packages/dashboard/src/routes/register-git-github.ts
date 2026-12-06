@@ -20,7 +20,7 @@ import type {
   Task,
   TaskStore,
 } from "@fusion/core";
-import { addWorkspaceRepo, classifyGhError, detectWorkspaceRepos, getCurrentRepo, isGhAuthenticated, loadWorkspaceConfig, WorkspaceRepoValidationError } from "@fusion/core";
+import { addWorkspaceRepo, classifyGhError, detectWorkspaceRepos, getCurrentRepo, isGhAuthenticated, isWorkspaceRootGitRepository, loadWorkspaceConfig, WORKSPACE_ROOT_GIT_REPOSITORY_REASON, WORKSPACE_ROOT_GIT_REPOSITORY_REFUSAL, WorkspaceRepoValidationError } from "@fusion/core";
 import {
   dropAutostashHandle,
   generateSyntheticRunId,
@@ -2803,12 +2803,22 @@ export function registerGitGitHubRoutes(ctx: ApiRoutesContext): void {
       const rootDir = resolveGitDir(req, scopedStore.getRootDir());
       const config = await loadWorkspaceConfig(rootDir);
       if (!config) throw conflict("This project is not a workspace");
-      if (req.query.includeAvailable === "1") {
-        const available = (await detectWorkspaceRepos(rootDir)).filter((repo) => !config.repos.includes(repo));
-        res.json({ repos: config.repos, available });
-      } else {
-        res.json({ repos: config.repos });
+      const payload: Record<string, unknown> = { repos: config.repos };
+      /*
+      FNXC:Workspace 2026-12-05-13:15 (RUFU-528):
+      Read-side visibility for the root-shape invariant. Refusals only reach writers, so a project
+      whose workspace was saved before the invariant existed would keep failing per-member
+      acquisition and root refresh with nothing on screen explaining it. The key is added ONLY when
+      the root is a Git work tree, so a conforming project's payload stays byte-identical.
+      */
+      if (await isWorkspaceRootGitRepository(rootDir)) {
+        payload.rootRepository = true;
+        payload.rootRepositoryReason = WORKSPACE_ROOT_GIT_REPOSITORY_REFUSAL;
       }
+      if (req.query.includeAvailable === "1") {
+        payload.available = (await detectWorkspaceRepos(rootDir)).filter((repo) => !config.repos.includes(repo));
+      }
+      res.json(payload);
     } catch (err: unknown) {
       if (err instanceof ApiError) throw err;
       rethrowAsApiError(err);
@@ -2830,6 +2840,13 @@ export function registerGitGitHubRoutes(ctx: ApiRoutesContext): void {
     } catch (err: unknown) {
       if (err instanceof WorkspaceRepoValidationError) {
         if (err.reason === "not-a-workspace") throw conflict("This project is not a workspace");
+        /*
+        FNXC:Workspace 2026-12-05-13:15 (RUFU-528):
+        The root-shape refusal carries the single shared operator sentence (supported shape and
+        remedy). The generic mapping below would flatten it to "Invalid workspace repository:
+        root-is-git-repository", which names neither and sends the operator to guess.
+        */
+        if (err.reason === WORKSPACE_ROOT_GIT_REPOSITORY_REASON) throw badRequest(WORKSPACE_ROOT_GIT_REPOSITORY_REFUSAL);
         throw badRequest(`Invalid workspace repository: ${err.reason}`);
       }
       if (err instanceof ApiError) throw err;

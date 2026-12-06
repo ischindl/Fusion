@@ -51,10 +51,21 @@ function store(rootDir: string) {
   return { rootDir, asyncLayer: { projectId: "test" }, emit: vi.fn() } as never;
 }
 
+/*
+FNXC:SettingsWriteSeam 2026-12-05-13:10:
+Every settings writer takes the project-configuration advisory lock
+(`acquireProjectConfigurationMutationLock`) inside its transaction, so a fake transaction has to
+answer `tx.execute` or the harness dies before the assertion under test is ever reached. The lock
+result is discarded by production, so the fake answers an empty result set and nothing else.
+*/
+function fakeTransaction() {
+  return { execute: async () => [] };
+}
+
 function productionStore(rootDir: string): TaskStore {
   const layer = {
     projectId: "test",
-    transactionImmediate: async (fn: (tx: unknown) => Promise<unknown>) => fn({}),
+    transactionImmediate: async (fn: (tx: unknown) => Promise<unknown>) => fn(fakeTransaction()),
   };
   const taskStore = new TaskStore(rootDir, undefined, { asyncLayer: layer as never });
   taskStore.globalSettingsStore.getSettings = vi.fn(async () => ({}));

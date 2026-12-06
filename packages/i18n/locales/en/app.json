@@ -2593,6 +2593,7 @@
       "trackingIssuesUseThisTaskAposSTitle": " Tracking issues use this task's title. If a task has no title yet, Fusion can summarize its description using the title summarization model in Project Models. ",
       "defaultRepoUsedWhenCreatingGitHubIssuesFor": "Default repo used when creating GitHub issues for tracked tasks. Falls back to the global default if blank.",
       "clearLocalDataButton": "Clear local data",
+      "workspaceRootRepositoryWarning": "This project root is itself a Git repository, which is not a supported workspace shape. A workspace is a plain parent directory whose children are separate Git repositories. Move the project root up to that parent directory, then add the members again.",
       "workspaceRepos": "Workspace repositories",
       "completionDocumentationAutomation": "Completion Documentation Automation",
       "enableSummarizationInProjectModelsToConfigureThatModel": " Enable summarization in Project Models to configure that model.",

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type { Router } from "express";
-import { saveWorkspaceConfig } from "../../../core/src/git/git-repository.js";
+import { saveWorkspaceConfig, WORKSPACE_ROOT_GIT_REPOSITORY_REFUSAL } from "../../../core/src/git/git-repository.js";
 import { registerGitGitHubRoutes } from "../routes/register-git-github.js";
 
 const exec = promisify(execFile);
@@ -61,5 +61,39 @@ describe("workspace repository route", () => {
     const { post } = routes(root);
     await expect(post({ body: { repo: "../escape" }, query: {} }, { json: vi.fn() })).rejects.toMatchObject({ statusCode: 400 });
     await expect(post({ body: { repo: "api" }, query: {} }, { json: vi.fn() })).rejects.toMatchObject({ statusCode: 409 });
+  });
+
+  /*
+  FNXC:Workspace 2026-12-05-13:20 (RUFU-528):
+  A saved workspace whose root is itself a Git repository is the unsupported shape: every member
+  acquisition and root refresh fails with a root-level git error. Both the write refusal and the
+  read-side report must name the supported shape and the remedy, and the write refusal must cover
+  the idempotent path so the list cannot be confirmed back into existence.
+  */
+  it("refuses membership growth on a Git-rooted workspace and reports the root shape on read", async () => {
+    const root = mkdtempSync(join(tmpdir(), "fusion-workspace-root-")); roots.push(root);
+    await exec("git", ["init", "-b", "main"], { cwd: root });
+    await gitRepo(root, "lager-2026");
+    await gitRepo(root, "lager-manager");
+    await saveWorkspaceConfig(root, { repos: ["lager-manager"] });
+    const { get, post } = routes(root);
+
+    // A brand-new member and an already-listed member are both refused with the core sentence.
+    await expect(post({ body: { repo: "lager-2026" }, query: {} }, { json: vi.fn() })).rejects.toMatchObject({
+      statusCode: 400,
+      message: WORKSPACE_ROOT_GIT_REPOSITORY_REFUSAL,
+    });
+    await expect(post({ body: { repo: "lager-manager" }, query: {} }, { json: vi.fn() })).rejects.toMatchObject({
+      statusCode: 400,
+      message: WORKSPACE_ROOT_GIT_REPOSITORY_REFUSAL,
+    });
+
+    const json = vi.fn();
+    await get({ query: {} }, { json });
+    expect(json).toHaveBeenCalledWith({
+      repos: ["lager-manager"],
+      rootRepository: true,
+      rootRepositoryReason: WORKSPACE_ROOT_GIT_REPOSITORY_REFUSAL,
+    });
   });
 });

@@ -895,7 +895,7 @@ export const registerProjectRoutes: ApiRouteRegistrar = (ctx) => {
       */
       if (activeProjectWithOutcome.outcome === "registered") {
         try {
-          const { suggestTaskPrefix, detectWorkspaceRepos, saveWorkspaceConfig } = await import("@fusion/core");
+          const { suggestTaskPrefix, detectWorkspaceRepos, saveWorkspaceConfig, isWorkspaceRootGitRepository, WORKSPACE_ROOT_GIT_REPOSITORY_REFUSAL } = await import("@fusion/core");
           /*
           FNXC:PostgresCutover 2026-07-05-12:00:
           Use the shared backend-booted project store (getOrCreateProjectStore)
@@ -912,8 +912,22 @@ export const registerProjectRoutes: ApiRouteRegistrar = (ctx) => {
           Workspace mode: if the client explicitly requested it (workspaceMode: true from the
           wizard checkbox), detect and persist sub-repos. If the client didn't specify and
           auto-detection finds sub-repos, also apply it. This mirrors the CLI interactive flow.
+
+          FNXC:Workspace 2026-12-05-13:15 (RUFU-528):
+          Neither path may create the configuration on a root that is itself a Git work tree — this
+          is the write boundary that created saneca's shape (registration saved members under a git
+          root, and the card then carried an empty member directory, a refused root refresh, and
+          member evidence probed in the wrong object store). An explicit request is refused with the
+          core sentence and logged; mere auto-detection is skipped and logged. The refusal does NOT
+          throw: it is non-fatal by design here (registration succeeded, and task-prefix/default
+          workflow defaults below still apply), and the mode stays off because nothing wrote it.
           */
-          if (workspaceMode === true) {
+          const rootIsGitRepository = await isWorkspaceRootGitRepository(normalizedPath);
+          if (rootIsGitRepository && (workspaceMode === true || workspaceMode === undefined)) {
+            runtimeLogger.child("projects").warn(
+              `Workspace mode skipped for ${normalizedPath}: ${WORKSPACE_ROOT_GIT_REPOSITORY_REFUSAL}`,
+            );
+          } else if (workspaceMode === true) {
             const repos = await detectWorkspaceRepos(normalizedPath);
             if (repos.length > 0) {
               await saveWorkspaceConfig(normalizedPath, { repos });

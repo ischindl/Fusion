@@ -7409,7 +7409,8 @@ export default interface Resources {
         "workspaceRepos": "Workspace repositories",
         "workspaceReposAdd": "Add",
         "workspaceReposError": "Could not add repository.",
-        "workspaceReposPlaceholder": "Repository directory"
+        "workspaceReposPlaceholder": "Repository directory",
+        "workspaceRootRepositoryWarning": "This project root is itself a Git repository, which is not a supported workspace shape. A workspace is a plain parent directory whose children are separate Git repositories. Move the project root up to that parent directory, then add the members again."
       },
       "globalGeneral": {
         "agentToolOutputLimit": " Agent tool-output limit ",

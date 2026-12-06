@@ -21,6 +21,27 @@ You can register a workspace from three surfaces:
 
 `detectWorkspaceRepos` scans only direct children of the selected root. It excludes `node_modules`, `.fusion`, `.git`, and `.pi`; a child must have a `.git` marker and pass a real Git work-tree probe. Nested repositories are not discovered. Registration then prepares every configured or detected member: each member must have a verifiable `HEAD` and the managed `.gitignore` rules (`.fusion/`, `.pi/`, `.worktrees/`, `fusion.db`, `fusion.db-wal`, and `fusion.db-shm`). Each member independently reconciles its own local integration ref from its own settings and Git refs; a workspace root never supplies one shared default branch. If a member is non-Git or unborn, Fusion initializes it and creates a baseline; if preparation fails, no workspace project row is registered or activated. When workspace configuration is present, `ensureGitRepositoryForProjectPath` intentionally skips `git init` at the root: do not create a root repository just to make workspace mode work.
 
+### The root must not be a Git repository (enforced)
+
+The definition above is an enforced invariant, not a convention. Before any surface that creates or grows a workspace configuration writes, Fusion asks the root one question with two parts: does Git consider it inside a work tree, and is that work tree **the root itself** (`git rev-parse --show-toplevel` equals the root, compared after resolving symlinks). Only "yes, and it is not the root itself" is a supported workspace.
+
+The second half is not decoration. `--is-inside-work-tree` walks **up**, so a plain parent directory that merely happens to sit inside somebody else's repository answers `true` while owning no repository of its own — demanding the first answer alone would refuse the one layout this invariant protects. See [Lane geometry: a lane folder is not always a repository](#lane-geometry-a-lane-folder-is-not-always-a-repository).
+
+When the root **is** its own repository, each boundary refuses and names the supported shape and the remedy:
+
+| Boundary | Behaviour |
+| --- | --- |
+| Enabling workspace mode (setting, CLI, or any settings writer) | refused, nothing written (no `workspace.json`, no `config.json` mirror) |
+| Adding a member (`addWorkspaceRepo`, `POST /api/git/workspace-repos`) | refused, including an add that would leave the list unchanged |
+| Registering a project with `workspaceMode: true` | refused and logged; automatic detection is skipped and logged |
+| Reading members (`GET /api/git/workspace-repos`) | reports `rootRepository` with the same sentence, shown as a warning in **Settings → General → Workspace repositories** |
+
+One reason code (`root-is-git-repository`) and one sentence are shared by all of them, so a refusal, a documentation page, and the settings card cannot disagree.
+
+A project saved before this invariant existed is **not** disabled: its configuration keeps loading so the board keeps working, and the notice above is how you learn the shape. The remedy is structural and deliberately never automatic — move the project root up to the plain parent directory, or remove the root's stray `.git`, then re-add the members. Deleting a `.git` directory discards a repository, so Fusion never does it for you.
+
+Full measured background, including the merge-lane gitlink finding this work came out of: [docs/solutions/architecture/workspace-root-is-not-a-git-repository-and-the-unreachable-gitlink-guard.md](solutions/architecture/workspace-root-is-not-a-git-repository-and-the-unreachable-gitlink-guard.md) and [docs/solutions/reliability/legacy-merge-lane-gitlink-guard-unreachable.md](solutions/reliability/legacy-merge-lane-gitlink-guard-unreachable.md).
+
 ## The workspace config file
 
 Fusion records members in:
@@ -43,7 +64,7 @@ The configuration file is written by registration, repository initialization, th
 
 ## Adding a repository to an existing workspace
 
-In **Settings → General → Workspace repositories**, choose a detected candidate or enter a direct-child directory and select **Add**. The same operation is available to integrations as `POST /api/git/workspace-repos` with `{ "repo": "api" }`. Adds are idempotent. Fusion requires an in-root direct child that is a real Git work tree and rejects excluded names (`node_modules`, `.fusion`, `.git`, `.pi`, `.worktrees`), absolute paths, and escapes.
+In **Settings → General → Workspace repositories**, choose a detected candidate or enter a direct-child directory and select **Add**. The same operation is available to integrations as `POST /api/git/workspace-repos` with `{ "repo": "api" }`. Adds are idempotent. Fusion requires an in-root direct child that is a real Git work tree and rejects excluded names (`node_modules`, `.fusion`, `.git`, `.pi`, `.worktrees`), absolute paths, and escapes. An add is also refused on a root that is itself a Git repository — including one that merely re-confirms an already-listed member — so an unsupported membership list cannot be renewed by an ordinary edit.
 
 Workspace membership is captured when a task begins. Fusion acquires every configured member for that task, so adding or removing a repository affects later tasks rather than changing a running task's checkout set. Create a follow-up task when newly configured repository work is needed.
 
@@ -102,6 +123,8 @@ Each repository uses the same `landOneRepo` / `landSquash` mechanic as a single-
 `pushAfterMerge` also governs workspace publication. When it is off, every member lands only on its local integration ref: Fusion does not create fence refs, land intents, or remote branch writes. When it is on, each member resolves and publishes to its own selected remote under the normal workspace fence contract; `pushRemote` remains a direct-merge setting and does not select a workspace member remote.
 
 The CLI command `fn task merge` reports each repository as `landed`, `empty`, or `failed`, and exits non-zero for a partial land. Fusion finalizes the task to `done` only after every member has either landed or has no changes to land. A partial result remains recoverable and must be treated as an operator-visible state, not as one atomic merge.
+
+Because a supported root is not a Git repository, the land loop never encounters a root-level gitlink (submodule) entry: there is no root repository to stage one. A `160000` filter does exist in the merger, but it sits in the soft-deprecated `aiMergeTask` body that no production merge dispatches, and the live `runAiMerge` → `landOneRepo` → `landSquash` lane carries no gitlink handling at all. That asymmetry is measured and recorded in [the legacy merge-lane gitlink guard solution doc](solutions/reliability/legacy-merge-lane-gitlink-guard-unreachable.md); no merge behaviour changed with it, and moving the protection into the live lane is a separate decision.
 
 ## landedSha idempotency
 
@@ -261,6 +284,7 @@ Reset retains the task ID, title, confirmed description, dependencies, workflow 
 - Acquisition exclusivity is per sub-repository and short-lived. The durable lease covers only the `git worktree add` critical section, then releases, so tasks may work concurrently in their own member worktrees after startup.
 - With `pushAfterMerge` off, cross-node land exclusivity rests on the durable per-repository lease and local ref compare-and-swap because no shared remote write occurs.
 - Detection is intentionally shallow. A Git repository nested below a non-repository direct child is not a workspace member until you restructure or configure a valid direct-child entry.
+- A root that is itself a Git repository, including a superproject that declares its members as submodules, is not a supported variant and is refused at every write boundary with `root-is-git-repository`. The member directories of such a shape own no git directory of their own, so member acquisition, per-member evidence, and root refresh all reason against the enclosing repository — see [Lane geometry: a lane folder is not always a repository](#lane-geometry-a-lane-folder-is-not-always-a-repository) and the RUFU-379 owning-repository rule.
 
 ## Troubleshooting
 
@@ -279,6 +303,14 @@ A branch-gone member without landing proof requires manual intervention. Inspect
 ### Workspace mode appears to re-enable after being toggled off
 
 Check `.fusion/config.json`: explicit `workspaceMode: false` is the guard that suppresses automatic detection. Also inspect `.fusion/workspace.json`; the setting and member configuration are separate artifacts. Re-register or update the configuration deliberately if the project was previously detected as a workspace.
+
+### Adding a repository or enabling workspace mode is refused with `root-is-git-repository`
+
+Every write boundary that creates or grows a workspace (Settings → General → Workspace repositories, `PUT /settings` with `workspaceMode`, `POST /git/workspace-repos`) refuses with the sentence beginning `Workspace mode requires a project root that is not itself a Git repository` and reason code `root-is-git-repository`, and writes nothing. The root is either a Git work tree of its own or a superproject-shaped root whose direct children are all repositories; the check never reads `.gitmodules`, so an empty `submodules` list does not talk it out of the refusal. Repair the shape as described in [The root must not be a Git repository (enforced)](#the-root-must-not-be-a-git-repository-enforced). A project saved before this check existed keeps loading, and the same card warns about it; that notice is advisory and blocks nothing.
+
+### A member's git command describes the project root instead of the member
+
+Run `git -C <project-root> rev-parse --show-toplevel`. If it prints the project root, the root is itself a Git repository (or a superproject declaring members as submodules), which is not a supported workspace shape: the member directories then own no git directory of their own, and reads taken at a member path answer for the enclosing repository. **Settings → General → Workspace repositories** states this on the card. Repair the shape as described in [The root must not be a Git repository (enforced)](#the-root-must-not-be-a-git-repository-enforced); do not work around it by probing the root on a member's behalf.
 
 ## Worktree layout
 
