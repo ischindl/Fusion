@@ -2246,6 +2246,7 @@ export {
   replayRunAuditDeadLetter,
   runAuditDeadLetterPath,
   runAuditDeadLetterQuarantinePath,
+  rewriteRunAuditDeadLetterFile,
   classifyRunAuditDeadLetterRow,
   RUN_AUDIT_DEAD_LETTER_FILENAME,
   RUN_AUDIT_DEAD_LETTER_MAX_BYTES,

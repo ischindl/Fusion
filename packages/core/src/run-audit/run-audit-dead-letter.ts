@@ -497,7 +497,7 @@ export async function replayRunAuditDeadLetter(deps: {
       result.replayed += landed;
       for (const entry of batch) settled.add(entry);
       continue;
-    } catch (batchError) {
+    } catch {
       result.retained += batch.length;
       // The batch refused: re-offer ITS rows individually so one bad neighbour stops costing forty-nine.
       for (const entry of batch) {

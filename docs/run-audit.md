@@ -1435,8 +1435,30 @@ have, and because a spill file outlives the build that wrote it, `readRunAuditDe
 on the way back out - a row from an older build cannot smuggle an uncapped id into `?rows=N` or into the replay
 insert. A byte-level failure is counted as `writeFailures`,
 never thrown. Replay runs once at writer construction and is otherwise an explicit operator action
-(`TaskStore.replayRunAuditSinkDeadLetter()`); it archives by rename only after a fully clean pass, so a refused
-replay keeps its evidence on disk. The automatic pass is deliberately not on the emit path.
+(`TaskStore.replayRunAuditSinkDeadLetter()`). It considers at most `RUN_AUDIT_DEAD_LETTER_REPLAY_ROW_MAX` rows per
+pass, offers them in `RUN_AUDIT_DEAD_LETTER_REPLAY_BATCH_MAX`-row batches, and removes a line only when the insert
+resolved for it — a resolved batch means every row it offered is now in the table, newly landed or a no-op against
+the `(project_id, id)` conflict target, which is the durability proof the removal waits for. Anything the pass did
+not account for is written back **verbatim** from the bytes that were on disk at rename time, so a sibling that
+appended mid-pass keeps its line. What a clean pass used to do — archive by rename only when nothing at all was
+retained — is now: rename aside whenever the pass settled anything, then rebuild the canonical file from the
+remainder with an O_EXCL create that **refuses** to truncate a file a sibling created (`rewriteRefused`).
+
+**A row the schema can never accept is quarantined, not retried forever (RUFU-969 / RUFU-963).**
+`project.run_audit_events` declares `agent_id`, `run_id`, `domain`, `mutation_type`, and `target` NOT NULL, so a
+spilled row lacking one of them is permanently uninsertable — and 2 348 of the 3 568 rows in the live spill file
+(66 %) carried no `runId`. Retrying them was the defect: every batch threw, `retained === considered` held, the pass
+warned "recovered nothing" on every boot and every `fn` invocation, and the file never shrank. So the class is now
+identified from the row's own columns **before** any INSERT (`classifyRunAuditDeadLetterRow`), set aside verbatim in
+`<rootDir>/.fusion/logs/run-audit-dead-letter.jsonl.quarantine.jsonl` under its own byte cap, and counted per code in
+the replay result (`quarantined`, `quarantinePath`, `quarantineCodes`: `missing-agent-id` | `missing-run-id` |
+`missing-column` | `constraint-violation`). The disposition vocabulary per pass is therefore `replayed` (rows the
+insert reported newly landed) + rows durable-but-already-present + `quarantined` + `retained` = `considered`, with
+`malformed` counted separately for lines that never parsed. Nothing is deleted to shorten a queue, and no quarantine
+row is ever re-offered — which is what lets a poison-only file reach an empty canonical file instead of looping.
+A refusal that is not about the row (a transport failure or a missing relation, classified from the Postgres error
+code, never from prose) stops the per-row degrade after one probe, so a down database costs one extra check-out per
+batch rather than fifty against a pool whose ceiling is single digits.
 
 **What the seam still refuses to do.** `emitBoundedRunAuditWithOutcome` keeps writing directly and awaiting, because
 its callers branch on whether the row landed — `recorded` must keep meaning "settled", not "queued". The same rule
