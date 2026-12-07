@@ -115,16 +115,35 @@ interface MergeTipPairProps {
 /** The two tip values as separate readings; a missing one is named, never guessed. */
 function MergeTipPair({ progress }: MergeTipPairProps) {
   const { t } = useTranslation("app");
+  /*
+  FNXC:MergePhasePoints 2026-12-07-01:26 (RUFU-1341, found on RUFU-1380):
+  This guard reads `tip.basis`, and it can only do that because `no-merge-rows` no longer lies. It used to
+  be returned for a pass that HAD written phase rows and merely never reached a verdict, so RUFU-1380 —
+  one `merge:ai-clean-room` row carrying a real `tipSha` — had its recorded tip withheld while the card
+  sat in the lane showing no progress at all. Now that state answers to `phase-rows-only`, and
+  `no-merge-rows` means the single thing this line needs to be silent about: no merge-family row exists.
+  Each side is still rendered and separately named when missing, because naming an unrecorded value is
+  the whole point of splitting the pair; a dropped label would hide the absence instead of reporting it.
+  */
   if (progress.tip.basis === "no-merge-rows") return null;
   return (
     <p className="merge-phase-tip-pair" data-tip-basis={progress.tip.basis}>
       <span className="merge-phase-tip-label">{t("mergeProgress.reviewRanAgainst", "Review ran against")}</span>
-      <code className="merge-phase-sha">{shortSha(progress.tip.reviewRanAgainstSha)}</code>
+      <code className="merge-phase-sha" data-testid="merge-phase-reviewed-tip">
+        {shortSha(progress.tip.reviewRanAgainstSha)}
+      </code>
       <span className="merge-phase-tip-label">{t("mergeProgress.currentTip", "Current tip")}</span>
-      <code className="merge-phase-sha">{shortSha(progress.tip.liveTipSha)}</code>
+      <code className="merge-phase-sha" data-testid="merge-phase-live-tip">
+        {shortSha(progress.tip.liveTipSha)}
+      </code>
       {progress.tip.reviewRanAgainstSha === null ? (
-        <span className="merge-phase-tip-unknown">
+        <span className="merge-phase-tip-unknown" data-testid="merge-phase-tip-unknown">
           {t("mergeProgress.tipUnknown", "no clean-room row recorded the tip")}
+        </span>
+      ) : null}
+      {progress.tip.liveTipSha === null ? (
+        <span className="merge-phase-tip-unknown" data-testid="merge-phase-live-tip-unknown">
+          {t("mergeProgress.liveTipUnknown", "no tip-advance row recorded the live tip")}
         </span>
       ) : null}
     </p>

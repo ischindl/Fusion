@@ -91,6 +91,34 @@ export function hasFreshMergeProgress(taskId: string, projectId?: string, nowMs 
   return entry !== undefined && nowMs - entry.fetchedAt < CACHE_MAX_AGE_MS;
 }
 
+/*
+FNXC:MergePhasePoints 2026-12-07-01:26 (RUFU-1341, found on RUFU-1380):
+The old candidacy rule read only merge-lane-owned state, so it selected cards the lane was holding RIGHT
+NOW. A merge that dies in an early phase does not look like that: measured on RUFU-1380, the card sat in
+`in-review` with `status: NULL`, `merge_retries: 0` and no stall code, while its audit held an OPEN
+`merge:ai-clean-room` row carrying a real `tipSha`. The client therefore issued no read, the card had no
+payload, and the phase points were silent on exactly the card that needed them — a stuck merge rendered
+identically to a card that never merged. The lane itself is now swept, on its own clock.
+
+The clock is what keeps the sweep honest. Each read is three `run_audit_events` queries and
+`DEFAULT_POOL_MAX` is 3, so the sweep cannot run on the 5-second badge cache the active merges use. One
+pass per `MERGE_PROGRESS_LANE_SWEEP_MIN_INTERVAL_MS`, bounded to `MERGE_PROGRESS_MAX_IDS_PER_REFRESH`
+cards, is the same per-pass cost the board already pays — just spread over a slower cadence.
+*/
+export const MERGE_PROGRESS_LANE_SWEEP_MIN_INTERVAL_MS = 45_000;
+
+let lastLaneSweepAtMs = 0;
+
+/** Whether a review-lane sweep may read this pass. Active-merge reads do not consult this. */
+export function isMergeProgressLaneSweepDue(nowMs = Date.now()): boolean {
+  return nowMs - lastLaneSweepAtMs >= MERGE_PROGRESS_LANE_SWEEP_MIN_INTERVAL_MS;
+}
+
+/** Claim the sweep slot. Called by the fanout when it dispatches lane ids, never by the store's own reads. */
+export function markMergeProgressLaneSweep(nowMs = Date.now()): void {
+  lastLaneSweepAtMs = nowMs;
+}
+
 async function loadOne(taskId: string, projectId?: string): Promise<void> {
   const key = scopedKey(taskId, projectId);
   const existing = inFlight.get(key);
@@ -132,6 +160,7 @@ export async function refreshMergeProgress(taskIds: readonly string[], projectId
 /** Drop everything cached (test isolation; the store is a module singleton). */
 export function __resetMergeProgressStoreForTests(): void {
   entries.clear();
+  lastLaneSweepAtMs = 0;
   inFlight.clear();
   listeners.clear();
 }

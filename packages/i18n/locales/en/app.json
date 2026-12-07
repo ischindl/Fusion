@@ -12117,6 +12117,7 @@
     "ranAgain": "Ran {{times}} times after the tip moved underneath it",
     "phaseRecordSpan": "Record span {{span}} over {{rows}} rows — a window between records, not work time",
     "tipUnknown": "no clean-room row recorded the tip",
+    "liveTipUnknown": "no tip-advance row recorded the live tip",
     "sensitivity": {
       "exposedCard": "{{window}} of {{phase}} would be lost · ~{{moves}} moves fit in that window",
       "settledCard": "Landed — a later move can no longer discard this review",

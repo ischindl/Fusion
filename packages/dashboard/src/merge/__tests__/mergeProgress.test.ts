@@ -172,6 +172,29 @@ describe("projectTaskMergeProgress", () => {
     expect(projected.tip.reviewedCandidateSha).toBeNull();
   });
 
+  /*
+  FNXC:MergePhasePoints 2026-12-07-01:26 (RUFU-1341, found on RUFU-1380):
+  The value `no-merge-rows` used to cover two states, and the card face could not tell them apart. A pass
+  that wrote a clean-room row and never reached a verdict is NOT an empty read — it recorded the tip it
+  built the candidate on — so it now answers with its own name.
+  */
+  it("names a pass that wrote phase rows but never reached a verdict by what it actually read", () => {
+    const projected = projectTaskMergeProgress(
+      [row({ mutationType: "merge:ai-clean-room", timestamp: "2026-12-06T23:52:23.995Z", metadata: { tipSha: "14bb8f6946e6581d" } })],
+      { taskId: "RUFU-1380" },
+    );
+    expect(projected.tip.basis).toBe("phase-rows-only");
+    expect(projected.phases.map((phase) => phase.phaseId)).toEqual(["clean-room"]);
+    expect(projected.tip.reviewRanAgainstSha).toBe("14bb8f6946e6581d");
+    expect(projected.tip.liveTipSha).toBeNull();
+  });
+
+  it("reserves the empty answer for a card that wrote no phase-bearing row", () => {
+    expect(projectTaskMergeProgress([], { taskId: "RUFU-1380" }).tip.basis).toBe("no-merge-rows");
+    const nonMergeRow = row({ mutationType: "task:log", timestamp: "2026-12-06T23:52:23.995Z", metadata: { message: "x" } });
+    expect(projectTaskMergeProgress([nonMergeRow], { taskId: "RUFU-1380" }).tip.basis).toBe("no-merge-rows");
+  });
+
   it("answers null for a tip it never saw, for an older pass with no clean-room row", () => {
     const projected = projectTaskMergeProgress([
       row({ mutationType: "merge:ai-review-verdict", timestamp: "2026-12-04T10:10:00.000Z", metadata: { squashSha: "candidate-sha" } }),

@@ -488,10 +488,22 @@ export interface MergeProgressRebuild {
  * "nothing was guessed" arm: with no `merge:ai-review-verdict` row there is no reference point, so
  * `tipMovedAfterReview` is false by declaration rather than by measurement.
  */
+
+/*
+FNXC:MergePhasePoints 2026-12-07-01:26 (RUFU-1341, found on RUFU-1380):
+`no-merge-rows` used to be the answer for TWO different states: the store returned nothing, AND a pass
+that had written phase rows but never reached a verdict or a tip advance. Measured on RUFU-1380: one
+`merge:ai-clean-room` row carrying a real `tipSha`, no verdict, no rebuild, and the projection called
+that "no merge rows". A reader that hides tip output whenever it sees that value therefore hides the tip
+a row DID record, and a reader that asks "is there phase evidence" of this field gets the wrong answer.
+`phase-rows-only` is now that second state's own name, so `no-merge-rows` means exactly one thing: no
+merge-family row was read at all.
+*/
 export type MergeProgressTipBasis =
   | "verdict-and-tip-advance-row"
   | "no-verdict-row"
   | "no-tip-advance-row"
+  | "phase-rows-only"
   | "no-merge-rows";
 
 export interface MergeProgressTip {

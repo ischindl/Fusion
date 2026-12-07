@@ -1902,8 +1902,16 @@ The two numbers are displayed separately and are never merged into one:
   two row families.
 
 With no verdict row there is no reference point, so drift reports `false` and the panel states that drift
-is not measured (`basis: "no-verdict-row"`). A missing value stays missing and says so; it is never
-rendered as `0`, as a guess, or as "up to date".
+is not measured (`basis: "no-verdict-row"`). A pass that wrote phase rows and never reached a verdict at
+all reports `basis: "phase-rows-only"` — its clean-room row still names the tip the candidate was built
+on, so that value is shown and only the live tip is named as unrecorded. `"no-merge-rows"` means exactly
+one thing: no merge-family row was read. A missing value stays missing and says so; it is never rendered
+as `0`, as a guess, or as "up to date".
+
+FNXC:MergePhasePoints 2026-12-07-01:26 (RUFU-1341, found on RUFU-1380): `no-merge-rows` used to cover
+both of those states, and the card face treats that value as "nothing to show", so RUFU-1380 — one
+`merge:ai-clean-room` row with a real `tipSha`, no verdict, no rebuild — rendered no phase points and no
+tip while its merge sat unfinished in the lane. `phase-rows-only` is now its own answer.
 
 A tip rebuild is rendered as **work that was thrown away** — a count (`Review discarded ×2`) plus one
 timed row per loss showing `prior → live` tip — on the warning accent, not as another neutral History
@@ -1923,11 +1931,19 @@ The lane root a card renders under is `.column[data-column="<column id>"]`. In t
 (`data-column`, `data-workflow-id`) — a lane-scoped selector that reads only `data-column` will grab
 whichever workflow's lane comes first.
 
-- **When it appears:** only for a card in a review-role lane that the merge lane currently owns, that a
-  merge-family stall names, or whose merge rows were already read this session. A card that never merged
-  issues **zero** requests and renders nothing — it looks exactly as it did before this existed. That
-  restriction is not cosmetic: each card read is three `run_audit_events` queries, and the audit store
-  pool is 3 connections.
+- **When it appears:** for every card in a review-role lane, on one of two clocks. A card the merge lane
+  owns right now, one a merge-family stall names, or one whose merge rows were already read this session
+  is fetched on **every** refresh pass. A card in that lane with nothing live on its row is fetched on the
+  **lane sweep**, at most once per `MERGE_PROGRESS_LANE_SWEEP_MIN_INTERVAL_MS` (45 s), oldest-touched first.
+  A card in a lane with no merge trait issues **zero** requests and renders nothing — it looks exactly as
+  it did before this existed. That restriction is not cosmetic: each card read is three
+  `run_audit_events` queries, the audit store pool is 3 connections, and one refresh reads at most
+  `MERGE_PROGRESS_MAX_IDS_PER_REFRESH` (8) cards, lane-owned ones taking the slots first.
+  FNXC:MergePhasePoints 2026-12-07-01:26 (RUFU-1341, found on RUFU-1380): the fast class used to be the
+  only class, and it asked "does this row currently claim merging?". A merge that dies in an early phase
+  answers no — RUFU-1380 measured `in-review`, `status: NULL`, `merge_retries: 0`, no stall code, and an
+  OPEN `merge:ai-clean-room` row carrying a real `tipSha` — so the card was never read and a stuck merge
+  rendered identically to a card that never merged. That is the failure this indicator exists to remove.
 - **What it shows:** phase, how long that phase has been open, and `⟳N` when N review passes were
   discarded. The hover text decodes the compact glyphs ("Rebuilt on the new tip · 12m 30s — Review
   discarded ×2").

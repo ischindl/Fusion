@@ -185,6 +185,25 @@ describe("merge phase points on the review-lane card", () => {
     expect(container.querySelector(".merge-phase-tip-pair")?.textContent).toContain("no clean-room row recorded the tip");
   });
 
+  /*
+  FNXC:MergePhasePoints 2026-12-07-01:26 (RUFU-1341, found on RUFU-1380):
+  RUFU-1380's real audit shape: ONE `merge:ai-clean-room` row, no verdict, no rebuild. The projection
+  called that "no merge rows", the guard believed it, and a card standing in In Review rendered no phase
+  points and no tip at all while its merge evidence sat unread. This case is the regression lock: the row
+  count, the recorded tip, and the naming of the one value never recorded must all appear.
+  */
+  it("renders the phase points and the recorded tip for a pass that died in the clean room", () => {
+    const { container } = renderProgress([
+      row("merge:ai-clean-room", "2026-12-06T23:52:23.995Z", { tipSha: "14bb8f6946e6581df64f5bb76af744514fd03eca" }),
+    ]);
+    expect(container.querySelector(".merge-phase-tip-pair")?.getAttribute("data-tip-basis")).toBe("phase-rows-only");
+    expect(rows(container)).toHaveLength(1);
+    expect(container.querySelector<HTMLElement>("[data-testid='merge-phase-reviewed-tip']")?.textContent).toBe("14bb8f6");
+    // The clean-room side WAS recorded, so it is not named as missing; the live-tip side never was.
+    expect(container.querySelector("[data-testid='merge-phase-tip-unknown']")).toBeNull();
+    expect(container.querySelector("[data-testid='merge-phase-live-tip-unknown']")).toBeTruthy();
+  });
+
   it("states the sensitivity as a loss with a number only when a window is provable", () => {
     const { container } = renderProgress(REVIEW_OPEN_ROWS);
     const line = container.querySelector<HTMLElement>("[data-testid='merge-phase-sensitivity']");

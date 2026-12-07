@@ -65,12 +65,14 @@ import { TaskCard } from "../TaskCard";
 import { projectMergePhaseProgress } from "../../utils/mergePhaseProgress";
 import {
   isMergeProgressCandidate,
+  mergeProgressFetchPriority,
   useMergeProgressFanout,
   type MergeProgressColumnFlags,
 } from "../../hooks/useMergeProgressFanout.js";
 import {
   MERGE_PROGRESS_MAX_IDS_PER_REFRESH,
   __resetMergeProgressStoreForTests,
+  markMergeProgressLaneSweep,
   refreshMergeProgress,
 } from "../../hooks/mergeProgressStore.js";
 
@@ -183,7 +185,15 @@ afterEach(() => {
 });
 
 describe("merge progress lane fanout", () => {
-  it("asks only for merge-active cards standing in a review-role lane", async () => {
+  /*
+  FNXC:MergePhasePoints 2026-12-07-01:26 (RUFU-1341, found on RUFU-1380):
+  This test used to state the whole contract with one word — "merge-active" — and that word is what broke
+  in production. RUFU-1380 sat `in-review` with `status: NULL`, no stall code, and an OPEN
+  `merge:ai-clean-room` audit row carrying a real `tipSha`; it was refused a read, so it had no payload to
+  render, and a merge stuck since yesterday looked identical to a card that never merged. The contract is
+  now two classes on two clocks, and only the pair of them explains that card.
+  */
+  it("reads the whole review lane, with the lane-owned cards on the fast clock and the rest on the sweep", async () => {
     fetchMergeProgressMock.mockResolvedValue(projectTaskMergeProgress(REVIEW_OPEN_ROWS, { taskId: "x" }));
     const merging = makeTask({ id: "RUFU-ONE", status: "merging" as Task["status"] });
     const stalled = makeTask({
@@ -191,6 +201,7 @@ describe("merge progress lane fanout", () => {
       status: null as unknown as Task["status"],
       stallReason: { code: "merge-blocker", reason: "merge refused" },
     } as Partial<Task>);
+    // RUFU-1380's shape: a review-role lane, nothing live on the row. Its audit is the only witness.
     const idleInReview = makeTask({ id: "RUFU-THREE", status: null as unknown as Task["status"] });
     const mergingButNotInReview = makeTask({ id: "RUFU-FOUR", column: "in-progress", status: "merging" as Task["status"] });
     const tasks = [merging, stalled, idleInReview, mergingButNotInReview];
@@ -201,13 +212,32 @@ describe("merge progress lane fanout", () => {
       ["RUFU-FOUR", NON_MERGE_LANE_FLAGS],
     ]);
 
+    // The sweep has just run, so this pass may read only the cards the merge lane owns right now.
+    markMergeProgressLaneSweep(Date.now());
     render(<FanoutHarness tasks={tasks} flags={flags} />);
     await flush();
 
     expect(requestedIds()).toEqual(["RUFU-ONE", "RUFU-TWO"]);
-    // Every non-candidate issues ZERO requests: a never-merged card costs the audit pool nothing.
-    expect(isMergeProgressCandidate(idleInReview, REVIEW_FLAGS, "proj-1")).toBe(false);
+    expect(mergeProgressFetchPriority(merging, REVIEW_FLAGS, "proj-1")).toBe(0);
+    expect(mergeProgressFetchPriority(idleInReview, REVIEW_FLAGS, "proj-1")).toBe(1);
+    // A card in a lane with no merge trait is never read, at either cadence.
     expect(isMergeProgressCandidate(mergingButNotInReview, NON_MERGE_LANE_FLAGS, "proj-1")).toBe(false);
+    expect(requestedIds()).not.toContain("RUFU-FOUR");
+  });
+
+  it("reads the review-lane card that has nothing live on its row once the lane sweep is due", async () => {
+    fetchMergeProgressMock.mockResolvedValue(projectTaskMergeProgress(REVIEW_OPEN_ROWS, { taskId: "x" }));
+    const merging = makeTask({ id: "RUFU-ONE", status: "merging" as Task["status"] });
+    const idleInReview = makeTask({ id: "RUFU-THREE", status: null as unknown as Task["status"] });
+    const flags = new Map<string, MergeProgressColumnFlags>([
+      ["RUFU-ONE", REVIEW_FLAGS],
+      ["RUFU-THREE", REVIEW_FLAGS],
+    ]);
+
+    render(<FanoutHarness tasks={[merging, idleInReview]} flags={flags} />);
+    await flush();
+
+    expect(requestedIds()).toEqual(["RUFU-ONE", "RUFU-THREE"]);
   });
 
   it("bounds one refresh to the declared card ceiling", async () => {

@@ -24,6 +24,8 @@ import { isActiveMergeStatus } from "../../../core/src/merge/active-merge-status
 import { isReviewColumnRole } from "../utils/columnRoles.js";
 import {
   MERGE_PROGRESS_MAX_IDS_PER_REFRESH,
+  isMergeProgressLaneSweepDue,
+  markMergeProgressLaneSweep,
   readMergeProgress,
   refreshMergeProgress,
   subscribeMergeProgress,
@@ -65,25 +67,80 @@ the column renderer about "which lane is review" is the drift that rule exists t
 */
 
 /**
- * A card whose merge is worth reading: it is in a review-role lane, and either the merge lane owns it
- * right now, a merge-family stall names it, or an earlier read in this session already found merge
- * rows (which keeps a completed pass's rebuild count visible while the card is still in the lane).
+ * `0` — the merge lane owns this card right now, a merge-family stall names it, or an earlier read in
+ * this session already found merge rows. `1` — nothing about the row says merging, but it sits in a
+ * review-role lane, so its audit is the only thing that can answer "is anything happening to it?".
+ * `null` — not a lane this read serves.
+ *
+ * FNXC:MergePhasePoints 2026-12-07-01:26 (RUFU-1341, found on RUFU-1380):
+ * This used to be a yes/no rule, and the no arm was "the row does not currently claim merging". That is
+ * the shape of a merge that died early: `in-review`, `status: NULL`, `merge_retries: 0`, no stall code,
+ * and an OPEN `merge:ai-clean-room` row in its audit holding a real `tipSha`. No read was issued, so the
+ * card had no payload to render, and the operator's question — "why is this sitting in In Review?" — was
+ * answered with silence. Priority is now split so the two classes can run on different clocks instead of
+ * one rule deciding which cards are allowed to have an answer.
  *
  * The lane test is the board's own review-role union — `mergeBlocker | humanReview` from the shared
  * helper, plus the `mergeOrchestration` trait `useBlockerFanout` also counts, because a card the merge
  * pump owns is merging even in a lane with no human gate in it.
  */
+export type MergeProgressFetchPriority = 0 | 1;
+
+export function mergeProgressFetchPriority(
+  task: Task,
+  flags: MergeProgressColumnFlags | undefined,
+  projectId?: string,
+): MergeProgressFetchPriority | null {
+  if (!isReviewColumnRole(flags, task.column) && flags?.mergeOrchestration !== true) return null;
+  if (isActiveMergeStatus(task.status)) return 0;
+  const stallCode = (task as { stallReason?: { code?: string } }).stallReason?.code;
+  if (typeof stallCode === "string" && MERGE_STALL_CODES.has(stallCode)) return 0;
+  const cached = readMergeProgress(task.id, projectId);
+  if (cached && (cached.phases.length > 0 || cached.rebuilds.count > 0)) return 0;
+  return 1;
+}
+
+/** A card whose merge is worth reading at some cadence: either class counts, only `null` is excluded. */
 export function isMergeProgressCandidate(
   task: Task,
   flags: MergeProgressColumnFlags | undefined,
   projectId?: string,
 ): boolean {
-  if (!isReviewColumnRole(flags, task.column) && flags?.mergeOrchestration !== true) return false;
-  if (isActiveMergeStatus(task.status)) return true;
-  const stallCode = (task as { stallReason?: { code?: string } }).stallReason?.code;
-  if (typeof stallCode === "string" && MERGE_STALL_CODES.has(stallCode)) return true;
-  const cached = readMergeProgress(task.id, projectId);
-  return Boolean(cached && (cached.phases.length > 0 || cached.rebuilds.count > 0));
+  return mergeProgressFetchPriority(task, flags, projectId) !== null;
+}
+
+/** Lane cards with no recorded touch sort last, so a degenerate row cannot spend the sweep's first slot. */
+function laneTouchKey(task: Task): string {
+  const touched = (task as { updatedAt?: string | number | null }).updatedAt;
+  return typeof touched === "string" && touched.length > 0 ? touched : "\uffff";
+}
+
+/**
+ * The ids one pass reads, in dispatch order: lane-owned cards first, then — only when the lane sweep is
+ * due — the rest of the review lane oldest-touched first. The cap is one number for both classes, so a
+ * burst of active merges costs the sweep slots and not the other way round.
+ */
+export function selectMergeProgressFetchIds(
+  tasks: readonly Task[],
+  options: {
+    columnFlagsByTaskId?: ReadonlyMap<string, MergeProgressColumnFlags>;
+    projectId?: string;
+    nowMs: number;
+  },
+): { ids: string[]; laneSweepDispatched: boolean } {
+  const immediate: string[] = [];
+  const lane: Task[] = [];
+  for (const task of tasks) {
+    const priority = mergeProgressFetchPriority(task, options.columnFlagsByTaskId?.get(task.id), options.projectId);
+    if (priority === 0) immediate.push(task.id);
+    else if (priority === 1) lane.push(task);
+  }
+  const laneIds = isMergeProgressLaneSweepDue(options.nowMs)
+    ? [...lane].sort((a, b) => laneTouchKey(a).localeCompare(laneTouchKey(b))).map((task) => task.id)
+    : [];
+  const ids = [...new Set([...immediate, ...laneIds])].slice(0, MERGE_PROGRESS_MAX_IDS_PER_REFRESH);
+  const dispatched = laneIds.length > 0 && ids.some((id) => laneIds.includes(id));
+  return { ids, laneSweepDispatched: dispatched };
 }
 
 /** Mounted ONCE by `Board`. Every other surface reads the store through `useMergePhaseBadge`. */
@@ -92,21 +149,28 @@ export function useMergeProgressFanout(
   options: UseMergeProgressFanoutOptions = {},
 ): void {
   const { projectId, columnFlagsByTaskId, enabled = true } = options;
-  const candidateIds = useMemo(
+  /*
+  The ticker is gated on lane presence, not on the current dispatch set: the lane sweep is due only some
+  passes, and a ticker that stopped while the sweep was waiting would never see the pass it is waiting for.
+  */
+  const laneCardCount = useMemo(
     () =>
-      tasks
-        .filter((task) => isMergeProgressCandidate(task, columnFlagsByTaskId?.get(task.id), projectId))
-        .map((task) => task.id)
-        .slice(0, MERGE_PROGRESS_MAX_IDS_PER_REFRESH),
+      tasks.filter((task) => isMergeProgressCandidate(task, columnFlagsByTaskId?.get(task.id), projectId)).length,
     [tasks, columnFlagsByTaskId, projectId],
   );
-
-  const nowMs = useLiveTimeTicker(enabled && candidateIds.length > 0);
+  const nowMs = useLiveTimeTicker(enabled && laneCardCount > 0);
+  const fetchSelection = useMemo(
+    () => selectMergeProgressFetchIds(tasks, { columnFlagsByTaskId, projectId, nowMs }),
+    [tasks, columnFlagsByTaskId, projectId, nowMs],
+  );
 
   useEffect(() => {
-    if (!enabled || candidateIds.length === 0) return;
-    void refreshMergeProgress(candidateIds, projectId);
-  }, [enabled, candidateIds, projectId, nowMs]);
+    if (!enabled || fetchSelection.ids.length === 0) return;
+    /* Claim the sweep slot BEFORE the read: a sweep that dispatched but never claimed would re-dispatch on
+    every tick, which is the pool cost this interval exists to bound. */
+    if (fetchSelection.laneSweepDispatched) markMergeProgressLaneSweep();
+    void refreshMergeProgress(fetchSelection.ids, projectId);
+  }, [enabled, fetchSelection, projectId, nowMs]);
 }
 
 /** The projection for one card, or null when nothing has been read for it. Never fetches. */

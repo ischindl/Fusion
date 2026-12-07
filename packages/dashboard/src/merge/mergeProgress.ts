@@ -215,9 +215,22 @@ function buildTip(rows: RunAuditEvent[]): MergeProgressTip {
   const reviewRanAgainstSha = newestCleanRoom ? stringField(newestCleanRoom.metadata, "tipSha") : null;
   const reviewedCandidateSha = newestVerdict ? stringField(newestVerdict.metadata, "squashSha") : null;
 
+  /*
+  FNXC:MergePhasePoints 2026-12-07-01:26 (RUFU-1341, found on RUFU-1380):
+  "no verdict row" and "no merge rows at all" were the same value. A pass that died in clean-room has
+  phase evidence and a recorded tip but no verdict, and it was reported with the word that means "nothing
+  was read" — which then suppressed the very SHA its own row carried. Ask the rows whether any of them is
+  phase-bearing before reaching for the empty answer.
+  */
+  const hasPhaseRow = rows.some((row) => toPhaseId(row.mutationType) !== null);
+
   let basis: MergeProgressTip["basis"];
-  if (verdictRows.length === 0) basis = rebuildRows.length === 0 ? "no-merge-rows" : "no-verdict-row";
-  else basis = rebuildRows.length === 0 ? "no-tip-advance-row" : "verdict-and-tip-advance-row";
+  if (verdictRows.length === 0) {
+    if (rebuildRows.length > 0) basis = "no-verdict-row";
+    else basis = hasPhaseRow ? "phase-rows-only" : "no-merge-rows";
+  } else {
+    basis = rebuildRows.length === 0 ? "no-tip-advance-row" : "verdict-and-tip-advance-row";
+  }
 
   /*
   "The tip was caught" means the review ran against a tip that is no longer the tip, and it is read off

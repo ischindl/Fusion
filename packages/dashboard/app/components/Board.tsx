@@ -583,7 +583,11 @@ function BoardContent({ tasks: providedTasks, projectId, maxConcurrent, maxWorkt
   candidate set reuses the SAME per-task column traits `useBlockerFanout` already resolved through each
   card's own workflow, because a second flag resolution would be a second answer to "which lane is
   this". The reads it drives are three `run_audit_events` queries per card against `DEFAULT_POOL_MAX`
-  = 3, so the set stays merge-active cards in review-role lanes, hard-capped per refresh.
+  = 3, which is why the set is bounded twice over: merge-active cards in review-role lanes are read every
+  pass, and the rest of the review lane only on the lane sweep's own interval — both hard-capped per
+  refresh. FNXC:MergePhasePoints 2026-12-07-01:26 (RUFU-1341, found on RUFU-1380): the fast class alone
+  refused a card whose merge had died early (`in-review`, `status: NULL`, one OPEN clean-room row), so the
+  one card that needed the indicator could not have one.
   */
   useMergeProgressFanout(tasks, {
     projectId,
