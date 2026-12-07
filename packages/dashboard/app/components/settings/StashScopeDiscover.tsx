@@ -70,13 +70,18 @@ export function StashScopeDiscover({ projectId, currentScope, label, onAdopt }: 
   const runDiscover = async () => {
     // A double-click must not open two lookups: the disabled attribute is the visual half, this is the real one.
     if (state.kind === "loading") return;
+    // Each lookup starts from "this click has filled nothing": a carry-over would let a second click on an
+    // already-adopted scope re-announce "Filled the field above" after the operator pressed Save. See the
+    // alreadyCurrent line in renderResult.
+    setChosenScope(null);
     setState({ kind: "loading" });
     try {
       const response = await discoverStashScope({ label: label?.trim() || undefined, projectId });
       setState({ kind: "result", response });
       // One candidate answered unambiguously: fill the field, but leave persistence to Save.
       if (response.outcome === "adopted" && response.scopeUserId && response.scopeUserId !== trimmedCurrent) {
-        setChosenScope(null);
+        // Same bookkeeping `adoptCandidate` does for a picked candidate: this click is what filled the field.
+        setChosenScope(response.scopeUserId);
         onAdopt(response.scopeUserId);
       }
     } catch (err) {
@@ -112,7 +117,17 @@ export function StashScopeDiscover({ projectId, currentScope, label, onAdopt }: 
       : null;
 
     if (response.outcome === "adopted" && response.scopeUserId) {
-      const alreadyCurrent = response.scopeUserId === trimmedCurrent;
+      /*
+      FNXC:StashScopeDiscoverFilledNotice 2026-12-07-00:53 (RUFU-1353):
+      `trimmedCurrent` is a prop that the adoption itself changes. In the real modal the form updates the
+      moment this component calls `onAdopt`, so the parent re-renders with `currentScope` equal to the value
+      the operator just adopted, and the pure comparison used to answer "already current" — re-describing the
+      operator's own click as a pre-existing configuration and dropping the only sentence that says Save is
+      still owed. "Nothing is stored until you press Save" was therefore unreachable on the one surface it
+      matters, and the sibling candidate-pick path never had the bug because it tracks `chosenScope`.
+      So the comparison asks the question the sentence answers: did THIS click fill it?
+      */
+      const alreadyCurrent = chosenScope !== response.scopeUserId && response.scopeUserId === trimmedCurrent;
       return (
         <>
           <small className="settings-stash-scope-discover__status" data-outcome={response.outcome}>
