@@ -57,6 +57,37 @@ describe("proveOperatorChatCarry", () => {
     expect(verdict).toMatchObject({ resolved: true, namedBy: "canonical-id" });
   });
 
+  /*
+  FNXC:OutsideWorkflowClosureVerbVocabulary 2026-12-07-01:35:
+  The two fixtures are read out of `project.chat_messages`, not invented. `msg-248d8bda`
+  (2026-12-07T01:28:15Z) is the operator's live order `…a pozatvaraj ich aj ak je pravda co tvrdia`: the
+  imperfective plural stem `zatvar` is what the vocabulary lacked, so the sentence carried no stem at all.
+  The diacritic twin is the same order typed with `á` — `toLowerCase()` alone never reaches an ascii stem.
+  Each case pairs the verb with the canonical id so the assertion can only be satisfied by the verb arm: the
+  naming arm, the session arm and the human-role arm stay unchanged and still refuse on their own.
+  */
+  it("accepts an imperfective closure order, with or without diacritics", () => {
+    for (const content of [
+      "prejdi vsetky karty co tvrdia ze maju uz dodanu robotu v todo a pozatvaraj ich RUFU-1300",
+      "prejdi vsetky karty co tvrdia ze maju už dodanú robotu v todo a pozatváraj ich RUFU-1300",
+      "zavierať to už RUFU-1300",
+    ]) {
+      const verdict = proveOperatorChatCarry({ ...base, message: message({ content }), session: { id: "s", agentId: CEO } });
+      expect(verdict, content).toMatchObject({ resolved: true, namedBy: "canonical-id" });
+    }
+  });
+
+  it("still refuses a sentence that carries a closure verb but names no card", () => {
+    /* The measured order verbatim: verb now satisfied, naming arm still the one that refuses. */
+    const verdict = proveOperatorChatCarry({
+      ...base,
+      message: message({ content: "prejdi vsetky karty co tvrdia ze maju uz dodanu robotu v todo a pozatvaraj ich aj ak je pravda co tvrdia" }),
+      session: { id: "s", agentId: CEO },
+      liveTasksCarryingTail: 1,
+    });
+    expect(verdict).toEqual({ resolved: false, code: "card-not-named" });
+  });
+
   it("never lets a longer id or a longer number satisfy the shorter one", () => {
     /* The same id-boundary rule the commit-attribution guard uses: RUFU-1001 must not match RUFU-10011. */
     expect(numericIdTail("RUFU-1300")).toBe("1300");

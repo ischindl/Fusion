@@ -55,8 +55,28 @@ export const OPERATOR_CHAT_CARRY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
  * Closure verbs in the languages this board's operators actually write in, matched as lowercase stems
  * ("uzatv" covers uzavriet/uzatváranie/uzavřít; "clos" covers close/closed/closing). A message that names a
  * card without any of these asks about it rather than ordering it closed.
+ *
+ * FNXC:OutsideWorkflowClosureVerbVocabulary 2026-12-07-01:35 (measured on this board, not invented):
+ * The list held perfective stems only, and matching ran over the RAW sentence, so an operator's own typed
+ * order — `msg-248d8bda` (2026-12-07T01:28:15Z): "prejdi vsetky karty co tvrdia ze maju uz dodanu robotu v
+ * todo a pozatvaraj ich aj ak je pravda co tvrdia" — carried no stem and died on the verb arm. Two separate
+ * gaps sit behind that one row:
+ * 1. ASPECT: `zatvor` is perfective. Slovak orders are frequently imperfective/pluralizated
+ *    ("pozatváraj", "zatváraj", "zavierať"), whose stem is `zatvar`/`zavier`, and no substring of those
+ *    contains `zatvor`.
+ * 2. DIACRITICS: `toLowerCase()` does not fold, so "zatváraj" never even reaches an ascii stem.
+ * Both are fixed here rather than at a call site, because this constant is the ONE vocabulary the naming
+ * arm shares — a stem widened in a caller would be a second, drift-prone copy of the rule this file owns.
+ *
+ * Honest bound on what this buys: the verb arm is ONE of five, and each addition below only makes an
+ * explicit order classifiable. A sentence that carries a verb but names no card still refuses on
+ * `card-not-named` (arm 3), which is what keeps a class-level instruction like the measured one from
+ * becoming the standing intent RUFU-1144 refuses. Known over-acceptance inherited from the substring match
+ * and deliberately NOT changed in this pass: a negated instruction ("nezavri to, ešte nie") contains
+ * `zavri` and passes this arm — the naming arm, the session-binding arm and the human-role arm are what
+ * carry the weight, and a negation-aware arm would need its own measured corpus before it earns a place.
  */
-export const OPERATOR_CHAT_CLOSURE_VERB_STEMS = ["clos", "finalize", "finish", "zavri", "zatvor", "uzavri", "uzatv"] as const;
+export const OPERATOR_CHAT_CLOSURE_VERB_STEMS = ["clos", "finalize", "finish", "zavri", "zatvor", "uzavri", "uzatv", "zatvar", "zavier"] as const;
 
 /*
 FNXC:OutsideWorkflowClosure 2026-12-01-17:58 (RUFU-1270):
@@ -142,8 +162,14 @@ function namesNumericTail(content: string, tail: string): boolean {
 }
 
 function carriesClosureVerb(content: string): boolean {
-  const lowered = content.toLowerCase();
-  return OPERATOR_CHAT_CLOSURE_VERB_STEMS.some((stem) => lowered.includes(stem));
+  /*
+  FNXC:OutsideWorkflowClosureVerbVocabulary 2026-12-07-01:35: fold Latin diacritics before the substring
+  test so one ascii stem serves both spellings an operator may type ("zatváraj" and "pozatvaraj"). NFD
+  decomposition + combining-mark strip is the fold that does not need a locale table; stems themselves stay
+  ascii, so every entry in the vocabulary remains readable as written.
+  */
+  const folded = content.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "");
+  return OPERATOR_CHAT_CLOSURE_VERB_STEMS.some((stem) => folded.includes(stem));
 }
 
 /** True when metadata proves the send was authored by the machine rather than by a human hand. */
