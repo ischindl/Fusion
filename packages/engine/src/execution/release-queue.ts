@@ -23,8 +23,10 @@ summary line an operator reads:
    exactly like a pass that advanced the queue by fifty cards.
 
 So bounding and advancing are separate operations here, and each has its own number:
-- `prune(boardIds)` drops ids that left the board. A card deleted or archived between passes would
-  otherwise be a permanent member, and a permanent member at the head is capacity nothing can return.
+- `prune(awaitingReleaseIds)` drops ids that no longer await a release: a card that left the board (a deleted
+  or archived member at the head is capacity nothing can return) or one this pass can PROVE is outside the hold
+  lane. It does not drop a card the pass merely skipped — see `windowExcluding` and the retained-position note
+  on `prune` itself.
 - `window(limit)` hands the caller the head run in queue order — the ids that compete first this pass.
   Its `limit` is RUFU-698's window, not this queue's memory bound; the two numbers answer different
   questions and the queue deliberately keeps only the second.
@@ -42,9 +44,12 @@ So bounding and advancing are separate operations here, and each has its own num
 - `deferRemaining(exemptTaskIds?)` grows the per-entry wait and `waitingToAnnounce(passes, bucket, limit, excludeTaskIds?)` is
   the announcement trigger. Both take the pass's own refusal set: a card the pass pushed onto `result.held` was
   examined and answered, even on the one arm whose evaluation the deadline cut short, so it neither ages nor is
-  selectable. A third rule lives with its caller, not here: only a card a pass COULD have evaluated is ever
-  `enqueue`d, because the truncation tail is a slice of the ordered board and cards outside the hold lane await
-  no release and must not hold a slot or a sentence.
+  selectable. Since RUFU-1296 Step 2 the same exemption also carries the pass's SKIP set — a member it
+  deliberately did not examine (paused, inside its `nextRecoveryAt`, premise-parked) keeps its POSITION but not
+  its claim on a History line, because that card's condition is already narrated on its own face.
+  A third rule lives with its caller, not here: only a card a pass COULD have evaluated is ever `enqueue`d, because the truncation tail is a slice of the ordered board and cards outside the hold lane await
+  no release and must not hold a slot or a sentence. Retention is not carrying: an already-queued skipped
+  member stays where it stands, and a skipped card is never newly appended.
 
 The armed-priority partition's MEMBERSHIP is not modelled here — which ids are armed comes from the
 continuation read, and this module stays the owner of how one partition ADVANCES. What changed for
@@ -75,6 +80,17 @@ own durable outcome — a History line it received — rather than from any coun
   it cannot widen the reach, so a pass whose budget dies on the first card consumes nothing from the
   queue. That state is REPORTED (`fairness-advanced=0`), never counted toward the pass bound, and the
   cards standing in the queue still get their own History line.
+*/
+
+/*
+FNXC:HoldReleaseRetainedPosition 2026-12-07-12:39 (RUFU-1296 Step 2):
+What the `fairness-queue` field means changed, and a reader who carries the old meaning reads a false wedge.
+Since the sweep stopped evicting cards it merely skipped, the count is "cards that await a release", not
+"cards a pass could have evaluated": a paused or backed-off member is included, and was not before. The pair
+that keeps the two populations from being confused is on the other side of this class — a retained skipped
+member is aged nothing and announced nothing (the caller's exemption set), so the number can rise while no
+new History line is written. `fairness-advanced` remains the only field that reports movement, and
+`hold-release-sweep-transient-skip-keeps-queue-position.test.ts` pins the retention that made the count wider.
 */
 
 /*
@@ -198,6 +214,18 @@ export class ReleaseQueue {
    * A vanished card must not be able to block the head: an entry the pass can neither evaluate nor drop
    * is a queue that stops advancing while still printing a rotation count.
    */
+  /*
+  FNXC:HoldReleaseRetainedPosition 2026-12-07-12:39 (RUFU-1296 Step 2):
+  This method's parameter used to be fed `sweepCandidateIds` — "ids the pass could evaluate" — and that made
+  the sweep's own SKIP an eviction. A paused card, one inside its `nextRecoveryAt` backoff, or a premise-parked
+  card is not a candidate this pass, so it was removed from the queue mid-wait and, when its condition lifted,
+  re-entered at the TAIL behind every card deferred after it. One pass of pause cost the whole queue depth of
+  waiting, and RUFU-1064's head-slot guarantee was paid for it: the same argument that legitimately removes a
+  card which LEFT the board says nothing about a card that stayed and was not examinable.
+
+  The authority is now "this card no longer awaits a release", which the caller proves from the board read plus
+  `isHeldTask`, and never from the skip predicate. Nothing in this class changed: only the argument it is handed.
+  */
   prune(candidateIds: Iterable<string>): string[] {
     if (this.#entries.size === 0) return [];
     const present = new Set(candidateIds);
@@ -209,8 +237,28 @@ export class ReleaseQueue {
 
   /** The head run a pass should place first, at most `limit` ids, in queue order. A read. */
   window(limit: number): string[] {
+    return this.windowExcluding(limit);
+  }
+
+  /*
+  FNXC:HoldReleaseRetainedPosition 2026-12-07-12:39 (RUFU-1296 Step 2):
+  Retention without this would be a regression with a better badge: a paused member that stays in the queue
+  also stays in the head window, occupies one of `MAX_ROTATED_DEFERRED_IDS` slots, and is `continue`d past by
+  the loop — so the pass spends reach a waiting card could use. Excluding on the WAY OUT (rather than slicing
+  the window and filtering its result) is what keeps both invariants at once: the returned list is at most
+  `limit` cards the pass can evaluate, never a shorter run and never a wider one.
+  */
+  /** `window(limit)` with these ids stepped over: they keep their queue position but claim no slot. */
+  windowExcluding(limit: number, excludeTaskIds?: ReadonlySet<string>): string[] {
     if (!(limit > 0) || this.#entries.size === 0) return [];
-    return [...this.#entries.keys()].slice(0, Math.floor(limit));
+    const cap = Math.floor(limit);
+    const out: string[] = [];
+    for (const id of this.#entries.keys()) {
+      if (out.length >= cap) break;
+      if (excludeTaskIds?.has(id)) continue;
+      out.push(id);
+    }
+    return out;
   }
 
   /**

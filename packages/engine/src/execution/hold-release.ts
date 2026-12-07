@@ -2905,11 +2905,28 @@ export async function runHoldReleaseSweep(
     198 473 ms of a 211 434 ms pass in `unattributed`. It is now its own bucket and the IR window starts
     after it, so `ir-resolve` means only the IR prefetch it actually performs.
     */
-    const sweepCandidateIds = await pass.time(
+    /*
+    FNXC:HoldReleaseRetainedPosition 2026-12-07-12:39 (RUFU-1296 Step 2):
+    The same single walk now names BOTH halves of the predicate. `sweepCandidateIds` stays the list the loop
+    will evaluate — the IR prefetch and the armed read below depend on exactly that list and must not gain a
+    paused card. `sweepSkippedIds` is its complement, and it exists because a pass's SKIP is not a DEPARTURE:
+    these cards still await a release, they are merely not examinable this pass. They are why the fairness
+    queue can no longer be pruned against `sweepCandidateIds` (a paused member was evicted mid-wait and
+    re-entered at the tail, behind every card deferred after it — one pass of pause cost the whole queue
+    depth of waiting), and why they claim no slot in the pass's front window and no never-evaluated History
+    line either.
+    */
+    const { sweepCandidateIds, sweepSkippedIds } = await pass.time(
       "candidate-filter",
-      async () => allTasks
-        .filter((task) => !sweepSkipsCardBeforeIrResolution(task, deps.now()))
-        .map((task) => task.id),
+      async () => {
+        const candidates: string[] = [];
+        const skipped = new Set<string>();
+        for (const task of allTasks) {
+          if (sweepSkipsCardBeforeIrResolution(task, deps.now())) skipped.add(task.id);
+          else candidates.push(task.id);
+        }
+        return { sweepCandidateIds: candidates, sweepSkippedIds: skipped };
+      },
     );
     const irPrefetchStartedMs = deps.now();
     if (!expired() && sweepCandidateIds.length > 0) {
@@ -2967,14 +2984,41 @@ export async function runHoldReleaseSweep(
     hold verbatim inside the closure, which calls no store and awaits nothing - the only change is that the
     time it costs is now charged to a named bucket instead of to `unattributed`.
     */
+    /*
+    FNXC:HoldReleaseRetainedPosition 2026-12-07-12:39 (RUFU-1296 Step 2):
+    The queue's eviction authority is "no longer awaits a release from the board", which is NOT "a card this
+    pass could evaluate". A card the pass skipped (paused, inside its `nextRecoveryAt` backoff, premise-parked)
+    still awaits its release and keeps its position. What genuinely leaves the queue is a card no board read
+    answers for, or one the pass can PROVE sits outside the hold lane — the same `cachedWorkflowIr` /
+    `isHeldTask` authority RUFU-1064's `carriedTail` filter applies before an enqueue, so a card that moved
+    out of the hold lane while queued cannot hold a head slot forever either. An IR this cache cannot answer
+    for keeps the existing behaviour: retain, do not guess.
+    */
+    const queueRetainedMemberIds = (): string[] => {
+      const retained: string[] = [];
+      for (const task of allTasks) {
+        const ir = cachedWorkflowIr(task.id);
+        if (ir !== undefined && !isHeldTask(ir, task)) continue;
+        retained.push(task.id);
+      }
+      return retained;
+    };
     const evaluationOrder = await pass.net("order-build", () => {
       const starvationDeficits = collectStarvationDeficits(allTasks);
-      queue.prune(sweepCandidateIds);
+      queue.prune(queueRetainedMemberIds());
       return orderTasksForReleaseEvaluation(
         sortTasksByQueueOrder(allTasks),
         armedIds,
         armedDeferredTailsByProject.get(projectKey),
-        queue.window(MAX_ROTATED_DEFERRED_IDS),
+        /*
+        FNXC:HoldReleaseRetainedPosition 2026-12-07-12:39 (RUFU-1296 Step 2):
+        Retention is a queue fact, not a claim on the budget. A skipped member stays in the queue but is
+        filtered out of the head window, or it would occupy one of `MAX_ROTATED_DEFERRED_IDS` slots and be
+        `continue`d past inside the loop — a paused card spending reach that a waiting card could use. The
+        window's WIDTH is unchanged: `windowExcluding` returns at most `MAX_ROTATED_DEFERRED_IDS` cards the
+        pass can actually evaluate, never a wider run.
+        */
+        queue.windowExcluding(MAX_ROTATED_DEFERRED_IDS, sweepSkippedIds),
         starvationDeficits,
         // One read per pass: this pass's leader is next pass's trailer.
         takeDeferredLead(projectKey),
@@ -3202,6 +3246,16 @@ export async function runHoldReleaseSweep(
     */
     const heldThisPass = new Set(result.held.map((held) => held.taskId));
     /*
+    FNXC:HoldReleaseRetainedPosition 2026-12-07-12:39 (RUFU-1296 Step 2):
+    The age/announcement exemption widens over the pass's own skip set, and this is the half of retention a
+    naive fix forgets. A retained member the pass deliberately did not look at is not "a card nobody has
+    examined": its condition is already narrated on its own card face — the pause badge, the backoff — so
+    aging it would manufacture "no gate refused it" for a card whose refusal the operator can already read.
+    That is RUFU-1064's `result.held` rule restated for a second population, and it is applied by widening
+    the exempt set the queue already takes rather than by adding a second wait counter.
+    */
+    const queueAgeExemptIds = new Set([...heldThisPass, ...sweepSkippedIds]);
+    /*
     FNXC:HoldReleaseFairnessCoverage 2026-12-07-11:20 (RUFU-1296 Step 5):
     Taken here, before the post-loop phases begin, because this is the loop's own record of its reach and the
     pass must stop being able to describe it after the fact. `evaluatedTaskIds` is already the sole authority
@@ -3265,7 +3319,7 @@ export async function runHoldReleaseSweep(
       surface with the printed line as the only witness.
       */
       result.fairnessAdvancedCount = drained.length;
-      queue.deferRemaining(heldThisPass);
+      queue.deferRemaining(queueAgeExemptIds);
       /*
       FNXC:HoldReleaseFairWindow 2026-11-24-13:20 (RUFU-1064, the queue's own population):
       The tail is a slice of the ORDERED BOARD list, not of the held-candidate list — `allTasks` carries every
@@ -3313,12 +3367,23 @@ export async function runHoldReleaseSweep(
       actually reached: a queue member it skipped BEFORE its IR read (paused, backed off, premise-parked) was
       deliberately not examined, was not in `evaluatedTaskIds`, and had its aged position discarded anyway.
       The narrow removal is the one the pass can justify — `consume` takes the examined ids, `prune` takes the
-      ids that are no longer candidates — and the same predicate feeds both `sweepCandidateIds` and the loop's
+      ids that no longer await a release — and the same predicate feeds both `sweepCandidateIds` and the loop's
       skip, so the two cannot disagree about who a full pass was going to evaluate. An in-budget pass
       therefore still ends with an empty queue, by measurement rather than by declaration. `clear()` stays on
       the module for the test reset that needs an unconditional wipe.
+
+      FNXC:HoldReleaseRetainedPosition 2026-12-07-12:39 (RUFU-1296 Step 2):
+      The `prune` half of that sentence changed meaning here, and the sentence above is amended rather than
+      deleted so the change is readable. It used to take `sweepCandidateIds` — "no longer a candidate", which
+      a pause satisfies and a departure does not — so an in-budget pass evicted every member it had chosen not
+      to look at and then reported the queue as drained. It now takes `queueRetainedMemberIds()`: an in-budget
+      pass still ends with an empty queue whenever every member is a card it examined or that genuinely left,
+      and ends with the paused ones still standing when they are. That residual is the truth, not a leak —
+      `fairness-queue` now names cards that await a release, which is a wider population than "cards a pass
+      could have evaluated", and the History line a retained member can never receive is what keeps the two
+      populations from being confused in the lane.
       */
-      queue.prune(sweepCandidateIds);
+      queue.prune(queueRetainedMemberIds());
       armedDeferredTailsByProject.delete(projectKey);
     }
     /*
@@ -3496,7 +3561,7 @@ export async function runHoldReleaseSweep(
         NEVER_EVALUATED_ANNOUNCE_AFTER_PASSES,
         announceWindow,
         MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS * NEVER_EVALUATED_ATTEMPT_MULTIPLIER,
-        heldThisPass,
+        queueAgeExemptIds,
       );
       const announcedCap = Math.min(MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS, postLoop.remainingWrites());
       /*
