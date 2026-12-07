@@ -1223,6 +1223,38 @@ describe("createDelegateTaskTool", () => {
     );
   });
 
+  /*
+  FNXC:AgentCharter 2026-12-05-17:12 (RUFU-353):
+  RUFU-353 removes an audit-only lane from EVERY pool that picks an owner with nobody deciding. Delegation is
+  not such a pool: `agent_id` is the caller's own words, and the tool routes it as an explicit assignee. This
+  case is the paired half of the fix - a charter flag that also refused delegation would take away the one
+  action an operator has left ("hand it to the audit lane on purpose"), and the four mis-bound cards were
+  rescued by exactly this kind of deliberate re-binding. It mirrors the `explicit-only` case above, whose
+  sentence and shape must stay untouched.
+  */
+  it("allows delegation to an audit-only executor without override", async () => {
+    const auditOnly = createAgent({
+      id: "agent-audit",
+      name: "Audit Executor",
+      role: "executor",
+      runtimeConfig: { auditOnly: true },
+    });
+    vi.mocked(agentStore.getAgent).mockResolvedValue(auditOnly);
+
+    const tool = createDelegateTaskTool(agentStore, taskStore);
+    const result = await tool.execute("session-1", {
+      agent_id: "agent-audit",
+      description: "Audit the intake lane",
+      mission_lineage: APPROVED_LINEAGE,
+    }, undefined as any, undefined as any, undefined as any);
+
+    expect((result.content[0] as { text: string }).text).toContain("FN-001");
+    expect(taskStore.createTask).toHaveBeenCalledWith(
+      expect.objectContaining({ assignedAgentId: "agent-audit" }),
+      expect.anything(),
+    );
+  });
+
   it("passes dependencies through to task creation", async () => {
     const agent = createAgent({ id: "agent-001", name: "Bob" });
     vi.mocked(agentStore.getAgent).mockResolvedValue(agent);

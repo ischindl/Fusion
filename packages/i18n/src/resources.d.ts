@@ -378,6 +378,8 @@ export default interface Resources {
       "assignmentPolicyExplicitOnly": "Explicit only — never auto-assigned; accepts direct assignment/delegation",
       "assignmentPolicyHint": "Controls whether task routing may bind work to this agent. Use \"None\" for liaison/observer agents that must never execute product tasks — no override can bypass it.",
       "assignmentPolicyNone": "None — can never receive implementation tasks",
+      "auditOnly": "Advise/audit only — never auto-assign implementation work",
+      "auditOnlyHint": "For investigation/audit lanes whose charter forbids writing code. Removes this agent from every automatic owner choice (intake pool, workflow role pool, backlog auto-claim). Explicit assignment and delegation still work. Orthogonal to Assignment Policy.",
       "auto": "Auto",
       "autoClaimHint": "Agent will automatically claim tasks that match its skills.",
       "autoClaimRelevantTasks": "Auto-claim relevant tasks",

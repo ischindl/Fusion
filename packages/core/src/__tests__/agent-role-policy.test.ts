@@ -17,7 +17,10 @@ import {
   evaluateWakeCapabilityBind,
   hasWorkflowRoleCapability,
   isReviewOwnedTask,
+  isAgentAuditOnly,
 } from "../agents/agent-role-policy.js";
+import { isAgentAuditOnly as isAgentAuditOnlyBarrel, isAgentAutoAssignable as isAgentAutoAssignableBarrel } from "../index.js";
+import { isAgentAuditOnly as isAgentAuditOnlyGate, isAgentAutoAssignable as isAgentAutoAssignableGate } from "../index.gate.js";
 
 describe("agent-role-policy", () => {
   it("treats triage/todo/in-progress/in-review as implementation tasks", () => {
@@ -277,5 +280,98 @@ describe("wake-purpose capability binding (review vs implementation)", () => {
 
   it("review purpose never leaks into a non-review-owned card", () => {
     expect(evaluateWakeCapabilityBind(reviewerOnly as never, { id: "X", column: "in-progress" }, { purpose: "review", reviewColumn: "in-review" }).allowed).toBe(false);
+  });
+});
+
+/*
+FNXC:AgentCharter 2026-12-05-16:58 (RUFU-353):
+The audit-only charter matrix. Four implementation cards were bound to an audit-only `executor` lane in six
+days because its charter existed only as prose, so this block pins the machine-readable read: strict boolean
+truth, the automatic refusal, and the deliberate ABSENCE of any explicit-routing refusal.
+
+The last case matters as much as the first: an audit-only agent that ALSO carries assignmentPolicy
+"explicit-only" or "none" must keep its existing sentence byte-for-byte. Those strings are quoted by
+lane-capability-decline.test.ts and by operators' card history, so a charter branch placed BEFORE the policy
+branch would silently re-word a refusal something else already asserts.
+*/
+describe("audit-only charter (RUFU-353)", () => {
+  /** The shape the defect actually produced: an `executor` whose charter is audit-only. */
+  const auditOnlyExecutor = { id: "lane-audit", role: "executor" as const, runtimeConfig: { auditOnly: true } };
+  const ordinaryExecutor = { id: "lane-auto", role: "executor" as const, runtimeConfig: {} };
+  const implementationTask = { id: "RUFU-999", column: "todo" as const };
+
+  it("reads the charter strictly: only boolean true enables it", () => {
+    expect(isAgentAuditOnly({ id: "x", runtimeConfig: { auditOnly: true } })).toBe(true);
+    // Every non-`true` shape must read false, or a malformed row retires a working implementer.
+    expect(isAgentAuditOnly({ id: "x" })).toBe(false);
+    expect(isAgentAuditOnly({ id: "x", runtimeConfig: {} })).toBe(false);
+    expect(isAgentAuditOnly({ id: "x", runtimeConfig: { auditOnly: false } })).toBe(false);
+    expect(isAgentAuditOnly({ id: "x", runtimeConfig: { auditOnly: "true" } })).toBe(false);
+    expect(isAgentAuditOnly({ id: "x", runtimeConfig: { auditOnly: 1 } })).toBe(false);
+    expect(isAgentAuditOnly({ id: "x", runtimeConfig: { auditOnly: null } })).toBe(false);
+    expect(isAgentAuditOnly({ id: "x", runtimeConfig: { auditOnly: {} } })).toBe(false);
+  });
+
+  it("refuses automatic assignability while leaving the assignment policy untouched", () => {
+    expect(isAgentAutoAssignable(auditOnlyExecutor)).toBe(false);
+    expect(isAgentAutoAssignable(ordinaryExecutor)).toBe(true);
+    // The charter is ORTHOGONAL: it must not masquerade as a policy value.
+    expect(getAgentAssignmentPolicy(auditOnlyExecutor)).toBe("auto");
+  });
+
+  it("refuses the automatic backlog boundary", () => {
+    expect(canAgentTakeImplementationTaskForBacklogPickup(auditOnlyExecutor, { column: "todo" })).toBe(false);
+    expect(canAgentTakeImplementationTask(auditOnlyExecutor, { column: "todo" }, { allowEngineer: true })).toBe(false);
+    // Non-implementation lanes are outside the charter's subject, exactly as for policy "explicit-only".
+    expect(canAgentTakeImplementationTaskForBacklogPickup(auditOnlyExecutor, { column: "done" })).toBe(true);
+  });
+
+  it("never refuses an explicit human route", () => {
+    expect(canAgentTakeImplementationTaskForExplicitRouting(auditOnlyExecutor, { column: "todo" })).toBe(true);
+    expect(canAgentReceiveImplementationTasks(auditOnlyExecutor)).toBe(true);
+    expect(
+      evaluateImplementationTaskBind(auditOnlyExecutor as never, implementationTask, { explicitRouting: true }).allowed,
+    ).toBe(true);
+    // And the AUTO bind bar does refuse, so one evaluator answers both questions correctly.
+    expect(evaluateImplementationTaskBind(auditOnlyExecutor as never, implementationTask, { explicitRouting: false }).allowed).toBe(false);
+  });
+
+  it("names the charter in the refusal and says explicit routing still works", () => {
+    const reason = formatRoleMismatchReason(auditOnlyExecutor as never, implementationTask);
+    expect(reason).toContain("auditOnly");
+    expect(reason).toContain("explicit routing only");
+    expect(reason).toContain("RUFU-999");
+    // The remedy for a charter refusal is never "grant it a role" - that belongs to a role mismatch.
+    expect(reason).not.toContain("requires an");
+  });
+
+  it("keeps every pre-existing policy sentence byte-identical when the charter is also set", () => {
+    const explicitOnly = { id: "lane-x", role: "executor" as const, runtimeConfig: { assignmentPolicy: "explicit-only", auditOnly: true } };
+    const noPolicy = { id: "lane-n", role: "executor" as const, runtimeConfig: { assignmentPolicy: "none", auditOnly: true } };
+    // Policy is the lower floor, so its wording wins and stays exactly as it was without the charter key.
+    expect(formatRoleMismatchReason(explicitOnly as never, implementationTask)).toBe(
+      formatRoleMismatchReason({ ...explicitOnly, runtimeConfig: { assignmentPolicy: "explicit-only" } } as never, implementationTask),
+    );
+    expect(formatRoleMismatchReason(noPolicy as never, implementationTask)).toBe(
+      formatRoleMismatchReason({ ...noPolicy, runtimeConfig: { assignmentPolicy: "none" } } as never, implementationTask),
+    );
+    // charter + "explicit-only": still explicit-routable, never automatic.
+    expect(isAgentAutoAssignable(explicitOnly)).toBe(false);
+    expect(canAgentTakeImplementationTaskForExplicitRouting(explicitOnly, { column: "todo" })).toBe(true);
+    // charter + "none": the policy floor refuses explicit routing too, unchanged.
+    expect(canAgentReceiveImplementationTasks(noPolicy)).toBe(false);
+  });
+
+  it("is exposed from BOTH core barrels so the engine-core gate lane cannot resolve undefined", () => {
+    expect(typeof isAgentAuditOnlyBarrel).toBe("function");
+    expect(typeof isAgentAuditOnlyGate).toBe("function");
+    // Re-export of the same module instance: one source of truth, so the barrels cannot drift in behavior.
+    expect(isAgentAuditOnlyBarrel).toBe(isAgentAuditOnly);
+    expect(isAgentAuditOnlyGate).toBe(isAgentAuditOnly);
+    expect(isAgentAutoAssignableBarrel).toBe(isAgentAutoAssignable);
+    expect(isAgentAutoAssignableGate).toBe(isAgentAutoAssignable);
+    // And the gate copy enforces the charter, proving the barrel carries the patched function.
+    expect(isAgentAuditOnlyGate(auditOnlyExecutor)).toBe(true);
+    expect(isAgentAutoAssignableGate(auditOnlyExecutor)).toBe(false);
   });
 });

@@ -10997,6 +10997,8 @@
     "resumeAllAgents": "Resume All Agents",
     "pauseAllAgents": "Pause All Agents",
     "assignmentPolicyHint": "Controls whether task routing may bind work to this agent. Use \"None\" for liaison/observer agents that must never execute product tasks — no override can bypass it.",
+    "auditOnly": "Advise/audit only — never auto-assign implementation work",
+    "auditOnlyHint": "For investigation/audit lanes whose charter forbids writing code. Removes this agent from every automatic owner choice (intake pool, workflow role pool, backlog auto-claim). Explicit assignment and delegation still work. Orthogonal to Assignment Policy.",
     "noEmployeesDesc": "This agent has no direct reports.",
     "clearSkills": "Clear skills",
     "skillsErrors_one": "{{count}} skill{{plural}} error{{pluralError}}",

@@ -211,6 +211,38 @@ pgTest("task→agent routing policy (issue #2015)", () => {
     });
 
     /*
+    FNXC:AgentCharter 2026-12-05-17:12 (RUFU-353):
+    The low-level binding primitive splits on ONE fact: does the card already name this agent. An audit-only
+    lane claiming unassigned backlog work is automatic routing, so the charter refuses it; the same lane
+    claiming a card a human already gave it is explicit routing, and refusing THAT would strand work a person
+    deliberately handed over. The pair is asserted together so a future "simplify" that drops the
+    `explicitRouting` argument from either half is caught by the half it breaks.
+    */
+    it("refuses an automatic claim by an audit-only executor but allows its explicit claim and assignment", async () => {
+      const auditOnly = await agentStore.createAgent({
+        name: "Audit Only",
+        role: "executor",
+        runtimeConfig: { auditOnly: true },
+      });
+      const unassigned = await h.store().createTask({ description: "backlog work" });
+
+      // Automatic claim over unassigned backlog work: the charter refuses, and says why.
+      const autoClaim = await agentStore.claimTaskForAgent(auditOnly.id, unassigned.id);
+      expect(autoClaim.ok).toBe(false);
+      expect(autoClaim.ok ? "" : autoClaim.reason).toContain("auditOnly");
+
+      // Explicit claim of a card a human already named it on: allowed, unchanged.
+      const assigned = await h.store().createTask({ description: "assigned work" });
+      await h.store().updateTask(assigned.id, { assignedAgentId: auditOnly.id });
+      const explicitClaim = await agentStore.claimTaskForAgent(auditOnly.id, assigned.id);
+      expect(explicitClaim.ok).toBe(true);
+
+      // assignTask IS explicit routing, so a deliberate bind still lands on a charter lane.
+      await expect(agentStore.assignTask(auditOnly.id, unassigned.id))
+        .resolves.toMatchObject({ taskId: unassigned.id });
+    });
+
+    /*
     FNXC:AgentRouting 2026-09-23-21:35 (RUFU-264):
     A Move-Task hard cancel (`userPaused: true`, legacy `paused` unset) is a
     durable operator stop — `FNXC:TaskDispatch 2026-07-19-14:40` (scheduler.ts).

@@ -181,4 +181,42 @@ describe("resolveTaskIntakeOwner", () => {
     expect(getInternalIntakeOwnershipExemptionReason({ reason: "fixture", ownershipExemption: true })).toBeUndefined();
     expect(getInternalIntakeOwnershipExemptionReason("fixture")).toBeUndefined();
   });
+
+  /*
+  FNXC:AgentCharter 2026-12-05-18:40 (RUFU-353): this is the pool that named Audit Executor the durable
+  owner of four implementation cards in six days (RUFU-277/350/351/352), because the lane's audit-only
+  charter lived only in its instructions prose and `isAgentAutoAssignable` read `assignmentPolicy` alone.
+  A heartbeat-shaped create carries no explicit assignee, so everything below the explicit branch decides
+  the owner automatically — that is the half the charter gates. The explicit branch is the operator's door
+  and stays open. Against unpatched behaviour the first assertion here reads `{ status: "selected", agentId:
+  "audit-executor", source: "executor-pool" }`; see `audit-only-charter-invariant.test.ts` for the
+  red-against-unpatched evidence.
+  */
+  it("never pool-selects an audit-only charter lane, but still honours it as an explicit assignee", () => {
+    const audit = agent("audit-executor", { runtimeConfig: { auditOnly: true } });
+    const auto = agent("ordinary-executor");
+
+    // Automatic pool: the charter lane is excluded, so an ordinary executor wins when one exists.
+    expect(resolveTaskIntakeOwner({ workflow: "no-workflow-context", agents: [audit, auto] }))
+      .toEqual({ status: "selected", agentId: "ordinary-executor", source: "executor-pool" });
+
+    // A pool of nothing but charter lanes is the pre-existing zero-eligible case: null owner, no new
+    // reason code, so `task-creation.ts` writes the already-audited task:intake-owner-unresolved row.
+    expect(resolveTaskIntakeOwner({ workflow: "no-workflow-context", agents: [audit] }))
+      .toEqual({ status: "unowned", reason: "no-eligible-executor" });
+
+    // Explicit human routing is untouched: naming the charter lane still makes it the owner.
+    expect(resolveTaskIntakeOwner({ workflow: "no-workflow-context", explicitAssigneeId: "audit-executor", agents: [audit] }))
+      .toEqual({ status: "selected", agentId: "audit-executor", source: "explicit" });
+
+    // The execute-column binding shares the automatic bar, so a workflow whose execute column is bound to
+    // a charter lane refuses rather than handing the new card to an audit lane. This is the resolver's
+    // pre-existing `named-execute-binding-unavailable` contract, now reached by a charter lane too.
+    const charterBoundIr: WorkflowIr = {
+      ...workflow,
+      columns: workflow.columns.map((column) => (column.id === "work" ? { ...column, agent: { agentId: "audit-executor", mode: "override" as const } } : column)),
+    };
+    expect(resolveTaskIntakeOwner({ workflow: charterBoundIr, agents: [audit] }))
+      .toEqual({ status: "rejected", reason: "named-execute-binding-unavailable" });
+  });
 });

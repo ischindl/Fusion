@@ -71,9 +71,55 @@ export function getAgentAssignmentPolicy(agent: RoleTaggedAgent): AgentAssignmen
   return raw === "explicit-only" || raw === "none" ? raw : "auto";
 }
 
-/** Eligible for automatic routing (scheduler auto-assign, no-task backlog auto-claim). */
+/**
+ * Eligible for automatic routing (scheduler auto-assign, no-task backlog auto-claim).
+ *
+ * FNXC:AgentCharter 2026-12-05-16:58 (RUFU-353): the audit-only charter refuses automatic ownership here,
+ * at the ONE predicate every automatic bar already funnels through, rather than at each call site. That is
+ * what closes the whole class at once: creation-time intake pool selection
+ * (`tasks/task-intake-owner-resolver.ts` `automaticallyEligible`), the automatic-backlog boundary below
+ * (reached from the heartbeat auto-claim filter), and the wake-revalidation rehome-candidate bar
+ * (`explicitRouting: false`). A consumer that wants the AUTO bar gets the charter for free; a consumer that
+ * passes `explicitRouting: true` never reaches this function, which is exactly the guarantee the operator
+ * asked for: a person may still deliberately hand such an agent a task.
+ */
 export function isAgentAutoAssignable(agent: RoleTaggedAgent): boolean {
-  return getAgentAssignmentPolicy(agent) === "auto";
+  return getAgentAssignmentPolicy(agent) === "auto" && !isAgentAuditOnly(agent);
+}
+
+/*
+FNXC:AgentCharter 2026-12-05-16:58 (RUFU-353) — THE OPERATOR REQUIREMENT THIS ENCODES:
+"A durable agent whose configuration declares audit-only/read-only scope is never auto-bound to
+implementation-class cards." Explicit human routing must keep working, and hardcoding an agent id is
+forbidden, so the requirement needs a machine-readable field.
+
+WHY PROSE WAS NOT ENOUGH. An agent's charter lived only in its `instructionsText`/`soul` text. Nothing in
+the routing path reads prose, so Audit Executor (`agent-3ac88b82`, roles `[executor]`, no
+`assignmentPolicy`) resolved to the default `"auto"` policy and was a fully ordinary candidate for the
+executor pool that owns every card created without an explicit assignee. Four implementation cards were
+bound to it in six days (RUFU-277, RUFU-350, RUFU-351, RUFU-352), each rescued by hand; the wake-burn cost
+of an audit-lane binding was separately proven on RUFU-281. Every one of them arrived already owned because
+`task-store/task-creation.ts` writes `assignedAgentId` at creation from pool selection, and the creating
+agent is not an input to that selection at all.
+
+WHY A NEW FIELD RATHER THAN A FOURTH `assignmentPolicy` VALUE. That enum is already persisted on live
+agents and consulted across many files, so redefining it is a live-migration risk; and `"none"` refuses
+EXPLICIT routing on purpose (issue #2015), which this charter must not do. The two axes answer different
+questions: `assignmentPolicy` asks "which paths may bind this agent at all", the charter asks "may this
+lane be picked as the implementation owner when nobody decided". So `auditOnly` is orthogonal: charter +
+`"explicit-only"` and charter + `"auto"` are both meaningful, and charter + `"none"` still refuses on the
+policy floor with byte-identical wording.
+
+CONTRACT: read `runtimeConfig.auditOnly` strictly. `Agent.runtimeConfig` is a loose
+`Record<string, unknown>`, so only the boolean `true` enables the charter; `"true"`, `1`, and every other
+value must not, because a truthy-string read would let a hand-edited or malformed row silently retire a
+working implementer from auto-routing. Absent means false, which is what keeps every existing agent
+byte-identical in behaviour. This is the single source of truth: no automatic selector may implement its
+own copy of the check, and no agent id may appear in the fix.
+*/
+/** True only for `runtimeConfig.auditOnly === true` — advise/audit lanes that must never be the automatic implementation owner. */
+export function isAgentAuditOnly(agent: RoleTaggedAgent): boolean {
+  return (agent.runtimeConfig ?? {})["auditOnly"] === true;
 }
 
 /**
@@ -409,6 +455,17 @@ export function formatRoleMismatchReason(
   const policy = getAgentAssignmentPolicy(agent);
   if (policy !== "auto") {
     return `Agent ${agent.id} has assignmentPolicy "${policy}"; implementation task ${task.id} cannot be routed to it${policy === "none" ? " by any path (no override supported)" : " automatically — explicit routing only"}.`;
+  }
+  /*
+  FNXC:AgentCharter 2026-12-05-16:58 (RUFU-353):
+  This branch sits AFTER the non-auto-policy branch on purpose, so every sentence an `explicit-only` or
+  `none` agent earns stays byte-identical, and `tasks/lane-capability-decline.ts` inherits the charter
+  wording for free (it composes its decline from this formatter). The sentence must name the charter AND
+  the fact that explicit routing remains available, because the operator's remedy for a charter refusal is
+  "assign it deliberately" or "unset the checkbox" — never "grant it another role".
+  */
+  if (isAgentAuditOnly(agent)) {
+    return `Agent ${agent.id} has runtimeConfig.auditOnly (advise/audit only); implementation task ${task.id} cannot be auto-assigned to it — explicit routing only.`;
   }
   const roles = agentRoles(agent);
   return `Agent ${agent.id} has roles "${roles.join(", ") || "none"}"; implementation task ${task.id} requires an "executor"-role agent by default, with durable "engineer" supported only for explicit routing. Pass override=true to bypass.`;

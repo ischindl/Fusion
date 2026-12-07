@@ -3856,6 +3856,20 @@ function deriveAssignmentPolicy(runtimeConfig: AgentDetail["runtimeConfig"] | un
   return raw === "explicit-only" || raw === "none" ? raw : "auto";
 }
 
+/*
+FNXC:AgentCharter 2026-12-05-17:12 (RUFU-353):
+The operator's control for the audit-only charter: an advise/audit lane must never become the automatic
+owner of an implementation card, but a person must still be able to hand it one. `assignmentPolicy` cannot
+carry that meaning — "none" refuses explicit routing on purpose (#2015) and the enum is already persisted on
+live agents — so the charter is its own `runtimeConfig.auditOnly` boolean and this row is how an operator
+sets it. Strict read (`=== true`) matches the policy predicate: a malformed value must not silently retire a
+working implementer from auto-routing, and an agent nobody touched stays byte-identical because the key is
+deleted on save while OFF.
+*/
+function deriveAuditOnly(runtimeConfig: AgentDetail["runtimeConfig"] | undefined): boolean {
+  return runtimeConfig?.auditOnly === true;
+}
+
 function deriveRunMissedHeartbeatOnStartup(runtimeConfig: AgentDetail["runtimeConfig"] | undefined): boolean {
   return runtimeConfig?.runMissedHeartbeatOnStartup === true;
 }
@@ -4248,6 +4262,9 @@ function ConfigTab({
   const [assignmentPolicy, setAssignmentPolicy] = useState<"auto" | "explicit-only" | "none">(
     () => deriveAssignmentPolicy(agent.runtimeConfig),
   );
+  const [auditOnly, setAuditOnly] = useState<boolean>(
+    () => deriveAuditOnly(agent.runtimeConfig),
+  );
   const [runMissedHeartbeatOnStartup, setRunMissedHeartbeatOnStartup] = useState<boolean>(
     () => deriveRunMissedHeartbeatOnStartup(agent.runtimeConfig),
   );
@@ -4565,6 +4582,7 @@ function ConfigTab({
     if (autoClaimRelevantTasksEnabled !== deriveAutoClaimRelevantTasksEnabled(agent.runtimeConfig)) return true;
     if (engineerBacklogAutoClaimEnabled !== deriveEngineerBacklogAutoClaim(agent.runtimeConfig)) return true;
     if (assignmentPolicy !== deriveAssignmentPolicy(agent.runtimeConfig)) return true;
+    if (auditOnly !== deriveAuditOnly(agent.runtimeConfig)) return true;
     if (runMissedHeartbeatOnStartup !== deriveRunMissedHeartbeatOnStartup(agent.runtimeConfig)) return true;
     if (allowParallelExecution !== deriveAllowParallelExecution(agent.runtimeConfig)) return true;
     if (skipHeartbeatWhenIdle !== deriveSkipHeartbeatWhenIdle(agent.runtimeConfig)) return true;
@@ -4814,6 +4832,17 @@ function ConfigTab({
     } else {
       newRuntimeConfig.assignmentPolicy = assignmentPolicy;
     }
+    /*
+    FNXC:AgentCharter 2026-12-05-17:12 (RUFU-353): delete-when-OFF, like `assignmentPolicy` above, so an agent
+    that never touched this control keeps a byte-identical `runtimeConfig`. Writing `false` instead would put
+    the key on every agent the settings modal ever saves and make "charter absent" and "charter refused" two
+    states the routing policy cannot tell apart.
+    */
+    if (auditOnly) {
+      newRuntimeConfig.auditOnly = true;
+    } else {
+      delete newRuntimeConfig.auditOnly;
+    }
     newRuntimeConfig.runMissedHeartbeatOnStartup = runMissedHeartbeatOnStartup;
     newRuntimeConfig.allowParallelExecution = allowParallelExecution;
     newRuntimeConfig.skipHeartbeatWhenIdle = skipHeartbeatWhenIdle;
@@ -4930,7 +4959,7 @@ function ConfigTab({
       runtimeConfig: newRuntimeConfig,
       bundleConfig: newBundleConfig,
     };
-  }, [additionalRoleValues, agent.metadata, agent.runtimeConfig, allowParallelExecution, assignmentPolicy, autoClaimRelevantTasksEnabled, budgetValues, bundleEntryFile, bundleExternalPath, bundleFiles, bundleMode, engineerBacklogAutoClaimEnabled, formValues, heartbeatEnabled, heartbeatPromptTemplate, heartbeatScopeDiscipline, heartbeatValues, iconValue, modelValue, nameValue, reportsToValue, roleValue, runMissedHeartbeatOnStartup, runtimeMode, selectedRuntimeId, selectedSkills, skipHeartbeatWhenIdle, titleValue, validationErrors]);
+  }, [additionalRoleValues, agent.metadata, agent.runtimeConfig, allowParallelExecution, assignmentPolicy, auditOnly, autoClaimRelevantTasksEnabled, budgetValues, bundleEntryFile, bundleExternalPath, bundleFiles, bundleMode, engineerBacklogAutoClaimEnabled, formValues, heartbeatEnabled, heartbeatPromptTemplate, heartbeatScopeDiscipline, heartbeatValues, iconValue, modelValue, nameValue, reportsToValue, roleValue, runMissedHeartbeatOnStartup, runtimeMode, selectedRuntimeId, selectedSkills, skipHeartbeatWhenIdle, titleValue, validationErrors]);
 
   const persistSettings = useCallback(async (showValidationToast: boolean, source: "auto" | "manual") => {
     const payload = buildSavePayload();
@@ -5490,6 +5519,23 @@ function ConfigTab({
               <option value="none">{t("agents.assignmentPolicyNone", "None — can never receive implementation tasks")}</option>
             </select>
             <span className="config-hint">{t("agents.assignmentPolicyHint", "Controls whether task routing may bind work to this agent. Use \"None\" for liaison/observer agents that must never execute product tasks — no override can bypass it.")}</span>
+          </div>
+
+          {/* FNXC:AgentCharter 2026-12-05-17:12 (RUFU-353): audit-only charter — never the automatic implementation owner. */}
+          <div className="config-field">
+            <label className="checkbox-label" htmlFor="hb-auditOnly">
+              <input
+                id="hb-auditOnly"
+                type="checkbox"
+                checked={auditOnly}
+                onChange={(e) => {
+                  setAuditOnly(e.target.checked);
+                  void scheduleAutoSave();
+                }}
+              />
+              {t("agents.auditOnly", "Advise/audit only — never auto-assign implementation work")}
+            </label>
+            <span className="config-hint">{t("agents.auditOnlyHint", "For investigation/audit lanes whose charter forbids writing code. Removes this agent from every automatic owner choice (intake pool, workflow role pool, backlog auto-claim). Explicit assignment and delegation still work. Orthogonal to Assignment Policy.")}</span>
           </div>
 
           <div className="config-field">

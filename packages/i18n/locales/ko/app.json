@@ -8358,6 +8358,8 @@
     "pauseCountHint_one": "활성/실행 중인 에이전트 {{count}}개 일시정지",
     "connecting": "연결 중...",
     "assignmentPolicyHint": "Controls whether task routing may bind work to this agent. Use \"None\" for liaison/observer agents that must never execute product tasks — no override can bypass it.",
+    "auditOnly": "Advise/audit only — never auto-assign implementation work",
+    "auditOnlyHint": "For investigation/audit lanes whose charter forbids writing code. Removes this agent from every automatic owner choice (intake pool, workflow role pool, backlog auto-claim). Explicit assignment and delegation still work. Orthogonal to Assignment Policy.",
     "daily": "매일",
     "fileSaved": "파일이 저장되었습니다",
     "tabCustom": "사용자 지정 에이전트",

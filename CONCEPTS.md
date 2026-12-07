@@ -315,6 +315,9 @@ No-task heartbeat behavior that may claim an unowned ready `todo` matching role/
 ### assignmentPolicy
 Per-agent routing eligibility: `auto` (default pool + auto-claim), `explicit-only` (direct assign/delegate only), `none` (never bind implementation work — liaison/observer guarantee). Enforced on claim, checkout, assign, inbox selection, and delegation.
 
+### Audit-only charter
+Per-agent `runtimeConfig.auditOnly` marking an advise/investigation lane that may never become the *automatic* owner of implementation work (RUFU-353). Where `assignmentPolicy` asks “which paths may bind this agent at all”, the charter asks “may this lane be picked as the implementation owner when nobody decided”, so the two are orthogonal and the charter never refuses an explicit human route. Read strictly (`=== true`); absent means false. Applies to intake executor-pool selection, the workflow role pool, backlog auto-claim, and rehome-candidate selection; a charter lane with no alternative lane waits (`workflow-role-pool-exhausted`, `task:intake-owner-unresolved`) rather than executing. The vocabulary deliberately names what prose in an agent's instructions could not: routing code reads the field, never the prose.
+
 ### Lane
 A horizontal row on the multi-lane board, one per workflow in use by visible cards. Each lane renders its own workflow's columns. Tasks with no workflow selection appear in the Default workflow's lane; every card appears in exactly one lane. Zero-card lanes are hidden; lanes are collapsible with persisted state.
 

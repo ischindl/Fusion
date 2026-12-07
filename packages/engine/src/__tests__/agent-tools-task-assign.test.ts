@@ -53,6 +53,29 @@ describe("createTaskAssignTool", () => {
     expect((result.content[0] as { text: string }).text).toContain("Task FN-missing not found");
   });
 
+  /*
+  FNXC:AgentCharter 2026-12-05-17:12 (RUFU-353):
+  The mirror of the fix on the surface a HUMAN drives. `fn_task_assign` is the tool a CEO heartbeat used to
+  rescue each of the four mis-bound cards (RUFU-350/351/352), and it binds through
+  `evaluateImplementationTaskBind(..., explicitRouting: true)`, so a charter lane must still be assignable.
+  If this ever starts refusing, the operator's rescue route is gone and the only remaining lever is editing
+  the agent's own configuration - the wrong door to reach for in the middle of a starved card.
+  */
+  it("assigns an explicitly named audit-only agent (RUFU-353 explicit routing stays open)", async () => {
+    vi.mocked(agentStore.getAgent).mockResolvedValue(agent({
+      id: "agent-audit",
+      name: "Audit Executor",
+      runtimeConfig: { auditOnly: true },
+    }));
+
+    const result = await createTaskAssignTool(agentStore, taskStore).execute("run", {
+      task_id: "FN-001", agent_id: "agent-audit",
+    }, undefined as never, undefined as never, undefined as never);
+
+    expect(taskStore.updateTask).toHaveBeenCalledWith("FN-001", { assignedAgentId: "agent-audit" });
+    expect((result.content[0] as { text: string }).text).toBe("Assigned FN-001 to Audit Executor (agent-audit).");
+  });
+
   it("rejects ephemeral and assignmentPolicy none agents", async () => {
     const tool = createTaskAssignTool(agentStore, taskStore);
     vi.mocked(agentStore.getAgent).mockResolvedValue(agent({ id: "executor-FN-1", metadata: { agentKind: "task-worker" } }));

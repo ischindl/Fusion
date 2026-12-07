@@ -288,4 +288,68 @@ describe("routeWorkflowPrincipal", () => {
       principalAgentId: "bound", role: "executor", authority: "column-binding", agents: [bound],
     })).toEqual({ status: "held", role: "executor", reason: "named-principal-unavailable", staleFence: true });
   });
+
+  /*
+  FNXC:AgentCharter 2026-12-05-18:40 (RUFU-353): the SECOND automatic pool.
+  Step 2 closed the intake pool through `isAgentAutoAssignable`, but this router built its role-pool
+  candidates from `hasWorkflowRoleCapability`, which is deliberately STRUCTURAL capability and never
+  consulted the auto-assignment bar — so an audit-only `executor` stayed a legal `step-execute` principal
+  here even after the intake fix. The charter gate therefore sits at the POOL FILTER, not inside
+  `hasWorkflowRoleCapability`: the three branches above the pool (`review-node-override`, task assignee,
+  column binding) each name a principal a human or an authoring decision picked, and gating the shared
+  capability predicate would shut those explicit doors too, which the task forbids.
+
+  The exhaustion case matters as much as the exclusion: a charter lane that is the only candidate must
+  fall into the pre-existing `role-pool-exhausted` hold — a wait for an operator — never an implementation
+  session in a lane whose charter excludes writing code.
+
+  Against unpatched behaviour the first two assertions below are red: the pool returns the audit lane with
+  `authority: "role-pool"`, and the exhaustion hold never forms.
+  */
+  it("excludes an audit-only charter lane from the executor role pool while named authority still routes it", () => {
+    const audit = agent("audit-executor", ["executor"], "2026-01-01T00:00:00.000Z");
+    audit.runtimeConfig = { auditOnly: true };
+    const auto = agent("ordinary-executor", ["executor"], "2026-06-01T00:00:00.000Z");
+    const executeNode = { id: "e", kind: "prompt", config: { seam: "execute" } } as any;
+
+    // Automatic pool with nothing else available: hold, do not execute in the audit lane.
+    expect(routeWorkflowPrincipal({ task: {}, ir, node: executeNode, agents: [audit] }))
+      .toEqual({ status: "held", role: "executor", reason: "role-pool-exhausted" });
+
+    // Automatic pool with an ordinary executor present: the ordinary one is chosen. Note the charter lane
+    // is OLDER, so pre-fix it also won the tie-break — the exclusion must beat the sort.
+    expect(routeWorkflowPrincipal({ task: {}, ir, node: executeNode, agents: [audit, auto] }))
+      .toMatchObject({ status: "routed", route: { agent: auto, authority: "role-pool" } });
+
+    // CONTROL: ordinary executor-only routing is byte-identical when no charter lane exists.
+    expect(routeWorkflowPrincipal({ task: {}, ir, node: executeNode, agents: [auto] }))
+      .toMatchObject({ status: "routed", route: { agent: auto, authority: "role-pool" } });
+
+    // Named authority is explicit routing and stays permissive for a charter lane.
+    expect(routeWorkflowPrincipal({ task: { assignedAgentId: audit.id }, ir, node: executeNode, agents: [audit, auto] }))
+      .toMatchObject({ status: "routed", route: { agent: audit, authority: "task-assignee" } });
+
+    const boundNode = { ...executeNode, column: "todo" } as any;
+    const boundIr = {
+      ...ir,
+      columns: [{ id: "todo", name: "Todo", traits: [], agent: { agentId: audit.id, mode: "override" } }],
+      nodes: [boundNode],
+    } as any;
+    expect(routeWorkflowPrincipal({ task: {}, ir: boundIr, node: boundNode, agents: [audit, auto] }))
+      .toMatchObject({ status: "routed", route: { agent: audit, authority: "column-binding" } });
+
+    // And a card already running there keeps its fence: a charter lane must stay dispatchable on work a
+    // human gave it, or the fix would strand in-flight cards instead of only refusing new auto-binds.
+    expect(validateFencedWorkflowPrincipal({
+      task: {}, ir: boundIr, node: boundNode, principalAgentId: audit.id, role: "executor", authority: "column-binding", agents: [audit],
+    })).toMatchObject({ status: "routed", route: { agent: audit } });
+
+    // The charter is not a structural capability claim: a charter REVIEWER still routes review work,
+    // because the field speaks about implementation ownership only.
+    const auditReviewer = agent("audit-reviewer", ["reviewer"]) as any;
+    auditReviewer.runtimeConfig = { auditOnly: true };
+    const reviewNode = { id: "r", kind: "prompt", config: { workflowRole: "reviewer" } } as any;
+    expect(routeWorkflowPrincipal({ task: {}, ir, node: reviewNode, agents: [auditReviewer] }))
+      .toMatchObject({ status: "routed", route: { agent: auditReviewer, authority: "role-pool" } });
+  });
 });

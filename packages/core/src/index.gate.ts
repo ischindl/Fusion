@@ -1136,6 +1136,12 @@ export {
   evaluateWakeCapabilityBind,
   getAgentAssignmentPolicy,
   isAgentAutoAssignable,
+  // FNXC:AgentCharter 2026-12-05-16:58 (RUFU-353): mirrored in BOTH barrels, not just `index.ts`. The
+  // `engine-core` merge-gate vitest project aliases `@fusion/core` to the gate bundle, and
+  // `agents/workflow-agent-router.ts` calls this predicate on every dispatch, so a gate-barrel omission
+  // resolves to `undefined` in that lane and throws only once a suite reaches the role pool. Same
+  // both-barrels pin rationale as `__tests__/agent-log-read-guard.test.ts:88-101`.
+  isAgentAuditOnly,
   canAgentReceiveImplementationTasks,
   // FNXC:WorkflowAgentRouting 2026-08-10-08:35: the gate barrel must mirror index.ts for anything the routing
   // hot path calls. workflow-agent-router.ts calls all three of these on every dispatch; when the reduced

@@ -111,6 +111,22 @@ export function resolveTaskIntakeOwner(input: ResolveTaskIntakeOwnerInput): Task
     && agent.state !== "error"
     && canAgentReceiveImplementationTasks(agent),
   );
+  /*
+  FNXC:AgentCharter 2026-12-05-17:12 (RUFU-353):
+  This is the pool that named Audit Executor the owner of four implementation cards in six days, because
+  `isAgentAutoAssignable` read only `runtimeConfig.assignmentPolicy` and that lane carries none, so its
+  audit-only charter — prose in its instructions — was invisible here. The charter exclusion is deliberately
+  NOT restated in this predicate: `isAgentAutoAssignable` owns it as the single source of truth, and a second
+  copy here is how two automatic bars drift apart. If you are reading this because the exclusion looks
+  missing, it is one level down, and `__tests__/audit-only-charter-invariant.test.ts` fails if it goes away.
+
+  Consequence worth naming: the execute-binding branch below shares this predicate, so a workflow whose
+  execute node is column-bound to a charter lane now answers `named-execute-binding-unavailable` instead of
+  handing the new card to an audit lane. That is this function's pre-existing contract — the comment on the
+  line above already ruled "a binding or pool choice" automatic routing — and the router's named-authority
+  branches (task assignee, column binding, review-node override) still route that same lane when a human
+  named it.
+  */
   const automaticallyEligible = (agent: Agent | undefined): agent is Agent => Boolean(
     meetsNonRoleEligibility(agent)
     // `explicit-only` is valid only for a caller's deliberate assignee. A binding

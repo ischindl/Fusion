@@ -8358,6 +8358,8 @@
     "pauseCountHint_one": "Pausar {{count}} agente activo/en ejecución",
     "connecting": "Conectando...",
     "assignmentPolicyHint": "Controls whether task routing may bind work to this agent. Use \"None\" for liaison/observer agents that must never execute product tasks — no override can bypass it.",
+    "auditOnly": "Advise/audit only — never auto-assign implementation work",
+    "auditOnlyHint": "For investigation/audit lanes whose charter forbids writing code. Removes this agent from every automatic owner choice (intake pool, workflow role pool, backlog auto-claim). Explicit assignment and delegation still work. Orthogonal to Assignment Policy.",
     "daily": "Diario",
     "fileSaved": "Archivo guardado",
     "tabCustom": "Agente personalizado",

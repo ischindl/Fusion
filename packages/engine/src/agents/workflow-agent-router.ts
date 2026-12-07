@@ -2,6 +2,7 @@ import {
   classifyWorkflowAgentNode,
   findWorkflowNodeInstance,
   hasWorkflowRoleCapability,
+  isAgentAuditOnly,
   isEphemeralAgent,
   isWorkflowPrincipalEligible,
   resolveColumnAgentBinding,
@@ -222,9 +223,25 @@ export function routeWorkflowPrincipal(input: {
   const column = resolveColumnAgentBinding(input.ir, input.node.id);
   const bound = named(column?.agentId, "column-binding");
   if (bound) return bound;
+  /*
+  FNXC:AgentCharter 2026-12-05-16:58 (RUFU-353):
+  The role pool is the LAST authority - it is chosen by nobody. Every branch above it
+  (`review-node-override`, task-assignee, column-binding) names a principal a human or an authoring
+  decision picked, so those stay permissive for an audit-only lane; this pool is automatic owner selection
+  of exactly the kind RUFU-353 forbids for a charter lane.
+
+  The gate sits HERE rather than inside `hasWorkflowRoleCapability` on purpose. That predicate is shared
+  STRUCTURAL capability and is also what the named branches above call; folding the charter into it would
+  turn "this lane could do the work" into "this lane may be picked", and would make a human's named
+  principal read as structurally incapable - the FN-8869 hold-instead-of-route shape all over again.
+
+  An exhausted pool keeps its existing `{ status: "held", reason: "role-pool-exhausted" }` terminal below:
+  a charter lane with no alternative lane is a WAIT for a human, never an implementation session.
+  */
   const pool = input.agents
     .filter((agent) => !input.excludedPoolAgentIds?.has(agent.id)
-      && hasWorkflowRoleCapability(agent, role) && available(agent))
+      && hasWorkflowRoleCapability(agent, role) && available(agent)
+      && !(role === "executor" && isAgentAuditOnly(agent)))
     .sort((left, right) => (activeSessions.get(left.id) ?? 0) - (activeSessions.get(right.id) ?? 0)
       || left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id));
   const agent = pool[0];

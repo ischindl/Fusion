@@ -1511,6 +1511,7 @@ export {
   evaluateWakeCapabilityBind,
   getAgentAssignmentPolicy,
   isAgentAutoAssignable,
+  isAgentAuditOnly,
   canAgentReceiveImplementationTasks,
   isWorkflowPrincipalEligible,
   hasWorkflowRoleCapability,

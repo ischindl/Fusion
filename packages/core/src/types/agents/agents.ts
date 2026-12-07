@@ -772,6 +772,23 @@ export interface AgentHeartbeatConfig {
    * implementation tasks by ANY path, including delegation with override=true. Set "none" on liaison/observer agents.
    */
   assignmentPolicy?: "auto" | "explicit-only" | "none";
+  /**
+   * FNXC:AgentCharter 2026-12-05-16:58 (RUFU-353):
+   * Machine-readable audit-only charter: "advise/audit only, never the automatic implementation owner".
+   * True ONLY for the boolean `true`; absent, `false`, the string "true", and any other value read false.
+   *
+   * This exists because a charter carried as prose in `instructionsText`/`soul` is invisible to routing.
+   * Audit Executor (`agent-3ac88b82`) carries the `executor` role tag and no `assignmentPolicy`, so the
+   * default `"auto"` policy made it a normal candidate for creation-time executor-pool selection and four
+   * implementation cards were bound to it in six days (RUFU-277/350/351/352), where they starved or burned
+   * real AI sessions in a lane forbidden to write code.
+   *
+   * Deliberately ORTHOGONAL to `assignmentPolicy` rather than a fourth enum value: that enum is already
+   * persisted on live agents and read across many files (redefining it is a live-migration risk), and
+   * `"none"` refuses EXPLICIT routing by design, which this charter must not do. An audit-only agent stays
+   * fully routable by a human; only owner selection that happens on its own honours the charter.
+   */
+  auditOnly?: boolean;
   /** Number of auto-claim candidates to inject into no-task heartbeat prompts. Default: 5, range: 0-10. */
   autoClaimCandidatesInPrompt?: number;
   /** Per-agent override for opting engineer-role agents into no-task backlog auto-claim. Default: project setting or false. */

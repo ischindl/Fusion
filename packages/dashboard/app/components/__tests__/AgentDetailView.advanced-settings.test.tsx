@@ -781,6 +781,42 @@ describe("Advanced Settings", () => {
     });
   });
 
+  /*
+  FNXC:AgentCharter 2026-12-05-18:40 (RUFU-353): the operator's control for the audit-only charter.
+  Absent must render unchecked, because every agent that exists today carries no charter key and none of
+  them may silently leave automatic routing. The read is strict `=== true`, mirroring
+  `isAgentAuditOnly`, so a malformed stored value shows an unchecked box rather than half-applying the
+  charter (routing would refuse while the UI claimed otherwise).
+  */
+  it.each([
+    ["undefined", undefined, false],
+    ["false", false, false],
+    ["true", true, true],
+    ["the string 'true'", "true", false],
+  ] as const)("renders the audit-only charter checkbox for %s runtimeConfig", async (_label, auditOnly, expectedChecked) => {
+    mockFetchAgent.mockResolvedValue(createMockAgent({
+      runtimeConfig: {
+        heartbeatIntervalMs: 30000,
+        ...(auditOnly === undefined ? {} : { auditOnly }),
+      },
+    }));
+
+    const user = userEvent.setup();
+    render(
+      <AgentDetailView
+        agentId="agent-001"
+        onClose={vi.fn()}
+        addToast={vi.fn()}
+      />
+    );
+
+    await navigateToSettings(user);
+
+    await waitFor(() => {
+      expect((screen.getByLabelText("Advise/audit only — never auto-assign implementation work") as HTMLInputElement).checked).toBe(expectedChecked);
+    });
+  });
+
   it("shows Save Settings button disabled when no changes", async () => {
     mockFetchAgent.mockResolvedValue(createMockAgent({ metadata: {} }));
 
@@ -1191,6 +1227,76 @@ describe("Advanced Settings", () => {
         }),
         undefined,
       );
+    });
+  });
+
+  /*
+  FNXC:AgentCharter 2026-12-05-18:40 (RUFU-353): persistence contract for the charter checkbox.
+  Turning it OFF must DELETE the key rather than write `false`, following the `assignmentPolicy` precedent
+  two rows above. Writing `false` would stamp the key onto every agent the settings modal ever saves and
+  collapse "charter never configured" into "charter considered and declined" — two states the routing
+  policy is entitled to tell apart, and the reason an untouched agent keeps a byte-identical
+  `runtimeConfig`. Both assertions drive the real autosave path, not the reducer.
+  */
+  it("persists audit-only charter as runtimeConfig.auditOnly true when turned on", async () => {
+    mockFetchAgent.mockResolvedValue(createMockAgent({
+      runtimeConfig: { enabled: true, heartbeatIntervalMs: 30000 },
+    }));
+    mockUpdateAgent.mockResolvedValue(createMockAgent() as any);
+
+    const user = userEvent.setup();
+    render(
+      <AgentDetailView
+        agentId="agent-001"
+        onClose={vi.fn()}
+        addToast={vi.fn()}
+      />
+    );
+
+    await navigateToSettings(user);
+
+    const toggle = await screen.findByLabelText("Advise/audit only — never auto-assign implementation work");
+    expect((toggle as HTMLInputElement).checked).toBe(false);
+    await user.click(toggle);
+    await user.click(screen.getByText("Save Settings"));
+
+    await waitFor(() => {
+      expect(mockUpdateAgent).toHaveBeenCalledWith(
+        "agent-001",
+        expect.objectContaining({
+          runtimeConfig: expect.objectContaining({ auditOnly: true }),
+        }),
+        undefined,
+      );
+    });
+  });
+
+  it("deletes runtimeConfig.auditOnly when the charter is turned back off", async () => {
+    mockFetchAgent.mockResolvedValue(createMockAgent({
+      runtimeConfig: { enabled: true, auditOnly: true, heartbeatIntervalMs: 30000 },
+    }));
+    mockUpdateAgent.mockResolvedValue(createMockAgent() as any);
+
+    const user = userEvent.setup();
+    render(
+      <AgentDetailView
+        agentId="agent-001"
+        onClose={vi.fn()}
+        addToast={vi.fn()}
+      />
+    );
+
+    await navigateToSettings(user);
+
+    const toggle = await screen.findByLabelText("Advise/audit only — never auto-assign implementation work");
+    expect((toggle as HTMLInputElement).checked).toBe(true);
+    await user.click(toggle);
+    await user.click(screen.getByText("Save Settings"));
+
+    await waitFor(() => {
+      expect(mockUpdateAgent).toHaveBeenCalled();
+      const payload = mockUpdateAgent.mock.calls.at(-1)?.[1] as { runtimeConfig: Record<string, unknown> };
+      expect(payload.runtimeConfig).not.toHaveProperty("auditOnly");
     });
   });
 
