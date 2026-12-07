@@ -61,6 +61,8 @@ import { logDiagnosticOnce } from "../util/durable-diagnostic-log.js";
 import { findProvenLandedCommit } from "./workspace-land-predicate.js";
 import { getCommitTaskOwnership, readCommitOwnershipFacts } from "./already-merged-detector.js";
 import type { MergeWriteFence } from "./merge-write-fence.js";
+import { matchGlob } from "./merger-glob.js";
+import { extractFileScope } from "./merger-file-scope.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -140,6 +142,69 @@ export interface CompletionClaimFinding {
 export interface CompletionClaimCitations {
   shas: string[];
   paths: string[];
+}
+
+/*
+FNXC:CompletionClaimEvidence 2026-12-07-22:49 (RUFU-654, operator choice A, measured on board proj_9326d74a133b421a):
+A path cited in a closing summary counts as a DELIVERY CLAIM only when the card declared that path (or its
+parent directory) in its own `## File Scope`. Measured on RUFU-654: its closing summary harvested 8 path
+citations, of which 5 were files the card merely READ while diagnosing, 1 was a docs file, 1 was in its
+declared scope but untouched, and 1 was the only file it delivered (`dcc960826f`). Every rung of the path
+arm correctly answered "this card did not deliver that" — the refusal was unimpeachable about a claim the
+card never made, the same shape RUFU-484's own history records for every card the door refused.
+
+The anchor is deliberately NARROWER than the merger's `matchesScope`: only an exact path, a declared
+parent directory, or a glob match counts. `matchesScope`'s same-directory clause would let a sibling file
+of a declared deliverable ride the declaration, which is a claim the card did not make either.
+
+The cited SHA arm is untouched by this anchor: a SHA citation stays claimed and corroborated under every
+File Scope shape, because a commit object is not a path and the fabricated-SHA class (RUFU-355) is owned
+by rung A, not by the scope section.
+*/
+export function citedPathIsDeclaredInFileScope(citedPath: string, declaredScope: readonly string[]): boolean {
+  for (const rawPattern of declaredScope) {
+    const pattern = rawPattern.trim();
+    if (!pattern) continue;
+    if (matchGlob(citedPath, pattern)) return true;
+    // A declared PARENT DIRECTORY counts: `src/utils/` or `src/utils` declares every file inside it.
+    const dirPrefix = pattern.endsWith("/") ? pattern : `${pattern}/`;
+    if (citedPath.startsWith(dirPrefix)) return true;
+  }
+  return false;
+}
+
+/*
+FNXC:CompletionClaimEvidence 2026-12-07-22:49 (RUFU-654):
+The anchor's own fail-closed rule: when there is nothing to anchor to — `scopeOverride === true`, no
+resolvable scope, or an unreadable scope read — the answer is `undefined` (NO anchor), and the door keeps
+harvesting and corroborating every path exactly as it did before this card. An empty or absent `## File
+Scope` must never become "nothing to check": that would turn every scope-less card into an uncheckable
+completion claim, which is the hole this anchor would otherwise open.
+
+The scope list is read through the SAME store seam the squash file-scope invariant uses
+(`store.parseFileScopeFromPrompt`, i.e. the card's own `PROMPT.md` section through the shared classifier),
+never a second regex: RUFU-960 removed exactly this drift class from the merger's own reader. `task.prompt`
+is the fallback for a store without the seam, and a read that refuses or is absent yields `undefined`, so
+the door degrades to today's behaviour rather than to an unanchored exemption.
+*/
+export async function readDeclaredFileScopeAnchor(store: TaskStore, task: Task): Promise<string[] | undefined> {
+  if (task.scopeOverride === true) return undefined;
+  const parseSeam = (store as Partial<TaskStore>).parseFileScopeFromPrompt;
+  if (typeof parseSeam === "function") {
+    try {
+      return await parseSeam.call(store, task.id);
+    } catch {
+      return undefined;
+    }
+  }
+  if (typeof task.prompt === "string" && task.prompt) {
+    try {
+      return extractFileScope(task.prompt);
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 /*
@@ -456,6 +521,12 @@ export interface CompletionClaimEvidenceResolution {
   shaOnIntegrationRefCount: number;
   /** Count of cited SHAs corroborated only through the squash landing proof (rung C). */
   squashCorroboratedCount: number;
+  /*
+  FNXC:CompletionClaimEvidence 2026-12-07-22:49 (RUFU-654): path citations the File Scope anchor set aside
+  as NOT claims. Zero whenever no anchor applied, so a suppression stays countable instead of silent — the
+  same discipline every corroboration arm follows.
+  */
+  outOfScopePathCount: number;
 }
 
 export interface CompletionClaimEvidenceResolveInput {
@@ -495,6 +566,14 @@ that nobody in the loop can discharge.
 proven no-op, so an unmatched path there keeps its full blocking force.
   */
   landingIsProvenNoOp?: boolean;
+  /*
+  FNXC:CompletionClaimEvidence 2026-12-07-22:49 (RUFU-654, operator choice A): the card's declared `## File
+  Scope` patterns, read through `readDeclaredFileScopeAnchor`. ABSENT or EMPTY means no anchor: every
+  harvested path stays a claim and the corroboration ladder runs exactly as before this card. A non-empty
+  anchor restricts WHICH paths are claims (declared path, declared parent directory, or glob match); it
+  never weakens the ladder for the claims the card did make, and it never touches the SHA arm.
+  */
+  declaredScopePatterns?: string[];
   /** Card birth, forwarded to the trailer scan so a recycled id cannot borrow an old landing. */
   taskCreatedAt?: string | number;
   timeoutMs?: number;
@@ -512,6 +591,14 @@ export async function resolveCompletionClaimEvidence(
   const findings: CompletionClaimFinding[] = [];
   let shaOnIntegrationRefCount = 0;
   let squashCorroboratedCount = 0;
+  /*
+  FNXC:CompletionClaimEvidence 2026-12-07-22:49 (RUFU-654, operator choice A): the File Scope anchor. An
+  empty or absent list means NO anchor — every harvested path stays a claim and the ladder below runs
+  byte-identically to the pre-anchor guard. A non-empty anchor decides only WHICH cited paths are claims;
+  the corroboration of a claim never consults the scope, so nothing the card did claim is weakened.
+  */
+  const anchorScope = (input.declaredScopePatterns ?? []).map((pattern) => pattern.trim()).filter(Boolean);
+  let outOfScopePathCount = 0;
 
   /*
   FNXC:LaneLegHonesty 2026-12-03-09:05 (RUFU-484, after RUFU-425):
@@ -530,6 +617,7 @@ export async function resolveCompletionClaimEvidence(
       reason: "probe-spawn-failed",
       shaOnIntegrationRefCount,
       squashCorroboratedCount,
+      outOfScopePathCount,
     };
   }
   const [toplevel, toplevelCanonical] = await Promise.all([
@@ -543,6 +631,7 @@ export async function resolveCompletionClaimEvidence(
       reason: "repository-not-own-toplevel",
       shaOnIntegrationRefCount,
       squashCorroboratedCount,
+      outOfScopePathCount,
     };
   }
 
@@ -556,6 +645,7 @@ export async function resolveCompletionClaimEvidence(
         reason: refReadable.reason,
         shaOnIntegrationRefCount,
         squashCorroboratedCount,
+        outOfScopePathCount,
       };
     }
     if (refReadable.kind === "no") {
@@ -565,6 +655,7 @@ export async function resolveCompletionClaimEvidence(
         reason: "integration-ref-missing",
         shaOnIntegrationRefCount,
         squashCorroboratedCount,
+        outOfScopePathCount,
       };
     }
   }
@@ -634,6 +725,7 @@ export async function resolveCompletionClaimEvidence(
         reason: exists.reason,
         shaOnIntegrationRefCount,
         squashCorroboratedCount,
+        outOfScopePathCount,
       };
     }
     if (exists.kind === "no") {
@@ -658,6 +750,7 @@ export async function resolveCompletionClaimEvidence(
         reason: ancestor.reason,
         shaOnIntegrationRefCount,
         squashCorroboratedCount,
+        outOfScopePathCount,
       };
     }
     if (ancestor.kind === "yes") {
@@ -684,6 +777,7 @@ export async function resolveCompletionClaimEvidence(
         reason: "probe-spawn-failed",
         shaOnIntegrationRefCount,
         squashCorroboratedCount,
+        outOfScopePathCount,
       };
     }
     const taskCreatedAtMs = input.taskCreatedAt === undefined
@@ -714,6 +808,16 @@ export async function resolveCompletionClaimEvidence(
     commits exist?" and leaves the path question to the finalize door, which re-reads the persisted claim.
     */
     if (!intRef) continue;
+    /*
+    FNXC:CompletionClaimEvidence 2026-12-07-22:49 (RUFU-654): the anchor gate. A path outside the card's
+    declared `## File Scope` is not a delivery claim — it is skipped before any rung runs, so it is neither
+    corroborated nor refused. Only the count moves: a suppression that is invisible is the RUFU-372 silence
+    class this codebase keeps refusing to ship.
+    */
+    if (anchorScope.length > 0 && !citedPathIsDeclaredInFileScope(citedPath, anchorScope)) {
+      outOfScopePathCount += 1;
+      continue;
+    }
     const onRef = await probeBoolean(input.repoDir, ["cat-file", "-e", `refs/heads/${intRef}:${citedPath}`], timeoutMs);
     if (onRef.kind === "unavailable") {
       return {
@@ -722,6 +826,7 @@ export async function resolveCompletionClaimEvidence(
         reason: onRef.reason,
         shaOnIntegrationRefCount,
         squashCorroboratedCount,
+        outOfScopePathCount,
       };
     }
     if (onRef.kind === "yes") continue;
@@ -778,6 +883,7 @@ export async function resolveCompletionClaimEvidence(
           reason: refTree.unavailable,
           shaOnIntegrationRefCount,
           squashCorroboratedCount,
+          outOfScopePathCount,
         };
       }
       findings.push({
@@ -822,6 +928,7 @@ export async function resolveCompletionClaimEvidence(
           reason: refTree.unavailable,
           shaOnIntegrationRefCount,
           squashCorroboratedCount,
+          outOfScopePathCount,
         };
       }
       const exact = suffixMatchesIn(citedPath, refTree.files);
@@ -847,6 +954,7 @@ export async function resolveCompletionClaimEvidence(
     findings,
     shaOnIntegrationRefCount,
     squashCorroboratedCount,
+    outOfScopePathCount,
   };
 }
 
@@ -948,6 +1056,14 @@ export async function enforceCompletionClaimEvidence(
   const { shas, paths } = extractCompletionClaimCitations(claimText);
   if (shas.length === 0 && paths.length === 0) return { disposition: "inert" };
 
+  /*
+  FNXC:CompletionClaimEvidence 2026-12-07-22:49 (RUFU-654): resolve the anchor ONCE per claim, from the
+  card's own declared scope. A door that forgot to forward it would anchor nothing and refuse read-only
+  citations again; `readDeclaredFileScopeAnchor` owns the fail-closed rule (no scope, scopeOverride, or an
+  unreadable read = no anchor = today's behaviour).
+  */
+  const declaredScopePatterns = await readDeclaredFileScopeAnchor(input.store, input.task);
+
   const resolution = await resolveCompletionClaimEvidence({
     repoDir: input.repoDir,
     ...(input.integrationRef ? { integrationRef: input.integrationRef } : {}),
@@ -959,6 +1075,9 @@ export async function enforceCompletionClaimEvidence(
     ...(input.task.lineageId ? { lineageId: input.task.lineageId } : {}),
     ...(input.landedSha ? { landedSha: input.landedSha } : {}),
     landingIsProvenNoOp: input.landingIsProvenNoOp ?? hasProvenNoOpLanding(input.task),
+    ...(declaredScopePatterns && declaredScopePatterns.length > 0
+      ? { declaredScopePatterns }
+      : {}),
     taskCreatedAt: input.task.createdAt,
     ...(input.timeoutMs ? { timeoutMs: input.timeoutMs } : {}),
   });
@@ -1083,6 +1202,8 @@ function emitCompletionClaimAudit(
       pathExtensionVariantOnIntegrationRefCount: args.findingCounts["path-extension-variant-on-integration-ref"] ?? 0,
       shaOnIntegrationRefCount: args.resolution.shaOnIntegrationRefCount,
       squashCorroboratedCount: args.resolution.squashCorroboratedCount,
+      // FNXC:CompletionClaimEvidence 2026-12-07-22:49 (RUFU-654): suppressed non-claims are countable, never silent.
+      pathOutsideDeclaredScopeCount: args.resolution.outOfScopePathCount,
       blockingFindingCount: blocking.length,
       refusedShas: blocking.filter((finding) => finding.sha).map((finding) => finding.sha!).slice(0, AUDIT_CITATION_LIST_CAP),
       refusedPaths: blocking.filter((finding) => finding.path).map((finding) => finding.path!).slice(0, AUDIT_CITATION_LIST_CAP),

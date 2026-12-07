@@ -4109,6 +4109,26 @@ that pairing is asserted in `completion-claim-evidence-guard.test.ts` so an iner
 positional and never a package-root resolution — resolving `src/…` against each workspace package would accept
 a file the card never touched, which is the misattribution class the suffix match exists to refuse.
 
+FNXC:CompletionClaimEvidence 2026-12-07-22:49 (RUFU-654, operator choice A, measured on board
+`proj_9326d74a133b421a`): **a path citation counts as a delivery claim only when the card declared it in its
+own `## File Scope`.** RUFU-654's persisted closing summary harvested 8 path citations; measured against the
+card's declared scope, 5 were files the card merely READ while diagnosing, 1 was a docs file, 1 was in its
+declared scope but untouched, and only 1 (`dcc960826f`, `Fusion-Task-Id: RUFU-654`) was actually delivered.
+Every rung of the path arm correctly answered "this card did not deliver that" — the refusal was unimpeachable
+about a claim the card never made, the same class the command-argument suppression above removes for one line
+shape. The door therefore anchors the path arm to the card's declared scope: a cited path outside the
+declaration (an exact path, a declared parent directory, or a glob match — deliberately narrower than the
+merger's `matchesScope`, which would also let a same-directory sibling ride the declaration) is not a claim,
+so it is neither corroborated nor refused. The three-rung ladder and `getCommitTaskOwnership` are unchanged
+for the claims the card DID make, and the SHA arm is untouched: a cited commit stays claimed and corroborated
+under every scope shape. The anchor **fails closed**: `scopeOverride === true`, an absent or empty scope
+section, or an unreadable scope read means no anchor at all, and the door keeps harvesting and corroborating
+every path exactly as before — an empty scope never becomes "nothing to check". The scope list is read through
+the same store seam the squash file-scope invariant uses (`store.parseFileScopeFromPrompt`, i.e. the card's
+own `PROMPT.md` through the shared classifier), never a second regex. Suppressed non-claims are counted, never
+silent: the row carries `pathOutsideDeclaredScopeCount`, and zero is the value every unanchored resolution
+reports.
+
 **What a refusal is, and is not.** It is a **human wait**, the same disposition the neighbouring zero-commit
 and landing-truth doors produce: `blocked` out of the finalize primitive, the tool's in-place refusal shape at
 intake. It writes **no `status`, no `column`, no `mergeDetails`**, merges nothing, approves nothing, bypasses

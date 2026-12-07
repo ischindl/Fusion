@@ -10,12 +10,58 @@ import {
   hasProvenNoOpLanding,
   completionClaimFingerprint,
   completionClaimNoticeKey,
+  citedPathIsDeclaredInFileScope,
   enforceCompletionClaimEvidence,
   extractCompletionClaimCitations,
+  readDeclaredFileScopeAnchor,
   resolveCompletionClaimEvidence,
 } from "../completion-claim-evidence-guard.js";
 import { hasGit } from "../../__tests__/_workspace-fixture.js";
 import { RUFU_355_CLAIM_TEXT } from "./completion-claim-fixture.js";
+
+/*
+FNXC:CompletionClaimEvidence 2026-12-07-22:49 (RUFU-654): the card's ACTUAL closing summary, read
+verbatim from the board's persisted `task.summary` (board proj_9326d74a133b421a, 2026-12-07). The symptom
+verification replays THIS text, not a paraphrase: its 8 harvested path citations (5 diagnostic reads,
+1 docs file, 1 in-scope-but-untouched fixture, 1 delivered file) are the claim population the File Scope
+anchor was measured against. Byte-fidelity is the point — a hand-trimmed summary would pin a different
+extraction.
+*/
+const RUFU_654_CLOSING_SUMMARY = `
+## Ukončujúce zhrnutie (RUFU-654)
+
+### Čomu táto karta nakoniec čelila
+
+PREDMET KARTY bol touto kartou už raz zamietnutý: obidve vetvy "What This Delivers" splnil iná karta (RUFU-432 \`d971b12d08\` zdvihol pauzu, RUFU-395 \`c7d02a3e54\` znovunabil racet). Overil som to priamo v tomto worktree, nie z predpokladu:
+
+- \`packages/core/src/tasks/manual-retry-reset.ts\` - \`BRANCH_CONFLICT_RECOVERY_EXHAUSTED_PAUSE_REASON\` je v allowliste \`buildAutoPauseClearPatch\` a \`userPaused !== true\` sa kontrola ako prva (pred tým \`isOperatorClosureDisposition\`). Dnes tam sedia aj \`STUCK_LOOP_EXHAUSTED_PAUSE_REASON\` (RUFU-562) a \`MERGE_GATE_REROUTE_BUDGET_PAUSE_REASON\` (RUFU-588), teda.allowlist rastie rovnakým smerom.
+- Veta clucky je vykonatelna: \`packages/engine/src/notification/task-wedge-notification.ts:333\` "Resolve the conflict, then retry or reset to todo."
+- \`buildManualRetryResetPatch\` vola stvor produknych suborov: \`packages/cli/src/commands/task.ts\`, \`packages/cli/src/extension.ts\`, \`packages/dashboard/src/routes/register-task-workflow-routes.ts\`, \`packages/engine/src/agent-tools.ts\` (riadky 5630 a 5704).
+
+### Čomu karta realne dodala
+
+Jeden subor, test-only: \`packages/cli/src/__tests__/retry-surface-clears-recovery-register.test.ts\`. Štrukturická straz RUFU-395 pocitala tri Retry povrchy, product a \`docs/architecture.md\` ("Two of the four retry surfaces...", riadok 260) vyrastli na styri. Štvrty povrch, chatova lane \`createTaskRetryTool\` v \`packages/engine/src/agent-tools.ts\`, bol mimo enumeracie. Susedne straze (\`retry-surface-unclaimed-classification.test.ts\`, \`retry-surface-approval-destroying-guard.test.ts\`) uz tuto surface pocitaju, teda isla o merny drift enumeracie, nie o novu invantivaru. Po rozsireni straz chrani aj dvere, ktorimi RUFU-1195-familia uzavrela pauzu.
+
+Obe polovice noveho prispevku som overil proti zdroju: \`agent-tools.ts\` obsahuje \`buildManualRetryResetPatch(\` (5630, 5704), takže kladna cast sedí, a v subore nie je ani jeden vyskyt \`paused: false\` ani \`recoveryRetryCount: 0\`, takže zaporna cast sa nemoze spustit. Zmena je teda zelená bez toho, aby som zasahoval do produktu. Zmeny sa tykajú iba testov, ziadny changeset nie je potrebný (\`@fusion/*\` su sukromne, \`@runfusion/fusion\` sprava nemeni).
+
+### Overenie, a čomu som nemohel vykonat
+
+Tento krok nema shell, preto tvrdenia o priesvitnosti straze stoja na citani zdroja a na grep merani, nie na behu vitest. Kvantitativne tvrdenia o poctoch testov preto nerobim.
+
+### Jedna otvorena polozka, ktoru by som nenechal zapadnut bez vedomia
+
+Druhy subor nahláseny v diff.scope, \`packages/engine/src/__tests__/fixtures/merge-orphan-durable-write-inventory.json\`, neobsahuje nic s znamkou tejto karty a jeho odvodene hodnoty nesedia ku zdroju, v ktorom lezia:
+
+- \`agent-tools.ts::createWorkflowCreateTool>created::store.createWorkflowDefinition::#1\` ma \`lineHint: 5690\`, volanie stoi na \`packages/engine/src/agent-tools.ts:6572\`.
+- \`createTaskRetryTool::store.updateTask::#2\` ma fingerprint \`{?,?}\`, zdroj ma tri spread vlastnosti (5629-5631) teda \`{?,?,?}\`; \`#3\` ma \`{status,error}\`, zdroj \`{status,error,?,?}\` (5701-5704).
+- \`buildInventoryManifest\` prepisuje \`lineHint\` aj \`callSiteFingerprint\` z live scanu a \`merge-orphan-durable-write-inventory-drift.test.ts\` tvrdi \`expect(buildInventoryManifest(manifest)).toEqual(manifest)\`, takze tento test v tomto strome nemoze byt zeleny.
+
+Priecinok nie je tato karta: spready do tychto dvoch volani vložila \`FNXC:RetryPauseLiftParity 2026-12-02-16:39\` bez toho, aby regenerovala inventar. Pred landingom je treba sa rozhodnut, ci inventar regenerovat (\`FUSION_UPDATE_MERGE_INVENTORY=1 pnpm --filter @fusion/engine exec vitest run src/__tests__/merge-orphan-durable-write-inventory-drift.test.ts\`), alebo ho ponechat vlastnikovi tej zmeny; obidva stavy suctelne, ale polovicne obnoveny inventar v tomto diffu nie je jeden z nich.
+
+### Drozna korektura presnosti komentara
+
+Novy FNXC blok pise, ze genericke rameno chatoveho povrchu "was still writing a bare \`{ status: null, error: null }\`". K datumu svojej znamky (2026-12-05-10:59) uz bolo rameno opravene \`FNXC:RetryPauseLiftParity 2026-12-02-16:39\`. Viete teda opisuje istoricky stav ako pritomny a nezarava vlastnika fixu; staci jednu vetu preformulovat na minuly cas s odkazom na tu znamku.
+`;
 
 const describeIfGit = hasGit ? describe : describe.skip;
 
@@ -833,5 +879,236 @@ describeIfGit("completion claim evidence resolver (real git)", () => {
     expect(row.metadata.outcome).toBe("deferred");
     expect(typeof row.metadata.reason).toBe("string");
     expect(store.logEntry).not.toHaveBeenCalled();
+  });
+});
+
+/*
+FNXC:CompletionClaimEvidence 2026-12-07-22:49 (RUFU-654, operator choice A, measured on board
+proj_9326d74a133b421a): a path cited in a closing summary counts as a delivery claim ONLY when the card
+declared that path (or its parent directory) in `## File Scope`. The anchor restricts WHICH paths are
+claims; it never weakens the corroboration ladder for the claims the card did make, never touches the SHA
+arm, and fails closed: no resolvable scope, an empty scope, or `scopeOverride === true` keep today's
+behaviour of harvesting and corroborating every path.
+*/
+describe("File Scope anchor unit contract", () => {
+  it("matches only the declared path, a declared parent directory, or a glob — never a same-directory sibling", () => {
+    const scope = [
+      "packages/cli/src/__tests__/retry-surface-clears-recovery-register.test.ts",
+      "packages/engine/src/__tests__/fixtures/merge-orphan-durable-write-inventory.json",
+    ];
+    expect(citedPathIsDeclaredInFileScope(scope[0]!, scope)).toBe(true);
+    expect(citedPathIsDeclaredInFileScope(scope[1]!, scope)).toBe(true);
+    // The misattribution guard: a SIBLING of a declared file is not declared.
+    expect(
+      citedPathIsDeclaredInFileScope("packages/cli/src/__tests__/retry-surface-other.test.ts", scope),
+    ).toBe(false);
+    // A declared parent directory declares every file inside it, with or without the trailing slash.
+    expect(citedPathIsDeclaredInFileScope("docs/architecture.md", ["docs/"])).toBe(true);
+    expect(citedPathIsDeclaredInFileScope("docs/deep/architecture.md", ["docs"])).toBe(true);
+    // Globs keep the merger's glob semantics.
+    expect(citedPathIsDeclaredInFileScope("packages/engine/src/x/y.ts", ["packages/engine/src/**"])).toBe(true);
+    expect(citedPathIsDeclaredInFileScope("packages/core/src/x/y.ts", ["packages/engine/src/**"])).toBe(false);
+    expect(citedPathIsDeclaredInFileScope("src/a.ts", [])).toBe(false);
+  });
+
+  it("resolves the anchor from the store seam, falls back to the prompt, and fails closed", async () => {
+    const withSeam = { parseFileScopeFromPrompt: vi.fn(async () => ["src/a.ts"]) } as unknown as TaskStore;
+    await expect(readDeclaredFileScopeAnchor(withSeam, { id: "T-1" } as Task)).resolves.toEqual(["src/a.ts"]);
+    // scopeOverride === true: no anchor, whatever the scope section says.
+    await expect(
+      readDeclaredFileScopeAnchor(withSeam, { id: "T-1", scopeOverride: true } as Task),
+    ).resolves.toBeUndefined();
+    // A refusing seam is not an anchor: the door keeps today's behaviour.
+    const throwing = {
+      parseFileScopeFromPrompt: vi.fn(async () => { throw new Error("PROMPT.md unreadable"); }),
+    } as unknown as TaskStore;
+    await expect(readDeclaredFileScopeAnchor(throwing, { id: "T-1" } as Task)).resolves.toBeUndefined();
+    // No seam: the card's own prompt text is the fallback, parsed by the shared reader.
+    const promptTask = {
+      id: "T-1",
+      prompt: "## File Scope\n\n- `src/a.ts`\n",
+    } as unknown as Task;
+    await expect(readDeclaredFileScopeAnchor({} as TaskStore, promptTask)).resolves.toEqual(["src/a.ts"]);
+    // No seam and no prompt: nothing to anchor to.
+    await expect(readDeclaredFileScopeAnchor({} as TaskStore, { id: "T-1" } as Task)).resolves.toBeUndefined();
+  });
+});
+
+describeIfGit("File Scope anchor at the finalize door (RUFU-654 symptom verification)", () => {
+  /*
+  FNXC:CompletionClaimEvidence 2026-12-07-22:49 (RUFU-654):
+  The card's ACTUAL closing summary (read verbatim from the board's persisted `task.summary`), its ACTUAL
+  declared `## File Scope`, and its ACTUAL landing shape: one delivered test file, squash-landed with the
+  canonical trailer. The replica repo keeps the two repo files the real `main` already carried and this card
+  did not change — the in-scope inventory fixture — and deliberately does NOT carry the files the summary
+  merely cited while diagnosing, because their absence from the ref is exactly what made the pre-anchor door
+  refuse a claim the card never made. With the anchor, the 6 out-of-scope citations are not claims, the
+  delivered file and the untouched in-scope fixture corroborate, and the door allows.
+  */
+  function rufu654Replica(): { repo: TempRepo; landedSha: string } {
+    const repo = newRepo("rufu654-doorb-anchor");
+    commitFile(repo, "README.md", "chore: baseline");
+    // The in-scope-but-untouched fixture: on the real main before this card, unchanged by it.
+    commitFile(repo, "packages/engine/src/__tests__/fixtures/merge-orphan-durable-write-inventory.json", "chore: baseline fixture");
+    git(repo.dir, "git branch fusion/T-1");
+    git(repo.dir, "git checkout -q fusion/T-1");
+    commitFile(repo, "packages/cli/src/__tests__/retry-surface-clears-recovery-register.test.ts", "RUFU-654: scan the chat-lane retry tool");
+    git(repo.dir, "git checkout -q main");
+    git(repo.dir, "git merge --squash fusion/T-1");
+    git(repo.dir, 'git commit -q -m "RUFU-654: scan the chat-lane retry tool" -m "Fusion-Task-Id: T-1"');
+    return { repo, landedSha: git(repo.dir, "git rev-parse HEAD") };
+  }
+
+  const R654_SCOPE = [
+    "packages/engine/src/__tests__/fixtures/merge-orphan-durable-write-inventory.json",
+    "packages/cli/src/__tests__/retry-surface-clears-recovery-register.test.ts",
+  ];
+  const R654_DELIVERED = "packages/cli/src/__tests__/retry-surface-clears-recovery-register.test.ts";
+
+  function storeWithScope(scope: string[]): TaskStore {
+    return {
+      parseFileScopeFromPrompt: vi.fn(async () => scope),
+      recordRunAuditEvent: vi.fn(async () => undefined),
+      logEntry: vi.fn(async () => undefined),
+    } as unknown as TaskStore;
+  }
+
+  it("pins the harvest: the real summary cites 8 paths and no SHAs, the command argument suppressed", () => {
+    const { paths, shas } = extractCompletionClaimCitations(RUFU_654_CLOSING_SUMMARY);
+    expect(shas).toEqual([]);
+    expect(paths).toEqual([
+      "packages/core/src/tasks/manual-retry-reset.ts",
+      "packages/cli/src/commands/task.ts",
+      "packages/cli/src/extension.ts",
+      "packages/dashboard/src/routes/register-task-workflow-routes.ts",
+      "packages/engine/src/agent-tools.ts",
+      "packages/cli/src/__tests__/retry-surface-clears-recovery-register.test.ts",
+      "docs/architecture.md",
+      "packages/engine/src/__tests__/fixtures/merge-orphan-durable-write-inventory.json",
+    ]);
+  });
+
+  it("no longer refuses RUFU-654's real closing summary: the 6 read-only citations are not claims", async () => {
+    const { repo, landedSha } = rufu654Replica();
+
+    // Resolve level: the anchor counts the suppressed non-claims instead of silencing them.
+    const resolved = await resolveCompletionClaimEvidence({
+      repoDir: repo.dir,
+      integrationRef: "main",
+      shas: [],
+      paths: extractCompletionClaimCitations(RUFU_654_CLOSING_SUMMARY).paths,
+      taskId: "T-1",
+      taskBranch: "fusion/T-1",
+      taskCreatedAt: CARD_BIRTH,
+      landedFiles: [R654_DELIVERED],
+      landedSha,
+      declaredScopePatterns: R654_SCOPE,
+    });
+    expect(resolved.disposition).toBe("resolved");
+    expect(resolved.findings.filter((f) => f.blocking)).toEqual([]);
+    expect(resolved.outOfScopePathCount).toBe(6);
+
+    // Door level: the real summary against the real scope no longer refuses the card.
+    const outcome = await enforceCompletionClaimEvidence({
+      store: storeWithScope(R654_SCOPE),
+      task: { id: "T-1", column: "in-review", createdAt: CARD_BIRTH } as Task,
+      claimText: RUFU_654_CLOSING_SUMMARY,
+      repoDir: repo.dir,
+      integrationRef: "main",
+      landedFiles: [R654_DELIVERED],
+      landedSha,
+      source: "delivery-finalize",
+    });
+    expect(outcome.disposition).not.toBe("held");
+    expect(outcome.disposition).toBe("allow");
+  });
+
+  it("still refuses a DECLARED path that was not delivered — the anchor narrows claims, it does not excuse them", async () => {
+    const repo = newRepo("rufu654-anchor-in-scope");
+    commitFile(repo, "README.md", "chore: baseline");
+    const outcome = await enforceCompletionClaimEvidence({
+      store: storeWithScope(["src/declared-but-missing.ts"]),
+      task: { id: "T-1", column: "in-review", createdAt: CARD_BIRTH } as Task,
+      claimText: "Landed `src/declared-but-missing.ts` as the deliverable.",
+      repoDir: repo.dir,
+      integrationRef: "main",
+      landedFiles: [],
+      source: "delivery-finalize",
+    });
+    expect(outcome.disposition).toBe("held");
+    if (outcome.disposition !== "held") return;
+    expect(outcome.refusal).toContain("src/declared-but-missing.ts");
+    expect(outcome.refusal).toContain("not present on the integration ref");
+  });
+
+  it("fails closed: an empty or absent File Scope keeps today's behaviour and still refuses non-delivered paths", async () => {
+    const repo = newRepo("rufu654-anchor-empty-scope");
+    commitFile(repo, "README.md", "chore: baseline");
+    const task = { id: "T-1", column: "in-review", createdAt: CARD_BIRTH } as Task;
+    const claim = "Landed `src/never-landed.ts` as the deliverable.";
+
+    // The seam answered, and the section is empty: NOT "nothing to check".
+    const empty = await enforceCompletionClaimEvidence({
+      store: storeWithScope([]),
+      task,
+      claimText: claim,
+      repoDir: repo.dir,
+      integrationRef: "main",
+      landedFiles: [],
+      source: "delivery-finalize",
+    });
+    expect(empty.disposition).toBe("held");
+
+    // No seam and no prompt on the row: nothing to anchor to, the door keeps harvesting every path.
+    const seamless = {
+      recordRunAuditEvent: vi.fn(async () => undefined),
+      logEntry: vi.fn(async () => undefined),
+    } as unknown as TaskStore;
+    const absent = await enforceCompletionClaimEvidence({
+      store: seamless,
+      task,
+      claimText: claim,
+      repoDir: repo.dir,
+      integrationRef: "main",
+      landedFiles: [],
+      source: "delivery-finalize",
+    });
+    expect(absent.disposition).toBe("held");
+  });
+
+  it("keeps today's behaviour under scopeOverride: out-of-scope citations are still claimed and refused", async () => {
+    const repo = newRepo("rufu654-anchor-override");
+    commitFile(repo, "README.md", "chore: baseline");
+    const outcome = await enforceCompletionClaimEvidence({
+      store: storeWithScope(R654_SCOPE),
+      task: { id: "T-1", column: "in-review", createdAt: CARD_BIRTH, scopeOverride: true } as Task,
+      claimText: "Landed `src/outside-the-declared-scope.ts` as the deliverable.",
+      repoDir: repo.dir,
+      integrationRef: "main",
+      landedFiles: [],
+      source: "delivery-finalize",
+    });
+    expect(outcome.disposition).toBe("held");
+    if (outcome.disposition !== "held") return;
+    expect(outcome.refusal).toContain("src/outside-the-declared-scope.ts");
+  });
+
+  it("leaves the SHA arm untouched: a cited SHA the card did not deliver still refuses under an active anchor", async () => {
+    const repo = newRepo("rufu654-anchor-sha");
+    commitFile(repo, "README.md", "chore: baseline");
+    git(repo.dir, "git checkout -q -b fusion/T-9 main");
+    const foreignSha = commitFile(repo, "src/other.ts", "feat(T-9): other card's work\n\nFusion-Task-Id: T-9");
+    const result = await resolveCompletionClaimEvidence({
+      repoDir: repo.dir,
+      integrationRef: "main",
+      shas: [foreignSha],
+      paths: [],
+      taskId: "T-1",
+      taskBranch: "fusion/T-1",
+      taskCreatedAt: CARD_BIRTH,
+      declaredScopePatterns: R654_SCOPE,
+    });
+    expect(result.findings.filter((f) => f.blocking).map((f) => f.code)).toEqual(["sha-not-on-integration-ref"]);
+    expect(result.outOfScopePathCount).toBe(0);
   });
 });
