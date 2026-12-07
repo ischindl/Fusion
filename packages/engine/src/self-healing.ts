@@ -477,7 +477,7 @@ FNXC:SweepFailureAudit 2026-11-18-17:29 (RUFU-898):
 One shared observation seam for every sweep that catches its own exception, so a crashed recovery pass
 is distinguishable from a healthy pass that found no work without opening the daemon console.
 */
-import { emitSweepFailureAudit } from "./self-healing/sweep-failure-audit.js";
+import { emitSweepFailureAudit, type SweepFailureCause } from "./self-healing/sweep-failure-audit.js";
 /*
 FNXC:ReviewContinuationStranding 2026-12-07-19:10 (RUFU-1294):
 The owner of review-lane cards whose every continuation is terminal. The classifier and its decision
@@ -538,7 +538,7 @@ import {
 } from "./planning-handoff-recovery.js";
 import { getPromptPath } from "./execution/spec-staleness.js";
 import { evaluateStrandedHoldContinuation, seedPreReleasePlanReviewContinuation } from "./plan-review-continuation.js";
-import { evaluateStrandedContinuationReclaim, needsOverlapHolderProof, readStrandedReclaimEpisode, strandedHoldConditionKey, strandedReclaimAnnounceSuppression, strandedReclaimEpisodeClearPatch, strandedReclaimEpisodeWrite, RECLAIM_RETIRED_STATE, RECLAIM_STALENESS_GRACE_MS, RECLAIM_DEFERRAL_HORIZON_MS } from "./workflows/stranded-continuation-reclaim.js";
+import { evaluateStrandedContinuationReclaim, needsOverlapHolderProof, readStrandedReclaimEpisode, strandedFailureDeferral, strandedHoldConditionKey, strandedReclaimAnnounceSuppression, strandedReclaimEpisodeClearPatch, strandedReclaimEpisodeWrite, RECLAIM_RETIRED_STATE, RECLAIM_STALENESS_GRACE_MS, RECLAIM_DEFERRAL_HORIZON_MS } from "./workflows/stranded-continuation-reclaim.js";
 /* FNXC:ResumePlacement 2026-11-01-22:05 (RUFU-300): the advanced-triage pin re-home asks the same
    evidence-aware placement question the graph asks, instead of trusting the pin as a naked claim. */
 import {
@@ -18793,17 +18793,44 @@ durable record of "the automatic revival was spent here" stays distinguishable f
       /* FNXC:StrandedContinuationDeferralHorizon 2026-11-02-12:27 (RUFU-299): a third outcome — a wait whose deferral was refused because the episode outlived the horizon. */
       let revealedCount = 0;
       for (const item of due) {
+        /*
+        FNXC:SweepFailureAudit 2026-12-07-20:05 (RUFU-1368):
+        Attribution by construction: `repairCause` names the risky await that the per-item catch will
+        report, and `labelled` sets it before the operation and clears it after the operation SUCCEEDS.
+        A throw leaves the label in place — the catch reads the seam that actually died, never a
+        reconstruction from the error prose (which `sweepFailureMetadata` must keep out of the row). The
+        vocabulary is the closed `SWEEP_FAILURE_CAUSES`; an unlabelled throw reports `unattributed`,
+        which is the honest signal that the vocabulary needs one more member.
+        */
+        let repairCause: SweepFailureCause = "unattributed";
+        const labelled = async <T>(cause: SweepFailureCause, op: () => Promise<T>): Promise<T> => {
+          repairCause = cause;
+          const result = await op();
+          repairCause = "unattributed";
+          return result;
+        };
         try {
           /*
-          FNXC:StrandedContinuationReclaim 2026-08-11-09:12:
-          `getTask` must see soft-deleted rows because their continuations need retiring. A reader that hides them reports `task-missing`, which retires the
-          row too — the same disposition, so the sweep stays correct either way.
+          FNXC:StrandedContinuationReclaim 2026-12-07-19:12 (RUFU-776):
+          The card read must go through the house fail-soft reader, not the plain one. `store.getTask`
+          THROWS `TaskNotFoundError` for an absent row AND for a tombstone read without `includeDeleted`,
+          so a bare read made the classifier's `task-missing -> retire` branch unreachable in production:
+          the throw landed in the per-item catch, the orphan row stayed due, and the same warn repeated
+          every maintenance pass (measured: 3040x / 2542x / 2200x / 1272x / 1271x / 179x for six orphaned
+          continuations in one process). `readLinkedTaskOrUndefined` maps a typed miss to `undefined`
+          (which drives `taskMissing: true` -> `retire`) and rethrows everything else, so a transient store
+          failure still never retires anything. A tombstone now reports `task-missing` while `task-terminal`
+          remains the disposition for a reader that surfaces the tombstone row; `includeDeleted: true` is
+          deliberately NOT the fix — it hydrates the whole task-detail model per orphan row and still cannot
+          resolve a hard miss. The local `isTaskNotFoundError` from `self-healing-path-utils` matches only
+          `FN-\d+` ids and must not be used as the gate here (it would never fire on the reported ids).
+          Cache semantics are unchanged: a miss is cached once per card per pass.
           */
           let task: Task | undefined;
           if (taskByCard.has(item.taskId)) {
             task = taskByCard.get(item.taskId);
           } else {
-            task = await this.store.getTask(item.taskId);
+            task = await labelled("task-read", () => readLinkedTaskOrUndefined(this.store, item.taskId));
             taskByCard.set(item.taskId, task);
           }
           const terminalColumns = await resolveTaskLifecycleColumns(this.store, item.taskId, irCache, selectionCache).catch(() => undefined);
@@ -18872,7 +18899,7 @@ durable record of "the automatic revival was spent here" stays distinguishable f
             */
             deferralHorizonMs: RECLAIM_DEFERRAL_HORIZON_MS,
           };
-          let verdict = evaluateStrandedContinuationReclaim(reclaimInput);
+          let verdict = await labelled("verdict-evaluation", async () => evaluateStrandedContinuationReclaim(reclaimInput));
           /*
           FNXC:StrandedContinuationReclaim 2026-09-26-03:06 (RUFU-285):
           The classifier suppressed a wedge-class hold here for six days on RUFU-254 because the row's reason
@@ -18891,7 +18918,7 @@ durable record of "the automatic revival was spent here" stays distinguishable f
               if (holder
                 && holder.deletedAt == null
                 && holder.column !== (holderColumns?.complete ?? "done")) {
-                verdict = evaluateStrandedContinuationReclaim({ ...reclaimInput, overlapHolderLive: true });
+                verdict = await labelled("verdict-evaluation", async () => evaluateStrandedContinuationReclaim({ ...reclaimInput, overlapHolderLive: true }));
               }
             }
           }
@@ -18913,13 +18940,22 @@ durable record of "the automatic revival was spent here" stays distinguishable f
           ): Promise<void> => {
             // House convention: a bounded finding is deduped per condition and marked only after the write lands.
             if (dedupe?.has(conditionKey)) return;
-            await createRunAuditor(this.store, {
+            /*
+            FNXC:SweepFailureAudit 2026-12-07-20:05 (RUFU-1368):
+            The verdict audit is labelled `audit-emit` even though production's seam is bounded: this
+            closure forwards to `createRunAuditor(...).database(...)`, which is FN-9175-compliant today
+            (it awaits `emitBoundedRunAudit`, which absorbs absent/throwing/rejecting/hanging sinks), so
+            the label is the honest record of WHICH await a hostile injected auditor would have killed.
+            A sink failure must never erase the recovery it was only recording — the row transition above
+            has already landed by the time this runs.
+            */
+            await labelled("audit-emit", () => createRunAuditor(this.store, {
               runId: generateSyntheticRunId("reconcile-stranded-continuation", item.taskId),
               agentId: "self-healing",
               taskId: item.taskId,
               taskLineageId: task?.lineageId,
               phase: "reconcile-stranded-continuation",
-            }).database({ type: type as DatabaseMutationType, target: item.id, metadata });
+            }).database({ type: type as DatabaseMutationType, target: item.id, metadata }));
             // FNXC:StrandedContinuationReclaim 2026-09-22-14:21: a failed audit write stays unmarked so the next pass can still record it.
             if (dedupe) dedupe.add(conditionKey);
           };
@@ -18996,11 +19032,11 @@ durable record of "the automatic revival was spent here" stays distinguishable f
             shift can never elapse — the RUFU-547 hazard. It rides the SAME compare-and-set as `retryAfter`, so
             a pass that loses the race anchors nothing and cannot start a phantom episode.
             */
-            const deferred = await this.store.transitionWorkflowWorkItem(item.id, item.state, {
+            const deferred = await labelled("row-transition", () => this.store.transitionWorkflowWorkItem(item.id, item.state, {
               expectedState: item.state,
               retryAfter: new Date(verdict.retryAfterMs).toISOString(),
               deferredSince: item.deferredSince ?? nowIso,
-            });
+            }));
             if (deferred.state !== item.state) continue;
             deferredCount += 1;
             await audit("workflowWorkItem:reconcile-stranded-no-action", {
@@ -19079,14 +19115,14 @@ durable record of "the automatic revival was spent here" stays distinguishable f
           reveal per episode — the next pass starts a fresh episode at rung 0 instead of re-revealing.
           */
           if (verdict.action === "reveal") {
-            const revealed = await this.store.transitionWorkflowWorkItem(item.id, item.state, {
+            const revealed = await labelled("row-transition", () => this.store.transitionWorkflowWorkItem(item.id, item.state, {
               expectedState: item.state,
               retryAfter: null,
               deferredSince: null,
               // The classifier suppressed reveal while a lease was live, so anything here is already expired;
               // clearing it leaves the surfaced row with no future-looking gate at all.
               leaseExpiresAt: null,
-            });
+            }));
             /*
             Asserted on the OBSERVED row, not on a call: a lost compare-and-set returns the row as the other
             writer left it, and a pass that wrote nothing must claim nothing — no event row, no counter.
@@ -19159,13 +19195,13 @@ durable record of "the automatic revival was spent here" stays distinguishable f
           different reason lost the race to a fresher writer, so this pass defers to it and claims no outcome.
           */
           if (verdict.action === "converge") {
-            const converged = await this.store.transitionWorkflowWorkItem(item.id, item.state, {
+            const converged = await labelled("row-transition", () => this.store.transitionWorkflowWorkItem(item.id, item.state, {
               expectedState: item.state,
               /* Never converge a row a claimant took between our read and this write. */
               expectedLeaseOwner: null,
               blockedReason: verdict.ownedReason,
               retryAfter: new Date(verdict.retryAfterMs).toISOString(),
-            });
+            }));
             if (converged?.blockedReason !== verdict.ownedReason) continue;
             deferredCount += 1;
             await audit("workflowWorkItem:reconcile-stranded-no-action", {
@@ -19176,7 +19212,7 @@ durable record of "the automatic revival was spent here" stays distinguishable f
             continue;
           }
           const target = verdict.action === "retire" ? RECLAIM_RETIRED_STATE : "runnable";
-          const written = await this.store.transitionWorkflowWorkItem(item.id, target, {
+          const written = await labelled("row-transition", () => this.store.transitionWorkflowWorkItem(item.id, target, {
             /*
             FNXC:StrandedContinuationReclaim 2026-08-11-09:12:
             Clearing the lease and the blocked reason is what makes the row claimable again — leaving
@@ -19194,7 +19230,7 @@ durable record of "the automatic revival was spent here" stays distinguishable f
             */
             retryAfter: null,
             expectedState: item.state,
-          });
+          }));
           // CAS lost: another writer moved the row between the scan and this write. Leave it to them.
           if (written.state !== target) continue;
           repaired += 1;
@@ -19237,22 +19273,65 @@ durable record of "the automatic revival was spent here" stays distinguishable f
             { ...rowMetadata, ...cadenceMetadata },
           );
         } catch (error) {
-          log.warn(`reconcileStrandedWorkflowContinuations: failed for ${item.id}: ${error instanceof Error ? error.message : String(error)}`);
+          continuationFailures += 1;
+          /*
+          FNXC:StrandedContinuationReclaim 2026-12-07-19:15 (RUFU-776):
+          Repeated failures of ONE continuation now get a durable, horizon-bound cadence on the row itself:
+          one state-preserving CAS writes `retryAfter` at the width the shipped ladder dictates, anchors
+          `deferredSince` on first observation, and records a bounded one-line failure identity in the row's
+          own `lastError` column. Past `RECLAIM_DEFERRAL_HORIZON_MS` the stamp is refused, so the bound can
+          never become a freeze. The asymmetry is intended, not a gap: when the failing seam is NOT the row
+          transition (the measured case — the card read threw), the stamp lands and the cadence survives a
+          restart; when the transition itself is what throws, NO stamp can land on that row, the durable
+          record is the per-window `sweep:candidate-failure` row alone, and the row deliberately stays due
+          forever, because nothing was written that could hide it. The stamp never increments a counter and
+          never throws out of this catch.
+          */
+          await this.stampStrandedContinuationFailure(item, error);
+          /*
+          FNXC:SweepFailureAudit 2026-12-07-20:05 (RUFU-1368):
+          The card-side owner. A candidate is always a live card (the row's task id is a cascade foreign
+          key), so the card itself carries the ownership: one bounded History line per (node, cause) per
+          window, through the duck-typed `logEntryOnce` seam `retry-refusal-log.ts` established. This
+          REPLACES RUFU-776's process-local warn memo (`strandedContinuationFailureWarned`): the window
+          claim below is the same bound with a durable counterpart, and a memo that dies with the process
+          is not a bound for a process that restarts every few minutes — the measured shape of this
+          incident. REJECTED alternative: `createRepeatSuppressedLog` — it is transition-only with no time
+          window, so a candidate that fails forever would print once per process forever.
+          */
+          await this.narrateStrandedContinuationRepairFailure(item, repairCause);
+          const failureSentence = `reconcileStrandedWorkflowContinuations: failed for ${item.id}: ${error instanceof Error ? error.message : String(error)}`;
           /*
           FNXC:SweepFailureAudit 2026-11-28-07:05 (RUFU-616 Step 4):
           One row's reclaim throwing wrote nothing before this: the verdict audit lives at the end of this
           same try, so the failure erased both the action and the record that an action was attempted. The
           loop keeps going to the next continuation exactly as before.
+
+          FNXC:SweepFailureAudit 2026-12-07-20:05 (RUFU-1368):
+          The returned claim boolean IS the RUFU-318 window bucket, so the console line rides the same
+          bound as the row: one per-candidate warn per (sweep, card, stage, 6-hour window), every repeat
+          demoted to debug. The row keeps its per-candidate-per-window cadence unchanged and no new dedupe
+          state is introduced. RUFU-776 ordered the warn ahead of the emit; that ordering is deliberately
+          inverted here because gating the warn on the claim requires the emit's answer first — the emit is
+          fire-and-forget bounded (it never throws, never exceeds the seam's own bound), so the inversion
+          changes no failure behavior, only which console level the sentence prints at.
           */
-          continuationFailures += 1;
-          await emitSweepFailureAudit({
+          const claimed = await emitSweepFailureAudit({
             sweep: "reconcile-stranded-workflow-continuations",
             stage: "continuation-repair",
             taskId: item.taskId,
+            cause: repairCause,
             error,
             store: this.store,
             memo: this.sweepFailureAuditMemo,
           });
+          if (claimed) {
+            log.warn(failureSentence);
+          } else {
+            // An identical repeat inside the window is debug, not warn: the durable record (row stamp or
+            // candidate row) is what stays countable, the console is not the bound.
+            log.debug(failureSentence);
+          }
         }
       }
       if (repaired > 0 || deferredCount > 0 || revealedCount > 0) {
@@ -19264,6 +19343,16 @@ durable record of "the automatic revival was spent here" stays distinguishable f
           + (deferredCount > 0 ? `; left ${deferredCount} hold(s) in place on the re-check ladder` : "")
           + (revealedCount > 0 ? `; revealed ${revealedCount} hold(s) past the deferral horizon` : ""),
         );
+      }
+      /*
+      FNXC:SweepFailureAudit 2026-12-07-20:05 (RUFU-1368):
+      One aggregate line per pass naming the count — the shape `stranded-reviewer-run-pass-report.ts`
+      defends as journald's heartbeat — so "this sweep is failing N candidates" stays legible at default
+      level while the per-candidate detail is no longer re-printed every pass. The per-candidate lines
+      stay bounded by the window claim above; nothing is silenced, only deduplicated at the console.
+      */
+      if (continuationFailures > 0) {
+        log.warn(`reconcileStrandedWorkflowContinuations aggregate: ${continuationFailures} continuation candidate(s) failed repair this pass; per-candidate records are window-bounded`);
       }
       return repaired;
     } catch (error) {
@@ -19283,6 +19372,90 @@ durable record of "the automatic revival was spent here" stays distinguishable f
         memo: this.sweepFailureAuditMemo,
       });
       return 0;
+    }
+  }
+
+  /**
+   * The durable, horizon-bound failure cadence for ONE continuation whose repair threw (RUFU-776).
+   *
+   * One state-preserving CAS on the row's own state writes `retryAfter` (the shipped deferral ladder),
+   * anchors `deferredSince` if absent (never rewritten), and records a bounded one-line failure identity
+   * in the row's `lastError` column — the column this table already carries for diagnostic history
+   * (precedent: `retireLapsedWorkItemClaim`; health reporting deliberately excludes `lastError`, so this
+   * cannot change a health verdict). The policy lives in the pure `strandedFailureDeferral`; this method
+   * owns only the read of the row's prior rung width and the write itself.
+   *
+   * Every guard here serves one rule: a failure record must never become a second failure. The write is
+   * wholly fire-and-forget (never throws out, never increments a counter), and a row whose own transition
+   * write throws carries NO stamp at all — the per-window `sweep:candidate-failure` row is then its only
+   * durable record and it deliberately stays due, because hiding a row whose writes are failing is the
+   * freeze RUFU-299 removed.
+   */
+  private async stampStrandedContinuationFailure(item: WorkflowWorkItem, error: unknown): Promise<void> {
+    try {
+      const transition = (this.store as Partial<TaskStore>).transitionWorkflowWorkItem;
+      if (typeof transition !== "function") return;
+      const nowMs = Date.now();
+      /* The rung is read off the row exactly as the `defer` path reads it: the width of `retryAfter`
+         against the instant the row last stopped (`updatedAt`). A restart re-derives it from the row,
+         never from process memory. */
+      const stoppedAt = new Date(item.updatedAt).getTime();
+      const rowWidthMs = item.retryAfter ? Date.parse(item.retryAfter) - stoppedAt : Number.NaN;
+      const decision = strandedFailureDeferral({
+        state: item.state,
+        blockedReason: item.blockedReason,
+        deferredSince: item.deferredSince,
+        priorWidthMs: Number.isFinite(rowWidthMs) && rowWidthMs > 0 ? rowWidthMs : 0,
+        nowMs,
+        errorName: error instanceof Error ? error.name : "Error",
+        errorMessage: error instanceof Error ? error.message : String(error),
+      });
+      if (decision.kind !== "stamp") return;
+      await transition.call(this.store, item.id, item.state, {
+        expectedState: item.state,
+        retryAfter: new Date(decision.retryAfterMs).toISOString(),
+        deferredSince: decision.deferredSince,
+        lastError: decision.lastError,
+      }).catch(() => undefined);
+    } catch {
+      // Best-effort by contract: the failure record must never become a second failure.
+    }
+  }
+
+  /**
+   * The card-side owner for ONE continuation whose repair threw (RUFU-1368).
+   *
+   * A candidate is always a live card — the row's task id is a cascade foreign key — so the failing card
+   * itself carries the ownership: one History line per (node, cause) per `WEDGE_RENOTIFY_COOLDOWN_MS`
+   * window through the duck-typed `logEntryOnce` seam (`retry-refusal-log.ts` established the shape,
+   * because the engine's fake stores do not all carry the once-seam). The sentence names what the pass
+   * could not do and what happened instead, and names no repair command an agent cannot perform.
+   *
+   * The write can never change the recovery: it is bounded and swallowed, exactly as the stamp above is.
+   * A store without the once-seam falls back to plain `logEntry` — the same degradation `recordApproval-
+   * DestroyingRetryRefusal` accepts, and bounded by the same 2 s race.
+   */
+  private async narrateStrandedContinuationRepairFailure(item: WorkflowWorkItem, cause: SweepFailureCause): Promise<void> {
+    const action = `[recovery] stranded-continuation repair failed (${cause}) — no verdict claimed for ${item.nodeId}; the deferral ladder bounds the next re-check`;
+    const dedupeKey = `stranded-continuation-repair-failure:${item.nodeId}:${cause}`;
+    try {
+      const store = this.store as Partial<TaskStore>;
+      const attempt = typeof store.logEntryOnce === "function"
+        ? store.logEntryOnce(item.taskId, { action, dedupeKey, windowMs: WEDGE_RENOTIFY_COOLDOWN_MS })
+        : typeof store.logEntry === "function"
+          ? store.logEntry(item.taskId, action)
+          : undefined;
+      if (attempt && typeof (attempt as PromiseLike<unknown>).then === "function") {
+        await Promise.race([
+          Promise.resolve(attempt as PromiseLike<unknown>),
+          new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 2_000);
+            (timer as unknown as { unref?: () => void }).unref?.();
+          }),
+        ]);
+      }
+    } catch {
+      // A missing or hostile log sink is a lost decoration, never a changed recovery.
     }
   }
 

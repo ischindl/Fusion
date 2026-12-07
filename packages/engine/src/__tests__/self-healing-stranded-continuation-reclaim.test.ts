@@ -27,7 +27,7 @@ vi.mock("../util/run-audit.js", async (importOriginal) => ({
 
 import { SelfHealingManager, type SelfHealingOptions } from "../self-healing.js";
 import { evaluateStrandedContinuationReclaim, strandedHoldConditionKey, strandedReclaimEpisodeWrite } from "../workflows/stranded-continuation-reclaim.js";
-import { STRANDED_CONTINUATION_RECLAIM_METADATA_KEY } from "@fusion/core";
+import { STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, TaskNotFoundError } from "@fusion/core";
 import { PLANNING_CLAIM_LIVENESS_BOUND_MS, registerPlanningLivenessProbe } from "../agents/planning-liveness.js";
 import { TriageProcessor } from "../triage.js";
 
@@ -86,7 +86,15 @@ function harness(
     getSettings: vi.fn(async () => ({ globalPause: false, enginePaused: false, ...settings } as Settings)),
     listDueWorkflowWorkItems: vi.fn(async () => items),
     listTasks: vi.fn(async () => [task]),
-    getTask: vi.fn(async (id: string) => (id === task.id ? task : undefined)),
+    getTask: vi.fn(async (id: string) => {
+      if (id === task.id) return task;
+      /*
+      FNXC:StrandedContinuationReclaim 2026-12-07-19:18 (RUFU-776): the production reader THROWS
+      TaskNotFoundError for an id it cannot resolve; answering `undefined` here would let the sweep's
+      task-missing branch pass tests it never passes in production.
+      */
+      throw new TaskNotFoundError(id);
+    }),
     updateTaskAtomic: vi.fn(async (_id: string, updater: (live: Task) => Partial<Task> | null) => {
       const patch = updater(task);
       if (patch) Object.assign(task, patch);
@@ -440,8 +448,24 @@ describe("planning liveness protects a live plan continuation", () => {
 
     await manager.reconcileStrandedWorkflowContinuations();
 
-    // The healthy row was reached, so one throw cannot silence the whole due set.
-    expect(transitions.map((entry) => entry.id)).toEqual(["wi-ok"]);
+    /*
+    FNXC:StrandedContinuationReclaim 2026-12-07-19:15 (RUFU-776):
+    The healthy row was reached, so one throw cannot silence the whole due set. The failing row's own
+    transition still works, so its failure cadence stamped it: a state-preserving write (same state,
+    ladder `retryAfter`, episode anchor, bounded `lastError`) — NOT a disposition. The old assertion
+    `["wi-ok"]` encoded the pre-RUFU-776 contract in which a failing row received no write at all.
+    */
+    expect(transitions.map((entry) => entry.id)).toEqual(["wi-dead", "wi-ok"]);
+    expect(transitions[0]).toMatchObject({
+      id: "wi-dead",
+      state: "running",
+      patch: expect.objectContaining({
+        expectedState: "running",
+        retryAfter: expect.any(String),
+        deferredSince: expect.any(String),
+        lastError: "reconcileStrandedWorkflowContinuations: Error: row read exploded",
+      }),
+    });
     const rows = recordRunAuditEventMock.mock.calls
       .map((call) => call[0] as Record<string, unknown>)
       .filter((row) => row.mutationType === "sweep:candidate-failure");

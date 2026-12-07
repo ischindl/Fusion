@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { HumanMergeApprovalState, Settings, Task, TaskStore, WorkflowIr, WorkflowWorkItem } from "@fusion/core";
 import {
   HUMAN_MERGE_APPROVAL_HOLD_MARKER,
+  TaskNotFoundError,
   buildHumanMergeHoldMarker,
   describeHumanMergeHoldSignature,
 } from "@fusion/core";
@@ -537,7 +538,16 @@ function harness(
   const store = {
     getSettings: vi.fn(async () => ({ globalPause: false, enginePaused: false } as Settings)),
     listDueWorkflowWorkItems: vi.fn(async () => current),
-    getTask: vi.fn(async (id: string) => (id === task.id ? task : undefined)),
+    getTask: vi.fn(async (id: string) => {
+      if (id === task.id) return task;
+      /*
+      FNXC:StrandedContinuationReclaim 2026-12-07-19:18 (RUFU-776): the production reader THROWS
+      TaskNotFoundError for an id it cannot resolve (hard miss or tombstone read without
+      includeDeleted). A double that answers `undefined` for unknown ids lets a "retire" test pass while
+      only ever exercising `task-terminal`, which is how the unreachable task-missing branch survived.
+      */
+      throw new TaskNotFoundError(id);
+    }),
     transitionWorkflowWorkItem: vi.fn(async (id: string, state: string, patch: Record<string, unknown>) => {
       transitions.push({ id, state, patch });
       return { ...current.find((entry) => entry.id === id)!, state };
@@ -834,9 +844,13 @@ function handoffHarness(
         .map((row) => ({ ...row }));
     }),
     listTasks: vi.fn(async () => [{ ...task }]),
-    getTask: vi.fn(async (id: string) => (
-      id === task.id ? task : holders.find((holder) => holder.id === id)
-    )),
+    getTask: vi.fn(async (id: string) => {
+      if (id === task.id) return task;
+      const holder = holders.find((entry) => entry.id === id);
+      if (holder) return holder;
+      // FNXC:StrandedContinuationReclaim 2026-12-07-19:18 (RUFU-776): production throws for unknown ids.
+      throw new TaskNotFoundError(id);
+    }),
     updateTask: vi.fn(async (_id: string, patch: Partial<Task>) => Object.assign(task, patch)),
     listWorkflowWorkItemsForTask: vi.fn(async (taskId: string) =>
       (taskId === task.id ? rows : []).map((row) => ({ ...row }))),

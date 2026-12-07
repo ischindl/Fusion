@@ -108,6 +108,32 @@ export const SWEEP_FAILURE_STAGES = [
 /** Which arm of the pass threw. Closed enum per sweep. */
 export type SweepFailureStage = (typeof SWEEP_FAILURE_STAGES)[number];
 
+/*
+FNXC:SweepFailureAudit 2026-12-07-20:05 (RUFU-1368):
+Which seam inside the arm threw, as a value the row can carry. RUFU-1368 measured 85 candidate failures
+in one 4-hour window from a single sweep with no attribution: the row said a card's repair threw, the
+console line carried the message (which journald may truncate, per RUFU-1369), and nothing durable said
+WHICH await died. The cause is assigned by construction at the call site — a labelled risky await leaves
+the label set until the operation succeeds — so the value is never reconstructed from prose.
+
+The vocabulary is deliberately small and closed: one value per risky seam class in the shared body, plus
+`unattributed` for a throw that no labelled seam carried (a pure-function fault, or a future arm that was
+never labelled). `unattributed` is an honest absence, not a failure of the mechanism: a row that says so
+tells the reader the vocabulary needs one more member, which is exactly the diagnosis a closed enum is
+for. Error prose stays unrepresentable exactly as RUFU-898 wrote it — `sweepFailureMetadata` still takes
+no error parameter.
+*/
+export const SWEEP_FAILURE_CAUSES = [
+  "task-read",
+  "verdict-evaluation",
+  "row-transition",
+  "audit-emit",
+  "unattributed",
+] as const;
+
+/** Which seam inside the arm threw. Closed enum; optional on a candidate row, absent on a pass row. */
+export type SweepFailureCause = (typeof SWEEP_FAILURE_CAUSES)[number];
+
 /**
  * The exact metadata shape of each arm. It is a separate closed type with a closed signature precisely
  * so a caught value has NO PARAMETER through which it could arrive: an error message, class, stack, or
@@ -115,7 +141,7 @@ export type SweepFailureStage = (typeof SWEEP_FAILURE_STAGES)[number];
  */
 export type SweepFailureMetadata =
   | { sweep: SweepFailureSweep; outcome: "aborted"; candidateFailureCount: number }
-  | { sweep: SweepFailureSweep; taskId: string; stage: SweepFailureStage };
+  | { sweep: SweepFailureSweep; taskId: string; stage: SweepFailureStage; cause?: SweepFailureCause };
 
 /**
  * Bucketed dedupe key for a pass-level abort.
@@ -170,10 +196,20 @@ export function sweepFailureMetadata(input: {
   sweep: SweepFailureSweep;
   stage?: SweepFailureStage;
   taskId?: string;
+  cause?: SweepFailureCause;
   candidateFailureCount?: number;
 }): SweepFailureMetadata {
   if (input.stage && input.taskId) {
-    return { sweep: input.sweep, taskId: input.taskId, stage: input.stage };
+    /*
+    FNXC:SweepFailureAudit 2026-12-07-20:05 (RUFU-1368):
+    `cause` is emitted only when the caller named one: the other sweeps' arms are unchanged by RUFU-1368,
+    and a key that appeared on every candidate row would make the census of the untouched sweeps lie about
+    what they instrument. A candidate row that omits it says "this caller did not attribute", never
+    "nothing attributed" — the stranded-continuation body always names one.
+    */
+    return input.cause
+      ? { sweep: input.sweep, taskId: input.taskId, stage: input.stage, cause: input.cause }
+      : { sweep: input.sweep, taskId: input.taskId, stage: input.stage };
   }
   return {
     sweep: input.sweep,
@@ -189,6 +225,11 @@ export interface SweepFailureReport {
   stage?: SweepFailureStage;
   /** Present only for a candidate-level failure — the card whose own repair threw. */
   taskId?: string;
+  /**
+   * Present only for a candidate-level failure whose caller labelled the risky await that threw
+   * (RUFU-1368). Closed enum; the caught value itself still has no path into the row.
+   */
+  cause?: SweepFailureCause;
   /**
    * The caught value. It exists in the signature only so a caller cannot forget the arm has one; it is
    * dropped below and has no path into the row — `sweepFailureMetadata()` takes no error parameter, so
@@ -211,8 +252,11 @@ export interface SweepFailureReport {
  * durable one — RUFU-453).
  *
  * The helper never throws and never awaits longer than the seam's own bound: an audit write must not
- * become the reason a recovery pass fails twice. The caller's `return 0` / `continue` and its console
- * line are unchanged by this module — that is the whole contract of RUFU-898.
+ * become the reason a recovery pass fails twice. The caller's `return 0` / `continue` and the row shape
+ * are unchanged by this module. RUFU-898's original contract also held the caller's console line
+ * unchanged; RUFU-1368 deliberately revises THAT half — the returned claim boolean is now a caller-side
+ * console gate (one per-candidate line per window, plus one aggregate line per pass), because a
+ * per-pass per-candidate warn was the measured journal volume this family could not bound.
  */
 export async function emitSweepFailureAudit(report: SweepFailureReport): Promise<boolean> {
   const now = report.now ?? Date.now();

@@ -27,7 +27,7 @@ episode-write failure that must not lose the re-queue.
 */
 import { describe, expect, it, vi } from "vitest";
 import type { Settings, Task, TaskStore, WorkflowWorkItem } from "@fusion/core";
-import { STRANDED_CONTINUATION_RECLAIM_METADATA_KEY } from "@fusion/core";
+import { STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, TaskNotFoundError } from "@fusion/core";
 
 const { recordRunAuditEventMock, resolveTaskLifecycleColumnsMock } = vi.hoisted(() => ({
   recordRunAuditEventMock: vi.fn(async () => undefined),
@@ -104,9 +104,17 @@ function harness(rows: WorkflowWorkItem[], options: HarnessOptions = {}) {
   const store = {
     getSettings: vi.fn(async () => ({ globalPause: false, enginePaused: false } as Settings)),
     listDueWorkflowWorkItems: vi.fn(async () => live.map((row) => ({ ...row }))),
-    getTask: vi.fn(async (id: string) => (id === task.id
-      ? task
-      : options.extraTasks?.find((entry) => entry.id === id))),
+    getTask: vi.fn(async (id: string) => {
+      if (id === task.id) return task;
+      const extra = options.extraTasks?.find((entry) => entry.id === id);
+      if (extra) return extra;
+      /*
+      FNXC:StrandedContinuationReclaim 2026-12-07-19:18 (RUFU-776): the production reader THROWS
+      TaskNotFoundError for an id it cannot resolve; answering `undefined` here would let the sweep's
+      task-missing branch pass tests it never passes in production.
+      */
+      throw new TaskNotFoundError(id);
+    }),
     transitionWorkflowWorkItem: vi.fn(async (id: string, state: string, patch: Record<string, unknown>) => {
       const row = live.find((entry) => entry.id === id);
       if (!row) throw new Error(`unknown work item ${id}`);

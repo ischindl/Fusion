@@ -417,6 +417,76 @@ function nextDeferralMs(priorWidthMs: number): number {
   return widest;
 }
 
+/*
+FNXC:StrandedContinuationReclaim 2026-12-07-19:15 (RUFU-776):
+The named export the sweep's FAILURE path consumes. The failure cadence reuses the very rung lookup the
+wait path uses, so a row that is both deferred and failing climbs one ladder instead of two independent
+ones — duplicating the lookup here would let the two drift. Internal call sites keep calling the private
+`nextDeferralMs` unchanged.
+*/
+export function nextReclaimDeferralMs(priorWidthMs: number): number {
+  return nextDeferralMs(priorWidthMs);
+}
+
+/** Disposition of the sweep's repeated-failure cadence for one failing continuation row. */
+export type StrandedFailureDeferral =
+  | { kind: "stamp"; retryAfterMs: number; deferredSince: string; lastError: string }
+  /** The episode outlived the horizon: the bound stops postponing and the row stays examinable. */
+  | { kind: "refuse" }
+  /** A shape this sweep must never stamp (dispatcher queue or a due-gated owner's hold). */
+  | { kind: "none" };
+
+/** Truncation bound on the one-line failure identity written to the row's `lastError` column. */
+const STRANDED_FAILURE_LAST_ERROR_MESSAGE_MAX_CHARS = 200;
+
+/*
+FNXC:StrandedContinuationReclaim 2026-12-07-19:15 (RUFU-776):
+One pure decision for the repeated-failure cadence, so the sweep holds no policy:
+
+- `none` for `runnable`/`retrying` rows and for a hold whose `blockedReason` is a due-gated owner
+  (`CLAIMABLE_HOLD_REASON_PREFIXES`, `HUMAN_MERGE_APPROVAL_HOLD_MARKER`) — the same prohibition the
+  classifier applies to `defer` (RUFU-263): those owners enumerate through the same due gate, and a
+  `retryAfter` stamp would hide the row from the only seam that can release it.
+- `refuse` when the row's own `deferredSince` anchor is at or past `RECLAIM_DEFERRAL_HORIZON_MS`. This is
+  RUFU-299's rule applied to a failure: past the horizon the bound stops postponing, the row stays due and
+  examinable by every reader, and the per-window `sweep:candidate-failure` row keeps counting it. A failure
+  bound can therefore never become the silent hiding the horizon was built to remove.
+- otherwise `stamp`: the next rung off the row's own stamped width, the anchor set IF ABSENT and never
+  rewritten (exactly the shipped `defer` rule), and a bounded one-line failure identity. A failing row
+  shares the wait episode's anchor deliberately: a shared anchor can only make a later horizon fire SOONER
+  (revealing the row earlier), never later.
+
+The caller owns every write: this returns a disposition and nothing else, and the sweep applies it through
+one state-preserving CAS that can never throw out of the failure catch.
+*/
+export function strandedFailureDeferral(input: {
+  state: string;
+  blockedReason: string | null | undefined;
+  deferredSince: string | null | undefined;
+  priorWidthMs: number;
+  nowMs: number;
+  errorName: string;
+  errorMessage: string;
+}): StrandedFailureDeferral {
+  if (input.state === "runnable" || input.state === "retrying") return { kind: "none" };
+  const reason = input.blockedReason?.trim() ?? "";
+  if (reason
+    && (CLAIMABLE_HOLD_REASON_PREFIXES.some((prefix) => reason.startsWith(prefix))
+      || reason.startsWith(HUMAN_MERGE_APPROVAL_HOLD_MARKER))) {
+    return { kind: "none" };
+  }
+  const anchorMs = input.deferredSince ? Date.parse(input.deferredSince) : Number.NaN;
+  if (Number.isFinite(anchorMs) && input.nowMs - anchorMs >= RECLAIM_DEFERRAL_HORIZON_MS) {
+    return { kind: "refuse" };
+  }
+  return {
+    kind: "stamp",
+    retryAfterMs: input.nowMs + nextReclaimDeferralMs(input.priorWidthMs),
+    deferredSince: input.deferredSince ?? new Date(input.nowMs).toISOString(),
+    lastError: `reconcileStrandedWorkflowContinuations: ${input.errorName}: ${input.errorMessage.slice(0, STRANDED_FAILURE_LAST_ERROR_MESSAGE_MAX_CHARS)}`,
+  };
+}
+
 /** Reason families whose wait the store's own claim predicate can re-take without this sweep. */
 function isPrincipalRoutingHold(reason: string): boolean {
   return CLAIMABLE_HOLD_REASON_PREFIXES.some((prefix) => reason.startsWith(prefix));
