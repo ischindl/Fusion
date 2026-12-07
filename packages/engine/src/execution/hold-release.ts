@@ -570,6 +570,17 @@ export interface HoldReleaseResult {
   */
   /** Cards standing in this project's fairness queue waiting for an evaluation turn after this pass. */
   fairnessQueueCount?: number;
+  /*
+  FNXC:HoldReleaseFairnessCoverage 2026-12-07-11:20 (RUFU-1296 Step 5):
+  The number no field carried: how many cards this pass ACTUALLY EXAMINED (`evaluatedTaskIds` at commit
+  time). `scanned=` and `over N tasks` are both the size of the one board read, and `heldCandidates=` counts
+  only holds reached, so a 19 s pass over a 1162-card board that reached 7 cards could only be read as
+  "16541 ms / 371 tasks ≈ 45 ms per held card" — a residual divided by the board, not by the reach. Printed
+  as its own field, always, including the zero on a preamble truncation, because "it examined nothing" is the
+  fact that makes a long pass legible.
+  */
+  /** Cards this pass examined and issued a verdict (or a non-hold answer) about. Printed on every pass. */
+  evaluatedCount?: number;
   /**
    * Queued cards this pass EXAMINED - the advancement the replaced rotation count could not express. A
    * pass whose whole budget went to the armed front partition drains nothing, and the field prints 0 on a
@@ -2245,11 +2256,30 @@ function weaveDeferredFronts(
   let armedIndex = 0;
   let nonArmedIndex = 0;
   let takeArmed = armedLeads;
+  /*
+  FNXC:HoldReleaseFairnessCoverage 2026-12-07-11:20 (RUFU-1296 Step 2):
+  The turn passes AFTER EVERY TAKE, not only when the stream whose turn it was ran out. The flip used to sit
+  in the exhausted-stream branch alone, so a successful take left `takeArmed` where it was and the leading
+  partition was drained whole: this function concatenated the two streams in leader-first order rather than
+  sharing the reach, and `takeDeferredLead`'s per-pass alternation only chose WHICH partition got the whole
+  pass. Field consequence on proj_9326d74a133b421a (1162 cards, `armed-first=34`, reach 3-12): every
+  armed-led pass examined zero queued cards — `fairness-advanced=0` on 16 of 39 loop-truncated lines, with
+  three consecutive RunFusion lines reading `=0 / =3 / =0` beside `starved-armed=22 / 34 / 27` — while every
+  queue-led pass left ALL 34 armed cards behind the break, breaking RUFU-807's bound in the direction
+  RUFU-1064's fix never touched. Taking one card and then always flipping restores both documented
+  guarantees: at any reach >= 2 each partition is reached on EVERY truncated pass, and at reach 1 the
+  per-pass leader alternation bounds a queued card's wait to one pass. Order within each stream is
+  unchanged and both surplus tails are still carried whole.
+  */
   while (armedIndex < armedStream.length || nonArmedIndex < nonArmedStream.length) {
     // Alternate, starting with this pass's leader, so neither stream can sit behind more than ONE card of the other.
-    if (takeArmed && armedIndex < armedStream.length) merged.push(armedStream[armedIndex++]!);
-    else if (!takeArmed && nonArmedIndex < nonArmedStream.length) merged.push(nonArmedStream[nonArmedIndex++]!);
-    else takeArmed = !takeArmed;
+    if (takeArmed) {
+      // Whosever turn it is, the pass is never asked to take from an empty stream.
+      merged.push(armedIndex < armedStream.length ? armedStream[armedIndex++]! : nonArmedStream[nonArmedIndex++]!);
+    } else {
+      merged.push(nonArmedIndex < nonArmedStream.length ? nonArmedStream[nonArmedIndex++]! : armedStream[armedIndex++]!);
+    }
+    takeArmed = !takeArmed;
   }
   return merged;
 }
@@ -2641,7 +2671,7 @@ export async function runHoldReleaseSweep(
         + `, budget-truncated unevaluated=${unevaluatedLabel}`
         + (unevaluatedCount === null ? ", preambleStage=before-board-read" : "")
         + (sweepMs > budgetMs ? `, budgetOverrunMs=${sweepMs - budgetMs}` : "")
-        + `, reads(settings=${counters.settings}, tasks=${counters.tasks}, batchSelections=${counters.batchSelections}, selections=${counters.selections}, definitions=${counters.definitions}, handoffMarkers=${counters.handoffMarkers}, prompts=${counters.prompts}, workItems=${counters.workItems}, evalSettings=${counters.evalSettings}), scanned=0, heldCandidates=0`;
+        + `, reads(settings=${counters.settings}, tasks=${counters.tasks}, batchSelections=${counters.batchSelections}, selections=${counters.selections}, definitions=${counters.definitions}, handoffMarkers=${counters.handoffMarkers}, prompts=${counters.prompts}, workItems=${counters.workItems}, evalSettings=${counters.evalSettings}), examined=0, scanned=0, heldCandidates=0`;
       schedulerLog.warn(summary);
       /*
       FNXC:HoldReleasePassAudit 2026-11-30-14:05 (RUFU-1207 Step 2): the preamble-truncated pass reports
@@ -3151,6 +3181,14 @@ export async function runHoldReleaseSweep(
     */
     const heldThisPass = new Set(result.held.map((held) => held.taskId));
     /*
+    FNXC:HoldReleaseFairnessCoverage 2026-12-07-11:20 (RUFU-1296 Step 5):
+    Taken here, before the post-loop phases begin, because this is the loop's own record of its reach and the
+    pass must stop being able to describe it after the fact. `evaluatedTaskIds` is already the sole authority
+    for "was this card examined?" at RUFU-807's badge clear and in `ReleaseQueue.consume`; reusing it here
+    adds no second opinion about one fact.
+    */
+    result.evaluatedCount = evaluatedTaskIds.size;
+    /*
     FNXC:HoldReleasePostLoopBound 2026-11-30-13:41 (RUFU-1207 Step 3):
     The post-loop allowance starts HERE, at the end of the candidate loop, not at the start of the pass:
     the release budget keeps every millisecond it was promised, and the bound only governs what the pass
@@ -3247,7 +3285,19 @@ export async function runHoldReleaseSweep(
       const drained = queue.consume(evaluatedTaskIds);
       drainedEntries = drained;
       if (drained.length > 0) result.fairnessAdvancedCount = drained.length;
-      queue.clear();
+      /*
+      FNXC:HoldReleaseFairnessCoverage 2026-12-07-11:20 (RUFU-1296 Step 2):
+      The whole-list `queue.clear()` this replaces was justified as "a pass that finished inside its budget
+      examined everyone, so the inversion is over by definition". The definition held only for cards the pass
+      actually reached: a queue member it skipped BEFORE its IR read (paused, backed off, premise-parked) was
+      deliberately not examined, was not in `evaluatedTaskIds`, and had its aged position discarded anyway.
+      The narrow removal is the one the pass can justify — `consume` takes the examined ids, `prune` takes the
+      ids that are no longer candidates — and the same predicate feeds both `sweepCandidateIds` and the loop's
+      skip, so the two cannot disagree about who a full pass was going to evaluate. An in-budget pass
+      therefore still ends with an empty queue, by measurement rather than by declaration. `clear()` stays on
+      the module for the test reset that needs an unconditional wipe.
+      */
+      queue.prune(sweepCandidateIds);
       armedDeferredTailsByProject.delete(projectKey);
     }
     /*
@@ -3608,7 +3658,7 @@ export async function runHoldReleaseSweep(
       + (result.budgetTruncated ? `, budget-truncated unevaluated=${result.unevaluatedCount ?? 0}` : "")
       + (sweepMs > budgetMs ? `, budgetOverrunMs=${sweepMs - budgetMs}` : "")
       + `, reads(settings=${counters.settings}, tasks=${counters.tasks}, batchSelections=${counters.batchSelections}, selections=${counters.selections}, definitions=${counters.definitions}, handoffMarkers=${counters.handoffMarkers}, prompts=${counters.prompts}, workItems=${counters.workItems}, evalSettings=${counters.evalSettings})`
-      + `, scanned=${allTasks.length}, heldCandidates=${counters.heldCandidates}`
+      + `, examined=${result.evaluatedCount ?? 0}, scanned=${allTasks.length}, heldCandidates=${counters.heldCandidates}`
       /*
       FNXC:HoldReleasePostLoopBound 2026-11-30-14:05 (RUFU-1207 Step 3):
       What the post-loop bound let the pass do, printed on every full-summary pass rather than only when it
@@ -3645,6 +3695,7 @@ export async function runHoldReleaseSweep(
         unevaluatedCount: result.unevaluatedCount ?? 0,
         scannedCount: allTasks.length,
         heldCandidateCount: counters.heldCandidates,
+        evaluatedCount: result.evaluatedCount ?? 0,
         armedFirstCount: result.armedPriorityCount ?? 0,
         rotatedDeferredCount: result.rotatedDeferredCount ?? 0,
         fairnessQueueCount: result.fairnessQueueCount ?? 0,

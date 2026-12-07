@@ -339,7 +339,15 @@ export class ReleaseQueue {
     return marked;
   }
 
-  /** Empty the queue — what a pass that finished inside its budget owes, and what a reset must do. */
+  /*
+  FNXC:HoldReleaseFairnessCoverage 2026-12-07-11:20 (RUFU-1296 Step 2):
+  This used to be documented as "what a pass that finished inside its budget owes". It is not: a full pass
+  reaches every CARD, but a queue member it skipped before its IR read (paused, backed off, premise-parked)
+  was never examined, and wiping it discarded an aged position the pass had not earned the right to erase.
+  The in-budget commit path now takes the narrower pair the pass can justify — `consume` for ids it examined,
+  `prune` for ids that are no longer candidates — so `clear()` is left for the unconditional test reset only.
+  */
+  /** Empty the queue unconditionally. The test reset; a production pass advances it, never wipes it. */
   clear(): number {
     const size = this.#entries.size;
     this.#entries.clear();
