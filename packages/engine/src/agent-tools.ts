@@ -24,7 +24,7 @@ The tool body below owns schema-shaped refusals only; candidacy, content proof, 
 import { HEARTBEAT_REVIEW_VERDICTS, recordHeartbeatReviewVerdict, type HeartbeatReviewVerdict } from "./review/record-review-verdict.js";
 import { emitBoundedRunAudit } from "./util/emit-bounded-run-audit.js";
 import { STORE_RETRY_GUIDANCE, dependencyDomainRefusal, dependencyRefusalResult, recordDependencyRefusal, stepLifecycleNoopResult, storeErrorResult, storeWriteFailure } from "./tool-store-errors.js";
-import { computeCrossParentDiagnosticClaim, computeCrossParentDiagnosticClaimId, computeParentIntentClaimId, DASHBOARD_USER_ID, dailyMemoryPath, describeMemoryProjectLaneVerdict, ensureOpenClawMemoryFiles, evaluateImplementationTaskBind, extractAgentProvisioningRequest, findSameAgentDuplicates, getMemoryBackendCapabilities, getProjectMemory, isEphemeralAgent, memoryLongTermPath, normalizeMessageParticipant, reconcileDeterministicDuplicate, resolveAgentProvisioningPolicy, resolveMemoryBackend, resolveMemorySearchTopic, resolveResearchSettings, resolveTaskGithubTracking, runDeterministicDuplicateGuard, scheduleQmdProjectMemoryRefresh, searchProjectMemory, shouldSkipBackgroundQmdRefresh, stashPageOrderNote, type MemoryProjectLaneVerdict, type StashSecretsReader, AgentTextCharsetError, assertAgentTextAllowed, describeCreateTaskTitleRejection, isDuplicatedPromptSectionError, isPromptDocumentUnpublishableError, isPromptShrinkRejectedError, PLAN_PREMISES_BULLETS_ONLY_RULE, largestPriorPromptBytes, MEMORY_SNIPPET_STRIDE_LINES, MEMORY_SNIPPET_WINDOW_LINES, countMemoryTermMatches, deriveMemoryQueryTerms, dropLineOverlappingMemoryHits, hasProjectMemoryContent, MemoryBackendError } from "@fusion/core";
+import { computeCrossParentDiagnosticClaim, computeCrossParentDiagnosticClaimId, computeParentIntentClaimId, DASHBOARD_USER_ID, dailyMemoryPath, describeMemoryProjectLaneVerdict, ensureOpenClawMemoryFiles, evaluateImplementationTaskBind, extractAgentProvisioningRequest, findSameAgentDuplicates, getMemoryBackendCapabilities, getProjectMemory, isEphemeralAgent, memoryLongTermPath, normalizeMessageParticipant, reconcileDeterministicDuplicate, resolveAgentProvisioningPolicy, resolveMemoryBackend, resolveMemorySearchTopic, resolveResearchSettings, resolveTaskGithubTracking, runDeterministicDuplicateGuard, scheduleQmdProjectMemoryRefresh, searchProjectMemory, searchProjectMemoryWikiPages, formatStashWikiRecallBlock, shouldSkipBackgroundQmdRefresh, stashPageOrderNote, type MemoryProjectLaneVerdict, type StashWikiRecallResult, type StashSecretsReader, AgentTextCharsetError, assertAgentTextAllowed, describeCreateTaskTitleRejection, isDuplicatedPromptSectionError, isPromptDocumentUnpublishableError, isPromptShrinkRejectedError, PLAN_PREMISES_BULLETS_ONLY_RULE, largestPriorPromptBytes, MEMORY_SNIPPET_STRIDE_LINES, MEMORY_SNIPPET_WINDOW_LINES, countMemoryTermMatches, deriveMemoryQueryTerms, dropLineOverlappingMemoryHits, hasProjectMemoryContent, MemoryBackendError } from "@fusion/core";
 import { scheduleStashMemoryFileIndexRefresh } from "./memory/stash-file-index-refresh.js";
 import { formatLongTermMemoryAppendReport, formatMemorySize, measureLongTermMemory, evaluateLongTermMemoryWrite, formatLongTermMemoryWriteRefusal, type LongTermMemoryScope, type LongTermMemoryWriteDecision } from "./memory/memory-budget.js";
 /*
@@ -7089,6 +7089,31 @@ export function createMemorySearchTool(rootDir: string, settings?: MemoryToolSet
         },
       }, settings, undefined, options?.secretsReader);
       /*
+      FNXC:StashWikiConsumer 2026-12-07-01:20 (operator decision "zapojit hned"):
+      The curator's pages are now read here, because until this line nothing in Fusion ever called
+      `searchWikiPages` — the curator consolidated rows into pages that no surface retrieved.
+      The project id comes from the same store-shaped reader the Stash key resolution already uses, duck-typed
+      because `StashSecretsReader` names only the key surface; when it cannot answer, the lane refuses itself
+      (`project-unresolved`) rather than searching owner-wide, which would quote another project's page as
+      this project's memory. The call can add one GET to a search and cannot change any row above it.
+      */
+      const wikiProjectId = (options?.secretsReader as unknown as {
+        getAsyncLayer?: () => { projectId?: string } | null;
+      } | undefined)?.getAsyncLayer?.()?.projectId;
+      const wikiResult: StashWikiRecallResult = await searchProjectMemoryWikiPages(
+        rootDir,
+        { query: params.query, ...(wikiProjectId ? { projectId: wikiProjectId } : {}) },
+        settings,
+        options?.secretsReader,
+      );
+      const wikiBlock = formatStashWikiRecallBlock(wikiResult);
+      const wikiDetails = {
+        outcome: wikiResult.outcome,
+        pageCount: wikiResult.pages.length,
+        filteredOutCount: wikiResult.filteredOutCount,
+        ...(wikiResult.failureCode ? { failureCode: wikiResult.failureCode } : {}),
+      };
+      /*
       FNXC:StashResultHygiene 2026-11-21-12:56 (RUFU-1088):
       The tie-break, not the sort. A page the lane labelled `positional` has NO relevance ordering, and
       re-sorting it by score-then-path replaces the only order it does have (the server's response order)
@@ -7128,11 +7153,18 @@ export function createMemorySearchTool(rootDir: string, settings?: MemoryToolSet
         the two it is. A caller that never hit a refusal gets today's byte-identical text and details.
         */
         const laneNote = projectLaneVerdict ? ` ${describeMemoryProjectLaneVerdict(projectLaneVerdict)}` : "";
+        /*
+        FNXC:StashWikiConsumer 2026-12-07-01:20: `NONE (<reason>)` answers a question about the DURABLE lanes.
+        A curator page is not a durable row, so the reason code stays exactly as RUFU-1012 defined it; what the
+        caller must not lose is the fact that a curated page DID match while no file row did. Silence here would
+        make the wiki invisible in exactly the case where it is the only thing that knows.
+        */
         return {
-          content: [{ type: "text" as const, text: `NONE (${emptyReason}) — ${MEMORY_EMPTY_HINTS[emptyReason]}${laneNote}` }],
+          content: [{ type: "text" as const, text: `NONE (${emptyReason}) — ${MEMORY_EMPTY_HINTS[emptyReason]}${laneNote}${wikiBlock ? `\n${wikiBlock}` : ""}` }],
           details: {
             results: [],
             emptyReason,
+            wiki: wikiDetails,
             termCount: queryTerms.length,
             ...(projectLaneVerdict ? { projectLane: projectLaneVerdict } : {}),
           },
@@ -7168,10 +7200,11 @@ export function createMemorySearchTool(rootDir: string, settings?: MemoryToolSet
             }`,
             result.snippet,
           ].join("\n"))
-          .join("\n\n");
+          .join("\n\n") +
+        (wikiBlock ? `\n\n${wikiBlock.trimEnd()}` : "");
       return {
         content: [{ type: "text" as const, text }],
-        details: { results, ...(projectLaneVerdict ? { projectLane: projectLaneVerdict } : {}) },
+        details: { results, wiki: wikiDetails, ...(projectLaneVerdict ? { projectLane: projectLaneVerdict } : {}) },
       };
     },
   };

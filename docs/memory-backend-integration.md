@@ -1063,3 +1063,38 @@ append-only store and are excluded at read time by manifest currency, not remove
 (`.fusion/agent-memory/<id>/MEMORY.md`) is still out of scope — its `sourcePath` would escape the corpus.
 And `searchWikiPages` still has no production caller, so curator-written pages remain unread by Fusion until
 a consumer is wired.
+
+## 8.16 The wiki has a reader now (consumer wired, 2026-12-07)
+
+`searchWikiPages` had been shipped complete, tested, exported — and called by nothing. That is a different
+defect from a broken surface: the curator was consolidating Fusion rows into pages while no Fusion surface
+retrieved them, so the operator paid curation cost for a write-only store. The operator decision at 2026-12-07
+was "wire it now", and the consumer is `fn_memory_search`.
+
+**The lane.** `searchProjectMemoryWikiPages` (`packages/core/src/memory/project-memory.ts`) resolves the
+project's Stash folder through the READ-ONLY door (`GET /api/v1/me/session-folders`, matched on
+`external_key = fusion-<projectId>`), asks `GET /api/v1/me/pages/search` with an over-fetched window, keeps
+only pages filed under that folder, and renders them as a labelled block after the file rows. The renderer
+`formatStashWikiRecallBlock` is exported beside the lane, because a renderer that is not exported next to the
+lane is a hint and not a surface — that separation is how the transport ended up with no caller.
+
+**Three rules the lane is built from.**
+1. It cannot change the durable answer. The call is wrapped; any throw or refusal contributes an empty page
+   list, and the file rows stay byte-identical. A wiki outage that redacts project memory would be worse than
+   no wiki.
+2. It writes no durable-read outcome row. RUFU-1152's registry answers "was durable memory reachable"; a
+   curator page being unreachable is not that question, and counting it there would turn a wiki hiccup into a
+   false "memory missing" verdict. The wiki outcome travels in its own `details.wiki` value and its own sentence.
+3. It is project-attributed or silent. Stash partitions by owner, so an owner-wide page answer mixes projects.
+   An unresolved folder REFUSES the search (`folder-unresolved`) rather than widening it, and a missing project
+   id refuses before any request (`project-unresolved`). `filteredOutCount` is the premise check: pages that
+   matched but live outside this project's folder are counted, which is the only way to tell "curation wrote
+   nothing" from "curation wrote into another folder".
+
+**Cost, stated.** Up to three GETs per `fn_memory_search` on a Stash project (folder, pages, nothing else),
+against a per-process cached folder id. Deliberately NOT wired into the per-turn recall cue or the proactive
+cue block: those run on every turn, and a curated page is worth one explicit search, not a standing tax.
+
+**Still unwired after this change.** `searchWithinProjectFolder` — the server-measured folder narrowing for the
+EVENT lane — still has zero production callers outside its own definition, and the dashboard's memory surfaces
+do not show curated pages. Both are the read-cutover slice, not this one.

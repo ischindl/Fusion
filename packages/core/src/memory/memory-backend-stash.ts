@@ -2030,7 +2030,7 @@ export class StashMemoryBackend implements MemoryBackend {
    */
   async searchWikiPages(
     rootDir: string,
-    options: { query: string; limit?: number; folderId?: string },
+    options: { query: string; limit?: number; folderId?: string; projectId?: string },
   ): Promise<StashWikiSearchResult> {
     const query = options.query.trim();
     if (query === "") return { status: "rejected", failureCode: "empty-query" };
@@ -2052,7 +2052,29 @@ export class StashMemoryBackend implements MemoryBackend {
     `workspaces.external_wiki_folder_id` / `end_users.wiki_folder_id` (:304, :455-472, :744-778), not as Fusion
     projects. The boundary stays `owner_user_id` under `X-Stash-Scope`; this filter narrows within one owner.
     */
-    const folderId = options.folderId?.trim() || undefined;
+    let folderId = options.folderId?.trim() || undefined;
+    /*
+    FNXC:StashWikiAttribution 2026-12-07-01:20 (operator decision "zapojit hned" for the wiki consumer):
+    A recall answer that quotes another project's curator page AS project memory is the RUFU-1008 class
+    wearing a new hat: Stash partitions by OWNER, and an operator with several Fusion projects has one
+    owner, so an owner-wide page search returns every project's pages. `searchWithinProjectFolder` already
+    refuses to answer unscoped when a scope was asked; the wiki lane now does the same thing through the
+    same read-only door (`resolveFolderIdByExternalKey`, a GET -- never the write lane's
+    `get-or-create`, which would let a search create a folder).
+    An unresolved folder REFUSES the search rather than widening it, and the refusal is a named code the
+    renderer can say out loud: `folder-unresolved` means the curator has never filed anything under this
+    project's key, which is a different sentence from "the wiki holds nothing about this question".
+    A caller that omits `projectId` keeps the pre-existing owner-wide answer; the agent-facing lane never
+    omits it, which is why the default is a documented hazard rather than a recommendation.
+    */
+    if (!folderId && options.projectId) {
+      try {
+        folderId = await this.resolveFolderIdByExternalKey(`fusion-${options.projectId}`);
+      } catch {
+        return { status: "unavailable", failureCode: "folder-lookup-threw" };
+      }
+      if (!folderId) return { status: "rejected", failureCode: "folder-unresolved" };
+    }
     const askLimit = folderId ? Math.min(STASH_WIKI_MAX_LIMIT, Math.max(limit * 4, limit)) : limit;
     const path = `/api/v1/me/pages/search?q=${encodeURIComponent(query)}&limit=${askLimit}`;
     let resp: unknown;

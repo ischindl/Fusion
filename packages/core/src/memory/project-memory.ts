@@ -52,6 +52,7 @@ import {
   reportStashReadScopeForRoot,
   stashBaseUrlFromSettings,
   type StashReadStoreHost,
+  type StashWikiPageHit,
 } from "./memory-backend-stash.js";
 import { appendRecallInstructionSection } from "./recall/recall-instructions.js";
 import type { RecallSearchHit } from "./recall/recall-types.js";
@@ -582,6 +583,147 @@ export async function searchProjectMemory(
     // which a recall emptied by the scope filter is indistinguishable from a project with nothing.
     reportStashReadScopeForRoot(secretsReader, stashBaseUrlFromSettings(resolvedSettings), rootDir);
   }
+}
+
+/*
+FNXC:StashWikiConsumer 2026-12-07-01:20 (operator decision "zapojit hned", after the index coverage pass):
+The wiki transport (`searchWikiPages`, GET /api/v1/me/pages/search) shipped tested and exported with ZERO
+production callers, which meant the curator was consolidating rows into pages that nothing in Fusion ever
+read -- storage and curation cost paid for a surface with no reader. This is the consumer.
+
+Three rules this lane is built out of, each one a class this board has already been burned by:
+
+1. IT MAY NOT CHANGE THE FILE ANSWER. The file rows are the durable answer and the curator is an
+   augmentation; the whole call is wrapped so any throw or refusal contributes an empty page list. A wiki
+   outage that redacts project memory would be worse than no wiki at all.
+2. IT MUST NOT WRITE THE DURABLE-READ OUTCOME REGISTRY. RUFU-1152's registry answers "was durable memory
+   reachable?". A curator page being unreachable is not that question, and counting it there would turn a
+   wiki hiccup into a false "memory missing" verdict on the same card that the operator escalates on. The
+   wiki outcome travels as its own value in the result and, at the tool, as its own sentence.
+3. IT IS PROJECT-ATTRIBUTED OR IT IS SILENT. Stash partitions by owner; one operator with several projects
+   has one owner-wide page set. Without a resolved project folder this lane refuses to ask and says so
+   (`project-unresolved` / `folder-unresolved`), because quoting another project's curated page here is the
+   RUFU-1008 contamination class. The number of pages the folder filter excluded rides along as
+   `filteredOutCount`, which is the only way to tell "the curator wrote nothing" from "the curator wrote
+   into someone else's folder" -- the premise this lane rests on, and one an agent session cannot measure
+   itself because the Stash key is not readable from here.
+*/
+
+/** Pages one recall call surfaces. Small on purpose: this text is injected into a lane's context. */
+export const STASH_WIKI_RECALL_PAGE_LIMIT = 3;
+
+/** Rendered body budget per page. The transport caps a body at 6000 chars; a recall page is a pointer, not a document. */
+export const STASH_WIKI_RECALL_SNIPPET_CHARS = 600;
+
+export interface StashWikiRecallResult {
+  /** Closed vocabulary of what the lane measured. `answered` means pages were kept, not that pages exist. */
+  readonly outcome:
+    | "answered"
+    | "no-match"
+    | "not-stash"
+    | "lane-absent"
+    | "project-unresolved"
+    | "folder-unresolved"
+    | "unavailable"
+    | "rejected";
+  readonly pages: readonly StashWikiPageHit[];
+  readonly failureCode?: string;
+  /** Owner-wide pages this call excluded for not being filed under this project's folder. */
+  readonly filteredOutCount: number;
+}
+
+/**
+ * Ask the curator wiki what it knows about this query, for this project only. Never throws, never emptying
+ * the caller's file rows, and never asking at all when project attribution cannot be established.
+ */
+export async function searchProjectMemoryWikiPages(
+  rootDir: string,
+  options: { query: string; limit?: number; projectId?: string },
+  settings?: MemorySettings,
+  secretsReader?: StashReadStoreHost,
+): Promise<StashWikiRecallResult> {
+  const query = options.query.trim();
+  if (query === "") return { outcome: "no-match", pages: [], filteredOutCount: 0 };
+  const resolvedSettings = secretsReader ? await resolveStashMemorySettings(secretsReader, settings) : settings;
+  const backend = resolveMemoryBackend(resolvedSettings);
+  if (backend.type !== "stash") return { outcome: "not-stash", pages: [], filteredOutCount: 0 };
+  const wiki = (backend as unknown as {
+    searchWikiPages?: (root: string, opts: { query: string; limit?: number; projectId?: string }) => Promise<unknown>;
+  }).searchWikiPages;
+  if (typeof wiki !== "function") return { outcome: "lane-absent", pages: [], filteredOutCount: 0 };
+  const projectId = options.projectId?.trim();
+  if (!projectId) return { outcome: "project-unresolved", pages: [], filteredOutCount: 0 };
+  try {
+    const answer = (await wiki.call(backend, rootDir, {
+      query,
+      projectId,
+      limit: Math.min(Math.max(Math.floor(options.limit ?? STASH_WIKI_RECALL_PAGE_LIMIT), 1), STASH_WIKI_RECALL_PAGE_LIMIT),
+    })) as {
+      status?: string;
+      pages?: StashWikiPageHit[];
+      failureCode?: string;
+      filteredOutCount?: number;
+    } | null;
+    const filteredOutCount = typeof answer?.filteredOutCount === "number" ? answer.filteredOutCount : 0;
+    if (answer?.status === "matched") {
+      const pages = Array.isArray(answer.pages) ? answer.pages : [];
+      return pages.length === 0
+        ? { outcome: "no-match", pages: [], filteredOutCount }
+        : { outcome: "answered", pages, filteredOutCount };
+    }
+    if (answer?.status === "no-match") return { outcome: "no-match", pages: [], filteredOutCount };
+    if (answer?.status === "unavailable") {
+      return { outcome: "unavailable", pages: [], filteredOutCount, failureCode: answer.failureCode };
+    }
+    if (answer?.failureCode === "folder-unresolved") {
+      return { outcome: "folder-unresolved", pages: [], filteredOutCount };
+    }
+    return { outcome: "rejected", pages: [], filteredOutCount, failureCode: answer?.failureCode };
+  } catch {
+    // Rule 1: the lane's own failure is reported, never propagated, and never dressed as "nothing exists".
+    return { outcome: "unavailable", pages: [], filteredOutCount: 0, failureCode: "threw" };
+  }
+}
+
+/**
+ * Render the wiki lane into the recall payload. Returns "" for the states that carry nothing the caller
+ * could act on (`no-match` on a stash project with pages elsewhere is NOT one of them -- see below).
+ *
+ * The `filteredOutCount` sentence is the premise check: pages exist for this owner but none are filed under
+ * this project's folder, which means the curator ran against a different destination. Saying nothing there
+ * would let the operator read "no wiki hits" forever while the real finding is "curation is not attributed
+ * to this project".
+ */
+export function formatStashWikiRecallBlock(result: StashWikiRecallResult): string {
+  if (result.outcome === "answered") {
+    const lines = result.pages.slice(0, STASH_WIKI_RECALL_PAGE_LIMIT).map((page) => {
+      const body = page.content.length > STASH_WIKI_RECALL_SNIPPET_CHARS
+        ? `${page.content.slice(0, STASH_WIKI_RECALL_SNIPPET_CHARS).trimEnd()} [...]`
+        : page.content;
+      const flags = [page.truncated ? "server-truncated" : "", page.folderId ? "" : "folder-unreported"]
+        .filter(Boolean)
+        .join(", ");
+      return `- ${page.name || "(untitled page)"} (page ${page.pageId}${flags ? `, ${flags}` : ""}):\n  ${body}`;
+    });
+    const head = `Curator pages (Stash wiki, this project's folder):`;
+    const premise = result.filteredOutCount > 0
+      ? ` (${result.filteredOutCount} further owner-wide page(s) were excluded for living outside this project's folder.)`
+      : "";
+    return `${head}${premise}\n${lines.join("\n")}\n`;
+  }
+  if (result.outcome === "no-match" && result.filteredOutCount > 0) {
+    return `Curator wiki: ${result.filteredOutCount} page(s) matched this query but none are filed under this project's folder, so nothing above came from the wiki. Curation is writing somewhere other than this project.\n`;
+  }
+  if (result.outcome === "folder-unresolved") {
+    return "Curator wiki: no Stash folder is registered for this project yet, so the page search was refused rather than widened to other projects' pages.\n";
+  }
+  if (result.outcome === "project-unresolved") {
+    return "Curator wiki: this project's id was not available to the search, so no page search was attempted (an owner-wide answer would mix other projects' pages into project memory).\n";
+  }
+  if (result.outcome === "unavailable" || result.outcome === "rejected") {
+    return `Curator wiki: not consulted (${result.outcome}${result.failureCode ? `: ${result.failureCode}` : ""}); the rows above come from the durable file layer and the event index only.\n`;
+  }
+  return "";
 }
 
 export async function getProjectMemory(

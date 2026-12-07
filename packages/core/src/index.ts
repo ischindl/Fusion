@@ -3773,6 +3773,14 @@ export {
   resolveMemorySearchTopic,
   resolveMemoryInstructionContext,
   type MemoryInstructionContext,
+  /*
+  FNXC:StashWikiConsumer 2026-12-07-01:20: the curator-wiki recall lane and its renderer leave core as a
+  pair. Splitting them across a boundary is what let the transport ship with no caller: a renderer that is
+  not exported next to the lane is a hint, not a surface.
+  */
+  searchProjectMemoryWikiPages,
+  formatStashWikiRecallBlock,
+  type StashWikiRecallResult,
 } from "./memory/project-memory.js";
 
 /*
