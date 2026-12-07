@@ -73,10 +73,16 @@ afterEach(() => {
 
 describe("completion claim citation parser", () => {
   /*
-  FNXC:CompletionClaimEvidence 2026-12-05-18:40 (RUFU-780):
-  Full replay of RUFU-780's persisted summary, the exact nine citations the live door refused at 17:16Z.
+  FNXC:CompletionClaimEvidence 2026-12-07-09:25 (RUFU-654, reversing RUFU-780's own expectation):
+  This replay used to assert that the three files in `… vitest run a b c` ARE citations, and the live door
+  refused RUFU-780 over them. RUFU-654 reproduced the same refusal on the same shape — landed work, merge
+  confirmed, three hours in `in-review / failed / merge_retries=3` — because the sentence was a command
+  telling a later reader how to regenerate an inventory, not an assertion that this card delivered those
+  files. Two cards, one shape: harvesting a command's arguments makes the door refuse delivered work.
+  The claim's DELIVERY bullet is still harvested, which is what keeps the anti-fabrication purpose intact;
+  the accepted cost is written in the paired case below.
   */
-  it("replays RUFU-780's own refused claim without the argv literal and the markdown wrapper", () => {
+  it("replays RUFU-780's claim as a delivery citation plus a command, not three phantom deliverables", () => {
     const claim = [
       "Landed **`packages/cli/src/commands/task-text-intake.ts**` as the typed-description carrier.",
       'The CLI array was ["task","comment","RUFU-677","--body","./notes.md"] and the example used --body-file notes/x.md.',
@@ -85,9 +91,29 @@ describe("completion claim citation parser", () => {
     expect(extractCompletionClaimCitations(claim).paths).toEqual([
       "packages/cli/src/commands/task-text-intake.ts",
       "notes/x.md",
-      "src/__tests__/task-text-intake.test.ts",
-      "src/__tests__/bin.test.ts",
-      "src/commands/__tests__/task.test.ts",
+    ]);
+  });
+
+  /*
+  FNXC:CompletionClaimEvidence 2026-12-07-09:25 (RUFU-654, measured in production):
+  The two halves that make this a contract rather than a workaround. The suppression fires on the command's
+  argument list ONLY, so a claim that names a file in prose is still held to it — including the same file a
+  command mentions. If the second assertion ever fails, the door has become inert, which is the failure mode
+  RUFU-484 exists to prevent.
+  */
+  it("does not harvest a command's argument, but still harvests the same file named in prose", () => {
+    const rufu654Line =
+      "Pred landingom je treba sa rozhodnut, ci inventar regenerovat (`FUSION_UPDATE_MERGE_INVENTORY=1 "
+      + "pnpm --filter @fusion/engine exec vitest run "
+      + "src/__tests__/merge-orphan-durable-write-inventory-drift.test.ts`), alebo ho ponechat vlastnikovi tej zmeny.";
+    expect(extractCompletionClaimCitations(rufu654Line).paths).toEqual([]);
+
+    const deliveredForm =
+      "Delivered `packages/engine/src/__tests__/merge-orphan-durable-write-inventory-drift.test.ts` "
+      + "(regenerate it with pnpm --filter @fusion/engine exec vitest run "
+      + "src/__tests__/merge-orphan-durable-write-inventory-drift.test.ts).";
+    expect(extractCompletionClaimCitations(deliveredForm).paths).toEqual([
+      "packages/engine/src/__tests__/merge-orphan-durable-write-inventory-drift.test.ts",
     ]);
   });
 

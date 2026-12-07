@@ -170,6 +170,32 @@ const TLD_SUFFIX_RE = /\.(?:com|org|net|io|dev|co|gov|edu|ai|me|app|xyz|info|biz
 /** Absolute, home, drive and UNC shapes are never repo-relative and can never exist on the integration ref. */
 const EXTERNAL_PATH_RE = /^(?:\/|~[/\\]|\\\\|[A-Za-z]:[/\\])/;
 
+/*
+FNXC:CompletionClaimEvidence 2026-12-07-09:25 (RUFU-654, measured in production):
+A path cited as an ARGUMENT of a command is not a claim about what this card delivered. RUFU-654 landed one
+file (`packages/cli/src/__tests__/retry-surface-clears-recovery-register.test.ts`), its merge was confirmed,
+and its finalize door refused it for three hours over a closing-summary sentence that only told a later
+reader how to regenerate an inventory:
+
+  `FUSION_UPDATE_MERGE_INVENTORY=1 pnpm --filter @fusion/engine exec vitest run
+   src/__tests__/merge-orphan-durable-write-inventory-drift.test.ts`
+
+The harvested token was that command's package-relative argument, so every rung the path arm has — literal
+ref check, the landing's recorded file list, the ignorable check, and the proof-entry suffix match —
+correctly answered "this card did not deliver that file", and a delivered card sat `in-review / failed`
+with `merge_retries=3` because its summary contained a shell command.
+
+The suppression is deliberately positional, not line-wide, and deliberately NOT a package-root resolution:
+resolving `src/…` against each workspace package would make the path arm accept a file this card never
+touched, which is the misattribution class the suffix match is written to refuse. It is also keyword-only, so
+a `./`-prefixed deliverable stays a citation (`landed ./packages/engine/src/util/run-audit.ts` is a delivery
+sentence, and an early `./` on a line must not mute the rest of it). Accepted cost, stated
+plainly: a deliverable named ONLY after a runner keyword on the same line is not harvested, so a delivery
+claim must name its file before naming the command that proves it — which is how every claim written this
+session actually reads, and the shape the fixtures below lock.
+*/
+const COMMAND_RUNNER_RE = /\b(?:pnpm|npm|npx|yarn|corepack|bunx|vitest|jest|playwright|pytest|gradle|mvn|dotnet|tsc|eslint|prettier|docker)\b|\bgo\s+test\b/gi;
+
 /** True when a hex token is plausibly a commit object id rather than a decimal measurement. */
 function looksLikeCommitSha(token: string): boolean {
   return /[a-f]/i.test(token);
@@ -202,7 +228,8 @@ function looksLikeCitedPath(rawToken: string): boolean {
 /**
  * Extract the citations a completion claim can be held to. Deterministic and false-positive-averse: a
  * hex token counts only inside a line that also carries a commit-context keyword, and a path counts only
- * when it is a repo-relative file path. Order-preserving and deduped, capped per kind.
+ * when it is a repo-relative file path that is NOT an argument of a command invocation on that line.
+ * Order-preserving and deduped, capped per kind.
  */
 export function extractCompletionClaimCitations(claimText: string): CompletionClaimCitations {
   const shas: string[] = [];
@@ -224,7 +251,15 @@ export function extractCompletionClaimCitations(claimText: string): CompletionCl
         if (shas.length >= COMPLETION_CLAIM_CITATION_CAP) break;
       }
     }
-    for (const rawToken of trimmed.split(/\s+/)) {
+    /*
+    A command runner appearing in the line is the boundary: everything from it onward is the command's own
+    argument list, not this card's delivery claim. See COMMAND_RUNNER_RE for the measured refusal this is.
+    */
+    const commandStartsAt = COMMAND_RUNNER_RE.exec(trimmed)?.index ?? -1;
+    COMMAND_RUNNER_RE.lastIndex = 0;
+    for (const match of trimmed.matchAll(/[^\s]+/g)) {
+      const rawToken = match[0];
+      if (commandStartsAt >= 0 && match.index >= commandStartsAt) continue;
       if (!looksLikeCitedPath(rawToken)) continue;
       const token = normalizeCitedPath(rawToken);
       if (seenPaths.has(token)) continue;

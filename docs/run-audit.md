@@ -3996,6 +3996,25 @@ markdown emphasis and inline-code markers are stripped from token edges (RUFU-78
 a path at all — an argv literal like `["task","comment","--body","./notes.md"]` is a code sample, and no tracked
 path in this repository contains either character.
 
+FNXC:CompletionClaimEvidence 2026-12-07-09:25 (RUFU-654, measured in production): **a command's argument list
+is not a delivery claim.** A runner keyword in a line (`pnpm`, `npm`, `vitest`, `tsc`, …) ends what that line
+may cite, because the text after it is how to *do* something, not what this card *delivered*. RUFU-654 landed
+one test file, had `mergeConfirmed: true`, and sat `in-review / failed / merge_retries=3` for over three hours
+re-refused at 04:51Z, 04:52Z and 07:55Z over this sentence in its closing summary:
+
+> ci inventar regenerovat (`FUSION_UPDATE_MERGE_INVENTORY=1 pnpm --filter @fusion/engine exec vitest run
+> src/__tests__/merge-orphan-durable-write-inventory-drift.test.ts`)
+
+The harvested citation was that command's package-relative argument, so every rung of the path arm — literal
+ref check, `landedFiles`, the ignorable check, the proof-entry suffix match — correctly answered "this card did
+not deliver that file", and the refusal was unimpeachable about a claim the card never made. RUFU-780 was
+refused on the identical shape (`Verified with pnpm … vitest run a b c`), so the suppression replaces a tested
+expectation rather than filling a gap. The cost is named: a deliverable mentioned *only* after a runner keyword
+on the same line is not harvested, so a claim must name its file before naming the command that proves it, and
+that pairing is asserted in `completion-claim-evidence-guard.test.ts` so an inert door is caught. Suppression is
+positional and never a package-root resolution — resolving `src/…` against each workspace package would accept
+a file the card never touched, which is the misattribution class the suffix match exists to refuse.
+
 **What a refusal is, and is not.** It is a **human wait**, the same disposition the neighbouring zero-commit
 and landing-truth doors produce: `blocked` out of the finalize primitive, the tool's in-place refusal shape at
 intake. It writes **no `status`, no `column`, no `mergeDetails`**, merges nothing, approves nothing, bypasses
