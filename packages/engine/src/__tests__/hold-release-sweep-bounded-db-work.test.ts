@@ -270,7 +270,17 @@ describe("hold-release bounded database work", () => {
     const result = await runHoldReleaseSweep(store, { now: () => now, budgetMs: 10 });
 
     expect(store.listTasks).not.toHaveBeenCalled();
-    expect(result).toMatchObject({ released: [], held: [], budgetTruncated: true, unevaluatedCount: 0 });
+    /*
+    FNXC:HoldReleaseBlindPass 2026-12-07-11:14 (RUFU-1311 follow-through):
+    This assertion used to demand `unevaluatedCount: 0` for a pass whose deadline died inside `getSettings` — a
+    pass that never read the board, so 0 was not a measurement but the empty-board number. `3ed7e3236a`
+    (fix(RUFU-1311): a pass that never read the board stops reporting the empty-board number) made a blind pass
+    refuse the count, and updated only `hold-release-reachability-repro.test.ts` of the two files asserting the
+    old contract, which left this file red on `main` while the engine-core allow-list kept CI blind to it.
+    The honest pair is the one RUFU-1311's own test takes: the key is ABSENT, not zero.
+    */
+    expect(result).toMatchObject({ released: [], held: [], budgetTruncated: true });
+    expect(result).not.toHaveProperty("unevaluatedCount");
   });
 
   it("stops at a preamble deadline without inventing held cards", async () => {
