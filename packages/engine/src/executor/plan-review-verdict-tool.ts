@@ -48,7 +48,6 @@ import {
   computePlanApprovalFingerprint,
   PLAN_REVIEW_GROUP_ID,
   type RunMutationContext,
-  type Task,
   type TaskStore,
   type WorkflowReviewFinding,
   type WorkflowStepResult,
