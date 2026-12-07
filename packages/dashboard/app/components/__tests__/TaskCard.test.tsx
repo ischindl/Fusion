@@ -8873,7 +8873,7 @@ describe("TaskCard stall-reason wiring", () => {
           column: "todo",
           stallReason: {
             code: "release-sweep-budget-starved",
-            reason: "Plan Review is queued, but the hold/release sweep keeps deferring this card past its per-pass budget.",
+            reason: "Plan Review is queued, but the hold/release sweep has not reached this card.",
             observedAt: "2026-11-21T00:00:00.000Z",
             waitedMs,
           },
@@ -8884,8 +8884,16 @@ describe("TaskCard stall-reason wiring", () => {
     );
     const chip = screen.getByTestId("card-stall-reason-FN-001");
     // The chip renders the headline with the measured wait, the same shape RUFU-393's chip asserts.
-    expect(chip.textContent).toContain("release pass keeps running out of budget before this card (5 h 0 m)");
+    expect(chip.textContent).toContain("release pass has not reached this card yet (5 h 0 m)");
     expect(chip.textContent).not.toContain("{{waited}}");
+    /*
+    FNXC:HoldReleaseCoverageNotCapacity 2026-12-07-12:55 (RUFU-1296 Step 3):
+    The chip is the surface an operator actually reads, so the wrong mechanism may not reappear here: the
+    measured window carried `live_exec=0` and `moves/30m=0` with 1 158 cards unevaluated. Nothing was full and
+    no slot was contended, so copy that blames a budget or a free slot sends the operator to a knob that was
+    never the cause.
+    */
+    expect(chip.textContent).not.toMatch(/per-pass budget|out of budget|free slot|lane is full|capacity/i);
     expect(chip.getAttribute("data-stall-code")).toBe("release-sweep-budget-starved");
     const card = document.querySelector(".card") as HTMLElement;
     expect(card.getAttribute("data-task-stall-reason")).toBe("release-sweep-budget-starved");

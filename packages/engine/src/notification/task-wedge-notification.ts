@@ -820,7 +820,14 @@ export function describeWithheldAdmissionWedge(
 /** Per-kind remedy copy. The three kinds wait on three different lanes, so one sentence would name the wrong door. */
 function withheldAdmissionWedgeAction(kind: LiveWithheldAdmissionEpisode["kind"]): string {
   if (kind === "hold-release-starved") {
-    return "Review the release sweep's per-pass budget and the dispatcher's cadence - the release was armed but never reached. No boost, move, or retry was performed.";
+    /*
+    FNXC:HoldReleaseCoverageNotCapacity 2026-12-07-13:05 (RUFU-1296 Step 3):
+    This line used to tell the operator to review "the release sweep's per-pass budget and the dispatcher's
+    cadence" — two knobs, neither of which was the cause. The measured episode carried `live_exec=0` and
+    `moves/30m=0` with 1 158 cards unevaluated: the sweep was not competing for capacity, it simply kept
+    reaching other cards. The remedy that actually shortens this wait is the length of the lane the pass walks.
+    */
+    return "Review how many cards the release sweep walks before it reaches this one - its passes evaluated other cards and not this one, and no lane or slot was full. No boost, move, or retry was performed.";
   }
   if (kind === "plan-admission") {
     return "Review planning admission capacity - a planner slot was withheld. No boost, move, or retry was performed.";

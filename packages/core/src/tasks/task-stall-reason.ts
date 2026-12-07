@@ -710,9 +710,20 @@ by a board whose poll interval happens to be long.
 */
 export const HOLD_RELEASE_STARVATION_NAME_AFTER_DEFERRALS = 3;
 
-/** The single operator sentence for the code. Display copy; consumers branch on `code`. */
+/**
+ * The single operator sentence for the code. Display copy; consumers branch on `code`.
+ *
+ * FNXC:HoldReleaseCoverageNotCapacity 2026-12-07-12:55 (RUFU-1296 Step 3):
+ * This sentence used to blame a budget — "has not reached it within its per-pass budget" — and the blame was
+ * wrong in the one case it was read. The measured population behind the code carried `live_exec=0` and
+ * `moves/30m=0` with 1 158 cards unevaluated: no slot was contended, nothing was full, and the operator who
+ * followed the sentence went to look for a capacity knob. What the code actually records is that each pass
+ * evaluates the few cards at the head of its queue and this card has not been among them, which is a coverage
+ * fact. The CODE stays `release-sweep-budget-starved` — a code union and its stored episodes are not renamed
+ * for a wording change, and every persisted row would read as an unknown code — only its sentence moved.
+ */
 export const HOLD_RELEASE_STARVED_STALL_REASON =
-  "Its release is armed but the task dispatcher has not reached it within its per-pass budget; it is waiting on the dispatcher, not on a free slot.";
+  "Its release is armed, but the hold-release sweep has not reached this card: each pass evaluates the few cards at the head of its queue and this one has not been among them. It is waiting on the sweep's coverage, not on a free slot.";
 
 /** Code union of the persisted episode — the codes the row itself can carry. */
 type HoldReleaseStarvationEpisodeCode = TaskHoldReleaseStarvationCode;

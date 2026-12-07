@@ -715,8 +715,12 @@ The chip for a card the release sweep keeps deferring. Two wording rules, both l
 - It never says "failed", "stuck", or "will run". Nothing is wrong with the card — it is planned, armed, and
   correct — and the sentence that promised a run is the exact copy this task removes from the refusal path.
   A chip that repeated that promise on the board would restore the defect on the surface operators watch.
-- It names the mechanism and the wait, because "deferred by a scheduler pass that ran out of budget" and
+- It names the mechanism and the wait, because "the release pass has not reached this card" and
   "queued normally" looked identical for five hours and the difference decides whether an operator acts.
+  RUFU-1296 Step 3 moved the mechanism's name: this block used to cite "a scheduler pass that ran out of
+  budget" as the thing being named, which sent an operator to a capacity knob while the measured window read
+  `live_exec=0` and `moves/30m=0` with 1 158 cards unevaluated. Nothing was full; the pass had simply not
+  reached the card. The stall CODE is unchanged, so this chip still resolves through the same code.
 
 The age comes from the server's `waitedMs`, measured in core from the episode's own `firstAt` — never from
 `updatedAt`, which any writer bumps — and is formatted by core's shared rule so the CLI and this banner read
@@ -733,15 +737,15 @@ function holdReleaseStarvationReason(
     code: "release-sweep-budget-starved",
     badgeLabel: t("stall.release-sweep-budget-starved.badgeLabel", "Awaiting a release pass"),
     headline: waited
-      ? t("stall.release-sweep-budget-starved.headline", "The scheduler's release pass keeps running out of budget before this card ({{waited}})", { waited })
-      : t("stall.release-sweep-budget-starved.headlineUnspecified", "The scheduler's release pass keeps running out of budget before this card"),
+      ? t("stall.release-sweep-budget-starved.headline", "The scheduler's release pass has not reached this card yet ({{waited}})", { waited })
+      : t("stall.release-sweep-budget-starved.headlineUnspecified", "The scheduler's release pass has not reached this card yet"),
     description: t(
       "stall.release-sweep-budget-starved.description",
-      "This card is planned and its plan review is queued, but the pass that releases cards has examined other cards past its per-pass limit every time and has not reached this one. No gate has refused it.",
+      "This card is planned and its plan review is queued, but every pass that releases cards reached other cards first and ended there. No gate refused it and no lane was full.",
     ),
     suggestedAction: t(
       "stall.release-sweep-budget-starved.suggestedAction",
-      "Nothing on this card needs fixing: the pass re-attempts every cycle, so shorten the planning lane it is competing with (finish or archive cards in it) to let it reach this one sooner.",
+      "Nothing on this card needs fixing: the pass re-attempts every cycle, so shorten the planning lane it shares its reach with (finish or archive cards in it) to let it reach this one sooner.",
     ),
   };
 }

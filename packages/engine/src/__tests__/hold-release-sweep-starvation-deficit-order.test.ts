@@ -7,7 +7,7 @@ reached on the NEXT pass instead of after one round trip over the lane.
 Measured need (RunFusion proj_9326d74a133b421a, 2026-11-22): 402 of 448 todo cards carried a real
 `sourceMetadata.holdReleaseStarvation` episode, 305 of them at `stallCount >= 100` (max 128). RUFU-1064 -
 the card that fixes this very sweep - was refused with "deferred it 114 times without reaching it (928
-cards were left unevaluated behind its per-pass budget)".
+cards were left unevaluated while it reached others)".
 
 Every case here runs the SAME board with ONE variable changed, and the assertion is the release itself
 (`result.released`) rather than an internal counter. The pass budget is deliberately set so the sweep can

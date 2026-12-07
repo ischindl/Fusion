@@ -439,9 +439,13 @@ describe("TaskDetailModal release-sweep starvation stallReason", () => {
     );
     const banner = screen.getByTestId("task-detail-stall-reason-FN-STARVED");
     expect(banner.getAttribute("data-stall-code")).toBe("release-sweep-budget-starved");
-    expect(banner).toHaveTextContent("release pass keeps running out of budget before this card (5 h 0 m)");
+    expect(banner).toHaveTextContent("release pass has not reached this card yet (5 h 0 m)");
     const description = banner.querySelector(".task-stall-reason-description")?.textContent ?? "";
     expect(description.trim().length).toBeGreaterThan(0);
+    // FNXC:HoldReleaseCoverageNotCapacity 2026-12-07-12:55 (RUFU-1296 Step 3): the banner names coverage, and
+    // may not send the operator to a capacity knob that was never the cause (measured: live_exec=0, 1 158
+    // cards unevaluated). Asserted as an absence so a rewording survives and a regression to budget-blame does not.
+    expect(description).not.toMatch(/per-pass budget|out of budget|free slot|lane is full|capacity/i);
     // Localized catalog copy, not the engine's sentence.
     expect(description).not.toContain("engine sentence for");
     expect(banner.querySelector(".task-stall-reason-action")?.textContent?.trim().length).toBeGreaterThan(0);
@@ -483,7 +487,7 @@ describe("TaskDetailModal release-sweep starvation stallReason", () => {
       }),
     );
     const banner = screen.getByTestId("task-detail-stall-reason-FN-STARVNOAGE");
-    expect(banner).toHaveTextContent("release pass keeps running out of budget before this card");
+    expect(banner).toHaveTextContent("release pass has not reached this card yet");
     expect(banner.querySelector(".task-stall-reason-headline")?.textContent).not.toMatch(/\(\s*\)/);
   });
 

@@ -814,12 +814,22 @@ export function releaseSweepStarvedWaitDetail(
   const unevaluated = episode?.unevaluatedCount;
   const ageMs = episode ? holdReleaseStarvationAgeMs(episode, nowMs) : 0;
   const age = formatStarvationAge(ageMs);
+  /*
+  FNXC:HoldReleaseCoverageNotCapacity 2026-12-07-13:05 (RUFU-1296 Step 3):
+  Two clauses of this sentence blamed the wrong mechanism. "Left unevaluated behind its per-pass budget" and
+  "has run out of budget before this card every time" both send an operator to a capacity knob, while the
+  window that produced this episode read `live_exec=0` and `moves/30m=0` with 1 158 cards unevaluated — nothing
+  was contended and nothing was full. The pass does have a budget and does spend it; the claim a surface may
+  make is the one the episode proves: the pass reached OTHER cards and not this one. The measured count keeps
+  its own words (`${unevaluated} cards were left unevaluated`) because that is a fact the row carries and what
+  the CLI asserter pins; only the causal clause moved.
+  */
   return (
     ` Plan Review is queued for this card, but the hold/release sweep has deferred it ${deferred} `
     + `time${deferred === 1 ? "" : "s"} without reaching it`
-    + `${unevaluated !== undefined ? ` (${unevaluated} cards were left unevaluated behind its per-pass budget)` : ""}`
+    + `${unevaluated !== undefined ? ` (${unevaluated} cards were left unevaluated while it reached others)` : ""}`
     + ` — it has been waiting ${age}. No gate has refused this card: the sweep never reached it to ask; the `
-    + "next actor is the hold/release sweep, which re-attempts every pass and has run out of budget before this card every time."
+    + "next actor is the hold/release sweep, which re-attempts every pass and has not reached this card yet."
   );
 }
 

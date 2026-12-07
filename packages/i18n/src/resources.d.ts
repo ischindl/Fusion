@@ -4524,6 +4524,7 @@ export default interface Resources {
       "currentTip": "Current tip",
       "hidePhases": "Hide merge phases",
       "invalidated": "Approval aged out against newer content",
+      "liveTipUnknown": "no tip-advance row recorded the live tip",
       "noOpenPhase": "No phase is still open — every recorded phase has a successor.",
       "noVerdict": "No review verdict recorded yet, so tip drift is not measured.",
       "phase": {
@@ -4538,7 +4539,7 @@ export default interface Resources {
         "tip-rebuild": "Rebuilt on the new tip",
         "worktree-state": "Checked the working copy"
       },
-      "phaseCountAria": "{{completed}} of {{pipeline}} merge phases written"
+      "phaseCountAria": "{{completed}} of {{pipeline}} merge phases written",
       "phaseRecordSpan": "Record span {{span}} over {{rows}} rows — a window between records, not work time",
       "phasesTrimmed": "Phases are outside the window that could be read.",
       "ranAgain": "Ran {{times}} times after the tip moved underneath it",
@@ -9400,10 +9401,10 @@ export default interface Resources {
       },
       "release-sweep-budget-starved": {
         "badgeLabel": "Awaiting a release pass",
-        "description": "This card is planned and its plan review is queued, but the pass that releases cards has examined other cards past its per-pass limit every time and has not reached this one. No gate has refused it.",
-        "headline": "The scheduler's release pass keeps running out of budget before this card ({{waited}})",
-        "headlineUnspecified": "The scheduler's release pass keeps running out of budget before this card",
-        "suggestedAction": "Nothing on this card needs fixing: the pass re-attempts every cycle, so shorten the planning lane it is competing with (finish or archive cards in it) to let it reach this one sooner."
+        "description": "This card is planned and its plan review is queued, but every pass that releases cards reached other cards first and ended there. No gate refused it and no lane was full.",
+        "headline": "The scheduler's release pass has not reached this card yet ({{waited}})",
+        "headlineUnspecified": "The scheduler's release pass has not reached this card yet",
+        "suggestedAction": "Nothing on this card needs fixing: the pass re-attempts every cycle, so shorten the planning lane it shares its reach with (finish or archive cards in it) to let it reach this one sooner."
       },
       "stalled-review": {
         "badgeLabel": "Stalled review",

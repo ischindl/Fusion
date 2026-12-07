@@ -1583,9 +1583,9 @@ describe("stallReason — the withheld hold→WIP crossing", () => {
 
 /*
 FNXC:HoldReleaseArmedPriority 2026-11-21-09:35 (RUFU-807 Step 5):
-A card whose own plan review is armed and queued, while the pass that would release it examines other cards
-past its per-pass budget every time, was indistinguishable on the board from a card waiting normally — and
-the surfaces that spoke both lied about it. RUFU-805 held that shape for five hours.
+A card whose own plan review is armed and queued, while every pass that would release it reaches other cards
+first, was indistinguishable on the board from a card waiting normally — and the surfaces that spoke both lied
+about it. RUFU-805 held that shape for five hours.
 
 These assertions pin the three things the chip has to get right:
   - it renders the measured wait, in human units, from the authority's own `waitedMs`;
@@ -1630,6 +1630,15 @@ describe("stallReason — the release sweep that never reaches the card", () => 
     const all = `${result?.badgeLabel} ${result?.headline} ${result?.description} ${result?.suggestedAction}`;
     // The removed promise, in every shape it arrived in.
     expect(all).not.toMatch(/will run|releases itself/i);
+    /*
+    FNXC:HoldReleaseCoverageNotCapacity 2026-12-07-12:55 (RUFU-1296 Step 3):
+    The chip may not blame a budget or a free slot. That is not a style rule: the window this code fired on
+    read `live_exec=0` and `moves/30m=0` with 1 158 cards unevaluated, so no slot was contended and nothing
+    was full, and an operator following the old copy went to look for a capacity knob that had never been the
+    cause. Asserting the absence of the wrong mechanism is what survives a rewording; asserting today's exact
+    sentence would not.
+    */
+    expect(all).not.toMatch(/per-pass budget|out of budget|free slot|lane is full|capacity/i);
     // Nothing failed; sending the operator to the failure lane would be the wrong knob.
     expect(all).not.toMatch(/\bfail(ed|ure)?\b/i);
     // It must never read as a gate the operator can waive — that is the other wrong knob.

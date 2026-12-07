@@ -314,7 +314,7 @@ describe("unclaimedPlanningWaitDetail — one sentence per starved code", () => 
 FNXC:HoldReleaseArmedPriority 2026-11-21-08:35 (RUFU-807 Step 4):
 The second false promise over one armed row. RUFU-1050 removed the sentence for a row no consumer will
 take; RUFU-805's row was healthy and DUE, and the card still sat five hours because the hold/release
-sweep — the only automatic mover a held card has — ran out of per-pass budget before reaching it. Both
+sweep — the only automatic mover a held card has — reached other cards and not it. Both
 arms that name a run had to learn this state, and both had to keep their historical wording byte-for-byte
 when the card carries no such observation, because a card whose wait is honest deserves the old sentence.
 

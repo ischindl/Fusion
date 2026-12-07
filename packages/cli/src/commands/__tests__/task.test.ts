@@ -1538,9 +1538,14 @@ describe("project-aware task command behavior", () => {
   observed to defer, and the CLI's job is to print it UNMODIFIED — no truncation to the first sentence,
   no substitution of the wire code, no local rewording. This asserts the pass-through of the new copy
   specifically, because the existing RUFU-718 case only proves the OLD sentence survives intact.
+
+  FNXC:HoldReleaseCoverageNotCapacity 2026-12-07-13:05 (RUFU-1296 Step 3): the fixture below is the engine's
+  sentence, so it moved with the engine's — the two clauses that blamed a per-pass budget now name coverage
+  ("while it reached others", "has not reached this card yet"). The pass-through assertion is the point of this
+  case and is unchanged; the fixture is reworded, not the rule.
   */
-  it("prints the budget-starved admission sentence verbatim, without restoring the false promise", async () => {
-    const starvedSentence = "Plan Review has not reported a passing verdict for this plan, so the card cannot enter execution. Plan Review is queued for this card, but the hold/release sweep has deferred it 4 times without reaching it (700 cards were left unevaluated behind its per-pass budget) — it has been waiting 3 hours. No gate has refused this card: the sweep never reached it to ask; the next actor is the hold/release sweep, which re-attempts every pass and has run out of budget before this card every time.";
+  it("prints the release-starved admission sentence verbatim, without restoring the false promise", async () => {
+    const starvedSentence = "Plan Review has not reported a passing verdict for this plan, so the card cannot enter execution. Plan Review is queued for this card, but the hold/release sweep has deferred it 4 times without reaching it (700 cards were left unevaluated while it reached others) — it has been waiting 3 hours. No gate has refused this card: the sweep never reached it to ask; the next actor is the hold/release sweep, which re-attempts every pass and has not reached this card yet.";
     const current = makeTask({ id: "RUFU-807-C", column: "planning" });
     const moveTask = vi.fn();
     const store = {
