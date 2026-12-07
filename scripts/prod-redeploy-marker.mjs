@@ -122,7 +122,9 @@ ever created.
 
   --resolve              report the resolution only; never writes (default)
   --write                additionally write the tip, atomically, into the resolved live directory
-  --tip <sha>            required with --write: 7-40 hex digits, the tip being requested
+  --tip <sha>            required with --write: 7-40 hex digits, the tip being requested. A short tip is
+                         expanded to the full commit sha it names before writing, because the reader compares
+                         the marker byte-for-byte against the FULL tip; an abbreviated request can never be honoured.
   --at <marker-path>     the marker path the caller intends; honored only when the live unit carries it
   --unit <name>          unit to ask (default ${DEFAULT_UNIT})
   --family <glob>        unit-file glob for the watchdog family (default: the unit minus its last segment)
@@ -482,19 +484,46 @@ export function resolveRequest(
     if (!TIP_RE.test(cleanTip)) {
       return refuse("bad-tip", `--tip needs 7-40 hex digits, got ${JSON.stringify(cleanTip)}`);
     }
+    /*
+    FNXC:ProdRedeployMarkerTip 2026-12-07-22:44:
+    The watchdog compares this marker byte-for-byte against the FULL tip — `[ "$act_tip" != "$MAIN_TIP" ]` in
+    ~/bin/fusion-prod-redeploy-on-landing.sh — while it logs BOTH sides truncated to 12 characters. An abbreviated
+    marker is therefore refused on every poll, and the refusal reads as two identical-looking strings
+    ('853c1bff9633' vs 853c1bff9633): a length mismatch wearing a mismatch's clothing. So the writer expands a
+    short tip to the commit it names, and refuses a prefix that is ambiguous or does not resolve, instead of
+    publishing a request that can never be honoured.
+    */
+    let cleanTipNormalized = cleanTip.toLowerCase();
+    if (cleanTipNormalized.length < 40) {
+      const repoRoot = resolvePath(dirname(fileURLToPath(import.meta.url)), "..");
+      const expanded = spawnSync("git", ["rev-parse", "--verify", `${cleanTip}^{commit}`], {
+        cwd: repoRoot,
+        encoding: "utf8",
+      });
+      const full = String(expanded.stdout ?? "").trim().toLowerCase();
+      if (expanded.status !== 0 || !/^[0-9a-f]{40}$/.test(full)) {
+        return refuse(
+          "tip-unresolvable",
+          `--tip ${JSON.stringify(cleanTip)} does not resolve to exactly one commit in ${repoRoot}; ` +
+            `write the full 40-hex tip instead (the marker reader compares the whole string)`,
+        );
+      }
+      cleanTipNormalized = full;
+    }
+
     let previous = "";
     try {
       previous = readFile(target).trim();
     } catch {
       previous = "";
     }
-    if (previous !== "" && previous !== cleanTip) facts.previous_tip = previous;
+    if (previous !== "" && previous !== cleanTipNormalized) facts.previous_tip = previous;
 
     // Atomic inside the ALREADY-EXISTING live directory: a temp file in the same directory plus rename,
     // so the watchdog never observes a half-written marker and no new directory is ever needed.
     const temp = join(dirname(target), `.${MARKER_NAME}.tmp-${process.pid}`);
     try {
-      writeFile(temp, `${cleanTip.toLowerCase()}\n`);
+      writeFile(temp, `${cleanTipNormalized}\n`);
       rename(temp, target);
     } catch (error) {
       // Leave nothing stray behind if the staging died halfway: a half-written marker in the live
