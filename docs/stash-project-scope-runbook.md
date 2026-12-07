@@ -108,7 +108,7 @@ gains membership — `scope-contract-for-integrators.md:81-90`).
 | Value | Destination | State today (measured 2026-12-04) |
 | --- | --- | --- |
 | `api_key` | per-project override `stashApiKey` (`packages/core/src/config/settings-schema.ts:1093`), or the global `stash-api-key` secret (`STASH_SECRET_KEY`, `STASH_SECRET_SCOPE` at `packages/core/src/memory/stash-settings.ts:59-60`) | live. Resolution order is project override → global secret → empty key, and empty **fails closed** (`resolveStashMemorySettings`, `stash-settings.ts:70`). Never commit either value. |
-| `scope_user_id` | project setting `stashScopeUserId` (default `packages/core/src/config/settings-schema.ts:1132`, contract prose at `packages/core/src/types/settings/settings-scope.ts:2611`), editable in Settings → Memory (`packages/dashboard/app/components/settings/sections/MemorySection.tsx:364`) or `fn settings set stashScopeUserId <uuid> --project <name>` | **shipped** by RUFU-1154 (`29b58ac1d0`, `652035f8b0`). Empty keeps requests byte-identical to the pre-scope shape; a non-empty value makes every Stash request carry `X-Stash-Scope`. |
+| `scope_user_id` | project setting `stashScopeUserId` (default `packages/core/src/config/settings-schema.ts:1132`, contract prose at `packages/core/src/types/settings/settings-scope.ts:2611`). Three reachable ways in, all of them measured: type the UUID into the Settings → Memory row (`packages/dashboard/app/components/settings/sections/MemorySection.tsx:364`), press **Find scope in Stash** beside it (`packages/dashboard/app/components/settings/StashScopeDiscover.tsx`) which fills the row and stores nothing until Save, or call `POST /api/memory/stash/scope` with `apply: true` (§ Self-service below, the scripted path). `fn settings set` does **not** reach this key: it accepts a curated 15-key list (`VALID_SETTINGS`, `packages/cli/src/commands/settings.ts:18`) that carries no stash key. | **shipped** by RUFU-1154 (`29b58ac1d0`, `652035f8b0`). Empty keeps requests byte-identical to the pre-scope shape; a non-empty value makes every Stash request carry `X-Stash-Scope`. |
 
 What that combination does and does not buy you:
 
@@ -152,6 +152,24 @@ What that combination does and does not buy you:
 The four calls above exist because `scope_user_id` is minted by Stash (`create_workspace` inserts the
 login-less scope user and its `id` becomes `scope_user_id`) and nothing in Fusion could ask for it. Fusion can
 now ask: it already holds the two inputs the lookup needs, `stashUrl` and the resolved key.
+
+<!-- FNXC:StashScopeDiscoverDocs 2026-12-07-00:51 (RUFU-1353):
+This section used to name curl as the operator's path while the button that replaced that trip was already
+shipped (`f4674a13f2`), which is the RUFU-648 defect class wearing a document: a named remedy the named
+surface cannot reach. The button is now stated first; the `curl` legs stay, labelled for what they are —
+the scripted path, and the only path that may ask for `apply: true`.
+-->
+
+**The operator's path is the button.** Settings → Memory, on a project whose backend is Stash, the row
+`Stash project scope (workspace UUID)` has a **Find scope in Stash** action next to it. It sends the lookup
+with no `apply` key, so it can only ever *fill the field*: `adopted` fills it and says nothing is stored until
+you press Save, `ambiguous` lists the workspaces and waits for you to pick one — Fusion never picks — and
+`not-provisioned` says there is no workspace yet and does not offer to create one, because that create is
+not idempotent and has no undo. Every refusal (`refused-auth`, `key-unresolved`, `timeout`, `no-connection`,
+`unreachable`, `rejected-request`, `refused-scope`) names itself on screen and leaves the field untouched.
+
+The same route over HTTP is what a script or a runbook-following operator uses, and it is the only caller
+that can write:
 
 ```bash
 # read-only report — writes nothing

@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 function makeConstructibleMock<T extends (...args: any[]) => unknown>(impl?: T) {
   const mock = vi.fn(function () {});
@@ -634,5 +637,72 @@ describe("settings commands", () => {
       expect(output).toContain("Default Workflow Id");
       expect(output).toContain("builtin:stepwise-coding");
     });
+  });
+});
+
+/*
+FNXC:SettingsDocCommandTruth 2026-12-07-00:51 (RUFU-1353):
+Three shipped guide lines told an operator to type a command the CLI refuses: the Stash runbook named
+`stashScopeUserId`, and `docs/settings-reference.md` named `updateCheckEnabled` and `owningNodeHandoffPolicy` —
+none of them is in `VALID_SETTINGS` above. RUFU-648's invariant (a named remedy must be reachable from inside
+the class that names it) applies to a document exactly as it applies to a refusal message, and prose rots
+silently: lint, typecheck, build and the gate all stay green while a guide points at a shut door. This asserts
+the documented spelling against the SAME constant `runSettingsSet` validates with, so the drift is a red test
+rather than an operator's wasted minute.
+
+HTML comments are stripped before scanning so a guide may record a removed command verbatim ("this block used
+to print …") without its own history failing the guard — the reason the search-index guard states its
+raw-source caveat out loud.
+*/
+describe("documented `fn settings set` spellings are ones the CLI accepts", () => {
+  /** __tests__ → commands → src → cli → packages → repo root: five segments, spelled so no slash-trimming
+   *  ambiguity can shorten the walk and make the scan read a nonexistent `docs` directory. */
+  const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..", "..");
+  /** `fn settings set <key>` — the key is the first token after the verb. */
+  const SPELLING = /fn settings set\s+([A-Za-z][A-Za-z0-9_.]*)/g;
+
+  function markdownFiles(dir: string): string[] {
+    const found: string[] = [];
+    const stack = [dir];
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      for (const entry of readdirSync(current, { withFileTypes: true })) {
+        const path = join(current, entry.name);
+        if (entry.isDirectory()) stack.push(path);
+        else if (entry.isFile() && entry.name.endsWith(".md")) found.push(path);
+      }
+    }
+    return found;
+  }
+
+  /** Guides = `docs/**` plus the repo-root READMEs. CHANGELOG-archive.md is history, not a path to follow. */
+  function guideFiles(): string[] {
+    const rootReadmes = readdirSync(REPO_ROOT)
+      .filter((name) => name.startsWith("README") && name.endsWith(".md"))
+      .map((name) => join(REPO_ROOT, name));
+    return [...markdownFiles(join(REPO_ROOT, "docs")), ...rootReadmes];
+  }
+
+  it("names only keys the CLI will accept", () => {
+    const offenders: string[] = [];
+    let checked = 0;
+
+    for (const file of guideFiles()) {
+      const text = readFileSync(file, "utf8").replace(/<!--[\s\S]*?-->/g, "");
+      text.split("\n").forEach((line, index) => {
+        for (const match of line.matchAll(SPELLING)) {
+          checked += 1;
+          const key = match[1];
+          if (!(VALID_SETTINGS as readonly string[]).includes(key)) {
+            offenders.push(`${relative(REPO_ROOT, file)}:${index + 1} names \`${key}\`, which \`fn settings set\` refuses`);
+          }
+        }
+      });
+    }
+
+    // A scan that matched nothing would pass forever. The guides spell the command many times, so a zero
+    // here means the scan is broken, not that every claim in it is true.
+    expect(checked, "no `fn settings set` spelling was found in the guides — the scan is inert").toBeGreaterThan(5);
+    expect(offenders, "Guides name a settings command the CLI refuses:\n" + offenders.join("\n")).toEqual([]);
   });
 });

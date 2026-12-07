@@ -483,11 +483,20 @@ When `id` is `"ntfy"` in `notificationProviders`, the provider `config` supports
 | `events` | `("in-review" \| "merged" \| "failed" \| "awaiting-approval" \| "awaiting-user-review" \| "planning-awaiting-input" \| "cli-agent-awaiting-input" \| "gridlock" \| "board-stall-unrecovered" \| "fallback-used" \| "task-created" \| "memory-dreams-processed" \| "message:agent-to-user" \| "message:agent-to-agent" \| "message:room" \| "oauth-token-expired" \| "workflow-notify")[]` | `DEFAULT_NTFY_EVENTS` | Event filter list used by the provider. `cli-agent-awaiting-input` is emitted when a CLI agent session waits on terminal input or a tool-permission prompt. For `gridlock`, enabled events are still cooldown-throttled at runtime (15-minute suppression window, reset on full resolution). `board-stall-unrecovered` is emitted when board-stall verification fails after an attempted auto-recovery sweep. `task-created` is available as an opt-in event and only fires for agent-created tasks (`sourceAgentId` required). `memory-dreams-processed` is emitted when manual dream processing appends a new project/agent `DREAMS.md` entry. `message:agent-to-user`/`message:agent-to-agent` are emitted for mailbox messages and deep-link to the specific message when `dashboardHost` is configured. `message:room` is emitted for assistant replies in chat rooms and deep-links to the room when `dashboardHost` is configured. `oauth-token-expired` is emitted when a provider OAuth credential has expired and cannot be automatically refreshed; Fusion suppresses repeat delivery for the same provider for 12 hours even across server restarts, and applies the same persisted window to the startup expiry warning log. `workflow-notify` is emitted by workflow `notify` nodes and remains opt-in/off by default because it is not included in `DEFAULT_NTFY_EVENTS`. |
 | `dashboardHost` | `string` | `undefined` | Dashboard host for deep links in notifications. |
 
-Disable daily update checks globally:
+Disable daily update checks: turn off **Check for updates automatically** in Settings → General (global pane,
+`packages/dashboard/app/components/settings/sections/GlobalGeneralSection.tsx:178`).
 
-```bash
-fn settings set updateCheckEnabled false
-```
+<!-- FNXC:SettingsDocCommandTruth 2026-12-07-00:51 (RUFU-1353):
+This block used to print `fn settings set updateCheckEnabled false`, and that command is refused: `updateCheckEnabled`
+is not in the CLI's curated `VALID_SETTINGS` (`packages/cli/src/commands/settings.ts:18`). A guide that names a
+command the command itself refuses sends the operator to fix a setting by fighting a tool. Same class as the
+stash-scope runbook's `fn settings set stashScopeUserId` line. `packages/cli/src/commands/__tests__/settings.test.ts`
+now scans `docs/**/*.md` for every `fn settings set <key>` spelling and fails on a key the CLI will not accept.
+-->
+
+For a deployment-owned release, `FUSION_UPDATES_EXTERNALLY_MANAGED` (set to `1`, `true`, `yes`, or `on`) is
+the stronger switch: it suppresses the check, the notices, the unattended watcher, the CLI nag, and `fn update`
+in one step, so npm cannot bypass the release pipeline.
 
 When the dashboard footer reports that a newer `@runfusion/fusion` version is available, **Update now** uses a pinned global npm install and retries once with `--force` for the legacy `fn`/`fusion` binary-collision case. Every request reports an explicit outcome: `installed`, `no-update-available`, `check-failed`, `unsupported-install-method`, or `failed`. A failed registry check is reported as a failure, never as “already up to date”. Source checkouts, Homebrew installs, and hosts without `npm` are refused before installation with actionable guidance; missing npm explains that the install must be updated the way it was installed. Set `FUSION_UPDATES_EXTERNALLY_MANAGED` to `1`, `true`, `yes`, or `on` (case-insensitive and whitespace-tolerant) for a deployment-owned release: it suppresses checks, offers, the unattended watcher, the CLI nag, and `fn update` so npm cannot bypass the release pipeline. Source-checkout auto-update logs a skip and never requests a restart. A successful install updates the global package on disk, but the currently running Fusion server is not hot-swapped; restart Fusion to run the newly installed version. The old server process retains that successful target as a pending install until process replacement, so reopening Settings or another dashboard update surface keeps **Restart Fusion** available and cannot launch a second installation. This is process-local state, not a saved setting: it naturally clears when Fusion restarts.
 
@@ -1370,7 +1379,15 @@ Node routing controls in the project settings table are configured from **Settin
 
 - `fn settings set defaultNodeId <node-id>`
 - `fn settings set unavailableNodePolicy <block|fallback-local>`
-- `fn settings set owningNodeHandoffPolicy <block|reassign-to-local|reassign-any-healthy>`
+<!-- FNXC:SettingsDocCommandTruth 2026-12-07-00:51 (RUFU-1353):
+This bullet used to read `fn settings set owningNodeHandoffPolicy <block|reassign-to-local|reassign-any-healthy>`.
+That command is refused — the key is not in `VALID_SETTINGS` (`packages/cli/src/commands/settings.ts:18`) — and the
+key has no Settings row either (`NodeRoutingSection.tsx` renders no handoff control), while
+`packages/engine/src/scheduler.ts:4331` reads it on every owning-node handoff decision. So the documented door
+was shut on both sides. Whether this key deserves a row is an open operator decision; what a guide may not do
+is name a command the command itself refuses.
+-->
+- `owningNodeHandoffPolicy` (`block` | `reassign-to-local` | `reassign-any-healthy`, default `reassign-to-local`) has **no CLI door and no Settings row today**: the value is read from the project settings document, and `fn settings set` refuses the key.
 
 Routing precedence for task dispatch is:
 1. per-task override (`Task.nodeId`)
