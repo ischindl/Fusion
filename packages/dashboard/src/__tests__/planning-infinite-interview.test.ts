@@ -841,11 +841,21 @@ describe("reactive Planning Mode question contract", () => {
     const created = await createSession("127.0.0.14", "Build secure account recovery", MOCK_TASK_STORE, "/tmp/project");
     await submitResponse(created.sessionId, { scope: "secure" }, "/tmp/project", undefined, MOCK_TASK_STORE);
 
+    /*
+    FNXC:TaskQueueOrder 2026-11-18-01:50 (RUFU-605):
+    FN-509 retired task priority, so this expectation may not carry a `priority` key. The scripted
+    `runningPlan` fixture above still stores a legacy level on purpose: the assertion below is the only
+    witness that the STORED session-summary shape loses it, because `normalizePlanningSummaryPayload`
+    DROPS a legacy level rather than converting it (`FNXC:TaskQueueOrder 2026-09-17-12:07` in
+    `packages/dashboard/src/planning.ts`), and `task-priority-retirement.test.ts` covers only the
+    create-task path. Per AGENTS.md "A Behavior Change Owns Every Test That Asserts The Old Behavior",
+    the expectation now lists exactly the eight keys the normalizer returns; the key is corrected to the
+    shipped truth, never reintroduced.
+    */
     expect((await getSession(created.sessionId))?.summary).toEqual({
       title: "Account recovery implementation plan",
       description: "Deliver a secure recovery experience with a gradual rollout.",
       suggestedSize: "L",
-      priority: "high",
       proposedChanges: ["Change the affected workflow to support: Build secure account recovery"],
       acceptanceCriteria: ["The requested outcome works end to end for: Build secure account recovery"],
       suggestedDependencies: [],

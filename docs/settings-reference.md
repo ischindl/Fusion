@@ -676,10 +676,9 @@ Large requests remain one planned task. Triage writes a complete plan with defin
 In the dashboard Settings modal, Global Models and Project Models both list
 **Default**, **Planner**, **Executor**, **Reviewer**, and **Merger** in that order.
 Each role groups its primary model, fallback, Thinking Level, and Credential instance.
-Project selections persist in project settings and global selections persist in
-global settings. Workflow-specific overrides are edited and saved separately in the
-workflow editor's Settings → Values tab. Former locations for advanced workflow
-policy still show a short redirect stub linking to the workflow editor.
+Project selections persist in project settings and global selections persist in global settings. Per-lane project model selection lives under **Settings → Models · Project → Model Overrides → Project lanes**: `Model Overrides` is the group heading rendered on that page and `Project lanes` is the lane block inside it, and a lane left unset there inherits the matching global lane.
+
+Workflow-specific overrides are edited and saved separately in the **workflow editor Values tab** (Settings → Values). Former locations for advanced workflow policy still show a short redirect stub linking to the workflow editor.
 
 ## Project Settings
 

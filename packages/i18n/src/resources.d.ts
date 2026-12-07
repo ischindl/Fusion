@@ -8071,7 +8071,6 @@ export default interface Resources {
         "savePreset": "Save preset"
       },
       "movedStub": {
-        "modelLanes": "Per-phase model lanes (execution, planning, reviewer, their fallbacks, and the title summarizer) now live on the workflow.",
         "openWorkflowSettings": "Open workflow settings",
         "reviewVerification": "Review, verification auto-fix, and scope-enforcement settings now live on the workflow.",
         "stepExecution": "Step execution settings (run steps in new sessions, max parallel steps) now live on the workflow.",
@@ -8263,7 +8262,6 @@ export default interface Resources {
         "taskOutputLanguageHelp": "Choose the language for AI-authored task plans, titles, steps, summaries, and recommendations. No stored default — unset resolves English. Changes apply to new generation sessions only.",
         "taskOutputLanguageInput": "User input language",
         "taskOutputLanguageInterface": "Fusion interface language",
-        "theseProjectOverridesApplyToTheActiveDefault": " These project overrides apply to the active default workflow. ",
         "titleSummarizerFallbackHelp": "Fallback provider and model used when the primary Title Summarizer model cannot be used. Falls back to the global summarization lane and then the default model chain.",
         "titleSummarizerFallbackModel": "Title Summarizer Fallback Model",
         "tokenCap": "Token Cap",
@@ -8273,8 +8271,7 @@ export default interface Resources {
         "validatorFallbackModel": "Reviewer Fallback Model",
         "validatorModel": "Reviewer Model",
         "whenEnabledMergeCommitMessagesIncludeAnAI": " When enabled, merge commit messages include an AI-generated subject plus body summary (narrative + bullets + diff-stat) instead of just listing step commit subjects. Uses the title summarization model. Default: enabled. ",
-        "whenEnabledTasksCreatedWithoutATitleBut": " When enabled, every non-empty task description created without a title receives an AI-generated title in the language selected above (max 60 characters), whatever the description length. When disabled, no title is stored and cards show the first 220 characters of the description instead. Explicit titles are always preserved. The same model is also used for merge commit summaries and GitHub tracking issue titles. Default: disabled. ",
-        "workflowLanesSubheading": "Workflow lanes"
+        "whenEnabledTasksCreatedWithoutATitleBut": " When enabled, every non-empty task description created without a title receives an AI-generated title in the language selected above (max 60 characters), whatever the description length. When disabled, no title is stored and cards show the first 220 characters of the description instead. Explicit titles are always preserved. The same model is also used for merge commit summaries and GitHub tracking issue titles. Default: disabled. "
       },
       "prompts": {
         "surfaceExplanation": "Use this section for agent role system prompt templates, role assignments, and global PromptKey segment overrides. Per-workflow step prompts for prompt and gate nodes are edited in the Workflow Editor. No default — unset (built-in role prompts apply until overridden).",

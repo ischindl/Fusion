@@ -2445,8 +2445,7 @@
       "reviewVerification": "Review, verification auto-fix, and scope-enforcement settings now live on the workflow.",
       "summarizerModelInline": "These project summarization controls govern title summaries, merge commit summaries, GitHub tracking titles, and PR metadata generation.",
       "stepExecution": "Step execution settings (run steps in new sessions, max parallel steps) now live on the workflow.",
-      "openWorkflowSettings": "Open workflow settings",
-      "modelLanes": "Per-phase model lanes (execution, planning, reviewer, their fallbacks, and the title summarizer) now live on the workflow."
+      "openWorkflowSettings": "Open workflow settings"
     },
     "resolveAllRemote": "Resolve All: Keep Remote",
     "resolving": "Resolving...",
@@ -3037,11 +3036,9 @@
       "defaultWorkflowModelLaneActions": "Default workflow model lane actions",
       "defaultWorkflowModelLanes": "Default workflow model lanes",
       "loadingWorkflowModelLanes": "Loading workflow model lanes…",
-      "workflowLanesSubheading": "Workflow lanes",
       "noModelsAvailableConfigureAuthenticationBeforeSelectingWorkflow": " No models available. Configure authentication before selecting workflow model lanes. ",
       "openAProjectToEditWorkflowModelLanes": "Open a project to edit workflow model lanes.",
       "resetToInheritFromWorkflow": "Reset to inherit from workflow",
-      "theseProjectOverridesApplyToTheActiveDefault": " These project overrides apply to the active default workflow. ",
       "useWorkflowDefault": "Use workflow default"
     },
     "actions": {

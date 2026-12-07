@@ -10888,14 +10888,12 @@
       "advancedWorkflowPolicy": "",
       "useGlobal": "Use global",
       "validatorModel": "Reviewer Model",
-      "workflowLanesSubheading": "",
       "defaultWorkflowModelLaneActions": "",
       "defaultWorkflowModelLanes": "",
       "loadingWorkflowModelLanes": "",
       "noModelsAvailableConfigureAuthenticationBeforeSelectingWorkflow": "",
       "openAProjectToEditWorkflowModelLanes": "",
       "resetToInheritFromWorkflow": "",
-      "theseProjectOverridesApplyToTheActiveDefault": "",
       "useWorkflowDefault": ""
     },
     "voiceInput": {
@@ -11194,8 +11192,7 @@
       "summarizerModelInline": "",
       "openWorkflowSettings": "",
       "reviewVerification": "",
-      "stepExecution": "",
-      "modelLanes": ""
+      "stepExecution": ""
     },
     "nav": {
       "tooltip": {

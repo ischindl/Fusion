@@ -83,8 +83,20 @@ describe("workflow documentation current behavior", () => {
     the lanes now live at **Settings → Models · Project → Model Overrides → Workflow lanes**
     (`ProjectModelsSection`'s "Workflow lanes" subheading). This pin tracks the SHIPPED UI path, so
     it moves with the settings reorganization instead of preserving the pre-FN-003 wording.
+
+    FNXC:DocsCurrency 2026-12-07-13:35 (RUFU-605):
+    That block was itself stale in one claim: `ProjectModelsSection` renders the h5 "Project lanes"
+    (key `settings.projectModels.projectLanesSubheading`) and never a "Workflow lanes" subheading,
+    and three UI guards keep such a heading off that page. So the pin's last article could never be
+    satisfied by the shipped UI and the case stayed red on `main` while the prose it quoted described
+    a layout that no longer exists. The article is restated here to the measured path
+    **Settings → Models · Project → Model Overrides → Project lanes** and
+    `docs/settings-reference.md` now introduces it. Strictness is unchanged: the same contiguous
+    `toContain`, the same real U+2192 and U+00B7 code points, still one physical line. A docs-currency
+    pin that names a path the UI does not render is a defect in the pin, never a licence to move the UI
+    back to the old wording, and never a reason to weaken the pin to a fragment.
     */
-    expect(settings).toContain("Settings → Models · Project → Model Overrides → Workflow lanes");
+    expect(settings).toContain("Settings → Models · Project → Model Overrides → Project lanes");
     expect(settings).toContain("workflow editor Values tab");
     expect(settings).toContain("Built-in prompt overrides");
     expect(settings).toContain("not writable through");
