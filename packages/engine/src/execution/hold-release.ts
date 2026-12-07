@@ -1796,18 +1796,39 @@ undeclared behavior change wearing a bound's clothes.
 const MAX_POST_LOOP_WRITES_PER_PASS = 400;
 /*
 FNXC:HoldReleasePostLoopBound 2026-11-30-14:20 (RUFU-1207 Step 3, corrected by measurement):
-The `publishWipAdmissionHold` fan-out is bounded by the post-loop ALLOWANCE (checked per item, so a slow
-store stops mid-loop and reports what it withheld) and deliberately NOT by a per-pass write count, which is
-the one shape an earlier revision of this block capped. The reason is measured, not assumed: the episode
-this fan-out writes is not only a badge, it is the INPUT to RUFU-558's refusal cooldown
-(`wipAdmissionReleaseAttemptIsCooling`, fed by `wip-admission-park.ts`), so a card whose publish is withheld
-pays the expensive leg — readiness probes, `reserveSlot`, the in-transaction move — all over again on the
-next pass. Measured with a count cap of 100 on a 600-card fixture: the withheld cards never cooled, the pass
-spent its whole charged reach re-paying them, and the fairness queue stopped advancing (see the 120 ceiling
-note above). So the honest statement is the inverse of the obvious one: withholding a publish is NOT merely
-a cadence miss, it re-costs a release attempt. Only the time bound is admissible here, because on a healthy
-store it withholds nothing, and on a slow one it withholds the tail of a fan-out that was about to overrun
-the pass anyway.
+The `publishWipAdmissionHold` fan-out is bounded by the post-loop ALLOWANCE and deliberately NOT by a
+per-pass write count, which is the one shape an earlier revision of this block capped. The reason is
+measured, not assumed: the episode this fan-out writes is not only a badge, it is the INPUT to RUFU-558's
+refusal cooldown (`wipAdmissionReleaseAttemptIsCooling`, fed by `wip-admission-park.ts`), so a card whose
+publish is withheld pays the expensive leg — readiness probes, `reserveSlot`, the in-transaction move — all
+over again on the next pass. Measured with a count cap of 100 on a 600-card fixture: the withheld cards never
+cooled, the pass spent its whole charged reach re-paying them, and the fairness queue stopped advancing (see
+the 120 ceiling note above). So the honest statement is the inverse of the obvious one: withholding a publish
+is NOT merely a cadence miss, it re-costs a release attempt. Only the time bound is admissible here.
+
+FNXC:HoldReleaseFairnessCoverage 2026-12-07-10:24 (RUFU-1296 Step 3):
+"Only the time bound is admissible" was implemented as `expired()` alone, and that is the bound applied
+AFTER the fact: it reports an overrun the pass has already paid for. Field measurement on
+`proj_9326d74a133b421a` (2026-12-07) puts the whole pass overrun in this one phase —
+`post-loop-publish=6718ms` against `budgetOverrunMs=6731ms` with `held=8`, and `post-loop-publish=7632ms` on
+the next pass — i.e. the pass spent its release budget in the loop and then spent 3.4x its
+`POST_LOOP_ALLOWANCE_MS = 2 000` publishing markers for cards it had already refused. This fan-out is the
+ONLY post-loop phase that does not go through `runPostLoopSlices`, so it is the only one that kept neither of
+the two bounds RUFU-1311 built: it never consulted `writesAffordableByAllowance` (so it starts a publish
+whose cost exceeds what the allowance has left) and never called `observeSliceCost` (so the carried per-write
+estimate stayed `0` on a pass whose only post-loop work is publishing, which makes that same helper answer
+`Infinity` for every later pass as well). The bound was blind on both sides — it could not price a publish
+and could not learn what one costs — which is RUFU-1311's own sentence verbatim: a bound that bounds the
+second slice onward while the first is unconditional is not a bound, it is a report of what went wrong.
+
+The fix reuses those two existing bounds and adds no constant, no knob, and no cap change: a publish starts
+only while the remaining allowance can be believed to pay for one, and each completed publish folds its
+cost into the carried estimate. The estimate is a per-awaited-LEG figure and a publish leg is the episode
+write plus its History mirror, so folding it in biases the shared estimate toward the most expensive leg the
+post-loop pays — the conservative direction for a bound, and the reason `MAX_POST_LOOP_WRITES_PER_PASS` and
+`POST_LOOP_ALLOWANCE_MS` can both stay exactly where they are. The first publish of the first pass is still
+unpriced and still goes out; that blind spot is `runPostLoopSlices`'s documented one, not a new one. What the
+phase may no longer do is overrun its allowance by an amount it never measured.
 */
 /** The five post-loop phases, in the order the pass runs them. Closed, because the withheld map, the
  *  summary and the audit row all name the same five and a sixth name must be a deliberate act.
@@ -3545,7 +3566,17 @@ export async function runHoldReleaseSweep(
       let publishIndex = 0;
       for (const heldEntry of result.held) {
         publishIndex += 1;
-        if (postLoop.expired()) {
+        /*
+        FNXC:HoldReleaseFairnessCoverage 2026-12-07-10:24 (RUFU-1296 Step 3):
+        Two tests, both borrowed from `runPostLoopSlices` rather than invented here: the allowance is spent,
+        OR the remaining allowance cannot be believed to pay for even one publish. The second is what makes
+        this a bound that acts BEFORE the work instead of a report after it — see the note on
+        `MAX_POST_LOOP_WRITES_PER_PASS` for the measured overrun this removes.
+        */
+        if (
+          postLoop.expired()
+          || postLoop.writesAffordableByAllowance(postLoop.remainingAllowanceMs()) < 1
+        ) {
           postLoop.withhold("post-loop-publish", result.held.length - publishIndex + 1);
           break;
         }
@@ -3571,6 +3602,13 @@ export async function runHoldReleaseSweep(
       */
         const refusalGate = wipRefusalGateFromHeldReason(heldEntry.reason);
         const refusal = refusalGate ? refusalVerdictsByTaskId.get(heldEntry.taskId) : undefined;
+        /*
+        FNXC:HoldReleaseFairnessCoverage 2026-12-07-10:24 (RUFU-1296 Step 3):
+        Timed on the budget's OWN clock and folded into the carried estimate, exactly as `runPostLoopSlices`
+        does for the other four phases. Without this the estimator stays blind for the one phase the field
+        measurement names as the whole overrun, and `writesAffordableByAllowance` answers `Infinity` forever.
+        */
+        const publishStartedMs = postLoop.now();
         await publishWipAdmissionHold(store, heldTask, {
           fromColumn: heldTask.column,
           toColumn: targetByTaskId.get(heldEntry.taskId) ?? "none",
@@ -3579,6 +3617,7 @@ export async function runHoldReleaseSweep(
           ...(facts ? { poolId: facts.poolId, occupants: facts.occupants, limit: facts.limit } : {}),
           ...(refusal?.holders !== undefined ? { heldBy: refusal.holders } : {}),
         }, deps.now());
+        postLoop.observeSliceCost(postLoop.now() - publishStartedMs, 1);
         postLoop.spendWrites(1);
       }
     });
