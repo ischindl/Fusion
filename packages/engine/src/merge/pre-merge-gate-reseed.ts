@@ -67,6 +67,8 @@ an operator Retry that had already reset a different budget. See
 FNXC:VerdictlessRerunEpisode below for the marker, who may write it, and why the unattended bound is
 unchanged.
 */
+import { CONTINUATION_CLOSE_LAST_ERROR } from "../executor/continuation-close-cause.js";
+import { reviewStrandingGateEpisodeResetMarker } from "../scheduling/review-continuation-stranding.js";
 import {
   ACTIVE_WORKFLOW_WORK_ITEM_STATES,
   clampReviewGateEntry,
@@ -353,7 +355,16 @@ keeps a budget from silently stopping counting the lines it is supposed to count
 export function gateReseedMarkerVocabulary(gateId: string): GateReseedMarkerVocabulary {
   return {
     strikeMarkers: [verdictlessGateRerunLogMarker(gateId)],
-    episodeMarkers: [verdictlessGateEpisodeResetMarker(gateId)],
+    /*
+    FNXC:ReviewContinuationStranding 2026-12-07-19:34 (RUFU-1294):
+    The episode boundary vocabulary gained the stranding owner's own marker: its lane-owned automatic
+    reopening resets this gate's episode-scoped tally exactly as the operator restart does, through a
+    marker no other lane writes. The re-arm floor alone does NOT reset the engine's episode tally (the
+    unweighted `legacyVerdictlessStrikes` authority below only clamps the CORE scan), so the boundary is
+    what makes the one automatic reopening actually grant its budget instead of refusing on the previous
+    episode's strikes.
+    */
+    episodeMarkers: [verdictlessGateEpisodeResetMarker(gateId), reviewStrandingGateEpisodeResetMarker(gateId)],
   };
 }
 
@@ -377,10 +388,28 @@ operator click intentionally outranks the automatic budget") actually executed r
 stated.
 
 Only `restartTaskStage` writes this marker, and it has exactly one caller: the human
-`POST /api/tasks/:id/retry` route. No automatic lane may open an episode, so unattended operation keeps
-RUFU-449/RUFU-452's bound byte-for-byte — a gate that crashes with nobody watching is still stopped
-after three real runs. Each deliberate operator restart buys at most `MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS`
-further runs, then stops and reaches the operator again.
+`POST /api/tasks/:id/retry` route. The marker itself stays operator-only — no other lane may write it, so
+the operator door is never confused with an automatic one in the durable log.
+
+FNXC:ReviewContinuationStranding 2026-12-07-19:34 (RUFU-1294):
+The episode-open invariant gained exactly one automatic exception, and the bound is explicit here so the
+comment cannot be read as pre-RUFU-1294 prose. `reconcileReviewContinuationStranding` in
+`self-healing.ts` may reopen a gate's re-run budget AT MOST ONCE per card and gate — but it does not
+write THIS marker: it stamps core's re-arm boundary (`gateReseedReArmPatch`) under its own durable
+episode key (`reviewContinuationStranding` in `sourceMetadata`, History line prefixed
+`[review-stranding-episode]`), which excuses the pre-bound strikes exactly as this boundary excuses
+them for an operator Retry. The unattended bound is now: 3 attempts, plus ONE lane-owned reopen
+granting 3 more, then an engine-authored park (`review-continuation-stranding`) with one History
+sentence and one mailbox notice per window — never infinite, and the operator door remains able to
+reopen again (a Retry stamps a newer re-arm boundary, which ends the lane's episode and re-grants its
+one reopening). Silence is no longer an admissible disposition of a stranded review card: before this
+lane existed, a card whose every continuation was terminal was owned by nobody and the engine wrote
+nothing about it for days.
+
+So unattended operation no longer keeps RUFU-449/RUFU-452's bound byte-for-byte for the stranded shape
+alone — a gate that crashes with nobody watching is stopped after three real runs PLUS the one bounded
+automatic reopening above, then parked and announced. Each deliberate operator restart buys at most
+`MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS` further runs, then stops and reaches the operator again.
 
 The prefix is deliberately NOT a prefix of `verdictlessGateRerunLogMarker` (a `-episode]` segment sits
 where the strike marker's `]` is), so an episode line can never be counted as a strike by the
@@ -483,9 +512,19 @@ export const MAX_UNREPORTED_PRE_MERGE_GATE_DISPATCHES = 3;
  * Mirrored from `POST_MERGE_DISPATCH_DEATH_LAST_ERRORS` and pinned equal to it by a test, so one production
  * rename in one of the two files cannot silently make the same death chargeable on one side of the merge door
  * and invisible on the other.
+ *
+ * FNXC:ReviewContinuationStranding 2026-12-07-19:10 (RUFU-1294):
+ * The literals are now imported from the producer's own export, `CONTINUATION_CLOSE_LAST_ERROR` in
+ * `executor/execute-workflow-graph.ts` — the matcher consumes the SAME literal the writer writes, so a
+ * producer rename can no longer silently orphan these sets (the RefusalOwnership rule). The cause-accurate
+ * split RUFU-1294 introduced keeps the death family intact: a genuine graph death (`DEATH`, the historical
+ * rows) and the graph-unresolved fallback (`GRAPH_UNRESOLVED`, a dispatch that never produced evidence)
+ * are both deaths; a verdict-bearing refusal (`VERDICT_REFUSAL`) is evidence and is charged on NEITHER
+ * side — which is exactly the conflation the cause-accurate label removes.
  */
 export const PRE_MERGE_DISPATCH_DEATH_LAST_ERRORS = [
-  "workflow-continuation-failed",
+  CONTINUATION_CLOSE_LAST_ERROR.DEATH,
+  CONTINUATION_CLOSE_LAST_ERROR.GRAPH_UNRESOLVED,
   "workflow-continuation-dispatch-failed",
 ] as const;
 
@@ -690,11 +729,16 @@ function createGateLogReader(store: TaskStore, taskId: string): GateLogReader {
  * episode and be refused again on its first abandoned holder. The marker line itself is never
  * counted, so a strike line can never satisfy its own episode boundary.
  */
-function scanGateLogLines(log: TaskLogEntry[], marker: string, episodeMarker: string): string[] {
+function scanGateLogLines(log: TaskLogEntry[], marker: string, episodeMarkers: readonly string[]): string[] {
   let start = 0;
   for (let index = log.length - 1; index >= 0; index -= 1) {
     const action = log[index]?.action;
-    if (typeof action === "string" && action.startsWith(episodeMarker)) {
+    /*
+    FNXC:ReviewContinuationStranding 2026-12-07-19:34 (RUFU-1294): the boundary set is caller-named; the
+    verdict-less ledger passes the operator marker AND the stranding owner's lane marker so its automatic
+    reopening cuts its own window. Newest boundary wins; a marker line is never counted as a strike.
+    */
+    if (typeof action === "string" && episodeMarkers.some((episodeMarker) => action.startsWith(episodeMarker))) {
       start = index + 1;
       break;
     }
@@ -730,13 +774,13 @@ export async function readContinuationHoldLedger(
   const log = await (readLog ?? createGateLogReader(store, taskId))();
   const episodeMarker = continuationHoldGateEpisodeResetMarker(gateId);
   const struck = new Set<string>();
-  for (const line of scanGateLogLines(log, continuationHoldGateRerunLogMarker(gateId), episodeMarker)) {
+  for (const line of scanGateLogLines(log, continuationHoldGateRerunLogMarker(gateId), [episodeMarker])) {
     const key = CONTINUATION_HOLD_HOLDER_SEGMENT.exec(line)?.[1];
     if (key) struck.add(key);
   }
   return {
     struckHolderKeys: [...struck],
-    patienceLineCount: scanGateLogLines(log, continuationHoldGatePatienceLogMarker(gateId), episodeMarker).length,
+    patienceLineCount: scanGateLogLines(log, continuationHoldGatePatienceLogMarker(gateId), [episodeMarker]).length,
   };
 }
 
@@ -1005,11 +1049,14 @@ async function countVerdictlessGateRerunAttempts(
   it; an episode opened for a different gate resets nothing here. The scan is shared with the
   continuation-hold ledger (`scanGateLogLines`) so all three markers cut their episode window the
   same way — two implementations of one boundary is how a budget starts disagreeing with itself.
+  FNXC:ReviewContinuationStranding 2026-12-07-19:34 (RUFU-1294): the boundary set for THIS ledger is the
+  operator marker plus the stranding owner's lane marker — the one automatic reopening cuts this
+  ledger's window exactly where the operator restart does.
   */
   return scanGateLogLines(
     log,
     verdictlessGateRerunLogMarker(gateId),
-    verdictlessGateEpisodeResetMarker(gateId),
+    [verdictlessGateEpisodeResetMarker(gateId), reviewStrandingGateEpisodeResetMarker(gateId)],
   ).length;
 }
 

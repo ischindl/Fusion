@@ -95,6 +95,7 @@
     "packages/engine/src/execution/verification-utils.ts",
     "packages/engine/src/execution/wip-admission-park.ts",
     "packages/engine/src/execution/worktree-change-preservation.ts",
+    "packages/engine/src/executor/continuation-close-cause.ts",
     "packages/engine/src/executor/emit-bounded-run-audit.ts",
     "packages/engine/src/executor/evaluate-workflow-merge-boundary.ts",
     "packages/engine/src/executor/execute-workflow-graph.ts",
@@ -232,6 +233,7 @@
     "packages/engine/src/notification/mailbox-delivery.ts",
     "packages/engine/src/notification/notification-service.ts",
     "packages/engine/src/notification/ntfy-provider.ts",
+    "packages/engine/src/notification/review-continuation-stranding-notice.ts",
     "packages/engine/src/notification/review-escalation-notice.ts",
     "packages/engine/src/notification/stall-park-release-notice.ts",
     "packages/engine/src/notification/task-wedge-notification.ts",
@@ -289,6 +291,7 @@
     "packages/engine/src/scheduling/assignment-wake-signature.ts",
     "packages/engine/src/scheduling/auto-claim-snapshot.ts",
     "packages/engine/src/scheduling/backlog-pressure-reporter.ts",
+    "packages/engine/src/scheduling/review-continuation-stranding.ts",
     "packages/engine/src/self-healing-git-evidence.ts",
     "packages/engine/src/self-healing.ts",
     "packages/engine/src/self-healing/auto-recover-worktree-session.ts",
@@ -5666,7 +5669,7 @@
       "enclosingSymbolPath": "executeWorkflowGraph",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 1562,
+      "lineHint": 1573,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5686,7 +5689,7 @@
       "enclosingSymbolPath": "executeWorkflowGraph",
       "writer": "store.logEntry",
       "ordinal": 2,
-      "lineHint": 1896,
+      "lineHint": 1921,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5706,7 +5709,7 @@
       "enclosingSymbolPath": "executeWorkflowGraph",
       "writer": "store.transitionWorkflowWorkItem",
       "ordinal": 1,
-      "lineHint": 1387,
+      "lineHint": 1398,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5726,7 +5729,7 @@
       "enclosingSymbolPath": "executeWorkflowGraph",
       "writer": "store.transitionWorkflowWorkItem",
       "ordinal": 2,
-      "lineHint": 1517,
+      "lineHint": 1528,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5746,7 +5749,7 @@
       "enclosingSymbolPath": "executeWorkflowGraph",
       "writer": "store.transitionWorkflowWorkItem",
       "ordinal": 3,
-      "lineHint": 1583,
+      "lineHint": 1594,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5766,7 +5769,7 @@
       "enclosingSymbolPath": "executeWorkflowGraph",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 874,
+      "lineHint": 885,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5786,7 +5789,7 @@
       "enclosingSymbolPath": "executeWorkflowGraph",
       "writer": "store.updateTask",
       "ordinal": 2,
-      "lineHint": 1928,
+      "lineHint": 1953,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5806,7 +5809,7 @@
       "enclosingSymbolPath": "executeWorkflowGraph>closeContinuation",
       "writer": "store.transitionWorkflowWorkItem",
       "ordinal": 1,
-      "lineHint": 1599,
+      "lineHint": 1624,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5826,7 +5829,7 @@
       "enclosingSymbolPath": "executeWorkflowGraph>runner",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 1083,
+      "lineHint": 1094,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5846,7 +5849,7 @@
       "enclosingSymbolPath": "executeWorkflowGraph>runner",
       "writer": "store.logEntry",
       "ordinal": 2,
-      "lineHint": 1313,
+      "lineHint": 1324,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5866,7 +5869,7 @@
       "enclosingSymbolPath": "executeWorkflowGraph>runner",
       "writer": "store.updateTaskAtomic",
       "ordinal": 1,
-      "lineHint": 1265,
+      "lineHint": 1276,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5886,7 +5889,7 @@
       "enclosingSymbolPath": "persistWorkflowStepResultWithOutcome",
       "writer": "store.lockCurrentPlanWhilePlanningLocked",
       "ordinal": 1,
-      "lineHint": 601,
+      "lineHint": 612,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5906,7 +5909,7 @@
       "enclosingSymbolPath": "persistWorkflowStepResultWithOutcome",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 658,
+      "lineHint": 669,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5926,7 +5929,7 @@
       "enclosingSymbolPath": "persistWorkflowStepResultWithOutcome",
       "writer": "store.reconcileSpecDriftWhilePlanningLocked",
       "ordinal": 1,
-      "lineHint": 630,
+      "lineHint": 641,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5946,7 +5949,7 @@
       "enclosingSymbolPath": "persistWorkflowStepResultWithOutcome",
       "writer": "store.recordAgentActivity",
       "ordinal": 1,
-      "lineHint": 672,
+      "lineHint": 683,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5966,7 +5969,7 @@
       "enclosingSymbolPath": "writeWorkflowStepResultPatch>outcome",
       "writer": "store.updateWorkflowStepResultsFenced",
       "ordinal": 1,
-      "lineHint": 475,
+      "lineHint": 486,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5986,7 +5989,7 @@
       "enclosingSymbolPath": "writeWorkflowStepResultPatch>task",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 494,
+      "lineHint": 505,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -6006,7 +6009,7 @@
       "enclosingSymbolPath": "writeWorkflowStepResultPatch>task",
       "writer": "store.updateTaskAtomic",
       "ordinal": 1,
-      "lineHint": 482,
+      "lineHint": 493,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -8430,7 +8433,7 @@
       "enclosingSymbolPath": "runPostMergeGateResume",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 768,
+      "lineHint": 772,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "RUFU-312 step 5: reviewed by reading the code at this call site; the scanner derives no frontier entry point for it."
@@ -8450,7 +8453,7 @@
       "enclosingSymbolPath": "runPostMergeGateResume",
       "writer": "store.logEntry",
       "ordinal": 2,
-      "lineHint": 830,
+      "lineHint": 834,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "RUFU-312 step 5: reviewed by reading the code at this call site; the scanner derives no frontier entry point for it."
@@ -8470,7 +8473,7 @@
       "enclosingSymbolPath": "runPostMergeGateResume>reclaimed",
       "writer": "store.transitionWorkflowWorkItem",
       "ordinal": 1,
-      "lineHint": 759,
+      "lineHint": 763,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "RUFU-312 step 5: reviewed by reading the code at this call site; the scanner derives no frontier entry point for it."
@@ -8490,7 +8493,7 @@
       "enclosingSymbolPath": "runPostMergeGateResume>seeded",
       "writer": "store.seedWorkspaceCodeReviewContinuationIfIdle",
       "ordinal": 1,
-      "lineHint": 774,
+      "lineHint": 778,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "RUFU-312 step 5: reviewed by reading the code at this call site; the scanner derives no frontier entry point for it."
@@ -8510,7 +8513,7 @@
       "enclosingSymbolPath": "runPostMergeGateResume>updated",
       "writer": "store.updateTaskAtomic",
       "ordinal": 1,
-      "lineHint": 589,
+      "lineHint": 593,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "RUFU-312 step 5: reviewed by reading the code at this call site; the scanner derives no frontier entry point for it."
@@ -8788,7 +8791,7 @@
       "enclosingSymbolPath": "openContinuationHoldRerunEpisode",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 902,
+      "lineHint": 946,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -8806,7 +8809,7 @@
       "enclosingSymbolPath": "openVerdictlessGateRerunEpisode",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 412,
+      "lineHint": 441,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -8824,7 +8827,7 @@
       "enclosingSymbolPath": "recordContinuationHoldRefusal",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 873,
+      "lineHint": 917,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -8842,7 +8845,7 @@
       "enclosingSymbolPath": "recordContinuationHoldRefusal",
       "writer": "store.logEntry",
       "ordinal": 2,
-      "lineHint": 882,
+      "lineHint": 926,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -8860,7 +8863,7 @@
       "enclosingSymbolPath": "rerouteUnrunPreMergeGateToReview",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 1331,
+      "lineHint": 1378,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -8878,7 +8881,7 @@
       "enclosingSymbolPath": "rerouteUnrunPreMergeGateToReview>result",
       "writer": "store.seedWorkspaceCodeReviewContinuationIfIdle",
       "ordinal": 1,
-      "lineHint": 1290,
+      "lineHint": 1337,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -8896,7 +8899,7 @@
       "enclosingSymbolPath": "seedPreMergeReviewIfIdle",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 1598,
+      "lineHint": 1645,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -8914,7 +8917,7 @@
       "enclosingSymbolPath": "seedPreMergeReviewIfIdle>result",
       "writer": "store.seedWorkspaceCodeReviewContinuationIfIdle",
       "ordinal": 1,
-      "lineHint": 1581,
+      "lineHint": 1628,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo"
@@ -12430,7 +12433,7 @@
       "enclosingSymbolPath": "recoverApprovedStrandedAiMergeCommit>finalized",
       "writer": "finalizeProvenAutoMergeTask",
       "ordinal": 1,
-      "lineHint": 27755,
+      "lineHint": 28066,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -12450,7 +12453,7 @@
       "enclosingSymbolPath": "recoverMergedReviewTasks>finalization",
       "writer": "finalizeProvenAutoMergeTask",
       "ordinal": 1,
-      "lineHint": 26528,
+      "lineHint": 26839,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"

@@ -216,11 +216,21 @@ describe("countUnreportedReseedDispatches", () => {
       expect(countUnreportedReseedDispatches([doomedItem(patch)], TASK_ID, GATE_ID, FROZEN_EVIDENCE_MS), label)
         .toBe(0);
     }
-    // The two names that DO charge are exported, so a future rename cannot silently empty the set.
+    /*
+    The names that DO charge are exported, so a future rename cannot silently empty the set.
+    FNXC:ContinuationCloseCause 2026-12-07-19:10 (RUFU-1294):
+    The census follows the new label: the set grew the cause-accurate graph-unresolved literal (a
+    fallback close produced no reportable evidence, so it is a death), while the verdict-bearing refusal
+    literal is deliberately NOT a member — a required REVISE now closes as
+    `workflow-continuation-verdict-refusal` and can never charge this budget.
+    */
     expect([...POST_MERGE_DISPATCH_DEATH_LAST_ERRORS].sort()).toEqual([
       "workflow-continuation-dispatch-failed",
       "workflow-continuation-failed",
+      "workflow-continuation-graph-unresolved",
     ]);
+    // The verdict-bearing refusal is evidence, never a death charge — asserted against the same literal.
+    expect(POST_MERGE_DISPATCH_DEATH_LAST_ERRORS).not.toContain("workflow-continuation-verdict-refusal");
     for (const lastError of POST_MERGE_DISPATCH_DEATH_LAST_ERRORS) {
       expect(countUnreportedReseedDispatches([doomedItem({ lastError })], TASK_ID, GATE_ID, FROZEN_EVIDENCE_MS),
         lastError).toBe(1);

@@ -478,6 +478,25 @@ One shared observation seam for every sweep that catches its own exception, so a
 is distinguishable from a healthy pass that found no work without opening the daemon console.
 */
 import { emitSweepFailureAudit } from "./self-healing/sweep-failure-audit.js";
+/*
+FNXC:ReviewContinuationStranding 2026-12-07-19:10 (RUFU-1294):
+The owner of review-lane cards whose every continuation is terminal. The classifier and its decision
+vocabulary live in the pure module; this file owns only the reads, the writes, and the registration.
+*/
+import {
+  REVIEW_STRANDING_PARK_PAUSE_REASON,
+  REVIEW_STRANDING_PARKED_EVENT,
+  REVIEW_STRANDING_REVIVED_EVENT,
+  classifyReviewContinuationStranding,
+  readReviewStrandingEpisode,
+  reviewStrandingParkHistoryLine,
+  reviewStrandingRevivalPatch,
+  reviewStrandingReviveHistoryLine,
+  strandedBudgetExhaustedHistoryLine,
+  type ReviewContinuationStrandingDecision,
+} from "./scheduling/review-continuation-stranding.js";
+import { notifyReviewContinuationStrandingParked } from "./notification/review-continuation-stranding-notice.js";
+import { gateReseedReArmPatch, readGateReseedReArmFloorMs } from "@fusion/core";
 import { backfillStashMemoryFileIndex } from "./memory/stash-file-index-refresh.js";
 /*
 FNXC:ReviewLaneDispatch 2026-11-30-01:50 (stranded-reap-noaction):
@@ -4280,6 +4299,12 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       { name: "reconcile-pending-wedge-notification", fn: () => this.reconcilePendingWedgeNotifications().then(() => undefined) },
       { name: "reconcile-board-stagnation", fn: () => this.reconcileBoardStagnation().then(() => undefined) },
       { name: "reconcile-review-stall-notification", fn: () => this.reconcileReviewStallWedgeNotifications().then(() => undefined) },
+      /*
+      FNXC:ReviewContinuationStranding 2026-12-07-19:10 (RUFU-1294): a restart is exactly when a dead
+      reviewer dispatch leaves its card terminal-only, so the stranding owner runs at startup as well as
+      in maintenance batch 1.
+      */
+      { name: "reconcile-review-continuation-stranding", fn: () => this.reconcileReviewContinuationStranding().then(() => undefined) },
       { name: "reconcile-externally-merged-pr", fn: () => this.reconcileExternallyMergedPrTasks().then(() => undefined) },
       { name: "recover-already-merged-review", fn: () => this.recoverAlreadyMergedReviewTasks().then(() => undefined) },
       { name: "recover-post-done-noncontinuable-wedge", fn: () => this.recoverPostDoneNonContinuableWedge().then(() => undefined) },
@@ -6397,6 +6422,10 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       { name: "reconcile-pending-wedge-notification", fn: () => this.reconcilePendingWedgeNotifications() },
       { name: "reconcile-board-stagnation", fn: () => this.reconcileBoardStagnation() },
       { name: "reconcile-review-stall-notification", fn: () => this.reconcileReviewStallWedgeNotifications() },
+      // FNXC:ReviewContinuationStranding 2026-12-07-19:10 (RUFU-1294): steady-state half of the startup
+      // sweep above — a reviewer dispatch can die without a restart, and the stranded shape is invisible
+      // to every other review-lane owner by construction.
+      { name: "reconcile-review-continuation-stranding", fn: () => this.reconcileReviewContinuationStranding() },
           // FNXC:OrphanedPendingSteps 2026-07-22-16:35 (FN-8492 review follow-up): also
           // steady-state — a step session can die without an engine restart, and startup-only
           // cadence left that case riding the 3×30-min stall escalator to a deadlock park.
@@ -13728,6 +13757,265 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     } catch (error) {
       log.warn(`reconcileReviewStallWedgeNotifications failed: ${error instanceof Error ? error.message : String(error)}`);
       return 0;
+    }
+  }
+
+  /*
+  FNXC:ReviewContinuationStranding 2026-12-07-19:10 (RUFU-1294):
+  The named owner of a review-lane card with ZERO runnable continuations. Before this sweep that shape had
+  no claimant at all: measured 2026-12-01, 26 cards sat in review lanes with only terminal work-item rows,
+  the engine wrote nothing about them for two days, and the only write that ever moved one was an operator
+  Retry. The ladder is RUFU-532's: one automatic episode reopening per card and gate (the lane-owned sibling
+  of the board Retry's `[verdictless-gate-episode]` reopen — durable, recorded under this lane's own key,
+  and never byte-identical to the operator marker), then an engine-authored park with a named
+  `pausedReason`, one History sentence naming both sanctioned exits, and one mailbox notice per window.
+  Lifecycle containment: this sweep moves no column, writes no `userPaused`, and never touches a gate
+  result row. Refusal classes and their owners: the park is lifted ONLY by operator Retry (which clears an
+  engine auto-pause AND re-arms the reseed budget through core's re-arm boundary) or the audited review
+  bypass — both named in the park's own History sentence.
+  */
+  async reconcileReviewContinuationStranding(): Promise<number> {
+    let candidateFailures = 0;
+    try {
+      const settings = await this.store.getSettings();
+      if (settings.globalPause || settings.enginePaused) return 0;
+      const reviewLanes = await resolveProjectColumnsForRoles(this.store, REVIEW_ROLES);
+      if (reviewLanes.size === 0) return 0;
+      const candidatesById = new Map<string, Task>();
+      for (const column of reviewLanes) {
+        for (const task of await this.store.listTasks({ column, slim: true, excludeLog: true })) {
+          candidatesById.set(task.id, task);
+        }
+      }
+      const executingIds = this.options.getExecutingTaskIds?.() ?? new Set<string>();
+      let processed = 0;
+      for (const slim of candidatesById.values()) {
+        try {
+          /*
+          The structural prefilter is the classifier's own `active-continuation` clause, read before any
+          other per-card work: a card with a live continuation is not stranded, and the healthy steady
+          state must cost one items read and nothing else.
+          */
+          const items = await this.store.listWorkflowWorkItemsForTask(slim.id);
+          if (items.some((item) => (ACTIVE_WORKFLOW_WORK_ITEM_STATES as readonly string[]).includes(item.state))) continue;
+          const task = await this.store.getTask(slim.id).catch(() => null);
+          if (!task || task.id !== slim.id) continue;
+          if (executingIds.has(task.id) || await this.isMergeLaneOwned(task.id)) continue;
+          const gate = await resolvePreMergeGateForTask(this.store, task.id, task.enabledWorkflowSteps, task);
+          const decision = classifyReviewContinuationStranding({
+            inReviewLane: reviewLanes.has(task.column),
+            workItems: items,
+            hasLiveSession: executingIds.has(task.id),
+            task,
+            autoMergeProcessingAllowed: allowsAutoMergeProcessing(task, settings),
+            requiredPreMergeStepIds: [...gate.requiredPreMergeStepIds],
+            workflowStepResults: task.workflowStepResults,
+            operatorEpisodeFloorMs: readGateReseedReArmFloorMs(task),
+          });
+          if (decision.action === "revive") {
+            processed += await this.reviveStrandedReviewGate(task, decision);
+            continue;
+          }
+          if (decision.action === "park") {
+            processed += await this.parkStrandedReviewCard(task, decision);
+            continue;
+          }
+          // `none`: a named suppression. Zero writes of any kind — the classifier's refusal vocabulary is
+          // asserted by the pure tests, and a per-pass row for a suppressed card is the noise this card
+          // exists to bound.
+        } catch (error) {
+          candidateFailures += 1;
+          await emitSweepFailureAudit({
+            sweep: "reconcile-review-continuation-stranding",
+            stage: "candidate-repair",
+            taskId: slim.id,
+            error,
+            store: this.store,
+            memo: this.sweepFailureAuditMemo,
+          });
+        }
+      }
+      return processed;
+    } catch (error) {
+      log.warn(`reconcileReviewContinuationStranding failed: ${error instanceof Error ? error.message : String(error)}`);
+      await emitSweepFailureAudit({
+        sweep: "reconcile-review-continuation-stranding",
+        candidateFailureCount: candidateFailures,
+        error,
+        store: this.store,
+        memo: this.sweepFailureAuditMemo,
+      });
+      return 0;
+    }
+  }
+
+  /*
+  FNXC:ReviewContinuationStranding 2026-12-07-19:10 (RUFU-1294):
+  The automatic reopening. ONE fenced `updateTaskAtomic` writes the revival charge AND the reseed-budget
+  re-arm together, so the charge can never be spent without the door it opens, and the door can never open
+  without the charge: the re-arm is core's `gateReseedReArmPatch` (register cleared + re-arm boundary
+  stamped — the same two keys operator Retry writes), merged with this lane's own episode key so the
+durable record of "the automatic revival was spent here" stays distinguishable from the operator marker.
+  The reseed itself then runs through the existing verdict-less lane, which reads the freshly re-armed
+  budget and seeds a runnable continuation on the named gate.
+  */
+  private async reviveStrandedReviewGate(
+    task: Task,
+    decision: Extract<ReviewContinuationStrandingDecision, { action: "revive" }>,
+  ): Promise<number> {
+    if (typeof this.store.updateTaskAtomic !== "function") return 0;
+    const columnRead = task.column;
+    let revived = false;
+    try {
+      const rearmPatch = gateReseedReArmPatch();
+      const updated = await this.store.updateTaskAtomic(task.id, (current) => {
+        if (!current || current.deletedAt) return null;
+        // Re-derived guards: the episode is spent HERE only while the card still stands where this pass
+        // read it, unpaused, and unlanded.
+        if (current.paused === true || current.userPaused === true) return null;
+        if (current.column !== columnRead) return null;
+        if (current.mergeDetails?.mergeConfirmed === true) return null;
+        const episode = readReviewStrandingEpisode(current);
+        const revivalPatch = reviewStrandingRevivalPatch(decision.gateId, Date.now(), episode);
+        return {
+          ...revivalPatch,
+          sourceMetadataPatch: { ...(revivalPatch.sourceMetadataPatch as Record<string, unknown>), ...(rearmPatch.sourceMetadataPatch as Record<string, unknown>) },
+        };
+      });
+      revived = !!updated;
+    } catch {
+      return 0;
+    }
+    if (!revived) return 0;
+    /*
+    The History line follows the write that LANDED, in RUFU-532's order (the state change is the record;
+    the narration is bounded by the episode key itself — one automatic revival per card and gate, ever).
+    */
+    await this.store.logEntry(
+      task.id,
+      reviewStrandingReviveHistoryLine(decision.gateId, decision.revivalAttempt, decision.revivalLimit),
+    ).catch(() => undefined);
+    await emitBoundedRunAudit(this.store, {
+      taskId: task.id,
+      agentId: "self-healing",
+      runId: generateSyntheticRunId("reconcile-review-continuation-stranding", task.id),
+      domain: "database",
+      mutationType: REVIEW_STRANDING_REVIVED_EVENT as DatabaseMutationType,
+      target: task.id,
+      // ids / counts / fixed enums only: no reviewer prose, no verdict text, no error strings, no paths.
+      metadata: {
+        taskId: task.id,
+        gateId: decision.gateId,
+        revivalAttempt: decision.revivalAttempt,
+        revivalLimit: decision.revivalLimit,
+        outcome: "revived",
+      },
+    });
+    /*
+    The reseed runs through the existing verdict-less lane on the freshly re-armed budget. A refusal here
+    (a continuation raced in between) leaves the revival charged and the next pass parks the card: the
+    card was given its one automatic second chance and the chance failed, which is exactly the park's
+    premise. The whole seed is contained — a throw lands in the caller's candidate arm.
+    */
+    const live = await this.store.getTask(task.id).catch(() => null);
+    if (live && live.id === task.id) {
+      const gate = await resolvePreMergeGateForTask(this.store, task.id, live.enabledWorkflowSteps, live);
+      const mergeContent = await captureMergeContentDescriptor(live, { workspaceRootDir: this.options.rootDir, settings: await this.store.getSettings() });
+      const reroute = await rerouteFailedNoVerdictPreMergeGateToReview(this.store, live, {
+        requiredPreMergeStepIds: gate.requiredPreMergeStepIds,
+        mergeContent,
+        expectedWorkflowSelection: gate.expectedWorkflowSelection,
+      });
+      if (!reroute.rerouted && reroute.reason === "rerun-budget-exhausted") {
+        // The reseed lane's own budget refusal, narrated on the card instead of vanishing (Step 4's
+        // silent-arm requirement): one deduped History line naming both exits.
+        await this.recordStrandedBudgetExhaustedNarration(task.id, reroute.workflowStepId ?? decision.gateId);
+      }
+    }
+    return 1;
+  }
+
+  /*
+  FNXC:ReviewContinuationStranding 2026-12-07-19:10 (RUFU-1294):
+  The terminal disposition. One fenced `updateTaskAtomic` writes the pause fields only — `column` is never
+  written and `moveTask` is never called (lifecycle containment: the card stays in the review lane and
+  keeps refusing at the merge door, RUFU-588's park shape) — then the History sentence, the audit row, and
+  one mailbox notice per window follow only the write that LANDED.
+  */
+  private async parkStrandedReviewCard(
+    task: Task,
+    decision: Extract<ReviewContinuationStrandingDecision, { action: "park" }>,
+  ): Promise<number> {
+    if (typeof this.store.updateTaskAtomic !== "function") return 0;
+    const columnRead = task.column;
+    let parked = false;
+    try {
+      const updated = await this.store.updateTaskAtomic(task.id, (current) => {
+        if (!current || current.deletedAt) return null;
+        if (current.paused === true) return null;
+        if (current.userPaused === true || current.autoMerge === false) return null;
+        if (current.mergeDetails?.mergeConfirmed === true) return null;
+        if (current.column !== columnRead) return null;
+        return { paused: true, pausedReason: REVIEW_STRANDING_PARK_PAUSE_REASON };
+      });
+      parked = !!updated && updated.paused === true && updated.pausedReason === REVIEW_STRANDING_PARK_PAUSE_REASON;
+    } catch {
+      return 0;
+    }
+    if (!parked) return 0;
+    await this.store.logEntry(
+      task.id,
+      reviewStrandingParkHistoryLine(decision.gateId, decision.revivalCount),
+    ).catch(() => undefined);
+    const notice = await notifyReviewContinuationStrandingParked({
+      messageStore: this.options.messageStore,
+      taskId: task.id,
+      gateId: decision.gateId,
+      revivalCount: decision.revivalCount,
+    });
+    await emitBoundedRunAudit(this.store, {
+      taskId: task.id,
+      agentId: "self-healing",
+      runId: generateSyntheticRunId("reconcile-review-continuation-stranding", task.id),
+      domain: "database",
+      mutationType: REVIEW_STRANDING_PARKED_EVENT as DatabaseMutationType,
+      target: task.id,
+      metadata: {
+        taskId: task.id,
+        gateId: decision.gateId,
+        revivalCount: decision.revivalCount,
+        outcome: "parked",
+        notice,
+      },
+    });
+    return 1;
+  }
+
+  /**
+   * One deduped History line for the no-verdict seed lane's own budget refusal, so the refusal leaves a
+   * durable record on the card instead of a silent `continue` (Step 4's narration requirement for the
+   * `rerun-budget-exhausted` arm). Windowed dedupe via `logEntryOnce` where the store offers it.
+   */
+  private async recordStrandedBudgetExhaustedNarration(
+    taskId: string,
+    gateId: string,
+    refusal: "rerun-budget-exhausted" | "no-verdict-recovery-exhausted" = "rerun-budget-exhausted",
+  ): Promise<void> {
+    const action = strandedBudgetExhaustedHistoryLine(gateId, refusal);
+    const dedupeKey = `review-stranding-budget-exhausted:${taskId}:${gateId}:${refusal}`;
+    try {
+      if (typeof this.store.logEntryOnce === "function") {
+        await this.store.logEntryOnce(taskId, {
+          action,
+          outcome: "refused (rerun-budget-exhausted)",
+          dedupeKey,
+          windowMs: WEDGE_RENOTIFY_COOLDOWN_MS,
+        });
+        return;
+      }
+      await this.store.logEntry(taskId, action);
+    } catch {
+      // Narration is bounded telemetry on a refusal path; a refused write changes no disposition.
     }
   }
 
@@ -21943,7 +22231,22 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
         try {
           const gate = await resolvePreMergeGateForTask(this.store, task.id, task.enabledWorkflowSteps, task);
           if (!(task.workflowStepResults ?? []).some((result) =>
-            isFailedNoVerdictPreMergeReviewResult(result, gate.requiredPreMergeStepIds))) continue;
+            isFailedNoVerdictPreMergeReviewResult(result, gate.requiredPreMergeStepIds))) {
+            /*
+            FNXC:ReviewContinuationStranding 2026-12-07-19:10 (RUFU-1294):
+            The silent short-circuit, made loud. `isFailedNoVerdictPreMergeReviewResult` excludes a row
+            whose `hasExhaustedNoVerdictRecovery` is true, and this loop used to `continue` on that
+            exclusion with no durable record anywhere — the exact ownerless-by-omission shape RUFU-1294
+            was filed against. When the card DOES hold a verdict-less-failed required gate but every one
+            of those rows is excluded, one windowed History line names the refusal and both exits. The
+            check is the gate's own verdict-less shape, so no card without the filed premise pays a read.
+            */
+            const excludedVerdictless = findVerdictLessFailedRequiredGates(task, { requiredPreMergeStepIds: gate.requiredPreMergeStepIds });
+            if (excludedVerdictless.length > 0) {
+              await this.recordStrandedBudgetExhaustedNarration(task.id, excludedVerdictless[0]!, "no-verdict-recovery-exhausted");
+            }
+            continue;
+          }
           noVerdictReviewTaskIds.add(task.id);
           /*
           FNXC:StallParkReleaseBound 2026-11-23-04:05 (RUFU-877):
@@ -21976,6 +22279,14 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
             noVerdictRecovered++;
             await this.store.logEntry(task.id, "[pre-merge] Self-healing re-seeded the failed no-verdict review gate.");
             await this.clearStallParkAfterNoVerdictSeed(task, gate.requiredPreMergeStepIds);
+          } else if (typeof reroute !== "string" && reroute.reason === "rerun-budget-exhausted") {
+            /*
+            FNXC:ReviewContinuationStranding 2026-12-07-19:10 (RUFU-1294):
+            The local fallback's own budget refusal, narrated on the card. Production delegates to
+            ProjectEngine, whose equivalent refusal is narrated inside `rerouteFailedNoVerdictPreMergeReview`;
+            this arm covers the store-only path so neither consumer of the seed lane can end in silence.
+            */
+            await this.recordStrandedBudgetExhaustedNarration(task.id, reroute.workflowStepId ?? "unknown");
           }
         } catch (error) {
           log.warn(`Failed no-verdict review recovery skipped for ${task.id}: ${error instanceof Error ? error.message : String(error)}`);

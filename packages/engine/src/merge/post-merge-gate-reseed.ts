@@ -42,6 +42,7 @@ is dropped, and nothing the fork layered on is dropped either:
     budget counts only the missing arm's own log marker, so it cannot strand CI evidence that lands after
     the early retries — which is the failure upstream's comment forbids.
 */
+import { CONTINUATION_CLOSE_LAST_ERROR } from "../executor/continuation-close-cause.js";
 import {
   ACTIVE_WORKFLOW_WORK_ITEM_STATES,
   allowsAutoMergeProcessing,
@@ -312,12 +313,15 @@ export function postMergeGateReseedRunIdPrefix(taskId: string, gateId: string): 
 
 /**
  * The `lastError` values that mean "this dispatch died without answering" rather than "this dispatch answered
- * negatively". `workflow-continuation-failed` is ambiguous on its own (a required REVISE writes it, see the
- * FNXC block above) and is made unambiguous by the report test below; `workflow-continuation-dispatch-failed`
+ * negatively". `workflow-continuation-failed` was ambiguous on its own (a required REVISE wrote it — see the
+ * FNXC block above); RUFU-1294's cause-accurate close label REMOVES that ambiguity at the source, so the
+ * sets below consume the producer's exported literals and a verdict-bearing refusal (`VERDICT_REFUSAL`) is
+ * now excluded by construction, not by the report test alone. `workflow-continuation-dispatch-failed`
  * is the dispatcher's own throw arm. Everything else is excluded by name, not by negation.
  */
 export const POST_MERGE_DISPATCH_DEATH_LAST_ERRORS = [
-  "workflow-continuation-failed",
+  CONTINUATION_CLOSE_LAST_ERROR.DEATH,
+  CONTINUATION_CLOSE_LAST_ERROR.GRAPH_UNRESOLVED,
   "workflow-continuation-dispatch-failed",
 ] as const;
 

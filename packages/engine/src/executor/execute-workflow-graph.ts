@@ -75,6 +75,17 @@ import {
 import { getActiveNotificationService } from "../util/notifier.js";
 import { holdWorkflowAdmission, workflowAdmissionHoldReason } from "./workflow-admission-hold.js";
 
+/*
+FNXC:ContinuationCloseCause 2026-12-07-19:10 (RUFU-1294):
+The cause-accurate close literals and the pure cause classifier live in the LEAF module
+`executor/continuation-close-cause.ts`, imported here so `closeContinuation` writes the same exported
+literals the merge modules' dispatch-death charge sets consume. The leaf carries the full rationale;
+the charge sets keep `workflow-continuation-failed` as an arm UNCHANGED on purpose: historical ambiguous
+rows must stay chargeable, and every NEW verdict-bearing row now carries a label outside the set by
+construction, so the set no longer needs a verdict-bearing row to be exonerated by the report test alone.
+*/
+import { CONTINUATION_CLOSE_LAST_ERROR, classifyContinuationCloseCause, type ContinuationCloseCause } from "./continuation-close-cause.js";
+
 export function buildWorkflowGateActivityMetadata(
   result: CoreWorkflowStepResult,
   persistedResult: CoreWorkflowStepResult,
@@ -1592,14 +1603,28 @@ export async function executeWorkflowGraph(
       FN-9243 closes a dispatched continuation before a fell-back graph failure. Previously the
       early return retained a running lease, so the dispatcher retried the same refusal indefinitely.
       */
-      const closeContinuation = async (state: "failed" | "succeeded"): Promise<void> => {
+      /*
+      FNXC:ContinuationCloseCause 2026-12-07-19:10 (RUFU-1294):
+      The `lastError` on a failed close is derived from the run's own cause, not from the disposition alone:
+      an explicit cause from the call site when the disposition itself names it (`fell-back`), otherwise the
+      context classifier splits a verdict-bearing refusal from a genuine death. See the exported block above
+      for why the old disposition-only label made the store's failed-row census unanswerable.
+      */
+      const closeContinuation = async (
+        state: "failed" | "succeeded",
+        explicitCause?: ContinuationCloseCause,
+      ): Promise<void> => {
         if (!continuation || typeof deps.store.transitionWorkflowWorkItem !== "function") return;
         if (directWorkflowPrincipalHeldWorkItemIds.has(continuation.id)) return;
+        const failedCause: ContinuationCloseCause = explicitCause
+          ?? (classifyContinuationCloseCause(result.context) === "verdict-refusal"
+            ? CONTINUATION_CLOSE_LAST_ERROR.VERDICT_REFUSAL
+            : CONTINUATION_CLOSE_LAST_ERROR.DEATH);
         try {
           await deps.store.transitionWorkflowWorkItem(continuation.id, state, {
             leaseOwner: null,
             leaseExpiresAt: null,
-            lastError: state === "failed" ? "workflow-continuation-failed" : null,
+            lastError: state === "failed" ? failedCause : null,
           });
         } catch (closeErr) {
           executorLog.debug(
@@ -1609,7 +1634,7 @@ export async function executeWorkflowGraph(
         }
       };
       if (result.disposition === "fell-back") {
-        await closeContinuation("failed");
+        await closeContinuation("failed", CONTINUATION_CLOSE_LAST_ERROR.GRAPH_UNRESOLVED);
         executorLog.warn(`[workflow-graph] ${task.id} could not resolve workflow — parking task instead of legacy fallback: ${result.reason}`);
         await deps.handleGraphFailure(task, {
           ...result,

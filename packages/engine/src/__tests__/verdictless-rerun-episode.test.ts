@@ -15,6 +15,7 @@ import {
   verdictlessGateEpisodeResetMarker,
   verdictlessGateRerunLogMarker,
 } from "../merge/pre-merge-gate-reseed.js";
+import { reviewStrandingGateEpisodeResetMarker } from "../scheduling/review-continuation-stranding.js";
 
 /*
 FNXC:VerdictlessRerunEpisode 2026-10-22-17:13 (measured on rtm3 2026-10-22, kubernetes board):
@@ -186,6 +187,58 @@ describe("verdict-less pre-merge gate rerun budget is episode-scoped", () => {
       requiredPreMergeStepIds: REQUIRED, mergeContent,
     })).resolves.toMatchObject({ rerouted: false, reason: "rerun-budget-exhausted" });
     expect(fake.seedWorkspaceCodeReviewContinuationIfIdle).not.toHaveBeenCalled();
+  });
+
+  /*
+  FNXC:ReviewContinuationStranding 2026-12-07-19:34 (RUFU-1294):
+  The widened reopen invariant, asserted as behavior. The stranding owner's lane-owned automatic
+  reopening writes ITS OWN marker (never the operator's), and the episode boundary vocabulary recognizes
+  it: three previous-episode strikes plus a lane marker re-arm this gate's budget exactly where the
+  operator restart re-arms it. The bound itself is unchanged — the cap still binds inside the new
+  episode, and only ONE automatic reopening exists per card and gate (the sweep's classifier decides
+  that; this file pins the budget-side half).
+  */
+  function laneEpisodeMarker(gateId: string): { action: string } {
+    return { action: `${reviewStrandingGateEpisodeResetMarker(gateId)} verdict-less re-run budget reopened by the review-continuation owner` };
+  }
+
+  it.each(bothLanes)("re-arms the budget in the $name when the stranding owner opened its automatic episode", async ({ reroute }) => {
+    const fake = store([...strikeMarkers("code-review", MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS), laneEpisodeMarker("code-review")]);
+
+    await expect(reroute(fake, verdictlessTask(), {
+      requiredPreMergeStepIds: REQUIRED, mergeContent,
+    })).resolves.toMatchObject({
+      rerouted: true, nodeId: "code-review", workflowStepId: "code-review",
+      ...(reroute === rerouteUnrunPreMergeGateToReview ? { reason: "verdictless-seeded" } : {}),
+    });
+    expect(fake.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalledTimes(1);
+    // The tally restarted, not the cap widened: `rerun 1 of 3`, never `rerun 4 of 3`.
+    expect(fake.logEntry).toHaveBeenCalledWith(
+      "RUFU-707E",
+      expect.stringContaining(`rerun 1 of ${MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS}`),
+    );
+  });
+
+  it("does not let another gate's stranding marker reopen this gate's budget", async () => {
+    const fake = store([
+      ...strikeMarkers("code-review", MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS),
+      laneEpisodeMarker("plan-review"),
+    ]);
+
+    await expect(rerouteFailedNoVerdictPreMergeGateToReview(fake, verdictlessTask(), {
+      requiredPreMergeStepIds: REQUIRED, mergeContent,
+    })).resolves.toMatchObject({ rerouted: false, reason: "rerun-budget-exhausted" });
+    expect(fake.seedWorkspaceCodeReviewContinuationIfIdle).not.toHaveBeenCalled();
+  });
+
+  it("keeps the two episode markers distinguishable in both directions", () => {
+    const lane = reviewStrandingGateEpisodeResetMarker("code-review");
+    const operator = verdictlessGateEpisodeResetMarker("code-review");
+    expect(lane.startsWith(VERDICTLESS_GATE_EPISODE_RESET_MARKER_PREFIX)).toBe(false);
+    expect(operator.startsWith(lane)).toBe(false);
+    // Neither episode marker is ever counted as a strike of either ledger.
+    expect(lane.startsWith(verdictlessGateRerunLogMarker("code-review"))).toBe(false);
+    expect(operator.startsWith(verdictlessGateRerunLogMarker("code-review"))).toBe(false);
   });
 
   /*

@@ -1656,6 +1656,20 @@ export type DatabaseMutationType =
   those live on the card's History line, which is where an operator reads them.
   */
   | "task:merge-gate-reroute-budget-parked"
+  /*
+  FNXC:ReviewContinuationStranding 2026-12-07-19:10 (RUFU-1294):
+  The owner half of a review-lane card that had no runnable continuation: `…-revived` records the ONE
+  automatic episode reopening this lane grants per card and gate (RUFU-532's sibling), and `…-parked`
+  records the terminal disposition after that single reopening is spent — a card that stops being reviewable
+  stops being silent. Deliberately OUTSIDE the curated delivery-pipeline catalogue, exactly like
+  `task:merge-gate-reroute-budget-parked` — a loop-stop diagnostic, not a delivery stage — so
+  `docs/run-audit.md` documents them in prose and `run-audit-catalogue.test.ts`'s table-for-table lock stays
+  green. Metadata is ids/counts/fixed enums only: revived = { taskId, gateId, revivalAttempt, revivalLimit,
+  outcome: "revived" }; parked = { taskId, gateId, revivalCount, outcome: "parked", notice }.
+  Reviewer prose, verdict text, error strings, and paths never enter either row.
+  */
+  | "task:review-continuation-stranding-revived"
+  | "task:review-continuation-stranding-parked"
   | "task:reconcile-inert-merge-node"
   /** Deduped per (card, code) companion row for a candidate the sweep examined and left alone. Same metadata. */
   | "task:reconcile-inert-merge-node-no-action"

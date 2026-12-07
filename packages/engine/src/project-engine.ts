@@ -25,6 +25,7 @@ import {
   computeWorkflowIrPin,
   resolveProjectColumnsForRoles,
   REVIEW_ROLES,
+  WEDGE_RENOTIFY_COOLDOWN_MS,
   resolveWorkflowIrForTask,
   resolveWorkflowIrForTaskWithProvenance,
   /*
@@ -182,6 +183,12 @@ import {
   rerouteUnrunPreMergeGateToReview,
   stampGateReseedAnnouncedPass,
 } from "./merge/pre-merge-gate-reseed.js";
+/*
+FNXC:ReviewContinuationStranding 2026-12-07-19:10 (RUFU-1294):
+The shared refusal sentence, so the ProjectEngine fence and the self-healing sweep cannot grow two
+spellings of the same narrated refusal.
+*/
+import { strandedBudgetExhaustedHistoryLine } from "./scheduling/review-continuation-stranding.js";
 import { surfaceUnrunGateDeferral } from "./merge/unrun-gate-deferral-escalation.js";
 import { WorkspaceEnvironmentError } from "./merge/workspace-integration-target.js";
 import {
@@ -1512,6 +1519,32 @@ export class ProjectEngine {
       re-seed lane does, not what the retry fence owes the card.
       */
       if (reroute.reason === "active-continuation" || reroute.reason === "continuation-hold-budget-exhausted") return "pending";
+      /*
+      FNXC:ReviewContinuationStranding 2026-12-07-19:10 (RUFU-1294):
+      A budget exhaustion no longer maps to a SILENT "not-applicable": the card gets one windowed
+      History line naming the refusal and both sanctioned exits before the fence releases it. The return
+      value is unchanged — the defect was the silence, not the mapping, and every consumer of this fence
+      (chat retry, self-healing) keeps its existing semantics.
+      */
+      if (reroute.reason === "rerun-budget-exhausted") {
+        const gateId = reroute.workflowStepId ?? "unknown";
+        const action = strandedBudgetExhaustedHistoryLine(gateId, "rerun-budget-exhausted");
+        try {
+          const logOnce = (store as Partial<TaskStore>).logEntryOnce;
+          if (typeof logOnce === "function") {
+            await logOnce.call(store, live.id, {
+              action,
+              outcome: "refused (rerun-budget-exhausted)",
+              dedupeKey: `review-stranding-budget-exhausted:${live.id}:${gateId}:rerun-budget-exhausted`,
+              windowMs: WEDGE_RENOTIFY_COOLDOWN_MS,
+            });
+          } else {
+            await store.logEntry(live.id, action);
+          }
+        } catch {
+          // Narration is bounded telemetry on a refusal path; a refused write changes no disposition.
+        }
+      }
       return "not-applicable";
     } catch {
       return "unavailable";

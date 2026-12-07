@@ -75,6 +75,13 @@ export const SWEEP_FAILURE_SWEEPS = [
   RUFU-898 measured as unreadable.
   */
   "reconcile-stash-memory-index-coverage",
+  /*
+  FNXC:ReviewContinuationStranding 2026-12-07-19:10 (RUFU-1294):
+  Added at the sweep's own creation. This pass is the ONLY owner of review-lane cards whose every
+  continuation is terminal; a pass that dies silently is indistinguishable from a board with no stranded
+  cards, which is the exact defect the sweep exists to remove.
+  */
+  "reconcile-review-continuation-stranding",
 ] as const;
 
 /** Which pass aborted. Closed enum; the census test fails if an arm names a sweep that is not listed. */

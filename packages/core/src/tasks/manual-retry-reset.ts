@@ -69,6 +69,25 @@ again instead of re-parking on a surviving count (the RUFU-395 rule).
 */
 export const MERGE_GATE_REROUTE_BUDGET_PAUSE_REASON = "merge-gate-reroute-budget-exhausted";
 
+/*
+FNXC:ReviewContinuationStranding 2026-12-07-19:10 (RUFU-1294):
+The pause reason the review-stranding owner writes once its ONE automatic episode reopening for a
+card and gate is spent (`reconcileReviewContinuationStranding` in
+`packages/engine/src/self-healing.ts`, which imports this constant so the literal has exactly one
+spelling across the two packages).
+
+Measured 2026-12-01: 26 review-lane cards held only terminal workflow-work-item rows — no dispatch,
+no re-seed, no notice, engine silent for two days — and the only write that ever moved one was an
+operator Retry. This park replaces that silence with a named, queryable disposition.
+
+It joins the Retry allow-list because the operator's existing button is the park's named remedy: the
+same Retry also stamps the re-arm boundary that re-grants the lane's one automatic revival, so the door
+the park's History sentence names is reachable end to end. Safe by the argument the entries above rest
+on: this is an engine-authored disposition, not an operator hold, so `userPaused === true` is checked
+FIRST and an explicit operator pause is never lifted here.
+*/
+export const REVIEW_STRANDING_PARK_PAUSE_REASON = "review-continuation-stranding";
+
 export const MANUAL_RETRY_RESET_COUNTER_KEYS = [
   "stuckKillCount",
   "resumeLimboCount",
@@ -141,6 +160,14 @@ export function buildAutoPauseClearPatch(
       retry while the engine still refuses to re-route its review gate — the RUFU-562 shape, one lane over.
       */
       || task.pausedReason === MERGE_GATE_REROUTE_BUDGET_PAUSE_REASON
+      /*
+      FNXC:ReviewContinuationStranding 2026-12-07-19:10 (RUFU-1294):
+      The stranding park joins the allow-list for the same reason the entry above did: without it, Retry
+      clears every counter it already clears and leaves `paused: true` with this reason standing, so the
+      park's own History sentence would name a door the engine refuses to walk through (RUFU-562's shape,
+      one lane over) and the card would be unclosable except by a direct unpause.
+      */
+      || task.pausedReason === REVIEW_STRANDING_PARK_PAUSE_REASON
     )
   ) {
     return {
