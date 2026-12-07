@@ -16,6 +16,7 @@ import type { WorkflowGraphTaskRunResult } from "../workflows/workflow-graph-tas
 import type { PausedAbortProvenance } from "./paused-abort-provenance.js";
 import { isGenericAbortProvenance } from "./paused-abort-provenance.js";
 import { graphFailureValue } from "./graph-failure-pure.js";
+import { MERGE_BOUNDARY_UNPROVEN_ERROR_PREFIX } from "../refusal-park-tokens.js";
 import type { EngineRunContext } from "../util/run-audit.js";
 import { executorLog } from "../logger.js";
 import { MERGE_BOUNDARY_RECOVERY_VALUE, MERGE_BOUNDARY_UNPROVEN_VALUE } from "../workflows/workflow-merge-nodes.js";
@@ -336,7 +337,7 @@ export async function routeGraphMergeFailureToRetry(
           parked = true;
           return {
             status: "failed",
-            error: `${MERGE_BOUNDARY_UNPROVEN_VALUE.toUpperCase().replaceAll("-", "_")}: ${reason}`,
+            error: `${MERGE_BOUNDARY_UNPROVEN_ERROR_PREFIX}: ${reason}`,
           };
         }, deps.getRunContextFor(live.id));
         const outcome = parked ? "parked" as const : "already-terminal" as const;

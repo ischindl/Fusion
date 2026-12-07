@@ -33,6 +33,7 @@ import {
   type Task,
   type TaskDeterministicSpecRejectionEpisode,
 } from "@fusion/core";
+import { DETERMINISTIC_SPEC_VALIDATION_EXHAUSTED } from "../refusal-park-tokens.js";
 import { emitBoundedRunAudit, type RunAuditSinkHost } from "../util/emit-bounded-run-audit.js";
 import { generateSyntheticRunId } from "../util/run-audit.js";
 
@@ -44,7 +45,11 @@ export type { TaskDeterministicSpecRejectionEpisode } from "@fusion/core";
  * the one discriminator every consumer uses (sweep candidacy, wedge classification, tests).
  * Precedents: `PLANNING_RESEED_CYCLE_EXHAUSTED` and `SPEC_STALENESS_RECOVERY_EXHAUSTED`.
  */
-export const DETERMINISTIC_SPEC_VALIDATION_EXHAUSTED = "DETERMINISTIC_SPEC_VALIDATION_EXHAUSTED:";
+/*
+FNXC:RefusalTokenSingleSource 2026-12-07-12:44: the literal now lives in `refusal-park-tokens.ts` and is
+re-exported here, so the sentinel stays importable from this lane while having exactly one definition.
+*/
+export { DETERMINISTIC_SPEC_VALIDATION_EXHAUSTED };
 
 /**
  * Window for the card's own History line about the park. Seven days, not one: an operator often returns

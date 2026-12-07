@@ -25,6 +25,7 @@ import {
 } from "@fusion/core";
 import { hasTransientMergeRecoveryOwner } from "../errors/transient-merge-error-classifier.js";
 import { NO_PROGRESS_REQUEUE_BUDGET_EXHAUSTED_PREFIX } from "../healing/no-progress-requeue-budget.js";
+import { EXECUTION_DISPATCH_LOOP_EXHAUSTED_PREFIX } from "../refusal-park-tokens.js";
 import { describeWorkflowPrincipalFenceRequirement, getPlanningFencePark } from "../planning-handoff-recovery.js";
 /*
 FNXC:DeterministicSpecRejection 2026-11-08-04:20 (RUFU-485):
@@ -393,7 +394,7 @@ export function describeTaskWedge(task: Task): TaskWedgeDescriptor | null {
     };
   }
   if (task.status !== "failed") return null;
-  if (error.startsWith("EXECUTION_DISPATCH_LOOP_EXHAUSTED")) {
+  if (error.startsWith(EXECUTION_DISPATCH_LOOP_EXHAUSTED_PREFIX)) {
     return { reasonKey: "execution-dispatch-loop-exhausted", reason: "Execution re-queued without progress until its retry budget was exhausted.", action: "Retry, decompose, or rescope the task." };
   }
   /*

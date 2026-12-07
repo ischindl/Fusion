@@ -62,6 +62,14 @@ The exhaustion disposition this sink owns. The sentence and its classifier are c
 `notification/task-wedge-notification.ts` cannot drift apart by a reworded clause.
 */
 import { authorGateReseedExhaustionPark } from "../merge/gate-reseed-budget-park.js";
+/*
+FNXC:RefusalTokenSingleSource 2026-12-07-12:44: this producer's token is the shared constant, not a literal.
+`unclaimed-graph-work`'s durable-record arm and `notification/task-wedge-notification.ts` both read this same
+export, so the sentence that terminalizes a no-progress execute loop can never be renamed out of its own
+matchers. Kept at module scope rather than beside the template: `handleGraphFailure`'s body has a measured
+line-count bound (`executor-lifecycle-ownership-ledger.test.ts`) and the note belongs to the import.
+*/
+import { EXECUTION_DISPATCH_LOOP_EXHAUSTED_PREFIX } from "../refusal-park-tokens.js";
 import { MERGE_BOUNDARY_RECOVERY_VALUE, MERGE_BOUNDARY_UNPROVEN_VALUE } from "../workflows/workflow-merge-nodes.js";
 import { emitMergeBoundaryUnprovenParked } from "./emit-merge-boundary-unproven-audit.js";
 import { PAUSE_ABORT_PARK_ERROR_MARKER, PAUSE_ABORT_PARK_OPERATOR_MARKER } from "../self-healing.js";
@@ -1605,7 +1613,7 @@ export async function handleGraphFailure(
           && live.paused !== true
           && !(await resolveTerminalColumnsFor(deps.store, live.id)).includes(live.column);
         if (nextCount >= MAX_EXECUTE_REQUEUE_LOOP_CYCLES && canTerminalizeExecuteLoop) {
-          const terminalError = `EXECUTION_DISPATCH_LOOP_EXHAUSTED: execute node re-queued task to todo ${nextCount} times with no forward progress (last value=${failureValue ?? "no-value"}). No further automatic retries will run. Manually retry, decompose, or rescope the task.`;
+          const terminalError = `${EXECUTION_DISPATCH_LOOP_EXHAUSTED_PREFIX}: execute node re-queued task to todo ${nextCount} times with no forward progress (last value=${failureValue ?? "no-value"}). No further automatic retries will run. Manually retry, decompose, or rescope the task.`;
           await deps.store.updateTask(task.id, {
             status: "failed",
             error: terminalError,

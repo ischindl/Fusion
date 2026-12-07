@@ -54,6 +54,25 @@ import {
   type Task,
   type TaskHoldReleaseStarvationEpisode,
 } from "@fusion/core";
+/*
+FNXC:RefusalTokenSingleSource 2026-12-07-12:44 (CEO heartbeat, from agent-d6802303's measurement):
+This seam reads other lanes' park sentences out of `task.error`, so it imports their tokens from the ONE
+leaf module that owns them (`refusal-park-tokens.ts`) instead of restating them. Seven raw literals used
+to sit in `hasDurableRecoveryRecord` while four exported owner constants, one unexported constant, and two
+ownerless tokens existed on the writing side: a renamed producer constant would have left this arm reading
+bytes nobody writes, and the merge-boundary arm was matching a string that only existed after a runtime
+`.toUpperCase().replaceAll()` transform. Importing the leaf (and nothing from `executor/`) also keeps this
+pure decision seam free of a cycle through the executor that owns the producers.
+*/
+import {
+  DETERMINISTIC_SPEC_VALIDATION_EXHAUSTED,
+  EXECUTION_DISPATCH_LOOP_EXHAUSTED_PREFIX,
+  EXECUTION_REARM_EXHAUSTED_PREFIX,
+  MERGE_BOUNDARY_UNPROVEN_ERROR_PREFIX,
+  PLANNING_FAILED_EXHAUSTED_PREFIX,
+  PLANNING_FENCE_PARK_ERROR_PREFIX,
+  PLANNING_RESEED_CYCLE_EXHAUSTED_PREFIX,
+} from "../refusal-park-tokens.js";
 
 /*
 FNXC:UnclaimedGraphWork 2026-11-17-01:05 (RUFU-1050):
@@ -407,7 +426,15 @@ function queueWaitOwner(input: UnclaimedGraphWorkInput): UnclaimedGraphWorkOwner
   return overlap.length > 0 || dependency.length > 0 ? "queue-release-sweep" : undefined;
 }
 
-/** Does any durable record already announce this failure? Absence is NOT health — see the module note. */
+/**
+ * Does any durable record already announce this failure? Absence is NOT health — see the module note.
+ *
+ * FNXC:RefusalTokenSingleSource 2026-12-07-12:44: every token below is the producer's own exported
+ * constant, so this arm cannot be silently orphaned by a rename on the writing side. The comparison stays
+ * `includes` rather than `startsWith`: three of these constants carry their colon (a producer's sentence is
+ * always `TOKEN: detail`), and an infix test on the colon-bearing constant is a superset of the old raw-token
+ * test for every shape any lane actually authors, while still ignoring a prefixed or quoted restatement.
+ */
 function hasDurableRecoveryRecord(input: UnclaimedGraphWorkInput): boolean {
   if (input.terminalRecordExists === true) return true;
   const source = input.task.sourceMetadata as Record<string, unknown> | null | undefined;
@@ -418,13 +445,15 @@ function hasDurableRecoveryRecord(input: UnclaimedGraphWorkInput): boolean {
     }
   }
   const error = typeof input.task.error === "string" ? input.task.error : "";
-  return error.includes("EXECUTION_REARM_EXHAUSTED")
-    || error.includes("PLANNING_RESEED_CYCLE_EXHAUSTED")
-    || error.includes("PLANNING_FENCE_UNAVAILABLE")
-    || error.includes("PLANNING_FAILED_EXHAUSTED")
-    || error.includes("DETERMINISTIC_SPEC_VALIDATION_EXHAUSTED")
-    || error.includes("MERGE_BOUNDARY_UNPROVEN")
-    || error.includes("EXECUTION_DISPATCH_LOOP_EXHAUSTED");
+  return [
+    EXECUTION_REARM_EXHAUSTED_PREFIX,
+    PLANNING_RESEED_CYCLE_EXHAUSTED_PREFIX,
+    PLANNING_FENCE_PARK_ERROR_PREFIX,
+    PLANNING_FAILED_EXHAUSTED_PREFIX,
+    DETERMINISTIC_SPEC_VALIDATION_EXHAUSTED,
+    MERGE_BOUNDARY_UNPROVEN_ERROR_PREFIX,
+    EXECUTION_DISPATCH_LOOP_EXHAUSTED_PREFIX,
+  ].some((token) => error.includes(token));
 }
 
 /** The redrive budget is spent when the unchanged signature has already been re-driven too often. */

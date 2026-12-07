@@ -27,6 +27,7 @@
  * `recoveryRetryCount: null` clear, so a card that recovers is not permanently taxed for the episode.
  */
 import type { Task, TaskStore } from "@fusion/core";
+import { PLANNING_RESEED_CYCLE_EXHAUSTED_PREFIX } from "../refusal-park-tokens.js";
 import { emitBoundedRunAudit } from "../util/emit-bounded-run-audit.js";
 import { generateSyntheticRunId, type EngineRunContext } from "../util/run-audit.js";
 
@@ -40,8 +41,12 @@ export const PLANNING_RESEED_CYCLE_METADATA_KEY = "planningReseedCycles" as cons
  */
 export const PLANNING_RESEED_CYCLE_LIMIT = 3;
 
-/** Prefix of the parked error, so the reason is greppable and distinguishable from a plain failure. */
-export const PLANNING_RESEED_CYCLE_EXHAUSTED_PREFIX = "PLANNING_RESEED_CYCLE_EXHAUSTED";
+/*
+FNXC:RefusalTokenSingleSource 2026-12-07-12:44: literal moved to `refusal-park-tokens.ts`, re-exported
+under the established name. The matcher in `workflows/unclaimed-graph-work.ts` used to restate this token
+as its own raw string, so a rename here would have silently un-announced every RUFU-768 park.
+*/
+export { PLANNING_RESEED_CYCLE_EXHAUSTED_PREFIX };
 
 export type PlanningReseedCycleDecision = {
   /** Cycles already granted before this escalation. */

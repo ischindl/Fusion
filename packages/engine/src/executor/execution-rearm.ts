@@ -18,6 +18,7 @@
  */
 import type { CheckoutEmptinessVerdict, MergeDetails, TaskDetail, TaskStore } from "@fusion/core";
 import { EXECUTION_REARM_EPISODE_METADATA_KEY, findWorkflowNodeInstance, isPlanReviewSatisfied, resolveWorkflowIrForTask } from "@fusion/core";
+import { EXECUTION_REARM_EXHAUSTED_PREFIX } from "../refusal-park-tokens.js";
 import { isDurableBlockedTask } from "../execution-block-classifier.js";
 import { checkoutEmptinessProverFor, checkoutEmptinessEntries, type CheckoutEmptinessProver } from "../worktree/checkout-emptiness.js";
 import { resolveIntegrationBranch } from "../merge/integration-branch.js";
@@ -256,8 +257,14 @@ function rearmSignature(nodeId: string, task: TaskDetail, evidence: string): str
   ].join(":");
 }
 
-/** Prefix of the one-shot terminal park's error sentence — the marker the sticky hold recognizes. */
-export const EXECUTION_REARM_EXHAUSTED_PREFIX = "EXECUTION_REARM_EXHAUSTED";
+/*
+FNXC:RefusalTokenSingleSource 2026-12-07-12:44: the literal now lives in `refusal-park-tokens.ts` and is
+re-exported here under its established name so every existing consumer keeps its import path. This file
+previously carried BOTH spellings of one token — this constant and a raw `EXECUTION_REARM_EXHAUSTED:`
+template in its own terminal park below — so renaming the constant would have muted the matcher
+(`unclaimed-graph-work`'s durable-record arm) while the producer kept writing the old bytes.
+*/
+export { EXECUTION_REARM_EXHAUSTED_PREFIX };
 
 /**
  * Atomically claim one attempt (or one refusal) for an unchanged signature. Mirrors
@@ -497,7 +504,7 @@ async function terminalizeRearmBudget(
     input.taskId,
     {
       status: "failed",
-      error: `EXECUTION_REARM_EXHAUSTED: ${detail}`,
+      error: `${EXECUTION_REARM_EXHAUSTED_PREFIX}: ${detail}`,
       sourceMetadataPatch: executionRarmPatch({
         signature: priorMarker?.signature ?? "",
         attempt: priorMarker?.attempt ?? 0,

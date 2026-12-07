@@ -1,3 +1,4 @@
+import { PLANNING_FAILED_EXHAUSTED_PREFIX, PLANNING_FENCE_PARK_ERROR_PREFIX } from "./refusal-park-tokens.js";
 import { isPlanReviewSatisfied, PlanningLifecycleLockTransportError, type Task, type TaskPlanningFenceRequirement, type TaskPlanningFailureState } from "@fusion/core";
 
 export const LEGACY_NULL_PLAN_HANDOFF_STALE_MS = 30 * 60 * 1000;
@@ -116,8 +117,12 @@ export function isWorkflowPrincipalFenceUnavailableFailure(error: unknown, messa
  * marker from becoming a trigger: a card that recovered from a fence park keeps its evidence marker
  * (core's stale-planning-failure clear deliberately touches only `status`/`error`), and a stale
  * marker must never re-park or re-alert a card that already moved on.
+ *
+ * FNXC:RefusalTokenSingleSource 2026-12-07-12:44: the literal now lives in `refusal-park-tokens.ts` and is
+ * re-exported here, so triage (its only writer), the wedge classifier, and this file's own selector read
+ * ONE string. `workflows/unclaimed-graph-work.ts` previously restated it as a raw matcher literal.
  */
-export const PLANNING_FENCE_PARK_ERROR_PREFIX = "PLANNING_FENCE_UNAVAILABLE:";
+export { PLANNING_FENCE_PARK_ERROR_PREFIX };
 
 export type PlanningPrincipalFenceFailure = NonNullable<TaskPlanningFailureState["principalFence"]> & { requeueCount: number | null };
 
@@ -156,8 +161,12 @@ export function getPlanningPrincipalFenceFailure(
  * fence-unavailable:triage` — written with `planningFailure: null` because no fence marker existed
  * yet. Selecting only the new named prefix would leave every already-stranded card stranded, so the
  * legacy sentence qualifies on its own.
+ *
+ * FNXC:RefusalTokenSingleSource 2026-12-07-12:44: the literal moved to `refusal-park-tokens.ts` (imported
+ * above, re-exported below) so this selector and the durable-record matcher cannot drift apart. `@fusion/core`
+ * keeps a deliberate second copy in `tasks/planning-stranded-retry.ts` because core cannot import engine.
  */
-const PLANNING_FAILED_EXHAUSTED_PREFIX = "PLANNING_FAILED_EXHAUSTED:";
+export { PLANNING_FAILED_EXHAUSTED_PREFIX };
 /** The `— last error: <text>` tail of the exhaustion sentence, capturing the carried error. */
 const EXHAUSTED_LAST_ERROR_TAIL = /last error:\s*([\s\S]*)$/;
 
