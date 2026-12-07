@@ -94,6 +94,11 @@ export interface DispatchLatencyRecorderOptions {
   readonly host: RunAuditSinkHost;
   /** Bound on retained signatures, so a long-lived runtime cannot grow this map without limit. */
   readonly maxSignatures?: number;
+  /**
+   * A real run identity when the caller has one. Absent, the recorder falls back to
+   * `dispatchLatencyRunId()`, never to an omitted `runId`.
+   */
+  readonly runId?: string;
 }
 
 export interface DispatchLatencyRecorder {
@@ -109,6 +114,33 @@ export interface DispatchLatencyRecorder {
 }
 
 const DEFAULT_MAX_SIGNATURES = 512;
+
+/**
+ * The fixed lane identity for dispatch-latency observations.
+ *
+ * FNXC:RunAuditEmitIdentity 2026-12-07-02:30 (RUFU-969):
+ * `project.run_audit_events` declares `agent_id NOT NULL` and `run_id NOT NULL`, and the sink row type
+ * (`RunAuditSinkRow`) declares both as required strings. This emitter carried `agentId` but no `runId`
+ * for its entire life, and the `as never` cast that used to sit on its event literal is exactly what hid
+ * the missing field from the compiler — the seam's loose arm would have accepted it either way. Every
+ * row it produced therefore died on the NOT NULL violation, and because the sink writes a COALESCED
+ * BATCH in one transaction, it took up to 49 healthy siblings down with it (measured: 328 of the rows
+ * in the live dead-letter file). The cast is gone so the compiler enforces the shape from here on.
+ */
+export const DISPATCH_LATENCY_AGENT_ID = "system";
+
+/** The per-runtime identity for a recorder with no run context: honest that it is unattributed, and pid-carried so two processes never collide. */
+let dispatchLatencyRuntimeRunId: string | null = null;
+
+/**
+ * The process-level fallback run id, used only when a caller holds no real run context. Deliberately a
+ * fixed, code-owned, pid-carrying identity rather than a fabricated heartbeat id or a copied task id:
+ * an invented run identity would out-lie the missing one.
+ */
+export function dispatchLatencyRunId(): string {
+  dispatchLatencyRuntimeRunId ??= `dispatch-latency:pid-${process.pid}`;
+  return dispatchLatencyRuntimeRunId;
+}
 
 export function createDispatchLatencyRecorder(
   options: DispatchLatencyRecorderOptions,
@@ -149,7 +181,8 @@ export function createDispatchLatencyRecorder(
 
         void emitBoundedRunAudit(options.host, {
           taskId: observation.taskId,
-          agentId: "system",
+          agentId: DISPATCH_LATENCY_AGENT_ID,
+          runId: options.runId ?? dispatchLatencyRunId(),
           domain: "database",
           mutationType: "task:dispatch-latency-observed",
           target: observation.taskId ?? observation.nodeId ?? "dispatch",
@@ -164,7 +197,7 @@ export function createDispatchLatencyRecorder(
               : {}),
             ...(observation.reasonCode ? { reasonCode: observation.reasonCode } : {}),
           },
-        } as never);
+        });
         return true;
       } catch {
         // A diagnostic must never be able to break the lane it observes.

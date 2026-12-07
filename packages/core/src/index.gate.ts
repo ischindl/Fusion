@@ -1783,17 +1783,35 @@ export {
   RUN_AUDIT_SINK_FLUSH_WINDOW_MS,
   RUN_AUDIT_SINK_QUEUE_MAX,
   RUN_AUDIT_SINK_WRITE_BOUND_MS,
+  // RUFU-969: the submit-time row shaper and its code-owned sentinels.
+  shapeRunAuditSinkRow,
+  RUN_AUDIT_UNATTRIBUTED_AGENT_ID,
+  RUN_AUDIT_UNATTRIBUTED_RUN_ID,
+  RUN_AUDIT_UNSPECIFIED_DOMAIN,
 } from "./run-audit/audit-sink-writer.js";
-export type { RunAuditSinkRow, RunAuditSinkStats, RunAuditSinkWriter } from "./run-audit/audit-sink-writer.js";
+export type { RunAuditSinkRow, RunAuditSinkStats, RunAuditSinkWriter, RunAuditSinkShaping, RunAuditSinkRejectionCode } from "./run-audit/audit-sink-writer.js";
 export {
   createRunAuditDeadLetterSink,
   readRunAuditDeadLetter,
+  readRunAuditDeadLetterEntries,
   replayRunAuditDeadLetter,
   runAuditDeadLetterPath,
+  runAuditDeadLetterQuarantinePath,
+  classifyRunAuditDeadLetterRow,
   RUN_AUDIT_DEAD_LETTER_FILENAME,
   RUN_AUDIT_DEAD_LETTER_MAX_BYTES,
+  RUN_AUDIT_DEAD_LETTER_QUARANTINE_FILENAME,
+  RUN_AUDIT_DEAD_LETTER_QUARANTINE_MAX_BYTES,
+  RUN_AUDIT_DEAD_LETTER_REPLAY_ROW_MAX,
+  RUN_AUDIT_DEAD_LETTER_DEGRADE_MAX,
 } from "./run-audit/run-audit-dead-letter.js";
-export type { RunAuditDeadLetterRow, RunAuditDeadLetterReadResult, RunAuditDeadLetterReplayResult } from "./run-audit/run-audit-dead-letter.js";
+export type {
+  RunAuditDeadLetterRow,
+  RunAuditDeadLetterReadResult,
+  RunAuditDeadLetterReplayResult,
+  RunAuditDeadLetterEntry,
+  RunAuditUninsertableCode,
+} from "./run-audit/run-audit-dead-letter.js";
 /*
 FNXC:RunAuditRunIdCap 2026-11-24-19:06 (RUFU-881):
 The run-id cap is a storage invariant, so its consumers sit on both sides of the package boundary: every core

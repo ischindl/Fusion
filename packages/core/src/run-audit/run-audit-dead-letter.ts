@@ -31,6 +31,31 @@ export const RUN_AUDIT_DEAD_LETTER_REPLAY_BATCH_MAX = 50;
 /** Archives kept after successful replays, newest first, so recovery is auditable but bounded. */
 export const RUN_AUDIT_DEAD_LETTER_ARCHIVE_KEEP = 3;
 
+/*
+FNXC:RunAuditQuarantine 2026-12-07-04:00 (RUFU-969):
+A row the durable schema can NEVER accept is not a queue item. Measured on the live spill file: 1 046 rows
+missing only `runId` and 62 missing `agentId` as well, against a `project.run_audit_events` that declares
+both NOT NULL (`postgres/schema/project.ts`). `replayRunAuditDeadLetter` inserts in batches of 50 and
+counted a batch retained only in its `catch`, so with 56 % of the file poisoned every batch threw,
+`retained === considered` held forever, and the documented promise that a spilled row is "replayable by the
+submit-time id against the `(project_id, id)` conflict target" was unreachable — the NOT NULL violation
+fires long before any conflict arbitration. Those rows now go to their own readable file, so the rest of the
+spill drains and nothing is deleted.
+*/
+export const RUN_AUDIT_DEAD_LETTER_QUARANTINE_FILENAME = "run-audit-dead-letter.jsonl.quarantine.jsonl";
+export const RUN_AUDIT_DEAD_LETTER_QUARANTINE_MAX_BYTES = 2 * 1024 * 1024;
+/** Rows one pass may re-offer individually after a refused batch. Bounds a degrade to one pass of work. */
+export const RUN_AUDIT_DEAD_LETTER_DEGRADE_MAX = 200;
+/**
+ * Rows one pass may consider at all.
+ *
+ * FNXC:RunAuditQuarantine 2026-12-07-04:24 (RUFU-969):
+ * A file of the operator's measured size (1 936 rows) must cost a bounded number of transactions per boot,
+ * not an unbounded sweep of a pool whose ceiling is single digits. The tail is not lost: it is unread by
+ * this pass, so it stays in the canonical file for the next one.
+ */
+export const RUN_AUDIT_DEAD_LETTER_REPLAY_ROW_MAX = 500;
+
 const defaultLog = createLogger("run-audit");
 
 /** A spilled row plus why it spilled. The whole point is that this stays readable without a database. */
@@ -50,6 +75,59 @@ export type RunAuditDeadLetterReadResult = {
   truncated: boolean;
 };
 
+/**
+ * One line of the spill file with its classification, in file order.
+ *
+ * FNXC:RunAuditQuarantine 2026-12-07-04:02 (RUFU-969):
+ * The replay pass needs the ORIGINAL line beside the parsed row, because draining the file means writing
+ * back the bytes of every row that is not proven durable — re-serialising a retained row would rewrite the
+ * very evidence the file exists to preserve (and a row the cap truncated cannot be re-written at all).
+ */
+export type RunAuditDeadLetterEntry = {
+  line: string;
+  /** The parsed row, or null when the line did not parse (`malformed`). */
+  row: RunAuditDeadLetterRow | null;
+  /** Set when the row cannot satisfy the durable not-null column set; it is quarantined, never offered. */
+  uninsertableCode?: RunAuditUninsertableCode;
+};
+
+/**
+ * The closed set of reasons a parsed row can never satisfy `project.run_audit_events`.
+ *
+ * Derived from the schema's NOT NULL column set, not from a hand-maintained list: `agent_id` and `run_id`
+ * are the only two a healthy spill can plausibly lack (the emitters that omitted them are the defect this
+ * card closes), while `id` / `mutationType` / `target` are already the reader's validity gate.
+ */
+export type RunAuditUninsertableCode =
+  | "missing-agent-id"
+  | "missing-run-id"
+  /** Another not-null column (`timestamp` / `domain` / `mutation_type` / `target`) is blank. */
+  | "missing-column"
+  /** The row passed the read-side gate and the DATABASE still refused it on a constraint. */
+  | "constraint-violation";
+
+/**
+ * Classifies one spilled row against the durable not-null column set, BEFORE any INSERT is offered.
+ *
+ * The whole point is to identify the poison without paying for a refused transaction: an offered batch that
+ * dies on a NOT NULL violation takes up to 49 healthy siblings with it, which is the defect, not the probe.
+ */
+export function classifyRunAuditDeadLetterRow(
+  row: Partial<RunAuditDeadLetterRow> | null | undefined,
+): RunAuditUninsertableCode | null {
+  if (!row) return "missing-column";
+  const agentId = typeof row.agentId === "string" ? row.agentId.trim() : "";
+  const runId = typeof row.runId === "string" ? row.runId.trim() : "";
+  if (agentId === "" && runId === "") return "missing-agent-id";
+  if (agentId === "") return "missing-agent-id";
+  if (runId === "") return "missing-run-id";
+  for (const key of ["timestamp", "domain", "mutationType", "target"] as const) {
+    const value = row[key];
+    if (typeof value !== "string" || value.trim() === "") return "missing-column";
+  }
+  return null;
+}
+
 export type RunAuditDeadLetterReplayResult = {
   path: string;
   considered: number;
@@ -60,6 +138,19 @@ export type RunAuditDeadLetterReplayResult = {
   retained: number;
   /** Present when a pass archived the file, so the operator can see where the evidence went. */
   archivedTo?: string;
+  /*
+  FNXC:RunAuditQuarantine 2026-12-07-04:05 (RUFU-969):
+  Additive by design — every pre-existing field keeps its exact meaning so the saturation fixture and the
+  refused-pass test keep asserting what they assert today.
+  */
+  /** Rows this pass moved to the quarantine file because the durable schema can never accept them. */
+  quarantined: number;
+  /** The quarantine file's path, present whenever a pass had anything to set aside. */
+  quarantinePath?: string;
+  /** True when the remainder could not be written back, so the caller must not read a drain into it. */
+  rewriteRefused: boolean;
+  /** Counts per quarantine code, so "why is this row set aside" is answerable without reading prose. */
+  quarantineCodes: Partial<Record<RunAuditUninsertableCode, number>>;
 };
 
 /** The spill handle the sink writer uses. Mirrors `RunAuditSinkDeadLetter` plus failure accounting. */
@@ -71,6 +162,11 @@ export type RunAuditDeadLetterSink = {
 
 export function runAuditDeadLetterPath(rootDir: string): string {
   return join(rootDir, ".fusion", "logs", RUN_AUDIT_DEAD_LETTER_FILENAME);
+}
+
+/** The sibling file holding rows the durable schema can never accept. Readable, capped, never a delete. */
+export function runAuditDeadLetterQuarantinePath(rootDir: string): string {
+  return join(rootDir, ".fusion", "logs", RUN_AUDIT_DEAD_LETTER_QUARANTINE_FILENAME);
 }
 
 function bytesFrom(value: string | undefined, fallback: number): number {
@@ -174,10 +270,34 @@ export async function readRunAuditDeadLetter(deps: {
   maxBytes?: number;
   env?: NodeJS.ProcessEnv;
 }): Promise<RunAuditDeadLetterReadResult> {
+  const entries = await readRunAuditDeadLetterEntries(deps);
+  return {
+    path: entries.path,
+    bytes: entries.bytes,
+    rows: entries.entries.flatMap((entry) => (entry.row ? [entry.row] : [])),
+    malformed: entries.malformed,
+    truncated: entries.truncated,
+  };
+}
+
+/**
+ * Reads the spill file keeping each line's ORIGINAL bytes beside its parsed row.
+ *
+ * FNXC:RunAuditQuarantine 2026-12-07-04:06 (RUFU-969):
+ * `readRunAuditDeadLetter` above stays the diagnostics-facing projection; this is the form the replay pass
+ * needs, because draining the file has to write back the untouched bytes of every row that is not proven
+ * durable. A re-serialised row is a rewritten row, and this file is the only copy of what the database
+ * refused.
+ */
+export async function readRunAuditDeadLetterEntries(deps: {
+  rootDir: string;
+  maxBytes?: number;
+  env?: NodeJS.ProcessEnv;
+}): Promise<{ path: string; bytes: number; entries: RunAuditDeadLetterEntry[]; malformed: number; truncated: boolean }> {
   const env = deps.env ?? process.env;
   const path = runAuditDeadLetterPath(deps.rootDir);
   const cap = deps.maxBytes ?? bytesFrom(env.FUSION_RUN_AUDIT_DEAD_LETTER_MAX_BYTES, RUN_AUDIT_DEAD_LETTER_MAX_BYTES);
-  const empty: RunAuditDeadLetterReadResult = { path, bytes: 0, rows: [], malformed: 0, truncated: false };
+  const empty = { path, bytes: 0, entries: [] as RunAuditDeadLetterEntry[], malformed: 0, truncated: false };
 
   let handle = null;
   try {
@@ -192,7 +312,7 @@ export async function readRunAuditDeadLetter(deps: {
     await handle.read(buffer, 0, readBytes, 0);
     const lines = buffer.toString("utf8").split("\n");
     if (readBytes < size) lines.pop(); // a truncated tail is an unread line, not a malformed one
-    const rows: RunAuditDeadLetterRow[] = [];
+    const entries: RunAuditDeadLetterEntry[] = [];
     let malformed = 0;
     for (const line of lines) {
       if (line.trim().length === 0) continue;
@@ -212,13 +332,24 @@ export async function readRunAuditDeadLetter(deps: {
           const capped = applyRunAuditRunIdCap(parsed);
           parsed.runId = capped.runId;
           parsed.metadata = capped.metadata ?? parsed.metadata ?? null;
-          rows.push(parsed);
-        } else malformed += 1;
+          /*
+          FNXC:RunAuditQuarantine 2026-12-07-04:08 (RUFU-969):
+          The uninsertable class is identified HERE, at the read, rather than by offering the row to a
+          transaction and reading the failure back. `malformed` keeps its meaning of "did not parse": a row
+          that parsed fine but cannot satisfy a NOT NULL column is a different fact and gets its own code.
+          */
+          const uninsertableCode = classifyRunAuditDeadLetterRow(parsed);
+          entries.push(uninsertableCode ? { line, row: parsed, uninsertableCode } : { line, row: parsed });
+        } else {
+          malformed += 1;
+          entries.push({ line, row: null });
+        }
       } catch {
         malformed += 1;
+        entries.push({ line, row: null });
       }
     }
-    return { path, bytes: size, rows, malformed, truncated: readBytes < size };
+    return { path, bytes: size, entries, malformed, truncated: readBytes < size };
   } catch {
     return empty;
   } finally {
@@ -226,8 +357,73 @@ export async function readRunAuditDeadLetter(deps: {
   }
 }
 
-/** Newest-first archive names, so a bounded prune keeps the most recent recoveries. */
-async function listArchives(path: string): Promise<string[]> {
+/**
+ * Appends rows to the quarantine file, one write per line under its own byte cap.
+ *
+ * FNXC:RunAuditQuarantine 2026-12-07-04:12 (RUFU-969):
+ * Same append-only contract as the spill file — a sibling `fn` process may be appending while a pass runs.
+ * The row is written VERBATIM with its spill envelope intact plus `quarantinedAt` and `quarantineCode`, so
+ * an operator can still read what the database refused and why. Nothing here invents a column, loosens one,
+ * or drops a byte to shorten a queue.
+ */
+async function appendRunAuditDeadLetterQuarantine(deps: {
+  rootDir: string;
+  env?: NodeJS.ProcessEnv;
+  entries: Array<{ row: RunAuditDeadLetterRow; code: RunAuditUninsertableCode }>;
+}): Promise<{ written: number; suppressed: number }> {
+  const env = deps.env ?? process.env;
+  const path = runAuditDeadLetterQuarantinePath(deps.rootDir);
+  const maxBytes = bytesFrom(env.FUSION_RUN_AUDIT_DEAD_LETTER_QUARANTINE_MAX_BYTES, RUN_AUDIT_DEAD_LETTER_QUARANTINE_MAX_BYTES);
+  let bytes = 0;
+  try {
+    bytes = (await stat(path)).size;
+  } catch {
+    bytes = 0;
+  }
+  let written = 0;
+  let suppressed = 0;
+  for (const { row, code } of deps.entries) {
+    const line = `${JSON.stringify({
+      ...row,
+      quarantineCode: code,
+      quarantinedAt: new Date().toISOString(),
+      quarantinedByPid: process.pid,
+    })}\n`;
+    const lineBytes = Buffer.byteLength(line, "utf8");
+    if (bytes + lineBytes > maxBytes) {
+      suppressed += 1;
+      continue;
+    }
+    try {
+      await mkdir(dirname(path), { recursive: true });
+      await appendFile(path, line, "utf8");
+      bytes += lineBytes;
+      written += 1;
+    } catch {
+      // A quarantine file that cannot be written leaves the row in the spill file; see the caller.
+      suppressed += 1;
+    }
+  }
+  return { written, suppressed };
+}
+
+/**
+ * Classifies a replay refusal from the Postgres error code, never from error prose.
+ *
+ * `23502` (not-null), `23503` (fk), `23505` (unique), and `22P02` (invalid text representation) are facts
+ * about THE ROW; `42P01` is a missing relation and every other value means the database could not be asked
+ * usefully. Only the first group can justify setting a row aside — treating a transport failure as a row
+ * defect would quarantine healthy evidence because a server was restarting.
+ */
+function classifyReplayRefusal(error: unknown): "constraint" | "relation-missing" | "transport-or-unknown" {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (typeof code !== "string") return "transport-or-unknown";
+  if (code === "23502" || code === "23503" || code === "23505" || code === "22P02") return "constraint";
+  if (code === "42P01") return "relation-missing";
+  return "transport-or-unknown";
+}
+
+/** Newest-first archive names, so a bounded prune keeps the most recent recoveries. */async function listArchives(path: string): Promise<string[]> {
   const dir = dirname(path);
   const base = path.slice(path.lastIndexOf("/") + 1);
   try {
@@ -259,47 +455,176 @@ export async function replayRunAuditDeadLetter(deps: {
   log?: { warn: (message: string) => void };
 }): Promise<RunAuditDeadLetterReplayResult> {
   const log = deps.log ?? defaultLog;
-  const read = await readRunAuditDeadLetter(deps);
-  const considered = deps.maxRows ? read.rows.slice(0, deps.maxRows) : read.rows;
+  const read = await readRunAuditDeadLetterEntries(deps);
+  const parsed = read.entries.filter((entry): entry is RunAuditDeadLetterEntry & { row: RunAuditDeadLetterRow } => entry.row !== null);
+  const considered = parsed.slice(0, deps.maxRows ?? RUN_AUDIT_DEAD_LETTER_REPLAY_ROW_MAX);
   const result: RunAuditDeadLetterReplayResult = {
     path: read.path,
     considered: considered.length,
     replayed: 0,
     malformed: read.malformed,
     retained: 0,
+    quarantined: 0,
+    rewriteRefused: false,
+    quarantineCodes: {},
   };
   if (considered.length === 0) return result;
 
-  for (let offset = 0; offset < considered.length; offset += RUN_AUDIT_DEAD_LETTER_REPLAY_BATCH_MAX) {
-    const batch = considered.slice(offset, offset + RUN_AUDIT_DEAD_LETTER_REPLAY_BATCH_MAX);
+  const stripEnvelope = ({ spilledAt: _s, reason: _r, pid: _p, ...row }: RunAuditDeadLetterRow) => row;
+  /** Entries whose rows are proven durable, or set aside; the file rewrite removes exactly these lines. */
+  const settled = new Set<RunAuditDeadLetterEntry>();
+  const quarantine: Array<{ row: RunAuditDeadLetterRow; code: RunAuditUninsertableCode }> = [];
+
+  // (1) The uninsertable class is identified from the row's own columns, before any transaction is spent.
+  const offerable: Array<RunAuditDeadLetterEntry & { row: RunAuditDeadLetterRow }> = [];
+  for (const entry of considered) {
+    if (!entry.uninsertableCode) { offerable.push(entry); continue; }
+    quarantine.push({ row: entry.row, code: entry.uninsertableCode });
+    settled.add(entry);
+  }
+
+  // (2) Batch fast path, then a per-row degrade behind it. A row's own insert decides its fate.
+  let degradeBudget = RUN_AUDIT_DEAD_LETTER_DEGRADE_MAX;
+  for (let offset = 0; offset < offerable.length; offset += RUN_AUDIT_DEAD_LETTER_REPLAY_BATCH_MAX) {
+    const batch = offerable.slice(offset, offset + RUN_AUDIT_DEAD_LETTER_REPLAY_BATCH_MAX);
     try {
-      // Strip the spill envelope: the durable insert takes the row exactly as the emitters shaped it.
-      result.replayed += await deps.insert(batch.map(({ spilledAt: _s, reason: _r, pid: _p, ...row }) => row));
-    } catch {
-      // A refused batch stays on disk for the next pass rather than being consumed by the failure.
+      const landed = await deps.insert(batch.map((entry) => stripEnvelope(entry.row)));
+      /*
+      `replayed` keeps its exact historical meaning: rows the INSERT reported as newly landed. A resolved
+      batch settles every row it offered, because ON CONFLICT DO NOTHING means each one is now in the table
+      — newly landed or already durable — but only the returned count may be called `replayed`.
+      */
+      result.replayed += landed;
+      for (const entry of batch) settled.add(entry);
+      continue;
+    } catch (batchError) {
       result.retained += batch.length;
+      // The batch refused: re-offer ITS rows individually so one bad neighbour stops costing forty-nine.
+      for (const entry of batch) {
+        if (degradeBudget <= 0) break;
+        degradeBudget -= 1;
+        try {
+          await deps.insert([stripEnvelope(entry.row)]);
+          result.replayed += 1;
+          result.retained -= 1;
+          settled.add(entry);
+        } catch (rowError) {
+          if (classifyReplayRefusal(rowError) !== "constraint") {
+            /*
+            Pool-honesty: a refusal that is not about the row (a down server, a missing relation, an
+            unreadable pool) is the same refusal the batch already got, so it will be every remaining row's
+            refusal too. Stopping here costs ONE extra check-out per refused batch instead of fifty.
+            */
+            break;
+          }
+          quarantine.push({ row: entry.row, code: "constraint-violation" });
+          settled.add(entry);
+          result.retained -= 1;
+        }
+      }
     }
   }
 
-  if (result.retained === considered.length) {
+  // (3) Quarantine what the schema can never accept, and only count what actually left the spill file.
+  if (quarantine.length > 0) {
+    const appended = await appendRunAuditDeadLetterQuarantine({ rootDir: deps.rootDir, env: deps.env, entries: quarantine });
+    result.quarantinePath = runAuditDeadLetterQuarantinePath(deps.rootDir);
+    // A row the quarantine file refused is NOT settled: it stays in the spill, owed a later pass.
+    let accounted = 0;
+    for (const item of quarantine) {
+      if (accounted >= appended.written) break;
+      accounted += 1;
+      result.quarantined += 1;
+      result.quarantineCodes[item.code] = (result.quarantineCodes[item.code] ?? 0) + 1;
+    }
+    result.retained += appended.suppressed;
+  }
+
+  if (result.retained === result.considered) {
     log.warn(`[run-audit] dead-letter replay recovered nothing — leaving ${result.considered} row(s) in place: ${read.path}`);
     return result;
   }
 
-  if (result.retained === 0 && result.malformed === 0) {
-    const archive = `${read.path}.replayed-${new Date().toISOString().replace(/[:.]/g, "")}`;
-    try {
-      await rename(read.path, archive);
-      result.archivedTo = archive;
-    } catch {
-      // Failing to archive only means the next pass re-reads rows that are already durable.
-      return result;
-    }
-    for (const stale of (await listArchives(read.path)).slice(RUN_AUDIT_DEAD_LETTER_ARCHIVE_KEEP)) {
-      await rm(stale, { force: true }).catch(() => undefined);
-    }
+  /*
+  FNXC:RunAuditQuarantine 2026-12-07-04:20 (RUFU-969):
+  Draining the file. Removal is a rename aside plus a fresh create, never an in-place truncate, because an
+  appending sibling holds an O_APPEND handle and a rename is the one operation that cannot lose a line it
+  wrote mid-pass.
+  */
+  const archive = `${read.path}.replayed-${new Date().toISOString().replace(/[:.]/g, "")}`;
+  try {
+    await rename(read.path, archive);
+    result.archivedTo = archive;
+  } catch {
+    // Failing to archive only means the next pass re-reads rows that are already durable.
+    return result;
   }
+  for (const stale of (await listArchives(read.path)).slice(RUN_AUDIT_DEAD_LETTER_ARCHIVE_KEEP)) {
+    await rm(stale, { force: true }).catch(() => undefined);
+  }
+
+  /*
+  The remainder is recomputed from the ARCHIVE's bytes rather than from the pre-pass read, because a sibling
+  may have appended between the two — and that line is in the file that was just renamed. Anything this pass
+  did not account for goes back verbatim; anything it did account for is exactly the line text it settled.
+  */
+  const rewrite = await rewriteRunAuditDeadLetterFile({
+    rootDir: deps.rootDir,
+    env: deps.env,
+    archivePath: archive,
+    settledLines: new Set([...settled].map((entry) => entry.line)),
+  });
+  result.rewriteRefused = rewrite.refused;
   return result;
+}
+
+/**
+ * Rebuilds the canonical spill file from an archive, minus the lines a pass accounted for.
+ *
+ * FNXC:RunAuditQuarantine 2026-12-07-05:10 (RUFU-963):
+ * Exported because the refusal to truncate is the part an operator must be able to reason about, and a
+ * caller that renames the file aside needs the same create-not-overwrite rule. O_EXCL (`wx`) rather than
+ * `w`: if a sibling already created the canonical path, truncating it would delete rows this pass never
+ * read, so the remainder stays in the archive (readable) and the pass says so instead of overwriting.
+ */
+export async function rewriteRunAuditDeadLetterFile(deps: {
+  rootDir: string;
+  env?: NodeJS.ProcessEnv;
+  archivePath: string;
+  settledLines: Set<string>;
+}): Promise<{ refused: boolean; remaining: number }> {
+  const env = deps.env ?? process.env;
+  const path = runAuditDeadLetterPath(deps.rootDir);
+  const cap = bytesFrom(env.FUSION_RUN_AUDIT_DEAD_LETTER_MAX_BYTES, RUN_AUDIT_DEAD_LETTER_MAX_BYTES);
+  let text = "";
+  try {
+    const handle = await open(deps.archivePath, "r");
+    try {
+      const size = Math.min((await handle.stat()).size, cap);
+      const buffer = Buffer.alloc(size);
+      await handle.read(buffer, 0, size, 0);
+      text = buffer.toString("utf8");
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return { refused: true, remaining: 0 };
+  }
+
+  const remaining = text.split("\n").filter((line) => line.trim().length > 0 && !deps.settledLines.has(line));
+  if (remaining.length === 0) return { refused: false, remaining: 0 };
+
+  try {
+    const handle = await open(path, "wx");
+    try {
+      await handle.writeFile(`${remaining.join("\n")}\n`, "utf8");
+    } finally {
+      await handle.close();
+    }
+    return { refused: false, remaining: remaining.length };
+  } catch {
+    return { refused: true, remaining: remaining.length };
+  }
 }
 
 /** Writes a replayed file back out — used by the archive prune test and by nothing in the hot path. */

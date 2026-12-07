@@ -42,6 +42,7 @@ import {
   type WorkspaceLeaseHandle,
 } from "@fusion/core";
 import { emitBoundedRunAudit, type RunAuditSinkHost } from "../util/emit-bounded-run-audit.js";
+import { generateSyntheticRunId } from "../util/run-audit.js";
 import { integrationLandClaimBusyMessage } from "./merge-wait-refusal.js";
 
 /** One landing claimed the integration ref. Metadata: `{ taskId, holderTaskId, outcome }`. */
@@ -49,6 +50,17 @@ export const INTEGRATION_LAND_ACQUIRED_EVENT = "merge:integration-land-acquired"
 
 /** A second pass found the claim held and waited. Metadata: `{ taskId, holderTaskId, outcome }`. */
 export const INTEGRATION_LAND_CONTENDED_EVENT = "merge:integration-land-contended";
+
+/*
+FNXC:RunAuditEmitIdentity 2026-12-07-02:44 (RUFU-969):
+`emitIntegrationLandAudit` below forwarded only `mutationType`, `domain`, `target`, and `metadata`, so it
+bound NEITHER of the two NOT NULL identity columns `project.run_audit_events` requires. This helper is the
+largest single poison class in the live dead-letter file (56 of the 62 rows that lack `agentId` entirely,
+measured 2026-11-23), and because the sink writes a coalesced batch in ONE transaction, each of those
+rows also destroyed every healthy row sharing its batch. The agent id is a fixed, exported, code-owned
+lane name — never `unknown`, never a copied task id, which would impersonate a task-owned run.
+*/
+export const INTEGRATION_LAND_AUDIT_AGENT_ID = "merger";
 
 /**
  * Default claim TTL. A crashed holder costs the next landing at most this long, because
@@ -340,6 +352,9 @@ async function emitIntegrationLandAudit(
   },
 ): Promise<void> {
   await emitBoundedRunAudit(store as RunAuditSinkHost, {
+    // RUFU-969: both identity columns are bound here; see the FNXC note on INTEGRATION_LAND_AUDIT_AGENT_ID.
+    agentId: INTEGRATION_LAND_AUDIT_AGENT_ID,
+    runId: generateSyntheticRunId("integration-land", metadata.taskId),
     mutationType,
     domain: "database",
     target,

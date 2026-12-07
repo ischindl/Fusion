@@ -19267,7 +19267,17 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
                 });
                 if (outcome.applied) {
                   recovered += 1;
+                  /*
+                  FNXC:RunAuditEmitIdentity 2026-12-07-02:40 (RUFU-969):
+                  This emit carried neither `agentId` nor `runId` nor `domain`, so it could never satisfy
+                  `project.run_audit_events`'s two NOT NULL identity columns. The waiver it exists to record
+                  was therefore never queryable, and every coalesced batch it joined died with it. The triple
+                  now matches every neighbouring emit in this file.
+                  */
                   void emitBoundedRunAudit(this.store, {
+                    agentId: "self-healing",
+                    runId: generateSyntheticRunId("stale-review-callback-waiver", fresh.id),
+                    domain: "database",
                     mutationType: "task:stale-review-callback-waived" as const,
                     target: fresh.id,
                     metadata: { taskId: fresh.id, workflowStepId: pendingCodeReview.workflowStepId, receiptIssued: true, actor: "system:stale-review-callback-waiver", reason: "proven-stale-code-review-callback", priorStatus: pendingCodeReview.status, threshold: "15-minutes" },

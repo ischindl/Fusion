@@ -445,6 +445,14 @@ describe("createRunAuditSinkWriter", () => {
       maxLatencyMs: expect.any(Number),
       spilledToDeadLetter: 0,
       deadLetterSuppressed: 0,
+      /*
+      FNXC:RunAuditRowShaping 2026-12-07-04:30 (RUFU-969):
+      The two dispositions a row can take that are neither written nor lost: repaired identity columns and
+      an isolated row. They are part of "every accounting counter the diagnostics surface reads", which is
+      what this case exists to pin — a new counter that never reached the endpoint would fail here.
+      */
+      identityRepaired: 0,
+      rowRejected: 0,
     });
   });
 

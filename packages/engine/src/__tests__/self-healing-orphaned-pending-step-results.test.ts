@@ -265,6 +265,15 @@ describe("FN-8492: reconcile orphaned pending step results", () => {
     expect(audit).toHaveBeenCalledWith(expect.objectContaining({
       mutationType: "task:stale-review-callback-waived",
       target: candidate.id,
+      /*
+      FNXC:RunAuditEmitIdentity 2026-12-07-02:58 (RUFU-969): this emit carried none of the three fields the
+      neighbouring emits in `self-healing.ts` all carry, so it could never satisfy `agent_id NOT NULL` /
+      `run_id NOT NULL`, and its whole coalesced batch died with it. Strengthened, not weakened: the waiver
+      row must now be attributable like every other self-healing row.
+      */
+      agentId: "self-healing",
+      domain: "database",
+      runId: expect.stringContaining(candidate.id),
       metadata: expect.objectContaining({
         taskId: candidate.id,
         workflowStepId: "code-review",

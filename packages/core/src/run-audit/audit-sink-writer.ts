@@ -86,6 +86,18 @@ export type RunAuditSinkStats = {
   maxLatencyMs: number;
   spilledToDeadLetter: number;
   deadLetterSuppressed: number;
+  /*
+  FNXC:RunAuditRowShaping 2026-12-07-03:40 (RUFU-969):
+  Two new dispositions, both per-process. `identityRepaired` counts rows whose blank identity column the
+  sink replaced with the exported unattributed sentinel — the count that names which emitters still owe an
+  identity. `rowRejected` counts rows the sink refused to batch at all. Neither is ever folded into
+  `written` or `spilledToDeadLetter`: a repaired row may still fail to land, and an isolated row is spilled
+  under its own reason, so collapsing them would hide exactly the two facts the counters exist to give.
+  */
+  /** Rows whose blank `agentId` / `runId` / `domain` the sink repaired with a code-owned sentinel. */
+  identityRepaired: number;
+  /** Rows the sink isolated instead of batching, because the durable insert could never accept them. */
+  rowRejected: number;
   pid: number;
 };
 
@@ -94,6 +106,14 @@ export type RunAuditSinkDeadLetter = {
   append(row: RunAuditSinkRow, reason: string): Promise<{ written: boolean; suppressed: boolean }>;
   stats(): { path: string; bytes: number; rows: number; suppressed?: number; writeFailures?: number };
   close?(): Promise<void>;
+  /*
+  FNXC:RunAuditQuarantine 2026-12-07-03:56 (RUFU-969):
+  OPTIONAL on purpose, and never called by the writer: only a replay pass can prove a row is uninsertable
+  from its own columns, so the drain path stays byte-identical and every existing fake plus the
+  `FUSION_RUN_AUDIT_BUFFERED=0` path keep compiling unchanged. A host that does provide it lets one sink
+  own both files.
+  */
+  quarantine?(row: RunAuditSinkRow, code: string): Promise<{ written: boolean; suppressed: boolean }>;
 };
 
 export type RunAuditSinkWriter = {
@@ -130,6 +150,79 @@ export type RunAuditSinkWriter = {
  */
 export type RunAuditSinkEvent = RunAuditEventInput & { id?: string };
 
+/**
+ * The fixed identity a row carries when its emitter supplied none.
+ *
+ * FNXC:RunAuditRowShaping 2026-12-07-03:40 (RUFU-969):
+ * `agent_id` and `run_id` are NOT NULL with no writer-side default, and the sink writes a COALESCED BATCH
+ * in one transaction — so one row that omits either column does not merely lose itself, it loses every
+ * healthy row sharing its batch (measured: 1 046 rows lacking `runId` alone and 62 lacking both, and the
+ * same rows make every 50-row replay batch throw). The seam cannot catch it at compile time because its
+ * loose arm accepts any object naming a mutation type, and 26 inline emit sites measured as omitting one
+ * of the two columns. So the row is repaired HERE, at the one choke point every emit passes through, with
+ * a value that is honest about being unattributed rather than a fabricated run id: a query can find these
+ * rows, name them, and never mistake them for a real run. Every repair is counted (`identityRepaired`);
+ * a silent repair would be the same lie that hid the defect for eight days.
+ */
+export const RUN_AUDIT_UNATTRIBUTED_AGENT_ID = "unattributed";
+/** @see RUN_AUDIT_UNATTRIBUTED_AGENT_ID — the `run_id` counterpart, fixed and queryable. */
+export const RUN_AUDIT_UNATTRIBUTED_RUN_ID = "unattributed";
+/** The `domain` a row carries when the emitter omitted it. Never the literal string `"undefined"`. */
+export const RUN_AUDIT_UNSPECIFIED_DOMAIN = "domain-unspecified";
+
+/** Why a row never entered a batch. Closed: an isolated row names its own missing field. */
+export type RunAuditSinkRejectionCode = "row-rejected:missing-mutation-type" | "row-rejected:missing-target";
+
+/**
+ * The outcome of shaping one event into a durable row. `rejected` carries a best-effort row whose missing
+ * field is the EMPTY string — never an invented value — so the isolation spill preserves what the emitter
+ * actually sent and the replay pass quarantines it as the uninsertable row it is.
+ */
+export type RunAuditSinkShaping =
+  | { outcome: "row"; row: RunAuditSinkRow; repaired: boolean }
+  | { outcome: "rejected"; code: RunAuditSinkRejectionCode; row: RunAuditSinkRow };
+
+function textOrBlank(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+/**
+ * Shapes one emitted event into the `project.run_audit_events` row, at the moment the sink accepts it.
+ *
+ * Two dispositions and no third: a row missing a column the insert can NEVER accept (a blank
+ * `mutationType` or `target`) is isolated with its own code and never occupies a batch slot; a row missing
+ * only an identity column is repaired to the exported unattributed sentinel and counted. Exported and pure
+ * so the batch path, the spill path, and a test can all ask the same question of the same event.
+ */
+export function shapeRunAuditSinkRow(event: RunAuditSinkEvent, now: () => number): RunAuditSinkShaping {
+  const mutationType = textOrBlank(event.mutationType);
+  const target = textOrBlank(event.target);
+  let repaired = false;
+  const rawAgentId = textOrBlank(event.agentId);
+  const rawRunId = textOrBlank(event.runId);
+  const rawDomain = textOrBlank(event.domain);
+  const agentId = rawAgentId || RUN_AUDIT_UNATTRIBUTED_AGENT_ID;
+  const runId = rawRunId || RUN_AUDIT_UNATTRIBUTED_RUN_ID;
+  const domain = rawDomain || RUN_AUDIT_UNSPECIFIED_DOMAIN;
+  repaired = rawAgentId === "" || rawRunId === "" || rawDomain === "";
+
+  const shaped: RunAuditSinkRow = {
+    id: typeof event.id === "string" && event.id.length > 0 ? event.id : randomUUID(),
+    timestamp: event.timestamp ?? new Date(now()).toISOString(),
+    taskId: event.taskId ?? null,
+    agentId,
+    runId,
+    domain,
+    mutationType,
+    target,
+    metadata: event.metadata ?? null,
+  };
+  const row = applyRunAuditRunIdCap(shaped);
+  if (mutationType === "") return { outcome: "rejected", code: "row-rejected:missing-mutation-type", row };
+  if (target === "") return { outcome: "rejected", code: "row-rejected:missing-target", row };
+  return { outcome: "row", row, repaired };
+}
+
 function boundFrom(value: string | undefined, fallback: number, minimum: number): number {
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed >= minimum ? parsed : fallback;
@@ -150,6 +243,8 @@ function emptyStats(pid: number): RunAuditSinkStats {
     maxLatencyMs: 0,
     spilledToDeadLetter: 0,
     deadLetterSuppressed: 0,
+    identityRepaired: 0,
+    rowRejected: 0,
     pid,
   };
 }
@@ -261,12 +356,14 @@ export function createRunAuditSinkWriter(deps: {
   function reportExitLine(reason: "close" | "shutdown-deadline"): void {
     if (exitReported) return;
     exitReported = true;
-    const lossy = stats.spilledToDeadLetter > 0 || stats.deadLetterSuppressed > 0;
+    const lossy = stats.spilledToDeadLetter > 0 || stats.deadLetterSuppressed > 0 || stats.rowRejected > 0;
     deps.log?.warn(
       `[run-audit] sink exit accepted=${stats.accepted} written=${stats.written}`
         + ` batches=${stats.batches} queued=${queue.length} timedOut=${stats.timedOut}`
         + ` late=${stats.lateRecorded} spilled=${stats.spilledToDeadLetter}`
         + ` suppressed=${stats.deadLetterSuppressed}`
+        // RUFU-969: a repaired or isolated row is a fact about an emitter, so the exit line names it too.
+        + ` identityRepaired=${stats.identityRepaired} rowRejected=${stats.rowRejected}`
         + ` status=${lossy ? "LOSSY" : "clean"} reason=${reason}`,
     );
   }
@@ -467,20 +564,25 @@ export function createRunAuditSinkWriter(deps: {
       Shaping at accept also means the buffer's own memory footprint is bounded, which is the half of this
       incident that was a heap spike rather than a disk one.
       */
-      const shaped: RunAuditSinkRow = {
-        id: typeof event.id === "string" && event.id.length > 0 ? event.id : randomUUID(),
-        timestamp: event.timestamp ?? new Date(now()).toISOString(),
-        taskId: event.taskId ?? null,
-        agentId: event.agentId,
-        runId: event.runId,
-        domain: String(event.domain),
-        mutationType: String(event.mutationType),
-        target: event.target,
-        metadata: event.metadata ?? null,
-      };
-      const row: RunAuditSinkRow = applyRunAuditRunIdCap(shaped);
-
       if (stopped) return { accepted: false, queued: false, spilled: false, queueDepth: 0 };
+
+      const shapedRow = shapeRunAuditSinkRow(event, now);
+
+      /*
+      FNXC:RunAuditRowShaping 2026-12-07-03:40 (RUFU-969):
+      A row the durable insert could never accept is isolated BEFORE the queue, not discovered inside a
+      batch of fifty. This is the invariant the whole card exists for: a coalesced audit write is never
+      all-or-nothing over rows whose acceptability differs. Isolation names its own spill reason
+      (`row-rejected:<field>`) and its own counter, and the result says NOT queued because no batch slot
+      was taken — reporting `queued: true` here would claim a durable path for a row that never had one.
+      */
+      if (shapedRow.outcome === "rejected") {
+        stats.rowRejected += 1;
+        void spill([shapedRow.row], shapedRow.code);
+        return { accepted: true, queued: false, spilled: true, queueDepth: queue.length };
+      }
+      if (shapedRow.repaired) stats.identityRepaired += 1;
+      const row = shapedRow.row;
 
       if (queue.length >= queueMax) {
         /*
