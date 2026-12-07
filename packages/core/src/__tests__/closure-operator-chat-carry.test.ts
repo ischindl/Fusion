@@ -238,4 +238,29 @@ describe("question-answer rows carry no closure instruction", () => {
     const verdict = proveOperatorChatCarry({ ...base, message: typed, session, liveTasksCarryingTail: 1 });
     expect(verdict.resolved).toBe(true);
   });
+
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-07-08:20 (measured row msg-960323cb, 2026-12-07T08:05:14Z):
+  The operator typed a real closure order into the composer while my question card was open, so the transport
+  stamped the question-answer LINK on his own sentence and the arm refused it as machine-authored. This case
+  is the differential half of the fix: the SAME marker, a body with no composed echo, is the human's own
+  words and must carry. The refusal above stays green for the card-composed body.
+  */
+  it("accepts a hand-typed order that only carries the question-answer link", () => {
+    const typedWhilePending = message({
+      content: "ak je pravda ze su hotove, tak zavri RUFU-1300",
+      metadata: { piParentLeafId: "3ab77183", questionAnswer: { questionMessageId: "msg-5fda6c41" } },
+    });
+    const verdict = proveOperatorChatCarry({ ...base, message: typedWhilePending, session, liveTasksCarryingTail: 1 });
+    expect(verdict).toMatchObject({ resolved: true, via: "operator-chat-message", namedBy: "canonical-id" });
+  });
+
+  it("still refuses the card-composed body even when the answer text alone would satisfy every arm", () => {
+    const composed = message({
+      content: `> Q: Ako mam zavriet RUFU-1300? zavri RUFU-1300`,
+      metadata: { questionAnswer: { questionMessageId: "msg-5fda6c41" } },
+    });
+    expect(proveOperatorChatCarry({ ...base, message: composed, session, liveTasksCarryingTail: 1 }))
+      .toEqual({ resolved: false, code: "machine-authored-send" });
+  });
 });

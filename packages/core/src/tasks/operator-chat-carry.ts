@@ -92,7 +92,33 @@ The exclusion is at the metadata arm, not a content heuristic: a real typed sent
 not it quotes the same words, and the carrier a menu-click SHOULD use already exists and is per-card by
 construction — a human comment or a redeemed approval request, both bound to the task row in the database.
 */
-const MACHINE_SEND_MARKERS = ["autoRetry", "systemInitiated", "recoveredFromStaleGeneration", "senderAgentId", "questionAnswer"] as const;
+const MACHINE_SEND_MARKERS = ["autoRetry", "systemInitiated", "recoveredFromStaleGeneration", "senderAgentId"] as const;
+
+/**
+ * `metadata.questionAnswer` is the ONE key that is a LINK, not an origin, so it gets its own arm.
+ *
+ * FNXC:OutsideWorkflowClosure 2026-12-07-08:20 (measured on this board, msg-960323cb):
+ * `withQuestionAnswerLink` stamps that key on EVERY user send made while a question card is pending — see
+ * `packages/dashboard/src/chat.ts` (`resolveOutgoingQuestionAnswerLink` feeding `addMessage(role: "user")`).
+ * Two different rows therefore share it:
+ * 1. The card's own submit, whose body the CLIENT composes: question echo + option label
+ *    (`packages/dashboard/app/utils/parseQuestionToolCall.ts`, `formatQuestionAnswer`). An option label is
+ *    AGENT-authored text, which is the laundering RUFU-1270 exists to refuse.
+ * 2. A sentence the operator typed into the composer while my question card happened to be open
+ *    (`msg-960323cb`, 2026-12-07T08:05:14Z: `ak je pravda ze su hotove, tak zavri RUFU-653 RUFU-1169
+ *    RUFU-1336 RUFU-1385`). Raw human text, no echo — and it died on `machine-authored-send`, refusing the
+ *    operator's own typed order for the shape of the widget that was on his screen.
+ * The arm therefore reads the writer's own signature: the composed card answer carries the echo prefix, a
+ * hand-typed sentence does not. The other four markers stay blanket refusals — those ARE origin stamps.
+ */
+const QUESTION_ANSWER_METADATA_KEY = "questionAnswer";
+
+/**
+ * The prefix `formatQuestionAnswer` glues in front of every composed answer. Cross-package literal, so it is
+ * pinned from the writer's side by `packages/dashboard/app/__tests__/question-answer-echo-prefix.test.ts`:
+ * a card submit whose shape this arm refuses must never be re-describable by an editor in the client.
+ */
+export const QUESTION_ANSWER_ECHO_PREFIX = "> Q: ";
 
 export type OperatorChatCarryRefusal =
   | "chat-store-unavailable"
@@ -173,11 +199,17 @@ function carriesClosureVerb(content: string): boolean {
 }
 
 /** True when metadata proves the send was authored by the machine rather than by a human hand. */
-function isMachineSend(metadata: Record<string, unknown> | null): boolean {
+function isMachineSend(message: { metadata?: Record<string, unknown> | null; content: string }): boolean {
+  const metadata = message.metadata;
   if (!metadata) return false;
   for (const marker of MACHINE_SEND_MARKERS) {
     if (metadata[marker]) return true;
   }
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-07-08:20: the question-answer LINK refuses only the composed body.
+  A hand-typed send that merely answers a pending question keeps its authority (see the marker block above).
+  */
+  if (metadata[QUESTION_ANSWER_METADATA_KEY] && message.content.includes(QUESTION_ANSWER_ECHO_PREFIX)) return true;
   // A reason-carrying user send is a system-originated continuation (restart-recovery, auto-retry):
   // `chat-question-link.ts` names `userMessageMetadata.reason` as exactly this class.
   return typeof metadata.reason === "string" && metadata.reason.trim().length > 0;
@@ -192,7 +224,7 @@ export function proveOperatorChatCarry(input: OperatorChatCarryProofInput): Oper
   if (closingAgentId === undefined) return { resolved: false, code: "closing-agent-unproven" };
   if (!message) return { resolved: false, code: "message-not-found" };
   if (message.role !== "user") return { resolved: false, code: "role-not-user" };
-  if (isMachineSend(message.metadata)) return { resolved: false, code: "machine-authored-send" };
+  if (isMachineSend(message)) return { resolved: false, code: "machine-authored-send" };
   if (!session) return { resolved: false, code: "session-not-found" };
   /*
   FNXC:OutsideWorkflowClosure 2026-12-01-15:38 (RUFU-1270):
@@ -278,7 +310,7 @@ async function classifyFetchedCarry(
 ): Promise<OperatorChatCarryVerdict> {
   const { message, session, taskId, closingAgentId, nowMs } = args;
   let liveTasksCarryingTail: number | undefined;
-  if (message.role === "user" && !isMachineSend(message.metadata ?? null) && !namesCanonicalId(message.content, taskId)) {
+  if (message.role === "user" && !isMachineSend(message) && !namesCanonicalId(message.content, taskId)) {
     const tail = numericIdTail(taskId);
     if (tail && namesNumericTail(message.content, tail)) {
       liveTasksCarryingTail = await countLiveTasksCarryingTail(asyncLayer, tail);
