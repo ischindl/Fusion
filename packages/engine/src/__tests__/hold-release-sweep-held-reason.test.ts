@@ -198,13 +198,35 @@ describe("hold/release sweep reports the refusal identity it was actually given"
       toColumn: "in-progress",
       stallCount: 1,
     });
-    // The capacity pool WAS consulted before the release call and demonstrably did not refuse: the
-    // forensics on the episode are the proof, so a reader can see the column had room while the card was
-    // being refused. That is the measurement that makes the old label refutable from the row alone.
-    expect(Number(episode?.limit)).toBeGreaterThan(Number(episode?.occupants));
-    // The card explains itself on its own face, and names the premise gate as the refusing authority.
+    /*
+    FNXC:WipRefusalAttribution 2026-12-07-11:14 (RUFU-1059 follow-through):
+    This line used to demand `episode.limit > episode.occupants` to prove the column had room while the premise
+    gate refused. Since `6f3ea62c1b` (RUFU-1059: a withheld WIP admission names the gate that refused it) that
+    demand is unsatisfiable BY CONSTRUCTION: core's `wipAdmissionCountsAreOwn` drops the pool triple for any
+    named-gate refusal, and `WIP_ADMISSION_COUNT_OWNERS` is the closed set `downstream-full`, `column-capacity`,
+    `move-rejected-or-no-slot` — a premise-gate episode carries no counts at all. The file sat red on `main` for
+    18 days because it is outside the `engine-core` allow-list, so CI never read it. Making the old assertion
+    pass again would re-publish exactly the conflation RUFU-1059 removed (it named a measured case of a
+    file-scope-lease refusal travelling with `occupants: 3, limit: 10`, numbers that disproved their own label).
+    So the honest assertion is the absent pair, the same shape `packages/core/src/__tests__/wip-admission-park.test.ts`
+    already takes per arm: absence is RUFU-372's "no pool was asked", never "an empty pool". Column-emptiness
+    remains provable — but only from a capacity-arm refusal, which is the arm that actually measured the pool.
+    */
+    expect(episode).not.toHaveProperty("limit");
+    expect(episode).not.toHaveProperty("occupants");
+    /*
+    FNXC:WipRefusalAttribution 2026-12-07-11:14 (RUFU-1059 follow-through):
+    The two axes are printed apart now, and this assertion demanded the pre-RUFU-1059 conflation. `6f3ea62c1b`
+    removed `(gate: ${episode.code})` from the History sentence because it labelled the VERDICT SHAPE as the door
+    that refused; `verdict:` is what the observing writer concluded, `gate:` is which door the reservation seam
+    refused at, and an unmeasured gate is announced as `gate not reported by this observer` rather than omitted.
+    The negative assertion keeps the removed shape un-re-creatable, so the sentence cannot slide back into naming
+    a premise verdict as a capacity door while still looking green.
+    */
     const history = h.history.join("\n");
-    expect(history).toContain("gate: plan-premise-unmet");
+    expect(history).toContain("verdict: plan-premise-unmet");
+    expect(history).toContain("gate not reported by this observer");
+    expect(history).not.toContain("gate: plan-premise-unmet");
     expect(history).not.toContain("downstream-full");
     // Nothing was reserved or moved: the refusal happened ahead of both.
     expect(h.reserveSlot).not.toHaveBeenCalled();

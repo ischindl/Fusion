@@ -468,7 +468,17 @@ describe("hold-release sweep evaluate attribution (RUFU-209)", () => {
     expect(result.budgetTruncated).toBe(true);
     const printed = summaries(lines);
     expect(printed).toHaveLength(1);
-    expect(printed[0]!).toContain("budget-truncated unevaluated=0");
+    /*
+    FNXC:HoldReleaseBlindPass 2026-12-07-11:14 (RUFU-1311 follow-through):
+    This fixture's budget dies BETWEEN the settings read and the board read (`reads(tasks=0, scanned=0)`), so the
+    pass saw no board and `unevaluated=0` was a count of nothing — the empty-board number. `3ed7e3236a`
+    (fix(RUFU-1311)) replaced it with the honest unknown plus the stage that died, and updated only
+    `hold-release-reachability-repro.test.ts` of the two files asserting the old contract. The bucket-naming
+    subject of this test is untouched: every named bucket still prints, and the zero still proves the phase was
+    reached by the print rather than by the work.
+    */
+    expect(printed[0]!).toContain("budget-truncated unevaluated=unknown(lastScanned=never)");
+    expect(printed[0]!).toContain("preambleStage=before-board-read");
     /*
     FNXC:HoldReleasePostLoopBound 2026-11-30-14:41 (RUFU-1207 Step 2):
     The five post-loop buckets are named here too, and they read 0 ms on a preamble-truncated pass because

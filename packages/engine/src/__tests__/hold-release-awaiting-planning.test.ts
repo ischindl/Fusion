@@ -269,7 +269,17 @@ describe("automatic capacity-hold candidacy", () => {
     const readyTask = task({ id: "FN-2427" });
     const ready = await makeStore(readyTask, {
       ir: workflow(true),
-      workItems: [{ state: "held", waitReason: "capacity", sourceColumn: "todo" }],
+      /*
+      FNXC:TaskContinuationSlotScope 2026-12-07-11:14 (RUFU-1315 follow-through):
+      `kind: "task"` is the fixture stating the intent the guard now asks for. `606809753f` narrowed the
+      GRANTING read in `hold-release.ts` to `occupiesTaskContinuationSlot` — only a `kind = 'task'` continuation
+      can grant a hold→WIP release, so a stranded foreign-kind row cannot release a card whose Plan Review was
+      never satisfied — and it updated the other hold-release fixtures but not this one, leaving the file red on
+      `main` (outside the `engine-core` allow-list, so CI never read it). The row was a capacity wait with no
+      kind, which the narrowed read correctly refuses; the assertion below stays untouched, because this case is
+      still meant to release a card whose Plan Review IS satisfied.
+      */
+      workItems: [{ kind: "task", state: "held", waitReason: "capacity", sourceColumn: "todo" }],
     });
     await expect(runHoldReleaseSweep(ready.store, { now: () => Date.now() })).resolves.toMatchObject({ released: [readyTask.id] });
   });
