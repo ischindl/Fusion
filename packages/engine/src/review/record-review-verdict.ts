@@ -234,6 +234,28 @@ function claimsHardBlocker(summary: string): boolean {
   return HARD_BLOCKER_MARKERS.some((marker) => lowered.includes(marker));
 }
 
+/*
+FNXC:ReviewVerdictObjection 2026-12-07-03:10 (RUFU-1322):
+Extracted verbatim from `recordHeartbeatReviewVerdict` so the Plan Review hand-off can ask the SAME
+question of its own REVISE. Two spellings of "this non-approval named nothing" is how one lane starts
+accepting a lazy verdict while the other refuses it (RUFU-466); the severity gate and the hard-blocker
+phrase list now have exactly one home. Behaviour on the heartbeat path is unchanged.
+*/
+export function reviseHasConcreteObjection(input: {
+  summary: string;
+  findings: WorkflowReviewFinding[];
+  threshold?: "any" | "high" | "critical";
+}): boolean {
+  const gated = applyReviewSeverityGate({
+    verdict: "REVISE",
+    findings: input.findings,
+    threshold: input.threshold ?? "any",
+    findingsUnreadable: input.findings.length === 0,
+  });
+  if (!gated.downgraded && gated.blocking.length > 0) return true;
+  return claimsHardBlocker(input.summary);
+}
+
 export async function recordHeartbeatReviewVerdict(
   deps: RecordReviewVerdictDeps,
   args: { task: Pick<Task, "id">; callingAgentId: string; input: RecordReviewVerdictInput; signal?: AbortSignal },
@@ -459,19 +481,11 @@ export async function recordHeartbeatReviewVerdict(
     seam authoring an approval it was not given, so a gate that would downgrade is a refusal instead —
     fail closed, never approve.
     */
-    const gated = applyReviewSeverityGate({
-      verdict: input.verdict,
-      findings,
-      threshold: "any",
-      findingsUnreadable: findings.length === 0,
-    });
-    if (gated.downgraded || gated.blocking.length === 0) {
-      if (!claimsHardBlocker(input.summary)) {
-        return refuse(
-          "revise-without-finding",
-          "A REVISE needs at least one open actionable finding, or a summary naming a hard blocker (missing credential, unreproducible environment, cannot-be-reviewed condition). Neither was supplied, so no approval was fabricated and nothing was recorded.",
-        );
-      }
+    if (!reviseHasConcreteObjection({ summary: input.summary, findings })) {
+      return refuse(
+        "revise-without-finding",
+        "A REVISE needs at least one open actionable finding, or a summary naming a hard blocker (missing credential, unreproducible environment, cannot-be-reviewed condition). Neither was supplied, so no approval was fabricated and nothing was recorded.",
+      );
     }
   }
 

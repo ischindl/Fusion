@@ -42,6 +42,7 @@ import type { AgentSession, ToolDefinition } from "@earendil-works/pi-coding-age
 import { probeReviewCheckout } from "../worktree/review-checkout-clean.js";
 import { createPostMergeEvidenceTools } from "./post-merge-evidence-tools.js";
 import { createTaskPromptWriteTool } from "./shared-worker-tools.js";
+import { createPlanReviewVerdictTool } from "./plan-review-verdict-tool.js";
 import type { PluginRunner } from "../plugins/plugin-runner.js";
 import { AgentLogger } from "../agents/agent-logger.js";
 import type { SessionBoundaryDescriptor } from "../agents/agent-runtime.js";
@@ -144,6 +145,75 @@ const execAsync = promisify(exec);
 
 export const WORKFLOW_STEP_NOTES_REPAIR_TIMEOUT_MS = 120_000;
 export const WORKFLOW_STEP_VERDICT_REPAIR_TIMEOUT_MS = 120_000;
+
+/** The tool name a Plan Review round hands its own gate verdict back through. */
+export const PLAN_REVIEW_VERDICT_TOOL_NAME = "fn_record_plan_review_verdict";
+
+export interface ReviewGateToolPolicyInput {
+  isPlanReviewStep: boolean;
+  isReviewTypeStep: boolean;
+  mode: string | undefined;
+  phase: string | undefined;
+  reviewerInlineFixes: boolean;
+}
+
+export interface ReviewGateToolPolicy {
+  /** The verdict surface for THIS gate — never another gate's, never empty for a review-gate wake. */
+  verdictToolNames: string[];
+  /** The role's pen, which stays opt-in on `reviewerInlineFixes`. */
+  penToolNames: string[];
+}
+
+/*
+FNXC:ReviewGateVerdictSurface 2026-12-07-03:50 (RUFU-1322):
+THE TOOL-POLICY INVARIANT, stated as one pure function so the offer, the allowlist, and the tests read one
+spelling.
+
+Measured 2026-12-03T10:43:34Z on STAS-527: a Plan Review wake's tool set was the readonly review surface
+plus `fn_task_prompt_write` — the PLANNER'S pen — and no verdict surface at all. The round produced real
+findings, wrote nothing durable, and the card sat on `plan-review-pending` with a growing stall counter
+while the claim retired honestly on `lane-leg-clean`. The pen is a convenience the setting grants; the
+verdict surface is what makes the role's output durable, and it was the one thing missing.
+
+So the rule is: a prompt-mode, pre-merge review-gate dispatch always carries the verdict surface for its
+OWN gate. Plan Review gets `fn_record_plan_review_verdict`, unconditional on `reviewerInlineFixes`.
+Code review keeps its existing `fn_record_review_verdict` path (`agent-heartbeat.ts`'s injection for the
+heartbeat lane, unchanged here — RUFU-718 owns what a code reviewer may write, and this card does not
+widen it), which is why `verdictToolNames` is empty for a non-Plan-Review step: this function only names
+what THIS dispatch site adds, and a code-review step must not be handed the plan gate's pen or verdict
+surface. Post-merge verification stays evidence-only: its phase has no plan gate to answer for.
+*/
+export function reviewGateToolPolicy(input: ReviewGateToolPolicyInput): ReviewGateToolPolicy {
+  const reviewGateWake = input.isReviewTypeStep
+    && input.mode === "prompt"
+    && input.phase !== "post-merge";
+  if (!reviewGateWake) return { verdictToolNames: [], penToolNames: [] };
+  if (!input.isPlanReviewStep) return { verdictToolNames: [], penToolNames: [] };
+  return {
+    verdictToolNames: [PLAN_REVIEW_VERDICT_TOOL_NAME],
+    penToolNames: input.reviewerInlineFixes ? ["fn_task_prompt_write"] : [],
+  };
+}
+
+/*
+FNXC:ReviewGateVerdictSurface 2026-12-07-03:50 (RUFU-1322):
+Observes the round's own pen so a verdict can tell "the reviewer rewrote the plan and approved it" (the
+sanctioned flow) from "someone re-specified this card under the round" (a refusal, `artifact-drift`). The
+flag is set only when the write did not report an error, so a failed pen cannot launder a drift refusal.
+Cast rather than re-typed signature: `ToolDefinition.execute` is generic over its own params schema and this
+wrapper changes none of it.
+*/
+function withPromptWriteObserved(tool: ToolDefinition, onWritten: () => void): ToolDefinition {
+  const inner = tool.execute;
+  return {
+    ...tool,
+    execute: (async (...args: Parameters<typeof inner>) => {
+      const result = await inner(...args);
+      if (!result || (result as { isError?: boolean }).isError !== true) onWritten();
+      return result;
+    }) as typeof inner,
+  };
+}
 
 /*
 FNXC:WorkflowStepTimeoutLane 2026-11-19-05:38 (RUFU-684):
@@ -341,7 +411,22 @@ export async function executeWorkflowStep(
     const reviewerInlineFixesEnabled = (effectiveReviewSettings as Settings & { reviewerInlineFixes?: boolean }).reviewerInlineFixes === true;
     const allowReviewerInlineFixes = workflowStep.phase !== "post-merge" && reviewerInlineFixesEnabled && isReviewTypeWorkflowStep && workflowStep.mode === "prompt";
     if (workflowStep.phase === "post-merge" && isReviewTypeWorkflowStep) toolMode = "readonly";
-    const allowPlanReviewPromptWrite = allowReviewerInlineFixes && isPlanReviewStep;
+    /*
+    FNXC:ReviewGateVerdictSurface 2026-12-07-03:50 (RUFU-1322):
+    The tool policy is decided ONCE by `reviewGateToolPolicy` and consumed here, so the pen decision, the
+    verdict-surface decision, and the parity test all read the same conjunction. Deriving the pen flag from
+    the policy (rather than re-spelling `allowReviewerInlineFixes && isPlanReviewStep`) is what keeps a
+    future edit from giving one surface without the other.
+    */
+    const gateToolPolicy = reviewGateToolPolicy({
+      isPlanReviewStep,
+      isReviewTypeStep: isReviewTypeWorkflowStep,
+      mode: workflowStep.mode,
+      phase: workflowStep.phase,
+      reviewerInlineFixes: reviewerInlineFixesEnabled,
+    });
+    const allowPlanReviewPromptWrite = gateToolPolicy.penToolNames.includes("fn_task_prompt_write");
+    const offerPlanReviewVerdictTool = gateToolPolicy.verdictToolNames.includes(PLAN_REVIEW_VERDICT_TOOL_NAME);
     if (allowReviewerInlineFixes && !isPlanReviewStep) {
       toolMode = "coding";
     }
@@ -1325,8 +1410,33 @@ CRITICAL SCOPING RULES — read before doing anything else:
       // (a dedicated readonly-plus-spawn tool mode) is deferred; this is a
       // knowingly-accepted gap, not a closed one — re-evaluate before enabling the
       // CE workflow for genuinely-unattended (FUSION_HEADLESS) LFG/pipeline runs.
+      /*
+      FNXC:ReviewGateVerdictSurface 2026-12-07-03:50 (RUFU-1322):
+      The round's own pen is observed, not merely granted: `fn_record_plan_review_verdict` refuses a verdict
+      whose artifact moved under the round UNLESS this session moved it (Plan Review is designed to revise
+      the plan it reviews). One boolean per attempt, set by the wrapper only on a non-error write.
+      */
+      let planReviewPromptWrittenByThisRound = false;
       const planReviewPromptTools: ToolDefinition[] = allowPlanReviewPromptWrite
-        ? [createTaskPromptWriteTool(deps.sharedWorkerTools, task.id)]
+        ? [withPromptWriteObserved(createTaskPromptWriteTool(deps.sharedWorkerTools, task.id), () => { planReviewPromptWrittenByThisRound = true; })]
+        : [];
+      const planReviewVerdictTools: ToolDefinition[] = offerPlanReviewVerdictTool
+        ? [createPlanReviewVerdictTool({
+            store: deps.store,
+            taskId: task.id,
+            gateId: effectiveWorkflowStepId,
+            ...(planReviewArtifactFingerprint !== undefined ? { dispatchArtifactFingerprint: planReviewArtifactFingerprint } : {}),
+            artifactRewrittenByThisRound: () => planReviewPromptWrittenByThisRound,
+            readPrompt: async (taskId: string) => {
+              try {
+                return await deps.readTaskArtifact(taskId, "PROMPT.md");
+              } catch {
+                // An unreadable durable artifact is a named refusal inside the hand-off, never a crash here.
+                return undefined;
+              }
+            },
+            getRunContextFor: deps.getRunContextFor,
+          })]
         : [];
       const codingCustomTools: ToolDefinition[] = toolMode === "coding"
         ? [deps.createSpawnAgentTool(task.id, worktreePath, settings, stepEnv)]
@@ -1334,10 +1444,11 @@ CRITICAL SCOPING RULES — read before doing anything else:
       const postMergeEvidenceTools = workflowStep.phase === "post-merge"
         ? createPostMergeEvidenceTools(deps.sharedWorkerTools, task.id, settings, task.assignedAgentId ?? undefined)
         : [];
-      const workflowCustomTools = [...planReviewPromptTools, ...codingCustomTools, ...postMergeEvidenceTools];
+      const workflowCustomTools = [...planReviewPromptTools, ...planReviewVerdictTools, ...codingCustomTools, ...postMergeEvidenceTools];
       const readonlyCustomTools = toolMode === "readonly"
         ? filterCustomToolsForReadonly(workflowCustomTools, {
             allowTool: (tool) => (allowPlanReviewPromptWrite && tool.name === "fn_task_prompt_write")
+              || planReviewVerdictTools.some((allowed) => allowed.name === tool.name)
               || postMergeEvidenceTools.some((allowed) => allowed.name === tool.name),
           })
         : { allowed: workflowCustomTools, denied: [] as string[] };
@@ -1388,6 +1499,7 @@ CRITICAL SCOPING RULES — read before doing anything else:
         ...(toolMode === "readonly" ? {
           readonlyCustomToolAllowlist: [
             ...planReviewPromptTools.map((tool) => tool.name),
+            ...planReviewVerdictTools.map((tool) => tool.name),
             ...postMergeEvidenceTools.map((tool) => tool.name),
           ],
         } : {}),

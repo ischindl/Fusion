@@ -16098,12 +16098,15 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   private strandedHoldScanCursor = 0;
   /*
   FNXC:StrandedHoldLaneScan 2026-12-04-14:51 (RUFU-1351): the read shape the cursor was written against.
-  A cursor is a position in an ORDERING. `offset=173` over the hold lanes and `offset=173` over the whole
+  A cursor is a position in an ORDERING. `offset=173` over the planning lanes and `offset=173` over the whole
   board are different cards, so a pass that scans under one scope and resumes under the other would skip
   and re-examine arbitrarily. Recording the scope next to the position makes a scope flip rewind the walk
   instead — losing at most one pass's progress, never silently skipping a card.
+
+  FNXC:StrandedHoldPlanningLane 2026-12-07-04:35 (RUFU-1322): the scope VALUE is the planning lane
+  (hold OR intake trait), matching the lane set `evaluateStrandedHoldContinuation` admits.
   */
-  private strandedHoldScanScope: "hold" | "none" | null = null;
+  private strandedHoldScanScope: "planning" | "none" | null = null;
   /**
    * FNXC:ExpiredClaimScanRotation 2026-12-04-03:35 (RUFU-1298): candidate offset the next
    * `reconcile-expired-work-item-claims` pass starts from. Measured on this board: 51 lapsed candidates
@@ -16206,26 +16209,31 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       */
       /*
       FNXC:StrandedHoldLaneScan 2026-12-04-14:51 (RUFU-1351):
-      SCAN ONLY THE LANES THIS SWEEP CAN ACT ON. The classifier answers `not-hold-column` for every card
-      outside its workflow's hold lane, and a whole-board walk pays a page read, an IR resolution and a
-      per-card bail for each of them. Measured on this host the same pass printed
-      `silent-bails=69 (classifier:not-hold-column=69)` for one project and `examined=0` for another: the
-      sweep spent its bound on cards it was always going to refuse. Filtering by the hold trait moves that
-      filter into the SELECT, where it costs an index condition.
+      SCAN ONLY THE LANES THIS SWEEP CAN ACT ON. A whole-board walk pays a page read, an IR resolution and a
+      per-card bail for every card it can only refuse — measured on this host as
+      `silent-bails=69 (classifier:not-hold-column=69)` for one project and `examined=0` for another.
+      Filtering the lane set into the SELECT moves that filter to an index condition.
+
+      FNXC:StrandedHoldPlanningLane 2026-12-07-04:35 (RUFU-1322):
+      The lane set is the PLANNING lane — hold OR intake trait — because that is the set
+      `evaluateStrandedHoldContinuation` now admits. Resolving a narrower set here than the classifier
+      accepts would recreate, one layer up, the exact defect this card removes from the classifier: cards
+      that are candidates to the function and invisible to the SELECT, i.e. an ownerless card again. WIP,
+      review, and terminal lanes stay out of the walk, so RUFU-1351's saving is kept.
 
       Resolution is the project union (per-task lanes are resolved per card below and still decide), and an
       EMPTY or failed resolution lightens NOTHING: scanning the whole board is today's behaviour, while a
       vocabulary that cannot be read must never quietly turn this sweep into a sweep of zero cards.
       */
       let scanLanes: string[] = [];
-      let laneScope: "hold" | "none" = "none";
+      let laneScope: "planning" | "none" = "none";
       try {
-        const holdColumns = await resolveProjectColumnsForRoles(this.store, ["hold"], {
+        const planningColumns = await resolveProjectColumnsForRoles(this.store, ["hold", "intake"], {
           untraitedProject: "declared-columns",
         });
-        if (holdColumns && holdColumns.size > 0) {
-          scanLanes = [...holdColumns];
-          laneScope = "hold";
+        if (planningColumns && planningColumns.size > 0) {
+          scanLanes = [...planningColumns];
+          laneScope = "planning";
         }
       } catch {
         scanLanes = [];
@@ -16318,7 +16326,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           limit: pageLimit,
           offset,
           excludeLog: true,
-          ...(laneScope === "hold" ? { columns: scanLanes } : {}),
+          ...(laneScope === "planning" ? { columns: scanLanes } : {}),
         });
         lastPageReadMs = Math.max(0, readNow() - pageReadStartedAt);
         examinedOnPage = 0;
@@ -16387,13 +16395,35 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           break;
         }
       }
-      const strandedHoldBailTotal = [...strandedHoldBails.values()].reduce((sum, count) => sum + count, 0);
-      const strandedHoldTopBails = [...strandedHoldBails.entries()]
+      const strandedHoldBailTotal = [...strandedHoldBails.values()].reduce((sum: number, count: number) => sum + count, 0);
+      /*
+      FNXC:StrandedHoldBailArms 2026-12-07-06:20 (RUFU-1322):
+      The tally names the arm that refused — `silent-bails=3 (classifier:prompt-missing=3)` — but it is a
+      TOP-SIX list, so from the seventh distinct arm onward the aggregate silently reads as complete: an
+      operator grepping `prompt-missing` finds nothing and cannot tell "this arm did not happen" from "this
+      arm was cut off the end of the line". A refusal that cannot be enumerated is the same unreadable shape
+      this card removes from the classifier, so the line now states how many arms there were and how many it
+      showed. `bailArmsShown<bailArms` is the only signal that a name is missing.
+      */
+      const strandedHoldBailArms = [...strandedHoldBails.entries()]
         .sort((a, b) => b[1] - a[1])
         .slice(0, 6)
         .map(([reason, count]) => `${reason}=${count}`)
         .join(", ");
-      log.log(`Stranded-hold sweep: project=${strandedHoldProjectId ?? "unknown"} pages=${strandedHoldPages} examined=${strandedHoldExamined} candidates=${strandedHoldCandidates} seeded=${repaired} silent-bails=${strandedHoldBailTotal}${strandedHoldTopBails ? ` (${strandedHoldTopBails})` : ""} truncated=${scanTruncated ? "true" : "false"} resumedFrom=${scanResumedFrom} scanMs=${Date.now() - scanStartedAt} laneScope=${laneScope} pageLimit=${pageLimit}${readWithheld ? " readWithheld=true" : ""}`);
+      const strandedHoldBailArmCount = strandedHoldBails.size;
+      /*
+      FNXC:StrandedHoldScanCompleteness 2026-12-07-04:40 (RUFU-1322):
+      `silent-bails=N` is an AGGREGATE and can never prove that a named card was looked at. Measured on this
+      card's motivating reports: a pass that stopped at its budget and a pass that walked the whole board
+      printed the same tally, so `STAS-511`/`STAS-528` (zero `plan-review` rows, the exact population this
+      sweep owns) were skipped round after round while the line read like a healthy pass.
+
+      So the line states completeness as its own field, and `stopped-at-budget:` carries the offset the next
+      pass resumes at — the answer to "was my card reached yet?" without a database read. `truncated=`
+      stays for the existing readers; `scan=` is the honest label.
+      */
+      const scanStatus = scanTruncated ? `stopped-at-budget:${this.strandedHoldScanCursor}` : "scan-complete";
+      log.log(`Stranded-hold sweep: project=${strandedHoldProjectId ?? "unknown"} pages=${strandedHoldPages} examined=${strandedHoldExamined} candidates=${strandedHoldCandidates} seeded=${repaired} silent-bails=${strandedHoldBailTotal}${strandedHoldBailArms ? ` (${strandedHoldBailArms})` : ""} bailArms=${strandedHoldBailArmCount} bailArmsShown=${Math.min(strandedHoldBailArmCount, 6)} truncated=${scanTruncated ? "true" : "false"} scan=${scanStatus} resumedFrom=${scanResumedFrom} scanMs=${Date.now() - scanStartedAt} laneScope=${laneScope} pageLimit=${pageLimit}${readWithheld ? " readWithheld=true" : ""}`);
       return repaired;
     } catch (error) {
       log.warn(`reconcileStrandedHoldContinuations failed after pages=${strandedHoldPages} examined=${strandedHoldExamined} seeded=${repaired}: ${error instanceof Error ? error.message : String(error)}`);

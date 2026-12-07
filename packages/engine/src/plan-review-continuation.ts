@@ -240,7 +240,19 @@ export function evaluateStrandedHoldContinuation(input: {
   graceMs: number;
   now?: number;
 }): { stranded: boolean; candidate: boolean; reason: StrandedHoldContinuationReason } {
-  if (!input.columnFlags.hold) return { stranded: false, candidate: false, reason: "not-hold-column" };
+  /*
+  FNXC:StrandedHoldPlanningLane 2026-12-07-04:05 (RUFU-1322):
+  THE PLANNING LANE, not the hold lane. This guard used to read `!columnFlags.hold`, which made the
+  `columnFlags.intake` arm further down (`planning-recovery-owned`, added by
+  FNXC:PlanningDependencyReseed 2026-08-04) UNREACHABLE: an intake-trait column returned `not-hold-column`
+  before that arm could ever be consulted, so the reason existed only as dead code and the classifier's own
+  vocabulary lied about who owns a card. Widening admits hold OR intake; `resolvePreReleasePlanReviewNode`
+  below stays the binding constraint, so a card whose plan-review node is pinned to another column still
+  answers `no-pre-release-review`, and a WIP / review / terminal lane is still refused here. The reason
+  token `not-hold-column` is kept: it is the shipped vocabulary `hold-release.ts` and four test files
+  already match, and renaming it would churn callers for no behavioural gain.
+  */
+  if (!input.columnFlags.hold && !input.columnFlags.intake) return { stranded: false, candidate: false, reason: "not-hold-column" };
   /*
   FNXC:FastLane 2026-08-29-02:55:
   A Fast card is deliberately plan-less. Stranded-hold recovery must never seed its Plan Review

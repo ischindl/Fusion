@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import type { Settings, Task, TaskStore, WorkflowIr, WorkflowWorkItem } from "@fusion/core";
+import { resolveColumnFlags, type Settings, type Task, type TaskStore, type WorkflowIr, type WorkflowWorkItem } from "@fusion/core";
 
 const { recordRunAuditEventMock, resolveWorkflowIrForTaskMock } = vi.hoisted(() => ({
   recordRunAuditEventMock: vi.fn(async () => undefined),
@@ -314,5 +314,115 @@ describe("FN-8592 stranded hold continuation recovery", () => {
     expect(tally.startsWith("silent-bails=1 (classifier:prompt-missing=1)")).toBe(true);
     expect(store.seedStrandedPlanReviewContinuation).not.toHaveBeenCalled();
     expect(recordRunAuditEventMock).not.toHaveBeenCalled();
+  });
+});
+
+/*
+FNXC:StrandedHoldPlanningLane 2026-12-07-04:20 (RUFU-1322):
+Which lane is the planning lane, measured per lane rather than assumed.
+
+`evaluateStrandedHoldContinuation` opened with `if (!columnFlags.hold) return not-hold-column`, and the
+`columnFlags.intake` arm far below it (`planning-recovery-owned`, FNXC:PlanningDependencyReseed
+2026-08-04) was therefore DEAD CODE: an intake-trait card could never reach the reason written for it, so
+the classifier's published vocabulary named an owner that could never answer. Widening the first guard to
+hold OR intake is only honest if the binding constraint underneath still refuses everything else, so every
+lane in the list below is asserted, in both directions, from the real trait flags `resolveColumnFlags`
+derives. No case here performs a column move; this function classifies and nothing else.
+*/
+const LANE_IR_COLUMNS = [
+  { id: "ideas", name: "Ideas", traits: [{ trait: "intake", config: { autoTriage: false } }] },
+  { id: "todo", name: "Planning", traits: [{ trait: "hold", config: { release: "capacity" } }] },
+  { id: "in-progress", name: "Working", traits: [{ trait: "wip" }] },
+  { id: "in-review", name: "Reviewing", traits: [{ trait: "human-review" }, { trait: "merge-blocker" }] },
+  { id: "done", name: "Done", traits: [{ trait: "complete" }] },
+];
+
+function laneIr(reviewColumn: string): WorkflowIr {
+  return {
+    version: "v2",
+    name: "lane-reachability",
+    columns: LANE_IR_COLUMNS.map((column) => ({ ...column })) as WorkflowIr["columns"],
+    nodes: [
+      { id: "start", kind: "start", column: "ideas" },
+      { id: "plan-review", kind: "optional-group", column: reviewColumn, config: { defaultOn: true } },
+    ],
+    edges: [{ from: "start", to: "plan-review" }],
+  } as unknown as WorkflowIr;
+}
+
+function laneCard(column: string): Task {
+  const stale = new Date(Date.now() - 120_000).toISOString();
+  return {
+    id: "RUFU-1322-lane", title: "Real specification", description: "d", column,
+    status: null, dependencies: [], steps: [], currentStep: 0, log: [],
+    createdAt: stale, updatedAt: stale, columnMovedAt: stale, workflowStepResults: [],
+  } as unknown as Task;
+}
+
+function classifyLane(column: string, reviewColumn: string) {
+  const ir = laneIr(reviewColumn);
+  const irColumn = ir.columns.find((entry) => entry.id === column)!;
+  return evaluateStrandedHoldContinuation({
+    task: laneCard(column),
+    columnFlags: resolveColumnFlags(irColumn),
+    ir,
+    continuations: [],
+    stepResults: [],
+    effectiveSettings: {},
+    enginePaused: false,
+    promptContent: "# Task\n\n## Steps\n\n### Step 0: Real measured work",
+    live: false,
+    stalenessMs: 120_000,
+    graceMs: 60_000,
+  });
+}
+
+describe("stranded-hold classifier lane reachability (RUFU-1322)", () => {
+  it("treats the planning hold lane as its own even when its id is the literal `todo`", () => {
+    expect(classifyLane("todo", "todo")).toMatchObject({ stranded: true, candidate: true, reason: "ready" });
+  });
+
+  it("refuses every lane that is not the planning lane, and does not reach across the seam", () => {
+    // WIP, review, and terminal lanes stay refused: this widening is the planning lane and nothing else.
+    expect(classifyLane("in-progress", "in-progress")).toMatchObject({ stranded: false, candidate: false, reason: "not-hold-column" });
+    expect(classifyLane("in-review", "in-review")).toMatchObject({ stranded: false, candidate: false, reason: "not-hold-column" });
+    expect(classifyLane("done", "done")).toMatchObject({ stranded: false, candidate: false, reason: "not-hold-column" });
+  });
+
+  it("reaches the planning-recovery-owned arm from an intake lane instead of dying at the lane guard", () => {
+    /*
+    The shape FNXC:PlanningDependencyReseed wrote this arm for: a pre-U11 planning handoff with a real
+    PROMPT, persisted parsed steps, and `null` status resting in the merged intake lane. Before this card
+    the first guard returned `not-hold-column` for it and the arm could not fire at all.
+    */
+    const ir = laneIr("ideas");
+    const stale = new Date(Date.now() - 31 * 60_000).toISOString();
+    const decision = evaluateStrandedHoldContinuation({
+      task: {
+        id: "RUFU-1322-intake", title: "Real specification", description: "d", column: "ideas",
+        status: null, dependencies: [], steps: [{ name: "Persisted planner step", status: "pending" }],
+        currentStep: 0, log: [], createdAt: stale, updatedAt: stale, columnMovedAt: stale,
+        workflowStepResults: [],
+      } as unknown as Task,
+      columnFlags: resolveColumnFlags(ir.columns.find((entry) => entry.id === "ideas")!),
+      ir,
+      continuations: [],
+      stepResults: [],
+      effectiveSettings: {},
+      enginePaused: false,
+      promptContent: "# RUFU-1322-intake\n\n## Steps\n\n### Step 0: Persisted planner step",
+      live: false,
+      stalenessMs: 31 * 60_000,
+      graceMs: 60_000,
+      now: Date.now(),
+    });
+    expect(decision).toMatchObject({ stranded: false, candidate: false, reason: "planning-recovery-owned" });
+  });
+
+  it("still refuses a planning-lane card whose Plan Review node is pinned in another column", () => {
+    // Built-in shape: plan review is pinned at `todo`, so an intake-lane card is not this sweep's.
+    expect(classifyLane("ideas", "todo")).toMatchObject({ stranded: false, candidate: false, reason: "no-pre-release-review" });
+    // ...while a card in a lane whose own node lives there is a candidate.
+    expect(classifyLane("ideas", "ideas")).toMatchObject({ stranded: true, reason: "ready" });
   });
 });

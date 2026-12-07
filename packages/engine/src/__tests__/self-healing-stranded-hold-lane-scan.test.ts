@@ -130,7 +130,7 @@ describe("stranded-hold sweep lane-scoped scan", () => {
   });
   afterEach(() => vi.restoreAllMocks());
 
-  it("asks the SELECT only for the lanes its vocabulary marks hold", async () => {
+  it("asks the SELECT only for the planning lanes its vocabulary names", async () => {
     const harness: Harness = { calls: [], handedOut: [] };
     const manager = new SelfHealingManager(storeFor(board(), harness), { rootDir: "/repo" });
 
@@ -145,8 +145,18 @@ describe("stranded-hold sweep lane-scoped scan", () => {
     for (const handed of harness.handedOut) {
       expect(handed.filter((id) => id.startsWith("OTHER-"))).toEqual([]);
     }
-    expect(field(summaries().at(-1)!, "laneScope")).toBe("hold");
+    /*
+    FNXC:StrandedHoldPlanningLane 2026-12-07-04:45 (RUFU-1322):
+    The scope label was `hold`, because the sweep resolved one trait. `evaluateStrandedHoldContinuation` now
+    admits the whole planning lane (hold OR intake), and a SELECT narrower than the classifier's own lane set
+    would make cards candidates to the function and invisible to the walk — the ownerless-card defect again,
+    one layer up. So the label is `planning`, and the fake resolver above still returns only HOLD, which is
+    what keeps THIS test's real claim standing: a WIP lane is never read, whatever the label says.
+    */
+    expect(field(summaries().at(-1)!, "laneScope")).toBe("planning");
     expect(field(summaries().at(-1)!, "examined")).toBe("4");
+    // Completeness is now its own field: an aggregate bail count cannot prove a named card was reached.
+    expect(field(summaries().at(-1)!, "scan")).toBe("scan-complete");
   });
 
   it("lightens NOTHING when the lane vocabulary cannot be answered", async () => {
