@@ -35,9 +35,42 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
+/*
+FNXC:RetrySurfaceGuardStripping 2026-12-07-14:12 (RUFU-654 residual, measured by agent-d6802303):
+this guard read the RAW file, so prose could satisfy it. Every scanned surface is dense with FNXC
+notes that name `buildManualRetryResetPatch(` while describing a call that was REMOVED — the exact
+shape the negative half exists to catch — so a comment could both satisfy the positive match and,
+in the other direction, trip the negative one. Measured on main 3e62c6fd58 the guard still told the
+truth (task.ts, extension.ts, register-task-workflow-routes.ts and agent-tools.ts each hold real
+calls), so this is not a false green today: it is a green held by the accident that the surrounding
+proza writes the name without a parenthesis. That is the same lifecycle defect family as RUFU-378 and
+RUFU-391 (a Retry door that looks liftable and is a dead end) one level up — a guard that goes green
+over a dead end is worse than no guard, because it retires the suspicion. Same fix as the repo's own
+pattern (`agent-log-lane-reader-ratchet.test.ts`, `bridge-clone-parity.test.ts`, `message-timestamp.test.ts`):
+blank comments in place before matching, so a comment can never decide either direction, and prove
+the scan is non-empty so a file that stripped to nothing cannot pass silently.
+*/
+
 // packages/cli/src/__tests__ → the repo root is four levels up, and every path below is
 // repo-relative so the guard keeps naming the file it scanned.
 const REPO_ROOT = resolve(__dirname, "../../../..");
+
+/**
+ * Blank block and line comments while preserving line count and offsets, so an absence check can
+ * never be satisfied (or tripped) by prose about a call that no longer exists. Line count is kept
+ * because this file's failure message points a human at the call site it found.
+ */
+function stripComments(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, (match) => match.replace(/[^\n]/g, " "))
+    .replace(/\/\/[^\n]*/g, "");
+}
+
+/** A Retry surface's retry call, parenthesised — the shape only a real invocation carries. */
+const SHARED_BUILDER_CALL = /buildManualRetryResetPatch(IfCurrent)?\(/;
+
+/** A hand-rolled reset object: the dead end this guard exists to refuse. */
+const HAND_ROLLED_RESET = /paused:\s*false,[\s\S]{0,120}recoveryRetryCount:\s*0/;
 
 /** Every surface that can hand a parked card back to the dispatcher. */
 const RETRY_SURFACES: Array<{ label: string; file: string }> = [
@@ -56,14 +89,20 @@ const RETRY_SURFACES: Array<{ label: string; file: string }> = [
 describe("RUFU-395 — every Retry surface lifts through the one shared patch builder", () => {
   for (const surface of RETRY_SURFACES) {
     it(`${surface.label} routes its retry through the shared builder`, () => {
-      const source = readFileSync(resolve(REPO_ROOT, surface.file), "utf8");
-      expect(source).toMatch(/buildManualRetryResetPatch(IfCurrent)?\(/);
+      const source = stripComments(readFileSync(resolve(REPO_ROOT, surface.file), "utf8"));
+      /*
+      The scan must be provably looking at code. A read that yielded an empty or near-empty string
+      (a stripped-to-nothing read, a truncated file) would satisfy the negative match below and
+      still tell nothing about the product, so a green run has to be a non-empty scan first.
+      */
+      expect(source.length, `${surface.file} yielded no scannable code`).toBeGreaterThan(1_000);
+      expect(source).toMatch(SHARED_BUILDER_CALL);
       /*
       The negative half is the point. A surface that wrote its own reset object would satisfy every
       behavioral test that does not specifically read the register, and the failure it produces is a
       card that re-parks after the operator has already retried it.
       */
-      expect(source).not.toMatch(/paused:\s*false,[\s\S]{0,120}recoveryRetryCount:\s*0/);
+      expect(source).not.toMatch(HAND_ROLLED_RESET);
     });
   }
 
@@ -74,9 +113,32 @@ describe("RUFU-395 — every Retry surface lifts through the one shared patch bu
     new name, and the RUFU-356 sweep that clears stale acquisition parks is the likeliest place someone
     would reach for it.
     */
-    const sweep = readFileSync(resolve(REPO_ROOT, "packages/engine/src/self-healing.ts"), "utf8");
+    const sweep = stripComments(readFileSync(resolve(REPO_ROOT, "packages/engine/src/self-healing.ts"), "utf8"));
+    expect(sweep.length).toBeGreaterThan(1_000);
     expect(sweep).not.toMatch(/branchConflictRecoveryEpisode\s*:/);
-    const retryPatch = readFileSync(resolve(REPO_ROOT, "packages/core/src/tasks/manual-retry-reset.ts"), "utf8");
+    const retryPatch = stripComments(readFileSync(resolve(REPO_ROOT, "packages/core/src/tasks/manual-retry-reset.ts"), "utf8"));
+    expect(retryPatch.length).toBeGreaterThan(100);
     expect(retryPatch).toMatch(/BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY\]:\s*null/);
+  });
+
+  /*
+  FNXC:RetrySurfaceGuardStripping 2026-12-07-14:12 (RUFU-654 residual): the witness that the guard's
+  own mechanism, and not luck, is what refuses prose. Constructing the shape in a fixture — rather
+  than citing the file that once carried it — is what makes this case fail against the unfixed
+  version and pass against a regression back to a raw read, whatever the surrounding documentation
+  happens to say at the time the suite runs.
+  */
+  it("strips comments so a note naming the shared builder is not read as a call to it", () => {
+    expect(stripComments("/* buildManualRetryResetPatchIfCurrent(patch) was removed here */\n")).not.toMatch(
+      SHARED_BUILDER_CALL,
+    );
+    expect(stripComments("  // const patch = buildManualRetryResetPatch(task);\n")).not.toMatch(SHARED_BUILDER_CALL);
+    expect(stripComments("/* the old arm wrote paused: false, recoveryRetryCount: 0 */\n")).not.toMatch(HAND_ROLLED_RESET);
+    // And stripping must not erase the real call it is guarding for.
+    expect(stripComments("const patch = buildManualRetryResetPatch(task); /* see RUFU-395 */")).toMatch(
+      SHARED_BUILDER_CALL,
+    );
+    // Line count survives, so the guard still names the line it matched on.
+    expect(stripComments("a\n/* x\ny\nz */\nc").split("\n")).toHaveLength(5);
   });
 });
