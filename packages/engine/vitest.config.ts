@@ -382,6 +382,44 @@ export default defineConfig({
             "src/__tests__/workflow-node-handlers.test.ts",
             "src/__tests__/workflow-policy-ownership-map.test.ts",
             /*
+            FNXC:EngineGateAdmission 2026-12-07-12:49 (RUFU-1296 Step 6):
+            THE HOLD/RELEASE FAIRNESS FAMILY BELONGS IN THE BLOCKING GATE for the reason the three ratchets at
+            the top of this list do: what it guards is invisible from outside. The eviction this family pins is a
+            sweep-order defect that rotted in production for weeks unnoticed - `fairness-advanced=0` on 18 of 20
+            passes, with the board still reporting green - because no blocking check ran a sweep. Outside the
+            gate, a PR that re-adds `queue.clear()` or prunes against the pass's own skip predicate leaves every
+            blocking check green while the field on production goes back to zero, which is the exact window this
+            program keeps losing work in.
+
+            Admission evidence, on the same terms as its neighbours. No store, no network, no real timers, no
+            subprocess, no PostgreSQL: every case drives `runHoldReleaseSweep` against an in-memory fake store
+            with a hand-stepped clock, and all eight are green under `--project=engine-core`, so the REDUCED
+            `index.gate.ts` barrel resolves everything they import (the `reviewer.test.ts` shape does not apply).
+
+            Measured cost, taken as a pair because the lane's own cost is module-graph weight rather than case
+            count. Warm (Vitest fs module cache in place): 25 files / 610 cases at 12.99 s -> 33 files / 659
+            cases at 14.41 s, +1.42 s. Cold (`node_modules/.engine-core-fs-module-cache` deleted before each
+            run): 27.43 s at HEAD -> 26.95 s with all eight. A third sample, the same lane with only two of the
+            eight admitted, read 21.98 s cold — LESS than the eight and less than the eight-file cold baseline,
+            which is the finding: the spread between cold samples exceeds everything admitting the family adds,
+            and RUFU-919's refusal (+52 % permanent, for one file whose 6 cases were red) does not transfer. 49
+            added cases across the eight files.
+
+            What it would silently break without admission: a PR that re-adds `queue.clear()` on an in-budget
+            pass, or prunes the queue against the pass's own skip predicate, or advances the queue only when the
+            front window was empty. Every one of those leaves lint, typecheck, build, and the rest of the gate
+            green while `fairness-advanced` goes back to zero on production — which is what happened here: 18 of
+            20 truncating passes advanced nothing for weeks and no blocking check could see it.
+            */
+            "src/__tests__/hold-release-sweep-fairness-advance-per-pass.test.ts",
+            "src/__tests__/hold-release-sweep-transient-skip-keeps-queue-position.test.ts",
+            "src/__tests__/hold-release-sweep-fair-window.test.ts",
+            "src/__tests__/hold-release-sweep-fair-share.test.ts",
+            "src/__tests__/hold-release-sweep-starvation-deficit-order.test.ts",
+            "src/__tests__/hold-release-sweep-fairness-progress.test.ts",
+            "src/__tests__/hold-release-sweep-truncation-rotation.test.ts",
+            "src/__tests__/hold-release-starved-announce.test.ts",
+            /*
             FNXC:EngineGateAdmission 2026-11-28-15:15 (RUFU-919):
             NOT admitted: `non-executor-run-audit-sink-health.test.ts`, the file whose six red cases started
             this card. Measured on this branch: appended here it turns 6 of its 92 cases red and takes the lane

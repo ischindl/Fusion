@@ -1289,6 +1289,36 @@ weeks now fails the PR that would introduce it, without this file running in the
 re-measured marginal cost accepted in the config comment as it is for every other entry, and 20 consecutive
 clean `pnpm test:gate` runs - the last of which was deliberately not burned on a refusal.
 
+<!-- FNXC:EngineGateAdmission 2026-12-07-12:59 (RUFU-1296):
+Admission record for the hold-release fairness family, written the same way as the refusal above: measured on
+the branch that asks, per file, not inherited from the family's importance.
+-->
+
+### The hold-release fairness family IS admitted (measured 2026-12-07)
+
+Eight files that observe the one queue order the release sweep is supposed to enforce went in together:
+`sweep-fairness-advance-per-pass` (the counter moving at all), `sweep-transient-skip-keeps-queue-position`
+(a skipped member keeping its rank), `sweep-fair-window` / `sweep-fair-share` / `sweep-starvation-deficit-order`
+(window, quota and deficit order), `sweep-fairness-progress` / `sweep-truncation-rotation` (the RUFU-1311
+blindness pair), and `hold-release-starved-announce` (the badge and one-shot line the operator reads).
+
+| Measurement | Value |
+| --- | --- |
+| `engine-core` lane before | 25 files, 610 tests, `12.99 s` warm |
+| All eight appended | 33 files, 659 tests (`+49` cases), `14.41 s` warm - **`+1.42 s`** |
+| Warm, four files appended | 29 files, 643 tests, `13.85 s` - `+0.86 s` |
+| Cold lane (module cache cleared) before | `27.43 s` |
+| Cold lane, all eight | `26.95 s` - no measurable cost once the module graph is warm |
+| Cold, the new file plus one neighbour | 10 tests, `21.98 s` - the cold figure is module weight, not these cases |
+| Reaches | the real `TaskStore` (`getTaskAsync`/`listTasks`/`updateTaskAtomic`), two queue singletons, process hrtime/Date. No network, no subprocess, no PostgreSQL |
+| Reduced barrel | resolves it: all eight green under `--project=engine-core` |
+
+The cost is not per case: four files with 33 cases cost `+0.86 s` and eight with 49 cost `+1.42 s`, and the cold
+lane got *faster* with them in it. The pair that had to go in for the admission to mean anything was
+`sweep-truncation-rotation` - the blindness bug RUFU-1311 was a test that asserted the counter and never asked
+what was inside the window it counted, so an admission that counted advances while still truncating the same
+head first would have admitted a guard over a broken measurement.
+
 ## Test-inventory harness
 
 Engine test-harness integrity also includes
