@@ -36,6 +36,8 @@ Neither helper is called by `runAiMerge`, `landWorkspaceTask`, or `landOneRepo`.
 
 FN-9538 (`ed75d905761d8e67a571dea3267116b66163b405`) landed the manifest and reliability-document repair after the failed run. It added only these two reviewed entries and reconciled the documented totals to 428 derived call sites: 363 out-of-frontier and 65 frontier entries. Earlier FN-9504, FN-9514, and FN-9533 commits refreshed fixture data but did not add the FN-9529 scheduler source; they are not the source attribution for this drift.
 
+> Superseded as a current reading: the 428 / 363 / 65 totals above describe the manifest at FN-9538's tree (2026-10-12). Refreshed 2026-12-07, the fixture pins 537 rows over 384 modules at `52658c0d88` (the one-module difference from that day's intermediate `0d2a831487` reading, 383 modules, is `packages/engine/src/refusal-park-tokens.ts` arriving from `main` with no durable write of its own); see [RUFU-779's disposition](rufu-779-durable-write-inventory-refresh-disposition.md).
+
 ## Local verification
 
 On the checkout containing FN-9538, the following focused guard passed with regeneration disabled:

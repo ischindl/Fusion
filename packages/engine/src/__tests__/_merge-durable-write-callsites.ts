@@ -511,6 +511,48 @@ const STORE_METHOD_CLASSIFICATION: Record<string, Omit<SurfaceClassification, "m
   diagnosePlanningLifecycleLock: { kind: "non-writer", reason: "reads the advisory-key holder diagnosis and session population for one task; returns null with no PostgreSQL backend bound" },
   listPlanningLifecycleHolderSessions: { kind: "non-writer", reason: "reads the live planning-lifecycle holder session population without mutation" },
   releasePlanningLifecycleLock: { kind: "non-writer", reason: "terminates a holder session under confirm plus a liveness veto; persists no task or ledger row" },
+  /*
+  FNXC:MergeReliability 2026-12-07-07:26 (RUFU-779):
+  Three commits each widened the public surface without widening this census, and each delta is attributed by
+  `git log -S<name> -- packages/core/src/store.ts` plus the before/after occurrence count at that commit:
+  - The archive family (`archiveTask`, `archiveTaskAndCleanup`, `archiveTaskBackend`, `archiveAllDone`,
+    `cleanupArchivedTasks`, `unarchiveTask`) was re-adopted from upstream verbatim by RUFU-564 (`0017a0738d`, whose
+    FNXC:ForkedProductLine 2026-11-21-23:40 note sits in packages/core/src/store.ts) after FN-295 (`d3204c1eeb`,
+    2026-09-05) had DELETED the subsystem, which is why the census never named them: at capture time the members
+    did not exist here. 0017a0738d takes archiveTaskBackend from 0 to 4 occurrences in store.ts.
+  - RUFU-1144 (`a0b35b5cc6`, 2026-11-30) added the outside-workflow closure; `closeTaskOutsideWorkflow` goes 0 to 4.
+  - RUFU-1296 (`47046468d7`, 2026-12-02) added `getTaskRow` - the lite row read its capacity reservation uses. It is
+    NOT part of the archive family, and its nearest neighbour in the shared non-writer name list is
+    `getTaskRowCount`, a different member, so no existing entry covered it.
+  Measured at 709d406f12 (2026-12-07) the census reported all eight as UNCLASSIFIED, the state assertInventoryRegenerationInputs refuses outright:
+  an unclassified member never blocks only its own row, it makes the whole inventory regeneration inoperable, so
+  this ratchet had been red on main since that re-adoption landed. The same mechanism RUFU-433's run-audit-sink
+  note and RUFU-1100's planning-lock note above each record.
+
+  Every verdict below was read from the implementation, not from the name:
+  - The archive family is durable by construction. archiveTask forwards to archiveTaskBackend, whose transaction in
+    packages/core/src/task-store/archive-lifecycle-2.ts writes the cold archive entry, unlinks a linked mission
+    feature, captures the patchnode ledger row, and moves the live row out of its lane; RUFU-564's
+    liveExecutionGuard exists precisely because that write can destroy a live card's worktree. archiveTaskAndCleanup
+    is that same archive write plus the task-directory removal, archiveAllDone runs it once per complete-lane card,
+    cleanupArchivedTasks snapshots then hard-DELETES the project row (whose ON DELETE CASCADE purges the task's
+    documents and artifacts), and unarchiveTask restores the live row and deletes the cold snapshot.
+  - closeTaskOutsideWorkflow (packages/core/src/task-store/closure-ops.ts) writes the closure record and the lane
+    crossing into the card's own complete lane, and refuses a second crossing because it would rewrite who
+    authorized the first. That is a terminal durable write, not a read.
+  - getTaskRow (packages/core/src/task-store/reads.ts) is one readTaskRow plus row conversion: no hydration, no
+    derived field, no lock, nothing persisted. It is named here rather than in the shared non-writer name list for
+    the reason RUFU-455 gives for getTaskPresence: a read this close to a lifecycle decision must not pass the
+    census unnamed.
+  */
+  archiveAllDone: { kind: "writer", reason: "bulk-archives every complete-lane card, persisting one archive transaction per card" },
+  archiveTask: { kind: "writer", reason: "persists a task's archive into cold storage through the archiveTaskBackend transaction" },
+  archiveTaskAndCleanup: { kind: "writer", reason: "persists the archive write and removes the task directory" },
+  archiveTaskBackend: { kind: "writer", reason: "persists the cold archive entry, lineage gate, and the live row leaving its lane" },
+  cleanupArchivedTasks: { kind: "writer", reason: "persists the archived-row hard removal: cold snapshot upsert plus the cascaded project-row DELETE" },
+  closeTaskOutsideWorkflow: { kind: "writer", reason: "persists the outside-workflow closure record and the lane crossing into the card's complete lane" },
+  unarchiveTask: { kind: "writer", reason: "persists restoring the task row to active storage and deleting its cold archive entry" },
+  getTaskRow: { kind: "non-writer", reason: "reads one persisted task row (columns only, no hydration) without mutation" },
 };
 const NON_WRITER_REASONS: Record<string, string> = Object.fromEntries([
   "__invokeHandoffMergeQueueFailureInjectorForTesting",

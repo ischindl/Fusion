@@ -693,6 +693,18 @@ const COORDINATOR_WRITE_TOOL_DISPOSITIONS: Record<string, WriteToolInventoryEntr
   */
   createTaskParkForOperatorTool: { disposition: "target-forced", reason: "required `id`, no ambient session default to silently ignore" },
   createTaskDeleteTool: { disposition: "target-forced", reason: "required `id` per the operator's cross-card authorization contract" },
+  /*
+  FNXC:CrossCardWriteAuth 2026-12-07-17:29 (RUFU-779):
+  RUFU-779 classified the archive family and `closeTaskOutsideWorkflow` as durable writers, which
+  widened the derived scan's writer surface and made these three tool families visible to this census
+  for the first time. Each declares a required `id` and writes only the named card — there is no
+  ambient session default to silently ignore, the same shape as pause/unpause/delete/park — so all
+  three are `target-forced`. `fn_task_close_external`'s authority is separate: the store re-reads the
+  operator's durable row and refuses anything not bound to THIS card.
+  */
+  createTaskArchiveTool: { disposition: "target-forced", reason: "required `id`, no ambient session default to silently ignore" },
+  createTaskUnarchiveTool: { disposition: "target-forced", reason: "required `id`, no ambient session default to silently ignore" },
+  createTaskCloseExternalTool: { disposition: "target-forced", reason: "required `id`; the store re-validates the operator authorization against the named card" },
   createTaskDuplicateTool: { disposition: "target-forced", reason: "required `id`; the copy is a new card, never the bound one" },
   createChatTaskDocumentTools: { disposition: "target-forced", reason: "chat lane declares task_id as required" },
   createTaskAddDepTool: { disposition: "declared-id-is-data", reason: "`task_id` names the card depended ON; the edited card stays the bound one" },
