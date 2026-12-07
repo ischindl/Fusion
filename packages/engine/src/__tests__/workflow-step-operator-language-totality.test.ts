@@ -140,6 +140,20 @@ describe("workflow-step prompt composition is total over an absent operator-lang
     resetExecutorMocks();
   });
 
+  /*
+  FNXC:PromptSectionTotality 2026-12-06-07:16 (RUFU-707):
+  Why the seventh settings shape — `settings` itself absent — is asserted HERE and not in the `it.each` above.
+  Measured this run: driving `executeWorkflowStep(task, step, "/tmp/wt", undefined, …)` dies before the section
+  join with `TypeError: Cannot read properties of undefined (reading 'testCommand')` — `settings.testCommand`
+  is read first (execute-workflow-step.ts:415). Both production call sites
+  (`run-graph-custom-node.ts:1177` and `:1274`) pass a resolved settings object and the parameter is typed
+  non-optional, so an absent settings bag is not a shape this seam ever receives, and an `it.each` entry for
+  it would assert an unreachable call shape while crashing for a reason that has nothing to do with the
+  operator language. The crash class this file pins is the ABSENT DIRECTIVE, and the `{}` shape in the
+  `it.each` is exactly what a default-configured project produces at the seam (`operatorLanguage: "auto"`
+  collapses to `undefined` one level down). Do not add an `undefined`-settings row to the `it.each`; the two
+  builder assertions below are the honest coverage of that shape.
+  */
   it("preflight: the builder really does answer undefined for the shapes the seam receives", () => {
     expect(buildOperatorLanguageDirective(undefined)).toBeUndefined();
     expect(buildOperatorLanguageDirective({})).toBeUndefined();

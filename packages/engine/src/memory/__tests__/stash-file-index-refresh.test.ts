@@ -61,6 +61,13 @@ function publishRecorder(result: StashMemoryIndexPublishResult = { status: "inde
       `build-failed`, and left product on the pre-existing dist. Attaching it only on the indexed branch is
       behavior-identical: the product reads `result.eventCount` at `stash-file-index-refresh.ts:230`, which sits
       strictly after the `status !== "indexed"` early return, so a non-indexed fake's count was never read.
+
+      FNXC:StashMemoryIndexTypes 2026-12-07-13:28:
+      Why the guard tests this shape at all: a spread distributes over a union, so the previous
+      `{ ...result, eventCount: ... }` built a `{ status: "unavailable", eventCount: number }` object — a member
+      the closed union deliberately forbids, because `rejected` and `unavailable` both mean Stash holds nothing.
+      The same repair landed independently under RUFU-707 Step 4 while this file was in flight; keep ONE block
+      here rather than two comments over one statement.
       */
       return result.status === "indexed" ? { status: "indexed", eventCount: sections.length } : result;
     },

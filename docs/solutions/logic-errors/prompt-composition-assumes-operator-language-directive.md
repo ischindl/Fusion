@@ -105,3 +105,25 @@ Pinned by two tests, both proven red before green:
 gained `workflowStepTaskIdentityLine` (added by RUFU-267), because every case in that harness had been throwing
 one statement earlier. 12 cases in `executor-browser-verification.test.ts` were failing on the nullish directive
 and, once that was fixed, on the missing mock export. Both are repaired at the shared helper, not per test.
+
+## Post-delivery drift and boundaries (measured 2026-12-06)
+
+**Do not re-file this class from `executor-browser-verification.test.ts`.** The 12 cases that were the original
+witness are green, but two cases in that file now fail earlier and for a different reason:
+`Code Review review input is unprovable (branch-ref-unresolvable); reviewer dispatch refused.` RUFU-521
+(commit `a4e4eb1919`, 2026-11-11, three weeks after this fix) made the singular review-input proof
+branch-targeted, and that harness passes `worktreePath: "/tmp/wt"` with a branch that resolves in no
+repository, so the content-binding gate refuses before any prompt is composed. Measured proof that the two
+failures are unrelated to section totality: with the original non-total predicate temporarily restored, the
+same 12 cases fail again with `reading 'trim'` (18 failed / 8 passed across the two files), and with the fix
+restored the only remaining failures carry the `review-input-unprovable` message. The sharpest live witnesses
+of this invariant today are `workflow-step-operator-language-totality.test.ts` and the default-`"auto"` case in
+`executor-step-text-fidelity.test.ts`.
+
+**An absent settings bag is not a shape this seam receives.** The card listed "`settings` undefined" among the
+data states, and it cannot reach the composition: `executeWorkflowStep(task, step, worktree, undefined, ...)`
+dies one statement earlier on `settings.testCommand` (`execute-workflow-step.ts:415`), and both production call
+sites (`run-graph-custom-node.ts:1177`, `:1274`) pass a resolved settings object through a non-optional
+parameter. The shape is therefore pinned where it is real — at the builder,
+`buildOperatorLanguageDirective(undefined) === undefined` — and the reason is recorded in the test file so no
+later author adds an `it.each` row that asserts an unreachable call shape.
