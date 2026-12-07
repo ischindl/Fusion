@@ -70,6 +70,17 @@ export interface ClosureLegObservation {
   A ref NAME only, never its tip - AGENTS.md → RUFU-396's `baseBranch` precedent.
   */
   readonly basis?: string | null;
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-07-08:40 (RUFU-1336, measured refusal):
+  A LOCAL ref that provably contains the leg's `HEAD`, named by ref name only (RUFU-396's precedent). This is
+  the delivery proof; `commitsAhead` is only a distance. `git rev-list --count <base>..HEAD` counts the card's
+  own commits above its recorded creation base, so it is never 0 for a card that did work — even when every
+  one of those commits sits on the integration branch. Measured: RUFU-1336's tip `21a27b099f` is a `main`
+  subject and `git rev-list --count main..fusion/rufu-1336` answers 0, while the gate over its recorded
+  `base_commit_sha` counted commits and refused the operator's order with "has not landed".
+  Absent/null means NOT PROVEN, and the `commits-ahead` refusal stands.
+  */
+  readonly tipOnLocalTrunk?: string | null;
   /** Content classification from `git status --porcelain --untracked-files=all`. */
   readonly content?: WorktreeContentClassification | null;
 }
@@ -94,7 +105,16 @@ export function classifyClosureLeg(leg: ClosureLegObservation): ClosureLegVerdic
   if (leg.ownership === "foreign") return "leg-not-own-repository";
   if (leg.ownership !== "own") return "git-unreadable";
   if (typeof leg.commitsAhead !== "number") return "git-unreadable";
-  if (leg.commitsAhead > 0) return "commits-ahead";
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-07-08:40 (RUFU-1336): distance is not delivery.
+  A tip the deployment's own integration ref already carries cannot be undelivered work, so the distance count
+  stops deciding here and the leg is decided by DIRT instead — uncommitted work still refuses, which is why
+  this arm falls through to the content check rather than returning "empty" itself. Containment is a strictly
+  stronger claim than the count it replaces, so no card that owes work can be admitted by it.
+  */
+  if (leg.commitsAhead > 0 && !(typeof leg.tipOnLocalTrunk === "string" && leg.tipOnLocalTrunk.length > 0)) {
+    return "commits-ahead";
+  }
   if (!leg.content) return "git-unreadable";
   switch (leg.content.state) {
     case "clean":

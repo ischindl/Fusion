@@ -1,5 +1,5 @@
 import { existsSync, realpathSync } from "node:fs";
-import { resolve as resolvePath } from "node:path";
+import { isAbsolute, join, resolve as resolvePath } from "node:path";
 import type { TaskStore } from "../store.js";
 import type { RunMutationContext, Task } from "../types.js";
 import type { WorktreeContentClassification } from "../types/merge/worktree-content.js";
@@ -243,9 +243,46 @@ async function observeLeg(
     directoryPresent: true,
     ownership: "own",
     commitsAhead: Number.parseInt(aheadText, 10),
+    tipOnLocalTrunk: await probeTipOnLocalTrunk(store, leg.path, task),
     content: classifyPorcelainStatus(status),
     basis: integrationBase.basis,
   };
+}
+
+/*
+FNXC:OutsideWorkflowClosure 2026-12-07-08:40 (RUFU-1336, measured refusal, class named in RUFU-413 arm 2):
+Prove that the leg's `HEAD` is already carried by THIS deployment's integration ref, and name only the ref.
+
+The distance count the leg already ran (`rev-list --count <base>..HEAD`) answers "how far above the base the
+card recorded", which for any card that committed is nonzero — including when every one of those commits sits
+on `main`. Containment answers the question the refusal sentence actually asks. Three reads, and only when
+the count is nonzero, so a card with nothing above its base costs no extra subprocess:
+1. the shared git directory, so the trunk is read from the main checkout rather than from this leg's own
+   detached position (`--git-common-dir` may answer relative — resolved against the leg path, never trusted
+   as an address blindly);
+2. that directory's `symbolic-ref HEAD` — the branch the primary checkout actually sits on, which is what the
+   local deploy path lands into (this host does not publish: RUFU-366 removed the `"origin"` push default
+   precisely because a silent origin was a lie, and `origin/main` here is 1621 commits stale);
+3. `merge-base --is-ancestor HEAD <ref>` inside the leg.
+
+Fail-open to `null` everywhere, because `null` keeps the refusal standing: a probe that cannot answer may not
+manufacture a delivery claim. Exit 1 from `--is-ancestor` is a real answer (not contained) and also `null`.
+The trunk ref is refused when it names the card's own branch: containment of a branch inside itself is
+vacuously true, and that is the false green this seam has twice been written against.
+*/
+async function probeTipOnLocalTrunk(store: TaskStore, path: string, task: Task): Promise<string | null> {
+  const ownBranchRef = typeof task.branch === "string" && task.branch.length > 0 ? `refs/heads/${task.branch}` : null;
+  const commonDir = await store.runGitCommand(`git -C ${quoteGitPath(path)} rev-parse --git-common-dir`, 5_000);
+  const rawCommon = commonDir.stdout.trim();
+  if (commonDir.exitCode !== 0 || commonDir.timedOut || commonDir.bufferExceeded || !rawCommon) return null;
+  const common = isAbsolute(rawCommon) ? rawCommon : resolvePath(join(path, rawCommon));
+  const trunk = await store.runGitCommand(`git --git-dir=${quoteGitPath(common)} symbolic-ref HEAD`, 5_000);
+  const trunkRef = trunk.stdout.trim();
+  if (trunk.exitCode !== 0 || trunk.timedOut || trunk.bufferExceeded || !/^refs\/heads\/\S+$/.test(trunkRef)) return null;
+  if (ownBranchRef && trunkRef === ownBranchRef) return null;
+  const contained = await store.runGitCommand(`git -C ${quoteGitPath(path)} merge-base --is-ancestor HEAD ${quoteGitPath(trunkRef)}`, 5_000);
+  if (contained.exitCode !== 0 || contained.timedOut || contained.bufferExceeded) return null;
+  return trunkRef;
 }
 
 /**

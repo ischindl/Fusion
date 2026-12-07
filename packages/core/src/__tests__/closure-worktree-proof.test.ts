@@ -62,6 +62,33 @@ describe("classifyClosureLeg — the measurement ordering", () => {
     expect(classifyClosureLeg(leg({ commitsAhead: 3 }))).toBe("commits-ahead");
   });
 
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-07-08:40 (measured refusal on RUFU-1336):
+  `git rev-list --count <recorded base>..HEAD` counts the card's own commits above the base it recorded, so it
+  is nonzero for every card that committed — including RUFU-1336, whose tip `21a27b099f` is a `main` subject
+  and whose `git rev-list --count main..fusion/rufu-1336` answers 0. Containment in the deployment's own
+  integration ref is the delivery proof; the distance is only a distance. These three cases are the whole
+  difference between the two, and the first one fails against the classifier that counted only distance.
+  */
+  describe("distance versus delivery — a tip the trunk already carries", () => {
+    it("decides a contained tip by dirt, not by its distance from the recorded base", () => {
+      expect(classifyClosureLeg(leg({ commitsAhead: 1, tipOnLocalTrunk: "refs/heads/main" }))).toBe("empty");
+    });
+
+    it("keeps the refusal when nothing proved containment", () => {
+      expect(classifyClosureLeg(leg({ commitsAhead: 1, tipOnLocalTrunk: null }))).toBe("commits-ahead");
+      expect(classifyClosureLeg(leg({ commitsAhead: 1 }))).toBe("commits-ahead");
+    });
+
+    it("never lets containment launder uncommitted work", () => {
+      expect(classifyClosureLeg(leg({
+        commitsAhead: 1,
+        tipOnLocalTrunk: "refs/heads/main",
+        content: { state: "deliverable", modifiedCount: 1, untrackedCount: 0 },
+      }))).toBe("dirty");
+    });
+  });
+
   it("refuses an unprobed HEAD count instead of reading `undefined` as zero", () => {
     expect(classifyClosureLeg(leg({ commitsAhead: null }))).toBe("git-unreadable");
     expect(classifyClosureLeg(leg({ commitsAhead: undefined }))).toBe("git-unreadable");
