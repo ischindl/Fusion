@@ -179,6 +179,26 @@ export const memorySearchEntries: SettingsSearchEntry[] = [
     keywords: ["scope", "workspace", "isolation", "tenancy", "header", "x-stash-scope"],
   },
   /*
+  FNXC:StashLegacyReadLaneRow 2026-12-07-00:49 (RUFU-1352):
+  The discharge row for the temporary dual-read lane shipped in `0d6be7a0e2` with its half of this pairing
+  missing: the row rendered and the drift guard (`settings-search-index.test.ts`) has been RED on `main`
+  ever since, because it refuses a rendered descriptor key with no entry here. Search is also the only
+  discovery path that matters on mobile, where the operator cannot read the section by scrolling, so a
+  lane they want to retire stays unreachable even though the switch is on screen.
+  Copy is byte-identical to what the row renders. Keywords name the words an operator reaches for that
+  appear nowhere in that copy — "dual read", "pre-scope", "old memory" — never a restatement of the label.
+  */
+  {
+    sectionId: "memory",
+    key: "stashLegacyPersonalReadLane",
+    labelKey: "settings.memory.stashLegacyLaneLabel",
+    labelFallback: "Stash legacy personal read lane",
+    helpKey: "settings.memory.stashLegacyLaneHelp",
+    helpFallback:
+      "While a project scope is set, every Stash search asks twice: once with the scope header and once without it, and the two answers are merged and deduplicated, so memory saved before the scope existed keeps appearing. Turn this off to retire the second request; from then on only rows inside the scope are readable. With no scope configured this changes nothing — there is one store and one request. The merged answer falls back to the scoped half alone when the first request took more than half of the 4-second dual-lane budget. Default: enabled.",
+    keywords: ["dual read", "dual lane", "pre-scope", "old memory", "personal domain", "cutover"],
+  },
+  /*
   FNXC:PerTurnMemoryRecall 2026-08-19-15:05:
   (RUFU-120) The per-turn recall rows were rendered with descriptor keys but never
   registered here — the search-index drift guard (settings-search-index.test.ts) fails

@@ -245,6 +245,23 @@ describe("settings search ranking", () => {
     );
   });
 
+  /*
+  FNXC:StashLegacyReadLaneRow 2026-12-07-00:49 (RUFU-1352):
+  Membership in the index is necessary but not the promise — the card promised the operator could REACH the
+  dual-read-lane discharge by typing the words they actually have ("dual read", "retire"), so this queries the
+  real index rather than a synthetic entry. The naive `dual read`/`old memory` pair is the gap keywords exist
+  for: neither string appears in the row's own copy, which only ever says "asks twice".
+  */
+  it("finds the Stash dual-read-lane discharge by the words an operator has for it", () => {
+    for (const query of ["dual read", "retire", "old memory", "stashLegacyPersonalReadLane"]) {
+      const results = rankSettingsSearchResults(SETTINGS_SEARCH_ENTRIES, query, resolveEnglish);
+      expect(
+        results.map((result) => `${result.sectionId}:${result.key}`),
+        `query "${query}" finds no path to the dual-read-lane switch`,
+      ).toContain("memory:stashLegacyPersonalReadLane");
+    }
+  });
+
   it("finds the real 'summarize' miss that motivated the rewrite", () => {
     // FN-7907 / 2026-07-14: operators searched "summarize"; the section's
     // keyword list did not carry it, so Project Models did not surface.
