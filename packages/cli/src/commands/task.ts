@@ -14,7 +14,7 @@ The archive call sites exist again — `runTaskArchive`/`runTaskUnarchive` below
 is an operator-facing surface; archiving without the liveness guard would let the CLI remove a worktree that
 still holds a running session, which is exactly what the trio refuses.
 */
-import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, readTaskPlanningContinuations, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type AgentLogLane, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError} from "@fusion/core";
+import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, readTaskPlanningContinuations, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, resolveColumnFlags, resolveQueuePresence, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type AgentLogLane, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError} from "@fusion/core";
 import { describeBodyRefusalSuffix } from "./task-text-intake.js";
 import {isFailedNoVerdictPreMergeReviewResult, admitTaskToWip, isFirstPlanningToWipAdmission, isInReviewMissingWorktreeSessionStartFailure, planTaskWorktreePath, runAiMerge, landWorkspaceTask, withWorkspaceMergeDispatchLease, clearOwnedMergeStamp, reconcileUnownedStaleMergeStamp, SelfHealingManager, resolveIntegrationBranch, resolveProjectNamespace, readLandedRefVanishedVerdict, type LandedRefVanishedOutcome, type LandedRefVerdictRead, type PreMergeGateApprovalDetail, installBaselineArchiveWorktreeDisposer} from "@fusion/engine";
 /*
@@ -2836,6 +2836,76 @@ export async function runTaskUnpause(id: string, projectName?: string) {
 
     console.log();
     console.log(`  ✓ Unpaused ${task.id}`);
+    console.log();
+  });
+}
+
+/*
+FNXC:TaskQueueOrder 2026-12-07-23:22 (operator directive: the CEO/escalation lane needs the FN-509 Boost lever from the CLI):
+Boost (`POST /tasks/:id/boost`) existed only on the dashboard HTTP surface, so an agent session or a
+shell operator could not move a card to the head of its queue even though the durable rank, the shared
+admission comparator and every refusal were already built. This command is a THIN TRANSPORT over the
+same core seams the dashboard route uses — `resolveWorkflowIrForTask`, `resolveColumnFlags`,
+`resolveQueuePresence` and `store.boostTask` — so a CLI boost and a board click cannot disagree about
+which lanes have a queue. It changes nothing else: no work starts, no column moves, no pause lifts.
+*/
+export async function runTaskBoost(id: string, projectName?: string) {
+  await withBoardWrite(projectName, { id, action: "boost task" }, async (context) => {
+    const store = context.store;
+    const task = await store.getTask?.(id);
+    if (!task) {
+      console.log();
+      console.log(`  ⛔ Task ${id} not found.`);
+      console.log();
+      process.exitCode = 1;
+      return;
+    }
+
+    const selection = await store.getTaskWorkflowSelectionAsync?.(task.id);
+    const workflowId = selection?.workflowId ?? (await store.getDefaultWorkflowId?.()) ?? "builtin:coding";
+
+    /*
+    The lane verdict comes from the SAME core resolver the dashboard route consumes. An unresolved
+    column refuses (`unresolved`): showing a success we cannot prove is worse than a refusal, because
+    the store would answer the same way under its lock.
+    */
+    const ir = await resolveWorkflowIrForTask(store, task.id);
+    const columns = ir.version === "v2" ? ir.columns : undefined;
+    const column = columns?.find((c) => c.id === task.column);
+    let columnFlags: ReturnType<typeof resolveColumnFlags> | undefined;
+    if (column) {
+      const intakeTrait = (column.traits ?? []).find((trait) => trait.trait === "intake");
+      const manualIntake = (intakeTrait?.config as { autoTriage?: boolean } | undefined)?.autoTriage === false;
+      columnFlags = { ...resolveColumnFlags(column), ...(manualIntake ? { manualIntake: true } : {}) };
+    }
+    const lanePresence = resolveQueuePresence({
+      column: task.column,
+      ...(columnFlags ? { columnFlags } : {}),
+      isActive: false,
+      isDeleted: Boolean(task.deletedAt),
+    });
+    if (!lanePresence.hasQueue) {
+      console.log();
+      console.log(`  ⛔ ${id} cannot be boosted: ${lanePresence.reason ?? "no-queue"}.`);
+      console.log();
+      process.exitCode = 1;
+      return;
+    }
+
+    // One-shot CLI invocations mint a fresh idempotency key; a retried HTTP call reuses its own.
+    const requestId = `cli-${id}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    const outcome = await store.boostTask(id, { requestId, workflowId });
+    if (!outcome.ok) {
+      console.log();
+      console.log(`  ⛔ ${id} was not boosted: ${outcome.reason}.`);
+      console.log();
+      process.exitCode = 1;
+      return;
+    }
+
+    console.log();
+    console.log(`  ✓ Boosted ${id} to the head of its queue.`);
+    console.log(`    The lane admits it first when a slot frees. Boost starts no work, moves no column, and lifts no pause.`);
     console.log();
   });
 }

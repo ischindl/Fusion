@@ -154,7 +154,7 @@ async function loadCommandHandlers() {
   so the two names are live here. The original objection — destructuring `undefined` into a dead dispatch — is the
   exact failure mode to avoid: a table entry that resolves to undefined fails only when an operator types the command.
   */
-  const {runTaskCreate, runTaskList, runTaskLockCensus, runTaskUntitled, runTaskStaleVerdictCensus, runTaskMove, runTaskCloseOutside, runTaskRename, runTaskMerge, runTaskReconcile, parseTaskReconcileArgs, runTaskUpdate, runTaskDeps, runTaskLog, runTaskLogs, runTaskShow, runTaskAttach, runTaskPause, runTaskUnpause, runTaskImportFromGitHub, runTaskImportFromGitLab, runTaskDuplicate, runTaskArchive, runTaskUnarchive, runTaskRefine, runTaskPlan, runTaskDelete, runTaskRetry, runTaskComment, runTaskComments, runTaskSteer, runTaskSetNode, runTaskClearNode} = await import("./commands/task.js");
+  const {runTaskCreate, runTaskList, runTaskLockCensus, runTaskUntitled, runTaskStaleVerdictCensus, runTaskMove, runTaskCloseOutside, runTaskRename, runTaskMerge, runTaskReconcile, parseTaskReconcileArgs, runTaskUpdate, runTaskDeps, runTaskLog, runTaskLogs, runTaskShow, runTaskAttach, runTaskPause, runTaskUnpause, runTaskBoost, runTaskImportFromGitHub, runTaskImportFromGitLab, runTaskDuplicate, runTaskArchive, runTaskUnarchive, runTaskRefine, runTaskPlan, runTaskDelete, runTaskRetry, runTaskComment, runTaskComments, runTaskSteer, runTaskSetNode, runTaskClearNode} = await import("./commands/task.js");
   const { runPrCreate, runPrShow, runPrList, runPrRespond, runPrApprove, runPrRetry, runPrMerge, runPrClose, runPrAutomerge, runPrAutomergeCleanup, runPrMergeability } = await import("./commands/pr.js");
   const { runSettingsShow, runSettingsSet } = await import("./commands/settings.js");
   const { runSettingsExport } = await import("./commands/settings-export.js");
@@ -221,6 +221,7 @@ async function loadCommandHandlers() {
     runTaskAttach,
     runTaskPause,
     runTaskUnpause,
+    runTaskBoost,
     runTaskImportFromGitHub,
     runTaskImportFromGitLab,
     runTaskDuplicate,
@@ -406,6 +407,7 @@ Usage:
   fn task attach <id> <file>          Attach a file to a task
   fn task pause <id>                  Pause a task (stops all automation)
   fn task unpause <id>                Unpause a task (resumes automation)
+  fn task boost <id>                  Move a waiting task to the head of its queue (FN-509 Boost)
   fn task comment <id> [message]      Add task comment (prompts if message omitted)
   fn task comments <id>               List task comments
   fn task steer <id> [message]        Add steering comment (prompts if message omitted)
@@ -1205,6 +1207,7 @@ export async function main() {
     runTaskAttach,
     runTaskPause,
     runTaskUnpause,
+    runTaskBoost,
     runTaskImportFromGitHub,
     runTaskImportFromGitLab,
     runTaskDuplicate,
@@ -2110,6 +2113,17 @@ export async function main() {
             const id = args[2];
             if (!id) { console.error("Usage: fn task unpause <id>"); process.exit(1); }
             await runTaskUnpause(id, projectName);
+            break;
+          }
+          /*
+          FNXC:TaskQueueOrder 2026-12-07-23:22:
+          The CLI transport for the FN-509 Boost lever. The rank, the ordering comparator and every
+          refusal live in core (`store.boostTask`); this dispatch only carries the id through.
+          */
+          case "boost": {
+            const id = args[2];
+            if (!id) { console.error("Usage: fn task boost <id>"); process.exit(1); }
+            await runTaskBoost(id, projectName);
             break;
           }
           case "comment": {

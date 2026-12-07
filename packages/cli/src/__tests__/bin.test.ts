@@ -48,6 +48,7 @@ const commandMocks = vi.hoisted(() => ({
   runTaskAttach: vi.fn(),
   runTaskPause: vi.fn(),
   runTaskUnpause: vi.fn(),
+  runTaskBoost: vi.fn(),
   runTaskImportFromGitHub: vi.fn(),
   runTaskImportGitHubInteractive: vi.fn(),
   runTaskImportFromGitLab: vi.fn(),
@@ -282,6 +283,7 @@ vi.mock("../commands/task.js", () => ({
   runTaskAttach: commandMocks.runTaskAttach,
   runTaskPause: commandMocks.runTaskPause,
   runTaskUnpause: commandMocks.runTaskUnpause,
+  runTaskBoost: commandMocks.runTaskBoost,
   runTaskImportFromGitHub: commandMocks.runTaskImportFromGitHub,
   runTaskImportGitHubInteractive: commandMocks.runTaskImportGitHubInteractive,
   runTaskImportFromGitLab: commandMocks.runTaskImportFromGitLab,
@@ -845,6 +847,21 @@ describe("bin command routing and fallbacks", () => {
   it("errors for task show missing id", async () => {
     await expect(runBin(["task", "show"])).rejects.toThrow("process.exit:1");
     expect(errorSpy).toHaveBeenCalledWith("Usage: fn task show <id>");
+  });
+
+  /*
+  FNXC:TaskQueueOrder 2026-12-07-23:22:
+  The CLI transport for the FN-509 Boost lever dispatches `fn task boost <id>` and refuses a missing id
+  the same way every other task subcommand does.
+  */
+  it("errors for task boost missing id", async () => {
+    await expect(runBin(["task", "boost"])).rejects.toThrow("process.exit:1");
+    expect(errorSpy).toHaveBeenCalledWith("Usage: fn task boost <id>");
+  });
+
+  it("dispatches task boost with the card id", async () => {
+    await runBin(["task", "boost", "RUFU-1", "--project", "atlas-notes"]);
+    expect(commandMocks.runTaskBoost).toHaveBeenCalledWith("RUFU-1", "atlas-notes");
   });
 
 
