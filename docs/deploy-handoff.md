@@ -34,6 +34,7 @@ run the deploy, so the loop only closes when the writer is a separate process.
 | Zamykací súbor pre zápis | `/home/schindler/git/Fusion/.fusion/deploy-handoff/.lock` |
 | Detektor dlhu (píše REQUEST, nikdy nenasadzuje) | `/home/schindler/bin/fusion-deploy-debt-tick.sh` + timer `fusion-deploy-debt.timer` (15 min) |
 | Stav watchdogu (číta sa, nezapísa sa z tohto kanála) | `/home/schindler/fusion-watchdogs/<karta>-prod-redeploy/state` |
+| Aktivacný požiadavok stráže (`ACTIVATE`) | cestu pomenie `node scripts/prod-redeploy-marker.mjs --resolve`; nikdy nie cesta, ktorú si writer odvodí zo svojho `TASK_ID` (sekcia „Aktivačný požiadavok: kam sa píše“) |
 | Stav detektora (dedup poznámky, log) | `/home/schindler/fusion-watchdogs/deploy-debt/` |
 
 Log je zámerne mimo gitu (`.fusion/` je gitignored). Sledovaný log by (a) spôsobil konflikt dvoch
@@ -181,6 +182,90 @@ vyzerajúci štart, ktorý ticho obráti verdikt o čerstvosti na akomkoľvek ho
 o polnoci. Nemenovaný scope je odmietnutie `ABSENT:scope-unknown:<hodnota>` a bez dotazu, nie default. Tieto
 tyri pravidlá drží `docs/deploy/tests/run-reply-fields-tests.sh` (shimovaný `systemctl`, žiadna sieť, žiadny
 `:4040`), ktorý púšťa aj `bash docs/deploy/tests/run-tests.sh`.
+
+## Aktivačný požiadavok: kam sa píše (RUFU-1380)
+
+<!--
+FNXC:DeployActivationPath 2026-12-06-19:07:
+Záznam D-0162a napísal ACTIVATE marker pre main@2dce62c5f9 do
+`/home/schindler/fusion-watchdogs/rufu-1008-prod-redeploy/ACTIVATE` a súbor sedel na tip presne - a
+napriek tomu sa nikam nedostal, lebo jediná nainštalovaná stráž beží s
+`Environment=TASK_ID=RUFU-684 TARGET=main` a číta `rufu-684-prod-redeploy/ACTIVATE` (merané
+2026-12-06T10:2xZ a overené 2026-12-06T19:0xZ: živý adresár ACTIVATE vôbec neobsahoval, mŕtvy áno,
+41 bajtov). Writer si cestu vypočítal zo svojho `TASK_ID`, stráž ju počíta z `TASK_ID` vo vlastnej
+unitke a tieto dve čísla sa zhodnú náhodou. Z kanála sú pritom oba stavy nerozlíšiteľné: request
+existuje, súbor existuje, tip sedí. Toto je tá istá porucha ako RUFU-425 (meranie na zlom mieste) a
+RUFU-1300 (prázdna odpoveď zo zlého manažéra), len o úroveň vyššie - adresár je súrodenec z tej istej
+rodiny unitiek, takže aj `ls` klame. Pravidlo: cestu k ACTIVATE nikto neuhádne, povie ju nástroj,
+ktorý sa opýtal manažéra.
+-->
+
+Jediný povolený writer markera je `scripts/prod-redeploy-marker.mjs`. Adresár neurčuje odhadom -
+pýta sa ho unitky, ktorú init systém naozaj spustí:
+
+```bash
+node scripts/prod-redeploy-marker.mjs --resolve                 # len ukáže, kde stráž číta (nič nepíše)
+node scripts/prod-redeploy-marker.mjs --write --tip <40-hex>    # zapiše požiadavok, ale len tam, kde --resolve ukázalo
+```
+
+Rozhodnutie padá v tomto poradí a výstup vždy povie, ktorý zdroj odpovedal
+(`resolved_from=environment|unit-file`):
+
+1. **Manager sa menuje, nikdy sa nehadá.** Scope vezme z `--scope`, potom z `DHT_SYSTEMCTL_SCOPE` a
+   nakoniec z predvoleného `user`. Hodnota mimo `user|system` je odmietnutie `scope-unknown` **bez
+   jediného** dotazu - systémový manažér odpovie na cudziu user unitku prázdnym `Environment=` a
+   návratovou kodou 0, čo je presne tá prázdna-odpoveď-ako-pravda, čo už chytila RUFU-1300.
+2. **Jeden dotaz, vlastnosti čítané podľa mena.** `systemctl <scope> show <unit> -p LoadState
+   -p UnitFileState -p ActiveState -p FragmentPath -p Environment`, parsované z `Key=Value` podľa kľúča.
+   Podladiť sa na pozíciu riadku by bol ten istý omyl, čo obráti `engine:` číslo v odpovedi.
+3. **Prázdne `Environment=` nie je absencia požiadavku, je to signál, že sme sa opýtali zle.** Vtedy
+   nástroj číta nainštalovaný fragment (`FragmentPath`) a jeho `Environment=` / `EnvironmentFile=`.
+   Ani jeden zdroj neodpovedal: `env-unresolvable`. Default sa nedosadí nikdy.
+4. **Poradie vnútri prostredia kopíruje wrapper:** `ACTIVATE_MARKER`, potom `STATE_DIR` +
+   `/ACTIVATE`, potom `TASK_ID` cez dolné písmená do `<state-root>/<task-id>-prod-redeploy/ACTIVATE`.
+   `TASK_ID=RUFU-684` teda vedie k `rufu-684-prod-redeploy` - veľkosť písmen v unitke nie je časťou cesty.
+
+**Pravidlo zápisu.** Najprv je REQUEST v kanáli (záznam, nie rozhovor), až potom zápis markera; ak
+nástroj odmietne, REQUEST zostáva a odpoveď nesie odmietnutie menom. Nástroj **nikdy nevytvára
+adresár** - adresár, ktorý neexistuje, je `state-dir-missing`, nie nedostatok, ktorý sa doplní. A
+nástroj **nikdy netlačí do adresára, ktorý nijaká nainštalovaná unitka nečíta**: obe cesty menuje
+odmietnutie a výstup ich vypíše obe.
+
+**Záznam o požiadavku.** Prijatý zápis vypíše jeden riadok, pripravený na vloženie do odpovede
+`D-…R`. Odmietnutie ho nevypíše nikdy, takže riadok v kanáli sám o sebe dokazuje, že zápis prebehol:
+
+```text
+- activation-request: path=<absolutna cesta> tip=<40-hex> unit=<unit.scope> resolved-from=<environment|unit-file> at=<ISO>
+```
+
+Cesta v ňom je tá, ktorú nástroj po zápise **znova prečítal** a porovnal s požadovaným tipom - rovnaké
+pravidlo ako pre záznam kanála („záznam, ktorý nebol po zápise prečítaný, nebol napísaný“). Bez tohto
+riadku sa záznam nedá čítať po týždňoch: „požiadali sme o aktiváciu“ a „požiadali sme o aktiváciu do
+mŕtveho adresára“ vyzerajú v kanáli rovnako.
+
+**Odmietnutia, ktoré nástroj vie vypísať.** Uzavretá množina; `rc=2` je „opýtal si sa zle“ (nedá sa
+rozhodnúť), `rc=1` je rozhodnutie odmietnuť, `rc=0` je prijatý zápis:
+
+| Kód | Čo menuje |
+| --- | --- |
+| `scope-unknown` | scope mimo `user|system`; odmietne sa pred dotazom |
+| `systemctl-unavailable` | manažér neodpovedal vôbec (alebo odpovedal bez `LoadState`) |
+| `unit-not-found` | unitka tohto mena v tomto manažérovi neexistuje |
+| `unit-masked` | unitka je maskovaná; cestu nevlastní a nemazeme ju, len ju nepoužijeme |
+| `env-unresolvable` | ani property, ani fragment nedali nijaké priradenie |
+| `unit-file-unreadable` | fragment je nepočitateľný alebo chýba, a property bola prázdna |
+| `task-id-missing` | prostredie existuje, ale neobsahuje ani `TASK_ID`, ani `STATE_DIR`, ani `ACTIVATE_MARKER` |
+| `task-id-unsafe` | `TASK_ID` nie je jedna bezpečná zložka cesty (oddelovač, `..`, absolútna cesta) |
+| `state-dir-missing` | živý adresár na disku nie je; nástroj ho nevytvorí |
+| `state-root-relative` | `--state-root` je relatívna cesta; adresu stráže nemožno dokoncit z práveho adresára, takže nástroj radšej neodpovie nič |
+| `dead-directory` | unitka si cestu určuje sama (`STATE_DIR`/`ACTIVATE_MARKER`) a volajúci chcel inú |
+| `override-not-in-unit` | volajúci tvrdí `ACTIVATE_MARKER`, ktorý unitka vo svojom prostredí nemá |
+| `bad-tip` | tip nie je hex identifikátor; to je chyba zadania, nie stav produkcie |
+| `write-unproven` | zápis sa urobil, ale prečítané bajty nie sú požadovaný tip |
+
+Opatrnosť platí aj pre ruku operátora: `echo <tip> > .../ACTIVATE` nie je chránené žiadnym guardom,
+tak aj táto cesta ide najprv cez `--resolve`. Rukou písaný marker do adresára, ktorý `--resolve`
+nepomenul, je tá istá porucha, len bez nástroja, ktorý by ju priznal.
 
 ## Pravidlá zápisu (záväzné pre obe strany)
 
@@ -527,11 +612,21 @@ Postup pri kazdom kole:
    novy, preto drain musi byt monoticky. Zmrazenie VYMAZ (enginePaused false) na kazdej vystupnej ceste,
    teda aj pri REFUSED, neuspesnom buildi a zlyhanej health smycke. Nikdy nepouzivaj
    POST /api/projects/:id/pause (to je stop, nie freeze) a nikdy nepouzivaj globalPause.
-4. Pre DEPLOY je schvalena cesta:
+4. Pre DEPLOY je schvalena cesta (resolve beh z primary checkoutu /home/schindler/git/Fusion, nie z prod
+   worktree — alat je sledovany subor repozitora):
+     node scripts/prod-redeploy-marker.mjs --resolve
      TASK_ID=<karta> bash -c '/home/schindler/bin/fusion-prod-redeploy-on-landing.sh'
-   (meria guardy, robi ff-only, build, restart enginu, restart dashboardu, health smycku a sam si pise
-   log do /home/schindler/fusion-watchdogs/<karta>-prod-redeploy/). Beh trva 10+ minut, daj prikazu
-   strop 2400 s. Ak karta nema merge_details.commitSha, NIE je to tvoja cesta: REFUSED s dovodom
+   Prvy riadok NIE je formalita: povie, ktoru ACTIVATE cestu ta straz SKUTOCNE cita - vycitanu z
+   vlastneho prostredia unitky, nie z Tvojho TASK_ID. Ak odmietne (rc 1 alebo 2), tak sa to neriesi:
+   REFUSED s oboma cestami, ktore vypisal, a ziadny mkdir, ziadna naprava. Ak potrebujes poziadavok
+   zapisat sam, pouzij `--write --tip <40-hex>` prave na cestu z prveho riadku; nastroj ti to sam
+   nespravi (nedokaze ani vytvorit chybajuci adresar) a riadok `activation-request:` vypise len pri
+   prijatom zapise - ten riadok potom patri do Tvojej odpovede D-...R. Zaznam REQUEST musi v kanali
+   existovat SKOR, ako sa zacne pisat marker: poradie sa neda otocit, lebo marker bez rozhodnutia je
+   aktivacia bez vlastnika.
+   (druhy riadok meria guardy, robi ff-only, build, restart enginu, restart dashboardu, health smycku a
+   sam si pise log do /home/schindler/fusion-watchdogs/<karta>-prod-redeploy/). Beh trva 10+ minut, daj
+   prikazu strop 2400 s. Ak karta nema merge_details.commitSha, NIE je to tvoja cesta: REFUSED s dovodom
    landing-proof-absent.
 5. Pre MEASURE-ONLY: nespustaj build, restart, systemctl, kill, git merge. Iba meraj.
 6. Odpoved napis na KONIEC suboru pod flock

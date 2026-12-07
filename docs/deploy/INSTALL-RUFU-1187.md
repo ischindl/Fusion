@@ -125,10 +125,21 @@ Kompletný testovací komplet proti stubu (125 tvrdení, viaže na 127.0.0.1 s p
 ## 4. Dôkaz prvého reálneho kôla a zatvorenie karty
 
 ```bash
-grep -h "freeze:" ~/fusion-watchdogs/rufu-1008-prod-redeploy/watchdog-log.txt | tail -5
+marker=$(node scripts/prod-redeploy-marker.mjs --resolve | sed -n 's/^resolved_marker=//p')
+grep -h "freeze:" "$(dirname "$marker")/watchdog-log.txt" | tail -5
 ls -l ~/fusion-watchdogs/deploy-freeze/    # marker musí byť preč
 journalctl --user -u fusion-prod-redeploy-watchdog.service --since "-2h" | grep freeze:
 ```
+
+<!--
+FNXC:DeployActivationPath 2026-12-06-19:12:
+Prvy riadok tohto bloku kedy cital watchdog-log v surodeneckom adresari karty, ktora sa nespustala -
+`rufu-1008-prod-redeploy`. Adresar existoval, vyzeral ako adresar straze a nebol prazdny, lenze jedina
+nainstalovana unitka bezi s `Environment=TASK_ID=RUFU-684` a cita ten druhy. Prave touto zamennou cestou
+sa 2026-12-06 overoval aktivacny poziadavok, ktory nikto necital (RUFU-1380), preto si teraz adresar
+pyta od nastroja, ktory sa opytal manaazera, a nie od ruky, ktora si ho zapamatala. Mrtvy adresar sa
+tymto krokom nemaze - zostava na disku ako dokaz, ze trieda existuje.
+-->
 
 Riadok musí mať obidve hranice (`written … cleared … trvanie …`). `cleared NONE - poistka ticku` nie je
 zlyhanie stráže, ale znamena, ze marker drží poistku a uvolní ho najbližšie kôlo ticku.
