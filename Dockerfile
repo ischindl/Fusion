@@ -186,6 +186,14 @@ COPY --from=builder /app/packages/cli/dist ./packages/cli/dist
 # @runfusion/fusion references typebox at runtime via the bundled CLI.
 COPY --from=builder /app/node_modules/.pnpm/typebox@*/node_modules/typebox /app/node_modules/typebox
 
+# FNXC:DockerStack 2026-12-07-16:10:
+# The historical `chown node:node /app` ran BEFORE these COPY --from=builder lines, so every copied
+# tree landed root-owned and the runtime `node` user could not write beside the app: measured in a
+# smoke run as 32 `EACCES: permission denied, copyfile .../.bundled.reload-*.js` errors from the
+# plugin loader and "Loaded 0 plugins (4 errors)" on the dashboard. Re-assert ownership after the
+# copies so plugin reload/probe writes work under the node user in every build of this Dockerfile.
+RUN chown -R node:node /app
+
 # FNXC:DockerRun 2026-07-23-00:00: /workspace is the documented bind-mount point for
 # the user's project and the container working directory, so `fn dashboard` operates
 # on the mounted project. It must stay empty in the image so a bind mount never
@@ -215,7 +223,17 @@ RUN mkdir -p /var/run/tailscale /home/node/.tailscale \
   && touch /var/log/tailscaled.log \
   && chown node:node /var/run/tailscale /home/node/.tailscale /var/log/tailscaled.log
 
-COPY --chmod=0755 scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+# FNXC:DockerStack 2026-12-07-16:10:
+# The runner stage bakes ONE entrypoint, selectable at build time so the split-stack deployment
+# (one `fn serve` engine + one `fn dashboard --no-engine`, internal embedded PostgreSQL, mirroring the
+# operator host's separate engine/UI processes) reuses every layer of this file instead of forking a
+# parallel Dockerfile whose 40+ manifest COPY lines would drift out of sync with pnpm-workspace.yaml
+# — the exact failure class RUFU-763/RUFU-782 record. The default keeps every existing build
+# byte-identical; the stack build is:
+#   docker build --build-arg ENTRYPOINT_SCRIPT=docker-entrypoint-stack.sh -t <tag> .
+# The stack entrypoint ignores CLI arguments (ports are FUSION_ENGINE_PORT / FUSION_DASHBOARD_PORT).
+ARG ENTRYPOINT_SCRIPT=docker-entrypoint.sh
+COPY --chmod=0755 scripts/${ENTRYPOINT_SCRIPT} /usr/local/bin/docker-entrypoint.sh
 # FNXC:DockerCli 2026-10-26-02:09: `fn` on PATH, so `docker exec -it <container> fn task list` works
 # against the running deployment instead of only the dashboard. It resolves the same roots as the
 # entrypoint above (FUSION_APP_ROOT / FUSION_FROM_SOURCE + FUSION_SOURCE_ROOT) rather than pinning
@@ -243,6 +261,9 @@ RUN git config --global user.name "Fusion" \
 WORKDIR /workspace
 
 EXPOSE 4040
+# FNXC:DockerStack 2026-12-07-16:10: the engine's HTTP port in stack builds (EXPOSE is documentation;
+# publishing stays a `docker run -p` decision). Harmless for stock builds.
+EXPOSE 4041
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD node -e "fetch('http://localhost:4040/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
