@@ -3999,6 +3999,26 @@ against measured wedges, and neither weakens the fabrication door:
   2026-12-06 on RUFU-528, six of ten refused citations. The match is bound to the
   landing's proof and never to the repository at large — a free-path match would let a citation name another
   card's file, the RUFU-484 misattribution class in a new costume.
+- **A citation no proof list of THIS landing can name, on a card whose landing IS proven** (RUFU-1345, measured
+  on RUFU-707 and RUFU-625): `landedFiles` is the squash's net delta against an integration ref that may already
+  carry this card's earlier work — RUFU-707 landed three files on 2026-12-07 while its own `e80a71c3d4`
+  (2026-10-22) had already put the six production sites and both guard tests on `main` — so a summary that
+  truthfully describes the whole delivery cites files that are delivered yet appear in NO proof list of the
+  landing being finalized. When rung 4 finds nothing, the door asks the integration ref's own tracked tree:
+  exactly one tracked file ending with the cited segments corroborates as
+  `path-corroborated-on-integration-ref`, and one doing so after the language's own import-extension resolution
+  (a `.js`/`.jsx`/`.mjs`/`.cjs` specifier naming a tracked `.ts`/`.tsx`/`.mts`/`.cts` source — the shape
+  `execution/step-session-executor.js` is written in) corroborates as
+  `path-extension-variant-on-integration-ref`. Both are non-blocking and counted. The bound that keeps this out
+  of the misattribution class is NOT the wording of the claim but rung C: the arm is reachable only when
+  `findProvenLandedCommit` has already proven THIS card's landing on this ref, so the ref is never somebody
+  else's delivery; a card whose landing is not proven keeps the full refusal. Two distinct tracked matches stay
+  blocking as `path-suffix-ambiguous`, with a refusal sentence that names the ref as the ambiguous set, and a
+  path the ref cannot name at all stays blocking. Every arm has its own count on the row
+  (`pathLandedViaSuffixCount`, `pathSuffixAmbiguousCount`, `pathLandedViaRefSuffixCount`,
+  `pathUnmatchedOnNoOpLandingCount`, `pathCorroboratedOnIntegrationRefCount`,
+  `pathExtensionVariantOnIntegrationRefCount`), because the honest success metric for a widened rung is the
+  blocking count FALLING while the arms stay countable — never the rung going silent.
 - **A landing git proved to be a no-op** (RUFU-780, measured at `merge_retries` 3, re-refused twice after the
   rung above was already deployed): `mergeDetails.noOpMerge` with `mergeConfirmed` is git's own statement that
   the branch added nothing to the integration ref, and such a landing records NEITHER `commitSha` NOR

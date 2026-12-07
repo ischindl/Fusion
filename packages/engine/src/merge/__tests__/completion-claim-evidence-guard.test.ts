@@ -595,6 +595,135 @@ describeIfGit("completion claim evidence resolver (real git)", () => {
     expect(buildCompletionClaimRefusalSentence(ambiguous.findings)).toContain("several files this card landed");
   });
 
+  /*
+  FNXC:CompletionClaimEvidence 2026-12-07-14:05 (RUFU-1345, measured on RUFU-707 and RUFU-625):
+  Rung 6 — a citation for which THIS landing recorded no proof at all, on a card whose own landing IS proven on
+  the ref (rung C's `findProvenLandedCommit`, reused rather than re-derived). Two measured citation shapes, both
+  delivered cards refused at their own finalize door:
+    • package-relative (`types/task/task-log.ts`, `__tests__/executor-test-helpers.ts`) — no root-relative
+      literal check and no recorded list can name it;
+    • a DELTA landing, where `landedFiles` is the squash's net delta against a ref that already carries this
+      card's earlier work, so a truthful summary cites files that are delivered yet absent from this list.
+  Rung 6 answers both from the ref's OWN tracked tree and stays NON-BLOCKING and countable. Three refusals must
+  survive it, and each is pinned: a path the ref cannot name, a suffix the ref names several times, and a card
+  whose landing is NOT proven (rung 6 inert — otherwise the ref would corroborate work the card never did).
+  */
+  it("replays RUFU-707: a delta landing whose summary cites files an EARLIER landing of the same card put on main", async () => {
+    const repo = newRepo("rufu707-delta-landing");
+    // The card's first landing (2026-10-22, `e80a71c3d4`): the production sites and the harness it described.
+    commitFile(repo, "packages/engine/src/__tests__/executor-test-helpers.ts", "fix(RUFU-707): step 1 harness");
+    commitFile(repo, "packages/engine/src/execution/step-session-executor.ts", "fix(RUFU-707): step 1 identity line");
+    // The card's second landing (2026-12-07, `6526c52a56`): a DELTA whose recorded file list is ONLY the doc.
+    const squash = commitFile(repo, "docs/solutions/x.md", "feat(T-1): witness drift");
+    expect(git(repo.dir, "git show --name-only --format= " + squash).trim())
+      .toBe("docs/solutions/x.md");
+
+    const result = await baseResolve(repo, {
+      paths: ["__tests__/executor-test-helpers.ts", "execution/step-session-executor.js"],
+      landedFiles: ["docs/solutions/x.md"],
+      landedSha: squash,
+    });
+
+    expect(result.findings.filter((finding) => finding.blocking)).toEqual([]);
+    expect(result.findings.map((finding) => `${finding.code}:${finding.path}`).sort()).toEqual([
+      "path-corroborated-on-integration-ref:__tests__/executor-test-helpers.ts",
+      "path-extension-variant-on-integration-ref:execution/step-session-executor.js",
+    ]);
+  });
+
+  it("replays RUFU-625: a package-relative citation the ref tracks uniquely, on a card whose land is proven", async () => {
+    const repo = newRepo("rufu625-package-relative");
+    commitFile(repo, "README.md", "chore: baseline");
+    commitFile(repo, "packages/core/src/types/task/task-log.ts", "feat(T-1): derived log rows");
+    // A later delta is the landing the finalize door holds: its own file list names the cited file nothing.
+    const squash = commitFile(repo, "docs/note.md", "feat(T-1): note");
+
+    const proven = await baseResolve(repo, { paths: ["types/task/task-log.ts"], landedFiles: [], landedSha: squash });
+    expect(proven.findings.filter((finding) => finding.blocking)).toEqual([]);
+    expect(proven.findings.map((finding) => finding.code)).toEqual(["path-corroborated-on-integration-ref"]);
+
+    // Gate 2 with no landed commit: rung 6 is INERT, and the same citation keeps its refusal.
+    const unproven = await baseResolve(repo, { paths: ["types/task/task-log.ts"], landedFiles: [] });
+    expect(unproven.findings.filter((finding) => finding.blocking).map((finding) => finding.code)).toEqual([
+      "path-not-on-integration-ref",
+    ]);
+  });
+
+  it("keeps refusing a path the ref cannot name, a segment-crossing sibling, and an import extension with no source", async () => {
+    const repo = newRepo("rufu1345-rung6-controls");
+    commitFile(repo, "README.md", "chore: baseline");
+    commitFile(repo, "packages/engine/src/execution/step-session-executor.ts", "feat(T-1): the real module");
+    const landedSha = git(repo.dir, "git rev-parse HEAD");
+
+    // Anti-evasion, RUFU-1345's own negative control: a fabricated path is still refused.
+    const fabricated = await baseResolve(repo, { paths: ["packages/core/src/definitely/not/real.ts"], landedFiles: [], landedSha });
+    expect(fabricated.findings.filter((finding) => finding.blocking).map((finding) => finding.code)).toEqual([
+      "path-not-on-integration-ref",
+    ]);
+
+    // A segment-boundary sibling is not a delivery: `notexecutor/x.ts` is not `executor/x.ts`.
+    const sibling = await baseResolve(repo, { paths: ["notexecutor/step-session-executor.ts"], landedFiles: [], landedSha });
+    expect(sibling.findings.filter((finding) => finding.blocking).map((finding) => finding.code)).toEqual([
+      "path-not-on-integration-ref",
+    ]);
+
+    // The alias resolves ONLY to a source that exists: a `.js` citation with none keeps its refusal.
+    const noSource = await baseResolve(repo, { paths: ["execution/never-wrote-this.js"], landedFiles: [], landedSha });
+    expect(noSource.findings.filter((finding) => finding.blocking).map((finding) => finding.code)).toEqual([
+      "path-not-on-integration-ref",
+    ]);
+  });
+
+  it("refuses a citation whose trailing segments name several tracked files, naming the ref as the ambiguous set", async () => {
+    const repo = newRepo("rufu1345-rung6-ambiguous");
+    commitFile(repo, "README.md", "chore: baseline");
+    commitFile(repo, "packages/core/src/lib/util.ts", "feat(T-1): core copy");
+    commitFile(repo, "packages/dashboard/src/lib/util.ts", "feat(T-1): dashboard copy");
+    const landedSha = commitFile(repo, "docs/note.md", "feat(T-1): note");
+
+    const result = await baseResolve(repo, { paths: ["src/lib/util.ts"], landedFiles: [], landedSha });
+    expect(result.findings.filter((finding) => finding.blocking).map((finding) => finding.code)).toEqual([
+      "path-suffix-ambiguous",
+    ]);
+    // Nothing was recorded as landed, so the sentence must say the REF is what holds several files.
+    expect(buildCompletionClaimRefusalSentence(result.findings)).toContain("that the integration ref tracks");
+  });
+
+  it("counts every corroboration arm so a loosened rung is measurable rather than silence", async () => {
+    const repo = newRepo("rufu1345-rung6-audit");
+    commitFile(repo, "README.md", "chore: baseline");
+    commitFile(repo, "packages/engine/src/__tests__/executor-test-helpers.ts", "feat(T-1): harness");
+    const landedSha = commitFile(repo, "docs/note.md", "feat(T-1): note");
+    const audit: unknown[] = [];
+    const store = {
+      recordRunAuditEvent: vi.fn(async (event: unknown) => { audit.push(event); }),
+      logEntry: vi.fn(async () => undefined),
+    } as unknown as TaskStore;
+
+    const held = await enforceCompletionClaimEvidence({
+      store,
+      task: { id: "T-1", column: "in-review", createdAt: CARD_BIRTH } as Task,
+      // One PACKAGE-RELATIVE citation the ref corroborates through rung 6, one the ref cannot name at all:
+      // the row must show both arms and block on one only.
+      claimText: "Landed `__tests__/executor-test-helpers.ts` and `packages/engine/src/prompts/heartbeat.ts`.",
+      repoDir: repo.dir,
+      integrationRef: "main",
+      landedFiles: [],
+      landedSha,
+      source: "delivery-finalize",
+    });
+    expect(held.disposition).toBe("held");
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const row = audit[0] as { metadata: Record<string, unknown> };
+    expect(row.metadata.pathCorroboratedOnIntegrationRefCount).toBe(1);
+    expect(row.metadata.pathNotOnIntegrationRefCount).toBe(1);
+    expect(row.metadata.blockingFindingCount).toBe(1);
+    // Only the blocking citation is refused on the row: a corroborated one is never listed as unproven.
+    expect(row.metadata.refusedPaths).toEqual(["packages/engine/src/prompts/heartbeat.ts"]);
+  });
+
+
   it("reports retry, never a finding, when the repository or the ref cannot be measured", async () => {
     const missing = await resolveCompletionClaimEvidence({
       repoDir: join(tmpdir(), "rufu484-directory-that-does-not-exist"),

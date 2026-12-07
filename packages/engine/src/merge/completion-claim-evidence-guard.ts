@@ -109,13 +109,32 @@ export type CompletionClaimFindingCode =
   Both stay countable so a wording defect in claims stays visible without parking a delivered card.
   */
   | "path-landed-via-ref-suffix"
-  | "path-unmatched-on-noop-landing";
+  | "path-unmatched-on-noop-landing"
+  /*
+  FNXC:CompletionClaimEvidence 2026-12-07-14:05 (RUFU-1345, measured on RUFU-707):
+  Rung 6's two non-blocking codes, reachable ONLY after every proof source a real landing records has already
+  refused the citation, and gated by that same absence (`proofEntries.length === 0`).
+  `path-corroborated-on-integration-ref` = the integration ref's tracked tree names EXACTLY one file at the
+  cited trailing segments, so the cited deliverable IS in the delivered tree even though no proof list of THIS
+  landing names it. `path-extension-variant-on-integration-ref` = the same, once, for an import-style extension
+  (`foo.js` naming a tracked `foo.ts`), which is how TypeScript ESM specifiers are written and how a summary
+  names the file it changed.
+  */
+  | "path-corroborated-on-integration-ref"
+  | "path-extension-variant-on-integration-ref";
 
 export interface CompletionClaimFinding {
   code: CompletionClaimFindingCode;
   blocking: boolean;
   sha?: string;
   path?: string;
+  /**
+   * FNXC:CompletionClaimEvidence 2026-12-07-14:05 (RUFU-1345): set on a `path-suffix-ambiguous` produced by
+   * the INTEGRATION REF's tracked tree, not by the landing's own proof lists. It exists only so the refusal
+   * sentence can name which set is ambiguous — the code stays one closed value, because the author-facing fix
+   * (cite the full repository-relative path) is identical for both.
+   */
+  ambiguousOnRef?: boolean;
 }
 
 export interface CompletionClaimCitations {
@@ -371,6 +390,32 @@ function suffixMatchesIn(citedPath: string, candidates: readonly string[]): stri
 }
 
 /*
+FNXC:CompletionClaimEvidence 2026-12-07-14:05 (RUFU-1345, measured on RUFU-707):
+A claim written from a TypeScript ESM source tree names the module specifier, not the file on disk: source
+imports carry `.js` while the tree carries `.ts`. RUFU-707's summary named
+`execution/step-session-executor.js` for the tracked `packages/engine/src/execution/step-session-executor.ts`
+and the door answered "not present on the integration ref", which is a sentence about a WRITING convention
+being read as a statement about delivery. These are the only aliases the language's own resolution rules
+license, in one direction only (a specifier resolving to a source file). A `.js` path that is genuinely
+tracked stays satisfied by rung 1's literal `cat-file` check, so an alias never overrides what the repository
+actually contains, and a path with no source sibling at all keeps its refusal.
+*/
+const IMPORT_EXTENSION_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  ".js": [".ts", ".tsx"],
+  ".jsx": [".tsx"],
+  ".mjs": [".mts"],
+  ".cjs": [".cts"],
+};
+
+/** Import-specifier → tracked-source variants of a cited path, in the order they should be tried. */
+function importExtensionVariants(citedPath: string): string[] {
+  const match = /\.(js|jsx|mjs|cjs)$/.exec(citedPath);
+  if (!match) return [];
+  const stem = citedPath.slice(0, citedPath.length - match[0].length);
+  return (IMPORT_EXTENSION_ALIASES[`.${match[1]}`] ?? []).map((variant) => `${stem}${variant}`);
+}
+
+/*
 FNXC:CompletionClaimEvidence 2026-12-05-18:35 (RUFU-780):
 Rung 5's proof source, asked lazily and at most once per finalize: it runs only after a citation failed the
 literal ref check, `landedFiles`, the ignorable check and rung 4, and only for a landing the merge lane proved
@@ -525,6 +570,20 @@ export async function resolveCompletionClaimEvidence(
   }
 
   const landedFileSet = new Set((input.landedFiles ?? []).map((file) => file.trim()).filter(Boolean));
+
+  /*
+  FNXC:CompletionClaimEvidence 2026-12-07-14:05 (RUFU-1345, measured on RUFU-707):
+  The ref's tracked tree becomes a SECOND, independent read of the same fact — does the cited deliverable exist
+  in the delivered tree — so it is hoisted to one lazy, shared read asked at most once per finalize (rung 5 for
+  a proven no-op, rung 6 for a citation no real landing's proof list can name). A died read defers through the
+  existing closed vocabulary; git's prose never travels.
+  */
+  let refTreeFiles: Promise<{ files: string[]; unavailable?: CompletionClaimProbeReason }> | undefined;
+  const readRefTree = (): Promise<{ files: string[]; unavailable?: CompletionClaimProbeReason }> => {
+    if (!intRef) return Promise.resolve({ files: [] });
+    if (!refTreeFiles) refTreeFiles = listTrackedFilesOnRef(input.repoDir, intRef, timeoutMs);
+    return refTreeFiles;
+  };
 
   /*
   FNXC:CompletionClaimEvidence 2026-12-05-14:40 (RUFU-1345):
@@ -711,7 +770,7 @@ export async function resolveCompletionClaimEvidence(
     cited trailing segments — and whatever it answers is recorded, never refused.
     */
     if (input.landingIsProvenNoOp) {
-      const refTree = await listTrackedFilesOnRef(input.repoDir, intRef, timeoutMs);
+      const refTree = await readRefTree();
       if (refTree.unavailable) {
         return {
           disposition: "retry",
@@ -729,6 +788,56 @@ export async function resolveCompletionClaimEvidence(
         path: citedPath,
       });
       continue;
+    }
+    /*
+    Rung 6 (RUFU-1345): a citation the ladder could not corroborate from the landing's own recorded proof.
+    Reached only after rung 1's literal ref check, `landedFiles`, the ignore index, and rung 4's proof-entry
+    suffix have all refused it, and gated by ONE further condition that is not the wording of the claim:
+    the card's OWN landing must be proven on this ref — `landedCommit`, rung C's canonical squash proof, REUSED
+    rather than re-derived. That is RUFU-1345's "bound the match to evidence, never to a free path", and the
+    bound is git's containment verdict: without a proven landing the ref's tree would be somebody ELSE's
+    delivery, and a card could corroborate a citation with work it never did — the RUFU-484 misattribution
+    class verbatim. With it, the remaining question is only whether the claim names something the delivered
+    tree actually contains, which is a wording question, not a delivery question.
+    The two citation shapes it fixes were both measured on this board within three days:
+      • A package-relative citation (`__tests__/executor-test-helpers.ts`, `types/task/task-log.ts`) that no
+        root-relative literal check and no recorded list can name, while the ref tracks exactly one file there.
+      • A DELTA landing. `landedFiles` is the squash's net delta against an integration ref that may ALREADY
+        carry this card's earlier work — RUFU-707 landed 3 files on 2026-12-07 while its own `e80a71c3d4`
+        (2026-10-22) had already put the six production sites and both guard tests on `main`. A summary that
+        truthfully describes the whole delivery then cites real, delivered files that no proof list of THIS
+        landing can name. RUFU-1345's own text does not name this shape; a fix restricted to suffix matching
+        over `landedFiles` would still refuse it.
+    Uniqueness carries the remaining safety property: exactly one tracked file may end with the cited segments,
+    so the citation names a deliverable the repository itself places in the delivered tree. Two distinct matches
+    refuse, and a basename-only claim is never weaker than it was — ambiguity from the ref is ADDED to the
+    landing's own ambiguity and refuses through the same code.
+    */
+    if (landedCommit !== undefined) {
+      const refTree = await readRefTree();
+      if (refTree.unavailable) {
+        return {
+          disposition: "retry",
+          findings,
+          reason: refTree.unavailable,
+          shaOnIntegrationRefCount,
+          squashCorroboratedCount,
+        };
+      }
+      const exact = suffixMatchesIn(citedPath, refTree.files);
+      if (exact.length === 1) {
+        findings.push({ code: "path-corroborated-on-integration-ref", blocking: false, path: citedPath });
+        continue;
+      }
+      const variants = importExtensionVariants(citedPath).flatMap((variant) => suffixMatchesIn(variant, refTree.files));
+      if (variants.length === 1) {
+        findings.push({ code: "path-extension-variant-on-integration-ref", blocking: false, path: citedPath });
+        continue;
+      }
+      if (exact.length > 1 || variants.length > 1) {
+        findings.push({ code: "path-suffix-ambiguous", blocking: true, path: citedPath, ambiguousOnRef: true });
+        continue;
+      }
     }
     findings.push({ code: "path-not-on-integration-ref", blocking: true, path: citedPath });
   }
@@ -797,7 +906,10 @@ export function buildCompletionClaimRefusalSentence(findings: CompletionClaimFin
       return `commit ${finding.sha} (a real commit, but not on the integration ref and not this card's proven landed work)`;
     }
     if (finding.code === "path-suffix-ambiguous") {
-      return `path ${finding.path} (its trailing segments match several files this card landed, so the claim names no single file — cite the full repository-relative path)`;
+      // Two ambiguities, two honest sentences: WHICH set holds the several files is what the reader must learn.
+      return finding.ambiguousOnRef
+        ? `path ${finding.path} (several distinct files that the integration ref tracks end with these segments, so the claim names no single file — cite the full repository-relative path)`
+        : `path ${finding.path} (its trailing segments match several files this card landed, so the claim names no single file — cite the full repository-relative path)`;
     }
     return `path ${finding.path} (not present on the integration ref, not a recorded landed file, and not an ignorable artifact)`;
   });
@@ -961,6 +1073,14 @@ function emitCompletionClaimAudit(
       shaNotOnIntegrationRefCount: args.findingCounts["sha-not-on-integration-ref"] ?? 0,
       shaLandedViaSquashCount: args.findingCounts["sha-landed-via-squash"] ?? 0,
       pathNotOnIntegrationRefCount: args.findingCounts["path-not-on-integration-ref"] ?? 0,
+      // FNXC:CompletionClaimEvidence 2026-12-07-14:05 (RUFU-1345): every corroboration arm is countable, so a
+      // loosened rung is measurable — the honest success metric is the blocking count FALLING, never silence.
+      pathLandedViaSuffixCount: args.findingCounts["path-landed-via-suffix"] ?? 0,
+      pathSuffixAmbiguousCount: args.findingCounts["path-suffix-ambiguous"] ?? 0,
+      pathLandedViaRefSuffixCount: args.findingCounts["path-landed-via-ref-suffix"] ?? 0,
+      pathUnmatchedOnNoOpLandingCount: args.findingCounts["path-unmatched-on-noop-landing"] ?? 0,
+      pathCorroboratedOnIntegrationRefCount: args.findingCounts["path-corroborated-on-integration-ref"] ?? 0,
+      pathExtensionVariantOnIntegrationRefCount: args.findingCounts["path-extension-variant-on-integration-ref"] ?? 0,
       shaOnIntegrationRefCount: args.resolution.shaOnIntegrationRefCount,
       squashCorroboratedCount: args.resolution.squashCorroboratedCount,
       blockingFindingCount: blocking.length,
