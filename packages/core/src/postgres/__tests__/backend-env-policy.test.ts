@@ -2,8 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   BACKEND_ENV_KEYS,
   DOTENV_BACKEND_OPT_IN_ENV,
-  DATABASE_URL_ENV,
-  DATABASE_MIGRATION_URL_ENV,
   ignoredBackendEnvNotice,
   isBackendEnvKey,
   isDotenvBackendOptIn,
