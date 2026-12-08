@@ -481,6 +481,17 @@ is distinguishable from a healthy pass that found no work without opening the da
 */
 import { emitSweepFailureAudit, type SweepFailureCause } from "./self-healing/sweep-failure-audit.js";
 /*
+FNXC:MaintenanceBoundAudit 2026-12-08-18:25 (RUFU-1247 Step 1):
+RUFU-1298's enforcement half refused waiting through log lines only. The durable half — one row per
+hand-back and one row per budget cut — lives in this family so "recovery never reached step N" stays
+queryable after the journal rotates.
+*/
+import {
+  emitMaintenanceStepDeadlineExceeded,
+  emitMaintenanceBatchBudgetExceeded,
+  normalizeMaintenancePhase,
+} from "./self-healing/maintenance-bound-audit.js";
+/*
 FNXC:ReviewContinuationStranding 2026-12-07-19:10 (RUFU-1294):
 The owner of review-lane cards whose every continuation is terminal. The classifier and its decision
 vocabulary live in the pure module; this file owns only the reads, the writes, and the registration.
@@ -1077,6 +1088,19 @@ export const STRANDED_HOLD_SCAN_PAGE_LIMIT = 100;
 export const MAINTENANCE_BATCH_BUDGET_MS = 8 * 60_000;
 
 /*
+FNXC:OrphanedBranchPassBudget 2026-12-08-18:25 (RUFU-1247 Step 5 / RUFU-1298 Step 3):
+`cleanupOrphanedBranches` is the git-churn pass the card measured holding the whole system: it walks
+EVERY orphaned branch with a per-branch git probe, and the step runner's hand-back can only detach it
+AFTER the pass has started — the pass itself stays unbounded work inside a 90 s fuse. These two bounds
+make one pass a bounded unit: at most `ORPHANED_BRANCH_INSPECTION_BUDGET` branch probes and at most
+`ORPHANED_BRANCH_PASS_BUDGET_MS` wall clock, with a rotating cursor so a cut DEFERS work instead of
+dropping it (the card's constraint: bounding a step must not drop work; the next pass resumes at the
+deferred head). Branches already deleted disappear from the next scan, so the walk stays idempotent.
+*/
+export const ORPHANED_BRANCH_PASS_BUDGET_MS = 60_000;
+export const ORPHANED_BRANCH_INSPECTION_BUDGET = 100;
+
+/*
 FNXC:MaintenanceEssentialSegment 2026-12-02-21:18 (RUFU-1232 — a pass that discharges a bounded wait must never be scheduled behind churn):
 The fuse RUFU-1298 shipped bounds one step and truncates one batch, and both halves are correct — the composition was not. Batch 2 registers 106 steps, spends its 8-minute budget after roughly 20 of them, and rotates through a cursor that lives in a process-memory `Map`, so a step at index 76 needs about five consecutive budget-cut passes to be visited once, and every engine restart rewinds that cursor to zero. Measured on the live board 2026-12-02T20:25Z: `reconcile-orphaned-file-scope-holds` sits at index 78, wrote its last row at 14:12Z, and emitted NOTHING (not even the `-no-action` row it authors for every candidate it examines) for 6 h 18 m while other recovery sweeps kept writing — so the pass was not reached, it did not run and find an empty board. The cost of that scheduling is concrete: 123 `held` continuations naming a `file-scope:` blocker, 77 of them releasable by the sweep's own predicate (waiter unpaused and unclaimed, blocker in `done`/`archived`, marker absent), held since 2026-11-23/25 — 8 to 9 days — and the engine restarting repeatedly through that window.
 
@@ -1551,6 +1575,14 @@ export interface SelfHealingOptions {
    */
   maintenanceStepWallBoundMs?: number;
   maintenanceBatchBudgetMs?: number;
+  /*
+   * FNXC:OrphanedBranchPassBudget 2026-12-08-18:25 (RUFU-1247 Step 5): test seams for the
+   * orphan-branch pass bounds. Production resolves the wall bound from the code-owned constant plus
+   * env override; a test that waits 60 s of real time to prove a bound exists is the slow-test class
+   * this repo forbids.
+   */
+  orphanedBranchPassBudgetMs?: number;
+  orphanedBranchInspectionBudget?: number;
   /** Test seam for the watchdog's own poll period (default `MAINTENANCE_STEP_WATCHDOG_INTERVAL_MS`). */
   maintenanceStepWatchdogIntervalMs?: number;
   /** Refreshes authoritative provider PR state before external-merge recovery. */
@@ -4624,13 +4656,71 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     pass wrote no row at all in the 48 minutes after the 19:42Z boot. The essential segment is therefore
     hoisted here too: a wait-discharging pass runs in the first seconds of boot, not after the churn.
     */
-    for (const step of [...steps.filter((candidate) => candidate.essential === true), ...steps.filter((candidate) => candidate.essential !== true)]) {
-      try {
-        await step.fn();
-        log.debug(`Startup recovery step "${step.name}" completed`);
-      } catch (stepErr) {
-        const stepErrMessage = stepErr instanceof Error ? stepErr.message : String(stepErr);
+    /*
+    FNXC:StartupWallBound 2026-12-08-18:25 (RUFU-1247 Step 4):
+    The startup walk has no batch budget, but it is sequential and every step is awaited, so a step
+    that never settles owns the whole boot chain behind it — the same starvation the maintenance fuse
+    ends, one lane over. RUFU-1232 hoisted the essential segment; this routes EVERY startup step
+    through the same wall bound and hand-back shape as the maintenance runner.
+    */
+    await this.runStartupStepList([
+      ...steps.filter((candidate) => candidate.essential === true),
+      ...steps.filter((candidate) => candidate.essential !== true),
+    ]);
+  }
+
+  /**
+   * Read the bound project id defensively for maintenance audit rows. A store that cannot answer
+   * (a bare fake, a store opened before its pg layer exists) degrades to `unscoped`, never throws:
+   * this read exists to make a refusal attributable, so it may not become one.
+   */
+  private readMaintenanceProjectId(): string {
+    const layerReader = (this.store as Partial<{ getAsyncLayer: () => { projectId?: string } | undefined }>)
+      .getAsyncLayer;
+    return (
+      (typeof layerReader === "function" ? layerReader.call(this.store)?.projectId : undefined) || "unscoped"
+    );
+  }
+
+  /**
+   * FNXC:StartupWallBound 2026-12-08-18:25 (RUFU-1247 Step 4):
+   * One startup step under the same wall bound the maintenance runner enforces. The hand-back shape
+   * is deliberately identical: the orphan keeps running, is registered in `maintenanceStepsPastBound`
+   * so the FIRST maintenance pass defers a second copy instead of racing the orphan, a late rejection
+   * is never an unhandled rejection, and the refusal is emitted through the same audit family so the
+   * boot path and the maintenance path answer one query.
+   */
+  private async runStartupStepList(steps: MaintenanceStep[]): Promise<void> {
+    const startupWallBoundMs =
+      this.options.maintenanceStepWallBoundMs ??
+      readBoundOverrideMs("FUSION_MAINTENANCE_STEP_WALL_BOUND_MS", MAINTENANCE_STEP_WALL_BOUND_MS);
+    for (const step of steps) {
+      const stepCall = step.fn();
+      const bounded = await awaitStepWithWallBound(stepCall, startupWallBoundMs);
+      if (bounded.kind === "timed-out") {
+        log.warn(
+          `Startup recovery step "${step.name}" hit its ${startupWallBoundMs}ms wall bound and was handed back; the work continues detached and its next pass is deferred until it settles`,
+        );
+        this.maintenanceStepsPastBound.add(step.name);
+        const forget = () => this.maintenanceStepsPastBound.delete(step.name);
+        stepCall.then(forget, (lateErr: unknown) => {
+          forget();
+          log.warn(
+            `Startup recovery step "${step.name}" failed after its ${startupWallBoundMs}ms bound was handed back: ${lateErr instanceof Error ? lateErr.message : String(lateErr)}`,
+          );
+        });
+        await emitMaintenanceStepDeadlineExceeded({
+          store: this.store as never,
+          phase: normalizeMaintenancePhase("startup"),
+          step: step.name,
+          boundMs: startupWallBoundMs,
+          projectId: this.readMaintenanceProjectId(),
+        });
+      } else if (bounded.error !== null) {
+        const stepErrMessage = bounded.error instanceof Error ? bounded.error.message : String(bounded.error);
         log.error(`Startup recovery step "${step.name}" failed: ${stepErrMessage} — continuing with remaining steps`);
+      } else {
+        log.debug(`Startup recovery step "${step.name}" completed`);
       }
       await yieldEventLoop();
     }
@@ -5855,6 +5945,13 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
    * `notReached=` into the card's promise: reported here, picked up next pass.
    */
   private readonly maintenanceBatchCursors = new Map<string, number>();
+  /*
+  FNXC:OrphanedBranchPassBudget 2026-12-08-18:25 (RUFU-1247 Step 5):
+  Rotation cursor into the orphan-branch list. Process-memory by design, like the batch cursors: a
+  restart re-walks from 0, which is the honest cost (the scan is re-derived from git anyway), while a
+  sustained backlog rotates instead of starving its tail.
+  */
+  private orphanedBranchCursor = 0;
 
   /**
    * Run one maintenance batch sequentially and report where the cycle actually spent its time.
@@ -6003,6 +6100,19 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           log.warn(
             `Maintenance ${batchLabel} step "${step.name}" hit its ${stepWallBoundMs}ms wall bound and was handed back (project=${projectId}); the work continues detached and its next pass is deferred until it settles`,
           );
+          /*
+          FNXC:MaintenanceBoundAudit 2026-12-08-18:25 (RUFU-1247 Step 1):
+          The log line is the operator surface; this row is the queryable one. One emission per
+          hand-back episode: the deferral guard prevents a second copy while the orphan runs, so a
+          sustained stall costs one row per cycle — the same bound the batch line carries.
+          */
+          await emitMaintenanceStepDeadlineExceeded({
+            store: this.store as never,
+            phase: normalizeMaintenancePhase(batchLabel),
+            step: step.name,
+            boundMs: stepWallBoundMs,
+            projectId,
+          });
         } else if (bounded.error !== null) {
           failed++;
           log.error(
@@ -6071,6 +6181,27 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         costFragment +
         withheldFragment,
     );
+    /*
+    FNXC:MaintenanceBoundAudit 2026-12-08-18:25 (RUFU-1247 Step 1):
+    The budget cut is the refusal the board can least reconstruct after the fact: the completion line
+    prints `notReached=N`, and the N withheld steps are exactly the steps whose own `-no-action` rows
+    are absent — the shape RUFU-225 proved unreadable from row absence alone. One row per cut, with
+    the withheld vocabulary capped at six so the row stays bounded at any batch size.
+    */
+    if (notReached > 0 && rotatingSteps.length > 0) {
+      await emitMaintenanceBatchBudgetExceeded({
+        store: this.store as never,
+        phase: normalizeMaintenancePhase(batchLabel),
+        notReached,
+        totalSteps: steps.length,
+        budgetMs: batchBudgetMs,
+        withheldStepNames: rotatingSteps
+          .slice((cursor + visited) % rotatingSteps.length)
+          .slice(0, 6)
+          .map((s) => s.name),
+        projectId,
+      });
+    }
     if (loopError) throw loopError;
   }
 
@@ -34311,59 +34442,109 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
   async cleanupOrphanedBranches(): Promise<number> {
     try {
       const orphaned = await scanOrphanedBranches(this.options.rootDir, this.store);
-      if (orphaned.length === 0) return 0;
-
-      let cleaned = 0;
-      const prunedBranches: string[] = [];
-      for (const branch of orphaned) {
-        const inspection = await this.inspectOrphanedBranch(branch);
-        if (!inspection) continue;
-        if (inspection.uniqueCommitCount > 0) continue;
-
-        try {
-          execSync(`git branch -d ${shellQuote(branch)}`, {
-            cwd: this.options.rootDir,
-            stdio: ["pipe", "pipe", "pipe"],
-          });
-          cleaned++;
-          prunedBranches.push(branch);
-
-          try {
-            const auditor = createRunAuditor(this.store, {
-              runId: generateSyntheticRunId("self-heal", "orphan-branch"),
-              agentId: "self-healing",
-              phase: "orphan-branch-prune",
-            });
-            await auditor.git({
-              type: "branch:orphan-prune",
-              target: branch,
-              metadata: {
-                phase: "orphan-branch-prune",
-                tipSha: inspection.tipSha,
-                uniqueCommitCount: inspection.uniqueCommitCount,
-              },
-            });
-          } catch (auditErr: unknown) {
-            log.warn(`Failed to write branch:orphan-prune run-audit event for ${branch}: ${auditErr instanceof Error ? auditErr.message : String(auditErr)}`);
-          }
-        } catch (err: unknown) {
-          log.warn(`Failed to prune subsumed orphaned branch ${branch}: ${err instanceof Error ? err.message : String(err)} — non-fatal`);
-        }
+      if (orphaned.length === 0) {
+        this.orphanedBranchCursor = 0;
+        return 0;
       }
-
-      if (prunedBranches.length > 0) {
-        const cleared = await this.store.clearStaleExecutionStartBranchReferences(prunedBranches);
-        if (cleared.length > 0) {
-          log.log(`Cleared stale baseBranch on ${cleared.length} task(s): ${cleared.join(", ")}`);
-        }
-      }
-
-      return cleaned;
+      return await this.runOrphanedBranchCleanup(orphaned);
     } catch (err: unknown) {
       const errorMessage = err instanceof Error ? err.message : String(err);
       log.error(`Orphaned branch cleanup failed: ${errorMessage}`);
       return 0;
     }
+  }
+
+  /**
+   * FNXC:OrphanedBranchPassBudget 2026-12-08-18:25 (RUFU-1247 Step 5):
+   * The bounded walk, extracted from `cleanupOrphanedBranches` so the budget arithmetic is testable
+   * without a repository full of orphan branches. Both bounds are consulted BEFORE each probe, never
+   * only between iterations that already paid for one (RUFU-1351's lesson: a bound consulted after
+   * the cost is a bound on the report, not on the work). A cut is LOUD and counted, and the cursor
+   * keeps the deferred head reachable next pass; only a full walk resets it.
+   */
+  private async runOrphanedBranchCleanup(orphaned: string[]): Promise<number> {
+    const passBudgetMs =
+      this.options.orphanedBranchPassBudgetMs ??
+      readBoundOverrideMs("FUSION_ORPHANED_BRANCH_PASS_BUDGET_MS", ORPHANED_BRANCH_PASS_BUDGET_MS);
+    const inspectionBudget =
+      this.options.orphanedBranchInspectionBudget ?? ORPHANED_BRANCH_INSPECTION_BUDGET;
+    const passStartedAt = Date.now();
+    const start = this.orphanedBranchCursor % orphaned.length;
+    let cleaned = 0;
+    let visited = 0;
+    let deferred = 0;
+    const prunedBranches: string[] = [];
+    /*
+    FNXC:OrphanedBranchPassBudget 2026-12-08-19:35:
+    The walk runs cursor → end of list and NEVER wraps within a pass: a wrap would let one pass
+    re-inspect branches an earlier pass already covered (measured by the rotation test: three
+    budget-100 passes over 250 branches must inspect each branch exactly once). The deferred head is
+    therefore always `start + visited`, and only a mid-list cut moves the cursor — reaching the end
+    of the list resets it to 0, because the branches before the start were covered by earlier passes.
+    */
+    for (let index = start; index < orphaned.length; index++) {
+      if (visited >= inspectionBudget || Date.now() - passStartedAt >= passBudgetMs) {
+        deferred = orphaned.length - index;
+        break;
+      }
+      const branch = orphaned[index]!;
+      visited++;
+      const inspection = await this.inspectOrphanedBranch(branch);
+      if (!inspection) continue;
+      if (inspection.uniqueCommitCount > 0) continue;
+
+      try {
+        execSync(`git branch -d ${shellQuote(branch)}`, {
+          cwd: this.options.rootDir,
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        cleaned++;
+        prunedBranches.push(branch);
+
+        try {
+          const auditor = createRunAuditor(this.store, {
+            runId: generateSyntheticRunId("self-heal", "orphan-branch"),
+            agentId: "self-healing",
+            phase: "orphan-branch-prune",
+          });
+          await auditor.git({
+            type: "branch:orphan-prune",
+            target: branch,
+            metadata: {
+              phase: "orphan-branch-prune",
+              tipSha: inspection.tipSha,
+              uniqueCommitCount: inspection.uniqueCommitCount,
+            },
+          });
+        } catch (auditErr: unknown) {
+          log.warn(`Failed to write branch:orphan-prune run-audit event for ${branch}: ${auditErr instanceof Error ? auditErr.message : String(auditErr)}`);
+        }
+      } catch (err: unknown) {
+        log.warn(`Failed to prune subsumed orphaned branch ${branch}: ${err instanceof Error ? err.message : String(err)} — non-fatal`);
+      }
+    }
+    /*
+    A pass that reached the end of the list resets the cursor to 0; only a mid-list cut moves it. A
+    cut position is always `start + visited < length`. Deleting a branch does NOT re-derive the
+    cursor — the next scan's list is already shorter, and `% length` keeps the rotation honest
+    against whatever the scan returns.
+    */
+    this.orphanedBranchCursor = deferred > 0 ? start + visited : 0;
+    if (deferred > 0) {
+      log.log(
+        `Orphaned branch cleanup deferred ${deferred} branch(es) this pass ` +
+          `(visited=${visited}, budget ${inspectionBudget} inspections / ${passBudgetMs}ms); the rotating cursor resumes at the deferred head next pass`,
+      );
+    }
+
+    if (prunedBranches.length > 0) {
+      const cleared = await this.store.clearStaleExecutionStartBranchReferences(prunedBranches);
+      if (cleared.length > 0) {
+        log.log(`Cleared stale baseBranch on ${cleared.length} task(s): ${cleared.join(", ")}`);
+      }
+    }
+
+    return cleaned;
   }
 
   private async maintainTaskFts(): Promise<void> {

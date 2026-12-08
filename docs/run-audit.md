@@ -4257,3 +4257,52 @@ WHERE mutation_type = 'task:completion-claim-evidence-refused'
 GROUP BY 1
 ORDER BY 2 DESC;
 ```
+
+### Maintenance bound refusals (RUFU-1247)
+
+RUFU-1298 shipped the enforcement half of the maintenance-starvation class — a per-step wall bound, a
+per-batch budget, and a rotating cursor — with the visibility half (watchdog log line, `notReached=` /
+`withheld=` batch fragment). Every refusal was LOG-ONLY, and the journal is not a queryable surface: an
+operator cannot ask "how often did the budget withhold step N across projects this week" of `journalctl`,
+and log rotation erases the evidence that a sweep the repair queue depends on never ran. This family
+makes each refusal of waiting countable. Both events are authored by
+`packages/engine/src/self-healing/maintenance-bound-audit.ts`:
+
+- `maintenance:step-deadline-exceeded` — one row per step that hit its wall bound and was handed back
+  (the orphan keeps running; the next pass defers it until the orphan settles). Metadata: `phase`
+  (`batch-1` / `batch-2` / `startup` — the startup walk routes through the SAME seam since RUFU-1247
+  Step 4), `step` (closed-vocabulary identifier from the step list), `boundMs`, `projectId`,
+  `outcome: "handed-back"`. `target` is the step name; no card is attributable to a maintenance bound.
+- `maintenance:batch-budget-exceeded` — one row per batch that ended on its budget cut with steps
+  reported `notReached`. Metadata: `phase`, `notReached`, `totalSteps`, `budgetMs`, `withheldStepNames`
+  (capped at six), `projectId`, `outcome: "budget-cut"`. The withheld steps are exactly the steps whose
+  own `-no-action` rows are absent — the shape RUFU-225 proved unreadable from row absence alone, which
+  is why the cut is a row and not an inference.
+
+Step names are fixed identifiers declared by the step lists, never prose; refusal sentences, error text,
+and project paths never enter a row. Emission is the FN-9175 bounded seam: an absent, throwing, hanging,
+or late-settling sink cannot alter, delay, or fail the batch that overran. Dedupe is by cadence, not by
+window: the deferral guard allows at most one hand-back episode per step per maintenance cycle, so a
+sustained stall costs one row per cycle — the same bound the batch line carries.
+
+Like the RUFU-898 sweep-failure family, these events are **outside** the curated delivery-pipeline
+catalogue: a maintenance bound refusal is not a delivery-pipeline step, and
+`run-audit-catalogue.test.ts` locks the catalogue table-for-table against this document's table rows.
+This is prose on purpose.
+
+```sql
+-- Which maintenance steps keep overrunning, and on which phases?
+SELECT metadata->>'phase', metadata->>'step', count(*), max((metadata->>'boundMs')::int) AS bound
+FROM run_audit_events
+WHERE mutation_type = 'maintenance:step-deadline-exceeded'
+GROUP BY 1, 2
+ORDER BY 3 DESC;
+
+-- Which batches ended on their budget cut, and what did the cut withhold?
+SELECT metadata->>'projectId', metadata->>'phase',
+       (metadata->>'notReached')::int AS withheld,
+       metadata->>'withheldStepNames'
+FROM run_audit_events
+WHERE mutation_type = 'maintenance:batch-budget-exceeded'
+ORDER BY 3 DESC;
+```
