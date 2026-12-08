@@ -82,6 +82,15 @@ export const SWEEP_FAILURE_SWEEPS = [
   cards, which is the exact defect the sweep exists to remove.
   */
   "reconcile-review-continuation-stranding",
+  /*
+  FNXC:SweepFailureAudit 2026-12-08-19:10 (RUFU-313 code review):
+  Added at the sweep's own creation, same arm as RUFU-1294. This pass is the ONLY owner of aged
+  never-executed intake cards; a pass that dies in getSettings, the lane-role resolution, the task
+  read, or the delete is indistinguishable on every board surface from a healthy idle pass, so the
+  retirement backlog would stagnate silently. The sweep's catch is pass-level (the runner owns per
+  candidate refusals internally), so this member grows a pass row and no stage arm of its own.
+  */
+  "reconcile-stale-intake-cards",
 ] as const;
 
 /** Which pass aborted. Closed enum; the census test fails if an arm names a sweep that is not listed. */

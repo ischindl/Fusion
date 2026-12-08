@@ -1568,6 +1568,14 @@ export {
   // boundaries can return 404 instead of 500 for an unknown task id.
   TaskNotFoundError,
   isTaskNotFoundError,
+  /*
+  FNXC:IntakeHygiene 2026-12-07-20:38 (RUFU-313):
+  Typed delete refusals exported so the engine's intake-TTL sweep can catch-and-defer the two
+  shapes that prove the card still participates in the graph (dependents, lineage children)
+  instead of matching error prose.
+  */
+  TaskHasDependentsError,
+  TaskHasLineageChildrenError,
   TombstonedTaskResurrectionError,
   // FNXC:TombstonePurgeAudit 2026-09-23-21:28: typed refusal when the tombstone purge's
   // mandatory audit row cannot land, i.e. the row was preserved rather than removed.

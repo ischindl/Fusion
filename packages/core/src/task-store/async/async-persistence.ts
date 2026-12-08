@@ -1242,10 +1242,19 @@ export async function readLiveTaskRows(
  * FNXC:TaskStorePersistence 2026-06-24-13:20:
  * Count live (non-soft-deleted) tasks. Soft-deleted rows are excluded so the
  * board count never includes tombstoned tasks (VAL-DATA-005).
+ *
+ * FNXC:IntakeHygiene 2026-12-07-20:38 (RUFU-313):
+ * `sourceTypes` narrows the count to rows whose `source_type` is one of the listed creator
+ * source types. Rows with a NULL source_type never match (SQL `IN` semantics), which is the
+ * honest answer for the intake budget: an unattributed card is not provably this creator's.
  */
 export async function countLiveTasks(
   layer: AsyncDataLayer,
-  options?: { columns?: readonly string[]; excludeColumns?: readonly string[] },
+  options?: {
+    columns?: readonly string[];
+    excludeColumns?: readonly string[];
+    sourceTypes?: readonly string[];
+  },
 ): Promise<number> {
   if (options?.columns?.length === 0) return 0;
   const columnScope = options?.columns !== undefined
@@ -1253,13 +1262,16 @@ export async function countLiveTasks(
     : options?.excludeColumns?.length
       ? notInArray(schema.project.tasks.column, [...options.excludeColumns])
       : undefined;
+  const sourceTypeScope = options?.sourceTypes?.length
+    ? inArray(schema.project.tasks.sourceType, [...options.sourceTypes])
+    : undefined;
   // FNXC:MultiProjectIsolation 2026-07-10: scope live counts to the bound project.
   // FNXC:TaskListReadProjectScope 2026-11-07-03:55 (RUFU-871 slice 2): the count scans the
   // same shared table, so an unbound shared-PostgreSQL layer must not answer it either.
   const rows = await layer.db
     .select({ count: sql<number>`count(*)::int` })
     .from(schema.project.tasks)
-    .where(and(ACTIVE_TASK_FILTER, taskListProjectScope(layer, "countLiveTasks"), columnScope));
+    .where(and(ACTIVE_TASK_FILTER, taskListProjectScope(layer, "countLiveTasks"), columnScope, sourceTypeScope));
   return rows[0]?.count ?? 0;
 }
 

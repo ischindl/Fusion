@@ -1770,6 +1770,30 @@ Plan Review left the card's selection) and asserts that shape retires while `no-
 `required-identity-empty` are *not* what it reports, that required and waived rows survive byte-identical,
 and that absent or throwing audit and History sinks change neither the row state nor the card's column.
 
+## Intake hygiene: budget folds and TTL retirements (RUFU-313)
+
+Two opt-in mechanisms govern the never-executed backlog an autonomous intake can accumulate. Neither event joins the curated delivery-pipeline catalogue - both are declared in `@fusion/core`'s `RunAuditMutationType` and documented here as prose, the same exclusion RUFU-462's `runtime:heap-ceiling` carries: an intake-hygiene row is not a delivery-pipeline step.
+
+- `task:intake-budget-folded` - the per-creator open-card budget (`autonomousIntakeOpenCardBudget`, unset = off) refused to create a card whose creator already holds the budget, and folded the surplus onto that creator's oldest eligible open card in the same lane instead. Emitted by the core task-creation seam (`maybeFoldIntakeBudgetSurplus`) through the FN-9177 bounded core seam, BEFORE any id reservation, so a refused-then-folded create burns no sequence number. Metadata is ids/counts/fixed enums only (`taskId` of the holder, `creatorSourceType`, `openCount`, `budget`, fixed `outcome: "folded"`); titles, descriptions, and paths never enter the row. The fold also writes a History line and a bounded `intakeEvidence` entry on the holder, so the fold is visible on the card it landed on.
+- `task:intake-ttl-retired` - the self-healing sweep `reconcile-stale-intake-cards` soft-deleted an aged never-executed intake card (`intakeTtlDays`, default 30, 0/unset = off) through `deleteTask` with `callerKind: "engine"`. Exactly ONE row per retirement, emitted through the FN-9175 bounded engine seam BEFORE the mailbox notice: a mailbox outage suppresses the notice, never the retirement or its row. The notice key `system:intake-ttl-retired:<taskId>` deliberately carries NO UTC-day bucket (the retirement is permanent, so the card can never re-age into a second notice), a documented deviation from the bucketed-key pattern RUFU-690 uses for report-only findings. Metadata is the closed set `{ taskId, ageDays, ttlDays, sourceType, outcome }` with `outcome` fixed `"retired"`; the spec's `notice-suppressed` arm is unrepresentable under the settled emit-before-notice ordering, and a mailbox failure is logged and counted in the pass summary instead. Refusals are typed, never prose-matched: `TaskHasDependentsError` / `TaskHasLineageChildrenError` defer the card with no row and no notice, and every other hold (young, non-intake lane, execution evidence, paused, status-set, external-block fence, workspace mid-land, row-touched-this-pass, live session, cap-reached, delete-failed) is a counted outcome, not an audit row.
+
+SQL examples:
+
+```sql
+-- Every fold this project performed:
+SELECT created_at, metadata FROM run_audit_events
+ WHERE mutation_type = 'task:intake-budget-folded' AND project_id = '<pid>'
+ ORDER BY created_at DESC;
+
+-- Every card the TTL retired, oldest first:
+SELECT created_at, metadata->>'taskId' AS task_id, metadata->>'ageDays' AS age_days
+  FROM run_audit_events
+ WHERE mutation_type = 'task:intake-ttl-retired' AND project_id = '<pid>'
+ ORDER BY created_at;
+```
+
+Both emitters absorb absent, throwing, rejecting, hanging, and late-settling sinks; neither row is load-bearing for the fold or the retirement it describes.
+
 ## Maintenance contract
 
 Adding a new catalogued run-audit event requires updating **both** the typed catalogue module (`packages/engine/src/run-audit/run-audit-catalogue.ts`) **and** this doc together — the parity test (`packages/engine/src/__tests__/run-audit-catalogue.test.ts`) fails if the documented event set and the catalogue module's set ever diverge, keeping the observability surface truthful as the real `DatabaseMutationType` union evolves. Removing an event likewise requires updating both in the same change.

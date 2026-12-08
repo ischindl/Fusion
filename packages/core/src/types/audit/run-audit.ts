@@ -20,6 +20,31 @@ export type RunAuditMutationType =
   | "task:handoff"
   | "task:handoff-invariant-violation"
   /*
+  FNXC:IntakeHygiene 2026-12-07-20:38 (RUFU-313):
+  `task:intake-budget-folded` records one fold of an autonomous creator's surplus intake finding onto
+  an existing open card instead of minting a new row. Metadata is closed and prose-free: `taskId`
+  (the annotated card), `creatorSourceType`, `openCount`, `budget`, `outcome`. The excerpt text lives
+  on the card's `sourceMetadata.intakeEvidence` entry and History line, NEVER in the row.
+
+  Deliberately OUTSIDE the curated delivery-pipeline catalogue (`DELIVERY_PIPELINE_RUN_AUDIT_EVENTS`)
+  and documented as prose in docs/run-audit.md → Intake hygiene: `run-audit-catalogue.test.ts` locks
+  that table table-for-table against the curated array, and recent observability families land as
+  prose for exactly that reason.
+  */
+  | "task:intake-budget-folded"
+  /*
+  FNXC:IntakeHygiene 2026-12-07-20:38 (RUFU-313):
+  `task:intake-ttl-retired` records one retirement of a never-executed intake card by the
+  `reconcile-stale-intake-cards` sweep. Metadata is ids/counts/fixed enums only: `taskId`, `ageDays`,
+  `ttlDays`, `sourceType` (the retired card's creator bucket), `outcome` (`"retired"`). Titles,
+  descriptions, and paths never enter the row. The delete's `callerKind: "engine"` attribution lives
+  in the `deleteTask` `auditContext` of the soft-delete seam, NOT in this row's metadata - a reader
+  of this event must not hunt for a `callerKind` key here. Like its sibling above it is
+  prose-documented in docs/run-audit.md and deliberately outside the curated delivery-pipeline
+  catalogue.
+  */
+  | "task:intake-ttl-retired"
+  /*
   FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
   A card closed as delivered outside the Fusion workflow. `task:closed-outside-workflow` is written once
   per accepted closure, `task:closed-outside-workflow-refused` once per refused attempt, both through the

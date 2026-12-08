@@ -137,5 +137,6 @@ Two consequences for the rows above:
 ## Notes
 
 - FN-5496: `task:deleted` now triggers immediate scheduler-side downstream `blockedBy` reconciliation for `todo`/`in-progress` dependents, and stale-blockedBy self-healing logs now discriminate soft-deleted blockers with `soft-deleted at ...` reasons.
+- RUFU-313: the `reconcile-stale-intake-cards` self-healing sweep is an **engine-driven** soft-delete caller (`callerKind: "engine"`) for never-executed intake cards aged past `intakeTtlDays`. It routes through the same `deleteTask` tombstone path as every other caller (ID stays reserved, no restore path, forward-only), defers on the typed `TaskHasDependentsError` / `TaskHasLineageChildrenError` refusals instead of forcing reference removal, and emits one `task:intake-ttl-retired` run-audit row plus one mailbox notice per retirement — see `docs/run-audit.md` → Intake hygiene and `docs/task-management.md` → Intake hygiene.
 - Store-level soft-delete invariants live in `packages/core/src/store.ts` (`ACTIVE_TASKS_WHERE`, `deleteTask`, `readTaskFromDb(..., { includeDeleted: true })`) and `packages/core/src/__tests__/soft-delete-tasks.test.ts`.
 - Cross-reference `docs/storage.md` for the persisted-row model; FN-5140 and FN-5143 own the storage-doc deltas for document and agent-log visibility.

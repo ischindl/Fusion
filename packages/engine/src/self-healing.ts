@@ -472,6 +472,8 @@ a blocker that never produces one leaves its waiters held with no claimant at al
 */
 import { reconcileOrphanedFileScopeHolds } from "./self-healing/orphaned-file-scope-holds.js";
 import { reconcileLaneCapabilityMisbinds } from "./self-healing/lane-capability-reconciliation.js";
+/* FNXC:IntakeHygiene 2026-12-07-20:38 (RUFU-313): the intake TTL sweep runner + pure classifier. */
+import { INTAKE_TTL_SWEEP_NAME, runIntakeTtlRetirementSweep } from "./self-healing/intake-ttl.js";
 /*
 FNXC:SweepFailureAudit 2026-11-18-17:29 (RUFU-898):
 One shared observation seam for every sweep that catches its own exception, so a crashed recovery pass
@@ -4176,6 +4178,15 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       */
       { name: "reconcile-terminal-branch-conflict-parks", fn: () => this.reconcileTerminalBranchConflictParks().then(() => undefined) },
       /*
+      FNXC:IntakeHygiene 2026-12-07-20:38 (RUFU-313):
+      Boot owner for the intake TTL. The population it retires (never-executed intake cards) is
+      authored by intake and ages while the engine is DOWN, so the boot pass is the moment the backlog
+      finally drains; the per-pass cap keeps one pass's writes bounded. No ordering dependency: it
+      reads the lane vocabulary and the row evidence only, and its write is a soft delete of a card no
+      other lane in this list touches.
+      */
+      { name: "reconcile-stale-intake-cards", fn: () => this.reconcileStaleIntakeCards().then(() => undefined) },
+      /*
       FNXC:WorkflowDriftPark 2026-11-29-19:35 (RUFU-1252):
       The drift park's named owner, registered at startup because the whole population this card exists
       for was created by earlier builds and can never die on its own: the refusal re-fires from the
@@ -6419,6 +6430,13 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           shape only; no ordering dependency inside this batch.
           */
           { name: "reconcile-terminal-branch-conflict-parks", fn: () => this.reconcileTerminalBranchConflictParks() },
+          /*
+          FNXC:IntakeHygiene 2026-12-07-20:38 (RUFU-313):
+          Steady-state twin of the startup registration above. Cards keep aging between restarts, so
+          the maintenance pass drains the backlog the cap deferred and retires newly aged cards.
+          Same contract: soft delete only, forward-only, pause-respecting, capped per pass.
+          */
+          { name: "reconcile-stale-intake-cards", fn: () => this.reconcileStaleIntakeCards() },
           /*
           FNXC:WorkflowDriftPark 2026-11-29-19:35 (RUFU-1252):
           Steady-state twin of the startup registration. A drift park is authored mid-dispatch, not at
@@ -14567,6 +14585,46 @@ durable record of "the automatic revival was spent here" stays distinguishable f
         COMPLETE_LANE_EVIDENCE_SWEEP_NAME + " failed: "
           + (error instanceof Error ? error.message : String(error)),
       );
+      return 0;
+    }
+  }
+
+  /*
+  FNXC:IntakeHygiene 2026-12-07-20:38 (RUFU-313):
+  The registered body of `reconcile-stale-intake-cards`. The runner owns the classification, the
+  cap, the typed refusals, and the audit/notice order; this method only supplies the environment the
+  runner must not own: the canonical liveness triple (session registry + executing lock + engine
+  task-active, the same shape `reconcileOrphanedPendingStepResults` uses) and the mailbox store.
+  A throw is swallowed here — a sweep failure is a skipped pass, never a lifecycle event.
+  */
+  async reconcileStaleIntakeCards(): Promise<number> {
+    try {
+      const summary = await runIntakeTtlRetirementSweep({
+        store: this.store,
+        messageStore: this.options.messageStore,
+        isTaskLive: (taskId: string): boolean => {
+          const livePaths = activeSessionRegistry.pathsForTask(taskId);
+          return livePaths.some((path) => activeSessionRegistry.isPathActive(path))
+            || executingTaskLock.has(taskId)
+            || this.options.isTaskActive?.(taskId) === true;
+        },
+      });
+      return summary.retired;
+    } catch (error) {
+      log.warn(`${INTAKE_TTL_SWEEP_NAME}: pass failed: ${error instanceof Error ? error.message : String(error)}`);
+      /*
+      FNXC:SweepFailureAudit 2026-12-08-19:10 (RUFU-313 code review):
+      RUFU-898's family membership: a pass that dies here must be queryable as a `sweep:pass-failure`
+      row, not just a console line — otherwise an aged-intake pass that fails every poll looks exactly
+      like a project with nothing to retire. Ids/counts/enums only; the caught value has no path into
+      the row and the console line above keeps the detail.
+      */
+      await emitSweepFailureAudit({
+        sweep: "reconcile-stale-intake-cards",
+        error,
+        store: this.store,
+        memo: this.sweepFailureAuditMemo,
+      });
       return 0;
     }
   }

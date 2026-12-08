@@ -13,9 +13,26 @@ import {mkdir, readFile, rename, rm} from "node:fs/promises";
 import {join} from "node:path";
 import {existsSync} from "node:fs";
 import {randomUUID} from "node:crypto";
-import type {Task, TaskCreateInput, Settings} from "../types.js";
+import type {Task, TaskCreateInput, Settings, ColumnId} from "../types.js";
 import "../builtin-traits.js";
 import {applyReviewLevelPreset} from "../tasks/review-level-preset.js";
+/*
+FNXC:IntakeHygiene 2026-12-07-20:38 (RUFU-313):
+Imports for the per-creator open-card intake budget. The classifier pieces live in
+`tasks/intake-budget.ts`; this file owns the enforcement placement and its side effects.
+*/
+import {
+  INTAKE_EVIDENCE_METADATA_KEY,
+  appendIntakeEvidenceEntry,
+  buildIntakeEvidenceEntry,
+  isBudgetedIntakeSourceType,
+  isLineageContinuation,
+  resolveIntakeOpenCardBudget,
+  resolveIntakeSourceType,
+  selectIntakeFoldTarget,
+} from "../tasks/intake-budget.js";
+import {resolveProjectColumnsForRoles} from "../project-lane-vocabulary.js";
+import {emitBoundedRunAudit} from "../run-audit/emit-bounded-run-audit.js";
 import {buildHumanPlanApprovalCreationState, resolveHumanPlanApprovalExecutionMode, resolveHumanPlanApprovalWorkflowSteps} from "../planner/human-plan-approval.js";
 /* FNXC:HumanMergeApproval 2026-09-17-18:09: FN-514 arms the per-card DELIVERY lock from a boolean only; the builder drops any client-supplied decision, candidate or receipt so creation can never forge delivery proof. */
 import {buildHumanMergeApprovalCreationState} from "../merge/human-merge-approval.js";
@@ -38,7 +55,7 @@ import {validateFileScopeInPromptContent} from "../task-store/file-scope.js";
 import {__setTaskActivityLogLimitsForTesting, rewriteHeadingLine} from "../task-store/comments.js";
 import {withTaskBranchContextInSourceMetadata} from "../task-store/branch-context.js";
 import {resolveCreateDeclaredSymbols} from "../tasks/task-symbol-resolution.js";
-import {softDeleteTaskRow as softDeleteTaskRowAsync, insertTaskRowInTransaction, isTaskIdConflictError} from "../task-store/async/async-persistence.js";
+import {softDeleteTaskRow as softDeleteTaskRowAsync, insertTaskRowInTransaction, isTaskIdConflictError, countLiveTasks} from "../task-store/async/async-persistence.js";
 import {recordRunAuditEvent as recordRunAuditEventAsync} from "../task-store/async/async-audit.js";
 import {projectScopeFor, recordRunAuditEventWithinTransaction, taskProjectScope} from "../postgres/data-layer.js";
 import {withTaskWorkflowSerialization} from "./async/async-workflow-workitems.js";
@@ -249,6 +266,159 @@ async function persistDeferredTaskTitleIfUntitled(
 
   store.emitTaskLifecycleEventSafely("task:updated", [updated]);
   return true;
+}
+
+/*
+FNXC:IntakeHygiene 2026-12-07-20:38 (RUFU-313):
+The per-creator open-card intake budget, enforced at the ONE create seam every lane shares.
+
+Placement rules this function must keep:
+- It runs inside `createTaskBackendImpl` AFTER the proposal-claim replay arm (an idempotent replay
+  never sees the budget at all) and BEFORE `reserveDistributedTaskId` (a folded create reserves no
+  id, burns no sequence, and writes no `tasks` row).
+- `createTaskWithReservedIdImpl` re-materialises an already-reserved id and never routes through
+  this seam: a replay is not new intake and must never fold or be refused.
+- SOFT CEILING, by design: the count and the insert are not under one lock, so two concurrent
+  creates can both pass the check and land at budget + 1. The create path already carries measured
+  lock-contention history; the invariant the operator needs is "the pile stops growing", not "the
+  count is exactly N". Documented in docs/settings-reference.md.
+- FAIL-OPEN on infrastructure errors: a broken count/list/patch degrades to today's behaviour rather
+  than failing the create. And when the budget is reached but no eligible fold target exists (every
+  candidate paused or externally blocked), the create proceeds - a dropped finding is the one
+  outcome this mechanism forbids.
+*/
+const INTAKE_FOLD_LIST_LIMIT = 500;
+const INTAKE_FOLD_HISTORY_WINDOW_MS = 48 * 60 * 60_000;
+
+export async function maybeFoldIntakeBudgetSurplus(
+  store: TaskStore,
+  input: TaskCreateInput,
+  settings: unknown,
+): Promise<Task | null> {
+  const budget = resolveIntakeOpenCardBudget(settings);
+  if (budget === undefined) return null;
+  const sourceType = resolveIntakeSourceType(input);
+  if (!isBudgetedIntakeSourceType(sourceType)) return null;
+
+  /*
+  FNXC:IntakeHygiene 2026-12-07-20:38 (RUFU-313):
+  A delegation or split of already-counted work is not new intake. The liveness read is
+  best-effort: an unreadable parent degrades to NOT exempt, so the cap still applies.
+  */
+  if (isLineageContinuation(input)) {
+    const parentId = input.lineageId ?? input.source?.sourceParentTaskId;
+    if (parentId) {
+      try {
+        const parent = await store.getTask(parentId);
+        if (parent) return null;
+      } catch {
+        // Unreadable parent: fall through to the budgeted path.
+      }
+    }
+  }
+
+  const layer = store.asyncLayer;
+  if (!layer) return null; // no async backend: degrade to today's behaviour
+
+  try {
+    /* Lane set resolved through the lifecycle-trait resolver, never a hard-coded lane list. */
+    const intakeColumns = [...await resolveProjectColumnsForRoles(store, ["intake", "hold"])] as ColumnId[];
+    if (intakeColumns.length === 0) return null;
+
+    /*
+    FNXC:IntakeHygiene 2026-12-08-19:10 (RUFU-313 code review):
+    PER-CREATOR, not aggregate. The budget is "one creator may not hold more than N open intake
+    cards", so the count filter carries the RESOLVED sourceType alone - counting the whole
+    OPEN_INTAKE_SOURCE_TYPES bucket together would freeze every creator the moment the SUM of all
+    machine creators crossed N, freezing creators whose own count is far below the budget.
+    Real SQL count (ACTIVE_TASK_FILTER excludes soft-deleted rows; the project-scope guard stays
+    intact). NULL source_type never matches the IN filter, which is the honest answer: an
+    unattributed row is not provably this creator's.
+    */
+    const openCount = await countLiveTasks(layer, {
+      columns: intakeColumns,
+      sourceTypes: [sourceType],
+    });
+    if (openCount < budget) return null;
+
+    const candidates = await store.listTasks({
+      columns: intakeColumns,
+      includeArchived: false,
+      derive: false,
+      excludeLog: true,
+      coalesce: false,
+      limit: INTAKE_FOLD_LIST_LIMIT,
+      sort: "created-asc",
+    });
+    /*
+    The fold target must be a card OF THE SAME CREATOR: the count above is per-creator, so a fold
+    onto another creator's card would misreport whose surplus it is and strand the incoming
+    finding on an unrelated lane. The same source_type column the count filters on decides this;
+    a row with no sourceType never matches the count filter, so it never matches here either.
+    */
+    const sameCreator = candidates.filter((candidate) => candidate.sourceType === sourceType);
+    const target = selectIntakeFoldTarget(sameCreator, { title: input.title, description: input.description });
+    if (!target) return null; // soft ceiling: nothing annotatable => create proceeds rather than dropping the finding
+
+    const at = new Date().toISOString();
+    const entry = buildIntakeEvidenceEntry({
+      at,
+      sourceType,
+      sourceAgentId: input.source?.sourceAgentId,
+      excerpt: input.description,
+      budget,
+      openCount,
+    });
+    const existingEvidence = target.sourceMetadata?.[INTAKE_EVIDENCE_METADATA_KEY];
+    /* Key-level patch only - sibling sourceMetadata keys written by other lanes survive. */
+    await store.updateTask(target.id, {
+      sourceMetadataPatch: { [INTAKE_EVIDENCE_METADATA_KEY]: appendIntakeEvidenceEntry(existingEvidence, entry) },
+    });
+
+    /*
+    The History line is deduped per creator-bucket per UTC day so a same-intent storm stays quiet on
+    the card while the evidence array still counts every occurrence. A failed History write must not
+    undo the evidence entry, which is the durable record.
+    */
+    try {
+      await store.logEntryOnce(target.id, {
+        action: `intake-budget: surplus ${sourceType} intake folded onto this card (budget ${budget}, open ${openCount}); no new card was created for this finding`,
+        outcome: "folded",
+        dedupeKey: `intake-budget-fold:${sourceType}:${at.slice(0, 10)}`,
+        windowMs: INTAKE_FOLD_HISTORY_WINDOW_MS,
+      });
+    } catch {
+      storeLog.warn(`[intake-budget] History line failed for fold target ${target.id}`);
+    }
+
+    try {
+      void emitBoundedRunAudit(store, {
+        taskId: target.id,
+        agentId: "task-store",
+        runId: `task-store:intake-budget:${target.id}`,
+        domain: "database",
+        mutationType: "task:intake-budget-folded",
+        target: target.id,
+        metadata: {
+          taskId: target.id,
+          creatorSourceType: sourceType,
+          openCount,
+          budget,
+          outcome: "folded",
+        },
+      });
+    } catch {
+      // Bounded telemetry is best-effort; the fold is the contract.
+    }
+
+    return target;
+  } catch (err) {
+    storeLog.warn("[intake-budget] fold guard degraded to create", {
+      sourceType,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
 }
 
 export async function createTaskBackendImpl(store: TaskStore, input: TaskCreateInput, options?: {
@@ -525,6 +695,15 @@ export async function createTaskBackendImpl(store: TaskStore, input: TaskCreateI
     // is now wired for backend mode. It reserves the next task ID against
     // PostgreSQL's distributed_task_id tables. On success it commits; on
     // failure it aborts the reservation so the sequence is not wasted.
+    /*
+    FNXC:IntakeHygiene 2026-12-07-20:38 (RUFU-313):
+    The per-creator open-card budget. Fold check runs here - after the proposal-claim replay arm and
+    the dependency guards, before any id is reserved - so a folded create burns no sequence and
+    writes no row. Returns the annotated existing card, or null to fall through unchanged.
+    */
+    const foldedIntakeTarget = await maybeFoldIntakeBudgetSurplus(store, input, resolvedSettings);
+    if (foldedIntakeTarget) return foldedIntakeTarget;
+
     const allocator = store.getDistributedTaskIdAllocator();
     /*
     FNXC:TaskIdMintingPartition 2026-11-08-09:19 (RUFU-320):

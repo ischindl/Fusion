@@ -939,6 +939,24 @@ export const DEFAULT_PROJECT_SETTINGS = {
   stalePausedReviewThresholdMs: 24 * 60 * 60_000,
   inReviewStalledThresholdMs: 24 * 60 * 60_000,
   stalePausedTodoThresholdMs: 24 * 60 * 60_000,
+  /*
+  FNXC:IntakeHygiene 2026-12-07-20:38 (RUFU-313):
+  Two intake-hygiene policy knobs, both project-scoped.
+
+  `autonomousIntakeOpenCardBudget` is UNSET by default: the budget is a best-effort cap and an
+  unset value means "no cap", so today's create behavior is byte-identical until an operator opts
+  in. When set to a positive integer it caps how many OPEN intake-lane cards one autonomous creator
+  (`source.sourceType`) may hold at once; surplus creates fold into an existing open card instead of
+  minting a row (enforcement lives in task-creation.ts, audit `task:intake-budget-folded`).
+  Non-positive or non-integer values are treated as "no cap" by the resolver, never as errors.
+
+  `intakeTtlDays` defaults to 30 and drives the `reconcile-stale-intake-cards` engine sweep, which
+  retires aged never-executed intake cards through the existing soft-delete path. 0 disables the
+  sweep entirely. Both keys are engine/settings-file owned policy knobs with no Settings UI field;
+  they are allowlisted in settings-default-descriptions.test.tsx for that reason.
+  */
+  autonomousIntakeOpenCardBudget: undefined,
+  intakeTtlDays: 30,
   pausedScopeDecayMs: 30 * 60_000,
   boardStallSweepWindowMs: 2 * 60 * 60_000,
   boardStallBlockedGrowthThreshold: 3,

@@ -190,6 +190,28 @@ Historical activity event names retain `task:auto-archived-ghost-bug` and `task:
 
 Ghost-bug deletes also send a best-effort dashboard inbox notification identifying the removed task, reason, and cited constructs. These appear in task activity history; run-audit entries are emitted where run context exists (triage/engine paths). Store-only intake paths record activity without synthetic run context.
 
+## Intake hygiene
+
+Two opt-in mechanisms (RUFU-313) govern the never-executed backlog an autonomous intake can accumulate. Both default to off/absent semantics that leave today's behaviour unchanged.
+
+### Per-creator open-card budget (`autonomousIntakeOpenCardBudget`)
+
+When set to a positive integer, a budgeted creator (`agent_heartbeat`, `api`, `cli`, `automation`, `cron`, `workflow_step`, `research`, or an unattributed create classified as `unknown`) that already holds that many open cards in intake/hold-lane columns does not mint a new row: the surplus create is **folded** onto an existing open card in the same lane. The holder receives a dated History line (deduped per creator bucket per UTC day) and a bounded `sourceMetadata.intakeEvidence` entry, and one `task:intake-budget-folded` run-audit row is written. Human, import, replay, and follow-up creators are exempt, as is any create naming a lineage parent that resolves to a live card. The guard is a soft ceiling and fails open: concurrent creates can land at budget + 1, and when no eligible fold target exists the create proceeds rather than dropping a finding.
+
+### Intake TTL (`intakeTtlDays`)
+
+The `reconcile-stale-intake-cards` self-healing sweep (registered at startup and in maintenance batch 1) soft-deletes intake cards older than `intakeTtlDays` (default 30; `0` or unset disables) that carry **no execution evidence**. "Never executed" means the absence of evidence: no `firstExecutionAt`, session file, branch, worktree, PR info, nonzero current step, or workflow step result. A planned step list alone is not evidence. Retirement is a soft delete only — there is no restore path, forward-only — and every retirement emits one `task:intake-ttl-retired` run-audit row plus one mailbox notice keyed on the card id.
+
+The sweep holds a card whenever any of these is true, each with its own classifier branch and test:
+
+- the project is paused (`globalPause` / `enginePaused`);
+- the card is `userPaused`/`paused`, carries a status, or is fenced by an external-block / operator-closure disposition (the fence field is the source of truth, so a half-cleared pause mirror never admits retirement);
+- the card is a workspace card with any recorded `workspaceWorktrees` state (mid-land);
+- the card carries execution/step/merge evidence, or a live session owns it;
+- the card was written during the current pass (re-read next pass);
+- the lane vocabulary cannot be resolved, the card is outside the intake/hold lanes, or the per-pass retirement cap (50) is reached;
+- the delete refuses with the typed `TaskHasDependentsError` / `TaskHasLineageChildrenError` — the card is deferred, never prose-matched.
+
 #### Revert/Undo affordance (FN-7525)
 
 Done task cards (board card inline row + context menu, the detail view, and the list context menu) expose a **Revert** action when the task has a landed commit to revert. Clicking it calls `POST /tasks/:id/revert` in `"auto"` mode:

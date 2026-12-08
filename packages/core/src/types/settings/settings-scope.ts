@@ -2154,6 +2154,24 @@ export interface ProjectSettings {
    *  Age is measured from columnMovedAt when present, otherwise updatedAt.
    *  Default: 86400000 (24 hours). Set to 0 or undefined to disable surfacing. */
   stalePausedTodoThresholdMs?: number;
+  /*
+   * FNXC:IntakeHygiene 2026-12-07-20:38 (RUFU-313):
+   * Per-creator open-card budget for autonomous intake. UNSET = no cap (byte-identical to
+   * pre-RUFU-313 behavior). A positive integer caps how many open intake-lane cards one creator
+   * source type may hold; surplus creates fold into an existing open card (History line +
+   * bounded `sourceMetadata.intakeEvidence` entry) instead of minting a row, audited as
+   * `task:intake-budget-folded`. Enforced once, in the create seam, before any task id is
+   * reserved. See docs/settings-reference.md and docs/run-audit.md.
+   */
+  autonomousIntakeOpenCardBudget?: number;
+  /*
+   * FNXC:IntakeHygiene 2026-12-07-20:38 (RUFU-313):
+   * Age horizon in DAYS for the `reconcile-stale-intake-cards` engine sweep: intake cards older
+   * than this that were never executed are retired through the soft-delete path (forward-only,
+   * audited `task:intake-ttl-retired`, one operator mailbox notice per retirement). Default 30.
+   * 0 disables the sweep. See docs/settings-reference.md and docs/run-audit.md.
+   */
+  intakeTtlDays?: number;
   /** Minimum age in milliseconds that a paused in-progress task may continue holding
    *  file-scope reservation while one or more followers are blocked by it.
    *  Self-healing rebounds qualifying holders to todo when this threshold is met.

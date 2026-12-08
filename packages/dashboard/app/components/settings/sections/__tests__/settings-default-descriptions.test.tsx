@@ -386,6 +386,14 @@ const SETTING_DESCRIPTION_KEYS: Record<string, string> = {
 /** Setting keys intentionally not surfaced as a plain Settings UI description field, with reasons. */
 const NOT_SURFACED_ALLOWLIST: Record<string, string> = {
   /*
+  FNXC:IntakeHygiene 2026-12-07-20:38 (RUFU-313):
+  Both intake-hygiene keys are core store/self-healing policy keys documented in
+  docs/settings-reference.md (and the operator-facing docs of the same change). No rendered Settings
+  field exists for them yet, so they are allowlisted here until a Settings row maps them.
+  */
+  autonomousIntakeOpenCardBudget: "schema-and-self-healing policy since RUFU-313; documented in docs/settings-reference.md, no rendered Settings field yet",
+  intakeTtlDays: "schema-and-self-healing policy since RUFU-313; documented in docs/settings-reference.md, no rendered Settings field yet",
+  /*
   FNXC:BoardStagnationAlerting 2026-12-05-21:25 (RUFU-1203 aftermath):
   RUFU-1203 landed the alertable board-stagnation authority (`23c7612024`) as three settings keys in
   `settings-schema.ts` and an engine-side notifier, and mapped none of them here, so

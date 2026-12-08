@@ -4924,3 +4924,33 @@ lane is gated in `engine-core` as `src/__tests__/heartbeat-admission-live-sessio
 case paired to an over-breadth arm — the guard must not refuse, or a lane stalls for the whole recovery cycle.
 The completion-edge race is settled by a real-ordering case (real monitor, real `completeRun`, real drain, the
 finishing round never untracked during the test), not by an injected boolean.
+
+## Intake hygiene invariants: a bounded creator and a bounded backlog (RUFU-313)
+
+Two mechanisms bound how fast the waiting queue grows, and each names the lane that can undo it.
+
+**Per-creator open-card budget (`autonomousIntakeOpenCardBudget`, unset = off).** The core task-creation
+seam (`maybeFoldIntakeBudgetSurplus` in `packages/core/src/task-store/task-creation.ts`) runs BEFORE any
+distributed id reservation: when a budgeted autonomous creator (`agent_heartbeat`, `api`, `cli`,
+`automation`, `cron`, `workflow_step`, `research`, `unknown`) already holds the budget's worth of open
+intake/hold cards, the surplus create is folded onto that creator's own oldest eligible card - a History
+line plus a bounded `sourceMetadata.intakeEvidence` entry - instead of minting a row, and one
+`task:intake-budget-folded` audit row is emitted through the FN-9177 bounded core seam. The count is a
+soft ceiling with a documented race (no new per-create advisory lock), it fails open on a broken count
+read, and human/import/replay/refine creators are exempt. **Undo lane:** the operator raising or
+clearing the setting. No sweep ever re-admits a folded finding - a folded finding is recovered by a
+human create, so folding is a write the undo does not reverse and the operator accepts that asymmetry
+deliberately.
+
+**Intake TTL retirement (`intakeTtlDays`, default 30, 0/unset = off).** The self-healing sweep
+`reconcile-stale-intake-cards` (`packages/engine/src/self-healing/intake-ttl.ts`, registered at startup
+recovery AND maintenance batch 1) soft-deletes intake cards older than the TTL that carry no execution
+evidence - a pending step list alone is NOT evidence (the operator's witness: a card sat 74 days in
+`todo` with 8 steps pending). Retirement is forward-only through `deleteTask` with
+`callerKind: "engine"`: never a lane move, never a restore path, one `task:intake-ttl-retired` audit row
+plus one mailbox notice per retirement, emitted BEFORE the notice so a mailbox outage can never undo the
+retirement or its row. Every hold is fail-closed: paused/userPaused cards, status-bearing cards,
+external-block fences, workspace mid-land cards, cards with execution evidence or a live session, and
+unresolvable lane vocabularies are all skipped with a counted outcome, never a prose match. **Undo lane:**
+a human undelete/restore only - automation never re-admits a retired card, and `unarchive` stays a human
+action.

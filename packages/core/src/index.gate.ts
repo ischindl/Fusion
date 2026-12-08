@@ -1194,6 +1194,9 @@ export {
   SelfDefeatingDependencyError,
   DependencyCycleError,
   TaskDeletedError,
+  /* FNXC:IntakeHygiene 2026-12-07-20:38 (RUFU-313): typed delete refusals the intake-TTL sweep catches and defers. */
+  TaskHasDependentsError,
+  TaskHasLineageChildrenError,
   TombstonedTaskResurrectionError,
   MergeQueueTaskNotFoundError,
   MergeQueueInvalidColumnError,
