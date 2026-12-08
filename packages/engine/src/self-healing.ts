@@ -5079,7 +5079,15 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       .sort((a, b) => maxWithheldWaitMs([b], nowMs) - maxWithheldWaitMs([a], nowMs));
     const cap = SelfHealingManager.BOARD_STAGNATION_PROBE_CAP;
     const capped = eligible.slice(0, cap);
-    const rootDir = this.options.rootDir ?? process.cwd();
+    /*
+    FNXC:AgentCwdRatchet 2026-12-07-23:50 (RUFU-731):
+    `SelfHealingOptions.rootDir` is a required `string`, so the old `?? process.cwd()` default was
+    unreachable dead code that still counted as a production serve-root read in the agent-cwd ratchet
+    (introduced by RUFU-1203 after this card was planned). The ratchet has no ALLOW entry for this file and
+    a dead fallback is not an audited read, so the fallback is deleted rather than waived: the required
+    option is consumed directly.
+    */
+    const rootDir = this.options.rootDir;
     const probe = createUnmergedCommitProbe(rootDir);
     const ids: string[] = [];
     for (const card of capped) {

@@ -778,7 +778,7 @@ invariant below is enforced structurally by `packages/engine/src/__tests__/agent
 lane that reads the process directory fails that gate rather than reaching review.
 -->
 
-A session inherits its working directory for real: the model's shell tool starts there, so a lane that never chose a directory is choosing whatever directory the server happened to be started in. **Every lane that launches an agent-capable session passes an explicit working directory, and a missing one is a named refusal rather than a default.**
+A session inherits its working directory for real: the model's shell tool starts there, so a lane that never chose a directory is choosing whatever directory the server happened to be started in. **Every lane that launches an agent-capable session passes an explicit working directory, and a missing one is a named refusal rather than a default.** A heartbeat research root or heartbeat preflight session root is the project root the monitor was configured with, never the process directory; its absence is the named refusal `HEARTBEAT_ROOT_MISSING` (RUFU-731).
 
 - **Core policy:** `assertAgentCwdAllowed(cwd, { env, lane })` in `@fusion/core` (`packages/core/src/agent-cwd-policy.ts`) returns the resolved `realpath` or throws — `TypeError` for a candidate that is not a usable directory (non-string, empty, `.`, or unresolvable), `ProtectedCheckoutError` when the resolved directory is or lives inside a `FUSION_PROTECTED_CHECKOUTS` entry. It never redirects a path. Semantics of the variable are in `docs/settings-reference.md`.
 - **Engine choke point:** `resolveSessionBoundaryRoot` in `packages/engine/src/pi.ts` applies that policy to every session the engine starts through that seam, so a lane that forgets to check is still covered — including the dashboard helper lanes that reach `createFnAgent` without a declared boundary.
@@ -793,6 +793,7 @@ A session inherits its working directory for real: the model's shell tool starts
   | `SANDBOX_WRITABLE_ROOT_MISSING` | `packages/engine/src/sandbox/sandbox-exec-policy.ts` | a sandboxed run has no explicit writable root to build its profile from |
   | `ProtectedCheckoutError` | `@fusion/core` agent cwd policy | the resolved root is a declared protected checkout |
   | `pi_settings_root_unavailable` | `packages/dashboard/src/routes/register-config-mcp-pi-settings-routes.ts` (`PiSettingsRootUnavailableError`, HTTP 503) | a pi settings or pi package request has no resolvable project root, so nothing is read or written |
+  | `HEARTBEAT_ROOT_MISSING` | `packages/engine/src/agent-heartbeat.ts` (the heartbeat monitor's root guard) | the heartbeat research tools or the heartbeat idle-preflight session have no configured project root and may not inherit the process working directory |
 
 <!--
 FNXC:AgentWorkingDirectoryPolicy 2026-11-24-07:46 (RUFU-733):
@@ -805,7 +806,7 @@ back to the process directory and appeared in the ratchet allow-list as a waiver
 - **`@fusion/pi-claude-cli` never reads the process directory at all.** The package is a standalone pi extension with zero `@fusion/*` imports, so it carries its own contract (`resolveRequiredCwd`), and it returns the declared cwd verbatim — no `resolve`/`normalize` — because ACP warm-session reuse compares cwd by identity. Its ratchet rule is zero `process.cwd()` call sites across the whole package, including the root `index.ts`.
 - **No server path in a spawn argument.** A probe or session must not grant itself access to the tree it was launched from (`--add-dir <serve root>` was the incident's write vector).
 
-Exemptions live in the ratchet test, not in new code: `packages/engine/src/__tests__/agent-cwd-ratchet.test.ts` scans `packages/engine/src`, `packages/dashboard/src`, and the whole `packages/pi-claude-cli` package (test files excluded), and every allow-listed `process.cwd()` site carries the evidence and reason it is exempt — read-only watchdog discovery and the heartbeat research root. Adding a new launch path that inherits its directory fails that test; adding a genuinely legitimate read means adding an entry with a reason.
+Exemptions live in the ratchet test, not in new code: `packages/engine/src/__tests__/agent-cwd-ratchet.test.ts` scans `packages/engine/src`, `packages/dashboard/src`, and the whole `packages/pi-claude-cli` package (test files excluded), and every allow-listed `process.cwd()` site carries the evidence and reason it is exempt — read-only watchdog discovery. The heartbeat research root used to be an exempt site; RUFU-731 fixed it (the heartbeat lane now refuses a missing root with `HEARTBEAT_ROOT_MISSING` instead of inheriting the serve directory) and moved `packages/engine/src/agent-heartbeat.ts` onto the ratchet's `FIXED_PATHS` list, so neither the research default nor the idle-preflight default can return. Adding a new launch path that inherits its directory fails that test; adding a genuinely legitimate read means adding an entry with a reason.
 
 <!--
 FNXC:AgentWorkingDirectoryPolicy 2026-11-24-07:46 (RUFU-733):

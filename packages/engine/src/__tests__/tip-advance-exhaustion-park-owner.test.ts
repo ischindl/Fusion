@@ -114,10 +114,13 @@ function harness(task: Task, options: HarnessOptions = {}) {
     logEntryOnce: async (_id: string, input: { action: string }) => { logged.push(input.action); return true; },
     getRootDir: () => "/repo",
     getTasksDir: () => "",
-    // FNXC:MergeFixtureSurface 2026-12-08-01:15: SelfHealingManager calls this seam UNGUARDED at construction,
-    // so a fixture store without it kills the sweep before any assertion runs (check-merge-fixture-store-surface).
-    // Production reads it on the self-healing IR cache path (EpochedWorkflowIrCache); this test never syncs
-    // a workflow definition mid-pass, so 0 is the honest neutral value every other repaired fixture uses.
+    /*
+    FNXC:MergeFixtureStoreSurface 2026-12-08-02:10 (RUFU-731 gate repair, pre-existing RUFU-1374 finding):
+    `new SelfHealingManager` eagerly builds its workflow-IR cache from `store.workflowDefinitionEpoch()`
+    (self-healing.ts EpochedWorkflowIrCache wiring), so every fixture store handed to the manager must
+    answer that read. This test never syncs a workflow definition mid-pass, so the honest neutral value
+    is the constant 0 — the same stub `_self-healing-store-fake.ts` uses.
+    */
     workflowDefinitionEpoch: () => 0,
   } as unknown as Record<string, unknown>;
   if (options.sink !== "absent") {

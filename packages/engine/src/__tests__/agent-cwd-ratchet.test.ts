@@ -70,12 +70,18 @@ const SCAN_ROOTS = [
  * The six entries this file used to carry for `packages/dashboard/src/routes/register-config-mcp-pi-settings-routes.ts`
  * are GONE. Those pi settings / package-manager routes now resolve their root from the scoped store and refuse
  * with `PiSettingsRootUnavailableError` when it is unknown, so they no longer touch the serve root at all and
- * need no waiver. `FOLLOW_UP_NON_AGENT` stays because `agent-heartbeat.ts` (RUFU-731) still consumes it.
+ * need no waiver.
  * Deleting the entries is only honest while the route file contains zero `process.cwd()` calls; the ratchet
  * matches a key by trimmed line and counts occurrences, so a re-introduced call fails on counts, not silently.
+ *
+ * FNXC:AgentCwdRatchet 2026-12-07-23:45 (RUFU-731):
+ * The `agent-heartbeat.ts` entry is GONE. The heartbeat lane no longer contains any `process.cwd()` read:
+ * research tools and the idle-preflight session both resolve through `requireHeartbeatRootDir`, which refuses
+ * with the named code `HEARTBEAT_ROOT_MISSING` when no root is configured instead of inheriting the serve
+ * root. The file moved to `FIXED_PATHS`, and `FOLLOW_UP_NON_AGENT` was deleted with its only consumer (the
+ * deleted entry); both remaining waiver reasons cite the RUFU-334 card directly.
  */
 const READ_ONLY = "read-only; never a spawn or session cwd";
-const FOLLOW_UP_NON_AGENT = "non-agent surface at the serve root; RUFU-334 records it as a follow-up card";
 
 const ALLOW_LIST: AllowlistEntry[] = [
   {
@@ -83,12 +89,6 @@ const ALLOW_LIST: AllowlistEntry[] = [
     line: 133,
     signature: "return process.cwd();",
     reason: "read-only git plumbing (integration-branch inference and branch-collision checks), and the last resort after the failure evidence and the task worktree rev-parse --show-toplevel both fail; no session, PTY, or agent. " + READ_ONLY,
-  },
-  {
-    file: "packages/engine/src/agent-heartbeat.ts",
-    line: 5376,
-    signature: "const rootDir = this.rootDir ?? process.cwd();",
-    reason: `Root handed to \`createResearchTools\` for artifact writes. Not a session cwd, so it is outside this invariant, but it is a write-capable root and RUFU-334 files it as a follow-up: ${FOLLOW_UP_NON_AGENT}`,
   },
   {
     file: "packages/engine/src/project-engine.ts",
@@ -150,6 +150,11 @@ const FIXED_PATHS = [
   "packages/engine/src/executor/review-arbitration.ts",
   "packages/engine/src/scheduling/cron-runner.ts",
   "packages/engine/src/sandbox/sandbox-exec-backend.ts",
+  // RUFU-731: the heartbeat lane's two serve-root reads are deleted, not waived - research tools and the
+  // idle-preflight session resolve through requireHeartbeatRootDir and refuse with HEARTBEAT_ROOT_MISSING
+  // when no root is configured. The global allowlist scan already fails on any re-introduced process.cwd()
+  // read here; this per-file check also pins the ?? process.cwd() default shape.
+  "packages/engine/src/agent-heartbeat.ts",
 ];
 
 function isProcessCwdCall(node: Parameters<typeof forEachChild>[0]): boolean {

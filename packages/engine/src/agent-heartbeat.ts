@@ -1889,7 +1889,7 @@ export class HeartbeatMonitor {
         sessionPurpose: "heartbeat",
         runtimeHint: extractRuntimeHint(agent.runtimeConfig),
         pluginRunner: this.pluginRunner,
-        cwd: this.rootDir ?? process.cwd(),
+        cwd: this.requireHeartbeatRootDir("idle-preflight"),
         systemPrompt: IDLE_PREFLIGHT_SYSTEM_PROMPT,
         tools: "readonly",
         customTools: [],
@@ -2764,6 +2764,43 @@ export class HeartbeatMonitor {
    */
   getRootDir(): string | undefined {
     return this.rootDir;
+  }
+
+  /*
+  FNXC:AgentTooling 2026-12-07-22:30 (RUFU-731):
+  The heartbeat lane's research tools and idle-preflight session must be rooted at the project root, never
+  at the process working directory. A host without a configured `rootDir` used to inherit the directory the
+  server was launched from (the RUFU-334 incident shape), so research silently read another project's docs
+  and memory and ran its synthesis/preflight sessions in that directory. A missing or blank root is now the
+  named refusal `HEARTBEAT_ROOT_MISSING`, logged at warn (the preflight catch logs at debug, so without
+  the warn the refusal would be invisible to an operator), not a silent fallback.
+
+  Correction to the intake's characterization: this root is the research providers' READ root and the cwd of
+  the synthesis/preflight sessions (ResearchProviderRegistry passes it to LocalDocsProvider, which scans
+  docs/README/AGENTS/memory under it, and to LLMSynthesisProvider and WebSearchProvider, which open sessions
+  with it as cwd) — not an artifact-write root.
+
+  The protected-checkout policy stays the single cwd authority at the pi session seam:
+  `resolveSessionBoundaryRoot` (packages/engine/src/pi.ts) applies `assertAgentCwdAllowed` to every
+  createFnAgent session's cwd, including the preflight session and the providers' synthesis sessions. That
+  policy refuses only a checkout an operator declared; it never covered a root that was never chosen, which
+  is the earlier gap this guard closes where the lane PICKS its root. No second `assertAgentCwdAllowed`
+  call is added here on purpose.
+
+  Trim only — no resolve(), no normalization — so the value handed downstream is byte-identical to what
+  was configured and a control can assert equality with it.
+  */
+  private requireHeartbeatRootDir(lane: "research-tools" | "idle-preflight"): string {
+    const configured = this.rootDir?.trim();
+    if (!configured) {
+      heartbeatLog.warn(
+        `HEARTBEAT_ROOT_MISSING lane=${lane}: heartbeat monitor has no rootDir configured; refusing to root the ${lane} at the process working directory. Configure the heartbeat monitor's rootDir (the project root).`,
+      );
+      throw new Error(
+        `HEARTBEAT_ROOT_MISSING: heartbeat ${lane} requires an explicit project rootDir; heartbeat research tools and the heartbeat preflight session may not inherit the process working directory (RUFU-731). Configure the heartbeat monitor's rootDir (the project root).`,
+      );
+    }
+    return configured;
   }
 
   /**
@@ -7803,7 +7840,7 @@ export class HeartbeatMonitor {
    * Heartbeat agents are autonomous and prompt-injectable, so workflow create/update tools must strip embedded approval-bypass flags before persisting IR. Permission policy governs whether the tool call may happen; stripApprovalFlags prevents the resulting workflow from weakening future approval gates.
    */
   private createSharedHeartbeatWorkTools(taskStore: TaskStore): ToolDefinition[] {
-    const rootDir = this.rootDir ?? process.cwd();
+    const rootDir = this.requireHeartbeatRootDir("research-tools");
     const researchTools = createResearchTools({
       store: taskStore,
       rootDir,
