@@ -173,3 +173,90 @@ describe("hasFailedPreMergeWorkflowStepRow keeps its unscoped answer for every r
     )).toBe(true);
   });
 });
+
+/*
+FNXC:OrphanGateRowScope 2026-12-08-07:10 (RUFU-1198):
+The RUFU-1064 fixture, VERBATIM from the card's `## Original Description` (the live card is `done` and
+its stored description diverged, so this description is the only surviving authority): an `in-review`
+card with `enabledWorkflowSteps = ["code-review"]`, `code-review` passed / APPROVE_WITH_NOTES at the
+branch tip (16c4e4a2ff), and ONE failed row `{plan-review, failed, REVISE, completedAt
+2026-11-23T20:26:37.018Z, planReviewAttemptCount 1, source "optional-group"}` from a prior replan
+cycle. It refused merge forever with
+`AUTO_MERGE_RETRY_REJECTED: Cannot merge RUFU-1064: task has failed pre-merge workflow steps`.
+
+The bypass-derivation and store-acceptance faces of this fixture live in `review-bypass-target.test.ts`
+and `store-bypass-review.test.ts` (Step 1); the RUFU-406 move-guard face lives in
+`workflows/__tests__/complete-column-gate-evidence.test.ts`. This block pins the merge door itself on
+the verbatim shape: identity resolved refuses nothing, identity omitted or empty refuses byte-identically.
+*/
+describe("the reported RUFU-1064 fixture, verbatim (RUFU-1198)", () => {
+  const verbatimOrphanPlanReview = {
+    workflowStepId: "plan-review",
+    status: "failed" as const,
+    verdict: "REVISE" as const,
+    // The engine stamps `phase: "pre-merge"` on every gate row (the description's row summary omits
+    // it); without it the row is not a pre-merge row at all and never reached the merge door.
+    phase: "pre-merge" as const,
+    completedAt: "2026-11-23T20:26:37.018Z",
+    planReviewAttemptCount: 1,
+    source: "optional-group" as const,
+  };
+  const verbatimCodeReviewApproved = {
+    workflowStepId: "code-review",
+    status: "passed" as const,
+    verdict: "APPROVE_WITH_NOTES" as const,
+    phase: "pre-merge" as const,
+    reviewInputFingerprint: "16c4e4a2ff",
+    completedAt: "2026-11-24T06:52:45.000Z",
+  };
+  const verbatimRows = [verbatimOrphanPlanReview, verbatimCodeReviewApproved];
+  const verbatimTask = { ...base, workflowStepResults: verbatimRows };
+  // The reported card's Code Review approved against the branch tip 16c4e4a2ff; the merge content at
+  // merge time carried that fingerprint, so the approval arm is satisfied and the ONLY evidence the
+  // door could have counted was the orphan row. Using the shared "reviewed-content" descriptor here
+  // would refuse on stale-content instead and never exercise the orphan row at all.
+  const verbatimMergeContent: MergeContentDescriptor = {
+    kind: "singular",
+    diff: { state: "fingerprint", fingerprint: "16c4e4a2ff" },
+  };
+
+  it("(a) the door returns undefined for the fixture with identity resolved", () => {
+    expect(getTaskMergeBlocker(verbatimTask, {
+      requiredPreMergeStepIds: requiredCodeReviewOnly,
+      mergeContent: verbatimMergeContent,
+    })).toBeUndefined();
+  });
+
+  it("(a) and still returns the byte-identical blocker when identity is omitted or empty", () => {
+    expect(getTaskMergeBlocker(verbatimTask, { mergeContent: verbatimMergeContent }))
+      .toBe(PRE_MERGE_STEPS_FAILED_BLOCKER);
+    expect(getTaskMergeBlocker(verbatimTask, {
+      requiredPreMergeStepIds: new Set<string>(),
+      mergeContent: verbatimMergeContent,
+    })).toBe(PRE_MERGE_STEPS_FAILED_BLOCKER);
+  });
+
+  it("(g) the row's source field is never an identity input on the door", () => {
+    for (const source of ["node", "optional-group", undefined] as const) {
+      const rows = verbatimRows.map((row) => ({ ...row, source }));
+      const task = { ...base, workflowStepResults: rows };
+      expect(getTaskMergeBlocker(task, {
+        requiredPreMergeStepIds: requiredCodeReviewOnly,
+        mergeContent: verbatimMergeContent,
+      })).toBeUndefined();
+      expect(getTaskMergeBlocker(task, { mergeContent: verbatimMergeContent })).toBe(PRE_MERGE_STEPS_FAILED_BLOCKER);
+    }
+  });
+
+  it("(AC2) a live failed row INSIDE the identity still refuses, on both input shapes", () => {
+    // The same card with Plan Review running again: the failed row is this card's evidence.
+    const liveTask = { ...base, workflowStepResults: verbatimRows };
+    const blocker = getTaskMergeBlocker(liveTask, {
+      requiredPreMergeStepIds: new Set(["code-review", "plan-review"]),
+      mergeContent: verbatimMergeContent,
+    });
+    expect(blocker).toContain("gate 'plan-review'");
+    expect(isPreMergeGateFailedBlocker(blocker)).toBe(true);
+    expect(getTaskMergeBlocker(liveTask, { mergeContent: verbatimMergeContent })).toBe(PRE_MERGE_STEPS_FAILED_BLOCKER);
+  });
+});

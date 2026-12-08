@@ -77,7 +77,7 @@ vi.mock("@fusion/core", async () => {
   };
 });
 
-import { acquireWorktreePathReservation, createIngestedCheckResolver, getCurrentRepo, getPushRepo } from "@fusion/core";
+import { acquireWorktreePathReservation, createIngestedCheckResolver, getCurrentRepo, getPushRepo, getTaskMergeBlocker } from "@fusion/core";
 import { activeSessionRegistry } from "@fusion/engine";
 import {
   cleanupMergedTaskArtifacts,
@@ -2884,5 +2884,113 @@ describe("createPrNodeGithubOps repo resolution (gh-4)", () => {
     } as never);
 
     expect(calls).toEqual(["persist", "merge"]);
+  });
+});
+
+/*
+FNXC:OrphanGateRowScope 2026-12-08-06:40 (RUFU-1198):
+The PR-merge drain forwards the workflow-resolved required-gate identity into its `getTaskMergeBlocker`
+read, inside the object literal the lane-wiring census can see. These tests drive the drain with the
+REAL door on the verbatim RUFU-1064 fixture: a card whose only failed pre-merge row belongs to a gate
+it no longer runs is no longer skipped forever, while a card with a live failed row on a required gate
+is still skipped exactly as before.
+*/
+describe("RUFU-1198: the PR-merge drain scopes its failed-row scan to the resolved gate identity", () => {
+  /** The RUFU-1064 fixture verbatim from the card description (row values, timestamps, source). */
+  function orphanedGateCard(id: string, enabledWorkflowSteps: string[]) {
+    return {
+      id,
+      title: "orphaned gate evidence",
+      description: "d",
+      column: "in-review",
+      status: null,
+      steps: [],
+      enabledWorkflowSteps,
+      prInfo: { number: 51, url: "https://example.test/pr/51", status: "open" as const, headBranch: `fusion/${id.toLowerCase()}`, baseBranch: "main" },
+      workflowStepResults: [
+        {
+          workflowStepId: "plan-review",
+          status: "failed",
+          verdict: "REVISE",
+          phase: "pre-merge",
+          completedAt: "2026-11-23T20:26:37.018Z",
+          planReviewAttemptCount: 1,
+          source: "optional-group",
+        },
+        {
+          workflowStepId: "code-review",
+          status: "passed",
+          verdict: "APPROVE_WITH_NOTES",
+          phase: "pre-merge",
+          reviewInputFingerprint: "16c4e4a2ff",
+          completedAt: "2026-11-24T06:52:45.000Z",
+        },
+      ],
+    };
+  }
+
+  function waitingGithub() {
+    return {
+      findPrForBranch: vi.fn(),
+      createPr: vi.fn(),
+      // An open PR that is not merge-ready: the drain waits instead of merging, which keeps the
+      // assertion on the PRE-readiness outcome (the drain ran at all, instead of "skipped").
+      getPrMergeStatus: vi.fn(async () => ({
+        prInfo: { number: 51, url: "https://example.test/pr/51", status: "open" as const },
+        reviewDecision: "REVIEW_REQUIRED",
+        checks: [{ name: "build", required: true, state: "pending" }],
+        mergeReady: false,
+        blockingReasons: ["checks pending"],
+      })),
+      mergePr: vi.fn(),
+    };
+  }
+
+  it("does not skip a card whose only failed pre-merge row belongs to a gate it no longer runs", async () => {
+    const task = orphanedGateCard("RUFU-1064", ["code-review"]);
+    const store = makeStore(task as never);
+    const github = waitingGithub();
+
+    const result = await processPullRequestMergeTask(
+      store as never, "/repo", task.id, github as never,
+      // The REAL door, exactly what daemon.ts/serve.ts/dashboard.ts inject in production.
+      getTaskMergeBlocker as never,
+    );
+
+    expect(result).not.toBe("skipped");
+    expect(result).toBe("waiting");
+  });
+
+  it("still skips a card with a live failed row on a REQUIRED gate", async () => {
+    // Same rows, but Plan Review runs on this card again: the failed row is this card's evidence and
+    // the drain refuses it, gate-named, exactly as before.
+    const task = orphanedGateCard("RUFU-1064-live", ["plan-review", "code-review"]);
+    const store = makeStore(task as never);
+    const github = waitingGithub();
+
+    const blockerSpy = vi.fn(getTaskMergeBlocker as never);
+    const result = await processPullRequestMergeTask(
+      store as never, "/repo", task.id, github as never, blockerSpy as never,
+    );
+
+    expect(result).toBe("skipped");
+    // The identity the drain forwarded is the workflow-resolved required set, inside the object literal.
+    const options = blockerSpy.mock.calls[0]?.[1] as { requiredPreMergeStepIds?: ReadonlySet<string> };
+    expect([...(options?.requiredPreMergeStepIds ?? [])].sort()).toEqual(["code-review", "plan-review"]);
+    expect(github.mergePr).not.toHaveBeenCalled();
+  });
+
+  it("forwards the resolved identity for the orphan card too (census-visible object literal)", async () => {
+    const task = orphanedGateCard("RUFU-1064-census", ["code-review"]);
+    const store = makeStore(task as never);
+    const github = waitingGithub();
+
+    const blockerSpy = vi.fn(getTaskMergeBlocker as never);
+    await processPullRequestMergeTask(
+      store as never, "/repo", task.id, github as never, blockerSpy as never,
+    );
+
+    const options = blockerSpy.mock.calls[0]?.[1] as { requiredPreMergeStepIds?: ReadonlySet<string> };
+    expect([...(options?.requiredPreMergeStepIds ?? [])]).toEqual(["code-review"]);
   });
 });

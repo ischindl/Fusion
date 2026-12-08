@@ -47,7 +47,7 @@ import {
   type IngestedCheckState,
 } from "@fusion/core";
 import type { Settings, TaskDetail, PrInfo, MergeResult, BranchGroup, BranchGroupPrState, PrEntity, Task } from "@fusion/core";
-import { resolveWorkflowIrForTask, resolveCompleteColumn, resolveMergeOrchestrationColumn } from "@fusion/core";
+import { resolveWorkflowIrForTask, resolveCompleteColumn, resolveMergeOrchestrationColumn, resolvePreMergeGateForTask, deriveRequiredPreMergeStepIds } from "@fusion/core";
 
 /*
 FNXC:WorkflowResolvedColumns 2026-07-30-20:10 (census-invisible moveTask destinations):
@@ -1219,7 +1219,7 @@ export type ProcessPullRequestResult = "waiting" | "merged" | "skipped";
  */
 type TaskMergeBlockerFn = (
   task: TaskDetail,
-  options?: { reviewColumns?: ReadonlySet<string> },
+  options?: { reviewColumns?: ReadonlySet<string>; requiredPreMergeStepIds?: ReadonlySet<string> },
 ) => string | undefined;
 
 /**
@@ -1272,12 +1272,29 @@ export async function processPullRequestMergeTask(
   all and keeps the documented legacy literal.
   */
   const mergeLane = resolveMergeOrchestrationColumn(await resolveWorkflowIrForTask(store, taskId));
+  /*
+  FNXC:OrphanGateRowScope 2026-12-08-05:50 (RUFU-1198):
+  The PR-merge drain must also forward the workflow-resolved required-gate identity, the same one the
+  engine merge door forwards (`project-engine.ts` -> `deriveRequiredPreMergeStepIds`). Without it a
+  dead pre-merge row — a gate the card no longer runs, or one retired via `supersededAt` — would
+  refuse this drain forever while the delivery door it mirrors does not even count the row: the drain
+  returns "skipped" silently, every cycle, with no log and no failure. An unreadable gate resolution
+  degrades to `undefined` (results-only discovery, the historical answer), never to a narrowing set.
+  The identity is PASSED inside the object literal so `scripts/lib/lane-wiring-census.mjs`, which
+  matches object-literal arguments, can see it — the ternary blind spot documented above stays closed.
+  */
+  const preMergeGate = await resolvePreMergeGateForTask(store, taskId, task.enabledWorkflowSteps, task)
+    .catch(() => null);
+  const requiredPreMergeStepIds = preMergeGate ? deriveRequiredPreMergeStepIds(preMergeGate) : undefined;
   /* The option is always PASSED and conditionally VALUED, rather than the whole argument being
      conditional: `getTaskMergeBlocker` treats an undefined `reviewColumns` exactly as it treats
      absent options, so the two are identical at runtime — but only this shape is visible to
      `scripts/lib/lane-wiring-census.mjs`, which matches an object-literal argument and cannot see a
      ternary. Wiring the gate cannot check is how this defect survived in the first place. */
-  if (getTaskMergeBlocker(task, { reviewColumns: mergeLane ? new Set([mergeLane]) : undefined })) {
+  if (getTaskMergeBlocker(task, {
+    reviewColumns: mergeLane ? new Set([mergeLane]) : undefined,
+    requiredPreMergeStepIds,
+  })) {
     return "skipped";
   }
 

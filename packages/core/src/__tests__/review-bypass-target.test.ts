@@ -94,16 +94,102 @@ describe("deriveReviewBypassTarget", () => {
     expect(target).toEqual({ kind: "failed", workflowStepId: "browser-verification", workflowStepName: "Browser Verification" });
   });
 
+  /*
+  FNXC:OrphanGateRowScope 2026-12-08-05:50 (RUFU-1198):
+  The precedence fixture was rewritten, not weakened. It used to carry a `code-review` failed row on
+  a card whose explicit `enabledWorkflowSteps: ["plan-review"]` EXCLUDES code-review — the orphan
+  shape this card exists to disown. Under the shipped identity rule (RUFU-1071, forwarded here) a
+  failed row outside the required identity is dead evidence and must not win the target; the honest
+  precedence fixture states its intent: a failed row INSIDE the identity beats an unrun required
+  gate, so one bypass never consumes two decisions. The orphan-mask case is pinned separately below.
+  */
   it("lets a failed result WIN over an unrun gate, so one bypass never consumes two decisions", () => {
     const target = deriveReviewBypassTarget(
       reviewTask({
         workflowStepResults: [step({ status: "failed" })],
+        enabledWorkflowSteps: ["code-review", "plan-review"],
+      }),
+      new Set<string>(["code-review", "plan-review"]),
+      REVIEW,
+    );
+    expect(target).toEqual({ kind: "failed", workflowStepId: "code-review", workflowStepName: "Code Review" });
+  });
+
+  /*
+  FNXC:OrphanGateRowScope 2026-12-08-05:50 (RUFU-1198), Symptom Verification face (c):
+  An orphan row NEWER than a live required-gate failure must not win the target. Before this card
+  the recency sort alone picked the dead record, masking the gate the operator actually needed to
+  act on — the RUFU-1064 shape (dead `plan-review` row dated 2026-11-23T20:26:37.018Z outliving its
+  gate while `code-review` ran). Identity narrowing makes the live gate the offered target.
+  */
+  it("never lets an orphan row newer than a live required-gate failure win the target", () => {
+    const target = deriveReviewBypassTarget(
+      reviewTask({
+        workflowStepResults: [
+          step({
+            workflowStepId: "code-review",
+            workflowStepName: "Code Review",
+            status: "failed",
+            completedAt: "2026-11-23T12:00:00.000Z",
+          }),
+          step({
+            workflowStepId: "plan-review",
+            workflowStepName: "Plan Review",
+            status: "failed",
+            completedAt: "2026-11-23T20:26:37.018Z",
+          }),
+        ],
+        enabledWorkflowSteps: ["code-review"],
+      }),
+      new Set<string>(["code-review"]),
+      REVIEW,
+    );
+    expect(target).toEqual({ kind: "failed", workflowStepId: "code-review", workflowStepName: "Code Review" });
+  });
+
+  /*
+  FNXC:OrphanGateRowScope 2026-12-08-05:50 (RUFU-1198), Symptom Verification face (d):
+  A `supersededAt`-stamped row is retired evidence: `reconcileOrphanedPreMergeGateRows` (RUFU-1071)
+  is the ONE owner that stamps it, and every consumer of the row shape disowns it thereafter. It is
+  never a bypass target, even with no identity narrowing at all.
+  */
+  it("never offers a superseded (retired) failed row as the target", () => {
+    const target = deriveReviewBypassTarget(
+      reviewTask({
+        workflowStepResults: [
+          step({
+            workflowStepId: "plan-review",
+            workflowStepName: "Plan Review",
+            status: "failed",
+            completedAt: "2026-11-23T20:26:37.018Z",
+            supersededAt: "2026-11-25T00:00:00.000Z",
+          }),
+        ],
         enabledWorkflowSteps: ["plan-review"],
       }),
       new Set<string>(["plan-review"]),
       REVIEW,
     );
-    expect(target).toEqual({ kind: "failed", workflowStepId: "code-review", workflowStepName: "Code Review" });
+    expect(target).toBeUndefined();
+  });
+
+  /*
+  FNXC:OrphanGateRowScope 2026-12-08-05:50 (RUFU-1198), Symptom Verification face (g):
+  The shipped design's only orphan test is "is this gate required on this card?" — the row's
+  `source` field is NOT an identity input. All three source shapes behave identically.
+  */
+  it("ignores the row's source field as an identity input (node / absent / optional-group)", () => {
+    for (const source of ["node", "optional-group", undefined] as const) {
+      const target = deriveReviewBypassTarget(
+        reviewTask({
+          workflowStepResults: [step({ status: "failed", source })],
+          enabledWorkflowSteps: ["code-review"],
+        }),
+        new Set<string>(["code-review"]),
+        REVIEW,
+      );
+      expect(target).toEqual({ kind: "failed", workflowStepId: "code-review", workflowStepName: "Code Review" });
+    }
   });
 
   it("treats a pending result as PRESENT, so a gate that is running is never offered for skipping", () => {

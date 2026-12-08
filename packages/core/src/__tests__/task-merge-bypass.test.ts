@@ -106,6 +106,71 @@ describe("getLatestFailedPreMergeReviewStep", () => {
   });
 });
 
+/*
+FNXC:OrphanGateRowScope 2026-12-08-05:50 (RUFU-1198, Step 1):
+Direct unit coverage for the widened failed-row selection. The narrowing rule is the one RUFU-1071
+shipped in `hasFailedPreMergeWorkflowStepRow`: ONLY a non-empty set narrows; `undefined` and an
+empty set keep the historical results-only answer byte-for-byte, because an empty set is also the
+`not-workflow-aware` / active-fast-lane / plain-prompt-node answer and is never "no gates". The
+`supersededAt` exclusion makes a retired row (RUFU-1071's `reconcileOrphanedPreMergeGateRows` is
+the ONE owner that stamps it) never a bypass target. The archived-carrier arm is untouched.
+*/
+describe("getLatestFailedPreMergeReviewStep identity narrowing (RUFU-1198)", () => {
+  const orphanRow = stepResult({
+    workflowStepId: "plan-review",
+    workflowStepName: "Plan Review",
+    completedAt: "2026-11-23T20:26:37.018Z",
+  });
+  const liveRow = stepResult({
+    workflowStepId: "code-review",
+    workflowStepName: "Code Review",
+    completedAt: "2026-11-23T12:00:00.000Z",
+  });
+
+  it("narrows to the identity: an orphan row outside a NON-EMPTY set is not selected", () => {
+    expect(getLatestFailedPreMergeReviewStep(
+      { workflowStepResults: [orphanRow] },
+      new Set(["code-review"]),
+    )).toBeUndefined();
+  });
+
+  it("a live row inside the identity still wins even when an orphan row is NEWER", () => {
+    expect(getLatestFailedPreMergeReviewStep(
+      { workflowStepResults: [liveRow, orphanRow] },
+      new Set(["code-review"]),
+    )?.workflowStepId).toBe("code-review");
+  });
+
+  it("identity OMITTED keeps the results-only answer byte-for-byte (recency sort intact)", () => {
+    expect(getLatestFailedPreMergeReviewStep({ workflowStepResults: [liveRow, orphanRow] })?.workflowStepId)
+      .toBe("plan-review");
+    expect(getLatestFailedPreMergeReviewStep({ workflowStepResults: [orphanRow] }, undefined)?.workflowStepId)
+      .toBe("plan-review");
+  });
+
+  it("identity EMPTY set keeps the results-only answer — an empty set is not \"no gates\"", () => {
+    expect(getLatestFailedPreMergeReviewStep({ workflowStepResults: [liveRow, orphanRow] }, new Set())?.workflowStepId)
+      .toBe("plan-review");
+  });
+
+  it("a superseded (retired) row is never a target, with or without identity", () => {
+    const retired = { ...orphanRow, supersededAt: "2026-11-25T00:00:00.000Z" };
+    expect(getLatestFailedPreMergeReviewStep({ workflowStepResults: [retired] })).toBeUndefined();
+    expect(getLatestFailedPreMergeReviewStep({ workflowStepResults: [retired, liveRow] }, new Set(["code-review"]))?.workflowStepId)
+      .toBe("code-review");
+  });
+
+  it("the row's source field is never an identity input (node / optional-group / absent behave alike)", () => {
+    for (const source of ["node", "optional-group", undefined] as const) {
+      const row = { ...liveRow, source };
+      expect(getLatestFailedPreMergeReviewStep({ workflowStepResults: [row] }, new Set(["code-review"]))?.workflowStepId)
+        .toBe("code-review");
+      expect(getLatestFailedPreMergeReviewStep({ workflowStepResults: [row] })?.workflowStepId)
+        .toBe("code-review");
+    }
+  });
+});
+
 describe("bypass invariant on getTaskMergeBlocker", () => {
   it("clears the failed-pre-merge-step blocker once the step is rewritten to skipped with bypass metadata", () => {
     const failing = {

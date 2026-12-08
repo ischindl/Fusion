@@ -49,6 +49,33 @@ refusing the card forever at a ceiling it exhausted in an earlier episode. Both 
 that cannot be merged). Lifecycle containment holds: neither sweep moves a card, clears an operator pause,
 or burns a retry budget, and `self-healing.ts` carries only their registrations and two delegating methods.
 
+### The residual identity-blind surfaces converge (RUFU-1198)
+
+The reported failure (RUFU-1064: a deselected Plan Review group's dead `failed` row refusing merge forever)
+was measured on the merge door, but the identity-blind scan survived at the surfaces that decide what the
+operator and the engine may do ABOUT that row. RUFU-1198 converges every remaining one onto the same
+resolved required-gate identity, and never adds a second retirement authority:
+
+- **Bypass target selection** (`deriveReviewBypassTarget` / `getLatestFailedPreMergeReviewStep`): a
+  `supersededAt` row is retired evidence and is never offered as a bypass target even with no identity at
+  all; and a failed row whose gate a populated explicit `enabledWorkflowSteps` list omits is withheld from
+  the failed-target arm, falling to the IR-resolving branch. The withhold requires positive proof (a
+  non-empty explicit list) and can never approve acceptance — a live gate's own `failed` row still refuses
+  gate-named, so no live refusal is laundered. The row's `source` field is never an identity input.
+- **Store acceptance** (`bypassFailedPreMergeReviewStep`): the same withhold, applied lazily — the required
+  set is only resolved when no failed target already names one, keeping the pre-RUFU-179 single-IR-read
+  contract. A card whose only failed record is dead now answers the frozen
+  `no failed pre-merge review step found` refusal instead of a dead affordance.
+- **Delivery doors**: the re-arm facts (`resolveMergeRarmFacts`) and the CLI PR-merge drain now forward the
+  resolved set into their merge-blocker reads, completing the pairing rule above at the last two
+  withholding doors. The drain resolves identity through the same
+  `resolvePreMergeGateForTask` + `deriveRequiredPreMergeStepIds` derivation and passes it inside the object
+  literal; an unreadable gate resolution degrades to results-only, never to a narrowing set.
+- **The complete-column guard** (RUFU-406) was already required-set-scoped and `supersededAt`-aware; the
+  reported fixture is now pinned across all four surfaces plus the retired-row History line (which names
+  the gate and the reason through RUFU-1071's existing writer), so the contract is byte-pinned on the
+  verbatim RUFU-1064 rows.
+
 ## A frozen shared read model is never a consumer's scratchpad (RUFU-1004)
 
 `TaskStore.listTasks` hands every coalescable reader ONE frozen shared snapshot (the in-flight

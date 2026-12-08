@@ -187,6 +187,13 @@ describe("reconcileOrphanedPreMergeGateRows", () => {
     expect(auditEvents.map((event) => event.mutationType)).toEqual(["task:reconcile-orphaned-gate-row-repaired"]);
     expect(auditEvents[0]!.metadata.retiredRowCount).toBe(1);
     expect(history).toHaveLength(1);
+    /*
+    FNXC:OrphanGateRowScope 2026-12-08-07:10 (RUFU-1198, AC3): the retired-row History line must name
+    the gate and the reason, so the operator reading the card can see WHICH row was retired and WHY.
+    Pinned on RUFU-1071's existing writer — this card authors no second History writer, badge, or notice.
+    */
+    expect(history[0]!.action).toContain("plan-review");
+    expect(history[0]!.action).toContain("no longer requires");
   });
 
   it("does NOT report `no-orphan-row` or `required-identity-empty` on the exemplar shape", async () => {

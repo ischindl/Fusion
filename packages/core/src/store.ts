@@ -3421,7 +3421,32 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
       }
 
       const results = task.workflowStepResults ?? [];
-      const failedTarget = getLatestFailedPreMergeReviewStep(task);
+      /*
+      FNXC:OrphanGateRowScope 2026-12-08-05:50 (RUFU-1198):
+      THE FAILED TARGET MAY NOT BE DEAD EVIDENCE. `getLatestFailedPreMergeReviewStep` now excludes
+      `supersededAt` rows (a retired row is not a bypass target); this withhold closes the second
+      door: when the card carries an EXPLICIT `enabledWorkflowSteps` array that excludes the failed
+      row's gate, that row is not treated as the failed target and control falls to the existing
+      IR-resolving branch below. Positive-proof narrowing only, mirroring the shipped merge-door rule
+      (RUFU-1071) and the `Array.isArray(task.enabledWorkflowSteps)` precedent in `merger.ts`:
+      the explicit list may only WITHHOLD an offer, never approve acceptance — a required prompt-node
+      gate absent from the list is still handled by the IR branch, so no live refusal is laundered.
+      A card whose only failed record is dead now falls through to the frozen
+      `no failed pre-merge review step found` refusal instead of a dead affordance.
+      */
+      const latestFailedTarget = getLatestFailedPreMergeReviewStep(task);
+      /*
+      The withhold requires a NON-EMPTY explicit list, exactly like the shipped narrowing rule: an
+      explicit `[]` is no positive proof that any gate is disabled (it is also what a default-
+      selection-free creation yields, as `store-bypass-review.test.ts` seeds), so it keeps the
+      results-only answer byte-for-byte. Only a populated list that omits the gate withholds.
+      */
+      const failedTarget = latestFailedTarget
+        && Array.isArray(task.enabledWorkflowSteps)
+        && task.enabledWorkflowSteps.length > 0
+        && !task.enabledWorkflowSteps.includes(latestFailedTarget.workflowStepId)
+        ? undefined
+        : latestFailedTarget;
       /*
       The required-gate set is only consulted when NO failed result already names the target, which
       keeps the pre-RUFU-179 laziness exactly: a failed-target bypass never pays for a second IR read
@@ -3472,12 +3497,27 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
       MORE permissive than the menu — RUFU-179's safe direction (an API-reachable escape, never a
       dead affordance).
       */
-      const bypassTarget = deriveReviewBypassTarget(
+      const derivedBypassTarget = deriveReviewBypassTarget(
         task,
         new Set(requiredForBypass),
         new Set(reviewColumns),
         requiredPostMergeForBypass,
       );
+      /*
+      FNXC:OrphanGateRowScope 2026-12-08-05:50 (RUFU-1198):
+      The derivation's failed class narrows on the RESOLVED required set, which is empty whenever the
+      IR resolves no required pre-merge step (e.g. the dead gate was an optional group the explicit
+      list excluded). In that shape the derivation would still offer the dead row result-only. Apply
+      the same explicit-list withhold here so the offer can never name a gate the card does not run;
+      the refusal below stays the honest answer for an orphan-only card.
+      */
+      const bypassTarget = derivedBypassTarget
+        && derivedBypassTarget.kind === "failed"
+        && Array.isArray(task.enabledWorkflowSteps)
+        && task.enabledWorkflowSteps.length > 0
+        && !task.enabledWorkflowSteps.includes(derivedBypassTarget.workflowStepId)
+        ? undefined
+        : derivedBypassTarget;
       const absentStepId = bypassTarget && bypassTarget.kind === "absent" ? bypassTarget.workflowStepId : undefined;
       /*
       FNXC:PostMergeGateWaiver 2026-11-14-01:45 (RUFU-599 reproduction 1, RUFU-474):
@@ -3526,8 +3566,15 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
       An audited bypass is an outage escape hatch, never a way to erase a real review finding.
       Keep failed evidence with any open finding merge-blocking so the operator must obtain a fresh
       review result; resolved and superseded findings remain historical and do not trigger this guard.
+
+      FNXC:OrphanGateRowScope 2026-12-08-06:05 (RUFU-1198):
+      The guard now reads the row THIS bypass will actually rewrite. When a failed target exists it
+      IS that row (byte-identical to the shipped behavior); when the explicit-selection withhold
+      disowns a dead failed row, the rewritten row can come from the unapproved/post-merge classes,
+      and a guard that only inspected the disowned row would silently drop its findings protection.
       */
-      if (failedTarget?.findings?.some((finding) => finding.resolution === undefined || finding.resolution === "open")) {
+      const guardedRow = failedTarget ?? unapprovedTarget ?? postMergeRowTarget;
+      if (guardedRow?.findings?.some((finding) => finding.resolution === undefined || finding.resolution === "open")) {
         throw new Error(`Cannot bypass review lane for ${id}: failed review has open findings`);
       }
 

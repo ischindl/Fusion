@@ -404,13 +404,25 @@ export async function resolveMergeRarmFacts(
     : [];
   const gate = await resolvePreMergeGateForTask(store, task.id, task.enabledWorkflowSteps, task).catch(() => null);
   const settings = await store.getSettings?.().catch(() => undefined);
+  const requiredPreMergeStepIds = new Set(gate?.requiredPreMergeStepIds ?? []);
+  /*
+  FNXC:OrphanGateRowScope 2026-12-08-05:50 (RUFU-1198):
+  The merge-blocker read must carry the SAME identity the gate resolved, or the re-arm ladder would
+  reason about a blocker the delivery door would never have written: a dead pre-merge row (gate the
+  card no longer runs, or retired via `supersededAt`) refused the merge nowhere else, yet counted here.
+  `deriveRequiredPreMergeStepIds` semantics are honored by construction — an empty resolved set stays
+  an empty set, and the door treats empty as results-only discovery (never "no gates").
+  */
   return {
     irMergeNodeIds: new Set(mergeFrontierNodeIds),
     reviewColumns: new Set(gate?.reviewColumns ?? []),
-    requiredPreMergeStepIds: new Set(gate?.requiredPreMergeStepIds ?? []),
+    requiredPreMergeStepIds,
     workflowId: resolved?.workflowId ?? null,
     mergeFrontierNodeIds,
-    mergeBlocker: getTaskMergeBlocker(task, { reviewColumns: gate?.reviewColumns }) ?? null,
+    mergeBlocker: getTaskMergeBlocker(task, {
+      reviewColumns: gate?.reviewColumns,
+      requiredPreMergeStepIds,
+    }) ?? null,
     autoMergeAllowed: settings ? allowsAutoMergeProcessing(task, settings) : true,
   };
 }

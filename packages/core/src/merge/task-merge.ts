@@ -1009,9 +1009,24 @@ FNXC:ReviewLaneBypass 2026-09-06-00:47:
 An archived remediation carrier preserves a failed review for history but used to erase the only
 status the audited operator bypass could select. Select that carrier without changing archive writers;
 a live failure remains preferred and automatic remediation continues to select only live failures.
+
+FNXC:OrphanGateRowScope 2026-12-08-05:50 (RUFU-1198):
+THE FAILED ARM NOW ANSWERS THE SAME IDENTITY QUESTION THE MERGE DOOR ALREADY ASKS. The bypass affordance
+used to select ANY pre-merge `status === "failed"` row, so a dead record — a row whose gate the card no
+longer runs, or one `reconcileOrphanedPreMergeGateRows` has retired with `supersededAt` — could be
+offered as "the" bypass target, and a dead row newer than a live refusal could mask the gate the
+operator actually needs to act on. The optional `requiredPreMergeStepIds` applies the rule shipped by
+RUFU-1071 in `hasFailedPreMergeWorkflowStepRow` VERBATIM: only a NON-EMPTY set narrows; `undefined` and
+an empty set keep the historical results-only answer byte-for-byte, because an empty set is also the
+`not-workflow-aware` / active-fast-lane / plain-prompt-node answer and is never a "no gates" signal.
+A `supersededAt` row is not a bypass target: every other consumer of the row shape already disowns it
+(see the RUFU-1071 comment above), and offering a retired row would be a dead affordance the store's
+own scan would then refuse. The archived-carrier arm, the recency sort, and the one-argument behavior
+are unchanged.
 */
 export function getLatestFailedPreMergeReviewStep(
   task: Pick<Task, "workflowStepResults">,
+  requiredPreMergeStepIds?: ReadonlySet<string>,
 ): WorkflowStepResult | undefined {
   const results = task.workflowStepResults ?? [];
   const recentFirst = (a: WorkflowStepResult, b: WorkflowStepResult) => {
@@ -1020,7 +1035,9 @@ export function getLatestFailedPreMergeReviewStep(
     return (Number.isFinite(bTs) ? bTs : 0) - (Number.isFinite(aTs) ? aTs : 0);
   };
   const isPreMerge = (result: WorkflowStepResult) => (result.phase || "pre-merge") === "pre-merge";
-  return results.filter((result) => isPreMerge(result) && result.status === "failed").sort(recentFirst)[0]
+  return results.filter((result) => isPreMerge(result) && result.status === "failed"
+    && !result.supersededAt
+    && (!requiredPreMergeStepIds?.size || requiredPreMergeStepIds.has(result.workflowStepId))).sort(recentFirst)[0]
     ?? results.filter((result) => isPreMerge(result)
       && isArchivedRemediationCarrier(result)
       && (result.remediationArchivedFromStatus === "failed" || result.remediationArchivedFromStatus === "advisory_failure")

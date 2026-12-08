@@ -626,4 +626,112 @@ pgDescribe("TaskStore.bypassFailedPreMergeReviewStep", () => {
       store().bypassFailedPreMergeReviewStep("FN-RENAMED", { reason: "operator override" } as never),
     ).rejects.toThrow(/must be in 'validating'/);
   });
+
+  /*
+  FNXC:OrphanGateRowScope 2026-12-08-05:50 (RUFU-1198, Step 1) — Symptom Verification faces (a), (b), (c), (e).
+  The verbatim RUFU-1064 fixture: an `in-review` card with `enabledWorkflowSteps = ["code-review"]`,
+  one orphan failed row `{plan-review, failed, REVISE, 2026-11-23T20:26:37.018Z, source:
+  "optional-group"}` from a prior replan cycle, and `code-review` passed / APPROVE_WITH_NOTES at
+  2026-11-24T06:52:45Z. The card's only failed record is dead evidence: the store must refuse with
+  its byte-frozen sentence instead of offering the orphan as a bypass target, and a live failed row
+  inside the identity must still be offered and accepted even when an orphan row is newer.
+  */
+  const ORPHAN_PLAN_REVIEW = {
+    workflowStepId: "plan-review",
+    workflowStepName: "Plan Review",
+    phase: "pre-merge" as const,
+    status: "failed" as const,
+    verdict: "REVISE" as const,
+    completedAt: "2026-11-23T20:26:37.018Z",
+    planReviewAttemptCount: 1,
+    source: "optional-group" as const,
+  };
+  const APPROVED_CODE_REVIEW = {
+    workflowStepId: "code-review",
+    workflowStepName: "Code Review",
+    phase: "pre-merge" as const,
+    status: "passed" as const,
+    verdict: "APPROVE_WITH_NOTES" as const,
+    reviewKind: "code" as const,
+    completedAt: "2026-11-24T06:52:45.000Z",
+  };
+
+  it("refuses an orphan-only card with the frozen sentence — the dead row is never a bypass target", async () => {
+    await seedInReviewTask("FN-BYP-ORPHAN", { workflowStepResults: [APPROVED_CODE_REVIEW, ORPHAN_PLAN_REVIEW] });
+    await store().updateTask("FN-BYP-ORPHAN", { enabledWorkflowSteps: ["code-review"] });
+
+    await expect(
+      store().bypassFailedPreMergeReviewStep("FN-BYP-ORPHAN", { reason: "operator override" }),
+    ).rejects.toThrow("Cannot bypass review lane for FN-BYP-ORPHAN: no failed pre-merge review step found");
+
+    // The orphan row is untouched: no bypass, no rewrite, no audit row.
+    const task = await store().getTask("FN-BYP-ORPHAN");
+    const orphan = task.workflowStepResults?.find((r) => r.workflowStepId === "plan-review");
+    expect(orphan?.status).toBe("failed");
+    expect(orphan?.bypassedBy).toBeUndefined();
+  });
+
+  it("never lets an orphan row NEWER than a live required-gate failure win the target", async () => {
+    const liveCodeReviewFailed = {
+      ...failedStep(),
+      completedAt: "2026-11-23T12:00:00.000Z",
+    };
+    await seedInReviewTask("FN-BYP-ORPHAN-NEWER", {
+      workflowStepResults: [liveCodeReviewFailed, { ...ORPHAN_PLAN_REVIEW, completedAt: "2026-11-23T20:26:37.018Z" }],
+    });
+    await store().updateTask("FN-BYP-ORPHAN-NEWER", { enabledWorkflowSteps: ["code-review"] });
+
+    const updated = await store().bypassFailedPreMergeReviewStep("FN-BYP-ORPHAN-NEWER", {
+      reason: "Runfusion/Fusion#1946 no-verdict dispatch defect",
+      actor: "operator-1",
+    });
+
+    const live = updated.workflowStepResults?.find((r) => r.workflowStepId === "code-review");
+    expect(live?.status).toBe("skipped");
+    expect(live?.bypassedBy).toBe("operator-1");
+    const orphan = updated.workflowStepResults?.find((r) => r.workflowStepId === "plan-review");
+    expect(orphan?.status).toBe("failed");
+  });
+
+  it("never offers a superseded (retired) failed row as the target", async () => {
+    /*
+    The failed arm excludes retired rows, so a card whose ONLY failed record is superseded has no
+    failed target at all — the frozen refusal is the honest answer. (The unapproved/absent classes
+    are a different affordance for LIVE gates with no current approval; this face pins the failed
+    arm's retirement exclusion at the store door.)
+    */
+    const retired = { ...ORPHAN_PLAN_REVIEW, supersededAt: "2026-11-25T00:00:00.000Z" };
+    await seedInReviewTask("FN-BYP-SUPERSEDED", { workflowStepResults: [retired] });
+
+    await expect(
+      store().bypassFailedPreMergeReviewStep("FN-BYP-SUPERSEDED", { reason: "operator override" }),
+    ).rejects.toThrow("Cannot bypass review lane for FN-BYP-SUPERSEDED: no failed pre-merge review step found");
+  });
+
+  it("still accepts a live failed row INSIDE the identity when an explicit list is present", async () => {
+    await seedInReviewTask("FN-BYP-LIVE", { workflowStepResults: [failedStep()] });
+    await store().updateTask("FN-BYP-LIVE", { enabledWorkflowSteps: ["code-review"] });
+
+    const updated = await store().bypassFailedPreMergeReviewStep("FN-BYP-LIVE", {
+      reason: "Runfusion/Fusion#1946 no-verdict dispatch defect",
+      actor: "operator-1",
+    });
+
+    const result = updated.workflowStepResults?.[0];
+    expect(result?.status).toBe("skipped");
+    expect(result?.bypassedBy).toBe("operator-1");
+    expect(result?.bypassedFromStatus).toBe("failed");
+  });
+
+  it("keeps result-only behavior for an explicit EMPTY list (an empty list is not positive proof)", async () => {
+    await seedInReviewTask("FN-BYP-EMPTYLIST", { workflowStepResults: [failedStep()] });
+    await store().updateTask("FN-BYP-EMPTYLIST", { enabledWorkflowSteps: [] });
+
+    const updated = await store().bypassFailedPreMergeReviewStep("FN-BYP-EMPTYLIST", {
+      reason: "Runfusion/Fusion#1946 no-verdict dispatch defect",
+      actor: "operator-1",
+    });
+
+    expect(updated.workflowStepResults?.[0]?.status).toBe("skipped");
+  });
 });

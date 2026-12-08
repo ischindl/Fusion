@@ -293,7 +293,18 @@ export function deriveReviewBypassDecision(
     return { kind: "declined", decline: { reason: "not-in-review-lane" } };
   }
 
-  const failedStep: WorkflowStepResult | undefined = getLatestFailedPreMergeReviewStep(task);
+  /*
+  FNXC:OrphanGateRowScope 2026-12-08-05:50 (RUFU-1198):
+  The failed class now receives the required-gate identity it was already handed, applying the rule
+  shipped by RUFU-1071 in `hasFailedPreMergeWorkflowStepRow`: only a NON-EMPTY set narrows, and a
+  `supersededAt` row is never a target. Without this, the OFFER could name a dead record — a failed
+  row whose gate the card no longer runs, or one the orphan-row owner has retired — while the merge
+  door (identity-scoped) does not even count that row, so the menu would point the operator at an
+  escape hatch for evidence that blocks nothing, and a dead row newer than a live refusal would mask
+  the gate the operator actually needs to act on. Offer == accept (RUFU-179) holds because the store
+  accepts through the same derivation and withholds by the card's own explicit selection.
+  */
+  const failedStep: WorkflowStepResult | undefined = getLatestFailedPreMergeReviewStep(task, requiredStepIds);
   if (failedStep) {
     return {
       kind: "offered",

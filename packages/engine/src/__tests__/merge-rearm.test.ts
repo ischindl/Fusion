@@ -20,6 +20,7 @@ import {
   classifyInertMergeReentry,
   mergeRarmSignature,
   readMergeRarmMarker,
+  resolveMergeRarmFacts,
 } from "../executor/merge-rearm.js";
 import { applyTaskPatch } from "./fixtures/task-patch-store.js";
 
@@ -410,5 +411,98 @@ describe("RUFU-834 Step 1: the seam is wired to the store contract it claims", (
     });
     expect(readMergeRarmMarker(patched)?.attempt).toBe(1);
     expect(patched.sourceMetadataPatch).toBeUndefined();
+  });
+});
+
+/*
+FNXC:OrphanGateRowScope 2026-12-08-06:40 (RUFU-1198):
+The re-arm ladder builds its delivery-decisive `mergeBlocker` fact from `getTaskMergeBlocker`, and this
+card's code change forwards the ALREADY-RESOLVED required-gate identity into that call. These tests pin
+both sides on the verbatim RUFU-1064 fixture (the reported orphaned gate evidence): a dead pre-merge
+row must not produce a re-arm refusal where the delivery door it mirrors does not even count the row,
+and a live required-gate failure — or an unresolvable identity — must still refuse exactly as before.
+*/
+describe("RUFU-1198: resolveMergeRarmFacts forwards the resolved gate identity to the merge door", () => {
+  /** Workflow-aware store whose selection read returns nothing — the builtin:coding default shape. */
+  function gateResolvingStore() {
+    return {
+      getTaskWorkflowSelectionAsync: async () => null,
+      getWorkflowDefinition: async () => undefined,
+    } as any;
+  }
+
+  /** A store with NO selection readers: legacy/test-double shape, results-only discovery. */
+  function resultsOnlyStore() {
+    return {
+      getWorkflowDefinition: async () => undefined,
+    } as any;
+  }
+
+  /**
+   * The RUFU-1064 fixture verbatim from the card description: `enabledWorkflowSteps = ["code-review"]`,
+   * Code Review passed/APPROVE_WITH_NOTES at the branch tip, and ONE failed row for a gate the card no
+   * longer runs. The row values and both timestamps are copied from `## Original Description`.
+   */
+  function orphanCard(overrides: Record<string, unknown> = {}) {
+    return {
+      id: "RUFU-1064",
+      column: REVIEW,
+      paused: false,
+      userPaused: false,
+      autoMerge: true,
+      enabledWorkflowSteps: ["code-review"],
+      steps: [],
+      workflowStepResults: [
+        {
+          workflowStepId: "plan-review",
+          status: "failed",
+          verdict: "REVISE",
+          phase: "pre-merge",
+          completedAt: "2026-11-23T20:26:37.018Z",
+          planReviewAttemptCount: 1,
+          source: "optional-group",
+        },
+        {
+          workflowStepId: "code-review",
+          status: "passed",
+          verdict: "APPROVE_WITH_NOTES",
+          phase: "pre-merge",
+          reviewInputFingerprint: "16c4e4a2ff",
+          completedAt: "2026-11-24T06:52:45.000Z",
+        },
+      ],
+      ...overrides,
+    } as any;
+  }
+
+  it("resolves the required identity from the workflow and refuses nothing for the orphan row", async () => {
+    const facts = await resolveMergeRarmFacts(gateResolvingStore(), orphanCard());
+
+    // The identity the facts object carries is the same one the door call forwards.
+    expect([...facts.requiredPreMergeStepIds]).toEqual(["code-review"]);
+    // A dead pre-merge row on a gate the card no longer runs is NOT blocking evidence.
+    expect(facts.mergeBlocker).toBeNull();
+  });
+
+  it("still refuses for a live failed row on a REQUIRED gate", async () => {
+    // Same card, but both gates run: the failed plan-review row is this card's evidence again. The
+    // approval arm names the gate and keeps precedence over the generic failed-row sentence, so the
+    // assertion reads the gate identity, not the exact arm.
+    const facts = await resolveMergeRarmFacts(gateResolvingStore(), orphanCard({
+      enabledWorkflowSteps: ["plan-review", "code-review"],
+    }));
+
+    expect([...facts.requiredPreMergeStepIds].sort()).toEqual(["code-review", "plan-review"]);
+    expect(facts.mergeBlocker).toContain("gate 'plan-review'");
+  });
+
+  it("never launders: a store that cannot resolve the identity keeps the results-only refusal", async () => {
+    // No selection readers at all — the historical shape. The facts identity stays EMPTY (which the
+    // door reads as results-only discovery, never "no gates"), so the orphan row still refuses here
+    // exactly as it did before this card, and the identity-omitted semantics are untouched.
+    const facts = await resolveMergeRarmFacts(resultsOnlyStore(), orphanCard());
+
+    expect(facts.requiredPreMergeStepIds.size).toBe(0);
+    expect(facts.mergeBlocker).toContain("task has failed pre-merge workflow steps");
   });
 });

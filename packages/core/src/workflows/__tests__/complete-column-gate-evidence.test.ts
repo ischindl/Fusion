@@ -188,6 +188,36 @@ describe("resolveCompleteColumnGateEvidence", () => {
     expect(evidence).toMatchObject({ refuse: false, findings: [], requiredPreMergeGateCount: 2 });
   });
 
+  /*
+  FNXC:OrphanGateRowScope 2026-12-08-07:10 (RUFU-1198):
+  The RUFU-406 complete-column face of the reported RUFU-1064 fixture. The guard is already
+  required-set-scoped and supersededAt-aware; these pins prove the orphan fixture yields no finding
+  (a dead plan-review row cannot hold a card out of `done`) while a live failed gate on a required
+  set still refuses the move — the two sides of the invariant, on the verbatim row values.
+  */
+  it("yields no finding for the RUFU-1064 orphan fixture, while a live failed required gate still refuses", () => {
+    const orphanRows = [
+      row({ workflowStepId: "plan-review", status: "failed", verdict: "REVISE", completedAt: "2026-11-23T20:26:37.018Z" }),
+      row({ workflowStepId: "code-review", verdict: "APPROVE_WITH_NOTES", reviewInputFingerprint: "16c4e4a2ff", completedAt: "2026-11-24T06:52:45.000Z" }),
+    ];
+
+    // The card runs Code Review only: the dead plan-review row is outside the required identity.
+    const orphan = resolveCompleteColumnGateEvidence({
+      ir: BUILTIN_CODING_WORKFLOW_IR,
+      task: taskWith(orphanRows, ["code-review"]),
+    });
+    expect(orphan.refuse).toBe(false);
+    expect(orphan.findings).toEqual([]);
+
+    // The same rows with Plan Review required again: the failed row refuses the move into `done`.
+    const live = resolveCompleteColumnGateEvidence({
+      ir: BUILTIN_CODING_WORKFLOW_IR,
+      task: taskWith(orphanRows, ["plan-review", "code-review"]),
+    });
+    expect(live.refuse).toBe(true);
+    expect(live.findings).toEqual([{ gateId: "plan-review", lane: "pre-merge", state: "not-approved" }]);
+  });
+
   it("orders findings pre-merge-first and by gate id so the refusal sentence is byte-stable", () => {
     const evidence = resolveCompleteColumnGateEvidence({
       ir: BUILTIN_CODING_WORKFLOW_IR,
