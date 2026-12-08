@@ -275,6 +275,22 @@ export interface HoldReleasePass {
    */
   wallNet<T>(name: string, fn: () => T | Promise<T>): Promise<T>;
   /*
+  FNXC:HoldReleasePrefetchAttribution 2026-12-08-13:24 (RUFU-1406 Step 1):
+  One EXCLUSIVE wall ms per `prefetch:*` child, the sibling of `slotChildren` for the reading phase.
+  The `prefetch` figure on the summary line used to be a single anonymous span: measured on
+  proj_9326d74a133b421a (2026-12-08) it ran 7 158-13 827 ms against a ~10 s release budget, two passes
+  spent 11-13 s in `getSettings` alone, and the pass printed `examined=0` with no name for the leg that
+  ate the budget. Children deliberately do NOT go through `phases`/`recorded` (the RUFU-698 rule), so
+  the reconciling `(candidate-filter=…, unattributed=…)` list keeps its exact meaning. The prefetch
+  legs are FLAT leaves - no leg wraps another named window - so one FULL recorder (`prefetchWall`) is
+  the honest shape and no net variant exists yet; a future nested leg must add one rather than reuse
+  this. Reconciliation contract (RUFU-719's rule, applied to the reading phase):
+  `sum(prefetchChildren) + prefetch:residual === the printed prefetch figure`, on BOTH summary shapes.
+  */
+  prefetchChildren: Map<string, number>;
+  /** Record `fn`'s wall time under a `prefetch:*` child name without touching the reconciling buckets. Use for a true leaf. */
+  prefetchWall<T>(name: string, fn: () => T | Promise<T>): Promise<T>;
+  /*
   FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
   Which gate refused each card's reservation during THIS pass, keyed by task id. This exists because the
   reservation seam could say only "no": `Scheduler.reserveSlot` returned a bare `null` from each of its 21
@@ -348,6 +364,7 @@ function createHoldReleasePass(now: () => number, counters?: SweepCounters): Hol
   telescopes correctly at every depth — `sum(slotChildren)` then never counts a nested window twice.
   */
   let slotRecorded = 0;
+  const prefetchChildren = new Map<string, number>();
   const add = (name: string, ms: number): void => {
     phases.set(name, (phases.get(name) ?? 0) + ms);
     recorded += ms;
@@ -357,6 +374,7 @@ function createHoldReleasePass(now: () => number, counters?: SweepCounters): Hol
     phases,
     slotChildren,
     netWallMs,
+    prefetchChildren,
     slotCalls: 0,
     promptMemo: new Map(),
     workItemMemo: new Map(),
@@ -381,6 +399,13 @@ function createHoldReleasePass(now: () => number, counters?: SweepCounters): Hol
       const exclusive = Math.max(0, wallMs - (slotRecorded - slotBefore) - (recorded - recordedBefore));
       slotChildren.set(name, (slotChildren.get(name) ?? 0) + exclusive);
       slotRecorded += exclusive;
+      return value;
+    },
+    async prefetchWall<T>(name: string, fn: () => T | Promise<T>): Promise<T> {
+      const start = now();
+      const value = await fn();
+      const ms = Math.max(0, now() - start);
+      prefetchChildren.set(name, (prefetchChildren.get(name) ?? 0) + ms);
       return value;
     },
     async time<T>(name: string, fn: () => T | Promise<T>): Promise<T> {
@@ -497,6 +522,15 @@ export interface HoldReleaseDeps {
   irCache?: Map<string, WorkflowIr>;
   /** Maximum sweep work budget; in-flight store operations cannot be cancelled. */
   budgetMs?: number;
+  /*
+  FNXC:HoldReleasePrefetchAllowance 2026-12-08-13:24 (RUFU-1406 Step 2):
+  Maximum wall time for the READING phase (settings, board read, selection legs, pool map). The release
+  budget (`budgetMs`) is charged to the EXAMINE phase alone: its deadline is pinned when the reading
+  phase ends, so a slow read can no longer spend the budget before the first card is examined. An
+  in-flight store operation cannot be cancelled, so a single slow leg overshoots this allowance by at
+  most one leg; the overshoot is printed (`prefetch-truncated`) rather than silently charged to examine.
+  */
+  prefetchAllowanceMs?: number;
   /*
   FNXC:HoldReleaseSingleBoardRead 2026-11-30-16:20 (RUFU-1207 Step 4 / AC4):
   The board this pass decides on, supplied by a caller that has ALREADY read it. Why this exists: the
@@ -1711,6 +1745,28 @@ export const SWEEP_READ_FIELDS = [
 ] as const satisfies readonly TaskListReadField[];
 
 const SWEEP_BUDGET_MS = 10_000;
+/*
+FNXC:HoldReleasePrefetchAllowance 2026-12-08-13:24 (RUFU-1406):
+One wall-clock deadline used to govern BOTH the reading phase and the release loop, and on a
+1 168-task board the read spent all of it: passes printed `prefetch 7158-13827ms` against this ~10 s
+budget with `examined=0` and `released=0`, some dying at `preambleStage=before-board-read`, while the
+WIP inflow stayed structurally impossible (RUFU-1406). `getSettings` alone was measured at 11-13 s in
+two passes under host contention (load 20.75), and the self-read `listTasks` leg reached 13.8 s.
+
+This is an ALLOWANCE, not a new budget: `SWEEP_BUDGET_MS` stays 10 s and is now charged ONLY to the
+examine phase, whose deadline is pinned when the reading phase ends. 20 s covers the measured
+prefetch maximum with ~45% headroom while keeping the declared total window bounded at
+`PREFETCH_ALLOWANCE_MS + SWEEP_BUDGET_MS + POST_LOOP_ALLOWANCE_MS` (32 s), against the 117 s-1 536 s
+pathological passes this replaced.
+
+`budgetOverrunMs` keeps ONE stated meaning: wall time beyond that TOTAL declared window
+(prefetch allowance + release budget + post-loop allowance), printed on both summary shapes and on
+the `scheduler:hold-release-pass` row. Post-loop overrun is additionally bounded and reported by the
+post-loop's own fields; the overrun arm exists for the residual shape - a pass that never set
+`budgetTruncated` yet still exceeded its window because one uncancellable operation overshot a check
+that runs only BETWEEN units of work.
+*/
+const PREFETCH_ALLOWANCE_MS = 20_000;
 const inFlightSweepProjects = new Set<string>();
 /*
 FNXC:HoldReleaseTruncationRotation 2026-10-16-19:56 (RUFU-698 Step 3):
@@ -2070,8 +2126,10 @@ export async function runPostLoopSlices<T>(
 FNXC:HoldReleasePostLoopBound 2026-11-30-13:41 (RUFU-1207 Step 3):
 Ceiling on the post-loop window's TOTAL time, asserted rather than hoped: the five phases plus the
 summary must land inside `POST_LOOP_ALLOWANCE_MS`, so a pass's charged wall time is bounded by
-`budgetMs + POST_LOOP_ALLOWANCE_MS`. This is the number the bound test reads, and it is deliberately
-the sum of the parts a truncated pass can still spend after its release budget died.
+`PREFETCH_ALLOWANCE_MS + budgetMs + POST_LOOP_ALLOWANCE_MS`. This is the number the bound test reads, and it is deliberately
+the sum of the parts a truncated pass can still spend after its release budget died (RUFU-1406 widened the
+first term: the reading phase runs under its own named allowance, so the pass's charged wall is bounded by
+the sum of all three).
 */
 /*
 FNXC:HoldReleaseFairWindow 2026-11-24-02:31 (RUFU-1064 Step 1):
@@ -2517,7 +2575,21 @@ export async function runHoldReleaseSweep(
     const result: HoldReleaseResult = { released: [], held: [] };
     const sweepStartedMs = deps.now();
     const budgetMs = deps.budgetMs ?? SWEEP_BUDGET_MS;
-    const expired = () => deps.now() >= sweepStartedMs + budgetMs;
+    const prefetchAllowanceMs = deps.prefetchAllowanceMs ?? PREFETCH_ALLOWANCE_MS;
+    /*
+    FNXC:HoldReleasePrefetchAllowance 2026-12-08-13:24 (RUFU-1406 Step 2):
+    The declared total window of one pass, and the two deadlines that partition it. `preambleExpired`
+    bounds the reading phase alone; `expired` bounds the examine phase and reads `examineDeadlineMs`,
+    which the sweep re-pins to `now + budgetMs` the moment the reading phase ends - so the release
+    budget is a fresh 10 s for the loop no matter how long the read took, and `budgetOverrunMs` is
+    measured against `totalWindowMs` (one stated meaning; see the constant's comment and
+    docs/diagnostics.md). Until the re-pin, `expired` equals the old single-deadline shape, which is
+    what every pre-preamble guard used to read.
+    */
+    const totalWindowMs = prefetchAllowanceMs + budgetMs + POST_LOOP_ALLOWANCE_MS;
+    let examineDeadlineMs = sweepStartedMs + budgetMs;
+    const expired = () => deps.now() >= examineDeadlineMs;
+    const preambleExpired = () => deps.now() >= sweepStartedMs + prefetchAllowanceMs;
     const evaluatedTaskIds = new Set<string>();
     /*
     FNXC:WipAdmissionPark 2026-11-02-07:10 (RUFU-393):
@@ -2669,6 +2741,33 @@ export async function runHoldReleaseSweep(
     const prefetchStartedMs = sweepStartedMs;
     let prefetchMs = 0;
     let irResolveMs = 0;
+    /*
+    FNXC:HoldReleasePrefetchAttribution 2026-12-08-13:24 (RUFU-1406 Step 1):
+    The `prefetch-detail` group, the reading phase's sibling of `slot-detail`: named legs in execution
+    order, an `extra` catch-all for any name missing from the order (an unexpected cost must not be
+    silently dropped), and `prefetch:residual` = the prefetch window minus every named child, so
+    `sum(children) + prefetch:residual === prefetch` holds exactly (clamped at 0 only because the print
+    is defensive - RUFU-719's reconciliation rule). Unlike `slot-calls` this group prints nothing when
+    no child was recorded, which happens only on a pass that died before the settings read completed.
+    */
+    const PREFETCH_CHILD_ORDER = [
+      "prefetch:settings",
+      "prefetch:board-read",
+      "prefetch:selection-batch",
+      "prefetch:selection-fallback",
+      "prefetch:pool-map",
+    ] as const;
+    const prefetchFields = (): string => {
+      const named = PREFETCH_CHILD_ORDER.filter((name) => pass.prefetchChildren.has(name));
+      const extra = [...pass.prefetchChildren.keys()].filter((name) => !(PREFETCH_CHILD_ORDER as readonly string[]).includes(name)).sort();
+      const children = [...named, ...extra];
+      if (children.length === 0) return "";
+      const childSum = children.reduce((sum, name) => sum + (pass.prefetchChildren.get(name) ?? 0), 0);
+      const residualMs = Math.max(0, prefetchMs - childSum);
+      const parts = children.map((name) => `${name}=${Math.max(0, pass.prefetchChildren.get(name) ?? 0)}ms`);
+      if (residualMs > 0) parts.push(`prefetch:residual=${residualMs}ms`);
+      return `, prefetch-detail=(${parts.join(", ")})`;
+    };
     const logPreambleTruncation = (unevaluatedCount: number | null): HoldReleaseResult => {
       prefetchMs = deps.now() - prefetchStartedMs;
       const sweepMs = deps.now() - sweepStartedMs;
@@ -2688,10 +2787,21 @@ export async function runHoldReleaseSweep(
       const unevaluatedLabel = unevaluatedCount === null
         ? `unknown(lastScanned=${lastBoardScanByProject.get(projectKey) ?? "never"})`
         : String(unevaluatedCount);
-      const summary = `Hold-release sweep: project=${projectKey}: ${sweepMs}ms (prefetch ${prefetchMs}ms, ir-resolve ${irResolveMs}ms, evaluate 0ms over ${unevaluatedLabel} tasks${phasesSummary(0)})${slotFields()}${fairnessFields}, released=0, held=0`
+      const summary = `Hold-release sweep: project=${projectKey}: ${sweepMs}ms (prefetch ${prefetchMs}ms, ir-resolve ${irResolveMs}ms, evaluate 0ms over ${unevaluatedLabel} tasks${phasesSummary(0)})${slotFields()}${prefetchFields()}${fairnessFields}, released=0, held=0`
         + `, budget-truncated unevaluated=${unevaluatedLabel}`
         + (unevaluatedCount === null ? ", preambleStage=before-board-read" : "")
-        + (sweepMs > budgetMs ? `, budgetOverrunMs=${sweepMs - budgetMs}` : "")
+        /*
+        FNXC:HoldReleasePrefetchAllowance 2026-12-08-13:24 (RUFU-1406 Step 2):
+        The reading-phase disclosure. This line is only reachable when the READING phase spent its
+        allowance, so the flag is unconditional here - it exists so a completely slow store truncates
+        loudly with a named cause instead of silently consuming the examine window the way the
+        single-deadline shape did (`prefetch 7158-13827ms`, `examined=0`, RUFU-1406). `budgetOverrunMs`
+        is measured against the TOTAL declared window, not the release budget: on a preamble-truncated
+        pass the release budget was never charged, and quoting it as overrun would be a second lie on
+        the same line.
+        */
+        + ", prefetch-truncated"
+        + (sweepMs > totalWindowMs ? `, budgetOverrunMs=${sweepMs - totalWindowMs}` : "")
         + `, reads(settings=${counters.settings}, tasks=${counters.tasks}, batchSelections=${counters.batchSelections}, selections=${counters.selections}, definitions=${counters.definitions}, handoffMarkers=${counters.handoffMarkers}, prompts=${counters.prompts}, workItems=${counters.workItems}, evalSettings=${counters.evalSettings}), examined=0, scanned=0, heldCandidates=0`;
       schedulerLog.warn(summary);
       /*
@@ -2710,9 +2820,11 @@ export async function runHoldReleaseSweep(
         unattributedMs: 0,
         sweepMs,
         budgetMs,
-        budgetOverrunMs: Math.max(0, sweepMs - budgetMs),
+        budgetOverrunMs: Math.max(0, sweepMs - totalWindowMs),
         budgetTruncated: true,
         truncatedInPreamble: true,
+        prefetchTruncated: true,
+        prefetchChildrenMs: Object.fromEntries([...pass.prefetchChildren].map(([name, ms]) => [name, Math.max(0, ms)])),
         // null in the row means "not measurable", never a zero that an empty board also prints.
         unevaluatedCount: unevaluatedCount ?? null,
         scannedCount: 0,
@@ -2741,7 +2853,7 @@ export async function runHoldReleaseSweep(
     };
 
     counters.settings += 1;
-    const settings = await store.getSettings();
+    const settings = await pass.prefetchWall("prefetch:settings", () => store.getSettings());
     pass.settings = settings;
     /*
     FNXC:HoldReleaseSlotResidual 2026-11-18-00:26 (RUFU-719 Step 3):
@@ -2755,7 +2867,7 @@ export async function runHoldReleaseSweep(
     `unevaluated=0` while hundreds of eligible cards stood behind it: the board had not been read yet, so the
     only honest answer was "unknown, last measured N".
     */
-    if (expired()) return logPreambleTruncation(null);
+    if (preambleExpired()) return logPreambleTruncation(null);
     /*
     FNXC:HoldReleaseSingleBoardRead 2026-11-30-16:35 (RUFU-1207 Step 4):
     `boardReadCount` counts board reads THIS pass PAID FOR, so the pre-charge sits with the read that
@@ -2833,22 +2945,36 @@ export async function runHoldReleaseSweep(
     decisions. Do not restore the unmemoised wording, and do not switch this sweep to `slim` on the
     strength of the cache alone.
     */
-    const allTasks = deps.tasks ?? await store.listTasks({ includeArchived: false, selectionCache, selectionReadTally, irCache, definitionReadTally, derive: false, excludeLog: true, fields: SWEEP_READ_FIELDS });
+    /*
+    FNXC:HoldReleasePrefetchAttribution 2026-12-08-13:24 (RUFU-1406 Step 1):
+    The board-read leg is named on the self-read path and prints a TRUE zero on the supplied-rows path
+    (`deps.tasks`): the read moved to the tick (RUFU-1207 Step 4), it did not vanish, and a leg nobody
+    ran must be distinguishable from a leg nobody measured - the same honest-absence rule `reads(tasks=…)`
+    already states for the count.
+    */
+    let allTasks: Task[];
+    if (deps.tasks) {
+      pass.prefetchChildren.set("prefetch:board-read", 0);
+      allTasks = deps.tasks;
+    } else {
+      allTasks = await pass.prefetchWall("prefetch:board-read", () => store.listTasks({ includeArchived: false, selectionCache, selectionReadTally, irCache, definitionReadTally, derive: false, excludeLog: true, fields: SWEEP_READ_FIELDS }));
+    }
     // The number a later preamble-blind pass may quote as "last measured".
     lastBoardScanByProject.set(projectKey, allTasks.length);
     counters.batchSelections += selectionReadTally.batched;
     counters.selections += selectionReadTally.singles;
     counters.definitions += definitionReadTally.definitions;
-    if (expired()) return logPreambleTruncation(allTasks.length);
+    if (preambleExpired()) return logPreambleTruncation(allTasks.length);
 
 
     const effectiveWorkflowIdByTask = new Map<string, string>();
     const missingIds = [...new Set(allTasks.map((task) => task.id))].filter((id) => !selectionCache.has(id));
     let useSingleSelectionFallback = !store.getTaskWorkflowSelectionsAsync;
     try {
-      if (missingIds.length > 0 && !expired() && store.getTaskWorkflowSelectionsAsync) {
+      if (missingIds.length > 0 && !preambleExpired() && store.getTaskWorkflowSelectionsAsync) {
         counters.batchSelections += 1;
-        const selections = await store.getTaskWorkflowSelectionsAsync(missingIds);
+        const readBatch = store.getTaskWorkflowSelectionsAsync;
+        const selections = await pass.prefetchWall("prefetch:selection-batch", () => readBatch(missingIds));
         for (const id of missingIds) selectionCache.set(id, selections.get(id));
       }
     } catch {
@@ -2859,16 +2985,28 @@ export async function runHoldReleaseSweep(
       useSingleSelectionFallback = true;
     }
     if (useSingleSelectionFallback) {
-      for (const id of missingIds) {
-        if (expired()) break;
-        try { counters.selections += 1; selectionCache.set(id, await store.getTaskWorkflowSelectionAsync(id)); } catch { /* retry on next pass */ }
+      await pass.prefetchWall("prefetch:selection-fallback", async () => {
+        for (const id of missingIds) {
+          if (preambleExpired()) break;
+          try { counters.selections += 1; selectionCache.set(id, await store.getTaskWorkflowSelectionAsync(id)); } catch { /* retry on next pass */ }
+        }
+      });
+    }
+    /*
+    FNXC:HoldReleasePrefetchAllowance 2026-12-08-13:24 (RUFU-1406 Step 2):
+    The reading phase ends here and the release budget is re-pinned to a FRESH `budgetMs` from this
+    instant: from the candidate filter onward, `expired()` charges the loop, never the read. Before
+    this pin the two shared one deadline, and a read that fit no budget left the loop born dead -
+    `examined=0` on every pass, the WIP inflow structurally impossible no matter how the queue rotated.
+    */
+    await pass.prefetchWall("prefetch:pool-map", async () => {
+      for (const task of allTasks) {
+        effectiveWorkflowIdByTask.set(task.id, resolveCapacityPoolId(selectionCache.get(task.id)?.workflowId));
       }
-    }
-    for (const task of allTasks) {
-      effectiveWorkflowIdByTask.set(task.id, resolveCapacityPoolId(selectionCache.get(task.id)?.workflowId));
-    }
+    });
     prefetchMs = deps.now() - prefetchStartedMs;
-    if (expired()) return logPreambleTruncation(allTasks.length);
+    if (preambleExpired()) return logPreambleTruncation(allTasks.length);
+    examineDeadlineMs = deps.now() + budgetMs;
 
     /*
     FNXC:WorkflowIrHoist 2026-11-08-05:57 (RUFU-871):
@@ -3758,9 +3896,9 @@ export async function runHoldReleaseSweep(
       (result.neverEvaluatedAnnouncedCount ? `, never-evaluated-announced=${result.neverEvaluatedAnnouncedCount}` : "");
     const neverEvaluatedResolvedField = (): string =>
       (result.neverEvaluatedResolvedCount ? `, never-evaluated-resolved=${result.neverEvaluatedResolvedCount}` : "");
-    const summary = `Hold-release sweep: project=${projectKey}: ${sweepMs}ms (prefetch ${prefetchMs}ms, ir-resolve ${irResolveMs}ms, evaluate ${evaluateMs}ms over ${allTasks.length} tasks${phasesSummary(evaluateMs)})${slotFields()}${armedField()}${starvedField()}${oldestDeferredField()}${rotationField()}${fairnessQueueField()}${fairnessAdvancedField()}${fairnessDroppedField()}${neverEvaluatedField()}${neverEvaluatedResolvedField()}, released=${result.released.length}, held=${result.held.length}`
+    const summary = `Hold-release sweep: project=${projectKey}: ${sweepMs}ms (prefetch ${prefetchMs}ms, ir-resolve ${irResolveMs}ms, evaluate ${evaluateMs}ms over ${allTasks.length} tasks${phasesSummary(evaluateMs)})${slotFields()}${prefetchFields()}${armedField()}${starvedField()}${oldestDeferredField()}${rotationField()}${fairnessQueueField()}${fairnessAdvancedField()}${fairnessDroppedField()}${neverEvaluatedField()}${neverEvaluatedResolvedField()}, released=${result.released.length}, held=${result.held.length}`
       + (result.budgetTruncated ? `, budget-truncated unevaluated=${result.unevaluatedCount ?? 0}` : "")
-      + (sweepMs > budgetMs ? `, budgetOverrunMs=${sweepMs - budgetMs}` : "")
+      + (sweepMs > totalWindowMs ? `, budgetOverrunMs=${sweepMs - totalWindowMs}` : "")
       + `, reads(settings=${counters.settings}, tasks=${counters.tasks}, batchSelections=${counters.batchSelections}, selections=${counters.selections}, definitions=${counters.definitions}, handoffMarkers=${counters.handoffMarkers}, prompts=${counters.prompts}, workItems=${counters.workItems}, evalSettings=${counters.evalSettings})`
       + `, examined=${result.evaluatedCount ?? 0}, scanned=${allTasks.length}, heldCandidates=${counters.heldCandidates}`
       /*
@@ -3785,7 +3923,7 @@ export async function runHoldReleaseSweep(
     so nothing here can delay a release, and an operator reading the journal and an operator querying the
     store see the same numbers because both are built from the same locals.
     */
-    if (result.budgetTruncated || sweepMs > budgetMs) {
+    if (result.budgetTruncated || sweepMs > totalWindowMs) {
       recordHoldReleasePassAudit(store, projectKey, deps.now(), {
         phaseMs: Object.fromEntries([...pass.phases].map(([name, ms]) => [name, Math.max(0, ms)])),
         prefetchMs,
@@ -3794,8 +3932,9 @@ export async function runHoldReleaseSweep(
         unattributedMs: Math.max(0, evaluateMs - [...PHASE_ORDER].reduce((sum, name) => sum + Math.max(0, pass.phases.get(name) ?? 0), 0)),
         sweepMs,
         budgetMs,
-        budgetOverrunMs: Math.max(0, sweepMs - budgetMs),
+        budgetOverrunMs: Math.max(0, sweepMs - totalWindowMs),
         budgetTruncated: result.budgetTruncated === true,
+        prefetchChildrenMs: Object.fromEntries([...pass.prefetchChildren].map(([name, ms]) => [name, Math.max(0, ms)])),
         unevaluatedCount: result.unevaluatedCount ?? 0,
         scannedCount: allTasks.length,
         heldCandidateCount: counters.heldCandidates,

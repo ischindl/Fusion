@@ -364,7 +364,9 @@ describe("hold-release sweep fairness window (RUFU-1064 Steps 1-2)", () => {
       clock.t += 10_000;
       return tasks;
     });
-    const second = await runHoldReleaseSweep(preambleStore, { now: () => clock.t, budgetMs: 100 });
+    // RUFU-1406: the reading phase runs under its own allowance now, so the fixture spends THAT:
+    // a 50 ms allowance against a 10 000 ms `listTasks` charge is still a preamble truncation.
+    const second = await runHoldReleaseSweep(preambleStore, { now: () => clock.t, budgetMs: 100, prefetchAllowanceMs: 50 });
     expect(second.budgetTruncated).toBe(true);
     expect(second.fairnessQueueCount).toBe(12 - first.held.length);
     expect(second.fairnessAdvancedCount).toBe(0);

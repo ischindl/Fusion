@@ -162,19 +162,26 @@ describe("hold-release sweep project attribution", () => {
     const held = task({ id: "H", column: "todo" });
     const store = storeWith([held], capacityIr(), { maxConcurrent: 5 });
     const { clock, now } = manualClock();
-    // Trip the tiny budget inside the preamble so logPreambleTruncation owns the line.
+    /*
+    RUFU-1406: trip the tiny READING ALLOWANCE inside the preamble so logPreambleTruncation owns the
+    line, and charge past the TOTAL declared window (allowance 10 + budget 10 + post-loop allowance
+    2 000 = 2 020) so the overrun arm still attributes: 3 000 - 2 020 = 980. The old assertion quoted
+    `budgetOverrunMs=40`, the single-deadline shape where the reading phase was charged to the release
+    budget; that contract is gone and the fixture states the new one.
+    */
     (store.listTasks as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-      clock.t = BASE + 50;
+      clock.t = BASE + 3_000;
       return [held];
     });
 
-    const result = await runHoldReleaseSweep(store, { now, budgetMs: 10 });
+    const result = await runHoldReleaseSweep(store, { now, budgetMs: 10, prefetchAllowanceMs: 10 });
 
     expect(result).toMatchObject({ budgetTruncated: true });
     const line = summaries(lines, "warn")[0];
     expect(line).toContain("project=proj-attrib");
     expect(line).toContain("budget-truncated");
-    expect(line).toContain("budgetOverrunMs=40");
+    expect(line).toContain("prefetch-truncated");
+    expect(line).toContain("budgetOverrunMs=980");
     expect(line).toContain("unattributed=");
   });
 

@@ -463,6 +463,9 @@ describe("hold-release sweep evaluate attribution (RUFU-209)", () => {
     const result = await runHoldReleaseSweep(board.store, {
       now: () => (clock += 1) === 1 ? 0 : 20,
       budgetMs: 10,
+      // RUFU-1406: the reading phase runs under its own allowance now; the fixture spends a 10 ms
+      // allowance against the clock's repeat value of 20, so this stays a preamble truncation.
+      prefetchAllowanceMs: 10,
     });
 
     expect(result.budgetTruncated).toBe(true);

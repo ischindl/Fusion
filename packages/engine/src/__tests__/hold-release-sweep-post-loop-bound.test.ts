@@ -285,8 +285,10 @@ describe("hold-release post-loop bound (RUFU-1207 AC2)", () => {
     const clock = { t: 1_000 };
     const store = chargedStore(tasks, clock, { writeMs: 300, armed: tasks.map((task) => task.id) });
 
-    // A zero-length release budget is spent before the candidate loop starts.
-    const result = await runHoldReleaseSweep(store, chargingDeps(clock, 0, 5));
+    // RUFU-1406: the reading phase runs under its own allowance now, so a preamble truncation is
+    // spent by zeroing the ALLOWANCE (a zero release budget alone no longer touches the preamble -
+    // examine gets a fresh budget and the pass would reach the loop and truncate there instead).
+    const result = await runHoldReleaseSweep(store, { ...chargingDeps(clock, 0, 5), prefetchAllowanceMs: 0 });
 
     expect(result.budgetTruncated).toBe(true);
     expect(result.held).toEqual([]);

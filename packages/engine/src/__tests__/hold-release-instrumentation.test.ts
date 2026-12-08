@@ -175,7 +175,9 @@ describe("hold/release sweep instrumentation", () => {
       return [task({ id: "H", column: "todo" })];
     });
 
-    const result = await runHoldReleaseSweep(store, { now: () => now, budgetMs: 10 });
+    // RUFU-1406: the reading phase runs under its own allowance now; the fixture spends a 10 ms
+    // allowance against an 11 ms board-read charge, which is still a preamble truncation.
+    const result = await runHoldReleaseSweep(store, { now: () => now, budgetMs: 10, prefetchAllowanceMs: 10 });
 
     expect(result).toMatchObject({ budgetTruncated: true, unevaluatedCount: 1 });
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("budget-truncated unevaluated=1"));

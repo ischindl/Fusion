@@ -461,6 +461,10 @@ describe("hold-release sweep read shape (RUFU-202)", () => {
     let clock = 0;
     const { result } = await sweepBoard(BOARD, "converted", {
       budgetMs: 10,
+      // RUFU-1406: the reading phase runs under its own allowance now; the fixture spends a 10 ms
+      // allowance against the clock's repeat value of 20, so the pass truncates in the preamble and
+      // no card can release - the same contract, spent through the new door.
+      prefetchAllowanceMs: 10,
       now: () => (clock += 1) === 1 ? 0 : 20,
     });
 

@@ -195,6 +195,8 @@ describe("hold-release durable pass audit (RUFU-1207 AC1)", () => {
     const result = await runHoldReleaseSweep(store, {
       now: () => clock.t,
       budgetMs: 10,
+      // RUFU-1406: the reading phase runs under its own allowance; the 30 ms board read spends it.
+      prefetchAllowanceMs: 10,
       reserveSlot: async () => ({ ok: true, releaseKey: "release-key-test" }),
     } as never);
 

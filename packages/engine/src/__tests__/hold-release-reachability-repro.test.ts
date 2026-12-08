@@ -165,7 +165,9 @@ describe("hold-release reachability for an eligible card", () => {
     const backlog = Array.from({ length: 200 }, (_unused, i) => card(`B-${i}`));
     const store = storeWith(backlog, () => []);
 
-    const dead = await runHoldReleaseSweep(store, { now: () => 1_000_000, budgetMs: 0 });
+    // RUFU-1406: the reading phase runs under its own allowance now, so a blind pass is spent by
+    // zeroing the ALLOWANCE (budgetMs alone no longer touches the preamble).
+    const dead = await runHoldReleaseSweep(store, { now: () => 1_000_000, budgetMs: 0, prefetchAllowanceMs: 0 });
     report("P3a", {
       unevaluated: dead.unevaluatedCount,
       released: dead.released,

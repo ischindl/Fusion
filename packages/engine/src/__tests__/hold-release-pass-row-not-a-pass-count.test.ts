@@ -20,7 +20,8 @@ The two counting instruments:
    released something to `log`, anything else to `debug` — so a `warn` census counts pass SHAPES, not passes.
    `AC5` pins that contract; it is the pin and is not duplicated here.
 2. `scheduler:hold-release-pass`. It is written only when the pass was not fine (`budgetTruncated` or
-   `sweepMs > budgetMs`) AND only once per `<project>:<truncated|overran>` per shared
+   `sweepMs > totalWindowMs` — the declared window: prefetch allowance + release budget + post-loop
+   allowance, RUFU-1406) AND only once per `<project>:<truncated|overran>` per shared
    `WEDGE_RENOTIFY_COOLDOWN_MS` window. It is a deduped alert, not a pass counter, which is exactly why the
    row count and the log-line count disagreed by ~30x on the live board (8 rows in 2 h against 253 lines):
    that ratio is the dedupe, not a discrepancy between two working instruments.

@@ -267,7 +267,9 @@ describe("hold-release bounded database work", () => {
       return {};
     });
 
-    const result = await runHoldReleaseSweep(store, { now: () => now, budgetMs: 10 });
+    // RUFU-1406: the reading phase runs under its own allowance; 10 ms spent by getSettings is the
+    // fixture's preamble truncation.
+    const result = await runHoldReleaseSweep(store, { now: () => now, budgetMs: 10, prefetchAllowanceMs: 10 });
 
     expect(store.listTasks).not.toHaveBeenCalled();
     /*
@@ -292,7 +294,9 @@ describe("hold-release bounded database work", () => {
       return tasks;
     });
 
-    const result = await runHoldReleaseSweep(store, { now: () => now, budgetMs: 10 });
+    // RUFU-1406: the reading phase runs under its own allowance; 10 ms spent by listTasks is the
+    // fixture's preamble truncation.
+    const result = await runHoldReleaseSweep(store, { now: () => now, budgetMs: 10, prefetchAllowanceMs: 10 });
 
     expect(store.getTaskWorkflowSelectionsAsync).not.toHaveBeenCalled();
     expect(result).toMatchObject({ released: [], held: [], budgetTruncated: true, unevaluatedCount: 2 });
