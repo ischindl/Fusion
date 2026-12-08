@@ -4487,8 +4487,15 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       provably not-this-process's, which is the same fact RUFU-470 exploits. Registered beside it and not
       merged: that pass releases a claim and writes a lifecycle status, this one ends a PostgreSQL session
       and writes no task field at all. The veto list lives in `reconcilePlanningLifecycleOrphanHolders`.
+
+      FNXC:PlanningLockReclaimEssential 2026-12-08-04:25:
+      Marked essential here too. Startup is when the previous process's abandoned holder sessions become
+      provably not-this-process's (RUFU-600 Step 5), but the startup walk is sequential and every step is
+      awaited, so a sweep declared behind the slow recovery steps ran hours after boot (RUFU-1232 measured
+      this shape on the file-scope release path). The essential segment hoists it into the first seconds of
+      boot — the earliest point the prior incarnation's zombie advisory locks can be reclaimed.
       */
-      { name: "reconcile-planning-lifecycle-orphan-holders", fn: () => this.reconcilePlanningLifecycleOrphanHolders().then(() => undefined) },
+      { name: "reconcile-planning-lifecycle-orphan-holders", essential: true, fn: () => this.reconcilePlanningLifecycleOrphanHolders().then(() => undefined) },
       /*
       FNXC:UnownedQueuedMarker 2026-11-26-19:48 (RUFU-892):
       A marker written without a receipt has waited an unbounded time by the time anyone notices, so the
@@ -6619,7 +6626,27 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           // RUFU-600: ends a planning-lifecycle holder session that outlived its acquirer. Batch 2 for the
           // same reason as the sweep above — it belongs to task recovery, and batch 2 is the pass that is
           // skipped wholesale on global/engine pause, which is the right gate here.
-          { name: "reconcile-planning-lifecycle-orphan-holders", fn: () => this.reconcilePlanningLifecycleOrphanHolders().then(() => undefined) },
+          /*
+          FNXC:PlanningLockReclaimEssential 2026-12-08-04:25:
+          This sweep was STARVED, and that is the measured reason the planning lane stayed jammed on zombie
+          advisory holders. Over a 3h window on 2026-12-08 its own log line count is 0, and EVERY batch-2
+          completion lists `reconcile-planning-lifecycle-orphan-holders` in its `withheld` tail: it is declared
+          behind the ~90s wall-bound steps (clear-stale-blocked-by, reclaim-self-owned-branch-conflicts,
+          recover-merged-review, reconcile-review-lane-merge-queue-gap) that exhaust the 480000ms batch budget
+          before the rotating set is entered, so an orphaned planning lock was never reclaimed.
+
+          The essential class (MaintenanceEssentialSegment, RUFU-1232) exists for exactly this shape: a path
+          that discharges a bounded population of WAITERS whose waiting cost is measured in the days of every
+          card behind it. An orphaned planning-lifecycle lock blocks every planning card behind that key — the
+          same class as the file-scope hold release that is already essential. Marking it essential makes it
+          budget-exempt (the essential segment runs even on a spent budget), so the reclaim happens every pass
+          and early at boot.
+
+          Essential changes SCHEDULING ONLY. The sweep keeps every one of its own veto gates (global/engine
+          pause, session-live, card-live, the 15-min age floor, holder-moved, already-free), so a pass that
+          finds no provable orphan still reclaims nothing and writes nothing.
+          */
+          { name: "reconcile-planning-lifecycle-orphan-holders", essential: true, fn: () => this.reconcilePlanningLifecycleOrphanHolders().then(() => undefined) },
           /*
           FNXC:UnownedQueuedMarker 2026-11-26-19:48 (RUFU-892):
           BATCH 2 (`Task recovery`), and specifically NOT batch 1. Batch 1 is catalogued as housekeeping that
