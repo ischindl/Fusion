@@ -2721,6 +2721,10 @@ export function ListView({
                             : null;
                           const hasStatus = ((hasTaskStatusBadge(visualStatus) && visualStatus !== "queued")
                             || isTransientPlannerActive
+                            // FNXC:PlanningBadgeTruthfulness 2026-12-08-02:44: a status-null card with a fresh
+                            // planner-log stamp mounts its Planning badge even though isTransientPlannerActive
+                            // stays false (isAgentActive reads the null-status row as idle).
+                            || isLivePlanning
                             || Boolean(wipLifecycleBadgeLabel) || Boolean(reviewStallCopy))
                             && !(suppressPlanningStatusBadge && isPlanningStatusBadge);
                           /*
@@ -3048,6 +3052,8 @@ export function ListView({
                               : null;
                             const showStatusBadge = ((hasTaskStatusBadge(visualStatus) && visualStatus !== "queued")
                               || isTransientPlannerActive
+                              // FNXC:PlanningBadgeTruthfulness 2026-12-08-02:44: same mount rule as the grouped path above.
+                              || isLivePlanning
                               || Boolean(wipLifecycleBadgeLabel) || Boolean(reviewStallCopy))
                               && !(suppressPlanningStatusBadge && isPlanningStatusBadge);
                             // FNXC:TaskStatusBadge 2026-07-26-14:05: the step-name override yields to the

@@ -127,7 +127,21 @@ export function isTaskPlanningActive(
   { globalPaused = false, now = Date.now() }: TaskPlanningActivityOptions = {},
 ): boolean {
   if (task.status === "planning") return true;
-  if (globalPaused || task.status !== "needs-replan" || typeof task.recentAgentActivityAt !== "string") return false;
+  if (globalPaused || typeof task.recentAgentActivityAt !== "string") return false;
+  /*
+  FNXC:PlanningBadgeTruthfulness 2026-12-08-02:44:
+  The fresh-planner-log arm no longer requires `needs-replan`; a NULL status joins it. Measured on
+  RUFU-1403 (2026-12-08): triage's dispatch `status:"planning"` write never landed because the
+  planning lifecycle lock timed out (PLANNING_FENCE_UNAVAILABLE 02:04:21Z / 02:12:43Z) while the
+  plan work item ran with a live lease and the planner was writing the spec. Every badge predicate
+  read that row as idle, so the card rendered "Ready" — a false idle signal on a card whose planner
+  was working at that moment. The stamp this arm reads (`recentAgentActivityAt`) is client-only,
+  lane-gated to intake/hold columns and planner-role log rows (useTasks
+  addRecentPlannerActivityForFreshAgentLog), and the five-minute window expires, so the arm decays
+  back to the idle badges on its own when the planner goes quiet. Every OTHER durable status stays
+  excluded: failed/queued/reviewing rows are not planning claims and must not pulse as one.
+  */
+  if (task.status != null && task.status !== "" && task.status !== "needs-replan") return false;
 
   const activityAt = Date.parse(task.recentAgentActivityAt);
   return Number.isFinite(activityAt)

@@ -2772,6 +2772,54 @@ describe("TaskCard", () => {
     expect(container.querySelector('[data-testid="card-reviewing-FN-READY-IDLE"]')).toBeNull();
   });
 
+  /*
+  FNXC:PlanningBadgeTruthfulness 2026-12-08-02:44:
+  Symptom verification (RUFU-1403, measured 2026-12-08T02:39Z): a status-null Todo card whose
+  `status:"planning"` dispatch write never landed (planning lifecycle lock timeout) rendered READY
+  while its planner was actively writing the spec. Exact reproduction: column todo, status null,
+  steps present, fresh `recentAgentActivityAt` stamp. Assertion it is gone: the fresh stamp renders
+  the Planning badge and suppresses Ready/Queued-to-plan; a STALE stamp keeps the old Ready behavior
+  (the five-minute window decays), so the complement invariant survives.
+  */
+  it("renders Planning and suppresses Ready on a status-null Todo card with a fresh planner-log stamp", () => {
+    const { container } = render(
+      <TaskCard
+        task={makeTask({
+          id: "FN-READY-LIVE-PLANNER",
+          column: "todo",
+          status: null as any,
+          steps: [{ id: "s1", title: "Step 1", status: "pending" }] as Task["steps"],
+          recentAgentActivityAt: new Date(Date.now() - 60_000).toISOString(),
+        })}
+        onOpenDetail={noop}
+        addToast={noop}
+      />,
+    );
+
+    expect(screen.getByText("Planning")).toHaveClass("card-status-badge");
+    expect(container.querySelector('[data-testid="card-ready-FN-READY-LIVE-PLANNER"]')).toBeNull();
+    expect(container.querySelector('[data-testid="card-queued-to-plan-FN-READY-LIVE-PLANNER"]')).toBeNull();
+  });
+
+  it("keeps Ready on a status-null Todo card once the planner-log stamp is stale", () => {
+    const { container } = render(
+      <TaskCard
+        task={makeTask({
+          id: "FN-READY-STALE-STAMP",
+          column: "todo",
+          status: null as any,
+          steps: [{ id: "s1", title: "Step 1", status: "pending" }] as Task["steps"],
+          recentAgentActivityAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+        })}
+        onOpenDetail={noop}
+        addToast={noop}
+      />,
+    );
+
+    expect(container.querySelector('[data-testid="card-ready-FN-READY-STALE-STAMP"]')).toHaveTextContent("Ready");
+    expect(screen.queryByText("Planning")).not.toBeInTheDocument();
+  });
+
   it("does not render Ready while Plan Review is running on a status-null Todo card", () => {
     const { container } = render(
       <TaskCard
@@ -3039,8 +3087,14 @@ describe("TaskCard", () => {
   });
 
   it("does not glow a status-null triage card on fresh planner logs alone", () => {
-    // FNXC:TaskActivity 2026-08-01-17:53: a log line is not a concurrency slot; the pulsing
-    // Planning badge requires the authoritative planning status the engine counts.
+    // FNXC:TaskActivity 2026-08-01-17:53: a log line is not a concurrency slot; the agent-active
+    // glow requires the authoritative planning status the engine counts.
+    // FNXC:PlanningBadgeTruthfulness 2026-12-08-02:44:
+    // The old `.card-status-badge` null assertion encoded the pre-fix contract (no badge on a fresh
+    // planner log alone) — and that shape IS the RUFU-1403 defect: a status-null card whose
+    // `status:"planning"` dispatch write never landed rendered no Planning badge at all while its
+    // planner wrote the spec. The fix renders a STATIC Planning badge here; the glow discipline is
+    // unchanged and still asserted: no `agent-active` class on the card, no `pulsing` modifier.
     const recentAgentActivityAt = new Date().toISOString();
     const { container } = render(
       <TaskCard
@@ -3051,7 +3105,10 @@ describe("TaskCard", () => {
     );
 
     expect(container.querySelector(".card")).not.toHaveClass("agent-active");
-    expect(container.querySelector(".card-status-badge")).toBeNull();
+    const badge = container.querySelector(".card-status-badge");
+    expect(badge).not.toBeNull();
+    expect(badge).toHaveTextContent("Planning");
+    expect(badge).not.toHaveClass("pulsing");
   });
 
   it("does not render a status badge when a status-null triage card has no fresh planner activity", () => {

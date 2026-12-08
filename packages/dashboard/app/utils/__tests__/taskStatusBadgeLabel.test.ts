@@ -25,13 +25,26 @@ describe("hasTaskStatusBadge", () => {
 });
 
 describe("isTaskPlanningActive", () => {
-  it("accepts planning status or fresh, unpaused planner activity on a replan card only", () => {
+  it("accepts planning status or fresh, unpaused planner activity on a replan OR null-status card", () => {
     const now = Date.parse("2026-08-05T10:05:00.000Z");
     expect(isTaskPlanningActive({ status: "planning" }, { globalPaused: true, now })).toBe(true);
     expect(isTaskPlanningActive({ status: "needs-replan", recentAgentActivityAt: "2026-08-05T10:01:00.000Z" }, { now })).toBe(true);
     expect(isTaskPlanningActive({ status: "needs-replan", recentAgentActivityAt: "2026-08-05T10:01:00.000Z" }, { globalPaused: true, now })).toBe(false);
     expect(isTaskPlanningActive({ status: "needs-replan" }, { now })).toBe(false);
-    expect(isTaskPlanningActive({ status: undefined, recentAgentActivityAt: "2026-08-05T10:01:00.000Z" }, { now })).toBe(false);
+    /*
+    FNXC:PlanningBadgeTruthfulness 2026-12-08-02:44:
+    This assertion used to read `toBe(false)` for a NULL status with fresh planner activity — it
+    encoded the RUFU-1403 defect: a dispatch whose `status:"planning"` write never landed (planning
+    lifecycle lock timeout) left a null-status row that every badge read as idle, so a live planner
+    rendered "Ready". The null-status arm is now the fix's subject; the negative controls below keep
+    every OTHER durable status excluded.
+    */
+    expect(isTaskPlanningActive({ status: undefined, recentAgentActivityAt: "2026-08-05T10:01:00.000Z" }, { now })).toBe(true);
+    expect(isTaskPlanningActive({ status: null as any, recentAgentActivityAt: "2026-08-05T10:01:00.000Z" }, { now })).toBe(true);
+    expect(isTaskPlanningActive({ status: undefined, recentAgentActivityAt: "2026-08-05T10:01:00.000Z" }, { globalPaused: true, now })).toBe(false);
+    expect(isTaskPlanningActive({ status: "failed", recentAgentActivityAt: "2026-08-05T10:01:00.000Z" }, { now })).toBe(false);
+    expect(isTaskPlanningActive({ status: "queued", recentAgentActivityAt: "2026-08-05T10:01:00.000Z" }, { now })).toBe(false);
+    expect(isTaskPlanningActive({ status: "reviewing", recentAgentActivityAt: "2026-08-05T10:01:00.000Z" }, { now })).toBe(false);
   });
 
   it("expires historical or malformed planner activity", () => {
@@ -41,6 +54,12 @@ describe("isTaskPlanningActive", () => {
       { now },
     )).toBe(false);
     expect(isTaskPlanningActive({ status: "needs-replan", recentAgentActivityAt: "not-a-date" }, { now })).toBe(false);
+    // FNXC:PlanningBadgeTruthfulness 2026-12-08-02:44: the null-status arm decays with the same window.
+    expect(isTaskPlanningActive(
+      { status: null as any, recentAgentActivityAt: new Date(now - PLANNER_ACTIVITY_LIVE_WINDOW_MS - 1).toISOString() },
+      { now },
+    )).toBe(false);
+    expect(isTaskPlanningActive({ status: null as any, recentAgentActivityAt: "not-a-date" }, { now })).toBe(false);
   });
 });
 

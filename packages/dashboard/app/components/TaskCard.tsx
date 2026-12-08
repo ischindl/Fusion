@@ -2233,11 +2233,22 @@ function TaskCardComponent({
   two independent conditions disjoint.
   */
   const awaitingPlanning = task.awaitingPlanning ?? ((task.steps?.length ?? 0) === 0);
+  /*
+  FNXC:PlanningBadgeTruthfulness 2026-12-08-02:44:
+  isLivePlanning is computed HERE (not next to isTransientPlannerActive further down) because the
+  idle-todo badges below must consult it: a status-null card whose `status:"planning"` dispatch
+  write never landed (planning-lifecycle-lock flake, measured on RUFU-1403) still carries a fresh
+  planner-log stamp while its planner writes the spec, and Ready/Queued-to-plan on that row is the
+  false idle signal this change removes. The predicate call itself is unchanged; only its position
+  moved, so the badge label chain and isPlanningStatusBadge keep reading the same value.
+  */
+  const isLivePlanning = isTaskPlanningActive(task, { globalPaused });
   const showIdleTodoBadge = !isPaused
     && isHoldColumn
     && !visualStatus
     && !planReviewRunning
-    && !isAgentActive;
+    && !isAgentActive
+    && !isLivePlanning;
   const showReadyBadge = showIdleTodoBadge && !queued && !awaitingPlanning;
   /*
   FNXC:CodingIdeasWorkflow 2026-07-25-12:05:
@@ -4128,7 +4139,6 @@ function TaskCardComponent({
     && !visualStatus
     && Boolean(task.recentAgentActivityAt)
     && isAgentActive;
-  const isLivePlanning = isTaskPlanningActive(task, { globalPaused });
   /*
   FNXC:TaskCardBadgePrecedence 2026-08-06-14:53:
   A visible non-planning gate is the lifecycle authority while it runs, so suppress only the
@@ -4171,7 +4181,7 @@ function TaskCardComponent({
   exemption belongs here and only for the lifecycle label, which is what names the blocker.
   */
   const showStatusBadge = !isPaused
-    && (hasTaskStatusBadge(visualStatus) || isTransientPlannerActive || Boolean(wipLifecycleBadgeLabel))
+    && (hasTaskStatusBadge(visualStatus) || isTransientPlannerActive || isLivePlanning || Boolean(wipLifecycleBadgeLabel))
     && (visualStatus !== "queued" || Boolean(wipLifecycleBadgeLabel))
     && !(suppressPlanningStatusBadge && isPlanningStatusBadge);
   /*
