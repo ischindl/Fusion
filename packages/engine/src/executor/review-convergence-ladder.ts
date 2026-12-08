@@ -9,8 +9,8 @@ import type { Task, TaskStore, WorkflowReviewFinding } from "@fusion/core";
 import {
   collectDisputedFindings,
   hasConfiguredFallbackLane,
-  hasPendingReviewRemediationWork,
   hasPreMergeRemediationAutoMergeHold,
+  hasScheduledReviewRemediationWork,
   isOpenWorkflowReviewFinding,
   resolveExecutorFallbackModel,
   resolveReviewConvergenceEscalationTarget,
@@ -23,6 +23,7 @@ import type { EngineRunContext } from "../util/run-audit.js";
 import { emitBoundedRunAudit } from "./emit-bounded-run-audit.js";
 import { runReviewArbitration } from "./review-arbitration.js";
 import { resolveRemediationCheckout } from "./resolve-remediation-checkout.js";
+import { isReviewRemediationRoundProven } from "./optional-step-revision.js";
 import {
   terminalizeEmptyReviewContent,
   type EmptyReviewContentGateFence,
@@ -313,9 +314,19 @@ export async function routeReviewConvergenceLadder(
 
   const workflowIr = await resolveWorkflowIrForTask(deps.store, taskId).catch(() => undefined);
   const stepReopenPolicy = resolveStepReopenPolicy(workflowIr);
+  /*
+  FNXC:ReviewRemediation 2026-11-18-01:26 (RUFU-516):
+  The third of the three remediation-existence guard sites, now through the same predicate. This rung
+  only fires under the `none` policy, where the structural clause is the whole rule, so the switch is
+  behavior-preserving HERE — its purpose is that all three sites state one rule instead of three
+  opinions, which is what lets the round-provenance rule be changed in one place later.
+  */
   // Reached only at stage 1, which only `repeat-unchanged` can claim (both exhaustion shapes return at stage 3).
+  const failedConvergenceGateRow = claimedTask.workflowStepResults?.find((result) =>
+    result.workflowStepId === stop.workflowStepId && result.status === "failed");
+  const remediationRoundProven = isReviewRemediationRoundProven(claimedTask, failedConvergenceGateRow);
   if (stepReopenPolicy === "none"
-    && !hasPendingReviewRemediationWork(claimedTask, { stepReopenPolicy })) {
+    && !hasScheduledReviewRemediationWork(claimedTask, { stepReopenPolicy, remediationRoundProven })) {
     await deps.store.updateTask(taskId, {
       status: "awaiting-approval",
       awaitingApprovalReason: "code-review-non-convergence",
@@ -332,8 +343,7 @@ export async function routeReviewConvergenceLadder(
   }
 
   let mode: "alternate-model" | "executor-remediation";
-  const failedStep = claimedTask.workflowStepResults?.find((result) =>
-    result.workflowStepId === stop.workflowStepId && result.status === "failed");
+  const failedStep = failedConvergenceGateRow;
   const remediationCheckout = resolveRemediationCheckout(claimedTask, failedStep);
   try {
     if (decision.source !== "none") {

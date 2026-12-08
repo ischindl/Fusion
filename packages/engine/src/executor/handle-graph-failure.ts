@@ -18,8 +18,10 @@ import {
   resolveExecutorEscalationTarget,
   resolveLifecycleColumns,
   resolveMaxConsecutiveToolFailureRetries,
-  hasPendingReviewRemediationWork,
+  hasScheduledReviewRemediationWork,
+  hasPendingRemediationWork,
   isVerdictLessFailedGateRow,
+  WEDGE_RENOTIFY_COOLDOWN_MS,
   resolveReboundTarget,
   resolveStepReopenPolicy,
   resolveWorkflowIrForTask,
@@ -73,6 +75,20 @@ import { EXECUTION_DISPATCH_LOOP_EXHAUSTED_PREFIX } from "../refusal-park-tokens
 import { MERGE_BOUNDARY_RECOVERY_VALUE, MERGE_BOUNDARY_UNPROVEN_VALUE } from "../workflows/workflow-merge-nodes.js";
 import { emitMergeBoundaryUnprovenParked } from "./emit-merge-boundary-unproven-audit.js";
 import { PAUSE_ABORT_PARK_ERROR_MARKER, PAUSE_ABORT_PARK_OPERATOR_MARKER } from "../self-healing.js";
+import { isReviewRemediationRoundProven } from "./optional-step-revision.js";
+/*
+FNXC:ReviewEntryDeliveryProof 2026-12-07-21:52 (RUFU-516, Door 3):
+The pure verdict type + the shared refusal-text factory. Door 3 is the graph-failure arm for a card
+standing OUTSIDE the review lane with an authored failed gate row: the ladder's review-lane producer
+leg is clamped to the review column, so without this arm that shape never schedules a remediation
+round — the proof refusal below is what makes the producer run instead of the fall-through claiming
+a crossing that never happened.
+*/
+import {
+  reviewEntryDeliveryRefusalText,
+  type ReviewEntryDeliveryProofRefusalCode,
+  type ReviewEntryDeliveryProofVerdict,
+} from "../workflows/review-entry-delivery-proof.js";
 import {
   formatGraphFailureDiagnostic,
   graphFailureNodeErrorText,
@@ -203,6 +219,16 @@ export type HandleGraphFailureDeps = {
   routeUnusableWorktreeGraphFailureToRecovery: AnyFn;
   /** ProjectEngine fence used by production automatic no-verdict recovery. */
   rerouteFailedNoVerdictPreMergeReview?: (task: Task) => Promise<"rerouted" | "pending" | "changed" | "unavailable" | "not-applicable">;
+  /*
+  FNXC:ReviewEntryDeliveryProof 2026-12-07-21:52 (RUFU-516, Door 3):
+  The delivery-proof provider for the outside-review arm. Optional: absent → the arm does not exist
+  and the fall-through path is byte-identical to the pre-fix shape. Present → a card outside the
+  review lane whose failed pre-merge row carries an AUTHORED verdict gets its delivery measured; a
+  refusal (measured zero own commits, no accepted justification) schedules the remediation producer
+  instead of letting the run fall through, and a producer decline falls to the same park discipline
+  with an honest decline cause. The provider receives the live row.
+  */
+  reviewEntryDeliveryProof?: (task: Task) => Promise<ReviewEntryDeliveryProofVerdict>;
   safeLogEntry: AnyFn;
 };
 
@@ -303,6 +329,165 @@ async function worktreeAcquisitionRemedy(deps: HandleGraphFailureDeps, task: Tas
     worktreesDir: resolveWorktreesDir(deps.rootDir, settings),
   });
   return `Worktree acquisition failed before the review produced a verdict. Inspect the checkout reservation at ${reservationDirectory}, correct the checkout issue, then retry the task.`;
+}
+
+/*
+FNXC:ReviewRemediationOwner 2026-11-18-01:26 (RUFU-516):
+A review-lane card that falls through every remediation route used to end with one sentence —
+"remediation was not scheduled" — plus `status = None` and `error = None`. Measured on RUFU-290
+(2026-10-02, main 6b46cadd64): the same card sat in `in-review` for hours with a blocking
+`failed`/`REVISE` Code Review row, no badge, no park, and no named owner, while four re-seeds and one
+real review session were spent on it. Two defects are closed here:
+
+1. The sentence denied its own guard. The fall-through is reached both when NOTHING was scheduled and
+   when the ordering guard DECLINED to schedule because it believed a round already existed — and the
+   guard's reason for believing that was an ordinary leftover pending step. The clause now names the
+   guard that actually fired, so the log can never assert the absence of what its own premise just
+   asserted the presence of.
+2. Silence was not an owner. Every arm below names who holds the card next and one action that can
+   actually change the state. `Retry`/re-dispatch is deliberately NOT offered for a shape whose
+   blocker is a stored refusal or a published round, because a re-dispatch replays the same decision.
+
+The classification is built only from facts this seam already holds (the resolved failing row, the
+guard's own boolean, the verdict-less leg's flag, whether the producer was invoked) — never from a
+claim about the producer's internal exit, which its boolean return cannot support. The producer
+narrates its own exits, including a dedicated "declined without explanation" line, and this
+sentences that fact rather than re-deriving it.
+*/
+export type ReviewLaneRemediationDeclineCause =
+  | "operator-paused"
+  | "verdictless-rerun-declined"
+  | "retained-refusal"
+  | "round-proven"
+  | "producer-declined"
+  | "producer-not-reached";
+
+export type ReviewLaneRemediationDecline = {
+  cause: ReviewLaneRemediationDeclineCause;
+  /** Replaces the old "remediation was not scheduled" clause, naming the guard that fired. */
+  clause: string;
+  /** Who holds the card next, in operator-facing prose. */
+  owner: string;
+};
+
+/**
+ * FNXC:ReviewRemediationOwner 2026-12-07-21:09 (RUFU-516):
+ * The producer-leg gate, split out of the fused `hasScheduledReviewRemediationWork` sibling so the
+ * four breakout arms of the Surface Enumeration are testable at the gate itself. `structuralPending`
+ * is a structural `Fix:` step awaiting work (arm a); `trailingOnlyPending` is an ordinary leftover
+ * `pending` occurrence under the `reopen-trailing` policy, which is NOT a remediation round on its
+ * own and skips the producer only when `roundProven` proves a round was published for THIS failing
+ * gate (arm b); with the round unproven the producer runs (arm c); and with no pending step at all
+ * both lines are false and the producer runs exactly as before (arm d). Returns true when the
+ * producer should be invoked.
+ */
+export function reviewRemediationProducerShouldRun(input: {
+  structuralPending: boolean;
+  trailingOnlyPending: boolean;
+  roundProven: boolean;
+}): boolean {
+  return !(input.structuralPending || (input.trailingOnlyPending && input.roundProven));
+}
+
+/**
+ * FNXC:ReviewEntryDeliveryProof 2026-12-07-21:52 (RUFU-516, Door 3):
+ * The outside-review-lane decision, split out so the arm is testable at the gate itself. The
+ * review-lane producer leg is clamped to `failureLanes.review`, so a card standing ANYWHERE ELSE
+ * with a failed pre-merge row never reached a producer — the run fell past the unrun-gate re-seed
+ * (which admits verdict-less or missing rows only) and the fall-through claimed a crossing that
+ * never happened. This arm exists for exactly that shape, and every clause is an exemption that
+ * keeps today's path byte-identical when it holds:
+ *
+ * - `outsideReviewLane` — the review lane has its own producer leg; this arm is only for elsewhere;
+ * - `authoredVerdict` — a verdict-less row is the re-seed lane's shape, not a proved absence;
+ * - `paused` — an operator holds a paused card; the park's `operator-paused` cause owns it;
+ * - `roundProven` — a remediation round is already published for THIS failing gate, so scheduling
+ *   again would duplicate the wave (the FN-267 concern the review-lane leg already respects);
+ * - `proof` — only a MEASURED refusal (`allowed: false`) schedules; an allow, an absent proof, or
+ *   a provider that could not answer leaves today's path untouched. Degrade-open is the whole
+ *   safety contract: this class's failure mode is a refusal nobody can repair, so an unmeasured
+ *   leg is never a schedule trigger.
+ */
+export function reviewFailureOutsideReviewLaneShouldScheduleFix(input: {
+  outsideReviewLane: boolean;
+  authoredVerdict: boolean;
+  paused: boolean;
+  roundProven: boolean;
+  proof: ReviewEntryDeliveryProofVerdict | undefined;
+}): boolean {
+  if (!input.outsideReviewLane) return false;
+  if (!input.authoredVerdict) return false;
+  if (input.paused) return false;
+  if (input.roundProven) return false;
+  return Boolean(input.proof && !input.proof.allowed);
+}
+
+/**
+ * Decide which guard produced the fall-through. Precedence is by causal depth, not by recency: a
+ * pause means an operator already holds the card, so it outranks every automatic explanation and is
+ * the one shape this seam must not overwrite with a terminal badge; the verdict-less leg owns the
+ * card before any remediation predicate is consulted; a retained refusal is more specific than the
+ * round-proven flag it also implies; and `producer-declined` is the residue, which is why the
+ * producer's own narration (not this sentence) carries its internal exit.
+ */
+export function classifyReviewLaneRemediationDecline(input: {
+  paused: boolean;
+  verdictlessRerunDeclined: boolean;
+  remediationRoundProven: boolean;
+  retainedRefusal?: string;
+  producerInvoked: boolean;
+}): ReviewLaneRemediationDecline {
+  if (input.paused) {
+    /*
+    FNXC:ReviewRemediationOwner 2026-11-18-01:26 (RUFU-516):
+    Both automatic guards refuse a paused card, so a pause reaches this fall-through with the gate
+    still blocking. The pause IS the visible ownership state — writing `status: "failed"` over it
+    would trade a truthful badge for a false one and violate the never-disturb-a-pause rule every
+    review-lane sweep follows. The History line still lands, so the card is explained either way.
+    */
+    return {
+      cause: "operator-paused",
+      clause: "remediation was not scheduled because the card is paused, and every automatic remediation route refuses a paused card by design",
+      owner: "Owner: the pause itself — an operator, or an engine park awaiting one, holds this card, which is why no automatic route touched it. The state-changing action is to resume the task; the pause, not a failure badge, is the visible state that says so.",
+    };
+  }
+  if (input.verdictlessRerunDeclined) {
+    return {
+      cause: "verdictless-rerun-declined",
+      clause: "remediation was not scheduled because this gate failed without authoring a verdict, and its bounded re-run budget has already declined a fresh gate run",
+      owner: "Owner: the operator. The reviewer never produced an opinion, so there is nothing for an executor to fix; the next state-changing action is an operator decision — replay the gate once the crash cause is gone, or apply the privileged review bypass when this failed gate is known to be non-blocking.",
+    };
+  }
+  if (input.retainedRefusal) {
+    return {
+      cause: "retained-refusal",
+      clause: `remediation was not scheduled because the producer already attempted this round and retained a recorded refusal (${input.retainedRefusal}) on the failing gate`,
+      owner: `Owner: the recorded refusal \`${input.retainedRefusal}\` on this gate row. A re-dispatch replays that same refusal. The state-changing actions are to clear the condition the refusal names, or to apply the privileged review bypass when this failed gate is known to be non-blocking.`,
+    };
+  }
+  if (input.remediationRoundProven) {
+    return {
+      cause: "round-proven",
+      clause: "remediation was not scheduled a second time because a remediation round for this gate is already published and pending, and the bounce that should carry it to implementation did not complete",
+      owner: "Owner: the executor holds the published pending fix round. The state-changing action is to free the lane or checkout that blocked the review-to-WIP bounce (the WIP pool or the task's acquired worktree); re-running the review would only append a second round for the same findings.",
+    };
+  }
+  if (!input.producerInvoked) {
+    /*
+     * A guard skipped the producer for a reason this sentence must not pretend to know. Naming the
+     * absence is honest; inventing a decline cause is the defect this block exists to remove.
+     */
+    return {
+      cause: "producer-not-reached",
+      clause: "remediation was not scheduled because no automatic producer was reachable for this gate — every review-lane admission guard declined to route it",
+      owner: "Owner: the operator. No automatic route claimed this gate, so the state-changing actions are to replay the failed gate, which returns the decision to the reviewer, or to apply the privileged review bypass when this failed gate is known to be non-blocking.",
+    };
+  }
+  return {
+    cause: "producer-declined",
+    clause: "remediation was not scheduled: the remediation producer was invoked for this gate and declined, and its own task-history line above this one names the exit (or states that it refused without explanation, which is a producer defect, not an operator action)",
+    owner: "Owner: the operator, with the producer's decline line as the evidence. The state-changing actions are to repair what that line names — the post-review revision budget (project `maxPostReviewFixes`) for an exhausted budget, the task checkout for an unavailable one — or to apply the privileged review bypass when this failed gate is known to be non-blocking.",
+  };
 }
 
 async function retryTerminalFailurePersistence(
@@ -1765,6 +1950,36 @@ export async function handleGraphFailure(
           }
           const stepReopenPolicy = resolveStepReopenPolicy(workflowIr);
           /*
+          FNXC:ReviewRemediation 2026-11-18-01:26 (RUFU-516):
+          The round-provenance input both guard legs below share, derived from the failing row this
+          block had ALREADY resolved — no new lookup and no new authority. Feeding
+          `hasPendingReviewRemediationWork` here is what produced the RUFU-290 stall: that predicate
+          answers "has this workflow got a remediation model", and under the default `reopen-trailing`
+          policy an ordinary leftover `pending` step satisfies it, so the sole producer was never
+          called and the card was condemned by a checklist item that was never a fix round.
+          */
+          const remediationRoundProven = isReviewRemediationRoundProven(live, failedPreMergeStep);
+          /*
+          FNXC:ReviewRemediationOwner 2026-12-07-21:09 (RUFU-516):
+          The producer leg below is gated on three NAMED lines rather than the fused
+          `hasScheduledReviewRemediationWork` sibling, so each of the four breakout arms (a)-(d) of
+          the Surface Enumeration is readable and testable at the gate itself:
+          - `structuralPending`: a structural `Fix:` remediation step is pending — a remediation round
+            provably exists for SOME gate, so the producer is not re-triggered (arm a);
+          - `trailingOnlyPending`: under the `reopen-trailing` policy an ordinary leftover `pending`
+            step exists. On its own this is NOT a remediation round (it is the checklist item that
+            produced the RUFU-290 stall), so it skips the producer only when `roundProven` proves a
+            round was published for THIS failing gate (arm b); with the round unproven the producer is
+            called (arm c);
+          - `roundProven` is the shipped witness `remediationRoundProven` above.
+          With no pending step at all both lines are false and the producer is called exactly as today
+          (arm d). The fused sibling keeps its meaning at the verdict-less leg and the other ordering
+          guards; only this widened leg is split.
+          */
+          const structuralPending = hasPendingRemediationWork(live);
+          const trailingOnlyPending = stepReopenPolicy === "reopen-trailing"
+            && (live.steps ?? []).some((step) => step.status === "pending");
+          /*
           FNXC:VerdictlessFailedGate 2026-09-14-13:32 (RUFU-217, AC1 — graph-failure sink, hazard-3):
           A verdict-less failed gate row means the gate CRASHED — no reviewer opinion exists — so the
           recovery is a fresh GATE RUN, not review remediation: `requestPreMergeOptionalStepFix` below
@@ -1785,7 +2000,7 @@ export async function handleGraphFailure(
           if (isVerdictLessFailedGateRow(failedPreMergeStep)
             && live.column === failureLanes.review
             && !live.paused
-            && !hasPendingReviewRemediationWork(live, { stepReopenPolicy })) {
+            && !hasScheduledReviewRemediationWork(live, { stepReopenPolicy, remediationRoundProven })) {
             let reroute: Awaited<ReturnType<typeof rerouteUnrunPreMergeGateToReview>> | undefined;
             let resolvedGateCount: number | undefined;
             try {
@@ -1847,10 +2062,11 @@ export async function handleGraphFailure(
             }
             verdictlessRerunDeclined = true;
           }
+          let remediationProducerInvoked = false;
           if (live.column === failureLanes.review
             && !live.paused
             && !verdictlessRerunDeclined
-            && !hasPendingReviewRemediationWork(live, { stepReopenPolicy })) {
+            && reviewRemediationProducerShouldRun({ structuralPending, trailingOnlyPending, roundProven: remediationRoundProven })) {
             /*
             FNXC:LifecycleContainment 2026-08-30-13:36:
             This backstop is an AUTOMATIC remediation attempt, so it owes the same admission claim as
@@ -1886,16 +2102,19 @@ export async function handleGraphFailure(
             there, which is why Plan Review has never needed a claim, a fence, or a refusal marker --
             and why its REVISE round completed normally on the very card this one stranded.
             */
-            const scheduled: boolean = await deps.requestPreMergeOptionalStepFix(task.id, live, {
-              nodeId: failedPreMergeStep.workflowStepId,
-              stepName: failedPreMergeStep.workflowStepName || failedPreMergeStep.workflowStepId,
-              feedback: failedPreMergeStep.output ?? "(no feedback captured)",
-              phase: failedPreMergeStep.phase ?? "pre-merge",
-              status: failedPreMergeStep.status,
-              verdict: failedPreMergeStep.verdict,
-              reviewKind: failedPreMergeStep.reviewKind,
-              findings: failedPreMergeStep.findings,
-            });
+            const scheduled: boolean = await (async () => {
+              remediationProducerInvoked = true;
+              return deps.requestPreMergeOptionalStepFix(task.id, live, {
+                nodeId: failedPreMergeStep.workflowStepId,
+                stepName: failedPreMergeStep.workflowStepName || failedPreMergeStep.workflowStepId,
+                feedback: failedPreMergeStep.output ?? "(no feedback captured)",
+                phase: failedPreMergeStep.phase ?? "pre-merge",
+                status: failedPreMergeStep.status,
+                verdict: failedPreMergeStep.verdict,
+                reviewKind: failedPreMergeStep.reviewKind,
+                findings: failedPreMergeStep.findings,
+              });
+            })();
             /*
             FNXC:ReviewRemediation 2026-08-31-09:00:
             A decline now falls through to the "remediation was not scheduled" park below, which is
@@ -1903,18 +2122,137 @@ export async function handleGraphFailure(
             */
             if (scheduled) return;
           }
+          /*
+          FNXC:ReviewEntryDeliveryProof 2026-12-07-21:52 (RUFU-516, Door 3):
+          The outside-review arm. The review-lane producer leg above is clamped to the review column,
+          so a card standing elsewhere with an AUTHORED failed gate row never reached a producer: the
+          run fell past the unrun-gate re-seed (verdict-less or missing rows only) and the fall-through
+          claimed a crossing that never happened. When the delivery proof MEASURES a refusal here —
+          zero own commits, no accepted justification — the review is unearned and the remediation
+          producer is scheduled through the same call the review-lane leg uses, so the card gets a
+          fix round instead of a sentence. A producer decline falls through to the park below with the
+          same textual discipline and an honest decline cause (`remediationProducerInvoked` is set, so
+          the cause is never the false `producer-not-reached`). An allow, an absent provider, or a
+          provider that could not answer leaves today's path byte-identical.
+          */
+          let outsideReviewProof: ReviewEntryDeliveryProofVerdict | undefined;
+          if (
+            deps.reviewEntryDeliveryProof
+            && live.column !== failureLanes.review
+            && !live.paused
+            && !remediationRoundProven
+            && typeof failedPreMergeStep.verdict === "string"
+            && failedPreMergeStep.verdict.length > 0
+          ) {
+            try {
+              outsideReviewProof = await deps.reviewEntryDeliveryProof(live);
+            } catch {
+              // A provider that throws is a provider that could not measure: degrade open.
+              outsideReviewProof = undefined;
+            }
+          }
+          if (reviewFailureOutsideReviewLaneShouldScheduleFix({
+            outsideReviewLane: live.column !== failureLanes.review,
+            authoredVerdict: typeof failedPreMergeStep.verdict === "string" && failedPreMergeStep.verdict.length > 0,
+            paused: live.paused === true,
+            roundProven: remediationRoundProven,
+            proof: outsideReviewProof,
+          })) {
+            const refusalCode: ReviewEntryDeliveryProofRefusalCode =
+              outsideReviewProof && !outsideReviewProof.allowed ? outsideReviewProof.code : "no-commits-no-claim";
+            const refusalText = reviewEntryDeliveryRefusalText({ gate: "graph-failure", code: refusalCode });
+            executorLog.warn(`${task.id}: ${refusalText.action} (gate=graph-failure code=${refusalCode}) — outside-review failed gate, scheduling the remediation producer`);
+            try {
+              await deps.store.logEntryOnce(task.id, {
+                action: refusalText.action,
+                outcome: refusalText.outcome,
+                dedupeKey: `review-entry-refused:${refusalCode}`,
+                windowMs: WEDGE_RENOTIFY_COOLDOWN_MS,
+              });
+            } catch {
+              // The narration never changes the decision: the producer call below is the repair.
+            }
+            await emitBoundedRunAudit(deps.store, {
+              taskId: task.id,
+              agentId: "graph-failure",
+              runId: generateSyntheticRunId("review-entry-delivery-proof", task.id),
+              domain: "database",
+              mutationType: "task:column-entry-refused-review-role",
+              target: task.id,
+              metadata: { taskId: task.id, gate: "graph-failure", code: refusalCode },
+            });
+            const scheduledOutsideReview: boolean = await (async () => {
+              remediationProducerInvoked = true;
+              return deps.requestPreMergeOptionalStepFix(task.id, live, {
+                nodeId: failedPreMergeStep.workflowStepId,
+                stepName: failedPreMergeStep.workflowStepName || failedPreMergeStep.workflowStepId,
+                feedback: failedPreMergeStep.output ?? "(no feedback captured)",
+                phase: failedPreMergeStep.phase ?? "pre-merge",
+                status: failedPreMergeStep.status,
+                verdict: failedPreMergeStep.verdict,
+                reviewKind: failedPreMergeStep.reviewKind,
+                findings: failedPreMergeStep.findings,
+              });
+            })();
+            if (scheduledOutsideReview) return;
+            /*
+            FNXC:ReviewRemediation 2026-08-31-09:00:
+            A decline falls through to the park below exactly as the review-lane decline does — same
+            sentence discipline, same named owner — with `remediationProducerInvoked` already set, so
+            the decline cause this seam reports is honest about the producer having been asked.
+            */
+          }
           const stepName = failedPreMergeStep.workflowStepName || failedPreMergeStep.workflowStepId || "Unknown";
-          const blockedMessage = `Workflow graph run ended in '${live.column}' with failed pre-merge step '${stepName}' still blocking merge — remediation was not scheduled`;
-          executorLog.warn(`${task.id}: ${blockedMessage}`);
+          /*
+          FNXC:ReviewRemediationOwner 2026-11-18-01:26 (RUFU-516):
+          Three changes in one block, all measured on the live exemplar RUFU-290:
+          - the sentence names the guard that fired instead of asserting an absence its own premise
+            had just denied;
+          - the remedy is the owner sentence (or the checkout remedy when the acquisition itself
+            failed before any verdict existed), so a decline always arrives with an actor and an
+            action;
+          - the park writes a VISIBLE state through the same idempotent shape the terminal
+            merge-failure arm above uses, so no review-lane card with a blocking failed gate can end
+            `status = None` + `error = None`. The stable token prefixes both the History line and the
+            error so one grep answers "how many cards were declined an owner, and by which guard".
+          */
+          const decline = classifyReviewLaneRemediationDecline({
+            paused: live.paused === true,
+            verdictlessRerunDeclined,
+            remediationRoundProven,
+            retainedRefusal: failedPreMergeStep.remediationRefusedReason,
+            producerInvoked: remediationProducerInvoked,
+          });
+          const blockedMessage = `REVIEW_GATE_REMEDIATION_UNSCHEDULED: Workflow graph run ended in '${live.column}' with failed pre-merge step '${stepName}' still blocking merge — ${decline.clause}`;
+          executorLog.warn(`${task.id}: ${blockedMessage} (cause=${decline.cause})`);
           const remedy = isWorktreeAcquisitionFailure(failedPreMergeStep)
             ? await worktreeAcquisitionRemedy(deps, live)
-            : "Retry the task after restoring its remediation checkout or revision policy. Use the privileged review bypass only when this failed review is known to be non-blocking.";
+            : decline.owner;
           await deps.store.logEntry(
             task.id,
             blockedMessage,
             remedy,
             deps.getRunContextFor(task.id),
           );
+          /*
+          FNXC:ReviewRemediationOwner 2026-11-18-01:26 (RUFU-516):
+          Idempotence mirrors the terminal merge-failure arm one branch up: the write happens only
+          while nobody else owns the row, so a card already carrying a park, a pause, or a handoff
+          keeps the disposition that row belongs to instead of being overwritten by this one. The
+          active-worktree release keys on the branch that PERFORMED the write and that write
+          resolving, per RUFU-609 — the `already-terminal` branch keeps its binding for its own
+          owner. No backward lifecycle move happens here: lifecycle containment still forbids this
+          seam from pulling the card out of review, which is why the owner sentence names an operator
+          action rather than a lane change.
+          */
+          const parkOutcome = decline.cause === "operator-paused"
+            ? "pause-held" as const
+            : (live.status == null && live.error == null ? "parked" as const : "already-terminal" as const);
+          executorLog.warn(`${task.id}: review-lane remediation park disposition=${parkOutcome}`);
+          if (parkOutcome === "parked") {
+            await deps.store.updateTask(task.id, { status: "failed", error: `${blockedMessage} ${decline.owner}` }, deps.getRunContextFor(task.id));
+            deps.activeWorktrees.delete(task.id);
+          }
           return;
         }
         // FN-9243: failure after crossing into review must leave a producer for genuinely unrun gates.

@@ -3,6 +3,7 @@ import {
   formatRemediationStepName,
   hasOpenEquivalentRemediationStep,
   hasPendingReviewRemediationWork,
+  hasScheduledReviewRemediationWork,
   remediationWaveCount,
   type Task,
   type TaskStep,
@@ -185,5 +186,56 @@ describe("review remediation steps", () => {
     expect(hasPendingReviewRemediationWork({ steps: [] }, { stepReopenPolicy: "reopen-trailing" })).toBe(false);
     expect(hasPendingReviewRemediationWork({ steps: [doneFix] }, { stepReopenPolicy: "none" })).toBe(false);
     expect(hasPendingReviewRemediationWork({ steps: [doneFix] }, { stepReopenPolicy: "reopen-trailing" })).toBe(false);
+  });
+
+  /*
+  FNXC:ReviewRemediation 2026-11-18-01:26 (RUFU-516):
+  The polarity pair this predicate exists for. `reopen-trailing` plus an ordinary pending occurrence
+  is the RUFU-290 shape: the broad sibling says "remediation exists" and the sole producer is never
+  called; this one refuses unless a round for the failing gate was provably published. The
+  structural case must answer true WITHOUT the provenance flag, because a named `Fix:` step is its
+  own evidence and the episode marker is only written by the trailing-replay lane.
+  */
+  it("counts an ordinary pending occurrence toward remediation only when a round was provably published", () => {
+    const pendingFix = remediation("missing undefined case");
+    const pendingPlain: TaskStep = { name: "Documentation & Delivery", status: "pending" };
+    const doneFix = remediation("previous wave", "done");
+
+    // Structural provenance answers outright, under either policy and either provenance flag.
+    expect(hasScheduledReviewRemediationWork({ steps: [pendingFix] }, { stepReopenPolicy: "none", remediationRoundProven: false })).toBe(true);
+    expect(hasScheduledReviewRemediationWork({ steps: [pendingFix] }, { stepReopenPolicy: "reopen-trailing", remediationRoundProven: false })).toBe(true);
+
+    // The RUFU-290 shape: an ordinary pending step and no published round.
+    expect(hasScheduledReviewRemediationWork({ steps: [pendingPlain] }, { stepReopenPolicy: "reopen-trailing", remediationRoundProven: false })).toBe(false);
+    // The legitimate trailing-replay round: the same step, now with durable episode provenance.
+    expect(hasScheduledReviewRemediationWork({ steps: [pendingPlain] }, { stepReopenPolicy: "reopen-trailing", remediationRoundProven: true })).toBe(true);
+
+    // A `none` policy never reaches the trailing clause, proven or not.
+    expect(hasScheduledReviewRemediationWork({ steps: [pendingPlain] }, { stepReopenPolicy: "none", remediationRoundProven: true })).toBe(false);
+    expect(hasScheduledReviewRemediationWork({ steps: [] }, { stepReopenPolicy: "reopen-trailing", remediationRoundProven: true })).toBe(false);
+    expect(hasScheduledReviewRemediationWork({ steps: [doneFix] }, { stepReopenPolicy: "reopen-trailing", remediationRoundProven: true })).toBe(false);
+  });
+
+  /*
+  FNXC:ReviewRemediation 2026-11-18-01:26 (RUFU-516):
+  RUFU-447 freezes the three existing predicates; this guard fails the same fixtures through both and
+  asserts they differ on exactly one input combination - the unproven ordinary pending step.
+  */
+  it("diverges from the frozen sibling only on an unproven ordinary pending occurrence", () => {
+    const pendingPlain: TaskStep = { name: "Documentation & Delivery", status: "pending" };
+    const fixtures: Array<{ steps: TaskStep[]; policy: "reopen-trailing" | "none" }> = [
+      { steps: [remediation("a finding")], policy: "reopen-trailing" },
+      { steps: [remediation("a finding")], policy: "none" },
+      { steps: [pendingPlain], policy: "none" },
+      { steps: [], policy: "reopen-trailing" },
+      { steps: [remediation("a wave", "done")], policy: "reopen-trailing" },
+    ];
+    for (const fixture of fixtures) {
+      expect(hasScheduledReviewRemediationWork({ steps: fixture.steps }, { stepReopenPolicy: fixture.policy, remediationRoundProven: true }))
+        .toBe(hasPendingReviewRemediationWork({ steps: fixture.steps }, { stepReopenPolicy: fixture.policy }));
+    }
+    // The single intended divergence.
+    expect(hasPendingReviewRemediationWork({ steps: [pendingPlain] }, { stepReopenPolicy: "reopen-trailing" })).toBe(true);
+    expect(hasScheduledReviewRemediationWork({ steps: [pendingPlain] }, { stepReopenPolicy: "reopen-trailing", remediationRoundProven: false })).toBe(false);
   });
 });

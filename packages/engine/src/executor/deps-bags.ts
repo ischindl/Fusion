@@ -25,6 +25,15 @@ import {
   MAX_AUTO_RECOVERY_ATTEMPTS,
   BRANCH_CONFLICT_TRIPWIRE_THRESHOLD,
 } from "./executor-constants.js";
+/*
+FNXC:ReviewEntryDeliveryProof 2026-12-07-21:52 (RUFU-516):
+The delivery-proof provider wired into BOTH production doors that own a review-role crossing:
+Door 2 (handoff-to-review) and Door 3 (the graph-failure outside-review arm). The measurement is
+per-call against the live row the caller hands in; the IO adapter degrades open on every measurement
+failure, so a provider that cannot answer never refuses. Door 1's provider lives in
+`createExecutorColumnBoundaryHooks` because the boundary harnesses wire that factory directly.
+*/
+import { resolveReviewEntryDeliveryProof } from "./review-entry-delivery-proof.js";
 
 export type BranchConflictHandleDepsSource = {
   rootDir: string;
@@ -196,6 +205,10 @@ export function buildHandleGraphFailureDeps(host: any): any {
       "routeRetryableRemediationGraphFailureToPreMergeFix", "routeUnusableWorktreeGraphFailureToRecovery",
       "safeLogEntry",
     ]),
+    /* FNXC:ReviewEntryDeliveryProof 2026-12-07-21:52 (RUFU-516, Door 3): the outside-review arm's
+       proof provider. Wired unconditionally in production; the arm itself stays byte-inert whenever
+       the proof allows, the row carries no authored verdict, or the card stands in the review lane. */
+    reviewEntryDeliveryProof: (t: Task) => resolveReviewEntryDeliveryProof(t, { store: host.store }),
   };
 }
 
@@ -1168,6 +1181,9 @@ export function buildHandoffTaskToReviewDeps(host: any): any {
   return {
     ...facadeFields(host, ["store"]),
     ...facadeMethods(host, ["getRunContextFor", "generateCompletionFeatureVideo"]),
+    /* FNXC:ReviewEntryDeliveryProof 2026-12-07-21:52 (RUFU-516, Door 2): present in PRODUCTION wiring;
+       absent in hand-built fakes, which keeps "no door" the default for every test that does not opt in. */
+    reviewEntryDeliveryProof: (t: Task) => resolveReviewEntryDeliveryProof(t, { store: host.store }),
   };
 }
 

@@ -1659,6 +1659,7 @@ export {
   isRemediationStep,
   hasPendingRemediationWork,
   hasPendingReviewRemediationWork,
+  hasScheduledReviewRemediationWork,
   remediationWaveCount,
   hasOpenEquivalentRemediationStep,
   remediationDeclaredFiles,
@@ -1686,6 +1687,11 @@ export type {
   ComposeRemediationTitleInput,
   ComposedRemediationBody,
 } from "./tasks/remediation-composition.js";
+/*
+FNXC:ReviewRemediation 2026-11-18-01:26 (RUFU-516): the episode-provenanced sibling joined BOTH
+barrels, because the engine guard sites and the gate lane must resolve one predicate. An omission
+here is a TypeError in whichever lane imports it.
+*/
 /*
 FNXC:StepRoleVocabulary 2026-11-18-14:53 (RUFU-659): the ONE step-role vocabulary, mirrored into BOTH
 barrels — the engine-core gate project resolves `@fusion/core` through index.gate.ts, so an omission there

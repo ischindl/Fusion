@@ -341,8 +341,17 @@ const LEDGER = {
     Both are failures raised BEFORE any model session exists, so neither is a disposition the graph
     could have taken instead today; widening the seam's pre-session failure vocabulary is what would
     let these two fall.
+
+    FNXC:ReviewEntryDeliveryProof 2026-12-07-21:52 (RUFU-516): 10 -> 11, and the increment IS owned
+    by this card, stated here as the ledger's own rule requires: 65690396fb added the
+    the REVIEW_GATE_REMEDIATION_UNSCHEDULED visible park for a failed pre-merge row that no
+    remediation route claimed. That park is a new executor-owned terminal disposition, justified
+    explicitly: before it, the fall-through left `status`/`error` null with one unlabeled sentence —
+    the RUFU-290 ownerless shape. It writes no column and no review verdict; widening the graph's
+    failure vocabulary (a remediation-scheduling outcome the graph itself owns) is what would let
+    this count fall again.
     */
-    "terminal parks (status: \"failed\")": 10,
+    "terminal parks (status: \"failed\")": 11,
   },
 } as const;
 
@@ -392,7 +401,25 @@ describe("U8 execution-lifecycle ownership ledger", () => {
     growth is 12 lines rather than 72 — so the bound moves with the lines instead of the contract note
     being cut to keep a range that is explicitly not a size ratchet.
     */
-    expect(bodyLineCount(HANDLE_GRAPH_FAILURE, HANDLE_GRAPH_FAILURE_SOURCE)).toBeLessThan(1960);
+    /*
+    FNXC:ReviewEntryDeliveryProof 2026-12-07-21:52 (RUFU-516): the bound above was already stale at
+    this card's base (measured 1959 at HEAD before any RUFU-516 working-tree change; main's own
+    RUFU-609-era notes measured the body at 1750 and raised the bound to 1800 there). RUFU-516 adds
+    the Door 3 outside-review arm plus its FNXC notes (~80 lines), measuring 2039. This stays a
+    sanity range — "did the parser find the junction box" — not a size ratchet; the honest numbers
+    live in the disposition counts above.
+    */
+    /*
+    FNXC:MergeResolution 2026-12-07-23:20 (RUFU-516 squash merge):
+    2100 -> 2300. The squash merge lands BOTH sides of `handle-graph-failure.ts`: main's post-2026-12-02
+    sink content (RUFU-1133's overlap-wait arm and later landings) AND this branch's Door 3
+    outside-review arm. The branch measured 2039 at its own base, which predates that main content, so
+    2100 cleared the branch and main separately but not the merged body: this very AST measures 2252
+    on the merged tree. Same character as every note above — the extraction sanity range is re-recorded
+    at the measured value rather than quietly widened, and the disposition counts above stay the
+    honest numbers (they match the merged bodies as measured).
+    */
+    expect(bodyLineCount(HANDLE_GRAPH_FAILURE, HANDLE_GRAPH_FAILURE_SOURCE)).toBeLessThan(2300);
   });
 
   it("runImplementation: executor-owned dispositions match the ledger", () => {

@@ -47,8 +47,21 @@ import {
   TransitionRejectionError,
   emitWorkflowLifecycleEvent,
   COMPLETE_COLUMN_POST_MERGE_RULE,
+  isReviewColumnRole,
   type TaskWipAdmissionStallCode,
 } from "@fusion/core";
+/*
+FNXC:ReviewEntryDeliveryProof 2026-12-07-21:52 (RUFU-516):
+The verdict + refusal-text types of the review-entry delivery proof. The boundary imports the PURE
+leaf only — it never reads git, the store, or the task row; the production wiring supplies a provider
+that measures, and this file consumes the verdict. That split is what keeps the guard testable without
+a repository and what makes a probe that cannot answer representable as an ALLOW (`proof-unavailable`)
+rather than a refusal.
+*/
+import {
+  type ReviewEntryDeliveryProofRefusalCode,
+  type ReviewEntryDeliveryProofVerdict,
+} from "./review-entry-delivery-proof.js";
 /* FNXC:CapacityGateFacts 2026-11-02-19:56 (RUFU-372): suspended-arm payload type for the gate facts. */
 import {
   safeComputeDeferralCapacityGateFacts,
@@ -96,6 +109,24 @@ export type WorkflowColumnBoundaryAuditEvent =
       fromColumn: string;
       toColumn: string;
       code: typeof COMPLETE_COLUMN_NODE_ENTRY_REFUSAL;
+    }
+  /*
+  FNXC:ReviewEntryDeliveryProof 2026-12-07-21:52 (RUFU-516):
+  The refusal arm for a crossing INTO a review-role column whose delivery proof measured zero own
+  commits with no accepted written justification. Same posture as the complete-column refusal above:
+  `task:column-transition` stays reserved for crossings that actually happened, so a monitor counting
+  completed transitions cannot be inflated by a crossing that was declined. `code` is the proof's
+  single refusal code — a closed set, so a new refusal code without a sentence is a compile error at
+  the refusal-text factory instead of a mute row.
+  */
+  | {
+      type: "task:column-entry-refused-review-role";
+      taskId: string;
+      workflowId: string;
+      nodeId: string;
+      fromColumn: string;
+      toColumn: string;
+      code: ReviewEntryDeliveryProofRefusalCode;
     };
 
 /** The single store move seam. Wired to `store.moveTask(id, toColumn, {
@@ -161,6 +192,33 @@ export interface WorkflowColumnBoundaryDeps {
   shape, which is what minimal test harnesses and any store-less wiring depend on.
   */
   capacityFactsSource?: () => CapacityFactsInputSource | undefined | Promise<CapacityFactsInputSource | undefined>;
+  /*
+  FNXC:ReviewEntryDeliveryProof 2026-12-07-21:52 (RUFU-516):
+  Door 1 of the review-admission repair. The review lane admitted a card with ZERO own commits and NO
+  written justification whenever a scheduler release skipped the execute seam: graph node entry was the
+  one mover that could put a card in a review-role column and the one place that knows whether the
+  executor delivered anything was never consulted (measured on RUFU-290). This provider is the proof
+  the boundary asks BEFORE crossing into a review-role column. It is OPTIONAL and the controller owns
+  no store: the production wiring (createExecutorColumnBoundaryHooks) loads the live row and measures;
+  absent → the guard does not exist and every harness that does not wire it stays byte-identical.
+  The provider answers a VERDICT, never a throw — a throwing measurement degrades to the allow inside
+  the guard, because the failure mode this class is named for is a refusal nobody can repair.
+  */
+  reviewEntryDeliveryProof?: () => Promise<ReviewEntryDeliveryProofVerdict>;
+  /*
+  FNXC:ReviewEntryDeliveryProof 2026-12-07-21:52 (RUFU-516):
+  The History-line notifier for a refused crossing. A refusal that exists only as an audit row is as
+  unreadable as the silence it replaced (no board surface reads run-audit), so the production wiring
+  writes ONE deduped card History line naming the gate, the code, the owner, and the retry path —
+  rendered from the shared refusal-text factory, never re-worded here. Optional: a harness that wires
+  only the provider gets the refusal without the narration; production wires both.
+  */
+  onReviewEntryRefusal?: (info: {
+    nodeId: string;
+    fromColumn: string;
+    toColumn: string;
+    code: ReviewEntryDeliveryProofRefusalCode;
+  }) => void | Promise<void>;
 }
 
 /** What {@link WorkflowColumnBoundaryDeps.capacityFactsSource} may hand back: the ambient snapshot inputs
@@ -746,6 +804,73 @@ export function createWorkflowColumnBoundary(
           toColumn,
         });
         return suspension;
+      }
+
+      /*
+      FNXC:ReviewEntryDeliveryProof 2026-12-07-21:52 (RUFU-516, Door 1):
+      The fourth refusal seam. A crossing INTO a review-role column is a proof-carrying move: the
+      graph was the one mover that could admit a card that delivered nothing, because the execute
+      seam — the only place that knows whether the executor produced a commit — was never consulted
+      on this path (RUFU-290 crossed todo → in-progress → in-review on node entries alone, and the
+      REVISE that followed got neither a remediation round nor an owner). The lane test is the trait-
+      based core predicate `isReviewColumnRole`, never a `=== "in-review"` literal, so a renamed or
+      plugin-authored review column is guarded exactly like the default lineage.
+
+      Exemptions, in the order this file already establishes them: a same-column entry returned above
+      (a card already standing in review is never newly refused), the backward review-gate entry one
+      block up, the columnless node before both, and the hold→wip seam (a review-role target is never
+      a wip column, so that seam is exempt by construction).
+
+      The posture is the complete-column refusal's: return `entered` WITHOUT advancing the boundary's
+      column belief, so the gate still runs in place and its verdict goes durable. No suspension —
+      nothing is waiting on a resource, and a held continuation here would create a wait with no
+      release owner. Status is never written by this door: the refusal is a crossing decision, not a
+      lifecycle verdict.
+      */
+      if (deps.reviewEntryDeliveryProof && isReviewColumnRole(flagsFor(toColumn), toColumn)) {
+        let proof: ReviewEntryDeliveryProofVerdict | undefined;
+        try {
+          proof = await deps.reviewEntryDeliveryProof();
+        } catch {
+          // A provider that throws is a provider that could not measure: degrade open, never refuse.
+          proof = undefined;
+        }
+        if (proof && !proof.allowed) {
+          warn(
+            "node entry into a review-role column refused — the delivery proof measured no own commits "
+            + "and no accepted no-commit justification (the gate runs in place). "
+            + "Owner: the executor of this card's own plan steps — land at least one commit on the "
+            + "branch, or record the no-commit justification in the specification",
+            { fromColumn, toColumn, nodeId: node.id, code: proof.code },
+          );
+          try {
+            await deps.emitAudit?.({
+              type: "task:column-entry-refused-review-role",
+              taskId: deps.taskId,
+              workflowId: deps.workflowId,
+              nodeId: node.id,
+              fromColumn,
+              toColumn,
+              code: proof.code,
+            });
+          } catch (err) {
+            warn("review-role entry refusal audit emit failed", {
+              fromColumn,
+              toColumn,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+          try {
+            await deps.onReviewEntryRefusal?.({ nodeId: node.id, fromColumn, toColumn, code: proof.code });
+          } catch (err) {
+            warn("review-role entry refusal History line failed", {
+              fromColumn,
+              toColumn,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+          return { kind: "entered" };
+        }
       }
 
       // The single mover: the store's trait-hook moveTask path.

@@ -2693,6 +2693,46 @@ sweep's own clock - so the durable record can keep ageing while the alarming sur
 day; a `sendMessageOnce` outage leaves the row and the card's History line intact and writes no row of its
 own, because "nobody was paged" and "nothing was recorded" must stay distinguishable.
 
+### Review-role entry refusals and the delivery proof (RUFU-516)
+
+`task:column-entry-refused-review-role` records a card's crossing into a review-role column being
+declined because the delivery proof MEASURED a refusal: zero own commits on the task branch and no
+accepted written justification for a no-commit completion. It is the review-lane counterpart of
+`task:column-entry-refused-complete-column` above - same boundary machinery, same in-place posture -
+and like that sibling it is declared in `@fusion/core`'s `RunAuditMutationType` and deliberately
+absent from the curated delivery-pipeline catalogue, which is locked table-for-table against the
+curated rows above; this section is prose, not a table row.
+
+The class it closes is RUFU-290's: a card with no delivered work crossed into review on graph node
+entry alone, the execute seam was never consulted, and the review lane admitted it - a REVISE that
+then had neither remediation nor owner. Three doors now carry the proof, and all three emit this one
+mutation type so a single query counts the whole refusal class; the `gate` discriminator separates
+them:
+
+- `gate: "handoff-to-review"` (metadata `taskId`, `gate`, `code`) - the executor's own crossing at
+  completion. `handoffToReview` is the stable choke point every clean-completion path funnels
+  through; on refusal the handoff is declined in place - the card stays where it stands, no
+  `handoffToReview` store write happens, and no status is written by the door.
+- `gate: "graph-failure"` (same three keys) - the graph-failure sink's arm for a card standing
+  OUTSIDE the review lane whose latest pre-merge row carries an AUTHORED verdict. On refusal the
+  remediation producer is scheduled through the same call the review-lane leg uses, so the card gets
+  a fix round instead of a fall-through sentence; a producer decline falls to the existing park
+  discipline with an honest decline cause.
+- no `gate` key (metadata `taskId`, `workflowId`, `nodeId`, `fromColumn`, `toColumn`, `code`) - the
+  graph node-entry boundary refusing a crossing into any review-role column. The node still runs in
+  place (`entered`, never `suspended`), so its verdict goes durable and the repair path stays
+  reachable; the boundary's column belief never advances.
+
+`code` is a closed set with exactly one value today (`no-commits-no-claim`); its presence is the
+point - it distinguishes a delivery-proof refusal from the complete-lane structural refusal, which
+consults no evidence and therefore carries no measurement. Emission is the FN-9175 bounded seam at
+every door, so an absent, throwing, or hanging sink cannot alter a refusal. The measurement itself
+degrades open by contract: a provider that cannot answer (`proof-unavailable`) is never a refusal,
+because this class's failure mode is a refusal nobody can repair - only a MEASURED zero-commit, no-
+claim shape refuses. The refusal sentence, its owner and remedy text, git output, paths, and gate
+findings never enter the row; the sentence lives on the card's History line (one windowed
+`logEntryOnce` line per card + code, on the shared renotify cooldown) and the engine log.
+
 ### Retracting an artifact the registry already accepted (RUFU-433)
 
 `artifact:retracted` records one artifact retraction and one operator restore. It is declared in

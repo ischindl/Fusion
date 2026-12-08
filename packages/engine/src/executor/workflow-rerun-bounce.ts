@@ -9,7 +9,7 @@
  */
 import type { TaskStore } from "@fusion/core";
 import {
-  hasPendingReviewRemediationWork,
+  hasScheduledReviewRemediationWork,
   resolveStepReopenPolicy,
   resolveWipTargetForTask,
   resolveWorkflowIrForTask,
@@ -17,6 +17,8 @@ import {
 import { executorLog } from "../logger.js";
 import { moveTaskWithLifecycleReason } from "../execution/lifecycle-move.js";
 import { resolveReboundColumnFor } from "./lifecycle-columns.js";
+import { latestFailedPreMergeWorkflowStep } from "./graph-failure-pure.js";
+import { isReviewRemediationRoundProven } from "./optional-step-revision.js";
 
 export type WorkflowRerunBounceDeps = {
   store: TaskStore;
@@ -76,11 +78,24 @@ export async function performWorkflowRerunBounce(
     */
     const workflowIr = await resolveWorkflowIrForTask(deps.store, taskId).catch(() => undefined);
     const stepReopenPolicy = workflowIr ? resolveStepReopenPolicy(workflowIr) : "none";
-    if (latestTask.column === bounceLanes.review && !hasPendingReviewRemediationWork(latestTask, { stepReopenPolicy })) {
+    /*
+    FNXC:ReviewRemediation 2026-11-18-01:26 (RUFU-516):
+    The crossing is now licensed by an episode-proven remediation round rather than by the mere
+    presence of a pending step. Under the default `reopen-trailing` policy the old broad predicate let
+    an unrelated leftover checklist item authorize a review→WIP move; the trailing-replay writer
+    stamps `Review remediation episode: <identity>` for every round it publishes, so a real correction
+    round still crosses and a leftover one no longer does. The refusal remains a refusal of ONE
+    automatic crossing that leaves the card in place — not a condemnation — and its remedy names the
+    actor instead of only restating the absence.
+    */
+    const remediationRoundProven = isReviewRemediationRoundProven(latestTask, latestFailedPreMergeWorkflowStep(latestTask));
+    if (latestTask.column === bounceLanes.review && !hasScheduledReviewRemediationWork(latestTask, { stepReopenPolicy, remediationRoundProven })) {
       await deps.store.logEntry(
         taskId,
-        "Workflow rerun refused — no pending remediation work",
-        "A review revision may return to implementation only after the workflow has produced pending remediation work.",
+        "Workflow rerun refused — no provably published remediation round for the failed gate",
+        `Policy \`${stepReopenPolicy}\` found no pending remediation work and no episode-proven replay round for the currently failing gate. `
+        + "Owner: the operator, unless this gate still warrants a fresh review — replaying the failed gate returns the decision to the producer. "
+        + "State-changing actions: schedule the remediation work this workflow's policy expects, or replay the failed gate. Retrying this bounce re-reads the same checklist and refuses identically.",
       );
       return "refused-no-remediation";
     }

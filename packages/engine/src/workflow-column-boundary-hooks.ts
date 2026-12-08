@@ -16,13 +16,23 @@ exercise the real thing; the Executor now delegates and owns only what is genuin
 Behavior is byte-identical to the method it replaces — this is a move, not a rewrite.
 */
 import type { AgentStore, Task, TaskStore, WorkflowWorkItemState } from "@fusion/core";
-import { ACTIVE_WORKFLOW_WORK_ITEM_STATES } from "@fusion/core";
+import { ACTIVE_WORKFLOW_WORK_ITEM_STATES, WEDGE_RENOTIFY_COOLDOWN_MS } from "@fusion/core";
 
 import { createStoreIrPinPersistence, type WorkflowIrPinStoreSurface } from "./workflows/workflow-column-boundary.js";
 import { resolveCapacityAgentSurface } from "./workflows/capacity-gate-facts.js";
 import type { WorkflowColumnBoundaryHooks } from "./workflows/workflow-graph-task-runner.js";
 import { generateSyntheticRunId } from "./util/run-audit.js";
 import { emitBoundedRunAudit } from "./util/emit-bounded-run-audit.js";
+/*
+FNXC:ReviewEntryDeliveryProof 2026-12-07-21:52 (RUFU-516):
+The production wiring of Door 1. The boundary owns no store, so the hooks factory is the seam that
+loads the LIVE row at guard time and measures the delivery proof; the refusal narration is the
+windowed `logEntryOnce` History line the boundary itself must not write. Both degrade open: a store
+read that throws resolves to `proof-unavailable` (the allow that names the fact the leg never
+measured), because the failure mode this class is named for is a refusal nobody can repair.
+*/
+import { resolveReviewEntryDeliveryProof } from "./executor/review-entry-delivery-proof.js";
+import { reviewEntryDeliveryRefusalText } from "./workflows/review-entry-delivery-proof.js";
 
 export interface ExecutorColumnBoundaryHooksDeps {
   store: TaskStore;
@@ -158,6 +168,8 @@ export function createExecutorColumnBoundaryHooks(
               return { taskId: event.taskId, workflowId: event.workflowId, fromColumn: event.fromColumn, toColumn: event.toColumn, nodeId: event.nodeId, irHash: event.irHash };
             case "task:column-entry-refused-complete-column":
               return { taskId: event.taskId, workflowId: event.workflowId, nodeId: event.nodeId, fromColumn: event.fromColumn, toColumn: event.toColumn, code: event.code };
+            case "task:column-entry-refused-review-role":
+              return { taskId: event.taskId, workflowId: event.workflowId, nodeId: event.nodeId, fromColumn: event.fromColumn, toColumn: event.toColumn, code: event.code };
             case "task:reconcile-workflow-drift":
               return { taskId: event.taskId, workflowId: event.workflowId, pinnedNodeId: event.pinnedNodeId, reason: event.reason };
             default: {
@@ -201,6 +213,40 @@ export function createExecutorColumnBoundaryHooks(
         assignedAgentId: task.assignedAgentId ?? task.checkedOutBy,
         caches: { irCache: new Map(), selectionCache: new Map() },
       };
+    },
+    /*
+    FNXC:ReviewEntryDeliveryProof 2026-12-07-21:52 (RUFU-516, Door 1):
+    The live-row loader + measurement. The row is re-read AT GUARD TIME, not captured at wiring time:
+    the crossing decision must rest on the branch the card carries NOW, and a run can start long after
+    the executor session that produced the commits. `resolveReviewEntryDeliveryProof` degrades open on
+    every measurement failure; the outer catch is the second layer for a store read that throws — both
+    layers answer the allow that names `proof-unavailable`, never a refusal.
+    */
+    reviewEntryDeliveryProof: async () => {
+      try {
+        const live = await store.getTask(task.id);
+        if (!live || live.id !== task.id) return { allowed: true, reason: "proof-unavailable" };
+        return await resolveReviewEntryDeliveryProof(live, { store });
+      } catch {
+        return { allowed: true, reason: "proof-unavailable" };
+      }
+    },
+    /*
+    FNXC:ReviewEntryDeliveryProof 2026-12-07-21:52 (RUFU-516, Door 1):
+    ONE History line per (card, refusal code) window through the windowed `logEntryOnce` seam — the
+    same dedupe discipline every other refusal narration in this family uses. The sentence renders from
+    the shared refusal-text factory (gate = the refusing node id), so every surface that narrates this
+    refusal groups under one `action` string regardless of which door wrote it. A refused narration
+    write never changes the refusal: the crossing decision is already made by the time this runs.
+    */
+    onReviewEntryRefusal: async (info) => {
+      const text = reviewEntryDeliveryRefusalText({ gate: info.nodeId, code: info.code });
+      await store.logEntryOnce(task.id, {
+        action: text.action,
+        outcome: text.outcome,
+        dedupeKey: `review-entry-refused:${info.code}`,
+        windowMs: WEDGE_RENOTIFY_COOLDOWN_MS,
+      });
     },
   };
 }

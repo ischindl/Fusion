@@ -1252,6 +1252,7 @@ export {
   isRemediationStep,
   hasPendingRemediationWork,
   hasPendingReviewRemediationWork,
+  hasScheduledReviewRemediationWork,
   remediationWaveCount,
   hasOpenEquivalentRemediationStep,
   remediationDeclaredFiles,
@@ -1278,6 +1279,12 @@ export type {
   ComposeRemediationTitleInput,
   ComposedRemediationBody,
 } from "./tasks/remediation-composition.js";
+/*
+FNXC:ReviewRemediation 2026-11-18-01:26 (RUFU-516): mirrored into BOTH barrels exactly like
+`hasPendingReviewRemediationWork` above. The engine-core gate project resolves `@fusion/core` through
+THIS file, so a graph-failure guard that imports the new predicate from `@fusion/core` TypeErrors in
+the merge gate lane if it is missing here while present in index.ts.
+*/
 /*
 FNXC:StepRoleVocabulary 2026-11-18-14:53 (RUFU-659): mirrored into BOTH barrels — the engine-core gate
 project resolves `@fusion/core` through THIS file, so an omission here TypeErrors the finalize guard in

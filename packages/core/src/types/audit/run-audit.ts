@@ -88,6 +88,28 @@ export type RunAuditMutationType =
   */
   | "task:column-entry-refused-complete-column"
   /*
+  FNXC:ReviewEntryDeliveryProof 2026-12-07-21:52 (RUFU-516):
+  `task:column-entry-refused-review-role` is emitted once per REFUSED crossing of a graph node entry
+  into a review-role column whose delivery proof measured zero own commits with no accepted written
+  justification — the RUFU-290 shape, where the graph was the only mover and the execute seam (the one
+  place that knows whether the executor delivered anything) was never consulted. The sibling doors
+  (the handoff-to-review guard and the graph-failure arm for a card outside the review lane) emit the
+  SAME mutation type with a `gate` discriminator, so one query counts the whole refusal class.
+
+  Two metadata shapes, both ids/fixed-code only:
+  - boundary door: { taskId, workflowId, nodeId, fromColumn, toColumn, code } — one card, one graph,
+    the refusing node, two columns, and the proof's single refusal code `no-commits-no-claim`.
+  - handoff / graph-failure doors: { taskId, gate (`handoff-to-review` | `graph-failure`), code }.
+  `code` is a closed set with exactly one value today; its presence is the point — it distinguishes a
+  delivery-proof refusal from the complete-lane structural refusal above. The refusal SENTENCE, the
+  owner/remedy text, git output, paths, and gate findings never enter this row; the sentence lives on
+  the card's History line (one windowed `logEntryOnce` line per card+code) and the engine log. Like
+  its complete-column sibling, this row is deliberately OUTSIDE the curated delivery-pipeline
+  catalogue — `docs/run-audit.md` documents it in prose, as RUFU-338/RUFU-346/RUFU-768 do. Emitted
+  through the FN-9175 bounded seam, so an absent, throwing, or hanging sink cannot change the refusal.
+  */
+  | "task:column-entry-refused-review-role"
+  /*
   FNXC:CompleteLaneBoundary 2026-11-08-13:36 (RUFU-349):
   `task:complete-lane-gate-evidence-finding` is emitted by the report-only
   `reconcile-complete-lane-gate-evidence` sweep for a merge-confirmed card ALREADY in a complete-trait

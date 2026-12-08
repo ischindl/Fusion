@@ -207,6 +207,15 @@ export interface WorkflowColumnBoundaryHooks {
   byte-identical to the pre-fix shape. See `WorkflowColumnBoundaryDeps.capacityFactsSource`.
   */
   capacityFactsSource?: WorkflowColumnBoundaryDeps["capacityFactsSource"];
+  /*
+  FNXC:ReviewEntryDeliveryProof 2026-12-07-21:52 (RUFU-516): threaded unchanged from the production
+  hooks to the boundary controller — the runner supplies per-run context and owns no store, so it must
+  not own the proof provider or the refusal narration either. Absent → the review-role entry guard
+  does not exist and the boundary is byte-identical to the pre-fix shape. See
+  `WorkflowColumnBoundaryDeps.reviewEntryDeliveryProof` / `onReviewEntryRefusal`.
+  */
+  reviewEntryDeliveryProof?: WorkflowColumnBoundaryDeps["reviewEntryDeliveryProof"];
+  onReviewEntryRefusal?: WorkflowColumnBoundaryDeps["onReviewEntryRefusal"];
 }
 
 /**
@@ -315,6 +324,8 @@ export class WorkflowGraphTaskRunner {
         onSuspend: hooks.onSuspend,
         isPaused: hooks.isPaused,
         capacityFactsSource: hooks.capacityFactsSource,
+        reviewEntryDeliveryProof: hooks.reviewEntryDeliveryProof,
+        onReviewEntryRefusal: hooks.onReviewEntryRefusal,
       });
     }
 

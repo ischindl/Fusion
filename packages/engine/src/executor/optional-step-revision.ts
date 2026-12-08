@@ -53,6 +53,46 @@ export function hasReviewRemediationAttemptForEpisode(
   );
 }
 
+/*
+FNXC:ReviewRemediation 2026-11-18-01:26 (RUFU-516):
+The ONE derivation every remediation-existence guard shares, so the three guard sites
+(`handle-graph-failure.ts`, `workflow-rerun-bounce.ts`, `review-convergence-ladder.ts`) can never
+answer "does a remediation round exist for this failed gate?" with three different opinions. It is
+the input to core's `hasScheduledReviewRemediationWork`, whose trailing clause is what the
+`reopen-trailing` default policy reaches.
+
+Two writers produce the evidence, and only these two:
+  - `reopen-last-step-for-revision.ts` (the trailing-replay accounting path, reached through
+    `send-task-back-for-fix.ts`): appends the reopened occurrence, the
+    `Review remediation episode:` marker, and `postReviewFixCount` in one fenced all-or-nothing
+    publish, so a marker for an identity proves the replay for THAT identity landed.
+  - `append-review-remediation-steps.ts`: the named-remediation counterpart, whose structural
+    `Fix:` steps are proven by `hasPendingRemediationWork` instead and therefore never need this
+    function.
+
+Absent failing row degrades OPEN. No failing pre-merge gate means there is no round to prove, so
+refusing would strand work that has nothing to remediate - the same honest-absence posture as
+`resolveDiffBaseRef`'s "skipping for this sub-repo" carve-out, and required to keep the legitimate
+review-to-WIP bounce reachable when the bounce resolves no failing row at all.
+
+The signature is honored where present but is never load-bearing: `claimRemediationAttempt` has no
+production call site at these seams (its only callers are tests, per the
+`FNXC:ReviewRemediation 2026-08-31-09:00` note that removed the claim from the graph-failure
+backstop), so a signature-only rule would be permanently false under the default policy. It is
+OR-ed rather than ignored so a build that reintroduces a claim writer is honored without a edit here.
+
+This mirrors the input derivation `recover-failed-pre-merge-step.ts` already uses for episode-scoped
+resume proof; do not fork a second identity rule beside it.
+*/
+export function isReviewRemediationRoundProven(
+  task: Pick<Task, "log">,
+  failingRow: WorkflowStepResult | undefined,
+): boolean {
+  if (!failingRow) return true;
+  if (failingRow.remediationAttemptSignature) return true;
+  return hasReviewRemediationAttemptForEpisode(task, reviewRemediationEpisodeIdentity(failingRow));
+}
+
 export function normalizeOptionalStepRevisionKey(value: string | undefined): string {
   return (value ?? "").trim().toLowerCase();
 }

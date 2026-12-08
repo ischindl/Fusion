@@ -67,6 +67,45 @@ export function hasPendingReviewRemediationWork(
     && (task.steps ?? []).some((step) => step.status === "pending");
 }
 
+/*
+FNXC:ReviewRemediation 2026-11-18-01:26 (RUFU-516):
+`hasPendingReviewRemediationWork` answers "has this workflow got a remediation MODEL" and under
+`reopen-trailing` it is satisfied by ANY pending ordinary step. That is correct for the stall
+classifier that consumes it, and it was fatal at the graph-failure guard, which reads the same
+answer as "a remediation round therefore already exists for THIS failed gate, so do not produce one".
+Measured on RUFU-290 (2026-10-02, main 6b46cadd64): a card reached `in-review` with steps 1-5 `done`,
+one leftover `pending` step and ZERO own commits; the reviewer authored a `REVISE` proving the change
+was absent; the guard swallowed the sole remediation producer, and the card stood in review with
+`status = None`, `error = None` and no owner while the log said "remediation was not scheduled".
+
+This sibling asks the narrower question the guard actually needs: does pending work exist that some
+production writer scheduled FOR this failed gate. Structural `Fix:` provenance answers it outright; a
+trailing-reopen round answers it only when the round's publication is provable, which is what
+`remediationRoundProven` reports. The input is deliberately a boolean rather than the gate row's
+`remediationAttemptSignature`: that field has no production writer at these seams (the only caller of
+`claimRemediationAttempt` is tests, per the `FNXC:ReviewRemediation 2026-08-31-09:00` note in
+`handle-graph-failure.ts`), so a signature-keyed predicate would collapse to structural-only under the
+default `reopen-trailing` policy - where a legitimate revision produces a reopened trailing occurrence
+and no structural `Fix:` step - and would refuse the review-to-WIP bounce this containment exists to
+allow. The provenance itself is produced by the engine (`optional-step-revision.ts
+.isReviewRemediationRoundProven`), which is the only layer that can see the episode marker; this file
+stays store-free and log-free like its sibling.
+
+FNXC:ReviewRemediation 2026-11-18-01:26 (RUFU-447 coordination):
+RUFU-447 freezes `isRemediationStep` / `hasPendingRemediationWork` /
+`hasPendingReviewRemediationWork` semantics for `isAwaitingReviewRevision` consumers. This is an ADDED
+sibling with its own options object; no existing signature or answer changes.
+*/
+export function hasScheduledReviewRemediationWork(
+  task: { steps?: readonly TaskStep[] },
+  options: { stepReopenPolicy: "reopen-trailing" | "none"; remediationRoundProven: boolean },
+): boolean {
+  if (hasPendingRemediationWork(task)) return true;
+  return options.stepReopenPolicy === "reopen-trailing"
+    && options.remediationRoundProven === true
+    && (task.steps ?? []).some((step) => step.status === "pending");
+}
+
 export function remediationWaveCount(steps: readonly TaskStep[]): number {
   return steps.reduce((highest, step) => Math.max(highest, step.remediation?.wave ?? 0), 0);
 }
