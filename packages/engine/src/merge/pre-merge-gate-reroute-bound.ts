@@ -46,6 +46,7 @@ import {
   MERGE_GATE_REROUTE_EPISODE_METADATA_KEY,
   MERGE_GATE_REROUTE_WINDOW_MS,
   findLiveReviewerRunForTask,
+  isReviewerRunLeaseDefended,
   type MergeGateRerouteEpisode,
   type ReviewerRunRow,
   type Task,
@@ -201,9 +202,38 @@ export async function recordMergeGateRerouteSeed(
  */
 export type LiveReviewerAttemptReader = (taskId: string) => Promise<ReviewerRunRow | null | undefined>;
 
-/** The live-slot predicate, spelled once: `status = 'running' AND invalidated_at IS NULL AND completed_at IS NULL`. */
-export function isLiveReviewerAttempt(row: ReviewerRunRow | null | undefined): boolean {
-  return !!row && row.status === "running" && row.invalidatedAt == null && row.completedAt == null;
+/*
+FNXC:MergeRerouteBoundLeaseLiveness 2026-12-08-18:18 (RUFU-1411):
+The live-slot predicate used to read only the three ledger columns (`running`, not invalidated, not
+completed) and IGNORED `lease_expires_at`. Measured 2026-12-08 on RUFU-402: phantom row
+`revrun_RUFU-402_r5` stayed "live" for ~3 h with an EXPIRED lease (15:12:16Z) and zero
+`agent_task_sessions` rows, so this guard withheld the merge-gate re-seed as `reviewer-attempt-live`
+on every pass and the card could only escape through an operator bypass.
+
+The liveness question is now answered by the SAME named predicate the reaper
+(`reconcile-stranded-reviewer-runs`, RUFU-1222) uses — `isReviewerRunLeaseDefended` — so the two lanes
+cannot disagree about what an open row means: a row whose lease is in the future is defended by a
+holder this process may not be able to observe and stays live; an expired, absent, or unparseable lease
+defends nothing and the reaper reclaims exactly such rows. A row without a lease is therefore NOT live
+here either: an absent deadline is an absence of a claim, never a claim of liveness. The cost of that
+arm is bounded and known — a genuinely in-flight review whose row carries no lease can now cost one
+wasted seed — while the unique index `task_reviewer_runs_live_unique` still makes a duplicated review
+impossible. The session-proof classifier ("could a session still exist behind this row?") is
+RUFU-1117's scope and deliberately NOT reimplemented here.
+*/
+/**
+ * The live-slot predicate, spelled once: `status = 'running' AND invalidated_at IS NULL AND completed_at IS NULL`
+ * AND the row's own lease still defends it (RUFU-1411 — a phantom row with an expired lease holds no slot).
+ */
+export function isLiveReviewerAttempt(
+  row: ReviewerRunRow | null | undefined,
+  nowMs: number = Date.now(),
+): boolean {
+  return !!row
+    && row.status === "running"
+    && row.invalidatedAt == null
+    && row.completedAt == null
+    && isReviewerRunLeaseDefended(row, nowMs);
 }
 
 /**

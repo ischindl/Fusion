@@ -59,6 +59,12 @@ const liveAttempt = (overrides: Record<string, unknown> = {}) => ({
   startedAt: new Date(Date.now() - 60_000).toISOString(),
   completedAt: null,
   invalidatedAt: null,
+  /*
+  FNXC:MergeRerouteBoundLeaseLiveness 2026-12-08-18:18 (RUFU-1411):
+  A live attempt is defended by its lease. The fixture states that intent explicitly: a row with NO lease (or
+  an expired one) holds no slot, so every "is live" case below carries a future window.
+  */
+  leaseExpiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
   ...overrides,
 }) as any;
 
@@ -169,7 +175,7 @@ describe("re-route withheld while a reviewer attempt holds the live slot", () =>
     expect(auditEvents).toHaveLength(0);
   });
 
-  it("treats only `running AND NOT invalidated AND NOT completed` as holding the slot", () => {
+  it("treats only `running AND NOT invalidated AND NOT completed AND lease-defended` as holding the slot", () => {
     expect(isLiveReviewerAttempt(liveAttempt())).toBe(true);
     // A settled attempt is history; the predicate reads all three columns because invalidation keeps
     // `completedAt = null` and must not be mistaken for the live attempt.
@@ -177,6 +183,19 @@ describe("re-route withheld while a reviewer attempt holds the live slot", () =>
     expect(isLiveReviewerAttempt(liveAttempt({ status: "failed", completedAt: new Date().toISOString() }))).toBe(false);
     expect(isLiveReviewerAttempt(liveAttempt({ invalidatedAt: new Date().toISOString() }))).toBe(false);
     expect(isLiveReviewerAttempt(null)).toBe(false);
+    /*
+    FNXC:MergeRerouteBoundLeaseLiveness 2026-12-08-18:18 (RUFU-1411):
+    The invariant, not the reproduction: a phantom row whose lease has EXPIRED holds no slot even though all
+    three legacy columns still read "running/untouched" — that exact shape withheld RUFU-402's re-seed for ~3 h.
+    An absent or unparseable lease defends nothing either (the reaper's RUFU-1222 semantics, shared predicate).
+    */
+    const expired = Date.now() - 60 * 60_000;
+    expect(isLiveReviewerAttempt(liveAttempt({ leaseExpiresAt: new Date(expired).toISOString() }))).toBe(false);
+    expect(isLiveReviewerAttempt(liveAttempt({ leaseExpiresAt: null }))).toBe(false);
+    expect(isLiveReviewerAttempt(liveAttempt({ leaseExpiresAt: "not-a-timestamp" }))).toBe(false);
+    // The clock is injectable so the boundary is testable without waiting for it: a nowMs BEFORE the
+    // deadline sees the same row as defended.
+    expect(isLiveReviewerAttempt(liveAttempt({ leaseExpiresAt: new Date(expired).toISOString() }), expired - 1)).toBe(true);
   });
 
   it("seeds when no attempt holds the slot, and stays able to seed when the ledger cannot be read", async () => {

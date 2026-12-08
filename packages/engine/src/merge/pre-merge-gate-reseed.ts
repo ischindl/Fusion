@@ -1205,6 +1205,12 @@ export async function rerouteUnrunPreMergeGateToReview(
   opening another would be impossible anyway — what withholding the seed saves is the doomed continuation, the
   dispatch attempt, and the merge-cycle cost of each. Measured 2026-11-29: RUFU-588 opened reviewer attempts at
   21:11:06, 21:13:40 and 21:15:57Z with a re-route row between each pair.
+
+  FNXC:MergeRerouteBoundLeaseLiveness 2026-12-08-18:18 (RUFU-1411):
+  "live" here is lease-aware: `isLiveReviewerAttempt` also requires the row's own lease to still defend it
+  (the shared `isReviewerRunLeaseDefended` predicate the reaper uses), so a phantom row with an expired lease
+  and no session no longer withholds the seed forever. Measured 2026-12-08 on RUFU-402: the old three-column
+  read withheld re-seed for ~3 h until an operator bypass.
   */
   const liveAttempt = await (options.liveReviewerAttempt ?? ((taskId: string) => readLiveReviewerAttempt(store, taskId)))(task.id);
   if (isLiveReviewerAttempt(liveAttempt)) {
