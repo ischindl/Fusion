@@ -221,7 +221,19 @@ describe("re-route withheld while a reviewer attempt holds the live slot", () =>
 });
 
 describe("per-card re-route budget parks with a named reason", () => {
-  it("seeds up to the ceiling, then parks the card in place instead of looping", async () => {
+  /*
+  FNXC:MergeRerouteBoundFloorShadow 2026-12-08-18:24:
+  RUFU-958 (3de517326a) inserted the absolute per-(card, gate) ceiling BETWEEN the live-attempt guard and
+  RUFU-588's rolling-window guard, and both ceilings are 3 — so the hot-loop shape (3 accepted seeds) is now
+  refused by the FLOOR on the next pass, and this lane's window park is no longer reachable from that fixture.
+  The test below used to encode the pre-RUFU-958 routing and sat red on main ever since; the truth it must now
+  assert is the one RUFU-958's own suite pins (`pre-merge-gate-reseed.test.ts`: "the ceiling is spent, and it
+  STAYS spent — a re-arm is the operator's door alone", and "The ceiling refuses; it never moves the card").
+  The RUFU-588 window park itself is still reachable and stays covered by the `spentEpisode()` tests below:
+  when the episode register is spent while the floor register is not (a lost charge, or the slow shape the
+  window cannot see), the lane parks with the named reason exactly as before.
+  */
+  it("seeds up to the shared ceiling, then refuses with the floor's named reason instead of looping", async () => {
     const { store, row, seed, auditEvents } = storeFixture();
     for (let pass = 0; pass < MAX_MERGE_GATE_REROUTES_PER_WINDOW; pass += 1) {
       await expect(lane(store, row)).resolves.toMatchObject({ rerouted: true, reason: "seeded" });
@@ -229,21 +241,20 @@ describe("per-card re-route budget parks with a named reason", () => {
     }
     expect(seed).toHaveBeenCalledTimes(MAX_MERGE_GATE_REROUTES_PER_WINDOW);
 
+    // Pass 4: the absolute floor (RUFU-958) is consulted before the rolling-window guard and both ceilings
+    // are 3, so the hot loop is refused BY NAME — no fourth seed, and no window park from this lane.
     const outcome = await lane(store, row);
     expect(outcome.rerouted).toBe(false);
-    expect(outcome.reason).toBe("reroute-budget-parked");
+    expect(outcome.reason).toBe("rerun-budget-exhausted");
     expect(seed).toHaveBeenCalledTimes(MAX_MERGE_GATE_REROUTES_PER_WINDOW);
 
-    // The park: a named reason on the row, no column move, no status write, no operator-hold flag.
-    expect(row.paused).toBe(true);
-    expect(row.pausedReason).toBe(MERGE_GATE_REROUTE_BUDGET_PAUSE_REASON);
+    // The floor's refusal is inert on the row: no pause, no column move, no History line, no audit row from
+    // this seam. The operator-actionable park for an exhausted re-seed is the FN-9243 sink's
+    // (`authorGateReseedExhaustionPark`, on graph failure), and operator Retry is the re-arm door.
+    expect(row.paused).toBe(false);
     expect(row.column).toBe("in-review");
-    expect(row.status).toBeNull();
-    expect(row.userPaused).toBe(false);
-    // Durable and operator-readable without the audit store.
-    expect(parkLines(row)).toHaveLength(1);
-    expect(parkLines(row)[0]!.action).toContain("gate 'code-review'");
-    expect(parkRows(auditEvents)).toHaveLength(1);
+    expect(parkLines(row)).toHaveLength(0);
+    expect(parkRows(auditEvents)).toHaveLength(0);
   });
 
   it("still refuses at the merge door once parked, and never parks or charges twice", async () => {
