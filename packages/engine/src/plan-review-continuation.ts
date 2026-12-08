@@ -290,13 +290,34 @@ export function evaluateStrandedHoldContinuation(input: {
   On a merged intake+hold lane that shape also looks like a stranded Plan Review
   continuation. Give the conservative legacy shape to exactly one owner: planning
   lifecycle recovery. Ordinary null-status held cards remain continuation-owned.
+
+  FNXC:StrandedHandoffOwnerGap 2026-12-08-04:54:
+  The handoff must fire only for a card the planning-recovery owner will actually
+  recover. `recoverApprovedTask` (triage.ts) recovers the `legacy-null` shape ONLY
+  when the task has zero graph work items — its `legacyNullStatusCandidate` arm
+  requires `continuationReader.length === 0`. This guard classified on task fields
+  alone, so a card whose graph already ran but never produced a plan-review
+  continuation (measured: RUFU-1402 — two `plan|succeeded` work items, no
+  plan-review row, null status, real PROMPT + persisted steps) was reported here as
+  `planning-recovery-owned` while recoverApprovedTask REFUSED it for having work
+  items. The card fell between two owners: this sweep would not seed it, planning
+  recovery would not finalize it, and it stranded 2h+ with no claimant. The
+  `continuations.length === 0` precondition scopes the handoff to genuine pre-U11
+  reseeds (the graph never ran); a card with graph evidence that did not hand off
+  stays continuation-owned and THIS sweep seeds its Plan Review — exactly what the
+  "ordinary null-status held cards remain continuation-owned" sentence above always
+  meant. Active continuations are already refused by the `active-continuation` guard
+  above, so this only reroutes terminal-only continuations; the two existing
+  `planning-recovery-owned` tests pass `continuations: []` and are unaffected.
   */
-  if (input.columnFlags.intake && classifyPersistedPlanHandoff(input.task, {
-    now: input.now ?? Date.now(),
-    hasLivePlanningWork: input.live,
-    legacyStaleMs: LEGACY_NULL_PLAN_HANDOFF_STALE_MS,
-    requirePersistedSteps: true,
-  }) === "legacy-null") {
+  if (input.columnFlags.intake
+    && input.continuations.length === 0
+    && classifyPersistedPlanHandoff(input.task, {
+      now: input.now ?? Date.now(),
+      hasLivePlanningWork: input.live,
+      legacyStaleMs: LEGACY_NULL_PLAN_HANDOFF_STALE_MS,
+      requirePersistedSteps: true,
+    }) === "legacy-null") {
     return { stranded: false, candidate: false, reason: "planning-recovery-owned" };
   }
   /*

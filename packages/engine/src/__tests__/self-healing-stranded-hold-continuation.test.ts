@@ -419,6 +419,47 @@ describe("stranded-hold classifier lane reachability (RUFU-1322)", () => {
     expect(decision).toMatchObject({ stranded: false, candidate: false, reason: "planning-recovery-owned" });
   });
 
+  it("keeps a card with terminal plan work items continuation-owned instead of handing it to planning-recovery", () => {
+    /*
+    FNXC:StrandedHandoffOwnerGap 2026-12-08-04:54: the RUFU-1402 shape, the exact
+    opposite polarity of the sibling test above. The graph ran (two terminal
+    `plan|succeeded` work items) but never produced a plan-review continuation.
+    `recoverApprovedTask` REFUSES this shape (its `legacyNullStatusCandidate` arm
+    requires zero work items), so guard 10 must NOT claim it as
+    `planning-recovery-owned` — that handoff would strand the card between two
+    owners that each refuse it. It stays continuation-owned so THIS sweep seeds its
+    Plan Review. Before the fix this card classified `planning-recovery-owned` and
+    sat 2h+ with no claimant. The `continuations: []` sibling above still pins the
+    genuine pre-U11 reseed handoff, so the pair locks both polarities.
+    */
+    const ir = laneIr("ideas");
+    const stale = new Date(Date.now() - 31 * 60_000).toISOString();
+    const decision = evaluateStrandedHoldContinuation({
+      task: {
+        id: "RUFU-1402-shape", title: "Real specification", description: "d", column: "ideas",
+        status: null, dependencies: [], steps: [{ name: "Persisted planner step", status: "pending" }],
+        currentStep: 0, log: [], createdAt: stale, updatedAt: stale, columnMovedAt: stale,
+        workflowStepResults: [],
+      } as unknown as Task,
+      columnFlags: resolveColumnFlags(ir.columns.find((entry) => entry.id === "ideas")!),
+      ir,
+      continuations: [
+        { id: "plan-1", taskId: "RUFU-1402-shape", kind: "task", state: "succeeded" },
+        { id: "plan-2", taskId: "RUFU-1402-shape", kind: "task", state: "succeeded" },
+      ] as WorkflowWorkItem[],
+      stepResults: [],
+      effectiveSettings: {},
+      enginePaused: false,
+      promptContent: "# RUFU-1402-shape\n\n## Steps\n\n### Step 0: Persisted planner step",
+      live: false,
+      stalenessMs: 31 * 60_000,
+      graceMs: 60_000,
+      now: Date.now(),
+    });
+    expect(decision.reason).not.toBe("planning-recovery-owned");
+    expect(decision).toMatchObject({ stranded: true, candidate: true, reason: "ready" });
+  });
+
   it("still refuses a planning-lane card whose Plan Review node is pinned in another column", () => {
     // Built-in shape: plan review is pinned at `todo`, so an intake-lane card is not this sweep's.
     expect(classifyLane("ideas", "todo")).toMatchObject({ stranded: false, candidate: false, reason: "no-pre-release-review" });
