@@ -1597,6 +1597,19 @@ export type DatabaseMutationType =
   /** Deduped per (card, refusal reason) companion row for a candidate the sweep deliberately left parked. Same metadata. */
   | "task:reconcile-stale-acquisition-conflict-no-action"
   /*
+  FNXC:TipAdvanceParkOwner 2026-12-08-00:31 (RUFU-1374):
+  The tip-advance exhaustion sweep re-arms a card the merge lane terminalized with
+  `AiMergeIntegrationTipAdvanceExhaustedError` once the rebuild-counting window has expired — the
+  park's own premise ("the trunk kept moving") is self-negating there, because
+  `carryEpisodeAcrossTipAdvance` resets the counter to 1 by construction after the window. Metadata
+  is a closed set of ids, counts, and fixed enums — { taskId, column, priorStatus, rebuildCount?,
+  outcome } — where `outcome` is `rea-armed`. The tip SHAs, the error sentence, and the branch never
+  enter the row: the park's remedy sentence already lives on the card.
+  */
+  | "task:reconcile-tip-advance-exhaustion-park"
+  /** Deduped per (card, refusal reason) companion row for a candidate the sweep examined and left parked. Same shape; `code` is `window-live | premise-unreadable | operator-held | auto-merge-off | workspace-task | row-drifted` and `outcome` is `no-action`. */
+  | "task:reconcile-tip-advance-exhaustion-park-no-action"
+  /*
   FNXC:OrphanedFileScopeHold 2026-11-26-15:50 (RUFU-1232):
   A `held` continuation waiting on `file-scope:<blockerId>` has an owner only while the blocker can still
   deliver. The event-driven release runs solely with an explicit release list, so a blocker that already

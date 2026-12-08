@@ -2186,6 +2186,48 @@ also outside the AGENTS.md Run Audit list, since that list enumerates catalogue 
 through the FN-9175 bounded seam (`emitBoundedRunAudit`), so an absent, throwing, rejecting, or hanging sink
 cannot alter, delay, or fail the merge it is reporting on.
 
+### The ceiling the episode's own clock retires (RUFU-1374)
+
+`task:reconcile-tip-advance-exhaustion-park` and its `-no-action` companion record the owner sweep the
+`AiMergeIntegrationTipAdvanceExhaustedError` park had none of. The RUFU-1100 rebuild ceiling parks a
+card `failed` with its retry race spent and, as the RUFU-1100 section above states, `parked` is
+"terminal for the episode: no bounce, no re-review, and no automatic claimant" — until RUFU-1374 named
+one. The park's premise is self-negating: the same episode carry that counts rebuilds
+(`carryEpisodeAcrossTipAdvance`) resets the counter by construction once `TIP_ADVANCE_REBUILD_WINDOW_MS`
+(6 h, the shared `WEDGE_RENOTIFY_COOLDOWN_MS`) has passed since `tipAdvanceFirstAt`, so a card parked by
+the ceiling is re-admissible under the rule that parked it. Measured 2026-12-06 on RUFU-353 (five
+rebuilds in ~45 minutes, parked terminal with zero live work items and zero audit rows afterwards) and
+living again on RUFU-516: the card sat undispatchable while nothing would ever re-examine it.
+
+The sweep's only write is the clear `{ status: null, error: null, mergeRetries: 0 }` in place — no
+`moveTask`, no `branch`/`worktree` wipe, no touch of `aiMergeReviewReconciliation` (the merge lane owns
+that row, and the window expiry re-derives the counter reset itself on the next carry). The counting
+window is the only premise, read from the card's own durable episode row; an absent or unparseable
+`tipAdvanceFirstAt` answers `premise-unreadable` and keeps the park, because an inspection that could
+not run is never proof that a window expired (RUFU-425's lesson). The fenced write re-derives every
+gate on the live row, so a carry that refreshed the window between the page read and the write
+re-parks the card. Operator parks (`paused`/`userPaused`), `autoMerge: false` cards, and workspace cards
+are never re-armed; a live session is a race the next pass re-examines silently.
+
+The re-arm row's metadata is `{ taskId, column, priorStatus, rebuildCount?, outcome }` with `outcome`
+`"rea-armed"` — ids/counts/fixed enums only: no tip SHAs, no error sentence, no branch name. The
+companion `-no-action` row records a card examined and withheld: `{ taskId, column, priorStatus, code,
+outcome: "no-action" }`, where `code` is what a gate said (`window-live`, `premise-unreadable`,
+`operator-held`, `auto-merge-off`, `workspace-task`, `row-drifted`) so one query answers "why is this
+park still standing". Refusals dedupe per `(card, code)` in the sweep's process memory, so a
+persistently withheld park stays countable without re-announcing itself at the maintenance cadence
+forever; a pass that reaches a released card writes nothing at all, and the window itself is the rate
+bound — a card whose trunk is still hot exhausts again inside roughly one merge window.
+
+This pair is intentionally **outside** the curated `DELIVERY_PIPELINE_RUN_AUDIT_EVENTS` catalogue, for
+the same reason as the RUFU-1100 rebuild row: it is a merge-window diagnostic about recovery
+ownership, not a delivery-pipeline stage. Emission goes through the FN-9175 bounded seam
+(`emitBoundedRunAudit`), so an absent, throwing, rejecting, or hanging sink cannot stop a clear the
+card's own counting rule already authorises. The recognizer (`isTipAdvanceExhaustedError`) consumes
+the exported `TIP_ADVANCE_EXHAUSTED_TOKEN` the producer's message is composed from — a repeated
+sentence on the matching side is the drift this class exists to remove — and the round-trip is pinned
+byte-for-byte in `tip-advance-exhaustion-park-owner.test.ts`.
+
 ### Long-term memory budget maintenance (RUFU-279, RUFU-665)
 
 `memory:long-term-over-budget` records a long-term `MEMORY.md` (project scope, or one durable agent's

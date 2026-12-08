@@ -600,6 +600,22 @@ import {
   rederiveAcquisitionConflictPremise,
   type AcquisitionConflictSweepCode,
 } from "./worktree/acquisition-conflict-revalidation.js";
+/*
+FNXC:TipAdvanceParkOwner 2026-12-08-00:31 (RUFU-1374):
+the recognizer and the window bound come from the SAME module the merge lane composes its error
+message from — a recovery matcher that restated the sentence is the drift that orphans every parked
+card (AGENTS.md, "A Refusal Class Must Have an Owner").
+*/
+import { isTipAdvanceExhaustedError, TIP_ADVANCE_REBUILD_WINDOW_MS } from "./merge/tip-advance-park.js";
+
+/** The closed refusal vocabulary of the tip-advance-exhaustion re-arm sweep. */
+type TipAdvanceExhaustionSweepCode =
+  | "window-live"
+  | "premise-unreadable"
+  | "operator-held"
+  | "auto-merge-off"
+  | "workspace-task"
+  | "row-drifted";
 import { resolveIntegrationBranch } from "./merge/integration-branch.js";
 /*
 FNXC:WorktreePointerState 2026-11-18-03:20 (RUFU-1054):
@@ -2857,6 +2873,13 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
    */
   private staleAcquisitionConflictNoActionAudited = new Set<string>();
   /*
+  FNXC:TipAdvanceParkOwner 2026-12-08-00:31 (RUFU-1374):
+  `taskId:code` memo for `task:reconcile-tip-advance-exhaustion-park-no-action`, the same shape
+  RUFU-356 holds above: a card that keeps refusing is reported once per refusal REASON per engine
+  lifetime, while a card whose reason changes still announces itself.
+  */
+  private tipAdvanceExhaustionNoActionAudited = new Set<string>();
+  /*
   FNXC:MergeNodeReArm 2026-11-21-10:40 (RUFU-834):
   `taskId:verdict` memo for `task:reconcile-inert-merge-node-no-action`, the same shape RUFU-356 holds
   above. Keyed by the refusal VERDICT because "which owner does actually hold this card" is the question
@@ -4103,6 +4126,13 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       down, so this is a startup step and not only a maintenance one.
       */
       { name: "reconcile-stale-acquisition-conflicts", fn: () => this.reconcileStaleAcquisitionConflicts().then(() => undefined) },
+      /*
+      FNXC:TipAdvanceParkOwner 2026-12-08-00:31 (RUFU-1374):
+      a restart must not leave a card stranded behind a ceiling whose counting window expired while
+      the engine was down — the park's premise is durable on the row, so the sweep re-derives it from
+      scratch and runs as a startup step, not only a maintenance one.
+      */
+      { name: "reconcile-tip-advance-exhaustion-parks", fn: () => this.reconcileTipAdvanceExhaustionParks().then(() => undefined) },
       // FNXC:OrphanedPendingSteps 2026-07-22-16:20 (FN-8492 incident): runs right after
       // adoption and BEFORE every in-review recovery step below — those reason about
       // step-result completeness, and an orphaned `pending` result reads as "work in
@@ -6101,6 +6131,16 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         {
           name: "reconcile-stale-acquisition-conflicts",
           fn: () => (maintenancePaused || !gitWorktreeChurnDue ? Promise.resolve(0) : this.reconcileStaleAcquisitionConflicts()),
+        },
+        /*
+        FNXC:TipAdvanceParkOwner 2026-12-08-00:31 (RUFU-1374):
+        NOT gated on the git-churn cadence: this sweep runs no git probe at all — its premise is the
+        durable episode row's own window — so the churn bound (which exists to bound a subprocess
+        cadence) would only slow the re-arm without buying anything. The window IS the rate bound.
+        */
+        {
+          name: "reconcile-tip-advance-exhaustion-parks",
+          fn: () => this.reconcileTipAdvanceExhaustionParks(),
         },
         {
           name: "reconcile-stale-symbol-locks",
@@ -16362,6 +16402,238 @@ durable record of "the automatic revival was spent here" stays distinguishable f
         callers; this only stops the third key from lying.
         */
         priorStatus,
+        code,
+        outcome: "no-action",
+      },
+    }, { log });
+    return false;
+  }
+
+  /*
+  FNXC:TipAdvanceParkOwner 2026-12-08-00:31 (RUFU-1374):
+  The merge lane terminalizes a card with `AiMergeIntegrationTipAdvanceExhaustedError` after
+  MAX_TIP_ADVANCE_REBUILDS consecutive integration-tip advances inside one counting window, and
+  nothing ever re-examined that park afterwards: the park's own premise ("the trunk kept moving")
+  is self-negating, because `carryEpisodeAcrossTipAdvance` resets the rebuild counter to 1 by
+  construction once TIP_ADVANCE_REBUILD_WINDOW_MS has passed since `tipAdvanceFirstAt`. Measured
+  2026-12-06 on RUFU-353 (5 rebuilds in ~45 min, parked `failed` with saturated `mergeRetries`,
+  zero live work items, zero audit rows after the park) and living again on RUFU-516: the card sat
+  terminal with no claimant while the very mechanism that parked it would have accepted it again.
+
+  What this pass does, and nothing more: it finds cards parked by EXACTLY that envelope (the
+  recognizer consumes the exported token the producer's message is composed from), proves the
+  counting window has expired on the card's OWN durable episode row, and clears
+  `{ status: null, error: null, mergeRetries: 0 }` IN PLACE. No `moveTask` — the card is already in
+  the lane the merge lane dispatches from, and a backward or lateral move would be a lifecycle
+  claim this repair has no authority to make. No wipe of `branch`/`worktree` and no touch of
+  `aiMergeReviewReconciliation`: the merge lane owns that row, and the window expiry re-derives
+  the counter reset itself on the next carry.
+
+  Why the window is the ONLY premise: the park wrote a terminal `failed` whose retry envelope it
+  spent deliberately, so no automatic lane may re-dispatch it — but after the window the episode's
+  own counting rule says the next dispatch starts a fresh budget of MAX_TIP_ADVANCE_REBUILDS. The
+  window is also the rate bound: a card whose trunk is STILL hot exhausts again inside ~one merge
+  window and is re-examined at most once per window per card, with both outcomes audited.
+
+  Deliberately NOT candidates, each recorded as a deduped no-action row rather than left invisible:
+  - operator parks (`paused`/`userPaused`): authoritative, the sweep never reaches through them.
+  - `autoMerge: false` cards: the human-review terminal contract owns their merge disposition.
+  - workspace cards: their land runs the per-repo path, not this episode row's merge lane.
+  - a live session: a race, not a refusal — the next pass re-examines it silently.
+
+  Fail-closed is preserved by construction: an episode row that is absent or whose `tipAdvanceFirstAt`
+  is unparseable answers `premise-unreadable` and keeps the park, because an inspection that did not
+  run is never proof that a window expired. The fenced write re-derives every gate on the LIVE row,
+  so a carry that refreshed the window between the page read and this write re-parks the card.
+  */
+  async reconcileTipAdvanceExhaustionParks(): Promise<number> {
+    try {
+      const settings = await this.store.getSettings();
+      if (settings.globalPause || settings.enginePaused) return 0;
+      const executingIds = this.options.getExecutingTaskIds?.() ?? new Set<string>();
+      const pageSize = 500;
+      let offset = 0;
+      let reArmed = 0;
+      let refused = 0;
+
+      for (;;) {
+        const tasks = await this.store.listTasks({ slim: true, includeArchived: false, limit: pageSize, offset, excludeLog: true });
+        for (const task of tasks) {
+          // Page-cheap candidate gate: status plus the park envelope, before any per-card work.
+          if (task.status !== "failed") continue;
+          if (!isTipAdvanceExhaustedError(task.error ?? undefined)) continue;
+          if (await this.reArmTipAdvanceExhaustionPark(task, settings, executingIds)) reArmed += 1;
+          else refused += 1;
+        }
+        if (tasks.length < pageSize) break;
+        offset += tasks.length;
+      }
+      if (reArmed > 0) log.log(`Re-armed ${reArmed} card(s) terminalized by the integration-tip rebuild ceiling after its counting window expired`);
+      if (refused > 0) log.log(`Withheld tip-advance-exhaustion re-arm on ${refused} card(s): the refusal reason is recorded per card on its first pass`);
+      return reArmed;
+    } catch (error) {
+      log.error(`reconcileTipAdvanceExhaustionParks failed: ${error instanceof Error ? error.message : String(error)}`);
+      return 0;
+    }
+  }
+
+  /**
+   * One candidate card: prove the counting window expired on the card's own episode row and, when it
+   * has, clear the park in place. Returns true only when the card was actually released.
+   *
+   * FNXC:TipAdvanceParkOwner 2026-12-08-00:31 (RUFU-1374):
+   * The clear shape is the operator retry's plus the saturated `mergeRetries` this class deliberately
+   * spent at park time (`project-engine.ts` writes `mergeRetries: maxAutoMergeRetriesOnErr` with the
+   * park), so the re-arm restores exactly the dispatch eligibility the park removed.
+   */
+  private async reArmTipAdvanceExhaustionPark(
+    task: Task,
+    settings: Settings,
+    executingIds: Set<string>,
+  ): Promise<boolean> {
+    if (task.userPaused === true || task.paused === true) {
+      // An operator park is authoritative; the sweep never reaches through it.
+      return this.emitTipAdvanceExhaustionNoAction(task, "operator-held");
+    }
+    if (isWorkspaceTask(task)) return this.emitTipAdvanceExhaustionNoAction(task, "workspace-task");
+    if (!allowsAutoMergeProcessing(task, settings) || resolveEffectiveAutoMerge(task, settings) !== true) {
+      return this.emitTipAdvanceExhaustionNoAction(task, "auto-merge-off");
+    }
+    if (executingIds.has(task.id) || this.options.isTaskActive?.(task.id) === true) {
+      // A live session owns this card's status right now. That is a race, not a refusal: the next
+      // pass re-examines it, and a per-race audit row would say nothing an operator could act on.
+      log.debug(`reconcileTipAdvanceExhaustionParks: ${task.id} has a live session — re-checked next pass`);
+      return false;
+    }
+
+    const premise = this.readTipAdvanceWindowExpiry(task);
+    if (premise === "premise-unreadable") return this.emitTipAdvanceExhaustionNoAction(task, "premise-unreadable");
+    if (premise === "window-live") return this.emitTipAdvanceExhaustionNoAction(task, "window-live");
+
+    const expectedColumn = task.column;
+    const buildPatch = (live: Task): TaskUpdatePatch | null => {
+      if (live.deletedAt != null) return null;
+      // Admission re-derives on the live row: a card that was retried, re-parked elsewhere, or paused
+      // between the page read and this write keeps whatever state it now has.
+      if (live.status !== "failed") return null;
+      if (!isTipAdvanceExhaustedError(live.error ?? undefined)) return null;
+      if (live.userPaused === true || live.paused === true) return null;
+      if (live.column !== expectedColumn) return null;
+      // The premise is re-derived on the LIVE row: a carry that landed between the page read and this
+      // write refreshed the window, and a fresh window is a live park again.
+      if (this.readTipAdvanceWindowExpiry(live) !== "expired") return null;
+      return { status: null, error: null, mergeRetries: 0 };
+    };
+
+    let wrote = false;
+    if (typeof this.store.updateTaskAtomic === "function") {
+      await this.store.updateTaskAtomic(task.id, (live) => {
+        const patch = buildPatch(live);
+        if (patch) wrote = true;
+        return patch;
+      });
+    } else {
+      // Compatibility only for structural test/extension stores; production TaskStore is atomic.
+      const live = await this.store.getTask(task.id).catch(() => null);
+      const patch = live ? buildPatch(live) : null;
+      if (live && patch) {
+        await this.store.updateTask(task.id, patch);
+        wrote = true;
+      }
+    }
+
+    if (!wrote) {
+      // The live row drifted between the page read and the fenced write: the honest reading is that
+      // the row no longer looks like the park this sweep was admitted for.
+      return this.emitTipAdvanceExhaustionNoAction(task, "row-drifted");
+    }
+
+    /*
+    FNXC:TipAdvanceParkOwner 2026-12-08-00:31 (RUFU-1374):
+    the History line names the owner and retires the park's demand: the sentence it wrote asked the
+    operator to rebase by hand, and after this write that action is no longer required. RUFU-259's
+    lesson — a refusal that exists only where an operator does not read is as unreadable as silence —
+    applies to the retraction too. Duck-typed `logEntryOnce` with the `logEntry` fallback, bounded by
+    the same 2 s race `narrateStrandedContinuationRepairFailure` accepts.
+    */
+    const action = "[recovery] tip-advance-exhaustion park re-armed by self-healing: the rebuild-counting window expired, the merge lane rebuilds and lands this card on the current integration head; the manual rebase this park asked for is no longer required";
+    const dedupeKey = `tip-advance-exhaustion-rearm:${task.id}`;
+    try {
+      const store = this.store as Partial<TaskStore>;
+      const attempt = typeof store.logEntryOnce === "function"
+        ? store.logEntryOnce(task.id, { action, dedupeKey, windowMs: TIP_ADVANCE_REBUILD_WINDOW_MS })
+        : typeof store.logEntry === "function"
+          ? store.logEntry(task.id, action)
+          : undefined;
+      if (attempt && typeof (attempt as PromiseLike<unknown>).then === "function") {
+        await Promise.race([
+          Promise.resolve(attempt as PromiseLike<unknown>),
+          new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 2_000);
+            (timer as unknown as { unref?: () => void }).unref?.();
+          }),
+        ]);
+      }
+    } catch {
+      // A missing or hostile log sink is a lost decoration, never a changed recovery.
+    }
+
+    await emitBoundedRunAudit(this.store, {
+      taskId: task.id,
+      agentId: "self-healing",
+      runId: generateSyntheticRunId("reconcile-tip-advance-exhaustion-park", task.id),
+      domain: "database",
+      mutationType: "task:reconcile-tip-advance-exhaustion-park" as DatabaseMutationType,
+      target: task.id,
+      // ids/counts/fixed outcomes only: no tip SHAs, no error sentence, no branch name.
+      metadata: {
+        taskId: task.id,
+        column: task.column,
+        priorStatus: "failed",
+        rebuildCount: typeof task.aiMergeReviewReconciliation?.tipAdvanceRebuilds === "number"
+          ? task.aiMergeReviewReconciliation.tipAdvanceRebuilds
+          : undefined,
+        outcome: "rea-armed",
+      },
+    }, { log });
+    return true;
+  }
+
+  /**
+   * The park's premise classifier, read from the card's own durable episode row. `window-live` and
+   * `premise-unreadable` are both withholdings: an unparseable or absent `tipAdvanceFirstAt` is not
+   * proof that a window expired (RUFU-425's lesson — a read that cannot answer is never a verdict).
+   */
+  private readTipAdvanceWindowExpiry(task: Task): "expired" | "window-live" | "premise-unreadable" {
+    const firstAt = task.aiMergeReviewReconciliation?.tipAdvanceFirstAt;
+    const firstAtMs = firstAt ? Date.parse(firstAt) : Number.NaN;
+    if (!Number.isFinite(firstAtMs)) return "premise-unreadable";
+    return Date.now() - firstAtMs <= TIP_ADVANCE_REBUILD_WINDOW_MS ? "window-live" : "expired";
+  }
+
+  /**
+   * FNXC:TipAdvanceParkOwner 2026-12-08-00:31 (RUFU-1374): the deduped companion row — one per
+   * (card, refusal reason) per engine lifetime, so a persistent withholding stays countable without
+   * re-announcing itself at the maintenance cadence forever.
+   */
+  private async emitTipAdvanceExhaustionNoAction(
+    task: Pick<Task, "id" | "column">,
+    code: TipAdvanceExhaustionSweepCode,
+  ): Promise<false> {
+    const key = `${task.id}:${code}`;
+    if (this.tipAdvanceExhaustionNoActionAudited.has(key)) return false;
+    this.tipAdvanceExhaustionNoActionAudited.add(key);
+    await emitBoundedRunAudit(this.store, {
+      taskId: task.id,
+      agentId: "self-healing",
+      runId: generateSyntheticRunId("reconcile-tip-advance-exhaustion-park", task.id),
+      domain: "database",
+      mutationType: "task:reconcile-tip-advance-exhaustion-park-no-action" as DatabaseMutationType,
+      target: task.id,
+      metadata: {
+        taskId: task.id,
+        column: task.column,
+        priorStatus: "failed",
         code,
         outcome: "no-action",
       },

@@ -89,10 +89,20 @@ import {
   resolveReviewColumns,
   annotateEnospcError,
   type TempFsDiagnosticDeps,
-  WEDGE_RENOTIFY_COOLDOWN_MS,
+  /*
+  FNXC:TipAdvanceParkOwner 2026-12-08-00:31 (RUFU-1374):
+  WEDGE_RENOTIFY_COOLDOWN_MS left this import list: the only consumer was the local
+  TIP_ADVANCE_REBUILD_WINDOW_MS alias, which now lives in merge/tip-advance-park.ts so the recovery
+  owner reads the same bound the producer counts against.
+  */
 } from "@fusion/core";
 import { selectUserCommentsForAgentContext } from "../agents/agent-user-comments.js";
 import { resolveTaskWorkingBranch } from "../worktree/worktree-names.js";
+/*
+FNXC:TipAdvanceParkOwner 2026-12-08-00:31 (RUFU-1374): shared token + window bound between this
+file's error template and the recovery owner's recognizer (merge/tip-advance-park.ts).
+*/
+import { TIP_ADVANCE_EXHAUSTED_TOKEN, TIP_ADVANCE_REBUILD_WINDOW_MS } from "./tip-advance-park.js";
 import { resolveIntegrationBranch } from "./integration-branch.js";
 import { captureMergeContentDescriptor } from "./merge-content-capture.js";
 import { probeReviewDiffFingerprint } from "../worktree/review-diff-fingerprint.js";
@@ -329,7 +339,11 @@ second duration: a card making steady progress over days must not accumulate a t
 one burst of a moving trunk still reaches the ceiling inside a single merge window.
 */
 export const MAX_TIP_ADVANCE_REBUILDS = 5;
-const TIP_ADVANCE_REBUILD_WINDOW_MS = WEDGE_RENOTIFY_COOLDOWN_MS;
+/*
+FNXC:TipAdvanceParkOwner 2026-12-08-00:31 (RUFU-1374):
+the window constant moved to merge/tip-advance-park.ts so the recovery owner reads the SAME bound
+the producer counts against; a copied literal on the matching side is the drift that orphans parks.
+*/
 
 /*
 FNXC:MergeReliability 2026-08-09-23:09:
@@ -831,7 +845,12 @@ export class AiMergeIntegrationTipAdvanceExhaustedError extends Error {
   readonly ceiling: number;
   constructor(taskId: string, priorTipSha: string, liveTipSha: string, rebuildCount: number, ceiling: number) {
     super(
-      `AI merge stopped: the integration branch moved ${String(rebuildCount)} times in a row while this card waited in its merge window (limit ${String(ceiling)}), last rebuild from ${priorTipSha} onto ${liveTipSha}. Rebase or merge the branch onto the current integration head yourself and request merge again, or land it by hand.`,
+      /*
+      FNXC:TipAdvanceParkOwner 2026-12-08-00:31 (RUFU-1374):
+      the envelope rides the exported token so the recovery matcher consumes the literal this
+      message is composed from. The sentence bytes are unchanged.
+      */
+      `${TIP_ADVANCE_EXHAUSTED_TOKEN} ${String(rebuildCount)} times in a row while this card waited in its merge window (limit ${String(ceiling)}), last rebuild from ${priorTipSha} onto ${liveTipSha}. Rebase or merge the branch onto the current integration head yourself and request merge again, or land it by hand.`,
     );
     this.name = "AiMergeIntegrationTipAdvanceExhaustedError";
     this.taskId = taskId;
