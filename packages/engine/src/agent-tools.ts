@@ -5637,17 +5637,31 @@ export function createTaskRetryTool(store: TaskStore, options: TaskRetryToolOpti
         const strandedGateRetry = fusionCore.classifyStrandedGateRetry({ task, ir: retryIr });
         if (strandedGateRetry.kind === "stranded-gate") {
           const gateStepIds = strandedGateRetry.gateStepIds;
-          await store.updateTask(params.id, fusionCore.buildStrandedGateRetryPatch(task, gateStepIds));
-          await store.logEntry(
-            params.id,
-            `Retry requested via chat tool (verdict-less ${gateStepIds.join(", ")} gate row(s) discharged in ${task.column}; approved plan, step list and worktree preserved)`,
-          );
+          const unrunGateIds = strandedGateRetry.unrunGateIds ?? [];
+          /*
+          FNXC:UnrunGateRetryAdmission 2026-12-08-06:00: this surface writes through plain
+          `store.updateTask`, so the RUFU-562 pause-lift rule applies here as it does in the
+          planning-stranded arm below: the operator surfaces get the lift from the
+          `buildManualRetryResetPatchIfCurrent` wrapper inside `applyRetryReset`, and a plain-write
+          surface must state it or the lift happens nowhere. Only the zero-row shape spreads it —
+          that is the shape whose park vocabulary (`merge-gate-reroute-budget-exhausted`) names Retry
+          as its door, and the spread is `{}` for every non-paused or operator-held card.
+          */
+          await store.updateTask(params.id, unrunGateIds.length > 0
+            ? { ...fusionCore.buildStrandedGateRetryPatch(task, gateStepIds), ...fusionCore.buildAutoPauseClearPatch(task) }
+            : fusionCore.buildStrandedGateRetryPatch(task, gateStepIds));
+          const shapeSentence = gateStepIds.length > 0
+            ? `verdict-less ${gateStepIds.join(", ")} gate row(s) discharged in ${task.column}; approved plan, step list and worktree preserved`
+            : `required gate(s) ${unrunGateIds.join(", ")} never ran (zero result rows) in ${task.column}; merge-gate re-seed episode re-armed; card did not move`;
+          await store.logEntry(params.id, `Retry requested via chat tool (${shapeSentence})`);
           return {
             content: [{
               type: "text" as const,
-              text: `Retried ${params.id} in ${task.column}: the verdict-less ${gateStepIds.join(", ")} gate row(s) were discharged, so the gate re-runs against the approved plan. The card did not move and its steps, plan and worktree are intact.`,
+              text: gateStepIds.length > 0
+                ? `Retried ${params.id} in ${task.column}: the verdict-less ${gateStepIds.join(", ")} gate row(s) were discharged, so the gate re-runs against the approved plan. The card did not move and its steps, plan and worktree are intact.`
+                : `Retried ${params.id} in ${task.column}: the required gate(s) ${unrunGateIds.join(", ")} never produced a result row, so the merge-gate re-seed episode was re-armed and the gate will run against this card. The card did not move and its steps, plan and worktree are intact.`,
             }],
-            details: { taskId: params.id, column: task.column, strandedGateRetried: true, gateStepIds },
+            details: { taskId: params.id, column: task.column, strandedGateRetried: true, gateStepIds, unrunGateIds },
           };
         }
         /*

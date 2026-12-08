@@ -3555,6 +3555,12 @@ export default function kbExtension(pi: ExtensionAPI) {
       const strandedGateRetry = fusionCore.classifyStrandedGateRetry({ task, ir: retryIr });
       const strandedGateStepIds = strandedGateRetry.kind === "stranded-gate" ? strandedGateRetry.gateStepIds : [];
       /*
+      FNXC:UnrunGateRetryAdmission 2026-12-08-06:00: the review-lane arm names the zero-row required
+      gates separately so this surface's message can say "the gate never ran" instead of claiming a
+      row was discharged when there is no row.
+      */
+      const strandedGateUnrunIds = strandedGateRetry.kind === "stranded-gate" ? (strandedGateRetry.unrunGateIds ?? []) : [];
+      /*
       FNXC:PlanningStrandedRetry 2026-11-10-15:40 (RUFU-575, extension-tool surface of four):
       Same core classification, same call as the CLI command, the chat tool, and the board route. This is
       the ONLY retry an agent can reach, so an un-retryable planning-stranded card was un-retryable by
@@ -3659,18 +3665,23 @@ export default function kbExtension(pi: ExtensionAPI) {
       would send it to, and RUFU-261's `parkOnHold: false` exists precisely because a user-sourced move
       into a hold lane can park the card the operator just asked to run.
       */
-      if (strandedGateStepIds.length > 0) {
+      if (strandedGateStepIds.length > 0 || strandedGateUnrunIds.length > 0) {
         await applyRetryReset(fusionCore.buildStrandedGateRetryPatch(task, strandedGateStepIds));
+        const shapeSentence = strandedGateStepIds.length > 0
+          ? `verdict-less ${strandedGateStepIds.join(", ")} gate row(s) discharged in ${task.column}; approved plan, step list and worktree preserved`
+          : `required gate(s) ${strandedGateUnrunIds.join(", ")} never ran (zero result rows) in ${task.column}; merge-gate re-seed episode re-armed; card did not move`;
         await store.logEntry(
           params.id,
-          `Retry requested via Fusion extension (verdict-less ${strandedGateStepIds.join(", ")} gate row(s) discharged in ${task.column}; approved plan, step list and worktree preserved)`,
+          `Retry requested via Fusion extension (${shapeSentence})`,
         );
         return {
           content: [{
             type: "text" as const,
-            text: `Retried ${params.id} in ${task.column}: the verdict-less ${strandedGateStepIds.join(", ")} gate row(s) were discharged, so the gate re-runs against the approved plan. The card did not move and its steps, plan and worktree are intact.`,
+            text: strandedGateStepIds.length > 0
+              ? `Retried ${params.id} in ${task.column}: the verdict-less ${strandedGateStepIds.join(", ")} gate row(s) were discharged, so the gate re-runs against the approved plan. The card did not move and its steps, plan and worktree are intact.`
+              : `Retried ${params.id} in ${task.column}: the required gate(s) ${strandedGateUnrunIds.join(", ")} never produced a result row, so the merge-gate re-seed episode was re-armed and the gate will run against this card. The card did not move and its steps, plan and worktree are intact.`,
           }],
-          details: { taskId: params.id, column: task.column, strandedGateRetried: true, gateStepIds: strandedGateStepIds },
+          details: { taskId: params.id, column: task.column, strandedGateRetried: true, gateStepIds: strandedGateStepIds, unrunGateIds: strandedGateUnrunIds },
         };
       }
 

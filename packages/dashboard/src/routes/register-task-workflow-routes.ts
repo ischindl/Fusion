@@ -4439,6 +4439,12 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       const strandedGateRetry = classifyStrandedGateRetry({ task, ir: workflowIr });
       const strandedGateStepIds = strandedGateRetry.kind === "stranded-gate" ? strandedGateRetry.gateStepIds : [];
       /*
+      FNXC:UnrunGateRetryAdmission 2026-12-08-06:00: the review-lane arm names the zero-row required
+      gates separately so this route's History sentence can say "the gate never ran" instead of
+      claiming a row was discharged when there is no row.
+      */
+      const strandedGateUnrunIds = strandedGateRetry.kind === "stranded-gate" ? (strandedGateRetry.unrunGateIds ?? []) : [];
+      /*
       FNXC:PlanningStrandedRetry 2026-11-10-23:05 (RUFU-575, board surface of four):
       THIS route was the worst of the four surfaces for the cards this task was filed from. A card whose
       planning run exhausted sits in its planning lane, so `retrySpecification` below is TRUE for its
@@ -4750,11 +4756,14 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       failure status discharged, self-healing's stranded-hold continuation sweep re-arms the gate
       (`retry-owned` is the reason it refused to while the park stood).
       */
-      if (strandedGateStepIds.length > 0) {
+      if (strandedGateStepIds.length > 0 || strandedGateUnrunIds.length > 0) {
         await applyRetryReset(buildStrandedGateRetryPatch(task, strandedGateStepIds));
+        const shapeSentence = strandedGateStepIds.length > 0
+          ? `verdict-less ${strandedGateStepIds.join(", ")} gate row(s) discharged in ${task.column}; approved plan, step list and worktree preserved`
+          : `required gate(s) ${strandedGateUnrunIds.join(", ")} never ran (zero result rows) in ${task.column}; merge-gate re-seed episode re-armed; card did not move`;
         await scopedStore.logEntry(
           req.params.id,
-          `Retry requested from dashboard (verdict-less ${strandedGateStepIds.join(", ")} gate row(s) discharged in ${task.column}; approved plan, step list and worktree preserved)`,
+          `Retry requested from dashboard (${shapeSentence})`,
         );
         res.json(await scopedStore.getTask(req.params.id));
         return;

@@ -3,6 +3,7 @@ import type { Task } from "../types.js";
 import type { WorkflowIr, WorkflowIrV2 } from "../workflows/workflow-ir-types.js";
 import { BUILTIN_CODING_WORKFLOW_IR } from "../workflows/builtin-coding-workflow-ir.js";
 import { buildStrandedGateRetryPatch, classifyStrandedGateRetry } from "../tasks/stranded-gate-retry.js";
+import { GATE_RESEED_REGISTER_METADATA_KEY, GATE_RESEED_REARM_METADATA_KEY } from "../tasks/pre-merge-gate-reseed-budget.js";
 
 /*
 FNXC:StrandedGateRetry 2026-10-13 (STAS-299):
@@ -155,5 +156,78 @@ describe("buildStrandedGateRetryPatch", () => {
       ["plan-review"],
     );
     expect(patch.workflowStepResults?.map((row) => row.workflowStepId)).toEqual(["plan-review"]);
+  });
+});
+
+/*
+FNXC:UnrunGateRetryAdmission 2026-12-08-06:00 (RUFU-402 wedge, measured 2026-12-08):
+a review-lane card with a NULL status whose enabled required pre-merge gate holds ZERO result rows is
+the FN-9243 idle-seed shape; when its re-seed register is spent, the stop line and the RUFU-588 park's
+own allow-list both name Retry as the door — and every retry surface refused the shape (status gate:
+"not in a retryable state (status: none)") while the stranded sweep reported "nothing is scheduled to
+advance it". These tests pin the new acceptance arm, its boundaries (status-none only, review lanes
+only, zero rows only), and that the patch for it drops nothing and re-arms the episode.
+*/
+describe("classifyStrandedGateRetry — review-lane zero-row admission", () => {
+  const codeReviewPassedRow = {
+    ...verdictlessPlanGateRow,
+    workflowStepId: "code-review",
+    workflowStepName: "Code Review",
+    reviewKind: "code" as const,
+    status: "passed" as const,
+    verdict: "APPROVE" as const,
+    output: "",
+  };
+
+  function reviewTask(overrides: Partial<Task> = {}): Task {
+    return strandedTask({
+      column: "in-review",
+      status: null,
+      error: undefined,
+      approvedPlanFingerprint: undefined,
+      workflowStepResults: [codeReviewPassedRow],
+      ...overrides,
+    } as Partial<Task>);
+  }
+
+  it("admits a status-none review card whose required plan-review gate never ran", () => {
+    expect(classify(reviewTask())).toEqual({
+      kind: "stranded-gate",
+      gateStepIds: [],
+      unrunGateIds: ["plan-review"],
+    });
+  });
+
+  it("refuses a review card whose required gates all hold rows", () => {
+    /* A row of ANY status means the gate ran or a lane owns it; the zero-row arm must not absorb it. */
+    expect(classify(reviewTask({
+      workflowStepResults: [
+        codeReviewPassedRow,
+        { ...verdictlessPlanGateRow, status: "passed" as const, verdict: "APPROVE" as const },
+      ],
+    } as Partial<Task>))).toEqual({ kind: "not-stranded", reason: "lane-owns-its-own-recovery" });
+  });
+
+  it("refuses a review card whose status belongs to merge recovery (failed, zero rows)", () => {
+    expect(classify(reviewTask({ status: "failed", error: "merge failed" } as Partial<Task>)))
+      .toEqual({ kind: "not-stranded", reason: "lane-owns-its-own-recovery" });
+  });
+
+  it("refuses a WIP card with a zero-row gate — execution owns that card", () => {
+    expect(classify(strandedTask({ column: "in-progress", status: null, workflowStepResults: [] } as Partial<Task>)))
+      .toEqual({ kind: "not-stranded", reason: "lane-owns-its-own-recovery" });
+  });
+
+  it("the zero-row patch drops nothing, clears the state, and re-arms the re-seed episode", () => {
+    const patch = buildStrandedGateRetryPatch(reviewTask(), []);
+    expect(patch.workflowStepResults?.map((row) => row.workflowStepId)).toEqual(["code-review"]);
+    expect(patch.status).toBeNull();
+    expect(patch.error).toBeNull();
+    expect(patch.sourceMetadataPatch?.[GATE_RESEED_REGISTER_METADATA_KEY]).toBeNull();
+    expect(patch.sourceMetadataPatch?.[GATE_RESEED_REARM_METADATA_KEY]).toBeDefined();
+    // The preserved half is unchanged: no move, no re-plan, no lost checkout.
+    expect(patch.column).toBeUndefined();
+    expect(patch.branch).toBeUndefined();
+    expect(patch.worktreePath).toBeUndefined();
   });
 });

@@ -3456,6 +3456,12 @@ export async function runTaskRetry(id: string, projectName?: string) {
     const strandedGateRetry = classifyStrandedGateRetry({ task, ir: retryIr });
     const strandedGateStepIds = strandedGateRetry.kind === "stranded-gate" ? strandedGateRetry.gateStepIds : [];
     /*
+    FNXC:UnrunGateRetryAdmission 2026-12-08-06:00: the review-lane arm names the zero-row required
+    gates separately so this command's sentence can say "the gate never ran" instead of claiming a row
+    was discharged when there is no row.
+    */
+    const strandedGateUnrunIds = strandedGateRetry.kind === "stranded-gate" ? (strandedGateRetry.unrunGateIds ?? []) : [];
+    /*
     FNXC:PlanningStrandedRetry 2026-11-10-15:40 (RUFU-575, CLI surface of four):
     The card SANE-282 was: `queued` in its own planning lane carrying
     `Specification failed after 3 transient errors: Request timed out.`, and THIS line was the answer
@@ -3576,15 +3582,20 @@ export async function runTaskRetry(id: string, projectName?: string) {
     gate rows, and the card is not moved: it already sits in the lane a re-queue would send it to,
     and RUFU-261 exists because a move into a hold lane can park the card a retry was asked to run.
     */
-    if (strandedGateStepIds.length > 0) {
+    if (strandedGateStepIds.length > 0 || strandedGateUnrunIds.length > 0) {
       await retryBoardCall(context, id, "update task", () => applyRetryReset(buildStrandedGateRetryPatch(task, strandedGateStepIds)));
+      const shapeSentence = strandedGateStepIds.length > 0
+        ? `verdict-less ${strandedGateStepIds.join(", ")} gate row(s) discharged in ${task.column}; approved plan, step list and worktree preserved`
+        : `required gate(s) ${strandedGateUnrunIds.join(", ")} never ran (zero result rows) in ${task.column}; merge-gate re-seed episode re-armed; card did not move`;
       await retryBoardCall(context, id, "log entry", () => context.store.logEntry(
         id,
-        `Retry requested from CLI (verdict-less ${strandedGateStepIds.join(", ")} gate row(s) discharged in ${task.column}; approved plan, step list and worktree preserved)`,
+        `Retry requested from CLI (${shapeSentence})`,
       ));
 
       console.log();
-      console.log(`  ✓ Retried ${id} in ${task.column} (verdict-less ${strandedGateStepIds.join(", ")} gate discharged; approved plan, steps and worktree intact)`);
+      console.log(strandedGateStepIds.length > 0
+        ? `  ✓ Retried ${id} in ${task.column} (verdict-less ${strandedGateStepIds.join(", ")} gate discharged; approved plan, steps and worktree intact)`
+        : `  ✓ Retried ${id} in ${task.column} (required gate ${strandedGateUnrunIds.join(", ")} never ran; re-seed episode re-armed; steps and worktree intact)`);
       console.log();
       return;
     }

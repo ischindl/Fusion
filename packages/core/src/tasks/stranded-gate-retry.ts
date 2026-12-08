@@ -37,7 +37,14 @@ function statusIsStranded(status: Task["status"] | undefined | null): boolean {
 }
 
 export type StrandedGateRetryClassification =
-  | { kind: "stranded-gate"; gateStepIds: string[] }
+  /*
+  FNXC:UnrunGateRetryAdmission 2026-12-08-06:00:
+  `unrunGateIds` is OPTIONAL and only present on the review-lane arm below: `[]`/absent keeps the
+  hold-lane shape's classification byte-identical for every existing consumer and test (toEqual ignores
+  absent keys), while the new arm names the required pre-merge gates that hold ZERO result rows, so a
+  surface can tell "dropped a verdict-less row" from "the gate never ran" and say the true thing.
+  */
+  | { kind: "stranded-gate"; gateStepIds: string[]; unrunGateIds?: string[] }
   | { kind: "not-stranded"; reason: StrandedGateRetryRefusal };
 
 /** Why a card is NOT this retry class — so a retry surface can answer "why not", not just "no". */
@@ -84,7 +91,36 @@ export function classifyStrandedGateRetry(input: {
     && flags.mergeBlocker !== true
     && flags.humanReview !== true
     && flags.complete !== true;
-  if (!isPreExecutionLane) return { kind: "not-stranded", reason: "lane-owns-its-own-recovery" };
+  if (!isPreExecutionLane) {
+    /*
+    FNXC:UnrunGateRetryAdmission 2026-12-08-06:00 (RUFU-402 wedge, measured 2026-12-08T06:31Z local):
+    A review-lane card whose enabled required pre-merge gate holds ZERO result rows and whose status is
+    none is the FN-9243 idle-seed shape: the merge door's own unrun-gate lane owns re-seeding it, and when
+    the re-seed register is spent the stop line (`unreportedDispatchStopLine`, RUFU-276) names Retry as the
+    one door that reopens the episode - and the RUFU-588 park's own allow-list entry says the same ("the
+    operator's existing button is the park's remedy"). Yet every retry surface refused this exact shape:
+    the hold-lane arm above requires a pre-execution lane AND a verdict-less FAILED row, the in-review
+    merge-retry hatch requires mergeRetries>0 or all steps completed, and the status gate requires
+    failed/stuck-killed. RUFU-402 sat in in-review 4h+ (status none, plan-review zero rows, 13 charged
+    dispatches against a bound of 3, stranded sweep reporting "nothing is scheduled to advance it") with
+    every door named and none reachable - the RUFU-1327 owner gap, one lane over.
+    Deliberately narrow: review lanes only (WIP and complete keep their owners), status-NULL only (a
+    failed review card is merge recovery's, with its own merge_retries budget), and it accepts only
+    ZERO-ROW gates - a gate carrying any row, verdict or not, belongs to the remediation lanes. The write
+    is the same non-destructive patch (nothing dropped when there are no rows, episode re-armed, card
+    never moves); the seed lane keeps its own admission (auto-merge off defers to the operator).
+    */
+    const isReviewLane = flags.humanReview === true || flags.mergeBlocker === true;
+    if (isReviewLane && (task.status === null || task.status === undefined)) {
+      const requiredPreMergeStepIds = resolveRequiredPreMergeStepIds(ir, task.enabledWorkflowSteps, task);
+      const existingStepIds = new Set((task.workflowStepResults ?? []).map((result) => result.workflowStepId));
+      const unrunGateIds = Array.from(requiredPreMergeStepIds).filter((stepId) => !existingStepIds.has(stepId));
+      if (unrunGateIds.length > 0) {
+        return { kind: "stranded-gate", gateStepIds: [], unrunGateIds };
+      }
+    }
+    return { kind: "not-stranded", reason: "lane-owns-its-own-recovery" };
+  }
 
   if (!statusIsStranded(task.status)) return { kind: "not-stranded", reason: "status-owned-by-another-lane" };
   if (!task.approvedPlanFingerprint) return { kind: "not-stranded", reason: "no-approved-plan" };
@@ -101,6 +137,9 @@ export function classifyStrandedGateRetry(input: {
  * episode/counter clears every Retry surface already applies), the failure state cleared, and the
  * verdict-less gate rows dropped so the graph's own gate can be evaluated again — a dropped required
  * gate reads as `missing`, which is the admission half of the bounded-fresh-run recovery lanes.
+ * For the zero-row review-lane shape (FNXC:UnrunGateRetryAdmission) `gateStepIds` is empty, so nothing
+ * is dropped and the whole write is the episode re-arm plus the cleared state: the card re-enters the
+ * merge door's own idle-seed admission, which is the lane that owns a gate that never ran.
  *
  * Dropping the row is the same row-level discard the locked column restart already performs for the
  * nodes of the column it restarts (`shouldDiscard` in `task-column-restart.ts`), narrowed here to
