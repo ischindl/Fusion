@@ -2394,9 +2394,20 @@ export function formatApprovalBlockerRefusal(id: string, detail: PreMergeGateApp
       // The contradiction the operator has to see to act: the gate reported, this lane did not accept it.
       ? `its latest row reads ${carrier} — the gate reported, but this lane does not accept that answer as approval`
       : `its latest row reads ${carrier}`;
+  /*
+  FNXC:DeadDoorRemedy 2026-12-08-13:19:
+  This sentence used to name `fn task bypass-review ${id}` as the audited-bypass remedy, but no such CLI
+  subcommand exists — the operator-only doors are the `fn_task_bypass_review` pi-extension tool and the
+  card's Review menu (`POST /tasks/:id/bypass-review`). Core already fixed the same shape in
+  `describeCompleteColumnGateFindings` (RUFU-1327's rule: a named remedy must be reachable from the surface
+  that prints it, and its test pins that the dead CLI spelling never appears); this lane quoted the dead
+  door while its own test pinned the dead sentence, so the drift survived both. The remedy now mirrors the
+  core wording verbatim so an operator reading this in the terminal can actually press it.
+  */
   return `Cannot reconcile ${id}: required pre-merge gate '${detail.gateId}' is ${detail.gateState}; ${rowClause}. `
-    + `Reconcile never fabricates a verdict and never re-runs a gate — run '${detail.gateId}' or record an audited bypass `
-    + `(fn task bypass-review ${id}); this refusal is also on this task's History.`;
+    + `Reconcile never fabricates a verdict and never re-runs a gate — run '${detail.gateId}' or have an operator `
+    + `record the audited bypass with its reason (fn_task_bypass_review, or POST /tasks/${id}/bypass-review); `
+    + `this refusal is also on this task's History.`;
 }
 
 /** Reconcile an in-review card after its already-landed branch was deliberately cleaned up. */

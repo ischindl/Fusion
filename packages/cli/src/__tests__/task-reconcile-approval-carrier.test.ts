@@ -64,7 +64,15 @@ describe("formatApprovalBlockerRefusal", () => {
 
     expect(sentence).toContain("never fabricates a verdict");
     expect(sentence).toContain("never re-runs a gate");
-    expect(sentence).toContain("fn task bypass-review RUFU-718");
+    /*
+    FNXC:DeadDoorRemedy 2026-12-08-13:19:
+    The old assertion pinned the dead `fn task bypass-review` CLI spelling — a subcommand that does not
+    exist. The remedy is now the reachable operator pair (pi tool + card Review menu route), mirroring
+    core's `describeCompleteColumnGateFindings`; assert the reachable doors and pin the dead one out.
+    */
+    expect(sentence).toContain("fn_task_bypass_review");
+    expect(sentence).toContain("POST /tasks/RUFU-718/bypass-review");
+    expect(sentence).not.toContain("fn task bypass-review");
     expect(sentence).toContain("this task's History");
   });
 
