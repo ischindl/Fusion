@@ -1,9 +1,19 @@
 # Dependencies
-node_modules/
+# FNXC:DockerBuildContext 2026-12-08-18:06:
+# Docker .dockerignore patterns are anchored at the context root, so a bare `node_modules/`
+# excludes ONLY /node_modules - every workspace member's nested node_modules survived into the
+# build context. `COPY . .` then merged the host's pnpm symlinks OVER the container's fresh
+# install-layer symlinks; a host install older than the lockfile carries peer-suffixed .pnpm
+# directory names the container never created, so every dependent module dangled and the image
+# build died with TS2307 (measured 2026-12-08 on the workhorse node: drizzle-orm resolved to an
+# Aug-31 peer set the current lockfile no longer produces). `**/` makes the exclusion depth-
+# independent. Same anchoring bug applied to dist/ and *.tsbuildinfo: stale host build output
+# would ride into the image and poison build-workspace's output-presence detection.
+**/node_modules
 
 # Build output
-dist/
-*.tsbuildinfo
+**/dist
+**/*.tsbuildinfo
 coverage/
 
 # Local runtime/state directories
