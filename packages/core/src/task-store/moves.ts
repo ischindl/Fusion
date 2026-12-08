@@ -70,6 +70,7 @@ import {type DefaultWorkflowMoveContext, applyDefaultWorkflowMoveEffects, isReop
 import {columnsWithFlag, resolveLifecycleColumns, resolveReviewColumns, toTaskMoveLanes} from "../workflows/workflow-lifecycle-traits.js";
 import {resolveWorkflowIrForTask} from "../workflows/workflow-ir-resolver.js";
 import {makeTransitionRejection, makeTransitionPending} from "../tasks/transition-types.js";
+import {resolveTaskColumnEntryAt} from "../tasks/task-queue-order.js";
 import {writeTransitionPendingAsync, clearTransitionPendingAsync} from "./async/async-transition-pending.js";
 import type {WorkflowIr} from "../workflows/workflow-ir-types.js";
 import {projectOwnershipPartition, type DbTransaction} from "../postgres/data-layer.js";
@@ -527,6 +528,83 @@ export async function handoffToReviewImpl(store: TaskStore, taskId: string, opts
       );
     });
   }
+
+/*
+FNXC:AutoBoostFallenTask 2026-12-08-02:36 (operator decision 2026-12-08):
+A card the engine falls back into the intake lane must not lose its queue position. The shared queue
+order is arrival order (`created_at` ASC), so a card that loses WIP work to an engine decision — a
+flake re-queue, a hold release, a dependency recovery — lands behind the whole intake backlog and is
+structurally invisible to admission. Measured 2026-12-08: RUFU-313 fell out of WIP and sat at the
+back of a 469-card todo queue with all seven steps done. User-driven falls keep the plain arrival
+rank: the operator's own move is intent, and `fn task boost` remains the manual lever for it.
+
+The predicate is trait-based, never literal: it reads the workflow IR's resolved lifecycle columns
+(wip / hold / review membership), so a renamed board ranks correctly and a column-less IR
+(`moveLifecycle === undefined`) conservatively skips rather than guesses. The pre-intake (ideas)
+lane is an ARRIVAL, not a return, and is excluded by construction — its column carries none of the
+three work-lane roles.
+*/
+export function shouldAutoBoostFallenTask(args: {
+  moveSource: string;
+  fromColumn: string;
+  toColumn: string;
+  moveLifecycle: { intake?: string; wip?: string; hold?: string } | undefined;
+  moveReviewColumns: Set<string> | undefined;
+}): boolean {
+  const { moveSource, fromColumn, toColumn, moveLifecycle, moveReviewColumns } = args;
+  if (moveSource === "user") return false;
+  if (!moveLifecycle?.intake) return false;
+  if (toColumn !== moveLifecycle.intake) return false;
+  if (fromColumn === toColumn) return false;
+  return fromColumn === moveLifecycle.wip
+    || fromColumn === moveLifecycle.hold
+    || moveReviewColumns?.has(fromColumn) === true;
+}
+
+/*
+FNXC:AutoBoostFallenTask 2026-12-08-02:36:
+This helper mints NO rank of its own. It delegates to `boostTaskImpl` — the single mechanical writer
+of `queueBoost` — so the sequence allocation, the stay-scoped effectiveness check and the live-row
+revalidation all stay where they are. The request id is deterministic per stay
+(`auto-fall:<taskId>:<columnEntryAt>`), so a repeated fall recording is an idempotent no-op instead
+of a second sequence, and the expectedColumn/expectedColumnEntryAt preconditions make a rank that
+arrives after the card moved on again refuse itself (`scope-changed`) rather than re-burial or
+re-rank a card the lifecycle has already advanced. Every failure shape is swallowed with a warn:
+the move is the lifecycle contract, the rank is a courtesy.
+*/
+export async function autoBoostFallenTaskImpl(
+  store: TaskStore,
+  args: { taskId: string; toColumn: string; workflowId: string; columnEntryAt: string },
+): Promise<void> {
+  const { taskId, toColumn, workflowId, columnEntryAt } = args;
+  try {
+    const result = await store.boostTask(taskId, {
+      requestId: `auto-fall:${taskId}:${columnEntryAt}`,
+      workflowId,
+      expectedColumn: toColumn,
+      expectedColumnEntryAt: columnEntryAt,
+    });
+    if (
+      !result.ok &&
+      result.reason !== "scope-changed" &&
+      result.reason !== "active" &&
+      result.reason !== "deleted" &&
+      result.reason !== "not-found"
+    ) {
+      storeLog.warn("auto-boost of a fallen task refused unexpectedly (degraded)", {
+        phase: "moveTaskInternal:auto-boost",
+        taskId,
+        reason: result.reason,
+      });
+    }
+  } catch (err) {
+    storeLog.warn("auto-boost of a fallen task failed (degraded)", {
+      phase: "moveTaskInternal:auto-boost",
+      taskId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
 
 export async function moveTaskInternalImpl(store: TaskStore, id: string, toColumn: ColumnId, options: MoveTaskOptions | undefined, internal: MoveTaskInternalOptions, currentTask?: Task,): Promise<Task> {
     const dir = store.taskDir(id);
@@ -2144,6 +2222,32 @@ export async function moveTaskInternalImpl(store: TaskStore, id: string, toColum
         column: toColumn,
         reason: "done",
       });
+    }
+    /*
+    FNXC:AutoBoostFallenTask 2026-12-08-02:36 (operator decision 2026-12-08):
+    Post-commit rank restore for a non-user fall into the intake lane — see the predicate and helper
+    above for the full rationale. Fire-and-forget behind the move's own lock release, exactly like the
+    RUFU-297 approval-hold notice pair above: the boost re-enters the per-task lock through its chain,
+    so awaiting it here would deadlock, and a rank that fails can never un-commit the move. The stay
+    marker is read from the committed draft (`task.columnMovedAt` was written by this move at the
+    column-write site), and the helper's preconditions refuse the rank if the live row has moved on.
+    */
+    if (
+      shouldAutoBoostFallenTask({
+        moveSource,
+        fromColumn,
+        toColumn: String(toColumn),
+        moveLifecycle,
+        moveReviewColumns,
+      }) &&
+      workflowSelectionForMove?.workflowId
+    ) {
+      void autoBoostFallenTaskImpl(store, {
+        taskId: id,
+        toColumn: String(toColumn),
+        workflowId: workflowSelectionForMove.workflowId,
+        columnEntryAt: resolveTaskColumnEntryAt(task),
+      }).catch(() => undefined);
     }
     return task;
   }

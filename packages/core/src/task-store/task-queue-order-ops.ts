@@ -412,6 +412,16 @@ The ONLY writer of `queueBoost`. Everything else — create, clone, refinement, 
 restore, every generic `updateTask`/`updateTaskAtomic` patch and every self-healing sweep — is
 forbidden from minting one, because a rank that a sweep can invent is a hidden priority.
 
+THE ONE SANCTIONED CALLER-EXCEPTION (operator decision 2026-12-08, FNXC:AutoBoostFallenTask):
+`shouldAutoBoostFallenTask` + `autoBoostFallenTaskImpl` in task-store/moves.ts call THIS function
+for a non-user fall of a card from a work lane (wip / hold / review membership) into the intake
+column, so a bounced card keeps a queue position instead of being re-buried in arrival order. That
+helper mints no rank of its own: the write, the sequence allocation, the live-row revalidation and
+the stay-scoped preconditions all stay here, so "one mechanical writer" is unchanged — what changed
+is that the move seam may now CALL this writer with fall provenance (a deterministic
+`auto-fall:<taskId>:<columnEntryAt>` request id, idempotent per stay). Sweeps and generic patches
+remain forbidden from ranking.
+
 ORDERING AND NON-PREEMPTION. The sequence is allocated INSIDE the same transaction as the write, so
 two concurrent clicks are ordered by the database rather than by whichever browser's clock ran fast.
 A card that is already active is refused rather than re-ranked: selection that has already been
