@@ -144,18 +144,43 @@ describe("STAS-299: self-heal owns the card lifecycle after failing an orphaned 
     expect(recovered?.error).toBe("an earlier real failure");
   });
 
-  it("stays rewrite-only outside the hold-role lane set", async () => {
-    /* A review-lane card is already owned by the in-review no-verdict recovery route, and a
-       complete-lane card is done; stamping either one failed would be a false failure. */
+  /*
+  FNXC:OrphanedPendingAdmission 2026-12-04-15:33 (RUFU-402):
+  This case asserted the OLD admission - `toBe(2)` with a `done` card among the rewritten - and that
+  assertion is now the defect, not the contract: the store-wide measurement behind RUFU-402 found that
+  BOTH rows this sweep ever wrote had landed on delivered `done` cards. The subject the case actually owns
+  is unchanged and stays asserted: outside the hold-role set the sweep stamps NO card-level status. What
+  changed is the complete-role half of its population - a terminal card is no longer a rewrite candidate
+  at all, and the decline names itself. Updated to the new contract, not weakened: the old expectation is
+  replaced by a stricter one (no write, no status change, plus the audit row), never loosened.
+  */
+  it("stamps no card-level status outside the hold-role lane set, and declines a complete-role card outright", async () => {
+    /* A review-lane card is already owned by the in-review no-verdict recovery route, so it keeps the
+       rewrite-only behaviour and gains no status. A complete-lane card is past the merge gate entirely,
+       so as of RUFU-402 it is not a candidate: its row stays `pending` and it is left as `done`. */
     const inReview = task("FN-REVIEW", { column: "in-review" });
     const done = task("FN-DONE", { column: "done", status: "done" });
     const store = storeFor([inReview, done]);
     const manager = new SelfHealingManager(store, { rootDir: "/repo" });
 
-    expect(await manager.reconcileOrphanedPendingStepResults()).toBe(2);
+    // One rewrite, not two: the review card is recovered, the delivered card is skipped.
+    expect(await manager.reconcileOrphanedPendingStepResults()).toBe(1);
 
+    // The case's own subject: the rewritten review card still gains no card-level status.
+    expect((await store.getTask("FN-REVIEW"))?.workflowStepResults?.[0]?.status).toBe("failed");
     expect((await store.getTask("FN-REVIEW"))?.status).toBeUndefined();
-    expect((await store.getTask("FN-DONE"))?.status).toBe("done");
+    // The terminal card is untouched in BOTH senses: no gate evidence written, no lifecycle status moved.
+    const untouched = await store.getTask("FN-DONE");
+    expect(untouched?.workflowStepResults?.[0]?.status).toBe("pending");
+    expect(untouched?.status).toBe("done");
+    // And the decline is observable rather than an invisible non-write.
+    expect(auditSink(store)).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mutationType: "task:reconcile-orphaned-pending-step-results-no-action",
+        target: "FN-DONE",
+        metadata: expect.objectContaining({ taskId: "FN-DONE", column: "done", reason: "terminal-column", pendingCount: 1 }),
+      }),
+    );
   });
 
   it("resolves the hold lane by trait role, not by the literal `todo`", async () => {

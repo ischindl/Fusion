@@ -2657,6 +2657,82 @@ because a marker clear writes nothing but the marker. Plain product language, no
 const UNOWNED_QUEUED_MARKER_HISTORY_SENTENCE =
   "Cleared a stuck 'queued' marker that named no blocker: nothing on the board was ever expected to remove it, so the card is offered for scheduling again. Its steps, branch and workspace were left untouched.";
 
+/** Why `reconcileOrphanedPendingStepResults` declined an FN-8492 rewrite. A closed set, surfaced verbatim in run-audit. */
+export type OrphanedPendingAdmissionVeto = "terminal-column" | "durable-merge-record";
+
+/*
+FNXC:OrphanedPendingAdmission 2026-12-04-15:33 (RUFU-402):
+Ceiling for the `-no-action` memo. Named so the sweep, its tests, and the next reader cannot drift on a
+bare number. Sized board-first: every entry is one `(card, veto)` pair and a board with more than a
+thousand delivered cards carrying orphaned gate rows is not the population this memo is protecting run-audit
+from (that population is poll-sized, and the ceiling is what keeps it that way).
+*/
+export const MAX_ORPHANED_PENDING_ADMISSION_MEMO_KEYS = 1024;
+
+/*
+FNXC:OrphanedPendingAdmission 2026-12-04-15:33 (RUFU-402):
+FN-8492 rewrites an orphaned `pending` gate row to `failed` because DELETING one silently opened the
+merge door (an enabled step with no result does not block), and a closed door is what protects a card
+whose merge is still ahead of it. That justification has a scope nobody had written down: a card that
+already delivered has no merge door left to protect.
+
+Measured store-wide on 2026-09-29T04:14Z over all 367 task.json mirrors under `.fusion/tasks/`, BOTH rows this
+sweep ever wrote (2 of 2) landed on `column: "done"` cards with a proven landed deliverable, and ZERO
+landed in `in-review` — the lane the sweep exists for. RUFU-273: `mergeConfirmed: true`, merged
+2026-09-26T01:47:20.631Z at `691557214250a752a51c4b3188b0a541a688d3bf` (an ancestor of `main`), and
+`post-merge-verification` stamped `failed` ELEVEN MINUTES AFTER that merge, which also made this sweep
+the last writer of the card's `updatedAt`. RUFU-217: `done` with landing commit `3fff6473f7` and
+`code-review` stamped `failed` 4.5 minutes after that commit landed. Three harms followed from those
+two writes and none of them bought any protection:
+  1. `post-merge-verification: failed` on a delivered card is the SAME classification other lanes treat
+     as a merge blocker, so an operator cannot tell it from a real verification failure;
+  2. it bumped `updatedAt` — an input to other age/stall sweeps — on a card nobody is working on;
+  3. any later read into the card (a refine follow-up, an already-landed reconcile) sees a required gate
+     that failed on work which provably delivered, and investigates a defect that never happened.
+
+So the sweep asks two cheap structural questions BEFORE it writes, and a `true` answer means "no rewrite,
+and say so": a card resting in a complete-role lane, or one carrying the durable merge record the merge
+lane itself writes. The lane is resolved by ROLE, never by the literal `"done"` — literal blindness is
+precisely how this same file's WIP skip stopped firing on a renamed board (see the `RENAMED_WIP_IR`
+case and docs/solutions/architecture-patterns/self-healing-sweeps-are-blind-on-a-renamed-board.md).
+
+DELIBERATELY NO `git merge-base --is-ancestor` ARM, although the report offered it as the alternative
+proof (its own proposal was marked "na overenie v plane, nie prikaz"). Two independent reasons, recorded
+so the omission reads as a decision and not an oversight: `packages/core/src/merge/task-merge.ts` states
+next to `hasDurableMergeRecord` that inferred/content-scan landing proof must NOT relax gate semantics,
+because a scan can match a cherry-pick and launder genuinely unfinished work; and this sweep walks up to
+500 rows per page every maintenance tick, so a per-candidate git probe is a repeated cost paid on the
+merge safety net for a proof the durable record already carries. The shape the report worried about —
+`done` plus a landing commit but no `mergeConfirmed` (RUFU-217) — is fully covered by the terminal-lane
+veto, which needs no git at all.
+
+The predicate takes no store and no clock: the two facts it needs are already on the row the sweep
+re-reads for the write, so an admission that could reach a subprocess or a timer would be an invitation
+to re-derive them expensively and wrongly.
+*/
+export function evaluateOrphanedPendingStepAdmission(input: {
+  readonly column: string;
+  readonly terminalColumns: ReadonlySet<string>;
+  readonly mergeDetails?: MergeDetails;
+}): OrphanedPendingAdmissionVeto | undefined {
+  // Terminal wins when both apply: the lane is the cheaper fact and the stronger claim — past that lane
+  // no gate semantics are evaluated at all, whatever the merge record says.
+  if (input.terminalColumns.has(input.column)) return "terminal-column";
+  /*
+  Both legs, mirroring `hasDurableMergeRecord` in `packages/core/src/merge/task-merge.ts` — which is a
+  local const inside that function, NOT an export, so the shape is mirrored rather than imported (an
+  invented export from the merge module would couple a self-healing admission to merge internals).
+  A `commitSha` is required alongside `mergeConfirmed`: the FN-9193 shape (confirmed with no sha) is
+  exactly the half-open hole that must STAY recoverable, so a confirmation without an artifact is not a
+  durable landing record and must not skip.
+  */
+  const merge = input.mergeDetails;
+  if (merge?.mergeConfirmed === true && typeof merge.commitSha === "string" && merge.commitSha.length > 0) {
+    return "durable-merge-record";
+  }
+  return undefined;
+}
+
 export class SelfHealingManager extends SelfHealingGitEvidence {
   /*
   FNXC:ChatRestartAutoContinue 2026-09-17-21:05:
@@ -2921,6 +2997,20 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
    * without flooding run-audit.
    */
   private strandedHoldContinuationNoActionAudited = new Set<string>();
+  /*
+  FNXC:OrphanedPendingAdmission 2026-12-04-15:33 (RUFU-402):
+  `taskId:reason` memo for `task:reconcile-orphaned-pending-step-results-no-action`, the RUFU-356 shape
+  its siblings above hold. A declined rewrite is a STANDING state - a delivered card stays delivered -
+  so without a memo every maintenance pass would re-announce the same decline for the life of the board.
+  Keyed by REASON because "which veto declined this" is the question the row exists to answer, so a card
+  that later meets the other veto still announces itself.
+
+  BOUNDED where its siblings are unbounded-by-design: this sweep walks every unarchived card on the board
+  every pass, so the population it can name is board-sized AND pass-sized, and a delivered card never
+  leaves the population. Losing a suppression to the ceiling costs one redundant row, never a missing
+  fact, which is the cheaper error.
+  */
+  private orphanedPendingAdmissionRefusalAudited = new Set<string>();
   private principalHeldPlanningNoActionAudited = new Set<string>();
   /*
   FNXC:AbandonedPlanningClaim 2026-11-06-04:05 (RUFU-470):
@@ -19975,6 +20065,14 @@ durable record of "the automatic revival was spent here" stays distinguishable f
       /* Resolved once per sweep, outside the paging loop, so a large board still pays one resolve. */
       const orphanedPendingWipColumns = await resolveProjectColumnsForRoles(this.store, ["countsTowardWip"]);
       /*
+      FNXC:OrphanedPendingAdmission 2026-12-04-15:33 (RUFU-402):
+      The terminal (complete-role) lane set for the admission veto below. Resolved by ROLE beside the WIP
+      set for the same reason: `done` is only this board's current name for the lane, and a veto written as
+      `column === "done"`` silently stops firing the moment a project renames its terminal column - the
+      exact failure the `RENAMED_WIP_IR` case below documents for the WIP skip.
+      */
+      const orphanedPendingTerminalColumns = await resolveProjectColumnsForRoles(this.store, TERMINAL_ROLES);
+      /*
       FNXC:OrphanedPendingSteps 2026-10-07 (STAS-299):
       The hold-lane set for the lifecycle write below. Resolved by trait role and asked as SET
       MEMBERSHIP, because `todo` is only this board's current name for the lane.
@@ -19983,6 +20081,13 @@ durable record of "the automatic revival was spent here" stays distinguishable f
       const pageSize = 500;
       let offset = 0;
       let recovered = 0;
+      /*
+      FNXC:OrphanedPendingAdmission 2026-12-04-15:33 (RUFU-402):
+      Declines are counted but NEVER added to the return value: `Promise<number>` still answers only "how
+      many cards had an orphaned row rewritten", which every existing caller and test pins. A decline is
+      observable through its audit row and this line, not by inflating a count of work done.
+      */
+      let declined = 0;
       // FNXC:WorkflowReviewGates 2026-07-26-15:55: read once per sweep, used only to LABEL the
       // audit event (needsOperatorBypass). This sweep takes no auto-merge-dependent action.
       const settings = await this.store.getSettings().catch(() => undefined);
@@ -20160,6 +20265,45 @@ durable record of "the automatic revival was spent here" stays distinguishable f
           if (orphanedCount === 0) continue;
 
           /*
+          FNXC:OrphanedPendingAdmission 2026-12-04-15:33 (RUFU-402):
+          An orphan exists, so a rewrite is DUE here — and this is where the sweep decides the card can no
+          longer be protected by one. The placement is load-bearing in two directions: behind the
+          `orphanedCount === 0` gate, so the `-no-action` row means "a rewrite was due here and was
+          declined" (RUFU-276's `task:merge-unrun-gate-retry-deferred` semantics) rather than "a candidate
+          passed a filter"; and ahead of the STAS-299 status stamp, so a declined rewrite also stamps no
+          card-level failure — a skip that stamped `failed` would launder the decline into the very false
+          failure this veto removes.
+
+          A skip mutates NOTHING: the `pending` row stays byte-identical. It is never deleted (FN-8492:
+          deletion silently opened the merge gate) and never stamped `skipped` (the pre-merge gate
+          classifier counts a `skipped` without an audited waiver as not-approved, so stamping a gate the
+          reviewer never ran would fabricate a waiver). The only two outcomes stay "rewrite to `failed`"
+          and "leave untouched + say so".
+
+          Judged on `fresh`, the authoritative row this sweep already re-reads. FN-8492 requires the row be
+          re-read immediately before the write, so the veto must be judged on the SAME row the write would
+          mutate: a merge confirmed, or a card moved into its terminal lane, between the page read and this
+          re-read is exactly the case the veto exists for, and a veto reading the older page snapshot would
+          authorize the write it just declined to make. (The slim projection is NOT the reason — a slim list
+          read does carry both fields, see completed-task-pagination.pg.test.ts — the reason is that one row
+          must answer both questions.)
+          */
+          const admissionVeto = evaluateOrphanedPendingStepAdmission({
+            column: fresh.column,
+            terminalColumns: orphanedPendingTerminalColumns,
+            mergeDetails: fresh.mergeDetails,
+          });
+          if (admissionVeto) {
+            declined += 1;
+            log.debug(
+              `reconcileOrphanedPendingStepResults: declined to fail ${orphanedCount} orphaned step result(s) `
+              + `on ${fresh.id} (${admissionVeto}) — the card is past the merge gate this rewrite protects`,
+            );
+            await this.auditOrphanedPendingAdmissionDeclined(fresh.id, fresh.column, admissionVeto, orphanedCount);
+            continue;
+          }
+
+          /*
           FNXC:OrphanedPendingSteps 2026-10-07 (STAS-299, from the STAS-281 stall):
           Failing the row closes the merge door but owns nothing else. On a plan-in-place board the
           card then sat in its hold lane with `status:null`: the graph will not re-dispatch a failed
@@ -20235,11 +20379,58 @@ durable record of "the automatic revival was spent here" stays distinguishable f
         offset += tasks.length;
       }
       if (recovered > 0) log.log(`Marked orphaned pending step results failed on ${recovered} task(s)`);
+      // Sibling-sweep style: a sweep that declined more work than it did is worth a line on its own.
+      if (declined > 0) log.log(`Declined to mark orphaned pending step results failed on ${declined} task(s) past the merge gate`);
       return recovered;
     } catch (error) {
       log.error(`reconcileOrphanedPendingStepResults failed: ${error instanceof Error ? error.message : String(error)}`);
       return 0;
     }
+  }
+
+  /*
+  FNXC:OrphanedPendingAdmission 2026-12-04-15:33 (RUFU-402):
+  One deduped `-no-action` row per `(card, veto)`, mirroring `emitStaleAcquisitionConflictNoAction`
+  (RUFU-356) so a standing decline is countable once rather than once per maintenance pass forever.
+
+  THE OUTCOME LANE, NOT THE VOID ONE, AND THAT CHOICE IS THE DEDUPE'S CORRECTNESS. Since RUFU-453 the
+  void `emitBoundedRunAudit` hands the row to the store's buffered drain and cannot answer whether it
+  landed. A memo marked before an emit that cannot report would let a persistently absent, throwing,
+  rejecting, or hanging sink claim every key and silence the class for the whole process lifetime - a
+  diagnostic that switches itself off when the sink breaks is worse than no diagnostic. So the key is
+  claimed only on `{ outcome: "recorded" }`, exactly the rule `absentBranchUnprovenAuditKeys` follows.
+  The accepted cost is one redundant row per pass while a sink is broken - write amplification bounded by
+  the failure, the trade RUFU-318 and RUFU-259 both made deliberately.
+
+  A hostile sink therefore cannot alter the skip, the sweep's return value, or the task row, and cannot
+  throw out of the sweep: the bounded seam absorbs absent/throwing/rejecting/never-settling sinks itself
+  (FN-9175), and this method adds no branch on the result beyond the memo.
+  */
+  private async auditOrphanedPendingAdmissionDeclined(
+    taskId: string,
+    column: string,
+    reason: OrphanedPendingAdmissionVeto,
+    pendingCount: number,
+  ): Promise<void> {
+    const key = `${taskId}:${reason}`;
+    if (this.orphanedPendingAdmissionRefusalAudited.has(key)) return;
+    // Bounded retention, drop-oldest: a memo that grows with the board is a leak wearing a dedupe badge.
+    if (this.orphanedPendingAdmissionRefusalAudited.size >= MAX_ORPHANED_PENDING_ADMISSION_MEMO_KEYS) {
+      const oldest = this.orphanedPendingAdmissionRefusalAudited.values().next().value;
+      if (oldest !== undefined) this.orphanedPendingAdmissionRefusalAudited.delete(oldest);
+    }
+    const audit = await emitBoundedRunAuditWithOutcome(this.store, {
+      taskId,
+      agentId: "self-healing",
+      runId: generateSyntheticRunId("reconcile-orphaned-pending-steps", taskId),
+      domain: "database",
+      mutationType: "task:reconcile-orphaned-pending-step-results-no-action" as DatabaseMutationType,
+      target: taskId,
+      // ids/counts/fixed enum only — no gate names, no step output, no commit SHAs, no error prose.
+      metadata: { taskId, column, reason, pendingCount },
+    }, { log });
+    // Marked ONLY on a proven write — see the outcome-lane rationale above.
+    if (audit.outcome === "recorded") this.orphanedPendingAdmissionRefusalAudited.add(key);
   }
 
   /*

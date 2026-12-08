@@ -1790,6 +1790,20 @@ export type DatabaseMutationType =
    * hold-lane card was stamped, otherwise the status it already reported, or null.
    */
   | "task:reconcile-orphaned-pending-step-results"
+  /**
+   * FNXC:OrphanedPendingAdmission 2026-12-04-15:33 (RUFU-402):
+   * The sweep DECLINED an FN-8492 rewrite — this row records a declined rewrite, never a repair and
+   * never an approval. It fires only where a rewrite was genuinely due (an orphaned `pending` row was
+   * found) and was withheld because the card can no longer be protected by the merge gate: it rests in
+   * a complete-role lane, or it carries a durable merge record. Without this partner the decline was
+   * an invisible write-less decision — the same observability gap RUFU-276 closed for the merge-retry
+   * deferral.
+   * Metadata is ids/counts/fixed-enum only:
+   * { taskId, column, reason: "terminal-column" | "durable-merge-record", pendingCount }.
+   * `pendingCount` is the orphanedCount the sweep declined to write; terminal wins when both vetoes apply.
+   * No gate names, no step output, no commit SHAs, no error prose.
+   */
+  | "task:reconcile-orphaned-pending-step-results-no-action"
   /** Receipt-backed automatic waiver of an orphaned required singular code-review callback. */
   | "task:stale-review-callback-waived"
   /**

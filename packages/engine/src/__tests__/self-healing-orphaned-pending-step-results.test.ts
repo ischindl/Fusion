@@ -30,7 +30,7 @@ database-input shape — assertions pin the ids/counts-only subset, never a raw-
 `type` key.
 */
 
-import { SelfHealingManager } from "../self-healing.js";
+import { SelfHealingManager, evaluateOrphanedPendingStepAdmission } from "../self-healing.js";
 import { activeSessionRegistry, executingTaskLock } from "../agents/active-session-registry.js";
 
 /*
@@ -104,6 +104,54 @@ function storeFor(tasks: Task[]): TaskStore & EventEmitter {
 function auditSink(store: TaskStore & EventEmitter) {
   return store.recordRunAuditEvent as ReturnType<typeof vi.fn>;
 }
+
+/*
+FNXC:OrphanedPendingAdmission 2026-12-04-15:33 (RUFU-402):
+The admission predicate is pure by construction - no store, no clock, no git - so each of its legs is
+asserted on its input alone here, and the wired behaviour is asserted through the sweep below. No fake
+timers and no waits appear in this suite (FN-5048: do not add slow tests).
+*/
+describe("RUFU-402: orphaned-pending admission predicate", () => {
+  const TERMINAL = new Set(["done"]);
+
+  it("answers terminal-column when the lane is terminal, even beside a durable merge record", () => {
+    expect(evaluateOrphanedPendingStepAdmission({
+      column: "done",
+      terminalColumns: TERMINAL,
+      mergeDetails: { mergeConfirmed: true, commitSha: "691557214250a752a51c4b3188b0a541a688d3bf" },
+    })).toBe("terminal-column");
+  });
+
+  it("is blind to no lane: a column absent from the resolved terminal set is not terminal", () => {
+    expect(evaluateOrphanedPendingStepAdmission({ column: "shipped", terminalColumns: TERMINAL }))
+      .toBeUndefined();
+  });
+
+  it("answers durable-merge-record for mergeConfirmed plus a non-empty commitSha", () => {
+    expect(evaluateOrphanedPendingStepAdmission({
+      column: "in-review",
+      terminalColumns: TERMINAL,
+      mergeDetails: { mergeConfirmed: true, commitSha: "691557214250a752a51c4b3188b0a541a688d3bf" },
+    })).toBe("durable-merge-record");
+  });
+
+  it.each([
+    ["an empty commitSha", { mergeConfirmed: true, commitSha: "" }],
+    ["an absent commitSha", { mergeConfirmed: true }],
+    ["a commitSha with mergeConfirmed absent", { commitSha: "691557214250a752a51c4b3188b0a541a688d3bf" }],
+    ["a commitSha with mergeConfirmed false", { mergeConfirmed: false, commitSha: "691557214250a752a51c4b3188b0a541a688d3bf" }],
+  ] as const)("stays recoverable for %s - the FN-9193 shape must not be skipped", (_label, mergeDetails) => {
+    expect(evaluateOrphanedPendingStepAdmission({ column: "in-review", terminalColumns: TERMINAL, mergeDetails }))
+      .toBeUndefined();
+  });
+
+  it("declines to veto on an empty terminal set and on absent merge details", () => {
+    const open = new Set<string>();
+    expect(evaluateOrphanedPendingStepAdmission({ column: "done", terminalColumns: open })).toBeUndefined();
+    expect(evaluateOrphanedPendingStepAdmission({ column: "in-review", terminalColumns: TERMINAL, mergeDetails: undefined }))
+      .toBeUndefined();
+  });
+});
 
 describe("FN-8492: reconcile orphaned pending step results", () => {
   beforeEach(() => vi.clearAllMocks());
@@ -359,6 +407,233 @@ describe("FN-8492: reconcile orphaned pending step results", () => {
     expect(audit).toHaveBeenCalledTimes(1);
     expect(audit).toHaveBeenCalledWith(expect.objectContaining({ target: "FN-OK" }));
   });
+});
+
+/*
+FNXC:OrphanedPendingAdmission 2026-12-04-15:33 (RUFU-402):
+The write-seam admission the report measured: store-wide, BOTH FN-8492 rows ever written landed on `done`
+cards with a proven landed deliverable (RUFU-273 `mergeConfirmed` + sha, merged then verified +11 min;
+RUFU-217 `done` + landing commit only), and ZERO landed in `in-review`. Every case here names the input
+lane/shape, the action, and the asserted observable result, so the invariant is pinned per surface rather
+than on the one reproduced card (docs/testing.md Surface Enumeration).
+*/
+describe("RUFU-402: a card past the merge gate is never handed new gate evidence", () => {
+  beforeEach(() => vi.clearAllMocks());
+  afterEach(() => executingTaskLock._clearForTest());
+
+  /** The `-no-action` rows this sweep wrote, so a count assertion never swallows the positive event. */
+  function declinedRows(store: TaskStore & EventEmitter) {
+    return auditSink(store).mock.calls
+      .map(([row]) => row as { mutationType?: string; target?: string; metadata?: Record<string, unknown> })
+      .filter((row) => row.mutationType === "task:reconcile-orphaned-pending-step-results-no-action");
+  }
+
+  it("leaves a done card's pending pre-merge row untouched and names the terminal-column veto", async () => {
+    // RUFU-273's shape one step earlier: the terminal lane alone is already a veto.
+    const delivered = task("RUFU-402-DONE", {
+      column: "done",
+      status: "done",
+      workflowStepResults: [stepResult({ status: "pending", workflowStepId: "code-review", workflowStepName: "Code Review" })],
+    });
+    const store = storeFor([delivered]);
+    const manager = new SelfHealingManager(store, { rootDir: "/repo" });
+
+    expect(await manager.reconcileOrphanedPendingStepResults()).toBe(0);
+    expect(store.updateTask).not.toHaveBeenCalled();
+    expect((await store.getTask("RUFU-402-DONE"))?.workflowStepResults?.[0]?.status).toBe("pending");
+    const rows = declinedRows(store);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toEqual(expect.objectContaining({
+      target: "RUFU-402-DONE",
+      domain: "database",
+      metadata: expect.objectContaining({
+        taskId: "RUFU-402-DONE", column: "done", reason: "terminal-column", pendingCount: 1,
+      }),
+    }));
+  });
+
+  /*
+  The veto resolves the complete ROLE. A literal `"done"` comparison passes the case above and fails this
+  one, which is the whole reason the `RENAMED_WIP_IR` case exists for the WIP skip in this same file.
+  */
+  const RENAMED_TERMINAL_IR = {
+    version: "v2", id: "custom:renamed-terminal", nodes: [], edges: [],
+    columns: [
+      { id: "checking", name: "checking", traits: [{ trait: "merge" }] },
+      { id: "shipped", name: "shipped", traits: [{ trait: "complete" }] },
+    ],
+  };
+
+  it("skips a card resting in a RENAMED complete-role lane, not just the literal `done`", async () => {
+    const delivered = task("RUFU-402-SHIPPED", {
+      column: "shipped",
+      workflowStepResults: [stepResult({ status: "pending", workflowStepId: "code-review", workflowStepName: "Code Review" })],
+    });
+    const store = storeFor([delivered]);
+    (store as unknown as { listWorkflowDefinitions: unknown }).listWorkflowDefinitions =
+      vi.fn(async () => [{ ir: RENAMED_TERMINAL_IR }]);
+    const manager = new SelfHealingManager(store, { rootDir: "/repo" });
+
+    expect(await manager.reconcileOrphanedPendingStepResults()).toBe(0);
+    expect((await store.getTask("RUFU-402-SHIPPED"))?.workflowStepResults?.[0]?.status).toBe("pending");
+    expect(declinedRows(store)[0]?.metadata).toEqual(expect.objectContaining({
+      taskId: "RUFU-402-SHIPPED", column: "shipped", reason: "terminal-column",
+    }));
+  });
+
+  it("skips a review-lane card carrying mergeConfirmed plus a commitSha (RUFU-273's merge record)", async () => {
+    /*
+    Deliberately NO `getTaskWorkflowSelectionAsync` and NO `issueStaleReviewCallbackWaiver` on this fixture:
+    the FN-9429 waiver branch owns a receipt-backed disposition this task must not narrow, and adding either
+    seam would let it intercept ahead of the veto and silently test the wrong arm.
+    */
+    const mergedButVerifying = task("RUFU-273-SHAPE", {
+      mergeDetails: { mergeConfirmed: true, commitSha: "691557214250a752a51c4b3188b0a541a688d3bf" },
+      workflowStepResults: [stepResult({
+        status: "pending",
+        workflowStepId: "post-merge-verification",
+        workflowStepName: "Post-Merge Verification",
+        phase: "post-merge",
+      })],
+    });
+    const store = storeFor([mergedButVerifying]);
+    const manager = new SelfHealingManager(store, { rootDir: "/repo" });
+
+    expect(await manager.reconcileOrphanedPendingStepResults()).toBe(0);
+    expect(store.updateTask).not.toHaveBeenCalled();
+    expect((await store.getTask("RUFU-273-SHAPE"))?.workflowStepResults?.[0]?.status).toBe("pending");
+    expect(declinedRows(store)[0]?.metadata).toEqual(expect.objectContaining({
+      taskId: "RUFU-273-SHAPE", column: "in-review", reason: "durable-merge-record", pendingCount: 1,
+    }));
+  });
+
+  /*
+  The two preservation cases are the FN-8492 guarantee, and they are what makes this a narrowing rather
+  than a disabling: nothing is deleted and a genuinely stranded card is still recovered.
+  */
+  it("STILL fails a review-lane gate whose mergeConfirmed carries no commitSha (the FN-9193 hole stays shut)", async () => {
+    const halfRecorded = task("RUFU-402-NO-SHA", {
+      mergeDetails: { mergeConfirmed: true, commitSha: "" },
+      workflowStepResults: [stepResult({ status: "pending", workflowStepId: "code-review", workflowStepName: "Code Review" })],
+    });
+    const store = storeFor([halfRecorded]);
+    const manager = new SelfHealingManager(store, { rootDir: "/repo" });
+
+    expect(await manager.reconcileOrphanedPendingStepResults()).toBe(1);
+    const after = await store.getTask("RUFU-402-NO-SHA");
+    expect(after?.workflowStepResults).toHaveLength(1);
+    expect(after?.workflowStepResults?.[0]?.status).toBe("failed");
+    expect(declinedRows(store)).toHaveLength(0);
+    expect(auditSink(store)).toHaveBeenCalledWith(expect.objectContaining({
+      mutationType: "task:reconcile-orphaned-pending-step-results",
+      target: "RUFU-402-NO-SHA",
+    }));
+  });
+
+  it("STILL fails a stranded review-lane gate with no merge record, rewriting rather than deleting", async () => {
+    const stranded = task("RUFU-402-STRANDED", {
+      workflowStepResults: [
+        stepResult({ status: "passed", verdict: "APPROVE" }),
+        stepResult({ status: "pending", workflowStepId: "code-review", workflowStepName: "Code Review" }),
+      ],
+    });
+    const store = storeFor([stranded]);
+    const manager = new SelfHealingManager(store, { rootDir: "/repo" });
+
+    expect(await manager.reconcileOrphanedPendingStepResults()).toBe(1);
+    const after = await store.getTask("RUFU-402-STRANDED");
+    // Same length: the row is rewritten, never dropped (an enabled step with no result would open the gate).
+    expect(after?.workflowStepResults).toHaveLength(2);
+    expect(after?.workflowStepResults?.[1]?.status).toBe("failed");
+    expect(declinedRows(store)).toHaveLength(0);
+  });
+
+  it("STILL recovers AND stamps a hold-lane card failed, so the fix did not widen into a laundering skip", async () => {
+    /* STAS-299 characterization: `todo` is a hold lane, not a terminal one — the card keeps BOTH the row
+       rewrite and its card-level failure status. Pinning this is what stops a veto written as "not
+       in-review" from quietly stranding the cards STAS-299 exists to rescue. */
+    const stranded = task("RUFU-402-HOLD", {
+      column: "todo",
+      workflowStepResults: [stepResult({ status: "pending", workflowStepId: "plan-review", reviewKind: "plan" })],
+    });
+    const store = storeFor([stranded]);
+    const manager = new SelfHealingManager(store, { rootDir: "/repo" });
+
+    expect(await manager.reconcileOrphanedPendingStepResults()).toBe(1);
+    const after = await store.getTask("RUFU-402-HOLD");
+    expect(after?.workflowStepResults?.[0]?.status).toBe("failed");
+    expect(after?.status).toBe("failed");
+    expect(after?.error).toContain("FN-8492");
+    expect(declinedRows(store)).toHaveLength(0);
+  });
+
+  it("announces a standing decline exactly once across two sweeps", async () => {
+    const delivered = task("RUFU-402-AGAIN", {
+      column: "done",
+      workflowStepResults: [stepResult({ status: "pending", workflowStepId: "code-review", workflowStepName: "Code Review" })],
+    });
+    const store = storeFor([delivered]);
+    // ONE manager: the memo is per manager, so two sweeps here are two maintenance passes of one engine.
+    const manager = new SelfHealingManager(store, { rootDir: "/repo" });
+
+    expect(await manager.reconcileOrphanedPendingStepResults()).toBe(0);
+    expect(await manager.reconcileOrphanedPendingStepResults()).toBe(0);
+    expect(declinedRows(store)).toHaveLength(1);
+    expect(store.updateTask).not.toHaveBeenCalled();
+  });
+
+  it("judges the live re-read, not the slim page snapshot", async () => {
+    /*
+    The page row says `in-review` while the authoritative row is `done`. A veto reading `task.column` would
+    rewrite this card; a veto reading `fresh.column` skips it. The veto and the write it replaces must be
+    answered by the SAME row, or an older page read can authorize the write the veto just declined.
+    */
+    const pageSaysReview = task("RUFU-402-STALE-PAGE", {
+      column: "in-review",
+      workflowStepResults: [stepResult({ status: "pending", workflowStepId: "code-review", workflowStepName: "Code Review" })],
+    });
+    const store = storeFor([pageSaysReview]);
+    (store.getTask as ReturnType<typeof vi.fn>).mockImplementation(async () => ({
+      ...pageSaysReview,
+      column: "done",
+      status: "done",
+      mergeDetails: { mergeConfirmed: true, commitSha: "3fff6473f7" },
+    }));
+    const manager = new SelfHealingManager(store, { rootDir: "/repo" });
+
+    expect(await manager.reconcileOrphanedPendingStepResults()).toBe(0);
+    expect(store.updateTask).not.toHaveBeenCalled();
+    expect(declinedRows(store)[0]?.metadata).toEqual(expect.objectContaining({
+      column: "done", reason: "terminal-column",
+    }));
+  });
+
+  it.each(["throws", "rejects", "never settles"] as const)(
+    "declines and resolves on a sink that %s, and claims no memo key so the class is not silenced",
+    async (failure) => {
+      const delivered = task(`RUFU-402-SINK-${failure}`, {
+        column: "done",
+        workflowStepResults: [stepResult({ status: "pending", workflowStepId: "code-review", workflowStepName: "Code Review" })],
+      });
+      const store = storeFor([delivered]);
+      const sink = auditSink(store);
+      if (failure === "throws") sink.mockImplementation(() => { throw new Error("sink exploded"); });
+      if (failure === "rejects") sink.mockImplementation(() => Promise.reject(new Error("sink refused")));
+      if (failure === "never settles") sink.mockImplementation(() => new Promise(() => {}));
+      const manager = new SelfHealingManager(store, { rootDir: "/repo" });
+
+      await expect(manager.reconcileOrphanedPendingStepResults()).resolves.toBe(0);
+      expect(store.updateTask).not.toHaveBeenCalled();
+      expect((await store.getTask(`RUFU-402-SINK-${failure}`))?.workflowStepResults?.[0]?.status).toBe("pending");
+      /*
+      The memo key is claimed only on a proven write, so a broken sink announces the decline on the NEXT
+      pass too rather than muting the whole class for the process lifetime. Asserting the second pass
+      re-announces is the observable form of "no key was claimed" — the memo itself is private.
+      */
+      await expect(manager.reconcileOrphanedPendingStepResults()).resolves.toBe(0);
+      expect(sink.mock.calls.length).toBeGreaterThanOrEqual(2);
+    },
+  );
 });
 
 /*

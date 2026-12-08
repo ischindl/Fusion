@@ -105,6 +105,15 @@ export const DELIVERY_PIPELINE_RUN_AUDIT_EVENTS_LITERALS = [
 
   "task:reclaim-phantom-executor-binding",
   "task:reconcile-orphaned-pending-step-results",
+  /*
+  FNXC:OrphanedPendingAdmission 2026-12-04-15:33 (RUFU-402):
+  The decline partner of the row above. Measured store-wide, BOTH rewrites this sweep ever wrote
+  landed on `done` cards with a proven landed deliverable and ZERO landed on `in-review`, so every
+  record it produced was gate evidence on a card no merge gate can reach any more. The decline had
+  no row at all, which is what made each of those writes unobservable; this is the row that makes a
+  declined rewrite countable.
+  */
+  "task:reconcile-orphaned-pending-step-results-no-action",
   "task:stale-review-callback-waived",
   "task:reconcile-unproven-review-approval",
   "task:reconcile-stale-duplicate-decision",
@@ -228,6 +237,8 @@ export const DELIVERY_PIPELINE_RUN_AUDIT_EVENT_NOTES: Readonly<Record<DeliveryPi
     "Self-healing proves an in-memory executor-active binding is stale and requeues the task.",
   "task:reconcile-orphaned-pending-step-results":
     "Self-healing rewrites orphaned 'pending' workflow-step results (no live session) to 'failed', and owns the card lifecycle with a card-level failure status when the card sits in a hold lane.",
+  "task:reconcile-orphaned-pending-step-results-no-action":
+    "Self-healing DECLINED an FN-8492 rewrite because the card can no longer be protected by a merge gate - it rests in a complete-role lane or carries a durable merge record - and left its pending row byte-identical. A decline, never a repair or an approval.",
   "task:stale-review-callback-waived":
     "Self-healing records a receipt-backed waiver for an eligible stale code-review callback.",
   "task:reconcile-unproven-review-approval":
