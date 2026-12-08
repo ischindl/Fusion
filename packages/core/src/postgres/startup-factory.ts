@@ -50,6 +50,7 @@ import {
   describeBackendForLog,
   type ResolvedBackend,
 } from "./backend-resolver.js";
+import { redactConnectionString } from "./credential-redact.js";
 import {
   createConnectionSet,
   createConnectionSetFromUrl,
@@ -132,7 +133,49 @@ function fallbackProjectIdForRoot(rootDir: string): string {
  * kept for backward compatibility with scripts/docs that still set it. It
  * cannot force embedded mode when DATABASE_URL is set (external always wins).
  */
-export async function formatPostgresSchemaBackendBootError(err: unknown): Promise<string> {
+/*
+FNXC:HostDotenvBackendGuard 2026-12-07-22:08 (RUFU-795):
+A schema-backend boot failure used to surface as a bare cause chain with no statement of WHICH
+backend Fusion resolved or WHY a backend key was present. The measured RUFU-795 operator saw
+`Error: startup-factory: failed to initialize PostgreSQL schema backend: connect ECONNREFUSED ...`
+and could not tell that the host's `.env` DATABASE_URL had been adopted. These two sentences give
+the failure its provenience: the resolved backend (credentials redacted, never the raw URL) and
+the one remedy that names where backend-selection keys are allowed to come from.
+*/
+
+/**
+ * Describe the resolved backend in one log-safe sentence for a boot failure.
+ * Never includes the password (external runtime URL goes through credential redaction).
+ */
+export function describeStartupBackendProvenance(backend: ResolvedBackend | undefined): string {
+  if (!backend) return "";
+  if (backend.mode === "embedded") {
+    return "Resolved backend: embedded PostgreSQL (DATABASE_URL unset; the embedded lifecycle provides the connection).";
+  }
+  const safeRuntime = backend.runtimeUrl ? redactConnectionString(backend.runtimeUrl) : "<unknown>";
+  return `Resolved backend: external PostgreSQL from DATABASE_URL: ${safeRuntime}.`;
+}
+
+/**
+ * The single remedy sentence that names where backend-selection keys are read from.
+ * It always points at the process environment and the one opt-in that lets a cwd `.env`
+ * participate, so an operator seeing ANY backend failure learns the provenance rule.
+ */
+export const STARTUP_BACKEND_KEY_REMEDY =
+  "Backend-selection keys (DATABASE_URL, DATABASE_MIGRATION_URL) are read from the process environment (shell / service unit / launcher), not from a cwd .env file. If you intended Fusion to use a backend configured in a .env file in this directory, set FUSION_DOTENV_BACKEND=1 in the shell before starting Fusion.";
+
+/** Optional provenience supplied by a boot-failure call site. */
+export interface StartupBackendFailureContext {
+  /** The backend Fusion resolved before the failure, so the message can name it. */
+  readonly backend?: ResolvedBackend;
+  /** The boot phase that failed (e.g. `schemaBackend`, `connect`, `applySchema`). */
+  readonly phase?: string;
+}
+
+export async function formatPostgresSchemaBackendBootError(
+  err: unknown,
+  context: StartupBackendFailureContext = {},
+): Promise<string> {
   const chain = describeErrorChain(err);
   const encodingHint = /has no equivalent in encoding/i.test(chain)
     ? " HINT: this embedded PostgreSQL cluster was created with a non-UTF-8 encoding inherited from the OS locale by an earlier Fusion version. It cannot be converted in place — stop Fusion, delete the embedded data directory (default: ~/.fusion/embedded-postgres/default), and start again so the cluster is recreated as UTF-8."
@@ -142,7 +185,21 @@ export async function formatPostgresSchemaBackendBootError(err: unknown): Promis
   const blockedLibraryHint = isWindowsBlockedNativeLibraryError(chain)
     ? describeWindowsBlockedNativeLibraryError(chain)
     : "";
-  return `startup-factory: failed to initialize PostgreSQL schema backend: ${chain}${encodingHint}${blockedLibraryHint}`;
+  /*
+  FNXC:HostDotenvBackendGuard 2026-12-07-22:08 (RUFU-795):
+  When the caller supplies the resolved backend (the production boot path always does), the
+  failure names the backend, the failed phase, and the backend-key remedy. Without that context
+  (bare formatter unit tests) the message keeps its historical shape byte-for-byte.
+  */
+  const provenance = describeStartupBackendProvenance(context.backend);
+  if (!provenance) {
+    return `startup-factory: failed to initialize PostgreSQL schema backend: ${chain}${encodingHint}${blockedLibraryHint}`;
+  }
+  const phaseNote = context.phase ? ` Failed phase: ${context.phase}.` : "";
+  return (
+    `startup-factory: failed to initialize PostgreSQL schema backend:${phaseNote} ` +
+    `${provenance} Cause: ${chain}${encodingHint}${blockedLibraryHint} ${STARTUP_BACKEND_KEY_REMEDY}`
+  );
 }
 
 export const EMBEDDED_PG_ENV = "FUSION_EMBEDDED_PG";
@@ -1104,14 +1161,19 @@ export async function createTaskStoreForBackend(
     log.log(`startup phase backend.schemaBackend: ${Date.now() - schemaT0}ms`);
   options.onBootStage?.({ phase: "schemaBackend", durationMs: Date.now() - schemaT0, ok: true });
   } catch (err) {
-    log.warn(`startup-factory: backend.schemaBackend FAILED after ${Date.now() - schemaT0}ms: ${describeErrorChain(err)}`);
+    /*
+    FNXC:HostDotenvBackendGuard 2026-12-07-22:08 (RUFU-795):
+    Name the resolved backend in the failure log too, so the warn line and the thrown error
+    agree on WHICH database Fusion tried to boot. Credentials stay redacted.
+    */
+    log.warn(`startup-factory: backend.schemaBackend FAILED after ${Date.now() - schemaT0}ms: ${describeErrorChain(err)} | ${describeStartupBackendProvenance(backend)}`);
     /*
     FNXC:PostgresEmbedded 2026-08-20-01:11:
     Issue #3489 uses the same outer boot mapper as #2286's encoding guidance.
     initdb wraps PostgreSQL's FATAL before this boundary, so retain the chain
     while adding one actionable antivirus hint only for 4550/4551 signatures.
     */
-    throw new Error(await formatPostgresSchemaBackendBootError(err));
+    throw new Error(await formatPostgresSchemaBackendBootError(err, { backend, phase: "schemaBackend" }));
   }
   let { connections } = boot;
   const {

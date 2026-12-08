@@ -14,6 +14,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 const reconcile = vi.hoisted(() => vi.fn());
 const close = vi.hoisted(() => vi.fn(async () => undefined));
+/*
+FNXC:HostDotenvBackendGuard 2026-12-07-23:20 (RUFU-795):
+`resolveProject` and `createLocalStore` become per-test controllable so the silent-nil-effect cases can
+make the primary resolution fail (a `startup-factory:` failure, the exact shape RUFU-795 measured) and
+either let the cwd fallback succeed or fail with it. The default resolution carries a `projectName` so
+the target line the command now prints before every store read is assertable.
+*/
+const resolveProject = vi.hoisted(() => vi.fn(async () => ({ store: {}, projectPath: "/project", projectName: "test-project" })));
+const createLocalStore = vi.hoisted(() => vi.fn());
 
 vi.mock("@fusion/core", () => ({
   COLUMNS: [], COLUMN_LABELS: {}, MAX_TASK_MESSAGE_LENGTH: 10_000,
@@ -27,6 +36,14 @@ vi.mock("@fusion/core", () => ({
   reconcile path, so the stub only has to exist.
   */
   readOperatorChatCarry: vi.fn(async () => null),
+  /*
+  FNXC:HostDotenvBackendGuard 2026-12-07-23:20 (RUFU-795):
+  `runTaskReconcile` announces the resolved backend on stderr before any store read; both helpers it
+  calls from the core barrel must be named by the mock or the announce throws the mock's own export
+  error and every case fails before reconciliation is reached.
+  */
+  resolveBackend: vi.fn(() => ({ mode: "embedded", runtimeUrl: null, migrationUrl: null, migrationUrlOverridden: false, directSessionUrl: null, directSessionProvenance: null })),
+  describeBackendForLog: vi.fn(() => "embedded backend resolved (DATABASE_URL unset) — embedded lifecycle will provide the connection"),
 }));
 vi.mock("@fusion/engine", () => ({
   // FNXC:ForkedProductLine 2026-11-22-05:10 (RUFU-564): `commands/task.ts` imports the archive worktree-disposer
@@ -62,9 +79,11 @@ vi.mock("@fusion/engine", () => ({
   readLandedRefVanishedVerdict: vi.fn(),
 }));
 vi.mock("../../project-context.js", () => ({
-  resolveProject: vi.fn(async () => ({ store: {}, projectPath: "/project" })),
-  createLocalStore: vi.fn(),
+  resolveProject,
+  createLocalStore,
   closeProjectStore: close,
+  // FNXC:HostDotenvBackendGuard 2026-12-07-23:20 (RUFU-795): the fallback path calls this; a named stub keeps the barrel mock complete.
+  asLocalProjectContext: vi.fn((store: unknown) => ({ store, projectPath: "/local-fallback", projectName: "local-fallback" })),
 }));
 vi.mock("../../lock-retry.js", () => ({ retryOnLock: async (body: () => unknown) => body(), LockRetryExhaustedError: class extends Error {} }));
 vi.mock("../../output.js", () => ({ promptOutputStream: vi.fn(), result: vi.fn() }));
@@ -84,6 +103,7 @@ describe("runTaskReconcile", () => {
 
   afterEach(() => {
     reconcile.mockReset(); close.mockClear(); log.mockClear(); error.mockClear(); exit.mockClear();
+    resolveProject.mockClear(); createLocalStore.mockReset();
   });
 
   it("uses the shared manual reconciliation fence and reports landing", async () => {
@@ -227,5 +247,61 @@ describe("runTaskReconcile", () => {
     await expect(runTaskReconcile("FN-9304", "project")).rejects.toThrow("exit:1");
     expect(error).toHaveBeenCalledWith(expect.stringContaining(message as string));
     expect(close).toHaveBeenCalled();
+  });
+
+  /*
+  FNXC:HostDotenvBackendGuard 2026-12-07-23:20 (RUFU-795):
+  The third operator channel of RUFU-795: the target line (project routing) plus the resolved backend
+  mode go to stderr BEFORE any store read, on every outcome — their absence is itself the evidence that
+  the process died before resolution, and a refusal after this point always names which project and
+  which backend it worked against.
+  */
+  it("announces the project target and backend mode on stderr before any outcome", async () => {
+    reconcile.mockResolvedValue({ outcome: "already-complete" });
+    await runTaskReconcile("RUFU-795", "project");
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("Project: test-project"));
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("Reconcile target backend: embedded backend resolved"));
+  });
+
+  it("announces the target and backend even when the reconciliation refuses", async () => {
+    reconcile.mockResolvedValue({ outcome: "not-landed", baseBranch: "main" });
+    await expect(runTaskReconcile("RUFU-795", "project")).rejects.toThrow("exit:1");
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("Project: test-project"));
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("Reconcile target backend:"));
+  });
+
+  /*
+  FNXC:HostDotenvBackendGuard 2026-12-07-23:20 (RUFU-795):
+  The measured nil-effect: the primary resolution failed on the database connect (`startup-factory:`
+  password-auth failure), and the bare `catch {` swallowed that cause while the fallback silently
+  carried on — or, when the fallback also failed, the top-level `Error:` named only one of them.
+  Now the primary cause is NAMED on stderr before the fallback is attempted, and a double failure
+  throws one error naming BOTH causes. No path may end as a silent return.
+  */
+  it("names the primary resolution cause when the context cannot be resolved", async () => {
+    resolveProject.mockRejectedValueOnce(new Error("startup-factory: failed to initialize PostgreSQL schema backend: password authentication failed for user \"host\""));
+    createLocalStore.mockRejectedValueOnce(new Error("startup-factory: fallback backend refused too"));
+    reconcile.mockResolvedValue({ outcome: "already-complete" });
+    const failure = await runTaskReconcile("RUFU-795", undefined).then(() => null, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(Error);
+    const message = (failure as Error).message;
+    // The thrown sentence names BOTH causes, so the top-level `Error:` cannot misattribute the failure.
+    expect(message).toMatch(/Board context resolution failed/);
+    expect(message).toMatch(/primary project resolution failed[\s\S]*password authentication failed for user/);
+    expect(message).toMatch(/unregistered-cwd fallback also failed[\s\S]*fallback backend refused/);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("Board command: project resolution failed"));
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("startup-factory: failed to initialize PostgreSQL schema backend"));
+    // No silent return: the process exits with a non-zero code through the failure path.
+    expect(exit).not.toHaveBeenCalledWith(0);
+  });
+
+  it("still uses the cwd fallback when only the primary resolution fails", async () => {
+    resolveProject.mockRejectedValueOnce(new Error("central registry unreachable"));
+    createLocalStore.mockResolvedValue({});
+    reconcile.mockResolvedValue({ outcome: "already-complete" });
+    await expect(runTaskReconcile("RUFU-795", undefined)).resolves.toBeUndefined();
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("trying the unregistered-cwd fallback"));
+    expect(reconcile).toHaveBeenCalledWith("RUFU-795", { source: "manual", requireAutoMergeEligible: false });
+    expect(exit).not.toHaveBeenCalled();
   });
 });

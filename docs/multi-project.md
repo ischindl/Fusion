@@ -50,6 +50,8 @@ before this registry existed - is refused by name rather than resolved to an arb
 
 **Multi-node (shared board):** every Fusion node sets the **same external** `DATABASE_URL`. A direct URL needs no duplicate `DATABASE_MIGRATION_URL`; set that override only when the runtime URL is a transaction pooler or schema work needs a separate direct endpoint. All nodes share one database; execution (worktrees, agent processes) stays per node.
 
+**Where backend keys are read from:** `DATABASE_URL` and `DATABASE_MIGRATION_URL` choose the Fusion backend and are read from the **process environment** (shell export, systemd `Environment=`, or the launcher) — never from a cwd `.env` by itself. Running `fn` inside a directory whose `.env` belongs to another application does not switch Fusion onto that application's database: the CLI loader skips those keys and prints a stderr notice naming the file, the key, and the `FUSION_DOTENV_BACKEND=1` opt-in (which must itself come from the shell or service environment, never from the `.env`). To intentionally use a `.env`-provided backend URL, set `FUSION_DOTENV_BACKEND=1` in the environment before invoking `fn`. Other keys in the `.env` (for example `FUSION_TEST_DATABASE_URL`) keep loading unchanged.
+
 ## PostgreSQL runtime pool capacity
 
 `FUSION_PG_POOL_MAX` sets the normal runtime-query pool capacity for each Fusion store. It accepts only an integer from `1` through `500`; the default is `10`. Resolution is explicit startup `poolMax` option first, then `FUSION_PG_POOL_MAX`, then the default. Blank, fractional, non-numeric, zero, negative, and above-range environment values produce a safe warning and retain the default rather than being coerced or clamped.

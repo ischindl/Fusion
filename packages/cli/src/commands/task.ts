@@ -14,7 +14,7 @@ The archive call sites exist again — `runTaskArchive`/`runTaskUnarchive` below
 is an operator-facing surface; archiving without the liveness guard would let the CLI remove a worktree that
 still holds a running session, which is exactly what the trio refuses.
 */
-import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, readTaskPlanningContinuations, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, resolveColumnFlags, resolveQueuePresence, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type AgentLogLane, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError} from "@fusion/core";
+import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, readTaskPlanningContinuations, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, describeBackendForLog, resolveBackend, resolveColumnFlags, resolveQueuePresence, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type AgentLogLane, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError} from "@fusion/core";
 import { describeBodyRefusalSuffix } from "./task-text-intake.js";
 import {isFailedNoVerdictPreMergeReviewResult, admitTaskToWip, isFirstPlanningToWipAdmission, isInReviewMissingWorktreeSessionStartFailure, planTaskWorktreePath, runAiMerge, landWorkspaceTask, withWorkspaceMergeDispatchLease, clearOwnedMergeStamp, reconcileUnownedStaleMergeStamp, SelfHealingManager, resolveIntegrationBranch, resolveProjectNamespace, readLandedRefVanishedVerdict, type LandedRefVanishedOutcome, type LandedRefVerdictRead, type PreMergeGateApprovalDetail, installBaselineArchiveWorktreeDisposer} from "@fusion/engine";
 /*
@@ -295,6 +295,18 @@ async function getBoardCommandContext(projectName?: string): Promise<ProjectCont
     return context;
   }
 
+  /*
+  FNXC:HostDotenvBackendGuard 2026-12-07-22:52 (RUFU-795):
+  RUFU-795's silent nil-effect: when a host `.env` hijacked the backend, the primary resolution failed on
+  the database connect/auth, but the bare `catch {` below swallowed that cause and printed the
+  "no registered Fusion project was found" warning instead — one sentence blaming the cwd while the real
+  cause was elsewhere, and a fallback whose success let the command continue with no statement of where
+  it was looking. The primary error is now NAMED on stderr before the fallback is attempted, and if the
+  fallback also fails the thrown error names BOTH causes, so the top-level `Error:` line can never
+  misattribute the failure again. The fallback itself stays usable: `fn task list`/`show`/`create` in an
+  unregistered folder still resolve through it.
+  */
+  let primaryResolutionError: unknown;
   try {
     const context = await resolveProject(undefined, process.cwd(), undefined, "light");
     if (!context) {
@@ -302,10 +314,16 @@ async function getBoardCommandContext(projectName?: string): Promise<ProjectCont
     }
     installBaselineArchiveWorktreeDisposer(context.store, {rootDir: context.projectPath, getSettings: () => context.store.getSettings(), allowLiveRemoval: () => archiveForceOverride});
     return context;
-  } catch {
-    // FNXC:PostgresCutover 2026-07-05-12:00: the cwd fallback must boot through
-    // the PostgreSQL startup factory (createLocalStore); a bare `new TaskStore`
-    // resolves to the removed SQLite runtime, which throws on first DB access.
+  } catch (error) {
+    primaryResolutionError = error;
+  }
+
+  const cwd = process.cwd();
+  console.error(`Board command: project resolution failed (${describeBoardResolutionCause(primaryResolutionError)}); trying the unregistered-cwd fallback for ${cwd}.`);
+  // FNXC:PostgresCutover 2026-07-05-12:00: the cwd fallback must boot through
+  // the PostgreSQL startup factory (createLocalStore); a bare `new TaskStore`
+  // resolves to the removed SQLite runtime, which throws on first DB access.
+  try {
     /*
     FNXC:ProjectRoutingVisibility 2026-09-23-00:04 (RUFU-269): the fallback stays usable — turning it into an
     error would break `fn task list`/`show`/`create` in an unregistered folder — but it is no longer silent.
@@ -315,13 +333,29 @@ async function getBoardCommandContext(projectName?: string): Promise<ProjectCont
     `evaluateProjectRouting` because a fallback context has nothing to compare against: its cwd IS its
     target, so the mismatch classifier can only ever be quiet for it.
     */
-    const cwd = process.cwd();
     console.error(unregisteredCwdProjectWarning(cwd, cwd));
     const store = await createLocalStore(cwd, undefined, { lightBoot: true });
     const context = asLocalProjectContext(store);
     installBaselineArchiveWorktreeDisposer(store, {rootDir: context.projectPath, getSettings: () => store.getSettings(), allowLiveRemoval: () => archiveForceOverride});
     return context;
+  } catch (fallbackError) {
+    throw new Error(
+      `Board context resolution failed for ${cwd}: the primary project resolution failed (${describeBoardResolutionCause(primaryResolutionError)}) ` +
+      `and the unregistered-cwd fallback also failed (${describeBoardResolutionCause(fallbackError)}).`,
+    );
   }
+}
+
+/**
+ * One-line cause for the resolution-failure narration in `getBoardCommandContext`.
+ * The primary and fallback failures are concatenated into a single sentence, so a
+ * multi-line message would break the sentence shape; flatten to the first line.
+ */
+function describeBoardResolutionCause(error: unknown): string {
+  if (error instanceof Error) {
+    return (error.message || error.name).split("\n", 1)[0];
+  }
+  return String(error).split("\n", 1)[0];
 }
 
 /**
@@ -2368,6 +2402,18 @@ export function formatApprovalBlockerRefusal(id: string, detail: PreMergeGateApp
 /** Reconcile an in-review card after its already-landed branch was deliberately cleaned up. */
 export async function runTaskReconcile(id: string, projectName?: string, options: { reopen?: boolean } = {}) {
   const context = await resolveBoardContext(projectName, id, "resolve project");
+  /*
+  FNXC:HostDotenvBackendGuard 2026-12-07-22:52 (RUFU-795):
+  RUFU-795's third operator channel: `fn task reconcile` used to print nothing until the reconciliation
+  itself answered, so a process that died before the store read left no trace at all — the card's id was
+  never read, no write was threatened, but neither operator nor agent could see that the command had run.
+  The target line (project routing, one format shared with create/duplicate/refine) plus the resolved
+  backend mode now go to stderr BEFORE any store read, on every outcome. Their absence is therefore
+  itself the evidence that the process died before resolution — and a failure that happens after this
+  point always names which project and which backend it was working against.
+  */
+  console.error(reportCardRouting(context));
+  console.error(`Reconcile target backend: ${describeBackendForLog(resolveBackend())}`);
   try {
     /*
     FNXC:WorkflowRecovery 2026-09-17-06:00 (FN-9304):

@@ -24,6 +24,16 @@ FNXC:AgentLogLaneAttribution 2026-12-06-01:55 (RUFU-215): the lane vocabulary is
 */
 import { AGENT_LOG_LANES, type AgentLogLane } from "@fusion/core";
 /*
+FNXC:HostDotenvBackendGuard 2026-12-07-21:03:
+The backend-key policy is consumed through the SAME static barrel import as the rest of core:
+the loader must not grow a second copy of the key set, the opt-in name, or the notice sentence.
+*/
+import {
+  isBackendEnvKey,
+  isDotenvBackendOptIn,
+  ignoredBackendEnvNotice,
+} from "@fusion/core";
+/*
 FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
 Static on purpose, beside the other leaf imports: `task-text-intake.ts` has no imports of its own, so it
 cannot read package.json or pull pi in ahead of `configurePiPackage()`. It is pure argv in, verdict out.
@@ -118,6 +128,19 @@ function loadEnvFile(path: string): void {
     if (eq === -1) continue;
     const key = line.slice(0, eq).trim();
     if (!key || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    /*
+    FNXC:HostDotenvBackendGuard 2026-12-07-21:03:
+    Backend-selection keys are quarantined from cwd `.env` files unless the operator opted in
+    from the shell BEFORE any file was read (loadLocalEnv captures that state first). A host
+    project's `.env` must not be able to choose which database Fusion treats as its own - the
+    measured RUFU-795 hijack adopted the host DATABASE_URL, failed on its authentication, and
+    read as a silent nil-effect. Skipped keys are announced on stderr naming file + key (never
+    the value); shell values still win for every other key.
+    */
+    if (isBackendEnvKey(key) && !dotenvBackendOptIn) {
+      recordIgnoredBackendEnvKey(path, key);
+      continue;
+    }
     if (process.env[key] !== undefined) continue; // Shell wins.
     let value = line.slice(eq + 1).trim();
     if (
@@ -130,8 +153,33 @@ function loadEnvFile(path: string): void {
   }
 }
 
+/*
+FNXC:HostDotenvBackendGuard 2026-12-07-21:03:
+Opt-in is captured ONCE, before the first `.env` file is read, so a `FUSION_DOTENV_BACKEND=1`
+written inside a `.env` can never authorize itself (the file that would be authorized is the
+same file that would grant the authorization). `getIgnoredBackendEnvKeys()` keeps the record
+for diagnostics: which backend keys a cwd `.env` was refused to set.
+*/
+let dotenvBackendOptIn = false;
+const ignoredBackendEnvKeys: Array<{ file: string; key: string }> = [];
+
+function recordIgnoredBackendEnvKey(file: string, key: string): void {
+  const entry = { file, key };
+  ignoredBackendEnvKeys.push(entry);
+  // One sentence per skipped key, on stderr: stdout is the result stream and quiet mode
+  // keeps stderr visible (docs/cli-reference.md), so the refusal is always observable.
+  console.error(ignoredBackendEnvNotice(entry));
+}
+
+/** Backend keys cwd `.env` files were refused to set (diagnostics; never values). */
+export function getIgnoredBackendEnvKeys(): ReadonlyArray<{ file: string; key: string }> {
+  return ignoredBackendEnvKeys;
+}
+
 function loadLocalEnv(): void {
   const cwd = process.cwd();
+  // Captured BEFORE the first file read: a `.env` file must never self-authorize the opt-in.
+  dotenvBackendOptIn = isDotenvBackendOptIn(process.env);
   loadEnvFile(join(cwd, ".env"));
   loadEnvFile(join(cwd, ".env.local"));
 }

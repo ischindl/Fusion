@@ -192,8 +192,20 @@ A test that starts reaching another core export fails with a clear
 `No "X" export is defined on the "@fusion/core" mock` instead of silently inheriting
 real core behavior — the narrowing is visible, not hidden.
 */
-vi.mock("@fusion/core", () => {
+vi.mock("@fusion/core", async () => {
+  /*
+  FNXC:HostDotenvBackendGuard 2026-12-07-21:03:
+  The `.env` loader now consumes the real backend-key policy (isBackendEnvKey, isDotenvBackendOptIn,
+  ignoredBackendEnvNotice) through this barrel, so the mock names them with their REAL
+  implementation - a fake would test the mock, not the quarantine. It is imported by relative
+  source path instead of spreading importOriginal of the whole barrel: the measured cost of the
+  importOriginal spread was the actual @fusion/core barrel being evaluated inside every
+  runBin() module reset, which pushed the 5s-budget routing tests over the line. The remaining
+  overrides stay exactly the names this file's assertions care about.
+  */
+  const policy = await import("../../../core/src/postgres/backend-env-policy.js");
   return {
+    ...policy,
     getDefaultCentralDbPath: vi.fn(() => onboardEnv.centralDbPath),
     GlobalSettingsStore: class {
       async init() {}
@@ -1422,6 +1434,105 @@ describe("bin command routing and fallbacks", () => {
     }
     expect(violations).toEqual([]);
   });
+/*
+FNXC:HostDotenvBackendGuard 2026-12-07-21:03 (RUFU-795):
+Dispatcher-level proof for the cwd `.env` loader quarantine: the measured RUFU-795 hijack ran the
+BUILT binary in a host directory, but the policy itself lives in `loadLocalEnv`/`loadEnvFile` and
+is only observable through this file's module-instantiation harness (every `runBin` re-evaluates
+`bin.ts`, so the opt-in capture and the ignored-key record are per-run, like production). The
+process-level sentence (real spawned CLI, refused URL, exit code + stderr content) lives in
+`cli-exit-code.test.ts`; neither surface substitutes for the other.
+*/
+describe("cwd .env loader backend-key policy", () => {
+  const BACKEND_KEY = "DATABASE_URL";
+  const HOST_VALUE = "postgresql://hostowner:secret-value@127.0.0.1:1/hostdb";
+  const originalCwd = process.cwd();
+  const savedEnv: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    for (const key of [BACKEND_KEY, "DATABASE_MIGRATION_URL", "FUSION_DOTENV_BACKEND", "FUSION_TEST_DATABASE_URL"]) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  function makeCwd(files: Record<string, string>): string {
+    const dir = mkdtempSync(join(tmpdir(), "fn-bin-dotenv-"));
+    for (const [name, contents] of Object.entries(files)) {
+      writeFileSync(join(dir, name), contents);
+    }
+    process.chdir(dir);
+    return dir;
+  }
+
+  it("quarantines DATABASE_URL from a host .env, announces it on stderr, and keeps other keys loading", async () => {
+    const dir = makeCwd({
+      ".env": [
+        `DATABASE_URL=${HOST_VALUE}`,
+        "FUSION_TEST_DATABASE_URL=postgresql://testlane:1@127.0.0.1:54331/testdb",
+      ].join("\n"),
+    });
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await runBin(["task", "list"]);
+      expect(process.env.DATABASE_URL).toBeUndefined();
+      expect(process.env.FUSION_TEST_DATABASE_URL).toBe("postgresql://testlane:1@127.0.0.1:54331/testdb");
+      const stderr = errorSpy.mock.calls.map((args) => args.join(" ")).join("\n");
+      expect(stderr).toContain(join(dir, ".env"));
+      expect(stderr).toContain(BACKEND_KEY);
+      expect(stderr).toContain("FUSION_DOTENV_BACKEND=1");
+      expect(stderr).not.toContain("hostowner");
+      expect(stderr).not.toContain("secret-value");
+      expect(stderr).not.toContain(HOST_VALUE);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  }, 30000);
+
+  it("quarantines the same key in .env.local and names that file", async () => {
+    const dir = makeCwd({ ".env.local": `DATABASE_URL=${HOST_VALUE}\n` });
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await runBin(["task", "list"]);
+      expect(process.env.DATABASE_URL).toBeUndefined();
+      const stderr = errorSpy.mock.calls.map((args) => args.join(" ")).join("\n");
+      expect(stderr).toContain(join(dir, ".env.local"));
+    } finally {
+      errorSpy.mockRestore();
+    }
+  }, 30000);
+
+  it("lets a shell-exported DATABASE_URL keep winning over the file", async () => {
+    makeCwd({ ".env": `DATABASE_URL=${HOST_VALUE}\n` });
+    process.env.DATABASE_URL = "postgresql://shellowner:1@127.0.0.1:54321/shelldb";
+    await runBin(["task", "list"]);
+    expect(process.env.DATABASE_URL).toBe("postgresql://shellowner:1@127.0.0.1:54321/shelldb");
+  }, 30000);
+
+  it("loads the key when FUSION_DOTENV_BACKEND was set in the shell before the loader ran", async () => {
+    makeCwd({ ".env": `DATABASE_URL=${HOST_VALUE}\n` });
+    process.env.FUSION_DOTENV_BACKEND = "1";
+    await runBin(["task", "list"]);
+    expect(process.env.DATABASE_URL).toBe(HOST_VALUE);
+  }, 30000);
+
+  it("never lets FUSION_DOTENV_BACKEND inside the .env authorize itself", async () => {
+    makeCwd({
+      ".env": `FUSION_DOTENV_BACKEND=1\nDATABASE_URL=${HOST_VALUE}\n`,
+    });
+    await runBin(["task", "list"]);
+    expect(process.env.DATABASE_URL).toBeUndefined();
+  }, 30000);
+});
+
 /*
 FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
 Dispatcher-level proofs for the fail-open text intake. Only three cases live here, because every branch belongs

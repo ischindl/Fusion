@@ -27,6 +27,19 @@ export {
   type ResolveBackendOptions,
 } from "./backend-resolver.js";
 
+/*
+FNXC:HostDotenvBackendGuard 2026-12-07-21:03:
+Backend-key policy is exported with the resolver it constrains: the CLI loader and the
+startup-failure text must consume ONE vocabulary or the notice drifts from the code.
+*/
+export {
+  BACKEND_ENV_KEYS,
+  isBackendEnvKey,
+  DOTENV_BACKEND_OPT_IN_ENV,
+  isDotenvBackendOptIn,
+  ignoredBackendEnvNotice,
+} from "./backend-env-policy.js";
+
 export {
   PlanningLifecycleLockTransportError,
   withPlanningLifecycleAdvisoryLock,

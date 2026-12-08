@@ -4554,6 +4554,17 @@ export {
   DATABASE_URL_ENV,
   DATABASE_MIGRATION_URL_ENV,
   POOLER_PREPARED_STATEMENT_WARNING,
+  /*
+  FNXC:HostDotenvBackendGuard 2026-12-07-21:03:
+  Backend-key policy (BACKEND_ENV_KEYS / isBackendEnvKey / DOTENV_BACKEND_OPT_IN_ENV /
+  isDotenvBackendOptIn / ignoredBackendEnvNotice) is re-exported from the root barrel so the CLI
+  consumes it through the same static import surface as the resolver constants.
+  */
+  BACKEND_ENV_KEYS,
+  isBackendEnvKey,
+  DOTENV_BACKEND_OPT_IN_ENV,
+  isDotenvBackendOptIn,
+  ignoredBackendEnvNotice,
   createConnectionSet,
   createConnectionSetFromUrl,
   /*

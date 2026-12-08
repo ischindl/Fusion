@@ -74,7 +74,7 @@ agent worktrees and the serve root while leaving a differently-shaped deployment
 |---|---:|---|---|---|
 | `FUSION_PROTECTED_CHECKOUTS` | unset — refusal disabled | Delimited list of directory paths | Read from the dashboard/engine process environment at each session-boundary decision; there is no settings row and no per-task override | Names checkout directories that must never host an agent session. A session whose resolved working directory *is* one of them, or lives anywhere inside it, is refused by name before the child is spawned. |
 
-Set it in the service environment (a systemd `Environment=` line, the launcher's `.env`, or the shell that starts Fusion) and restart Fusion — the value is read from the process environment, so a running process cannot adopt a new list.
+Set it in the service environment (a systemd `Environment=` line, the launcher's environment, or the shell that starts Fusion) and restart Fusion — the value is read from the process environment, so a running process cannot adopt a new list. A launcher `.env` file only qualifies if the launcher exports it into the process environment; a cwd `.env` never does for backend-selection keys (see `docs/multi-project.md`).
 
 **How the list is read**
 
@@ -110,7 +110,7 @@ variable is a priority knob and nothing else. It changes no concurrency, capacit
 |---|---:|---|---|---|
 | `FUSION_AGENT_CPU_NICENESS` | unset — demotion disabled | Integer `0` through `19` | Read from the dashboard/engine process environment at each lane spawn; there is no settings row and no per-task override | Lowers the CPU priority of each freshly-spawned agent-lane child to this niceness. Unset leaves every spawn exactly as it was, so upgrading Fusion changes nothing. |
 
-Set it in the service environment (a systemd `Environment=` line, the launcher's `.env`, or the shell that starts Fusion) and restart Fusion — the value is read from the process environment, so a running process cannot adopt a new value.
+Set it in the service environment (a systemd `Environment=` line, the launcher's environment, or the shell that starts Fusion) and restart Fusion — the value is read from the process environment, so a running process cannot adopt a new value. A launcher `.env` file only qualifies if the launcher exports it into the process environment; a cwd `.env` never does for backend-selection keys (see `docs/multi-project.md`).
 
 **What it covers**
 
