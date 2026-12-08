@@ -127,9 +127,17 @@ export class RemoteNodeClient {
     );
   }
 
+  /*
+  FNXC:RemoteNodeEventStreamPath 2026-12-07-23:58:
+  Cross-node event-stream client must hit the SSE surface the server actually serves: GET /api/events
+  (createSSE emits task:assigned/task:created/task:moved/task:updated). There is no /api/events/stream
+  route, so the old path 404'd and the fn-4824 push wake never reached the remote runtime, which broke
+  per-task delegation to a remote node. The SSE payload shape is compatible: normalizeEvent falls back to
+  {type, payload, timestamp} for the server's task:* data lines.
+  */
   async *streamEvents(options?: { signal?: AbortSignal }): AsyncIterable<RemoteNodeEvent> {
     const response = await this.withRetry(
-      () => this.openStream("/api/events/stream", options?.signal),
+      () => this.openStream("/api/events", options?.signal),
       DEFAULT_MAX_RETRIES
     );
 

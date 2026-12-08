@@ -171,12 +171,13 @@ describe("RemoteNodeClient", () => {
       "",
     ].join("\n");
 
-    globalThis.fetch = vi.fn().mockResolvedValue(
+    const fetchMock = vi.fn().mockResolvedValue(
       new Response(sseBody, {
         status: 200,
         headers: { "content-type": "text/event-stream" },
       })
-    ) as unknown as typeof fetch;
+    );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
 
     const client = new RemoteNodeClient({ baseUrl: BASE_URL, apiKey: API_KEY });
 
@@ -184,6 +185,16 @@ describe("RemoteNodeClient", () => {
     for await (const event of client.streamEvents()) {
       events.push(event);
     }
+
+    /*
+    FNXC:RemoteNodeEventStreamPath 2026-12-07-23:58:
+    Pin the cross-node event-stream path so a future edit cannot silently reintroduce the 404: the client
+    must call the SSE surface the server serves (/api/events), not /api/events/stream. (RUFU-1401)
+    */
+    expect(fetchMock).toHaveBeenCalledWith(
+      `${BASE_URL}/api/events`,
+      expect.objectContaining({ method: "GET" })
+    );
 
     expect(events).toEqual([
       {
