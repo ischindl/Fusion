@@ -114,6 +114,11 @@ function harness(task: Task, options: HarnessOptions = {}) {
     logEntryOnce: async (_id: string, input: { action: string }) => { logged.push(input.action); return true; },
     getRootDir: () => "/repo",
     getTasksDir: () => "",
+    // FNXC:MergeFixtureSurface 2026-12-08-01:15: SelfHealingManager calls this seam UNGUARDED at construction,
+    // so a fixture store without it kills the sweep before any assertion runs (check-merge-fixture-store-surface).
+    // 0 is the honest neutral value every other repaired fixture uses; this test never syncs a workflow
+    // definition mid-pass.
+    workflowDefinitionEpoch: () => 0,
   } as unknown as Record<string, unknown>;
   if (options.sink !== "absent") {
     store.recordRunAuditEvent =
