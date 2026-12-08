@@ -54,6 +54,24 @@ Supported recovery model: **lease handoff** under `OwningNodeHandoffPolicy` (`pa
 
 ## 4. Execution ownership
 
+<!--
+FNXC:RemoteDispatchWire 2026-12-08-10:37 (RUFU-1328):
+The claim row is the durable assignment record, and the target node's own scheduler
+is the sole dispatcher. These sentences name the wire that makes the rule observable:
+the owning node pulls its assignments over `GET /api/events/assignments`, the dispatch
+acknowledgement lands on `POST /api/tasks/:id/execute`, and a foreign node that tries
+to dispatch a task routed to a remote node is refused with `remote-node-owned-elsewhere`.
+-->
+
+The claim row in `central.task_claims` is the durable assignment record for a task: it
+names the owning node (`owner_node_id`) for the life of the lease, and it is what the
+owning node polls (`GET /api/events/assignments?since=<ISO>`) to discover work assigned
+to it. The target node's own scheduler is the sole dispatcher for a task routed to that
+node: a foreign node that attempts to dispatch it is refused with the named code
+`remote-node-owned-elsewhere`, and `POST /api/tasks/:id/execute` on a node with no usable
+provider credential answers `409 remote-provider-credentials-unavailable` (plus one card
+History line) instead of acknowledging a dispatch it cannot run.
+
 ### Claim path
 
 1. `AgentStore.checkoutTask` → `CentralClaimStore.tryClaimTask` (`central.task_claims`).
@@ -82,6 +100,9 @@ Still useful under shared Postgres:
 | `POST /api/mesh/sync` | Peer gossip: `knownPeers` (+ optional `authMaterial` only) |
 | `POST/GET /api/mesh/task-ids/*` | Local allocator against shared ID tables (no remote coordinator hop) |
 | Auth sync routes | Optional credential fan-out for file-local auth |
+| `GET /api/events/assignments?since=<ISO>` | Node-side assignment pull: JSON array of claim rows owned by this node since the cursor (RUFU-1328; was 404) |
+| `POST /api/tasks/:id/execute` | Node-side dispatch acknowledgement: wakes this node's scheduler/triage for a task routed to it; `409 remote-provider-credentials-unavailable` when no provider credential exists (RUFU-1328; was 404) |
+| `GET /api/metrics` | Project engine `RuntimeMetrics` JSON (in-flight tasks, active agents, last activity, memory bytes) for the node dashboard (RUFU-1328; was 404) |
 | mDNS discovery | Join convenience, not task SoT. `_fusion._tcp` advertises a Fusion-owned `fusion-<nodeId8>` host rather than the OS hostname; set global `localNetworkDiscoveryEnabled: false` to disable dashboard/serve auto-start. |
 | Docker mesh config generator | Provision managed peers |
 

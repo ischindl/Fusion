@@ -1373,7 +1373,7 @@ fn project detect
 fn project remove my-app --force
 ```
 
-Subcommands: `list|ls`, `add`, `remove|rm`, `show`, `info`, `set-default|default`, `detect`.
+Subcommands: `list|ls`, `add`, `remove|rm`, `show`, `info`, `set-default|default`, `set-node`, `detect`.
 
 `fn project list` and `fn project show/info` report `In-Flight Agents` from live task state: in-progress executors plus triage planners whose task is in `triage` with `status === "planning"` and is not paused. The readout intentionally ignores stale persisted `projectHealth.inFlightAgentCount` bookkeeping.
 
@@ -1389,7 +1389,34 @@ was worse than ignored, it reported the value it had thrown away. The mode is no
 
 `fn project add --isolation <in-process|child-process>` (default `in-process`) persists the requested mode, and the `Isolation:` line in its output reports the stored value.
 
+<!--
+FNXC:ProjectNodeAssignment 2026-12-08-10:37 (RUFU-1328):
+The CLI gained `fn project set-node` so an operator (or script) can bind a project to a
+mesh node without the database. It writes RegisteredProject.nodeId, the same field the
+dashboard Projects settings surface writes. A remote target is refused without --force
+because the consequence is whole-project: project-manager selects RemoteNodeRuntime for
+the ENTIRE project on next start, and its getTaskStore()/getScheduler() throw by design.
+-->
+
 `child-process` needs a host that runs `HybridExecutor`; on a local-only single-node install the executor gate refuses it with `single-node-local-only` and the project runs `in-process`. Because the daemon re-derives that gate from its own environment at start, the CLI does not claim a verdict it cannot observe: when the two inputs it can read — the registered remote-node count and its own `FUSION_HYBRID_EXECUTOR` value — both say no child runtime will run, it prints a warning naming the requirement and those inputs, and points at where the verdict is actually stated (the engine's start log and its `project:isolation-mode-refused` audit row, emitted once per project start). Set `FUSION_HYBRID_EXECUTOR=1` on the daemon, or register a remote node, to make the mode achievable.
+
+### `fn project set-node`
+
+Set or clear a project's runtime node assignment (`RegisteredProject.nodeId`) — the same field the dashboard's Projects settings surface writes.
+
+```bash
+fn project set-node my-app edge-runner          # assign by node name or id
+fn project set-node my-app node_abc123          # assign by node id
+fn project set-node my-app --clear              # revert the assignment (back to unassigned)
+fn project set-node my-app edge-runner --force  # accept the remote-target consequence
+fn project set-node my-app edge-runner --json   # stable JSON object instead of prose
+```
+
+The node is resolved by id first, then by name. After the write, the command reads the project back and prints the stored assignment, so the operator confirms the write without a database query. `--json` emits `{ ok, cleared, projectId, projectName, nodeId, nodeName, nodeType }` (`nodeId`/`nodeName`/`nodeType` are `null` on `--clear`).
+
+**Remote-target refusal.** Assigning a node whose `type` is `remote` is refused without `--force`, because the consequence is whole-project, not per-task: on next start `project-manager` selects `RemoteNodeRuntime` for the ENTIRE project, and its `getTaskStore()`/`getScheduler()` throw by design. Per-task dispatch routing goes through `resolveEffectiveNode` and is NOT what this command changes. Re-run with `--force` to accept both consequences.
+
+This is distinct from `fn task set-node <id> <node>`, which sets a PER-TASK node override on one card; `fn project set-node` sets the project-level default assignment.
 
 ---
 

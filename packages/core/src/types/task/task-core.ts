@@ -493,6 +493,14 @@ export interface CentralClaimStore {
     agentId: string;
   }): { ok: true } | { ok: false; reason: "not_owner" | "not_found"; current: TaskClaimRow | null } | Promise<{ ok: true } | { ok: false; reason: "not_owner" | "not_found"; current: TaskClaimRow | null }>;
   getTaskClaim(projectId: string, taskId: string): TaskClaimRow | null | Promise<TaskClaimRow | null>;
+  /*
+  FNXC:RemoteDispatchWire 2026-12-08-08:23:
+  Read-only projection of the durable assignment table for one node, so a remote node can ask
+  "which tasks are assigned to me?" without owning the claim-write path. Filtering is conjunctive:
+  a row is returned only when BOTH projectId and ownerNodeId match, so a caller can never observe
+  another project's claims through its own node id.
+  */
+  listTaskClaimsForNode(projectId: string, ownerNodeId: string): TaskClaimRow[] | Promise<TaskClaimRow[]>;
 }
 
 /**

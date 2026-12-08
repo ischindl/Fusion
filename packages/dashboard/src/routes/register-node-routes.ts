@@ -1,4 +1,4 @@
-import { CentralCore, sanitizeDockerNodeConfigForResponse, validateDockerNodeConfig } from "@fusion/core";
+import { AsyncCentralClaimStore, CentralCore, sanitizeDockerNodeConfigForResponse, validateDockerNodeConfig } from "@fusion/core";
 import type { NodeConfig, NodeStatus } from "@fusion/core";
 import { ApiError, badRequest, notFound } from "../api-error.js";
 import type { ApiRouteRegistrar } from "./types.js";
@@ -46,7 +46,7 @@ function isDiscoveredRemoteProject(value: unknown): value is DiscoveredRemotePro
 }
 
 export const registerNodeRoutes: ApiRouteRegistrar = (ctx) => {
-  const { router, options, rethrowAsApiError } = ctx;
+  const { router, options, getProjectContext, rethrowAsApiError } = ctx;
 
   /*
   FNXC:NodeRegistry 2026-07-15-00:00:
@@ -569,6 +569,237 @@ export const registerNodeRoutes: ApiRouteRegistrar = (ctx) => {
       });
 
       res.json(result);
+    } catch (err: unknown) {
+      if (err instanceof ApiError) {
+        throw err;
+      }
+      rethrowAsApiError(err);
+    }
+  });
+
+  /*
+  FNXC:RemoteDispatchWire 2026-12-08-09:15:
+  RUFU-1328 Scope A — the node-side half of the remote-dispatch wire that
+  packages/engine/src/runtimes/remote-node-client.ts already calls. All three
+  routes inherit the server-wide daemon bearer-token middleware (Mission decision
+  3); none builds per-node-key validation. The claim row in the central database is
+  the durable assignment record: assignments are read through the SAME conjunctive
+  (projectId, ownerNodeId) filter the table's owner index serves, so another node's
+  or another project's claims are unrepresentable in a response.
+  */
+
+  /** Resolve the project scope for a dispatch route: request projectId, then the store's own. */
+  function resolveDispatchProjectId(
+    contextProjectId: string | undefined,
+    scopedStore: { getProjectId?: () => string | null },
+  ): string | undefined {
+    return contextProjectId ?? scopedStore.getProjectId?.() ?? undefined;
+  }
+
+  /**
+   * GET /api/events/assignments
+   * Durable assignment poll for THIS node: every task claim the central database
+   * records as owned by the local node, oldest-first (the client dedupes by taskId
+   * and advances its `since` cursor). Payload shape is the SSE task:assigned shape
+   * ({taskId, agentId, assignedAt}) with assignedAt = the claim's createdAt — never
+   * leaseRenewedAt, which moves on renewal and would replay or skip assignments.
+   */
+  router.get("/events/assignments", async (req, res) => {
+    try {
+      const sinceRaw = typeof req.query.since === "string" ? req.query.since.trim() : "";
+      let sinceMs: number | null = null;
+      if (sinceRaw) {
+        const parsed = Date.parse(sinceRaw);
+        if (Number.isNaN(parsed)) {
+          throw badRequest("since must be an ISO-8601 timestamp");
+        }
+        sinceMs = parsed;
+      }
+
+      const { store: scopedStore, projectId: contextProjectId } = await getProjectContext(req);
+
+      const assignments = await withCentralCore(async (central) => {
+        let localNodeId: string;
+        try {
+          localNodeId = (await central.getLocalPeerInfo()).nodeId;
+        } catch {
+          /*
+          FNXC:RemoteDispatchWire 2026-12-08-09:15:
+          No local identity means this process owns no node-registry entry and
+          therefore owns no claims. [] is the honest answer — never a guess at
+          another node's rows.
+          */
+          return [];
+        }
+        const layer = central.asyncLayer;
+        if (!layer) {
+          // The claim table lives in the central async layer; without one there is
+          // nothing to read, and "empty" would be a fabricated green answer.
+          throw new ApiError(
+            503,
+            "Central claim store unavailable: the central authority has no async data layer attached",
+            { code: "central-claims-unavailable" },
+          );
+        }
+        const projectId = resolveDispatchProjectId(contextProjectId, scopedStore);
+        if (!projectId) {
+          // Claims are scoped by (projectId, taskId); with no resolvable project
+          // there is no scoping key, so no claim can be proven to belong to this node.
+          return [];
+        }
+        const claimStore = new AsyncCentralClaimStore(layer);
+        const claims = await claimStore.listTaskClaimsForNode(projectId, localNodeId);
+        return claims
+          .filter((claim) => sinceMs === null || Date.parse(claim.createdAt) > sinceMs)
+          .map((claim) => ({
+            taskId: claim.taskId,
+            agentId: claim.ownerAgentId,
+            assignedAt: claim.createdAt,
+          }));
+      });
+
+      res.json(assignments);
+    } catch (err: unknown) {
+      if (err instanceof ApiError) {
+        throw err;
+      }
+      rethrowAsApiError(err);
+    }
+  });
+
+  /**
+   * POST /api/tasks/:id/execute
+   * Acknowledge a remote execute request: prove the task exists, refuse when the
+   * durable claim names a DIFFERENT owning node, then wake this node's scheduler
+   * and triage poller. It moves no column and no status — the hold-to-WIP crossing
+   * is owned by hold-release.ts alone, so this handler only schedules.
+   */
+  router.post("/tasks/:id/execute", async (req, res) => {
+    try {
+      const { store: scopedStore, engine, projectId: contextProjectId } = await getProjectContext(req);
+      const taskId = req.params.id;
+
+      try {
+        await scopedStore.getTask(taskId);
+      } catch (err: unknown) {
+        if ((err instanceof Error ? err.message : String(err)).includes("not found")) {
+          throw notFound(`Task ${taskId} not found`);
+        }
+        throw err;
+      }
+
+      await withCentralCore(async (central) => {
+        const layer = central.asyncLayer;
+        if (!layer) {
+          /*
+          FNXC:RemoteDispatchWire 2026-12-08-09:15:
+          Claim infrastructure absent (no async layer) means no claim row can
+          contradict this request; the scheduler-side node-routing refusal and the
+          claim mutex remain the other guards, so proceed rather than 503.
+          */
+          return;
+        }
+        let localNodeId: string | null = null;
+        try {
+          localNodeId = (await central.getLocalPeerInfo()).nodeId;
+        } catch {
+          // Identity unresolvable: the mismatch cannot be proven, so the guard
+          // stays silent (fail-open on identity, never on a KNOWN mismatch).
+          return;
+        }
+        const projectId = resolveDispatchProjectId(contextProjectId, scopedStore);
+        if (!projectId) {
+          return;
+        }
+        const claim = await new AsyncCentralClaimStore(layer).getTaskClaim(projectId, taskId);
+        if (claim && claim.ownerNodeId !== localNodeId) {
+          throw new ApiError(
+            409,
+            `Task ${taskId} is assigned to node ${claim.ownerNodeId}, not this node`,
+            { code: "task-owned-by-other-node", ownerNodeId: claim.ownerNodeId },
+          );
+        }
+      });
+
+      if (!engine) {
+        throw new ApiError(
+          503,
+          "No engine is running for this project; execute cannot wake a scheduler",
+          { code: "engine-not-running" },
+        );
+      }
+
+      /*
+      FNXC:RemoteDispatchWire 2026-12-08-10:30:
+      RUFU-1328 acceptance clause 6 — a credential gap on the target must produce a NAMED
+      refusal (409), never a silent in-progress hang. The proof is existence-only: the auth
+      storage is asked WHETHER a credential exists, never what it is; no credential material
+      enters the response, the details, or the History line. Fail-closed on proof: no auth
+      storage, an unreadable storage, or zero stored credentials all refuse, because the
+      contract forbids acknowledging a dispatch this node cannot run. The refusal writes one
+      History line, schedules nothing, and returns within the request budget.
+      */
+      let credentialProof = false;
+      try {
+        const authStorage = typeof engine.getAuthStorage === "function" ? engine.getAuthStorage() : undefined;
+        credentialProof = !!authStorage && Object.keys(authStorage.getAll() ?? {}).length > 0;
+      } catch {
+        credentialProof = false;
+      }
+      if (!credentialProof) {
+        await scopedStore.logEntry(
+          taskId,
+          "Remote dispatch: execute refused — this node has no usable provider credential; configure one before dispatching work to it",
+        );
+        throw new ApiError(
+          409,
+          `Task ${taskId} cannot execute on this node: no provider credential is available. Configure a provider credential for this node (Settings → Providers) before dispatching work to it.`,
+          { code: "remote-provider-credentials-unavailable" },
+        );
+      }
+
+      try {
+        const runtime = engine.getRuntime();
+        runtime.getScheduler().requestImmediateSchedule();
+        runtime.getTriageProcessor()?.requestImmediatePoll();
+      } catch (err: unknown) {
+        throw new ApiError(
+          503,
+          `Engine runtime could not be woken: ${err instanceof Error ? err.message : String(err)}`,
+          { code: "engine-not-started" },
+        );
+      }
+
+      // One History line per acknowledgement — the durable trace that THIS node
+      // was told to execute, separate from whatever the scheduler does next.
+      await scopedStore.logEntry(taskId, "Remote dispatch: execute acknowledged; scheduler wake requested");
+
+      res.json({ acknowledged: true });
+    } catch (err: unknown) {
+      if (err instanceof ApiError) {
+        throw err;
+      }
+      rethrowAsApiError(err);
+    }
+  });
+
+  /**
+   * GET /api/metrics
+   * RuntimeMetrics snapshot for the request's project engine. 503 with a named
+   * reason when no engine is running — the client must never read a fabricated
+   * zero-load snapshot as a live measurement.
+   */
+  router.get("/metrics", async (req, res) => {
+    try {
+      const { engine } = await getProjectContext(req);
+      if (!engine) {
+        throw new ApiError(
+          503,
+          "No engine is running for this project; runtime metrics are unavailable",
+          { code: "engine-not-running" },
+        );
+      }
+      res.json(engine.getRuntime().getMetrics());
     } catch (err: unknown) {
       if (err instanceof ApiError) {
         throw err;

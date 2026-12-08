@@ -218,7 +218,7 @@ async function loadCommandHandlers() {
   const { runKnowledgeGraphBuild } = await import("./commands/knowledge-graph.js");
   const { runMissionCreate, runMissionList, runMissionShow, runMissionDelete, runMissionActivateSlice, runMissionLinkGoal, runMissionUnlinkGoal, runMissionGoals } = await import("./commands/mission.js");
   const { runGoalsList, runGoalsCreate, runGoalsArchive, runGoalsCitations } = await import("./commands/goals.js");
-  const { runProjectList, runProjectAdd, runProjectRemove, runProjectShow, runProjectInfo, runProjectSetDefault, runProjectDetect } = await import("./commands/project.js");
+  const { runProjectList, runProjectAdd, runProjectRemove, runProjectShow, runProjectInfo, runProjectSetDefault, runProjectSetNode, runProjectDetect } = await import("./commands/project.js");
   const { runNodeList, runNodeConnect, runNodeDisconnect, runNodeShow, runNodeHealth, runMeshStatus } = await import("./commands/node.js");
   const {
     runCloudPairStart,
@@ -347,6 +347,7 @@ async function loadCommandHandlers() {
     runProjectShow,
     runProjectInfo,
     runProjectSetDefault,
+    runProjectSetNode,
     runProjectDetect,
     runNodeList,
     runNodeConnect,
@@ -503,6 +504,9 @@ PR:
   fn project info [name]               Show project details (alias for show)
   fn project set-default | default <name>
                                       Set default project
+  fn project set-node <project> <node> [--clear] [--force] [--json]
+                                      Set or clear the project's runtime node assignment
+                                      (RemoteNodeRuntime consequence applies whole-project; --force accepts it)
   fn project detect                    Detect project from current directory
   fn node list | ls [--json]          List all nodes with status and type
   fn node connect <name> --url <url> [--api-key <key>] [--max-concurrent <n>]
@@ -1334,6 +1338,7 @@ export async function main() {
     runProjectInfo,
     runProjectSetDefault,
     runProjectDetect,
+    runProjectSetNode,
     runNodeList,
     runNodeConnect,
     runNodeDisconnect,
@@ -1656,12 +1661,27 @@ export async function main() {
             await runProjectSetDefault(name);
             break;
           }
+          /*
+          FNXC:ProjectNodeAssignment 2026-12-08-10:37 (RUFU-1328):
+          `fn project set-node` writes RegisteredProject.nodeId — the same field the dashboard's
+          Projects settings surface writes. --clear reverts to undefined; a remote target is
+          refused without --force because RemoteNodeRuntime replaces the whole project runtime.
+          */
+          case "set-node": {
+            const name = args[2];
+            const clear = args.includes("--clear");
+            const force = args.includes("--force");
+            const json = args.includes("--json");
+            const node = clear ? undefined : args[3];
+            await runProjectSetNode(name, node, { clear, force, json });
+            break;
+          }
           case "detect":
             await runProjectDetect();
             break;
           default:
             console.error(`Unknown subcommand: project ${subcommand || ""}`);
-            console.log("Try: fn project list | add | remove | show | info | set-default | detect");
+            console.log("Try: fn project list | add | remove | show | info | set-default | set-node | detect");
             process.exit(1);
         }
         break;

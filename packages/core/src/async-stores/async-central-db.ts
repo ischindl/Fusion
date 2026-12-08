@@ -43,7 +43,7 @@
  *   program against once the connection model flips. They target the stable
  *   `AsyncDataLayer` interface (U4), not the underlying driver.
  */
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import * as schema from "../postgres/schema/index.js";
 import type { AsyncDataLayer, DbTransaction } from "../postgres/data-layer.js";
 import type { CentralClaimStore, TaskClaimRow } from "../types.js";
@@ -116,6 +116,43 @@ export async function getTaskClaim(
     )
     .limit(1);
   return mapTaskClaimRow(rows[0] as TaskClaimDbRow | undefined);
+}
+
+/*
+FNXC:RemoteDispatchWire 2026-12-08-08:23:
+List every claim row owned by one node within one project. conjunctive filter semantics:
+rows with a matching ownerNodeId under a DIFFERENT projectId, or a matching projectId under
+a different ownerNodeId, are never returned. Empty result (not null) when the node holds no
+claims — the remote dispatcher polls this on an interval, so "none" is a normal answer.
+
+@param handle The runtime db or a transaction handle.
+@param projectId The project the claims are scoped to.
+@param ownerNodeId The node whose claims are read.
+*/
+export async function listTaskClaimsForNode(
+  handle: QueryHandle,
+  projectId: string,
+  ownerNodeId: string,
+): Promise<TaskClaimRow[]> {
+  const rows = await handle
+    .select(taskClaimColumns)
+    .from(schema.central.taskClaims)
+    .where(
+      and(
+        eq(schema.central.taskClaims.projectId, projectId),
+        eq(schema.central.taskClaims.ownerNodeId, ownerNodeId),
+      ),
+    )
+    /*
+    FNXC:RemoteDispatchWire 2026-12-08-08:23:
+    Ascending createdAt is the poller's cursor order: the remote client dedupes by
+    taskId and advances its `since` cursor, so rows must arrive oldest-first or a
+    late-arriving older row would be swallowed by the cursor.
+    */
+    .orderBy(asc(schema.central.taskClaims.createdAt));
+  return rows
+    .map((row) => mapTaskClaimRow(row as TaskClaimDbRow))
+    .filter((row): row is TaskClaimRow => row !== null);
 }
 
 /** Result shape for tryClaimTask, mirroring sync CentralClaimStore. */
@@ -378,5 +415,15 @@ export class AsyncCentralClaimStore implements CentralClaimStore {
 
   getTaskClaim(projectId: string, taskId: string): Promise<TaskClaimRow | null> {
     return getTaskClaim(this.layer.db, projectId, taskId);
+  }
+
+  /*
+  FNXC:RemoteDispatchWire 2026-12-08-08:23:
+  Node-scoped read projection over task_claims. The WHERE clause is the same conjunctive
+  (projectId, ownerNodeId) pair the table's idxTaskClaimsOwner index serves, so the remote
+  dispatch surface reads durable ownership without a scan-and-filter in application code.
+  */
+  listTaskClaimsForNode(projectId: string, ownerNodeId: string): Promise<TaskClaimRow[]> {
+    return listTaskClaimsForNode(this.layer.db, projectId, ownerNodeId);
   }
 }

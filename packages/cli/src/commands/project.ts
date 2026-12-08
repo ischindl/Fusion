@@ -7,6 +7,7 @@
  * - remove: Unregister a project
  * - show: Show project details
  * - set-default: Set default project
+ * - set-node: Set or clear the project's runtime node assignment
  * - detect: Detect project from current directory
  */
 
@@ -777,6 +778,117 @@ export async function runProjectSetDefault(name: string): Promise<void> {
     console.log(`    Used by: --project ${DEFAULT_PROJECT_TOKEN}, and the project headless hosts boot.`);
     console.log(`    Not used by: plain 'fn …' commands — those always target the folder you are standing in.`);
     console.log();
+  } finally {
+    await central.close();
+  }
+}
+
+/**
+ * Options for project set-node command.
+ */
+export interface ProjectSetNodeOptions {
+  /** Clear the assignment instead of setting one. */
+  clear?: boolean;
+  /** Allow assigning a REMOTE node despite the whole-project runtime consequence. */
+  force?: boolean;
+  /** Emit a stable JSON object instead of prose. */
+  json?: boolean;
+}
+
+/**
+ * Set or clear the project's runtime node assignment (`RegisteredProject.nodeId`).
+ *
+ * FNXC:ProjectNodeAssignment 2026-12-08-10:37 (RUFU-1328):
+ * This command writes the SAME `RegisteredProject.nodeId` field the dashboard's Projects
+ * settings surface writes. It exists so an operator (or script) can bind a project to a
+ * mesh node without the database. A REMOTE target is refused without `--force` because
+ * the consequence is whole-project, not per-task: on next start `project-manager` selects
+ * `RemoteNodeRuntime` for the ENTIRE project, and its `getTaskStore()`/`getScheduler()`
+ * throw by design. Per-task dispatch routing goes through `resolveEffectiveNode` and is
+ * NOT what this command changes. The read-back after the write is what the operator
+ * confirms without a database query.
+ */
+export async function runProjectSetNode(
+  name: string,
+  node: string | undefined,
+  options: ProjectSetNodeOptions = {},
+): Promise<void> {
+  if (!name || (!node && !options.clear)) {
+    console.error("Usage: fn project set-node <project> <node> [--clear] [--force] [--json]");
+    process.exit(1);
+  }
+
+  const central = new CentralCore();
+  await central.init();
+
+  try {
+    const project = await findProjectByNameOrId(central, name);
+    if (!project) {
+      console.error(`Error: Project '${name}' not found.`);
+      process.exit(1);
+    }
+
+    if (options.clear) {
+      await central.updateProject(project.id, { nodeId: undefined });
+      const updated = await central.getProject(project.id);
+      if (options.json) {
+        console.log(JSON.stringify({
+          ok: true,
+          cleared: true,
+          projectId: project.id,
+          projectName: project.name,
+          nodeId: null,
+          nodeName: null,
+          nodeType: null,
+        }));
+      } else {
+        console.log();
+        console.log(`  ✓ Cleared node assignment for '${project.name}'`);
+        console.log(`    Read-back: node = ${updated?.nodeId ?? "(none)"}`);
+        console.log();
+      }
+      return;
+    }
+
+    // Resolve by id first, then by name — the same order the task-level
+    // `fn task set-node` uses, so both surfaces answer the same question alike.
+    let target = await central.getNode(node!);
+    if (!target) {
+      target = await central.getNodeByName(node!);
+    }
+    if (!target) {
+      console.error(`Error: Node '${node}' not found.`);
+      process.exit(1);
+    }
+
+    if (target.type === "remote" && !options.force) {
+      console.error(
+        `Error: '${target.name}' (${target.id}) is a REMOTE node. Refusing without --force: the consequence is ` +
+        `whole-project — on next start project-manager selects RemoteNodeRuntime for the ENTIRE project, and its ` +
+        `getTaskStore()/getScheduler() throw by design. Per-task dispatch routing goes through ` +
+        `resolveEffectiveNode and is NOT what this command changes. Re-run with --force to accept both consequences.`,
+      );
+      process.exit(1);
+    }
+
+    await central.updateProject(project.id, { nodeId: target.id });
+    const updated = await central.getProject(project.id);
+    if (options.json) {
+      console.log(JSON.stringify({
+        ok: true,
+        cleared: false,
+        projectId: project.id,
+        projectName: project.name,
+        nodeId: target.id,
+        nodeName: target.name,
+        nodeType: target.type,
+      }));
+    } else {
+      console.log();
+      console.log(`  ✓ Set node assignment for '${project.name}': ${target.name} (${target.id}, ${target.type})`);
+      console.log(`    Read-back: node = ${updated?.nodeId ?? "(none)"}`);
+      console.log();
+    }
   } finally {
     await central.close();
   }

@@ -187,6 +187,7 @@ describe("MeshLeaseManager", () => {
       tryClaimTask: vi.fn() as any,
       renewTaskClaim: vi.fn() as any,
       getTaskClaim: vi.fn().mockReturnValue(null),
+      listTaskClaimsForNode: vi.fn().mockReturnValue([]),
       releaseTaskClaim: vi.fn().mockReturnValue({ ok: true }),
     };
     const taskStore = {
@@ -224,6 +225,7 @@ describe("MeshLeaseManager", () => {
       tryClaimTask: vi.fn() as any,
       renewTaskClaim: vi.fn() as any,
       getTaskClaim: vi.fn().mockReturnValue(null),
+      listTaskClaimsForNode: vi.fn().mockReturnValue([]),
       releaseTaskClaim: vi.fn().mockReturnValue({
         ok: false,
         reason: "not_owner",
@@ -262,6 +264,7 @@ describe("MeshLeaseManager", () => {
       tryClaimTask: vi.fn() as any,
       renewTaskClaim: vi.fn() as any,
       getTaskClaim: vi.fn().mockReturnValue(null),
+      listTaskClaimsForNode: vi.fn().mockReturnValue([]),
       releaseTaskClaim: vi.fn().mockReturnValue({ ok: false, reason: "not_found", current: null }),
     };
     const taskStore = {
@@ -287,6 +290,7 @@ describe("MeshLeaseManager", () => {
       tryClaimTask: vi.fn() as any,
       renewTaskClaim: vi.fn() as any,
       getTaskClaim: vi.fn().mockReturnValue(null),
+      listTaskClaimsForNode: vi.fn().mockReturnValue([]),
       releaseTaskClaim: vi.fn().mockImplementation(() => {
         throw new Error("busy");
       }),
@@ -331,6 +335,7 @@ describe("MeshLeaseManager", () => {
       renewTaskClaim: vi.fn() as any,
       releaseTaskClaim: vi.fn() as any,
       getTaskClaim: vi.fn().mockReturnValue(null),
+      listTaskClaimsForNode: vi.fn().mockReturnValue([]),
     };
     const taskStore = {
       getTask: vi.fn().mockResolvedValue(currentTask),

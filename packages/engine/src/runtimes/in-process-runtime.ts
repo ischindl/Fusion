@@ -102,7 +102,7 @@ import { PluginRunner } from "../plugins/plugin-runner.js";
 import { MissionAutopilot } from "../missions/mission-autopilot.js";
 import { MissionExecutionLoop } from "../missions/mission-execution-loop.js";
 import { PLANNING_CONTINUATION_LEASE_MS, TriageProcessor } from "../triage.js";
-import { validateProjectNodeMapping } from "../project/node-dispatch-validation.js";
+import { decideNodeDispatch, validateProjectNodeMapping } from "../project/node-dispatch-validation.js";
 import { attachAgentLinkSync } from "../agents/task-agent-sync.js";
 import {
   isPlanningContinuationDispatchClaim,
@@ -2262,7 +2262,40 @@ export class InProcessRuntime
         onBlocked: () => {},
         validateNodeDispatch: async (nodeId) => {
           const mappedPath = await this.centralCore.getProjectNodePath(this.config.projectId, nodeId);
-          return validateProjectNodeMapping({ nodeId, mappedPath });
+          const mappingVerdict = validateProjectNodeMapping({ nodeId, mappedPath });
+          if (!mappingVerdict.allowed) {
+            // The pre-existing refusal stays byte-identical and short-circuits: an unmapped node
+            // never reaches the ownership leg, so the ownership read below is never spent on it.
+            return mappingVerdict;
+          }
+          /*
+          FNXC:RemoteDispatchWire 2026-12-08-09:47:
+          RUFU-1328 acceptance clause 4 — one executor per routed task. A task routed to a REMOTE
+          node that is not this engine must be refused HERE, not in the scheduler: the scheduler's
+          node-routing leg already logs the reason once per task (wasNodeDispatchValidationBlocked)
+          and refuses via refuseReservation(gate "node-routing"). The ownership resolution is the
+          single per-card read the plan mandates (centralCore.getNode); the local identity comes
+          from this.localNodeId (resolved once in start()), with getLocalPeerInfo() only as the
+          unresolved-identity fallback — no second read is added per card beyond those two.
+          Fail-open rules: an unresolvable target node or an unresolvable local identity keeps the
+          mapping-only verdict (never fail-open on a KNOWN remote mismatch); the claim mutex and
+          the execute-path ownership check remain the other guards.
+          */
+          let targetNode: { id: string; type: "local" | "remote" } | undefined;
+          try {
+            targetNode = await this.centralCore.getNode(nodeId);
+          } catch {
+            targetNode = undefined;
+          }
+          let localNodeId = this.localNodeId;
+          if (localNodeId === undefined) {
+            try {
+              localNodeId = (await this.centralCore.getLocalPeerInfo()).nodeId;
+            } catch {
+              localNodeId = undefined;
+            }
+          }
+          return decideNodeDispatch({ nodeId, mappedPath, targetNode, localNodeId });
         },
         snapshotManager: autoClaimSnapshotManager,
 

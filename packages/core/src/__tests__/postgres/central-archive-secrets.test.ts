@@ -114,6 +114,56 @@ pgDescribe("PostgreSQL central-db / archive-db / secrets-store (U6 satellite-cen
     expect(claim!.taskId).toBe("FN-1");
   });
 
+  it("CentralDatabase: listTaskClaimsForNode returns only rows matching BOTH project and owner", async () => {
+    /*
+    FNXC:RemoteDispatchWire 2026-12-08-08:23:
+    The remote dispatch surface reads durable assignment ownership per node. The filter is
+    conjunctive: a row whose ownerNodeId matches under a different projectId must not leak,
+    and a row whose projectId matches under a different ownerNodeId must not leak. Empty is a
+    normal answer (the poller treats it as "nothing assigned"), never null.
+    */
+    const { tryClaimTask, listTaskClaimsForNode } = await import("../../async-stores/async-central-db.js");
+    const now = () => new Date().toISOString();
+
+    // node-a owns two claims in proj-1...
+    for (const taskId of ["FN-L1", "FN-L2"]) {
+      const created = await tryClaimTask(ctx.layer, {
+        projectId: "proj-1", taskId, nodeId: "node-a", agentId: "agent-1",
+        runId: null, renewedAt: now(),
+      });
+      expect(created.ok).toBe(true);
+    }
+    // ...node-b owns one claim in proj-1...
+    await tryClaimTask(ctx.layer, {
+      projectId: "proj-1", taskId: "FN-L3", nodeId: "node-b", agentId: "agent-2",
+      runId: null, renewedAt: now(),
+    });
+    // ...and node-a owns one claim in a DIFFERENT project.
+    await tryClaimTask(ctx.layer, {
+      projectId: "proj-2", taskId: "FN-L4", nodeId: "node-a", agentId: "agent-1",
+      runId: null, renewedAt: now(),
+    });
+
+    const forANodeA = await listTaskClaimsForNode(ctx.layer.db, "proj-1", "node-a");
+    expect(forANodeA.map((row) => row.taskId).sort()).toEqual(["FN-L1", "FN-L2"]);
+    for (const row of forANodeA) {
+      expect(row.projectId).toBe("proj-1");
+      expect(row.ownerNodeId).toBe("node-a");
+    }
+
+    // Owner matches, project differs → the other project's claim must NOT appear.
+    const forANodeAproj2 = await listTaskClaimsForNode(ctx.layer.db, "proj-2", "node-a");
+    expect(forANodeAproj2.map((row) => row.taskId)).toEqual(["FN-L4"]);
+
+    // Project matches, owner differs → the other node's claim must NOT appear.
+    const forBNode = await listTaskClaimsForNode(ctx.layer.db, "proj-1", "node-b");
+    expect(forBNode.map((row) => row.taskId)).toEqual(["FN-L3"]);
+
+    // No claims at all → empty array, never null.
+    const empty = await listTaskClaimsForNode(ctx.layer.db, "proj-1", "node-never-seen");
+    expect(empty).toEqual([]);
+  });
+
   it("CentralDatabase: same-owner renewal requires matching expectedEpoch", async () => {
     const { tryClaimTask } = await import("../../async-stores/async-central-db.js");
     const now = () => new Date().toISOString();

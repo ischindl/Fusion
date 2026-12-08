@@ -116,6 +116,13 @@ const commandMocks = vi.hoisted(() => ({
   runProjectShow: vi.fn(),
   runProjectInfo: vi.fn(),
   runProjectSetDefault: vi.fn(),
+  /*
+  FNXC:ProjectNodeAssignment 2026-12-08-10:37 (RUFU-1328): bin.ts now destructures
+  runProjectSetNode from ./commands/project.js, so the mock-completeness gate
+  requires this factory to name it too — an absent name throws inside
+  loadCommandHandlers and kills every test in the file.
+  */
+  runProjectSetNode: vi.fn(),
   runProjectDetect: vi.fn(),
 
   runNodeList: vi.fn(),
@@ -387,6 +394,7 @@ vi.mock("../commands/project.js", () => ({
   runProjectShow: commandMocks.runProjectShow,
   runProjectInfo: commandMocks.runProjectInfo,
   runProjectSetDefault: commandMocks.runProjectSetDefault,
+  runProjectSetNode: commandMocks.runProjectSetNode,
   runProjectDetect: commandMocks.runProjectDetect,
 }));
 

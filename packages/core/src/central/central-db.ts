@@ -115,6 +115,16 @@ export class CentralDatabase implements CentralClaimStore {
     throwSqliteRemoved();
   }
 
+  /*
+  FNXC:RemoteDispatchWire 2026-12-08-08:23:
+  Read projection companion to getTaskClaim on the removed-SQLite stub: same throwing
+  contract as the rest of the CentralClaimStore surface here (production runs the async
+  AsyncCentralClaimStore).
+  */
+  listTaskClaimsForNode(_projectId: string, _ownerNodeId: string): TaskClaimRow[] {
+    throwSqliteRemoved();
+  }
+
   tryClaimTask(_input: {
     projectId: string;
     taskId: string;

@@ -51,6 +51,7 @@ describe("reliability interactions: lease recovery central claim", () => {
       tryClaimTask: vi.fn() as any,
       renewTaskClaim: vi.fn() as any,
       getTaskClaim: vi.fn().mockReturnValue(null),
+      listTaskClaimsForNode: vi.fn().mockReturnValue([]),
       releaseTaskClaim: vi.fn().mockImplementation(() => {
         if (first) {
           first = false;
@@ -163,6 +164,7 @@ describe("reliability interactions: lease recovery central claim", () => {
       tryClaimTask: vi.fn() as any,
       releaseTaskClaim: vi.fn().mockReturnValue({ ok: true }),
       getTaskClaim: vi.fn().mockReturnValue(null),
+      listTaskClaimsForNode: vi.fn().mockReturnValue([]),
       renewTaskClaim: vi.fn().mockReturnValue({
         ok: false,
         reason: "not_found",
@@ -211,6 +213,7 @@ describe("reliability interactions: lease recovery central claim", () => {
       tryClaimTask: vi.fn() as any,
       renewTaskClaim: vi.fn() as any,
       getTaskClaim: vi.fn().mockReturnValue(null),
+      listTaskClaimsForNode: vi.fn().mockReturnValue([]),
       releaseTaskClaim: vi.fn().mockReturnValue({ ok: true }),
     };
 
