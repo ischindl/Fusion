@@ -680,6 +680,26 @@ describe("eval settings parity regression (FN-3393)", () => {
   });
 });
 
+/*
+FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+The opt-in supervised-dashboard recycle setting is project-scoped with conservative defaults: OFF,
+a 24 h age ceiling, and a 10 GiB RSS ceiling measured on the pid-matched child self-sample. The parity
+case pins scope AND the exact default shape, because a recycle replays the child's startup and the
+operator must never inherit it by accident.
+*/
+describe("dashboard recycle parity (RUFU-460)", () => {
+  it("keeps dashboardRecycle project-scoped with expected defaults", () => {
+    expect(isProjectSettingsKey("dashboardRecycle")).toBe(true);
+    expect(isGlobalSettingsKey("dashboardRecycle")).toBe(false);
+
+    expect(DEFAULT_PROJECT_SETTINGS.dashboardRecycle).toEqual({
+      enabled: false,
+      maxAgeMs: 86_400_000,
+      maxRssBytes: 10_737_418_240,
+    });
+  });
+});
+
 describe("model lane key parity regression (FN-1729)", () => {
   // All model lane provider/modelId pairs that should exist.
   //

@@ -1795,6 +1795,78 @@ SELECT created_at, metadata->>'taskId' AS task_id, metadata->>'ageDays' AS age_d
 
 Both emitters absorb absent, throwing, rejecting, hanging, and late-settling sinks; neither row is load-bearing for the fold or the retirement it describes.
 
+## The dashboard child death the supervisor used to swallow (RUFU-460)
+
+On the motivating host the dashboard died 28 times at 3.90-4.03 GB under a V8 default ceiling, and no surface
+recorded ANY death: the supervisor journal did not survive the process that wrote it, `/proc` counters were
+unread after the fact, and the crash budget itself was unreachable because a 60 s exit-timestamp reset
+consumed every restart. `dashboard:child-exit` is the death record for that class. It is declared in
+`@fusion/core`'s `RunAuditMutationType` and documented here as prose, deliberately OUTSIDE the curated
+delivery-pipeline catalogue (the same exclusion RUFU-462's `runtime:heap-ceiling` carries): a child process
+death is not a delivery-pipeline step.
+
+- `dashboard:child-exit` - one row per supervised dashboard child death. The supervisor parent holds no
+  TaskStore and cannot write the row itself, so it writes one pending record file per recordable death into
+  `<fusionDir>/dashboard-child-exits/pending/` (the named project-directory handoff; `getFusionDir()` is the
+  single seam that names it); the next dashboard child boot drains the directory at startup and emits the
+  rows through the FN-9177 bounded core seam under the synthetic `agentId: "dashboard-supervisor"`, with
+  `runId` `dashboard:child-exit:<pid>:<recordedAt>`. A file is deleted only after its row landed (`recorded`)
+  or the host proved it can never land (`absent`); a failed or timed-out host keeps the file for the next
+  boot's retry, so delivery is at-most-once per landed row and never all-or-nothing across a batch.
+  Metadata is ids/counts/fixed enums/byte counts and exactly these keys: `pid`, `exitCode`, `signal`,
+  `uptimeMs`, `restartCount`, `wasStopping`, `cause` (fixed `crash` | `startup-error` | `crash-loop-give-up`
+  | `recycle`), `episodeId`, `childSample`, `sampleRejection`, and the three host-pressure readings
+  (`hostMemAvailableBytes`, `hostSwapFreeBytes`, `hostOomKills`) taken by the parent at record time through
+  `readHostMemoryProbe` (`/proc/meminfo` SwapFree, `/proc/vmstat` oom_kill, process available memory).
+  Unmeasured quantities are `null`, never `0`; `oomKills` is the CUMULATIVE kernel counter, so a delta
+  between two records is the per-episode signal.
+  - The pid-match provenance rule: `childSample` is populated ONLY from the child's own rolling
+    self-sample file whose `pid` equals the dead child's pid. A stale sample from a previous generation,
+    a sample from any other process, an unreadable or malformed file, or a dead pid the parent never knew
+    yields `childSample: null` plus the fixed `sampleRejection` code (`pid-mismatch`, `no-sample`,
+    `no-pid`, `unreadable`, `malformed`). A sample that cannot be attributed to the dying pid is not
+    evidence about it.
+  - The mailbox notice: the FIRST death of each crash episode (`episodeId`) raises one
+    `MessageStore.sendMessageOnce` notice, deduped on `dashboard-child-exit:episode:<episodeId>`, so a
+    28-death loop announces itself once. The notice content (prose, on the mailbox row - never in the
+    audit metadata) names what WAS and was NOT measured: the child sample or its rejection code, and each
+    host reading or its null.
+  - The give-up episode: the terminal `crash-loop-give-up` record reuses the episode its preceding crash
+    opened, so the terminal death and the loop it ended share one notice. The parent has no message store
+    by construction, so the notice reaches the operator through the next boot's drain - the durable record
+    is the honest ceiling of what the dying process can deliver.
+  - Clean exits, operator stops, and operator restarts (`FUSION_RESTART_EXIT_CODE`) write no record at all;
+    a crash that races an operator stop is still recorded with `wasStopping: true`.
+
+SQL example:
+
+```sql
+-- Every supervised dashboard death, newest first, with the child's own last measurement:
+SELECT created_at,
+       metadata->>'pid' AS pid,
+       metadata->>'cause' AS cause,
+       metadata->>'exitCode' AS exit_code,
+       metadata->'childSample' ->> 'heapUsedBytes' AS child_heap_used,
+       metadata->>'sampleRejection' AS sample_rejection,
+       metadata->>'hostOomKills' AS oom_kills
+  FROM run_audit_events
+ WHERE mutation_type = 'dashboard:child-exit' AND project_id = '<pid>'
+ ORDER BY created_at DESC;
+```
+
+The emitter absorbs absent, throwing, rejecting, hanging, and late-settling sinks; the row is never
+load-bearing for the drain, the notice, or the boot that emitted it.
+
+### The health payload beside the record
+
+`GET /api/health` carries an additive `crashes` object (`count`, `lastExitCode`, `recent` — a bounded ring,
+each entry with its `source`) projected from the same drained records, and `status` stays `ok | degraded`:
+it is never a function of crash count. When the health snapshot itself ages past its stale ceiling the
+endpoint fails closed with a 503 whose body acknowledges its own staleness additively — the pre-existing
+payload is spread unchanged and two new keys ride beside it: `snapshotStale: true` and `snapshotAgeMs`
+(the snapshot's age in ms, `null` when the age is not finite). A monitor that only reads the pre-existing
+fields sees exactly what it saw before; the staleness facts never replace them.
+
 ## Maintenance contract
 
 Adding a new catalogued run-audit event requires updating **both** the typed catalogue module (`packages/engine/src/run-audit/run-audit-catalogue.ts`) **and** this doc together — the parity test (`packages/engine/src/__tests__/run-audit-catalogue.test.ts`) fails if the documented event set and the catalogue module's set ever diverge, keeping the observability surface truthful as the real `DatabaseMutationType` union evolves. Removing an event likewise requires updating both in the same change.

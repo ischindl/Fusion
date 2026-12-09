@@ -23,6 +23,7 @@ import {
   AgentStore,
   ChatStore,
   cloudRedeemTicket,
+  drainPendingDashboardChildExits,
   getMergeAttemptPhaseCounts,
   loadCloudLinkState,
   resolveGlobalDir,
@@ -62,6 +63,11 @@ import { createBadgePubSub, type BadgePubSubMessage } from "./badge-pubsub.js";
 import { createRuntimeLogger, type RuntimeLogger } from "./runtime-logger.js";
 import { createRetentionPressureNotifier } from "./retention-pressure-notice.js";
 import { reportHeapCeilingAtBoot } from "./heap-ceiling-notice.js";
+import {
+  createDashboardCrashHistory,
+  startDashboardChildSelfSampleWriter,
+  type DashboardCrashHistorySnapshot,
+} from "./dashboard-crash-history.js";
 import { getBootHeapCeiling, type HeapCeiling } from "./lib/heap-ceiling.js";
 import { registerGithubTrackingHook } from "./github-tracking-hook.js";
 import { registerBeforeExitCleanup } from "./process-lifecycle.js";
@@ -187,6 +193,14 @@ export function buildHealthPayload(args: {
   engineAvailable: boolean;
   /** Defaults to this process's one memoized ceiling snapshot; injectable so tests can pin a source. */
   heapCeiling?: HeapCeiling;
+  /**
+   * FNXC:DashboardCrashHistory 2026-12-08-18:13 (RUFU-460):
+   * The bounded crash-history projection seeded from the drained `dashboard:child-exit` records.
+   * ADDITIVE and never fed into `status`: an empty history publishes the stable empty key set
+   * (`{ count: 0, lastExitCode: null, recent: [] }`) rather than omitting the field, so a consumer
+   * never has to guess whether absent means clean.
+   */
+  crashes?: DashboardCrashHistorySnapshot;
 }) {
   const { database, cliPackageVersion, engineAvailable, migration } = args;
   const taskIdIntegrity = buildTaskIdIntegrityHealth(args.taskIdIntegrityReport);
@@ -225,6 +239,7 @@ export function buildHealthPayload(args: {
       ? false
       : taskIdIntegrity.status === "error";
   const heapCeiling = args.heapCeiling ?? getBootHeapCeiling();
+  const crashes = args.crashes ?? { count: 0, lastExitCode: null, recent: [] };
   return {
     // Durable running/failed migration markers must never be hidden behind ok health.
     status: migration || !database.healthy || corruptionDetected || taskIdIntegrity.status !== "ok" ? "degraded" : "ok",
@@ -280,6 +295,7 @@ export function buildHealthPayload(args: {
     heapLimitBytes: heapCeiling.heapLimitBytes,
     heapLimitSource: heapCeiling.source,
     heapLimitIsV8Default: heapCeiling.isV8Default,
+    crashes,
     ...(migration ? { migration } : {}),
   };
 }
@@ -1591,6 +1607,30 @@ export function createServer(store: TaskStore, options?: ServerOptions): ReturnT
     resolveMailbox: () => options?.engine?.getMessageStore(),
     auditHost: store,
   }).catch(() => undefined);
+  /*
+  FNXC:DashboardCrashHistory 2026-12-08-18:13 (RUFU-460):
+  The child side of the supervisor's death record. Three wirings, all fire-and-forget so a boot can never
+  be failed or delayed by the machinery that reports on deaths:
+
+  1. `crashHistory` — the bounded ring /api/health reads. Seeded once from the drain result below.
+  2. The rolling self-sample writer — this child's own memory state on an unref'd interval and on the
+     observable shutdown paths, so a SIGKILL death still leaves a recent, pid-attributable sample.
+  3. The drain of the parent's pending records — one `dashboard:child-exit` audit row per recorded death
+     through the bounded core seam plus the one-shot mailbox notice per crash episode. The mailbox is
+     resolved lazily because `options.engine` may attach its message store after this returns.
+  */
+  const crashHistory = createDashboardCrashHistory();
+  startDashboardChildSelfSampleWriter({ fusionDir: store.getFusionDir() });
+  void drainPendingDashboardChildExits({
+    fusionDir: store.getFusionDir(),
+    auditHost: store,
+    resolveMailbox: () => options?.engine?.getMessageStore(),
+    logger: { warn: (message: string) => runtimeLogger.child("child-exit").warn(message) },
+  })
+    .then((drainResult) => {
+      crashHistory.seed(drainResult.records);
+    })
+    .catch(() => undefined);
   const retentionPressureNotifier = createRetentionPressureNotifier({
     logger: runtimeLogger.child("retention-pressure"),
     resolveMailbox: () => options?.engine?.getMessageStore(),
@@ -2645,6 +2685,7 @@ export function createServer(store: TaskStore, options?: ServerOptions): ReturnT
       migration: health.migration,
       cliPackageVersion,
       engineAvailable: await resolveDashboardEngineAvailability(options),
+      crashes: crashHistory.snapshot(),
     });
   };
   const healthSnapshot = createHealthSnapshot<ReturnType<typeof buildHealthPayload>>({
@@ -2661,7 +2702,18 @@ export function createServer(store: TaskStore, options?: ServerOptions): ReturnT
     }
     // Fail closed: the loop got a turn, but the evidence is older than the ceiling it must satisfy.
     if (snapshot.value !== null) {
-      res.status(503).json(snapshot.value);
+      /*
+      FNXC:HealthSnapshotStaleness 2026-12-08-18:13 (RUFU-460):
+      The 503 body now acknowledges its own staleness additively: the pre-existing payload is spread
+      unchanged (no key renamed, removed, or re-evaluated) and two new keys state that the evidence is
+      stale and how old it is. A monitor that only reads the pre-existing fields sees exactly what it
+      saw before; the staleness facts ride beside them.
+      */
+      res.status(503).json({
+        ...snapshot.value,
+        snapshotStale: true,
+        snapshotAgeMs: Number.isFinite(snapshot.ageMs) ? Math.round(snapshot.ageMs) : null,
+      });
       return;
     }
     // Boot path: no snapshot yet, so answer this one probe the way the endpoint always has.

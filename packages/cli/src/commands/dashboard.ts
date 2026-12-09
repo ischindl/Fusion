@@ -28,6 +28,16 @@ import {
   buildConsumerId,
   FUSION_RESTART_EXIT_CODE,
   FUSION_NON_RETRYABLE_EXIT_CODE,
+  /*
+  FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+  The planned-recycle exit code and the re-attach env marker. The supervisor parent signals the child
+  (SIGUSR2), the child exits with the recycle code through its guarded shutdown, and the loop records
+  cause "recycle" (never a crash, never a budget consumer) and respawns with the marker so the child's
+  engine skips the full batch-1 startup recovery sweep on the re-attach.
+  */
+  FUSION_RECYCLE_EXIT_CODE,
+  FUSION_RECYCLE_RESTART_ENV,
+  type DashboardRecycleSettings,
   isPostgresUniqueError,
   ProjectPartitionRekeyError,
   resolveTaskLifecycleColumns,
@@ -53,6 +63,18 @@ import {
   recordVitestKillAttribution,
   type VitestAttributionAuditRecord,
   type WorkflowIr,
+  /*
+  FNXC:DashboardChildExitRecord 2026-12-08-18:13 (RUFU-460):
+  The durable child-exit record the supervisor parent writes at every recordable child death. The parent
+  holds no TaskStore, so it writes ONE pending record file per death into the named project directory
+  handoff; the next dashboard child boot drains the directory, emits the `dashboard:child-exit` audit row,
+  and raises the one-shot mailbox notice for the first death of each crash episode.
+  */
+  buildDashboardChildExitRecord,
+  readChildSelfSampleFile,
+  readHostMemoryProbe,
+  resolveChildHeapSample,
+  writePendingChildExitRecord,
 } from "@fusion/core";
 
 export function mapTuiConcurrencySettings(settings: Record<string, unknown> | null | undefined): { maxConcurrent: number; maxWorktrees: number } {
@@ -2810,8 +2832,12 @@ let dashboardListener: import("node:http").Server | null = null;
       shutdown() runs disposeAsync() BEFORE its own engineManager.stopAll(), so this is the call that
       actually reaches the tunnels first — the restart intent has to be threaded here too, or the
       handover never happens and the operator's public URL dies on every Restart anyway.
+
+      FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+      A planned recycle (FUSION_RECYCLE_EXIT_CODE) is a supervised respawn exactly like a restart
+      request: the tunnels are handed over, not killed.
       */
-      await engineManager.stopAll({ supervisedRestart: shutdownExitCode === FUSION_RESTART_EXIT_CODE });
+      await engineManager.stopAll({ supervisedRestart: shutdownExitCode === FUSION_RESTART_EXIT_CODE || shutdownExitCode === FUSION_RECYCLE_EXIT_CODE });
       await closeCentralCoreBestEffort(centralCoreForEngine, "dispose cleanup");
     });
 
@@ -3004,8 +3030,12 @@ let dashboardListener: import("node:http").Server | null = null;
       cannot rebind the requested port turns a working restart into a manual kill. A plain shutdown keeps the
       behavior it has always had (the comment above is load-bearing there): nothing else about the teardown
       order changes.
+
+      FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+      A planned recycle (FUSION_RECYCLE_EXIT_CODE) releases the listener for the same reason: the
+      replacement child is spawned immediately and must be able to rebind the requested port.
       */
-      if (shutdownExitCode === FUSION_RESTART_EXIT_CODE) {
+      if (shutdownExitCode === FUSION_RESTART_EXIT_CODE || shutdownExitCode === FUSION_RECYCLE_EXIT_CODE) {
         await timeShutdownStep("closeDashboardListener", async () => {
           const released = await closeDashboardListener(dashboardListener);
           if (!released) {
@@ -3025,9 +3055,13 @@ let dashboardListener: import("node:http").Server | null = null;
       when requestSelfRestart set it, so it is the honest local signal for "a supervisor will relaunch
       us" — unlike the inherited FUSION_RESTART_SUPERVISED env var. Remote tunnels are handed over
       instead of killed on that path; a real container stop still tears them down.
+
+      FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+      FUSION_RECYCLE_EXIT_CODE is the same class of intent (a supervisor WILL relaunch, immediately),
+      so the handover applies to it too.
       */
       await timeShutdownStep("engineManager.stopAll", () =>
-        engineManager.stopAll({ supervisedRestart: shutdownExitCode === FUSION_RESTART_EXIT_CODE }),
+        engineManager.stopAll({ supervisedRestart: shutdownExitCode === FUSION_RESTART_EXIT_CODE || shutdownExitCode === FUSION_RECYCLE_EXIT_CODE }),
       );
 
       // Stop peer exchange service
@@ -3079,6 +3113,25 @@ let dashboardListener: import("node:http").Server | null = null;
     bindDevSourceRestart(centralCoreForEngine, () => engineManager.beginDrain());
     registerHandler(process, "SIGINT", () => void shutdown("SIGINT"));
     registerHandler(process, "SIGTERM", () => void shutdown("SIGTERM"));
+    /*
+    FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+    The supervisor's planned-recycle request. SIGUSR2 flips the single-writer shutdown exit code to
+    FUSION_RECYCLE_EXIT_CODE and runs the SAME guarded shutdown (hard-exit watchdog and the second-signal
+    escape hatch are unchanged — a second signal still force-exits with whatever code is current), so
+    the parent records a recycle rather than a crash and respawns with the re-attach marker. An
+    unsupervised host ignores it: there is no parent to re-attach, and the self-respawn restart contract
+    stays with FUSION_RESTART_EXIT_CODE alone.
+    */
+    registerHandler(process, "SIGUSR2", () => {
+      if (shutdownInProgress) return;
+      if (!supervisedHost) {
+        logSink.log("recycle requested (SIGUSR2) but no live supervising parent — ignoring", "dashboard");
+        return;
+      }
+      logSink.log("planned recycle requested by supervisor (SIGUSR2) — shutting down for a re-attach respawn", "dashboard");
+      shutdownExitCode = FUSION_RECYCLE_EXIT_CODE;
+      void shutdown("SIGUSR2");
+    });
 
     // Ignore SIGHUP so the dashboard survives SSH session disconnects.
     // Without this, SIGHUP (sent when the controlling terminal closes) kills
@@ -3369,6 +3422,21 @@ let dashboardListener: import("node:http").Server | null = null;
     }
     registerHandler(process, "SIGINT", () => void devShutdown("SIGINT"));
     registerHandler(process, "SIGTERM", () => void devShutdown("SIGTERM"));
+    /*
+    FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+    UI-only mode: same planned-recycle contract as the engine-mode handler above — SIGUSR2 sets the
+    recycle exit code and runs the same guarded shutdown; an unsupervised host ignores it.
+    */
+    registerHandler(process, "SIGUSR2", () => {
+      if (shutdownInProgress) return;
+      if (!supervisedHost) {
+        logSink.log("recycle requested (SIGUSR2) but no live supervising parent — ignoring", "dashboard");
+        return;
+      }
+      logSink.log("planned recycle requested by supervisor (SIGUSR2) — shutting down for a re-attach respawn", "dashboard");
+      shutdownExitCode = FUSION_RECYCLE_EXIT_CODE;
+      void devShutdown("SIGUSR2");
+    });
 
     // Ignore SIGHUP so the dashboard survives SSH session disconnects
     registerHandler(process, "SIGHUP", () => {
@@ -4337,7 +4405,102 @@ export function resolveFusionSourceWorkspaceRoot(): string | undefined {
 const SUPERVISE_MAX_RESTARTS = 3;
 const SUPERVISE_BASE_DELAY_MS = 2_000;
 const SUPERVISE_MAX_DELAY_MS = 16_000;
-const SUPERVISE_STALE_RESET_MS = 60_000;
+
+/*
+FNXC:SupervisorCrashBudget 2026-12-08-18:13 (RUFU-460):
+The child-lifetime bound that decides whether a crash consumes the restart budget. A crash whose child
+lived LESS than this bound counts against SUPERVISE_MAX_RESTARTS; a crash AFTER a child outlived the
+bound resets the budget, because a process that served healthily for half an hour and then died is not
+in a crash loop. This replaces SUPERVISE_STALE_RESET_MS, which compared EXIT TIMESTAMPS: any child that
+lived longer than 60 s produced an exit gap over 60 s, so every such crash reset the counter and the
+give-up branch was unreachable for exactly the shape that motivated this card (children living 8-22
+minutes, 28 restarts, no terminal state). The bound is deliberately far above the observed 22-minute
+child lifetime so minutes-lived crash children always consume budget.
+*/
+const SUPERVISE_HEALTHY_RUN_MS = 30 * 60_000;
+
+/**
+ * What the supervisor records about a child exit worth recording. Injected into `recordChildExit` so the
+ * durable child-exit record (RUFU-460 Step 2) and its tests observe one shape; unknown fields stay
+ * null/unknown and are never coerced to 0.
+ */
+export interface SupervisorChildExitRecordInput {
+  /** The child's OS pid, null when the handle never reported one. */
+  pid: number | null;
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  /** How long the child lived, measured from its own attach to its exit. */
+  uptimeMs: number;
+  /** The crash budget consumed at the moment of this exit (0 before the first crash). */
+  restartCount: number;
+  /** True when the operator had already asked the parent to stop when the child died. */
+  wasStopping: boolean;
+  /**
+   * Fixed classification: "crash" (unexpected death), "startup-error" (non-retryable 87),
+   * "crash-loop-give-up" (the terminal parent event after the budget is exhausted), or
+   * "recycle" (a planned, opt-in supervisor swap — never filed as a crash).
+   */
+  cause: "crash" | "startup-error" | "crash-loop-give-up" | "recycle";
+}
+
+/*
+FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+The recycle decision is a PURE function of (policy, child age, pid-matched child RSS) so tests can
+prove the bound without real children or real minutes. Bounds are conservative ceilings, not a
+schedule: unset or unusable values fall back to the code-owned defaults, and the pressure reading is
+null (never a fabricated 0) when no pid-matched sample exists — an unmeasured pressure reading can
+never trigger a recycle.
+*/
+export const DASHBOARD_RECYCLE_DEFAULT_MAX_AGE_MS = 86_400_000;
+export const DASHBOARD_RECYCLE_DEFAULT_MAX_RSS_BYTES = 10_737_418_240;
+
+export interface SupervisorRecycleDecisionInput {
+  settings: DashboardRecycleSettings | undefined;
+  /** How long the CURRENT child has lived, measured from its own attach. */
+  childUptimeMs: number;
+  /** Pid-matched child RSS reading; null when no sample exists or the pid does not match. */
+  childRssBytes: number | null;
+}
+
+export type SupervisorRecycleAction = "none" | "recycle-age" | "recycle-pressure";
+
+function resolvePositiveBoundSetting(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+export function resolveSupervisorRecycleAction(input: SupervisorRecycleDecisionInput): SupervisorRecycleAction {
+  if (input.settings?.enabled !== true) return "none";
+  const maxAgeMs = resolvePositiveBoundSetting(input.settings.maxAgeMs) ?? DASHBOARD_RECYCLE_DEFAULT_MAX_AGE_MS;
+  const maxRssBytes = resolvePositiveBoundSetting(input.settings.maxRssBytes) ?? DASHBOARD_RECYCLE_DEFAULT_MAX_RSS_BYTES;
+  if (input.childUptimeMs >= maxAgeMs) return "recycle-age";
+  if (input.childRssBytes !== null && input.childRssBytes >= maxRssBytes) return "recycle-pressure";
+  return "none";
+}
+
+/*
+FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+The supervisor parent is a thin process that never opens the project store, so its production opt-in
+is the FUSION_DASHBOARD_RECYCLE env ("1"/"true" enables, or a JSON object to also set bounds).
+The declared `dashboardRecycle` project setting is the canonical operator surface; any caller with
+settings context injects it through SupervisedLoopDeps.dashboardRecycle. Malformed JSON is "not
+opted in", never enabled.
+*/
+export function resolveDashboardRecycleSettingsFromEnv(env: Record<string, string | undefined> = process.env): DashboardRecycleSettings {
+  const raw = env.FUSION_DASHBOARD_RECYCLE;
+  if (raw === "1" || raw === "true") return { enabled: true };
+  const trimmed = raw?.trim();
+  if (trimmed && trimmed.startsWith("{")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as DashboardRecycleSettings;
+      }
+    } catch {
+      // Fall through: an unparseable opt-in is a closed opt-in.
+    }
+  }
+  return {};
+}
 
 /** True when running inside a bun-compiled single-file `fn` binary. */
 function isCompiledBinary(): boolean {
@@ -4895,7 +5058,13 @@ export async function probeDashboardServiceOnPort(
 
 /** What the supervisor needs to drive one child, structural so a test can hand it a fake close. */
 export interface SupervisedChildHandle {
-  child: { kill: (signal?: NodeJS.Signals | number) => unknown };
+  /*
+  FNXC:SupervisorCrashBudget 2026-12-08-18:13 (RUFU-460):
+  `pid` is optional and nullable on the structural handle: the real attached ChildProcess always carries
+  one, while a test fake may not, and a record whose pid is unknown stays null — never 0 or -1, which a
+  consumer could mistake for a real pid.
+  */
+  child: { kill: (signal?: NodeJS.Signals | number) => unknown; pid?: number };
   waitExit: Promise<AttachedChildExit>;
 }
 
@@ -4911,7 +5080,7 @@ export interface AttachedChildExit {
  * (the no-slow-tests rule).
  */
 export interface SupervisedLoopDeps {
-  attachChild?: (command: string, args: string[]) => SupervisedChildHandle;
+  attachChild?: (command: string, args: string[], extraEnv?: Record<string, string>) => SupervisedChildHandle;
   probeService?: (port: number) => Promise<boolean>;
   registerSignal?: (signal: NodeJS.Signals, handler: () => void) => void;
   registerExitHandler?: (handler: () => void) => void;
@@ -4919,6 +5088,48 @@ export interface SupervisedLoopDeps {
   sleep?: (ms: number) => Promise<void>;
   log?: (message: string) => void;
   error?: (message: string) => void;
+  /**
+   * FNXC:SupervisorCrashBudget 2026-12-08-18:13 (RUFU-460):
+   * Injectable clock so tests can advance a child's lifetime without waiting real minutes. Defaults to
+   * Date.now; the loop measures child lifetime from this clock exclusively.
+   */
+  now?: () => number;
+  /**
+   * FNXC:SupervisorCrashBudget 2026-12-08-18:13 (RUFU-460):
+   * Recording seam for child exits worth recording (crashes, non-retryable startup errors, and the
+   * terminal give-up). Clean and intentional exits never reach it: an operator stop writes no crash
+   * record, and a crash that races an operator stop is still recorded with wasStopping=true. The
+   * default is a no-op; Step 2 wires the durable child-exit record behind this seam.
+   */
+  recordChildExit?: (input: SupervisorChildExitRecordInput) => void;
+  /**
+   * FNXC:DashboardChildExitRecord 2026-12-08-18:13 (RUFU-460):
+   * The project directory that owns the child-exit handoff (`<fusionDir>/dashboard-child-exits/`).
+   * Defaults to `<cwd>/.fusion`, which is where a supervised child's store resolves `getFusionDir()` to,
+   * because the child inherits the parent's working directory. Injectable so tests drive the record
+   * protocol against a temporary directory.
+   */
+  fusionDir?: string;
+  /**
+   * FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+   * Resolved recycle policy. The production default is the FUSION_DASHBOARD_RECYCLE env opt-in (the thin
+   * supervisor never opens the project store); the declared project setting is the canonical operator
+   * surface and callers with settings context inject it here. Default: disabled.
+   */
+  dashboardRecycle?: DashboardRecycleSettings;
+  /**
+   * FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+   * Pid-matched child RSS reading for the pressure bound (the child's own rolling self-sample). Default
+   * reads the self-sample under the pid-match provenance rule; null when no sample exists or the pid
+   * does not match — never a fabricated 0.
+   */
+  readChildRss?: (pid: number | null) => number | null;
+  /**
+   * FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+   * Interval of the concurrent recycle check (default 60 s). The check runs while the child is alive
+   * and signals the child at most once per child.
+   */
+  recycleCheckIntervalMs?: number;
 }
 
 export async function runDashboardSupervised(
@@ -4949,11 +5160,115 @@ export async function runDashboardSupervised(
     return;
   }
 
+  const now = deps.now ?? (() => Date.now());
+  /*
+  FNXC:DashboardChildExitRecord 2026-12-08-18:13 (RUFU-460):
+  Crash-episode identity. One episode spans a run of consecutive recorded deaths; the FIRST death of an
+  episode carries the id that dedupes the mailbox notice, so a 28-death loop raises ONE operator notice,
+  not 28. The episode ends when a healthy run outlives the bound, when the operator requests a restart,
+  or when the loop ends (clean exit / stop); the next recorded death starts a new one. The terminal
+  give-up record reuses the episode its preceding crash opened.
+  */
+  let currentEpisodeId: string | null = null;
+  const fusionDir = deps.fusionDir ?? pathResolve(process.cwd(), ".fusion");
+  /*
+  FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+  Recycle policy defaults. The supervisor is a thin parent process that never opens the project store,
+  so the production opt-in is the FUSION_DASHBOARD_RECYCLE env; callers with settings context inject
+  the declared dashboardRecycle project setting via deps. Default remains disabled: a recycle replays
+  the child's startup, and that tradeoff is the operator's to accept, not the loop's to assume.
+  */
+  const dashboardRecycle = deps.dashboardRecycle ?? resolveDashboardRecycleSettingsFromEnv();
+  const readChildRss = deps.readChildRss ?? ((pid: number | null): number | null => {
+    try {
+      const sampleRead = readChildSelfSampleFile(fusionDir);
+      const sample = resolveChildHeapSample(
+        pid,
+        sampleRead.raw,
+        sampleRead.hasFile,
+        sampleRead.readFailure,
+        Date.now(),
+      );
+      // resolveChildHeapSample answers { sample, rejection }; the pressure reading is the sample's
+      // own rssBytes, and an unattributable or unmeasured sample stays null - never a fabricated 0.
+      return sample?.sample?.rssBytes ?? null;
+    } catch {
+      return null;
+    }
+  });
+  const recycleCheckIntervalMs = deps.recycleCheckIntervalMs ?? 60_000;
+  /*
+  FNXC:DashboardChildExitRecord 2026-12-08-18:13 (RUFU-460):
+  The production default recorder: build the durable record from the exit facts, the host-pressure probe
+  read AT RECORD TIME, and the child's rolling self-sample under the pid-match provenance rule, then
+  write it as one pending handoff file. Every step is best-effort: a record that cannot be written must
+  never break the loop that observed the death, and an unmeasured quantity stays null (never 0/-1).
+  */
+  const recordChildExit = deps.recordChildExit ?? ((input: SupervisorChildExitRecordInput): void => {
+    try {
+      if (currentEpisodeId === null) {
+        currentEpisodeId = `crash-${Date.now()}-${input.pid ?? "nopid"}`;
+      }
+      const sampleRead = readChildSelfSampleFile(fusionDir);
+      const sample = resolveChildHeapSample(
+        input.pid,
+        sampleRead.raw,
+        sampleRead.hasFile,
+        sampleRead.readFailure,
+        Date.now(),
+      );
+      const record = buildDashboardChildExitRecord(
+        {
+          pid: input.pid,
+          exitCode: input.exitCode,
+          signal: input.signal,
+          uptimeMs: input.uptimeMs,
+          restartCount: input.restartCount,
+          wasStopping: input.wasStopping,
+          cause: input.cause,
+          episodeId: currentEpisodeId,
+        },
+        readHostMemoryProbe(),
+        sample,
+        Date.now(),
+      );
+      writePendingChildExitRecord(fusionDir, record);
+    } catch {
+      // The record machinery must never be the reason the supervisor loop fails.
+    }
+  });
   let restartCount = 0;
-  let lastExitTime = 0;
+  /*
+  FNXC:SupervisorCrashBudget 2026-12-08-18:13 (RUFU-460):
+  When the CURRENT child was attached, so its lifetime at exit is a measurement of the child, not of the
+  gap between two exits. Replaces lastExitTime, whose 60 s gap comparison reset the crash budget for any
+  child that lived past a minute and made SUPERVISE_MAX_RESTARTS unreachable (the 28-restart shape).
+  */
+  let childSpawnedAt = 0;
   const restartCommand = formatSupervisorRestartCommand(respawn.command, respawn.args, childArgs);
 
+  /*
+  FNXC:SupervisorCrashBudget 2026-12-08-18:13 (RUFU-460):
+  State the bound once, before the first attempt: an operator reading the log must be able to tell what
+  consumes the budget and what does not without reading the source. Consuming: unexpected crashes of a
+  child that lived under SUPERVISE_HEALTHY_RUN_MS, and non-retryable startup errors are recorded but do
+  not consume. Not consuming: clean exits, operator restarts (FUSION_RESTART_EXIT_CODE), and a crash that
+  follows a child that outlived the healthy-run bound.
+  */
+  logLine(
+    `[dashboard:supervisor] crash budget: ${SUPERVISE_MAX_RESTARTS + 1} attempts before give-up; ` +
+    `a crash consumes budget unless its child lived ${Math.round(SUPERVISE_HEALTHY_RUN_MS / 60_000)} min or more; ` +
+    `operator restarts, clean exits, and planned recycles consume none`,
+  );
+
   let activeChild: SupervisedChildHandle | null = null;
+  /*
+  FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+  One-shot respawn environment. Only the planned-recycle leg sets the re-attach marker; every other
+  spawn (first boot, crash restart, operator restart) spawns without it, so a later crash always runs
+  the full startup recovery.
+  */
+  let nextSpawnEnv: Record<string, string> | undefined;
   // `stopping` latches once the operator asks to quit so the restart loop never
   // respawns after an intentional shutdown, even if the child's post-signal
   // exit code is non-zero.
@@ -5057,28 +5372,87 @@ export async function runDashboardSupervised(
     logLine(`[dashboard:supervisor] starting dashboard (attempt ${attemptLabel}) · heap ceiling ${ceilingCarry}`);
 
     try {
-      activeChild = attachChild(respawn.command, [...respawn.args, ...childArgs]);
+      activeChild = attachChild(respawn.command, [...respawn.args, ...childArgs], nextSpawnEnv);
+      nextSpawnEnv = undefined;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       logError(`[dashboard:supervisor] failed to spawn child: ${message}`);
       exitProcess(1);
       return;
     }
+    childSpawnedAt = now();
+
+    /*
+    FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+    The concurrent recycle check. It runs while the child is alive (the loop itself is parked on
+    waitExit), signals the child with SIGUSR2 at most ONCE per child when the opt-in bound is reached,
+    and is cleared the moment the child exits. The signal is the whole trigger: the child exits with
+    FUSION_RECYCLE_EXIT_CODE through its guarded shutdown, and the exit branch below records a recycle
+    — never a crash — and re-attaches immediately with the re-attach marker.
+    */
+    let recycleSignalled = false;
+    const recycleTimer = setInterval(() => {
+      const child = activeChild;
+      if (!child || recycleSignalled || stopping) return;
+      const action = resolveSupervisorRecycleAction({
+        settings: dashboardRecycle,
+        childUptimeMs: Math.max(0, now() - childSpawnedAt),
+        childRssBytes: readChildRss(child.child.pid ?? null),
+      });
+      if (action === "none") return;
+      recycleSignalled = true;
+      logLine(`[dashboard:supervisor] planned recycle (${action}) — signalling the child to re-attach`);
+      try {
+        child.child.kill("SIGUSR2");
+      } catch {
+        // The child may already be gone; the exit branch below records whatever actually happened.
+      }
+    }, recycleCheckIntervalMs);
+    recycleTimer.unref();
 
     const exitResult = await activeChild.waitExit;
+    clearInterval(recycleTimer);
+    const childPid = activeChild.child.pid ?? null;
     activeChild = null;
     const exitCode = exitResult.code ?? 1;
     const exitSignal = exitResult.signal;
+    const childUptimeMs = Math.max(0, now() - childSpawnedAt);
+
+    /*
+    FNXC:SupervisorCrashBudget 2026-12-08-18:13 (RUFU-460):
+    A child that died UNEXPECTEDLY while the parent was already stopping is still a crash and is still
+    recorded (wasStopping=true); only the intentional, clean outcome of an operator stop writes no
+    record. The classification below mirrors the clean-exit leg so both legs agree on what "clean" means.
+    */
+    const exitedUnexpectedly =
+      exitCode !== FUSION_NON_RETRYABLE_EXIT_CODE &&
+      exitCode !== FUSION_RESTART_EXIT_CODE &&
+      exitCode !== FUSION_RECYCLE_EXIT_CODE &&
+      exitSignal !== "SIGINT" &&
+      exitSignal !== "SIGTERM" &&
+      exitCode !== 0;
 
     // Operator asked to stop (SIGINT/SIGTERM to the parent) — never respawn,
     // regardless of the child's post-signal exit code, and never linger either.
     if (stopping) {
+      if (exitedUnexpectedly) {
+        recordChildExit({
+          pid: childPid,
+          exitCode: exitResult.code,
+          signal: exitResult.signal,
+          uptimeMs: childUptimeMs,
+          restartCount,
+          wasStopping: true,
+          cause: "crash",
+        });
+      }
       await stopSupervising("operator-stop", exitSignal, exitCode);
       return;
     }
 
     // Child stopped on its own (signal or clean exit) — no restart, but the parent
-    // must not outlive its child's service (Invariant 7).
+    // must not outlive its child's service (Invariant 7). An intentional clean exit
+    // writes no crash record (RUFU-460).
     if (exitSignal === "SIGINT" || exitSignal === "SIGTERM" || exitCode === 0) {
       await stopSupervising("child-stopped", exitSignal, exitCode);
       return;
@@ -5091,6 +5465,21 @@ export async function runDashboardSupervised(
     SUPERVISE_MAX_RESTARTS or incur crash backoff.
     */
     if (exitCode === FUSION_NON_RETRYABLE_EXIT_CODE) {
+      /*
+      FNXC:SupervisorCrashBudget 2026-12-08-18:13 (RUFU-460):
+      A startup error is recorded (it is a child death an operator must be able to reconstruct) but it
+      consumes NO crash budget: the existing pinned contract is that it stops the loop without spending
+      attempts. RUFU-460 keeps that contract and adds only the record.
+      */
+      recordChildExit({
+        pid: childPid,
+        exitCode: exitResult.code,
+        signal: exitResult.signal,
+        uptimeMs: childUptimeMs,
+        restartCount,
+        wasStopping: false,
+        cause: "startup-error",
+      });
       logError("[dashboard:supervisor] dashboard stopped on a non-retryable condition: a unique constraint or project partition identity reconciliation failure, an explicitly requested port already held by another process, or a requested --inspect port that never bound; inspect the preceding startup error.");
       exitProcess(exitCode);
       return;
@@ -5099,19 +5488,77 @@ export async function runDashboardSupervised(
     if (exitCode === FUSION_RESTART_EXIT_CODE) {
       logLine("[dashboard:supervisor] restart requested — restarting now");
       restartCount = 0;
-      lastExitTime = 0;
+      // FNXC:DashboardChildExitRecord 2026-12-08-18:13 (RUFU-460): an intentional restart ends the
+      // crash episode; the next recorded death opens a new one.
+      currentEpisodeId = null;
       continue;
     }
 
-    // Reset restart counter if the child ran for a long time
-    const now = Date.now();
-    if (now - lastExitTime > SUPERVISE_STALE_RESET_MS) {
-      restartCount = 0;
+    /*
+    FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+    A planned recycle (the parent signalled SIGUSR2, or the child exited with the recycle code on its
+    own pressure reading): record cause "recycle" — never a crash — consume NO crash budget, leave the
+    crash episode untouched (a planned swap is not a death), and respawn IMMEDIATELY with the re-attach
+    marker so the child skips the full batch-1 startup recovery sweep. The marker is one-shot: a later
+    crash respawns without it and the next boot runs the full startup recovery.
+    */
+    if (exitCode === FUSION_RECYCLE_EXIT_CODE) {
+      logLine("[dashboard:supervisor] planned recycle — re-attaching a fresh child (no crash budget consumed)");
+      recordChildExit({
+        pid: childPid,
+        exitCode: exitResult.code,
+        signal: exitResult.signal,
+        uptimeMs: childUptimeMs,
+        restartCount,
+        wasStopping: false,
+        cause: "recycle",
+      });
+      nextSpawnEnv = { [FUSION_RECYCLE_RESTART_ENV]: "1" };
+      continue;
     }
-    lastExitTime = now;
+
+    /*
+    FNXC:SupervisorCrashBudget 2026-12-08-18:13 (RUFU-460):
+    The lifetime test the exit-timestamp reset was replaced with: a crash whose child outlived the
+    healthy-run bound starts a fresh budget (a long healthy service that then died is not a crash loop),
+    while a crash of a child that lived under the bound always consumes. Children living minutes consume
+    budget — that is the shape that ran 28 times under the old 60 s exit-gap reset and never terminated.
+    */
+    if (childUptimeMs >= SUPERVISE_HEALTHY_RUN_MS) {
+      restartCount = 0;
+      // FNXC:DashboardChildExitRecord 2026-12-08-18:13 (RUFU-460): a child that outlived the healthy-run
+      // bound ended its crash episode; a later crash opens a new one instead of extending the old notice.
+      currentEpisodeId = null;
+    }
+
+    recordChildExit({
+      pid: childPid,
+      exitCode: exitResult.code,
+      signal: exitResult.signal,
+      uptimeMs: childUptimeMs,
+      restartCount,
+      wasStopping: false,
+      cause: "crash",
+    });
 
     restartCount++;
     if (restartCount > SUPERVISE_MAX_RESTARTS) {
+      /*
+      FNXC:SupervisorCrashBudget 2026-12-08-18:13 (RUFU-460):
+      The terminal event itself is recorded so the give-up survives the death of this process: the next
+      dashboard boot drains the pending record and reaches the operator mailbox through the one-shot
+      notification seam. The parent holds no message store of its own, so a mailbox write cannot happen
+      here by construction; the durable record is the honest ceiling of what this process can deliver.
+      */
+      recordChildExit({
+        pid: childPid,
+        exitCode: exitResult.code,
+        signal: exitResult.signal,
+        uptimeMs: childUptimeMs,
+        restartCount: SUPERVISE_MAX_RESTARTS + 1,
+        wasStopping: false,
+        cause: "crash-loop-give-up",
+      });
       logError(
         `\n[dashboard:supervisor] dashboard exited unexpectedly ${SUPERVISE_MAX_RESTARTS + 1} times.\n` +
         `Giving up. If using Tailscale Serve, the remote URL will return 502\n` +
@@ -5148,7 +5595,7 @@ Deliberately NOT superviseSpawn (its detached process group is what made the
 supervised TUI unusable on a TTY); parent-death cleanup is handled by the
 supervisor's own exit/SIGTERM handlers.
 */
-function spawnAttached(command: string, args: string[]): { child: ChildProcess; waitExit: Promise<AttachedChildExit> } {
+function spawnAttached(command: string, args: string[], extraEnv?: Record<string, string>): { child: ChildProcess; waitExit: Promise<AttachedChildExit> } {
   const child = spawn(command, args, {
     stdio: "inherit",
     /*
@@ -5156,8 +5603,12 @@ function spawnAttached(command: string, args: string[]): { child: ChildProcess; 
     FUSION_SUPERVISOR_PID lets the child verify this supervisor is its actual
     parent. Without it, any grandchild that inherits FUSION_RESTART_SUPERVISED
     (agent terminals, dev servers) would claim restart support it does not have.
+
+    FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+    extraEnv carries the one-shot re-attach marker on a planned recycle respawn; every other spawn
+    passes undefined and the child inherits the plain supervised environment.
     */
-    env: { ...process.env, FUSION_RESTART_SUPERVISED: "1", FUSION_SUPERVISOR_PID: String(process.pid) },
+    env: { ...process.env, FUSION_RESTART_SUPERVISED: "1", FUSION_SUPERVISOR_PID: String(process.pid), ...(extraEnv ?? {}) },
   });
   const waitExit = new Promise<AttachedChildExit>((resolve) => {
     child.on("close", (code, signal) => resolve({ code, signal }));

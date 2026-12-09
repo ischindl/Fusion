@@ -33,7 +33,7 @@ import {readTaskRow as readTaskRowAsync} from "./async/async-persistence.js";
 import { projectOwnershipPartition, projectScopeFor, taskProjectScope } from "../postgres/data-layer.js";
 import { getInReviewDurationEvents as getInReviewDurationEventsAsync, getTaskMergedTaskIds as getTaskMergedTaskIdsAsync } from "./async/async-audit.js";
 import { readProjectConfig, writeProjectConfig } from "./async/async-settings.js";
-import { ActivityLogEntry, AgentLogEntry, DEFAULT_SETTINGS, Settings } from "../types.js";
+import { ActivityLogEntry, AgentLogEntry, DEFAULT_SETTINGS, Settings, type AuditReadPartialResultListener } from "../types.js";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import * as schema from "../postgres/schema/index.js";
 import { normalizeWorkflowIcon, type WorkflowDefinition, type WorkflowDefinitionInput, type WorkflowNodeLayout } from "../workflows/workflow-definition-types.js";
@@ -1162,7 +1162,7 @@ This impl is where the store is available, which is why the resolution lives her
 `async-audit.ts`: that function takes a `db` handle and cannot resolve anything. Best-effort — a
 failed resolve leaves the query on its documented legacy lanes rather than failing the panel.
 */
-export async function getInReviewDurationEventsImpl(store: TaskStore, options: { since: string; until: string }): Promise<ActivityLogEntry[]> {
+export async function getInReviewDurationEventsImpl(store: TaskStore, options: { since: string; until: string; partialResultListener?: AuditReadPartialResultListener }): Promise<ActivityLogEntry[]> {
         const layer = store.asyncLayer!;
     /*
     FNXC:WorkflowLifecycleColumns 2026-07-31-06:20:

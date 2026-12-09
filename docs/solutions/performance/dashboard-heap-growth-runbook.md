@@ -18,6 +18,8 @@ tags:
   - cache-ceiling
   - coverage-ratio
   - fnxc-retentioncensus
+  - crash-loop
+  - host-memory
 related:
   - docs/diagnostics.md
   - docs/dashboard-guide.md
@@ -33,6 +35,12 @@ related:
   - docs/solutions/performance/dashboard-process-attribution-runbook.md
   - packages/dashboard/src/lib/retention-census.ts
   - packages/dashboard/src/metrics/retention-sampler.ts
+  # RUFU-460: the crash-loop sibling surface - the durable death record, the host-pressure series,
+  # and the crash-budget mechanics live in the code below and are read from this runbook's
+  # RUFU-460 section without a parallel procedure.
+  - packages/core/src/process/host-memory-probe.ts
+  - packages/core/src/process/dashboard-child-exit-record.ts
+  - packages/dashboard/src/metrics/runtime-sampler.ts
   - scripts/check-retention-coverage.mjs
 ---
 
@@ -343,6 +351,54 @@ explains. The first row is the host this runbook was written for:
 
 Nothing in the product sets that value. If a declared ceiling stops appearing, the launch environment lost it —
 repair it there, per *Do not raise the heap ceiling* above.
+
+## The death record, host truth, and the two axes (RUFU-460)
+
+The 28-restart crash loop this section was written for died with **no record anywhere**: the supervisor log froze at `attempt 2/4`, the health probe kept answering `ok` between deaths, and the mailbox stayed silent. What shipped against that gap, and how to read it:
+
+### Every child death is now a durable record
+
+One `dashboard:child-exit` run-audit row per supervised child death — documented as prose in [`docs/run-audit.md`](../../run-audit.md) (deliberately outside the curated delivery-pipeline catalogue, like `runtime:heap-ceiling`). Each row carries: `recordedAt`, `pid`, `exitCode`, `signal`, `uptimeMs`, `restartCount`, `wasStopping`, `cause` (`crash` | `startup-error` | `crash-loop-give-up` | `recycle`), the host readings below, and `childSample`.
+
+**The observer/writer split is a contract, not a convention.** The child writes its own heap sample, and only under its own pid. The supervisor parent records only what it measured externally — pid, uptime, exit code, signal, stopping state, restart count, and the host readings — and is **forbidden** to populate a child heap field from its own `process.memoryUsage()`. Consequences every reader must respect:
+
+- `childSample` is populated **only** from a pid-matched, child-written record. A pid mismatch yields `childSample: null` **plus** a reported rejection reason (`sampleRejection`), never a partial trust.
+- An unknown is `null`, never `0` and never `-1`. A `0` from a failed read would be indistinguishable from a host that genuinely measured zero.
+- `heapLimitBytes` inside a sample comes from the child's own boot-ceiling resolution, never from the parent's V8.
+- **A death survives the death:** a child that dies while the parent is already shutting down is still recorded (`wasStopping: true`); only the intentional, clean outcome of an operator stop writes no record.
+- A planned recycle is `cause: "recycle"`, never a crash — see the standing attribution rule below.
+
+The supervisor's crash budget is **lifetime-based**: a crash counts when its child lived under the healthy-run bound, so the give-up (exit 1 after four consecutive crashes, with a terminal error and a mailbox escalation) is reachable even for children that live minutes. An operator restart (`FUSION_RESTART_EXIT_CODE`) and a planned recycle consume no budget; a clean SIGINT/SIGTERM/exit-0 never did.
+
+On the health surface, `/api/health` carries an additive `crashes` object (`count`, `lastExitCode`, `recent` — bounded, each entry with its `source`), and a 503 body served from an aged snapshot **names its own age and staleness** instead of reading as a fresh `ok`. `status` stays `ok | degraded` and is never derived from crash count.
+
+### Host truth: recorded, never acted on
+
+The runtime sampler reads the host-pressure probe on its ~5 s process tick and renders three families — each **only when its reading is measurable**:
+
+| Series | Read it as |
+| --- | --- |
+| `fusion_system_host_mem_available_bytes` | OS-available memory at the last tick (process.availableMemory with os.freemem fallback). |
+| `fusion_system_host_swap_free_bytes` | SwapFree from `/proc/meminfo`; Linux-only. |
+| `fusion_system_host_oom_kill_total` | The **cumulative** kernel `oom_kill` counter from `/proc/vmstat`; a delta between two samples is the per-episode signal, the raw count is only a baseline. |
+
+**Honest absence is the contract.** A series exists only when measured: off Linux the two `/proc`-derived series simply do not appear, and a missing series is "not measured" while a rendered `0` is always a real measurement (`SwapFree: 0` on an exhausted valve, `oom_kill 0` on a pristine host). **`oom_kill` is never an attribution**: it counts kernel OOM kills system-wide, and attributing a specific kill needs a privileged `dmesg` read this product does not automate. Nothing in Fusion kills or pauses a task on memory pressure, and no Fusion code sets, defaults, caches, or compares against a heap ceiling.
+
+**This host's measured environmental state** (facts of one host at one time, never code): `SwapFree` effectively exhausted, `oom_kill` elevated (22 at measurement time) with no swap valve, and the dashboard process itself at `VmSwap 0 MB`. The standing conclusion: **kernel OOM on this host is an environmental failure mode, not a Fusion bug** — read the host series first, and treat an elevated `oom_kill` with exhausted swap as the host's state, not as evidence about any one process.
+
+### The standing attribution rule, extended
+
+The rule above stands: *re-derive the death mechanism from the supervisor journal before opening any heap card*, because deploy-orchestrated recycles (`~/bin/fusion-prod-redeploy-on-landing.sh`) look like periodic kills. RUFU-460 adds a third look-alike: a **planned recycle** (`dashboardRecycle`, default off) also replaces the process on purpose — but it records its intent as `cause: "recycle"`, so a `dashboard:child-exit` query separates the three mechanisms before any heap conclusion is drawn. The method correction the runbook already carries stands unchanged: **the sampling profiler is the discovery tool and snapshots are verification only**, run below the RSS cap; never reach for `--heapsnapshot-near-heap-limit` as step 1 on an RSS-capped host, where it produces 0-byte files and a dead process.
+
+### The two axes of the motivating episode
+
+- **Axis 1 — the missing launch flag.** An operations defect, already remediated by the operator's relaunch with `NODE_OPTIONS=--max-old-space-size=16384` in the launch environment. This card makes its absence observable (the shipped `heapLimitSource` / `isV8Default` triple names a boot that lost the flag); it never owns the number.
+- **Axis 2 — retained growth. UNRESOLVED BY DESIGN, handed off, not closed.** With the correct 16 GB ceiling in force, the retained set still grew **3.0 GB → 13.0 GB over 9.3 h (~1.07 GB/h)** at 0–5 active sessions. `rss >> heapTotal` with `external` small places the growth outside V8's JS-heap accounting — but **which structure owns it is unproven**, and an earlier "16 GiB outside the heap" reading was withdrawn by measurement (RSS − heap_total measured 0.88 GiB, 99.5 % `RssAnon`, no mmap, no shmem, no swap in that window). Do not name an allocator this card has not proven. The next step is a **sampling-profiler + `--details` census + dominator-tree** analysis, per the method correction above.
+
+**The two named intake targets, each with the measurement that decides it:**
+
+1. **Executor-session transcript buffering.** The suspect: per-live-card transcript buffers retaining memory across a session's life. Deciding measurement: a sampling-profiler pass whose retained samples sit under executor-session transcript structures, with the growth rate tracking **concurrent live sessions** rather than calendar time — confirmed by comparing live-session counts across two soak windows against the slope.
+2. **Per-board working set × 26 boards.** The suspect: this process serves every board, so a per-board structure multiplied by board count is a candidate. Deciding measurement: a per-board breakdown in the profiler/census showing the retained set scales with **board count**, not with traffic on one board. Any fix must hold the 26-boards constraint: no board may lose throughput to another (the bounded audit-reader peaks and the bounded crash history already shipped under this card are the precedent for bounding without trading).
 
 ## Recurrence guard (what CI now refuses)
 

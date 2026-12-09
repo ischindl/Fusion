@@ -37,6 +37,8 @@ import {
   to be fired here. It never throws by core contract.
   */
   bulkDeleteStashChatSessions,
+  /* FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460): recycle re-attach skips the batch-1 sweep. */
+  isRecycleReattachEnv,
 } from "@fusion/core";
 /* FNXC:HumanMergeApproval 2026-09-17-22:32: FN-514 classifies the parked marker family it owns. */
 import { isHumanMergeAdmissionHold } from "../executor/workflow-admission-hold.js";
@@ -3768,6 +3770,19 @@ export class InProcessRuntime
     // Restart recovery decides when interrupted runs can safely resume versus
     // when they must be reset to todo for a clean retry.
     await this.restartRecoveryCoordinator!.recoverInterruptedRuns();
+
+    /*
+    FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+    A recycle re-attach (FUSION_RECYCLE_RESTART=1, set by the supervised parent that planned the swap)
+    skips the full batch-1 startup recovery sweep — replaying it on every recycle is the tradeoff the
+    opt-in `dashboardRecycle` setting documents. The restart recovery above is deliberately KEPT: a
+    recycled child owns interrupted runs that must resume, and periodic self-healing maintenance still
+    covers anything the skipped sweep would have repaired.
+    */
+    if (isRecycleReattachEnv()) {
+      runtimeLog.log("Batch-1 startup recovery skipped — recycle re-attach (periodic maintenance still covers the gap)");
+      return;
+    }
 
     // Some "stuck" tasks are already orphaned by the time the runtime boots:
     // they no longer have a tracked session/worktree, so the stuck detector

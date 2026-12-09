@@ -541,3 +541,110 @@ describe("event-loop delay histogram", () => {
     expect(max).toBeGreaterThanOrEqual(60);
   });
 });
+
+/*
+FNXC:HostMemoryGauges 2026-12-08-20:44 (RUFU-460):
+The honest-absence contract for the host-pressure series. The defect these tests exist for is a host
+field that renders 0 when it was never measured: on a host with no swap, or on a non-Linux target, a
+rendered 0 is indistinguishable from a genuine measurement, and an oom_kill series that carries no
+victim attribution is the only honest shape - attributing a specific kill needs a privileged dmesg
+read this product does not automate. A MISSING series is the only allowed "not measured".
+*/
+describe("host memory gauges (injected probe)", () => {
+  const baseProc = {
+    pid: 1234,
+    cpuUsage: () => ({ user: 0, system: 0 }),
+    memoryUsage: () => ({ rss: 1000, heapTotal: 500, heapUsed: 200 }),
+  };
+
+  function samplerWith(
+    readHostMemoryProbe?: () => { memAvailableBytes: number | null; swapFreeBytes: number | null; oomKills: number | null },
+  ) {
+    return createRuntimeSampler({
+      processRef: baseProc,
+      psProbe: async () => ({ ok: false, childCommands: [], reason: "non-posix" }),
+      ...(readHostMemoryProbe !== undefined ? { readHostMemoryProbe } : {}),
+    });
+  }
+
+  const HOST_FAMILIES = [
+    "fusion_system_host_mem_available_bytes",
+    "fusion_system_host_swap_free_bytes",
+    "fusion_system_host_oom_kill_total",
+  ] as const;
+
+  it("renders all three host families from the injected reading, oom_kill as a bare counter", async () => {
+    const sampler = samplerWith(() => ({ memAvailableBytes: 8_000_000, swapFreeBytes: 4096, oomKills: 22 }));
+    await sampler.sampleProcessAndGit();
+
+    const families = sampler.buildSnapshot(Date.now());
+    const mem = families.find((f) => f.name === "fusion_system_host_mem_available_bytes");
+    const swap = families.find((f) => f.name === "fusion_system_host_swap_free_bytes");
+    const oom = families.find((f) => f.name === "fusion_system_host_oom_kill_total");
+    expect(mem?.type).toBe("gauge");
+    expect(mem?.samples[0]?.value).toBe(8_000_000);
+    expect(swap?.type).toBe("gauge");
+    expect(swap?.samples[0]?.value).toBe(4096);
+    expect(oom?.type).toBe("counter");
+    expect(oom?.samples[0]?.value).toBe(22);
+    // The counter names its source and claims no causation: no label, no victim, no attribution.
+    expect(oom?.labels ?? []).toHaveLength(0);
+    expect(oom?.help).toContain("never an attribution");
+    // The host families ride the SAME tick as the process gauges - one scrape answers both.
+    expect(families.find((f) => f.name === "fusion_system_process_rss_bytes")?.samples[0]?.value).toBe(1000);
+  });
+
+  it("omits every host family when the probe measured nothing, never rendering a 0", async () => {
+    const sampler = samplerWith(() => ({ memAvailableBytes: null, swapFreeBytes: null, oomKills: null }));
+    await sampler.sampleProcessAndGit();
+
+    const families = sampler.buildSnapshot(Date.now());
+    for (const name of HOST_FAMILIES) {
+      expect(families.find((f) => f.name === name), `${name} must be ABSENT, not a rendered 0`).toBeUndefined();
+    }
+    // Process families are untouched by the host absence.
+    expect(families.find((f) => f.name === "fusion_system_process_rss_bytes")?.samples[0]?.value).toBe(1000);
+  });
+
+  it("renders only the measurable family of a partial reading", async () => {
+    const sampler = samplerWith(() => ({ memAvailableBytes: 1234, swapFreeBytes: null, oomKills: null }));
+    await sampler.sampleProcessAndGit();
+
+    const families = sampler.buildSnapshot(Date.now());
+    expect(families.find((f) => f.name === "fusion_system_host_mem_available_bytes")?.samples[0]?.value).toBe(1234);
+    expect(families.find((f) => f.name === "fusion_system_host_swap_free_bytes")).toBeUndefined();
+    expect(families.find((f) => f.name === "fusion_system_host_oom_kill_total")).toBeUndefined();
+  });
+
+  it("renders a genuine zero measurement as 0, distinct from an absent series", async () => {
+    // SwapFree 0 kB on an exhausted valve and oom_kill 0 on a pristine host are REAL measurements;
+    // they must render as 0 while an unmeasured field stays absent.
+    const sampler = samplerWith(() => ({ memAvailableBytes: null, swapFreeBytes: 0, oomKills: 0 }));
+    await sampler.sampleProcessAndGit();
+
+    const families = sampler.buildSnapshot(Date.now());
+    expect(families.find((f) => f.name === "fusion_system_host_swap_free_bytes")?.samples[0]?.value).toBe(0);
+    expect(families.find((f) => f.name === "fusion_system_host_oom_kill_total")?.samples[0]?.value).toBe(0);
+    expect(families.find((f) => f.name === "fusion_system_host_mem_available_bytes")).toBeUndefined();
+  });
+
+  it("a throwing probe clears the retained reading and cannot fail the tick", async () => {
+    const sampler = samplerWith(() => { throw new Error("host surface unavailable"); });
+    await expect(sampler.sampleProcessAndGit()).resolves.toBeUndefined();
+
+    const families = sampler.buildSnapshot(Date.now());
+    for (const name of HOST_FAMILIES) {
+      expect(families.find((f) => f.name === name)).toBeUndefined();
+    }
+    expect(families.find((f) => f.name === "fusion_system_process_rss_bytes")?.samples[0]?.value).toBe(1000);
+  });
+
+  it("omits every host family before the first tick", () => {
+    // No tick yet: lastHostMem is null, and an unmeasured host state must not render anything.
+    const sampler = samplerWith(() => ({ memAvailableBytes: 8_000_000, swapFreeBytes: 4096, oomKills: 22 }));
+    const families = sampler.buildSnapshot(Date.now());
+    for (const name of HOST_FAMILIES) {
+      expect(families.find((f) => f.name === name)).toBeUndefined();
+    }
+  });
+});

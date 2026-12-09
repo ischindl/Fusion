@@ -645,6 +645,9 @@ The dashboard HTTP server exposes **`GET /metrics`** — a plain-text Prometheus
 | `fusion_system_process_heap_used_bytes` / `…_heap_total_bytes` | gauge | ~5s tick | Heap usage of the serving process |
 | `fusion_system_process_external_bytes` | gauge | ~5s tick | Memory the serving process allocates outside the V8 heap, exactly what `process.memoryUsage()` reports as `external`; reads `0` before the first tick and on any process surface that does not report the figure |
 | `fusion_system_process_array_buffers_bytes` | gauge | ~5s tick | `Buffer` backing memory held by the serving process, exactly what `process.memoryUsage()` reports as `arrayBuffers`; reads `0` before the first tick and on any process surface that does not report the figure |
+| `fusion_system_host_mem_available_bytes` | gauge | ~5s tick | OS-available memory at the last host-memory probe tick (`process.availableMemory()` with `os.freemem()` fallback); the series is **absent** whenever the reading is not measurable — absence means "not measured", a rendered `0` is always a real measurement |
+| `fusion_system_host_swap_free_bytes` | gauge | ~5s tick | SwapFree from `/proc/meminfo` (Linux only; absent off Linux or when unreadable) |
+| `fusion_system_host_oom_kill_total` | counter | ~5s tick | Cumulative kernel `oom_kill` counter from `/proc/vmstat` (Linux only); a delta between samples is the per-episode signal, the raw count is a baseline only, and the series **never attributes** a specific kill — attribution needs a privileged `dmesg` read this product does not automate |
 | `fusion_system_cpu_user_seconds_total` / `…_system_seconds_total` | counter | ~5s tick | CPU time consumed by the serving process |
 | `fusion_system_child_process_spawn_total` | counter | spawn hook | Cumulative `child_process` spawn/fork/execFile/exec invocations |
 | `fusion_system_child_process_spawn_total_by_kind{kind="…"}` | counter | spawn hook | Per-kind cumulative spawn counts |

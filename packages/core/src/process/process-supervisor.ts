@@ -19,8 +19,46 @@ export const FUSION_RESTART_EXIT_CODE = 86;
 /* FNXC:ProjectPartitionMerge 2026-07-20-12:00: A classified unique-constraint startup failure is deterministic, so supervised dashboard boot must stop once rather than consume the crash-restart budget. */
 export const FUSION_NON_RETRYABLE_EXIT_CODE = 87;
 
+/*
+FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+The planned-recycle exit code and the re-attach env marker. A recycle is a SUPERVISED, intentional
+replacement: the parent signals the child (SIGUSR2), the child exits with this code through its normal
+guarded shutdown, and the supervisor loop records cause "recycle" WITHOUT consuming the crash budget
+(a planned swap is not a death) and respawns immediately with FUSION_RECYCLE_RESTART set. The child's
+embedded engine reads the marker to skip the full startup-recovery (batch-1) sweep on a re-attach —
+replaying that sweep on every recycle is the tradeoff the opt-in setting documents, and periodic
+self-healing maintenance still covers anything the skipped sweep would have repaired.
+The recycle path must never be confused with the external watchdog or deploy script that deliberately
+kills this process: those write no exit code at all and stay out of this contract entirely.
+*/
+export const FUSION_RECYCLE_EXIT_CODE = 88;
+export const FUSION_RECYCLE_RESTART_ENV = "FUSION_RECYCLE_RESTART";
+
+/** True when this process was respawned by the supervisor for a planned recycle re-attach. */
+export function isRecycleReattachEnv(env: Record<string, string | undefined> = process.env): boolean {
+  return env[FUSION_RECYCLE_RESTART_ENV] === "1";
+}
+
 const DEFAULT_KILL_GRACE_MS = 2_000;
 const DEFAULT_MAX_LIFETIME_MS = 600_000;
+
+/*
+FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+Spawn ceiling. The supervisor's registry is the set of live supervised children; an unbounded spawn
+loop (a crash-restart bug, a caller that never releases) would otherwise grow it without limit. The
+ceiling refuses a spawn BEFORE anything is created — the refusal is the existing error path (a
+synchronous throw from superviseSpawn), nothing spawns, and the refusal is counted so a caller can
+observe the bound actually firing instead of guessing. This bound is a COUNT; it is deliberately
+independent of the per-child maxLifetimeMs kill, which bounds one child's age, not the registry's size.
+*/
+const DEFAULT_SUPERVISED_SPAWN_CEILING = 64;
+let spawnCeiling = DEFAULT_SUPERVISED_SPAWN_CEILING;
+let spawnRefusalCount = 0;
+
+/** Test seam: set the spawn ceiling (0 refuses every spawn). Reset restores the default. */
+export function __setSupervisedSpawnCeilingForTests(ceiling: number): void {
+  spawnCeiling = ceiling;
+}
 const MAX_KILL_WAIT_MS = 1_000;
 
 type ShutdownReason =
@@ -270,6 +308,23 @@ export function superviseSpawn(
     ...spawnOptions
   } = options;
 
+  /*
+  FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+  Refuse at the ceiling BEFORE spawning anything, through the existing error path. The count is the
+  registry size at the moment of the request, so a caller that releases children can spawn again and
+  the bound never permanently locks a legitimate caller out.
+  */
+  if (registry.size >= spawnCeiling) {
+    spawnRefusalCount += 1;
+    log.warn(
+      `supervised spawn refused: registry at ceiling ${registry.size}/${spawnCeiling}; nothing spawned (refusal #${spawnRefusalCount})`,
+    );
+    throw new Error(
+      `Supervised spawn ceiling reached: ${registry.size}/${spawnCeiling} live supervised children. ` +
+        "Refusing to spawn another; release a supervised child or raise the ceiling.",
+    );
+  }
+
   const processGroup = usesProcessGroup();
   const child = spawnImpl(command, [...args], {
     ...spawnOptions,
@@ -368,10 +423,17 @@ export const ProcessSupervisor = {
   releaseSupervisedChild,
 } as const;
 
-export function __getProcessSupervisorStateForTests(): { registrySize: number; handlersInstalled: boolean } {
+export function __getProcessSupervisorStateForTests(): {
+  registrySize: number;
+  handlersInstalled: boolean;
+  spawnCeiling: number;
+  spawnRefusalCount: number;
+} {
   return {
     registrySize: registry.size,
     handlersInstalled,
+    spawnCeiling,
+    spawnRefusalCount,
   };
 }
 
@@ -391,4 +453,6 @@ export function __resetProcessSupervisorForTests(): void {
   }
   cleanupHandlers.clear();
   handlersInstalled = false;
+  spawnCeiling = DEFAULT_SUPERVISED_SPAWN_CEILING;
+  spawnRefusalCount = 0;
 }

@@ -155,6 +155,25 @@ export interface EvalProjectSettings {
   retentionDays?: number;
 }
 
+/*
+FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+Opt-in periodic recycling of the supervised dashboard child. Default OFF. The documented tradeoff:
+a recycle replays the child's startup — the re-attached child skips the full batch-1 startup
+recovery sweep via the FUSION_RECYCLE_RESTART marker, but a boot still happens, and periodic
+self-healing maintenance remains the coverage net. Bounds are deliberately conservative: they cap
+unbounded growth (heap creep, long-lived accumulations), they are not a schedule, and they must
+never be confused with the external watchdog or deploy script that deliberately kills the process
+(those paths write no exit code and are untouched by this contract).
+*/
+export interface DashboardRecycleSettings {
+  /** Master switch. Default false; while false no recycle ever runs. */
+  enabled?: boolean;
+  /** Recycle a child that has lived at least this long, in ms. Default 24 h. */
+  maxAgeMs?: number;
+  /** Recycle a child whose pid-matched self-sample RSS reaches this many bytes. Default 10 GiB. */
+  maxRssBytes?: number;
+}
+
 export interface ResolvedEvalSettings {
   enabled: boolean;
   intervalMs: number;
@@ -1596,6 +1615,8 @@ export interface ProjectSettings {
   sandbox?: SandboxProjectSettings;
   /** Project-level scheduled eval configuration overrides. */
   evalSettings?: EvalProjectSettings;
+  /** Opt-in age/heap-pressure recycling of the supervised dashboard child (RUFU-460). Default off. */
+  dashboardRecycle?: DashboardRecycleSettings;
   /** Enable scheduled evaluation batches for recently completed tasks. */
   taskEvaluationEnabled?: boolean;
   /** Cron expression for scheduled task-evaluation batches. */

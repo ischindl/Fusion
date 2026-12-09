@@ -82,6 +82,14 @@ without traffic.
 import { monitorEventLoopDelay } from "node:perf_hooks";
 
 import type { MetricFamily } from "./prometheus-text.js";
+/*
+FNXC:HostMemoryGauges 2026-12-08-20:44 (RUFU-460):
+The host-pressure readings come from core's ONE bounded probe seam (the same seam the durable
+child-exit record uses), so the /metrics gauges and the crash record can never disagree about what
+was measured. The sampler imports the reader; it never re-derives a heap figure and never renders an
+unmeasured host field as 0.
+*/
+import { readHostMemoryProbe, type HostMemoryProbeReading } from "@fusion/core";
 
 /**
  * The live CommonJS exports object of `node:child_process`. Monkey-patching
@@ -292,6 +300,13 @@ export interface RuntimeSamplerInit {
     setInterval: (fn: () => void, ms: number) => TimerLike;
     clearInterval: (t: TimerLike) => void;
   };
+  /**
+   * FNXC:HostMemoryGauges 2026-12-08-20:44 (RUFU-460):
+   * Injectable host-pressure probe (defaults to core's `readHostMemoryProbe()`). Tests drive the
+   * honest-absence contract - a null reading must remove the series, never render a 0 - by injecting
+   * a fake that answers whatever shape the host would.
+   */
+  readHostMemoryProbe?: () => HostMemoryProbeReading;
 }
 
 /**
@@ -478,6 +493,14 @@ export function createRuntimeSampler(init: RuntimeSamplerInit = {}): RuntimeSamp
   let lastCpu: { user: number; system: number } = { user: 0, system: 0 };
   let lastMem: MemorySample = zeroMemorySample();
   let lastGitCount = 0;
+  /*
+  FNXC:HostMemoryGauges 2026-12-08-20:44 (RUFU-460):
+  The last host-pressure reading, or null when none was ever taken. Null is the honest state before
+  the first tick AND after a throwing probe; the render below pushes a family ONLY for a finite
+  member, so an absent series is the only way "not measured" can appear.
+  */
+  const hostMemProbe = init.readHostMemoryProbe ?? readHostMemoryProbe;
+  let lastHostMem: HostMemoryProbeReading | null = null;
 
   // ── Interval timer slots ────────────────────────────────────────────────
   const timersMap = new Map<string, TimerLike>();
@@ -531,6 +554,17 @@ export function createRuntimeSampler(init: RuntimeSamplerInit = {}): RuntimeSamp
     } catch {
       // A throwing surface must not leave a stale or partial reading behind.
       lastMem = zeroMemorySample();
+    }
+    try {
+      /*
+      FNXC:HostMemoryGauges 2026-12-08-20:44 (RUFU-460):
+      The host probe is a bounded two-file /proc read (meminfo SwapFree + vmstat oom_kill) plus the
+      available-memory reading; it runs on the same 5 s process tick as memoryUsage() and a throwing
+      probe clears the retained reading instead of leaving a stale one behind.
+      */
+      lastHostMem = hostMemProbe();
+    } catch {
+      lastHostMem = null;
     }
     try {
       const result = await psProbe(proc.pid);
@@ -732,6 +766,41 @@ export function createRuntimeSampler(init: RuntimeSamplerInit = {}): RuntimeSamp
       type: "gauge",
       samples: [{ value: lastMem.arrayBuffers }],
     });
+
+    /*
+    FNXC:HostMemoryGauges 2026-12-08-20:44 (RUFU-460):
+    Host-pressure families, pushed ONLY when their reading is measurable. Honest absence is the whole
+    contract: off Linux the two /proc-derived readings answer null and their series simply do not
+    exist - a missing series is "not measured", while a rendered 0 would be indistinguishable from a
+    host that genuinely has 0 bytes available or has never been OOM-killed. oom_kill is a CUMULATIVE
+    kernel counter (type "counter"): it is never an attribution of any specific kill - attributing one
+    needs a privileged dmesg read this product does not automate - and no label, field, or help text
+    claims causation. The help text names the source and interprets nothing.
+    */
+    if (lastHostMem !== null && lastHostMem.memAvailableBytes !== null && Number.isFinite(lastHostMem.memAvailableBytes)) {
+      families.push({
+        name: "fusion_system_host_mem_available_bytes",
+        help: "OS-available memory in bytes at the last sampler tick (process.availableMemory with os.freemem fallback)",
+        type: "gauge",
+        samples: [{ value: lastHostMem.memAvailableBytes }],
+      });
+    }
+    if (lastHostMem !== null && lastHostMem.swapFreeBytes !== null && Number.isFinite(lastHostMem.swapFreeBytes)) {
+      families.push({
+        name: "fusion_system_host_swap_free_bytes",
+        help: "SwapFree in bytes at the last sampler tick, from /proc/meminfo; Linux-only, absent when not measured",
+        type: "gauge",
+        samples: [{ value: lastHostMem.swapFreeBytes }],
+      });
+    }
+    if (lastHostMem !== null && lastHostMem.oomKills !== null && Number.isFinite(lastHostMem.oomKills)) {
+      families.push({
+        name: "fusion_system_host_oom_kill_total",
+        help: "Cumulative kernel oom_kill counter from /proc/vmstat at the last sampler tick; a counter, never an attribution of a specific kill",
+        type: "counter",
+        samples: [{ value: lastHostMem.oomKills }],
+      });
+    }
 
     // ── Child-process spawn counters ───────────────────────────────────────
     families.push({

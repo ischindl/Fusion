@@ -396,6 +396,25 @@ export type RunAuditMutationType =
   */
   | "runtime:heap-ceiling"
   /*
+  FNXC:DashboardChildExitRecord 2026-12-08-18:13 (RUFU-460):
+  One row per supervised dashboard child death, drained from the parent's pending-record file handoff
+  by the next child boot (the supervisor parent holds no store and cannot write this row itself). On the
+  motivating host the board died 28 times at 3.90-4.03 GB and no surface recorded ANY death: this row is
+  the death record. Metadata is ids/counts/fixed enums/byte counts and exactly these keys: `pid`,
+  `exitCode`, `signal`, `uptimeMs`, `restartCount`, `wasStopping`, `cause` (fixed
+  `crash` | `startup-error` | `crash-loop-give-up` | `recycle`), `episodeId`, `childSample` (the
+  pid-matched child self-report or null), `sampleRejection` (the fixed rejection vocabulary or null),
+  and the three host-pressure byte counts/counters taken by the parent at record time. Unmeasured
+  quantities are null, never 0. `agentId` is the synthetic `dashboard-supervisor` and `runId` is
+  `dashboard:child-exit:<pid>:<recordedAt>`, which names the dead process without putting a path in the
+  row. Emitted through the FN-9177 bounded core seam, so an absent or hostile sink cannot alter the
+  drain or the boot. Deliberately OUTSIDE the curated delivery-pipeline catalogue, the same exclusion
+  `runtime:heap-ceiling` carries: a child process death is not a delivery-pipeline step, so
+  `docs/run-audit.md` documents it in prose and keeps it out of the category tables the catalogue's
+  table-for-table lock-step guard compares.
+  */
+  | "dashboard:child-exit"
+  /*
   FNXC:ProjectRuntimeOff 2026-11-07-15:56:
   One row per OPERATOR switch of a project's runtime unload switch (`settings.runtimeEnabled`), in
   both directions. The row exists because the switch has no live effect the operator can see: a
@@ -714,5 +733,38 @@ export interface RunAuditEventFilter {
   endTime?: string;
   /** Maximum number of events to return. */
   limit?: number;
+  /*
+  FNXC:AuditRowCap 2026-12-08-19:26 (RUFU-460):
+  Optional partial-result marker channel. The three bounded audit readers (queryRunAuditEvents,
+  getActivityLog, getInReviewDurationEvents) apply AUDIT_READER_ROW_CAP in SQL whenever the caller
+  asks for nothing or more than the cap; a caller that passes this listener receives the marker
+  describing what was capped. The array return shape is unchanged - the marker is a side channel so
+  shipped consumers (metrics routes, Command Center) keep answering byte-identically.
+  */
+  partialResultListener?: AuditReadPartialResultListener;
 }
+
+/*
+FNXC:AuditRowCap 2026-12-08-19:26 (RUFU-460):
+The partial-result marker a bounded audit reader reports to a caller that asked for more than the cap.
+
+`capped` says the applied SQL limit was the cap (the caller requested unbounded or over-cap rows); it does
+NOT claim the result is partial. `truncated` is the proof: the reader fetched cap+1 rows in the SAME
+projected SELECT (never a second one - the read-surface ratchet forbids it) and more matching rows existed
+beyond the cap. A caller that needs to know whether a number is complete reads `truncated`, never
+`rowCount === cap`, which cannot tell a full page from a capped one.
+*/
+export interface AuditReadPartialMarker {
+  /** The applied SQL limit was AUDIT_READER_ROW_CAP because the caller requested unbounded or over-cap rows. */
+  capped: boolean;
+  /** More matching rows existed beyond the cap (proven by the cap+1 fetch); false when the caller's own limit was below the cap. */
+  truncated: boolean;
+  /** The row cap that was applied. */
+  cap: number;
+  /** Rows actually returned (never exceeds the cap). */
+  rowCount: number;
+}
+
+/** Listener shape for the partial-result marker; invoked at most once per bounded read. */
+export type AuditReadPartialResultListener = (marker: AuditReadPartialMarker) => void;
 

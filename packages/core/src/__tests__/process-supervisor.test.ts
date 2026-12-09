@@ -56,7 +56,18 @@ describe("process-supervisor", () => {
       maxLifetimeMs: 1_000,
     });
 
-    expect(__getProcessSupervisorStateForTests()).toEqual({ registrySize: 1, handlersInstalled: true });
+    /*
+    FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+    The test state getter grew the spawn-ceiling facts (Step 4): the ceiling bound and its cumulative
+    refusal count are observable through the same surface, so this exact-shape assertion states the
+    full current shape rather than the pre-ceiling subset.
+    */
+    expect(__getProcessSupervisorStateForTests()).toEqual({
+      registrySize: 1,
+      handlersInstalled: true,
+      spawnCeiling: 64,
+      spawnRefusalCount: 0,
+    });
     await expect(child.waitExit()).resolves.toEqual({ code: 0, signal: null });
     await waitFor(() => __getProcessSupervisorStateForTests().registrySize === 0);
   });

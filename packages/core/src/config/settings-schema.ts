@@ -1310,6 +1310,19 @@ export const DEFAULT_PROJECT_SETTINGS = {
     followUpPolicy: "suggest-only",
     retentionDays: 30,
   },
+  /*
+  FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+  Opt-in supervised dashboard child recycling, default OFF. The bounds are conservative ceilings
+  (a 24 h age cap, a 10 GiB RSS cap measured on the pid-matched child self-sample), not a schedule;
+  the documented tradeoff is that a recycle replays the child's startup — the batch-1 recovery sweep
+  is skipped via the recycle re-attach marker, and periodic self-healing maintenance still covers
+  anything it would have repaired.
+  */
+  dashboardRecycle: {
+    enabled: false,
+    maxAgeMs: 86_400_000,
+    maxRssBytes: 10_737_418_240,
+  },
   researchEnabled: true,
   researchMaxConcurrentRuns: 3,
   researchDefaultTimeout: 300000,

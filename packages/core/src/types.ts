@@ -1242,6 +1242,7 @@ import type {
   SandboxPolicy,
   SandboxProjectSettings,
   EvalProjectSettings,
+  DashboardRecycleSettings,
   ResolvedEvalSettings,
   OpenRouterModelFilters,
   OpenRouterProviderPreferences,
@@ -1294,6 +1295,7 @@ export type {
   SandboxPolicy,
   SandboxProjectSettings,
   EvalProjectSettings,
+  DashboardRecycleSettings,
   ResolvedEvalSettings,
   OpenRouterModelFilters,
   OpenRouterProviderPreferences,
@@ -1647,6 +1649,8 @@ export type {
 // FNXC:CodeOrganization 2026-07-20-10:00: Peels live in types/run-audit.ts
 
 import type {
+  AuditReadPartialMarker,
+  AuditReadPartialResultListener,
   RunAuditDomain,
   RunAuditEvent,
   RunAuditEventFilter,
@@ -1654,6 +1658,8 @@ import type {
   RunAuditMutationType,
 } from "./types/audit/run-audit.js";
 export type {
+  AuditReadPartialMarker,
+  AuditReadPartialResultListener,
   RunAuditDomain,
   RunAuditEvent,
   RunAuditEventFilter,

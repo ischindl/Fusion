@@ -31,11 +31,73 @@ import {
   recordRunAuditEvent,
   type RunAuditEvent,
 } from "../../postgres/data-layer.js";
-import type { ActivityLogEntry, ActivityEventType, RunAuditEventFilter } from "../../types.js";
+import type { ActivityLogEntry, ActivityEventType, AuditReadPartialResultListener, RunAuditEventFilter } from "../../types.js";
 import type { ActivityLogRow, RunAuditEventRow } from "../row-types.js";
 import { RUN_AUDIT_RUN_ID_MAX_CHARS } from "../../run-audit/run-id-cap.js";
 
 // ── Run-audit events ─────────────────────────────────────────────────
+
+/*
+FNXC:AuditRowCap 2026-12-08-19:26 (RUFU-460):
+The default row-count cap for the three audit readers (queryRunAuditEvents, getActivityLog,
+getInReviewDurationEvents). The projection already bounds row WIDTH; this bounds row COUNT, because a
+200,000-row getInReviewDurationEvents read materialised every row as a JS object in the dashboard
+process - one of the working sets this card exists to bound. 50,000 rows of move/audit records is
+multiple years of this board's event rate; a window that crosses it is pathological and the partial-result
+marker says so.
+
+The cap is applied IN SQL on the existing projected SELECT (the read-surface ratchet forbids a second
+SELECT), and a capped read fetches cap+1 rows in that same SELECT so `truncated` is a proof, not an
+inference from rowCount === cap.
+*/
+export const AUDIT_READER_ROW_CAP = 50_000;
+
+/**
+ * FNXC:AuditRowCap 2026-12-08-19:26 (RUFU-460):
+ * Pure cap resolution shared by the three readers: an absent/invalid/over-cap request becomes the cap
+ * (with a +1 probe row so truncation is provable); a request below the cap is honoured exactly.
+ */
+export function resolveAuditRowCap(requested: number | undefined): { sqlLimit: number; capped: boolean } {
+  const valid =
+    typeof requested === "number" && Number.isFinite(requested) && requested > 0
+      ? Math.floor(requested)
+      : undefined;
+  if (valid === undefined || valid > AUDIT_READER_ROW_CAP) {
+    return { sqlLimit: AUDIT_READER_ROW_CAP + 1, capped: true };
+  }
+  return { sqlLimit: valid, capped: false };
+}
+
+/**
+ * FNXC:AuditRowCap 2026-12-08-19:26 (RUFU-460):
+ * Slice a capped read to the cap and report the marker to a listener that asked for more than the cap.
+ * Returns the (possibly sliced) rows. Never throws: a listener that throws must not lose the result -
+ * the marker is a side channel, not part of the read contract.
+ */
+function applyAuditRowCap<T>(
+  rows: T[],
+  resolution: { sqlLimit: number; capped: boolean },
+  listener: AuditReadPartialResultListener | undefined,
+): T[] {
+  if (!resolution.capped) return rows;
+  let sliced = rows;
+  let truncated = false;
+  if (rows.length > AUDIT_READER_ROW_CAP) {
+    truncated = true;
+    sliced = rows.slice(0, AUDIT_READER_ROW_CAP);
+  }
+  try {
+    listener?.({
+      capped: true,
+      truncated,
+      cap: AUDIT_READER_ROW_CAP,
+      rowCount: sliced.length,
+    });
+  } catch {
+    // A listener failure is the caller's own; the read result stands.
+  }
+  return sliced;
+}
 
 /**
  * Re-export the data-layer run-audit helpers so the migrating store can import
@@ -201,10 +263,17 @@ export async function queryRunAuditEvents(
     .orderBy(desc(schema.project.runAuditEvents.timestamp));
   const filtered =
     conditions.length > 0 ? baseQuery.where(and(...conditions)) : baseQuery;
-  const limited =
-    filter.limit && filter.limit > 0 ? filtered.limit(filter.limit) : filtered;
+  /*
+  FNXC:AuditRowCap 2026-12-08-19:26 (RUFU-460):
+  The limit is no longer optional: an absent or over-cap request becomes the cap (+1 probe row), so an
+  unbounded caller can never materialise the whole match. A caller whose own limit is below the cap is
+  honoured exactly, as shipped.
+  */
+  const capResolution = resolveAuditRowCap(filter.limit);
+  const limited = filtered.limit(capResolution.sqlLimit);
   const rows = (await limited) as RunAuditEventProjectedRow[];
-  return rows.map((row) => rowToRunAuditEvent(row));
+  return applyAuditRowCap(rows, capResolution, filter.partialResultListener)
+    .map((row) => rowToRunAuditEvent(row));
 }
 
 /**
@@ -389,7 +458,7 @@ export async function recordActivityLogEntry(
 export async function getActivityLog(
   db: AsyncDataLayer["db"] | DbTransaction,
   projectId: string,
-  options?: { limit?: number; since?: string; type?: ActivityEventType; taskId?: string },
+  options?: { limit?: number; since?: string; type?: ActivityEventType; taskId?: string; partialResultListener?: AuditReadPartialResultListener },
 ): Promise<ActivityLogEntry[]> {
   /*
   FNXC:ActivityLogTaskSearch 2026-08-20-04:38:
@@ -412,16 +481,21 @@ export async function getActivityLog(
   // Apply LIMIT in SQL, not JS (same fix as getRunAuditEvents). `activity_log`
   // has no rotation, so the previous in-memory `.slice()` pulled the entire
   // matching set over the wire on every call.
+  /*
+  FNXC:AuditRowCap 2026-12-08-19:26 (RUFU-460):
+  Same bounding as queryRunAuditEvents: an absent or over-cap request becomes the cap (+1 probe row).
+  */
   const baseQuery = db
     .select()
     .from(schema.project.activityLog)
     .orderBy(desc(schema.project.activityLog.timestamp));
   const filtered =
     conditions.length > 0 ? baseQuery.where(and(...conditions)) : baseQuery;
-  const limited =
-    options?.limit && options.limit > 0 ? filtered.limit(options.limit) : filtered;
+  const capResolution = resolveAuditRowCap(options?.limit);
+  const limited = filtered.limit(capResolution.sqlLimit);
   const rows = (await limited) as ActivityLogRow[];
-  return rows.map((row) => rowToActivityLogEntry(row));
+  return applyAuditRowCap(rows, capResolution, options?.partialResultListener)
+    .map((row) => rowToActivityLogEntry(row));
 }
 
 /**
@@ -522,11 +596,18 @@ function metadataColumnIn(field: "from" | "to", values: ReadonlyArray<string>) {
 export async function getInReviewDurationEvents(
   db: AsyncDataLayer["db"] | DbTransaction,
   projectId: string,
-  options: { since: string; until: string },
+  options: { since: string; until: string; partialResultListener?: AuditReadPartialResultListener },
   lanes?: InReviewDurationLanes,
 ): Promise<ActivityLogEntry[]> {
   const reviewColumns = lanes?.reviewColumns?.length ? lanes.reviewColumns : LEGACY_REVIEW_LANES;
   const completeColumns = lanes?.completeColumns?.length ? lanes.completeColumns : LEGACY_COMPLETE_LANES;
+  /*
+  FNXC:AuditRowCap 2026-12-08-19:26 (RUFU-460):
+  The hard-coded 200,000-row fetch is replaced by the shared cap: this read materialised every matching
+  move record as a JS object in the dashboard process, which is the working-set shape this card bounds.
+  Rows are ordered ASC, so a truncated window keeps its OLDEST cap rows and the marker says so.
+  */
+  const capResolution = resolveAuditRowCap(undefined);
   const rows = await db
     .select()
     .from(schema.project.activityLog)
@@ -544,8 +625,9 @@ export async function getInReviewDurationEvents(
       ),
     ))
     .orderBy(asc(schema.project.activityLog.timestamp))
-    .limit(200_000);
-  return (rows as ActivityLogRow[]).map((row) => rowToActivityLogEntry(row));
+    .limit(capResolution.sqlLimit);
+  return applyAuditRowCap((rows as ActivityLogRow[]), capResolution, options.partialResultListener)
+    .map((row) => rowToActivityLogEntry(row));
 }
 
 export async function getTaskMergedTaskIds(

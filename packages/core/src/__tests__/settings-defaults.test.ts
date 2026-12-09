@@ -27,6 +27,18 @@ describe("settings defaults invariants", () => {
     expect(DEFAULT_PROJECT_SETTINGS.worktreesDir).toBeUndefined();
   });
 
+  /*
+  FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
+  The supervised-dashboard recycle is opt-in and default OFF: a recycle replays the child's startup,
+  so inheriting it by accident is not an acceptable default. The bounds are conservative ceilings
+  (24 h age, 10 GiB pid-matched child RSS), not a schedule.
+  */
+  it("defaults dashboardRecycle off with conservative bounds", () => {
+    expect(DEFAULT_PROJECT_SETTINGS.dashboardRecycle?.enabled).toBe(false);
+    expect(DEFAULT_PROJECT_SETTINGS.dashboardRecycle?.maxAgeMs).toBe(86_400_000);
+    expect(DEFAULT_PROJECT_SETTINGS.dashboardRecycle?.maxRssBytes).toBe(10_737_418_240);
+  });
+
   it("defaults unchanged in-review stall disposal to ten observations", () => {
     expect(DEFAULT_IN_REVIEW_STALL_DEADLOCK_THRESHOLD).toBe(10);
     expect(DEFAULT_PROJECT_SETTINGS.inReviewStallDeadlockThreshold).toBe(DEFAULT_IN_REVIEW_STALL_DEADLOCK_THRESHOLD);
