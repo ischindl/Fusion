@@ -1931,8 +1931,12 @@ function InnerEditor({
    * The post-merge inspector's status line reads the board's evidence contract ONCE per editor session
    * (one GET for the whole session, not per node-selection). A missing observation hides the line; the
    * editor never writes the fetched contract into a node.
+   *
+   * FNXC:PostMergeEvidenceContract 2026-12-09-03:25 (RUFU-888):
+   * The read carries this editor's projectId so the sentence describes the edited board, not the
+   * daemon's launch project; the route resolves its store per request.
    */
-  const postMergeEvidenceContract = usePostMergeEvidenceContract();
+  const postMergeEvidenceContract = usePostMergeEvidenceContract(projectId);
 
   const updateSelectedData = useCallback(
     (

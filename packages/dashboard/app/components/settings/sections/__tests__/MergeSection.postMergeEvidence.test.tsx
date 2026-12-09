@@ -36,10 +36,33 @@ function ReporterHarness({ initial }: { initial?: unknown }): JSX.Element {
   </>;
 }
 
+/*
+FNXC:PostMergeEvidenceContract 2026-12-09-03:30 (RUFU-888):
+Scoped host harness — passes a projectId into MergeSection so the test can assert the read carries the
+edited board's identity (the route resolves its store per request). Module scope: never a component
+declared inside another component (the repo's no-nested-component rule).
+*/
+function ScopedReporterHarness({ projectId }: { projectId?: string }): JSX.Element {
+  const [form, setForm] = useState(makeProps().form);
+  return <MergeSection {...makeProps()} form={form} setForm={setForm} projectId={projectId} />;
+}
+
 function stubFetch(contract: unknown): void {
   vi.stubGlobal("fetch", vi.fn(async () => ({
     ok: true,
     json: async () => ({ contract }),
+  })));
+}
+
+/*
+FNXC:PostMergeEvidenceContract 2026-12-09-03:30 (RUFU-888):
+URL-routing stub: answers a DIFFERENT contract per request URL. Selecting the body by URL is what makes
+a stale render observable — a single-body stub cannot tell board A's contract from board B's.
+*/
+function stubFetchByUrl(contractByUrl: Record<string, unknown>): void {
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => ({
+    ok: true,
+    json: async () => ({ contract: contractByUrl[url] ?? null }),
   })));
 }
 
@@ -135,7 +158,40 @@ describe("MergeSection post-merge evidence reporter", () => {
   it("waits for the contract fetch without crashing when the endpoint fails", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("offline"); }));
     render(<ReporterHarness />);
+    // This harness passes NO projectId, so the bare URL is this suite's single-project fallback proof:
+    // an absent projectId keeps today's launch-project behaviour and must NOT be "tidied" into a scoped expectation.
     await waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/post-merge-evidence"));
     expect(screen.queryByTestId("post-merge-evidence-status")).not.toBeInTheDocument();
+  });
+
+  /*
+  FNXC:PostMergeEvidenceContract 2026-12-09-03:30 (RUFU-888):
+  The scoped-host invariant. A host that knows its projectId must send the encoded id (the route would
+  otherwise answer with the daemon's launch project), and a project switch must refetch and never paint
+  the previous board's contract while the new read is in flight.
+  */
+  it("sends the edited board's encoded projectId when the host is scoped", async () => {
+    stubFetch(null);
+    render(<ScopedReporterHarness projectId="board two" />);
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/post-merge-evidence?projectId=board%20two"));
+  });
+
+  it("refetches with the new projectId on a project switch and never renders the previous board's contract", async () => {
+    stubFetchByUrl({
+      "/api/post-merge-evidence?projectId=board%20one": { provider: "onedev", reason: "onedev-endpoint" },
+      "/api/post-merge-evidence?projectId=board%20two": { provider: "gitlab", reason: "gitlab-endpoint" },
+    });
+    const { rerender } = render(<ScopedReporterHarness projectId="board one" />);
+    const statusA = await screen.findByTestId("post-merge-evidence-status");
+    expect(statusA).toHaveTextContent("OneDev");
+
+    rerender(<ScopedReporterHarness projectId="board two" />);
+
+    // The switch issues a second request carrying the new encoded id...
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/post-merge-evidence?projectId=board%20two"));
+    // ...and the rendered sentence becomes board B's contract, no longer naming board A's provider.
+    const statusB = await screen.findByTestId("post-merge-evidence-status");
+    expect(statusB).toHaveTextContent("GitLab");
+    expect(statusB).not.toHaveTextContent("OneDev");
   });
 });

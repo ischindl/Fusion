@@ -170,8 +170,13 @@ export function MergeSection({ form, setForm, integrationBranchOptions, integrat
     The reporter row shows the SAME server-computed contract row the workflow editor's post-merge
     inspector reads (one GET per Settings open). It is display-only — saving never writes it into any
     node — and hides itself when the board cannot be observed, rather than fabricating a status.
+
+    FNXC:PostMergeEvidenceContract 2026-12-09-03:25 (RUFU-888):
+    The read carries this section's projectId, the same identity the sibling fetchGitRemoteBranches call
+    below already uses, so the status sentence describes the edited board rather than the daemon's launch
+    project; the route resolves its store per request and an absent projectId is the single-project fallback.
     */
-    const postMergeEvidenceContract = usePostMergeEvidenceContract();
+    const postMergeEvidenceContract = usePostMergeEvidenceContract(projectId);
     const postMergeEvidenceProvider = postMergeEvidenceProviderOf(form.postMergeEvidence);
     const [requiredChecksInput, setRequiredChecksInput] = useState(() => (form.requiredChecks ?? []).join(", "));
     const emittedRequiredCheckNames = useRef(resolveRequiredCheckNames(form));

@@ -15,8 +15,20 @@ Rules encoded here:
   no-nested-component-definition rule, and it keeps focus state stable across parent re-renders.
 - The contract carries only ids/enums plus the presence-only `endpointHost`/`credentialConfigured` pair, so
   displaying it verbatim can never leak a URL, path, or credential.
+
+FNXC:PostMergeEvidenceContract 2026-12-09-03:20 (RUFU-888):
+The route `GET /api/post-merge-evidence` resolves its store PER REQUEST (request projectId -> daemon
+launch projectId -> raw launch-dir store), so an unscoped read on any board that is not the launch
+project answers with the wrong board's contract — the wrong provider, derivation reason, and inherit
+reading, which can push an operator into relaxing a required post-merge evidence gate. The read therefore
+carries the edited board's identity: the hook takes an optional `projectId`, appends it through the repo's
+canonical `withProjectId` encoder, and keys the effect on it so a project switch refetches. The
+observation is paired with the id it was read for and hidden while the ids disagree (the SecretsView
+project-switch shape) so a contract from a previous board can never paint. An absent `projectId` keeps
+the bare path — the documented single-project/launch-dir fallback, not a bug.
 */
 import { useEffect, useState } from "react";
+import { withProjectId } from "../api/client/health";
 import type { ReactNode } from "react";
 import type { TFunction } from "i18next";
 import {
@@ -74,17 +86,27 @@ export function postMergeEvidenceKindOptions(t: AppT): Array<{ value: PostMergeE
 }
 
 /**
- * One-time read of the board's contract for a mounted surface (the editor session, the Settings section).
+ * Read of the EDITED board's contract for a mounted surface (the editor session, the Settings section).
  * Fetch failure and `contract: null` both settle to `null` — the status line then hides itself.
+ *
+ * `projectId` scopes the read: the route resolves its store per request, and without an identity it
+ * falls back to the daemon's launch project, which is a different board on any multi-project dashboard.
+ * An absent `projectId` is the single-project fallback and keeps today's bare-path behaviour.
  */
-export function usePostMergeEvidenceContract(): PostMergeEvidenceContract | null {
+export function usePostMergeEvidenceContract(projectId?: string): PostMergeEvidenceContract | null {
   const [contract, setContract] = useState<PostMergeEvidenceContract | null>(null);
+  // The id this observation was read FOR, so a project switch hides the line instead of briefly
+  // painting the previous board's contract (the SecretsView project-switch pairing shape).
+  const [contractProjectId, setContractProjectId] = useState<string | undefined>();
   useEffect(() => {
     let cancelled = false;
-    fetch("/api/post-merge-evidence")
+    fetch(withProjectId("/api/post-merge-evidence", projectId))
       .then((response) => (response.ok ? response.json() : null))
       .then((data: { contract?: PostMergeEvidenceContract | null } | null) => {
-        if (!cancelled) setContract(data?.contract ?? null);
+        if (!cancelled) {
+          setContract(data?.contract ?? null);
+          setContractProjectId(projectId);
+        }
       })
       .catch(() => {
         // No observation is a legitimate state; the status line hides rather than fabricates.
@@ -92,8 +114,11 @@ export function usePostMergeEvidenceContract(): PostMergeEvidenceContract | null
     return () => {
       cancelled = true;
     };
-  }, []);
-  return contract;
+  }, [projectId]);
+  // Project switches render before effects can clear state, so the observation is only returned while
+  // the id it was read for still matches the selected board.
+  const contractIsCurrent = contractProjectId === projectId;
+  return contractIsCurrent ? contract : null;
 }
 
 /**

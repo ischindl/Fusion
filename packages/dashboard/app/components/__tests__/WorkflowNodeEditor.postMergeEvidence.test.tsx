@@ -132,9 +132,9 @@ function stubFetch(contract: unknown): void {
   }));
 }
 
-async function openAndSelectNode(def: WorkflowDefinition) {
+async function openAndSelectNode(def: WorkflowDefinition, projectId?: string) {
   vi.mocked(fetchWorkflows).mockResolvedValue([def]);
-  render(<WorkflowNodeEditor isOpen onClose={() => {}} addToast={() => {}} />);
+  render(<WorkflowNodeEditor isOpen onClose={() => {}} addToast={() => {}} projectId={projectId} />);
   await screen.findByText("Save");
   // The default desktop canvas is Simple view, where the optional-group card renders as
   // wf-simple-node-optional-group; the ReactFlow wrapper carries .react-flow__node-optional-group
@@ -290,5 +290,24 @@ describe("WorkflowNodeEditor post-merge evidence contract inspector", () => {
     for (const kind of POST_MERGE_EVIDENCE_KINDS) {
       expect(alert).toHaveTextContent(kind);
     }
+  });
+
+  /*
+  FNXC:PostMergeEvidenceContract 2026-12-09-03:40 (RUFU-888):
+  The editor host is scoped: when InnerEditor knows its projectId the evidence-contract read carries it,
+  so the inspector's sentence describes the edited board, not the daemon's launch project. Every other
+  case above renders WITHOUT a projectId and is this surface's single-project fallback proof.
+  */
+  it("scopes the evidence-contract read to the edited board's projectId when the host knows one", async () => {
+    stubFetch(ONDEV_CONTRACT);
+    await openAndSelectNode(definition(), "board two");
+    // The outgoing request URL carries the encoded id...
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/post-merge-evidence?projectId=board%20two"));
+    // ...and the inspector still renders the sentence, exactly once (no breakpoint duplication).
+    const status = await screen.findByTestId("wf-optional-group-evidence-status");
+    expect(status).toHaveTextContent("OneDev");
+    expect(screen.queryAllByTestId("wf-optional-group-evidence-status")).toHaveLength(1);
+    // The catalog fetch scoping is unchanged by the evidence-read scoping.
+    expect(fetchTraits).toHaveBeenCalled();
   });
 });
