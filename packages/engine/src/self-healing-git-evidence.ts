@@ -118,6 +118,19 @@ function isPathLikeScope(entry: string): boolean {
   return /[/.*?]/.test(entry) && /[A-Za-z0-9_.*?]/.test(entry);
 }
 
+/*
+FNXC:FileScopeOperatorQuote 2026-12-09-19:25 (RUFU-846):
+Examined for the operator-quote invariant and deliberately KEPT as the raw union: a `## File
+Scope` heading the operator quoted inside the Original Description region CAN inject prose-shaped
+entries here, and that widening is the module's own documented bias ("every ambiguity … resolved
+toward wider scope"). The effect of including an operator-quoted path is only to make the
+never-delivered discrimination more likely to answer `delivered`, and a false `delivered`
+verdict merely preserves today's behavior — the direction this proof exists to avoid is the other
+one (a false `never-delivered` clearing a card's cached metadata). The union also deliberately
+reads post-hygiene raw bytes, so narrowing it (even to the provably verbatim region) would
+re-open RUFU-391's bare-bullet gap this read was built to cover. Decision: keep, do not narrow;
+the File Scope locator and the one-generation gate remain the region-aware consumers.
+*/
 /** Every list entry under each `## File Scope…` heading of a prompt (first heading AND later ones). */
 function extractFileScopeListEntries(promptContent: string): string[] {
   const entries: string[] = [];

@@ -487,6 +487,58 @@ function findOriginalDescriptionRange(
   return { sectionStart, sectionEnd, body };
 }
 
+/*
+FNXC:FileScopeOperatorQuote 2026-12-09-19:20 (RUFU-846):
+The ONE proven-region primitive. Consumers that must ignore the operator's verbatim request (the
+File Scope locator, the duplicate-section detector, the task tools' scope extender) need a region
+answer they can TRUST, and trust has exactly two sources here:
+  1. the region is marker-bounded, so its bytes are operator text by construction; or
+  2. the region is unmarked, but its body provably decodes to the known operator body under the
+     same trimEnd() comparison this module's readers already use.
+Anything else answers null and adds NO skip: an unprovable region is never guessed, so a wrong
+region can never shrink a real File Scope or legalize an RUFU-519-style splice. The marker branch
+reuses `resolveOriginalDescriptionEnd`, the sanctioned resolver, and the unmarked branch reuses
+`findOriginalDescriptionRange` plus `decodeDeclaredOriginalDescriptionBody`, so no consumer can
+derive a third opinion about where the region ends. `findGeneratedOriginalDescriptionRange`
+(markers only, loud on ambiguity) stays the read-path geometry answer; this primitive is the
+proof-gated projection consumers mask through, and the parity test pins their agreement on
+marked documents.
+*/
+export function findProvablyVerbatimOperatorRange(
+  content: string,
+  originalDescription?: string,
+): { start: number; end: number } | null {
+  const heading = content.match(/^##\s+Original Description\s*$/m);
+  if (!heading || heading.index === undefined) return null;
+
+  const headerEnd = heading.index + heading[0].length;
+  const startMarkerIdx = content.slice(headerEnd).indexOf(ORIGINAL_DESCRIPTION_START_MARKER);
+
+  if (startMarkerIdx !== -1) {
+    // Marker-bounded: provable from its own bytes, no body alignment needed. Prefer the known
+    // body for ambiguity, then fall back to the boundary-only resolution, exactly like
+    // `findOriginalDescriptionRange`'s marker branch (FN-9272 repair-then-bound order).
+    const bodyStart = headerEnd + startMarkerIdx + ORIGINAL_DESCRIPTION_START_MARKER.length;
+    const expectedResolution = resolveOriginalDescriptionEnd(content, bodyStart, originalDescription);
+    const resolution = expectedResolution.resolved
+      ? expectedResolution
+      : resolveOriginalDescriptionEnd(content, bodyStart);
+    if (!resolution.resolved) return null;
+    // End exactly where the loud read-path resolver ends (marker length, no trailing-newline
+    // consumption), so the parity test can prove the two agree byte-for-byte on marked documents.
+    return { start: heading.index, end: resolution.end + ORIGINAL_DESCRIPTION_END_MARKER.length };
+  }
+
+  // Unmarked: provable ONLY against the known operator body. Without it there is nothing to
+  // prove the body against, so the answer is null (no-guess rule).
+  if (originalDescription === undefined) return null;
+  const range = findOriginalDescriptionRange(content, originalDescription);
+  if (!range) return null;
+  const decoded = decodeDeclaredOriginalDescriptionBody(range.body).trimEnd();
+  if (decoded !== normalizeOriginalDescriptionBody(originalDescription)) return null;
+  return { start: range.sectionStart, end: range.sectionEnd };
+}
+
 /**
  * Offset of the preferred section terminator within `text`, or -1.
  * Walks the role B (unmarked-terminator) view in template order and returns the first that

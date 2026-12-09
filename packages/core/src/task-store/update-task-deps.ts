@@ -178,7 +178,8 @@ export async function refineTaskImpl(store: TaskStore, id: string, feedback: str
         // Shared builder: isUnplannedSeedPrompt detects this exact shape so promoted
         // refinements are planned instead of executing the feedback text as a spec.
         const prompt = buildRefinementSeedPrompt(newTask.title ?? newId, newTask.description);
-        const sanitizedPrompt = sanitizeFileScopeInPromptContent(prompt);
+        // FNXC:FileScopeOperatorQuote 2026-12-09-19:45 (RUFU-846): sanitize against the new card's own operator body so a quoted `## File Scope` in the description is not treated as declared scope.
+        const sanitizedPrompt = sanitizeFileScopeInPromptContent(prompt, newTask.description);
         await mkdir(newDir, { recursive: true });
         await writePromptFileAtomic(join(newDir, "PROMPT.md"), sanitizedPrompt.sanitized);
 

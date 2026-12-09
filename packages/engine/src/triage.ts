@@ -6827,6 +6827,29 @@ export class TriageProcessor {
     return true;
   }
 
+  /*
+  FNXC:FileScopeOperatorQuote 2026-12-09-20:00 (RUFU-846):
+  The ONE resolution of "the operator's verbatim body for this card": the stored
+  `original-description` task document when present, else a plan-shaped description's body, else the
+  raw description. Finalization's hygiene splice and the deterministic validator's proof input read
+  the SAME chain, so the bytes `applyOriginalDescription` marks are the bytes the duplicate detector
+  proves an unmarked region against. An empty result is returned as "" (hygiene still emits the empty
+  section by contract); proof consumers treat "" as no proof, because an empty body cannot prove a
+  non-empty region and guessing would widen the mask (no-guess rule).
+  */
+  private async resolveOriginalDescriptionBody(task: Task): Promise<string> {
+    const getTaskDocument = (this.store as unknown as { getTaskDocument?: (taskId: string, key: string) => Promise<{ content?: unknown } | null> }).getTaskDocument;
+    const originalDescriptionDocument = typeof getTaskDocument === "function"
+      ? await getTaskDocument.call(this.store, task.id, "original-description").catch(() => null)
+      : null;
+    const storedOriginalDescription = typeof originalDescriptionDocument?.content === "string"
+      ? originalDescriptionDocument.content.trim()
+      : "";
+    if (storedOriginalDescription) return storedOriginalDescription;
+    const parsedDescriptionPlan = parsePlanningPlanMd(task.description ?? "");
+    return parsedDescriptionPlan?.description || task.description || "";
+  }
+
   private async validateGeneratedPrompt(taskId: string, promptContent: string): Promise<string | null> {
     /*
     FNXC:PlanReview 2026-06-29-01:52:
@@ -6893,7 +6916,26 @@ export class TriageProcessor {
     spec charges the Plan Review replan budget and parks at the cap, exactly like a dangling-reference
     finding. Do not add a second recovery owner here.
     */
-    const integrity = inspectPromptDocument(promptContent);
+    /*
+    FNXC:FileScopeOperatorQuote 2026-12-09-20:00 (RUFU-846):
+    The validator is given the card's own operator body as proof input, so a planner artifact whose
+    `## Original Description` verbatim region quotes a `## File Scope` heading (the RUFU-342 shape)
+    publishes instead of dying on "PROMPT.md cannot be published as generated (section-duplicate
+    "file-scope")". The body resolves through the same chain hygiene uses; an unresolvable or empty
+    body passes no proof and the report degrades to the pre-RUFU-846 verdict (no-guess rule). The
+    task read is best-effort: a card row that cannot be read simply proves nothing.
+    */
+    let operatorBody: string | undefined;
+    try {
+      const task = await this.store.getTask(taskId);
+      if (task) {
+        const body = await this.resolveOriginalDescriptionBody(task);
+        if (body) operatorBody = body;
+      }
+    } catch {
+      operatorBody = undefined;
+    }
+    const integrity = inspectPromptDocument(promptContent, operatorBody === undefined ? undefined : { originalDescription: operatorBody });
     if (!integrity.ok) {
       /*
       FNXC:TaskAdmission 2026-11-25-15:20 (RUFU-894):
@@ -7504,15 +7546,10 @@ export class TriageProcessor {
       FN-8441 keeps the operator request separate from plan.md. Finalization must inject
       original-description when present; a plan-shaped description falls back to its body.
       */
-      const getTaskDocument = (this.store as unknown as { getTaskDocument?: (taskId: string, key: string) => Promise<{ content?: unknown } | null> }).getTaskDocument;
-      const originalDescriptionDocument = typeof getTaskDocument === "function"
-        ? await getTaskDocument.call(this.store, task.id, "original-description").catch(() => null)
-        : null;
-      const storedOriginalDescription = typeof originalDescriptionDocument?.content === "string"
-        ? originalDescriptionDocument.content.trim()
-        : "";
-      const parsedDescriptionPlan = parsePlanningPlanMd(task.description ?? "");
-      const originalDescription = storedOriginalDescription || parsedDescriptionPlan?.description || task.description || "";
+      // FNXC:FileScopeOperatorQuote 2026-12-09-20:00 (RUFU-846): the hygiene splice and the validator's
+      // proof input resolve the body through ONE helper, so they can never disagree about what the
+      // operator's verbatim text is.
+      const originalDescription = await this.resolveOriginalDescriptionBody(task);
       let nextPrompt = applyOriginalDescription(written, originalDescription);
       nextPrompt = applyFrontendUxCriteria(nextPrompt, parsedFileScope);
       if (nextPrompt !== written) {

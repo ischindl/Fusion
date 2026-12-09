@@ -40,7 +40,7 @@ import {
   isKnownPromptSectionHeading,
   resolveOriginalDescriptionEnd,
 } from "./original-description-policy.js";
-import { findGeneratedOriginalDescriptionRange } from "./original-description-region.js";
+import { findGeneratedOriginalDescriptionRange, maskProvableOriginalDescriptionRegion } from "./original-description-region.js";
 
 export type PromptIntegrityIssueKind =
   /** The same H2 (or one of its declared aliases) appears more than once outside the region. */
@@ -77,6 +77,22 @@ export interface PromptIntegrityIssue {
   blocking: boolean;
   /** Short actionable sentence naming the heading and the fix. Never quotes operator prose. */
   detail: string;
+}
+
+/**
+ * FNXC:FileScopeOperatorQuote 2026-12-09-19:50 (RUFU-846):
+ * The gate takes the card's own operator body so the duplicate detector reads the SAME masked
+ * projection the File Scope locator reads: a `## File Scope` heading (or any lockable heading) the
+ * operator quoted inside their verbatim Original Description is neither structure nor a duplicate.
+ * Marked documents already had this protection through the generated region; the option extends it
+ * to the unmarked bytes a planner actually submits, which is what makes the raw and marked verdicts
+ * equal (the hygiene-parity invariant this card locks). Omitting the option keeps the marker-only
+ * projection, and an unprovable unmarked region masks nothing: the detector then reports exactly
+ * what it reported before, and a wrong region can never legalize an RUFU-519-style splice.
+ */
+export interface InspectPromptDocumentOptions {
+  /** The card's stored operator body, used to PROVE an unmarked region before masking it. */
+  originalDescription?: string;
 }
 
 export interface PromptDocumentIntegrityReport {
@@ -152,11 +168,23 @@ const DUPLICATE_REASONS: readonly SpecParseReason[] = ["mission-duplicate", "sec
  * The blocking verdict equals `canonicalizePlan`'s own for the duplication classes because it IS
  * that verdict, read from the sections table it returns.
  */
-export function inspectPromptDocument(candidate: string): PromptDocumentIntegrityReport {
+export function inspectPromptDocument(candidate: string, options?: InspectPromptDocumentOptions): PromptDocumentIntegrityReport {
   const issues: PromptIntegrityIssue[] = [];
 
-  // 1) The lock's own verdict, alias rules included, on the candidate exactly as submitted.
-  const plan = canonicalizePlan(candidate);
+  /*
+  FNXC:FileScopeOperatorQuote 2026-12-09-19:50 (RUFU-846):
+  Step 1 reads the lock's verdict through the ONE byte-length-preserving masked projection shared
+  with the File Scope locator, so the two detectors can never disagree about which bytes are the
+  operator's verbatim request. Steps 2-4 keep reading the ORIGINAL bytes: region geometry, the
+  authored-heading census, and the premise contract are questions about the durable document, and
+  masking must not quietly redefine them (the marked region's own bytes stay visible to them, as
+  they always were).
+  */
+  const normalizedForScan = candidate.replace(/\r\n?/g, "\n");
+  const scanText = maskProvableOriginalDescriptionRegion(normalizedForScan, options?.originalDescription);
+
+  // 1) The lock's own verdict, alias rules included, on the region-masked projection.
+  const plan = canonicalizePlan(scanText);
   const duplicatedSections: SpecLockSection[] = [];
   if (plan.status === "unavailable") {
     for (const [key, section] of Object.entries(plan.sections) as [SpecLockSection, (typeof plan.sections)[SpecLockSection]][]) {
@@ -237,8 +265,12 @@ export function inspectPromptDocument(candidate: string): PromptDocumentIntegrit
  * cause. Call it BEFORE the row commits so a refusal is a total no-op — nothing is written, and the caller
  * keeps the previous durable document, its approval fingerprint, and its evidence untouched.
  */
-export function assertPromptDocumentPublishable(taskId: string, candidate: string): void {
-  const report = inspectPromptDocument(candidate);
+export function assertPromptDocumentPublishable(
+  taskId: string,
+  candidate: string,
+  options?: InspectPromptDocumentOptions,
+): void {
+  const report = inspectPromptDocument(candidate, options);
   const first = report.blockingIssues[0];
   if (!first) return;
   if (first.kind === "section-duplicate" || first.kind === "original-description-heading-duplicated") {

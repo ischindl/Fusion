@@ -1,3 +1,16 @@
+/*
+FNXC:FileScopeOperatorQuote 2026-12-09-19:30 (RUFU-846):
+The File Scope locator and every harvest built on it now project the document through the ONE
+shared masked region (`maskProvableOriginalDescriptionRegion`) before scanning, so a `## File Scope`
+heading the operator QUOTED inside their own Original Description (the RUFU-342 shape: bullets
+quoting `origin/main`, `main`, `resolveContaminationBaseRef`) is no longer harvested as declared
+scope, and the section the locator returns is the real one. Masking is byte-length-preserving, so
+the offsets returned here still address the original bytes and sanitize keeps slicing the real
+section. An unprovable region masks nothing: the scan then sees the raw document, which is the
+pre-RUFU-846 behavior (fence skipping included), so a wrong region can never shrink a real scope.
+*/
+import { maskProvableOriginalDescriptionRegion } from "./original-description-region.js";
+
 export type FileScopeClassificationReason =
   | "included-write-scope"
   | "invalid-entry"
@@ -143,8 +156,8 @@ export function* iterateFileScopeSectionLines(section: string): Generator<{ line
   }
 }
 
-export function extractFileScopeTokens(content: string): string[] {
-  const section = extractFileScopeSection(content);
+export function extractFileScopeTokens(content: string, originalDescription?: string): string[] {
+  const section = extractFileScopeSection(content, originalDescription);
   if (!section) return [];
   const tokens: string[] = [];
   for (const { candidate } of iterateFileScopeSectionLines(section)) {
@@ -153,16 +166,16 @@ export function extractFileScopeTokens(content: string): string[] {
   return tokens;
 }
 
-export function extractEffectiveWriteScopeFromPrompt(content: string): string[] {
-  return classifyFileScopeFromPrompt(content).effectiveWriteScope;
+export function extractEffectiveWriteScopeFromPrompt(content: string, originalDescription?: string): string[] {
+  return classifyFileScopeFromPrompt(content, originalDescription).effectiveWriteScope;
 }
 
-export function classifyFileScopeFromPrompt(content: string): FileScopeClassificationResult {
+export function classifyFileScopeFromPrompt(content: string, originalDescription?: string): FileScopeClassificationResult {
   /*
   FNXC:FileScopeClassification 2026-06-25-04:34:
   Context headings inside `## File Scope` change the meaning of backticked tokens. The state machine is line-oriented on purpose: execution specs often mix write targets with forbidden paths and evidence-only metadata in the same section.
   */
-  const section = extractFileScopeSection(content);
+  const section = extractFileScopeSection(content, originalDescription);
   if (!section) return { entries: [], effectiveWriteScope: [] };
 
   const entries: FileScopeClassificationEntry[] = [];
@@ -248,16 +261,22 @@ function classifyToken(
 
 /**
  * Locate the operator-declared `## File Scope` section, skipping fenced code blocks
- * so documentation/repro samples (GitHub issues, unit-test snippets) are not treated as scope.
+ * so documentation/repro samples (GitHub issues, unit-test snippets) are not treated as scope,
+ * and skipping the provably verbatim Original Description region so a heading the operator
+ * QUOTED there is not treated as scope either (RUFU-846). When `originalDescription` is
+ * supplied, an unmarked region is provable by body equality; without it only marker-bounded
+ * regions are skipped and unmarked documents keep their pre-RUFU-846 scan.
  */
-export function locateFileScopeSection(content: string): {
+export function locateFileScopeSection(content: string, originalDescription?: string): {
   headingStart: number;
   sectionStart: number;
   sectionEnd: number;
 } | null {
+  // Byte-length-preserving projection: every offset below stays valid against `content`.
+  const scanText = maskProvableOriginalDescriptionRegion(content, originalDescription);
   let inFence = false;
   let offset = 0;
-  const lines = content.split("\n");
+  const lines = scanText.split("\n");
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? "";
@@ -300,8 +319,8 @@ export function locateFileScopeSection(content: string): {
   return null;
 }
 
-function extractFileScopeSection(content: string): string | null {
-  const located = locateFileScopeSection(content);
+function extractFileScopeSection(content: string, originalDescription?: string): string | null {
+  const located = locateFileScopeSection(content, originalDescription);
   if (!located) return null;
   return content.slice(located.sectionStart, located.sectionEnd);
 }

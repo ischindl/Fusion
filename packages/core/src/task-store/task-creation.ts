@@ -1221,7 +1221,13 @@ export async function _createTaskInternalBackendImpl(store: TaskStore, input: Ta
       promptOverride and generateSpecifiedPrompt paths.
       */
       if (!usedBootstrapPrompt) {
-        const validation = validateFileScopeInPromptContent(prompt);
+        /*
+        FNXC:FileScopeOperatorQuote 2026-12-09-19:45 (RUFU-846):
+        The create-time prompt is validated against the card's own operator body, so a `## File
+        Scope` heading quoted inside the Original Description (promptOverride carrying the operator
+        text) is not harvested as declared scope. The bootstrap exemption above is untouched.
+        */
+        const validation = validateFileScopeInPromptContent(prompt, task.description);
         if (validation.invalid.length > 0) {
           throw new InvalidFileScopeError(id, validation.invalid);
         }
@@ -1801,7 +1807,8 @@ export async function _createTaskInternalImpl(store: TaskStore, input: TaskCreat
     promptOverride and generateSpecifiedPrompt paths.
     */
     if (!usedBootstrapPrompt) {
-      const validation = validateFileScopeInPromptContent(prompt);
+      // FNXC:FileScopeOperatorQuote 2026-12-09-19:45 (RUFU-846): validated against the card's own operator body; the bootstrap exemption is untouched.
+      const validation = validateFileScopeInPromptContent(prompt, task.description);
       if (validation.invalid.length > 0) {
         if (store.isWatching) store.taskCache.delete(id);
         store.deleteTaskById(id);

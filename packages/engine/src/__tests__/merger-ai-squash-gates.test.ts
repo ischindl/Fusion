@@ -3,7 +3,8 @@ import { execSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FileScopeViolationError } from "../merge/merger-file-scope.js";
+import { FileScopeViolationError, extractFileScope } from "../merge/merger-file-scope.js";
+import { applyOriginalDescription } from "@fusion/core";
 import { resolveRepoDeclaredScopeTransform } from "../merge/merger-ai-squash-gates.js";
 
 const policy = vi.hoisted(() => vi.fn());
@@ -92,6 +93,65 @@ const approve = async () => "REVIEW_VERDICT: approve";
 function setPolicy(mode: "strict" | "warn" | "off" = "strict"): void {
   policy.mockResolvedValue({ fileScope: mode, fileScopeRules: [] });
 }
+
+/*
+FNXC:FileScopeOperatorQuote 2026-12-09-19:35 (RUFU-846):
+The merge file-scope gate reads its declared scope through the shared locator (extractFileScope
+ delegating to extractEffectiveWriteScopeFromPrompt), so a `## File Scope` heading the operator
+ QUOTED inside the marked Original Description region must never widen the squash scope: the
+ gate keeps honoring exactly the plan's canonical section.
+*/
+describe("extractFileScope ignores an operator-quoted File Scope heading (RUFU-846)", () => {
+  const OPERATOR_BODY = [
+    "Fix the contamination base ref resolution.",
+    "",
+    "## File Scope",
+    "",
+    "- `origin/main`",
+    "- `main`",
+    "- `resolveContaminationBaseRef`",
+  ].join("\n");
+
+  const RAW_SPEC = [
+    "# Task: RUFU-846 fixture",
+    "",
+    "## Original Description",
+    "",
+    OPERATOR_BODY,
+    "",
+    "## What This Delivers",
+    "",
+    "Plans publish normally.",
+    "",
+    "## File Scope",
+    "",
+    "- `packages/core/src/tasks/file-scope-classification.ts`",
+    "",
+    "## Steps",
+    "",
+    "### Step 0: Preflight",
+    "",
+    "- [ ] Read this file",
+    "",
+  ].join("\n");
+
+  it("harvests only the canonical section from a published (marked) spec", () => {
+    const marked = applyOriginalDescription(RAW_SPEC, OPERATOR_BODY);
+    expect(extractFileScope(marked)).toEqual(["packages/core/src/tasks/file-scope-classification.ts"]);
+  });
+
+  it("still refuses a genuinely invalid token in the canonical section", () => {
+    const marked = applyOriginalDescription(
+      RAW_SPEC.replace(
+        "- `packages/core/src/tasks/file-scope-classification.ts`",
+        "- `packages/core/src/tasks/file-scope-classification.ts`\n- `origin/main`",
+      ),
+      OPERATOR_BODY,
+    );
+    // The shared classifier keeps invalid prose tokens out of the effective scope.
+    expect(extractFileScope(marked)).toEqual(["packages/core/src/tasks/file-scope-classification.ts"]);
+  });
+});
 
 describe("resolveRepoDeclaredScopeTransform", () => {
   it("derives repo-local paths and keeps unprefixed scopes as a fallback", () => {

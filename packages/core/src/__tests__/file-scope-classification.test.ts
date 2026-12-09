@@ -21,7 +21,13 @@ import {
   extractEffectiveWriteScopeFromPrompt,
   extractFileScopeTokens,
   isValidFileScopeEntry,
+  locateFileScopeSection,
 } from "../tasks/file-scope-classification.js";
+import {
+  findProvablyVerbatimOperatorRange,
+  applyOriginalDescription,
+} from "../tasks/original-description-policy.js";
+import { findGeneratedOriginalDescriptionRange } from "../tasks/original-description-region.js";
 import {
   isValidFileScopeEntry as storeFileScopeIsValidFileScopeEntry,
   sanitizeFileScopeInPromptContent,
@@ -378,5 +384,112 @@ describe("leading-candidate harvest: inline annotations are commentary (RUFU-494
     expect(kept).toEqual(["packages/core/src/a.ts"]);
     expect(sanitized).toContain("- `packages/core/src/a.ts` (carries a `rerouted` annotation)");
     expect(sanitized).not.toContain("origin/main");
+  });
+});
+
+/*
+FNXC:FileScopeOperatorQuote 2026-12-09-20:10 (RUFU-846):
+The operator's Original Description may quote a `## File Scope` heading with non-path tokens
+(measured on RUFU-342: `origin/main`, `main`, `resolveContaminationBaseRef`). The locator must
+skip that provably verbatim region so the REAL section is the one harvested, and an unprovable
+region must add no skip at all (no-guess rule): a wrong region may never shrink a real File Scope.
+*/
+const QUOTE_OPERATOR_BODY = [
+  "Fix the contamination base ref resolution.",
+  "The earlier plan mirrored below declared these entries and the write was refused:",
+  "",
+  "## File Scope",
+  "",
+  "- `origin/main`",
+  "- `main`",
+  "- `resolveContaminationBaseRef`",
+].join("\n");
+
+const QUOTE_RAW_SPEC = [
+  "# Task: RUFU-846 fixture",
+  "",
+  "## Original Description",
+  "",
+  QUOTE_OPERATOR_BODY,
+  "",
+  "## What This Delivers",
+  "",
+  "Plans publish normally.",
+  "",
+  "## File Scope",
+  "",
+  "- `packages/core/src/tasks/file-scope-classification.ts`",
+  "",
+  "## Steps",
+  "",
+  "### Step 0: Preflight",
+  "",
+  "- [ ] Read this file",
+  "",
+].join("\n");
+
+describe("RUFU-846 — the locator skips a provably verbatim operator region", () => {
+  it("harvests only the real section when the operator body proves the quoted region", () => {
+    const validation = validateFileScopeInPromptContent(QUOTE_RAW_SPEC, QUOTE_OPERATOR_BODY);
+    expect(validation.invalid).toEqual([]);
+    expect(validation.valid).toEqual(["packages/core/src/tasks/file-scope-classification.ts"]);
+    expect(extractEffectiveWriteScopeFromPrompt(QUOTE_RAW_SPEC, QUOTE_OPERATOR_BODY))
+      .toEqual(["packages/core/src/tasks/file-scope-classification.ts"]);
+  });
+
+  it("locates the real heading, not the quoted one, and the offsets address the original bytes", () => {
+    const located = locateFileScopeSection(QUOTE_RAW_SPEC, QUOTE_OPERATOR_BODY);
+    expect(located).not.toBeNull();
+    const headingLine = QUOTE_RAW_SPEC.slice(located!.headingStart, QUOTE_RAW_SPEC.indexOf("\n", located!.headingStart));
+    expect(headingLine).toBe("## File Scope");
+    expect(QUOTE_RAW_SPEC.slice(located!.sectionStart, located!.sectionEnd))
+      .toContain("packages/core/src/tasks/file-scope-classification.ts");
+    expect(QUOTE_RAW_SPEC.slice(located!.sectionStart, located!.sectionEnd))
+      .not.toContain("origin/main");
+  });
+
+  it("keeps hygiene parity: the raw bytes with proof and the marked bytes get the same verdict", () => {
+    const marked = applyOriginalDescription(QUOTE_RAW_SPEC, QUOTE_OPERATOR_BODY);
+    const withProof = validateFileScopeInPromptContent(QUOTE_RAW_SPEC, QUOTE_OPERATOR_BODY);
+    const markedVerdict = validateFileScopeInPromptContent(marked);
+    expect(markedVerdict).toEqual(withProof);
+    expect(markedVerdict.invalid).toEqual([]);
+  });
+
+  it("never guesses an unprovable region: no body, or a mismatching body, adds no skip", () => {
+    // Pre-RUFU-846 behavior is exactly preserved when the region cannot be proven: the quoted
+    // heading is still the first match and its tokens are still harvested (and refused).
+    const withoutBody = validateFileScopeInPromptContent(QUOTE_RAW_SPEC);
+    expect(withoutBody.invalid).toEqual(["origin/main", "main", "resolveContaminationBaseRef"]);
+    const wrongBody = validateFileScopeInPromptContent(QUOTE_RAW_SPEC, "a completely different request");
+    expect(wrongBody.invalid).toEqual(["origin/main", "main", "resolveContaminationBaseRef"]);
+  });
+
+  it("keeps a genuinely invalid entry inside the real section refused even with proof", () => {
+    // Proof protects the operator's verbatim region; it never widens acceptance of the real
+    // section's own bullets. The invalid token sits in the REAL File Scope, outside any region.
+    const spliced = QUOTE_RAW_SPEC.replace(
+      "- `packages/core/src/tasks/file-scope-classification.ts`",
+      "- `packages/core/src/tasks/file-scope-classification.ts`\n- `origin/main`",
+    );
+    const validation = validateFileScopeInPromptContent(spliced, QUOTE_OPERATOR_BODY);
+    expect(validation.invalid).toContain("origin/main");
+    expect(validation.valid).toEqual(["packages/core/src/tasks/file-scope-classification.ts"]);
+  });
+
+  it("agrees with the loud read-path resolver on marked documents (primitive parity)", () => {
+    const marked = applyOriginalDescription(QUOTE_RAW_SPEC, QUOTE_OPERATOR_BODY);
+    const proof = findProvablyVerbatimOperatorRange(marked);
+    const loud = findGeneratedOriginalDescriptionRange(marked);
+    expect(proof).not.toBeNull();
+    expect(loud).not.toBeNull();
+    expect(proof!.start).toBe(loud!.start);
+    expect(proof!.end).toBe(loud!.end);
+  });
+
+  it("sanitize drops only real invalid entries and keeps the operator's quoted text byte-for-byte", () => {
+    const { sanitized, dropped } = sanitizeFileScopeInPromptContent(QUOTE_RAW_SPEC, QUOTE_OPERATOR_BODY);
+    expect(dropped).toEqual([]);
+    expect(sanitized).toBe(QUOTE_RAW_SPEC);
   });
 });

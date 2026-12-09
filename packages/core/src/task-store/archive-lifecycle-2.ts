@@ -500,7 +500,8 @@ export async function restoreFromArchiveImpl(
     cannot be read back.
     */
     const prompt = entry.prompt ?? store.generatePromptFromArchiveEntry(entry);
-    const sanitizedPrompt = sanitizeFileScopeInPromptContent(prompt);
+    // FNXC:FileScopeOperatorQuote 2026-12-09-19:45 (RUFU-846): sanitize against the archived entry's operator body so a quoted `## File Scope` is not treated as declared scope on restore.
+    const sanitizedPrompt = sanitizeFileScopeInPromptContent(prompt, entry.description);
     if (sanitizedPrompt.dropped.length > 0) {
       storeLog.log(`[file-scope-sanitize] restore ${entry.id}: dropped=[${sanitizedPrompt.dropped.join(",")}]`);
     }

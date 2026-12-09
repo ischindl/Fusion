@@ -4285,20 +4285,26 @@ export function createTaskFileScopeAddTool(store: TaskStore, taskId: string, run
 
         const task = await store.getTask(taskId);
         const prompt = task.prompt ?? "";
-        const headingMatch = prompt.match(/^##\s+File Scope\s*$/m);
-        if (!headingMatch) {
+        /*
+        FNXC:FileScopeOperatorQuote 2026-12-09-19:55 (RUFU-846):
+        This tool used to hand-roll `prompt.match(/^##\s+File Scope\s*$/m)`, so on a spec whose
+        operator body quotes a `## File Scope` heading it would append the new entries into the
+        QUOTED copy (the operator's verbatim request), silently corrupting the operator's text and
+        leaving the real section untouched. It now goes through the shared region-aware locator with
+        the card's own operator body as proof input, and the de-dup harvest reads the same locator.
+        */
+        const located = fusionCore.locateFileScopeSection(prompt, task.description);
+        if (!located) {
           return errorContent(
             `ERROR: ${taskId}'s PROMPT.md has no "## File Scope" section to extend. Use fn_task_prompt_write if the spec needs a scope section.`,
           );
         }
 
-        const sectionStart = headingMatch.index! + headingMatch[0].length;
-        const rest = prompt.slice(sectionStart);
-        const nextHeadingIdx = rest.search(/^##\s/m);
-        const sectionEnd = nextHeadingIdx === -1 ? prompt.length : sectionStart + nextHeadingIdx;
+        const sectionStart = located.sectionStart;
+        const sectionEnd = located.sectionEnd;
         const section = prompt.slice(sectionStart, sectionEnd);
 
-        const existing = new Set(fusionCore.extractFileScopeTokens(prompt));
+        const existing = new Set(fusionCore.extractFileScopeTokens(prompt, task.description));
         const alreadyPresent = valid.filter((f) => existing.has(f));
         const toAdd = valid.filter((f) => !existing.has(f));
 

@@ -449,7 +449,8 @@ export async function duplicateTaskImpl(
 
         const newDir = store.taskDir(newId);
         await store.atomicCreateTaskJson(newDir, newTask, "duplicateTask");
-        const sanitizedPrompt = sanitizeFileScopeInPromptContent(sourceTask.prompt);
+        // FNXC:FileScopeOperatorQuote 2026-12-09-19:45 (RUFU-846): sanitize against the source card's operator body so a quoted `## File Scope` is not treated as declared scope in the duplicate.
+        const sanitizedPrompt = sanitizeFileScopeInPromptContent(sourceTask.prompt, sourceTask.description);
         if (sanitizedPrompt.dropped.length > 0) {
           storeLog.log(`[file-scope-sanitize] duplicate ${newId} from ${id}: dropped=[${sanitizedPrompt.dropped.join(",")}]`);
         }

@@ -5,7 +5,10 @@
  * packages/core/src/types.ts. Keep this policy byte-equivalent with the legacy
  * triage prompt checklist and idempotent when applied to generated PROMPT.md
  * content.
- *
+ */
+import { locateFileScopeSection } from "./file-scope-classification.js";
+
+/*
  * Rule 4 deterministically expands the legacy "Any CSS or TSX file inside a
  * dashboard-like package" rule: match files under a package `app/` directory
  * ending in `.css` or `.tsx`, excluding the `components/` and `hooks/` subtrees
@@ -71,12 +74,19 @@ export function matchesFrontendUxPath(path: string): boolean {
     && !matchGlob(normalized, FRONTEND_UX_PATH_GLOBS[2]);
 }
 
+/*
+FNXC:FileScopeOperatorQuote 2026-12-09-20:05 (RUFU-846):
+This hand-rolled `## File Scope` scan now reads through the shared region-aware locator, so a
+heading the operator quoted inside a MARKED Original Description region no longer decides whether
+the Frontend UX criteria section is injected. No operator body is available in this pure function,
+so an unmarked quoted heading is not skipped (no-guess rule, locator default).
+*/
 function parseFileScopeFromPromptMarkdown(text: string): string[] {
-  const match = text.match(/^##\s+File Scope\s*\n([\s\S]*?)(?=^##\s+|$)/m);
-  if (!match) return [];
+  const located = locateFileScopeSection(text);
+  if (!located) return [];
 
   const entries: string[] = [];
-  for (const line of match[1].split("\n")) {
+  for (const line of text.slice(located.sectionStart, located.sectionEnd).split("\n")) {
     const cleaned = normalizeFileScopeLine(line);
     if (cleaned) entries.push(cleaned);
   }

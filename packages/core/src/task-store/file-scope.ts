@@ -41,8 +41,16 @@ import {
  * `InvalidFileScopeError` throw sites report, so a spec written in the repo's encouraged annotated
  * style reaches PROMPT.md instead of burning a planning pass.
  */
-export function validateFileScopeInPromptContent(prompt: string): { valid: string[]; invalid: string[] } {
-  const tokens = extractFileScopeTokens(prompt);
+/*
+FNXC:FileScopeOperatorQuote 2026-12-09-19:35 (RUFU-846):
+Both store seams take the task's own operator body and hand it to the shared locator, so a
+`## File Scope` heading (and its backticked tokens) the operator QUOTED inside their Original
+Description is neither harvested as a scope entry nor refused as an invalid one. Omitting the
+body keeps the marker-bounded protection only; an unmarked region is then unprovable and the
+scan sees the raw document (no-guess rule, owned by `findProvablyVerbatimOperatorRange`).
+*/
+export function validateFileScopeInPromptContent(prompt: string, originalDescription?: string): { valid: string[]; invalid: string[] } {
+  const tokens = extractFileScopeTokens(prompt, originalDescription);
   const valid: string[] = [];
   const invalid: string[] = [];
   for (const token of tokens) {
@@ -66,15 +74,15 @@ export function validateFileScopeInPromptContent(prompt: string): { valid: strin
  * asked whether EVERY backtick span on the line was a valid path, so an annotated but perfectly
  * valid bullet was deleted outright from every refine/duplicate/archive-restore copy.
  */
-export function sanitizeFileScopeInPromptContent(prompt: string): { sanitized: string; dropped: string[]; kept: string[] } {
-  const located = locateFileScopeSection(prompt);
+export function sanitizeFileScopeInPromptContent(prompt: string, originalDescription?: string): { sanitized: string; dropped: string[]; kept: string[] } {
+  const located = locateFileScopeSection(prompt, originalDescription);
   if (!located) {
     return { sanitized: prompt, dropped: [], kept: [] };
   }
 
   const { sectionStart, sectionEnd } = located;
   const section = prompt.slice(sectionStart, sectionEnd);
-  const { valid: kept, invalid: dropped } = validateFileScopeInPromptContent(prompt);
+  const { valid: kept, invalid: dropped } = validateFileScopeInPromptContent(prompt, originalDescription);
   if (dropped.length === 0) {
     return { sanitized: prompt, dropped, kept };
   }

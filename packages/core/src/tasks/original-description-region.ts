@@ -3,6 +3,7 @@ import {
   ORIGINAL_DESCRIPTION_END_MARKER,
   ORIGINAL_DESCRIPTION_HEADING,
   ORIGINAL_DESCRIPTION_START_MARKER,
+  findProvablyVerbatimOperatorRange,
   resolveOriginalDescriptionEnd,
 } from "./original-description-policy.js";
 
@@ -97,10 +98,30 @@ matcher, whose callers slice the raw prompt with the indices they were handed â€
 without mis-slicing, and cannot ignore the region without promoting quoted operator text into the
 board's step list. Masking is the only shape that satisfies both.
 */
-/** Mask the generated Original Description region without changing the document's byte length. */
-export function maskGeneratedOriginalDescription(promptText: string): string {
-  const range = findGeneratedOriginalDescriptionRange(promptText);
+/*
+FNXC:FileScopeOperatorQuote 2026-12-09-19:25 (RUFU-846):
+The ONE byte-length-preserving masked projection shared by the File Scope locator and the
+one-generation duplicate detector. Every character of the proven region becomes a space except
+its newlines, so offsets located in the masked text address the SAME byte of the original
+document, and a heading quoted inside the operator's verbatim request can no longer match a
+`^##` heading regex. The region is proven by `findProvablyVerbatimOperatorRange` (marker-bounded
+bytes, or an unmarked body that provably decodes to the known operator body); an unprovable
+region masks nothing, which is the no-guess rule stated once here instead of re-decided per
+caller. The marked branch delegates to the loud read-path resolver, so marked documents keep
+exactly the bytes `maskGeneratedOriginalDescription` always masked.
+*/
+export function maskProvableOriginalDescriptionRegion(
+  promptText: string,
+  originalDescription?: string,
+): string {
+  const range = findGeneratedOriginalDescriptionRange(promptText)
+    ?? findProvablyVerbatimOperatorRange(promptText, originalDescription);
   if (!range) return promptText;
   const masked = promptText.slice(range.start, range.end).replace(/[^\n]/g, " ");
   return `${promptText.slice(0, range.start)}${masked}${promptText.slice(range.end)}`;
+}
+
+/** Mask the generated Original Description region without changing the document's byte length. */
+export function maskGeneratedOriginalDescription(promptText: string): string {
+  return maskProvableOriginalDescriptionRegion(promptText);
 }

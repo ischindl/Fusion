@@ -1462,7 +1462,14 @@ export async function updateTaskUnlockedImpl(store: TaskStore, id: string, updat
       */
       const promptPath = join(dir, "PROMPT.md");
       if (updates.prompt !== undefined) {
-        const validation = validateFileScopeInPromptContent(updates.prompt);
+        /*
+        FNXC:FileScopeOperatorQuote 2026-12-09-19:45 (RUFU-846):
+        Both windows below are given the card's own operator body, so a `## File Scope` heading the
+        operator quoted inside their Original Description (the RUFU-342 shape) is neither harvested
+        as a scope entry nor reported as a duplicated section. The description is the proof input;
+        an unprovable region keeps the pre-RUFU-846 scan (no-guess rule).
+        */
+        const validation = validateFileScopeInPromptContent(updates.prompt, task.description);
         if (validation.invalid.length > 0) {
           throw new InvalidFileScopeError(id, validation.invalid);
         }
@@ -1486,7 +1493,7 @@ export async function updateTaskUnlockedImpl(store: TaskStore, id: string, updat
         `## Plan Premises` section this card would refuse forever is rejected here, before the row commit,
         instead of publishing a ready-looking card whose refusal only appears hours later.
         */
-        assertPromptDocumentPublishable(id, updates.prompt);
+        assertPromptDocumentPublishable(id, updates.prompt, { originalDescription: task.description });
         await mkdir(dir, { recursive: true });
         if (existsSync(promptPath) && (await stat(promptPath)).isDirectory()) {
           throw new Error(`Cannot write PROMPT.md for ${id}: destination is a directory`);

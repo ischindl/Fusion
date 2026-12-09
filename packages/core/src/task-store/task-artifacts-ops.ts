@@ -534,7 +534,21 @@ export async function parseFileScopeFromPromptImpl(store: TaskStore, id: string)
 
     const content = await readFile(promptPath, "utf-8");
 
-    return extractEffectiveWriteScopeFromPrompt(content);
+    /*
+    FNXC:FileScopeOperatorQuote 2026-12-09-19:40 (RUFU-846):
+    Feed the task's own operator body so a `## File Scope` heading the operator QUOTED inside their
+    Original Description is not read as the declared section by the completion/merge write-scope
+    authority. The description is a best-effort proof input: a card whose row cannot be read keeps
+    the marker-bounded protection only (the locator's no-guess default), never a wrong region.
+    */
+    let originalDescription: string | undefined;
+    try {
+      originalDescription = (await store.getTask(id))?.description;
+    } catch {
+      originalDescription = undefined;
+    }
+
+    return extractEffectiveWriteScopeFromPrompt(content, originalDescription);
 }
 
 export async function recordRunAuditEventBackendImpl(store: TaskStore,

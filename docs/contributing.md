@@ -320,6 +320,10 @@ Never fabricate source URLs, command names, release locations, or checksums. Cit
 
 Every generated or hand-authored `PROMPT.md` must place `## What This Delivers` immediately after `## Original Description` and before `## Before → After Transformation`. Write this short section in plain product language: state what the operator will be able to do, see, or stop suffering once the task ships. Do not include file paths or symbol names; those technical details belong in `## Mission`. This is the operator's at-a-glance intent check, and Plan Review treats a missing or jargon-only summary as a blocking REVISE.
 
+### Quoting an operator request that contains spec headings
+
+Quoting the operator's request inside `## Original Description` is safe even when the request itself contains headings like `## File Scope`: the board treats that region as verbatim quoted text, so its headings declare nothing — neither write scope nor document structure. Both readers that locate sections (the File Scope parser and the one-generation publication gate) skip the provably verbatim region the way they skip fenced code blocks (RUFU-846). Two consequences for spec authors: if a plan's only `## File Scope` heading sits inside that quote, the task legitimately has no declared scope and the merge scope guard is skipped — do not quote a fake scope section to declare files, declare them in the plan's own section; and hand-authored specs should not hand-fence a copy of the request as a substitute for the hygiene marks the `## Original Description` section carries, because the region is skipped only when it is marker-bounded or its body provably matches the card's stored operator text.
+
 ## Quality Gate Checklist
 
 Before submitting changes, verify:

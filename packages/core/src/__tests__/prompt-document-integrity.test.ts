@@ -22,6 +22,7 @@ import {
 import {
   ORIGINAL_DESCRIPTION_END_MARKER,
   ORIGINAL_DESCRIPTION_START_MARKER,
+  applyOriginalDescription,
   isKnownPromptSectionHeading,
 } from "../tasks/original-description-policy.js";
 import {
@@ -173,6 +174,78 @@ describe("maskGeneratedOriginalDescription — offsets stay addressable", () => 
   it("returns the document unchanged when there is no generated region to mask", () => {
     const legacy = `# Task\n\n## Original Description\n\nunmarked\n`;
     expect(maskGeneratedOriginalDescription(legacy)).toBe(legacy);
+  });
+});
+
+/*
+FNXC:FileScopeOperatorQuote 2026-12-09-20:15 (RUFU-846):
+The one-generation gate must read the SAME masked projection the File Scope locator reads: a
+`## File Scope` heading the operator quoted inside their verbatim Original Description is neither
+a second generation nor a duplicate. The hygiene-parity assertions are the invariant this card
+locks: the raw (marker-free) bytes a planner submits and the marked bytes hygiene writes must get
+the SAME verdict, and an unprovable region must never legalize a genuine splice.
+*/
+describe("RUFU-846 — an operator-quoted `## File Scope` is not a second generation", () => {
+  const OPERATOR_BODY = [
+    "Fix the contamination base ref resolution.",
+    "The earlier plan mirrored below declared these entries and the write was refused:",
+    "",
+    "## File Scope",
+    "",
+    "- `origin/main`",
+    "- `main`",
+    "- `resolveContaminationBaseRef`",
+  ].join("\n");
+
+  const RAW = `# Task: RUFU-846 fixture\n\n## Original Description\n\n${OPERATOR_BODY}\n\n## What This Delivers\n\nPlans publish normally.\n\n## Mission\n\nClose the quote-blind File Scope gap.\n\n## File Scope\n\n- packages/core/src/tasks/file-scope-classification.ts\n\n## Steps\n\n### Step 0: Preflight\n\n- [ ] Read this file\n`;
+
+  const gateOutcomeWithProof = (document: string, originalDescription?: string): string => {
+    try {
+      assertPromptDocumentPublishable("RUFU-846", document, originalDescription === undefined ? undefined : { originalDescription });
+      return "published";
+    } catch (error) {
+      if (isDuplicatedPromptSectionError(error)) return `refused:${error.section ?? "original-description"}`;
+      if (isPromptDocumentUnpublishableError(error)) return `refused:${error.kind}`;
+      return `other:${String(error)}`;
+    }
+  };
+
+  it("refuses the raw bytes without proof, and publishes them with the known operator body", () => {
+    // Without the body the report keeps its pre-RUFU-846 verdict: the quoted heading reads as a
+    // second File Scope and the gate refuses. This is the measured RUFU-342 failure, pinned.
+    expect(inspectPromptDocument(RAW).ok).toBe(false);
+    expect(inspectPromptDocument(RAW).duplicatedSections).toEqual(["file-scope"]);
+    expect(gateOutcomeWithProof(RAW)).toBe("refused:file-scope");
+
+    expect(inspectPromptDocument(RAW, { originalDescription: OPERATOR_BODY }).ok).toBe(true);
+    expect(inspectPromptDocument(RAW, { originalDescription: OPERATOR_BODY }).issues).toEqual([]);
+    expect(gateOutcomeWithProof(RAW, OPERATOR_BODY)).toBe("published");
+  });
+
+  it("keeps hygiene parity: raw bytes with proof and marked bytes get the same verdict", () => {
+    const marked = applyOriginalDescription(RAW, OPERATOR_BODY);
+    const rawKinds = inspectPromptDocument(RAW, { originalDescription: OPERATOR_BODY }).issues
+      .map((issue) => `${issue.kind}${issue.blocking ? ":blocking" : ":advisory"}`);
+    const markedKinds = inspectPromptDocument(marked).issues
+      .map((issue) => `${issue.kind}${issue.blocking ? ":blocking" : ":advisory"}`);
+    expect(rawKinds).toEqual(markedKinds);
+    expect(gateOutcomeWithProof(RAW, OPERATOR_BODY)).toBe(gateOutcome(marked));
+    expect(gateOutcome(marked)).toBe("published");
+  });
+
+  it("never guesses: an unprovable body keeps the refusal and masks nothing", () => {
+    expect(inspectPromptDocument(RAW, { originalDescription: "a completely different request" }).ok).toBe(false);
+    expect(gateOutcomeWithProof(RAW, "a completely different request")).toBe("refused:file-scope");
+  });
+
+  it("never legalizes a genuine duplicate spliced below the real section, even with proof", () => {
+    // The no-guess rule cuts both ways: proof protects the operator's verbatim region, it never
+    // licenses a planner splice outside it (the RUFU-519 shape stays a blocking refusal).
+    const spliced = `${RAW}\n## File Scope\n\n- packages/engine/src/triage.ts\n`;
+    const report = inspectPromptDocument(spliced, { originalDescription: OPERATOR_BODY });
+    expect(report.ok).toBe(false);
+    expect(report.duplicatedSections).toEqual(["file-scope"]);
+    expect(gateOutcomeWithProof(spliced, OPERATOR_BODY)).toBe("refused:file-scope");
   });
 });
 
