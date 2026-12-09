@@ -48,6 +48,12 @@ import {
   type IdlePreflightVerdict,
 } from "./heartbeat-idle-preflight.js";
 import { emitBoundedRunAudit } from "./util/emit-bounded-run-audit.js";
+/*
+FNXC:MailboxWakeDisposition 2026-12-08-11:43 (RUFU-785):
+Reused for the durable-write-unavailable fallback so a lost observation costs one line per
+(recipient, message, verdict) instead of one per pass.
+*/
+import { createRepeatSuppressedLog, type RepeatSuppressedLog } from "./util/repeat-suppressed-log.js";
 import {
   ApprovalRequestStore,
   buildExecutionMemoryInstructions,
@@ -208,6 +214,22 @@ const MAILBOX_WAKE_DEFERRAL_MAX_IDS_PER_AGENT = 256;
 const MAILBOX_WAKE_DEFERRAL_MAX_AGENTS = 64;
 /** Floor for the per-recipient deferred-backlog summary so the deferral stays visible without re-logging per message. */
 const MAILBOX_WAKE_DEFERRAL_SUMMARY_INTERVAL_MS = 60_000;
+
+/*
+FNXC:MailboxWakeDisposition 2026-12-08-11:43:
+RUFU-785: the memo above is process-local, so a monitor restart re-decided and re-logged the entire
+unread backlog it had already deferred, and any recipient whose episode was evicted (FIFO cap, the
+64-recipient bound) re-logged too. The durable answer is a per-message `metadata.wakeDisposition`
+stamp written by `MessageStore.recordWakeDisposition` under the SAME fingerprint the memo keys on,
+so the reconciliation query itself can exclude decided mail (`MessageFilter.wakeDeferredInput`) and
+a pass costs what it decides even across a restart. The memo is layered UNDER the stamp, never
+replaced by it: it stays the fast path, the cap bound, and the summary counter's carrier.
+
+The bounded backlog probe reads the mailbox's unread count at most once per minute per recipient,
+and only when the candidate set is empty while unread mail remains: the durable exclusion makes the
+backlog invisible to the query, and this is the one bounded observation that keeps it visible.
+*/
+const MAILBOX_WAKE_BACKLOG_PROBE_INTERVAL_MS = 60_000;
 
 /** Remembered no-action verdicts for one recipient, valid only for the fingerprint they were decided under. */
 type MailboxWakeDeferralEpisode = {
@@ -1591,6 +1613,16 @@ export class HeartbeatMonitor {
   contract (what may be remembered, what invalidates it, what bounds it).
   */
   private mailboxWakeDeferrals: Map<string, MailboxWakeDeferralEpisode> = new Map();
+  /*
+  FNXC:MailboxWakeDisposition 2026-12-08-11:43 (RUFU-785):
+  Lifecycle-bound state for the durable layering: the backlog-probe throttle (one read per recipient
+  per minute) and the fallback suppressor for the durable-write-unavailable case. Both are
+  process-local by contract and cleared on start/stop; see `probeMailboxWakeBacklog` and
+  `recordMailboxWakeDisposition`. The probe map is keyed by live agent ids from `listAgents()`, so
+  it is bounded by the agent population, never by the backlog.
+  */
+  private mailboxWakeBacklogProbes: Map<string, number> = new Map();
+  private mailboxWakeFallbackLog: RepeatSuppressedLog = createRepeatSuppressedLog();
   /** One serialized wake per recipient coalesces hook and durable observations. */
   private pendingMailboxWakes: Map<string, Message> = new Map();
   private isRunning = false;
@@ -2488,6 +2520,15 @@ export class HeartbeatMonitor {
     */
     this.mailboxWakeDeferrals.clear();
     /*
+    FNXC:MailboxWakeDisposition 2026-12-08-11:43 (RUFU-785):
+    The probe throttle and the fallback suppressor are lifecycle state like the memo: a new lifecycle
+    must be free to observe and announce afresh, so neither crosses a start boundary. The durable stamp
+    is deliberately NOT cleared here - it lives in the message row, and clearing it would defeat the
+    convergence the stamp exists for.
+    */
+    this.mailboxWakeBacklogProbes.clear();
+    this.mailboxWakeFallbackLog.reset();
+    /*
     FNXC:HeartbeatTerminalBoundary 2026-10-13-02:14:
     CLI and extension processes can only persist a pause intent. The runtime
     that owns a live session consumes its project-scoped AgentStore update and
@@ -2749,6 +2790,9 @@ export class HeartbeatMonitor {
     this.mailboxWakeNewestCursors.clear();
     this.mailboxWakeAbovePageCursors.clear();
     this.mailboxWakeAboveHeads.clear();
+    // FNXC:MailboxWakeDisposition 2026-12-08-11:43 (RUFU-785): lifecycle-bound, cleared at the start boundary too.
+    this.mailboxWakeBacklogProbes.clear();
+    this.mailboxWakeFallbackLog.reset();
   }
 
   /**
@@ -4046,13 +4090,15 @@ export class HeartbeatMonitor {
 
     const agent = knownAgent ?? await this.configStore.getAgent(message.toId);
     if (!this.isRunning || !agent) {
+      /*
+      FNXC:MailboxWakeDisposition 2026-12-08-11:43 (RUFU-785): `recipient-missing` is deliberately
+      NOT durably stamped. The memo rule ("an id that resolves on no read today can be created a
+      minute later and has no decision input to invalidate against") applies with even more force to
+      a durable record: a stamp would exclude this row from every future candidate set, permanently,
+      for a recipient that may not exist yet. The row stays a candidate until a recipient resolves
+      and the ordinary verdicts stamp it.
+      */
       heartbeatLog.log(`[mailbox-wake-reconciliation] messageId=${message.id} agentId=${message.toId} outcome=recipient-missing`);
-      return;
-    }
-
-    const alreadyDeferred = this.recallMailboxWakeDeferral(agent, message.id);
-    if (alreadyDeferred) {
-      // Silent by design: the verdict is remembered, the summary line reports the count.
       return;
     }
 
@@ -4062,10 +4108,36 @@ export class HeartbeatMonitor {
     // recipient's configured behavior to prevent agents from forcing wakes
     // on each other.
     const senderForcedWake = message.metadata?.wakeRecipient === true && message.fromType === "user";
-    if (!senderForcedWake && runtimeConfig?.messageResponseMode !== "immediate") {
-      if (this.recordMailboxWakeDeferral(agent, message.id, "on-heartbeat")) {
-        heartbeatLog.log(`[mailbox-wake-reconciliation] messageId=${message.id} agentId=${agent.id} outcome=on-heartbeat`);
+
+    /*
+    FNXC:MailboxWakeDisposition 2026-12-08-11:43 (RUFU-785):
+    Layer 1 - the durable decision. A stamp written under the CURRENT fingerprint means this exact
+    row was already decided for this exact recipient configuration; the wake path has nothing left
+    to do and says nothing per message. This is the layer that survives a restart: the query-side
+    `wakeDeferredInput` exclusion normally keeps such rows out of the candidate set entirely, and
+    this check is the second, per-row guard for a row that reaches delivery anyway. Forced user
+    wakes are never suppressed, so the check is skipped for them.
+    */
+    if (!senderForcedWake) {
+      const fingerprint = mailboxWakeDecisionFingerprint(agent);
+      const recorded = message.metadata?.wakeDisposition;
+      if (recorded && recorded.agentId === agent.id && recorded.decisionInput === fingerprint) {
+        heartbeatLog.debug(`[mailbox-wake-reconciliation] messageId=${message.id} agentId=${agent.id} outcome=${recorded.outcome} durable=true`);
+        this.noteDurableDeferral(agent.id, fingerprint);
+        return;
       }
+    }
+
+    // Layer 2 - the process-local memo: silent by design, the summary line reports the count.
+    const alreadyDeferred = this.recallMailboxWakeDeferral(agent, message.id);
+    if (alreadyDeferred) {
+      // Silent by design: the verdict is remembered, the summary line reports the count.
+      return;
+    }
+
+    // Layer 3 - decide, stamp durably, log once.
+    if (!senderForcedWake && runtimeConfig?.messageResponseMode !== "immediate") {
+      await this.recordMailboxWakeDisposition(message, agent, "on-heartbeat");
       return;
     }
 
@@ -4075,9 +4147,7 @@ export class HeartbeatMonitor {
     different list at the key would let a state change be both invisible and decisive.
     */
     if (agentWakeEligibility(agent.state) === "ineligible") {
-      if (this.recordMailboxWakeDeferral(agent, message.id, "ineligible-state")) {
-        heartbeatLog.log(`[mailbox-wake-reconciliation] messageId=${message.id} agentId=${agent.id} outcome=ineligible-state state=${agent.state}`);
-      }
+      await this.recordMailboxWakeDisposition(message, agent, "ineligible-state");
       return;
     }
 
@@ -4104,17 +4174,14 @@ export class HeartbeatMonitor {
   }
 
   /**
-   * Remembers a no-action verdict. Returns true when the message was not yet known, which is the only pass
-   * allowed to log it. Returns false past the cap, where the caller keeps its existing per-message log line
-   * rather than losing the observation — the cap bounds memory, never correctness.
+   * The memo's episode lifecycle, shared by the record path and the durable-recognition path so both
+   * honour the same fingerprint check and the same FIFO recipient bound.
    */
-  private recordMailboxWakeDeferral(agent: Agent, messageId: string, reason: "on-heartbeat" | "ineligible-state"): boolean {
-    const fingerprint = mailboxWakeDecisionFingerprint(agent);
-    const now = Date.now();
-    let episode = this.mailboxWakeDeferrals.get(agent.id);
+  private ensureMailboxWakeDeferralEpisode(agentId: string, fingerprint: string): MailboxWakeDeferralEpisode {
+    let episode = this.mailboxWakeDeferrals.get(agentId);
     if (episode && episode.fingerprint !== fingerprint) {
       episode = undefined;
-      this.mailboxWakeDeferrals.delete(agent.id);
+      this.mailboxWakeDeferrals.delete(agentId);
     }
     if (!episode) {
       // Recipients are few and the map is process-local, but an unbounded key space here is exactly the
@@ -4123,6 +4190,7 @@ export class HeartbeatMonitor {
         const oldest = this.mailboxWakeDeferrals.keys().next();
         if (!oldest.done) this.mailboxWakeDeferrals.delete(oldest.value);
       }
+      const now = Date.now();
       episode = {
         fingerprint,
         deferredMessageIds: new Set(),
@@ -4130,18 +4198,138 @@ export class HeartbeatMonitor {
         lastSummaryAtMs: now,
         skippedSinceSummary: 0,
       };
-      this.mailboxWakeDeferrals.set(agent.id, episode);
+      this.mailboxWakeDeferrals.set(agentId, episode);
     }
+    return episode;
+  }
+
+  /**
+   * Remembers a no-action verdict. Returns true when the message was not yet known, which is the only pass
+   * allowed to log it. Returns false past the cap: the cap bounds memo memory, never correctness — past
+   * the cap the durable stamp written by `recordMailboxWakeDisposition` is the record.
+   */
+  private recordMailboxWakeDeferral(agent: Agent, messageId: string): boolean {
+    const fingerprint = mailboxWakeDecisionFingerprint(agent);
+    const episode = this.ensureMailboxWakeDeferralEpisode(agent.id, fingerprint);
     if (episode.deferredMessageIds.has(messageId)) return false;
     if (episode.deferredMessageIds.size >= MAILBOX_WAKE_DEFERRAL_MAX_IDS_PER_AGENT) {
-      heartbeatLog.log(
-        `[mailbox-wake-reconciliation] agentId=${agent.id} outcome=deferral-cap-reached reason=${reason} cap=${MAILBOX_WAKE_DEFERRAL_MAX_IDS_PER_AGENT}`,
-      );
+      /*
+      FNXC:MailboxWakeDisposition 2026-12-08-11:43 (RUFU-785): the per-message
+      `deferral-cap-reached` emission is removed. The cap is a memory bound, not a correctness
+      bound: past it the durable stamp is the record, and `recordMailboxWakeDisposition` decides
+      whether a fallback line is still owed when that write was unavailable.
+      */
       return false;
     }
     episode.deferredMessageIds.add(messageId);
     this.summarizeMailboxWakeDeferrals(agent.id, episode);
     return true;
+  }
+
+  /*
+  FNXC:MailboxWakeDisposition 2026-12-08-11:43 (RUFU-785):
+  A durably-recognized verdict is silent per message but must still feed the bounded per-recipient
+  summary counter, so a permanent backlog stays visible at the summary cadence even when every row
+  is decided durably. It reuses the same episode lifecycle — and therefore the same fingerprint
+  check and FIFO bound — as the memo path.
+  */
+  private noteDurableDeferral(agentId: string, fingerprint: string): void {
+    const episode = this.ensureMailboxWakeDeferralEpisode(agentId, fingerprint);
+    episode.skippedSinceSummary += 1;
+    this.summarizeMailboxWakeDeferrals(agentId, episode);
+  }
+
+  /*
+  FNXC:MailboxWakeDisposition 2026-12-08-11:43 (RUFU-785):
+  Decide + stamp + log-once — the single path both deferral verdicts share.
+
+  The durable stamp is the record that survives a restart; the memo stays the fast path and the cap
+  bound. The per-message line fires when the memo recorded the verdict (the first decision for this
+  message) OR when the durable stamp's decisionInput changed — re-deciding under a new fingerprint
+  is news and carries ` transition=true`. An over-cap row that stamped cleanly emits nothing per
+  message: the durable record IS the observation.
+
+  Layer 4 - the fallback: when the durable write was unavailable (it threw, or the store does not
+  carry `recordWakeDisposition`) AND the memo did not record the verdict, the observation would
+  otherwise be lost. A `RepeatSuppressedLog` keeps that fallback to one line per
+  (recipient, message, verdict) instead of one per pass. A `null` write result is NOT a failure:
+  it means the row was already gone (retention raced the stamp) and the observation is moot.
+  */
+  private async recordMailboxWakeDisposition(
+    message: Message,
+    agent: Agent,
+    reason: "on-heartbeat" | "ineligible-state",
+  ): Promise<void> {
+    const fingerprint = mailboxWakeDecisionFingerprint(agent);
+    const prior = message.metadata?.wakeDisposition;
+    const transition = Boolean(prior && prior.agentId === agent.id && prior.decisionInput !== fingerprint);
+    const memoRecorded = this.recordMailboxWakeDeferral(agent, message.id);
+
+    let durableRecorded = false;
+    if (this.messageStore) {
+      try {
+        const stamped = await this.messageStore.recordWakeDisposition?.(message.id, {
+          outcome: reason === "on-heartbeat" ? "deferred-on-heartbeat" : "deferred-ineligible-state",
+          agentId: agent.id,
+          decisionInput: fingerprint,
+          ...(reason === "on-heartbeat"
+            ? { mode: (agent.runtimeConfig as AgentHeartbeatConfig | undefined)?.messageResponseMode ?? "unset" }
+            : { state: agent.state }),
+        });
+        durableRecorded = stamped !== null && stamped !== undefined;
+      } catch {
+        durableRecorded = false;
+      }
+    }
+
+    const detail = reason === "on-heartbeat"
+      ? "outcome=on-heartbeat"
+      : `outcome=ineligible-state state=${agent.state}`;
+    if (memoRecorded) {
+      heartbeatLog.log(`[mailbox-wake-reconciliation] messageId=${message.id} agentId=${agent.id} ${detail}${transition ? " transition=true" : ""}`);
+      return;
+    }
+    if (durableRecorded) return;
+    // Layer 4: the durable write is unavailable and the memo did not record — keep the observation
+    // visible once per (recipient, message, verdict) instead of losing it or re-logging it per pass.
+    this.mailboxWakeFallbackLog.logOnce(
+      heartbeatLog,
+      `${agent.id}|${message.id}`,
+      reason,
+      `[mailbox-wake-reconciliation] messageId=${message.id} agentId=${agent.id} ${detail} durable-write-unavailable`,
+    );
+  }
+
+  /*
+  FNXC:MailboxWakeDisposition 2026-12-08-11:43 (RUFU-785):
+  Bounded backlog probe. When a recipient's candidate set is empty — every unread row is durably
+  excluded — but the mailbox still reports unread mail, the unread set is a durable backlog the wake
+  path cannot drain by design. The existing `outcome=deferred-backlog` needle is emitted at most
+  once per minute per recipient with ` unread=N`, so the backlog stays visible without per-message
+  lines. An `immediate` recipient is exempt: its unread mail is a missed wake (retryable), not a
+  deferred backlog. Duck-typed and throw-swallowing: the probe is an observation and must never
+  fail the pass, and a store without `getMailbox` simply gets no probe.
+  */
+  private async probeMailboxWakeBacklog(agent: Agent): Promise<void> {
+    const mode = (agent.runtimeConfig as AgentHeartbeatConfig | undefined)?.messageResponseMode ?? "unset";
+    if (mode === "immediate") return;
+    const now = Date.now();
+    const last = this.mailboxWakeBacklogProbes.get(agent.id);
+    if (last !== undefined && now - last < MAILBOX_WAKE_BACKLOG_PROBE_INTERVAL_MS) return;
+    // Stamp the cadence BEFORE the read: a throwing store must still respect the interval.
+    this.mailboxWakeBacklogProbes.set(agent.id, now);
+    try {
+      const store = this.messageStore;
+      if (!store) return;
+      const getMailbox = (store as { getMailbox?: (ownerId: string, ownerType: "agent" | "user") => Promise<{ unreadCount: number } | undefined> }).getMailbox;
+      if (typeof getMailbox !== "function") return;
+      const mailbox = await getMailbox.call(store, agent.id, "agent");
+      if (mailbox && mailbox.unreadCount > 0) {
+        heartbeatLog.log(`[mailbox-wake-reconciliation] agentId=${agent.id} outcome=deferred-backlog unread=${mailbox.unreadCount}`);
+      }
+    } catch {
+      // An observation must never fail the pass.
+    }
   }
 
   /**
@@ -4168,6 +4356,14 @@ export class HeartbeatMonitor {
       for (const agent of agents) {
         if (!this.isRunning || generation !== this.mailboxWakeGeneration || agent.state === "paused" || agent.state === "error") continue;
         try {
+          /*
+          FNXC:MailboxWakeDisposition 2026-12-08-11:43 (RUFU-785):
+          The exclusion key is computed once per recipient per pass from the SAME fingerprint
+          function the memo and the durable stamp key on, and handed to every inbox query below.
+          A recipient whose mail is all decided under this exact configuration is excluded at the
+          query, so a pass over a permanent backlog costs zero rows instead of re-deciding them.
+          */
+          const wakeDeferredInput = mailboxWakeDecisionFingerprint(agent);
           let before = this.mailboxWakePageCursors.get(agent.id);
           const newest = this.mailboxWakeNewestCursors.get(agent.id);
           if (before && newest) {
@@ -4175,6 +4371,7 @@ export class HeartbeatMonitor {
             const newlyArrived = await this.messageStore.getInbox(agent.id, "agent", {
               read: false,
               limit: MAILBOX_WAKE_RECONCILIATION_INBOX_LIMIT,
+              wakeDeferredInput,
               after: newest,
               ...(aboveBefore ? { before: aboveBefore } : {}),
             });
@@ -4203,10 +4400,18 @@ export class HeartbeatMonitor {
             const unread = await this.messageStore.getInbox(agent.id, "agent", {
               read: false,
               limit: MAILBOX_WAKE_RECONCILIATION_INBOX_LIMIT,
+              wakeDeferredInput,
               ...(before ? { before } : {}),
             });
             if (!this.isRunning || generation !== this.mailboxWakeGeneration) return;
             if (unread.length === 0) {
+              /*
+              FNXC:MailboxWakeDisposition 2026-12-08-11:43 (RUFU-785):
+              An empty first page is the converged shape — every candidate is durably decided — but
+              the durable exclusion also makes the backlog invisible, so the bounded probe below is
+              the one observation that keeps an undrainable unread set visible.
+              */
+              if (page === 0) await this.probeMailboxWakeBacklog(agent);
               this.mailboxWakePageCursors.delete(agent.id);
               this.mailboxWakeNewestCursors.delete(agent.id);
               break;

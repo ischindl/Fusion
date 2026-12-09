@@ -21,12 +21,97 @@ export function createMockSession(): AgentSession {
   };
 }
 
-export function createMockMessageStore(onSetHook?: (hook: (message: Message) => void) => void): MessageStore {
+/*
+FNXC:MailboxWakeDisposition 2026-12-08-12:10:
+RUFU-785: the mock inbox owns rows so the durable wake-disposition layer can be exercised end to
+end. `recordWakeDisposition` writes back into the SAME objects a filter-honouring `getInbox`
+serves (mutated in place, mirroring how both real backends persist the stamp into the row the
+next query serves), and `wakeDeferredInput` excludes a row whose recorded decisionInput equals
+the key — the exact contract the PostgreSQL and legacy backends implement, cursors and
+newest-first ordering included.
+
+It deliberately does NOT carry `getMailbox`: shipped fakes without it keep the bounded backlog
+probe a no-op, so existing log-count assertions stay honest about what the probe emits.
+*/
+export function createMockMessageStore(
+  onSetHook?: (hook: (message: Message) => void) => void,
+  initialMessages: Message[] = [],
+): MessageStore & {
+  getInbox: ReturnType<typeof vi.fn>;
+  recordWakeDisposition: ReturnType<typeof vi.fn>;
+  setMessages: (messages: Message[]) => void;
+  allMessages: () => Message[];
+} {
+  let rows = initialMessages.map((message) => ({ ...message }));
   return {
     setMessageToAgentHook: vi.fn((hook: (message: Message) => void) => {
       onSetHook?.(hook);
     }),
-  } as unknown as MessageStore;
+    getInbox: vi.fn(
+      async (
+        _ownerId: string,
+        _ownerType: string,
+        opts?: {
+          read?: boolean;
+          limit?: number;
+          wakeDeferredInput?: string;
+          before?: { createdAt: string; id: string };
+          after?: { createdAt: string; id: string };
+        },
+      ) => {
+        const visible = rows
+          .filter((message) => {
+            if (opts?.read === false && message.read) return false;
+            if (opts?.before) {
+              const cursor = opts.before;
+              const older = message.createdAt < cursor.createdAt
+                || (message.createdAt === cursor.createdAt && message.id < cursor.id);
+              if (!older) return false;
+            }
+            if (opts?.after) {
+              const cursor = opts.after;
+              const newer = message.createdAt > cursor.createdAt
+                || (message.createdAt === cursor.createdAt && message.id > cursor.id);
+              if (!newer) return false;
+            }
+            // Input-keyed exclusion, never unconditional: an omitted key excludes nothing and a
+            // stamp recorded under a different input keeps its row a candidate.
+            if (opts?.wakeDeferredInput !== undefined
+              && message.metadata?.wakeDisposition?.decisionInput === opts.wakeDeferredInput) {
+              return false;
+            }
+            return true;
+          })
+          // Newest-first, mirroring the stores' ORDER BY createdAt DESC, id DESC.
+          .sort((a, b) => (a.createdAt === b.createdAt
+            ? (a.id < b.id ? 1 : -1)
+            : (a.createdAt < b.createdAt ? 1 : -1)));
+        return typeof opts?.limit === "number" ? visible.slice(0, opts.limit) : visible;
+      },
+    ),
+    recordWakeDisposition: vi.fn(
+      async (
+        messageId: string,
+        disposition: { outcome: string; agentId: string; decisionInput: string; mode?: string; state?: string },
+      ) => {
+        const row = rows.find((message) => message.id === messageId);
+        if (!row) return null;
+        // Mutate in place: the engine's durable check reads the served row object, exactly as a
+        // real backend persists the stamp into the row the next query serves.
+        row.metadata = { ...row.metadata, wakeDisposition: { ...disposition } };
+        return { ...row };
+      },
+    ),
+    setMessages: (messages: Message[]) => {
+      rows = messages.map((message) => ({ ...message }));
+    },
+    allMessages: () => rows,
+  } as unknown as MessageStore & {
+    getInbox: ReturnType<typeof vi.fn>;
+    recordWakeDisposition: ReturnType<typeof vi.fn>;
+    setMessages: (messages: Message[]) => void;
+    allMessages: () => Message[];
+  };
 }
 
 export function createMessage(overrides: Partial<Message> = {}): Message {
@@ -95,10 +180,43 @@ export function createInboxMessageStore(messages: Message[] = []) {
 
   return {
     setMessageToAgentHook: vi.fn(),
-    getInbox: vi.fn((_ownerId: string, _ownerType: string, opts?: { read?: boolean; limit?: number }) => {
-      const visible = opts?.read === false ? unread() : rows;
-      return typeof opts?.limit === "number" ? visible.slice(0, opts.limit) : visible;
-    }),
+    /*
+    FNXC:MailboxWakeDisposition 2026-12-08-12:10 (RUFU-785):
+    `wakeDeferredInput` is honoured exactly as both real backends honour it — a row whose recorded
+    decisionInput equals the key is excluded, an omitted key excludes nothing — so a fixture that
+    serves this inbox through the reconciliation sweep sees the same candidate set production does.
+    */
+    getInbox: vi.fn(
+      (
+        _ownerId: string,
+        _ownerType: string,
+        opts?: { read?: boolean; limit?: number; wakeDeferredInput?: string },
+      ) => {
+        let visible = opts?.read === false ? unread() : rows;
+        if (opts?.wakeDeferredInput !== undefined) {
+          visible = visible.filter(
+            (message) => message.metadata?.wakeDisposition?.decisionInput !== opts.wakeDeferredInput,
+          );
+        }
+        return typeof opts?.limit === "number" ? visible.slice(0, opts.limit) : visible;
+      },
+    ),
+    /*
+    FNXC:MailboxWakeDisposition 2026-12-08-12:10 (RUFU-785):
+    The same write the real backends implement, against the rows this fixture serves. A stamp never
+    touches read/archived and never broadcasts, so the unread authority stays `getMailbox`.
+    */
+    recordWakeDisposition: vi.fn(
+      async (
+        messageId: string,
+        disposition: { outcome: string; agentId: string; decisionInput: string; mode?: string; state?: string },
+      ) => {
+        const row = rows.find((message) => message.id === messageId);
+        if (!row) return null;
+        row.metadata = { ...row.metadata, wakeDisposition: { ...disposition } };
+        return { ...row };
+      },
+    ),
     getMailbox: vi.fn(() => ({ unreadCount: unread().length, messages: rows })),
     markInboxAsRead: vi.fn(async (_ownerId: string, _ownerType: string, messageIds: string[]) => {
       const consumed: string[] = [];
@@ -112,6 +230,7 @@ export function createInboxMessageStore(messages: Message[] = []) {
     }),
   } as unknown as MessageStore & {
     getInbox: ReturnType<typeof vi.fn>;
+    recordWakeDisposition: ReturnType<typeof vi.fn>;
     getMailbox: ReturnType<typeof vi.fn>;
     markInboxAsRead: ReturnType<typeof vi.fn>;
   };

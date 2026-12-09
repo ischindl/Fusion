@@ -280,6 +280,50 @@ idle population's real size instead of `0`, and `GET /api/command-center/llm-tel
 the heartbeat lane's share of the hour's prompt tokens. Both recipes, with their measured values, live in
 [`agents.md`](agents.md) → "Reading what an idle heartbeat costs".
 
+## Mailbox wake reconciliation (`[mailbox-wake-reconciliation]`, RUFU-785)
+
+Unread agent mail is reconciled by a 1 s sweep (`reconcileUnreadMailboxWakes`). A pass costs what it
+decides, not what the backlog contains: a row already decided for the recipient's current configuration
+is excluded from the inbox query itself (`MessageFilter.wakeDeferredInput`), so a permanent unread set
+converges to zero rows per pass instead of being re-decided forever. Measured pre-fix on a deployed
+engine: 100 883 `outcome=on-heartbeat` lines in one hour against 7 messages arriving per 30 minutes,
+the same messageId reconciled 1 663 times, one recipient read per message per pass.
+
+The verdict is recorded durably in `metadata.wakeDisposition` (`outcome`, `agentId`, `decisionInput`,
+`mode`/`state`, `at`) by `MessageStore.recordWakeDisposition` on both the PostgreSQL and legacy
+backends, layered over the process-local memo (which stays the fast path and the 256-id memory bound).
+`decisionInput` is a fingerprint of the recipient's `messageResponseMode` and wake-eligibility class,
+so a persisted config or state edit re-derives the verdict at once and the query exclusion is keyed to
+that fingerprint — never unconditional. Two rows are deliberately never stamped: a forced user wake
+(`metadata.wakeRecipient` from a user sender) is always scheduled, and a `recipient-missing` row stays
+a candidate because a recipient id that resolves on no read today may be created a minute later.
+
+Lines an operator can count on the `heartbeat` logger:
+
+- `outcome=on-heartbeat` / `outcome=ineligible-state state=<s>` — the first decision for a row under
+  the current fingerprint (one line per decision, never per pass). A re-decision after the fingerprint
+  changed carries ` transition=true` and re-stamps under the new one.
+- `outcome=deferred-backlog deferred=<n> skipped=<m> deferredSince=<iso>` — the bounded per-recipient
+  summary, at most once per minute.
+- `outcome=deferred-backlog unread=<n>` — the bounded backlog probe (RUFU-785): when a recipient's
+  candidate set is empty (every row durably excluded) but `getMailbox` still reports unread mail, one
+  line per minute per recipient keeps the undrainable backlog visible. An `immediate` recipient is
+  exempt — its unread mail is a missed wake (retryable), not a deferred backlog. The probe is
+  duck-typed and throw-swallowing: a store without `getMailbox` gets no probe, and a throwing mailbox
+  read can never fail the pass.
+- `outcome=scheduled forced=<bool>` / `outcome=coalesced` — a wake was actually scheduled.
+- `outcome=recipient-missing` — the recipient id resolved on no read; the row stays a candidate.
+- `durable-write-unavailable` — the durable stamp could not be written AND the memo did not record
+  (in practice only over-cap rows); emitted at most once per (recipient, message, verdict) through a
+  `RepeatSuppressedLog`. The former per-message `deferral-cap-reached` emission was removed: the cap
+  is a memory bound, and past it the durable stamp is the record.
+
+A honoured durable verdict is silent per message (one debug line, `outcome=<outcome> durable=true`), so
+a converged backlog produces no per-message log lines at all. A `null` result from
+`recordWakeDisposition` is not a failure — it means the row was already gone (retention raced the
+stamp) and the observation is moot. Nothing on this path calls `markAsRead`/`markInboxAsRead`, and no
+second unread counter is derived: `getMailbox().unreadCount` stays the single unread authority.
+
 ## Reports health stale-classifier diagnostics (`[reports-health]`)
 
 Direct-report stale decisions in `HeartbeatMonitor.buildReportsHealthSection()` now emit a structured log when an agent is marked `**stale**`.

@@ -1935,6 +1935,8 @@ import type {
   MailReportSection,
   MailReport,
   MessageMetadata,
+  MessageWakeDisposition,
+  MessageWakeDispositionInput,
   Message,
   MessageCreateInput,
   MessageFilter,
@@ -1951,6 +1953,8 @@ export type {
   MailReportSection,
   MailReport,
   MessageMetadata,
+  MessageWakeDisposition,
+  MessageWakeDispositionInput,
   Message,
   MessageCreateInput,
   MessageFilter,
@@ -1974,6 +1978,39 @@ export function validateMessageMetadata(metadata: MessageMetadata | undefined): 
 
   if (metadata.wakeRecipient !== undefined && typeof metadata.wakeRecipient !== "boolean") {
     throw new Error("metadata.wakeRecipient must be a boolean");
+  }
+
+  /*
+  FNXC:MailboxWakeDisposition 2026-12-08-11:17:
+  RUFU-785: a malformed wake disposition would silently re-flood the wake log (an unreadable
+  decisionInput can never equal today's fingerprint, so the row would be re-decided forever),
+  so every key is rejected loudly at the send boundary. Only the two terminal recordable
+  outcomes exist; `mode`/`state` are diagnostics and stay optional strings.
+  */
+  if (metadata.wakeDisposition !== undefined) {
+    const disposition = metadata.wakeDisposition as unknown;
+    if (typeof disposition !== "object" || disposition === null || Array.isArray(disposition)) {
+      throw new Error("metadata.wakeDisposition must be an object");
+    }
+    const record = disposition as Record<string, unknown>;
+    if (record.outcome !== "deferred-on-heartbeat" && record.outcome !== "deferred-ineligible-state") {
+      throw new Error("metadata.wakeDisposition.outcome must be deferred-on-heartbeat or deferred-ineligible-state");
+    }
+    if (typeof record.agentId !== "string" || record.agentId.trim().length === 0) {
+      throw new Error("metadata.wakeDisposition.agentId must be a non-empty string");
+    }
+    if (typeof record.decisionInput !== "string" || record.decisionInput.trim().length === 0) {
+      throw new Error("metadata.wakeDisposition.decisionInput must be a non-empty string");
+    }
+    if (typeof record.at !== "string" || Number.isNaN(Date.parse(record.at))) {
+      throw new Error("metadata.wakeDisposition.at must be an ISO timestamp");
+    }
+    if (record.mode !== undefined && typeof record.mode !== "string") {
+      throw new Error("metadata.wakeDisposition.mode must be a string");
+    }
+    if (record.state !== undefined && typeof record.state !== "string") {
+      throw new Error("metadata.wakeDisposition.state must be a string");
+    }
   }
 
   /*

@@ -84,9 +84,63 @@ export interface MailReport {
   sections: MailReportSection[];
 }
 
+/*
+FNXC:MailboxWakeDisposition 2026-12-08-11:17:
+RUFU-785 gave the mailbox wake reconciliation decision a durable home. `decisionInput` is the
+authoritative re-validation key: it carries `mailboxWakeDecisionFingerprint(agent)` as evaluated
+at decision time, and a stamped row is honoured (and excluded from the reconcile candidate set)
+only while that recorded value still equals today's re-derived fingerprint. `mode`/`state` are
+human diagnostics behind the two terminal outcomes and must never become a second, coarser
+predicate. Only the two recordable verdicts exist here: `scheduled`/`coalesced` and
+`recipient-missing` are deliberately never stamped, so a failed heartbeat stays retryable and a
+not-yet-existing recipient cannot lose its wake.
+*/
+export interface MessageWakeDisposition {
+  /** The terminal reconciliation decision for (messageId, agentId). */
+  outcome: "deferred-on-heartbeat" | "deferred-ineligible-state";
+  /** Recipient the decision was made for. */
+  agentId: string;
+  /** Authoritative re-validation key: mailboxWakeDecisionFingerprint(agent) at decision time. */
+  decisionInput: string;
+  /** Diagnostic only: messageResponseMode behind a deferred-on-heartbeat decision. */
+  mode?: string;
+  /** Diagnostic only: agent.state behind a deferred-ineligible-state decision. */
+  state?: string;
+  /** ISO-8601 timestamp of the decision. */
+  at: string;
+}
+
+/*
+FNXC:MailboxWakeDisposition 2026-12-08-11:40:
+RUFU-785: the write input for MessageStore.recordWakeDisposition — the same shape as the
+persisted stamp with `at` optional, so the store stamps the decision time itself when the
+caller omits it. Returned by the store as the reloaded Message, or null when the row is gone
+so a reconcile pass never throws on a race with retention cleanup.
+*/
+export interface MessageWakeDispositionInput {
+  /** The terminal reconciliation decision for (messageId, agentId). */
+  outcome: "deferred-on-heartbeat" | "deferred-ineligible-state";
+  /** Recipient the decision was made for. */
+  agentId: string;
+  /** Authoritative re-validation key: mailboxWakeDecisionFingerprint(agent) at decision time. */
+  decisionInput: string;
+  /** Diagnostic only: messageResponseMode behind a deferred-on-heartbeat decision. */
+  mode?: string;
+  /** Diagnostic only: agent.state behind a deferred-ineligible-state decision. */
+  state?: string;
+  /** ISO-8601 timestamp of the decision; defaults to the store's write time. */
+  at?: string;
+}
+
 export interface MessageMetadata extends Record<string, unknown> {
   /** Optional link to the original message when this message is a reply. */
   replyTo?: MessageReplyReference;
+  /**
+   * FNXC:MailboxWakeDisposition 2026-12-08-11:17:
+   * Terminal wake-reconciliation verdict stamped by the heartbeat reconcile pass. Written only
+   * through MessageStore.recordWakeDisposition; never a read-state change and never a wake claim.
+   */
+  wakeDisposition?: MessageWakeDisposition;
   /**
    * If true, the recipient agent is woken immediately on receipt regardless
    * of their own `messageResponseMode` setting. Sender-initiated override —
@@ -220,4 +274,12 @@ export interface MessageFilter {
    * Callers pair this with `before` to inspect a bounded snapshot interval.
    */
   after?: { createdAt: string; id: string };
+  /*
+  FNXC:MailboxWakeDisposition 2026-12-08-11:17:
+  RUFU-785: exclude ordinary mail whose recorded wake disposition was decided under exactly
+  this input. A row with no disposition, or one recorded under any other input, stays a
+  candidate. The key is owned by heartbeat wake reconciliation and is never unconditional:
+  a changed recipient decision input must re-admit the very rows it invalidates.
+  */
+  wakeDeferredInput?: string;
 }

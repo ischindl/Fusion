@@ -15,7 +15,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Database } from "../db/db.js";
 import { fromJson, toJsonNullable } from "../db/db.js";
 import { createLogger } from "../process/logger.js";
-import { DASHBOARD_USER_ID, normalizeMessageParticipant, validateMessageMetadata, type DashboardInboxCategory, type Message, type MessageCreateInput, type MessageFilter, type MessageType, type Mailbox, type ParticipantType } from "../types.js";
+import { DASHBOARD_USER_ID, normalizeMessageParticipant, validateMessageMetadata, type DashboardInboxCategory, type Message, type MessageCreateInput, type MessageFilter, type MessageType, type MessageWakeDisposition, type MessageWakeDispositionInput, type Mailbox, type ParticipantType } from "../types.js";
 import type { AsyncDataLayer } from "../postgres/data-layer.js";
 import * as asyncMessageStore from "../async-stores/async-message-store.js";
 import { sanitizeTextValue, sanitizeJsonbValue } from "../postgres/nul-sanitize.js";
@@ -368,6 +368,37 @@ export class MessageStore extends EventEmitter<MessageStoreEvents> {
     return this.rowToMessage(row);
   }
 
+  /*
+  FNXC:MailboxWakeDisposition 2026-12-08-11:50:
+  RUFU-785: the durable wake reconciliation stamp on the legacy SQLite path, mirroring the
+  PostgreSQL writer's contract exactly — a write or filter that works on one backend only is a
+  blocking defect. Same prepared-statement style as the proposal-claim writers (json_set), same
+  two constraints: never touch read/archived (a deferral must not consume mail or shrink
+  getMailbox().unreadCount) and never emit message:updated (a reconciliation stamp is not
+  user-visible content; broadcasting a dashboard refresh per deferred message would rebuild the
+  flood this card removes). Returns null when the row is gone so a reconcile pass never throws
+  on a race with retention cleanup.
+  */
+  async recordWakeDisposition(messageId: string, disposition: MessageWakeDispositionInput): Promise<Message | null> {
+    if (this.asyncLayer) {
+      return asyncMessageStore.recordWakeDisposition(this.asyncLayer.db, messageId, disposition);
+    }
+    const existing = await this.getMessage(messageId);
+    if (!existing) return null;
+    const at = disposition.at ?? new Date().toISOString();
+    const wakeDisposition: MessageWakeDisposition = {
+      outcome: disposition.outcome,
+      agentId: disposition.agentId,
+      decisionInput: disposition.decisionInput,
+      ...(disposition.mode !== undefined ? { mode: disposition.mode } : {}),
+      ...(disposition.state !== undefined ? { state: disposition.state } : {}),
+      at,
+    };
+    this.db!.prepare(`UPDATE messages SET metadata = json_set(COALESCE(metadata, '{}'), '$.wakeDisposition', json(?)), updatedAt = ? WHERE id = ?`).run(JSON.stringify(wakeDisposition), at, messageId);
+    this.db!.bumpLastModified();
+    return this.getMessage(messageId);
+  }
+
   /** Atomically acquire a pending proposal's transient creation lease. */
   async claimProposalForCreation(messageId: string): Promise<{ claimed: boolean; idempotencyKey?: string; claimOwnerToken?: string }> {
     if (this.asyncLayer) {
@@ -489,6 +520,19 @@ export class MessageStore extends EventEmitter<MessageStoreEvents> {
     if (filter?.after) {
       whereClauses.push("(createdAt > ? OR (createdAt = ? AND id > ?))");
       params.push(filter.after.createdAt, filter.after.createdAt, filter.after.id);
+    }
+    /*
+    FNXC:MailboxWakeDisposition 2026-12-08-11:50:
+    RUFU-785: input-keyed exclusion on the legacy path, parameterised like every other clause
+    (never string-interpolated). COALESCE covers a NULL metadata column so a row without any
+    metadata stays a candidate; json_extract returns NULL when the wakeDisposition key or its
+    decisionInput is absent, and '' never equals a real fingerprint. A disposition recorded
+    under a different input keeps its row a candidate — the exclusion is keyed to today's
+    fingerprint, never unconditional.
+    */
+    if (filter?.wakeDeferredInput !== undefined) {
+      whereClauses.push("COALESCE(json_extract(metadata, '$.wakeDisposition.decisionInput'), '') <> ?");
+      params.push(filter.wakeDeferredInput);
     }
     whereClauses.push(filter?.archived === true ? "archived = 1" : "(archived = 0 OR archived IS NULL)");
 

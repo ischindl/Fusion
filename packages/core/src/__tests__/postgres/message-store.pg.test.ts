@@ -274,4 +274,68 @@ pgTest("MessageStore send (PostgreSQL backend mode)", () => {
     );
     expect(fetched?.metadata?.toolOutput).toBe("payloadtail");
   });
+
+  /*
+  FNXC:MailboxWakeDisposition 2026-12-08-11:55:
+  RUFU-785: the durable wake disposition is the convergence proof of the mailbox wake
+  reconcile pass, so the PostgreSQL backend must persist it, exclude mail decided under
+  exactly today's fingerprint only, and never let the stamp consume the mail or move the
+  unread authority. A write or filter that works on one backend only is a blocking defect.
+  */
+  it("stamps a durable wake disposition with input-keyed exclusion and no read-state change", async () => {
+    const { MessageStore } = await import("../../stores/message-store.js");
+    const store = new MessageStore(null, { asyncLayer: h.layer() });
+    const sent = await store.sendMessage({
+      fromId: "agent-a",
+      fromType: "agent",
+      toId: "agent-b",
+      toType: "agent",
+      content: "defer me to my heartbeat",
+      type: "agent-to-agent",
+    });
+
+    const unreadBefore = (await store.getMailbox("agent-b", "agent")).unreadCount;
+    const agentToAgentBefore = await store.getUnreadAgentToAgentCount();
+
+    const stamped = await store.recordWakeDisposition(sent.id, {
+      outcome: "deferred-on-heartbeat",
+      agentId: "agent-b",
+      decisionInput: "on-heartbeat",
+      mode: "on-heartbeat",
+      at: "2026-12-08T10:00:00.000Z",
+    });
+
+    // The stamp persists across a fresh read and keeps its diagnostics.
+    expect(stamped?.metadata?.wakeDisposition).toMatchObject({
+      outcome: "deferred-on-heartbeat",
+      agentId: "agent-b",
+      decisionInput: "on-heartbeat",
+      mode: "on-heartbeat",
+      at: "2026-12-08T10:00:00.000Z",
+    });
+    const reloaded = await store.getMessage(sent.id);
+    expect(reloaded?.metadata?.wakeDisposition?.decisionInput).toBe("on-heartbeat");
+
+    // The stamp never consumes mail: read/archived unchanged, unread authority identical.
+    expect(reloaded?.read).toBe(false);
+    expect(reloaded?.archived).toBe(false);
+    expect((await store.getMailbox("agent-b", "agent")).unreadCount).toBe(unreadBefore);
+    expect(await store.getUnreadAgentToAgentCount()).toBe(agentToAgentBefore);
+
+    // Input-keyed exclusion: the recorded input excludes, a different input serves, an
+    // omitted key excludes nothing at all.
+    const excluded = await store.getInbox("agent-b", "agent", { read: false, wakeDeferredInput: "on-heartbeat" });
+    expect(excluded.map((message) => message.id)).not.toContain(sent.id);
+    const staleInput = await store.getInbox("agent-b", "agent", { read: false, wakeDeferredInput: "immediate|eligible" });
+    expect(staleInput.map((message) => message.id)).toContain(sent.id);
+    const omitted = await store.getInbox("agent-b", "agent", { read: false });
+    expect(omitted.map((message) => message.id)).toContain(sent.id);
+
+    // Stamping a missing id returns null without throwing (retention-cleanup race).
+    await expect(store.recordWakeDisposition("msg-wake-disposition-missing", {
+      outcome: "deferred-on-heartbeat",
+      agentId: "agent-b",
+      decisionInput: "on-heartbeat",
+    })).resolves.toBeNull();
+  });
 });

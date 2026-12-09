@@ -33,6 +33,8 @@ import {
   type Message,
   type MessageFilter,
   type MessageType,
+  type MessageWakeDisposition,
+  type MessageWakeDispositionInput,
   type ParticipantType,
 } from "../types.js";
 
@@ -239,6 +241,42 @@ export async function reconcileProposalCreation(handle: QueryHandle, messageId: 
   return resolvedTaskId ? finalizeProposalCreation(handle, messageId, existing.metadata.claimOwnerToken ?? "", resolvedTaskId) : releaseProposalClaim(handle, messageId, existing.metadata.claimOwnerToken ?? "");
 }
 
+/*
+FNXC:MailboxWakeDisposition 2026-12-08-11:45:
+RUFU-785: the durable wake reconciliation stamp, mirroring the proposal-claim writers' shape —
+read the row, read-modify-write the metadata in TypeScript through sanitizeJsonbValue, and
+return the reloaded row. Two deliberate constraints, both load-bearing for the convergence
+invariant: never touch read/archived (a deferral must not consume mail or shrink
+getMailbox().unreadCount) and never emit message:updated (a reconciliation stamp is not
+user-visible content; broadcasting a dashboard refresh per deferred message would rebuild the
+flood this card removes). Returns null when the row is gone so a reconcile pass never throws
+on a race with retention cleanup.
+*/
+export async function recordWakeDisposition(
+  handle: QueryHandle,
+  messageId: string,
+  disposition: MessageWakeDispositionInput,
+): Promise<Message | null> {
+  const existing = await getMessage(handle, messageId);
+  if (!existing) return null;
+  const at = disposition.at ?? new Date().toISOString();
+  const wakeDisposition: MessageWakeDisposition = {
+    outcome: disposition.outcome,
+    agentId: disposition.agentId,
+    decisionInput: disposition.decisionInput,
+    ...(disposition.mode !== undefined ? { mode: disposition.mode } : {}),
+    ...(disposition.state !== undefined ? { state: disposition.state } : {}),
+    at,
+  };
+  const metadata = sanitizeJsonbValue({ ...existing.metadata, wakeDisposition });
+  const rows = await handle
+    .update(schema.project.messages)
+    .set({ metadata, updatedAt: at })
+    .where(eq(schema.project.messages.id, messageId))
+    .returning(messageColumns);
+  return rows[0] ? rowToMessage(rows[0] as MessageRow) : null;
+}
+
 /**
  * FNXC:MessageStore 2026-06-24-07:05:
  * Query messages by participant direction (to = inbox, from = outbox).
@@ -274,6 +312,20 @@ export async function queryMessagesByParticipant(
   if (filter?.after) {
     const { createdAt, id } = filter.after;
     conditions.push(sql`(${schema.project.messages.createdAt} > ${createdAt} OR (${schema.project.messages.createdAt} = ${createdAt} AND ${schema.project.messages.id} > ${id}))`);
+  }
+  /*
+  FNXC:MailboxWakeDisposition 2026-12-08-11:45:
+  RUFU-785: input-keyed exclusion — hide only mail whose recorded wake disposition was decided
+  under exactly this fingerprint. It can never be unconditional: a recipient whose mode or
+  eligibility class changed must re-admit the very rows its stale stamp covers, or the
+  re-validation rule and the shipped wake case become unreachable. A row with no disposition, a
+  NULL metadata column, or a disposition recorded under any other input stays a candidate
+  (NULL comparison -> COALESCE false -> NOT false = true). The value is parameterised, never
+  string-interpolated.
+  */
+  if (filter?.wakeDeferredInput !== undefined) {
+    const metadata = schema.project.messages.metadata;
+    conditions.push(sql`NOT COALESCE(${metadata}->'wakeDisposition'->>'decisionInput' = ${filter.wakeDeferredInput}, false)`);
   }
   conditions.push(archivedCondition(filter?.archived));
   const limit = filter?.limit ?? 100;
