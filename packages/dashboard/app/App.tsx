@@ -107,6 +107,7 @@ import { useNotes } from "./hooks/useNotes";
 import { useTaskHandlers } from "./hooks/useTaskHandlers";
 import { useRemoteNodeData } from "./hooks/useRemoteNodeData";
 import { useRemoteNodeEvents } from "./hooks/useRemoteNodeEvents";
+import { NodeRegistryProvider } from "./context/NodeRegistryContext";
 import { isLikelyTabSuspensionError } from "./hooks/visibilitySuspension";
 import { NodeProvider, useNodeContext } from "./context/NodeContext";
 import { FileBrowserProvider } from "./context/FileBrowserContext";
@@ -2869,6 +2870,13 @@ const { tasks, isStale, isBoardRefreshInFlight, createTask, moveTask, boostTask,
   fragment keeps the window-manager scope and the provider stack exactly as they were.
   */
   return (
+    /*
+    FNXC:NodeRegistryContext 2026-12-09-01:30:
+    The single useNodes() owner (this component) pushes the registry snapshot down to the card
+    surfaces via context, so a delegated-task chip on TaskCard resolves the node NAME without
+    prop-drilling through Column/WorktreeGroup/DockTaskList or re-polling /api/nodes per card.
+    */
+    <NodeRegistryProvider nodes={nodes}>
     <>
     <DashboardWindowManagerScope scopeKey={currentProject?.id} />
     <ViewLayoutProvider projectId={currentProject?.id}>
@@ -3466,6 +3474,7 @@ const { tasks, isStale, isBoardRefreshInFlight, createTask, moveTask, boostTask,
     </ConfirmDialogProvider>
     </ViewLayoutProvider>
     </>
+    </NodeRegistryProvider>
   );
 }
 

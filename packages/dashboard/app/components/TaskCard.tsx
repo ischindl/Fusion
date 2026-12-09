@@ -5,6 +5,8 @@ import type { TFunction } from "i18next";
 import { memo, useCallback, useState, useRef, useEffect, useLayoutEffect, useMemo, type CSSProperties, type ReactElement } from "react";
 import { createPortal } from "react-dom";
 import { Link, Clock, Layers, Pencil, ChevronDown, Folder, Target, Bot, Trash2, RotateCw, Zap, UserCheck, Lock, GitBranch, GitPullRequest, AlertTriangle, Eye, MoreHorizontal, Sparkles, X } from "lucide-react";
+import { NodeHealthDot } from "./NodeHealthDot";
+import { useNodeRegistry } from "../context/NodeRegistryContext";
 /* FNXC:TaskFollowUp 2026-09-17-18:10: FN-513's shared sub-type test, reachable through the browser-safe core leaf. */
 import { isFollowUpTask, isTaskParkedAgainstRediscovery } from "@fusion/core";
 import type { Task, TaskDetail, Column, ColumnId, PrInfo, IssueInfo, GithubIssueAction, MergeResult, PlannerOversightLevel } from "@fusion/core";
@@ -4121,6 +4123,18 @@ function TaskCardComponent({
       )}
     </div>
   ) : null;
+  /*
+  FNXC:NodeExecutionChip 2026-12-09-01:30:
+  Operator decision 2026-12-09: one board must show WHERE each task executes. A delegated task is
+  a central-board row (claim-based dispatch: central.task_claims), so the chip belongs on this
+  card. executionNode resolves task.nodeId against the registry snapshot; a "local"-type node is
+  where the board already runs the task, so it renders no chip, and an unresolvable id renders
+  nothing at all — the registry is the only naming authority and a bare id is never fabricated
+  into a node name.
+  */
+  const nodeRegistry = useNodeRegistry();
+  const executionNode = task.nodeId ? nodeRegistry.get(task.nodeId) : undefined;
+  const executionNodeBadge = executionNode && executionNode.type !== "local" ? executionNode : undefined;
   const hasWorkflowBadge = typeof workflowBadge?.workflowId === "string"
     && workflowBadge.workflowId.trim().length > 0
     && typeof workflowBadge.workflowName === "string"
@@ -5333,6 +5347,26 @@ function TaskCardComponent({
           >
             <WorkflowIcon workflowId={workflowBadge.workflowId} icon={workflowBadge.workflowIcon} decorative />
             <span>{workflowBadge.workflowName}</span>
+          </span>
+        </div>
+      )}
+      {executionNodeBadge && (
+        /*
+        FNXC:NodeExecutionChip 2026-12-09-01:30:
+        Placement rule: the execution-node chip anchors below the workflow identity row, beside the
+        plugin badge slots, and never inside the footer cluster — the footer owns cost/time and the
+        workflow row owns lifecycle identity; the node is a third fact (where the work runs).
+        */
+        <div className="card-node-badge-row" data-testid="card-node-badge-row">
+          <span
+            className={`card-node-badge card-node-badge--${executionNodeBadge.status}`}
+            title={t("tasks.executionNodeTitle", "Executes on node {{node}}", { node: executionNodeBadge.name })}
+            aria-label={t("tasks.executionNodeAriaLabel", "Execution node {{node}}", { node: executionNodeBadge.name })}
+            data-testid="card-node-badge"
+            data-node-id={executionNodeBadge.id}
+          >
+            <NodeHealthDot status={executionNodeBadge.status} compact />
+            <span>{executionNodeBadge.name}</span>
           </span>
         </div>
       )}

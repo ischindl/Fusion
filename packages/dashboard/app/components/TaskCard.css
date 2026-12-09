@@ -406,6 +406,56 @@ FN-7780 anchors the created-by-agent badge in its own bottom-left row before wor
   flex: 0 1 auto;
 }
 
+/*
+FNXC:NodeExecutionChip 2026-12-09-01:30:
+Operator decision 2026-12-09: one board shows WHERE each task executes. The chip is a self-contained
+pill modelled on .card-workflow-badge (same sizing, truncation, and token vocabulary) so it joins
+the card's bottom badge stack without altering layout. Status modifiers tint the pill from the
+semantic status tokens; the NodeHealthDot inside carries liveness independently of the tint, and
+offline/connecting keep the neutral base so a quiet node never reads as an alarm.
+*/
+.card-node-badge-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  min-width: 0;
+  margin-top: var(--space-xs);
+}
+
+.card-node-badge {
+  display: inline-flex;
+  align-items: center;
+  column-gap: calc(var(--space-xs) / 2);
+  max-width: min(100%, 18ch);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.625rem;
+  font-weight: 600;
+  line-height: 1;
+  padding: calc(var(--space-xs) / 2) var(--space-sm);
+  border: var(--btn-border-width) solid transparent;
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--text-muted);
+}
+
+.card-node-badge > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.card-node-badge--online {
+  background: color-mix(in srgb, var(--color-success) 12%, transparent);
+  border-color: color-mix(in srgb, var(--color-success) 30%, transparent);
+}
+
+.card-node-badge--error {
+  background: color-mix(in srgb, var(--color-error) 12%, transparent);
+  border-color: color-mix(in srgb, var(--color-error) 30%, transparent);
+}
+
 .card-no-commits-expected-badge {
   background: color-mix(in srgb, var(--text-muted) 18%, transparent);
   border-color: color-mix(in srgb, var(--text-muted) 35%, transparent);
