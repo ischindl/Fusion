@@ -3397,6 +3397,37 @@ sweep's repeated-failure bound writes a `retryAfter`/`deferredSince`/`lastError`
 throws, no stamp can land, and this per-window row is then the only evidence the row keeps failing —
 bounded by the six-hour bucket, never silenced, and the row deliberately stays due.
 
+RUFU-1368 gave this member a **cause and an owner**, after measuring 85 `sweep:candidate-failure` rows in
+one four-hour window with no surface a human reads that named either. The cause is a third closed key on
+the candidate row: `cause`, drawn from `SWEEP_FAILURE_CAUSES` (`task-read`, `verdict-evaluation`,
+`row-transition`, `audit-emit`, `unattributed`), naming WHICH seam inside the arm threw. It is assigned by
+construction, never read from prose: the per-item body wraps each risky await in a labelling helper that
+sets the label before the operation and clears it after the operation SUCCEEDS, so a throw leaves the
+label of the seam that actually died. `unattributed` is an honest absence — a throw no labelled seam
+carried — and a row carrying it tells the reader the vocabulary needs one more member. The key is emitted
+only when the caller named one: the other sweeps' candidate rows are unchanged, and an absent `cause`
+means "this caller did not attribute", never "nothing attributed". `sweepFailureMetadata` still takes no
+error parameter, so the no-prose guarantee above is unchanged.
+
+The owner is the **card itself**: `workflow_work_items.task_id` is a cascade foreign key, so a candidate
+is always a live card row, and the card carries the ownership. One History line per `(node, cause)` per
+six-hour window is written through the duck-typed `logEntryOnce` seam (`retry-refusal-log.ts`'s precedent,
+with a `logEntry` fallback and a bounded write race): it names what the pass could not do and what it did
+instead, and names no repair command an agent cannot perform. A bare `logEntry` was rejected here — this
+sweep's own history records a card accumulating 782 identical recovery lines under it. The console keeps
+its evidence but rides the same bound: the per-candidate warn is gated on the episode claim
+`emitSweepFailureAudit` returns (one warn per `(sweep, card, stage, window)`, identical repeats demoted to
+debug), plus one aggregate warn per pass naming the count. The audit row's per-candidate-per-window
+cadence is unchanged, and no window, threshold, or retry was widened to quiet the storm.
+
+What this class still does NOT claim: that the failure recovered, and that the aggregate
+`sweep:pass-failure` reporting reaches a human. Who reads the pass-level row is RUFU-1285's open decision
+and is deliberately not duplicated here. The intake arithmetic is also worth recording: the 85 rows were
+per-candidate-per-window rows across projects and engine restarts (99 `store:open` rows over 14 pids in
+one four-hour window re-claim the in-process memo), not candidates multiplied by passes — the dedupe key
+already bucketed per window, so the volume was distinct failing candidates and restarts, one of each
+per episode.
+
 The instrumented body is `reconcileStrandedContinuationsFrom`, and the registered sweep name is a one-line
 caller of it (RUFU-616 step 5). That indirection exists because a second entry point needed the same
 fences: `settleStrandedContinuationsForTask(taskId)` lets the boundary that just proved a session is dead —

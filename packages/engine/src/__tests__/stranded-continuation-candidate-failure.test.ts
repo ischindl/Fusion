@@ -159,6 +159,10 @@ let consoleWarns: () => string[];
 let warnSpy: ReturnType<typeof vi.spyOn>;
 
 beforeEach(() => {
+  // mockClear does not reset an implementation a previous test installed; the sink must be
+  // resolvable again or a later test's healthy candidate fails on a poisoned mock.
+  recordRunAuditEventMock.mockReset();
+  recordRunAuditEventMock.mockImplementation(async () => undefined);
   recordRunAuditEventMock.mockClear();
   const collected: string[] = [];
   consoleWarns = () => collected.splice(0, collected.length);
@@ -301,8 +305,10 @@ describe("RUFU-1368 — the console bound keeps the per-candidate line to one pe
     const h = harness(rows, { readFails: ["RUFU-A", "RUFU-B"] });
 
     await h.manager().reconcileStrandedWorkflowContinuations();
-    expect(aggregateWarnCount()).toBe(1);
-    const aggregate = consoleWarns().find((message) => message.includes("aggregate"));
+    // One drain, then assert both the count and the sentence: aggregateWarnCount() consumes the buffer.
+    const lines = consoleWarns();
+    expect(lines.filter((message) => message.includes("aggregate"))).toHaveLength(1);
+    const aggregate = lines.find((message) => message.includes("aggregate"));
     expect(aggregate).toContain("2");
   });
 

@@ -478,6 +478,13 @@ describe("planning liveness protects a live plan continuation", () => {
         sweep: "reconcile-stranded-workflow-continuations",
         stage: "continuation-repair",
         taskId: "FN-1001",
+        /*
+        FNXC:SweepFailureAudit 2026-12-07-20:05 (RUFU-1368):
+        The candidate row now also names WHICH seam died: this fake's card read throws transiently,
+        so the attributed cause is `task-read`. The key set grew; nothing was loosened — the old
+        three-key shape encoded the pre-RUFU-1368 row.
+        */
+        cause: "task-read",
       },
     }));
     expect(JSON.stringify(rows[0])).not.toContain("row read exploded");
