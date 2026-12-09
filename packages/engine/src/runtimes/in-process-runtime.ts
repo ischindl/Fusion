@@ -1762,6 +1762,14 @@ export class InProcessRuntime
   private credentialRotator?: CredentialInstanceRotator;
   /** FNXC:PlanReviewLease 2026-07-26-20:42: cluster node id stamped onto review-gate leases; undefined until start() resolves it, or if resolution fails. */
   private localNodeId?: string;
+  /*
+  FNXC:SlaveScopedDispatch 2026-12-09-14:58 (RUFU-1412):
+  True when this process's own registry identity resolves to a type="remote" row - a scoped
+  worker in the master/slave topology. Resolved once in start() next to localNodeId (same async
+  registry read); the scheduler consumes it through a getter because its options are constructed
+  before start() resolves the identity.
+  */
+  private slaveMode = false;
   private selfHealingManager?: SelfHealingManager;
   private leaseManager?: MeshLeaseManager;
   private leaseCentralClaimStore?: AsyncCentralClaimStore;
@@ -2265,6 +2273,9 @@ export class InProcessRuntime
           runtimeLog.debug(`Scheduled task ${task.id}`);
         },
         onBlocked: () => {},
+        /* FNXC:SlaveScopedDispatch 2026-12-09-14:58: getter, not a value - slave mode is resolved
+        in start() after the async registry read (same reason as the executor's getLocalNodeId). */
+        isSlaveMode: () => this.slaveMode,
         validateNodeDispatch: async (nodeId) => {
           const mappedPath = await this.centralCore.getProjectNodePath(this.config.projectId, nodeId);
           const mappingVerdict = validateProjectNodeMapping({ nodeId, mappedPath });
@@ -2951,13 +2962,25 @@ export class InProcessRuntime
       resolved once here; the dispatch guard and lease attribution share it.
       */
       let localNodeId: string | undefined;
+      let resolvedSlaveMode = false;
       try {
         const registeredNodes = await this.centralCore.listNodes();
         localNodeId = resolveLocalRegistryNodeId(registeredNodes, resolveConfiguredNodeName());
+        /*
+        FNXC:SlaveScopedDispatch 2026-12-09-14:58 (RUFU-1412):
+        Master/slave topology: an identity resolving to a type="remote" registry row is a scoped
+        worker and dispatches only tasks routed to itself. The central (type="local") and every
+        unresolvable identity stay masters, so the flag is true ONLY for an explicitly registered
+        remote node - never by accident, and never for the process that owns the registry.
+        */
+        resolvedSlaveMode =
+          localNodeId !== undefined &&
+          registeredNodes.find((node) => node.id === localNodeId)?.type === "remote";
       } catch (error) {
         runtimeLog.warn(`Could not resolve local node id for review-gate lease attribution: ${error instanceof Error ? error.message : String(error)}`);
       }
       this.localNodeId = localNodeId;
+      this.slaveMode = resolvedSlaveMode;
 
       this.selfHealingManager = createRuntimeSelfHealingManager(this.taskStore, this.scheduler, {
         rootDir: this.config.workingDirectory,

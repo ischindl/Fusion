@@ -1368,6 +1368,15 @@ export interface SchedulerOptions {
   validateNodeDispatch?: (nodeId: string) => Promise<NodeDispatchValidationResult>;
   /** Local node identifier used to distinguish self-owned leases from foreign-owned leases. Default: "local". */
   localNodeId?: string;
+  /*
+  FNXC:SlaveScopedDispatch 2026-12-09-14:58:
+  Master/slave topology on a shared database (RUFU-1412 scope B/C). When true this engine is a
+  scoped WORKER: it dispatches only tasks routed to itself and defers every unrouted task to the
+  master. The getter shape mirrors the executor's getLocalNodeId - the flag is resolved in
+  InProcessRuntime.start() AFTER the async registry read, while scheduler options are constructed
+  before it, so a captured value would freeze `false` and silently re-open the whole-board race.
+  */
+  isSlaveMode?: () => boolean;
   /** Optional shared auto-claim snapshot manager for invalidation on task mutations. */
   snapshotManager?: AutoClaimSnapshotManager;
   /**
@@ -4299,6 +4308,23 @@ export class Scheduler {
 
           let effectiveNode = resolveEffectiveNode(freshTask, settings);
           logTaskRouting(task.id, effectiveNode);
+
+          /*
+          FNXC:SlaveScopedDispatch 2026-12-09-14:58 (RUFU-1412):
+          A scoped worker (its registry identity resolves to a type="remote" row) must never race
+          the master engine for the whole board: an unrouted task is the MASTER's, and winning its
+          claim would execute non-delegated work on worker hardware. Defer here, silently - the
+          deferral is the worker's normal state, not an anomaly, so no History line is written and
+          the routed-elsewhere refusal below stays the only card-narrated node refusal. The refusal
+          rides the same gate vocabulary ("node-routing") because it IS node-routing policy: the
+          worker scopes its admission to its own routed set. Fail-safe direction: a process that
+          cannot resolve a remote identity never sets the flag and keeps the exact pre-existing
+          behavior, so a misconfigured node behaves as a master instead of idling.
+          */
+          if (this.options.isSlaveMode?.() === true && effectiveNode.nodeId === undefined) {
+            schedulerLog.debug(`Task ${task.id} deferred by slave scope - unrouted tasks stay with the master engine`);
+            return refuseReservation(pass, task.id, { gate: "node-routing" });
+          }
 
           if (effectiveNode.nodeId !== undefined && this.options.validateNodeDispatch) {
             /*
