@@ -39,6 +39,9 @@ import {
   bulkDeleteStashChatSessions,
   /* FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460): recycle re-attach skips the batch-1 sweep. */
   isRecycleReattachEnv,
+  /* FNXC:DelegationNodeIdentity 2026-12-09-14:37 (RUFU-1412): a named node resolves its OWN registry row. */
+  resolveConfiguredNodeName,
+  resolveLocalRegistryNodeId,
 } from "@fusion/core";
 /* FNXC:HumanMergeApproval 2026-09-17-22:32: FN-514 classifies the parked marker family it owns. */
 import { isHumanMergeAdmissionHold } from "../executor/workflow-admission-hold.js";
@@ -2937,11 +2940,20 @@ export class InProcessRuntime
       peer node's lease that is genuinely running" — the former is reclaimed immediately, the latter
       keeps the 15-minute staleness floor. Fail-soft: on any error the id stays undefined, leases are
       written unattributed, and floor-only semantics (the pre-existing behavior) apply.
+
+      FNXC:DelegationNodeIdentity 2026-12-09-14:37 (RUFU-1412):
+      This same id is the `localNodeId` decideNodeDispatch compares against the routed target to
+      enforce one-executor-per-routed-task. Resolving it as the type="local" row alone made a remote
+      node refuse every task routed to ITSELF on a shared database (the type="local" row is the
+      central's). resolveLocalRegistryNodeId resolves the configured node NAME first (a named node
+      owns its registry row regardless of type) and falls back to type="local" only when no name
+      matches, so the central and an unnamed node keep the exact prior behavior. The id is still
+      resolved once here; the dispatch guard and lease attribution share it.
       */
       let localNodeId: string | undefined;
       try {
         const registeredNodes = await this.centralCore.listNodes();
-        localNodeId = registeredNodes.find((node) => node.type === "local")?.id;
+        localNodeId = resolveLocalRegistryNodeId(registeredNodes, resolveConfiguredNodeName());
       } catch (error) {
         runtimeLog.warn(`Could not resolve local node id for review-gate lease attribution: ${error instanceof Error ? error.message : String(error)}`);
       }
