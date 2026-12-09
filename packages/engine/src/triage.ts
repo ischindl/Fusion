@@ -3983,6 +3983,51 @@ export class TriageProcessor {
       if (dropPreHeldExecutorSlot(task.id)) this.options.semaphore?.release();
       return;
     }
+    /*
+    FNXC:PlanningAdmissionLiveRow 2026-12-09-18:26:
+    The admission coordinator's `refresh` re-filters the poll's CAPTURED `triageTasks` snapshot on
+    every slot release, and a long-lived `admitNext` (slots held by minutes-long planner sessions)
+    can present a card whose row changed after the snapshot was taken: paused, operator-parked,
+    terminally statused, or inside a recovery backoff the snapshot predates. This chokepoint used
+    to check only in-process state, so the stale snapshot re-admitted exactly those cards past
+    every discovery filter — measured 2026-12-09 on RUFU-743/RUFU-505: a `userPaused` card
+    re-specified every ~5 minutes for 40+ minutes while `couldBeCandidate` refused paused rows on
+    every fresh poll, and `fn task pause` could not stop the loop because the driver never
+    re-read the row. The live row is the source of truth; the snapshot object is a mirror, and a
+    mirror is what the loop was reading (the RUFU-648 lesson, one lane over). The predicate set
+    mirrors `couldBeCandidate`'s cheap half — discoverReadyPlanningTasks documents that half as
+    "kept deliberately in sync", and this guard is its admission-time twin. A vanished row refuses
+    too: planning a card that no longer exists launders it back onto the board. An unreadable row
+    refuses (fail-closed) — the next poll re-reads fresh and re-admits honestly, so a transient
+    store fault costs one admission, never an unproven one.
+    */
+    let liveAdmissionRefusal: string;
+    try {
+      const liveRow = await this.store.getTask(task.id);
+      liveAdmissionRefusal = !liveRow
+        ? "row-gone"
+        : liveRow.paused
+          ? "paused"
+          : liveRow.userPaused === true
+            ? "user-paused"
+            : isOperatorClosureDisposition(liveRow)
+              ? "operator-closure"
+              : liveRow.status === "awaiting-approval" || liveRow.status === "failed" || liveRow.status === "stuck-killed"
+                ? `terminal-status:${liveRow.status}`
+                : liveRow.nextRecoveryAt && new Date(liveRow.nextRecoveryAt).getTime() > Date.now()
+                  ? "recovery-backoff"
+                  : getActivePrincipalHoldCooldown(task.id)
+                    ? "principal-hold-cooldown"
+                    : ""
+    } catch {
+      liveAdmissionRefusal = "live-row-unreadable";
+    }
+    if (liveAdmissionRefusal) {
+      planLog.warn(`${task.id}: planning admission refused at the live-row chokepoint (${liveAdmissionRefusal}) — releasing the pre-held slot and dropping the coordinator claim`);
+      if (dropPreHeldExecutorSlot(task.id)) this.options.semaphore?.release();
+      this.coordinatorAdmittedTaskIds.delete(task.id);
+      return;
+    }
     const planningGeneration = this.resetFence.currentGeneration(task.id);
     this.activePlanningGenerations.set(task.id, planningGeneration);
     /*
