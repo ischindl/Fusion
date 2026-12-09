@@ -1218,6 +1218,20 @@ export type DatabaseMutationType =
   /** Metadata: { taskId, source, branch, baseBranch, reason } — identifiers and fixed outcomes only. */
   | "task:reconcile-absent-branch-unproven"
   /*
+  FNXC:StallParkMergeRecovery 2026-12-08-18:26 (RUFU-403):
+  One row per merge recovery attempt on a SINGULAR card the engine's own in-review stall park was
+  holding while its worktree was gone. Metadata: { taskId, source, branch, baseBranch, outcome } —
+  ids, the recorded branch identifier, and a fixed outcome enum only; refusal sentences, verdicts,
+  and worktree paths never enter the row. `outcome` is the closed set
+  `landed-finalized` | `cleared-requeued` | `signature-drift` | `gate-refused` | `auto-merge-off`
+  | `worktree-recreate-failed` | `worktree-recreate-unwired` | `enqueue-refused`.
+  Deliberately OUTSIDE the curated delivery-pipeline tables of docs/run-audit.md (the FN-9304
+  `task:reconcile-absent-branch-*` siblings and the RUFU-357 workspace row are the precedent),
+  documented there as prose. `worktree-recreate-unwired` is declared for the fallback-seam shape
+  and is unreachable while the recovery lane calls `acquireTaskWorktree` directly.
+  */
+  | "task:reconcile-absent-branch-park-repaired"
+  /*
   FNXC:WorkspaceLandedReconcile 2026-11-01-08:27 (RUFU-357):
   One row per workspace commit-free discharge from the landed-review reconcile fence.
   Metadata: { taskId, source, repoCount, dischargedCount, repoBasis (repo → "zero-ahead"|"landed"),

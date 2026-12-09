@@ -93,6 +93,16 @@ const CLEAR_SITE_CENSUS: Record<string, ClearSiteClass> = {
   // disproven-park branch is exempt, which `stale arm places its guard between the two fence calls` pins.
   staleContentParkReleasePatch: "guarded-at-admission",
   clearStallParkAfterNoVerdictSeed: "guarded-at-admission",
+  /*
+  FNXC:StallParkMergeRecovery 2026-12-09-15:00 (RUFU-403):
+  The FN-9304 fence's finalize write now clears the pause PAIR for the singular engine-stall-park class it
+  admits (RUFU-403 Step 1). The release is inside the arm's own CAS: `commitIfCurrent` re-derives
+  `isEngineAuthoredInReviewStallPark` in the same updater, so a park lifted or replaced between read and
+  write voids the write as `raced` — an operator action is never overwritten. Exempt for the same reason
+  `reconcileWorkspaceLandedReview` is: the land is proven before the release, and the card has no loop
+  left to run.
+  */
+  reconcileLandedReviewTask: "exempt",
   // Exempt lanes, each with its own reason.
   reconcileOrphanedNonConvergenceHolds: "exempt",
   reconcileTerminalBranchConflictParks: "exempt",
@@ -101,6 +111,15 @@ const CLEAR_SITE_CENSUS: Record<string, ClearSiteClass> = {
   enqueueWorkspaceMergeBounded: "exempt",
   closeCommitFreeWorkspaceDelivery: "exempt",
   reconcileWorkspaceLandedReview: "exempt",
+  /*
+  FNXC:StallParkMergeRecovery 2026-12-09-15:00 (RUFU-403):
+  The merge recovery leg for the admitted singular class: it clears the park, re-creates the worktree
+  through the acquisition seam, and re-enqueues the merge. The lift is bounded by the arm's own premise,
+  not by the no-attempt register: once the park is cleared, `isEngineAuthoredInReviewStallPark` is false
+  and the sweep arm can never re-fire for the same episode; a re-stalled card gets a NEW park episode
+  owned by the lanes that bound those. Transient liveness refusals defer with no write at all.
+  */
+  recoverStallParkedReviewTaskWithMissingWorktree: "exempt",
 };
 
 /** Why each exempt lane may lift the pause with a saturated register. Kept here, not in a comment, so the
@@ -113,6 +132,9 @@ const EXEMPT_REASONS: Record<string, string> = {
   enqueueWorkspaceMergeBounded: "same as above through the shared enqueue helper",
   closeCommitFreeWorkspaceDelivery: "delivers a zero-commit card whose delivery is proven; nothing is left to stall on",
   reconcileWorkspaceLandedReview: "the land is already proven delivered; the release closes a card that has no loop left to run",
+  // RUFU-403: the proven-landed finalize write and the premise-bounded recovery leg.
+  reconcileLandedReviewTask: "the land is proven by the fence's own evidence before the release, and the CAS re-derives the stall classifier in the same write so drift voids it; the card has no loop left to run",
+  recoverStallParkedReviewTaskWithMissingWorktree: "the lift happens at most once per park episode: clearing the park falsifies the arm's own premise (park present + worktree missing), and the card is handed to the merge lane that owns its delivery",
 };
 
 function linesOf(relativePath: string): string[] {
@@ -167,6 +189,15 @@ const OTHER_PAUSE_CLEARING_MODULES: Record<string, string> = {
   "packages/core/src/tasks/manual-retry-reset.ts": "the operator Retry door itself (and it nulls this register)",
   "packages/core/src/task-store/reset-lifecycle.ts": "lifecycle reset requested by a human lane move",
   "packages/core/src/tasks/task-external-block.ts": "the external-block owner discharges its own park",
+  /*
+  FNXC:StallParkCensusClosureOps 2026-12-09-15:00:
+  closure-ops.ts joined this population when RUFU-1327's closure fence discharge landed and the census
+  was never updated with it — main's engine suite has been red on this file since. The writer is
+  `closeTaskOutsideWorkflow`, the operator-closure door: it discharges its OWN operator-closure fence
+  after a durable human decision, so it is an operator door like manual-retry-reset, not a lane the
+  stall register bounds.
+  */
+  "packages/core/src/task-store/closure-ops.ts": "the RUFU-1327 closure door discharges its own operator-closure fence after a durable human decision — an operator door, not a stall-register lane",
 };
 
 describe("stall-park release arm census", () => {

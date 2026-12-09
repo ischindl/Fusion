@@ -962,3 +962,94 @@ describe("reconcileLandedReviewTask durable refusal marker", () => {
     expect(seed).toHaveBeenCalledTimes(1);
   });
 });
+
+/*
+FNXC:StallParkMergeRecovery 2026-12-08-17:56 (RUFU-403):
+The singular engine-stall-park admission. Every fixture below is SINGULAR (non-workspace, no repositoryScope):
+a workspace card in this shape is admitted by the untouched `workspaceStallParkAdmission` operand instead,
+which is why the workspace witnesses stay byte-identical. The negative twins are the fixtures the old
+admission already refused, asserted at the same reason so the superset claim is measurable: ADD a term,
+never replace one.
+*/
+describe("reconcileLandedReviewTask — singular engine-stall-park admission (RUFU-403)", () => {
+  function stallParkedTask(overrides: Partial<Task> = {}): Task {
+    return baseTask({
+      id: "RUFU-403",
+      paused: true,
+      pausedReason: "in-review-stall-deadlock",
+      status: "failed",
+      error: "In-review stall deadlock: card held by the in-review stall disposition",
+      ...overrides,
+    });
+  }
+
+  it("finalizes a singular stall-parked card with landed content and clears all four park fields in one CAS write", async () => {
+    const { store, tasks, updateTaskAtomic } = storeWithTask(stallParkedTask());
+    const manager = managerWithStubs(store);
+
+    const result = await manager.reconcileLandedReviewTask("RUFU-403", { source: "self-healing" });
+
+    expect(result).toMatchObject({ outcome: "reconciled", sha: "abc123", strategy: "trailer" });
+    const after = tasks.get("RUFU-403")!;
+    expect(after).toMatchObject({
+      paused: false,
+      pausedReason: null,
+      status: null,
+      error: null,
+      mergeDetails: { mergeConfirmed: true, commitSha: "abc123" },
+    });
+    // The park clear is part of the SAME finalize write, not a second pass.
+    expect(updateTaskAtomic).toHaveBeenCalledTimes(1);
+  });
+
+  it("admits the same class on the manual CLI source", async () => {
+    const { store, tasks } = storeWithTask(stallParkedTask());
+    const manager = managerWithStubs(store);
+
+    await expect(manager.reconcileLandedReviewTask("RUFU-403", { source: "manual" }))
+      .resolves.toMatchObject({ outcome: "reconciled" });
+    expect(tasks.get("RUFU-403")).toMatchObject({ paused: false, pausedReason: null, status: null, error: null });
+  });
+
+  it.each([
+    ["operator pause", { userPaused: true }, "paused"],
+    ["a different (non-stall) park reason", { pausedReason: "operator-hold" }, "paused"],
+    ["a missing pause reason", { pausedReason: undefined }, "paused"],
+    ["a foreign error overwriting the deadlock reason", { error: "Unrelated failure." }, "paused"],
+  ] as const)("still refuses %s (the classifier is reused whole, never re-derived from pausedReason alone)", async (_label, overrides, reason) => {
+    const { store, updateTaskAtomic } = storeWithTask(stallParkedTask(overrides));
+    const manager = managerWithStubs(store);
+
+    await expect(manager.reconcileLandedReviewTask("RUFU-403", { source: "self-healing" }))
+      .resolves.toEqual({ outcome: "ineligible", reason });
+    expect(updateTaskAtomic).not.toHaveBeenCalled();
+  });
+
+  it("keeps a merge-confirmed singular stall park on RUFU-306's post-merge lane and still annotates the refusal", async () => {
+    const { store, tasks, updateTaskAtomic } = storeWithTask(stallParkedTask({
+      mergeDetails: { mergeConfirmed: true, commitSha: "abc123" },
+    }));
+    const manager = managerWithStubs(store);
+
+    await expect(manager.reconcileLandedReviewTask("RUFU-403", { source: "self-healing" }))
+      .resolves.toEqual({ outcome: "ineligible", reason: "paused" });
+    expect(updateTaskAtomic).not.toHaveBeenCalled();
+    // RUFU-306's annotation survives: the refusal marker is still written for the merge-confirmed twin.
+    expect(reconcileRefusalLines(tasks.get("RUFU-403")).length).toBeGreaterThan(0);
+  });
+
+  it("CAS-refuses when a different park replaces the stall admission between proof and write", async () => {
+    const { store, tasks, updateTaskAtomic } = storeWithTask(stallParkedTask());
+    const realAtomic = updateTaskAtomic.getMockImplementation()!;
+    updateTaskAtomic.mockImplementation(async (id: string, updater: (current: Task) => Partial<Task> | null) => {
+      // An operator action (or another lane) lifts/replaces the park after the fence read it.
+      tasks.set(id, { ...tasks.get(id)!, pausedReason: "operator-hold" } as Task);
+      return realAtomic(id, updater);
+    });
+    const manager = managerWithStubs(store);
+
+    await expect(manager.reconcileLandedReviewTask("RUFU-403", { source: "self-healing" }))
+      .resolves.toEqual({ outcome: "raced", reason: "task-state-changed" });
+    expect(tasks.get("RUFU-403")).toMatchObject({ paused: true, pausedReason: "operator-hold", status: "failed" });
+  });
+});

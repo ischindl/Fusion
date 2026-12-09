@@ -349,6 +349,14 @@ import {
 } from "./duplicate-marker-clear.js";
 import { mergeEffectiveSettings } from "./project/effective-settings.js";
 import { RemovalReason, canonicalizePath, classifyTaskWorktree, describeRegisteredWorktrees, isInsideWorktreesDir, getRegisteredWorktreeBranchMap, getRegisteredWorktreePaths, isUsableTaskWorktree, relocateReclaimableWorktreeIntoRoot, removeWorktree, resolveWorktreeBackend, scanIdleWorktrees, scanOrphanedBranches } from "./worktree/worktree-pool.js";
+/*
+FNXC:StallParkMergeRecovery 2026-12-08-18:26 (RUFU-403):
+The recovery leg re-creates a missing worktree through the SAME acquisition seam the dispatch lanes use
+(the merger's merge-reuse precedent at merger.ts's recovery call), never a hand-rolled `git worktree add`
+apart from this one: acquisition owns the registry, the persistence of `task.worktree`/`branch`
+provenance, and the reclaim semantics a stale registration needs.
+*/
+import { acquireTaskWorktree } from "./worktree/worktree-acquisition.js";
 // FNXC:WorktreePreservation 2026-11-08-15:15 (RUFU-278): the classifier comes from the preservation leaf, not the
 // pool barrel this file already imports removeWorktree from, so a test doubling the barrel cannot erase the
 // distinction between a protection and a failure here.
@@ -29677,18 +29685,41 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
     The pause guard learns AUTHORSHIP, because the target population is parked by the engine itself:
     the 2026-10-03 addendum measured the 16 uniq=0 saneca cards sitting `paused: true` with
     `pausedReason: "in-review-stall-deadlock"` written by the engine's own stall disposition — a
-    literal "no user pause" fence would refuse them forever. Admission is exactly
-    `isWorkspaceTask && !mergeConfirmed && isEngineAuthoredInReviewStallPark(task)`; the classifier is
-    reused whole (it also rejects `userPaused` and a park whose `error` was overwritten by a later
-    failure), never re-derived from `pausedReason` alone. For every other shape the guard below
-    returns `refuseMergeConfirmedHold(…, "paused")` byte-identically, and liveness stays enforced
-    AFTER admission: the userPaused / live-session / executing / lease guards still run before this
-    method may write anything, and the discharge itself is only granted when EVERY obligation
-    repository proves out — admitting the pause never skips a probe.
+    literal "no user pause" fence would refuse them forever. The classifier is reused whole (it also
+    rejects `userPaused` and a park whose `error` was overwritten by a later failure), never
+    re-derived from `pausedReason` alone. For every shape the admission below does NOT name, the
+    guard returns `refuseMergeConfirmedHold(…, "paused")` byte-identically, and liveness stays
+    enforced AFTER admission: the userPaused / live-session / executing / lease guards still run
+    before this method may write anything, and the discharge itself is only granted when EVERY
+    obligation repository proves out — admitting the pause never skips a probe.
+
+    The admission spelling has moved three times and each move was ADDITIVE; the invariant, not the
+    conjunct list, is the contract:
+    - RUFU-357 authored it as `isWorkspaceTask && !mergeConfirmed && isEngineAuthoredInReviewStallPark(task)`;
+    - RUFU-451 extracted the workspace conjuncts into `unconfirmedWorkspaceCard`, widening ownership to a
+      confirmed `repositoryScope` (a multi-repo obligation set with zero acquired worktrees);
+    - RUFU-599 OR-ed `recordedCommitFreeDelivery !== undefined` so a merge-confirmed workspace card with a
+      recorded commit-free delivery (SANE-482's shape) is no longer refused at `"paused"` either.
+    A future lane must OR a new operand onto `stallParkAdmission`, never REPLACE it: replacing drops a
+    previously admitted population and is how the RUFU-599 closeout witness would go red.
+
+    FNXC:StallParkMergeRecovery 2026-12-08-17:56 (RUFU-403):
+    The singular term: a NON-merge-confirmed card carrying the engine's own stall park is admitted by
+    authorship alone, with no workspace ownership conjunct. RUFU-004 is the witness — plan-review passed,
+    code-review APPROVE, every step done, `worktree` NULL, branch present, parked by the in-review stall
+    detector — and every recovery lane refused it: the auto-merge sweep filters paused cards,
+    `getTaskMergeBlocker` refuses any pause, and this fence's pause admission admitted only WORKSPACE-owned
+    shapes. The engine's OWN park must not disqualify the card from the recovery that owns its missing
+    state (the same invariant RUFU-380's dispatch lane and RUFU-391's no-verdict review lane encode).
+    `mergeConfirmed !== true` stays on the NEW operand only: a merge-confirmed SINGULAR stall park belongs
+    to RUFU-306's post-merge lane and keeps today's `"paused"` refusal; the left operand still admits
+    RUFU-599's merge-confirmed commit-free workspace shape unchanged, so this is a strict superset.
     */
     const workspaceStallParkAdmission = (unconfirmedWorkspaceCard || recordedCommitFreeDelivery !== undefined)
       && isEngineAuthoredInReviewStallPark(task);
-    if (task.paused && !workspaceStallParkAdmission) return await this.refuseMergeConfirmedHold(task, options.source, "paused");
+    const stallParkAdmission = workspaceStallParkAdmission
+      || (task.mergeDetails?.mergeConfirmed !== true && isEngineAuthoredInReviewStallPark(task));
+    if (task.paused && !stallParkAdmission) return await this.refuseMergeConfirmedHold(task, options.source, "paused");
     if (task.userPaused) return await this.refuseMergeConfirmedHold(task, options.source, "user-paused");
     const livePaths = activeSessionRegistry.pathsForTask(task.id).filter((path) => activeSessionRegistry.isPathActive(path));
     if (livePaths.length > 0) return { outcome: "ineligible", reason: "live-session" };
@@ -29856,15 +29887,39 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
     (operator unpause, another reconcile attempt, engine picking the card back up) fails the CAS
     and reports `raced` rather than silently overwriting whatever changed.
     */
-    const fingerprint = JSON.stringify({ column: task.column, status: task.status ?? null, paused: !!task.paused, userPaused: !!task.userPaused, branch, mergeConfirmed: !!task.mergeDetails?.mergeConfirmed, checkoutRunId: task.checkoutRunId ?? null, checkoutLeaseRenewedAt: task.checkoutLeaseRenewedAt ?? null, enabledWorkflowSteps: task.enabledWorkflowSteps ?? [], steps: task.steps ?? [], workflowStepResults: task.workflowStepResults ?? [] });
+    /*
+    FNXC:StallParkMergeRecovery 2026-12-08-17:56 (RUFU-403):
+    The fingerprint used to be spelled TWICE (read side and commitIfCurrent) and carried no `pausedReason`,
+    so a park lifted or re-stamped between read and write still committed. It is now one local
+    (`fingerprintOf`, the idiom `reconcileWorkspaceLandedReview` already uses) and carries `pausedReason`;
+    when the card was admitted via the engine's stall park, the classifier is RE-DERIVED inside the updater
+    and any drift voids the write as `raced` — an operator action between read and write must not be
+    overwritten. The `error` text deliberately stays OUT of the shared fingerprint: the classifier
+    re-derivation is the guard, and an error term would perturb the CAS for cards that were never parked.
+    */
+    const stallParkAdmitted = task.paused === true && isEngineAuthoredInReviewStallPark(task);
+    const fingerprintOf = (current: Task) => JSON.stringify({ column: current.column, status: current.status ?? null, paused: !!current.paused, userPaused: !!current.userPaused, branch: current.branch ?? null, mergeConfirmed: !!current.mergeDetails?.mergeConfirmed, checkoutRunId: current.checkoutRunId ?? null, checkoutLeaseRenewedAt: current.checkoutLeaseRenewedAt ?? null, enabledWorkflowSteps: current.enabledWorkflowSteps ?? [], steps: current.steps ?? [], workflowStepResults: current.workflowStepResults ?? [], pausedReason: current.pausedReason ?? null });
+    const fingerprint = fingerprintOf(task);
     const mergeDetails: MergeDetails = { commitSha: check.landed.sha, mergedAt: new Date().toISOString(), mergeConfirmed: true, prNumber: getPrimaryPrInfo(task)?.number, mergeTargetBranch: mergeTarget.branch, mergeTargetSource: mergeTarget.source };
     let committed = false;
     const commitIfCurrent = (current: Task) => {
-      const currentFingerprint = JSON.stringify({ column: current.column, status: current.status ?? null, paused: !!current.paused, userPaused: !!current.userPaused, branch: current.branch ?? null, mergeConfirmed: !!current.mergeDetails?.mergeConfirmed, checkoutRunId: current.checkoutRunId ?? null, checkoutLeaseRenewedAt: current.checkoutLeaseRenewedAt ?? null, enabledWorkflowSteps: current.enabledWorkflowSteps ?? [], steps: current.steps ?? [], workflowStepResults: current.workflowStepResults ?? [] });
-      if (currentFingerprint !== fingerprint) return null;
+      if (fingerprintOf(current) !== fingerprint) return null;
+      if (stallParkAdmitted && !isEngineAuthoredInReviewStallPark(current)) return null;
       if (getTaskHardMergeBlocker(current, { reviewColumns, requiredPreMergeStepIds })) return null;
       committed = true;
-      return { mergeDetails, branch: null, branchWriteOrigin: "engine" as const, status: null, error: null, paused: false };
+      return {
+        mergeDetails,
+        branch: null,
+        branchWriteOrigin: "engine" as const,
+        status: null,
+        error: null,
+        paused: false,
+        // RUFU-403: one finalizing write clears ALL FOUR park fields, exactly as
+        // `reconcileWorkspaceLandedReview` does — pause accounting through the shared helper, never by hand.
+        ...(stallParkAdmitted
+          ? { pausedReason: null, ...computePauseAccountingPatch(current, false, new Date().toISOString(), false) }
+          : {}),
+      };
     };
     if (typeof this.store.updateTaskAtomic === "function") {
       await this.store.updateTaskAtomic(task.id, commitIfCurrent);
@@ -30689,6 +30744,41 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
             });
             continue;
           }
+          /*
+          FNXC:StallParkMergeRecovery 2026-12-08-18:26 (RUFU-403):
+          A SINGULAR card the engine's own stall park is holding, whose recorded worktree is gone, with the
+          branch present. RUFU-004 is the witness: plan-review passed, code-review APPROVE, every step done,
+          `worktree` NULL — and the card sat `paused`/`failed` forever because the auto-merge sweep filters
+          paused cards, `getTaskMergeBlocker` refuses any pause, and this sweep's fall-through below only
+          finalizes MISBOUND+landed cards. The engine's own park must not disqualify the card from the
+          recovery that owns its missing state.
+
+          The arm is strictly singular: workspace cards `continue`d above, and a confirmed `repositoryScope`
+          is a multi-repo obligation set whose landing semantics belong to the workspace lanes. A misbound
+          tip keeps the fall-through below UNCHANGED — this arm fires only on `!check.misbound`, so a card
+          whose branch tip belongs to another task is never re-enqueued toward a merge of foreign content.
+
+          The landed leg re-derives everything through the FN-9304 fence (its own branch probe, approval
+          re-derivation, CAS), so this arm adds no second opinion about delivery; `not-landed` routes to the
+          recreation leg, which clears the park, re-creates the worktree, and re-enqueues the merge. Every
+          other refusal defers silently — the card stays parked and the next pass re-decides it.
+          */
+          if (!check.misbound
+            && isEngineAuthoredInReviewStallPark(task)
+            && task.repositoryScope?.state !== "confirmed"
+            && await this.isStallParkedWorktreeMissing(task)) {
+            const result = await this.reconcileLandedReviewTask(task.id, { source: "self-healing", requireAutoMergeEligible: true });
+            if (result.outcome === "reconciled") {
+              recovered++;
+              await this.recordAbsentBranchParkRepairOutcome(task, "landed-finalized", baseBranch);
+            } else if (result.outcome === "resumed" || result.outcome === "workspace-discharged" || result.outcome === "zero-commit-discharged" || result.outcome === "workspace-delivery-closed") {
+              recovered++;
+            } else if (result.outcome === "not-landed") {
+              await this.recoverStallParkedReviewTaskWithMissingWorktree(task, settings, baseBranch);
+            }
+            // `already-complete` is silent; every other refusal defers silently (the card stays parked).
+            continue;
+          }
           if (!check.misbound || !check.landed) continue;
 
           const mergeDetails: MergeDetails = {
@@ -30766,6 +30856,211 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       log.error(`Branch-misbound in-review recovery failed: ${errorMessage}`);
       return 0;
     }
+  }
+
+  /*
+  FNXC:StallParkMergeRecovery 2026-12-08-18:26 (RUFU-403):
+  The merge recovery leg for the class the FN-9304 fence now ADMITS but cannot itself finish: a singular
+  card whose work landed nowhere (or whose landed prefix was already proven by the fence and came back
+  `not-landed`), whose recorded worktree is GONE, and whose only holder is the engine's own stall park.
+  The park is cleared, the worktree re-created through the acquisition seam, and the merge re-enqueued —
+  the card goes back to the lanes that own it instead of parking forever behind its own park.
+
+  The outcome vocabulary is closed and every value is an id, a branch identifier, or a fixed enum; the
+  row lives in `task:reconcile-absent-branch-park-repaired`. Successes always emit; repeated non-successes
+  dedupe per (card, outcome) with the key claimed ONLY on `{ outcome: "recorded" }` (the
+  `absentBranchUnprovenAuditKeys` rule — a row the sink refused must be retried, not swallowed).
+  */
+  private readonly absentBranchParkRepairAuditKeys = new Set<string>();
+
+  /**
+   * The class premise: the recorded worktree is gone (NULL pointer, or a path git no longer answers for).
+   * A probe that REFUSED reads as USABLE and skips the arm — an unanswerable git must never become proof
+   * of a missing worktree (the RUFU-425 honest-absence rule).
+   */
+  private async isStallParkedWorktreeMissing(task: Task): Promise<boolean> {
+    if (!task.worktree) return true;
+    const usable = await isUsableTaskWorktree(this.options.rootDir, task.worktree).catch(() => true);
+    return !usable;
+  }
+
+  private async recordAbsentBranchParkRepairOutcome(
+    task: Task,
+    outcome: "landed-finalized" | "cleared-requeued" | "signature-drift" | "gate-refused" | "auto-merge-off" | "worktree-recreate-failed" | "worktree-recreate-unwired" | "enqueue-refused",
+    baseBranch: string,
+  ): Promise<void> {
+    const success = outcome === "landed-finalized" || outcome === "cleared-requeued";
+    const key = `${task.id}:${outcome}`;
+    if (!success && this.absentBranchParkRepairAuditKeys.has(key)) return;
+    const audit = await emitBoundedRunAuditWithOutcome(this.store, {
+      taskId: task.id, agentId: "self-healing", runId: generateSyntheticRunId("reconcile-absent-branch", task.id), domain: "database",
+      mutationType: "task:reconcile-absent-branch-park-repaired", target: task.id,
+      metadata: { taskId: task.id, source: "self-healing", branch: task.branch ?? null, baseBranch, outcome },
+    }, { log });
+    if (audit.outcome === "recorded") this.absentBranchParkRepairAuditKeys.add(key);
+  }
+
+  /**
+   * The recovery leg's admission, re-derivable from any live row: structural refusals name their own
+   * outcome, transient liveness refusals defer silently. Synchronous on purpose so the CAS updater can
+   * re-derive it inside the transaction.
+   */
+  private stallParkRecoveryAdmissionRefusal(
+    current: Task,
+    reviewColumns: ReadonlySet<string>,
+    settings: Settings,
+  ): "class-drift" | "auto-merge-off" | "defer" | null {
+    // Class: still a singular engine-stall park, still in a review lane, never workspace-owned.
+    if (!isEngineAuthoredInReviewStallPark(current)) return "class-drift";
+    if (isWorkspaceTask(current) || current.repositoryScope?.state === "confirmed") return "class-drift";
+    if (!reviewColumns.has(current.column)) return "class-drift";
+    // Liveness: a live owner re-decides the card better than this lane can.
+    const livePaths = activeSessionRegistry.pathsForTask(current.id).filter((path) => activeSessionRegistry.isPathActive(path));
+    if (livePaths.length > 0) return "defer";
+    if (executingTaskLock.has(current.id) || this.options.isTaskActive?.(current.id) === true) return "defer";
+    if (current.status === "executing" || current.status === "in-progress" || isMergeActiveStatus(current.status)) return "defer";
+    const graceMs = (settings.taskStuckTimeoutMs ?? STALE_ACTIVE_BRANCH_EXECUTION_GRACE_MS) * PHANTOM_EXECUTOR_BINDING_AGE_MULTIPLIER;
+    const leaseAge = current.checkoutLeaseRenewedAt ? Date.now() - Date.parse(current.checkoutLeaseRenewedAt) : Number.POSITIVE_INFINITY;
+    if (current.checkoutRunId && Number.isFinite(leaseAge) && leaseAge >= 0 && leaseAge < graceMs) return "defer";
+    if (!allowsAutoMergeProcessing(current, settings)) return "auto-merge-off";
+    return null;
+  }
+
+  private async recoverStallParkedReviewTaskWithMissingWorktree(
+    task: Task,
+    settings: Settings,
+    baseBranch: string,
+  ): Promise<void> {
+    const live = await this.store.getTask(task.id).catch(() => null);
+    if (!live) return;
+
+    const reviewColumns = await resolveProjectColumnsForRoles(this.store, REVIEW_ROLES);
+
+    // Entry admission. Structural refusals get their own outcome row; a transient liveness refusal
+    // defers silently — the next pass re-decides it.
+    const refusal = this.stallParkRecoveryAdmissionRefusal(live, reviewColumns, settings);
+    if (refusal === "class-drift") {
+      await this.recordAbsentBranchParkRepairOutcome(live, "signature-drift", baseBranch);
+      return;
+    }
+    if (refusal === "auto-merge-off") {
+      await this.recordAbsentBranchParkRepairOutcome(live, "auto-merge-off", baseBranch);
+      return;
+    }
+    if (refusal === "defer") return;
+
+    /*
+    FNXC:StallParkMergeRecovery 2026-12-08-18:26 (RUFU-403):
+    One write clears ALL FOUR park fields — `paused`, `pausedReason`, `status`, `error` — with pause
+    accounting through the shared helper, exactly as `reconcileWorkspaceLandedReview` does. A park left
+    half-cleared is a park no guard can classify, and the engine's own disposition would re-stamp it.
+    The whole admission is RE-DERIVED inside the updater: anything that changed between the entry read
+    and this write (an operator unpause, a re-stamped park, a gate result landing) voids the clear as
+    `signature-drift` rather than overwriting it. The hard merge blocker is consulted with the same
+    required-gate resolution the merge door uses, so this lane cannot disagree with the door about what
+    the card still owes.
+    */
+    const requiredPreMergeStepIds = await resolveNoOpFinalizeGateIds(this.store, live);
+    /*
+    FNXC:StallParkMergeRecovery 2026-12-08-18:26 (RUFU-403):
+    The merge door's own blocker is consulted BEFORE the clear: a card whose required gates are not
+    approved keeps its park — clearing it would hand the merge door a card it will refuse anyway, and
+    `gate-refused` is the honest outcome that names the hold instead.
+    */
+    if (getTaskHardMergeBlocker(live, { reviewColumns, requiredPreMergeStepIds })) {
+      await this.recordAbsentBranchParkRepairOutcome(live, "gate-refused", baseBranch);
+      return;
+    }
+    let cleared = false;
+    const clearPatch = (current: Task) => {
+      if (this.stallParkRecoveryAdmissionRefusal(current, reviewColumns, settings) !== null) return null;
+      if (getTaskHardMergeBlocker(current, { reviewColumns, requiredPreMergeStepIds })) return null;
+      return {
+        paused: false,
+        pausedReason: null,
+        status: null,
+        error: null,
+        ...computePauseAccountingPatch(current, false, new Date().toISOString(), false),
+      };
+    };
+    if (typeof this.store.updateTaskAtomic === "function") {
+      await this.store.updateTaskAtomic(task.id, (current) => {
+        const patch = clearPatch(current);
+        if (!patch) return null;
+        cleared = true;
+        return patch;
+      });
+    } else {
+      // Legacy-store fallback (the workspace arm's shape): read, decide, write — no transaction, so the
+      // drift window is the whole call. Stores without the atomic seam are test doubles only.
+      const current = await this.store.getTask(task.id);
+      const patch = current ? clearPatch(current) : null;
+      if (patch) {
+        cleared = true;
+        await this.store.updateTask(task.id, patch);
+      }
+    }
+    if (!cleared) {
+      await this.recordAbsentBranchParkRepairOutcome(live, "signature-drift", baseBranch);
+      return;
+    }
+
+    // One History line for the card, naming the clear (RUFU-391's logEntry idiom). The landed leg's
+    // History line is the fence's own; this line is the clear's, and refusals write none.
+    await this.store.logEntry(
+      task.id,
+      `[stall-park] Cleared the engine's in-review stall park (recorded worktree missing, branch ${task.branch ?? "?"} retained); re-arming the merge recovery leg.`,
+    );
+
+    /*
+    FNXC:StallParkMergeRecovery 2026-12-08-18:26 (RUFU-403):
+    Worktree re-creation takes the PRIMARY mechanism: a direct `acquireTaskWorktree` call with a local
+    creator running `git worktree add -f` (the merger's recovery precedent). Acquisition persists the
+    `worktree`/`branch` assignment and its provenance itself, so no second writer touches those columns.
+    `runInitCommand: false` — a recovery lane never installs dependencies (the acquisition contract's
+    arm-independent rule). `worktree-recreate-unwired` stays in the declared outcome vocabulary for the
+    fallback-seam shape and is unreachable while this direct call stands.
+    */
+    const clearedTask = await this.store.getTask(task.id).catch(() => null);
+    try {
+      await acquireTaskWorktree({
+        task: clearedTask ?? live,
+        rootDir: this.options.rootDir,
+        store: this.store,
+        settings,
+        logger: log,
+        runInitCommand: false,
+        createWorktree: async (branchName, wtPath) => {
+          await execAsync(`git worktree add -f ${shellQuote(wtPath)} ${shellQuote(branchName)}`, {
+            cwd: this.options.rootDir,
+            encoding: "utf-8",
+            timeout: 120_000,
+            maxBuffer: 10 * 1024 * 1024,
+          });
+          return { path: wtPath, branch: branchName };
+        },
+      });
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      log.warn(`recoverStallParkedReviewTaskWithMissingWorktree: worktree re-creation failed for ${task.id}: ${errorMessage}`);
+      await this.recordAbsentBranchParkRepairOutcome(live, "worktree-recreate-failed", baseBranch);
+      return;
+    }
+
+    // Re-enqueue the merge. The boolean is captured, never assumed: an absent or refusing seam is its
+    // own honest outcome, and the card keeps its cleared park state for the next pass or the operator.
+    let enqueued: boolean | undefined;
+    try {
+      enqueued = this.options.enqueueMerge?.(task.id);
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      log.warn(`recoverStallParkedReviewTaskWithMissingWorktree: merge re-enqueue threw for ${task.id}: ${errorMessage}`);
+    }
+    if (enqueued !== true) {
+      await this.recordAbsentBranchParkRepairOutcome(live, "enqueue-refused", baseBranch);
+      return;
+    }
+    await this.recordAbsentBranchParkRepairOutcome(live, "cleared-requeued", baseBranch);
   }
 
   /**
