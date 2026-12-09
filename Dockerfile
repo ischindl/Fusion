@@ -71,6 +71,20 @@ COPY . .
 # on a default install. Scoped to this RUN so it never leaks into the runner stage's env.
 RUN NODE_OPTIONS=--max-old-space-size=6144 pnpm build
 
+# FNXC:DockerRuntimeDeps 2026-12-09-00:42:
+# The runner stage needs typebox at /app/node_modules/typebox because the bundled CLI and the
+# engine dist both import it at runtime, but it is a devDependency/optional-peer of packages/cli
+# and so is absent from the runner's `pnpm install --prod --filter @runfusion/fusion`. The old
+# `COPY --from=builder /app/node_modules/.pnpm/typebox@*/...` glob broke the moment the lockfile
+# grew a SECOND typebox version (measured 2026-12-08 on the workhorse node: 1.3.25 for the
+# workspace consumers plus a transitive 1.3.27 made the glob match two store entries, and the
+# legacy builder refuses multiple sources into a non-directory destination). Materialize the copy
+# HERE, from the consuming package's own resolved link (cp -L dereferences the pnpm symlink, so
+# the result is the exact version this workspace resolves - never a pinned string that drifts),
+# and the runner COPY below stays a single unambiguous source.
+RUN mkdir -p /opt/runtime-deps \
+  && cp -rL /app/packages/engine/node_modules/typebox /opt/runtime-deps/typebox
+
 FROM node:22-slim AS runner
 LABEL org.opencontainers.image.source="https://github.com/gsxdsm/fusion"
 LABEL org.opencontainers.image.description="AI-orchestrated task board"
@@ -183,8 +197,10 @@ COPY --from=builder /app/packages/engine/dist ./packages/engine/dist
 COPY --from=builder /app/packages/dashboard/dist ./packages/dashboard/dist
 COPY --from=builder /app/packages/cli/dist ./packages/cli/dist
 
-# @runfusion/fusion references typebox at runtime via the bundled CLI.
-COPY --from=builder /app/node_modules/.pnpm/typebox@*/node_modules/typebox /app/node_modules/typebox
+# @runfusion/fusion references typebox at runtime via the bundled CLI (and the engine dist imports
+# it too); see the FNXC:DockerRuntimeDeps note in the builder stage for why this is a materialized
+# single-source copy instead of a .pnpm glob.
+COPY --from=builder /opt/runtime-deps/typebox /app/node_modules/typebox
 
 # FNXC:DockerStack 2026-12-07-16:10:
 # The historical `chown node:node /app` ran BEFORE these COPY --from=builder lines, so every copied
