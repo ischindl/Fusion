@@ -23,7 +23,13 @@ import {
   decodeOriginalDescriptionBody,
   encodeOriginalDescriptionBody,
   extractOriginalDescriptionBody,
+  findPreferredSectionTerminatorOffsetIn,
+  isKnownPromptSectionHeading,
+  isKnownPromptSectionHeadingIn,
+  PREFERRED_SECTION_TERMINATORS,
+  PROMPT_SECTION_VOCABULARY,
   resolveOriginalDescriptionEnd,
+  type PromptSectionVocabularyEntry,
 } from "../tasks/original-description-policy.js";
 
 const SAMPLE_DESC = "Fix the board blank state when autoMerge is off on mobile Android.";
@@ -540,5 +546,98 @@ describe("original description policy: duplicate-marker and write-mode authority
     // runs applyFrontendUxCriteria after the Original Description injection parses an empty scope and
     // returns its input untouched. Asserted rather than assumed (RUFU-775 Step 3).
     expect(applyFrontendUxCriteria(marker)).toBe(marker);
+  });
+});
+
+/*
+FNXC:PromptSectionVocabulary 2026-12-09-11:01 (RUFU-948):
+RUFU-536's review finding `bypass-writer-classification-missing` named a second, real coupling:
+PREFERRED_SECTION_TERMINATORS answered BOTH "is this H2 a real section?" (role A) and "where does
+an unmarked section end?" (role B), so one vocabulary edit could silently move a replace span.
+These tests pin the split: the derived terminator list equals the flagged vocabulary view, a
+role-A-only entry cannot move the role B scan, and the injector-owned headers are deliberately
+in neither role. Per AGENTS.md these assert the resolved spans and membership outcomes, never a
+comment or a source sentence.
+*/
+describe("prompt section vocabulary: two roles, one ordered source (RUFU-948)", () => {
+  it("derives PREFERRED_SECTION_TERMINATORS from the flagged vocabulary in template order", () => {
+    // Every entry must answer the role B flag explicitly - no default exists.
+    for (const entry of PROMPT_SECTION_VOCABULARY) {
+      expect(typeof entry.terminatesUnmarkedSection).toBe("boolean");
+    }
+    // Today every entry is an unmarked terminator, so the derived list equals the full vocabulary
+    // pattern list, byte-identical to the pre-split array for every consumer.
+    const expected = PROMPT_SECTION_VOCABULARY
+      .filter((entry) => entry.terminatesUnmarkedSection)
+      .map((entry) => entry.pattern);
+    expect(PREFERRED_SECTION_TERMINATORS).toEqual(expected);
+    expect(PREFERRED_SECTION_TERMINATORS).toHaveLength(PROMPT_SECTION_VOCABULARY.length);
+  });
+
+  it("role A accepts a heading a role-A-only entry describes while the role B scan keeps its span", () => {
+    const synthetic: readonly PromptSectionVocabularyEntry[] = [
+      { pattern: /^##\s+Real Section\s*$/im, terminatesUnmarkedSection: true },
+      { pattern: /^##\s+Membership Only\s*$/im, terminatesUnmarkedSection: false },
+    ];
+    // Role A: the non-terminator entry is still a known section.
+    expect(isKnownPromptSectionHeadingIn("## Membership Only", synthetic)).toBe(true);
+    expect(isKnownPromptSectionHeadingIn("## Real Section", synthetic)).toBe(true);
+    // Role B: the same entry cannot terminate an unmarked span. A text whose ONLY heading is the
+    // role-A-only one resolves to no terminator (-1) - the span does not move.
+    const onlyMembership = "body text\n\n## Membership Only\n\nprose\n";
+    expect(findPreferredSectionTerminatorOffsetIn(onlyMembership, synthetic)).toBe(-1);
+    // Priority stays template order even when the non-terminator heading appears FIRST in the text.
+    const both = "body\n\n## Membership Only\n\nprose\n\n## Real Section\n\nmore\n";
+    const offset = findPreferredSectionTerminatorOffsetIn(both, synthetic);
+    expect(both.slice(offset).startsWith("## Real Section")).toBe(true);
+    expect(both.slice(offset).startsWith("## Membership Only")).toBe(false);
+  });
+
+  it("keeps the injector-owned headers out of both roles, with the stated consequence", () => {
+    // Measured decision (RUFU-948): these engine-injected headers are in NEITHER role. Consequence
+    // asserted here: they are not known sections, and an unmarked span does not terminate at them.
+    for (const heading of ["## Review Advisory Notes", "## Workflow Step Failure", "## Workflow Revision Instructions"]) {
+      expect(isKnownPromptSectionHeading(heading)).toBe(false);
+      expect(findPreferredSectionTerminatorOffsetIn(`${heading}\nbody\n`, PROMPT_SECTION_VOCABULARY)).toBe(-1);
+    }
+    // The vocabulary they ride in does contain real sections; membership is unchanged for them.
+    expect(isKnownPromptSectionHeading("## Plan Premises")).toBe(true);
+    expect(isKnownPromptSectionHeading("## Wholly Synthetic Section")).toBe(false);
+  });
+
+  it("resolves a marked region followed by ## Plan Premises (the RUFU-536 vocabulary entry)", () => {
+    const marked =
+      `# Task\n\n## Original Description\n\n${ORIGINAL_DESCRIPTION_START_MARKER}\nOperator body\n${ORIGINAL_DESCRIPTION_END_MARKER}\n\n` +
+      "## Plan Premises\n\nPremise one.\n";
+    expect(extractOriginalDescriptionBody(marked)).toBe("Operator body");
+  });
+
+  it("an aligned unmarked span ends at the first following H2, keeping unlisted custom sections intact", () => {
+    const doc =
+      "# Task\n\n## Original Description\n\nBody one\nBody two\n\n" +
+      "## Plan Premises\n\nPremise text.\n\n" +
+      "## Custom Unlisted Section\n\nCustom prose.\n";
+    const result = applyOriginalDescription(doc, "Body one\nBody two");
+    // The region resolved to the FIRST following H2 (document order, alignment proved the boundary),
+    // not to whichever template-order pattern happens to sort first.
+    expect(result).toContain("## Plan Premises");
+    expect(result).toContain("## Custom Unlisted Section");
+    expect(result.indexOf("## Plan Premises")).toBeLessThan(result.indexOf("## Custom Unlisted Section"));
+    expect(extractOriginalDescriptionBody(result)).toBe("Body one\nBody two");
+    expect(result.match(/## Original Description/g)).toHaveLength(1);
+  });
+
+  it("an unaligned unmarked span falls to template-order priority, skipping unlisted headings", () => {
+    // The paraphrased body defeats alignment (matched=0, no safe fallthrough), so role B decides:
+    // the scan walks template order and skips the unlisted custom heading entirely.
+    const doc =
+      "# Task\n\n## Original Description\n\nParaphrased text\n\n" +
+      "## Custom Unlisted Section\n\nDetails.\n\n" +
+      "## Mission\n\nMission prose.\n";
+    // Extract with the recorded operator body proves the span: the paraphrased document does not
+    // align, so role B decides and the body runs THROUGH the unlisted heading up to ## Mission.
+    expect(extractOriginalDescriptionBody(doc, "Body one\nBody two")).toBe(
+      "Paraphrased text\n\n## Custom Unlisted Section\n\nDetails.",
+    );
   });
 });

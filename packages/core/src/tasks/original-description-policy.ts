@@ -150,45 +150,125 @@ function decodeDeclaredOriginalDescriptionBody(body: string): string {
  * `## Before -> After Transformation`). Order stays template order: the list is placement *priority*
  * for findPreferredSectionTerminatorOffset, not document order.
  */
-export const PREFERRED_SECTION_TERMINATORS: readonly RegExp[] = [
-  /^##\s+What This Delivers\s*$/im,
-  /^##\s+Before\s*(?:→|->)\s*After Transformation\s*$/im,
-  /^##\s+Review Level(?:\s*:.*)?\s*$/im,
-  /^##\s+Mission\s*$/im,
-  /^##\s+Plan Premises\s*$/im,
-  /^##\s+Surface Enumeration\s*$/im,
-  /^##\s+Symptom Verification\s*$/im,
-  /^##\s+Dependencies\s*$/im,
-  /^##\s+Context to Read First\s*$/im,
-  /^##\s+File Scope\s*$/im,
-  /^##\s+Steps\s*$/im,
-  /^##\s+Mission Lineage\s*$/im,
-  /^##\s+Parent-Child Lineage\s*$/im,
-  /^##\s+Documentation Requirements\s*$/im,
-  /^##\s+Testing (?:&|and) Verification\s*$/im,
-  /^##\s+Documentation (?:&|and) Delivery\s*$/im,
-  /^##\s+Completion Criteria\s*$/im,
-  /^##\s+Git Commit Convention\s*$/im,
-  /^##\s+Do NOT\s*$/im,
-  /^##\s+Non-Goals\s*$/im,
-  /^##\s+Changeset Requirements\s*$/im,
-  /^##\s+Frontend UX Criteria\s*$/im,
-  /^##\s+Acceptance Criteria\s*$/im,
-  /^##\s+Notifications\s*$/im,
-  /^##\s+External Integration Evidence\s*$/im,
+
+/*
+FNXC:PromptSectionVocabulary 2026-12-09-11:01 (RUFU-948):
+One ordered source of truth for the heading vocabulary, with TWO explicit roles per entry:
+  - Role A (membership): does this H2 name a real PROMPT section? `isKnownPromptSectionHeading`
+    reads the FULL vocabulary; it answers the successor question in `resolveOriginalDescriptionEnd`
+    and the duplicate report in prompt-document-integrity.ts.
+  - Role B (unmarked terminator): may a match of this pattern END an *unmarked* Original
+    Description section? `findPreferredSectionTerminatorOffsetIn` reads ONLY entries whose
+    `terminatesUnmarkedSection` is true, in template order.
+The flag has no default: a new entry must answer it. Before this split one array answered both
+roles, so extending membership (role A) silently extended the replace span (role B) - RUFU-536
+hit exactly that coupling when it had to add `## Plan Premises`. Deriving `PREFERRED_SECTION_TERMINATORS`
+from the flagged entries keeps its exported name, order, and content byte-identical for every
+current consumer while the scanner reads the flagged view, so a future role-A-only entry cannot
+move an unmarked replace span unless its own flag says so.
+
+Decided explicitly (RUFU-948, measured on the tree): the injector-owned headers
+`## Review Advisory Notes`, `## Workflow Step Failure`, and `## Workflow Revision Instructions`
+(written by packages/engine/src/executor/workflow-step-failure-injection.ts) are in NEITHER role.
+Chosen consequence: an unmarked Original Description directly followed by one of those headers
+does not terminate there; such a document needs a known successor heading or encoded markers to
+resolve. They stay out because they are engine-injected sections that may legally carry foreign
+reviewer prose, and admitting them to role B would let a quoted injector heading inside operator
+text end the section; admitting them to role A would reclassify them as authored structure that
+the duplicate report must count. If that consequence ever changes, it changes HERE, with a test.
+*/
+export interface PromptSectionVocabularyEntry {
+  /** Matches an H2 heading line (`## ` included). Member of role A by definition. */
+  readonly pattern: RegExp;
+  /** Role B: may a match terminate an *unmarked* Original Description section? No default. */
+  readonly terminatesUnmarkedSection: boolean;
+}
+
+export const PROMPT_SECTION_VOCABULARY: readonly PromptSectionVocabularyEntry[] = [
+  { pattern: /^##\s+What This Delivers\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+Before\s*(?:→|->)\s*After Transformation\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+Review Level(?:\s*:.*)?\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+Mission\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+Plan Premises\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+Surface Enumeration\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+Symptom Verification\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+Dependencies\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+Context to Read First\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+File Scope\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+Steps\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+Mission Lineage\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+Parent-Child Lineage\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+Documentation Requirements\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+Testing (?:&|and) Verification\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+Documentation (?:&|and) Delivery\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+Completion Criteria\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+Git Commit Convention\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+Do NOT\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+Non-Goals\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+Changeset Requirements\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+Frontend UX Criteria\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+Acceptance Criteria\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+Notifications\s*$/im, terminatesUnmarkedSection: true },
+  { pattern: /^##\s+External Integration Evidence\s*$/im, terminatesUnmarkedSection: true },
 ];
+
+/**
+ * Role B derivation. Exported name, order, and content stay byte-identical to the pre-RUFU-948
+ * array for every current consumer (every entry is an unmarked terminator today), while a future
+ * role-A-only entry is provably excluded from this list.
+ */
+export const PREFERRED_SECTION_TERMINATORS: readonly RegExp[] = PROMPT_SECTION_VOCABULARY
+  .filter((entry) => entry.terminatesUnmarkedSection)
+  .map((entry) => entry.pattern);
+
+/**
+ * Pure role A membership over an explicit vocabulary, so the two-role separation is testable
+ * without mutating module state. The module-level predicate below delegates here.
+ */
+export function isKnownPromptSectionHeadingIn(
+  headingLine: string,
+  vocabulary: readonly PromptSectionVocabularyEntry[],
+): boolean {
+  return vocabulary.some((entry) => new RegExp(entry.pattern.source, entry.pattern.flags).test(headingLine));
+}
+
+/**
+ * Pure role B scan over an explicit vocabulary: the first unmarked-terminator pattern (in
+ * template order) that matches anywhere in `text`; its match index is the terminator offset,
+ * or -1 when none matches. Priority is template order, never document order.
+ */
+export function findPreferredSectionTerminatorOffsetIn(
+  text: string,
+  vocabulary: readonly PromptSectionVocabularyEntry[],
+): number {
+  for (const entry of vocabulary) {
+    if (!entry.terminatesUnmarkedSection) continue;
+    // Fresh regex instance so global/sticky flags never retain lastIndex.
+    const match = new RegExp(entry.pattern.source, entry.pattern.flags).exec(text);
+    if (match) {
+      return match.index;
+    }
+  }
+  return -1;
+}
 
 /*
 FNXC:PromptSpecIntegrity 2026-11-11-07:05 (RUFU-536):
-Single membership predicate over the vocabulary above, so the region resolver and the
+Single membership predicate over the vocabulary, so the region resolver and the
 publication-time integrity report can never disagree about what an "unknown successor" is. The
 RUFU-536 defect WAS two vocabularies disagreeing: the region needed a known successor heading to
 resolve, while nothing checked that the vocabulary covered the headings the template actually
 emits. Do not re-derive this test at a call site.
+
+FNXC:PromptSectionVocabulary 2026-12-09-11:01 (RUFU-948):
+Role A now reads the FULL `PROMPT_SECTION_VOCABULARY` (not the derived terminator list), so a
+future role-A-only entry is a known section without being an unmarked terminator. Behavior for
+every current heading is unchanged: the derived list and the full vocabulary hold the same
+patterns today.
 */
 /** True when `headingLine` (an H2 line, `## ` included) names a real PROMPT section. */
 export function isKnownPromptSectionHeading(headingLine: string): boolean {
-  return PREFERRED_SECTION_TERMINATORS.some((pattern) => new RegExp(pattern.source, pattern.flags).test(headingLine));
+  return isKnownPromptSectionHeadingIn(headingLine, PROMPT_SECTION_VOCABULARY);
 }
 
 /**
@@ -409,18 +489,11 @@ function findOriginalDescriptionRange(
 
 /**
  * Offset of the preferred section terminator within `text`, or -1.
- * Walks preferred following headings in template order and returns the first that exists
- * (even if a lower-priority structural heading like Mission appears earlier in the body).
+ * Walks the role B (unmarked-terminator) view in template order and returns the first that
+ * exists (even if a lower-priority structural heading like Mission appears earlier in the body).
  */
 function findPreferredSectionTerminatorOffset(text: string): number {
-  for (const re of PREFERRED_SECTION_TERMINATORS) {
-    // Fresh regex instance so global/sticky flags never retain lastIndex.
-    const match = new RegExp(re.source, re.flags).exec(text);
-    if (match) {
-      return match.index;
-    }
-  }
-  return -1;
+  return findPreferredSectionTerminatorOffsetIn(text, PROMPT_SECTION_VOCABULARY);
 }
 
 type NormalizedLine = { value: string; endOffset: number };

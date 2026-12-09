@@ -6,7 +6,7 @@
 import { join } from "node:path";
 import { readFile, writeFile } from "node:fs/promises";
 import type { Task, TaskStore, WorkflowReviewFinding } from "@fusion/core";
-import { formatFindingsByPriority, formatResolvedFindings, isOpenWorkflowReviewFinding } from "@fusion/core";
+import { formatFindingsByPriority, formatResolvedFindings, inspectPromptDocument, isOpenWorkflowReviewFinding } from "@fusion/core";
 import { executorLog } from "../logger.js";
 import { buildWorkflowFailureScopeGuard } from "./workflow-failure-scope-guard.js";
 
@@ -60,6 +60,23 @@ ${formatFindingsByPriority(findings)}
 
   const sectionRegex = new RegExp(`${ADVISORY_SECTION_HEADER}[\\s\\S]*?(?=\\n## |\\n# |$)`, "i");
   const newContent = sectionRegex.test(content) ? content.replace(sectionRegex, section) : `${content}\n${section}`;
+
+  /*
+  FNXC:BypassWriterSpliceGuard 2026-12-09-11:01 (RUFU-948):
+  This writer never passed the RUFU-536 publication gate, and a reviewer finding body carries its
+  own markdown: a body containing an H2 heading (`## Steps`) rendered verbatim into the section
+  body placed a second copy of a lockable heading OUTSIDE the resolved region - a measured splice.
+  The composed string is therefore validated through `inspectPromptDocument` and the write is
+  WITHHELD when the composition introduces a blocking integrity issue; the durable document stays
+  byte-identical. Trade-off (named, per the RUFU-948 class contract): a source document that is
+  ALREADY duplicated also fails the report, so the injector never repairs an already-broken
+  document - duplication repair stays the hygiene writer's job, which owns its own admission check.
+  */
+  const integrity = inspectPromptDocument(newContent);
+  if (!integrity.ok) {
+    executorLog.warn(`${task.id}: withheld review advisory injection - composed document fails the integrity report (${integrity.issues.map((issue) => issue.kind).join(", ")}); PROMPT.md left unchanged`);
+    return;
+  }
 
   try {
     await writeFile(promptPath, newContent);
@@ -157,6 +174,19 @@ ${scopeGuard}
     } else {
       newContent = content + "\n" + failureSectionContent;
     }
+  }
+
+  /*
+  FNXC:BypassWriterSpliceGuard 2026-12-09-11:01 (RUFU-948):
+  Same withhold contract as the advisory writer above: this writer never passed the RUFU-536
+  publication gate, and a finding body carrying its own H2 heading would splice a second copy of a
+  lockable section outside the resolved region. Validate the composed string and withhold the
+  write on a blocking integrity issue; an already-duplicated source is left to the hygiene writer.
+  */
+  const integrity = inspectPromptDocument(newContent);
+  if (!integrity.ok) {
+    executorLog.warn(`${task.id}: withheld workflow step failure injection - composed document fails the integrity report (${integrity.issues.map((issue) => issue.kind).join(", ")}); PROMPT.md left unchanged`);
+    return;
   }
 
   // Write updated content

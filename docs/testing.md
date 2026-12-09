@@ -1358,6 +1358,43 @@ The capture spec (which packages/projects to enumerate) lives in
 a renamed file shows up as a remove (old path) + add (new path), so the rename is
 reviewable. New test ids never fail the diff.
 
+### The PROMPT.md writer-surface inventory ratchet (RUFU-948)
+
+RUFU-536 shipped the publication gate (`inspectPromptDocument` /
+`assertPromptDocumentPublishable`) for the store-boundary write, but PROMPT.md has writers that
+never pass that gate, and its code review finding `bypass-writer-classification-missing` proved the
+classification of those writers was never built. Two test files now own the contract:
+
+- **The ratchet:** `packages/core/src/__tests__/prompt-writer-surface-inventory.test.ts` scans
+  `packages/core/src`, `packages/engine/src`, and `packages/dashboard/src` (comments stripped,
+  line-based) against a registered table and fails on an unregistered write/delete site, a
+  registered count that drifted from measurement, a stale row whose module no longer carries
+  writer sites, a registry class without an on-disk proof, or a vacuous scan (a package root
+  yielding zero sites). Adding a PROMPT.md writer in any of the three packages without a registry
+  row fails this test. The scan is line-based on purpose: every registered site is a single-line
+  call, and the falsifiability case inside the test pins what the scanner catches (planted live
+  calls, including the `join(..., "PROMPT.md")` removal form) and what it ignores (comment mentions
+  and the atomic helper's own declaration line).
+- **The per-class proofs:** every registered class except `deletion` (proof-exempt by a named
+  reason: deletion composes no bytes) binds to a proof file that drives that class's real writer
+  seam on the RUFU-519 fixture - an operator description that itself begins with
+  `## Original Description` and quotes a whole older generation - and asserts one durable
+  generation: integrity report ok, no duplicated lockable section, and the board's step list
+  unchanged. Core classes (gated-publication, rollback-restore, cosmetic-sync,
+  cosmetic-checkbox-reset, heading-only-edit, sanitized-copy, generated-seed) live in
+  `packages/core/src/__tests__/prompt-bypass-writer-splice-guard.test.ts`; engine classes
+  (section-append, section-injection, finalize-hygiene, mock-lane) live in
+  `packages/engine/src/__tests__/prompt-bypass-writer-splice-guard.test.ts`. The finalize-hygiene
+  class names its limitation in the test itself: the private `TriageProcessor` composition method
+  is unreachable in-process, so the two exported owners that compose the bytes it wraps
+  (`applyOriginalDescription` and `assertPromptDocumentPublishable`) stand in for it.
+
+The splice-guard work also measured the classification's first real finding: a reviewer finding
+body carrying its own H2 heading spliced a second copy of a lockable section through the section
+injectors, so both injectors now validate the composed string and withhold the write on a blocking
+integrity issue. That withhold is an observable outcome and carries a changeset; see
+`docs/storage.md` § PROMPT.md is the plan for the writer-side contract.
+
 ## Pipeline smoke lane (opt-in, non-blocking)
 
 <!-- FNXC:PipelineSmoke 2026-08-23-15:18: FN-182 documents the opt-in deterministic end-to-end lane separately from engine-slow so real store/Git workflow coverage stays visible without becoming a PR merge requirement. -->
