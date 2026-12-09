@@ -1684,6 +1684,19 @@ export type DatabaseMutationType =
   */
   | "task:merge-gate-reroute-budget-parked"
   /*
+  FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+  One row per stuck-detector kill that reaches the shared charge seam, on every lane. Card GEDA-1092
+  accumulated 138 executor sessions over 6 days with a persisted stuck-kill count of 0, because the
+  only counters were planning-lane increments inside `triage.ts`; this row is what makes the new
+  shared budget queryable. Metadata is ids/counts/fixed enums only: { taskId, lane, count, limit,
+  source: "stuck-detector", reason, outcome } where `reason` is the detector classification
+  (`inactivity | loop | no-progress-churn`) and `outcome` is `charged | charged-and-parked |
+  charge-failed`. Error prose, model identifiers, and step keys never enter it. Deliberately OUTSIDE
+  the curated delivery-pipeline catalogue, exactly like `task:execution-rearmed`, so
+  `run-audit-catalogue.test.ts` stays green and `docs/run-audit.md` documents it in prose.
+  */
+  | "task:stuck-kill-charged"
+  /*
   FNXC:ReviewContinuationStranding 2026-12-07-19:10 (RUFU-1294):
   The owner half of a review-lane card that had no runnable continuation: `…-revived` records the ONE
   automatic episode reopening this lane grants per card and gate (RUFU-532's sibling), and `…-parked`

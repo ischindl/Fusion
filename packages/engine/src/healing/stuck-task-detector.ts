@@ -33,7 +33,16 @@ capacity / slot in this file. Live and wired (in-process-runtime.ts).
 
 import { createHash } from "node:crypto";
 import type { TaskStore, Settings } from "@fusion/core";
+import { DEFAULT_WORKFLOW_STEP_TIMEOUT_MS } from "@fusion/core";
 import { createLogger } from "../logger.js";
+import {
+  applyStuckKillExhaustionPark,
+  chargeStuckKillBudget,
+  type StuckKillLane,
+  type StuckKillReason,
+} from "./stuck-kill-budget.js";
+import { emitBoundedRunAudit } from "../util/emit-bounded-run-audit.js";
+import { generateSyntheticRunId } from "../util/run-audit.js";
 
 const stuckLog = createLogger("stuck-detector");
 
@@ -45,12 +54,25 @@ export interface DisposableSession {
 /**
  * Optional activity signal for loop-novelty accounting.
  * Text/heartbeat-only calls omit this; tool starts should include toolName + primary-arg detail.
+ *
+ * FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+ * `phase` carries the in-flight-generation bracket. `awaiting-model` marks the state where the model
+ * or a tool is authoritative and the agent cannot be at fault (prompt start, post-tool_result):
+ * it OPENS and refreshes the bracket, and the classifier measures the inactivity leg against the
+ * greater of the stuck timeout and the caller's in-flight ceiling while it is open. `producing`
+ * marks first text/thinking delta or a tool start: it CLOSES the bracket and refreshes liveness
+ * exactly as today. Omitting `phase` keeps the pre-RUFU-901 behavior byte-identical.
  */
 export interface ActivitySignal {
   /** Tool name when this heartbeat is a tool invocation. */
   toolName?: string;
   /** Primary arg summary (command, path, etc.) when available. */
   toolDetail?: string;
+  /**
+   * In-flight-generation phase. `awaiting-model` opens/refreshes the bracket; `producing` closes
+   * it. Undefined keeps legacy behavior.
+   */
+  phase?: "awaiting-model" | "producing";
 }
 
 /** Tracked entry for a single in-progress task. */
@@ -99,6 +121,22 @@ interface TrackedTask {
    * ("FN-1452") so callbacks can look up the right task record.
    */
   canonicalTaskId: string;
+  /**
+   * FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+   * Which lane produced this session. Attribution and escalation ownership only — the stuck-kill
+   * counter is shared, never per-lane. Planning escalation stays owned by `triage.ts`;
+   * execution-lane exhaustion parks in place via `applyStuckKillExhaustionPark`.
+   */
+  lane: StuckKillLane;
+  /**
+   * FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+   * When an in-flight model request or tool call opened its bracket (`awaiting-model`), or null.
+   * Cleared by `producing` activity, `recordProgress`, `endVerification`, `resume()`, and by
+   * re-creation on `trackTask`. While open, the inactivity leg measures against the greater of the
+   * stuck timeout and the caller's in-flight ceiling; the loop and no-progress-churn legs are never
+   * suppressed by it, so thrash evidence still classifies.
+   */
+  inFlightSince: number | null;
 }
 
 /** Payload emitted when a stuck task is detected. */
@@ -189,6 +227,7 @@ function emptyTrackedTask(
   session: DisposableSession,
   now: number,
   canonicalTaskId: string,
+  lane: StuckKillLane,
 ): TrackedTask {
   return {
     session,
@@ -202,6 +241,8 @@ function emptyTrackedTask(
     loopObservedInLifecycle: false,
     recoveryInProgress: false,
     canonicalTaskId,
+    lane,
+    inFlightSince: null,
   };
 }
 
@@ -313,9 +354,9 @@ export class StuckTaskDetector {
    *   callbacks (onStuck, onLoopDetected). When omitted the
    *   trackingKey is used as-is (single-session mode where they are identical).
    */
-  trackTask(trackingKey: string, session: DisposableSession, canonicalTaskId?: string): void {
+  trackTask(trackingKey: string, session: DisposableSession, canonicalTaskId?: string, lane: StuckKillLane = "execution"): void {
     const canonicalId = canonicalTaskId ?? trackingKey;
-    this.tracked.set(trackingKey, emptyTrackedTask(session, Date.now(), canonicalId));
+    this.tracked.set(trackingKey, emptyTrackedTask(session, Date.now(), canonicalId, lane));
     /*
     FNXC:EngineDiagnostics 2026-08-01-18:11:
     Track bookkeeping is steady-state session lifecycle chatter — debug only
@@ -378,8 +419,21 @@ export class StuckTaskDetector {
   recordActivity(taskId: string, signal?: ActivitySignal): void {
     const entry = this.findTrackedEntry(taskId);
     if (entry) {
-      entry.lastActivity = Date.now();
+      const now = Date.now();
+      entry.lastActivity = now;
       entry.activitySinceProgress++;
+      /*
+      FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+      The in-flight bracket opens on `awaiting-model` (kept open once opened; refreshed liveness
+      above) and closes on `producing`. The bracket only widens the INACTIVITY ceiling — it never
+      suppresses loop or churn evidence, so a genuinely thrashing agent with an open bracket still
+      classifies.
+      */
+      if (signal?.phase === "awaiting-model") {
+        entry.inFlightSince ??= now;
+      } else if (signal?.phase === "producing") {
+        entry.inFlightSince = null;
+      }
       const toolName = signal?.toolName?.trim();
       if (toolName) {
         const fingerprint = buildToolFingerprint(toolName, signal?.toolDetail);
@@ -488,6 +542,7 @@ export class StuckTaskDetector {
     }
     entry.lastActivity = Date.now();
     entry.activitySinceProgress = 0;
+    entry.inFlightSince = null;
     // Verification output is forward progress; clear tool-fingerprint thrash so a
     // healthy marathon command does not leave a residual repetitive window.
     entry.toolFingerprints = [];
@@ -515,6 +570,7 @@ export class StuckTaskDetector {
       entry.verificationActiveCount = 0;
       entry.verificationDeadlineAt = null;
       entry.recoveryInProgress = false;
+      entry.inFlightSince = null;
     }
   }
 
@@ -580,8 +636,17 @@ export class StuckTaskDetector {
   /**
    * Classify why a task is stuck.
    * Returns null if the task is not stuck.
+   *
+   * FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+   * `inFlightCeilingMs` is the wall clock of the authority that owns the turn (the workflow-step
+   * attempt timeout in production). While an in-flight bracket is open the INACTIVITY leg measures
+   * against the greater of `timeoutMs` and this ceiling, because a post-`tool_result` silence of
+   * 5-10 minutes is normal generation latency for the card's model, not a stuck agent — the measured
+   * 138-kill GEDA-1092 incident ran on a 600 s boundary inside that latency. Undefined keeps the
+   * plain timeout, so every existing caller and test is byte-identical. The loop and
+   * no-progress-churn legs are untouched: thrash evidence is never suppressed by a bracket.
    */
-  classifyStuckReason(taskId: string, timeoutMs: number): "inactivity" | "loop" | "no-progress-churn" | null {
+  classifyStuckReason(taskId: string, timeoutMs: number, inFlightCeilingMs?: number): "inactivity" | "loop" | "no-progress-churn" | null {
     const entry = this.tracked.get(taskId);
     if (!entry) return null;
 
@@ -613,8 +678,13 @@ export class StuckTaskDetector {
       return null;
     }
 
-    // No output, no heartbeat, and no live verification: the session is genuinely inactive.
+    // No output, no heartbeat, and no live verification: the session is genuinely inactive —
+    // unless an in-flight generation bracket is open and the caller supplied a ceiling wider than
+    // the plain timeout. The bracket is bounded by that ceiling, so a wedged request still trips.
     if (inactivityMs >= timeoutMs) {
+      if (entry.inFlightSince !== null && inFlightCeilingMs !== undefined && inFlightCeilingMs > timeoutMs && inactivityMs < inFlightCeilingMs) {
+        return null;
+      }
       return "inactivity";
     }
 
@@ -653,11 +723,13 @@ export class StuckTaskDetector {
 
   /**
    * Terminate a stuck task's agent session and trigger recovery.
+   * - Charges the shared stuck-kill budget on the canonical card (RUFU-901)
+   * - Parks the card in place when the execution lane's budget is exhausted (RUFU-901)
    * - Disposes the agent session
    * - Logs the stuck event to the task log
    * - Invokes the onStuck callback so execution re-dispatches in the same lane, node, and step
    */
-  async killAndRetry(taskId: string, timeoutMs: number): Promise<void> {
+  async killAndRetry(taskId: string, timeoutMs: number, inFlightCeilingMs?: number): Promise<void> {
     const entry = this.tracked.get(taskId);
     if (!entry) return;
 
@@ -675,7 +747,7 @@ export class StuckTaskDetector {
 
     // Classify the reason. If recovery is already pending or fresh progress
     // made the task no longer stuck, do not kill it.
-    const reason = this.classifyStuckReason(taskId, timeoutMs);
+    const reason = this.classifyStuckReason(taskId, timeoutMs, inFlightCeilingMs);
     if (reason === null) return;
 
     const elapsedMin = Math.round(inactivityMs / 60_000);
@@ -688,21 +760,6 @@ export class StuckTaskDetector {
       `${activitySinceProgress} events since last progress, ` +
       `${ignoredStepUpdateCount} ignored step-update rebuffs)`,
     );
-
-    // Log the event to the task log using the canonical task ID so it
-    // appears in the correct task's log (not a phantom step-key task).
-    try {
-      await this.store.logEntry(
-        canonicalId,
-        `Task terminated due to stuck agent session (reason=${reason}, ` +
-        `no progress for ~${noProgressMin}min, ` +
-        `no activity for ~${elapsedMin}min, ` +
-        `${activitySinceProgress} events since last progress, ` +
-        `${ignoredStepUpdateCount} ignored step-update rebuffs)`,
-      );
-    } catch (err) {
-      stuckLog.error(`Failed to log stuck event for ${canonicalId}:`, err);
-    }
 
     // Build the event payload using the canonical task ID so executor callbacks
     // can look up the right entry in stuckAborted / activeStepExecutors.
@@ -747,6 +804,97 @@ export class StuckTaskDetector {
         // Fall through to normal kill path
       }
     }
+
+    /*
+    FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+    Charge the shared stuck-kill budget AFTER the classification re-check and AFTER the pre-kill loop
+    interception (an accepted compact-and-resume loses no session, so it charges nothing), and BEFORE
+    the stuck notification so the escalation park is durable before any lane decides to resume. The
+    charge lands on the canonical card via `entry.lane` attribution; the planning lane never parks
+    here — `triage.ts` keeps its own escalation authority on the read count — while an exhausted
+    execution lane parks in place, which is what the existing resume gates honor to stop the loop.
+    The killId is derived from the entry's own timestamps, so a duplicate delivery of the same
+    classification state replays instead of double-charging.
+    */
+    const killId = `${canonicalId}:${entry.lastProgressAt}:${entry.lastActivity}:${reason}`;
+    const charge = await chargeStuckKillBudget({
+      store: this.store,
+      taskId: canonicalId,
+      lane: entry.lane,
+      reason,
+      killId,
+    });
+    let parked = false;
+    if (charge.outcome !== "charge-failed" && charge.exhausted && entry.lane !== "planning") {
+      const parkOutcome = await applyStuckKillExhaustionPark({
+        store: this.store,
+        taskId: canonicalId,
+        count: charge.count,
+        limit: charge.limit,
+      });
+      parked = parkOutcome === "parked";
+    }
+
+    // Extend the kill's History line with the stuck-kill streak so the agent-log feed and Task
+    // Detail show count over limit (Step 5). Best-effort: a logging failure never blocks the kill.
+    // Logged with the canonical task ID so it appears in the correct task's log, not a phantom
+    // step-key task.
+    const streakSuffix = charge.outcome === "charge-failed"
+      ? ""
+      : `, stuck-kill streak ${charge.count}/${charge.limit}`;
+    try {
+      await this.store.logEntry(
+        canonicalId,
+        `Task terminated due to stuck agent session (reason=${reason}, ` +
+        `no progress for ~${noProgressMin}min, ` +
+        `no activity for ~${elapsedMin}min, ` +
+        `${activitySinceProgress} events since last progress, ` +
+        `${ignoredStepUpdateCount} ignored step-update rebuffs${streakSuffix})`,
+      );
+    } catch (err) {
+      stuckLog.error(`Failed to log stuck event for ${canonicalId}:`, err);
+    }
+
+    /*
+    FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+    The park gets ONE deduped History line per episode window through the bounded log-once pattern
+    where the store exposes it. The audit row that follows is fired, not awaited: FN-9175 keeps an
+    absent, throwing, or hanging sink from altering or delaying the kill, and the bounded seam owns
+    its own wall-clock bound internally.
+    */
+    if (parked && typeof this.store.logEntryOnce === "function") {
+      try {
+        await this.store.logEntryOnce(canonicalId, {
+          action: `STUCK_LOOP_EXHAUSTED: stuck detector killed ${canonicalId} ${charge.count}/${charge.limit} times; card parked for manual intervention (Retry clears the budget and lifts the park)`,
+          outcome: "parked",
+          dedupeKey: `stuck-loop-exhausted:${canonicalId}`,
+          windowMs: 60 * 60 * 1000,
+        });
+      } catch (err) {
+        stuckLog.warn(`Failed to log deduped park line for ${canonicalId}:`, err);
+      }
+    }
+
+    // Run-audit: ids, counts, and fixed enums only. No error prose, no model identifiers.
+    void emitBoundedRunAudit(this.store, {
+      taskId: canonicalId,
+      agentId: "stuck-detector",
+      runId: generateSyntheticRunId("stuck-detector", canonicalId),
+      domain: "database",
+      mutationType: "task:stuck-kill-charged",
+      target: canonicalId,
+      metadata: {
+        taskId: canonicalId,
+        lane: entry.lane,
+        count: charge.count,
+        limit: charge.limit,
+        source: "stuck-detector",
+        reason,
+        outcome: charge.outcome === "charge-failed"
+          ? "charge-failed"
+          : parked ? "charged-and-parked" : "charged",
+      },
+    });
 
     // Notify listeners before disposing the session so executor cleanup can
     // mark the abort as intentional before the disposed session unwinds.
@@ -794,6 +942,9 @@ export class StuckTaskDetector {
       entry.verificationDeadlineAt = null;
       entry.loopObservedInLifecycle = false;
       entry.recoveryInProgress = false;
+      // FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901): a paused interval is not a generation;
+      // the bracket must not survive the refresh that follows it.
+      entry.inFlightSince = null;
     }
   }
 
@@ -845,10 +996,26 @@ export class StuckTaskDetector {
     const timeoutMs = settings.taskStuckTimeoutMs;
     if (!timeoutMs || timeoutMs <= 0) return; // Disabled when task stuck timeout is explicitly unset/disabled
 
+    /*
+    FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+    The in-flight ceiling is the wall clock of the authority that owns the turn — the workflow-step
+    attempt timeout. Resolved once per cycle (settings first, declared default when unset) and passed
+    into both the classification and the kill path so the re-classification inside killAndRetry
+    cannot disagree with the pass that selected the card. The classification only consults it while
+    an in-flight bracket is open, and only widens the inactivity leg; the loop and churn legs stay
+    untouched so thrash evidence is never suppressed.
+    */
+    const stepTimeoutMs = settings.workflowStepTimeoutMs;
+    const inFlightCeilingMs = Math.max(
+      timeoutMs,
+      (typeof stepTimeoutMs === "number" && stepTimeoutMs > 0 ? stepTimeoutMs : undefined)
+        ?? DEFAULT_WORKFLOW_STEP_TIMEOUT_MS,
+    );
+
     const stuckTasks: string[] = [];
 
     for (const [taskId, entry] of this.tracked) {
-      const reason = this.classifyStuckReason(taskId, timeoutMs);
+      const reason = this.classifyStuckReason(taskId, timeoutMs, inFlightCeilingMs);
       if (reason !== null) {
         // U8: suppress flagging while the CLI session is waitingOnInput
         // (expected idleness). The U3 stall backstop remains the only escalation
@@ -862,7 +1029,7 @@ export class StuckTaskDetector {
     }
 
     for (const taskId of stuckTasks) {
-      await this.killAndRetry(taskId, timeoutMs);
+      await this.killAndRetry(taskId, timeoutMs, inFlightCeilingMs);
     }
   }
 
