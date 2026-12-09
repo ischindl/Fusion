@@ -7366,6 +7366,30 @@ export async function aiMergeTask(
     whichever caller still invokes it rather than being silently retried. `classifyTransientMergeError`
     does not match the refusal sentence either, so no self-healing merge sweep re-queues it.
     */
+    /*
+    FNXC:Workspace 2026-12-08-18:05 (RUFU-815 — reachability verdict for this acquisition):
+    This is the last production call site of `acquireTaskWorktree` with no workspace branch (RUFU-805
+    armed the heartbeat seam; its card's todo lane describes automation state, not HEAD — HEAD carries
+    the arm, stamped FNXC:Worktree 2026-10-29-11:28). The defect it would carry (a workspace card dies
+    on `fatal: not a git repository` because the project root is not a repository) is unreachable from
+    production, on two independent proofs:
+    1. The body's R7 guard `assertNotWorkspaceTaskMerge(task)` (see `aiMergeTask` JSDoc) refuses any
+       leg-carrying card before any git work, and the door-level fence is pinned by tests
+       (`workspace-merger.test.ts`: workspace card rejected with WorkspaceTaskMergeError and zero
+       `acquireTaskWorktree` entries; single-repo control is NOT rejected with the workspace error).
+    2. `scripts/check-prerebase-inert.mjs` (blocking pretest/pretest:full/test:gate:static) judges every
+       non-exempt corpus file on a comment- AND string-masked projection: any new code reference to this
+       symbol outside the pinned exempt pair (declaration here + the `index.ts` re-export) is
+       gate-refusing, not merely absent. Caller census at 51a58ebac3: zero production callers; the live
+       runtime store shows 10,462 `merge:*` audit rows and zero legacy-only events (corroboration, the
+       gate decides).
+    Residual limitation, recorded not re-architected: `isWorkspaceTask`/`assertNotWorkspaceTaskMerge`
+    key on `task.workspaceWorktrees` legs, not on the project's workspace config — a leg-less card in a
+    workspace project passes the fence, so re-enabling ANY caller of this body re-opens the defect.
+    Do not harden this deprecated body with a workspace arm; the deletion pass is separately scoped
+    (index.ts re-export, legacy-only audit events + catalogue lock, merger-auto-prerebase.ts + gate
+    lists, test drivers, @deprecated settings docs, removal changeset), not forgotten.
+    */
     const acquisition = await acquireTaskWorktree({
       task,
       rootDir: projectRootDir,

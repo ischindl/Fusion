@@ -19,7 +19,10 @@ Coverage (FN-5893 surfaces):
 - partial: a conflict in repo B → repo A lands (landedSha recorded); B reports the
   failure; the task is NOT moved done (no finalizeTask call) — the partial-land retry is U2.
 - defense-in-depth: store.mergeTask / aiMergeTask with a workspace task → still throw
-  WorkspaceTaskMergeError.
+  WorkspaceTaskMergeError. RUFU-815 pinned that claim: the `aiMergeTask` door itself is now
+  driven directly (workspace card rejected with zero `acquireTaskWorktree` entries; single-repo
+  control is NOT rejected with the workspace error). Before RUFU-815 the claim covered only the
+  helper and the `runAiMerge` door.
 The single-repo runAiMerge regression lives in the existing merger-ai*.test.ts (the
 extraction is byte-for-byte; runAiMerge is landOneRepo's single-repo caller).
 */
@@ -938,6 +941,71 @@ describe("workspace merge defense-in-depth (non-routed doors keep throwing)", ()
     } as unknown as TaskStore;
     await expect(runAiMerge(store, "/x", TASK_ID)).rejects.toMatchObject({
       name: "WorkspaceTaskMergeError",
+    });
+  });
+
+  /*
+  FNXC:Workspace 2026-12-08-18:01 (RUFU-815 — door-level fence on the legacy merge body):
+  The non-workspace-aware `acquireTaskWorktree` call inside `aiMergeTask`'s reuse path (RUFU-805's
+  remaining unarmed production call site) sits ~500 lines below the body's R7 guard. Deleting the
+  guard kept every existing suite green, because no test drove `aiMergeTask` itself. These cases
+  pin the fence at the door: a leg-carrying card is rejected with `WorkspaceTaskMergeError` BEFORE
+  any git work, the acquisition spy records zero entries (the defective line is unreachable for a
+  workspace card), and the fence stays keyed to legs — a single-repo card is never rejected with
+  the workspace error. Spy lifetime is scoped to this block via afterEach, never file-wide, so it
+  cannot leak into the real-git suites sharing this file.
+  */
+  describe("legacy aiMergeTask door", () => {
+    let acquireSpy: ReturnType<typeof vi.spyOn> | undefined;
+
+    afterEach(() => {
+      acquireSpy?.mockRestore();
+      acquireSpy = undefined;
+    });
+
+    it("aiMergeTask rejects a leg-carrying workspace task with WorkspaceTaskMergeError and never acquires a worktree", async () => {
+      const worktreeAcquisition = await import("../worktree/worktree-acquisition.js");
+      acquireSpy = vi.spyOn(worktreeAcquisition, "acquireTaskWorktree");
+      const { aiMergeTask } = await import("../merger.js");
+
+      const workspaceTask = {
+        id: TASK_ID,
+        workspaceWorktrees: { "repo-a": { worktreePath: "/x/repo-a", branch: BRANCH } },
+      } as unknown as Task;
+      const store = {
+        getTask: vi.fn(async () => workspaceTask),
+        getStaleReviewCallbackWaiverReceipts: vi.fn(async () => []),
+        getProjectId: vi.fn(() => "test-project"),
+      } as unknown as TaskStore;
+
+      await expect(aiMergeTask(store, "/x", TASK_ID)).rejects.toMatchObject({
+        name: "WorkspaceTaskMergeError",
+      });
+      // The defective acquireTaskWorktree call must never be entered for a workspace card.
+      expect(acquireSpy).not.toHaveBeenCalled();
+    });
+
+    it("aiMergeTask does not reject a single-repo card with the workspace fence error", async () => {
+      const worktreeAcquisition = await import("../worktree/worktree-acquisition.js");
+      acquireSpy = vi.spyOn(worktreeAcquisition, "acquireTaskWorktree");
+      const { aiMergeTask } = await import("../merger.js");
+
+      // No workspaceWorktrees legs: the fence is a no-op. On the minimal store the merge fails
+      // downstream (resolvePreMergeGateForTask cannot resolve a workflow), which is fine — the
+      // assertion is only that the rejection is NOT the workspace error.
+      const singleRepoTask = { id: TASK_ID } as unknown as Task;
+      const store = {
+        getTask: vi.fn(async () => singleRepoTask),
+        getStaleReviewCallbackWaiverReceipts: vi.fn(async () => []),
+        getProjectId: vi.fn(() => "test-project"),
+      } as unknown as TaskStore;
+
+      const error = await aiMergeTask(store, "/x", TASK_ID).then(
+        () => undefined,
+        (err: unknown) => err as Error,
+      );
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).name).not.toBe("WorkspaceTaskMergeError");
     });
   });
 });
