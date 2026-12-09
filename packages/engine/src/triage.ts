@@ -4808,8 +4808,14 @@ export class TriageProcessor {
         // Register session so the global pause listener can terminate it
         this.activeSessions.set(task.id, session);
 
-        // Register with stuck task detector for heartbeat monitoring
-        stuckDetector?.trackTask(task.id, session);
+        // Register with stuck task detector for heartbeat monitoring.
+        /*
+        FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+        Lane attribution: planning sessions are tracked as "planning" so the shared stuck-kill
+        charge seam can attribute the kill and let triage keep its own escalation authority. The
+        counter is shared across lanes; the discriminator never creates a second budget.
+        */
+        stuckDetector?.trackTask(task.id, session, task.id, "planning");
         stuckDetector?.recordActivity(task.id);
 
         try {
