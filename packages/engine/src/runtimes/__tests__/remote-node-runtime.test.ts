@@ -292,6 +292,8 @@ describe("RemoteNodeRuntime", () => {
     vi.useFakeTimers();
 
     mockStreamEvents.mockImplementation(async function* () {
+      // Empty delegation satisfies require-yield; the stream fails on first next().
+      yield* [];
       throw new Error("stream down");
     });
 

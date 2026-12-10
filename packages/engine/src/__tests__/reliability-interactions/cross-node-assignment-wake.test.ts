@@ -83,6 +83,9 @@ describe("reliability: cross-node assignment wake", () => {
   it("degraded transport uses poll fallback within 10s and dedupes replay", async () => {
     vi.useFakeTimers();
     mockStreamEvents.mockImplementation(async function* () {
+      // A delegating yield over an empty array satisfies require-yield without
+      // emitting an event: the first next() still rejects with the error below.
+      yield* [];
       throw new Error("stream offline");
     });
     mockPollPendingAssignments
@@ -107,6 +110,8 @@ describe("reliability: cross-node assignment wake", () => {
   it("missed-wake reconciliation emits one reconcile wake after restoration", async () => {
     vi.useFakeTimers();
     mockStreamEvents.mockImplementation(async function* () {
+      // Empty delegation: no event is emitted, the first next() rejects (see above).
+      yield* [];
       throw new Error("down");
     });
     const runtime = new RemoteNodeRuntime({ nodeConfig: createNode(), projectId: "p3", projectName: "P3" });
