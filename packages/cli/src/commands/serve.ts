@@ -694,7 +694,23 @@ export async function runServe(
     if (!fallbackProject) {
       return null;
     }
-    return ensure(fallbackProject.id, "fallback");
+    /*
+    FNXC:DelegationNodeIdentity 2026-12-10-01:16:
+    This was the ONLY ensure() call in resolvePrimaryEngine without a catch. On the shared
+    database the workhorse flip (2026-12-10) measured projects[0] failing working-directory
+    resolution (no path mapping on this node), the raw error escaped serve, and the process
+    exited 1 into a docker crash loop (10 restarts). One project's engine failing to start must
+    never kill the serve process - the other two selection arms already fall through; so does
+    this one. A null primary engine is a handled state (it is what "no registered projects"
+    returns), so falling through here is safe.
+    */
+    try {
+      return await ensure(fallbackProject.id, "fallback");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.warn(`[serve] fallback project ${fallbackProject.id} failed to start — falling through: ${message}`);
+      return null;
+    }
   };
 
   const primarySelection = await resolvePrimaryEngine();

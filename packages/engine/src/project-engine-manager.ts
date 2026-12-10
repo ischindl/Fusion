@@ -18,6 +18,9 @@ import { resolve as pathResolve } from "node:path";
 import {
   createTaskStoreForBackend,
   resolveEffectiveConcurrency,
+  // FNXC:DelegationNodeIdentity 2026-12-10-01:16: boot-scope filter for remote nodes (see filterBootableProjects).
+  resolveConfiguredNodeName,
+  resolveLocalRegistryNodeId,
   // FNXC:IsolationHonesty 2026-12-02-19:44 (RUFU-595): the refusal sentence is core-owned and pure, so this
   // manager and the CLI/route quote one copy. See the note at its definition in central/isolation-refusal.ts.
   ISOLATION_REFUSAL_REASON,
@@ -696,11 +699,47 @@ export class ProjectEngineManager {
   }
 
   /**
+   * FNXC:DelegationNodeIdentity 2026-12-10-01:16:
+   * A node whose OWN registry row is type="remote" owns engines only for the projects it has a
+   * path mapping for. On a shared database every machine sees every registered project, and
+   * booting engines for all of them measured as a 27-project storm on the workhorse flip
+   * (2026-12-10): unmapped projects fail working-directory resolution (or worse, each opens a
+   * pool against the shared postgres - CONNECTION_ENDED under saturation), and serve's then
+   * unguarded fallback selection killed the process into a crash loop. The central (unnamed ->
+   * type="local" row) keeps the pre-fix behavior of booting every registered project exactly;
+   * unresolvable identity and broken reads keep it too (fail-safe: never idle a master).
+   */
+  private async filterBootableProjects(projects: RegisteredProject[]): Promise<RegisteredProject[]> {
+    try {
+      const nodes = await this.centralCore.listNodes();
+      const ownNodeId = resolveLocalRegistryNodeId(nodes, resolveConfiguredNodeName());
+      if (!ownNodeId) return projects;
+      const ownNode = nodes.find((n) => n.id === ownNodeId);
+      if (!ownNode || ownNode.type !== "remote") return projects;
+      const mappings = await this.centralCore.listProjectNodePathMappings({ nodeId: ownNodeId });
+      const mapped = new Set(mappings.map((m) => m.projectId));
+      const skipped = projects.filter((p) => !mapped.has(p.id));
+      if (skipped.length > 0) {
+        runtimeLog.log(
+          `Node "${ownNode.name}" (remote): booting ${projects.length - skipped.length} mapped project(s); skipping ${skipped.length} without a path mapping on this node`,
+        );
+      }
+      return projects.filter((p) => mapped.has(p.id));
+    } catch (error) {
+      // Fail-safe: a broken identity/mapping read must never idle a node - boot everything (old behavior).
+      const message = error instanceof Error ? error.message : String(error);
+      runtimeLog.warn(`filterBootableProjects failed, booting all registered projects: ${message}`);
+      return projects;
+    }
+  }
+
+  /**
    * Start engines for all registered projects.
    * Failures for individual projects are logged but don't stop others.
    */
   async startAll(): Promise<void> {
-    const projects = await this.centralCore.listProjects();
+    const allProjects = await this.centralCore.listProjects();
+    const projects = await this.filterBootableProjects(allProjects);
     if (projects.length === 0) return;
 
     runtimeLog.log(`Starting engines for ${projects.length} registered project(s)`);
@@ -932,6 +971,8 @@ export class ProjectEngineManager {
 
       // Filter out paused projects — they should not have engines started
       const activeProjects = projects.filter((p) => (p.status as string) !== "paused");
+      // FNXC:DelegationNodeIdentity 2026-12-10-01:16: remote nodes boot only their mapped projects here too.
+      const bootableProjects = await this.filterBootableProjects(activeProjects);
 
       // Find projects that have neither a live engine nor an attempt still in flight.
       /*
@@ -945,7 +986,7 @@ export class ProjectEngineManager {
       again, which is what closes the starvation rather than just relabelling it.
       */
       const now = Date.now();
-      const missing = activeProjects.filter(
+      const missing = bootableProjects.filter(
         (p) => !this.engines.has(p.id) && !this.starting.has(p.id) && this.isStartEligibleAfterBackoff(p.id, now),
       );
       if (missing.length === 0) return;
