@@ -851,6 +851,25 @@ export async function closeTaskOutsideWorkflowImpl(
         closureLog.warn(`closeTaskOutsideWorkflow: ${input.taskId} crossing attempted with its operator-closure park still standing: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
+    /*
+    FNXC:OutsideWorkflowClosure 2026-12-10-13:04 (RUFU-1405, measured second wave):
+    RUFU-1139's ordering rule has a third variant no earlier fix covered: the fence-less ENGINE PARK.
+    The new engine's stall sweep re-parked this very card at 2026-12-10T12:57:10Z (paused,
+    `in-review-stall-deadlock`, `error` overwritten with the stall sentence), the ladder ADMITTED it
+    (`buildAutoPauseClearPatch` names the reason), but the park's clear was a post-crossing follow-up
+    only — and `moveTask` reads `paused` FIRST, so it threw `Cannot move RUFU-1405 to 'done': task is
+    paused`, the follow-up never ran, and the board recorded nothing. A freeze cleared after the move
+    is a freeze the move never saw; the same is true of a park. The pre-clear lands before the crossing;
+    a pre-clear that throws warns and the move is attempted anyway, degrading to the exact prior refusal
+    rather than inventing a second failure mode (same contract as the freeze arm above).
+    */
+    if (engineAuthoredPark) {
+      try {
+        await store.updateTask(input.taskId, engineParkClear, input.runContext);
+      } catch (error) {
+        closureLog.warn(`closeTaskOutsideWorkflow: ${input.taskId} crossing attempted with its engine park still standing: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
     await store.moveTask(input.taskId, completeColumn, {
       // A closure is an operator-attributed crossing even when an agent carried it: `moveSource` names
       // the INTENT contract, and the agent's identity is on the record, not in this field.

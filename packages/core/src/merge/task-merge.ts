@@ -18,7 +18,6 @@ import { isArchivedRemediationCarrier } from "../workflows/workflow-step-results
 /* FNXC:ZeroCommitLandingProof 2026-09-25-12:05 (RUFU-274): the durable zero-commit refusal is a merge-door gate like every other one. */
 import { getUncommittedWorkHoldBlocker, isZeroCommitWorkspaceLandPark } from "./zero-commit-landing-proof.js";
 /* FNXC:ReviewGatePark 2026-12-10-11:55 (RUFU-1405): the closure discharge consumes the SAME literal the engine producer writes — a re-typed sentence on the matching side is the drift AGENTS.md → RefusalOwnership forbids. */
-import { isReviewGateRemediationUnscheduledParkError } from "../tasks/review-gate-park.js";
 
 export interface LandedMemberReviewAdvisory {
   taskId: string;
@@ -723,8 +722,7 @@ export function describeEngineStallParkBlocker(
 /*
 FNXC:ReviewGatePark 2026-12-10-11:55 (RUFU-1405):
 The second registered discharge of the blocking-status arm, and it is narrower than the first
-(`isZeroCommitWorkspaceLandPark`): it fires only for the graph-failure sink's OWN terminal park
-(`REVIEW_GATE_REMEDIATION_UNSCHEDULED:`), only on `status: "failed"`, and only for a card carrying a
+(`isZeroCommitWorkspaceLandPark`): it fires only on `status: "failed"`, and only for a card carrying a
 durable outside-workflow closure record whose checkout proof already measured nothing undelivered.
 
 Measured on RUFU-1405 at 2026-12-10T11:0xZ: the card's delivery is on `main` (patch-equivalent branch
@@ -734,12 +732,23 @@ code-review gate and the graph-failure sink parked the card with exactly this to
 this arm deliberately untouched — "a closed card with undelivered content is still refused" — and that
 rule stands for EVERY other failed status; this is the one park the closure's own operator
 authorization and checkout proof answer, because the park describes a review lane that could not run,
-not content the card owes. The matcher consumes the producer's exported literal, never a re-typed
-sentence.
+not content the card owes.
+
+FNXC:ReviewGatePark 2026-12-10-13:04 (RUFU-1405, measured second wave):
+The first cut keyed the discharge on the graph-failure sink's error sentence
+(`REVIEW_GATE_REMEDIATION_UNSCHEDULED:` prefix). Measured twelve minutes after that fix deployed: the
+new engine's stall sweep re-parked this very card (paused, `in-review-stall-deadlock`) and OVERWROTE
+`error` with the stall sentence — the prefix matcher died on the exact card it was authored for, and
+the verb whose whole purpose is retiring delivered cards was defeated by an engine re-park of a card
+the ladder had already adjudicated. The durable authority is the closure RECORD, not the error
+sentence: a record is only ever visible to this arm during a crossing the ladder admitted after its
+proof gate (step 5) measured nothing undelivered, so record + `status: "failed"` IS the adjudicated
+shape — undelivered cards die at step 5 and never reach a crossing carrying a record. The error
+sentence is no longer consulted; the producer's token module stays the park's own vocabulary.
 */
 function isClosureDischargedReviewGatePark(task: Pick<Task, "status" | "error" | "sourceMetadata">): boolean {
   if (readOutsideWorkflowClosure(task) === null) return false;
-  return task.status === "failed" && isReviewGateRemediationUnscheduledParkError(task.error);
+  return task.status === "failed";
 }
 
 export function getTaskMergeBlocker(

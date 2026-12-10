@@ -9,8 +9,13 @@ FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
 The single most dangerous line in this card is one word inside `getTaskMergeBlocker`: a closure that
 discharged the wrong arm would make unlanded content mergeable, which is a delivery lie with a green
 board on top of it. These cases pin the confinement from both sides — the `missing` arm clears for a card
-carrying a VALID record, and every other arm still refuses that same card, including a gate that spoke
-after the missing one.
+carrying a VALID record, and the arms the closure does NOT discharge still refuse that same card.
+
+FNXC:ReviewGatePark 2026-12-10-13:04 (RUFU-1405): the discharge set has grown since 11-30 — the
+blocking-status arm (W2), the incomplete-steps arm (W3) and the ownerless skipped-row arm (W4) each
+discharge under a closure record, each pinned in its own describe below. What stays in force is
+narrowed to what the record cannot answer: a pause, a dirty merge record, an authored REVISE, a
+pending gate row, an answered gate.
 */
 
 const RECORD = {
@@ -41,7 +46,7 @@ function reviewTask(args: { record?: unknown; rows?: Record<string, unknown>[] }
   } as unknown as Task;
 }
 
-describe("getTaskMergeBlocker — the missing-gate arm is the only thing a closure discharges", () => {
+describe("getTaskMergeBlocker — the missing-gate arm discharges under a record; pause and dirty-merge refusals stay in force", () => {
   it("refuses a silent required gate for a card that carries no record", () => {
     expect(getTaskMergeBlocker(reviewTask(), REQUIRED_GATE)).toBe(PRE_MERGE_STEPS_NOT_RUN_BLOCKER);
   });
@@ -107,13 +112,15 @@ describe("getTaskMergeBlocker — the missing-gate arm is the only thing a closu
     expect(getTaskMergeBlocker(dirtyHold, REQUIRED_GATE)).toBeDefined();
     expect(getTaskMergeBlocker({ ...reviewTask({ record: RECORD }), paused: true }, REQUIRED_GATE)).toBeDefined();
     /*
-    FNXC:ReviewGatePark 2026-12-10-11:55 (RUFU-1405):
-    This assertion is now load-bearing for W2's narrowness: an ARBITRARY failed error still refuses a
-    closed card — only the producer's `REVIEW_GATE_REMEDIATION_UNSCHEDULED:` park discharges (asserted
-    in the RUFU-1405 describe below). The pending-steps case moved out of this test: the closure
-    record now discharges it by design (FNXC:ClosureIncompleteSteps), asserted there.
+    FNXC:ReviewGatePark 2026-12-10-13:04 (RUFU-1405, measured second wave):
+    This assertion inverted with W2's widening: an ARBITRARY failed status now discharges under the
+    record too — the record is the adjudication authority (it is only ever visible during a crossing
+    the ladder admitted after its proof gate), not the error sentence. The stall sweep's overwrite of
+    `error` proved the sentence-keyed matcher dies on re-parked cards. The pending-steps case moved
+    out of this test earlier (FNXC:ClosureIncompleteSteps); the pause and dirty-merge assertions above
+    are untouched by the widening and still confine it.
     */
-    expect(getTaskMergeBlocker({ ...reviewTask({ record: RECORD }), status: "failed", error: "boom" }, REQUIRED_GATE)).toBeDefined();
+    expect(getTaskMergeBlocker({ ...reviewTask({ record: RECORD }), status: "failed", error: "boom" }, REQUIRED_GATE)).toBeUndefined();
   });
 
   it("answers the same confined way through getTaskHardMergeBlocker", () => {
@@ -135,8 +142,15 @@ crashed gate left an ownerless `skipped` row (W4), the graph-failure sink parked
 `REVIEW_GATE_REMEDIATION_UNSCHEDULED:` (W2), step 1 sat `pending` behind a lane dead since 4.12 (W3),
 and the recorded worktree path never existed on this host (W1, proven in
 closure-absent-leg-branch-ref.test.ts). Each case below pins one widened discharge AND its negative
-control: the discharge is the closure record plus the NAMED shape, never a general amnesty for closed
-cards.
+control: the discharge is the closure record, never a general amnesty for closed cards.
+
+FNXC:ReviewGatePark 2026-12-10-13:04 (RUFU-1405, measured second wave):
+W2's first cut keyed the discharge on the park's error sentence. Twelve minutes after that fix
+deployed, the engine's stall sweep re-parked this very card and OVERWROTE `error` with the stall
+sentence — the prefix matcher died on the exact card it was authored for. The record is the durable
+authority now (it is only ever visible during a crossing the ladder admitted after its proof gate),
+so the error sentence is no longer consulted: the two cases that pinned sentence shapes invert to
+ discharge cases, and the no-record / pause controls stay exactly as they were.
 */
 
 const PARK_SENTENCE = `${REVIEW_GATE_REMEDIATION_UNSCHEDULED_PARK_PREFIX} Workflow graph run ended in 'in-review' with failed pre-merge step 'Code Review' still blocking merge — no remediation owner could be scheduled`;
@@ -152,9 +166,14 @@ describe("getTaskMergeBlocker — a closure record discharges the engine's revie
     expect(getTaskMergeBlocker(task, REQUIRED_GATE)).toBeUndefined();
   });
 
-  it("still refuses an unrelated failed status under a record", () => {
+  it("discharges an unrelated failed status under a record — the record adjudicates, not the error sentence", () => {
     const task = { ...reviewTask({ record: RECORD }), status: "failed", error: "PLANNING_FAILED_EXHAUSTED: budget spent" } as Task;
-    expect(getTaskMergeBlocker(task, REQUIRED_GATE)).toBeDefined();
+    expect(getTaskMergeBlocker(task, REQUIRED_GATE)).toBeUndefined();
+  });
+
+  it("discharges the stall-sweep overwrite shape (the sentence the first cut's matcher could not see)", () => {
+    const task = { ...reviewTask({ record: RECORD }), status: "failed", error: "In-review stall deadlock: rerun-exhausted — 3 identical in-review stall observations" } as Task;
+    expect(getTaskMergeBlocker(task, REQUIRED_GATE)).toBeUndefined();
   });
 
   it("does not let the park discharge a pause", () => {
@@ -164,9 +183,9 @@ describe("getTaskMergeBlocker — a closure record discharges the engine's revie
     expect(blocker).toContain("paused");
   });
 
-  it("does not match the token mid-sentence", () => {
+  it("discharges whatever the error sentence says — a mid-sentence token is no longer a refusal shape", () => {
     const task = { ...reviewTask({ record: RECORD }), status: "failed", error: `graph failed: ${PARK_SENTENCE}` } as Task;
-    expect(getTaskMergeBlocker(task, REQUIRED_GATE)).toBeDefined();
+    expect(getTaskMergeBlocker(task, REQUIRED_GATE)).toBeUndefined();
   });
 });
 
