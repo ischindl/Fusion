@@ -6,6 +6,16 @@ import {
   parseWorkflowIr,
 } from "@fusion/core";
 
+/*
+FNXC:ReviewGateImplementationAdmission 2026-12-10-00:30 (RUFU-905):
+The runner is the workflow boundary that owns store access, so it supplies the pre-merge content-review
+admission question here (next to the `getTaskSteps` seam) instead of the executor answering it. The
+question itself is `evaluatePreMergeReviewGateImplementationAdmission` — the merge door's own coverage
+authority — so the dispatch site and the boundary can never disagree about what "unfinished
+implementation" means.
+*/
+import { evaluatePreMergeReviewGateImplementationAdmission } from "../executor/evaluate-workflow-merge-boundary.js";
+
 import {
   WORKFLOW_INTERRUPTED_NODE_ABORT_KIND_CONTEXT_KEY,
   WORKFLOW_INTERRUPTED_NODE_ID_CONTEXT_KEY,
@@ -127,6 +137,13 @@ export interface WorkflowGraphTaskRunnerDeps {
   runCode?: CodeNodeRunner;
   /** notify node dispatch callback. Additive; absent → notify nodes are skipped. */
   notifyDispatch?: WorkflowNotifyDispatch;
+  /*
+  FNXC:ReviewGateImplementationAdmission 2026-12-10-00:45 (RUFU-905):
+  Best-effort telemetry for a withheld pre-merge content-review dispatch. Additive; absent → the
+  withhold is still recorded and logged, silently for telemetry. The production caller wires one
+  bounded run-audit row per withheld dispatch (ids/counts/fixed outcome only).
+  */
+  onReviewGateWithheld?: WorkflowGraphExecutorDeps["onReviewGateWithheld"];
   /** PR-entity nodes (U3): deps for `pr-create`/`pr-respond`/`pr-merge`. Additive;
    *  a workflow with no pr-* node never invokes them; absent → they fail closed. */
   prNodes?: PrNodeDeps;
@@ -452,6 +469,43 @@ export class WorkflowGraphTaskRunner {
         Production graph runs must fetch live task steps during foreach replay. The runner is the workflow boundary that has store access, so it supplies the fresh projection seam instead of making executor self-healing guess after a stale step node fails.
         */
         getTaskSteps: async (stepTask) => (await this.deps.store.getTask?.(stepTask.id))?.steps ?? stepTask.steps ?? [],
+        /*
+        FNXC:ReviewGateImplementationAdmission 2026-12-10-00:35 (RUFU-905):
+        Production wiring for the ONE admission question a pre-merge code-domain gate asks before it is
+        dispatched: "would the merge door refuse the content this gate would review right now?" The
+        answer comes from the merge door's own coverage authority over the same inputs (live steps,
+        persisted step-instance rows, pre-merge node results), so a withheld dispatch can never disagree
+        with the boundary's later refusal. Persisted instances are loaded under the SAME run id the
+        executor persists rows under; a store without the loader simply reads none (persisted rows only
+        widen the expectation, never satisfy it alone).
+        */
+        reviewGateImplementationAdmission: async (admissionTask) => {
+          const admissionRunId = this.deps.runId ?? `${admissionTask.id}:${definition.id}`;
+          return evaluatePreMergeReviewGateImplementationAdmission({
+            store: this.deps.store,
+            runId: admissionRunId,
+            loadMergeBoundaryInstances: async (taskId, instanceRunId) => {
+              if (!instanceRunId) return [];
+              const store = this.deps.store as typeof this.deps.store & {
+                loadWorkflowRunStepInstancesAsync?: (id: string, idRun: string) => Promise<Array<{ foreachNodeId: string; stepIndex: number; pinnedStepCount: number }>>;
+                loadWorkflowRunStepInstances?: (id: string, idRun: string) => Array<{ foreachNodeId: string; stepIndex: number; pinnedStepCount: number }>;
+              };
+              try {
+                return await store.loadWorkflowRunStepInstancesAsync?.(taskId, instanceRunId)
+                  ?? store.loadWorkflowRunStepInstances?.(taskId, instanceRunId)
+                  ?? [];
+              } catch { return []; }
+            },
+            getTaskSteps: async (stepTask) => (await this.deps.store.getTask?.(stepTask.id))?.steps ?? stepTask.steps ?? [],
+          }, admissionTask);
+        },
+        /*
+        FNXC:ReviewGateImplementationAdmission 2026-12-10-00:40 (RUFU-905):
+        Telemetry passthrough. The production sink (one bounded run-audit row per withheld dispatch,
+        ids/counts/fixed outcome only) is wired by the caller that owns the full store; the runner only
+        forwards. Absent → the withhold is still recorded and logged, silently for telemetry.
+        */
+        onReviewGateWithheld: this.deps.onReviewGateWithheld,
         // Step-inversion (KTD-11, U10): worktree isolation + parallel scheduling.
         allocateInstanceWorktree: this.deps.allocateInstanceWorktree,
         resolveIntegrationBase: this.deps.resolveIntegrationBase,
