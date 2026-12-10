@@ -318,6 +318,7 @@ import {
 import { buildPromptLayers, collapsePromptLayers, buildRequestVolatileContext, appendRequestVolatileContext, type RequestVolatileInput, type SystemPromptLayers } from "./execution/prompt-layers.js";
 import { createFallbackModelObserver } from "./auth/fallback-model-observer.js";
 import { planLog, formatError } from "./logger.js";
+import { isTaskRoutedToThisNode } from "./node-task-scope.js";
 // FNXC:PlanArtifactPersistence 2026-07-26-03:55: worktree-stranded plans are copied back into the project
 // .fusion folder and mirrored into the project DB before finalization reads the spec.
 import { mirrorPlanToProjectDb, persistPlanArtifact, relativePromptPath } from "./plan-artifact-writeback.js";
@@ -2896,6 +2897,17 @@ export class TriageProcessor {
     the two filters below — anything cheap that appears there should appear here.
     */
     const couldBeCandidate = (t: Task): boolean => {
+      /*
+      FNXC:SlaveLaneScope 2026-12-10-01:30 (RUFU-1412):
+      A slave engine plans ONLY tasks explicitly routed to itself. Measured on the shared database
+      2026-12-10 the slave's triage polled every planning-stage card on the board and fired
+      planning claims at them every cycle ("Specifying RUFU-<unrouted>" + "planning claim skipped");
+      the central's live-row guard stopped the double work, but the polls and claims were pure
+      contention and DB load. The scheduler already defers an unrouted WIP crossing (slave scope);
+      this is the planning lane's half of the same contract. Ownership is the first screen because
+      it is store-free and the cheapest; a master keeps every candidate exactly as before.
+      */
+      if (!isTaskRoutedToThisNode(t)) return false;
       if (this.processing.has(t.id) || this.hasLivePlanningWork(t.id) || t.paused) return false;
       /*
       FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):

@@ -15,6 +15,7 @@ import type { Task, TaskStore } from "@fusion/core";
 import { mergeDetailsCarriesMergeEvidence } from "@fusion/core";
 import { executorLog } from "../logger.js";
 import { getUnmetSchedulingDependencies, resolveDependencySatisfactionColumns } from "../scheduler.js";
+import { isTaskRoutedToThisNode } from "../node-task-scope.js";
 import type { EngineRunContext } from "../util/run-audit.js";
 import { isTaskWorkComplete } from "./task-predicates.js";
 
@@ -41,6 +42,17 @@ export async function dispatchUnpauseResume(
   deps: UnpauseResumeDeps,
   task: Task,
 ): Promise<boolean> {
+  /*
+  FNXC:SlaveLaneScope 2026-12-10-01:30 (RUFU-1412):
+  Recovery lane guard. Measured on the shared database 2026-12-10: the slave engine found an
+  UNROUTED in-progress card (RUFU-905, nodeId null) and tried to unpause-and-resume its
+  execution four times in three minutes - the scheduler's slave scope does not cover this path,
+  which bypasses admission entirely. A slave acts only on tasks routed to itself; a master keeps
+  every card exactly as before.
+  */
+  if (!isTaskRoutedToThisNode(task)) {
+    return false;
+  }
   if (task.status === "failed") {
     return false;
   }

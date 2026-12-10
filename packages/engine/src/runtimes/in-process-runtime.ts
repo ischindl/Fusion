@@ -52,6 +52,8 @@ whether a row it left armed will actually be dispatched. See `workflows/continua
 */
 import { notePlanningContinuationDrainProgress } from "../workflows/continuation-drain-progress.js";
 import { Scheduler } from "../scheduler.js";
+/* FNXC:SlaveLaneScope 2026-12-10-01:30 (RUFU-1412): install the process task-scope for the non-scheduler lanes. */
+import { setSlaveTaskScope } from "../node-task-scope.js";
 import { isProjectRuntimeEnabled, RuntimeLaneGate } from "../runtime-lane-gate.js";
 import { registerDefaultAgentPluginRunner, unregisterDefaultAgentPluginRunner } from "../pi.js";
 import type { PrMonitor, PrComment } from "../merge/pr-monitor.js";
@@ -2981,6 +2983,15 @@ export class InProcessRuntime
       }
       this.localNodeId = localNodeId;
       this.slaveMode = resolvedSlaveMode;
+      /*
+      FNXC:SlaveLaneScope 2026-12-10-01:30 (RUFU-1412):
+      Install the process task-scope exactly once, here, after the registry identity resolves.
+      The scheduler gets the same flag through its isSlaveMode option; this call extends the
+      contract to the three lanes that bypass the scheduler (triage planning discovery,
+      ReviewDispatchSweep, executor unpause-resume). A master or an unresolved identity installs
+      undefined, which keeps full-board access - the exact pre-existing behavior.
+      */
+      setSlaveTaskScope(resolvedSlaveMode ? localNodeId : undefined);
 
       this.selfHealingManager = createRuntimeSelfHealingManager(this.taskStore, this.scheduler, {
         rootDir: this.config.workingDirectory,

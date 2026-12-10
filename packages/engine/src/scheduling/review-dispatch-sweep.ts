@@ -33,6 +33,7 @@ import type {
 } from "@fusion/core";
 import type { HeartbeatMonitor } from "../agent-heartbeat.js";
 import { createLogger } from "../logger.js";
+import { isTaskRoutedToThisNode } from "../node-task-scope.js";
 import { classifyReviewVerdictSurface } from "../review/review-verdict-surface.js";
 import {
   narratesWithheldVerdictSurface,
@@ -724,7 +725,15 @@ export class ReviewDispatchSweep {
     if (settings?.globalPause || settings?.enginePaused) {
       return { dispatched, classes };
     }
-    const candidates = await this.findReviewLaneCandidates();
+    const candidates = (await this.findReviewLaneCandidates()).filter((candidate) =>
+      /*
+      FNXC:SlaveLaneScope 2026-12-10-01:30 (RUFU-1412):
+      Measured on the shared database 2026-12-10: the slave engine dispatched review attempts
+      (attempt 4!) for an UNROUTED in-review card (RUFU-677) while the central owned the same
+      review lane. A slave reviews only tasks routed to itself; the master keeps every candidate.
+      */
+      isTaskRoutedToThisNode(candidate.task),
+    );
     if (candidates.length === 0) return { dispatched, classes };
 
     /*
