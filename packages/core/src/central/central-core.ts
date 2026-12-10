@@ -1,4 +1,8 @@
 import { createLogger } from "../process/logger.js";
+import {
+  resolveConfiguredNodeName,
+  resolveLocalRegistryNodeId,
+} from "../engine-node-identity.js";
 
 const severityAuditLog = createLogger("core-central-core");
 /**
@@ -1958,12 +1962,27 @@ export class CentralCore extends EventEmitter<CentralCoreEvents> {
   async resolveLocalProjectWorkingDirectory(projectId: string): Promise<string> {
     this.ensureInitialized();
 
-    const localNode = await this.getLocalNode();
-    if (!localNode) {
+    /*
+    FNXC:DelegationNodeIdentity 2026-12-10-01:02:
+    On a shared database `getLocalNode()` (the type="local" row) is the CENTRAL's identity on
+    EVERY machine, so a remote workhorse node resolved its runtime working directory through
+    the central's path mapping: measured 2026-12-10 the workhorse container tried to boot the
+    RunFusion engine at /home/schindler/git/Fusion and died with EACCES mkdir '/home/schindler'
+    (the "blocked by lockfile" refusal it logged first was this same creation error folded by
+    guardCreationError, not a real lock). Resolve the machine's OWN registry row with the same
+    pure helper the scheduler's localNodeId uses (resolveLocalRegistryNodeId): a process with
+    FUSION_NODE_NAME / FUSION_NODE_ID set resolves to its own row regardless of `type` (so a
+    remote node finds ITS mapping, e.g. /workspace), and every process without a matching
+    configured name keeps the pre-fix type="local" behavior exactly (the central is unnamed).
+    "Local node not found" stays the no-identity refusal.
+    */
+    const nodes = await this.listNodes();
+    const ownNodeId = resolveLocalRegistryNodeId(nodes, resolveConfiguredNodeName());
+    if (!ownNodeId) {
       throw new Error("Local node not found");
     }
 
-    return this.resolveProjectWorkingDirectory(projectId, localNode.id);
+    return this.resolveProjectWorkingDirectory(projectId, ownNodeId);
   }
 
   async listProjectNodePathMappings(filters?: {
