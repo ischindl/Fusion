@@ -3264,6 +3264,11 @@ refused in the same pass with `planning recovery skipped - PROMPT.md is still an
 Kill-count note (deviation from the spec's wording, deliberate): the spec said "one below the cap", but at
 `maxStuckKills: 6` that makes the next kill the exhaustion park, which cannot emit the resume-draft sentence
 at all. The reported production line was `(5/6)`, which is kill count 4 -> 5, so that is the shape driven here.
+
+FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+Since RUFU-901 the detector charges the shared stuckKillCount budget BEFORE this function runs, so the
+fixture seeds the CHARGED count (5) and the requeue line still reads `(5/6)` like production. Triage no
+longer writes the counter anywhere; every write assertion below states that the counter field is absent.
 */
 describe("stuck-kill requeue of a seeded card re-seeds planning instead of resuming (RUFU-562)", () => {
   let rootDir = "";
@@ -3275,6 +3280,7 @@ describe("stuck-kill requeue of a seeded card re-seeds planning instead of resum
   const promptPath = () => join(rootDir, ".fusion", "tasks", seeded.id, "PROMPT.md");
 
   // The reported shape: plan-in-place card, planner killed mid-pass, one kill short of the reported 5/6.
+  // The seeded count is the CHARGED count the detector already wrote (RUFU-901).
   const seededRow = (overrides: Partial<Task> = {}): Task => ({
     ...createTriageTask({
       id: seeded.id,
@@ -3282,7 +3288,7 @@ describe("stuck-kill requeue of a seeded card re-seeds planning instead of resum
       description: seeded.description,
       column: "todo",
       status: "planning",
-      stuckKillCount: 4,
+      stuckKillCount: 5,
     }),
     ...overrides,
   });
@@ -3320,6 +3326,11 @@ describe("stuck-kill requeue of a seeded card re-seeds planning instead of resum
   const loggedLines = (logSpy: ReturnType<typeof vi.spyOn>): string[] =>
     logSpy.mock.calls.map((call) => String(call[0]));
 
+  // RUFU-901: triage is a READER of the stuck-kill counter; the detector charged it before this
+  // function ran, so no write may carry the field.
+  const counterWrites = (store: { updateTask: ReturnType<typeof vi.fn> }) =>
+    store.updateTask.mock.calls.filter(([, patch]) => patch && "stuckKillCount" in patch);
+
   it("does not claim to resume a draft the card never had - create-time bootstrap seed", async () => {
     await writeFile(promptPath(), buildBootstrapPrompt(seeded.id, seeded.title, seeded.description));
 
@@ -3333,8 +3344,9 @@ describe("stuck-kill requeue of a seeded card re-seeds planning instead of resum
       "Triage stuck re-queue will resume existing planning draft",
       expect.anything(),
     );
-    // The card keeps its kill budget advance and returns to planning-pending, never `planning`, never paused.
-    expect(store.updateTask).toHaveBeenCalledWith(seeded.id, expect.objectContaining({ stuckKillCount: 5 }));
+    // The card keeps its charged kill count untouched (no counter write) and returns to
+    // planning-pending, never `planning`, never paused.
+    expect(counterWrites(store)).toHaveLength(0);
     expect(store.updateTask).toHaveBeenCalledWith(seeded.id, expect.objectContaining({ status: null }));
     expect(store.updateTask).not.toHaveBeenCalledWith(seeded.id, expect.objectContaining({ status: "planning" }));
     expect(store.updateTask).not.toHaveBeenCalledWith(seeded.id, expect.objectContaining({ status: "needs-replan" }));
@@ -3345,7 +3357,7 @@ describe("stuck-kill requeue of a seeded card re-seeds planning instead of resum
     /*
     FNXC:TriageStuckKill 2026-11-11-02:10 (RUFU-562):
     The throughput half: re-queueing must NOT hand the planning slot straight back to the card it just
-    killed, so the requeue arms the re-admission cooldown with the same post-increment count it persists.
+    killed, so the requeue arms the re-admission cooldown with the same charged count it reads.
     */
     expect(isStuckRequeueCoolingDown(seeded.id)).toBe(true);
     expect(getActiveStuckRequeueCooldown(seeded.id)?.killCount).toBe(5);
@@ -3362,7 +3374,8 @@ describe("stuck-kill requeue of a seeded card re-seeds planning instead of resum
       "Triage stuck re-queue will resume existing planning draft",
       expect.anything(),
     );
-    expect(store.updateTask).toHaveBeenCalledWith(seeded.id, expect.objectContaining({ status: null, stuckKillCount: 5 }));
+    expect(counterWrites(store)).toHaveLength(0);
+    expect(store.updateTask).toHaveBeenCalledWith(seeded.id, expect.objectContaining({ status: null }));
   });
 
   it("preserves the explicit replan status while cold-retrying a seeded card", async () => {
@@ -3370,7 +3383,8 @@ describe("stuck-kill requeue of a seeded card re-seeds planning instead of resum
 
     const { store } = await driveRequeue(seededRow({ status: "needs-replan" }));
 
-    expect(store.updateTask).toHaveBeenCalledWith(seeded.id, expect.objectContaining({ status: "needs-replan", stuckKillCount: 5 }));
+    expect(counterWrites(store)).toHaveLength(0);
+    expect(store.updateTask).toHaveBeenCalledWith(seeded.id, expect.objectContaining({ status: "needs-replan" }));
     expect(store.updateTask).not.toHaveBeenCalledWith(seeded.id, expect.objectContaining({ paused: true }));
   });
 
@@ -3389,19 +3403,23 @@ describe("stuck-kill requeue of a seeded card re-seeds planning instead of resum
       "Triage stuck re-queue will resume existing planning draft",
       expect.stringContaining("Resume from the existing draft"),
     );
-    expect(store.updateTask).toHaveBeenCalledWith(seeded.id, expect.objectContaining({ status: "needs-replan", stuckKillCount: 5 }));
+    expect(store.updateTask).toHaveBeenCalledWith(seeded.id, expect.objectContaining({ status: "needs-replan" }));
+    expect(counterWrites(store)).toHaveLength(0);
     expect(loggedLines(logSpy).some((line) => line.includes("resume existing PROMPT.md draft"))).toBe(true);
   });
 
   it("still parks on the sixth kill even when the artifact is only a seed", async () => {
     await writeFile(promptPath(), buildBootstrapPrompt(seeded.id, seeded.title, seeded.description));
 
-    const { store } = await driveRequeue(seededRow({ stuckKillCount: 5 }));
+    // RUFU-901: the detector charged the sixth kill before this function read the row, so the
+    // fresh-row count IS 6 here; triage parks on the read value and writes no counter.
+    const { store } = await driveRequeue(seededRow({ stuckKillCount: 6 }));
 
     expect(store.updateTask).toHaveBeenCalledWith(
       seeded.id,
-      expect.objectContaining({ stuckKillCount: 6, status: "failed", paused: true }),
+      expect.objectContaining({ status: "failed", paused: true }),
     );
+    expect(counterWrites(store)).toHaveLength(0);
     /*
     FNXC:TriageStuckKill 2026-11-11-02:10 (RUFU-562):
     The terminal park arms no cooldown. A parked card is `paused`, which already counts zero toward the
@@ -3897,8 +3915,12 @@ describe("specified triage recovery", () => {
       "catch",
     );
 
-    // Must not force needs-replan while the in-flight finalize owns the handoff.
-    expect(store.updateTask).toHaveBeenCalledWith("FN-001", { stuckKillCount: 1 });
+    // Must not force needs-replan while the in-flight finalize owns the handoff, and the
+    // read-only contract (RUFU-901) means no counter write in any branch.
+    expect(store.updateTask).not.toHaveBeenCalledWith(
+      "FN-001",
+      expect.objectContaining({ stuckKillCount: expect.anything() }),
+    );
     expect(store.updateTask).not.toHaveBeenCalledWith(
       "FN-001",
       expect.objectContaining({ status: "needs-replan" }),
@@ -3955,7 +3977,10 @@ describe("specified triage recovery", () => {
       "catch",
     );
 
-    expect(store.updateTask).toHaveBeenCalledWith("FN-001", { stuckKillCount: 1 });
+    expect(store.updateTask).not.toHaveBeenCalledWith(
+      "FN-001",
+      expect.objectContaining({ stuckKillCount: expect.anything() }),
+    );
     expect(store.updateTask).not.toHaveBeenCalledWith(
       "FN-001",
       expect.objectContaining({ status: "needs-replan" }),
@@ -4004,8 +4029,10 @@ describe("specified triage recovery", () => {
 
     expect(store.updateTask).toHaveBeenCalledWith(
       "FN-001",
-      expect.objectContaining({ status: "needs-replan", stuckKillCount: 1 }),
+      expect.objectContaining({ status: "needs-replan" }),
     );
+    // RUFU-901: the counter is read, never written by triage.
+    expect(store.updateTask.mock.calls.every(([, patch]) => !(patch && "stuckKillCount" in patch))).toBe(true);
   });
 
   it("stamps source metadata from sanitized effective write scope during recovery", async () => {
@@ -7169,7 +7196,14 @@ describe("stuck task detector integration", () => {
     const processor = new TriageProcessor(store, "/tmp/root", { stuckTaskDetector: mockDetector });
     await processor.specifyTask(task);
 
-    expect(trackTask).toHaveBeenCalledWith("FN-001", expect.objectContaining({ dispose: expect.any(Function) }));
+    // RUFU-901: the planning track site carries the canonical id and the lane discriminator,
+    // so attribution survives the detector charge (the track call is no longer 2-arg).
+    expect(trackTask).toHaveBeenCalledWith(
+      "FN-001",
+      expect.objectContaining({ dispose: expect.any(Function) }),
+      "FN-001",
+      "planning",
+    );
     expect(untrackTask).toHaveBeenCalledWith("FN-001");
     expect(recordActivity).toHaveBeenCalled();
   });

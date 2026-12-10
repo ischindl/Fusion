@@ -2642,12 +2642,25 @@ export class TriageProcessor {
     card until a second planner rewrote PROMPT.md (FN-1312). If Plan Review already passed
     or a valid draft exists after the early status clear, complete the handoff instead of
     replan-invalidating.
+
+    FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+    The stuck-kill counter is CHARGED BY THE DETECTOR, ON EVERY LANE, BEFORE the stuck
+    notification fires (chargeStuckKillBudget in healing/stuck-kill-budget.ts). Every branch here
+    therefore READS the already-charged count instead of incrementing it: this function no longer
+    writes stuckKillCount anywhere. The escalation point, the exhaustion sentence, and the
+    triage-owned park are unchanged — one charge per kill on both lanes (no double-charge), the
+    same escalation count, and a card that mixes planning and execution stalls now shares one
+    streak. This is also what stops the planning-lane escalation from racing the detector's own
+    execution-lane park: both consumers read one counter that only one seam writes.
     */
     const freshTask = await this.store.getTask(task.id).catch((err: unknown) => {
       const msg = err instanceof Error ? err.message : String(err);
       planLog.warn(`${task.id}: failed to refresh task during stuck-detector ${context} cleanup: ${msg}`);
       return task;
     });
+    // The count this kill was charged with. The detector charged it before notifying, so this is
+    // a read of the shared budget, never a second increment (RUFU-901).
+    const chargedStuckKillCount = freshTask.stuckKillCount ?? task.stuckKillCount ?? 0;
 
     /*
     FNXC:TriageStuckKill 2026-07-18-21:05:
@@ -2657,14 +2670,8 @@ export class TriageProcessor {
     */
     if (this.finalizing.has(task.id) || (this.activeSubagentSessions.get(task.id)?.size ?? 0) > 0) {
       planLog.log(
-        `${task.id} killed by stuck detector during Plan Review/finalize — deferring requeue to the in-flight handoff (${context})`,
+        `${task.id} killed by stuck detector during Plan Review/finalize — deferring requeue to the in-flight handoff (${context}, charged kill count ${chargedStuckKillCount})`,
       );
-      await this.store.updateTask(task.id, {
-        stuckKillCount: (freshTask.stuckKillCount ?? task.stuckKillCount ?? 0) + 1,
-      }).catch((err: unknown) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        planLog.warn(`${task.id}: failed to increment stuckKillCount during deferred stuck-detector ${context} cleanup: ${msg}`);
-      });
       return;
     }
 
@@ -2706,14 +2713,9 @@ export class TriageProcessor {
       })
       || releasedToTodo
     ) {
-      const nextStuckKillCount = (freshTask.stuckKillCount ?? task.stuckKillCount ?? 0) + 1;
       planLog.log(
-        `${task.id} killed by stuck detector after planning handoff completed (column=${freshTask.column}, status=${freshTask.status ?? "null"}) — preserving released state (${context})`,
+        `${task.id} killed by stuck detector after planning handoff completed (column=${freshTask.column}, status=${freshTask.status ?? "null"}) — preserving released state (${context}, charged kill count ${chargedStuckKillCount})`,
       );
-      await this.store.updateTask(task.id, { stuckKillCount: nextStuckKillCount }).catch((err: unknown) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        planLog.warn(`${task.id}: failed to increment stuckKillCount after post-handoff stuck-detector ${context} cleanup: ${msg}`);
-      });
       return;
     }
 
@@ -2732,10 +2734,9 @@ export class TriageProcessor {
       return {} as Settings;
     });
     const maxKills = Math.max(1, maxStuckSettings.maxStuckKills ?? 6);
-    const nextStuckKillCount = (freshTask.stuckKillCount ?? task.stuckKillCount ?? 0) + 1;
     const draft = await this.readNonEmptyPlanningDraft(freshTask, `stuck-detector ${context} cleanup`);
 
-    if (nextStuckKillCount >= maxKills) {
+    if (chargedStuckKillCount >= maxKills) {
       /*
       FNXC:TriageStuckKill 2026-11-11-01:35 (RUFU-562):
       The sentence names its own remedy. Across 5 projects, 21 cards reached this park and the message told an
@@ -2744,14 +2745,21 @@ export class TriageProcessor {
       not in `buildAutoPauseClearPatch`'s allow-list, and a paused card is inadmissible to planning.
       Naming Retry here is honest only because that allow-list entry landed in the same change.
       */
-      const exhaustedError = `STUCK_LOOP_EXHAUSTED: triage stuck detector killed ${task.id} ${nextStuckKillCount}/${maxKills} times without planning completion; the card is parked. Retry it (the board's Retry button, or the CLI "fn task retry ${task.id}") to clear the stuck-kill budget, lift this park, and re-seed planning.`;
+      const exhaustedError = `STUCK_LOOP_EXHAUSTED: triage stuck detector killed ${task.id} ${chargedStuckKillCount}/${maxKills} times without planning completion; the card is parked. Retry it (the board's Retry button, or the CLI "fn task retry ${task.id}") to clear the stuck-kill budget, lift this park, and re-seed planning.`;
       planLog.error(exhaustedError);
       await this.store.logEntry(task.id, exhaustedError).catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         planLog.warn(`${task.id}: failed to log stuck-loop exhaustion: ${msg}`);
       });
+      /*
+      FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+      The park patch no longer carries stuckKillCount: the shared charge seam already wrote the
+      charged value before the notification, and a second writer here would be the one path that
+      could double-charge. Everything else — the sentence, the pause reason, and
+      pausedByAgentId "triage" — is unchanged, so the planning lane keeps its own escalation
+      authority and exactly one writer can park a planning card.
+      */
       await this.store.updateTask(task.id, {
-        stuckKillCount: nextStuckKillCount,
         status: "failed",
         error: exhaustedError,
         paused: true,
@@ -2766,22 +2774,22 @@ export class TriageProcessor {
 
     if (draft) {
       const sourceLabel = draft.source === "prompt" ? "PROMPT.md draft" : "plan task document";
-      planLog.log(`${task.id} killed by stuck detector — requeueing to resume existing ${sourceLabel} (${nextStuckKillCount}/${maxKills})`);
+      planLog.log(`${task.id} killed by stuck detector — requeueing to resume existing ${sourceLabel} (${chargedStuckKillCount}/${maxKills})`);
       /*
       FNXC:TriageStuckKill 2026-11-11-02:00 (RUFU-562):
-      Armed with the POST-increment kill count, before the status write, so the slot is released on the same
-      path that re-queues the card. The exhaustion park below deliberately arms nothing: a parked card is
-      `paused`, which already counts zero toward the running-agent cap, and arming a cooldown on a card only
+      Armed with the charged kill count (a read of the shared budget since RUFU-901, not a second
+      increment), before the status write, so the slot is released on the same path that re-queues
+      the card. The exhaustion park above deliberately arms nothing: a parked card is `paused`,
+      which already counts zero toward the running-agent cap, and arming a cooldown on a card only
       an operator can release would hide it behind a timer nobody is waiting on.
       */
-      recordStuckRequeueCooldown(task.id, nextStuckKillCount);
+      recordStuckRequeueCooldown(task.id, chargedStuckKillCount);
       await this.store.logEntry(task.id, TRIAGE_STUCK_RESUME_LOG_ACTION, TRIAGE_STUCK_RESUME_FEEDBACK).catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         planLog.warn(`${task.id}: failed to log stuck-resume feedback: ${msg}`);
       });
       await this.store.updateTask(task.id, {
         status: "needs-replan",
-        stuckKillCount: nextStuckKillCount,
       }).catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         planLog.warn(`${task.id}: failed to restore status to 'needs-replan' during stuck-detector ${context} cleanup: ${msg}`);
@@ -2799,13 +2807,12 @@ export class TriageProcessor {
     line matches the storage state this branch writes (status back to planning-pending, no pause, kill count
     advanced) and so a reader of the production log can tell the two shapes apart.
     */
-    planLog.log(`${task.id} killed by stuck detector — no resumable draft (PROMPT.md missing, empty, or still an unplanned seed); clearing status for a fresh planning pass (${nextStuckKillCount}/${maxKills})`);
+    planLog.log(`${task.id} killed by stuck detector — no resumable draft (PROMPT.md missing, empty, or still an unplanned seed); clearing status for a fresh planning pass (${chargedStuckKillCount}/${maxKills})`);
     // FNXC:TriageStuckKill 2026-11-11-02:00 (RUFU-562): same release-the-slot rule as the draft branch above.
-    recordStuckRequeueCooldown(task.id, nextStuckKillCount);
+    recordStuckRequeueCooldown(task.id, chargedStuckKillCount);
     const restoreStatus = (freshTask.status ?? task.status) === "needs-replan" ? "needs-replan" : null;
     await this.store.updateTask(task.id, {
       status: restoreStatus,
-      stuckKillCount: nextStuckKillCount,
     }).catch((err: unknown) => {
       const msg = err instanceof Error ? err.message : String(err);
       planLog.warn(`${task.id}: failed to restore status to '${restoreStatus}' during stuck-detector ${context} cleanup: ${msg}`);
@@ -4157,13 +4164,22 @@ export class TriageProcessor {
           // Triage runs in a task-scoped ephemeral worker session.
           persistAgentThinkingLog: resolvePersistAgentThinkingLog(settings, { ephemeral: true }),
           onAgentText: (id, delta) => {
-            stuckDetector?.recordActivity(task.id);
+            /*
+            FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+            Text deltas are `producing` evidence: they close any open in-flight bracket and
+            refresh liveness exactly as before.
+            */
+            stuckDetector?.recordActivity(task.id, { phase: "producing" });
             this.options.onAgentText?.(id, delta);
           },
           onAgentTool: (_id, _name) => {
-            stuckDetector?.recordActivity(task.id);
-            // Tool events are persisted via AgentLogger (tool/tool_result/tool_error)
-            // for fn task logs and agent log history — no stdout spam
+            /*
+            FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+            A tool start is `producing`: the model chose a tool, so any open in-flight bracket
+            closes. Planning tool events are persisted via AgentLogger (tool/tool_result/
+            tool_error) for fn task logs and agent log history — no stdout spam.
+            */
+            stuckDetector?.recordActivity(task.id, { phase: "producing" });
           },
         });
     { attachAgentUsageTelemetry(agentLogger, { store: this.store, agentId: task.assignedAgentId ?? "triage", taskId: task.id, nodeId: task.effectiveNodeId ?? task.nodeId ?? null, lane: "triage" }); }
@@ -4808,8 +4824,14 @@ export class TriageProcessor {
         // Register session so the global pause listener can terminate it
         this.activeSessions.set(task.id, session);
 
-        // Register with stuck task detector for heartbeat monitoring
-        stuckDetector?.trackTask(task.id, session);
+        // Register with stuck task detector for heartbeat monitoring.
+        /*
+        FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+        Lane attribution: planning sessions are tracked as "planning" so the shared stuck-kill
+        charge seam can attribute the kill and let triage keep its own escalation authority. The
+        counter is shared across lanes; the discriminator never creates a second budget.
+        */
+        stuckDetector?.trackTask(task.id, session, task.id, "planning");
         stuckDetector?.recordActivity(task.id);
 
         try {
@@ -5025,6 +5047,13 @@ export class TriageProcessor {
             planningTimeoutHandle = setTimeout(() => resolveTimeout("timeout"), planningTimeoutMs);
           });
           try {
+            /*
+            FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+            Prompt start opens the in-flight bracket (`awaiting-model`): the planning request is
+            with the model and silence is generation latency, not a stuck agent. The first text
+            or tool delta closes it.
+            */
+            stuckDetector?.recordActivity(task.id, { phase: "awaiting-model" });
             const planningOutcome = await Promise.race([
               promptWithFallback(
                 session,

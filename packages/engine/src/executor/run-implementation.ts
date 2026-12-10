@@ -2624,7 +2624,12 @@ export async function runImplementation(
         persistAgentThinkingLog: resolvePersistAgentThinkingLog(settings, { ephemeral: true }),
         onAgentText: (taskId, delta) => {
           lastAssistantText += delta;
-          stuckDetector?.recordActivity(taskId);
+          /*
+          FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+          Text deltas are `producing` evidence: they close any open in-flight bracket and
+          refresh liveness exactly as before.
+          */
+          stuckDetector?.recordActivity(taskId, { phase: "producing" });
           deps.options.onAgentText?.(taskId, delta);
         },
         onAgentTool: (taskId, toolName, detail) => {
@@ -2636,8 +2641,12 @@ export async function runImplementation(
           FNXC:StuckDetector 2026-07-22-19:25:
           Forward `detail` to options.onAgentTool so external telemetry keeps the full
           fingerprint contract (CodeRabbit on PR #2404).
+
+          FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+          A tool start is `producing`: the model chose a tool, so any open in-flight bracket
+          closes and fingerprinting is unchanged.
           */
-          stuckDetector?.recordActivity(taskId, { toolName, toolDetail: detail });
+          stuckDetector?.recordActivity(taskId, { phase: "producing", toolName, toolDetail: detail });
           deps.options.onAgentTool?.(taskId, toolName, detail);
         },
         // FNXC:PlannerOversight 2026-07-13-23:05: live session-advisor delta path (fail-soft).
@@ -2957,8 +2966,13 @@ export async function runImplementation(
         void deps.options.pluginRunner?.invokeHookSafe("onAgentRunStart", task.id);
 
         try {
-          // Record activity on prompt start (heartbeat for stuck detection)
-          stuckDetector?.recordActivity(task.id);
+          /*
+          FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+          Prompt start opens the in-flight bracket (`awaiting-model`): the request is with the
+          model and silence is generation latency, not a stuck agent. The first text or tool
+          delta closes it.
+          */
+          stuckDetector?.recordActivity(task.id, { phase: "awaiting-model" });
 
           executorLog.debug(`${task.id}: calling promptWithFallback()...`);
           if (isResuming) {
@@ -3499,7 +3513,12 @@ export async function runImplementation(
                   ].join("\n");
                 }
 
-                stuckDetector?.recordActivity(task.id);
+                /*
+                FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+                The fresh-session retry prompt is also a request to the model: open the
+                in-flight bracket exactly like the first prompt start.
+                */
+                stuckDetector?.recordActivity(task.id, { phase: "awaiting-model" });
                 await promptWithFallback(retrySession, retryPrompt);
                 await finalizeImplementationTransportWithOverlapAck({ session: retrySession, store: deps.store, taskId: task.id, delivery: acquisition.overlapResumeDelivery });
                 await deps.persistTokenUsage(task.id, retrySession);
@@ -4752,7 +4771,14 @@ export async function runImplementation(
       /*
       FNXC:StuckSessionRecovery 2026-08-28-07:48:
       Re-dispatch only after the old execution lock is gone. Recovery retains the current column,
-      workflow node, current step, checkout, branch, and progress; no retry budget can terminalize it.
+      workflow node, current step, checkout, branch, and progress; it does not requeue or move the
+      card.
+
+      FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+      The old claim "no retry budget can terminalize it" became false: the shared stuck-kill
+      budget now bounds how many of these in-place resumes happen. On exhaustion the detector
+      parks the card in place (paused, STUCK_LOOP_EXHAUSTED), and the `!latestTask.paused` gate
+      below is what suppresses the next session.
       */
       if (stuckRequeue === true) {
         if (deps.userCanceledTaskIds.has(task.id)) {

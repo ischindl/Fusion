@@ -9,6 +9,7 @@ import {
   isAgentStateStopped,
   isOperatorActionablePauseReason,
 } from "../agent-pause-reasons.js";
+import { STUCK_LOOP_EXHAUSTED_PAUSE_REASON } from "../../tasks/manual-retry-reset.js";
 
 /*
 FNXC:AgentStallDiagnostics 2026-11-19-06:23 (RUFU-247):
@@ -98,11 +99,24 @@ describe("PAUSE_REASON_LABELS — the relocated table", () => {
       "user-requested": "Paused at your request",
       testing: "Paused for testing",
       "duplicate-decision-required": "Awaiting a duplicate decision",
+      "stuck-loop-exhausted-manual-intervention-required": "Stuck-session recovery exhausted",
     });
   });
 
-  it("covers the full eleven-code inventory the dashboard resolver enumerates", () => {
-    expect(Object.keys(PAUSE_REASON_LABELS)).toHaveLength(11);
+  /*
+  FNXC:StuckKillBudget 2026-12-10-00:40 (RUFU-901):
+  Ratchet, not duplication. The table is a zero-runtime-import browser leaf and CANNOT import the
+  writer-side constant, so this test imports STUCK_LOOP_EXHAUSTED_PAUSE_REASON from the task module
+  and asserts the table carries exactly that key. A writer-side rename turns this red instead of
+  silently dropping the parked card's face back to the resolver's raw-slug fallback (E2).
+  */
+  it("carries the stuck-kill park code the writer constant actually writes", () => {
+    expect(Object.keys(PAUSE_REASON_LABELS)).toContain(STUCK_LOOP_EXHAUSTED_PAUSE_REASON);
+    expect(PAUSE_REASON_LABELS[STUCK_LOOP_EXHAUSTED_PAUSE_REASON]).toBe("Stuck-session recovery exhausted");
+  });
+
+  it("covers the full twelve-code inventory the dashboard resolver enumerates", () => {
+    expect(Object.keys(PAUSE_REASON_LABELS)).toHaveLength(12);
   });
 
   it("is frozen so no surface can mutate the shared vocabulary", () => {

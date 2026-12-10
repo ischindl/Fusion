@@ -4073,3 +4073,95 @@ describe("executor step-session per-turn memory recall (RUFU-120 B.2)", () => {
     expect(promptAt(0)).toContain(MEMORY_PRE_STEERING_MARKER);
   });
 });
+
+/*
+FNXC:StuckInflightGeneration 2026-12-10-01:50 (RUFU-901):
+Wiring proof for the in-flight bracket: the step-session executor must open the bracket at prompt
+start and at every tool end (the post-`tool_result` generation gap that GEDA-1092 measured at
+5-10 minutes), and must close it on text AND thinking deltas (a thinking delta used to refresh
+liveness not at all). The detector-side bracket semantics live in
+stuck-inflight-generation.test.ts; this file proves the seams feed it.
+*/
+describe("StepSessionExecutor stuck-detector in-flight bracket wiring (RUFU-901)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+    mockedGenerateWorktreeName.mockReturnValue("test-worktree");
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("tracks on the canonical card and opens/closes the bracket at the prompt, text, thinking, and tool seams", async () => {
+    const task = makeTaskDetail({
+      prompt: makeStepPrompt("FN-001", 1),
+      steps: [{ name: "Step 0", status: "pending" }],
+    });
+    const settings = makeSettings({ maxParallelSteps: 1 });
+
+    const trackTask = vi.fn();
+    const untrackTask = vi.fn();
+    const recordActivity = vi.fn();
+    const stuckTaskDetector = { trackTask, untrackTask, recordActivity } as any;
+
+    let onText: ((delta: string) => void) | undefined;
+    let onThinking: ((delta: string) => void) | undefined;
+    let onToolStart: ((name: string, args?: Record<string, unknown>) => void) | undefined;
+    let onToolEnd: ((name: string, isError: boolean, result?: unknown) => void) | undefined;
+
+    const session = makeMockSession(async () => {
+      onThinking?.("reasoning about the tool result");
+      onToolStart?.("read", { path: "src/foo.ts" });
+      onToolEnd?.("read", false, "ok");
+      onText?.("step output");
+    });
+
+    mockedCreateFnAgent.mockImplementation(async (opts: any) => {
+      onText = opts.onText;
+      onThinking = opts.onThinking;
+      onToolStart = opts.onToolStart;
+      onToolEnd = opts.onToolEnd;
+      return { session } as any;
+    });
+
+    const executor = new StepSessionExecutor({
+      taskDetail: task,
+      worktreePath: "/project/.worktrees/main",
+      rootDir: "/project",
+      settings,
+      stuckTaskDetector,
+    });
+
+    await executor.executeAll();
+
+    // The track site carries the canonical task id (the map key is the compound step key).
+    expect(trackTask).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ dispose: expect.any(Function) }),
+      "FN-001",
+    );
+    const trackingKey = trackTask.mock.calls[0][0] as string;
+
+    // Phase sequence: prompt start opens the bracket, then thinking/tool-start produce, tool end
+    // re-opens it (generation latency), and the text delta closes it again.
+    const calls = recordActivity.mock.calls.map((c) => c) as Array<[string, { phase?: string }]>;
+    expect(calls.every(([key]) => key === trackingKey)).toBe(true);
+    expect(calls.map(([, activity]) => activity.phase)).toEqual([
+      "awaiting-model",
+      "producing",
+      "producing",
+      "awaiting-model",
+      "producing",
+    ]);
+    // A thinking delta alone counts as producing (it used to refresh liveness not at all).
+    expect(recordActivity).toHaveBeenCalledWith(trackingKey, { phase: "producing" });
+    // Tool start still fingerprints for loop novelty alongside the phase.
+    expect(recordActivity).toHaveBeenCalledWith(trackingKey, expect.objectContaining({
+      phase: "producing",
+      toolName: "read",
+    }));
+    // Tool end re-opens the bracket: the post-tool_result gap is generation latency.
+    expect(recordActivity).toHaveBeenCalledWith(trackingKey, { phase: "awaiting-model" });
+  });
+});

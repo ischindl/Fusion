@@ -58,6 +58,17 @@ export const PAUSE_REASON_LABELS: Readonly<Record<string, string>> = Object.free
   "user-requested": "Paused at your request",
   testing: "Paused for testing",
   "duplicate-decision-required": "Awaiting a duplicate decision",
+  /*
+  FNXC:StuckKillBudget 2026-12-10-00:40 (RUFU-901):
+  The stuck-kill exhaustion park writes `pausedReason` from the shared constant
+  STUCK_LOOP_EXHAUSTED_PAUSE_REASON (packages/core/src/tasks/manual-retry-reset.ts). This table is a
+  documented zero-runtime-import browser leaf, so it CANNOT import that constant; the key is the
+  constant's literal value and a ratchet test in agent-pause-reasons.test.ts imports the constant and
+  asserts this table carries it, so a writer-side rename turns that test red instead of silently
+  dropping the card face back to rendering the raw slug. Without this entry the stall chip renders
+  "Paused - stuck-loop-exhausted-manual-intervention-required" (the resolver's raw-code fallback).
+  */
+  "stuck-loop-exhausted-manual-intervention-required": "Stuck-session recovery exhausted",
 });
 
 /*

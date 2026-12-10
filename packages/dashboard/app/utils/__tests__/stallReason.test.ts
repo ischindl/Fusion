@@ -11,6 +11,7 @@ import {
   OPERATOR_CLOSURE_CLEAR_ACTION,
   OPERATOR_CLOSURE_MESSAGE,
   WIP_ADMISSION_STALL_METADATA_KEY,
+  STUCK_LOOP_EXHAUSTED_PAUSE_REASON,
 } from "@fusion/core";
 
 import {
@@ -363,6 +364,27 @@ describe("resolveStallReason — pause family (byte-identity via (key, default))
     const { t, call } = makeT();
     resolveStallReason(subject({ paused: true, pausedReason: "manual" }), { t });
     expect(call("stall.pausedReason.generic.headline")!.resolved).toContain(PAUSE_REASON_LABELS["manual"]);
+  });
+
+  /*
+  FNXC:StuckKillBudget 2026-12-10-02:00 (RUFU-901, E2):
+  The card face of the stuck-kill park. The detector's park writes the writer-side constant; this
+  case proves the dashboard resolver renders it through the shared table as words, never as the raw
+  slug the resolver's generic fallback would interpolate. The writer-side ratchet lives in the core
+  table test; this is the surface half of the same end state.
+  */
+  it("the stuck-kill park renders its table words, never the raw code", () => {
+    const { t, call } = makeT();
+    const result = resolveStallReason(
+      subject({ paused: true, pausedReason: STUCK_LOOP_EXHAUSTED_PAUSE_REASON }),
+      { t },
+    );
+    expect(result?.code).toBe("engine-paused");
+    const recorded = call("stall.pausedReason.generic.headline");
+    expect(recorded).toBeDefined();
+    expect(recorded!.resolved).toContain(PAUSE_REASON_LABELS[STUCK_LOOP_EXHAUSTED_PAUSE_REASON]);
+    expect(recorded!.resolved).toContain("Stuck-session recovery exhausted");
+    expect(recorded!.resolved).not.toContain(STUCK_LOOP_EXHAUSTED_PAUSE_REASON);
   });
 
   it("isPausedFamilyCode classifies the four pause codes and rejects the rest", () => {
