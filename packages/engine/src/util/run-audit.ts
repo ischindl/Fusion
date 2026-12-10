@@ -1304,7 +1304,13 @@ export type DatabaseMutationType =
   // finding prose (that lives only in the task's logEntry, not run-audit).
   | "task:auto-archived-ghost-bug-visibility"
   | "task:auto-archived-duplicate"
-  /** Metadata: { taskId, source: "live-column" | "cold-storage", movedCount, restoredCount, outcome } */
+  /*
+   Metadata: { taskId, source: "live-column" | "cold-storage", movedCount, restoredCount, outcome, reason? }.
+   Cadence (RUFU-695): an unchanged retained no-op decision is reported once per (source, taskId)
+   episode per carrier and re-announced only when the decision changes; moved, restored, live-won, and
+   every state change always emit. `reason` is present whenever the store outcome carries one (e.g.
+   "user-paused", "malformed-snapshot").
+   */
   | "task:reconcile-archived-into-done"
   /** Metadata: { taskId, attempts, maxAttempts, reason: "lineage-children" | "task-live" | "dependents" | "not-found" | "unknown" } */
   | "task:auto-archive-failure-budget-exhausted"

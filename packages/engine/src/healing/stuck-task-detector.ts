@@ -39,7 +39,6 @@ import {
   applyStuckKillExhaustionPark,
   chargeStuckKillBudget,
   type StuckKillLane,
-  type StuckKillReason,
 } from "./stuck-kill-budget.js";
 import { emitBoundedRunAudit } from "../util/emit-bounded-run-audit.js";
 import { generateSyntheticRunId } from "../util/run-audit.js";

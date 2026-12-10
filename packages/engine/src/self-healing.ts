@@ -2896,6 +2896,30 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
    */
   private longTermMemoryOverBudgetAuditState = new Map<string, number>();
   /**
+   * FNXC:RunAuditCadence 2026-12-10-16:50 (RUFU-695):
+   * Measured defect: `task:reconcile-archived-into-done` emitted 264 rows across only 17 distinct
+   * cards in three hours (~88/hour), every sampled row the same no-op decision
+   * {reason: user-paused, source: cold-storage, outcome: retained, movedCount: 0, restoredCount: 0}
+   * (GEDA-992, GEDA-794, GEDA-1026) — one identical row per pass per card, forever, burying the rows
+   * that report a real move or restore.
+   *
+   * This gates only the REPORTING cadence of the retained no-op shape: an unchanged retained decision
+   * produces exactly one durable row per `(source, taskId)` episode until its signature changes
+   * (transition-only re-announcement, per the operator's request — no time-based cooldown, which is
+   * RUFU-523's shape). Two boundaries are deliberate:
+   * - Resolution clears: a `moved`/`restored`/`live-won` outcome for an episode key clears it, so a
+   *   card that was moved can announce a later retained episode afresh. `moved`, `restored`,
+   *   `live-won`, and the `failed -> continue` path keep their today's unconditional emission —
+   *   this guard changes WHEN a row is written, never WHEN a move is withheld.
+   * - Restart re-announces once: instance state (one SelfHealingManager per project store, constructed
+   *   in packages/engine/src/runtimes/in-process-runtime.ts) means an engine restart re-announces each
+   *   standing no-op decision once more; accepted, because persisting an episode marker would write a
+   *   task row for a card that is deliberately left untouched (RUFU-273/RUFU-350 age-claim fallout).
+   * An unwritten row (failed/timed-out/absent) is never treated as delivered: the episode is rolled
+   * back so the next pass re-attempts (FN-9182).
+   */
+  private readonly archivedIntoDoneEpisodeState = createRepeatSuppressedLog();
+  /**
    * FNXC:LandedTruthCensus 2026-11-06-09:41 (RUFU-702): rotating start index for the census's bounded
    * probe budget. Instance state is enough — nothing correctness-bearing reads it; it only decides which
    * slice of an id-ordered candidate list the NEXT pass measures, so the tail of a large `done` lane is
@@ -4819,12 +4843,16 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     });
     for (const item of result.outcomes) {
       if (item.outcome === "failed") continue;
-      await emitBoundedRunAudit(this.store, {
+      // FNXC:RunAuditCadence 2026-12-10-16:50 (RUFU-695): the episode key carries `source` because the
+      // two carriers report independently — one card can legitimately be retained on live-column for
+      // one reason and on cold-storage for another, and both must stay as two stable rows.
+      const episodeKey = `${item.source}:${item.taskId}`;
+      const event = {
         taskId: item.taskId,
         agentId: "self-healing",
         runId: generateSyntheticRunId("reconcile-archived-into-done", item.taskId),
-        domain: "database",
-        mutationType: "task:reconcile-archived-into-done",
+        domain: "database" as const,
+        mutationType: "task:reconcile-archived-into-done" as const,
         target: item.taskId,
         metadata: {
           taskId: item.taskId,
@@ -4834,7 +4862,36 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           outcome: item.outcome,
           ...(item.reason ? { reason: item.reason } : {}),
         },
-      }, { log });
+      };
+      /*
+      FNXC:RunAuditCadence 2026-12-10-16:50 (RUFU-695):
+      The retained no-op shape (`outcome === "retained"`, which by the inline formulas above always
+      carries zero moved and zero restored counts) is guarded: `logOnce` both performs the one
+      diagnostics line per new episode and reports the transition decision, so a repeat emits no
+      second log call and no audit row. Everything else (`moved`, `restored`, `live-won`) emits
+      unconditionally exactly as before, and clears any standing retained episode for the same key so
+      a later retained decision on that card announces afresh.
+      */
+      if (item.outcome === "retained") {
+        const signature = `retained:${item.reason ?? "none"}`;
+        if (!this.archivedIntoDoneEpisodeState.logOnce(
+          log,
+          episodeKey,
+          signature,
+          `reconcile-archived-into-done: retaining ${item.taskId} (${item.source}, reason ${item.reason ?? "none"}); identical decisions stay silent until the card changes`,
+        )) {
+          continue;
+        }
+        const landed = await emitBoundedRunAuditWithOutcome(this.store, event, { log });
+        if (landed.outcome !== "recorded") {
+          // FN-9182: an unwritten audit row is never treated as delivered — roll the episode back so
+          // the next pass re-attempts instead of silencing a row that never landed.
+          this.archivedIntoDoneEpisodeState.clear(episodeKey);
+        }
+        continue;
+      }
+      this.archivedIntoDoneEpisodeState.clear(episodeKey);
+      await emitBoundedRunAudit(this.store, event, { log });
     }
     return result.movedCount + result.restoredCount;
   }
@@ -4863,6 +4920,10 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
 
   stop(): void {
     // Remove settings listener
+    // FNXC:RunAuditCadence 2026-12-10-16:50 (RUFU-695): reset the retained-episode state alongside the
+    // listener/timer cleanup so a manager restarted in the same process is not pre-silenced by episodes
+    // its predecessor watched to resolution or expiry.
+    this.archivedIntoDoneEpisodeState.reset();
     if (this.settingsListener) {
       try {
         this.store.removeListener("settings:updated", this.settingsListener);

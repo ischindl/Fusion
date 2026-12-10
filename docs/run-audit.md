@@ -252,7 +252,7 @@ Reconciliation-scoped auto-recover/reclaim events the self-healing sweep surface
 | `task:reconcile-wedged-active-merge` | Self-healing reclaims a wedged single-flight merge entry. |
 | `task:reconcile-stranded-completed-no-action` | A stranded-completed promoter withholds promotion of an all-steps-done/skipped task with a failure-park provenance (no-action). |
 | `task:reconcile-legacy-adoption` | Self-healing startup adopts a pre-cutover legacy task row through the KTD-8 adoption table. |
-| `task:reconcile-archived-into-done` | Self-healing moves a live historical archive row or restores a cold snapshot into the task's workflow completion lane. Metadata is limited to the task ID, source, counters, and a fixed outcome. |
+| `task:reconcile-archived-into-done` | Self-healing moves a live historical archive row or restores a cold snapshot into the task's workflow completion lane. Metadata is limited to the task ID, source, counters, and a fixed outcome. An unchanged retained no-op decision is reported once per (source, task) episode and re-announced only when the decision changes; moves, restores, and other state changes always emit (RUFU-695). |
 | `task:review-remediation-declined` | A review-lane fix round was admitted and then refused (unavailable checkout, zero/exhausted revision budget, operator hold, or a recovery owner that produced no outcome). One row per narrated decline; a round that scheduled work writes nothing. |
 
 ### Stranded workflow continuation reclaim

@@ -22,6 +22,40 @@ function makeStore(recordRunAuditEvent?: (event: unknown) => unknown) {
   };
 }
 
+/*
+FNXC:RunAuditCadence 2026-12-10-16:50 (RUFU-695):
+Cadence tests need the SAME outcomes on EVERY invocation of the store pass, because the old double
+returned its outcomes once and empty afterwards — a shape that proves nothing about per-pass
+re-emission. The measured defect: 264 task:reconcile-archived-into-done rows across 17 distinct
+cards in three hours, all `{reason: user-paused, source: cold-storage, outcome: retained,
+movedCount: 0, restoredCount: 0}`, one identical row per pass per card.
+*/
+function makeRepeatStore(
+  passResults: Array<{
+    movedCount: number;
+    restoredCount: number;
+    outcomes: Array<{ taskId: string; source: string; outcome: string; reason?: string }>;
+  }>,
+  recordRunAuditEvent?: (event: unknown) => unknown,
+) {
+  let call = 0;
+  return {
+    reconcileArchivedTasksIntoDone: vi.fn(async () => {
+      const index = Math.min(call, passResults.length - 1);
+      call += 1;
+      return { hasMore: false, ...passResults[index] };
+    }),
+    ...(recordRunAuditEvent ? { recordRunAuditEvent: vi.fn(recordRunAuditEvent) } : {}),
+    workflowDefinitionEpoch: vi.fn(() => 0),
+  };
+}
+
+const retainedRows = (store: { recordRunAuditEvent: ReturnType<typeof vi.fn> }) =>
+  (store.recordRunAuditEvent as ReturnType<typeof vi.fn>).mock.calls
+    .map(([event]) => event as { mutationType: string; metadata: Record<string, unknown> })
+    .filter((event) => event.mutationType === "task:reconcile-archived-into-done")
+    .map((event) => event.metadata);
+
 describe("SelfHealingManager archived-to-Done reconciliation", () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -87,5 +121,134 @@ describe("SelfHealingManager archived-to-Done reconciliation", () => {
     await vi.advanceTimersByTimeAsync(RUN_AUDIT_EMIT_TIMEOUT_MS * 4);
 
     await expect(reconciliation).resolves.toBe(2);
+  });
+
+  // FNXC:RunAuditCadence 2026-12-10-16:50 (RUFU-695): transition-only re-announcement for the
+  // retained no-op shape. An unchanged retained decision produces exactly one row per (source, taskId)
+  // episode; anything that changes the card's state still produces a row.
+  describe("retained no-op decision cadence", () => {
+    const coldUserPaused = {
+      movedCount: 0,
+      restoredCount: 0,
+      outcomes: [
+        { taskId: "GEDA-992", source: "cold-storage", outcome: "retained", reason: "user-paused" },
+      ],
+    };
+
+    it("reports an unchanged retained no-op decision once per episode, not once per pass", async () => {
+      const store = makeRepeatStore([coldUserPaused], () => Promise.resolve());
+      const manager = new SelfHealingManager(store as never, { rootDir: "/repo" });
+
+      await expect(manager.reconcileArchivedTasksIntoDone()).resolves.toBe(0);
+      await expect(manager.reconcileArchivedTasksIntoDone()).resolves.toBe(0);
+      await expect(manager.reconcileArchivedTasksIntoDone()).resolves.toBe(0);
+
+      const rows = retainedRows(store);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toEqual(expect.objectContaining({
+        taskId: "GEDA-992",
+        source: "cold-storage",
+        movedCount: 0,
+        restoredCount: 0,
+        outcome: "retained",
+        reason: "user-paused",
+      }));
+      expect(store.reconcileArchivedTasksIntoDone).toHaveBeenCalledTimes(3);
+    });
+
+    it("re-announces once when the retained reason changes", async () => {
+      const store = makeRepeatStore([
+        coldUserPaused,
+        {
+          movedCount: 0,
+          restoredCount: 0,
+          outcomes: [
+            { taskId: "GEDA-992", source: "cold-storage", outcome: "retained", reason: "malformed-snapshot" },
+          ],
+        },
+      ], () => Promise.resolve());
+      const manager = new SelfHealingManager(store as never, { rootDir: "/repo" });
+
+      await manager.reconcileArchivedTasksIntoDone();
+      await manager.reconcileArchivedTasksIntoDone();
+      await manager.reconcileArchivedTasksIntoDone();
+
+      const rows = retainedRows(store);
+      expect(rows).toHaveLength(2);
+      expect(rows[0]).toEqual(expect.objectContaining({ outcome: "retained", reason: "user-paused" }));
+      expect(rows[1]).toEqual(expect.objectContaining({ outcome: "retained", reason: "malformed-snapshot" }));
+    });
+
+    it("reports a state change even after a suppressed run", async () => {
+      const store = makeRepeatStore([
+        coldUserPaused,
+        {
+          movedCount: 1,
+          restoredCount: 0,
+          outcomes: [
+            { taskId: "GEDA-992", source: "cold-storage", outcome: "restored" },
+          ],
+        },
+        coldUserPaused,
+      ], () => Promise.resolve());
+      const manager = new SelfHealingManager(store as never, { rootDir: "/repo" });
+
+      await manager.reconcileArchivedTasksIntoDone();
+      await manager.reconcileArchivedTasksIntoDone();
+      await manager.reconcileArchivedTasksIntoDone();
+      await manager.reconcileArchivedTasksIntoDone();
+
+      const rows = retainedRows(store);
+      // Pass 1: retained (first sighting). Pass 2: suppressed. Pass 3: restored (state change).
+      // Pass 4: retained again — the move cleared the episode, so it announces afresh.
+      expect(rows).toHaveLength(3);
+      expect(rows[0]).toEqual(expect.objectContaining({ outcome: "retained", reason: "user-paused" }));
+      expect(rows[1]).toEqual(expect.objectContaining({ outcome: "restored" }));
+      expect(rows[2]).toEqual(expect.objectContaining({ outcome: "retained", reason: "user-paused" }));
+    });
+
+    it("keeps per-carrier decisions independent", async () => {
+      const twoCarriers = {
+        movedCount: 0,
+        restoredCount: 0,
+        outcomes: [
+          { taskId: "GEDA-992", source: "live-column", outcome: "retained", reason: "user-paused" },
+          { taskId: "GEDA-992", source: "cold-storage", outcome: "retained", reason: "malformed-snapshot" },
+        ],
+      };
+      const store = makeRepeatStore([twoCarriers], () => Promise.resolve());
+      const manager = new SelfHealingManager(store as never, { rootDir: "/repo" });
+
+      await manager.reconcileArchivedTasksIntoDone();
+      await manager.reconcileArchivedTasksIntoDone();
+      await manager.reconcileArchivedTasksIntoDone();
+
+      const rows = retainedRows(store);
+      // Two distinct carriers, one stable row each — never 6, never an alternating stream.
+      expect(rows).toHaveLength(2);
+      expect(rows).toEqual(expect.arrayContaining([
+        expect.objectContaining({ source: "live-column", reason: "user-paused" }),
+        expect.objectContaining({ source: "cold-storage", reason: "malformed-snapshot" }),
+      ]));
+    });
+
+    it("does not silence a later attempt when a retained row failed to land", async () => {
+      let calls = 0;
+      const store = makeRepeatStore([coldUserPaused], () => {
+        calls += 1;
+        return calls === 1 ? Promise.reject(new Error("sink rejected")) : Promise.resolve();
+      });
+      const manager = new SelfHealingManager(store as never, { rootDir: "/repo" });
+
+      await manager.reconcileArchivedTasksIntoDone();
+      await manager.reconcileArchivedTasksIntoDone();
+
+      // The write was attempted on both passes (an unwritten row is never treated as delivered,
+      // FN-9182), and the episode is re-armed only once the row actually landed: a third unchanged
+      // pass adds no attempt.
+      expect(store.recordRunAuditEvent).toHaveBeenCalledTimes(2);
+      await manager.reconcileArchivedTasksIntoDone();
+      expect(store.recordRunAuditEvent).toHaveBeenCalledTimes(2);
+    });
   });
 });
