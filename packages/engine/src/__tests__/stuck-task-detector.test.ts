@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { StuckTaskDetector } from "../healing/stuck-task-detector.js";
 import type { TaskStore } from "@fusion/core";
+import { STUCK_LOOP_EXHAUSTED_PAUSE_REASON } from "@fusion/core";
 
 // Mock store factory
 function createMockStore(overrides: Partial<TaskStore> = {}): TaskStore {
@@ -1756,5 +1757,198 @@ describe("StuckTaskDetector heartbeat tracking (FN-978)", () => {
     customDetector.trackTask("FN-001-step-0", createMockSession(), "FN-001");
     expect(customDetector.trackedCount).toBe(1);
     vi.useRealTimers();
+  });
+});
+
+/*
+FNXC:StuckKillBudget 2026-12-10-01:30 (RUFU-901):
+The detector-level half of the charge invariant: every kill that actually terminates a session charges
+the shared budget on the canonical card, and the three paths that must NOT charge (accepted loop
+recovery, re-classified-null, disabled timeout) charge nothing. GEDA-1092's 138-kill loop is the
+motivating incident: the executor lane never charged, so the shared budget never terminated it.
+*/
+describe("RUFU-901 detector kill charges the shared stuck-kill budget", () => {
+  function chargeStore(overrides: { row?: Record<string, unknown>; settings?: Record<string, unknown> } = {}) {
+    const subject: Record<string, unknown> = {
+      id: "FN-001",
+      stuckKillCount: undefined,
+      sourceMetadata: {},
+      ...overrides.row,
+    };
+    return {
+      subject,
+      store: {
+        getSettings: vi.fn().mockResolvedValue(overrides.settings ?? { taskStuckTimeoutMs: 600_000 }),
+        getTask: vi.fn(async (id: string) => (id === "FN-001" ? { ...subject } : undefined)),
+        updateTask: vi.fn(async (id: string, patch: Record<string, unknown>) => {
+          const { sourceMetadataPatch, ...rest } = patch as Record<string, unknown>;
+          Object.assign(subject, rest);
+          if (sourceMetadataPatch) {
+            subject.sourceMetadata = { ...(subject.sourceMetadata as object), ...(sourceMetadataPatch as object) };
+          }
+          return { ...subject };
+        }),
+        updateTaskAtomic: vi.fn(async (id: string, updater: (current: Record<string, unknown>) => Record<string, unknown> | null) => {
+          const patch = updater({ ...subject });
+          if (patch === null) return null;
+          Object.assign(subject, patch);
+          return { ...subject };
+        }),
+        logEntry: vi.fn().mockResolvedValue(undefined),
+        logEntryOnce: vi.fn().mockResolvedValue(undefined),
+      } as unknown as TaskStore,
+    };
+  }
+
+  function chargedCountCalls(store: TaskStore): Array<[string, Record<string, unknown>]> {
+    return (store.updateTask as ReturnType<typeof vi.fn>).mock.calls
+      .map((c) => [c[0] as string, c[1] as Record<string, unknown>])
+      .filter(([, patch]) => patch && "stuckKillCount" in patch);
+  }
+
+  it("charges a direct-key kill on the canonical card and extends the History line with the streak", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { store, subject } = chargeStore();
+      const detector = new StuckTaskDetector(store);
+      const session = createMockSession();
+      detector.trackTask("FN-001", session);
+      vi.advanceTimersByTime(601_000);
+      await detector.checkNow();
+      expect(session.dispose).toHaveBeenCalled();
+      expect(subject.stuckKillCount).toBe(1);
+      const logged = (store.logEntry as ReturnType<typeof vi.fn>).mock.calls
+        .map((c) => String(c[1])).join("\n");
+      expect(logged).toContain("stuck-kill streak 1/6");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("charges a step-scoped kill onto the canonical card, never the compound key", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { store, subject } = chargeStore();
+      const detector = new StuckTaskDetector(store);
+      const session = createMockSession();
+      detector.trackTask("FN-001-step-3", session, "FN-001");
+      vi.advanceTimersByTime(601_000);
+      await detector.checkNow();
+      expect(session.dispose).toHaveBeenCalled();
+      expect(subject.stuckKillCount).toBe(1);
+      const calls = chargedCountCalls(store);
+      expect(calls.length).toBe(1);
+      expect(calls[0][0]).toBe("FN-001");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("charges nothing when the loop callback accepts compact-and-resume recovery", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { store, subject } = chargeStore();
+      const onLoopDetected = vi.fn().mockResolvedValue(true);
+      const detector = new StuckTaskDetector(store, { onLoopDetected });
+      const session = createMockSession();
+      detector.trackTask("FN-001", session);
+      vi.advanceTimersByTime(601_000);
+      recordRepetitiveLoopActivity(detector, "FN-001");
+      await detector.checkNow();
+      // The caller owns the recovery: no session lost, so no budget consumed.
+      expect(onLoopDetected).toHaveBeenCalled();
+      expect(session.dispose).not.toHaveBeenCalled();
+      expect(chargedCountCalls(store).length).toBe(0);
+      expect(subject.stuckKillCount).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("charges nothing when re-classification says the task is no longer stuck", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { store, subject } = chargeStore();
+      const detector = new StuckTaskDetector(store);
+      const session = createMockSession();
+      detector.trackTask("FN-001", session);
+      vi.advanceTimersByTime(601_000);
+      // Fresh activity refreshes lastActivity: the re-classification inside the kill path says
+      // "no longer stuck" and the kill (with its charge) never happens.
+      detector.recordActivity("FN-001");
+      await detector.checkNow();
+      expect(session.dispose).not.toHaveBeenCalled();
+      expect(chargedCountCalls(store).length).toBe(0);
+      expect(subject.stuckKillCount).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("charges nothing while the inactivity timeout is disabled", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { store, subject } = chargeStore({ settings: {} });
+      const detector = new StuckTaskDetector(store);
+      const session = createMockSession();
+      detector.trackTask("FN-001", session);
+      vi.advanceTimersByTime(601_000);
+      await detector.checkNow();
+      expect(session.dispose).not.toHaveBeenCalled();
+      expect(chargedCountCalls(store).length).toBe(0);
+      expect(subject.stuckKillCount).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("parks at the limit and emits at most one park History line per episode while kills keep terminating sessions", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { store, subject } = chargeStore({ settings: { taskStuckTimeoutMs: 600_000, maxStuckKills: 2 } });
+      const detector = new StuckTaskDetector(store);
+      const sessions = [createMockSession(), createMockSession(), createMockSession()];
+      for (let kill = 0; kill < 3; kill++) {
+        detector.trackTask("FN-001", sessions[kill]);
+        vi.advanceTimersByTime(601_000);
+        await detector.checkNow();
+        expect(sessions[kill].dispose).toHaveBeenCalled();
+      }
+      // Kill 3 lands beyond the limit; the row already carries the park, so the fenced write
+      // reports already-parked and the deduped History line stays at exactly one.
+      expect(subject.stuckKillCount).toBe(3);
+      expect(subject.paused).toBe(true);
+      expect(subject.status).toBe("failed");
+      expect(String(subject.error)).toContain("STUCK_LOOP_EXHAUSTED:");
+      expect((store.logEntryOnce as ReturnType<typeof vi.fn>).mock.calls.length).toBe(1);
+      expect((store.logEntryOnce as ReturnType<typeof vi.fn>).mock.calls[0][1]).toMatchObject({
+        action: expect.stringContaining("card parked for manual intervention"),
+        outcome: "parked",
+        dedupeKey: "stuck-loop-exhausted:FN-001",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("parks on the very first kill when the configured limit is 1", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { store, subject } = chargeStore({ settings: { taskStuckTimeoutMs: 600_000, maxStuckKills: 1 } });
+      const detector = new StuckTaskDetector(store);
+      const session = createMockSession();
+      detector.trackTask("FN-001", session);
+      vi.advanceTimersByTime(601_000);
+      await detector.checkNow();
+      expect(session.dispose).toHaveBeenCalled();
+      expect(subject.stuckKillCount).toBe(1);
+      expect(subject.paused).toBe(true);
+      expect(subject.pausedReason).toBe(STUCK_LOOP_EXHAUSTED_PAUSE_REASON);
+      expect(subject.status).toBe("failed");
+      expect(String(subject.error)).toContain("STUCK_LOOP_EXHAUSTED:");
+      expect((store.logEntryOnce as ReturnType<typeof vi.fn>).mock.calls.length).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
