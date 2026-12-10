@@ -830,6 +830,17 @@ export type DatabaseMutationType =
   | "task:external-block-cleared"
   /** Metadata: { taskId, column, trigger, outcome, completedStepCount } */
   | "task:step-session-abort-contained"
+  /*
+  FNXC:ReviewGateImplementationAdmission 2026-12-10-00:50 (RUFU-905):
+  One bounded row per withheld pre-merge content-review dispatch: the card's step-execute ledger still
+  has a non-terminal expected instance, so the reviewer was never called and no approving row was
+  written. Metadata is ids/counts/fixed outcome only (`taskId`, `workflowStepId`, `missingInstanceCount`,
+  capped `missingInstanceIds`, `outcome: "withheld"`); never reason prose, review content, or step titles.
+  Emitted through `emitBoundedRunAudit` (FN-9175 bounded seam): an absent, throwing, rejecting, or
+  hanging sink cannot alter the withhold, the History line, or the traversal. Deliberately OUTSIDE the
+  curated delivery-pipeline catalogue — documented as prose in docs/run-audit.md, not as a table row.
+  */
+  | "task:review-gate-withheld"
   /** Metadata: { taskId, blockerTaskIds, episodeCount, commonFileCount, decision, freshness } — paths and prose stay in the transactional receipt. */
   | "task:overlap-wait-released"
   /*

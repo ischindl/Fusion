@@ -4511,3 +4511,38 @@ WHERE mutation_type = 'worktree:workspace-member-worktree-restored'
 GROUP BY 1, 2
 ORDER BY count(*) DESC;
 ```
+
+### The review a gate never dispatched (RUFU-905)
+
+A pre-merge content-review node (Code Review, `reviewKind: "code"`) is withheld before dispatch whenever
+the card's own step-execute ledger still carries a non-terminal expected instance (`pending`,
+`in-progress`, or `rework`). The admission asks the merge door's own proof helper
+(`evaluatePreMergeReviewGateImplementationAdmission` over `evaluateForeachMergeProof`), so the gate and
+the boundary answer from one computation and can never disagree. On refusal the executor writes one
+terminal `skipped` gate row carrying `notRunReason: "step-execution-incomplete"`, names the missing
+instance ids on the card's History line, and traverses the success edge — the merge boundary still
+refuses the merge over the same ledger with the same sentence.
+
+`task:review-gate-withheld` records exactly one withheld dispatch. Metadata is ids/counts/fixed outcome
+only: `taskId`, `workflowStepId`, `missingInstanceCount`, `missingInstanceIds` (capped at eight;
+structural identifiers, never prose), and `outcome: "withheld"`. The refusal sentence and the gate row
+carry the detail; review content, step titles, and error text never enter the row. Emission is the
+FN-9175 bounded seam (`emitBoundedRunAudit` from `packages/engine/src/executor/execute-workflow-graph.ts`,
+agentId `executor`): an absent, throwing, rejecting, or hanging sink cannot alter the withhold, the
+History line, or the traversal.
+
+Like the RUFU-898 sweep-failure family, this event is **outside** the curated delivery-pipeline
+catalogue: a withheld dispatch is a refusal that produced no review, not a delivery-pipeline step, and
+`run-audit-catalogue.test.ts` locks the catalogue table-for-table against this document's table rows.
+This is prose on purpose.
+
+```sql
+-- Which cards keep getting their pre-merge Code Review withheld, and by how much ledger?
+SELECT target, metadata->>'workflowStepId' AS step,
+       (metadata->>'missingInstanceCount')::int AS missing,
+       metadata->>'missingInstanceIds', count(*), max(created_at) AS last
+FROM run_audit_events
+WHERE mutation_type = 'task:review-gate-withheld'
+GROUP BY target, step, missing, metadata->>'missingInstanceIds'
+ORDER BY count(*) DESC;
+```

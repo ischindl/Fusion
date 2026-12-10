@@ -1089,6 +1089,32 @@ export async function executeWorkflowGraph(
         },
         runId: resolvedRunId,
         /*
+        FNXC:ReviewGateImplementationAdmission 2026-12-10-00:55 (RUFU-905):
+        The production telemetry sink for a withheld pre-merge content-review dispatch: one bounded
+        run-audit row per withhold, ids/counts/fixed outcome only. `emitBoundedRunAudit` absorbs an
+        absent, throwing, rejecting, or hanging sink (FN-9175), so telemetry can never alter the
+        withhold, the History line, or the traversal. The refusal sentence and the missing-instance
+        detail stay on the card's History line and gate row; they never enter this row's metadata
+        beyond the capped instance ids (structural identifiers, not prose).
+        */
+        onReviewGateWithheld: (event) => {
+          void emitBoundedRunAudit(deps.store, {
+            taskId: event.taskId,
+            agentId: "executor",
+            runId: resolvedRunId ?? `review-gate-withheld:${event.taskId}`,
+            domain: "database",
+            mutationType: "task:review-gate-withheld",
+            target: event.taskId,
+            metadata: {
+              taskId: event.taskId,
+              workflowStepId: event.workflowStepId,
+              missingInstanceCount: event.missingInstanceIds.length,
+              missingInstanceIds: event.missingInstanceIds.slice(0, 8),
+              outcome: "withheld",
+            },
+          });
+        },
+        /*
         FNXC:ResumePlacement 2026-11-01-19:40 (RUFU-300):
         The two records that make a resume-placement disagreement visible after the fact: one History
         line on the card, one bounded run-audit row. Both are best-effort — `emitBoundedRunAudit`

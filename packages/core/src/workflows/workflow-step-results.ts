@@ -12,8 +12,8 @@ failed review that consumed the one-shot re-run budget.
 /*
 FNXC:VerdictlessSkippedGate 2026-11-12-19:38 (RUFU-657):
 `required-gate-refused-owed-verdict` is the sixth value, and it is NOT an honest not-run reason — it
-is the OPPOSITE declaration. The five above say "this gate could not run, here is why", which is why
-`isWorkflowStepNotRun` may let one open a non-content merge gate. The sixth says "this gate owed an
+is the OPPOSITE declaration. The honest reasons say "this gate could not run, here is why", which is
+why `isWorkflowStepNotRun` may let one open a non-content merge gate. The sixth says "this gate owed an
 authored verdict and refused to report one", which must never read as honest.
 
 It lives in the same closed vocabulary rather than in its own type for one reason: `notRunReason` is
@@ -24,12 +24,31 @@ decided by the explicit set below. Measured reason the vocabulary needed a refus
 and RUFU-366 both carry `skipped` rows with NO discriminator at all, and "no discriminator" is what
 made every recovery witness answer "not my class".
 */
-export const WORKFLOW_STEP_NOT_RUN_REASONS = ["not-configured", "tooling-unavailable", "execution-mode-skip", "repository-context-unresolved", "ci-repository-unresolved", "required-gate-refused-owed-verdict"] as const;
+/*
+FNXC:ReviewGateImplementationAdmission 2026-12-09-23:10 (RUFU-905):
+`step-execution-incomplete` is the seventh value and it is honest by construction: the name-exclusion
+below builds `HONEST_NOT_RUN_REASONS` from everything except the owed-verdict value, so registering a
+reason here joins the honest set with no further edit. Measured cause: RUFU-473 dispatched a pre-merge
+Code Review over a step ledger whose instances 4 and 5 were non-terminal, spent a real model run, and
+recorded a `passed` row the same dispatch's merge boundary contradicted 39 s later. This reason says
+"the card's own step-execute ledger still has a non-terminal expected instance, so the content this
+gate would review does not exist yet" — distinct from the six above, none of which describes unfinished
+implementation work. For a code-domain gate the row is honest yet NON-approving: `notRunApproves` is
+false for a review-kind gate in `pre-merge-approval.ts`, so the row can never open the merge door, and
+`classifyPreMergeGateEvidence` answers `unwaived-skip` for a gate that owes an authored verdict.
+*/
+export const WORKFLOW_STEP_NOT_RUN_REASONS = ["not-configured", "tooling-unavailable", "execution-mode-skip", "repository-context-unresolved", "ci-repository-unresolved", "required-gate-refused-owed-verdict", "step-execution-incomplete"] as const;
 export type WorkflowStepNotRunReason = (typeof WORKFLOW_STEP_NOT_RUN_REASONS)[number];
 
 export const REQUIRED_GATE_OWED_VERDICT_NOT_RUN_REASON = "required-gate-refused-owed-verdict" satisfies WorkflowStepNotRunReason;
 
-/** The five reasons that honestly close a gate. The owed-verdict discriminator is excluded by name. */
+/**
+ * The honest reasons that close a gate. Built by NAME-EXCLUSION: every registered value except
+ * `REQUIRED_GATE_OWED_VERDICT_NOT_RUN_REASON` is honest, so a newly registered cause (like
+ * `step-execution-incomplete`, RUFU-905) joins this set automatically — membership is the
+ * validation boundary, honesty is this derived set. Adding a value here is NOT the mechanism; only
+ * the owed-verdict exclusion may remove one.
+ */
 const HONEST_NOT_RUN_REASONS: ReadonlySet<string> = new Set<string>(
   WORKFLOW_STEP_NOT_RUN_REASONS.filter((reason) => reason !== REQUIRED_GATE_OWED_VERDICT_NOT_RUN_REASON),
 );

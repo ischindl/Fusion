@@ -5,7 +5,7 @@
  * Graph merge admission: node-result presence/terminality, foreach coverage, and
  * skip-bypass taint / implementation-proof failures.
  */
-import type { TaskDetail, TaskStore, WorkflowIr, WorkflowStepResult as CoreWorkflowStepResult } from "@fusion/core";
+import type { TaskDetail, TaskStep, TaskStore, WorkflowIr, WorkflowIrResolverStore, WorkflowStepResult as CoreWorkflowStepResult } from "@fusion/core";
 import { evaluateForeachMergeProof, evaluateSkipBypassTaint, resolveTaskMergeTarget, resolveWorkflowIrForTask } from "@fusion/core";
 import { findAlreadyMergedTaskCommit } from "../merge/already-merged-detector.js";
 
@@ -142,4 +142,65 @@ export async function getWorkflowMergeImplementationProofFailure(
   }
   if (usesExecuteSeam) return hasTerminalParsedSteps || hasModifiedFiles || hasGraphNativeImplementationProof ? undefined : "implementation did not run: execute seam has no completion proof";
   return undefined;
+}
+
+/*
+FNXC:ReviewGateImplementationAdmission 2026-12-10-00:20 (RUFU-905):
+The store arm is typed as the IR resolver's minimal surface, NOT the full TaskStore: the only store
+call this admission makes is `resolveWorkflowIrForTask`, and the production wiring lives in the
+task runner, whose store type (`WorkflowGraphRunnerStore`) deliberately stays fake-friendly and
+smaller than TaskStore. Typing the whole TaskStore here would force a cast at the one production
+wiring site for no type-safety gain — every other read (live steps, persisted instances) arrives
+through the injectable callbacks below.
+*/
+export type PreMergeReviewGateAdmissionDeps = {
+  store: WorkflowIrResolverStore;
+  /** The run id persisted step-instance rows are keyed by; absent keeps the boundary's own behavior. */
+  runId?: string;
+  /** Same loader the merge boundary uses; absent reads no persisted instances (persisted rows only widen). */
+  loadMergeBoundaryInstances?: (taskId: string, runId?: string) => Promise<Array<{ foreachNodeId: string; stepIndex: number; pinnedStepCount: number }>>;
+  /** Live step accessor; defaults to the task object's own steps. */
+  getTaskSteps?: (task: TaskDetail) => Promise<TaskStep[]> | TaskStep[];
+};
+
+/**
+ * FNXC:ReviewGateImplementationAdmission 2026-12-09-23:10 (RUFU-905):
+ * ONE question for the pre-merge content-review dispatch site: may this gate run over this card right
+ * now? Returns the missing step-execute instance ids when the merge door would refuse the content this
+ * gate would review, or `undefined` when the gate is admitted.
+ *
+ * The question is answered with the merge door's OWN coverage authority — `evaluateForeachMergeProof`,
+ * the same function `evaluateWorkflowMergeBoundary` calls over the same inputs — so the dispatch site
+ * and the boundary can never disagree about what "unfinished implementation" means. The ordering is
+ * inherited from `getWorkflowMergeImplementationProofFailure` verbatim, and the gate invents no
+ * exemptions of its own:
+ * - `noCommitsExpected === true` admits: the merge door declines to call such a card incomplete, and
+ *   a withheld row would name a refusal the door would never issue.
+ * - An unresolvable IR admits (fail open): a store hiccup must never destroy a healthy card; the
+ *   merge boundary stays the authority that refuses.
+ * - A shape with no foreach step-execute template has zero expected instances and admits vacuously
+ *   (legacy cards, custom IRs, a review group upstream of the foreach that has not run yet).
+ * - Skip-bypass taint is deliberately NOT consulted here: the withheld row's vocabulary names missing
+ *   instance ids, and taint is a different refusal class with its own recovery owner.
+ * Persisted step-instance rows widen the expectation exactly as they widen the boundary's (a completed
+ * row never satisfies an identity by itself), so an empty live-steps array against persisted rows is
+ * withheld, not admitted.
+ */
+export async function evaluatePreMergeReviewGateImplementationAdmission(
+  deps: PreMergeReviewGateAdmissionDeps,
+  task: TaskDetail,
+): Promise<string[] | undefined> {
+  if (task.noCommitsExpected === true) return undefined;
+  let ir: WorkflowIr | undefined;
+  try { ir = await resolveWorkflowIrForTask(deps.store, task.id); } catch { ir = undefined; }
+  if (!ir) return undefined;
+  let persistedInstances: Array<{ foreachNodeId: string; stepIndex: number; pinnedStepCount: number }> = [];
+  if (deps.loadMergeBoundaryInstances) {
+    try { persistedInstances = await deps.loadMergeBoundaryInstances(task.id, deps.runId); } catch { persistedInstances = []; }
+  }
+  const steps = deps.getTaskSteps ? await deps.getTaskSteps(task) : (task.steps ?? []);
+  const coverage = evaluateForeachMergeProof({ ir, steps, workflowStepResults: task.workflowStepResults, persistedInstances });
+  if (!coverage.hasForeachStepExecute) return undefined;
+  if (coverage.missingInstanceIds.length === 0) return undefined;
+  return coverage.missingInstanceIds;
 }

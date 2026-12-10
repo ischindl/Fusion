@@ -1250,6 +1250,7 @@
     "executionPhase": "",
     "notRunReasonRepositoryContextUnresolved": "the workspace repository context could not be resolved",
     "notRunReasonCiRepositoryUnresolved": "the CI evidence repository is not configured for this gate",
+    "notRunReasonStepExecutionIncomplete": "the implementation step ledger is not finished",
     "replyInComments": "",
     "defaultWorkflow": "",
     "plain": "純文字",

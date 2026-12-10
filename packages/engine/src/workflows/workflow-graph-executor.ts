@@ -509,6 +509,29 @@ export interface WorkflowGraphExecutorDeps {
    */
   getTaskSteps?: (task: TaskDetail) => Promise<TaskStep[]> | TaskStep[];
   /**
+   * FNXC:ReviewGateImplementationAdmission 2026-12-09-23:10 (RUFU-905):
+   * The ONE admission question for a pre-merge content-review (code-domain) optional-group dispatch:
+   * given the card, return the missing step-execute instance ids when the merge door would refuse the
+   * content this gate would review, or `undefined` when the gate may run. The production wiring calls
+   * `evaluatePreMergeReviewGateImplementationAdmission` (the merge door's own coverage authority), so
+   * the dispatch site and the boundary can never disagree.
+   *
+   * Absent → no admission check, byte-identical legacy behavior. The executor NEVER answers the
+   * question itself: it only refuses when this callback returns a non-empty list, and any throw is
+   * treated as `undefined` (fail open — the merge boundary stays the refusing authority).
+   */
+  reviewGateImplementationAdmission?: (task: TaskDetail) => Promise<string[] | undefined> | string[] | undefined;
+  /**
+   * FNXC:ReviewGateImplementationAdmission 2026-12-09-23:10 (RUFU-905):
+   * Best-effort notification fired exactly once per withheld dispatch (ids/counts/fixed outcome only;
+   * never reason prose). Absent → the withhold is still recorded and logged, silently for telemetry.
+   */
+  onReviewGateWithheld?: (event: {
+    taskId: string;
+    workflowStepId: string;
+    missingInstanceIds: string[];
+  }) => void;
+  /**
    * Step-inversion (KTD-6, U3 stub): per-instance run-state persistence for
    * foreach instances. Optional with no-op default — the real SQLite adapter is
    * U4's executor-half wiring; the sub-walk already calls into this so that
@@ -1496,6 +1519,77 @@ export class WorkflowGraphExecutor {
             node.config?.phase === "post-merge" ? "post-merge" : "pre-merge";
           const logPrefix = stepPhase === "post-merge" ? "[post-merge]" : "[pre-merge]";
           const stepStartedAt = new Date().toISOString();
+          /*
+           * FNXC:ReviewGateImplementationAdmission 2026-12-09-23:10 (RUFU-905):
+           * ONE invariant, checked HERE and only here: a pre-merge content-review gate (code-domain)
+           * must never be dispatched while the card's own step-execute ledger has a non-terminal
+           * expected instance. Measured cause: RUFU-473 spent a real Code Review model run over a
+           * six-step ledger whose instances 5 and 6 were non-terminal, recorded a `passed` row the
+           * same dispatch's merge boundary contradicted 39 s later ("foreach step instances are
+           * incomplete (missing steps#4:step-execute, steps#5:step-execute)"), and terminalized failed.
+           *
+           * The question is delegated to the injected admission callback (production wiring: the
+           * merge door's own coverage authority), so this site can never disagree with the boundary
+           * about what "unfinished implementation" means. The check is read-only and cheap: no writes,
+           * no retries, no model dispatch, and ANY dep failure fails OPEN — a store hiccup must never
+           * destroy a healthy card, and the merge boundary stays the authority that refuses.
+           *
+           * On refusal: NO pending lease is ever written (a withheld gate owns no lease), a terminal
+           * `skipped` row carries the honest `step-execution-incomplete` reason naming the missing
+           * instance ids, one History line names the cause, one bounded run-audit row fires through
+           * the notify dep, and the group's SUCCESS edge is traversed — so the card still walks into
+           * the unchanged merge-boundary decision and terminalizes there with the same legible
+           * refusal, rather than stranding or being laundered into an approval.
+           *
+           * Scope is deliberately narrow: pre-merge phase only, code review-kind only, and only when
+           * the admission dep is wired. Post-merge groups, plan-domain gates, and every graph that
+           * predates this dep stay byte-identical.
+           */
+          if (
+            stepPhase === "pre-merge"
+            && this.workflowReviewKind(node) === "code"
+            && this.deps.reviewGateImplementationAdmission
+          ) {
+            let missingInstanceIds: string[] | undefined;
+            try {
+              missingInstanceIds = await this.deps.reviewGateImplementationAdmission(task);
+            } catch {
+              // Fail open: the admission dep is advisory; the merge boundary remains the refuser.
+              missingInstanceIds = undefined;
+            }
+            if (Array.isArray(missingInstanceIds) && missingInstanceIds.length > 0) {
+              const withheldAt = new Date().toISOString();
+              const withheldDetail = `Code Review was not dispatched: the implementation step ledger is not finished (missing step-execute instances: ${missingInstanceIds.join(", ")}). The merge boundary will refuse the merge until the ledger completes.`;
+              await this.recordOptionalGroupStepResult(task.id, {
+                workflowStepId: node.id,
+                workflowStepName: groupName,
+                phase: stepPhase,
+                status: "skipped",
+                source: "optional-group",
+                notRunReason: "step-execution-incomplete",
+                reviewKind: "code",
+                output: withheldDetail,
+                notes: withheldDetail,
+                startedAt: withheldAt,
+                completedAt: withheldAt,
+              });
+              this.deps.logTaskEntry?.(
+                `${logPrefix} Workflow step not executed: ${groupName}`,
+                withheldDetail,
+              );
+              try {
+                this.deps.onReviewGateWithheld?.({
+                  taskId: task.id,
+                  workflowStepId: node.id,
+                  missingInstanceIds,
+                });
+              } catch {
+                // Telemetry is best-effort and must never alter the withhold or the traversal.
+              }
+              context[`node:${node.id}:outcome`] = "success";
+              return await traverseChildren(node, { outcome: "success", value: "step-execution-incomplete" });
+            }
+          }
           const pendingLease = await this.recordOptionalGroupStepResult(task.id, {
             workflowStepId: node.id,
             workflowStepName: groupName,
