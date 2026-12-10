@@ -118,3 +118,97 @@ describe("ProjectEngineManager.filterBootableProjects", () => {
     expect(result.map((p) => p.id)).toEqual([RUNFUSION.id, OTHER.id]);
   });
 });
+
+/*
+FNXC:FullEngineOwnership 2026-12-10-21:50 (RUFU-1412):
+Two-mode topology. Ownership is the single-valued central.projects.node_id assignment:
+- central/master never boots a project assigned to ANOTHER registered node (no double
+  ownership; the operator's invariant forbids sharing projects between full engines);
+- a FULL remote node (>=1 assigned project) boots its assigned projects only - mappings never
+  widen that set;
+- a SLAVE remote node (zero assignments) keeps the mapped-projects filter byte for byte;
+- an assignment pointing at an unregistered node id is an orphan and fails safe: the project
+  still boots (an orphan assignment must never idle a project).
+*/
+const LOCAL_ROW = { id: "node_a715fee379914606", name: "local", type: "local" };
+const FULL_ROW = { id: "node_4af60b18b5d4458c", name: "local-2", type: "remote" };
+
+function assignedProject(id: string, path: string, nodeId?: string) {
+  return { id, name: id, path, status: "active", nodeId };
+}
+
+function coreWith(nodes: Array<{ id: string; name: string; type: string }>, mappings: Array<{ projectId: string; nodeId: string; path: string }>): FakeCore {
+  return {
+    listNodes: async () => nodes,
+    listProjectNodePathMappings: async () => mappings,
+  };
+}
+
+describe("ProjectEngineManager.filterBootableProjects (full/slave ownership)", () => {
+  it("central skips a project assigned to another registered node", async () => {
+    delete process.env.FUSION_NODE_NAME;
+    delete process.env.FUSION_NODE_ID;
+    const projects = [
+      assignedProject("proj_mine", "/w/mine"),
+      assignedProject("proj_full2", "/w/full2", "node_4af60b18b5d4458c"),
+    ];
+    const result = await filtered(makeManager(coreWith([LOCAL_ROW, FULL_ROW], [])), projects);
+    expect(result.map((p) => p.id)).toEqual(["proj_mine"]);
+  });
+
+  it("central boots a project assigned to ITSELF (the local row)", async () => {
+    delete process.env.FUSION_NODE_NAME;
+    delete process.env.FUSION_NODE_ID;
+    const projects = [assignedProject("proj_self", "/w/self", "node_a715fee379914606")];
+    const result = await filtered(makeManager(coreWith([LOCAL_ROW, FULL_ROW], [])), projects);
+    expect(result.map((p) => p.id)).toEqual(["proj_self"]);
+  });
+
+  it("an orphan assignment (unregistered node id) fails safe: the project still boots", async () => {
+    delete process.env.FUSION_NODE_NAME;
+    delete process.env.FUSION_NODE_ID;
+    const projects = [assignedProject("proj_orphan", "/w/orphan", "node_does_not_exist")];
+    const result = await filtered(makeManager(coreWith([LOCAL_ROW], [])), projects);
+    expect(result.map((p) => p.id)).toEqual(["proj_orphan"]);
+  });
+
+  it("a FULL remote node boots its assigned projects only - mappings never widen the set", async () => {
+    process.env.FUSION_NODE_NAME = "local-2";
+    delete process.env.FUSION_NODE_ID;
+    // local-2 owns proj_full2 (assignment) and has a stale mapping for proj_mapped_only.
+    const projects = [
+      assignedProject("proj_full2", "/w/full2", "node_4af60b18b5d4458c"),
+      assignedProject("proj_mapped_only", "/w/mapped"),
+      assignedProject("proj_other", "/w/other", "node_a715fee379914606"),
+    ];
+    const core = coreWith(
+      [LOCAL_ROW, FULL_ROW],
+      [{ projectId: "proj_mapped_only", nodeId: "node_4af60b18b5d4458c", path: "/w/mapped" }],
+    );
+    const result = await filtered(makeManager(core), projects);
+    expect(result.map((p) => p.id)).toEqual(["proj_full2"]);
+  });
+
+  it("a FULL remote node boots an assigned project even without a local mapping", async () => {
+    process.env.FUSION_NODE_NAME = "local-2";
+    delete process.env.FUSION_NODE_ID;
+    const projects = [assignedProject("proj_full2", "/w/full2", "node_4af60b18b5d4458c")];
+    const result = await filtered(makeManager(coreWith([LOCAL_ROW, FULL_ROW], [])), projects);
+    expect(result.map((p) => p.id)).toEqual(["proj_full2"]);
+  });
+
+  it("a SLAVE remote node (zero assignments) keeps the mapped-projects filter", async () => {
+    process.env.FUSION_NODE_NAME = "local-2";
+    delete process.env.FUSION_NODE_ID;
+    const projects = [
+      assignedProject("proj_full2", "/w/full2"),
+      assignedProject("proj_mapped_only", "/w/mapped"),
+    ];
+    const core = coreWith(
+      [LOCAL_ROW, FULL_ROW],
+      [{ projectId: "proj_mapped_only", nodeId: "node_4af60b18b5d4458c", path: "/w/mapped" }],
+    );
+    const result = await filtered(makeManager(core), projects);
+    expect(result.map((p) => p.id)).toEqual(["proj_mapped_only"]);
+  });
+});

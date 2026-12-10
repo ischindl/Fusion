@@ -24,7 +24,9 @@ export {
   resolveEngineIncarnationId,
   resolveConfiguredNodeName,
   resolveLocalRegistryNodeId,
+  resolveNodeRunMode,
   type RegistryNodeIdentity,
+  type NodeRunMode,
 } from "./engine-node-identity.js";
 export { formatAgentTimestamp, AGENT_TIMESTAMP_UNKNOWN } from "./agent-timestamp.js";
 export { isTerminalWorkspaceLeaseOwner } from "./tasks/workspace-lease-types.js";

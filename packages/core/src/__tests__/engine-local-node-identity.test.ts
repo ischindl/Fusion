@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   resolveConfiguredNodeName,
   resolveLocalRegistryNodeId,
+  resolveNodeRunMode,
   type RegistryNodeIdentity,
 } from "../engine-node-identity.js";
 
@@ -132,5 +133,40 @@ describe("RUFU-1412 end-to-end identity contract", () => {
     const registry = [CENTRAL_LOCAL, WORKHORSE];
     const localNodeId = resolveLocalRegistryNodeId(registry, resolveConfiguredNodeName());
     expect(localNodeId).toBe("node_a715fee379914606");
+  });
+});
+
+/*
+FNXC:FullEngineOwnership 2026-12-10-21:50 (RUFU-1412):
+Two-mode engine topology - the mode is DERIVED from the registry row plus the project
+assignment (central.projects.node_id), never configured separately. A remote node with >=1
+assigned project is a FULL engine; zero assignments is a SLAVE. The assignment read failing
+(undefined) fails safe to "slave", never to full-board access.
+*/
+describe("resolveNodeRunMode", () => {
+  const REMOTE: RegistryNodeIdentity = { id: "node_local2", name: "local-2", type: "remote" };
+  const LOCAL: RegistryNodeIdentity = { id: "node_local", name: "local", type: "local" };
+
+  it("is master when there is no own registry row", () => {
+    expect(resolveNodeRunMode({ ownNode: undefined, assignedProjectIds: [] })).toBe("master");
+    expect(resolveNodeRunMode({ ownNode: undefined, assignedProjectIds: undefined })).toBe("master");
+  });
+
+  it("is master for a non-remote own row even when projects are assigned", () => {
+    expect(resolveNodeRunMode({ ownNode: LOCAL, assignedProjectIds: ["proj_a"] })).toBe("master");
+  });
+
+  it("is full for a remote node with at least one assigned project", () => {
+    expect(resolveNodeRunMode({ ownNode: REMOTE, assignedProjectIds: ["proj_a"] })).toBe("full");
+    expect(resolveNodeRunMode({ ownNode: REMOTE, assignedProjectIds: ["proj_a", "proj_b"] })).toBe("full");
+  });
+
+  it("is slave for a remote node with zero assigned projects", () => {
+    expect(resolveNodeRunMode({ ownNode: REMOTE, assignedProjectIds: [] })).toBe("slave");
+  });
+
+  it("fails safe to slave when the assignment read failed (undefined), never to full", () => {
+    // A broken read must not widen a node to full-board access - the measured bk3 leak class.
+    expect(resolveNodeRunMode({ ownNode: REMOTE, assignedProjectIds: undefined })).toBe("slave");
   });
 });

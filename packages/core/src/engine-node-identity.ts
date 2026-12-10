@@ -87,3 +87,41 @@ export function resolveLocalRegistryNodeId(
   }
   return registeredNodes.find((node) => node.type === "local")?.id;
 }
+
+/*
+FNXC:FullEngineOwnership 2026-12-10-21:50 (RUFU-1412):
+Two-mode engine topology (operator directive 2026-12-10): one shared database, one UI board,
+and engine processes in exactly two roles. A FULL engine owns the whole lifecycle (planning,
+WIP, review, merge) of a group of projects assigned to it; a SLAVE is a pure WIP helper that
+acts only on tasks explicitly routed to it and hands them back to the owning full engine.
+The mode is DERIVED from the assignment, never configured separately: the ownership carrier is
+the single-valued central.projects.node_id column, so the invariant "a project has at most one
+full owner" is structural - enforced at the assignment seam (assignProjectToNode), not here.
+A remote node with one or more assigned projects is full; a remote node with zero is a slave.
+The read that decides this fails safe to "slave": an unanswerable assignment read must never
+widen a node to full-board access, which is the measured bk3 leak class (2026-12-10).
+*/
+
+/** Which engine role this process runs, derived from its registry row + project assignments. */
+export type NodeRunMode = "master" | "full" | "slave";
+
+/**
+ * Resolve the engine run mode of this process.
+ *
+ * - `master`: no own registry row, or the row is not type="remote" (the central and every
+ *   unresolved identity keep the pre-existing full-board behavior exactly).
+ * - `full`: a remote node owning one or more assigned projects - the boot filter restricts it
+ *   to those projects, so its lanes need no task scope.
+ * - `slave`: a remote node with zero assigned projects - the routed-only task scope applies.
+ *   `assignedProjectIds === undefined` means the assignment read FAILED; that fails safe to
+ *   "slave", never to "full".
+ */
+export function resolveNodeRunMode(input: {
+  ownNode: RegistryNodeIdentity | undefined;
+  /** Project ids assigned (node_id) to this node. `undefined` = the read failed. */
+  assignedProjectIds: ReadonlyArray<string> | undefined;
+}): NodeRunMode {
+  if (!input.ownNode || input.ownNode.type !== "remote") return "master";
+  if (input.assignedProjectIds === undefined) return "slave";
+  return input.assignedProjectIds.length > 0 ? "full" : "slave";
+}

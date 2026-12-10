@@ -42,6 +42,8 @@ import {
   /* FNXC:DelegationNodeIdentity 2026-12-09-14:37 (RUFU-1412): a named node resolves its OWN registry row. */
   resolveConfiguredNodeName,
   resolveLocalRegistryNodeId,
+  /* FNXC:FullEngineOwnership 2026-12-10-21:50 (RUFU-1412): remote row + assignments decide full vs slave. */
+  resolveNodeRunMode,
 } from "@fusion/core";
 /* FNXC:HumanMergeApproval 2026-09-17-22:32: FN-514 classifies the parked marker family it owns. */
 import { isHumanMergeAdmissionHold } from "../executor/workflow-admission-hold.js";
@@ -2965,31 +2967,51 @@ export class InProcessRuntime
       */
       let localNodeId: string | undefined;
       let resolvedSlaveMode = false;
+      /*
+      FNXC:FullEngineOwnership 2026-12-10-21:50 (RUFU-1412):
+      The remote-row identity no longer decides the mode by itself. A remote node with one or
+      more ASSIGNED projects (central.projects.node_id) is a FULL engine: the boot filter
+      (filterBootableProjects) restricts it to those projects, so its lanes need no task scope
+      and the scheduler flag stays false. A remote node with zero assignments stays the SLAVE
+      (WIP helper): routed-only task scope, exactly the pre-existing behavior. An assignment
+      read failure fails safe to "slave" - never to full-board access (the measured bk3 leak).
+      */
       try {
         const registeredNodes = await this.centralCore.listNodes();
         localNodeId = resolveLocalRegistryNodeId(registeredNodes, resolveConfiguredNodeName());
-        /*
-        FNXC:SlaveScopedDispatch 2026-12-09-14:58 (RUFU-1412):
-        Master/slave topology: an identity resolving to a type="remote" registry row is a scoped
-        worker and dispatches only tasks routed to itself. The central (type="local") and every
-        unresolvable identity stay masters, so the flag is true ONLY for an explicitly registered
-        remote node - never by accident, and never for the process that owns the registry.
-        */
-        resolvedSlaveMode =
-          localNodeId !== undefined &&
-          registeredNodes.find((node) => node.id === localNodeId)?.type === "remote";
+        const ownNode = registeredNodes.find((node) => node.id === localNodeId);
+        let assignedProjectIds: string[] | undefined;
+        if (ownNode && ownNode.type === "remote") {
+          try {
+            const allProjects = await this.centralCore.listProjects();
+            assignedProjectIds = allProjects
+              .filter((project) => project.nodeId === localNodeId)
+              .map((project) => project.id);
+          } catch (assignmentError) {
+            runtimeLog.warn(
+              `Could not read project assignments for node identity; failing safe to slave mode: ${assignmentError instanceof Error ? assignmentError.message : String(assignmentError)}`,
+            );
+            assignedProjectIds = undefined;
+          }
+        }
+        const nodeRunMode = resolveNodeRunMode({ ownNode, assignedProjectIds });
+        resolvedSlaveMode = nodeRunMode === "slave";
       } catch (error) {
         runtimeLog.warn(`Could not resolve local node id for review-gate lease attribution: ${error instanceof Error ? error.message : String(error)}`);
       }
       this.localNodeId = localNodeId;
       this.slaveMode = resolvedSlaveMode;
       /*
-      FNXC:SlaveLaneScope 2026-12-10-01:30 (RUFU-1412):
+      FNXC:SlaveLaneScope 2026-12-10-01:30 (RUFU-1412), extended by FNXC:FullEngineOwnership
+      2026-12-10-21:50:
       Install the process task-scope exactly once, here, after the registry identity resolves.
       The scheduler gets the same flag through its isSlaveMode option; this call extends the
       contract to the three lanes that bypass the scheduler (triage planning discovery,
-      ReviewDispatchSweep, executor unpause-resume). A master or an unresolved identity installs
-      undefined, which keeps full-board access - the exact pre-existing behavior.
+      ReviewDispatchSweep, executor unpause-resume). A SLAVE node (remote, zero assigned
+      projects) installs the routed-only scope. A FULL engine and a master install undefined:
+      the full engine's blast radius is already bounded by the boot filter (it only boots its
+      assigned projects), so its lanes need no per-task scope - the exact pre-existing behavior
+      for masters and for every unresolvable identity is preserved.
       */
       setSlaveTaskScope(resolvedSlaveMode ? localNodeId : undefined);
 

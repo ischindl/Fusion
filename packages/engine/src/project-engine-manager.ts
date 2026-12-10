@@ -708,20 +708,60 @@ export class ProjectEngineManager {
    * unguarded fallback selection killed the process into a crash loop. The central (unnamed ->
    * type="local" row) keeps the pre-fix behavior of booting every registered project exactly;
    * unresolvable identity and broken reads keep it too (fail-safe: never idle a master).
+   *
+   * FNXC:FullEngineOwnership 2026-12-10-21:50 (RUFU-1412):
+   * Two-mode topology, second half. Ownership is the single-valued central.projects.node_id
+   * assignment, so:
+   * - A FULL remote node (one or more projects assigned to it) boots its ASSIGNED projects only.
+   *   Mappings never widen this set in this mode: a mapped-but-unassigned project would be
+   *   double-owned, because the central only skips ASSIGNED projects - exactly the sharing the
+   *   operator's invariant forbids ("medzi full engine nesmie dojst k zdielaniu projektov").
+   * - A SLAVE remote node (zero assignments) keeps the mapped-projects boot filter byte for byte
+   *   (the workhorse behavior: it needs a local working directory to execute routed tasks).
+   * - The central/master branch now skips projects assigned to ANOTHER REGISTERED node: that
+   *   project belongs to the assigned node's full engine, and booting it here is double ownership
+   *   (the per-project singleton lock would only paper over it with a retry loop). An assignment
+   *   pointing at an unregistered node id is an orphan and fails safe: the project still boots
+   *   here, because an orphan assignment must never idle a project. A broken registry read keeps
+   *   the pre-existing boot-everything behavior.
    */
   private async filterBootableProjects(projects: RegisteredProject[]): Promise<RegisteredProject[]> {
     try {
       const nodes = await this.centralCore.listNodes();
       const ownNodeId = resolveLocalRegistryNodeId(nodes, resolveConfiguredNodeName());
-      if (!ownNodeId) return projects;
       const ownNode = nodes.find((n) => n.id === ownNodeId);
-      if (!ownNode || ownNode.type !== "remote") return projects;
+      if (!ownNode || ownNode.type !== "remote") {
+        // Central/master: never boot a project owned (assigned) by another registered node.
+        const isOwnedElsewhere = (p: RegisteredProject): boolean =>
+          !!p.nodeId && p.nodeId !== ownNodeId && nodes.some((n) => n.id === p.nodeId);
+        const ownedElsewhere = projects.filter(isOwnedElsewhere);
+        if (ownedElsewhere.length > 0) {
+          runtimeLog.log(
+            `Engine skipping ${ownedElsewhere.length} project(s) assigned to another registered node: ${ownedElsewhere.map((p) => p.id).join(", ")}`,
+          );
+        }
+        return projects.filter((p) => !isOwnedElsewhere(p));
+      }
+      const assignedIds = new Set(
+        projects.filter((p) => p.nodeId === ownNodeId).map((p) => p.id),
+      );
+      if (assignedIds.size > 0) {
+        // FULL mode: assigned projects only. Mappings never widen this set (double-ownership guard).
+        const skipped = projects.filter((p) => !assignedIds.has(p.id));
+        if (skipped.length > 0) {
+          runtimeLog.log(
+            `Node "${ownNode.name}" (remote, full): booting ${assignedIds.size} assigned project(s); skipping ${skipped.length} not assigned to this node`,
+          );
+        }
+        return projects.filter((p) => assignedIds.has(p.id));
+      }
+      // SLAVE mode: the pre-existing mapped-projects filter, byte for byte.
       const mappings = await this.centralCore.listProjectNodePathMappings({ nodeId: ownNodeId });
       const mapped = new Set(mappings.map((m) => m.projectId));
       const skipped = projects.filter((p) => !mapped.has(p.id));
       if (skipped.length > 0) {
         runtimeLog.log(
-          `Node "${ownNode.name}" (remote): booting ${projects.length - skipped.length} mapped project(s); skipping ${skipped.length} without a path mapping on this node`,
+          `Node "${ownNode.name}" (remote, slave): booting ${projects.length - skipped.length} mapped project(s); skipping ${skipped.length} without a path mapping on this node`,
         );
       }
       return projects.filter((p) => mapped.has(p.id));
