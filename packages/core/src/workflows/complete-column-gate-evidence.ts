@@ -3,6 +3,7 @@ import {
 } from "../merge/confirmed-merge-reconciliation.js";
 import {
   isAuditedOperatorBypass,
+  isVerdictLessSkippedOwedVerdictRow,
   requiresAuthoredReviewVerdict,
 } from "../merge/pre-merge-approval.js";
 import { isTerminalPlanReviewCloseRow } from "../merge/no-op-completion-marker.js";
@@ -56,14 +57,21 @@ exactly one refusing shape. An outside-workflow closure (RUFU-1144) is a registe
 authorized principal that the card's delivery happened outside Fusion, so the gate that never spoke
 can no longer hold the card out of its terminal lane. It is a DISCHARGE, not evidence: no verdict is
 authored, no `workflowStepResult` row is written, and `mergeDetails` is untouched. Discharging any
-other state would silently overrule a gate that DID speak here, so `in-flight`, `not-approved`, and
-`unwaived-skip` refuse with a closure present exactly as they refuse without one.
-
+other state would silently overrule a gate that DID speak here, so `in-flight` and `not-approved`
+refuse with a closure present exactly as they refuse without one. RUFU-1405 (2026-12-10) later added
+one narrow member to the discharge set inside `unwaived-skip`: the SILENT shape — an ownerless
+verdict-less owed-verdict skip, the same never-spoke fact `missing` rests on. Every skip shape that
+carries a verdict, a waiver, an archive stamp, an arbitration decision, or arrives without a
+validated record still refuses.
+*/
+/*
 FNXC:GateRowRetirement 2026-12-03-17:42 (RUFU-1232):
 `retired` is the SECOND state this classifier has gained, and it widens the discharge's REACH, not its
 rule: a row stamped `supersededAt` has already been declared not-current by the engine that stamped it,
 so discharging it overrules nothing that is still speaking. The set a closure may never overrule —
-`in-flight`, `not-approved`, `unwaived-skip` — is unchanged.
+`in-flight`, `not-approved`, `unwaived-skip` — is unchanged by THIS change (RUFU-1405, 2026-12-10,
+later discharged one narrow shape inside `unwaived-skip`: the silent ownerless verdict-less skip, at
+the `case "skipped"` site below).
 */
 
 /**
@@ -94,16 +102,22 @@ export type CompleteColumnGateEvidenceState =
    */
   | "retired"
   /**
-   * Zero result rows AND the card carries a valid outside-workflow closure record (RUFU-1144). The
-   * only state that converts a `missing` finding into a pass, and the conversion is a registered
-   * discharge authorized by a named principal — never an invented gate result.
+   * The card carries a valid outside-workflow closure record and the gate's evidence is SILENT: zero
+   * result rows (RUFU-1144), a row the engine retired (RUFU-1232), or an ownerless verdict-less
+   * owed-verdict skip (RUFU-1405). The only state that converts a refusing finding into a pass, and
+   * the conversion is a registered discharge authorized by a named principal — never an invented gate
+   * result, and never around a gate that spoke.
    */
   | "closure-discharged"
   /** Latest row `pending` — an in-flight session owns it; a move must not pre-empt the verdict. */
   | "in-flight"
   /** A durable negative opinion: `failed`, a non-approving verdict, or a `passed` row that owed one. */
   | "not-approved"
-  /** `skipped` with no audited waiver — including a review-domain skip that owed an authored verdict. */
+  /**
+   * `skipped` with no audited waiver — including a review-domain skip that owed an authored verdict.
+   * The ownerless verdict-less sub-shape converts to `closure-discharged` under a validated record
+   * (RUFU-1405); without one it refuses here like every other member of the state.
+   */
   | "unwaived-skip";
 
 /** States that refuse entry into a complete-trait column. */
@@ -169,9 +183,10 @@ export interface CompleteColumnGateEvidence {
   /** Present only when the required pre-merge set resolved empty, naming WHICH empty case this is. */
   emptyReason?: CompleteColumnEmptyReason;
   /**
-   * Gate ids whose `missing` evidence was discharged by an outside-workflow closure (RUFU-1144).
-   * Absent, not empty, when no closure record was in play, so a reader can tell "nothing was
-   * discharged" from "the vocabulary exists and matched nothing".
+   * Gate ids whose SILENT evidence was discharged by an outside-workflow closure (RUFU-1144 `missing`,
+   * RUFU-1232 `retired`, RUFU-1405 ownerless verdict-less `skipped`). Absent, not empty, when no
+   * closure record was in play, so a reader can tell "nothing was discharged" from "the vocabulary
+   * exists and matched nothing".
    */
   closureDischargedGateIds?: string[];
   requiredPreMergeGateCount: number;
@@ -196,6 +211,9 @@ permissive direction, both required by this task's contract:
 2. A non-review `skipped + notRunReason` carrier PASSES here, matching the merge door's honest-not-run
    reading; a skip on a gate that OWED an authored verdict (`requiresAuthoredReviewVerdict`) still
    refuses, so a `skipped` code-review can never masquerade as the honest tooling-unavailable shape.
+   (RUFU-1405, 2026-12-10: under a validated closure record the ownerless verdict-less owed-verdict
+   skip discharges as SILENCE — `closure-discharged`, never as the tooling-unavailable shape —
+   mirroring the merge door's `owedVerdictSkip` arm; without a record it refuses exactly as before.)
 Everything else agrees with the door because it reuses the door's own predicates
 (`isAuditedOperatorBypass`, `requiresAuthoredReviewVerdict`). The parity test in
 `__tests__/complete-column-gate-evidence.test.ts` pins both the agreement and these two exceptions,
@@ -268,7 +286,31 @@ export function classifyPreMergeGateEvidence(
     case "failed":
       return "not-approved";
     case "skipped": {
-      if (requiresAuthoredReviewVerdict(gateId, result)) return "unwaived-skip";
+      if (requiresAuthoredReviewVerdict(gateId, result)) {
+        /*
+        FNXC:CompleteColumnGateEvidence 2026-12-10-14:21 (RUFU-1405):
+        The THIRD discharge, and the narrowest one: an OWNERLESS VERDICT-LESS owed-verdict skip. The
+        gate owed an authored verdict and produced none — the row is SILENT, not dissenting, the exact
+        fact RUFU-1144's `missing` and RUFU-1232's `retired` discharges both rest on. Measured on
+        RUFU-1405 at 2026-12-10: the crashed reviewer (provider 402 RESOURCE_EXHAUSTED, prepayment
+        credits depleted) left the latest `code-review` row `skipped` with no verdict, no `bypassedBy`,
+        no honest `notRunReason`, no archive stamp, and no arbitration decision. The merge door already
+        discharged that row under the closure record (the `owedVerdictSkip` arm, 651d22354f) while this
+        guard refused the SAME row under the SAME record — the two-doors self-block RUFU-1327's rule
+        exists for: the closure ladder's refusal sentence named an operator bypass as the remedy, and
+        every door that records a bypass is operator-only and unreachable from the class that printed
+        the sentence (the dashboard affordance did not render for the card, the HTTP door answered 401
+        to the agent session by design, and the pi-extension tool is not an agent surface). The
+        discharge consumes the SAME exported predicate the merge door routes on —
+        `isVerdictLessSkippedOwedVerdictRow` — so the two doors cannot drift about which skip is
+        silent (RefusalOwnership). Everything else keeps refusing with a closure present: a row
+        carrying a verdict, a `bypassedBy`, a `remediationArchivedAt` archive stamp, an
+        `arbitrationDecision`, a foreign `notRunReason`, the non-owed-verdict sub-branch below, and
+        the whole state whenever no validated record is in front of it.
+        */
+        if (closure && isVerdictLessSkippedOwedVerdictRow(result)) return "closure-discharged";
+        return "unwaived-skip";
+      }
       return isWorkflowStepNotRun(result) ? "not-run" : "unwaived-skip";
     }
     default:

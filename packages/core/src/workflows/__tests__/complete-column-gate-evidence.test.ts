@@ -469,12 +469,14 @@ describe("CompleteColumnGateEvidenceRejectionError", () => {
 });
 
 /*
-FNXC:OutsideWorkflowClosure 2026-11-28-15:11 (RUFU-1144):
-Characterization for the ONE state a closure may change. The premise is the opposite of RUFU-406's:
-here the work WAS delivered (hand-edited, another tool, another machine) and the card has zero gate
-rows because no gate ever ran here. A closure therefore discharges `missing` and nothing else — every
-case below that keeps refusing is a gate that DID speak, and overruling it would be the guard's whole
-purpose inverted. The last two cases pin that the default stays closed: no record, no discharge.
+FNXC:OutsideWorkflowClosure 2026-11-28-15:11 (RUFU-1144), widened 2026-12-03 (RUFU-1232) and
+2026-12-10 (RUFU-1405):
+Characterization for the discharge a closure may perform. The premise is the opposite of RUFU-406's:
+here the work WAS delivered (hand-edited, another tool, another machine) and the gate's evidence is
+SILENT — zero rows (`missing`), a row the engine retired (`retired`, RUFU-1232), or an ownerless
+verdict-less owed-verdict skip (RUFU-1405). Every case below that keeps refusing is a gate that DID
+speak or a session that owns it, and overruling it would be the guard's whole purpose inverted. The
+last cases pin that the default stays closed: no record, no discharge.
 */
 describe("outside-workflow closure discharge (RUFU-1144)", () => {
   const closure = {
@@ -588,10 +590,18 @@ describe("outside-workflow closure discharge (RUFU-1144)", () => {
     expect(evidence.refuse).toBe(false);
   });
 
+  /*
+  FNXC:CompleteColumnGateEvidence 2026-12-10-14:21 (RUFU-1405):
+  The bare `skipped` case LEFT this list: an ownerless verdict-less owed-verdict skip is SILENT, not
+  dissenting, and a validated closure record now discharges it (the RUFU-1405 measurement below). It
+  still refuses without a record — pinned there — and every skip shape that carries a verdict, a
+  waiver, an archive stamp, or an arbitration decision keeps refusing with one: the discharge is for
+  silence only. The two cases below are unchanged and still refuse: a failed row spoke negatively,
+  a pending row is owned by a live session.
+  */
   it.each([
     ["a negative verdict", [row({ workflowStepId: "code-review", status: "failed" as const })], "not-approved"],
     ["an in-flight gate", [row({ workflowStepId: "code-review", status: "pending" as const })], "in-flight"],
-    ["a review skip with no audited waiver", [row({ workflowStepId: "code-review", status: "skipped" as const })], "unwaived-skip"],
   ])(
     "still refuses when %s exists — a gate that spoke is evidence a closure may not overrule",
     (_label, rows, expectedState) => {
@@ -608,6 +618,64 @@ describe("outside-workflow closure discharge (RUFU-1144)", () => {
       expect(evidence.closureDischargedGateIds).toEqual(["plan-review"]);
     },
   );
+
+  /*
+  FNXC:CompleteColumnGateEvidence 2026-12-10-14:21 (RUFU-1405):
+  The measured shape that motivated the third discharge. RUFU-1405's crashed reviewer (provider 402
+  RESOURCE_EXHAUSTED, prepayment credits depleted) left the latest `code-review` row exactly here:
+  `skipped`, no verdict, no `bypassedBy`, no honest `notRunReason`, no archive stamp, no arbitration.
+  The merge door discharged it under the closure record (the `owedVerdictSkip` arm, 651d22354f) while
+  this guard refused the SAME row under the SAME record, so the card was closeable by nobody — the
+  closure ladder's refusal sentence named an operator bypass door that was unreachable from inside the
+  class that printed it (RUFU-1327's rule). The positive pins the symmetry through the merge door's
+  own exported predicate; the negatives pin that the discharge is for SILENCE only.
+  */
+  const verdictlessSkip = row({
+    workflowStepId: "code-review",
+    status: "skipped",
+    completedAt: "2026-12-10T09:41:00.000Z",
+    output: "Code Review failed before producing a verdict: 402 RESOURCE_EXHAUSTED - prepayment credits depleted",
+  });
+
+  it("discharges the ownerless verdict-less owed-verdict skip under a closure (the RUFU-1405 shape)", () => {
+    const without = resolveCompleteColumnGateEvidence({
+      ir: BUILTIN_CODING_WORKFLOW_IR,
+      task: taskWith([verdictlessSkip]),
+    });
+    const withClosure = resolveCompleteColumnGateEvidence({
+      ir: BUILTIN_CODING_WORKFLOW_IR,
+      task: taskWithClosure([verdictlessSkip]),
+    });
+
+    // The default stays closed: without a record both gates refuse exactly as before.
+    expect(without.refuse).toBe(true);
+    expect(without.findings).toEqual([
+      { gateId: "code-review", lane: "pre-merge", state: "unwaived-skip" },
+      { gateId: "plan-review", lane: "pre-merge", state: "missing" },
+    ]);
+    expect(withClosure.refuse).toBe(false);
+    expect(withClosure.findings).toEqual([]);
+    expect(withClosure.closureDischargedGateIds).toEqual(["code-review", "plan-review"]);
+    // The classifier-level answer, and the no-record refusal beside it.
+    expect(classifyPreMergeGateEvidence("code-review", verdictlessSkip, closure)).toBe("closure-discharged");
+    expect(classifyPreMergeGateEvidence("code-review", verdictlessSkip, null)).toBe("unwaived-skip");
+  });
+
+  const refusingSkipShapes: Array<[string, WorkflowStepResult]> = [
+    ["a skip carrying a verdict", row({ workflowStepId: "code-review", status: "skipped", verdict: "REVISE" })],
+    ["a skip carrying a waiver actor", row({ workflowStepId: "code-review", status: "skipped", bypassedBy: "some-actor" })],
+    ["a skip carrying a remediation archive stamp", row({ workflowStepId: "code-review", status: "skipped", remediationArchivedAt: "2026-12-09T00:00:00.000Z" })],
+    ["a skip carrying an arbitration decision", row({ workflowStepId: "code-review", status: "skipped", arbitrationDecision: "UPHOLD_REVIEW" })],
+  ];
+  it.each(refusingSkipShapes)("keeps refusing %s even with a closure present — the discharge is for silence only", (_label, skipRow) => {
+    const evidence = resolveCompleteColumnGateEvidence({
+      ir: BUILTIN_CODING_WORKFLOW_IR,
+      task: taskWithClosure([skipRow]),
+    });
+
+    expect(evidence.refuse).toBe(true);
+    expect(evidence.findings).toEqual([{ gateId: "code-review", lane: "pre-merge", state: "unwaived-skip" }]);
+  });
 
   it("leaves approved evidence classifying exactly as before with a closure present", () => {
     const evidence = resolveCompleteColumnGateEvidence({
